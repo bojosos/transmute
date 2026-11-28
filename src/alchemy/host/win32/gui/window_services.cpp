@@ -748,7 +748,10 @@ void Win32WindowServer::associate_mouse_and_cursor(bool associated) {
     ensure_initialized();
     RAWINPUTDEVICE device{0x01, 0x02, associated ? static_cast<DWORD>(RIDEV_REMOVE) : 0U, nullptr};   // generic mouse
     if (!associated) {
-        if (!GetCursorPos(&relative_anchor_)) fail_win32("GetCursorPos");
+        if (!GetCursorPos(&relative_anchor_)) {
+            if (GetLastError() == ERROR_ACCESS_DENIED) relative_anchor_ = have_last_mouse_ ? last_mouse_ : POINT{0, 0};
+            else fail_win32("GetCursorPos");
+        }
         if (!RegisterRawInputDevices(&device, 1, sizeof(device))) fail_win32("RegisterRawInputDevices");
         relative_mode_ = true;
         raw_have_absolute_ = false;

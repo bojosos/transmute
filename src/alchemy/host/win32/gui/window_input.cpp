@@ -126,7 +126,12 @@ Point Win32WindowServer::mouse_location() const {
     // render thread reaches it). layout() is locked.
     const ThreadDpiScope dpi_scope;   // physical pixels whatever the caller's DPI awareness
     POINT cursor{};
-    if (!GetCursorPos(&cursor)) fail_win32("GetCursorPos");
+    if (!GetCursorPos(&cursor)) {
+        // Locked/non-interactive desktops deny cursor queries (ERROR_ACCESS_DENIED);
+        // return the origin rather than aborting the guest.
+        if (GetLastError() == ERROR_ACCESS_DENIED) return screen_point(POINT{0, 0});
+        fail_win32("GetCursorPos");
+    }
     return screen_point(cursor);
 }
 
