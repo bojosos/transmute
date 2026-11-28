@@ -73,8 +73,15 @@ def main():
                 # Custom commands' outputs (the Mach-O fixtures) are listed by absolute path.
                 if part in outputs:
                     wanted.add(part)
-                elif part.startswith(build + "/") and os.path.relpath(part, build) in outputs:
-                    wanted.add(os.path.relpath(part, build))
+                elif part.startswith(build + "/"):
+                    rel = os.path.relpath(part, build)
+                    if rel in outputs:
+                        wanted.add(rel)
+                    else:
+                        # A bundle or fixture directory argument (e.g. AlchemyPlugin.bundle):
+                        # build every ninja output under it.
+                        prefix = rel + "/"
+                        wanted.update(output for output in outputs if output.startswith(prefix))
     print(f"linux_ctest.py: {len(known)} tests need {len(wanted)} outputs", flush=True)
     jobs = os.environ.get("CMAKE_BUILD_PARALLEL_LEVEL")
     sys.exit(subprocess.run(["ninja", "-C", build] + (["-j", jobs] if jobs else []) + sorted(wanted)).returncode)

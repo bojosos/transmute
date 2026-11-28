@@ -201,8 +201,15 @@ This page maps each host area to Linux. The Linux backends are in progress.
     families CoreText names);
   * Blender headless (`-b`, a Python expression adding a mesh) and Blender
     4.5 LTS GUI on Xvfb + Mesa lavapipe (full 3D viewport, splash screen,
-    outliner, properties and timeline); VS Code as Node (`--version` with
-    `ELECTRON_RUN_AS_NODE=1`);
+    outliner, properties and timeline);
+  * Google Chrome 155 multi-process GUI on Xvfb with V8 JIT: software
+    compositor (`--disable-gpu`), bundled SwiftShader WebGL 2, and default
+    Skia Graphite / Dawn Metal + ANGLE Metal on Mesa lavapipe with
+    `libm2v_capi.so` (`scripts/m2v/build_capi.sh`), passing the full
+    `scripts/chrome/pages/webgl.html` (WebGL 1.0 + WebGL 2.0) and
+    `scripts/chrome/pages/webgpu.html` (WebGPU compute + render) suites;
+  * Visual Studio Code 1.142 as Node (`--version` with `ELECTRON_RUN_AS_NODE=1`)
+    and multi-process GUI on Xvfb (`--disable-gpu --js-flags=--jitless`);
   * Mach ports, file ports and IOSurfaces between processes
     (`alchemy_fx_mach_cross`, the IOSurface cross-process tests).
 * **Descriptors for other processes** (`fd_broker.cpp`). Linux has no
@@ -220,9 +227,7 @@ This page maps each host area to Linux. The Linux backends are in progress.
     fail on Linux;
   * case-insensitive lookups under the Alchemy root (WSL's kernel has no ext4
     casefold);
-  * the x64 reference JIT and the PE personality (Windows-only by design);
-  * VS Code's window: VS Code's main process stops at an unaligned guest
-    allocation inside a guest-space placeholder.
+  * the x64 reference JIT and the PE personality (Windows-only by design).
 * **Guest runs on WSL.** WSL sessions inherit WSLg's `DISPLAY=:0` (the
   desktop): set `DISPLAY` to a private `Xvfb` display or unset it. Don't set
   `HOME` to a guest path either: the host reads it too.
