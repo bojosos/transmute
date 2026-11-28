@@ -291,12 +291,17 @@ function(alchemy_gui_quartzcore_metal_iosurface_tests)
     # (guest path argument, host path in the environment).
     set(present_captures "${CMAKE_CURRENT_BINARY_DIR}/metal_iosurface_present")
     file(MAKE_DIRECTORY "${present_captures}")
-    string(SUBSTRING "${present_captures}" 0 1 present_drive)
-    string(TOUPPER "${present_drive}" present_drive)
-    string(SUBSTRING "${present_captures}" 2 -1 present_rest)
+    if(WIN32)
+        string(SUBSTRING "${present_captures}" 0 1 present_drive)
+        string(TOUPPER "${present_drive}" present_drive)
+        string(SUBSTRING "${present_captures}" 2 -1 present_rest)
+        set(present_captures_guest "/Volumes/${present_drive}${present_rest}")
+    else()
+        set(present_captures_guest "${present_captures}")
+    endif()
     alchemy_gui_add_fixture_test(alchemy_gui_metal_iosurface_present "${macos_dir}/metal_iosurface_fixture"
         PROGRESS "metal iosurface: present: ok" COMPLETE "metal iosurface: present: ok"
-        ARGS present "/Volumes/${present_drive}${present_rest}")
+        ARGS present "${present_captures_guest}")
     set_tests_properties(alchemy_gui_metal_iosurface_present PROPERTIES
         ENVIRONMENT "ALCHEMY_GUI_CLOAK=1;ALCHEMY_GUI_NO_ACTIVATE=1;ALCHEMY_CONTENTS_CAPTURE=${present_captures}")
     # The same through host-memory staging (devices without VK_EXT_external_memory_host).

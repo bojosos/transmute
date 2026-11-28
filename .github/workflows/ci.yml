@@ -15,10 +15,10 @@
 #   started by hand run every test.
 #
 # * linux: the Linux port (docs/ALCHEMY_HOST_LINUX.md) on a GitHub-hosted Ubuntu runner with
-#   Clang 21, for both host backends. ALCHEMY_HOST=linux builds and runs the tests listed in
-#   scripts/ci/linux_tests.txt (the ones correct on Linux today; that file says what is left
-#   out and why) and alchemy_gui_host on Xvfb. ALCHEMY_HOST=null builds alchemy with the OS
-#   headers poisoned and runs alchemy_host.
+#   Clang 21, for both host backends. ALCHEMY_HOST=linux builds and runs the headless tests in
+#   scripts/ci/linux_tests.txt (that file says what is left out and why) and the display-backed
+#   GUI tests in scripts/ci/linux_xvfb_tests.txt on Xvfb. ALCHEMY_HOST=null builds alchemy with
+#   the OS headers poisoned and runs alchemy_host.
 name: CI
 
 on:
@@ -155,7 +155,7 @@ jobs:
         if: matrix.host == 'linux'
         run: |
           python3 scripts/ci/linux_ctest.py build build scripts/ci/linux_tests.txt
-          cmake --build build --target alchemy_gui_host
+          python3 scripts/ci/linux_ctest.py build build scripts/ci/linux_xvfb_tests.txt
 
       - name: Test (null)
         if: matrix.host == 'null'
@@ -165,11 +165,11 @@ jobs:
         if: matrix.host == 'linux'
         run: python3 scripts/ci/linux_ctest.py test build scripts/ci/linux_tests.txt
 
-      # alchemy_gui_host's window server, screens, cursors and input queries need an X server.
+      # Window-server, X input, Metal swapchain and QuartzCore backing-store tests need an X server.
       # -noreset prevents Xvfb from resetting when short-lived AnyConnection queries (monitors -> idle_ms) drop clients to 0.
-      - name: Test alchemy_gui_host (linux, Xvfb)
+      - name: Test GUI suites (linux, Xvfb)
         if: matrix.host == 'linux'
-        run: xvfb-run -a -s "-screen 0 1280x800x24 -noreset" ctest --test-dir build -R '^alchemy_gui_host$' --output-on-failure --timeout 600
+        run: xvfb-run -a -s "-screen 0 1280x800x24 -noreset" python3 scripts/ci/linux_ctest.py test build scripts/ci/linux_xvfb_tests.txt
 
       - name: Compiler cache statistics
         if: always()

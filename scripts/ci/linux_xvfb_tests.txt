@@ -1,0 +1,11 @@
+# The ctest tests the Linux CI job runs under Xvfb (.github/workflows/ci.yml,
+# job "linux"). They need an X display (window server, X input, Vulkan XCB
+# swapchain / lavapipe, QuartzCore backing store).
+alchemy_gui_host
+alchemy_gui_metal_iosurface_present
+alchemy_gui_metal_triangle
+alchemy_gui_metal_triangle_resize
+alchemy_gui_metalkit_view
+alchemy_gui_quartzcore_backingstore
+alchemy_gui_text_input
+alchemy_gui_window_events

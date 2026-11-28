@@ -199,8 +199,10 @@ This page maps each host area to Linux. The Linux backends are in progress.
     modifier changes;
   * QLab draws its welcome window (fontconfig stand-ins for the Windows
     families CoreText names);
-  * Blender headless (`-b`, a Python expression adding a mesh); VS Code as
-    Node (`--version` with `ELECTRON_RUN_AS_NODE=1`);
+  * Blender headless (`-b`, a Python expression adding a mesh) and Blender
+    4.5 LTS GUI on Xvfb + Mesa lavapipe (full 3D viewport, splash screen,
+    outliner, properties and timeline); VS Code as Node (`--version` with
+    `ELECTRON_RUN_AS_NODE=1`);
   * Mach ports, file ports and IOSurfaces between processes
     (`alchemy_fx_mach_cross`, the IOSurface cross-process tests).
 * **Descriptors for other processes** (`fd_broker.cpp`). Linux has no
@@ -219,15 +221,15 @@ This page maps each host area to Linux. The Linux backends are in progress.
   * case-insensitive lookups under the Alchemy root (WSL's kernel has no ext4
     casefold);
   * the x64 reference JIT and the PE personality (Windows-only by design);
-  * Blender's window and VS Code's window: Blender reads a null pointer after
-    creating its window (before its Metal setup); VS Code's main process
-    stops at an unaligned guest allocation inside a guest-space placeholder.
+  * VS Code's window: VS Code's main process stops at an unaligned guest
+    allocation inside a guest-space placeholder.
 * **Guest runs on WSL.** WSL sessions inherit WSLg's `DISPLAY=:0` (the
   desktop): set `DISPLAY` to a private `Xvfb` display or unset it. Don't set
   `HOME` to a guest path either: the host reads it too.
 * **CI.** `.github/workflows/ci.yml`'s `linux` job builds both backends on
-  `ubuntu-24.04` with Clang 21 and runs the tests in
-  `scripts/ci/linux_tests.txt` (180 tests) and `alchemy_gui_host` on Xvfb.
+  `ubuntu-24.04` with Clang 21 and runs the headless tests in
+  `scripts/ci/linux_tests.txt` (208 tests) and the display-backed GUI tests in
+  `scripts/ci/linux_xvfb_tests.txt` (8 tests) on Xvfb.
 
 The macOS layer (`src/alchemy/darwin/`, the loader, the Objective-C
 runtime) talks to the operating system only through the host API in

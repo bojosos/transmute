@@ -1,8 +1,8 @@
 # The ctest tests the Linux CI job runs (.github/workflows/ci.yml, job "linux";
 # scripts/ci/linux_ctest.py builds what they need and runs them). They are the
 # tests that pass on Linux today, headless, with a clean environment
-# (no session bus, no audio server, no display). alchemy_gui_host runs in its
-# own step on Xvfb.
+# (no session bus, no audio server, no display). The 8 display-backed GUI tests
+# run in the Xvfb step (scripts/ci/linux_xvfb_tests.txt).
 #
 # Left out, with the reason (counts with Linux descriptor passing):
 # - 53 test targets do not build on Linux: Windows-only test sources (the PE
@@ -11,10 +11,10 @@
 # - 29 run their guests through the x64 JIT, which is built for Windows only
 #   (src/jit_x64_unavailable.cpp elsewhere): alchemy_objc*, alchemy_threads,
 #   the CF/Foundation/dispatch workloads, ...
-# - 7 need an X display (they pass on a local Xvfb): alchemy_gui_window_events,
-#   alchemy_gui_text_input, alchemy_gui_metal_triangle(_resize),
-#   alchemy_gui_metal_iosurface_present, alchemy_gui_metalkit_view,
-#   alchemy_gui_quartzcore_backingstore.
+# - 8 run in the Xvfb step (scripts/ci/linux_xvfb_tests.txt): alchemy_gui_host,
+#   alchemy_gui_window_events, alchemy_gui_text_input,
+#   alchemy_gui_metal_triangle(_resize), alchemy_gui_metal_iosurface_present,
+#   alchemy_gui_metalkit_view, alchemy_gui_quartzcore_backingstore.
 # - 1 registers a Bonjour service (alchemy_gui_bonjour_fixture; it fails on
 #   the Windows runner too).
 # - 1 fails on a Linux gap still open: alchemy_gui_devices (power messages and
