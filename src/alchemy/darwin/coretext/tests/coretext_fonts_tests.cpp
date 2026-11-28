@@ -97,8 +97,16 @@ Address array(Fixture& f, std::vector<Address> values) { return f.cf.array(value
 const Case coretext_fonts_case("coretext_fonts", [](Fixture& f) {
     // ---- glyph names: Windows' faces carry 'post' format 3.0 (no names), so a copy of
     // Arial gets a format 2.0 table, made from its descriptor (the file's own face) ----
+#ifdef _WIN32
     const std::filesystem::path system_font = "C:/Windows/Fonts/arial.ttf";
-    require(std::filesystem::exists(system_font), "the test needs C:/Windows/Fonts/arial.ttf");
+    const std::string expected_ps = "ArialMT";
+    const std::string expected_serif_family = "Times New Roman";
+#else
+    const std::filesystem::path system_font = "/usr/share/fonts/truetype/liberation/LiberationSans-Regular.ttf";
+    const std::string expected_ps = "LiberationSans";
+    const std::string expected_serif_family = "Liberation Serif";
+#endif
+    require(std::filesystem::exists(system_font), "the test needs " + system_font.string());
     const auto directory = std::filesystem::temp_directory_path() / "alchemy_coretext_fonts";
     std::error_code ignored;
     std::filesystem::remove_all(directory, ignored);
@@ -141,7 +149,7 @@ const Case coretext_fonts_case("coretext_fonts", [](Fixture& f) {
     const auto descriptors = f.call(ct, "_CTFontManagerCreateFontDescriptorsFromURL", {url});
     require(descriptors && f.cf.array_values(descriptors).size() == 1, "a descriptor of the file's face");
     const auto file_descriptor = f.cf.array_values(descriptors)[0];
-    require(text(f, f.call(ct, "_CTFontDescriptorCopyAttribute", {file_descriptor, f.cf.string("NSFontNameAttribute")})) == "ArialMT",
+    require(text(f, f.call(ct, "_CTFontDescriptorCopyAttribute", {file_descriptor, f.cf.string("NSFontNameAttribute")})) == expected_ps,
             "the descriptor names the face");
     require(f.call(ct, "_CTFontManagerGetScopeForURL", {url}) == 0, "descriptors do not register the file");
 
@@ -158,7 +166,7 @@ const Case coretext_fonts_case("coretext_fonts", [](Fixture& f) {
     require((f.call(ct, "_CTFontManagerRegisterFontsForURL", {text_url, 1, error}) & 0xff) == 0 && code() == 104, "kCTFontManagerErrorInvalidFontData");
     const auto names = f.call(ct, "_CTFontManagerCopyAvailablePostScriptNames");
     const auto listed = f.cf.array_values(names);
-    require(std::any_of(listed.begin(), listed.end(), [&](Address name) { return text(f, name) == "ArialMT"; }), "the available PostScript names");
+    require(std::any_of(listed.begin(), listed.end(), [&](Address name) { return text(f, name) == expected_ps; }), "the available PostScript names");
 
     // Requested fonts: the unresolved descriptors.
     std::size_t unresolved = 99;
@@ -210,14 +218,14 @@ const Case coretext_fonts_case("coretext_fonts", [](Fixture& f) {
         const auto name = f.call(ct, "_CTFontDescriptorCopyAttribute", {face, key("NSFontNameAttribute")});
         const auto family = f.call(ct, "_CTFontDescriptorCopyAttribute", {face, key("NSFontFamilyAttribute")});
         require(name && family, "every available face has its PostScript and family names");
-        if (f.cf.utf8(family) == "Times New Roman") ++times_faces;
+        if (f.cf.utf8(family) == expected_serif_family) ++times_faces;
     }
-    require(faces.size() > 10 && times_faces == 4, "one descriptor per face (Times New Roman has " + std::to_string(times_faces) + ")");
+    require(faces.size() > 10 && times_faces == 4, "one descriptor per face (" + expected_serif_family + " has " + std::to_string(times_faces) + ")");
     // A family with bold symbolic traits matches its bold faces (regular and
     // italic); an unknown family matches nothing.
     const auto bold_traits = f.cf.dictionary(std::vector<std::pair<Address, Address>>{{key("NSCTFontSymbolicTrait"), f.cf.integer(2)}});
     const auto bold_query = f.call(ct, "_CTFontDescriptorCreateWithAttributes",
-                                   {f.cf.dictionary(std::vector<std::pair<Address, Address>>{{key("NSFontFamilyAttribute"), f.cf.string("Times New Roman")},
+                                   {f.cf.dictionary(std::vector<std::pair<Address, Address>>{{key("NSFontFamilyAttribute"), f.cf.string(expected_serif_family)},
                                                                                              {key("NSCTFontTraitsAttribute"), bold_traits}})});
     const auto bold_matches = f.call(ct, "_CTFontDescriptorCreateMatchingFontDescriptors", {bold_query, 0});
     const auto bold_faces = bold_matches ? f.cf.array_values(bold_matches) : std::vector<Address>{};

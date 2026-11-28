@@ -191,12 +191,17 @@ function(alchemy_darwin_foundation_tests)
     add_custom_target(alchemy_gui_foundation_bundle_fixtures ALL
         DEPENDS "${macos_dir}/bundle_fixture" "${plugin_bundle}/Contents/MacOS/AlchemyPlugin" "${plugin_bundle}/Contents/Info.plist")
     add_dependencies(alchemy_gui_foundation_bundle_fixtures alchemy_personality_fixtures)
-    string(SUBSTRING "${plugin_bundle}" 0 1 plugin_drive)
-    string(TOUPPER "${plugin_drive}" plugin_drive)
-    string(SUBSTRING "${plugin_bundle}" 2 -1 plugin_rest)
+    if(WIN32)
+        string(SUBSTRING "${plugin_bundle}" 0 1 plugin_drive)
+        string(TOUPPER "${plugin_drive}" plugin_drive)
+        string(SUBSTRING "${plugin_bundle}" 2 -1 plugin_rest)
+        set(plugin_bundle_guest "/Volumes/${plugin_drive}${plugin_rest}")
+    else()
+        set(plugin_bundle_guest "${plugin_bundle}")
+    endif()
     alchemy_gui_add_fixture_test(alchemy_gui_foundation_bundle_fixture "${macos_dir}/bundle_fixture"
         PROGRESS "Alchemy bundle fixture: launched" COMPLETE "Alchemy bundle fixture: complete"
-        ARGS "/Volumes/${plugin_drive}${plugin_rest}")
+        ARGS "${plugin_bundle_guest}")
 endfunction()
 alchemy_gui_register_tests(alchemy_darwin_foundation_tests)
 

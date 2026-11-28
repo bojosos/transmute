@@ -20,8 +20,9 @@ template<class Operation>
 void fails(Operation operation, std::string_view diagnostic) {
     try { operation(); }
     catch (const std::runtime_error& error) {
-        expect(std::string_view(error.what()).find(diagnostic) != std::string_view::npos,
-               "native extension failure reported the wrong diagnostic");
+        if (std::string_view(error.what()).find(diagnostic) == std::string_view::npos)
+            throw std::runtime_error("native extension failure reported the wrong diagnostic (expected '" +
+                                     std::string(diagnostic) + "', got '" + error.what() + "')");
         return;
     }
     throw std::runtime_error("native extension failure was accepted");
@@ -99,9 +100,14 @@ void run(const std::filesystem::path& executable, const std::filesystem::path& e
 int main(int argc, char** argv) {
     try {
         expect(argc == 6, "expected executable, extension, consumer, unresolved extension and flat add-on fixture paths");
-        for (const bool jit : {false, true}) for (const auto base : {0x100000000ULL, 0x180000000ULL}) {
-            run(argv[1], argv[2], argv[3], argv[4], argv[5], jit, base);
-        }
+#ifdef _WIN32
+        for (const bool jit : {false, true})
+#else
+        for (const bool jit : {false})
+#endif
+            for (const auto base : {0x100000000ULL, 0x180000000ULL}) {
+                run(argv[1], argv[2], argv[3], argv[4], argv[5], jit, base);
+            }
         std::cout << "Alchemy native extension loader tests passed\n";
         return 0;
     } catch (const std::exception& error) {

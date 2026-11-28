@@ -246,7 +246,12 @@ if(BUILD_TESTING AND ALCHEMY_CLANG AND ALCHEMY_LD64_LLD AND macos_dir)
     # ALCHEMY_GUI_NO_CRASH_DIALOG=1: a host crash prints its module+offset and
     # ends the process (no WER dialog); the self-test writes through null.
     add_test(NAME alchemy_fx_crash_report COMMAND alchemy-fx "${macos_dir}/fx_frint_probe")
+    if(WIN32)
+        set(alchemy_fx_crash_regex "alchemy: host crash: exception 0xc0000005 at 0x[0-9a-f]+ alchemy-fx[.]exe[+]0x[0-9a-f]+.*write 0x0")
+    else()
+        set(alchemy_fx_crash_regex "alchemy: host crash: exception 0x0000000b at 0x[0-9a-f]+ alchemy-fx[+]0x[0-9a-f]+.*write 0x0")
+    endif()
     set_tests_properties(alchemy_fx_crash_report PROPERTIES TIMEOUT 60
         ENVIRONMENT "ALCHEMY_GUI_NO_CRASH_DIALOG=1;ALCHEMY_GUI_CRASH_SELFTEST=1"
-        PASS_REGULAR_EXPRESSION "alchemy: host crash: exception 0xc0000005 at 0x[0-9a-f]+ alchemy-fx[.]exe[+]0x[0-9a-f]+.*write 0x0")
+        PASS_REGULAR_EXPRESSION "${alchemy_fx_crash_regex}")
 endif()

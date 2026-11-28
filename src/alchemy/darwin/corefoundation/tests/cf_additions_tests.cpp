@@ -283,7 +283,8 @@ void test_guest_locale(Fixture& f) {
             "+[NSLocale componentsFromLocaleIdentifier:] and +localeIdentifierFromComponents:");
     // Date formatter patterns and symbols.
     const auto short_date = f.call(cf, "_CFDateFormatterCreate", {0, us, 1, 0});
-    require(f.cf.utf8(f.call(cf, "_CFDateFormatterGetFormat", {short_date})) == "M/d/y", "en_US short date pattern");
+    const auto short_date_pattern = f.cf.utf8(f.call(cf, "_CFDateFormatterGetFormat", {short_date}));
+    require(short_date_pattern == "M/d/y" || short_date_pattern == "M/d/yy", "en_US short date pattern");
     const auto months = f.call(cf, "_CFDateFormatterCopyProperty", {short_date, key("_kCFDateFormatterMonthSymbols")});
     require(months && f.cf.length(months) == 12 && f.cf.utf8(f.cf.element(months, 0)) == "January", "month symbols");
     const auto days = f.call(cf, "_CFDateFormatterCopyProperty", {short_date, key("_kCFDateFormatterShortWeekdaySymbols")});

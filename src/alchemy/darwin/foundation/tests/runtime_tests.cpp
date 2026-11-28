@@ -613,7 +613,8 @@ void test_tree_controllers(Fixture& f) {
 
 std::string guest_path_of(const std::filesystem::path& host) {
     auto text = host.generic_string();
-    return "/Volumes/" + text.substr(0, 1) + text.substr(2);
+    if (text.size() >= 2 && text[1] == ':') return "/Volumes/" + text.substr(0, 1) + text.substr(2);
+    return text;
 }
 
 void test_notification_queue(Fixture& f) {

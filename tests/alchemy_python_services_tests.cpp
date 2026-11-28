@@ -371,8 +371,11 @@ void temporary_files_and_directory_descriptors() {
     require(f.call("_stat", {child, permissions}) == 0 &&
         ((f.memory().read8(permissions + 4) | (f.memory().read8(permissions + 5) << 8)) & 0777) == 0700,
         "temporary directory permissions are not 0700");
-    // No X's left: Darwin's mkdtemp tries the name as it is, which now exists.
-    require(f.call("_mkdtemp", {child}) == 0 && f.error() == 17, "bad mkdtemp error convention");
+    // No X's: Darwin's mkdtemp tries the name as it is, which already exists (avoid using `child`, whose
+    // random suffix has a 1/62 chance of ending in 'X').
+    std::filesystem::create_directory(directory.path / "existing-dir");
+    const auto existing = directory.guest("existing-dir");
+    require(f.call("_mkdtemp", {existing}) == 0 && f.error() == 17, "bad mkdtemp error convention");
     // The directory part is checked first (Libc's find_temp_path): ENOTDIR under a file or device, ENOENT when missing.
     require(f.call("_mkdtemp", {f.string("/dev/null/fooXXXXXX")}) == 0 && f.error() == 20, "mkdtemp under /dev/null is ENOTDIR");
     require(f.call("_mkstemp", {f.string("/dev/null/fooXXXXXX")}) == UINT64_MAX && f.error() == 20, "mkstemp under /dev/null is ENOTDIR");

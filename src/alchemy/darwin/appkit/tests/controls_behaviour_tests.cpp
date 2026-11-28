@@ -864,7 +864,8 @@ void nib_decoding(Fixture& f) {
     const auto window = f.id(control, "window");
     require(window != 0, "the decoded controls are in the nib's window");
     static_cast<void>(f.next_event());
-    const auto lit = f.server.pixel(f.id(window, "windowNumber"), 8 + 20, 7 + 10);
+    // Sample the accent fill near the segment corner, away from the centred white "Cues" label.
+    const auto lit = f.server.pixel(f.id(window, "windowNumber"), 8 + 5, 7 + 5);
     require(is_accent(lit), "the decoded selected segment is drawn in the accent color: " + bgra_text(lit));
     static_cast<void>(f.id(window, "close"));
 }
@@ -2946,7 +2947,12 @@ void scrolling_text(Fixture& f) {
     // wider than their measured outline widths: drawn as one run, the line
     // would end some 30 points past its laid-out end.
     std::string first;
-    for (int i = 0; i < 28; ++i) first += i ? " ME" : "ME";
+#ifdef _WIN32
+    constexpr int first_words = 28;
+#else
+    constexpr int first_words = 26;
+#endif
+    for (int i = 0; i < first_words; ++i) first += i ? " ME" : "ME";
     std::string body = first + "\n";
     const char* const sentences[] = {"NOTICE TO USER: PLEASE READ THIS AGREEMENT CAREFULLY. ",
                                      "BY COPYING, INSTALLING, OR USING ALL OR ANY PORTION OF THE SOFTWARE, ",

@@ -12,6 +12,8 @@
 #include <windows.h>
 #undef near   // windows.h's empty near / far macros would hide this file's near()
 #undef far
+#else
+#include <time.h>
 #endif
 #include <random>
 #include <string>
@@ -244,6 +246,11 @@ double thread_seconds() {
     if (GetThreadTimes(GetCurrentThread(), &created, &exited, &kernel, &user)) {
         const auto ticks = [](FILETIME t) { return (static_cast<unsigned long long>(t.dwHighDateTime) << 32) | t.dwLowDateTime; };
         return static_cast<double>(ticks(kernel) + ticks(user)) / 1e7;
+    }
+#elif defined(CLOCK_THREAD_CPUTIME_ID)
+    timespec ts{};
+    if (clock_gettime(CLOCK_THREAD_CPUTIME_ID, &ts) == 0) {
+        return static_cast<double>(ts.tv_sec) + static_cast<double>(ts.tv_nsec) * 1e-9;
     }
 #endif
     return std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count();

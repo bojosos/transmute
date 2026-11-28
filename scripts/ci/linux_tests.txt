@@ -17,25 +17,15 @@
 #   alchemy_gui_quartzcore_backingstore.
 # - 1 registers a Bonjour service (alchemy_gui_bonjour_fixture; it fails on
 #   the Windows runner too).
-# - 19 fail on Linux gaps still open, each a follow-up:
-#   alchemy_fx_crash_report, alchemy_gui_appkit_controls_behaviour,
-#   alchemy_gui_appkit_unit and alchemy_gui_appkit_windows_unit (Windows
-#   paths in expectations), alchemy_gui_corefoundation_additions (the en_US
-#   short date pattern), alchemy_gui_coreservices and
-#   alchemy_gui_coretext_unit (case-insensitive compares),
-#   alchemy_gui_coreservices_system_services, alchemy_gui_coretext_fonts and
-#   alchemy_gui_framework_cases (they need C:/Windows/Fonts/arial.ttf),
-#   alchemy_gui_devices (power messages), alchemy_gui_foundation_bundle_fixture,
-#   alchemy_gui_foundation_runtime (enumerator order),
-#   alchemy_gui_libsystem_foundation, alchemy_gui_libsystem_gaps (idle ticks),
-#   alchemy_objc_unsupported, alchemy_python_loader, alchemy_services,
-#   alchemy_services_process.
+# - 1 fails on a Linux gap still open: alchemy_gui_devices (power messages and
+#   logind inhibitor rights on headless runners).
 alchemy_cli
 alchemy_core_foundation
 alchemy_darwin
 alchemy_dispatch
 alchemy_doctor_json
 alchemy_engine
+alchemy_fx_crash_report
 alchemy_fx_exec_fault
 alchemy_fx_exec_fault_plain
 alchemy_fx_inline_cache
@@ -54,13 +44,16 @@ alchemy_fx_tlv
 alchemy_gui_accelerate
 alchemy_gui_accessibility
 alchemy_gui_appkit_api
+alchemy_gui_appkit_controls_behaviour
 alchemy_gui_appkit_controls_unit
 alchemy_gui_appkit_drawing
 alchemy_gui_appkit_events
 alchemy_gui_appkit_fixture
 alchemy_gui_appkit_smoke
 alchemy_gui_appkit_text_alignment
+alchemy_gui_appkit_unit
 alchemy_gui_appkit_windows
+alchemy_gui_appkit_windows_unit
 alchemy_gui_appkit_workspace
 alchemy_gui_applicationservices
 alchemy_gui_authenticationservices
@@ -69,6 +62,7 @@ alchemy_gui_colorsync
 alchemy_gui_compression_unit
 alchemy_gui_controls_fixture
 alchemy_gui_coredata
+alchemy_gui_corefoundation_additions
 alchemy_gui_corefoundation_allocators
 alchemy_gui_corefoundation_collections
 alchemy_gui_corefoundation_gaps
@@ -82,17 +76,22 @@ alchemy_gui_coregraphics_pdf
 alchemy_gui_corehaptics
 alchemy_gui_coremediaio
 alchemy_gui_coreml
+alchemy_gui_coreservices
 alchemy_gui_coreservices_application_registry
 alchemy_gui_coreservices_carbon_core
 alchemy_gui_coreservices_file_manager
 alchemy_gui_coreservices_launch_services
+alchemy_gui_coreservices_system_services
 alchemy_gui_coreservices_uttype
+alchemy_gui_coretext_fonts
+alchemy_gui_coretext_unit
 alchemy_gui_cryptotokenkit
 alchemy_gui_diskarbitration
 alchemy_gui_dispatch_api
 alchemy_gui_dispatch_data
 alchemy_gui_dispatch_objects
 alchemy_gui_foundation_archive_fixture
+alchemy_gui_foundation_bundle_fixture
 alchemy_gui_foundation_bundles
 alchemy_gui_foundation_cf_time_fixture
 alchemy_gui_foundation_core_classes
@@ -103,12 +102,14 @@ alchemy_gui_foundation_gaps
 alchemy_gui_foundation_kvs_and_item_providers
 alchemy_gui_foundation_metadata_and_hosts
 alchemy_gui_foundation_proxy
+alchemy_gui_foundation_runtime
 alchemy_gui_foundation_streams
 alchemy_gui_foundation_support_unit
 alchemy_gui_foundation_thread_fixture
 alchemy_gui_foundation_units
 alchemy_gui_foundation_urls
 alchemy_gui_foundation_value_classes
+alchemy_gui_framework_cases
 alchemy_gui_fwgaps
 alchemy_gui_gss
 alchemy_gui_guest_services
@@ -118,6 +119,8 @@ alchemy_gui_launchd_service_management
 alchemy_gui_libc_extra
 alchemy_gui_libiconv
 alchemy_gui_libsystem_errno
+alchemy_gui_libsystem_foundation
+alchemy_gui_libsystem_gaps
 alchemy_gui_link_smoke
 alchemy_gui_localauthenticationembeddedui
 alchemy_gui_mach_ipc
@@ -215,8 +218,12 @@ alchemy_msl_smoke
 alchemy_network
 alchemy_objc_doctor
 alchemy_objc_metadata
+alchemy_objc_unsupported
 alchemy_objects
 alchemy_process
+alchemy_python_loader
 alchemy_python_services
+alchemy_services
+alchemy_services_process
 fx_emit_neon_tests
 fx_host_tests

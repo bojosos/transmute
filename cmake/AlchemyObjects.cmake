@@ -111,8 +111,12 @@ if(BUILD_TESTING AND ALCHEMY_CLANG AND ALCHEMY_LD64_LLD)
     add_test(NAME alchemy_objc_doctor COMMAND "${CMAKE_COMMAND}"
         "-DALCHEMY=$<TARGET_FILE:alchemy>" "-DPROGRAM=${macos_dir}/cf_bridge"
         -P "${CMAKE_SOURCE_DIR}/tests/alchemy_doctor_smoke.cmake")
+    set(alchemy_objc_jit)
+    if(NOT WIN32)
+        set(alchemy_objc_jit "-DWITH_JIT=OFF")
+    endif()
     add_test(NAME alchemy_objc_unsupported COMMAND "${CMAKE_COMMAND}"
-        "-DALCHEMY=$<TARGET_FILE:alchemy>" "-DPROGRAM=${macos_dir}/objc_unsupported"
+        "-DALCHEMY=$<TARGET_FILE:alchemy>" "-DPROGRAM=${macos_dir}/objc_unsupported" ${alchemy_objc_jit}
         -P "${CMAKE_SOURCE_DIR}/tests/alchemy_objc_negative.cmake")
     set_tests_properties(alchemy_objc_dispatch alchemy_objc_dylib alchemy_objc_plugin
         alchemy_objc_arc alchemy_objc_abi alchemy_objc_worker_pools alchemy_cf_bridge

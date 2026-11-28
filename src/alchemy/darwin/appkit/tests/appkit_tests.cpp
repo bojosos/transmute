@@ -1497,7 +1497,11 @@ void blender_drag_and_drop(Fixture& f) {
 
     using gui::Notification;
     namespace op = gui::drag_operation;
+#ifdef _WIN32
     const std::vector<std::string> paths{"C:\\scenes\\cube.blend", "C:\\scenes\\tex.png"};
+#else
+    const std::vector<std::string> paths{"/scenes/cube.blend", "/scenes/tex.png"};
+#endif
     const auto mask = op::copy | op::move | op::generic;
     // Enter, a periodic update (same position: declined), a move, leave.
     require(f.server.drag(number, Notification::drag_entered, {10, 20}, paths, mask) == op::copy, "draggingEntered: answer");
@@ -1527,7 +1531,11 @@ void blender_drag_and_drop(Fixture& f) {
 
     // A drop without a drag (the WM_DROPFILES fallback).
     journal.clear();
+#ifdef _WIN32
     static_cast<void>(f.server.drag(number, Notification::files_dropped, {5, 6}, {"C:\\a.blend"}, op::copy));
+#else
+    static_cast<void>(f.server.drag(number, Notification::files_dropped, {5, 6}, {"/a.blend"}, op::copy));
+#endif
     require(journal == std::vector<std::string>{"entered:5,6:files:window1", "prepare", "perform:5,6:mask1:a.blend:url"},
             "drop without a drag: " + dump_journal());
 

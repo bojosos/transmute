@@ -157,9 +157,11 @@ void apple_events(Fixture& f) {
     static std::int32_t handler_result;
     seen_event = seen_reply = seen_refcon = 0;
     handler_result = 0;
-    const auto ping = f.process.install_function("_ae_test_ping_handler", [](transmute::CpuState& s, transmute::GuestMemory&) {
+    std::uint32_t seen_reply_type{};
+    const auto ping = f.process.install_function("_ae_test_ping_handler", [&](transmute::CpuState& s, transmute::GuestMemory& m) {
         seen_event = s.x[0];
         seen_reply = s.x[1];
+        seen_reply_type = s.x[1] ? m.read32(s.x[1]) : 0;
         seen_refcon = s.x[2];
         s.x[0] = static_cast<Address>(static_cast<std::int64_t>(handler_result));
     });
@@ -178,7 +180,7 @@ void apple_events(Fixture& f) {
     require(f.status(cs, "_AESendMessage", {self_event, reply, 3, 60}) == 0 &&
             f.status(cs, "_AEGetParamPtr", {reply, code("errn"), code("long"), 0, number, 4, actual}) == 0 &&
             static_cast<std::int32_t>(f.engine.read32(number)) == -50, "a handler error goes into the reply's keyErrorNumber");
-    require(f.status(cs, "_AESendMessage", {self_event, reply, 1, 60}) == -50 && f.engine.read32(seen_reply) == code("null"),
+    require(f.status(cs, "_AESendMessage", {self_event, reply, 1, 60}) == -50 && seen_reply_type == code("null"),
             "kAENoReply: the handler's error is the result, with a null reply");
     require(f.status(cs, "_AESendMessage", {self_event, reply, 2, 60}) == -50, "kAEQueueReply is refused (paramErr)");
     handler_result = 0;
