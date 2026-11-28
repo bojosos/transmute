@@ -4,7 +4,11 @@
 #include "alchemy/msl/compiler.hpp"
 
 #include <algorithm>
+#ifdef _WIN32
 #include <process.h>
+#else
+#include <unistd.h>
+#endif
 #include <cstdint>
 #include <cstdlib>
 #include <filesystem>
@@ -86,13 +90,21 @@ inline const CompileResult& compile_fixture(const std::string& name) {
     return results.emplace(name, std::move(result)).first->second;
 }
 
+inline int current_pid() {
+#ifdef _WIN32
+    return _getpid();
+#else
+    return getpid();
+#endif
+}
+
 // Runs spirv-val (vulkan1.3) on a module; skipped with a note when the
 // Vulkan SDK's validator was not found at configure time.
 inline void validate_spirv(const std::vector<std::uint32_t>& spirv, const std::string& label) {
 #ifdef ALCHEMY_SPIRV_VAL
     // Per process: concurrent test runs (other build trees) use the same labels.
     const auto directory =
-        std::filesystem::temp_directory_path() / ("alchemy_msl_spirv_" + std::to_string(_getpid()));
+        std::filesystem::temp_directory_path() / ("alchemy_msl_spirv_" + std::to_string(current_pid()));
     std::filesystem::create_directories(directory);
     const auto path = directory / (label + ".spv");
     const auto log = directory / (label + ".log");

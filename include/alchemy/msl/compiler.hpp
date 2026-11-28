@@ -114,14 +114,25 @@ inline constexpr std::uint32_t argument_buffer_sampler_binding_base = 192;
 // Framebuffer fetch (addition by A6, wave 2; see ColorInput): a fragment
 // input [[color(n)]] reads input attachment n at binding 224 + n.
 inline constexpr std::uint32_t color_input_binding_base = 224;
+// Comparison-sampler bindings (Vulkan VUID-vkCmdDraw-None-06479 requires
+// compareEnable=VK_TRUE for OpImageSampleDref* / OpImageDrefGather and
+// compareEnable=VK_FALSE for non-Dref sampling; Metal allows one sampler
+// object to serve both and ignores compareFunction on non-compare ops):
+//   256 + n  [[sampler(n)]] used by sample_compare / gather_compare
+//   272 + k  k-th ArgumentBufferSamplers used by sample_compare / gather_compare
+inline constexpr std::uint32_t sampler_compare_binding_base = 256;
+inline constexpr std::uint32_t argument_buffer_compare_sampler_binding_base = 272;
 // Argument buffers holding textures and samplers (bindless, M2): one
 // device-wide descriptor set at this index for every stage. A texture or
 // sampler read from an argument buffer is an MTLResourceID, its index into
 // these runtime arrays; Reflection::bindless says a function reads them.
+// Binding 2 holds non-compare VkSamplers; binding 3 holds the same slots'
+// compare-enabled VkSamplers for sample_compare / gather_compare.
 inline constexpr std::uint32_t bindless_descriptor_set = 2;
 inline constexpr std::uint32_t bindless_sampled_image_binding = 0;
 inline constexpr std::uint32_t bindless_storage_image_binding = 1;
 inline constexpr std::uint32_t bindless_sampler_binding = 2;
+inline constexpr std::uint32_t bindless_compare_sampler_binding = 3;
 inline constexpr std::uint32_t maximum_buffers = 31;     // [[buffer(0..30)]]
 inline constexpr std::uint32_t maximum_textures = 128;
 inline constexpr std::uint32_t maximum_samplers = 16;
@@ -265,6 +276,12 @@ struct SamplerBinding {
     std::string name;
     Descriptor descriptor;
     bool used{true};
+    // True when `descriptor` is used by sample_compare / gather_compare
+    // (bind compareEnable=VK_TRUE). When a sampler is used by both regular
+    // and compare ops in the same stage, `descriptor` is non-compare and
+    // `compare_descriptor` holds the companion compare binding.
+    bool compare{};
+    std::optional<Descriptor> compare_descriptor;
 };
 
 // An argument buffer of samplers (addition by A6, wave 2): a [[buffer(n)]]
@@ -289,6 +306,8 @@ struct ArgumentBufferSamplers {
     std::uint32_t count{};                // highest id + 1
     Descriptor descriptor;
     bool used{true};                      // a sampler of it is used
+    bool compare{};                       // `descriptor` is bound with compare-enabled VkSamplers
+    std::optional<Descriptor> compare_descriptor;   // companion compare array when both are used
 };
 
 // A constexpr sampler declared in the source; A5 creates it as an immutable
@@ -299,11 +318,12 @@ struct ConstexprSampler {
     Descriptor descriptor;
     std::uint32_t min_filter{}, mag_filter{}, mip_filter{};
     std::array<std::uint32_t, 3> address{};   // s, t, r
-    std::uint32_t compare_function{};         // 0 = never compare
+    std::uint32_t compare_function{};         // MTLCompareFunction
     std::uint32_t border_color{};
     std::uint32_t max_anisotropy{1};
     float lod_min{0}, lod_max{1000};
     bool normalized_coordinates{true};
+    bool compare{};                           // true when used by sample_compare / gather_compare
 };
 
 struct VertexAttribute {

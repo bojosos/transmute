@@ -42,17 +42,18 @@ void Bindless::create() {
                                  room(p.maxPerStageDescriptorUpdateAfterBindSampledImages, 256),
                                  room(p.maxPerStageDescriptorUpdateAfterBindStorageImages, 256),
                                  room(p.maxPerStageUpdateAfterBindResources, 1024) / 2});
-    sampler_capacity = std::min({2048U, p.maxDescriptorSetUpdateAfterBindSamplers,
-                                 room(p.maxPerStageDescriptorUpdateAfterBindSamplers, 256)});
+    sampler_capacity = std::min({2048U, p.maxDescriptorSetUpdateAfterBindSamplers / 2,
+                                 room(p.maxPerStageDescriptorUpdateAfterBindSamplers, 256) / 2});
     if (texture_capacity < 16 || sampler_capacity < 16) return;   // no usable set: Bindless::of answers nullptr
 
     const VkDescriptorBindingFlags flags = VK_DESCRIPTOR_BINDING_UPDATE_AFTER_BIND_BIT | VK_DESCRIPTOR_BINDING_PARTIALLY_BOUND_BIT |
                                            VK_DESCRIPTOR_BINDING_UPDATE_UNUSED_WHILE_PENDING_BIT;
-    const std::array<VkDescriptorSetLayoutBinding, 3> bindings{{
+    const std::array<VkDescriptorSetLayoutBinding, 4> bindings{{
         {msl::bindless_sampled_image_binding, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, texture_capacity, VK_SHADER_STAGE_ALL, nullptr},
         {msl::bindless_storage_image_binding, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, texture_capacity, VK_SHADER_STAGE_ALL, nullptr},
-        {msl::bindless_sampler_binding, VK_DESCRIPTOR_TYPE_SAMPLER, sampler_capacity, VK_SHADER_STAGE_ALL, nullptr}}};
-    const std::array<VkDescriptorBindingFlags, 3> binding_flags{flags, flags, flags};
+        {msl::bindless_sampler_binding, VK_DESCRIPTOR_TYPE_SAMPLER, sampler_capacity, VK_SHADER_STAGE_ALL, nullptr},
+        {msl::bindless_compare_sampler_binding, VK_DESCRIPTOR_TYPE_SAMPLER, sampler_capacity, VK_SHADER_STAGE_ALL, nullptr}}};
+    const std::array<VkDescriptorBindingFlags, 4> binding_flags{flags, flags, flags, flags};
     VkDescriptorSetLayoutBindingFlagsCreateInfo flag_info{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_BINDING_FLAGS_CREATE_INFO};
     flag_info.bindingCount = static_cast<std::uint32_t>(binding_flags.size());
     flag_info.pBindingFlags = binding_flags.data();
@@ -65,7 +66,7 @@ void Bindless::create() {
 
     const std::array<VkDescriptorPoolSize, 3> sizes{{{VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, texture_capacity},
                                                      {VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, texture_capacity},
-                                                     {VK_DESCRIPTOR_TYPE_SAMPLER, sampler_capacity}}};
+                                                     {VK_DESCRIPTOR_TYPE_SAMPLER, 2 * sampler_capacity}}};
     VkDescriptorPoolCreateInfo pool_info{VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO};
     pool_info.flags = VK_DESCRIPTOR_POOL_CREATE_UPDATE_AFTER_BIND_BIT;
     pool_info.maxSets = 1;
@@ -126,7 +127,7 @@ std::uint32_t Bindless::add_texture(VkImageView sampled, VkImageView storage) {
     return slot;
 }
 
-std::uint32_t Bindless::add_sampler(VkSampler sampler) {
+std::uint32_t Bindless::add_sampler(VkSampler sampler, VkSampler compare_sampler) {
     std::lock_guard lock(mutex_);
     std::uint32_t slot;
     if (!free_samplers_.empty()) {
@@ -137,15 +138,21 @@ std::uint32_t Bindless::add_sampler(VkSampler sampler) {
     } else {
         return 0;
     }
-    VkDescriptorImageInfo info{sampler, VK_NULL_HANDLE, VK_IMAGE_LAYOUT_UNDEFINED};
-    VkWriteDescriptorSet write{VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};
-    write.dstSet = set;
-    write.dstBinding = msl::bindless_sampler_binding;
-    write.dstArrayElement = slot;
-    write.descriptorCount = 1;
-    write.descriptorType = VK_DESCRIPTOR_TYPE_SAMPLER;
-    write.pImageInfo = &info;
-    device->vk.vkUpdateDescriptorSets(device->device, 1, &write, 0, nullptr);
+    const std::array<VkDescriptorImageInfo, 2> infos{{{sampler, VK_NULL_HANDLE, VK_IMAGE_LAYOUT_UNDEFINED},
+                                                      {compare_sampler ? compare_sampler : sampler, VK_NULL_HANDLE,
+                                                       VK_IMAGE_LAYOUT_UNDEFINED}}};
+    std::array<VkWriteDescriptorSet, 2> writes{};
+    for (std::uint32_t which = 0; which < 2; ++which) {
+        auto& write = writes[which];
+        write = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};
+        write.dstSet = set;
+        write.dstBinding = which == 0 ? msl::bindless_sampler_binding : msl::bindless_compare_sampler_binding;
+        write.dstArrayElement = slot;
+        write.descriptorCount = 1;
+        write.descriptorType = VK_DESCRIPTOR_TYPE_SAMPLER;
+        write.pImageInfo = &infos[which];
+    }
+    device->vk.vkUpdateDescriptorSets(device->device, static_cast<std::uint32_t>(writes.size()), writes.data(), 0, nullptr);
     return slot;
 }
 

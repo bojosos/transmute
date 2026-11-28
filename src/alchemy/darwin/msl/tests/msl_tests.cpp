@@ -988,7 +988,8 @@ void test_reflection() {
         require(linear->min_filter == 1 && linear->mag_filter == 1 && linear->mip_filter == 2 &&
                     linear->address == std::array<std::uint32_t, 3>{0, 0, 0} && linear->normalized_coordinates,
                 "linear_clamp state (MTLSampler enums)");
-        require(shadow->compare_function == 3, "compare_func::less_equal = MTLCompareFunctionLessEqual");
+        require(shadow->compare_function == 3 && shadow->compare && !linear->compare,
+                "compare_func::less_equal = MTLCompareFunctionLessEqual and compare flag");
         for (const auto& s : f.constexpr_samplers)
             require(s.descriptor.set == 1 && s.descriptor.binding >= msl::constexpr_sampler_binding_base &&
                         s.descriptor.binding < msl::constexpr_sampler_binding_base + 2,
@@ -1132,6 +1133,37 @@ void test_reflection() {
         const auto r = compile_fixture("tint_textures.metal");
         const auto& f = function(r, "fs").reflection;
         require(f.textures.size() == 9 && f.samplers.size() == 2, "tint texture kinds");
+        require(!f.samplers[0].compare && !f.samplers[0].compare_descriptor &&
+                    f.samplers[1].compare && !f.samplers[1].compare_descriptor &&
+                    f.samplers[1].descriptor.binding == msl::sampler_compare_binding_base + f.samplers[1].index,
+                "tint regular vs compare-only sampler bindings");
+        // Dual-use sampler (regular sample() + depth sample_compare() on one binding)
+        // splits into descriptor (160+n) and compare_descriptor (256+n), and likewise
+        // for ArgumentBufferSamplers (192+k and 272+k).
+        const auto dual = msl::compile(R"(
+#include <metal_stdlib>
+using namespace metal;
+struct SStruct { array<sampler, 2> s [[id(0)]]; };
+fragment float4 dual_f(texture2d<float> c [[texture(0)]], depth2d<float> d [[texture(1)]],
+                       sampler s [[sampler(0)]], constant SStruct& ab [[buffer(0)]]) {
+    float4 x = c.sample(s, float2(0.5)) + c.sample(ab.s[0], float2(0.5));
+    return x + float4(d.sample_compare(s, float2(0.5), 0.5) + d.sample_compare(ab.s[1], float2(0.5), 0.5));
+}
+)", {});
+        require(dual.success(), "dual-use sampler MSL compiles: " + msl::format_diagnostics(dual.diagnostics));
+        const auto& df = function(dual, "dual_f");
+        validate_spirv(df.spirv, "dual_f");
+        require(df.reflection.samplers.size() == 1 && !df.reflection.samplers[0].compare &&
+                    df.reflection.samplers[0].descriptor.binding == msl::sampler_binding_base &&
+                    df.reflection.samplers[0].compare_descriptor &&
+                    df.reflection.samplers[0].compare_descriptor->binding == msl::sampler_compare_binding_base,
+                "dual-use direct sampler gets companion compare_descriptor");
+        require(df.reflection.argument_buffers.size() == 1 && !df.reflection.argument_buffers[0].compare &&
+                    df.reflection.argument_buffers[0].descriptor.binding == msl::argument_buffer_sampler_binding_base &&
+                    df.reflection.argument_buffers[0].compare_descriptor &&
+                    df.reflection.argument_buffers[0].compare_descriptor->binding ==
+                        msl::argument_buffer_compare_sampler_binding_base,
+                "dual-use argument buffer samplers get companion compare_descriptor");
         require(texture(f, 6).texture_type == msl::TextureType::texture2d_ms &&
                     texture(f, 8).texture_type == msl::TextureType::texture_cube_array &&
                     texture(f, 7).texture_type == msl::TextureType::depth2d_array,
@@ -1383,7 +1415,7 @@ int main(int argc, char** argv) {
         // Per process, not per group: test runs of other build trees use the
         // same group names, and removing their directory would delete the
         // metal_stdlib they materialised in it mid-run.
-        const auto cache = fs::temp_directory_path() / ("alchemy_msl_tests_" + group + "_" + std::to_string(_getpid()));
+        const auto cache = fs::temp_directory_path() / ("alchemy_msl_tests_" + group + "_" + std::to_string(current_pid()));
         std::error_code ignored;
         fs::remove_all(cache, ignored);
         const bool uncached = group == "fixtures" || group == "corpus" || group == "chrome_corpus" || group == "preprocessor";

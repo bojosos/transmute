@@ -327,14 +327,21 @@ StageLayout make_stage_layout(Device& device, const msl::Reflection* reflection,
         for (const auto& texture : reflection->textures)
             result.bindings.push_back({texture.descriptor.binding, descriptor_type(texture.descriptor.type),
                                        std::max(1U, texture.descriptor.count), stages, nullptr});
-        for (const auto& sampler : reflection->samplers)
+        for (const auto& sampler : reflection->samplers) {
             result.bindings.push_back({sampler.descriptor.binding, VK_DESCRIPTOR_TYPE_SAMPLER,
                                        std::max(1U, sampler.descriptor.count), stages, nullptr});
+            if (sampler.compare_descriptor)
+                result.bindings.push_back({sampler.compare_descriptor->binding, VK_DESCRIPTOR_TYPE_SAMPLER,
+                                           std::max(1U, sampler.compare_descriptor->count), stages, nullptr});
+        }
         // Argument buffers of samplers: one sampler array each, filled at
         // draw time from the MTLSamplerStates encoded into the bound buffer.
         for (const auto& buffer : reflection->argument_buffers) {
             result.bindings.push_back({buffer.descriptor.binding, VK_DESCRIPTOR_TYPE_SAMPLER,
                                        std::max(1U, buffer.descriptor.count), stages, nullptr});
+            if (buffer.compare_descriptor)
+                result.bindings.push_back({buffer.compare_descriptor->binding, VK_DESCRIPTOR_TYPE_SAMPLER,
+                                           std::max(1U, buffer.compare_descriptor->count), stages, nullptr});
             result.argument_buffer_indices.push_back(argument_buffer_index(buffer, constants));
         }
         // Framebuffer fetch: [[color(n)]] inputs are input attachments.
@@ -356,7 +363,7 @@ StageLayout make_stage_layout(Device& device, const msl::Reflection* reflection,
             descriptor.lod_min = constant.lod_min;
             descriptor.lod_max = constant.lod_max;
             descriptor.normalized_coordinates = constant.normalized_coordinates;
-            const auto info = sampler_info(device, descriptor);
+            const auto info = sampler_info(device, descriptor, constant.compare);
             VkSampler sampler{};
             check(device.vk.vkCreateSampler(device.device, &info, nullptr, &sampler), "vkCreateSampler");
             result.immutable_samplers.push_back(sampler);

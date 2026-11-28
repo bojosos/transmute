@@ -339,19 +339,26 @@ public:
     static constexpr std::size_t max_clamped_samplers = 64;
     const std::shared_ptr<Device> device;
     SamplerDescriptor descriptor;
-    VkSampler sampler{};
+    VkSampler sampler{};   // non-compare (compareEnable = VK_FALSE)
+    // Comparison-enabled twin (compareEnable = VK_TRUE) for OpImageSampleDref*
+    // / OpImageDrefGather, created on first compare use (or `sampler` for
+    // unnormalized coordinates, where Vulkan forbids compareEnable).
+    [[nodiscard]] VkSampler compare_vk();
+    [[nodiscard]] VkSampler vk(bool compare) { return compare ? compare_vk() : sampler; }
     // Its slot in the device's bindless set (bindless.hpp), which is its
     // MTLResourceID and its argument-buffer token: made on first use, 0
     // without the set or when the set is full.
     [[nodiscard]] std::uint32_t bindless_slot();
 private:
     explicit Sampler(std::shared_ptr<Device> owner) : device(std::move(owner)) {}
+    [[nodiscard]] VkSampler compare_vk_locked();
     std::mutex slot_mutex_;
+    VkSampler compare_sampler_{};
     std::uint32_t slot_{};
     std::mutex clamped_mutex_;
     std::map<std::pair<float, float>, std::shared_ptr<Sampler>> clamped_;
 };
-[[nodiscard]] VkSamplerCreateInfo sampler_info(const Device& device, const SamplerDescriptor& descriptor);
+[[nodiscard]] VkSamplerCreateInfo sampler_info(const Device& device, const SamplerDescriptor& descriptor, bool compare = false);
 // Samplers inside argument buffers (MTLArgumentEncoder setSamplerState:):
 // the buffer holds a 64-bit token per sampler (0 = nil): its bindless slot
 // when the device has the bindless set (so shaders that index the set and

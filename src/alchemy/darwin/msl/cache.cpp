@@ -19,7 +19,7 @@ namespace alchemy::msl::detail {
 namespace {
 
 constexpr std::uint32_t format_magic = 0x4c534d41;   // "AMSL"
-constexpr std::uint32_t format_version = 3;   // 2: BufferBinding::arguments; 3: Reflection::patch
+constexpr std::uint32_t format_version = 4;   // 2: BufferBinding::arguments; 3: Reflection::patch; 4: sampler compare bindings
 
 // One description of every field, used by both directions.
 struct Writer {
@@ -105,16 +105,18 @@ template<typename A> void io(A& a, TextureBinding& v) {
     io(a, v.index); io(a, v.name); io(a, v.texture_type); io(a, v.sample_scalar); io(a, v.access);
     io(a, v.array_length); io(a, v.descriptor); io(a, v.used); io(a, v.function_constant);
 }
-template<typename A> void io(A& a, SamplerBinding& v) { io(a, v.index); io(a, v.name); io(a, v.descriptor); io(a, v.used); }
+template<typename A> void io(A& a, SamplerBinding& v) {
+    io(a, v.index); io(a, v.name); io(a, v.descriptor); io(a, v.used); io(a, v.compare); io(a, v.compare_descriptor);
+}
 template<typename A> void io(A& a, ConstexprSampler& v) {
     io(a, v.descriptor); io(a, v.min_filter); io(a, v.mag_filter); io(a, v.mip_filter); io(a, v.address);
     io(a, v.compare_function); io(a, v.border_color); io(a, v.max_anisotropy); io(a, v.lod_min); io(a, v.lod_max);
-    io(a, v.normalized_coordinates);
+    io(a, v.normalized_coordinates); io(a, v.compare);
 }
 template<typename A> void io(A& a, ArgumentBufferSamplers::Member& v) { io(a, v.name); io(a, v.id); io(a, v.count); }
 template<typename A> void io(A& a, ArgumentBufferSamplers& v) {
     io(a, v.index); io(a, v.index_function_constant); io(a, v.name); io(a, v.type); io(a, v.members); io(a, v.count);
-    io(a, v.descriptor); io(a, v.used);
+    io(a, v.descriptor); io(a, v.used); io(a, v.compare); io(a, v.compare_descriptor);
 }
 template<typename A> void io(A& a, ColorInput& v) { io(a, v.color); io(a, v.type); io(a, v.name); io(a, v.descriptor); }
 template<typename A> void io(A& a, VertexAttribute& v) { io(a, v.index); io(a, v.name); io(a, v.type); io(a, v.used); io(a, v.per_patch); }

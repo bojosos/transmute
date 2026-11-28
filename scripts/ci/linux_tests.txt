@@ -17,7 +17,7 @@
 #   alchemy_gui_quartzcore_backingstore.
 # - 1 registers a Bonjour service (alchemy_gui_bonjour_fixture; it fails on
 #   the Windows runner too).
-# - 20 fail on Linux gaps still open, each a follow-up:
+# - 19 fail on Linux gaps still open, each a follow-up:
 #   alchemy_fx_crash_report, alchemy_gui_appkit_controls_behaviour,
 #   alchemy_gui_appkit_unit and alchemy_gui_appkit_windows_unit (Windows
 #   paths in expectations), alchemy_gui_corefoundation_additions (the en_US
@@ -28,8 +28,8 @@
 #   alchemy_gui_devices (power messages), alchemy_gui_foundation_bundle_fixture,
 #   alchemy_gui_foundation_runtime (enumerator order),
 #   alchemy_gui_libsystem_foundation, alchemy_gui_libsystem_gaps (idle ticks),
-#   alchemy_metal_objects, alchemy_objc_unsupported, alchemy_python_loader,
-#   alchemy_services, alchemy_services_process.
+#   alchemy_objc_unsupported, alchemy_python_loader, alchemy_services,
+#   alchemy_services_process.
 alchemy_cli
 alchemy_core_foundation
 alchemy_darwin
@@ -199,9 +199,18 @@ alchemy_launchd_units
 alchemy_mach_vm
 alchemy_macho
 alchemy_metal_external_memory
+alchemy_metal_libraries
+alchemy_metal_objects
 alchemy_metal_probe
 alchemy_metal_smoke
 alchemy_metal_vulkan
+alchemy_msl_cache
+alchemy_msl_dump
+alchemy_msl_fixtures
+alchemy_msl_link
+alchemy_msl_preprocessor
+alchemy_msl_reflection
+alchemy_msl_rewriter
 alchemy_msl_smoke
 alchemy_network
 alchemy_objc_doctor

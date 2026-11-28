@@ -509,6 +509,216 @@ void test_wrapped_layout(const std::shared_ptr<metal::Device>& device) {
     expect(owner->image != VK_NULL_HANDLE, "a wrapped texture never destroys the image");
 }
 
+std::array<std::uint8_t, 4> pixel(const std::uint8_t* image, std::uint32_t pitch, std::uint32_t x, std::uint32_t y) {
+    const auto* p = image + y * pitch + x * 4;
+    return {p[0], p[1], p[2], p[3]};
+}
+
+std::shared_ptr<metal::Texture> render_target(const std::shared_ptr<metal::Device>& device) {
+    metal::TextureDescriptor descriptor;
+    descriptor.pixel_format = metal::pixel_format::rgba8_unorm;
+    descriptor.width = descriptor.height = 64;
+    descriptor.usage = metal::texture_usage::render_target | metal::texture_usage::shader_read;
+    descriptor.options = {metal::StorageMode::private_};
+    return metal::Texture::create(device, descriptor);
+}
+
+std::string format_pixel(const std::array<std::uint8_t, 4>& p) {
+    return std::to_string(p[0]) + " " + std::to_string(p[1]) + " " + std::to_string(p[2]) + " " + std::to_string(p[3]);
+}
+
+// Draws the top-half triangle once per pipeline into `pass` (`setup` binds
+// fragment resources) and returns color attachment 0 read back (64x64).
+std::shared_ptr<metal::Buffer> draw_top_half(const std::shared_ptr<metal::Device>& device, const metal::RenderPass& pass,
+    const std::vector<std::shared_ptr<metal::RenderPipeline>>& pipelines,
+    const std::function<void(metal::CommandBuffer&, std::size_t)>& setup) {
+    const float positions[] = {-1, 1, 1, 1, 0, 0};
+    auto vertices = shared_buffer(device, sizeof(positions));
+    std::memcpy(vertices->contents(), positions, sizeof(positions));
+    const float colors[] = {1, 0, 0, 1, 1, 0, 0, 1, 1, 0, 0, 1};
+    auto readback = shared_buffer(device, 64 * 256);
+    auto commands = metal::CommandBuffer::create(device);
+    commands->begin_render(pass);
+    for (std::size_t index = 0; index < pipelines.size(); ++index) {
+        commands->set_render_pipeline(pipelines[index]);
+        commands->set_buffer(metal::Stage::vertex, 0, vertices, 0);
+        commands->set_bytes(metal::Stage::vertex, 1, {reinterpret_cast<const std::uint8_t*>(colors), sizeof(colors)});
+        setup(*commands, index);
+        commands->draw(3, 0, 3, 1, 0);
+    }
+    commands->end_encoding();
+    commands->begin_blit();
+    commands->copy_texture_to_buffer(pass.colors[0].texture, 0, 0, {0, 0, 0, 64, 64, 1}, readback, 0, 256, 64 * 256);
+    commands->end_encoding();
+    commands->commit();
+    expect(commands->wait(UINT64_MAX), "command buffer completes");
+    return readback;
+}
+
+// Metal ignores MTLSamplerDescriptor.compareFunction on non-compare sample()
+// calls (Blender sets MTLCompareFunctionAlways on all color samplers), while
+// Vulkan VUID-vkCmdDraw-None-06479 forbids compareEnable=TRUE on non-Dref ops
+// and compareEnable=FALSE on Dref ops (llvmpipe evaluates VK_COMPARE_OP_ALWAYS
+// and returns 1.0 white!). Verify direct, argument-buffer, constexpr and
+// bindless samplers all isolate compare vs non-compare correctly.
+void test_sampler_compare_isolation(const std::shared_ptr<metal::Device>& device) {
+    if (!msl::toolchain().available) {
+        std::cout << "SKIP: sampler compare isolation (no MSL clang toolchain)\n";
+        return;
+    }
+    const auto compiled = msl::compile(R"(
+#include <metal_stdlib>
+using namespace metal;
+struct VertexIn { float2 position [[attribute(0)]]; };
+struct VertexOut { float4 position [[position]]; };
+vertex VertexOut cmp_vert(VertexIn in [[stage_in]]) {
+    VertexOut out;
+    out.position = float4(in.position, 0.0, 1.0);
+    return out;
+}
+fragment float4 cmp_direct(VertexOut in [[stage_in]], texture2d<float> color [[texture(0)]],
+                           depth2d<float> depth [[texture(1)]], sampler s [[sampler(0)]],
+                           sampler always_s [[sampler(1)]]) {
+    float4 c = color.sample(always_s, float2(0.5));
+    float4 c2 = color.sample(s, float2(0.5));
+    float pass = depth.sample_compare(s, float2(0.5), 0.25);
+    float fail = depth.sample_compare(s, float2(0.5), 0.75);
+    return float4(c.r, c2.g, pass, 1.0 - fail);
+}
+struct SStruct { array<sampler, 2> s [[id(0)]]; };
+fragment float4 cmp_argbuf(VertexOut in [[stage_in]], texture2d<float> color [[texture(0)]],
+                           depth2d<float> depth [[texture(1)]], constant SStruct& ab [[buffer(0)]]) {
+    float4 c = color.sample(ab.s[0], float2(0.5));
+    float pass = depth.sample_compare(ab.s[1], float2(0.5), 0.25);
+    float fail = depth.sample_compare(ab.s[1], float2(0.5), 0.75);
+    return float4(c.r, c.g, pass, 1.0 - fail);
+}
+fragment float4 cmp_constexpr(VertexOut in [[stage_in]], texture2d<float> color [[texture(0)]],
+                              depth2d<float> depth [[texture(1)]]) {
+    constexpr sampler both(filter::nearest, compare_func::less_equal);
+    constexpr sampler always_s(filter::nearest, compare_func::always);
+    float4 c = color.sample(always_s, float2(0.5));
+    float4 c2 = color.sample(both, float2(0.5));
+    float pass = depth.sample_compare(both, float2(0.5), 0.25);
+    float fail = depth.sample_compare(both, float2(0.5), 0.75);
+    return float4(c.r, c2.g, pass, 1.0 - fail);
+}
+struct BindlessCmp {
+    texture2d<float> color [[id(0)]];
+    depth2d<float> depth [[id(1)]];
+    sampler always_s [[id(2)]];
+    sampler le_s [[id(3)]];
+};
+fragment float4 cmp_bindless(VertexOut in [[stage_in]], constant BindlessCmp& b [[buffer(0)]]) {
+    float4 c = b.color.sample(b.always_s, float2(0.5));
+    float4 c2 = b.color.sample(b.le_s, float2(0.5));
+    float pass = b.depth.sample_compare(b.le_s, float2(0.5), 0.25);
+    float fail = b.depth.sample_compare(b.le_s, float2(0.5), 0.75);
+    return float4(c.r, c2.g, pass, 1.0 - fail);
+}
+)", {});
+    expect(compiled.success(), "sampler compare isolation MSL compiles: " + msl::format_diagnostics(compiled.diagnostics));
+    if (!compiled.success()) return;
+    const auto function = [&](std::string_view name) {
+        for (const auto& item : compiled.functions)
+            if (item.name == name) return std::make_shared<metal::ShaderFunction>(device, std::make_shared<msl::Function>(item));
+        throw std::runtime_error("missing function " + std::string(name));
+    };
+
+    // 1x1 color texture (64, 128, 192, 255) and 1x1 depth texture cleared to 0.5.
+    metal::TextureDescriptor color_desc;
+    color_desc.width = color_desc.height = 1;
+    auto color = metal::Texture::create(device, color_desc);
+    const std::uint8_t texel[4] = {64, 128, 192, 255};
+    color->replace_region({0, 0, 0, 1, 1, 1}, 0, 0, texel, 4, 0);
+
+    metal::TextureDescriptor depth_desc;
+    depth_desc.pixel_format = metal::pixel_format::depth32_float;
+    depth_desc.width = depth_desc.height = 1;
+    depth_desc.usage = metal::texture_usage::shader_read | metal::texture_usage::render_target;
+    depth_desc.options = {metal::StorageMode::private_};
+    auto depth = metal::Texture::create(device, depth_desc);
+    {
+        metal::RenderPass clear_depth;
+        clear_depth.depth.texture = depth;
+        clear_depth.depth.load_action = 2;   // clear
+        clear_depth.depth.store_action = 1;  // store
+        clear_depth.depth.clear_depth = 0.5;
+        auto commands = metal::CommandBuffer::create(device);
+        commands->begin_render(clear_depth);
+        commands->end_encoding();
+        commands->commit();
+        expect(commands->wait(UINT64_MAX), "depth clear completes");
+    }
+
+    metal::SamplerDescriptor always_desc, le_desc;
+    always_desc.compare_function = 7;   // MTLCompareFunctionAlways
+    le_desc.compare_function = 3;       // MTLCompareFunctionLessEqual
+    auto always_sampler = metal::Sampler::create(device, always_desc);
+    auto le_sampler = metal::Sampler::create(device, le_desc);
+
+    const auto make_pipeline = [&](const char* frag) {
+        metal::RenderPipelineDescriptor desc;
+        desc.vertex = function("cmp_vert");
+        desc.fragment = function(frag);
+        desc.colors[0].pixel_format = metal::pixel_format::rgba8_unorm;
+        desc.attributes[0] = metal::VertexAttribute{29, 0, 0};
+        desc.layouts[0] = metal::VertexLayout{8, 1, 1};
+        desc.label = frag;
+        return metal::RenderPipeline::create(device, desc);
+    };
+    const auto near = [](std::uint8_t got, int expected) { return std::abs(static_cast<int>(got) - expected) <= 1; };
+    const auto check_pixel = [&](const char* label, const std::array<std::uint8_t, 4>& got) {
+        expect(near(got[0], 64) && near(got[1], 128) && got[2] == 255 && got[3] == 255,
+               std::string(label) + ": color=(64,128) compare pass=255 fail=0 -> " + format_pixel(got));
+    };
+    const auto run_case = [&](const char* frag, const std::function<void(metal::CommandBuffer&)>& bind) {
+        auto pipeline = make_pipeline(frag);
+        metal::RenderPass pass;
+        pass.colors[0].texture = render_target(device);
+        pass.colors[0].load_action = 2;
+        pass.colors[0].store_action = 1;
+        pass.colors[0].clear_color = {0, 0, 0, 0};
+        const auto readback = draw_top_half(device, pass, {pipeline}, [&](metal::CommandBuffer& commands, std::size_t) {
+            bind(commands);
+        });
+        check_pixel(frag, pixel(readback->contents(), 256, 32, 4));
+    };
+
+    run_case("cmp_direct", [&](metal::CommandBuffer& commands) {
+        commands.set_texture(metal::Stage::fragment, 0, color);
+        commands.set_texture(metal::Stage::fragment, 1, depth);
+        commands.set_sampler(metal::Stage::fragment, 0, le_sampler);
+        commands.set_sampler(metal::Stage::fragment, 1, always_sampler);
+    });
+
+    {
+        auto ab = shared_buffer(device, 2 * 8);
+        const std::uint64_t tokens[2] = {metal::sampler_token(always_sampler), metal::sampler_token(le_sampler)};
+        std::memcpy(ab->contents(), tokens, sizeof(tokens));
+        run_case("cmp_argbuf", [&](metal::CommandBuffer& commands) {
+            commands.set_texture(metal::Stage::fragment, 0, color);
+            commands.set_texture(metal::Stage::fragment, 1, depth);
+            commands.set_buffer(metal::Stage::fragment, 0, ab, 0);
+        });
+    }
+
+    run_case("cmp_constexpr", [&](metal::CommandBuffer& commands) {
+        commands.set_texture(metal::Stage::fragment, 0, color);
+        commands.set_texture(metal::Stage::fragment, 1, depth);
+    });
+
+    if (metal::Bindless::of(*device)) {
+        auto ab = shared_buffer(device, 4 * 8);
+        const std::uint64_t ids[4] = {color->bindless_slot(), depth->bindless_slot(),
+                                      metal::sampler_token(always_sampler), metal::sampler_token(le_sampler)};
+        std::memcpy(ab->contents(), ids, sizeof(ids));
+        run_case("cmp_bindless", [&](metal::CommandBuffer& commands) {
+            commands.set_buffer(metal::Stage::fragment, 0, ab, 0);
+        });
+    }
+}
+
 #ifdef ALCHEMY_METAL_TEST_SHADERS
 // glslang caps constant_id at 2047: renumber 1000-1002 to the contract's
 // reserved workgroup-size ids and 1003 to function constant 0's "defined" id.
@@ -661,11 +871,6 @@ msl::Function fragment_function(bool sampled) {
         r.buffers.push_back({0, "tint", msl::BufferBinding::Space::constant, msl::Access::read, 0});
     }
     return function;
-}
-
-std::array<std::uint8_t, 4> pixel(const std::uint8_t* image, std::uint32_t pitch, std::uint32_t x, std::uint32_t y) {
-    const auto* p = image + y * pitch + x * 4;
-    return {p[0], p[1], p[2], p[3]};
 }
 
 // Moves an image to `layout` from GENERAL, as QuartzCore's present blit does.
@@ -848,37 +1053,6 @@ msl::Function plain_fragment(const std::uint32_t* code, std::size_t bytes, std::
     return function;
 }
 
-// Draws the top-half triangle once per pipeline into `pass` (`setup` binds
-// fragment resources) and returns color attachment 0 read back (64x64).
-std::shared_ptr<metal::Buffer> draw_top_half(const std::shared_ptr<metal::Device>& device, const metal::RenderPass& pass,
-    const std::vector<std::shared_ptr<metal::RenderPipeline>>& pipelines,
-    const std::function<void(metal::CommandBuffer&, std::size_t)>& setup) {
-    const float positions[] = {-1, 1, 1, 1, 0, 0};
-    auto vertices = shared_buffer(device, sizeof(positions));
-    std::memcpy(vertices->contents(), positions, sizeof(positions));
-    const float colors[] = {1, 0, 0, 1, 1, 0, 0, 1, 1, 0, 0, 1};
-    auto readback = shared_buffer(device, 64 * 256);
-    auto commands = metal::CommandBuffer::create(device);
-    commands->begin_render(pass);
-    for (std::size_t index = 0; index < pipelines.size(); ++index) {
-        commands->set_render_pipeline(pipelines[index]);
-        commands->set_buffer(metal::Stage::vertex, 0, vertices, 0);
-        commands->set_bytes(metal::Stage::vertex, 1, {reinterpret_cast<const std::uint8_t*>(colors), sizeof(colors)});
-        setup(*commands, index);
-        commands->draw(3, 0, 3, 1, 0);
-    }
-    commands->end_encoding();
-    commands->begin_blit();
-    commands->copy_texture_to_buffer(pass.colors[0].texture, 0, 0, {0, 0, 0, 64, 64, 1}, readback, 0, 256, 64 * 256);
-    commands->end_encoding();
-    commands->commit();
-    expect(commands->wait(UINT64_MAX), "command buffer completes");
-    return readback;
-}
-
-std::shared_ptr<metal::Texture> render_target(const std::shared_ptr<metal::Device>& device);
-std::string format_pixel(const std::array<std::uint8_t, 4>& p);
-
 // setTriangleFillMode:Lines and setDepthClipMode:Clamp (pipeline variants):
 // the top-half triangle drawn as lines leaves its interior clear and lights
 // its edges; drawn with depth clamp (z = 0, inside the range) it fills as usual.
@@ -982,19 +1156,6 @@ void test_sampler_lod_clamp(const std::shared_ptr<metal::Device>& device) {
         expect(inside == expected, std::string(clamp ? "lodMinClamp 1 samples level 1: " : "unclamped samples level 0: ") +
                                        format_pixel(inside));
     }
-}
-
-std::shared_ptr<metal::Texture> render_target(const std::shared_ptr<metal::Device>& device) {
-    metal::TextureDescriptor descriptor;
-    descriptor.pixel_format = metal::pixel_format::rgba8_unorm;
-    descriptor.width = descriptor.height = 64;
-    descriptor.usage = metal::texture_usage::render_target | metal::texture_usage::shader_read;
-    descriptor.options = {metal::StorageMode::private_};
-    return metal::Texture::create(device, descriptor);
-}
-
-std::string format_pixel(const std::array<std::uint8_t, 4>& p) {
-    return std::to_string(p[0]) + " " + std::to_string(p[1]) + " " + std::to_string(p[2]) + " " + std::to_string(p[3]);
 }
 
 // MTLMultisampleDepthResolveFilter: the top-half triangle (z = 0) drawn into a
@@ -2028,6 +2189,7 @@ int main() {
         test_timestamps(device);
         test_concurrent_completion(device);
         test_wrapped_layout(device);
+        test_sampler_compare_isolation(device);
 #ifdef ALCHEMY_METAL_TEST_SHADERS
         test_compute(device);
         test_render(device, false);

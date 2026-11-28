@@ -47,7 +47,7 @@ public:
 
     // A slot holding `sampled` (and `storage` when not null); 0 when full.
     [[nodiscard]] std::uint32_t add_texture(VkImageView sampled, VkImageView storage);
-    [[nodiscard]] std::uint32_t add_sampler(VkSampler sampler);
+    [[nodiscard]] std::uint32_t add_sampler(VkSampler sampler, VkSampler compare_sampler);
     // Frees a slot. The caller makes sure the GPU no longer reads it.
     void remove_texture(std::uint32_t slot);
     void remove_sampler(std::uint32_t slot);

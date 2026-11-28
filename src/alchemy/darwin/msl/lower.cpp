@@ -1447,7 +1447,7 @@ private:
         Scalar scalar{};
     };
     std::map<std::uint32_t, ImageInfo> images_;
-    std::set<std::uint32_t> used_textures_, used_samplers_;
+    std::set<std::uint32_t> used_textures_, used_samplers_, used_compare_samplers_;
     // The image type of a texture kind (no variable yet).
     ImageInfo image_of_type(TextureType type, Scalar scalar, Access access, bool atomic) {
         ImageInfo image;
@@ -1540,6 +1540,7 @@ private:
     }
     std::map<std::uint32_t, ImageInfo> bindless_images_;   // kind -> image type and runtime-array variable
     std::uint32_t bindless_sampler_var_{};
+    std::uint32_t bindless_compare_sampler_var_{};
     bool reflection_bindless_{};
     bool atomic_texture_op_{};   // lower_texture is lowering a texture atomic
     void bindless_used(bool storage) {
@@ -1587,15 +1588,17 @@ private:
                                                   {img.var, index}));
         return {&img, non_uniform(value_op(sop::Load, img.image_type, {pointer}))};
     }
-    std::uint32_t bindless_sampler(Value* handle) {
+    std::uint32_t bindless_sampler(Value* handle, bool compare) {
         const auto sampler_type = m_.type_sampler();
-        if (!bindless_sampler_var_) {
+        auto& var = compare ? bindless_compare_sampler_var_ : bindless_sampler_var_;
+        if (!var) {
             const auto array = m_.type_runtime_array(sampler_type);
-            bindless_sampler_var_ = m_.variable(m_.type_pointer(spv::storage::UniformConstant, array), spv::storage::UniformConstant);
-            m_.decorate(bindless_sampler_var_, spv::decoration::DescriptorSet, {bindless_descriptor_set});
-            m_.decorate(bindless_sampler_var_, spv::decoration::Binding, {bindless_sampler_binding});
-            m_.name(bindless_sampler_var_, "bindless.samplers");
-            interface_.push_back(bindless_sampler_var_);
+            var = m_.variable(m_.type_pointer(spv::storage::UniformConstant, array), spv::storage::UniformConstant);
+            m_.decorate(var, spv::decoration::DescriptorSet, {bindless_descriptor_set});
+            m_.decorate(var, spv::decoration::Binding,
+                        {compare ? bindless_compare_sampler_binding : bindless_sampler_binding});
+            m_.name(var, compare ? "bindless.compare_samplers" : "bindless.samplers");
+            interface_.push_back(var);
         }
         bindless_used(false);
         // The 64-bit handle's low word is the slot.
@@ -1603,7 +1606,7 @@ private:
         if (handle->type && scalar_bits(handle->type) == 64) index = value_op(sop::UConvert, t_u32(), {index});
         index = non_uniform(value_op(sop::CopyObject, t_u32(), {index}));
         const auto pointer = non_uniform(value_op(sop::AccessChain, m_.type_pointer(spv::storage::UniformConstant, sampler_type),
-                                                  {bindless_sampler_var_, index}));
+                                                  {var, index}));
         return non_uniform(value_op(sop::Load, sampler_type, {pointer}));
     }
 
@@ -1641,11 +1644,11 @@ private:
 
     std::map<std::uint32_t, std::uint32_t> sampler_vars_;
     std::map<std::uint32_t, std::uint32_t> color_input_vars_;   // [[color(n)]] input -> variable
-    std::set<std::uint32_t> used_argument_buffers_;
-    std::map<std::uint64_t, std::uint32_t> constexpr_samplers_;   // state -> slot
-    std::uint32_t sampler(Value* handle) {
+    std::set<std::uint32_t> used_argument_buffers_, used_compare_argument_buffers_;
+    std::map<std::pair<std::uint64_t, bool>, std::uint32_t> constexpr_samplers_;   // (state, compare) -> slot
+    std::uint32_t sampler(Value* handle, bool compare) {
         const auto value = maybe_const(handle);
-        if (!value && loaded_handle(handle)) return bindless_sampler(handle);   // read from an argument buffer
+        if (!value && loaded_handle(handle)) return bindless_sampler(handle, compare);   // read from an argument buffer
         if (!value) fail("a sampler not known at compile time is unsupported");
         const auto sampler_type = m_.type_sampler();
         std::uint32_t var;
@@ -1655,14 +1658,15 @@ private:
             const auto element = static_cast<std::uint32_t>(*value & 0xffffffffu);
             if (k >= entry_.argument_buffers.size() || element >= entry_.argument_buffers[k].count)
                 fail("sampler handle names no argument buffer element");
-            used_argument_buffers_.insert(k);
-            auto& id = sampler_vars_[2000 + k];
+            (compare ? used_compare_argument_buffers_ : used_argument_buffers_).insert(k);
+            auto& id = sampler_vars_[(compare ? 3000U : 2000U) + k];
             const auto array_type = m_.type_array(sampler_type, c_u32(entry_.argument_buffers[k].count));
             if (!id) {
                 id = m_.variable(m_.type_pointer(spv::storage::UniformConstant, array_type), spv::storage::UniformConstant);
                 m_.decorate(id, spv::decoration::DescriptorSet, {stage_descriptor_set(entry_.stage)});
-                m_.decorate(id, spv::decoration::Binding, {argument_buffer_sampler_binding_base + k});
-                m_.name(id, entry_.argument_buffers[k].name);
+                m_.decorate(id, spv::decoration::Binding,
+                            {(compare ? argument_buffer_compare_sampler_binding_base : argument_buffer_sampler_binding_base) + k});
+                m_.name(id, compare ? entry_.argument_buffers[k].name + ".compare" : entry_.argument_buffers[k].name);
                 interface_.push_back(id);
             }
             const auto pointer = value_op(sop::AccessChain, m_.type_pointer(spv::storage::UniformConstant, sampler_type),
@@ -1670,10 +1674,11 @@ private:
             return value_op(sop::Load, sampler_type, {pointer});
         }
         if (*value >> 63) {
-            auto found = constexpr_samplers_.find(*value);
+            const std::pair<std::uint64_t, bool> key{*value, compare};
+            auto found = constexpr_samplers_.find(key);
             if (found == constexpr_samplers_.end()) {
                 const auto slot = static_cast<std::uint32_t>(constexpr_samplers_.size());
-                found = constexpr_samplers_.emplace(*value, slot).first;
+                found = constexpr_samplers_.emplace(key, slot).first;
             }
             auto& id = sampler_vars_[1000 + found->second];
             if (!id) {
@@ -1685,12 +1690,13 @@ private:
             var = id;
         } else {
             const auto binding = static_cast<std::uint32_t>(*value);
-            used_samplers_.insert(binding);
-            auto& id = sampler_vars_[binding];
+            (compare ? used_compare_samplers_ : used_samplers_).insert(binding);
+            auto& id = sampler_vars_[(compare ? 500U : 0U) + binding];
             if (!id) {
                 id = m_.variable(m_.type_pointer(spv::storage::UniformConstant, sampler_type), spv::storage::UniformConstant);
                 m_.decorate(id, spv::decoration::DescriptorSet, {stage_descriptor_set(entry_.stage)});
-                m_.decorate(id, spv::decoration::Binding, {sampler_binding_base + binding});
+                m_.decorate(id, spv::decoration::Binding,
+                            {(compare ? sampler_compare_binding_base : sampler_binding_base) + binding});
                 interface_.push_back(id);
             }
             var = id;
@@ -1869,7 +1875,8 @@ private:
         if (name == "__msl_tex_sample" || name == "__msl_tex_sample_compare" || name == "__msl_tex_gather" ||
             name == "__msl_tex_gather_compare") {
             if (img->storage) fail("sampling a texture declared with write or read_write access");
-            const auto s = sampler(ops[1]);
+            const bool compare = name == "__msl_tex_sample_compare" || name == "__msl_tex_gather_compare";
+            const auto s = sampler(ops[1], compare);
             auto sampled_image = value_op(sop::SampledImage, m_.type_sampled_image(img->image_type), {image_id, s});
             // The operand of the image instruction: NonUniform when either part is.
             if (non_uniform_ids_.count(image_id) || non_uniform_ids_.count(s)) sampled_image = non_uniform(sampled_image);
@@ -3388,8 +3395,16 @@ private:
             SamplerBinding binding;
             binding.index = s.index;
             binding.name = s.name;
-            binding.descriptor = {set, sampler_binding_base + s.index, DescriptorType::sampler, 1};
-            binding.used = used_samplers_.count(s.index) != 0;
+            const bool regular = used_samplers_.count(s.index) != 0;
+            const bool cmp = used_compare_samplers_.count(s.index) != 0;
+            binding.used = regular || cmp;
+            if (cmp && !regular) {
+                binding.descriptor = {set, sampler_compare_binding_base + s.index, DescriptorType::sampler, 1};
+                binding.compare = true;
+            } else {
+                binding.descriptor = {set, sampler_binding_base + s.index, DescriptorType::sampler, 1};
+                if (cmp) binding.compare_descriptor = Descriptor{set, sampler_compare_binding_base + s.index, DescriptorType::sampler, 1};
+            }
             r.samplers.push_back(std::move(binding));
         }
         for (std::size_t k = 0; k < entry_.argument_buffers.size(); ++k) {
@@ -3401,15 +3416,26 @@ private:
             binding.type = ab.type;
             binding.members = ab.members;
             binding.count = ab.count;
-            binding.descriptor = {set, argument_buffer_sampler_binding_base + static_cast<std::uint32_t>(k),
-                                  DescriptorType::sampler, ab.count};
-            binding.used = used_argument_buffers_.count(static_cast<std::uint32_t>(k)) != 0;
+            const auto k32 = static_cast<std::uint32_t>(k);
+            const bool regular = used_argument_buffers_.count(k32) != 0;
+            const bool cmp = used_compare_argument_buffers_.count(k32) != 0;
+            binding.used = regular || cmp;
+            if (cmp && !regular) {
+                binding.descriptor = {set, argument_buffer_compare_sampler_binding_base + k32, DescriptorType::sampler, ab.count};
+                binding.compare = true;
+            } else {
+                binding.descriptor = {set, argument_buffer_sampler_binding_base + k32, DescriptorType::sampler, ab.count};
+                if (cmp)
+                    binding.compare_descriptor =
+                        Descriptor{set, argument_buffer_compare_sampler_binding_base + k32, DescriptorType::sampler, ab.count};
+            }
             r.argument_buffers.push_back(std::move(binding));
         }
-        std::vector<std::pair<std::uint32_t, std::uint64_t>> by_slot;
-        for (const auto& [state, slot] : constexpr_samplers_) by_slot.push_back({slot, state});
+        std::vector<std::pair<std::uint32_t, std::pair<std::uint64_t, bool>>> by_slot;
+        for (const auto& [key, slot] : constexpr_samplers_) by_slot.push_back({slot, key});
         std::sort(by_slot.begin(), by_slot.end());
-        for (const auto& [slot, state] : by_slot) {
+        for (const auto& [slot, key] : by_slot) {
+            const auto [state, compare] = key;
             ConstexprSampler s;
             s.descriptor = {set, constexpr_sampler_binding_base + slot, DescriptorType::sampler, 1};
             s.min_filter = state & 1;
@@ -3423,6 +3449,7 @@ private:
             s.normalized_coordinates = ((state >> 23) & 1) == 0;
             s.lod_min = half_to_float(static_cast<std::uint16_t>((state >> 32) & 0xffff));
             s.lod_max = half_to_float(static_cast<std::uint16_t>((state >> 48) & 0x7fff));
+            s.compare = compare;
             r.constexpr_samplers.push_back(s);
         }
         std::set<std::uint32_t> constants_used = fc_value_used_;

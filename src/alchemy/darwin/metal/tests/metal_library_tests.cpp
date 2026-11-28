@@ -17,7 +17,11 @@
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
+#ifdef _WIN32
 #include <process.h>
+#else
+#include <unistd.h>
+#endif
 #include <fstream>
 #include <iterator>
 
@@ -285,13 +289,18 @@ kernel void archived(device uint* out [[buffer(0)]], uint i [[thread_position_in
     const auto refusal = f.engine.read64(error);
     require(refusal != 0 && f.cf.utf8(f.send(refusal, "domain")) == "MTLBinaryArchiveDomain" && f.send(refusal, "code") == 3,
             "MTLBinaryArchiveDomain / CompilationFailure");
+#ifdef _WIN32
+    const auto pid = _getpid();
+#else
+    const auto pid = getpid();
+#endif
     const auto host = std::filesystem::weakly_canonical(std::filesystem::temp_directory_path()) /
-                      ("alchemy_metal_archive_" + std::to_string(_getpid()) + ".bin");
+                      ("alchemy_metal_archive_" + std::to_string(pid) + ".bin");
     std::filesystem::remove(host);
     // The guest path of the host file: as is without a mapping, else
     // /Volumes/<drive>/<rest>, checked against the mapping.
     std::string guest = host.generic_string();
-    if (f.process.map_guest_path) {
+    if (f.process.map_guest_path && !host.root_name().empty()) {
         const auto drive = host.root_name().string();
         guest = "/Volumes/" + drive.substr(0, 1) + "/" + host.relative_path().generic_string();
         std::error_code ignored;

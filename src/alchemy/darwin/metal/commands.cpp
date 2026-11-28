@@ -91,6 +91,7 @@ struct Fallbacks {
     Allocation memory_1d, memory_2d, memory_3d;
     std::map<VkImageViewType, VkImageView> views;
     VkSampler sampler{};
+    VkSampler compare_sampler{};
     VkBuffer buffer{};
     Allocation buffer_memory;
     VkBufferView buffer_view{};
@@ -137,6 +138,9 @@ struct Fallbacks {
         make_view(VK_IMAGE_VIEW_TYPE_3D, image_3d, 1);
         VkSamplerCreateInfo sampler_create{VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO};
         check(d.vk.vkCreateSampler(d.device, &sampler_create, nullptr, &sampler), "vkCreateSampler");
+        sampler_create.compareEnable = VK_TRUE;
+        sampler_create.compareOp = VK_COMPARE_OP_NEVER;
+        check(d.vk.vkCreateSampler(d.device, &sampler_create, nullptr, &compare_sampler), "vkCreateSampler");
         VkBufferCreateInfo buffer_info{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};
         buffer_info.size = 256;
         buffer_info.usage = VK_BUFFER_USAGE_UNIFORM_TEXEL_BUFFER_BIT | VK_BUFFER_USAGE_STORAGE_TEXEL_BUFFER_BIT;
@@ -160,13 +164,18 @@ struct Fallbacks {
     }
     // The fallback images are storage-capable RGBA8 with identity views.
     VkImageView storage_view(VkImageViewType type) { return view(type); }
-    VkSampler default_sampler() { std::lock_guard lock(mutex); if (!created) create(); return sampler; }
+    VkSampler default_sampler(bool compare = false) {
+        std::lock_guard lock(mutex);
+        if (!created) create();
+        return compare ? compare_sampler : sampler;
+    }
     VkBufferView texel_buffer() { std::lock_guard lock(mutex); if (!created) create(); return buffer_view; }
     void cleanup() {
         if (!created) return;
         auto& d = *device;
         for (const auto& [type, view] : views) d.vk.vkDestroyImageView(d.device, view, nullptr);
         d.vk.vkDestroySampler(d.device, sampler, nullptr);
+        d.vk.vkDestroySampler(d.device, compare_sampler, nullptr);
         d.vk.vkDestroyBufferView(d.device, buffer_view, nullptr);
         d.vk.vkDestroyBuffer(d.device, buffer, nullptr);
         d.free(buffer_memory);
@@ -640,8 +649,15 @@ VkDescriptorSet CommandBuffer::write_set(StageState& state, const StageLayout& l
             texel_count += count;
         else image_count += count;
     }
-    for (const auto& sampler : reflection->samplers) image_count += std::max(1U, sampler.descriptor.count);
-    for (const auto& buffer : reflection->argument_buffers) image_count += std::max(buffer.count, buffer.descriptor.count);
+    for (const auto& sampler : reflection->samplers) {
+        image_count += std::max(1U, sampler.descriptor.count);
+        if (sampler.compare_descriptor) image_count += std::max(1U, sampler.compare_descriptor->count);
+    }
+    for (const auto& buffer : reflection->argument_buffers) {
+        const auto count = std::max(buffer.count, buffer.descriptor.count);
+        image_count += count;
+        if (buffer.compare_descriptor) image_count += count;
+    }
     image_count += reflection->color_inputs.size();
     images.reserve(image_count);
     texel_buffers.reserve(texel_count);
@@ -718,20 +734,25 @@ VkDescriptorSet CommandBuffer::write_set(StageState& state, const StageLayout& l
         writes.push_back(write);
     }
     for (const auto& sampler : reflection->samplers) {
-        const auto count = std::max(1U, sampler.descriptor.count);
-        const auto first = images.size();
-        for (std::uint32_t element = 0; element < count; ++element) {
-            const auto index = sampler.index + element;
-            const auto& bound = index < state.samplers.size() ? state.samplers[index] : nullptr;
-            images.push_back({bound ? bound->sampler : fallback.default_sampler(), VK_NULL_HANDLE, VK_IMAGE_LAYOUT_UNDEFINED});
-        }
-        VkWriteDescriptorSet write{VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};
-        write.dstSet = set;
-        write.dstBinding = sampler.descriptor.binding;
-        write.descriptorCount = count;
-        write.descriptorType = VK_DESCRIPTOR_TYPE_SAMPLER;
-        write.pImageInfo = images.data() + first;
-        writes.push_back(write);
+        const auto write_binding = [&](const msl::Descriptor& descriptor, bool compare) {
+            const auto count = std::max(1U, descriptor.count);
+            const auto first = images.size();
+            for (std::uint32_t element = 0; element < count; ++element) {
+                const auto index = sampler.index + element;
+                const auto& bound = index < state.samplers.size() ? state.samplers[index] : nullptr;
+                images.push_back({bound ? bound->vk(compare) : fallback.default_sampler(compare), VK_NULL_HANDLE,
+                                  VK_IMAGE_LAYOUT_UNDEFINED});
+            }
+            VkWriteDescriptorSet write{VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};
+            write.dstSet = set;
+            write.dstBinding = descriptor.binding;
+            write.descriptorCount = count;
+            write.descriptorType = VK_DESCRIPTOR_TYPE_SAMPLER;
+            write.pImageInfo = images.data() + first;
+            writes.push_back(write);
+        };
+        write_binding(sampler.descriptor, sampler.compare);
+        if (sampler.compare_descriptor) write_binding(*sampler.compare_descriptor, true);
     }
     // Argument buffers of samplers: the buffer bound at the argument's index
     // holds one sampler token per id (MTLArgumentEncoder setSamplerState:).
@@ -753,21 +774,30 @@ VkDescriptorSet CommandBuffer::write_set(StageState& state, const StageLayout& l
             throw std::runtime_error("Alchemy Metal: no argument buffer bound at buffer(" + std::to_string(index) + ") for '" +
                                      argument.name + "'");
         }
-        const auto first = images.size();
+        std::vector<std::shared_ptr<Sampler>> resolved(count);
         for (std::uint32_t element = 0; element < count; ++element) {
             std::uint64_t token{};
             if (tokens) std::memcpy(&token, tokens + 8ULL * element, 8);
-            const auto sampler = sampler_from_token(token);
-            if (sampler) retain(sampler);
-            images.push_back({sampler ? sampler->sampler : fallback.default_sampler(), VK_NULL_HANDLE, VK_IMAGE_LAYOUT_UNDEFINED});
+            resolved[element] = sampler_from_token(token);
+            if (resolved[element]) retain(resolved[element]);
         }
-        VkWriteDescriptorSet write{VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};
-        write.dstSet = set;
-        write.dstBinding = argument.descriptor.binding;
-        write.descriptorCount = count;
-        write.descriptorType = VK_DESCRIPTOR_TYPE_SAMPLER;
-        write.pImageInfo = images.data() + first;
-        writes.push_back(write);
+        const auto write_binding = [&](const msl::Descriptor& descriptor, bool compare) {
+            const auto first = images.size();
+            for (std::uint32_t element = 0; element < count; ++element) {
+                const auto& sampler = resolved[element];
+                images.push_back({sampler ? sampler->vk(compare) : fallback.default_sampler(compare), VK_NULL_HANDLE,
+                                  VK_IMAGE_LAYOUT_UNDEFINED});
+            }
+            VkWriteDescriptorSet write{VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};
+            write.dstSet = set;
+            write.dstBinding = descriptor.binding;
+            write.descriptorCount = count;
+            write.descriptorType = VK_DESCRIPTOR_TYPE_SAMPLER;
+            write.pImageInfo = images.data() + first;
+            writes.push_back(write);
+        };
+        write_binding(argument.descriptor, argument.compare);
+        if (argument.compare_descriptor) write_binding(*argument.compare_descriptor, true);
     }
     // Framebuffer fetch: [[color(n)]] reads color attachment n of the
     // current pass as an input attachment (dynamic rendering local read;
@@ -2051,7 +2081,7 @@ void CommandBuffer::resolve_counters(const std::shared_ptr<CounterSampleBuffer>&
         const auto at = offset + 8ULL * begin;
         if (recorded[begin])
             device->vk.vkCmdCopyQueryPoolResults(current_, samples->pool, first + begin, end - begin, destination->buffer, at, 8,
-                                                 VK_QUERY_RESULT_64_BIT);
+                                                 VK_QUERY_RESULT_64_BIT | VK_QUERY_RESULT_WAIT_BIT);
         else
             device->vk.vkCmdFillBuffer(current_, destination->buffer, at, 8ULL * (end - begin), 0xffffffffU);
         begin = end;

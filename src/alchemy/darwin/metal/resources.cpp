@@ -911,7 +911,7 @@ void Texture::repack(const std::uint8_t* source, std::uint64_t source_row, std::
 
 // ---- samplers ---------------------------------------------------------------------
 
-VkSamplerCreateInfo sampler_info(const Device& device, const SamplerDescriptor& d) {
+VkSamplerCreateInfo sampler_info(const Device& device, const SamplerDescriptor& d, bool compare) {
     VkSamplerCreateInfo info{VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO};
     info.magFilter = d.mag_filter ? VK_FILTER_LINEAR : VK_FILTER_NEAREST;
     info.minFilter = d.min_filter ? VK_FILTER_LINEAR : VK_FILTER_NEAREST;
@@ -947,9 +947,11 @@ VkSamplerCreateInfo sampler_info(const Device& device, const SamplerDescriptor& 
         info.anisotropyEnable = VK_TRUE;
         info.maxAnisotropy = std::min(static_cast<float>(d.max_anisotropy), device.properties.limits.maxSamplerAnisotropy);
     }
-    if (d.compare_function != 0) {
+    // Metal applies compareFunction only to sample_compare / gather_compare;
+    // Vulkan forbids compareEnable=VK_TRUE on non-Dref sampling (VUID 06479).
+    if (compare) {
         info.compareEnable = VK_TRUE;
-        info.compareOp = static_cast<VkCompareOp>(d.compare_function);   // MTLCompareFunction == VkCompareOp order
+        info.compareOp = static_cast<VkCompareOp>(d.compare_function & 7U);   // MTLCompareFunction == VkCompareOp order
     }
     if (!d.normalized_coordinates) {
         info.unnormalizedCoordinates = VK_TRUE;
@@ -1032,21 +1034,37 @@ Sampler::~Sampler() {
             if (found != sampler_tokens.end() && found->second.expired()) sampler_tokens.erase(found);
         }
     }
-    if (!sampler) return;
+    if (!sampler && !compare_sampler_) return;
     Device* owner = device.get();
     const auto handle = sampler;
+    const auto compare_handle = compare_sampler_;
     const auto slot = slot_;
-    owner->defer([owner, handle, slot] {
+    owner->defer([owner, handle, compare_handle, slot] {
         if (slot)
             if (auto* bindless = Bindless::of(*owner)) bindless->remove_sampler(slot);
-        owner->vk.vkDestroySampler(owner->device, handle, nullptr);
+        if (handle) owner->vk.vkDestroySampler(owner->device, handle, nullptr);
+        if (compare_handle) owner->vk.vkDestroySampler(owner->device, compare_handle, nullptr);
     });
+}
+
+VkSampler Sampler::compare_vk_locked() {
+    if (!descriptor.normalized_coordinates) return sampler;
+    if (!compare_sampler_) {
+        const auto info = sampler_info(*device, descriptor, true);
+        check(device->vk.vkCreateSampler(device->device, &info, nullptr, &compare_sampler_), "vkCreateSampler");
+    }
+    return compare_sampler_;
+}
+
+VkSampler Sampler::compare_vk() {
+    std::lock_guard lock(slot_mutex_);
+    return compare_vk_locked();
 }
 
 std::uint32_t Sampler::bindless_slot() {
     std::lock_guard lock(slot_mutex_);
     if (!slot_)
-        if (auto* bindless = Bindless::of(*device)) slot_ = bindless->add_sampler(sampler);
+        if (auto* bindless = Bindless::of(*device)) slot_ = bindless->add_sampler(sampler, compare_vk_locked());
     return slot_;
 }
 
