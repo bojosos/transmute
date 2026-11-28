@@ -240,6 +240,8 @@ struct ModuleLoader::Implementation {
             } else if (context.map_guest_path) {
                 try { candidates.push_back(context.map_guest_path(name)); }
                 catch (const std::runtime_error&) {} // an absolute name no Alchemy path can hold
+            } else if (name_path.is_absolute()) {
+                candidates.push_back(name_path);
             }
             for (const auto& directory : directories) candidates.push_back(directory / name_path.filename());
         }

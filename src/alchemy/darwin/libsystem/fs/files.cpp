@@ -1060,7 +1060,8 @@ void DarwinServices::Impl::install_libsystem_files() {
             if (volume->kind == host::files::VolumeKind::network) flags &= ~0x1000U;
             const auto root_path = utf8_path(volume->root);
             from = path_text(root_path);
-            mounted = root_path.root_path() == root.root_path() ? "/" : guest_path_string(root_path);
+            const bool is_root_volume = root.root_name().empty() ? (root_path == root) : (root_path.root_path() == root.root_path());
+            mounted = is_root_volume ? "/" : guest_path_string(root_path);
             while (mounted.size() > 1 && mounted.back() == '/') mounted.pop_back();
         }
         m.write32(output + 64, flags);
@@ -1095,7 +1096,8 @@ void DarwinServices::Impl::install_libsystem_files() {
         if (const auto roots = host::files::volume_roots())
             for (const auto& value : *roots) {
                 const auto volume_root = utf8_path(value);
-                if (volume_root.root_path() != root.root_path()) result.push_back(volume_root);
+                const bool same = root.root_name().empty() ? (volume_root == root) : (volume_root.root_path() == root.root_path());
+                if (!same) result.push_back(volume_root);
             }
         return result;
     };

@@ -170,9 +170,19 @@ std::u16string utf16(const Icu& api, std::string_view text) {
     return out;
 }
 
+// ICU's default locale ID; the POSIX ("C") locale is en_US_POSIX, whose collator sorts ASCII
+// uppercase before lowercase even at secondary strength, so map it to en_US (matching user_locale).
+std::string default_locale_id(const Icu& api) {
+    const char* raw = api.uloc_getDefault();
+    if (!raw || !raw[0] || std::strcmp(raw, "C") == 0 || std::strcmp(raw, "POSIX") == 0) return "en_US";
+    std::string id(raw);
+    if (id.ends_with("_POSIX")) id.erase(id.size() - 6);
+    return id.empty() ? std::string("en_US") : id;
+}
+
 // A BCP 47 name as an ICU locale ID: "" is ICU's default (the user's), "und" the root.
 std::string locale_id(const Icu& api, std::string_view name) {
-    if (name.empty()) return api.uloc_getDefault();
+    if (name.empty()) return default_locale_id(api);
     if (name == "und") return "root";
     std::array<char, 157> id{};
     std::int32_t parsed = 0;
@@ -212,6 +222,7 @@ Result<std::unique_ptr<Collator>> collator(const Icu& api, std::string_view loca
         if (!ignore_case_bits) api.ucol_setAttribute(result->value, col_case_level, col_on, &error);
     } else if (ignore_tertiary) {
         api.ucol_setAttribute(result->value, col_strength, col_secondary, &error);
+        if (!ignore_case_bits) api.ucol_setAttribute(result->value, col_case_level, col_on, &error);
     }
     if (options & ignore_symbols) api.ucol_setAttribute(result->value, col_alternate_handling, col_shifted, &error);
     if (options & digits_as_numbers) api.ucol_setAttribute(result->value, col_numeric, col_on, &error);
@@ -569,7 +580,7 @@ Result<std::string> text(std::string_view locale, Text field, unsigned index) {
         if (!value) return value.error();
         return utf8(*api, *value);
     };
-    const std::string user = api->uloc_getDefault();
+    const std::string user = default_locale_id(*api);
     switch (field) {
     case Text::short_date_pattern: return pattern_of(dat_none, dat_short);
     case Text::long_date_pattern: return pattern_of(dat_none, dat_full);
@@ -666,7 +677,7 @@ Result<std::string> region_name(std::string_view region) {
     if (!api) return Error::unsupported;
     if (region.empty()) return Error::invalid_argument;
     const auto id = "und_" + std::string(region);
-    const std::string user = api->uloc_getDefault();
+    const std::string user = default_locale_id(*api);
     auto value = uchars([&](UChar* out, std::int32_t capacity, UErrorCode* status) {
         return api->uloc_getDisplayCountry(id.c_str(), user.c_str(), out, capacity, status);
     });

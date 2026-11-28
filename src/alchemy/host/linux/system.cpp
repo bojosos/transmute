@@ -43,10 +43,10 @@ std::vector<CpuTimes> read_cpu_lines(bool total) {
         const bool is_total = line[3] == ' ';
         if (is_total != total) continue;
         unsigned long long user = 0, nice = 0, system = 0, idle = 0, iowait = 0, irq = 0, softirq = 0;
-        std::sscanf(line + (is_total ? 3 : 4), "%*[0-9] %llu %llu %llu %llu %llu %llu %llu", &user, &nice, &system,
-                    &idle, &iowait, &irq, &softirq);
         if (is_total)
             std::sscanf(line + 3, " %llu %llu %llu %llu %llu %llu %llu", &user, &nice, &system, &idle, &iowait, &irq, &softirq);
+        else
+            std::sscanf(line + 3, "%*[0-9] %llu %llu %llu %llu %llu %llu %llu", &user, &nice, &system, &idle, &iowait, &irq, &softirq);
         result.push_back({(user + nice) * tick_ns, (system + irq + softirq) * tick_ns, (idle + iowait) * tick_ns});
     }
     std::fclose(stat);
