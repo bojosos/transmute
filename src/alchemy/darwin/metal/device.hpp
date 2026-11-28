@@ -177,6 +177,12 @@ public:
     // The queue is externally synchronized: presentation (QuartzCore) and
     // submit() take this lock.
     [[nodiscard]] std::mutex& queue_mutex() noexcept { return queue_mutex_; }
+    // Signals an event's timeline semaphore from the host if `value` is above
+    // its current value, raising the semaphore's high-water mark so later GPU
+    // signals cannot submit non-increasing values.
+    void signal_event_semaphore(VkSemaphore semaphore, std::uint64_t value);
+    // Drops high-water tracking before destroying an event's semaphore.
+    void forget_semaphore(VkSemaphore semaphore);
     // Runs `record` in a one-shot command buffer, submits it and waits.
     void immediate(const std::function<void(VkCommandBuffer)>& record);
     // New images start in UNDEFINED; the next submission (of any command
@@ -274,6 +280,7 @@ private:
     std::vector<Block> blocks_;
     std::atomic<std::uint64_t> allocated_{0};
     std::mutex queue_mutex_;
+    std::map<VkSemaphore, std::uint64_t> semaphore_high_water_;
     std::atomic<std::uint64_t> submitted_{0};
     std::mutex layout_mutex_;
     std::map<VkImage, VkImageAspectFlags> initial_layouts_;

@@ -351,6 +351,28 @@ void test_events(const std::shared_ptr<metal::Device>& device) {
     expect(!third->wait(20'000'000), "the command buffer waits for the event");
     event->signal(5);
     expect(third->wait(UINT64_MAX) && buffer->contents()[0] == 9, "setSignaledValue: releases the wait");
+
+    // Non-increasing GPU signals (e.g. value 0 on a fresh event, duplicate values, or values
+    // below an earlier CPU/GPU signal) are Metal no-ops and must not violate Vulkan's monotonic
+    // timeline semaphore rule (VUID-VkSubmitInfo2-pSignalSemaphoreInfos-03880).
+    auto fresh = metal::Event::create(device, true);
+    auto non_increasing = metal::CommandBuffer::create(device);
+    non_increasing->begin_blit();
+    non_increasing->fill_buffer(buffer, 0, 8, 4);
+    non_increasing->end_encoding();
+    non_increasing->encode_signal(fresh, 0);
+    non_increasing->encode_signal(fresh, 1);
+    non_increasing->encode_signal(fresh, 1);
+    non_increasing->commit();
+    expect(non_increasing->wait(UINT64_MAX) && fresh->signaled_value() == 1 && buffer->contents()[0] == 4,
+           "encodeSignalEvent: ignores 0 and duplicate values without device loss");
+    fresh->signal(4);
+    auto stale = metal::CommandBuffer::create(device);
+    stale->encode_signal(fresh, 3);
+    stale->encode_signal(fresh, 4);
+    stale->commit();
+    expect(stale->wait(UINT64_MAX) && fresh->signaled_value() == 4,
+           "encodeSignalEvent: ignores values at or below the signaled value");
 }
 
 // ---- timestamp counters ---------------------------------------------------------------------------

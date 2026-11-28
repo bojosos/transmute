@@ -290,7 +290,10 @@ Event::~Event() {
     if (!semaphore) return;
     Device* owner = device.get();
     const auto handle = semaphore;
-    owner->defer([owner, handle] { owner->vk.vkDestroySemaphore(owner->device, handle, nullptr); });
+    owner->defer([owner, handle] {
+        owner->forget_semaphore(handle);
+        owner->vk.vkDestroySemaphore(owner->device, handle, nullptr);
+    });
 }
 
 std::uint64_t Event::signaled_value() const {
@@ -300,11 +303,7 @@ std::uint64_t Event::signaled_value() const {
 }
 
 void Event::signal(std::uint64_t value) {
-    if (value <= signaled_value()) return;
-    VkSemaphoreSignalInfo info{VK_STRUCTURE_TYPE_SEMAPHORE_SIGNAL_INFO};
-    info.semaphore = semaphore;
-    info.value = value;
-    check(device->vk.vkSignalSemaphore(device->device, &info), "vkSignalSemaphore");
+    device->signal_event_semaphore(semaphore, value);
 }
 
 bool Event::wait(std::uint64_t value, std::uint64_t timeout_ns) const {

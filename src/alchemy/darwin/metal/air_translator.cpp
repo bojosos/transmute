@@ -56,7 +56,11 @@ const Loaded& loaded() {
             const auto entry = host::gpu::air_translator_symbol(name);
             if (!entry) {
                 out.error = entry.error() == host::Error::not_found
+#ifdef _WIN32
                                 ? "no AIR translator (m2v_capi.dll; set ALCHEMY_M2V_CAPI or place it next to the executable)"
+#else
+                                ? "no AIR translator (libm2v_capi.so; set ALCHEMY_M2V_CAPI or place it next to the executable)"
+#endif
                                 : std::string("the AIR translator lacks ") + name;
                 return;
             }

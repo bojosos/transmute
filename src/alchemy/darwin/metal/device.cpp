@@ -847,28 +847,49 @@ std::uint64_t Device::submit(std::vector<Batch>& batches) {
     }
     {
         std::lock_guard lock(queue_mutex_);
+        // Metal treats encodeSignalEvent: with a value <= the event's current
+        // or already-queued value (e.g. ANGLE Metal signaling 0 on a fresh
+        // event) as a no-op; Vulkan forbids non-increasing timeline signals
+        // (VUID-VkSubmitInfo2-pSignalSemaphoreInfos-03880) and Mesa lavapipe
+        // fails vkQueueSubmit2 with VK_ERROR_DEVICE_LOST.
+        for (auto& batch : batches) {
+            std::erase_if(batch.signals, [&](const VkSemaphoreSubmitInfo& sig) {
+                if (sig.semaphore == timeline) return false;
+                std::uint64_t current = 0;
+                check(vk.vkGetSemaphoreCounterValue(device, sig.semaphore, &current), "vkGetSemaphoreCounterValue");
+                auto& high = semaphore_high_water_[sig.semaphore];
+                if (sig.value <= std::max(current, high)) return true;
+                high = sig.value;
+                return false;
+            });
+        }
         value = submitted_.load() + 1;
         VkSemaphoreSubmitInfo signal{VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO};
         signal.semaphore = timeline;
         signal.value = value;
         signal.stageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT;
         batches.back().signals.push_back(signal);
-        std::vector<std::vector<VkCommandBufferSubmitInfo>> buffers(batches.size());
-        std::vector<VkSubmitInfo2> infos(batches.size());
-        for (std::size_t index = 0; index < batches.size(); ++index) {
-            for (const auto buffer : batches[index].command_buffers) {
+        std::vector<std::vector<VkCommandBufferSubmitInfo>> buffers;
+        std::vector<VkSubmitInfo2> infos;
+        buffers.reserve(batches.size());
+        infos.reserve(batches.size());
+        for (auto& batch : batches) {
+            if (batch.command_buffers.empty() && batch.waits.empty() && batch.signals.empty()) continue;
+            auto& cmd_infos = buffers.emplace_back();
+            cmd_infos.reserve(batch.command_buffers.size());
+            for (const auto buffer : batch.command_buffers) {
                 VkCommandBufferSubmitInfo item{VK_STRUCTURE_TYPE_COMMAND_BUFFER_SUBMIT_INFO};
                 item.commandBuffer = buffer;
-                buffers[index].push_back(item);
+                cmd_infos.push_back(item);
             }
-            auto& info = infos[index];
-            info = {VK_STRUCTURE_TYPE_SUBMIT_INFO_2};
-            info.commandBufferInfoCount = static_cast<std::uint32_t>(buffers[index].size());
-            info.pCommandBufferInfos = buffers[index].data();
-            info.waitSemaphoreInfoCount = static_cast<std::uint32_t>(batches[index].waits.size());
-            info.pWaitSemaphoreInfos = batches[index].waits.data();
-            info.signalSemaphoreInfoCount = static_cast<std::uint32_t>(batches[index].signals.size());
-            info.pSignalSemaphoreInfos = batches[index].signals.data();
+            VkSubmitInfo2 info{VK_STRUCTURE_TYPE_SUBMIT_INFO_2};
+            info.commandBufferInfoCount = static_cast<std::uint32_t>(cmd_infos.size());
+            info.pCommandBufferInfos = cmd_infos.data();
+            info.waitSemaphoreInfoCount = static_cast<std::uint32_t>(batch.waits.size());
+            info.pWaitSemaphoreInfos = batch.waits.data();
+            info.signalSemaphoreInfoCount = static_cast<std::uint32_t>(batch.signals.size());
+            info.pSignalSemaphoreInfos = batch.signals.data();
+            infos.push_back(info);
         }
         check(vk.vkQueueSubmit2(queue, static_cast<std::uint32_t>(infos.size()), infos.data(), VK_NULL_HANDLE),
               "vkQueueSubmit2");
@@ -889,6 +910,26 @@ std::uint64_t Device::submit(std::vector<Batch>& batches) {
     }
     collect();
     return value;
+}
+
+void Device::signal_event_semaphore(VkSemaphore semaphore, std::uint64_t value) {
+    std::lock_guard lock(queue_mutex_);
+    std::uint64_t current = 0;
+    check(vk.vkGetSemaphoreCounterValue(device, semaphore, &current), "vkGetSemaphoreCounterValue");
+    // Only skip values already reached on the semaphore (not future GPU signals
+    // that may be waiting on this CPU signal to unblock first).
+    if (value <= current) return;
+    VkSemaphoreSignalInfo info{VK_STRUCTURE_TYPE_SEMAPHORE_SIGNAL_INFO};
+    info.semaphore = semaphore;
+    info.value = value;
+    check(vk.vkSignalSemaphore(device, &info), "vkSignalSemaphore");
+    auto& high = semaphore_high_water_[semaphore];
+    high = std::max(high, value);
+}
+
+void Device::forget_semaphore(VkSemaphore semaphore) {
+    std::lock_guard lock(queue_mutex_);
+    semaphore_high_water_.erase(semaphore);
 }
 
 void Device::immediate(const std::function<void(VkCommandBuffer)>& record) {
