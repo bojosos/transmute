@@ -1915,3 +1915,88 @@ FX_TEST(core_wave_u1_dead_cset_and_lit_cset_bool) {
     }
     r.machine.options.optimize = saved_opt;
 }
+
+// Regression: galias_resolve() allocating a spare host register must not leave
+// lit_base_reg_ pointing at a clobbered register (e.g. rcx holding an earlier
+// literal-pool address, reused by galias_resolve for `MOV x0, x3; ADD x3, ...`,
+// then dropped from gc_ by `MOV w0, #2` before a subsequent `LDR w4, =lit`).
+// Also tests 5-instruction `CSET; LDR_lit; CMP; CSET; ORR` resolving a galias
+// whose destination is written at index + 4.
+FX_TEST(core_galias_resolve_preserves_lit_base) {
+    auto& r = runner();
+    using namespace a64;
+    const auto ldr_lit = [](bool x64_sz, std::int32_t word_off, unsigned rt) {
+        return (x64_sz ? 0x58000000u : 0x18000000u) | ((static_cast<std::uint32_t>(word_off) & 0x7ffffu) << 5) | rt;
+    };
+    std::vector<std::uint32_t> prog = {
+        // Fill the r8..r11 cache slots with live unpinned values so the literal
+        // pool base lands in rcx (bit 1) — the first spare bit galias_resolve picks.
+        add_imm(true, false, false, 3, 3, 5),               // 0  x3 += 5
+        add_imm(true, false, false, 6, 6, 7),               // 1  x6 += 7
+        add_imm(true, false, false, 7, 7, 9),               // 2  x7 += 9
+        add_imm(true, false, false, 9, 9, 11),              // 3  x9 += 11
+        ldr_lit(true, 0, 1),                                // 4  ldr x1, =lit1 (sets lit_base_reg_)
+        ldr_lit(true, 0, 27),                               // 5  ldr x27, =lit2 (reuses lit_base_reg_)
+        logic_shift(true, 1, 0, false, 3, 0, 31, 0),        // 6  mov x0, x3 (galias: x0 -> x3)
+        add_imm(true, false, false, 3, 3, 17),              // 7  add x3, x3, #17 (triggers galias_resolve!)
+        add_shift(true, false, false, 0, 0, 0, 1, 5),       // 8  add x5, x1, x0 (uses resolved x0)
+        movw(false, 2, 0, 2, 0),                            // 9  mov w0, #2 (drops rcx from gc_!)
+        ldr_lit(false, 0, 4),                               // 10 ldr w4, =lit3 (must NOT read stale rcx!)
+        add_shift(true, false, false, 0, 4, 0, 5, 5),       // 11 add x5, x5, x4
+        add_shift(true, false, false, 0, 6, 0, 7, 6),       // 12 keep x6, x7, x9, x27 live
+        add_shift(true, false, false, 0, 9, 0, 27, 9),      // 13
+        b(7),                                               // 14 jump past literal pool to nop (21)
+        0u,                                                 // 15 padding for 8-byte alignment
+        0x11223344u, 0x55667788u,                           // 16..17 lit1 (64-bit)
+        0x99aabbccu, 0xddeeff00u,                           // 18..19 lit2 (64-bit)
+        0x00123456u,                                        // 20 lit3 (32-bit)
+        nop(),                                              // 21 end
+    };
+    prog[4] = ldr_lit(true, 16 - 4, 1);
+    prog[5] = ldr_lit(true, 18 - 5, 27);
+    prog[10] = ldr_lit(false, 20 - 10, 4);
+
+    // 5-instruction try_fuse_cset_bool writing an aliased destination at index + 4.
+    std::vector<std::uint32_t> galias_cset5 = {
+        add_imm(true, false, false, 10, 10, 3),             // 0  x10 += 3 (cached in gc_)
+        logic_shift(true, 1, 0, false, 10, 0, 31, 11),      // 1  mov x11, x10 (galias: x11 -> x10)
+        add_imm(false, true, true, 31, 1, 5),               // 2  cmp w1, #5
+        csel(false, false, 31, 1, 1, 31, 8),                // 3  cset w8, eq
+        ldr_lit(false, 0, 16),                              // 4  ldr w16, =lit32
+        add_shift(false, true, true, 0, 16, 0, 2, 31),      // 5  cmp w2, w16
+        csel(false, false, 31, 1, 1, 31, 9),                // 6  cset w9, eq
+        logic_shift(false, 1, 0, false, 8, 0, 9, 10),       // 7  orr w10, w9, w8 (writes x10 at index+4!)
+        cbz(false, false, 2, 10),                           // 8  cbz w10, +2 (10)
+        add_imm(true, false, false, 0, 0, 13),              // 9  x0 += 13
+        movw(false, 2, 0, 0, 8),                            // 10 kill w8, w9, w10, w16
+        movw(false, 2, 0, 0, 9),                            // 11
+        movw(false, 2, 0, 0, 10),                           // 12
+        movw(false, 2, 0, 0, 16),                           // 13
+        add_shift(true, false, false, 0, 11, 0, 0, 0),      // 14 x0 += x11 (observes x11!)
+        b(2),                                               // 15 jump past literal
+        0x33445566u,                                        // 16 lit32
+        nop(),                                              // 17 end
+    };
+    galias_cset5[4] = ldr_lit(false, 16 - 4, 16);
+
+    const auto saved_opt = r.machine.options.optimize;
+    for (const std::int8_t opt : {std::int8_t{0}, std::int8_t{1}}) {
+        r.machine.options.optimize = opt;
+        for (unsigned k = 0; k < 4; ++k) {
+            auto ctx = r.context(0x15000 + static_cast<unsigned>(opt) * 16 + k);
+            ctx.x[3] = 0x1000000000000000ULL + k * 0x100;   // unmapped pointer: stale deref would fault!
+            ctx.x[6] = 100 + k;
+            ctx.x[7] = 200 + k;
+            ctx.x[9] = 300 + k;
+            FX_CHECK(r.run(prog, ctx, "galias_resolve lit_base opt=" + std::to_string(opt) + " k=" + std::to_string(k)));
+        }
+        for (unsigned k = 0; k < 4; ++k) {
+            auto ctx = r.context(0x15100 + static_cast<unsigned>(opt) * 16 + k);
+            ctx.x[1] = (k & 1) ? 5u : 4u;
+            ctx.x[2] = (k & 2) ? 0x33445566u : 0x11111111u;
+            ctx.x[10] = 0x4242424200000000ULL + k;
+            FX_CHECK(r.run(galias_cset5, ctx, "galias cset5 opt=" + std::to_string(opt) + " k=" + std::to_string(k)));
+        }
+    }
+    r.machine.options.optimize = saved_opt;
+}

@@ -614,8 +614,11 @@ void RegionEmitter::galias_resolve() {
             --galias_count_;
             const auto spare = static_cast<std::uint32_t>(cache_hosts_at(index_)) & free_gpr_ & ~gc_.mask & ~1u;   // not rax
             if (spare != 0) {
-                const auto nh = static_cast<unsigned>(std::countr_zero(spare));
+                const auto lit_bit = lit_base_reg_ != Gp::none ? (1u << x64::id(lit_base_reg_)) : 0u;
+                const auto pick = (spare & ~lit_bit) != 0 ? (spare & ~lit_bit) : spare;
+                const auto nh = static_cast<unsigned>(std::countr_zero(pick));
                 a_.mov(64, x64::gp(nh), x64::gp(h));
+                kill_lit_base(nh);
                 gc_.host[g] = static_cast<std::int8_t>(nh);
                 gc_.guest[nh] = static_cast<std::int8_t>(g);
                 gc_.used[nh] = ++cache_clock_;

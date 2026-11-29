@@ -2294,7 +2294,7 @@ void RegionEmitter::emit_instruction(std::int32_t index) {
         const auto touched = galias_touched();
         bool resolve = pi.flow != Flow::normal || pi.inst.kind == Kind::unknown || pi.conservative_writes ||
                        (pi.writes & touched) != 0;
-        for (std::int32_t j = index + 1; !resolve && j <= index + 3 && j < static_cast<std::int32_t>(plan_.insts.size()) &&
+        for (std::int32_t j = index + 1; !resolve && j <= index + 4 && j < static_cast<std::int32_t>(plan_.insts.size()) &&
                                          !plan_.insts[static_cast<std::size_t>(j)].leader;
              ++j)
             resolve = (plan_.insts[static_cast<std::size_t>(j)].writes & touched) != 0 ||
