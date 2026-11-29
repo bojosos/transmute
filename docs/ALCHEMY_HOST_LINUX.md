@@ -38,7 +38,7 @@ This page maps each host area to Linux. The Linux backends are in progress.
   are written: files, process (fork + execve spawns, pidfds), sync (eventfds;
   named mutexes and semaphores as FIFOs), time, vm, sections (memfd, POSIX
   shared memory), net (BSD sockets), ipc (abstract UNIX sockets), system
-  (power requests through logind), debug, locale and icu (the distribution's
+  (power requests and sleep/wake notifications through logind), debug, locale and icu (the distribution's
   ICU), crypto and http (OpenSSL 3, libcurl; data protection below), and
   dns_sd's address lookups. The debug area's fatal-fault handler passes each
   fault to the fx engine's
@@ -56,7 +56,8 @@ This page maps each host area to Linux. The Linux backends are in progress.
     unlocked collection that the "default" alias names. That is checked
     first, without creating or unlocking anything.
   * Without libsecret, a Secret Service, a default collection, or with that
-    collection locked, both calls return `Error::unsupported`. There is no
+    collection locked, both calls return `Error::unsupported` (which
+    Security.framework's keychain surfaces as `errSecNotAvailable`). There is no
     fallback to a key file.
   * One race is left: a collection locked between the check and the key
     lookup can still make libsecret ask to unlock it.
@@ -206,10 +207,15 @@ This page maps each host area to Linux. The Linux backends are in progress.
     compositor (`--disable-gpu`), bundled SwiftShader WebGL 2, and default
     Skia Graphite / Dawn Metal + ANGLE Metal on Mesa lavapipe with
     `libm2v_capi.so` (`scripts/m2v/build_capi.sh`), passing the full
-    `scripts/chrome/pages/webgl.html` (WebGL 1.0 + WebGL 2.0) and
-    `scripts/chrome/pages/webgpu.html` (WebGPU compute + render) suites;
+    GPU/WebGL/WebGPU/Wasm/JIT/AV1 matrix under `scripts/chrome/pages/`
+    (`webgl`, `webgpu`, `webgl_scene`, `webgpu_scene`, `gpu_breadth`,
+    `gpu_formats`, `gpu_interop`, `gpu_shaders`, `wasm`, `jit_churn`,
+    `av1_webcodecs`);
   * Visual Studio Code 1.142 as Node (`--version` with `ELECTRON_RUN_AS_NODE=1`)
-    and multi-process GUI on Xvfb (`--disable-gpu --js-flags=--jitless`);
+    and multi-process GUI on Xvfb with V8 JIT, passing the full probe
+    (`scripts/vscode/probe-extension/`: TypeScript editor, ripgrep file/text
+    search, Search view, integrated `node-pty` terminal, clean `Browser.close`
+    exit);
   * Mach ports, file ports and IOSurfaces between processes
     (`alchemy_fx_mach_cross`, the IOSurface cross-process tests).
 * **Descriptors for other processes** (`fd_broker.cpp`). Linux has no
@@ -233,8 +239,9 @@ This page maps each host area to Linux. The Linux backends are in progress.
   `HOME` to a guest path either: the host reads it too.
 * **CI.** `.github/workflows/ci.yml`'s `linux` job builds both backends on
   `ubuntu-24.04` with Clang 21 and runs the headless tests in
-  `scripts/ci/linux_tests.txt` (208 tests) and the display-backed GUI tests in
-  `scripts/ci/linux_xvfb_tests.txt` (8 tests) on Xvfb.
+  `scripts/ci/linux_tests.txt` (209 tests, including `alchemy_gui_devices`) and
+  the display-backed GUI tests in `scripts/ci/linux_xvfb_tests.txt` (8 tests) on
+  Xvfb.
 
 The macOS layer (`src/alchemy/darwin/`, the loader, the Objective-C
 runtime) talks to the operating system only through the host API in

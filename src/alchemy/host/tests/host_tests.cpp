@@ -1362,6 +1362,8 @@ void power_area() {
     require(power && (!power->percent || *power->percent <= 100), "power status");
     require(host::system::watch_power_source([] {}) && host::system::watch_power_source([] {}).error() == host::Error::already,
         "power-source changes are watched once per process");
+    require(host::system::watch_sleep([](bool) {}) && host::system::watch_sleep([](bool) {}).error() == host::Error::already,
+        "sleep transitions are watched once per process");
 }
 
 } // namespace

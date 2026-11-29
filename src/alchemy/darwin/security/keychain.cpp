@@ -274,6 +274,11 @@ bool deserialize(std::span<const std::uint8_t> data, std::vector<Item>& items, s
 
 const std::uint8_t entropy_bytes[] = {'A', 'l', 'c', 'h', 'e', 'm', 'y', ' ', 'k', 'e', 'y', 'c', 'h', 'a', 'i', 'n', ' ', 'v', '1'};
 
+// Raised by Store when the host has no open per-user secret store (e.g. Linux without a Secret
+// Service, or with its default collection locked); entrypoints translate it to errSecNotAvailable
+// rather than aborting the guest process.
+struct KeychainUnavailable {};
+
 // The decrypted store, held while the process-wide and cross-process locks are held.
 class Store {
 public:
@@ -299,7 +304,10 @@ public:
         auto plain = serialize(items, next_id, password);
         const auto sealed = host::crypto::protect(std::as_bytes(std::span(plain)), std::as_bytes(std::span(entropy_bytes)), "Alchemy keychain");
         host::crypto::secure_zero(std::as_writable_bytes(std::span(plain)));
-        if (!sealed) fail("the keychain cannot be encrypted (" + std::string(host::name(sealed.error())) + ")");
+        if (!sealed) {
+            if (sealed.error() == host::Error::unsupported) throw KeychainUnavailable{};
+            fail("the keychain cannot be encrypted (" + std::string(host::name(sealed.error())) + ")");
+        }
         std::error_code error;
         std::filesystem::create_directories(path_.parent_path(), error);
         auto temporary = path_;
@@ -328,7 +336,10 @@ private:
         if (content.size() < file_magic.size() || std::memcmp(content.data(), file_magic.data(), file_magic.size()) != 0)
             fail("the keychain file is not an Alchemy keychain: " + narrow(path_.wstring()));
         auto plain = host::crypto::unprotect(std::as_bytes(std::span(content).subspan(file_magic.size())), std::as_bytes(std::span(entropy_bytes)));
-        if (!plain) fail("the keychain cannot be decrypted for this user (" + std::string(host::name(plain.error())) + ")");
+        if (!plain) {
+            if (plain.error() == host::Error::unsupported) throw KeychainUnavailable{};
+            fail("the keychain cannot be decrypted for this user (" + std::string(host::name(plain.error())) + ")");
+        }
         const bool ok = deserialize(std::span(*plain), items, next_id, password);
         host::crypto::secure_zero(std::as_writable_bytes(std::span(*plain)));
         if (!ok) fail("the keychain file is corrupt");
@@ -1213,10 +1224,14 @@ struct Keychain {
     template <class Work>
     std::int32_t with_store(const std::filesystem::path& path, bool must_exist, Work work) {
         if (is_locked(path)) return status::interaction_not_allowed;
-        std::lock_guard lock(process_mutex);
-        Store store(path);
-        if (must_exist && !store.existed && path != default_path() && path != keychain_path()) return err_no_such_keychain;
-        return work(store);
+        try {
+            std::lock_guard lock(process_mutex);
+            Store store(path);
+            if (must_exist && !store.existed && path != default_path() && path != keychain_path()) return err_no_such_keychain;
+            return work(store);
+        } catch (const KeychainUnavailable&) {
+            return status::not_available;
+        }
     }
     bool legacy_class(std::uint32_t code, std::string& cls) {
         cls = four_cc(code);
@@ -1239,7 +1254,7 @@ struct Keychain {
                     if (matches_all(item, cls, attributes)) { found = item; break; }
                 return status::success;
             });
-            if (status == status::interaction_not_allowed) { error = status; return std::nullopt; }
+            if (status == status::interaction_not_allowed || status == status::not_available) { error = status; return std::nullopt; }
             if (found) return std::make_pair(*found, path);
         }
         return std::nullopt;
@@ -1274,6 +1289,12 @@ struct Keychain {
 };
 
 Address status_value(std::int32_t value) { return static_cast<Address>(static_cast<std::int64_t>(value)); }
+
+template <class Work>
+std::int32_t with_keychain(Work work) {
+    try { return work(); }
+    catch (const KeychainUnavailable&) { return status::not_available; }
+}
 
 } // namespace
 
@@ -1314,13 +1335,13 @@ void install_keychain(Security& sec) {
         {"kSecAttrIssuer", "issr"}, {"kSecAttrSerialNumber", "slnr"}, {"kSecAttrPublicKeyHash", "pkhh"}};
     for (const auto& [name, value] : constants) sec.export_constant(name, value);
 
-    b.function(lib, "_SecItemAdd", [self](CpuState& s, GuestMemory&) { s.x[0] = status_value(self->add(s.x[0], s.x[1])); });
+    b.function(lib, "_SecItemAdd", [self](CpuState& s, GuestMemory&) { s.x[0] = status_value(with_keychain([&] { return self->add(s.x[0], s.x[1]); })); });
     b.function(lib, "_SecItemCopyMatching", [self](CpuState& s, GuestMemory& m) {
         if (s.x[1]) m.write64(s.x[1], 0);
-        s.x[0] = status_value(self->copy_matching(s.x[0], s.x[1]));
+        s.x[0] = status_value(with_keychain([&] { return self->copy_matching(s.x[0], s.x[1]); }));
     });
-    b.function(lib, "_SecItemUpdate", [self](CpuState& s, GuestMemory&) { s.x[0] = status_value(self->update(s.x[0], s.x[1])); });
-    b.function(lib, "_SecItemDelete", [self](CpuState& s, GuestMemory&) { s.x[0] = status_value(self->remove(s.x[0])); });
+    b.function(lib, "_SecItemUpdate", [self](CpuState& s, GuestMemory&) { s.x[0] = status_value(with_keychain([&] { return self->update(s.x[0], s.x[1]); })); });
+    b.function(lib, "_SecItemDelete", [self](CpuState& s, GuestMemory&) { s.x[0] = status_value(with_keychain([&] { return self->remove(s.x[0]); })); });
 
     // Keychain storage of generated keys (SecKeyCreateRandomKey / SecKeyGeneratePair with kSecAttrIsPermanent).
     sec.store_key = [self](const KeyPtr& key, Address parameters, Address nested) -> std::int32_t {
@@ -1333,11 +1354,13 @@ void install_keychain(Security& sec) {
                 for (const auto& [name, tag] : kept)
                     if (const auto value = self->value_of(self->sec.get(dictionary, name))) attributes[tag] = *value;
         auto item = Keychain::key_item(*key, true, std::move(attributes));
-        std::lock_guard lock(process_mutex);
-        Store store;
-        if (const auto error = Keychain::insert(store, item)) return error;
-        store.save();
-        return status::success;
+        return with_keychain([&] {
+            std::lock_guard lock(process_mutex);
+            Store store;
+            if (const auto error = Keychain::insert(store, item)) return error;
+            store.save();
+            return status::success;
+        });
     };
     // OSStatus SecIdentityCreateWithCertificate(CFTypeRef keychainOrArray, SecCertificateRef, SecIdentityRef *):
     // the certificate with its stored private key (there is one keychain).
@@ -1346,12 +1369,14 @@ void install_keychain(Security& sec) {
         if (!certificate || !s.x[2]) { s.x[0] = status_value(status::param); return; }
         if (is_locked(keychain_path())) { s.x[0] = status_value(status::interaction_not_allowed); return; }
         const auto entry = Keychain::certificate_item(*certificate, {});
-        std::lock_guard lock(process_mutex);
-        Store store;
-        const auto key = Keychain::private_key_for(store.items, entry);
-        if (!key) { s.x[0] = status_value(status::item_not_found); return; }
-        m.write64(s.x[2], self->identity_ref(certificate, *key));
-        s.x[0] = 0;
+        s.x[0] = status_value(with_keychain([&] {
+            std::lock_guard lock(process_mutex);
+            Store store;
+            const auto key = Keychain::private_key_for(store.items, entry);
+            if (!key) return status::item_not_found;
+            m.write64(s.x[2], self->identity_ref(certificate, *key));
+            return status::success;
+        }));
     });
     // SecIdentityRef SecIdentityCreate(CFAllocatorRef, SecCertificateRef, SecKeyRef privateKey): an identity of the
     // certificate and the private key of its public key; NULL when the key is not a private key or not the
@@ -1386,19 +1411,21 @@ void install_keychain(Security& sec) {
         }
         if (is_locked(keychain_path())) { s.x[0] = status_value(status::interaction_not_allowed); return; }
         const auto name = self->b.text(s.x[1]);
-        std::lock_guard lock(process_mutex);
-        Store store;
-        std::erase_if(store.items, [&](const Item& item) { return item.cls == "iprf" && Keychain::is_text(item, "svce", name); });
-        if (certificate) {
-            Item preference;
-            preference.cls = "iprf";
-            preference.attributes["svce"] = text_value(name);
-            preference.attributes["issr"] = data_value(certificate->issuer_sequence());
-            preference.attributes["slnr"] = data_value(certificate->serial_number());
-            if (const auto error = Keychain::insert(store, preference)) { s.x[0] = status_value(error); return; }
-        }
-        store.save();
-        s.x[0] = 0;
+        s.x[0] = status_value(with_keychain([&] {
+            std::lock_guard lock(process_mutex);
+            Store store;
+            std::erase_if(store.items, [&](const Item& item) { return item.cls == "iprf" && Keychain::is_text(item, "svce", name); });
+            if (certificate) {
+                Item preference;
+                preference.cls = "iprf";
+                preference.attributes["svce"] = text_value(name);
+                preference.attributes["issr"] = data_value(certificate->issuer_sequence());
+                preference.attributes["slnr"] = data_value(certificate->serial_number());
+                if (const auto error = Keychain::insert(store, preference)) return error;
+            }
+            store.save();
+            return status::success;
+        }));
     });
     // SecIdentityRef SecIdentityCopyPreferred(CFStringRef name, CFArrayRef keyUsage, CFArrayRef validIssuers):
     // the preferred identity while its certificate and private key are stored (with validIssuers, only when
@@ -1408,25 +1435,29 @@ void install_keychain(Security& sec) {
         s.x[0] = 0;
         if (!name_object || !self->b.is_string(name_object) || is_locked(keychain_path())) return;
         const auto name = self->b.text(name_object);
-        std::lock_guard lock(process_mutex);
-        Store store;
-        const auto preference = std::find_if(store.items.begin(), store.items.end(), [&](const Item& item) {
-            return item.cls == "iprf" && Keychain::is_text(item, "svce", name);
-        });
-        if (preference == store.items.end()) return;
-        const auto certificate = std::find_if(store.items.begin(), store.items.end(), [&](const Item& item) {
-            return item.cls == "cert" && item.attributes.contains("issr") && item.attributes.contains("slnr") &&
-                item.attributes.at("issr") == preference->attributes.at("issr") && item.attributes.at("slnr") == preference->attributes.at("slnr");
-        });
-        if (certificate == store.items.end()) return;
-        const auto key = Keychain::private_key_for(store.items, *certificate);
-        if (!key) return;
-        if (issuers && self->b.is_array(issuers) && !self->b.cf.array_values(issuers).empty()) {
-            const auto& issuer = certificate->attributes.at("issr").bytes;
-            const auto values = self->b.cf.array_values(issuers);
-            if (std::none_of(values.begin(), values.end(), [&](Address value) { return self->b.is_data(value) && self->b.bytes(value) == issuer; })) return;
-        }
-        s.x[0] = self->identity_ref(Certificate::parse(certificate->secret), *key);
+        static_cast<void>(with_keychain([&] {
+            std::lock_guard lock(process_mutex);
+            Store store;
+            const auto preference = std::find_if(store.items.begin(), store.items.end(), [&](const Item& item) {
+                return item.cls == "iprf" && Keychain::is_text(item, "svce", name);
+            });
+            if (preference == store.items.end()) return status::success;
+            const auto certificate = std::find_if(store.items.begin(), store.items.end(), [&](const Item& item) {
+                return item.cls == "cert" && item.attributes.contains("issr") && item.attributes.contains("slnr") &&
+                    item.attributes.at("issr") == preference->attributes.at("issr") && item.attributes.at("slnr") == preference->attributes.at("slnr");
+            });
+            if (certificate == store.items.end()) return status::success;
+            const auto key = Keychain::private_key_for(store.items, *certificate);
+            if (!key) return status::success;
+            if (issuers && self->b.is_array(issuers) && !self->b.cf.array_values(issuers).empty()) {
+                const auto& issuer = certificate->attributes.at("issr").bytes;
+                const auto values = self->b.cf.array_values(issuers);
+                if (std::none_of(values.begin(), values.end(), [&](Address value) { return self->b.is_data(value) && self->b.bytes(value) == issuer; }))
+                    return status::success;
+            }
+            s.x[0] = self->identity_ref(Certificate::parse(certificate->secret), *key);
+            return status::success;
+        }));
     });
 
     // Legacy keychain API (generic passwords in the one keychain).
@@ -1861,7 +1892,7 @@ void install_keychain(Security& sec) {
                     if (item.id > state->after && self->matches_all(item, state->cls, state->attributes) && (!next || item.id < *next)) next = item.id;
                 return status::success;
             });
-            if (status == status::interaction_not_allowed) { s.x[0] = status_value(status); return; }
+            if (status == status::interaction_not_allowed || status == status::not_available) { s.x[0] = status_value(status); return; }
             if (next) {
                 state->after = *next;
                 m.write64(s.x[1], self->item_ref(*next, path));
@@ -1888,11 +1919,15 @@ void install_keychain(Security& sec) {
         const auto record = password_record(password);
         host::crypto::secure_zero(std::as_writable_bytes(std::span(password)));
         if (!record) { s.x[0] = status_value(status::allocate); return; }
-        {
-            std::lock_guard lock(process_mutex);
-            Store store(path);
-            store.password = *record;
-            store.save();
+        if (const auto status = with_keychain([&] {
+                std::lock_guard lock(process_mutex);
+                Store store(path);
+                store.password = *record;
+                store.save();
+                return status::success;
+            })) {
+            s.x[0] = status_value(status);
+            return;
         }
         { std::lock_guard lock(lock_mutex); locked_keychains.erase(path.wstring()); }
         m.write64(s.x[5], self->keychain_object(path));
@@ -1954,11 +1989,15 @@ void install_keychain(Security& sec) {
         if (!path || s.x[1] > 4096) { s.x[0] = status_value(status::param); return; }
         std::optional<Bytes> record;
         bool existed = false;
-        {
-            std::lock_guard lock(process_mutex);
-            Store store(*path);
-            record = store.password;
-            existed = store.existed;
+        if (const auto status = with_keychain([&] {
+                std::lock_guard lock(process_mutex);
+                Store store(*path);
+                record = store.password;
+                existed = store.existed;
+                return status::success;
+            })) {
+            s.x[0] = status_value(status);
+            return;
         }
         if (!existed && *path != keychain_path()) { s.x[0] = status_value(err_no_such_keychain); return; }
         if (record) {

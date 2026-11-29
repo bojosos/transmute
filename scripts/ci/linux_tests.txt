@@ -17,8 +17,6 @@
 #   alchemy_gui_metalkit_view, alchemy_gui_quartzcore_backingstore.
 # - 1 registers a Bonjour service (alchemy_gui_bonjour_fixture; it fails on
 #   the Windows runner too).
-# - 1 fails on a Linux gap still open: alchemy_gui_devices (power messages and
-#   logind inhibitor rights on headless runners).
 alchemy_cli
 alchemy_core_foundation
 alchemy_darwin
@@ -86,6 +84,7 @@ alchemy_gui_coreservices_uttype
 alchemy_gui_coretext_fonts
 alchemy_gui_coretext_unit
 alchemy_gui_cryptotokenkit
+alchemy_gui_devices
 alchemy_gui_diskarbitration
 alchemy_gui_dispatch_api
 alchemy_gui_dispatch_data

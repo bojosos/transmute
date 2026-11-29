@@ -2,6 +2,11 @@
 // CSSM OIDs and unimplemented calls, SecTask, SecAccessControl, the keychain
 // search list, user interaction and keychain callbacks.
 #include "alchemy/gui/tests/framework_case.hpp"
+#include "alchemy/host/crypto.hpp"
+#include "alchemy/host/process.hpp"
+
+#include <filesystem>
+#include <span>
 
 namespace {
 using namespace fill_test;
@@ -29,6 +34,29 @@ const Case security_cssm_and_tasks_case("security_cssm_and_tasks", [](Fixture& f
     require(f.status(sec, "_SecKeychainAddCallback", {keychain_callback, 0xffff, 0}) == -25297, "duplicate keychain callback");
     require(f.status(sec, "_SecKeychainRemoveCallback", {keychain_callback}) == 0 &&
             f.status(sec, "_SecKeychainRemoveCallback", {keychain_callback}) == -25298, "keychain callback removed");
+
+    // Keychain save/load when the host has no per-user secret store (e.g. headless Linux) must return
+    // errSecNotAvailable (-25291) rather than terminating the guest process.
+    const auto temp_path = std::filesystem::temp_directory_path() /
+                           ("alchemy-kc-avail-" + std::to_string(alchemy::host::process::current_pid()) + ".keychain");
+    std::error_code ec;
+    std::filesystem::remove(temp_path, ec);
+    const auto utf8 = temp_path.u8string();
+    const std::string path_text(reinterpret_cast<const char*>(utf8.data()), utf8.size());
+    const auto path_guest = f.text(path_text);
+    const auto pw_guest = f.text("pw");
+    const auto kc_out = f.block(8);
+    const char probe_byte = 'x';
+    const auto probe = alchemy::host::crypto::protect(std::as_bytes(std::span(&probe_byte, 1)), {}, "probe");
+    const bool unavailable = !probe && probe.error() == alchemy::host::Error::unsupported;
+    const auto created = f.status(sec, "_SecKeychainCreate", {path_guest, 2, pw_guest, 0, 0, kc_out});
+    if (unavailable) {
+        require(created == -25291, "SecKeychainCreate returns errSecNotAvailable without a secret store");
+    } else {
+        require(created == 0 && f.engine.read64(kc_out) != 0, "SecKeychainCreate");
+        require(f.status(sec, "_SecKeychainDelete", {f.engine.read64(kc_out)}) == 0, "SecKeychainDelete");
+    }
+    std::filesystem::remove(temp_path, ec);
 });
 
 } // namespace

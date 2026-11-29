@@ -3,8 +3,8 @@
 // Power requests are logind inhibitor locks (org.freedesktop.login1.Manager.Inhibit over the
 // system bus, through libsystemd's sd-bus loaded at run time): the lock is a descriptor, held
 // while the request is. Power-source changes come from the kernel's uevents for the
-// power_supply subsystem. Sleep watching (logind's PrepareForSleep) is not written yet:
-// Error::unsupported.
+// power_supply subsystem. Sleep watching subscribes to logind's PrepareForSleep signal over
+// the system bus.
 #include "alchemy/host/linux/linux.hpp"
 #include "alchemy/host/system.hpp"
 
@@ -19,6 +19,8 @@
 #include <array>
 #include <atomic>
 #include <cerrno>
+#include <limits>
+#include <memory>
 #include <optional>
 #include <thread>
 
@@ -134,8 +136,8 @@ Result<std::string> fonts_directory() { return std::string("/usr/share/fonts"); 
 
 namespace {
 
-// libsystemd's sd-bus, the calls Inhibit needs (sd-bus.h; loaded at run time so the build and a
-// host without systemd need no libsystemd).
+// libsystemd's sd-bus, the calls Inhibit and PrepareForSleep need (sd-bus.h; loaded at run time
+// so the build and a host without systemd need no libsystemd).
 struct SdBus {
     int (*open_system)(void** bus) = nullptr;
     void* (*unref)(void* bus) = nullptr;
@@ -144,6 +146,11 @@ struct SdBus {
     int (*message_read)(void* message, const char* types, ...) = nullptr;
     void* (*message_unref)(void* message) = nullptr;
     void (*error_free)(void* error) = nullptr;
+    int (*match_signal)(void* bus, void** slot, const char* sender, const char* path, const char* interface, const char* member,
+                        int (*callback)(void* message, void* userdata, void* error), void* userdata) = nullptr;
+    int (*process)(void* bus, void** reply) = nullptr;
+    int (*wait)(void* bus, std::uint64_t timeout_usec) = nullptr;
+    void* (*slot_unref)(void* slot) = nullptr;
 };
 const SdBus* sd_bus() noexcept {
     static const auto table = []() -> std::optional<SdBus> {
@@ -156,6 +163,10 @@ const SdBus* sd_bus() noexcept {
         value.message_read = reinterpret_cast<decltype(value.message_read)>(dlsym(library, "sd_bus_message_read"));
         value.message_unref = reinterpret_cast<void* (*)(void*)>(dlsym(library, "sd_bus_message_unref"));
         value.error_free = reinterpret_cast<void (*)(void*)>(dlsym(library, "sd_bus_error_free"));
+        value.match_signal = reinterpret_cast<decltype(value.match_signal)>(dlsym(library, "sd_bus_match_signal"));
+        value.process = reinterpret_cast<decltype(value.process)>(dlsym(library, "sd_bus_process"));
+        value.wait = reinterpret_cast<decltype(value.wait)>(dlsym(library, "sd_bus_wait"));
+        value.slot_unref = reinterpret_cast<decltype(value.slot_unref)>(dlsym(library, "sd_bus_slot_unref"));
         if (!value.open_system || !value.unref || !value.call_method || !value.message_read || !value.message_unref || !value.error_free)
             return std::nullopt;
         return value;   // the library stays loaded
@@ -235,7 +246,51 @@ Result<PowerStatus> power_status() {
     return status;
 }
 
-Status watch_sleep(std::function<void(bool)>) { return Error::unsupported; }
+Status watch_sleep(std::function<void(bool)> changed) {
+    // One registration per process, as on the other hosts.
+    static std::atomic<bool> watching{false};
+    if (!changed) return Error::invalid_argument;
+    const auto* bus_api = sd_bus();
+    if (!bus_api || !bus_api->match_signal || !bus_api->process || !bus_api->wait || !bus_api->slot_unref) return Error::unsupported;
+    if (watching.exchange(true)) return Error::already;
+    void* bus = nullptr;
+    if (bus_api->open_system(&bus) < 0 || !bus) {
+        watching = false;
+        return Error::unsupported;
+    }
+    auto handler = std::make_unique<std::function<void(bool)>>(std::move(changed));
+    void* slot = nullptr;
+    const auto on_signal = [](void* message, void* userdata, void*) -> int {
+        const auto* api = sd_bus();
+        int sleeping = 0;
+        if (api && api->message_read(message, "b", &sleeping) >= 0)
+            (*static_cast<std::function<void(bool)>*>(userdata))(sleeping != 0);
+        return 0;
+    };
+    const int matched = bus_api->match_signal(bus, &slot, "org.freedesktop.login1", "/org/freedesktop/login1",
+                                              "org.freedesktop.login1.Manager", "PrepareForSleep", on_signal, handler.get());
+    if (matched < 0) {
+        bus_api->unref(bus);
+        watching = false;
+        return matched == -EACCES || matched == -EPERM ? Error::access_denied : Error::unsupported;
+    }
+    // The registration lasts for the process: the thread, slot and bus stay open until the bus closes.
+    std::thread([bus_api, bus, slot, handler = std::move(handler)] {
+        for (;;) {
+            const int processed = bus_api->process(bus, nullptr);
+            if (processed > 0) continue;
+            if (processed < 0) {
+                if (processed == -EINTR) continue;
+                break;
+            }
+            const int waited = bus_api->wait(bus, std::numeric_limits<std::uint64_t>::max());
+            if (waited < 0 && waited != -EINTR) break;
+        }
+        if (slot) bus_api->slot_unref(slot);
+        bus_api->unref(bus);
+    }).detach();
+    return {};
+}
 Status watch_power_source(std::function<void()> changed) {
     // One registration per process, as on the other hosts.
     static std::atomic<bool> watching{false};

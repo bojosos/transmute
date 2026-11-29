@@ -588,7 +588,7 @@ void IoKit::install_power() {
         const auto port = call(iokit, "_IONotificationPortCreate", {0});
         const auto root = receive_right();
         if (!port || !root) { release(port); s.x[0] = 0; return; }
-        const bool host = register_host_power();
+        static_cast<void>(register_host_power());   // without it, only the test hook delivers messages
         std::uint32_t notifier{};
         bool start = false;
         {
@@ -596,7 +596,7 @@ void IoKit::install_power() {
             notifier = next_notifier++;
             power_clients[notifier] = {port, s.x[2], s.x[0], root};
             power_roots.insert(root);
-            if (host && !power_watcher) power_watcher = start = true;
+            if (!power_watcher) power_watcher = start = true;
         }
         if (start) {
             power_seen = host_power_events().generation.load();

@@ -5,7 +5,9 @@
 // Wi-Fi, location and LocalAuthentication report "none"/"unsupported".
 #include "alchemy/gui/tests/fill_fixture.hpp"
 #include "alchemy/engine_adapter.hpp"
+#include "alchemy/host/process.hpp"
 
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <mutex>
@@ -13,6 +15,19 @@
 
 namespace {
 using namespace fill_test;
+
+// Headless Linux runners lack polkit session rights for logind's Inhibit
+// (ALCHEMY_HOST_TEST_SKIP_AREAS=power, matching host_tests.cpp).
+bool skip_power_requests() {
+    const auto skipped = alchemy::host::process::environment("ALCHEMY_HOST_TEST_SKIP_AREAS").value_or(std::string());
+    std::size_t start = 0;
+    while (start <= skipped.size()) {
+        const auto end = std::min(skipped.find(',', start), skipped.size());
+        if (std::string_view(skipped).substr(start, end - start) == "power") return true;
+        start = end + 1;
+    }
+    return false;
+}
 
 #define FRAMEWORK(name) "/System/Library/Frameworks/" name ".framework/Versions/A/" name
 constexpr std::string_view iokit = FRAMEWORK("IOKit"), ff = FRAMEWORK("ForceFeedback"), da = FRAMEWORK("DiskArbitration"),
@@ -91,16 +106,20 @@ void notifications(Fixture& f) {
 
 void power(Fixture& f) {
     const auto assertion = f.block(4);
-    require(f.status(iokit, "_IOPMAssertionCreateWithName", {f.cf.string("PreventUserIdleSystemSleep"), 255, f.cf.string("alchemy test"), assertion}) == 0,
-            "system sleep assertion");
-    require(f.status(iokit, "_IOPMAssertionRelease", {f.engine.read32(assertion)}) == 0, "release");
-    require(f.status(iokit, "_IOPMAssertionRelease", {f.engine.read32(assertion)}) == static_cast<std::int32_t>(0xe00002c2U), "double release");
+    if (!skip_power_requests()) {
+        require(f.status(iokit, "_IOPMAssertionCreateWithName", {f.cf.string("PreventUserIdleSystemSleep"), 255, f.cf.string("alchemy test"), assertion}) == 0,
+                "system sleep assertion");
+        require(f.status(iokit, "_IOPMAssertionRelease", {f.engine.read32(assertion)}) == 0, "release");
+        require(f.status(iokit, "_IOPMAssertionRelease", {f.engine.read32(assertion)}) == static_cast<std::int32_t>(0xe00002c2U), "double release");
+    }
     require(f.status(iokit, "_IOPMAssertionCreateWithName", {f.cf.string("UnknownAssertionType"), 255, f.cf.string("x"), assertion}) ==
             static_cast<std::int32_t>(0xe00002c7U), "unknown assertion type");
-    for (const Address user : {0, 1}) {
-        require(f.status(iokit, "_IOPMAssertionDeclareUserActivity", {f.cf.string("alchemy user"), user, assertion}) == 0,
-                "IOPMAssertionDeclareUserActivity");
-        require(f.status(iokit, "_IOPMAssertionRelease", {f.engine.read32(assertion)}) == 0, "release the user activity assertion");
+    if (!skip_power_requests()) {
+        for (const Address user : {0, 1}) {
+            require(f.status(iokit, "_IOPMAssertionDeclareUserActivity", {f.cf.string("alchemy user"), user, assertion}) == 0,
+                    "IOPMAssertionDeclareUserActivity");
+            require(f.status(iokit, "_IOPMAssertionRelease", {f.engine.read32(assertion)}) == 0, "release the user activity assertion");
+        }
     }
     require(f.status(iokit, "_IOPMAssertionDeclareUserActivity", {f.cf.string("alchemy user"), 2, assertion}) ==
             static_cast<std::int32_t>(0xe00002c2U), "an unknown user type");
@@ -296,24 +315,26 @@ void hid_manager(Fixture& f) {
 
 // Assertions from a properties dictionary, their properties, status and counts.
 void power_properties(Fixture& f) {
-    const std::vector<std::pair<Address, Address>> fields{{f.cf.string("AssertType"), f.cf.string("PreventUserIdleSystemSleep")},
-                                                          {f.cf.string("AssertName"), f.cf.string("alchemy properties")}};
-    const auto properties = f.cf.dictionary(fields);
-    const auto assertion = f.block(4);
-    require(f.status(iokit, "_IOPMAssertionCreateWithProperties", {properties, assertion}) == 0, "IOPMAssertionCreateWithProperties");
-    const auto id = f.engine.read32(assertion);
-    const auto copied = f.call(iokit, "_IOPMAssertionCopyProperties", {id});
-    require(f.cf.utf8(f.cf.dictionary_value(copied, f.cf.string("AssertName"))) == "alchemy properties", "IOPMAssertionCopyProperties");
-    const auto status_out = f.block(8);
-    require(f.status(iokit, "_IOPMCopyAssertionsStatus", {status_out}) == 0, "IOPMCopyAssertionsStatus");
-    const auto level = f.cf.dictionary_value(f.engine.read64(status_out), f.cf.string("PreventUserIdleSystemSleep"));
-    require(level && f.cf.equal(level, f.cf.integer(1)), "the type is held");
-    require(f.status(iokit, "_IOPMAssertionSetProperty", {id, f.cf.string("AssertLevel"), f.cf.integer(0)}) == 0, "level off");
-    require(f.status(iokit, "_IOPMCopyAssertionsStatus", {status_out}) == 0 &&
-            f.cf.equal(f.cf.dictionary_value(f.engine.read64(status_out), f.cf.string("PreventUserIdleSystemSleep")), f.cf.integer(0)), "no longer held");
-    require(f.status(iokit, "_IOPMAssertionRetain", {id}) == 0 && f.status(iokit, "_IOPMAssertionRelease", {id}) == 0 &&
-            f.call(iokit, "_IOPMAssertionCopyProperties", {id}) != 0, "a retained assertion survives one release");
-    require(f.status(iokit, "_IOPMAssertionRelease", {id}) == 0 && f.call(iokit, "_IOPMAssertionCopyProperties", {id}) == 0, "the last release ends it");
+    if (!skip_power_requests()) {
+        const std::vector<std::pair<Address, Address>> fields{{f.cf.string("AssertType"), f.cf.string("PreventUserIdleSystemSleep")},
+                                                              {f.cf.string("AssertName"), f.cf.string("alchemy properties")}};
+        const auto properties = f.cf.dictionary(fields);
+        const auto assertion = f.block(4);
+        require(f.status(iokit, "_IOPMAssertionCreateWithProperties", {properties, assertion}) == 0, "IOPMAssertionCreateWithProperties");
+        const auto id = f.engine.read32(assertion);
+        const auto copied = f.call(iokit, "_IOPMAssertionCopyProperties", {id});
+        require(f.cf.utf8(f.cf.dictionary_value(copied, f.cf.string("AssertName"))) == "alchemy properties", "IOPMAssertionCopyProperties");
+        const auto status_out = f.block(8);
+        require(f.status(iokit, "_IOPMCopyAssertionsStatus", {status_out}) == 0, "IOPMCopyAssertionsStatus");
+        const auto level = f.cf.dictionary_value(f.engine.read64(status_out), f.cf.string("PreventUserIdleSystemSleep"));
+        require(level && f.cf.equal(level, f.cf.integer(1)), "the type is held");
+        require(f.status(iokit, "_IOPMAssertionSetProperty", {id, f.cf.string("AssertLevel"), f.cf.integer(0)}) == 0, "level off");
+        require(f.status(iokit, "_IOPMCopyAssertionsStatus", {status_out}) == 0 &&
+                f.cf.equal(f.cf.dictionary_value(f.engine.read64(status_out), f.cf.string("PreventUserIdleSystemSleep")), f.cf.integer(0)), "no longer held");
+        require(f.status(iokit, "_IOPMAssertionRetain", {id}) == 0 && f.status(iokit, "_IOPMAssertionRelease", {id}) == 0 &&
+                f.call(iokit, "_IOPMAssertionCopyProperties", {id}) != 0, "a retained assertion survives one release");
+        require(f.status(iokit, "_IOPMAssertionRelease", {id}) == 0 && f.call(iokit, "_IOPMAssertionCopyProperties", {id}) == 0, "the last release ends it");
+    }
     const auto type = f.cf.utf8(f.call(iokit, "_IOPSGetProvidingPowerSourceType", {0}));
     require(type == "AC Power" || type == "Battery Power", "IOPSGetProvidingPowerSourceType");
 }
