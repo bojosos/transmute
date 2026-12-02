@@ -15,6 +15,12 @@
 #include "alchemy/host/time.hpp"
 #include "alchemy/host/ui.hpp"
 
+#if defined(ALCHEMY_HOST_LINUX)
+#include <xcb/xcb.h>
+#include <cstdlib>
+#include <cstring>
+#endif
+
 #include <algorithm>
 #include <atomic>
 #include <chrono>
@@ -566,6 +572,10 @@ void speech_area() {
     require(static_cast<bool>(voices) || voices.error() == host::Error::unsupported, "speech voices list (or no speech on this host)");
 }
 
+#if defined(ALCHEMY_HOST_LINUX)
+void linux_desktop_gui_features();
+#endif
+
 void real_backend() {
     const auto monitors = host::ui::monitors();
     require(static_cast<bool>(monitors), "monitors list");
@@ -642,7 +652,332 @@ void real_backend() {
     sleeper.join();
     require(stack && !stack->empty() && stack->size() <= 24 && !stack->front().module.empty(), "a sleeping thread's host stack");
     require(host::ui::sample_thread_stack(sleeper_id, 24).error() != host::Error::none, "an exited thread cannot be sampled");
+#if defined(ALCHEMY_HOST_LINUX)
+    linux_desktop_gui_features();
+#endif
 }
+
+#if defined(ALCHEMY_HOST_LINUX)
+struct ScopedEnv {
+    std::string name;
+    bool had_value{};
+    std::string old_value;
+    explicit ScopedEnv(const char* key) : name(key) {
+        if (const char* current = std::getenv(key)) {
+            had_value = true;
+            old_value = current;
+        }
+    }
+    void set(const char* value) const { ::setenv(name.c_str(), value, 1); }
+    void unset() const { ::unsetenv(name.c_str()); }
+    ~ScopedEnv() {
+        if (had_value) ::setenv(name.c_str(), old_value.c_str(), 1);
+        else ::unsetenv(name.c_str());
+    }
+    ScopedEnv(const ScopedEnv&) = delete;
+    ScopedEnv& operator=(const ScopedEnv&) = delete;
+};
+
+xcb_atom_t intern_atom_sync(xcb_connection_t* conn, const char* name) {
+    auto* reply = xcb_intern_atom_reply(conn, xcb_intern_atom(conn, 0, static_cast<std::uint16_t>(std::strlen(name)), name), nullptr);
+    if (!reply) return XCB_NONE;
+    const xcb_atom_t value = reply->atom;
+    std::free(reply);
+    return value;
+}
+
+void linux_desktop_gui_features() {
+    namespace gui = alchemy::gui;
+
+    // Cloaked mode must refuse modal alerts and file panels immediately without blocking.
+    {
+        ScopedEnv cloak("ALCHEMY_GUI_CLOAK");
+        cloak.set("1");
+        host::ui::AlertDialog alert;
+        alert.instruction = "Cloaked alert check";
+        alert.buttons = {"OK"};
+        require(host::ui::show_alert(alert).error() == host::Error::unsupported, "cloaked show_alert returns unsupported");
+        require(host::ui::run_file_dialog({}).error() == host::Error::unsupported, "cloaked run_file_dialog returns unsupported");
+    }
+
+    // Default-scale window server checks: XDND v5, cursor confinement, relative mouse, IME.
+    {
+        ScopedEnv gdk_scale("GDK_SCALE");
+        ScopedEnv qt_scale("QT_SCALE_FACTOR");
+        gdk_scale.unset();
+        qt_scale.unset();
+
+        auto server = host::ui::create_window_server();
+        require(server != nullptr, "Linux window server constructs");
+        if (!server->interactive()) return;
+
+        const auto screens = server->screens();
+        require(!screens.empty(), "at least one screen");
+        const double scale = screens[0].backing_scale;
+        require(scale >= 1.0, "backing scale is at least 1.0");
+        require(std::abs(screens[0].frame.size.width * scale - static_cast<double>(screens[0].pixel_width)) < 1.5 &&
+                    std::abs(screens[0].frame.size.height * scale - static_cast<double>(screens[0].pixel_height)) < 1.5,
+                "screen frame points match pixel dimensions divided by backing scale");
+
+        struct RecordingSink final : gui::WindowEventSink {
+            bool drag_entered{};
+            bool dropped{};
+            std::vector<std::string> dropped_paths;
+            double delta_x{};
+            double delta_y{};
+            int motion_events{};
+            void handle_event(const gui::Event& event) override {
+                if (event.kind == gui::EventKind::notification) {
+                    if (event.notification == gui::Notification::drag_entered) drag_entered = true;
+                    else if (event.notification == gui::Notification::files_dropped) {
+                        dropped = true;
+                        dropped_paths = event.paths;
+                    }
+                } else if (event.kind == gui::EventKind::input && event.type == gui::event_type::mouse_moved) {
+                    delta_x += event.delta_x;
+                    delta_y += event.delta_y;
+                    ++motion_events;
+                }
+            }
+            std::uint64_t drag_operation(gui::WindowId) override { return gui::drag_operation::copy; }
+        };
+
+        auto sink = std::make_shared<RecordingSink>();
+        gui::WindowDesc desc;
+        desc.content_rect = {{40, 40}, {240, 160}};
+        desc.title = "Alchemy Linux Host Test";
+        desc.visible = true;
+        desc.accepts_mouse_moved = true;
+        const gui::WindowId win = server->create_window(desc, sink);
+        const auto native = reinterpret_cast<std::uintptr_t>(server->native_handle(win));
+        require(native != 0, "X11 window handle is non-zero");
+        require(server->backing_scale(win) == scale, "window backing_scale matches screen");
+        const auto px_size = server->content_pixel_size(win);
+        const auto client_px = host::ui::window_client_size(native);
+        require(client_px && std::abs(px_size.width - static_cast<double>(client_px->width)) < 1.0 &&
+                    std::abs(px_size.height - static_cast<double>(client_px->height)) < 1.0,
+                "content_pixel_size matches X11 client geometry");
+
+        for (int i = 0; i < 10; ++i) {
+            server->dispatch_messages();
+            std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        }
+
+        // XDND v5: XdndAware property must advertise version 5 on created top-level windows.
+        {
+            xcb_connection_t* probe = xcb_connect(nullptr, nullptr);
+            require(probe && !xcb_connection_has_error(probe), "probe XCB connection opens");
+            const xcb_atom_t aware = intern_atom_sync(probe, "XdndAware");
+            require(aware != XCB_NONE, "XdndAware atom exists");
+            auto* reply = xcb_get_property_reply(
+                probe, xcb_get_property(probe, 0, static_cast<xcb_window_t>(native), aware, XCB_ATOM_ATOM, 0, 1), nullptr);
+            require(reply != nullptr && reply->type == XCB_ATOM_ATOM && reply->format == 32 &&
+                        xcb_get_property_value_length(reply) == 4,
+                    "XdndAware property is set on the window");
+            const auto version = *static_cast<const std::uint32_t*>(xcb_get_property_value(reply));
+            std::free(reply);
+            xcb_disconnect(probe);
+            require(version == 5u, "XdndAware advertises protocol version 5");
+        }
+
+        // XDND v5 full Enter -> Position -> Selection -> Status -> Drop -> Finished round-trip.
+        server->set_accepts_file_drops(win, true);
+        {
+            std::atomic<bool> status_accepted{false};
+            std::atomic<bool> finished_accepted{false};
+            std::atomic<bool> sender_done{false};
+            const auto target_xid = static_cast<xcb_window_t>(native);
+            std::thread sender([&, target_xid] {
+                int preferred = 0;
+                xcb_connection_t* conn = xcb_connect(nullptr, &preferred);
+                if (!conn || xcb_connection_has_error(conn)) {
+                    if (conn) xcb_disconnect(conn);
+                    sender_done = true;
+                    return;
+                }
+                auto it = xcb_setup_roots_iterator(xcb_get_setup(conn));
+                for (int i = 0; i < preferred && it.rem; ++i) xcb_screen_next(&it);
+                xcb_screen_t* scr = it.data;
+                const xcb_window_t src_win = xcb_generate_id(conn);
+                const std::uint32_t mask = XCB_EVENT_MASK_PROPERTY_CHANGE;
+                xcb_create_window(conn, XCB_COPY_FROM_PARENT, src_win, scr->root, -10, -10, 1, 1, 0,
+                                  XCB_WINDOW_CLASS_INPUT_ONLY, XCB_COPY_FROM_PARENT, XCB_CW_EVENT_MASK, &mask);
+                const xcb_atom_t xdnd_sel = intern_atom_sync(conn, "XdndSelection");
+                const xcb_atom_t xdnd_enter = intern_atom_sync(conn, "XdndEnter");
+                const xcb_atom_t xdnd_pos = intern_atom_sync(conn, "XdndPosition");
+                const xcb_atom_t xdnd_status = intern_atom_sync(conn, "XdndStatus");
+                const xcb_atom_t xdnd_drop = intern_atom_sync(conn, "XdndDrop");
+                const xcb_atom_t xdnd_fin = intern_atom_sync(conn, "XdndFinished");
+                const xcb_atom_t xdnd_copy = intern_atom_sync(conn, "XdndActionCopy");
+                const xcb_atom_t uri_list = intern_atom_sync(conn, "text/uri-list");
+                xcb_set_selection_owner(conn, src_win, xdnd_sel, XCB_CURRENT_TIME);
+
+                xcb_client_message_event_t enter{};
+                enter.response_type = XCB_CLIENT_MESSAGE;
+                enter.format = 32;
+                enter.window = target_xid;
+                enter.type = xdnd_enter;
+                enter.data.data32[0] = src_win;
+                enter.data.data32[1] = 5u << 24;
+                enter.data.data32[2] = uri_list;
+                xcb_send_event(conn, 0, target_xid, XCB_EVENT_MASK_NO_EVENT, reinterpret_cast<const char*>(&enter));
+
+                xcb_client_message_event_t pos{};
+                pos.response_type = XCB_CLIENT_MESSAGE;
+                pos.format = 32;
+                pos.window = target_xid;
+                pos.type = xdnd_pos;
+                pos.data.data32[0] = src_win;
+                pos.data.data32[2] = (100u << 16) | 100u;
+                pos.data.data32[3] = XCB_CURRENT_TIME;
+                pos.data.data32[4] = xdnd_copy;
+                xcb_send_event(conn, 0, target_xid, XCB_EVENT_MASK_NO_EVENT, reinterpret_cast<const char*>(&pos));
+                xcb_flush(conn);
+
+                bool drop_sent = false;
+                const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(1500);
+                while (std::chrono::steady_clock::now() < deadline && !finished_accepted) {
+                    while (auto* ev = xcb_poll_for_event(conn)) {
+                        const auto kind = ev->response_type & 0x7f;
+                        if (kind == XCB_SELECTION_REQUEST) {
+                            const auto& req = *reinterpret_cast<xcb_selection_request_event_t*>(ev);
+                            xcb_selection_notify_event_t notify{};
+                            notify.response_type = XCB_SELECTION_NOTIFY;
+                            notify.time = req.time;
+                            notify.requestor = req.requestor;
+                            notify.selection = req.selection;
+                            notify.target = req.target;
+                            notify.property = XCB_NONE;
+                            if (req.selection == xdnd_sel && req.target == uri_list) {
+                                static constexpr char payload[] = "file:///tmp/alchemy%20drop.txt\r\n";
+                                const xcb_atom_t prop = req.property != XCB_NONE ? req.property : req.target;
+                                xcb_change_property(conn, XCB_PROP_MODE_REPLACE, req.requestor, prop, uri_list, 8,
+                                                    sizeof(payload) - 1, payload);
+                                notify.property = prop;
+                            }
+                            xcb_send_event(conn, 0, req.requestor, XCB_EVENT_MASK_NO_EVENT, reinterpret_cast<const char*>(&notify));
+                            xcb_flush(conn);
+                        } else if (kind == XCB_CLIENT_MESSAGE) {
+                            const auto& msg = *reinterpret_cast<xcb_client_message_event_t*>(ev);
+                            if (msg.type == xdnd_status && !drop_sent) {
+                                status_accepted = ((msg.data.data32[1] & 1u) != 0) && (msg.data.data32[4] == xdnd_copy);
+                                xcb_client_message_event_t drop{};
+                                drop.response_type = XCB_CLIENT_MESSAGE;
+                                drop.format = 32;
+                                drop.window = target_xid;
+                                drop.type = xdnd_drop;
+                                drop.data.data32[0] = src_win;
+                                drop.data.data32[2] = XCB_CURRENT_TIME;
+                                xcb_send_event(conn, 0, target_xid, XCB_EVENT_MASK_NO_EVENT, reinterpret_cast<const char*>(&drop));
+                                xcb_flush(conn);
+                                drop_sent = true;
+                            } else if (msg.type == xdnd_fin) {
+                                finished_accepted = (msg.data.data32[1] & 1u) != 0;
+                            }
+                        }
+                        std::free(ev);
+                    }
+                    std::this_thread::sleep_for(std::chrono::milliseconds(5));
+                }
+                xcb_destroy_window(conn, src_win);
+                xcb_flush(conn);
+                xcb_disconnect(conn);
+                sender_done = true;
+            });
+
+            const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(1500);
+            while (std::chrono::steady_clock::now() < deadline && (!sink->dropped || !sender_done)) {
+                server->dispatch_messages();
+                std::this_thread::sleep_for(std::chrono::milliseconds(5));
+            }
+            sender.join();
+            require(sink->drag_entered && sink->dropped, "XDND drag_entered and files_dropped delivered");
+            require(sink->dropped_paths.size() == 1 && sink->dropped_paths[0] == "/tmp/alchemy drop.txt",
+                    "XDND percent-decoded file:// URI path");
+            require(status_accepted && finished_accepted, "XDND replied with XdndStatus and XdndFinished");
+        }
+
+        // Cursor confinement and relative mouse mode round-trip on Xvfb.
+        server->show(win, gui::ShowCommand::make_key_and_order_front);
+        for (int i = 0; i < 10; ++i) {
+            server->dispatch_messages();
+            std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        }
+        server->confine_cursor(win, gui::Rect{{0, 0}, {240, 160}});
+        server->dispatch_messages();
+        server->confine_cursor(win, std::nullopt);
+        server->dispatch_messages();
+
+        server->associate_mouse_and_cursor(false);
+        for (int i = 0; i < 8; ++i) {
+            server->dispatch_messages();
+            std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        }
+        sink->motion_events = 0;
+        sink->delta_x = 0.0;
+        sink->delta_y = 0.0;
+        {
+            xcb_connection_t* mover = xcb_connect(nullptr, nullptr);
+            if (mover && !xcb_connection_has_error(mover)) {
+                xcb_warp_pointer(mover, XCB_NONE, XCB_NONE, 0, 0, 0, 0, 16, 12);
+                xcb_flush(mover);
+            }
+            if (mover) xcb_disconnect(mover);
+        }
+        const auto rel_deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(200);
+        while (std::chrono::steady_clock::now() < rel_deadline && sink->motion_events == 0) {
+            server->dispatch_messages();
+            std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        }
+        if (sink->motion_events > 0)
+            require(std::abs(sink->delta_x) > 0.0 || std::abs(sink->delta_y) > 0.0, "relative mouse reports non-zero motion delta");
+        server->associate_mouse_and_cursor(true);
+        server->dispatch_messages();
+
+        // IME text input enable/disable and discard_marked_text.
+        server->set_text_input_enabled(win, true);
+        server->discard_marked_text(win);
+        server->set_text_input_enabled(win, false);
+        server->set_text_input_enabled(win, true);
+
+        server->destroy_window(win);
+        server->shutdown();
+    }
+
+    // HiDPI backing scale override (GDK_SCALE=2) scales points <-> X11 physical pixels consistently.
+    {
+        ScopedEnv gdk_scale("GDK_SCALE");
+        ScopedEnv qt_scale("QT_SCALE_FACTOR");
+        gdk_scale.set("2");
+        qt_scale.unset();
+
+        auto hidpi = host::ui::create_window_server();
+        require(hidpi != nullptr, "HiDPI window server constructs");
+        if (!hidpi->interactive()) return;
+        const auto screens = hidpi->screens();
+        require(!screens.empty() && screens[0].backing_scale == 2.0, "GDK_SCALE=2 sets screen backing_scale to 2.0");
+        require(std::abs(screens[0].frame.size.width * 2.0 - static_cast<double>(screens[0].pixel_width)) < 1.5 &&
+                    std::abs(screens[0].frame.size.height * 2.0 - static_cast<double>(screens[0].pixel_height)) < 1.5,
+                "HiDPI screen frame is half the physical pixel dimensions");
+
+        gui::WindowDesc desc;
+        desc.content_rect = {{10, 20}, {100, 60}};
+        desc.title = "HiDPI Test";
+        desc.visible = false;
+        const gui::WindowId win = hidpi->create_window(desc, nullptr);
+        require(hidpi->backing_scale(win) == 2.0, "HiDPI window backing_scale is 2.0");
+        const auto px = hidpi->content_pixel_size(win);
+        require(px.width == 200.0 && px.height == 120.0, "HiDPI content_pixel_size is 2x content points");
+        const auto client = host::ui::window_client_size(reinterpret_cast<std::uintptr_t>(hidpi->native_handle(win)));
+        require(client && client->width == 200 && client->height == 120, "HiDPI X11 window client size is 200x120 pixels");
+        hidpi->set_content_rect(win, {{15, 25}, {150, 80}});
+        const auto resized_px = hidpi->content_pixel_size(win);
+        require(resized_px.width == 300.0 && resized_px.height == 160.0, "HiDPI set_content_rect scales pixel size");
+        hidpi->destroy_window(win);
+        hidpi->shutdown();
+    }
+}
+#endif
 
 } // namespace
 
