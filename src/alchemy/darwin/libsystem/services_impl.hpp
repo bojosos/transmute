@@ -241,6 +241,7 @@ inline std::uint32_t host_error(int error) {
     case ENOSPC: return enospc;
     case ERANGE: return erange;
     case ENOTEMPTY: return enotempty;
+    case ENAMETOOLONG: return 63;
     case EPIPE: return 32;
     default: return eio;
     }
@@ -2394,8 +2395,9 @@ public:
         }
         if (flags & 0x100000) {
             if (flags & (3 | 8 | 0x200 | 0x400 | 0x800)) throw ServiceError{einval};
-            std::error_code error;
-            if (!std::filesystem::is_directory(name, error)) throw ServiceError{error ? host_error(error) : enotdir};
+            const auto info = host::files::metadata(path_text(name), true);
+            if (!info) throw ServiceError{file_failure(info.error())};
+            if (!info->directory) throw ServiceError{enotdir};
             auto record = std::make_shared<File>();
             record->native = {}; record->directory = true; record->path = name;
             record->flags = flags; record->cloexec = (flags & 0x1000000) != 0;
@@ -2404,8 +2406,8 @@ public:
         // A directory opened read-only (O_RDONLY, O_EVTONLY) without
         // O_DIRECTORY is a directory descriptor too, as on Darwin.
         if ((flags & 3) == 0 && !(flags & (0x200 | 0x400))) {
-            std::error_code error;
-            if (std::filesystem::is_directory(name, error)) {
+            const auto info = host::files::metadata(path_text(name), true);
+            if (info && info->directory) {
                 auto record = std::make_shared<File>();
                 record->native = {}; record->directory = true; record->path = name;
                 record->flags = flags; record->cloexec = (flags & 0x1000000) != 0;

@@ -24,6 +24,7 @@ import shutil
 import struct
 import subprocess
 import sys
+import threading
 import time
 
 HERE = pathlib.Path(__file__).resolve().parent
@@ -32,22 +33,37 @@ MIN_CLANG = 17  # ld64.lld with chained fixups and arm64 ad-hoc signing, tested 
 
 
 def llvm_hints():
-    """Directories that may hold clang.exe and ld64.lld.exe, in order: $CONFORMANCE_LLVM, Visual
-    Studio's LLVM (any VS version and edition), the standalone LLVM install (GitHub's Windows images
-    ship one), then PATH."""
+    """Directories that may hold clang and ld64.lld, in order: $CONFORMANCE_LLVM, Visual Studio's
+    LLVM and the standalone LLVM install on Windows or versioned /usr/lib/llvm-*/bin installs
+    (newest first) on POSIX, then PATH."""
     if os.environ.get("CONFORMANCE_LLVM"):
         yield pathlib.Path(os.environ["CONFORMANCE_LLVM"])
-    for edition in sorted(pathlib.Path(r"C:\Program Files\Microsoft Visual Studio").glob("*/*"), reverse=True):
-        yield edition / "VC" / "Tools" / "Llvm" / "x64" / "bin"
-        yield edition / "VC" / "Tools" / "Llvm" / "bin"
-    yield pathlib.Path(r"C:\Program Files\LLVM\bin")
+    if os.name == "nt":
+        for edition in sorted(pathlib.Path(r"C:\Program Files\Microsoft Visual Studio").glob("*/*"), reverse=True):
+            yield edition / "VC" / "Tools" / "Llvm" / "x64" / "bin"
+            yield edition / "VC" / "Tools" / "Llvm" / "bin"
+        yield pathlib.Path(r"C:\Program Files\LLVM\bin")
+    else:
+        llvm_dirs = []
+        for p in pathlib.Path("/usr/lib").glob("llvm-*"):
+            m = re.fullmatch(r"llvm-(\d+)", p.name)
+            if m:
+                llvm_dirs.append((int(m.group(1)), p / "bin"))
+        for _, bin_dir in sorted(llvm_dirs, reverse=True):
+            yield bin_dir
     on_path = shutil.which("clang")
     if on_path:
-        yield pathlib.Path(on_path).parent
+        p = pathlib.Path(on_path)
+        yield p.parent
+        resolved = p.resolve().parent
+        if resolved != p.parent:
+            yield resolved
 
 
 def find_llvm():
     """The first LLVM with clang and ld64.lld, after checking its version. None if there is none."""
+    too_old = None
+    explicit = pathlib.Path(os.environ["CONFORMANCE_LLVM"]) if os.environ.get("CONFORMANCE_LLVM") else None
     for d in llvm_hints():
         clang = d / ("clang.exe" if os.name == "nt" else "clang")
         lld = d / ("ld64.lld.exe" if os.name == "nt" else "ld64.lld")
@@ -56,9 +72,15 @@ def find_llvm():
         out = subprocess.run([str(clang), "--version"], capture_output=True, text=True).stdout
         m = re.search(r"clang version (\d+)\.(\d+)\.(\d+)", out)
         if not m or int(m.group(1)) < MIN_CLANG:
-            raise SystemExit(f"{clang}: clang {m.group(0) if m else '(unknown version)'} is older than {MIN_CLANG}")
+            msg = f"{clang}: clang {m.group(0) if m else '(unknown version)'} is older than {MIN_CLANG}"
+            if explicit and d == explicit:
+                raise SystemExit(msg)
+            too_old = too_old or msg
+            continue
         print(f"conformance: using {clang} (clang {'.'.join(m.groups())})", file=sys.stderr)
         return d
+    if too_old:
+        raise SystemExit(too_old)
     return None
 GUEST_ENV = {
     # Every guest run is cloaked and loopback-only (never a visible window, never the network).
@@ -100,15 +122,21 @@ class Context:
         self.llvm = find_llvm() if args.command in ("build", "repro") else None
         if not self.llvm and args.command in ("build", "repro"):
             raise SystemExit("no LLVM with clang and ld64.lld found (set CONFORMANCE_LLVM to its bin directory)")
-        self.clang = self.llvm / "clang.exe" if self.llvm else None
-        self.clangxx = self.llvm / "clang++.exe" if self.llvm else None
+        exe = ".exe" if os.name == "nt" else ""
+        self.clang = self.llvm / f"clang{exe}" if self.llvm else None
+        self.clangxx = self.llvm / f"clang++{exe}" if self.llvm else None
         # --native runs the programs directly: only on real macOS, for ground truth.
         self.native = args.native
-        self.alchemy = pathlib.Path(args.alchemy) if args.alchemy else REPO / "build-ninja" / "Release" / "alchemy-fx.exe"
+        default_alchemy = (REPO / "build-ninja" / "Release" / "alchemy-fx.exe" if os.name == "nt"
+                           else REPO / "build-linux" / "alchemy-fx")
+        self.alchemy = pathlib.Path(args.alchemy) if args.alchemy else default_alchemy
         self.llvm_source = pathlib.Path(args.llvm_source)
-        self.runtime_dirs = [pathlib.Path(p) for p in (args.runtime_dir or [r"C:\dev\transmute\artifacts\alchemy-llvm-arm64"])]
+        self.runtime_dirs = [pathlib.Path(p) for p in (args.runtime_dir or [REPO / "artifacts" / "alchemy-llvm-arm64"])]
         self.jobs = args.jobs
         self.gate = []  # (suite, rows, seconds) per suite the gate ran
+        self._lock = threading.Lock()
+        self._libcxx_config_ready = False
+        self._guest_root_ready = False
 
     def source(self, name):
         path = self.sources / self.manifest[name]["dir"] / "src"
@@ -124,9 +152,12 @@ class Context:
             # The guest libc++ (scripts/build_alchemy_llvm.ps1): LLVM's headers plus the build
             # configuration headers in runtime/include.
             config = self.out / "libcxx-config"
-            config.mkdir(parents=True, exist_ok=True)
-            for name in ("__config_site", "__assertion_handler"):
-                shutil.copyfile(REPO / "runtime" / "include" / name, config / name)
+            with self._lock:
+                if not self._libcxx_config_ready:
+                    config.mkdir(parents=True, exist_ok=True)
+                    for name in ("__config_site", "__assertion_handler"):
+                        shutil.copyfile(REPO / "runtime" / "include" / name, config / name)
+                    self._libcxx_config_ready = True
             flags += ["-std=c++17", "-nostdinc++", "-isystem", str(self.llvm_source / "libcxx" / "include"),
                       "-isystem", str(config)]
         return flags
@@ -168,17 +199,21 @@ class Context:
 
     def guest_root(self):
         root = self.out / "root"
-        marker = root / ".alchemy-root"
-        if not marker.exists():
-            for sub in ("tmp", "private/tmp", "var/tmp", "usr", "etc", "Users"):
-                (root / sub).mkdir(parents=True, exist_ok=True)
-            marker.write_text("alchemy-root\t1\n")
-        # Files the suites expect on a Mac: libdispatch's I/O tests read /usr/bin/vi as their large
-        # file (dispatch_test_get_large_file). 1 MiB of deterministic bytes stands in for it.
-        vi = root / "usr" / "bin" / "vi"
-        if not vi.exists():
-            vi.parent.mkdir(parents=True, exist_ok=True)
-            vi.write_bytes(bytes((i * 131 + (i >> 8)) & 0xFF for i in range(1 << 20)))
+        if not self._guest_root_ready:
+            with self._lock:
+                if not self._guest_root_ready:
+                    marker = root / ".alchemy-root"
+                    if not marker.exists():
+                        for sub in ("tmp", "private/tmp", "var/tmp", "usr", "etc", "Users"):
+                            (root / sub).mkdir(parents=True, exist_ok=True)
+                        marker.write_text("alchemy-root\t1\n")
+                    # Files the suites expect on a Mac: libdispatch's I/O tests read /usr/bin/vi as their large
+                    # file (dispatch_test_get_large_file). 1 MiB of deterministic bytes stands in for it.
+                    vi = root / "usr" / "bin" / "vi"
+                    if not vi.exists():
+                        vi.parent.mkdir(parents=True, exist_ok=True)
+                        vi.write_bytes(bytes((i * 131 + (i >> 8)) & 0xFF for i in range(1 << 20)))
+                    self._guest_root_ready = True
         return root
 
     def run_test(self, test):
@@ -719,11 +754,12 @@ def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("command", choices=("build", "run", "report", "repro", "compare", "gate"))
     ap.add_argument("suite", help="a suite name, all, or (repro) a source file")
-    ap.add_argument("--sources", default=r"C:\dev\conformance")
-    ap.add_argument("--out", default=r"C:\dev\conformance\out")
-    ap.add_argument("--alchemy", help="alchemy-fx.exe (default: <repo>/build-ninja/Release/alchemy-fx.exe)")
+    default_sources = pathlib.Path(r"C:\dev\conformance") if os.name == "nt" else pathlib.Path.home() / "conformance"
+    ap.add_argument("--sources", default=str(default_sources))
+    ap.add_argument("--out", default=str(default_sources / "out"))
+    ap.add_argument("--alchemy", help="alchemy-fx binary (default: <repo>/build-ninja/Release/alchemy-fx.exe on Windows, <repo>/build-linux/alchemy-fx on POSIX)")
     ap.add_argument("--runtime-dir", action="append", help="guest runtime dirs (default: the LLVM runtimes)")
-    ap.add_argument("--llvm-source", default=r"C:\dev\transmute\artifacts\alchemy-llvm-source",
+    ap.add_argument("--llvm-source", default=str(REPO / "artifacts" / "alchemy-llvm-source"),
                     help="LLVM checkout of the guest libc++ (its headers)")
     ap.add_argument("--jobs", type=int, default=6)
     ap.add_argument("--filter")

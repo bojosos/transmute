@@ -22,10 +22,12 @@
 #include "fx/host/linux/internal.hpp"
 
 #include <fcntl.h>
+#include <sys/ioctl.h>
 #include <sys/mman.h>
 #include <unistd.h>
 
 #include <algorithm>
+#include <atomic>
 #include <cerrno>
 #include <cstring>
 #include <iterator>
@@ -228,9 +230,90 @@ void each_mapping(F&& visit) {
     ::close(fd);
 }
 
+// Linux 6.11+ PROCMAP_QUERY ioctl UAPI (defined inline so older userspace headers
+// still compile while benefiting from O(log VMA) kernel lookup on 6.11+ kernels).
+struct ProcmapQuery {
+    std::uint64_t size;
+    std::uint64_t query_flags;
+    std::uint64_t query_addr;
+    std::uint64_t vma_start;
+    std::uint64_t vma_end;
+    std::uint64_t vma_flags;
+    std::uint64_t vma_page_size;
+    std::uint64_t vma_offset;
+    std::uint64_t inode;
+    std::uint32_t dev_major;
+    std::uint32_t dev_minor;
+    std::uint32_t vma_name_size;
+    std::uint32_t build_id_size;
+    std::uint64_t vma_name_addr;
+    std::uint64_t build_id_addr;
+};
+static_assert(sizeof(ProcmapQuery) == 104);
+constexpr unsigned long kProcmapQuery = _IOWR('f', 17, ProcmapQuery);
+constexpr std::uint64_t kProcmapReadable = 0x01;
+constexpr std::uint64_t kProcmapWritable = 0x02;
+constexpr std::uint64_t kProcmapExecutable = 0x04;
+constexpr std::uint64_t kProcmapCoveringOrNext = 0x10;
+
+std::atomic<int> g_maps_fd{-1};
+std::atomic<int> g_procmap_state{0};   // 0 = unknown, 1 = supported, -1 = unsupported
+
+int procmap_fd() noexcept {
+    int fd = g_maps_fd.load(std::memory_order_acquire);
+    if (fd >= 0) return fd;
+    const int opened = ::open("/proc/self/maps", O_RDONLY | O_CLOEXEC);
+    if (opened < 0) return -1;
+    int expected = -1;
+    if (g_maps_fd.compare_exchange_strong(expected, opened, std::memory_order_acq_rel)) return opened;
+    ::close(opened);
+    return expected;
+}
+
+// Queries the VMA covering `address` or the next VMA above it via PROCMAP_QUERY.
+// Returns: 1 = found VMA in `out`, 0 = no VMA at/above `address`, -1 = ioctl unsupported.
+int query_procmap(std::uint64_t address, ProcmapQuery& out) noexcept {
+    if (g_procmap_state.load(std::memory_order_relaxed) < 0) return -1;
+    const int fd = procmap_fd();
+    if (fd < 0) return -1;
+    for (;;) {
+        out = {};
+        out.size = sizeof(ProcmapQuery);
+        out.query_flags = kProcmapCoveringOrNext;
+        out.query_addr = address;
+        if (::ioctl(fd, kProcmapQuery, &out) == 0) {
+            if (g_procmap_state.load(std::memory_order_relaxed) == 0)
+                g_procmap_state.store(1, std::memory_order_relaxed);
+            return 1;
+        }
+        if (errno == EINTR) continue;
+        if (errno == ENOENT) {
+            if (g_procmap_state.load(std::memory_order_relaxed) == 0)
+                g_procmap_state.store(1, std::memory_order_relaxed);
+            return 0;
+        }
+        if (errno == ENOTTY || errno == EINVAL || errno == ENOSYS || errno == EOPNOTSUPP)
+            g_procmap_state.store(-1, std::memory_order_relaxed);
+        return -1;
+    }
+}
+
 // A free 64 KiB aligned range of `size` bytes at or above `lowest`, or 0.
 std::uint64_t find_free(std::uint64_t lowest, std::uint64_t size) {
     std::uint64_t candidate = up(std::max<std::uint64_t>(lowest, kGranule), kGranule);
+    if (g_procmap_state.load(std::memory_order_relaxed) >= 0) {
+        while (candidate + size <= kUserTop) {
+            ProcmapQuery q;
+            const int status = query_procmap(candidate, q);
+            if (status < 0) break;   // fall back to /proc/self/maps scan
+            if (status == 0 || q.vma_start >= candidate + size) return candidate;
+            const auto next = up(q.vma_end, kGranule);
+            if (next <= candidate) return 0;
+            candidate = next;
+        }
+        if (g_procmap_state.load(std::memory_order_relaxed) > 0) return 0;
+    }
+    candidate = up(std::max<std::uint64_t>(lowest, kGranule), kGranule);
     std::uint64_t found = 0;
     each_mapping([&](std::uint64_t begin, std::uint64_t end, const char*, const char*) {
         if (end <= candidate) return true;
@@ -258,6 +341,38 @@ void* reserve_at_or_above(std::uint64_t lowest, std::size_t size) {
 
 bool query_host(std::uint64_t address, RegionInfo& info) {
     const auto page = down(address, kPage);
+    ProcmapQuery q;
+    const int status = query_procmap(page, q);
+    if (status == 0) {
+        info = {};
+        info.base = page;
+        info.size = kUserTop - page;
+        info.state = State::free;
+        return true;
+    }
+    if (status > 0) {
+        if (page < q.vma_start) {
+            info = {};
+            info.base = page;
+            info.size = q.vma_start - page;
+            info.state = State::free;
+            return true;
+        }
+        Protection protect = kNoAccess;
+        const bool r = (q.vma_flags & kProcmapReadable) != 0;
+        const bool w = (q.vma_flags & kProcmapWritable) != 0;
+        const bool x = (q.vma_flags & kProcmapExecutable) != 0;
+        if (x) protect = w ? kExecuteReadWrite : r ? kExecuteRead : kExecute;
+        else if (r) protect = w ? kReadWrite : kReadOnly;
+        info.base = page;
+        info.allocation_base = q.vma_start;
+        info.size = q.vma_end - page;
+        info.protect = protect;
+        info.allocation_protect = protect;
+        info.state = State::committed;
+        info.type = q.inode != 0 && x ? Type::image : q.inode != 0 ? Type::mapped : Type::private_memory;
+        return true;
+    }
     bool found = false;
     std::uint64_t next = kUserTop;
     each_mapping([&](std::uint64_t begin, std::uint64_t end, const char* perms, const char* path) {

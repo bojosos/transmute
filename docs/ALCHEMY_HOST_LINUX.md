@@ -16,11 +16,15 @@ This page maps each host area to Linux. The Linux backends are in progress.
   `ALCHEMY_HOST=null` builds too. The Mach-O fixtures build with the
   distribution's clang and `ld64.lld`.
 * **fx** has a Linux host backend (`src/fx/host/linux/`). It covers the
-  following, and `fx_host_tests` passes:
+  following, and `fx_host_tests` passes (26/26):
   * faults through `sigaction` on an alternate signal stack;
   * guarded access through per-thread `sigsetjmp` recovery points;
-  * an address-space table behind `vm::query`, with placeholders as
-    `PROT_NONE` reservations and memfd views;
+  * an address-space table behind `vm::query` (using Linux 6.11+ `PROCMAP_QUERY`
+    with `/proc/self/maps` fallback), with placeholders as `PROT_NONE`
+    reservations and memfd views;
+  * DWARF CFI (`.eh_frame` CIE/FDEs translated from the code arena's Win64
+    unwind metadata and registered via `libgcc_s`'s `__register_frame`), so
+    C++ exceptions unwind cleanly across translated frames;
   * futex locks;
   * pthreads.
 * **The PE guest personality** (`fx/loader`, `fx/abi`) is Windows-only. On
@@ -80,19 +84,34 @@ This page maps each host area to Linux. The Linux backends are in progress.
   * the X CLIPBOARD selection for UTF-8 text and PNG images, both ways (INCR
     transfers too; XFixes counts other clients' changes);
   * cursors from the cursor theme (the core cursor font's names as
-    fallbacks), Render ARGB cursors from images, XFixes hiding.
-
-  Not written yet: HiDPI, drag and drop, IME, cursor confinement and relative
-  mouse mode.
+    fallbacks), Render ARGB cursors from images, XFixes hiding;
+  * HiDPI backing scale (`GDK_SCALE`, `QT_SCALE_FACTOR`, `Xft.dpi` from
+    `RESOURCE_MANAGER`), live `backing_changed` notifications;
+  * drag and drop (XDND v5, `text/uri-list` and UTF-8 text payloads);
+  * IME / XKB Compose dead keys (`xkbcommon-compose`);
+  * cursor confinement (`xcb_grab_pointer`) and relative mouse mode (XInput2
+    `XI_RawMotion` via `dlopen("libxcb-xinput.so.0")` with pointer-warp
+    fallback).
 * **The ui area** (`gui/ui.cpp`): idle time (X ScreenSaver), the keyboard
-  kind (the XKB layout), appearance and accessibility from GTK's settings,
-  the pixel under the pointer, a timerfd frame timer, `xdg-open` for opening
-  and revealing, and Hunspell spell checking (loaded at run time, with the
-  dictionaries in `/usr/share/hunspell`). No native alerts or file panels.
-* **Vulkan** (`gui/gpu.cpp`): the system loader (`libvulkan.so.1`) and
-  `VK_KHR_xcb_surface` windows. On WSL the device is Mesa's lavapipe
-  (`apt install libvulkan1 mesa-vulkan-drivers`). The MSL compiler runs the
-  distribution's clang as on Windows.
+  kind (the XKB layout), appearance, accessibility and desktop picture get/set
+  from GSettings/GTK, the pixel under the pointer, a timerfd frame timer,
+  `xdg-open` / `FileManager1` for opening and revealing, Hunspell spell
+  checking (loaded at run time, with the dictionaries in `/usr/share/hunspell`),
+  open/save file panels (`org.freedesktop.portal.FileChooser` over `sd-bus`
+  with runtime `libgtk-3.so.0` fallback), and native alerts (`GtkMessageDialog`
+  via runtime `libgtk-3.so.0`; non-blocking `Error::unsupported` when cloaked
+  or headless).
+* **Vulkan and OpenGL** (`gui/gpu.cpp`, `gui/gl.cpp`):
+  * Vulkan: the system loader (`libvulkan.so.1`) and `VK_KHR_xcb_surface`
+    windows. On WSL the device is Mesa's lavapipe (`apt install libvulkan1
+    mesa-vulkan-drivers`). The MSL compiler runs the distribution's clang as on
+    Windows.
+  * OpenGL (`CGL`): runtime `dlopen("libEGL.so.1")` preferring
+    `EGL_PLATFORM_SURFACELESS_MESA` (works headless without `DISPLAY` as well
+    as under X11), supporting both Core Profile (4.6 down to 3.2) and
+    Compatibility Profile contexts, context sharing, and pbuffer drawables;
+    `alchemy_gui_opengl` passes headless on Mesa llvmpipe (Core 4.5 +
+    Compatibility 4.5).
 * **Media** (`gui/audio.cpp`, `midi.cpp`, `camera.cpp`, `speech.cpp`,
   `media_codec.cpp`). `apt install libpulse-dev libasound2-dev`, and for
   codecs `libgstreamer1.0-dev libgstreamer-plugins-base1.0-dev`.
@@ -229,8 +248,7 @@ This page maps each host area to Linux. The Linux backends are in progress.
   `net::export_socket` go through it. Only the same user's processes are
   served.
 * **Not done yet:**
-  * DWARF CFI for the code arena, so C++ exceptions crossing translated frames
-    fail on Linux;
+  * native Wayland window-server backend (X11/XCB covers desktop and XWayland);
   * case-insensitive lookups under the Alchemy root (WSL's kernel has no ext4
     casefold);
   * the x64 reference JIT and the PE personality (Windows-only by design).
@@ -239,9 +257,12 @@ This page maps each host area to Linux. The Linux backends are in progress.
   `HOME` to a guest path either: the host reads it too.
 * **CI.** `.github/workflows/ci.yml`'s `linux` job builds both backends on
   `ubuntu-24.04` with Clang 21 and runs the headless tests in
-  `scripts/ci/linux_tests.txt` (209 tests, including `alchemy_gui_devices`) and
-  the display-backed GUI tests in `scripts/ci/linux_xvfb_tests.txt` (8 tests) on
-  Xvfb.
+  `scripts/ci/linux_tests.txt` (209 tests, including `alchemy_gui_devices` and
+  `alchemy_gui_opengl`) and the display-backed GUI tests in
+  `scripts/ci/linux_xvfb_tests.txt` (8 tests) on Xvfb. The `conformance-linux`
+  job runs all six open-source conformance suites (`scripts/conformance/`,
+  2,606 tests / 1,104 baseline passes, 0 regressions) under the Linux
+  `alchemy-fx` build.
 
 The macOS layer (`src/alchemy/darwin/`, the loader, the Objective-C
 runtime) talks to the operating system only through the host API in

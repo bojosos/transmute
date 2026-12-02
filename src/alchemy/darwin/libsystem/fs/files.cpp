@@ -907,9 +907,8 @@ void DarwinServices::Impl::install_python_services() {
         std::lock_guard lock(mutex); context.working_directory = record->path; return std::uint64_t{0};
     });
     install("_mkdirat", [this](auto& s, auto& m) {
-        std::error_code error; const auto created = std::filesystem::create_directory(filesystem_path_at(m, s.x[0], s.x[1]), error);
-        if (error) throw ServiceError{host_error(error)};
-        if (!created) throw ServiceError{eexist};
+        const auto created = host::files::create_directory(path_text(filesystem_path_at(m, s.x[0], s.x[1])), false);
+        if (!created) throw ServiceError{file_failure(created.error())};
         return std::uint64_t{0};
     });
     install("_renameat", [this](auto& s, auto& m) {

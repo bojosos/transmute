@@ -35,6 +35,24 @@ std::string shm_name(std::string_view name) {
     return result;
 }
 
+Result<int> reopen_or_dup(int src_fd, bool writable) {
+    const int flags = fcntl(src_fd, F_GETFL);
+    if (flags < 0) return last_error();
+    const int access = flags & O_ACCMODE;
+    if (writable && access != O_RDWR) return Error::access_denied;
+    if (!writable && access == O_WRONLY) return Error::access_denied;
+    const auto path = "/proc/self/fd/" + std::to_string(src_fd);
+    int fd = ::open(path.c_str(), (writable ? O_RDWR : O_RDONLY) | O_CLOEXEC);
+    if (fd < 0 && errno == EACCES) {
+        // An inode with restrictive mode bits (e.g. shm_open(..., 0)) rejects
+        // /proc/self/fd reopen even though the caller already holds an open fd
+        // with sufficient access; duplicate the existing descriptor instead.
+        fd = fcntl(src_fd, F_DUPFD_CLOEXEC, 0);
+    }
+    if (fd < 0) return last_error();
+    return fd;
+}
+
 } // namespace
 
 Result<Handle> create_section(std::uint64_t size, bool inheritable) {
@@ -51,10 +69,9 @@ Result<Handle> create_section(std::uint64_t size, bool inheritable) {
 Result<Handle> create_file_section(Handle file, bool writable) {
     // The file's own pages: a descriptor of the file, opened as the section
     // needs it.
-    const auto path = "/proc/self/fd/" + std::to_string(fd_of(file));
-    const int fd = ::open(path.c_str(), (writable ? O_RDWR : O_RDONLY) | O_CLOEXEC);
-    if (fd < 0) return last_error();
-    return handle_of(fd);
+    const auto fd = reopen_or_dup(fd_of(file), writable);
+    if (!fd) return fd.error();
+    return handle_of(*fd);
 }
 
 Result<std::uintptr_t> map(Handle section, std::uint64_t offset, std::size_t size, bool writable) {
@@ -95,9 +112,9 @@ bool same(Handle first, Handle second) noexcept {
 // writable there), for this process or handed to another one's descriptor
 // broker (fd_broker.cpp).
 Result<std::uint64_t> duplicate_into(Handle section, std::uint32_t target_pid, bool writable) {
-    const auto path = "/proc/self/fd/" + std::to_string(fd_of(section));
-    const int fd = ::open(path.c_str(), (writable ? O_RDWR : O_RDONLY) | O_CLOEXEC);
-    if (fd < 0) return last_error();
+    const auto opened = reopen_or_dup(fd_of(section), writable);
+    if (!opened) return opened.error();
+    const int fd = *opened;
     if (target_pid == 0 || target_pid == static_cast<std::uint32_t>(getpid())) return handle_of(fd).value;
     const auto remote = linux_backend::send_descriptor(fd, target_pid);
     ::close(fd);

@@ -120,7 +120,7 @@ jobs:
           sudo bash llvm.sh 21
           sudo apt-get update
           # The Linux host's libraries (cmake/AlchemyHost.cmake), GStreamer's headers (codecs are
-          # loaded at run time), and for the tests: Xvfb, Mesa's lavapipe Vulkan driver, fonts.
+          # loaded at run time), and for the tests: Xvfb, Mesa's lavapipe Vulkan + llvmpipe EGL/GL drivers, fonts.
           sudo apt-get install -y --no-install-recommends ninja-build ccache \
             libxcb1-dev libxcb-xkb-dev libxcb-cursor-dev libxcb-icccm4-dev libxcb-randr0-dev \
             libxcb-xfixes0-dev libxcb-render0-dev libxcb-render-util0-dev libxcb-screensaver0-dev \
@@ -129,7 +129,8 @@ jobs:
             libturbojpeg0-dev libpng-dev libtiff-dev libgif-dev \
             libcurl4-openssl-dev libssl-dev libpulse-dev libasound2-dev \
             libgstreamer1.0-dev libgstreamer-plugins-base1.0-dev \
-            libvulkan-dev mesa-vulkan-drivers xvfb fonts-dejavu-core fonts-liberation fonts-wqy-zenhei
+            libvulkan-dev mesa-vulkan-drivers libegl1 libgl1 libgl1-mesa-dri xvfb \
+            fonts-dejavu-core fonts-liberation fonts-wqy-zenhei
 
       - name: Restore the compiler cache
         uses: actions/cache@v4
@@ -154,8 +155,18 @@ jobs:
       - name: Build (linux)
         if: matrix.host == 'linux'
         run: |
+          cmake --build build --target alchemy-fx
           python3 scripts/ci/linux_ctest.py build build scripts/ci/linux_tests.txt
           python3 scripts/ci/linux_ctest.py build build scripts/ci/linux_xvfb_tests.txt
+
+      - name: Upload alchemy-fx for the Linux conformance job
+        if: matrix.host == 'linux'
+        uses: actions/upload-artifact@v4
+        with:
+          name: alchemy-fx-linux
+          retention-days: 1
+          if-no-files-found: error
+          path: build/alchemy-fx
 
       - name: Test (null)
         if: matrix.host == 'null'
@@ -240,6 +251,72 @@ jobs:
         if: always()
         with:
           name: conformance-results
+          retention-days: 14
+          path: |
+            ${{ runner.temp }}/conformance/conformance-results.tsv
+            ${{ runner.temp }}/conformance/results
+
+  conformance-linux:
+    name: Conformance (alchemy-fx, linux)
+    needs: linux
+    if: ${{ !cancelled() }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: Install Clang 21 and alchemy-fx runtime libraries
+        run: |
+          wget -q https://apt.llvm.org/llvm.sh
+          sudo bash llvm.sh 21
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            libxcb1-dev libxcb-xkb-dev libxcb-cursor-dev libxcb-icccm4-dev libxcb-randr0-dev \
+            libxcb-xfixes0-dev libxcb-render0-dev libxcb-render-util0-dev libxcb-screensaver0-dev \
+            libxkbcommon-dev libxkbcommon-x11-dev \
+            libpango1.0-dev libcairo2-dev libfreetype-dev libfontconfig-dev libharfbuzz-dev \
+            libturbojpeg0-dev libpng-dev libtiff-dev libgif-dev \
+            libcurl4-openssl-dev libssl-dev libpulse-dev libasound2-dev
+
+      - name: Download alchemy-fx (from the linux job)
+        uses: actions/download-artifact@v4
+        with:
+          name: alchemy-fx-linux
+          path: ${{ runner.temp }}/fx
+
+      - name: Cache sources
+        uses: actions/cache@v4
+        with:
+          path: ${{ runner.temp }}/conformance-sources
+          key: conformance-sources-linux-${{ hashFiles('scripts/conformance/sources.json') }}
+
+      - name: Fetch sources (official upstreams, pinned content)
+        run: python3 -I scripts/conformance/fetch_sources.py --sources "$RUNNER_TEMP/conformance-sources"
+
+      - name: Build sysroot and suites
+        run: |
+          mkdir -p "$RUNNER_TEMP/no-runtime"
+          python3 -I scripts/conformance/build_sysroot.py --sources "$RUNNER_TEMP/conformance-sources" --out "$RUNNER_TEMP/conformance/sysroot"
+          python3 -I scripts/conformance/conformance.py build all --sources "$RUNNER_TEMP/conformance-sources" --out "$RUNNER_TEMP/conformance" --runtime-dir "$RUNNER_TEMP/no-runtime"
+
+      - name: Run suites under alchemy-fx and compare with the baselines
+        env:
+          QUICK: ${{ github.event_name == 'push' || github.event_name == 'pull_request' }}
+        run: |
+          chmod +x "$RUNNER_TEMP/fx/alchemy-fx"
+          scope=()
+          if [ "$QUICK" = "true" ]; then scope=(--quick); fi
+          python3 -I scripts/conformance/conformance.py gate all "${scope[@]}" \
+            --out "$RUNNER_TEMP/conformance" \
+            --alchemy "$RUNNER_TEMP/fx/alchemy-fx" \
+            --runtime-dir "$RUNNER_TEMP/no-runtime" \
+            --jobs 4 \
+            --tsv "$RUNNER_TEMP/conformance/conformance-results.tsv"
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: conformance-results-linux
           retention-days: 14
           path: |
             ${{ runner.temp }}/conformance/conformance-results.tsv

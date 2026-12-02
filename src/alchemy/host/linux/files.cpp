@@ -110,11 +110,66 @@ Metadata metadata_of(const struct statx& info) {
     return m;
 }
 
+// Walks parent directories via openat(O_PATH | O_DIRECTORY) so paths deeper than
+// Linux's PATH_MAX (4096 bytes) can be reached component-by-component.
+template <typename Fn>
+auto with_parent_dirfd(std::string_view path, Fn&& fn) -> decltype(fn(AT_FDCWD, "")) {
+    while (path.size() > 1 && path.back() == '/') path.remove_suffix(1);
+    const auto slash = path.rfind('/');
+    if (slash == std::string_view::npos) {
+        const auto leaf = zstring(path);
+        return fn(AT_FDCWD, leaf.c_str());
+    }
+    const auto leaf = zstring(path.substr(slash + 1));
+    std::string_view parent = slash == 0 ? std::string_view("/") : path.substr(0, slash);
+    int dirfd = AT_FDCWD;
+    std::size_t pos = 0;
+    if (!parent.empty() && parent.front() == '/') {
+        dirfd = ::open("/", O_PATH | O_DIRECTORY | O_CLOEXEC);
+        if (dirfd < 0) return fn(-1, leaf.c_str());
+        pos = 1;
+    }
+    constexpr std::size_t kChunk = 2048;
+    while (pos < parent.size()) {
+        while (pos < parent.size() && parent[pos] == '/') ++pos;
+        if (pos >= parent.size()) break;
+        std::size_t end = pos;
+        std::size_t last_ok = pos;
+        while (end < parent.size()) {
+            auto next = parent.find('/', end);
+            if (next == std::string_view::npos) next = parent.size();
+            if (next - pos > kChunk && last_ok > pos) break;
+            last_ok = next;
+            if (next == parent.size()) break;
+            end = next + 1;
+        }
+        const auto step = zstring(parent.substr(pos, last_ok - pos));
+        const int next_fd = ::openat(dirfd, step.c_str(), O_PATH | O_DIRECTORY | O_CLOEXEC);
+        if (dirfd != AT_FDCWD) ::close(dirfd);
+        if (next_fd < 0) return fn(-1, leaf.c_str());
+        dirfd = next_fd;
+        pos = last_ok;
+    }
+    auto result = fn(dirfd, leaf.c_str());
+    const int saved = errno;
+    if (dirfd != AT_FDCWD) ::close(dirfd);
+    errno = saved;
+    return result;
+}
+
 Result<struct statx> stat_path(std::string_view path, bool follow) {
     struct statx info {};
     const auto name = zstring(path);
-    if (statx(AT_FDCWD, name.c_str(), follow ? 0 : AT_SYMLINK_NOFOLLOW, STATX_BASIC_STATS | STATX_BTIME, &info) != 0)
+    const int flags = follow ? 0 : AT_SYMLINK_NOFOLLOW;
+    if (statx(AT_FDCWD, name.c_str(), flags, STATX_BASIC_STATS | STATX_BTIME, &info) != 0) {
+        if (errno == ENAMETOOLONG && path.size() >= PATH_MAX) {
+            const int rc = with_parent_dirfd(path, [&](int dirfd, const char* leaf) {
+                return dirfd < 0 ? -1 : statx(dirfd, leaf, flags, STATX_BASIC_STATS | STATX_BTIME, &info);
+            });
+            if (rc == 0) return info;
+        }
         return last_error();
+    }
     return info;
 }
 
@@ -319,7 +374,19 @@ Result<Handle> open(std::string_view path, Access access, Create create, std::ui
     if (options & open_create_read_only) mode &= ~0222;
     const auto name = zstring(path);
     int fd = ::open(name.c_str(), flags, mode);
-    if (fd < 0 && errno == EISDIR && access == Access::read) fd = ::open(name.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    if (fd < 0 && errno == ENAMETOOLONG && path.size() >= PATH_MAX) {
+        fd = with_parent_dirfd(path, [&](int dirfd, const char* leaf) {
+            return dirfd < 0 ? -1 : ::openat(dirfd, leaf, flags, mode);
+        });
+    }
+    if (fd < 0 && errno == EISDIR && access == Access::read) {
+        fd = ::open(name.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+        if (fd < 0 && errno == ENAMETOOLONG && path.size() >= PATH_MAX) {
+            fd = with_parent_dirfd(path, [&](int dirfd, const char* leaf) {
+                return dirfd < 0 ? -1 : ::openat(dirfd, leaf, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+            });
+        }
+    }
     if (fd < 0) return last_error();
     if (options & open_sequential) posix_fadvise(fd, 0, 0, POSIX_FADV_SEQUENTIAL);
     return handle_of(fd);
@@ -414,7 +481,15 @@ Status remove_open(Handle file) {
 
 Status create_directory(std::string_view path, bool owner_only) {
     const auto name = zstring(path);
-    return status_of(mkdir(name.c_str(), owner_only ? 0700 : 0777));
+    const mode_t mode = owner_only ? 0700 : 0777;
+    if (mkdir(name.c_str(), mode) == 0) return {};
+    if (errno == ENAMETOOLONG && path.size() >= PATH_MAX) {
+        const int rc = with_parent_dirfd(path, [&](int dirfd, const char* leaf) {
+            return dirfd < 0 ? -1 : mkdirat(dirfd, leaf, mode);
+        });
+        if (rc == 0) return {};
+    }
+    return last_error();
 }
 
 Status set_read_only(std::string_view path, bool read_only) {

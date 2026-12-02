@@ -48,8 +48,14 @@ def extract(archive, dest):
 def tree_digest(root):
     """SHA-256 over every regular file under root, sorted by path: "<posix path>\\0<sha256 hex>\\n"
     per file. It depends only on the files' paths and bytes."""
+    root = pathlib.Path(root)
     h = hashlib.sha256()
-    for path in sorted(p for p in pathlib.Path(root).rglob("*") if p.is_file()):
+    # Sort by lowercased relative path components (the order WindowsPath uses) with exact POSIX
+    # path as tie-breaker so pinned tree_sha256 digests match identically on Windows, Linux and macOS.
+    files = sorted((p for p in root.rglob("*") if p.is_file()),
+                   key=lambda p: (tuple(part.lower() for part in p.relative_to(root).parts),
+                                  p.relative_to(root).as_posix()))
+    for path in files:
         rel = path.relative_to(root).as_posix()
         h.update(f"{rel}\0{hashlib.sha256(path.read_bytes()).hexdigest()}\n".encode())
     return h.hexdigest()

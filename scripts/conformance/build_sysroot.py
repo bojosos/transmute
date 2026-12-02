@@ -59,8 +59,9 @@ AVAILABILITY_WRAPPER = ("import functools, runpy, sys, tempfile;"
 
 
 def availability(script, *args, cwd=None):
-    return subprocess.run([sys.executable, "-I", "-c", AVAILABILITY_WRAPPER, str(script), *map(str, args)],
-                          check=True, capture_output=True, text=True, cwd=cwd).stdout
+    cmd = ([sys.executable, "-I", "-c", AVAILABILITY_WRAPPER, str(script), *map(str, args)]
+           if os.name == "nt" else [sys.executable, "-I", str(script), *map(str, args)])
+    return subprocess.run(cmd, check=True, capture_output=True, text=True, cwd=cwd).stdout
 
 
 def macos_versions(script):
