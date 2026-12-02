@@ -28,4 +28,13 @@ bool register_unwind_lookup(std::uint64_t base, std::uint32_t size, UnwindLookup
                                            nullptr) != FALSE;
 }
 
+bool register_unwind_table(std::uint64_t base, std::uint32_t size, const UnwindEntry*, std::size_t, std::uint32_t,
+                           UnwindLookup lookup) noexcept {
+    return register_unwind_lookup(base, size, lookup);
+}
+
+bool unregister_unwind_table(std::uint64_t base) noexcept {
+    return RtlDeleteFunctionTable(reinterpret_cast<PRUNTIME_FUNCTION>(base | 3)) != FALSE;
+}
+
 } // namespace transmute::fx::host

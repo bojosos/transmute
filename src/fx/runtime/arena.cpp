@@ -390,9 +390,10 @@ void arena_install_unwind(const std::vector<host::UnwindEntry>& precise, std::ui
         g_unwind_chunks[i].end = static_cast<std::uint32_t>((i + 1) * kUnwindChunk);
         g_unwind_chunks[i].unwind = generic_unwind_rva;
     }
-    if (!host::register_unwind_lookup(reinterpret_cast<std::uint64_t>(g_arena.base),
-                                      static_cast<std::uint32_t>(kArenaReserve), &arena_unwind_callback)) {
-        fatal("fx runtime: RtlInstallFunctionTableCallback failed");
+    if (!host::register_unwind_table(reinterpret_cast<std::uint64_t>(g_arena.base),
+                                     static_cast<std::uint32_t>(kArenaReserve), precise.data(), precise.size(),
+                                     generic_unwind_rva, &arena_unwind_callback)) {
+        fatal("fx runtime: unwind registration failed");
     }
 }
 

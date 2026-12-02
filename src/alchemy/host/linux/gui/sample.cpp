@@ -27,14 +27,17 @@ Result<std::vector<StackFrame>> sample_thread_stack(std::uint64_t thread_id, std
     const auto copy = std::make_unique<std::uint8_t[]>(stack_bytes);
     std::vector<std::uint64_t> addresses(max_frames);
     unsigned depth = 0;
-    if (max_frames && sample::suspend(thread)) {
+    if (max_frames) {
+        if (!sample::suspend(thread)) return Error::not_found;
         sample::Registers registers;
-        if (sample::capture(thread, registers, true)) {
+        const bool captured = sample::capture(thread, registers, true);
+        if (captured) {
             const auto copied = sample::copy_stack(transmute::fx::host::rsp(registers.context()), copy.get(), stack_bytes);
             depth = sample::unwind_copy(registers, copy.get(), copied, addresses.data(),
                                         static_cast<unsigned>(std::min<std::size_t>(max_frames, 1u << 16)), nullptr);
         }
         sample::resume(thread);
+        if (!captured) return Error::not_found;
     }
     std::vector<StackFrame> frames;
     for (unsigned index = 0; index < depth; ++index) {
