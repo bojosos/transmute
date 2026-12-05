@@ -101,6 +101,7 @@ public:
     VkBuffer buffer{};
     Allocation memory;
     VkDeviceSize length{};
+    VkDeviceSize heap_offset{};
     ResourceOptions options;
     VkDeviceAddress address{};
     std::string label;
@@ -244,6 +245,7 @@ public:
     // texture): `memory` then only describes the binding and is not freed
     // here; this keeps the owner alive until the image is destroyed.
     std::shared_ptr<void> backing;
+    VkDeviceSize heap_offset{};
     VkDeviceSize buffer_offset{}, bytes_per_row{};
     std::shared_ptr<Texture> parent;       // views: the texture owning the image
     std::uint32_t base_level{}, base_layer{};   // of this texture inside the VkImage

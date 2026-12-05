@@ -1,12 +1,16 @@
 #include "alchemy/engine_adapter.hpp"
 #include "alchemy/gui/install.hpp"
 #include "alchemy/gui/runloop.hpp"
+#include "alchemy/host/process.hpp"
 #include "alchemy/darwin/metal/bridge.hpp"
 
+#include <algorithm>
 #include <array>
+#include <condition_variable>
 #include <cstdlib>
 #include <deque>
 #include <map>
+#include <thread>
 
 // Metal on Vulkan (owner: A5): Objective-C runtime helpers and
 // guest-visible completion (the installer is install.cpp).
@@ -157,6 +161,77 @@ std::shared_ptr<gui::CompletionThread> completion_thread() {
     return thread;
 }
 
+std::shared_ptr<gui::CompletionThread> try_completion_thread() noexcept {
+    try {
+        return completion_thread();
+    } catch (...) {
+        return nullptr;
+    }
+}
+
+class CompilePool {
+public:
+    ~CompilePool() {
+        {
+            std::lock_guard lock(mutex_);
+            stopping_ = true;
+        }
+        cv_.notify_all();
+        for (auto& worker : workers_)
+            if (worker.joinable()) worker.join();
+    }
+
+    void post(std::function<void()> task) {
+        std::lock_guard lock(mutex_);
+        if (stopping_) return;
+        if (workers_.empty()) {
+            const unsigned count = std::clamp(std::thread::hardware_concurrency() / 2U, 2U, 4U);
+            workers_.reserve(count);
+            for (unsigned i = 0; i < count; ++i)
+                workers_.emplace_back([this] { run(); });
+        }
+        queue_.push_back(std::move(task));
+        cv_.notify_one();
+    }
+
+private:
+    void run() {
+        for (;;) {
+            std::function<void()> task;
+            {
+                std::unique_lock lock(mutex_);
+                cv_.wait(lock, [this] { return stopping_ || !queue_.empty(); });
+                if (stopping_) return;
+                task = std::move(queue_.front());
+                queue_.pop_front();
+            }
+            try {
+                task();
+            } catch (...) {
+            }
+        }
+    }
+
+    std::mutex mutex_;
+    std::condition_variable cv_;
+    std::deque<std::function<void()>> queue_;
+    std::vector<std::thread> workers_;
+    bool stopping_{};
+};
+
+CompilePool& compile_pool() {
+    static CompilePool pool;
+    return pool;
+}
+
+bool async_compile_enabled() {
+    if (const auto value = host::process::environment("ALCHEMY_METAL_ASYNC_COMPILE")) {
+        if (*value == "0" || *value == "false" || *value == "FALSE" || *value == "off" || *value == "OFF")
+            return false;
+    }
+    return true;
+}
+
 void run_completed(const Completion& completion) {
     auto& r = runtime();
     for (const auto block : completion.completed) r.invoke_block(block, {completion.command_buffer});
@@ -245,6 +320,24 @@ void check_listeners(Address event) {
 
 void run_block_later(Address block, std::vector<std::uint64_t> arguments) {
     completion_thread()->post_block(block, std::move(arguments));
+}
+
+bool run_async_compile(std::function<void()> host_work, std::function<void()> guest_delivery) {
+    if (!async_compile_enabled()) return false;
+    const auto thread = try_completion_thread();
+    if (!thread) return false;
+    compile_pool().post([thread, host_work = std::move(host_work), guest_delivery = std::move(guest_delivery)]() mutable {
+        try {
+            host_work();
+        } catch (...) {
+        }
+        thread->post([guest_delivery = std::move(guest_delivery)]() mutable {
+            auto& process = runtime().process;
+            if (engine_stop_requested(process.calling_engine())) return;
+            guest_delivery();
+        });
+    });
+    return true;
 }
 
 void install_listener_dispatch(Runtime& r) {

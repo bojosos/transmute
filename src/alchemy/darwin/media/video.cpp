@@ -34,7 +34,7 @@ public:
     void install_metal_texture_cache();
 };
 
-struct TextureCache final : ObjectPayload { Address device{}; };
+struct TextureCache final : ObjectPayload { Address device{}, texture_attributes{}; };
 struct MetalTexture final : ObjectPayload { Address texture{}, image{}; };
 
 // CVMetalTextureCache: a cache object that holds its Metal device. A texture
@@ -51,9 +51,16 @@ void Video::install_metal_texture_cache() {
     };
     const auto cache_class = native("__AlchemyCVMetalTextureCache");
     const auto texture_class = native("__AlchemyCVMetalTexture");
+    register_type(cache_class, TypeId::cv_metal_texture_cache);
+    register_type(texture_class, TypeId::cv_metal_texture);
+    constant(core_video, "_CVMetalTextureCacheGetTypeID", static_cast<Address>(TypeId::cv_metal_texture_cache));
+    constant(core_video, "_CVMetalTextureGetTypeID", static_cast<Address>(TypeId::cv_metal_texture));
     if (!has(core_video, "_CVMetalTextureCacheCreate")) {
         static_cast<void>(objc.add_native_method(cache_class, "dealloc", [self = shared_from_this(), this, cache_class](CpuState& s, GuestMemory&) {
-            if (const auto value = objc.find_host_state<TextureCache>(s.x[0])) release(std::exchange(value->device, 0));
+            if (const auto value = objc.find_host_state<TextureCache>(s.x[0])) {
+                release(std::exchange(value->device, 0));
+                release(std::exchange(value->texture_attributes, 0));
+            }
             static_cast<void>(objc.send_super(s.x[0], cache_class, objc.selector("dealloc")));
         }, false, "v@:"));
         static_cast<void>(objc.add_native_method(texture_class, "dealloc", [self = shared_from_this(), this, texture_class](CpuState& s, GuestMemory&) {
@@ -70,7 +77,9 @@ void Video::install_metal_texture_cache() {
         m.write64(s.x[4], 0);
         if (!s.x[2]) { s.x[0] = status(cv_invalid_argument); return; }
         const auto cache = objc.allocate(cache_class);
-        objc.host_state<TextureCache>(cache)->device = retain(s.x[2]);
+        const auto state = objc.host_state<TextureCache>(cache);
+        state->device = retain(s.x[2]);
+        state->texture_attributes = s.x[3] ? retain(s.x[3]) : 0;
         m.write64(s.x[4], cache);
         s.x[0] = 0;
     });
@@ -99,9 +108,30 @@ void Video::install_metal_texture_cache() {
         make.x[5] = 0;
         const auto descriptor = objc.send(descriptor_class, "texture2DDescriptorWithPixelFormat:width:height:mipmapped:", make).x0;
         if (!descriptor) { s.x[0] = status(cv_invalid_argument); return; }
+        const auto dict_u64 = [&](Address dict, std::string_view key) -> std::optional<std::uint64_t> {
+            if (!dict || cf.kind(dict) != ObjectKind::dictionary) return std::nullopt;
+            const auto name = cf.string(key);
+            const auto found = cf.dictionary_value(dict, name);
+            release(name);
+            if (!found) return std::nullopt;
+            const auto value = cf.number_value(found);
+            return value ? std::optional<std::uint64_t>(static_cast<std::uint64_t>(*value)) : std::nullopt;
+        };
+        const auto attr_u64 = [&](std::string_view key) -> std::optional<std::uint64_t> {
+            if (const auto v = dict_u64(s.x[3], key)) return v;
+            return dict_u64(cache->texture_attributes, key);
+        };
+        // Default MTLTextureUsage is ShaderRead (1), matching macOS CoreVideo:
+        // forcing RenderTarget/ShaderWrite breaks non-renderable formats and triggers
+        // unnecessary GPU->IOSurface readbacks on read-only sampled video frames.
         CallRegs usage{};
-        usage.x[2] = 1 | 2 | 4;   // MTLTextureUsageShaderRead | ShaderWrite | RenderTarget
+        usage.x[2] = attr_u64("MetalTextureUsage").value_or(1);
         static_cast<void>(objc.send(descriptor, "setUsage:", usage));
+        if (const auto storage = attr_u64("MetalTextureStorageMode")) {
+            CallRegs mode{};
+            mode.x[2] = *storage;
+            static_cast<void>(objc.send(descriptor, "setStorageMode:", mode));
+        }
         Address texture{};
         if (const auto surface = call(core_video, "_CVPixelBufferGetIOSurface", {image})) {
             CallRegs r{};
@@ -110,10 +140,11 @@ void Video::install_metal_texture_cache() {
             r.x[4] = plane;
             texture = objc.send(cache->device, "newTextureWithDescriptor:iosurface:plane:", r).x0;
         } else {
-            // No IOSurface: a texture with a copy of the pixels.
+            // No IOSurface: lock the pixel buffer for reading and copy its pixels into a new texture.
             CallRegs r{};
             r.x[2] = descriptor;
             texture = objc.send(cache->device, "newTextureWithDescriptor:", r).x0;
+            const bool locked = static_cast<std::int32_t>(call(core_video, "_CVPixelBufferLockBaseAddress", {image, 1})) == 0;
             const bool planar = call(core_video, "_CVPixelBufferIsPlanar", {image}) != 0;
             const auto base = planar ? call(core_video, "_CVPixelBufferGetBaseAddressOfPlane", {image, plane}) : call(core_video, "_CVPixelBufferGetBaseAddress", {image});
             const auto row = planar ? call(core_video, "_CVPixelBufferGetBytesPerRowOfPlane", {image, plane}) : call(core_video, "_CVPixelBufferGetBytesPerRow", {image});
@@ -130,6 +161,7 @@ void Video::install_metal_texture_cache() {
                 static_cast<void>(objc.send(texture, "replaceRegion:mipmapLevel:withBytes:bytesPerRow:", replace));
                 process.release_guest(region);
             }
+            if (locked) static_cast<void>(call(core_video, "_CVPixelBufferUnlockBaseAddress", {image, 1}));
         }
         if (!texture) { s.x[0] = status(cv_invalid_argument); return; }
         const auto made = objc.allocate(texture_class);

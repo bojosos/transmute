@@ -1194,10 +1194,15 @@ void AppKit::install_window() {
         else if (const auto server = window_server_or_null()) server->beep();
     }, "v@:@");
     method(w, "isZoomed", [this](CpuState& s, GuestMemory&) {
-        // Zoomed: the frame fills its screen's visible area (the standard frame).
+        // Prefer the window server's native maximized state (accurate even for
+        // full-size-content windows whose client area excludes the native caption).
         const auto state = window_state(s.x[0]);
         const auto server = window_server_or_null();
         if (!state->id || !server) { s.x[0] = 0; return; }
+        if (const auto zoomed = server->is_zoomed(state->id)) {
+            return_bool(s, *zoomed);
+            return;
+        }
         const auto frame = server->frame_rect(state->id);
         const auto screen_id = server->window_screen(state->id);
         for (const auto& info : server->screens()) {

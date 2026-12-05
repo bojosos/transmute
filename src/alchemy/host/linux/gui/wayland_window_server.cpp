@@ -1241,6 +1241,10 @@ public:
         api_->display_flush(display_);
     }
 
+    std::optional<bool> is_zoomed(WindowId window) const override {
+        return find(window, "is_zoomed").maximized;
+    }
+
     void set_full_screen(WindowId window, bool full_screen) override {
         auto& record = find(window, "set_full_screen");
         if (!record.xdg_tl) return;

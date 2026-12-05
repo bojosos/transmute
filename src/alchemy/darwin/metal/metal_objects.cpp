@@ -251,7 +251,10 @@ void install_resource_queries(Address cls, bool texture) {
     install_purgeable_state(cls);
     r.method(cls, "isAliasable", [](CpuState& s, GuestMemory&) { s.x[0] = 0; }, false, "B@:");
     r.method(cls, "makeAliasable", [](CpuState&, GuestMemory&) {}, false, "v@:");
-    r.method(cls, "heapOffset", [](CpuState& s, GuestMemory&) { s.x[0] = 0; }, false, "Q@:");
+    r.method(cls, "heapOffset", [texture](CpuState& s, GuestMemory&) {
+        s.x[0] = texture ? state<TextureState>(s.x[0], "MTLTexture")->texture->heap_offset
+                         : state<BufferState>(s.x[0], "MTLBuffer")->buffer->heap_offset;
+    }, false, "Q@:");
 }
 
 // The device object a Metal object belongs to.
@@ -583,12 +586,63 @@ void install_encoder_common(Address cls) {
         const auto samples = state<SampleBufferState>(s.x[2], "MTLCounterSampleBuffer")->samples;
         e.commands->sample_counter(samples, static_cast<std::uint32_t>(s.x[3]), (s.x[4] & 0xff) != 0);
     }), false, "v@:@QB");
-    // Residency: buffer device addresses need no residency in Vulkan, so
-    // useResource:/useHeap: have nothing to do.
-    for (const auto selector : {"useResource:usage:", "useResource:usage:stages:", "useResources:count:usage:",
-                                "useResources:count:usage:stages:", "useHeap:", "useHeap:stages:", "useHeaps:count:",
-                                "useHeaps:count:stages:"})
-        r.method(cls, selector, [](CpuState&, GuestMemory&) {}, false, "v@:@Q");
+    // Residency: buffer device addresses and bindless texture slots need no
+    // Vulkan residency call, but keeping resources and heaps alive on the
+    // command buffer until GPU completion prevents use-after-free when the
+    // guest releases a bindless resource or placement heap before commit.
+    const auto retain_resource = [](EncoderState& e, Address object) {
+        if (!object) return;
+        if (const auto b = optional_state<BufferState>(object)) {
+            e.commands->retain(b->buffer);
+            if (b->heap) e.commands->retain(b->heap);
+        } else if (const auto t = optional_state<TextureState>(object)) {
+            e.commands->retain(t->texture);
+            if (t->heap) e.commands->retain(t->heap);
+        }
+    };
+    const auto retain_heap = [](EncoderState& e, Address object) {
+        if (!object) return;
+        if (const auto h = optional_state<HeapState>(object)) {
+            e.commands->retain(h->heap);
+            if (h->heap && h->heap->placement) e.commands->retain(h->heap->placement);
+        }
+    };
+    r.method(cls, "useResource:usage:", on<EncoderState>(what, [retain_resource](EncoderState& e, CpuState& s, GuestMemory&) {
+        ensure_active(e);
+        retain_resource(e, s.x[2]);
+    }), false, "v@:@Q");
+    r.method(cls, "useResource:usage:stages:", on<EncoderState>(what, [retain_resource](EncoderState& e, CpuState& s, GuestMemory&) {
+        ensure_active(e);
+        retain_resource(e, s.x[2]);
+    }), false, "v@:@QQ");
+    r.method(cls, "useResources:count:usage:", on<EncoderState>(what, [retain_resource](EncoderState& e, CpuState& s, GuestMemory& m) {
+        ensure_active(e);
+        if (!s.x[2]) return;
+        for (std::uint64_t i = 0; i < s.x[3]; ++i) retain_resource(e, m.read64(s.x[2] + 8 * i));
+    }), false, "v@:^@QQ");
+    r.method(cls, "useResources:count:usage:stages:", on<EncoderState>(what, [retain_resource](EncoderState& e, CpuState& s, GuestMemory& m) {
+        ensure_active(e);
+        if (!s.x[2]) return;
+        for (std::uint64_t i = 0; i < s.x[3]; ++i) retain_resource(e, m.read64(s.x[2] + 8 * i));
+    }), false, "v@:^@QQQ");
+    r.method(cls, "useHeap:", on<EncoderState>(what, [retain_heap](EncoderState& e, CpuState& s, GuestMemory&) {
+        ensure_active(e);
+        retain_heap(e, s.x[2]);
+    }), false, "v@:@");
+    r.method(cls, "useHeap:stages:", on<EncoderState>(what, [retain_heap](EncoderState& e, CpuState& s, GuestMemory&) {
+        ensure_active(e);
+        retain_heap(e, s.x[2]);
+    }), false, "v@:@Q");
+    r.method(cls, "useHeaps:count:", on<EncoderState>(what, [retain_heap](EncoderState& e, CpuState& s, GuestMemory& m) {
+        ensure_active(e);
+        if (!s.x[2]) return;
+        for (std::uint64_t i = 0; i < s.x[3]; ++i) retain_heap(e, m.read64(s.x[2] + 8 * i));
+    }), false, "v@:^@Q");
+    r.method(cls, "useHeaps:count:stages:", on<EncoderState>(what, [retain_heap](EncoderState& e, CpuState& s, GuestMemory& m) {
+        ensure_active(e);
+        if (!s.x[2]) return;
+        for (std::uint64_t i = 0; i < s.x[3]; ++i) retain_heap(e, m.read64(s.x[2] + 8 * i));
+    }), false, "v@:^@QQ");
     // Fences order work between encoders of one queue: every encoder already
     // begins with a full memory barrier on the single Vulkan queue.
     for (const auto selector : {"updateFence:", "waitForFence:", "updateFence:afterStages:", "waitForFence:beforeStages:"})
@@ -1517,6 +1571,7 @@ void install_texture() {
     getter("bufferBytesPerRow", [](Texture& t, TextureState&) -> std::uint64_t { return t.bytes_per_row; });
     // MTLResourceID: the slot in the device's bindless set (0 without one).
     getter("gpuResourceID", [](Texture& t, TextureState&) -> std::uint64_t { return t.bindless_slot(); });
+    getter("heap", [](Texture&, TextureState& state) -> std::uint64_t { return state.heap_object; }, "@@:");
     getter("rootResource", [](Texture&, TextureState& state) -> std::uint64_t { return state.parent ? state.parent : state.buffer; }, "@@:");
 
     r.method(cls, "replaceRegion:mipmapLevel:withBytes:bytesPerRow:", on<TextureState>(what, [](TextureState& t, CpuState& s, GuestMemory& m) {
@@ -1724,13 +1779,69 @@ void install_library_and_function() {
         }), false, "@@:@@^@");
     r.method(classes.library, "newFunctionWithName:constantValues:completionHandler:", on<LibraryState>(library_what,
         [&r](LibraryState& l, CpuState& s, GuestMemory&) {
-            std::string error;
-            const auto values = constant_values(s.x[3]);
             const auto block = s.x[4];
-            const auto function = new_function(l, l.device, r.utf8(s.x[2]), &values, error);
-            const auto failure = function ? 0 : r.error("MTLLibraryErrorDomain", 5, error);
-            r.invoke_block(block, {function, failure}, false);
-            r.release(function);
+            if (!block) return;
+            const auto name = r.utf8(s.x[2]);
+            const auto values = constant_values(s.x[3]);
+            const auto copied = r.copy_block(block);
+            const auto device_obj = r.retain(l.device);
+            const auto shader_lib = l.library;
+            const auto foreign_lib = l.foreign;
+            struct AsyncResult {
+                std::shared_ptr<ShaderFunction> function;
+                std::shared_ptr<const ForeignFunction> foreign;
+                std::string error;
+            };
+            auto result = std::make_shared<AsyncResult>();
+            auto host_work = [result, name, values, shader_lib, foreign_lib] {
+                if (foreign_lib) {
+                    LibraryState temp;
+                    temp.foreign = foreign_lib;
+                    result->foreign = foreign_function(temp, name, &values, result->error);
+                    return;
+                }
+                std::shared_ptr<const msl::Function> found;
+                try {
+                    found = shader_lib->find(name);
+                } catch (const std::exception& failure) {
+                    result->error = failure.what();
+                    return;
+                }
+                if (!found) {
+                    result->error = "Function " + name + " was not found in the library";
+                    return;
+                }
+                auto fn = std::make_shared<ShaderFunction>(shader_lib->device, found);
+                if (auto failure = fn->specialize(values)) {
+                    result->error = *failure;
+                    return;
+                }
+                result->function = std::move(fn);
+            };
+            auto deliver = [&r, result, copied, device_obj] {
+                Address function{};
+                if (result->foreign) {
+                    auto value = std::make_shared<FunctionState>();
+                    value->foreign = result->foreign;
+                    value->device = device_obj;
+                    value->specialized = true;
+                    function = r.create(classes.function, std::move(value));
+                } else if (result->function) {
+                    auto value = std::make_shared<FunctionState>();
+                    value->function = result->function;
+                    value->device = device_obj;
+                    value->specialized = true;
+                    function = r.create(classes.function, std::move(value));
+                }
+                const auto failure = function ? 0 : r.error("MTLLibraryErrorDomain", 5, result->error);
+                r.invoke_block(copied, {function, failure}, true);
+                r.release(function);
+                r.release(device_obj);
+            };
+            if (!run_async_compile(host_work, deliver)) {
+                host_work();
+                deliver();
+            }
         }), false, "v@:@@@?");
     r.method(classes.library, "newFunctionWithDescriptor:error:", on<LibraryState>(library_what,
         [&r](LibraryState& l, CpuState& s, GuestMemory& m) {
@@ -1835,17 +1946,21 @@ const ForeignFunction& foreign_pipeline_function(const std::shared_ptr<const For
     return *function;
 }
 
-std::shared_ptr<air::ForeignPipeline> foreign_pipeline(Address device, const std::shared_ptr<const air::Library>& library,
-                                                       const json::Value& descriptor) {
-    auto owner = device_of_object(device);
+std::shared_ptr<air::ForeignPipeline> foreign_pipeline_with_device(std::shared_ptr<Device> owner,
+                                                                   const std::shared_ptr<const air::Library>& library,
+                                                                   const json::Value& descriptor) {
     const auto& translator = air::TranslatorDevice::of(*owner);
     auto compiled = std::make_shared<const air::Pipeline>(translator, *library, descriptor);
     return std::make_shared<air::ForeignPipeline>(std::move(owner), std::move(compiled), library, descriptor);
 }
 
-// MTLRenderPipelineDescriptor of precompiled-library functions, compiled by
-// the translator (descriptor form: m2v_pipeline_compile).
-std::shared_ptr<air::ForeignPipeline> foreign_render_pipeline(Address device, Address descriptor) {
+std::shared_ptr<air::ForeignPipeline> foreign_pipeline(Address device, const std::shared_ptr<const air::Library>& library,
+                                                       const json::Value& descriptor) {
+    return foreign_pipeline_with_device(device_of_object(device), library, descriptor);
+}
+
+// Extracts the JSON descriptor for a precompiled-library render pipeline on the calling guest thread.
+std::pair<std::shared_ptr<const air::Library>, json::Value> extract_foreign_render_pipeline(Address descriptor) {
     auto& r = runtime();
     const auto vertex = foreign_of(descriptor_object(descriptor, "vertexFunction"));
     const auto fragment_object = descriptor_object(descriptor, "fragmentFunction");
@@ -1925,10 +2040,18 @@ std::shared_ptr<air::ForeignPipeline> foreign_render_pipeline(Address device, Ad
         }
     }
     static_cast<void>(r);
-    return foreign_pipeline(device, vertex->library, d);
+    return {vertex->library, std::move(d)};
 }
 
-std::shared_ptr<air::ForeignPipeline> foreign_compute_pipeline(Address device, Address function_object, std::uint32_t max_threads) {
+// MTLRenderPipelineDescriptor of precompiled-library functions, compiled by
+// the translator (descriptor form: m2v_pipeline_compile).
+std::shared_ptr<air::ForeignPipeline> foreign_render_pipeline(Address device, Address descriptor) {
+    auto [library, d] = extract_foreign_render_pipeline(descriptor);
+    return foreign_pipeline(device, library, d);
+}
+
+std::pair<std::shared_ptr<const air::Library>, json::Value> extract_foreign_compute_pipeline(Address function_object,
+                                                                                             std::uint32_t max_threads) {
     const auto function = foreign_of(function_object);
     if (!function) throw std::runtime_error("computeFunction is not from a precompiled library");
     auto d = json::Value::object();
@@ -1936,10 +2059,15 @@ std::shared_ptr<air::ForeignPipeline> foreign_compute_pipeline(Address device, A
     d.set("function", foreign_pipeline_function(function, "computeFunction").name);
     d.set("constants", function->constants);
     if (max_threads) d.set("max_total_threads_per_threadgroup", max_threads);
-    return foreign_pipeline(device, function->library, d);
+    return {function->library, std::move(d)};
 }
 
-std::shared_ptr<RenderPipeline> render_pipeline(Address device, Address descriptor) {
+std::shared_ptr<air::ForeignPipeline> foreign_compute_pipeline(Address device, Address function_object, std::uint32_t max_threads) {
+    auto [library, d] = extract_foreign_compute_pipeline(function_object, max_threads);
+    return foreign_pipeline(device, library, d);
+}
+
+RenderPipelineDescriptor extract_render_pipeline_descriptor(Address descriptor) {
     if (!descriptor) throw std::runtime_error("nil render pipeline descriptor");
     RenderPipelineDescriptor d;
     d.vertex = pipeline_function(descriptor_object(descriptor, "vertexFunction"), "vertexFunction");
@@ -1993,7 +2121,11 @@ std::shared_ptr<RenderPipeline> render_pipeline(Address device, Address descript
         }
     }
     d.label = runtime().utf8(descriptor_object(descriptor, "label"));
-    return RenderPipeline::create(device_of_object(device), d);
+    return d;
+}
+
+std::shared_ptr<RenderPipeline> render_pipeline(Address device, Address descriptor) {
+    return RenderPipeline::create(device_of_object(device), extract_render_pipeline_descriptor(descriptor));
 }
 
 Address render_reflection(const RenderPipeline& pipeline) {
@@ -2961,14 +3093,77 @@ void install_device() {
         s.x[0] = compile(s.x[0], s.x[2], s.x[3], error, code);
         if (!s.x[0]) r.set_error(m, error_out, "MTLLibraryErrorDomain", code, error);
     }, false, "@@:@@^@");
-    r.method(cls, "newLibraryWithSource:options:completionHandler:", [&r, compile](CpuState& s, GuestMemory&) {
-        std::string error;
-        std::int64_t code = 3;   // MTLLibraryErrorCompileFailure
+    r.method(cls, "newLibraryWithSource:options:completionHandler:", [&r](CpuState& s, GuestMemory&) {
         const auto block = s.x[4];
-        const auto library = compile(s.x[0], s.x[2], s.x[3], error, code);
-        const auto failure = library ? 0 : r.error("MTLLibraryErrorDomain", code, error);
-        r.invoke_block(block, {library, failure}, false);
-        r.release(library);
+        if (!block) return;
+        perf::phase("first newLibraryWithSource:");
+        if (perf::enabled()) perf::count_key("newLibraryWithSource: by thread", perf::is_main_thread() ? "main" : "other");
+        const auto device_obj = r.retain(s.x[0]);
+        const auto dev = device_of_object(device_obj);
+        const auto copied = r.copy_block(block);
+        struct AsyncState {
+            std::shared_ptr<Device> dev;
+            std::string text;
+            msl::CompileOptions settings;
+            bool is_dynamic{};
+            std::shared_ptr<ShaderLibrary> library;
+            std::string error;
+            std::int64_t code{3};
+        };
+        auto st = std::make_shared<AsyncState>();
+        st->dev = dev;
+        {
+            perf::Scope source_timed(perf::mtl_source_ticks);
+            st->text = r.utf8(s.x[2]);
+            st->settings = compile_options(s.x[3]);
+        }
+        st->settings.subgroup_size = dev->profile().thread_execution_width;
+        st->is_dynamic = s.x[3] && descriptor_u64(s.x[3], "libraryType") == 1;
+        auto host_work = [st] {
+            perf::Scope timed(perf::mtl_library_ticks, perf::mtl_libraries);
+            if (st->is_dynamic) {
+                st->error = "dynamic Metal libraries (MTLLibraryTypeDynamic) are not supported: supportsDynamicLibraries is NO";
+                st->code = 1;
+                return;
+            }
+            static_cast<void>(msl::dump_source(st->text, st->settings));
+            constexpr std::size_t lazy_source_size = 256 * 1024;
+            msl::CompileResult compiled;
+            bool lazy = false;
+            try {
+                if (st->text.size() > lazy_source_size) {
+                    compiled = msl::outline(st->text, st->settings);
+                    lazy = compiled.success() && compiled.functions.size() > msl::lazy_entry_threshold;
+                }
+                if (!lazy && compiled.success()) compiled = msl::compile(st->text, st->settings);
+            } catch (const std::exception& failure) {
+                st->error = std::string("Alchemy MSL compiler: ") + failure.what();
+                return;
+            }
+            if (!compiled.success()) {
+                st->error = msl::format_diagnostics(compiled.diagnostics);
+                return;
+            }
+            st->library = lazy ? std::make_shared<ShaderLibrary>(st->dev, std::move(st->text), st->settings, std::move(compiled.functions))
+                               : std::make_shared<ShaderLibrary>(st->dev, std::move(compiled.functions));
+        };
+        auto deliver = [&r, st, copied, device_obj] {
+            Address library{};
+            if (st->library) {
+                auto value = std::make_shared<LibraryState>();
+                value->library = st->library;
+                value->device = device_obj;
+                library = r.create(classes.library, std::move(value));
+            }
+            const auto failure = library ? 0 : r.error("MTLLibraryErrorDomain", st->code, st->error);
+            r.invoke_block(copied, {library, failure}, true);
+            r.release(library);
+            r.release(device_obj);
+        };
+        if (!run_async_compile(host_work, deliver)) {
+            host_work();
+            deliver();
+        }
     }, false, "v@:@@@?");
 
     const auto render = [&r](CpuState& s, GuestMemory& m, Address reflection_out, Address error_out) {
@@ -2995,32 +3190,80 @@ void install_device() {
             s.x[0] = 0;
         }
     };
+    const auto async_render = [&r](Address device_in, Address descriptor, std::uint64_t options, Address block, bool with_reflection) {
+        if (!block) return;
+        const auto device_obj = r.retain(device_in);
+        const auto dev = device_of_object(device_obj);
+        const auto copied = r.copy_block(block);
+        struct AsyncState {
+            std::shared_ptr<Device> dev;
+            bool is_foreign{};
+            std::shared_ptr<const air::Library> foreign_lib;
+            json::Value foreign_desc;
+            RenderPipelineDescriptor native_desc;
+            std::shared_ptr<RenderPipeline> pipeline;
+            std::shared_ptr<air::ForeignPipeline> foreign;
+            std::string error;
+            bool failed{};
+        };
+        auto st = std::make_shared<AsyncState>();
+        st->dev = dev;
+        try {
+            if (descriptor && foreign_of(descriptor_object(descriptor, "vertexFunction"))) {
+                st->is_foreign = true;
+                auto [lib, json_desc] = extract_foreign_render_pipeline(descriptor);
+                st->foreign_lib = std::move(lib);
+                st->foreign_desc = std::move(json_desc);
+            } else {
+                st->native_desc = extract_render_pipeline_descriptor(descriptor);
+            }
+        } catch (const VulkanError&) {
+            r.release(device_obj);
+            throw;
+        } catch (const std::exception& error) {
+            st->failed = true;
+            st->error = error.what();
+        }
+        auto host_work = [st] {
+            if (st->failed) return;
+            try {
+                if (st->is_foreign) st->foreign = foreign_pipeline_with_device(st->dev, st->foreign_lib, st->foreign_desc);
+                else st->pipeline = RenderPipeline::create(st->dev, st->native_desc);
+            } catch (const std::exception& error) {
+                st->failed = true;
+                st->error = error.what();
+            }
+        };
+        auto deliver = [&r, st, copied, device_obj, options, with_reflection] {
+            Address pipeline{}, reflection{}, failure{};
+            if (!st->failed && (st->pipeline || st->foreign)) {
+                if (with_reflection && options && st->pipeline) reflection = render_reflection(*st->pipeline);
+                auto value = std::make_shared<RenderPipelineObject>();
+                value->pipeline = st->pipeline;
+                value->foreign = st->foreign;
+                value->device = device_obj;
+                pipeline = r.create(classes.render_pipeline, std::move(value));
+            } else {
+                failure = r.error("MTLLibraryErrorDomain", 2, st->error);
+            }
+            if (with_reflection) r.invoke_block(copied, {pipeline, reflection, failure}, true);
+            else r.invoke_block(copied, {pipeline, failure}, true);
+            r.release(pipeline);
+            r.release(device_obj);
+        };
+        if (!run_async_compile(host_work, deliver)) {
+            host_work();
+            deliver();
+        }
+    };
     r.method(cls, "newRenderPipelineStateWithDescriptor:error:", [render](CpuState& s, GuestMemory& m) {
         render(s, m, 0, s.x[3]);
     }, false, "@@:@^@");
     r.method(cls, "newRenderPipelineStateWithDescriptor:options:reflection:error:", [render](CpuState& s, GuestMemory& m) {
         render(s, m, s.x[4], s.x[5]);
     }, false, "@@:@Q^@^@");
-    r.method(cls, "newRenderPipelineStateWithDescriptor:completionHandler:", [&r](CpuState& s, GuestMemory& m) {
-        const auto block = s.x[3];
-        auto copy = s;
-        Address pipeline{};
-        Address failure{};
-        try {
-            auto value = std::make_shared<RenderPipelineObject>();
-            if (s.x[2] && foreign_of(descriptor_object(s.x[2], "vertexFunction"))) value->foreign = foreign_render_pipeline(s.x[0], s.x[2]);
-            else value->pipeline = render_pipeline(s.x[0], s.x[2]);
-            value->device = s.x[0];
-            pipeline = r.create(classes.render_pipeline, std::move(value));
-        } catch (const VulkanError&) {
-            throw;
-        } catch (const std::exception& error) {
-            failure = r.error("MTLLibraryErrorDomain", 2, error.what());
-        }
-        static_cast<void>(copy);
-        static_cast<void>(m);
-        r.invoke_block(block, {pipeline, failure}, false);
-        r.release(pipeline);
+    r.method(cls, "newRenderPipelineStateWithDescriptor:completionHandler:", [async_render](CpuState& s, GuestMemory&) {
+        async_render(s.x[0], s.x[2], 0, s.x[3], false);
     }, false, "v@:@@?");
     const auto compute = [&r](CpuState& s, GuestMemory& m, Address function, std::uint32_t max_threads, Address reflection_out,
                               Address error_out, const std::string& label) {
@@ -3045,6 +3288,84 @@ void install_device() {
             s.x[0] = 0;
         }
     };
+    const auto async_compute = [&r](Address device_in, Address fn_obj, std::uint32_t max_threads, std::string label,
+                                    std::uint64_t options, Address block, bool with_reflection) {
+        if (!block) return;
+        const auto device_obj = r.retain(device_in);
+        const auto dev = device_of_object(device_obj);
+        const auto copied = r.copy_block(block);
+        struct AsyncState {
+            std::shared_ptr<Device> dev;
+            bool is_foreign{};
+            std::shared_ptr<const air::Library> foreign_lib;
+            json::Value foreign_desc;
+            std::shared_ptr<ShaderFunction> fn;
+            std::uint32_t max_threads{};
+            std::string label;
+            std::shared_ptr<ComputePipeline> pipeline;
+            std::shared_ptr<air::ForeignPipeline> foreign;
+            std::string error;
+            bool failed{};
+        };
+        auto st = std::make_shared<AsyncState>();
+        st->dev = dev;
+        st->max_threads = max_threads;
+        st->label = std::move(label);
+        try {
+            if (foreign_of(fn_obj)) {
+                st->is_foreign = true;
+                auto [lib, json_desc] = extract_foreign_compute_pipeline(fn_obj, max_threads);
+                st->foreign_lib = std::move(lib);
+                st->foreign_desc = std::move(json_desc);
+            } else {
+                st->fn = pipeline_function(fn_obj, "computeFunction");
+            }
+        } catch (const VulkanError&) {
+            r.release(device_obj);
+            throw;
+        } catch (const std::exception& error) {
+            st->failed = true;
+            st->error = error.what();
+        }
+        auto host_work = [st] {
+            if (st->failed) return;
+            try {
+                if (st->is_foreign) {
+                    st->foreign = foreign_pipeline_with_device(st->dev, st->foreign_lib, st->foreign_desc);
+                } else {
+                    st->pipeline = ComputePipeline::create(st->dev, st->fn, st->max_threads);
+                    st->pipeline->label = st->label;
+                }
+            } catch (const std::exception& error) {
+                st->failed = true;
+                st->error = error.what();
+            }
+        };
+        auto deliver = [&r, st, copied, device_obj, options, with_reflection] {
+            Address pipeline{}, reflection{}, failure{};
+            if (!st->failed && (st->pipeline || st->foreign)) {
+                if (st->foreign) {
+                    auto value = std::make_shared<ComputePipelineObject>();
+                    value->foreign = st->foreign;
+                    value->device = device_obj;
+                    pipeline = r.create(classes.compute_pipeline, std::move(value));
+                } else {
+                    if (with_reflection && options) reflection = compute_reflection(*st->pipeline);
+                    pipeline = new_compute_object(device_obj, st->pipeline);
+                }
+            } else {
+                failure = r.error("MTLLibraryErrorDomain", 2, st->error);
+            }
+            if (with_reflection) r.invoke_block(copied, {pipeline, reflection, failure}, true);
+            else r.invoke_block(copied, {pipeline, failure}, true);
+            r.release(pipeline);
+            r.release(device_obj);
+        };
+        if (!run_async_compile(host_work, deliver)) {
+            host_work();
+            deliver();
+        }
+    };
     r.method(cls, "newComputePipelineStateWithFunction:error:", [compute](CpuState& s, GuestMemory& m) {
         compute(s, m, s.x[2], 0, 0, s.x[3], {});
     }, false, "@@:@^@");
@@ -3057,82 +3378,22 @@ void install_device() {
                 static_cast<std::uint32_t>(descriptor_u64(descriptor, "maxTotalThreadsPerThreadgroup")), s.x[4], s.x[5],
                 r.utf8(descriptor_object(descriptor, "label")));
     }, false, "@@:@Q^@^@");
-    r.method(cls, "newComputePipelineStateWithDescriptor:options:completionHandler:", [&r](CpuState& s, GuestMemory&) {
-        // The handler runs before this returns (an allowed schedule: Metal
-        // promises only that it runs once creation finished).
+    r.method(cls, "newComputePipelineStateWithDescriptor:options:completionHandler:", [&r, async_compute](CpuState& s, GuestMemory&) {
         const auto descriptor = s.x[2];
-        const auto block = s.x[4];
-        const auto options = s.x[3];
-        Address pipeline{}, reflection{}, failure{};
-        try {
-            if (const auto function = descriptor_object(descriptor, "computeFunction"); foreign_of(function)) {
-                auto value = std::make_shared<ComputePipelineObject>();
-                value->foreign = foreign_compute_pipeline(s.x[0], function,
-                    static_cast<std::uint32_t>(descriptor_u64(descriptor, "maxTotalThreadsPerThreadgroup")));
-                value->device = s.x[0];
-                pipeline = r.create(classes.compute_pipeline, std::move(value));
-                r.invoke_block(block, {pipeline, 0, 0}, false);
-                r.release(pipeline);
-                return;
-            }
-            auto value = compute_pipeline(s.x[0], descriptor_object(descriptor, "computeFunction"),
-                                          static_cast<std::uint32_t>(descriptor_u64(descriptor, "maxTotalThreadsPerThreadgroup")));
-            value->label = r.utf8(descriptor_object(descriptor, "label"));
-            if (options) reflection = compute_reflection(*value);
-            pipeline = new_compute_object(s.x[0], std::move(value));
-        } catch (const VulkanError&) {
-            throw;
-        } catch (const std::exception& error) {
-            failure = r.error("MTLLibraryErrorDomain", 2, error.what());
-        }
-        r.invoke_block(block, {pipeline, reflection, failure}, false);
-        r.release(pipeline);
+        const auto fn_obj = descriptor ? descriptor_object(descriptor, "computeFunction") : 0;
+        const auto max_threads = descriptor ? static_cast<std::uint32_t>(descriptor_u64(descriptor, "maxTotalThreadsPerThreadgroup")) : 0U;
+        const auto label = descriptor ? r.utf8(descriptor_object(descriptor, "label")) : std::string{};
+        async_compute(s.x[0], fn_obj, max_threads, label, s.x[3], s.x[4], true);
     }, false, "v@:@Q@?");
-    r.method(cls, "newComputePipelineStateWithFunction:completionHandler:", [&r](CpuState& s, GuestMemory&) {
-        const auto block = s.x[3];
-        Address pipeline{}, failure{};
-        try {
-            if (foreign_of(s.x[2])) {
-                auto value = std::make_shared<ComputePipelineObject>();
-                value->foreign = foreign_compute_pipeline(s.x[0], s.x[2], 0);
-                value->device = s.x[0];
-                pipeline = r.create(classes.compute_pipeline, std::move(value));
-            } else {
-                pipeline = new_compute_object(s.x[0], compute_pipeline(s.x[0], s.x[2], 0));
-            }
-        } catch (const VulkanError&) {
-            throw;
-        } catch (const std::exception& error) {
-            failure = r.error("MTLLibraryErrorDomain", 2, error.what());
-        }
-        r.invoke_block(block, {pipeline, failure}, false);
-        r.release(pipeline);
+    r.method(cls, "newComputePipelineStateWithFunction:completionHandler:", [async_compute](CpuState& s, GuestMemory&) {
+        async_compute(s.x[0], s.x[2], 0, {}, 0, s.x[3], false);
     }, false, "v@:@@?");
-    // The ...options:completionHandler: forms through their synchronous
-    // ...options:reflection:error: forms; the handler (pipeline, reflection,
-    // error) runs before this returns, which Metal allows.
-    const auto through_sync = [&r](const char* sync) {
-        return [&r, sync](CpuState& s, GuestMemory& m) {
-            const auto block = s.x[4];
-            const auto scratch = r.process.allocate_guest(16);
-            m.write64(scratch, 0);
-            m.write64(scratch + 8, 0);
-            CallRegs call{};
-            call.x[2] = s.x[2];
-            call.x[3] = s.x[3];
-            call.x[4] = s.x[3] ? scratch : 0;   // reflection only when options ask for it
-            call.x[5] = scratch + 8;
-            const auto pipeline = r.objc.send(s.x[0], sync, call).x0;
-            const auto reflection = m.read64(scratch), failure = m.read64(scratch + 8);
-            r.process.release_guest(scratch);
-            r.invoke_block(block, {pipeline, reflection, failure}, false);
-            r.release(pipeline);
-        };
-    };
-    r.method(cls, "newRenderPipelineStateWithDescriptor:options:completionHandler:",
-             through_sync("newRenderPipelineStateWithDescriptor:options:reflection:error:"), false, "v@:@Q@?");
-    r.method(cls, "newComputePipelineStateWithFunction:options:completionHandler:",
-             through_sync("newComputePipelineStateWithFunction:options:reflection:error:"), false, "v@:@Q@?");
+    r.method(cls, "newRenderPipelineStateWithDescriptor:options:completionHandler:", [async_render](CpuState& s, GuestMemory&) {
+        async_render(s.x[0], s.x[2], s.x[3], s.x[4], true);
+    }, false, "v@:@Q@?");
+    r.method(cls, "newComputePipelineStateWithFunction:options:completionHandler:", [async_compute](CpuState& s, GuestMemory&) {
+        async_compute(s.x[0], s.x[2], 0, {}, s.x[3], s.x[4], true);
+    }, false, "v@:@Q@?");
     // Tile and mesh render pipelines are not translated (no Apple or Metal3
     // family is claimed): nil with an error, or the handler with one.
     for (const auto& [selector, what] : std::initializer_list<std::pair<const char*, const char*>>{

@@ -14,9 +14,12 @@
 #include "alchemy/gui/tests/fill_fixture.hpp"
 
 #include <array>
+#include <atomic>
+#include <chrono>
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
+#include <thread>
 #ifdef _WIN32
 #include <process.h>
 #else
@@ -403,10 +406,86 @@ void refusals(Fixture& f) {
     }
 }
 
+Address global_block(Fixture& f, std::string name, transmute::GuestCallHandler handler) {
+    const auto invoke = f.process.install_function(std::move(name), std::move(handler), "alchemy.test");
+    const auto value = f.process.allocate_guest(32), descriptor = f.process.allocate_guest(16);
+    f.engine.write64(descriptor, 0);
+    f.engine.write64(descriptor + 8, 32);
+    f.engine.write64(value, f.symbol("/usr/lib/libSystem.B.dylib", "__NSConcreteGlobalBlock"));
+    f.engine.write32(value + 8, 1U << 28);   // BLOCK_IS_GLOBAL
+    f.engine.write32(value + 12, 0);
+    f.engine.write64(value + 16, invoke);
+    f.engine.write64(value + 24, descriptor);
+    return value;
+}
+
+// Asynchronous library and compute pipeline compilation via completionHandler: runs off-thread
+// and delivers valid ObjC library/pipeline/reflection objects on the completion thread.
+void async_compilation(Fixture& f) {
+    const auto d = device(f);
+    if (!d) { std::cout << "  no Metal device (no Vulkan 1.3 GPU): skipped\n"; return; }
+    static std::atomic<Address> async_lib{0}, async_lib_err{0};
+    static std::atomic<bool> lib_done{false};
+    async_lib = 0; async_lib_err = 0; lib_done = false;
+    const auto lib_block = global_block(f, "_alchemy_test_async_lib_cb", [&f](transmute::CpuState& s, transmute::GuestMemory&) {
+        async_lib = s.x[1] ? f.send(s.x[1], "retain") : 0;
+        async_lib_err = s.x[2];
+        lib_done = true;
+    });
+    const auto source = f.cf.string(R"(
+#include <metal_stdlib>
+using namespace metal;
+kernel void add_ten(device uint* out [[buffer(0)]]) { out[0] = 32u + 10u; }
+)");
+    static_cast<void>(f.send(d, "newLibraryWithSource:options:completionHandler:", {source, 0, lib_block}));
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(30);
+    while (!lib_done.load() && std::chrono::steady_clock::now() < deadline)
+        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    require(lib_done.load() && async_lib.load() != 0 && async_lib_err.load() == 0,
+            "async newLibraryWithSource:options:completionHandler: succeeds");
+    const auto fn = f.send(async_lib.load(), "newFunctionWithName:", {f.cf.string("add_ten")});
+    require(fn != 0, "async library yields kernel function");
+
+    static std::atomic<Address> async_pipe{0}, async_refl{0}, async_pipe_err{0};
+    static std::atomic<bool> pipe_done{false};
+    async_pipe = 0; async_refl = 0; async_pipe_err = 0; pipe_done = false;
+    const auto pipe_block = global_block(f, "_alchemy_test_async_pipe_cb", [&f](transmute::CpuState& s, transmute::GuestMemory&) {
+        async_pipe = s.x[1] ? f.send(s.x[1], "retain") : 0;
+        async_refl = s.x[2] ? f.send(s.x[2], "retain") : 0;
+        async_pipe_err = s.x[3];
+        pipe_done = true;
+    });
+    static_cast<void>(f.send(d, "newComputePipelineStateWithFunction:options:completionHandler:", {fn, 3, pipe_block}));
+    const auto pipe_deadline = std::chrono::steady_clock::now() + std::chrono::seconds(30);
+    while (!pipe_done.load() && std::chrono::steady_clock::now() < pipe_deadline)
+        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    require(pipe_done.load() && async_pipe.load() != 0 && async_refl.load() != 0 && async_pipe_err.load() == 0,
+            "async newComputePipelineStateWithFunction:options:completionHandler: produces pipeline and reflection");
+
+    // Dispatch the asynchronously compiled pipeline and verify its output.
+    const auto out = f.send(d, "newBufferWithLength:options:", {16, 0});
+    const auto queue = f.send(d, "newCommandQueue");
+    const auto cb = f.send(queue, "commandBuffer");
+    const auto enc = f.send(cb, "computeCommandEncoder");
+    static_cast<void>(f.send(enc, "setComputePipelineState:", {async_pipe.load()}));
+    static_cast<void>(f.send(enc, "setBuffer:offset:atIndex:", {out, 0, 0}));
+    const auto one = f.block(24);
+    f.engine.write64(one, 1); f.engine.write64(one + 8, 1); f.engine.write64(one + 16, 1);
+    static_cast<void>(f.send(enc, "dispatchThreadgroups:threadsPerThreadgroup:", {one, one}));
+    static_cast<void>(f.send(enc, "endEncoding"));
+    static_cast<void>(f.send(cb, "commit"));
+    static_cast<void>(f.send(cb, "waitUntilCompleted"));
+    require(f.send(cb, "status") == 4 && f.engine.read32(f.send(out, "contents")) == 42,
+            "asynchronously compiled pipeline executes correctly");
+    for (const auto o : {queue, out, async_refl.load(), async_pipe.load(), fn, async_lib.load()})
+        static_cast<void>(f.send(o, "release"));
+}
+
 } // namespace
 
 int main() {
     return run("metal libraries", {{"libraries and argument buffers", libraries}, {"reflection", reflection},
                                     {"precompiled libraries", precompiled}, {"binary archives", archives},
-                                    {"refusals", refusals}, {"tier 2 argument buffers", tier2_arguments}});
+                                    {"refusals", refusals}, {"tier 2 argument buffers", tier2_arguments},
+                                    {"async compilation", async_compilation}});
 }

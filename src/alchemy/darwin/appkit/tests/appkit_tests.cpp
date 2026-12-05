@@ -1819,6 +1819,22 @@ void frame_views(Fixture& f) {
     require(f.id(content, "superview") == frame, "the same frame class keeps the frame view");
     require(same(frame_of(frame), {{0, 0}, {500, 350}}) && same(frame_of(close), {{7, 328}, {14, 16}}), "full-size content");
     require(same(f.rect_of(f.send(window, "contentLayoutRect")), {{0, 0}, {500, 322}}), "-contentLayoutRect leaves out the title bar");
+    // setFrame:display: on a full-size-content window preserves exact 1:1 content dimensions.
+    CallRegs full_set;
+    gui::appkit::put_rect(full_set, 0, {{40, 50}, {1200, 800}});
+    full_set.x[2] = 0;
+    static_cast<void>(f.send(window, "setFrame:display:", full_set));
+    require(same(f.rect_of(f.send(window, "frame")), {{40, 50}, {1200, 800}}) &&
+                same(frame_of(content), {{0, 0}, {1200, 800}}),
+            "full-size-content setFrame:display: keeps 1:1 content dimensions");
+    require((f.id(window, "isZoomed") & 0xff) == 0, "-isZoomed starts false");
+    static_cast<void>(f.id(window, "zoom:", {0}));
+    require((f.id(window, "isZoomed") & 0xff) == 1, "-isZoomed reflects host zoom state");
+    static_cast<void>(f.id(window, "zoom:", {0}));
+    require((f.id(window, "isZoomed") & 0xff) == 0, "-isZoomed clears on unzoom");
+    // Restore previous size for subsequent borderless checks below.
+    gui::appkit::put_size(size, 0, {500, 350});
+    static_cast<void>(f.send(window, "setContentSize:", size));
 
     // Borderless: an NSNextStepFrame without buttons; the content view moves over.
     static_cast<void>(f.id(frame, "retain"));

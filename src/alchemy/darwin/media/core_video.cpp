@@ -171,7 +171,9 @@ std::int32_t CoreVideo::create(std::uint32_t width, std::uint32_t height, std::u
     state->attributes = attributes ? retain(attributes) : 0;
     // IOSurface-backed when asked for, and for Metal and OpenGL use (their textures alias the surface).
     const auto truthy = [&](std::string_view key) { const auto v = value(attributes, key); return v && cf.number_value(v).value_or(0) != 0; };
-    if (value(attributes, "IOSurfaceProperties") || truthy("MetalCompatibility") || truthy("OpenGLCompatibility")) {
+    if (value(attributes, "IOSurfaceProperties") || truthy("MetalCompatibility") || truthy("OpenGLCompatibility") ||
+        truthy("IOSurfaceCoreAnimationCompatibility") || truthy("OpenGLTextureCacheCompatibility") ||
+        truthy("IOSurfaceOpenGLTextureCompatibility") || truthy("IOSurfaceOpenGLFBOCompatibility")) {
         // An IOSurface of the same geometry: IOSurfaceCreate with plane info for planar formats.
         std::vector<std::pair<Address, Address>> entries;
         const auto put = [&](std::string_view key, std::int64_t n) { entries.emplace_back(cf.string(key), cf.integer(n, 9)); };
@@ -331,12 +333,16 @@ void CoreVideo::install_buffers() {
         if (!s.x[3]) { s.x[0] = status(cv_invalid_argument); return; }
         Address made{};
         const auto code = create_with_surface(s.x[1], made);
+        if (code == cv_success && s.x[2]) {
+            if (const auto b = buffer(made)) b->attributes = retain(s.x[2]);
+        }
         m.write64(s.x[3], made);
         s.x[0] = status(code);
     });
     // CVPixelBufferCreateWithBytes(allocator, width, height, format, base, bytesPerRow, releaseCallback,
     //     releaseRefCon, [stack] attributes, [stack] CVPixelBufferRef *out)
     raw(core_video, "_CVPixelBufferCreateWithBytes", [this](CpuState& s, GuestMemory& m) {
+        const auto attributes = m.read64(s.sp);
         const auto out = m.read64(s.sp + 8);
         if (out) m.write64(out, 0);
         const auto width = static_cast<std::uint32_t>(s.x[1]), height = static_cast<std::uint32_t>(s.x[2]), format = static_cast<std::uint32_t>(s.x[3]);
@@ -351,6 +357,7 @@ void CoreVideo::install_buffers() {
         state->planes = {{s.x[4], width, height, s.x[5]}};
         state->data = s.x[4];
         state->data_size = s.x[5] * height;
+        state->attributes = attributes ? retain(attributes) : 0;
         state->release_callback = s.x[6];
         state->release_refcon = s.x[7];
         m.write64(out, make(std::move(state)));
@@ -361,6 +368,7 @@ void CoreVideo::install_buffers() {
     //     releaseCallback, releaseRefCon, attributes, CVPixelBufferRef *out)
     raw(core_video, "_CVPixelBufferCreateWithPlanarBytes", [this](CpuState& s, GuestMemory& m) {
         const auto stack = [&](unsigned index) { return m.read64(s.sp + 8ULL * index); };
+        const auto attributes = stack(5);
         const auto out = stack(6);
         if (out) m.write64(out, 0);
         const auto width = static_cast<std::uint32_t>(s.x[1]), height = static_cast<std::uint32_t>(s.x[2]), format = static_cast<std::uint32_t>(s.x[3]);
@@ -379,6 +387,7 @@ void CoreVideo::install_buffers() {
                                      static_cast<std::uint32_t>(m.read64(heights + 8ULL * i)), m.read64(rows + 8ULL * i)});
         state->data = s.x[4] ? s.x[4] : state->planes[0].base;
         state->data_size = s.x[5];
+        state->attributes = attributes ? retain(attributes) : 0;
         state->release_callback = stack(3);
         state->release_refcon = stack(4);
         state->planar_callback = true;
@@ -485,7 +494,19 @@ void CoreVideo::install_buffers() {
             return_real(s, b ? b->height : 0, 1);
         });
     constant(core_video, "_CVImageBufferIsFlipped", 0);
-    constant(core_video, "_CVImageBufferGetColorSpace", 0);   // no CGColorSpace attachment is made
+    raw(core_video, "_CVImageBufferGetColorSpace", [this](CpuState& s, GuestMemory&) {
+        const auto b = buffer(s.x[0]);
+        if (!b) { s.x[0] = 0; return; }
+        const auto key = cf.string("CGColorSpace");
+        Address found{};
+        {
+            std::lock_guard lock(b->mutex);
+            for (const auto& a : b->attachments)
+                if (cf.equal(a.key, key)) { found = a.value; break; }
+        }
+        release(key);
+        s.x[0] = found;
+    });
 }
 
 void CoreVideo::install_attachments() {

@@ -348,6 +348,49 @@ void test_window_lifecycle(win32::Win32WindowServer& server) {
     check(threw, "calls on a destroyed window fail");
 }
 
+void test_full_size_content_and_zoom(win32::Win32WindowServer& server) {
+    const std::uint64_t full_mask =
+        gui::style::titled | gui::style::closable | gui::style::miniaturizable | gui::style::resizable |
+        gui::style::full_size_content_view;
+    const gui::Rect target{{80, 90}, {1200, 800}};
+    const auto full_frame = server.frame_for_content(target, full_mask);
+    check(close_to(full_frame.origin.x, target.origin.x, 1e-6) &&
+              close_to(full_frame.origin.y, target.origin.y, 1e-6) &&
+              close_to(full_frame.size.width, target.size.width, 1e-6) &&
+              close_to(full_frame.size.height, target.size.height, 1e-6),
+          "full_size_content_view frame_for_content keeps exact 1:1 geometry");
+    const auto full_content = server.content_for_frame(target, full_mask);
+    check(close_to(full_content.origin.x, target.origin.x, 1e-6) &&
+              close_to(full_content.origin.y, target.origin.y, 1e-6) &&
+              close_to(full_content.size.width, target.size.width, 1e-6) &&
+              close_to(full_content.size.height, target.size.height, 1e-6),
+          "full_size_content_view content_for_frame keeps exact 1:1 geometry");
+
+    auto sink = std::make_shared<RecordingSink>();
+    gui::WindowDesc description;
+    description.content_rect = {{100, 120}, {640, 480}};
+    description.style_mask = full_mask;
+    description.title = "Full-size content test";
+    const auto window = server.create_window(description, sink);
+    const auto scale = server.backing_scale(window);
+    const auto tolerance = 1.0 / scale + 1e-6;
+    const auto content = server.content_rect(window);
+    const auto frame = server.frame_rect(window);
+    check(close_to(content.size.width, 640, tolerance) && close_to(content.size.height, 480, tolerance),
+          "full_size_content_view window content_rect preserves requested size");
+    check(close_to(frame.origin.x, content.origin.x, tolerance) &&
+              close_to(frame.origin.y, content.origin.y, tolerance) &&
+              close_to(frame.size.width, content.size.width, tolerance) &&
+              close_to(frame.size.height, content.size.height, tolerance),
+          "full_size_content_view frame_rect equals content_rect");
+    check(server.is_zoomed(window) == std::optional<bool>{false}, "is_zoomed false initially");
+    server.zoom(window);
+    check(server.is_zoomed(window) == std::optional<bool>{true}, "is_zoomed true after zoom");
+    server.zoom(window);
+    check(server.is_zoomed(window) == std::optional<bool>{false}, "is_zoomed false after unzoom");
+    server.destroy_window(window);
+}
+
 void test_exception_fence(win32::Win32WindowServer& server) {
     auto sink = std::make_shared<RecordingSink>();
     gui::WindowDesc description;
@@ -1080,6 +1123,7 @@ int main() {
         }
         test_screens(server);
         test_window_lifecycle(server);
+        test_full_size_content_and_zoom(server);
         test_exception_fence(server);
         test_clipboard(server);
         test_cursors_and_keyboard(server);

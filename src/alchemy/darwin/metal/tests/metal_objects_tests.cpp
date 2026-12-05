@@ -13,6 +13,7 @@
 //     MTLFence updates and waits between encoders; MTLResidencySet
 //     bookkeeping and the MTLIO factories' MTLIOErrorDomain refusal.
 #include "alchemy/gui/tests/fill_fixture.hpp"
+#include "alchemy/darwin/metal/bridge.hpp"
 #include "alchemy/darwin/metal/gpu_identity.hpp"
 
 #include <array>
@@ -477,6 +478,175 @@ void shared_events(Fixture& f) {
     require(f.send(fenced, "status") == 4, "fenced encoders complete");
 }
 
+// CVMetalTextureCache end-to-end: default ShaderRead usage (no unnecessary GPU->IOSurface readbacks),
+// explicit kCVMetalTextureUsage override, planar 420v IOSurface wrapping, non-IOSurface lock/copy, and CFTypeIDs.
+void cv_metal_texture_cache(Fixture& f) {
+    const auto d = device(f);
+    if (!d) { std::cout << "  no Metal device: skipped\n"; return; }
+    constexpr std::string_view cv = "/System/Library/Frameworks/CoreVideo.framework/Versions/A/CoreVideo";
+    constexpr std::string_view iosurface = "/System/Library/Frameworks/IOSurface.framework/Versions/A/IOSurface";
+    const auto out = f.block(8);
+    require(f.status(cv, "_CVMetalTextureCacheCreate", {0, 0, d, 0, out}) == 0, "CVMetalTextureCacheCreate");
+    const auto cache = f.engine.read64(out);
+    require(cache != 0 && f.call(cf_library, "_CFGetTypeID", {cache}) == f.call(cv, "_CVMetalTextureCacheGetTypeID"),
+            "cache CFTypeID matches CVMetalTextureCacheGetTypeID");
+
+    // 1. IOSurface-backed BGRA buffer -> default ShaderRead usage (1), 0 GPU->IOSurface downloads on read-only copy.
+    const std::array<std::pair<Address, Address>, 1> iosurf_attrs{{{f.cf.string("IOSurfaceProperties"), f.cf.dictionary({})}}};
+    require(f.status(cv, "_CVPixelBufferCreate", {0, 8, 8, 0x42475241, f.cf.dictionary(iosurf_attrs), out}) == 0, "IOSurface BGRA pixel buffer");
+    const auto bgra = f.engine.read64(out);
+    const auto surface = f.call(cv, "_CVPixelBufferGetIOSurface", {bgra});
+    require(surface != 0, "CVPixelBuffer has IOSurface");
+    const auto base = f.call(cv, "_CVPixelBufferGetBaseAddress", {bgra});
+    const auto stride = f.call(cv, "_CVPixelBufferGetBytesPerRow", {bgra});
+    for (std::uint64_t y = 0; y < 8; ++y)
+        for (std::uint64_t x = 0; x < 8; ++x)
+            f.engine.write32(base + y * stride + x * 4, 0xFF112233);
+    const auto seed_before = f.call(iosurface, "_IOSurfaceGetSeed", {surface});
+
+    const auto cv_tex_out = f.block(8);
+    alchemy::CallRegs create{};
+    create.x[1] = cache; create.x[2] = bgra; create.x[3] = 0; create.x[4] = 80; // MTLPixelFormatBGRA8Unorm
+    create.x[5] = 8; create.x[6] = 8; create.x[7] = 0;
+    create.push_stack(cv_tex_out);
+    require(static_cast<std::int32_t>(f.regs(cv, "_CVMetalTextureCacheCreateTextureFromImage", create).x0) == 0,
+            "CVMetalTextureCacheCreateTextureFromImage BGRA");
+    const auto cv_tex = f.engine.read64(cv_tex_out);
+    require(cv_tex != 0 && f.call(cf_library, "_CFGetTypeID", {cv_tex}) == f.call(cv, "_CVMetalTextureGetTypeID"),
+            "CVMetalTexture CFTypeID matches CVMetalTextureGetTypeID");
+    const auto mtl_tex = f.call(cv, "_CVMetalTextureGetTexture", {cv_tex});
+    require(mtl_tex != 0 && f.send(mtl_tex, "usage") == 1, "default CVMetalTexture usage is ShaderRead (1)");
+
+    // Read-only blit from CVMetalTexture to a buffer: must upload once, download 0 times, and leave IOSurface seed unchanged.
+    const auto queue = f.send(d, "newCommandQueue");
+    const auto dst = f.send(d, "newBufferWithLength:options:", {8 * 8 * 4, 0});
+    const auto cb = f.send(queue, "commandBuffer");
+    const auto blit = f.send(cb, "blitCommandEncoder");
+    const auto origin = f.block(24), size = f.block(24);
+    f.engine.write64(origin, 0); f.engine.write64(origin + 8, 0); f.engine.write64(origin + 16, 0);
+    f.engine.write64(size, 8); f.engine.write64(size + 8, 8); f.engine.write64(size + 16, 1);
+    alchemy::CallRegs copy{};
+    copy.x[2] = mtl_tex; copy.x[3] = 0; copy.x[4] = 0; copy.x[5] = origin; copy.x[6] = size; copy.x[7] = dst;
+    copy.push_stack(Address{0}); copy.push_stack(Address{8 * 4}); copy.push_stack(Address{8 * 8 * 4});
+    static_cast<void>(f.objc.send(blit, "copyFromTexture:sourceSlice:sourceLevel:sourceOrigin:sourceSize:toBuffer:destinationOffset:destinationBytesPerRow:destinationBytesPerImage:", copy));
+    static_cast<void>(f.send(blit, "endEncoding"));
+    static_cast<void>(f.send(cb, "commit"));
+    static_cast<void>(f.send(cb, "waitUntilCompleted"));
+    require(f.engine.read32(f.send(dst, "contents")) == 0xFF112233, "read-only CVMetalTexture pixels reach GPU");
+    const auto stats = alchemy::metal::bridge::surface_texture_stats(mtl_tex);
+    require(stats && stats->downloads == 0, "read-only CVMetalTexture performs 0 unnecessary IOSurface downloads");
+    require(f.call(iosurface, "_IOSurfaceGetSeed", {surface}) == seed_before, "read-only use does not bump IOSurface seed");
+
+    // 2. Explicit kCVMetalTextureUsage override (ShaderRead | RenderTarget = 5).
+    const auto usage_key = f.engine.read64(f.symbol(cv, "_kCVMetalTextureUsage"));
+    const std::array<std::pair<Address, Address>, 1> usage_attrs{{{usage_key, f.cf.integer(5)}}};
+    create.x[3] = f.cf.dictionary(usage_attrs);
+    require(static_cast<std::int32_t>(f.regs(cv, "_CVMetalTextureCacheCreateTextureFromImage", create).x0) == 0,
+            "CVMetalTextureCacheCreateTextureFromImage with explicit usage");
+    const auto rt_cv_tex = f.engine.read64(cv_tex_out);
+    require(f.send(f.call(cv, "_CVMetalTextureGetTexture", {rt_cv_tex}), "usage") == 5, "explicit kCVMetalTextureUsage applied");
+
+    // 3. Planar 420v IOSurface plane 1 (R8G8Unorm = 30) and non-IOSurface pixel buffer copy.
+    require(f.status(cv, "_CVPixelBufferCreate", {0, 16, 16, 0x34323076, f.cf.dictionary(iosurf_attrs), out}) == 0, "IOSurface 420v");
+    const auto nv12 = f.engine.read64(out);
+    alchemy::CallRegs plane1{};
+    plane1.x[1] = cache; plane1.x[2] = nv12; plane1.x[3] = 0; plane1.x[4] = 30; // MTLPixelFormatRG8Unorm
+    plane1.x[5] = 8; plane1.x[6] = 8; plane1.x[7] = 1;
+    plane1.push_stack(cv_tex_out);
+    require(static_cast<std::int32_t>(f.regs(cv, "_CVMetalTextureCacheCreateTextureFromImage", plane1).x0) == 0,
+            "CVMetalTextureCacheCreateTextureFromImage 420v plane 1");
+    const auto uv_mtl = f.call(cv, "_CVMetalTextureGetTexture", {f.engine.read64(cv_tex_out)});
+    require(uv_mtl != 0 && f.send(uv_mtl, "width") == 8 && f.send(uv_mtl, "pixelFormat") == 30 && f.send(uv_mtl, "usage") == 1,
+            "420v plane 1 MTLTexture dimensions, format and usage");
+
+    require(f.status(cv, "_CVPixelBufferCreate", {0, 4, 4, 0x42475241, 0, out}) == 0, "non-IOSurface BGRA");
+    const auto plain = f.engine.read64(out);
+    f.engine.write32(f.call(cv, "_CVPixelBufferGetBaseAddress", {plain}), 0xFF445566);
+    alchemy::CallRegs plain_req{};
+    plain_req.x[1] = cache; plain_req.x[2] = plain; plain_req.x[3] = 0; plain_req.x[4] = 80;
+    plain_req.x[5] = 4; plain_req.x[6] = 4; plain_req.x[7] = 0;
+    plain_req.push_stack(cv_tex_out);
+    require(static_cast<std::int32_t>(f.regs(cv, "_CVMetalTextureCacheCreateTextureFromImage", plain_req).x0) == 0,
+            "non-IOSurface CVMetalTexture copy succeeds");
+    static_cast<void>(f.send(queue, "release"));
+}
+
+// Placement heap metadata (-[MTLTexture heap], real -[MTLResource heapOffset]) and
+// useResource:/useHeap: lifetime retention (releasing bindless buffer before commit).
+void heaps_and_use_resource(Fixture& f) {
+    const auto d = device(f);
+    if (!d) { std::cout << "  no Metal device: skipped\n"; return; }
+    const auto hd = make(f, "MTLHeapDescriptor");
+    static_cast<void>(f.send(hd, "setType:", {1}));         // MTLHeapTypePlacement
+    static_cast<void>(f.send(hd, "setStorageMode:", {0}));  // MTLStorageModeShared
+    static_cast<void>(f.send(hd, "setSize:", {4 << 20}));   // 4 MiB
+    const auto heap = f.send(d, "newHeapWithDescriptor:", {hd});
+    require(heap != 0, "placement heap created");
+
+    alchemy::CallRegs buf_req{};
+    buf_req.x[2] = 4096; buf_req.x[3] = 0;
+    const auto buf_sa = f.objc.send(d, "heapBufferSizeAndAlignWithLength:options:", buf_req);
+    const auto buf_align = std::max<std::uint64_t>(buf_sa.x1, 4096);
+    const auto buf_offset = buf_align;
+    const auto placed_buf = f.send(heap, "newBufferWithLength:options:offset:", {4096, 0, buf_offset});
+    require(placed_buf != 0 && f.send(placed_buf, "heap") == heap && f.send(placed_buf, "heapOffset") == buf_offset,
+            "placed MTLBuffer reports real heap and non-zero heapOffset");
+
+    const auto td = make(f, "MTLTextureDescriptor");
+    static_cast<void>(f.send(td, "setPixelFormat:", {70})); // MTLPixelFormatRGBA8Unorm
+    static_cast<void>(f.send(td, "setWidth:", {32}));
+    static_cast<void>(f.send(td, "setHeight:", {32}));
+    alchemy::CallRegs tex_req{};
+    tex_req.x[2] = td;
+    const auto tex_sa = f.objc.send(d, "heapTextureSizeAndAlignWithDescriptor:", tex_req);
+    const auto tex_align = std::max<std::uint64_t>(tex_sa.x1, 4096);
+    const auto tex_offset = ((buf_offset + std::max<std::uint64_t>(buf_sa.x0, 4096) + tex_align - 1) / tex_align) * tex_align;
+    const auto placed_tex = f.send(heap, "newTextureWithDescriptor:offset:", {td, tex_offset});
+    require(placed_tex != 0 && f.send(placed_tex, "heap") == heap && f.send(placed_tex, "heapOffset") == tex_offset,
+            "placed MTLTexture reports real -[MTLTexture heap] and non-zero heapOffset");
+
+    // useResource:usage: and useHeap: retain resources on the command buffer even if released before commit.
+    const auto error = f.block(8);
+    const auto lib = f.send(d, "newLibraryWithSource:options:error:", {f.cf.string(R"(
+#include <metal_stdlib>
+using namespace metal;
+struct Args { device uint* src [[id(0)]]; device uint* dst [[id(1)]]; };
+kernel void copy_indirect(constant Args& a [[buffer(0)]]) { a.dst[0] = a.src[0] + 7u; }
+)"), 0, error});
+    require(lib != 0, "useResource kernel compiles");
+    const auto fn = f.send(lib, "newFunctionWithName:", {f.cf.string("copy_indirect")});
+    const auto pipe = f.send(d, "newComputePipelineStateWithFunction:error:", {fn, error});
+    const auto arg_enc = f.send(fn, "newArgumentEncoderWithBufferIndex:", {0});
+    const auto arg_buf = f.send(d, "newBufferWithLength:options:", {f.send(arg_enc, "encodedLength"), 0});
+    const auto ephemeral_src = f.send(d, "newBufferWithLength:options:", {64, 0});
+    const auto dst = f.send(d, "newBufferWithLength:options:", {64, 0});
+    f.engine.write32(f.send(ephemeral_src, "contents"), 35);
+    static_cast<void>(f.send(arg_enc, "setArgumentBuffer:offset:", {arg_buf, 0}));
+    static_cast<void>(f.send(arg_enc, "setBuffer:offset:atIndex:", {ephemeral_src, 0, 0}));
+    static_cast<void>(f.send(arg_enc, "setBuffer:offset:atIndex:", {dst, 0, 1}));
+
+    const auto queue = f.send(d, "newCommandQueue");
+    const auto cb = f.send(queue, "commandBuffer");
+    const auto enc = f.send(cb, "computeCommandEncoder");
+    static_cast<void>(f.send(enc, "setComputePipelineState:", {pipe}));
+    static_cast<void>(f.send(enc, "setBuffer:offset:atIndex:", {arg_buf, 0, 0}));
+    static_cast<void>(f.send(enc, "useResource:usage:", {ephemeral_src, 1}));
+    static_cast<void>(f.send(enc, "useResource:usage:", {dst, 2}));
+    static_cast<void>(f.send(enc, "useHeap:", {heap}));
+    const auto one = f.block(24);
+    f.engine.write64(one, 1); f.engine.write64(one + 8, 1); f.engine.write64(one + 16, 1);
+    static_cast<void>(f.send(enc, "dispatchThreadgroups:threadsPerThreadgroup:", {one, one}));
+    static_cast<void>(f.send(enc, "endEncoding"));
+    // Release ephemeral_src BEFORE commit: useResource: must keep the Vulkan buffer alive until GPU completion.
+    static_cast<void>(f.send(ephemeral_src, "release"));
+    static_cast<void>(f.send(cb, "commit"));
+    static_cast<void>(f.send(cb, "waitUntilCompleted"));
+    require(f.send(cb, "status") == 4 && f.engine.read32(f.send(dst, "contents")) == 42,
+            "useResource: keeps bindless buffer alive past pre-commit release");
+    for (const auto o : {placed_tex, placed_buf, heap, arg_enc, arg_buf, dst, pipe, fn, lib, queue})
+        static_cast<void>(f.send(o, "release"));
+}
+
 } // namespace
 
 int main() {
@@ -484,5 +654,6 @@ int main() {
                                  {"queues and logs", queues_and_logs}, {"shared events", shared_events},
                                  {"sampler lod clamps", sampler_lod_clamps}, {"shared event listeners", shared_event_listeners},
                                  {"host buffers", host_buffers}, {"residency and io", residency_and_io},
-                                 {"gpu times", gpu_times}});
+                                 {"gpu times", gpu_times}, {"cv metal texture cache", cv_metal_texture_cache},
+                                 {"heaps and useResource", heaps_and_use_resource}});
 }

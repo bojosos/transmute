@@ -209,11 +209,13 @@ public:
     Rect content_rect(WindowId id) const override { return at(id).content; }
     Rect frame_rect(WindowId id) const override { return frame_for_content(at(id).content, at(id).style); }
     Rect frame_for_content(Rect rect, std::uint64_t style_mask) const override {
-        if (style_mask & style::titled) rect.size.height += title_bar;
+        if ((style_mask & style::titled) && !(style_mask & (style::full_screen | style::full_size_content_view)))
+            rect.size.height += title_bar;
         return rect;
     }
     Rect content_for_frame(Rect rect, std::uint64_t style_mask) const override {
-        if (style_mask & style::titled) rect.size.height -= title_bar;
+        if ((style_mask & style::titled) && !(style_mask & (style::full_screen | style::full_size_content_view)))
+            rect.size.height -= title_bar;
         return rect;
     }
     void set_content_limits(WindowId id, Size minimum, Size maximum) override { at(id).minimum = minimum; at(id).maximum = maximum; }
@@ -221,6 +223,7 @@ public:
         notify(id, miniaturized ? Notification::miniaturized : Notification::deminiaturized);
     }
     void zoom(WindowId id) override { at(id).zoomed = !at(id).zoomed; }
+    std::optional<bool> is_zoomed(WindowId id) const override { return at(id).zoomed; }
     void begin_window_drag(WindowId id) override { ++at(id).drags; }
     void set_capture_excluded(WindowId id, bool excluded) override { at(id).capture_excluded = excluded; }
     StatusItemId create_status_item(const Image& image, std::string_view tool_tip) override {

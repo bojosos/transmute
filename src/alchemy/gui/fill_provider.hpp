@@ -119,6 +119,7 @@ enum class TypeId : std::uint64_t {
     vt_pixel_rotation_session,       // darwin/media/pixel_transfer.cpp
     allocator,                       // darwin/corefoundation/cf_allocators.cpp
     vt_compression_session,          // darwin/media/vt_compression.cpp
+    cv_metal_texture_cache, cv_metal_texture,   // darwin/media/video.cpp
 };
 
 inline std::int64_t sign32(std::uint64_t value) { return static_cast<std::int32_t>(static_cast<std::uint32_t>(value)); }

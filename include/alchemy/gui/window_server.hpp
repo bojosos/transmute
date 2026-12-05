@@ -335,6 +335,13 @@ public:
     virtual void set_content_limits(WindowId window, Size minimum, Size maximum) = 0;
     virtual void miniaturize(WindowId window, bool miniaturized) = 0;
     virtual void zoom(WindowId window) = 0;
+    // Host-reported zoomed/maximized state when the window server tracks it
+    // (nullopt: AppKit falls back to comparing frame_rect against the screen's
+    // visible_frame).
+    [[nodiscard]] virtual std::optional<bool> is_zoomed(WindowId window) const {
+        static_cast<void>(window);
+        return std::nullopt;
+    }
     virtual void set_full_screen(WindowId window, bool full_screen) = 0;
     // -[NSWindow performWindowDragWithEvent:]: the user moves `window` with
     // the mouse button that is down, as dragging its title bar does; returns

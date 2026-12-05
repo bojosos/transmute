@@ -228,6 +228,32 @@ void core_video(Fixture& f) {
             "420v planes on an IOSurface");
     f.call(cv, "_CVBufferPropagateAttachments", {bgra, nv12});
     require(f.call(cv, "_CVBufferGetAttachment", {nv12, attachment_key, 0}) == attachment_value, "propagated attachment");
+    // CVImageBufferGetColorSpace returns an attached kCVImageBufferCGColorSpaceKey value.
+    const auto cs_key = f.engine.read64(f.symbol(cv, "_kCVImageBufferCGColorSpaceKey"));
+    const auto srgb_name = f.cf.string("kCGColorSpaceSRGB");
+    const auto cs_val = f.call("/System/Library/Frameworks/CoreGraphics.framework/Versions/A/CoreGraphics",
+                               "_CGColorSpaceCreateWithName", {srgb_name});
+    require(cs_val != 0 && f.call(cv, "_CVImageBufferGetColorSpace", {bgra}) == 0, "no color space before attachment");
+    f.call(cv, "_CVBufferSetAttachment", {bgra, cs_key, cs_val, 1});
+    require(f.call(cv, "_CVImageBufferGetColorSpace", {bgra}) == cs_val, "CVImageBufferGetColorSpace reads attachment");
+    // CoreAnimation/OpenGL compatibility keys also request an IOSurface-backed CVPixelBuffer.
+    const std::array<std::pair<Address, Address>, 1> ca_attrs{{{f.cf.string("IOSurfaceCoreAnimationCompatibility"), f.cf.integer(1)}}};
+    require(f.status(cv, "_CVPixelBufferCreate", {0, 16, 16, 0x42475241, f.cf.dictionary(ca_attrs), out}) == 0 &&
+                f.call(cv, "_CVPixelBufferGetIOSurface", {f.engine.read64(out)}) != 0,
+            "IOSurfaceCoreAnimationCompatibility backs buffer with IOSurface");
+    const auto ca_surface = f.call(cv, "_CVPixelBufferGetIOSurface", {f.engine.read64(out)});
+    // CVPixelBufferCreateWithIOSurface preserves passed attributes in CopyCreationAttributes.
+    const std::array<std::pair<Address, Address>, 1> extra_attrs{{{f.cf.string("CustomTag"), f.cf.integer(42)}}};
+    require(f.status(cv, "_CVPixelBufferCreateWithIOSurface", {0, ca_surface, f.cf.dictionary(extra_attrs), out}) == 0,
+            "CVPixelBufferCreateWithIOSurface with attributes");
+    const auto created_attrs = f.call(cv, "_CVPixelBufferCopyCreationAttributes", {f.engine.read64(out)});
+    const auto tag_val = f.cf.dictionary_value(created_attrs, f.cf.string("CustomTag"));
+    require(tag_val != 0 && f.cf.number_value(tag_val).value_or(0) == 42, "CreateWithIOSurface retains attributes");
+    // CVMetalTextureCache / CVMetalTexture TypeIDs are distinct and non-zero.
+    const auto cache_tid = f.call(cv, "_CVMetalTextureCacheGetTypeID");
+    const auto tex_tid = f.call(cv, "_CVMetalTextureGetTypeID");
+    require(cache_tid != 0 && tex_tid != 0 && cache_tid != tex_tid && cache_tid != f.call(cv, "_CVPixelBufferGetTypeID"),
+            "CVMetalTextureCacheGetTypeID and CVMetalTextureGetTypeID are distinct");
     // Wrapped bytes: the release callback runs when the buffer goes.
     static bool released = false;
     const auto callback = f.process.install_function("_alchemy_test_pixels_released", [](transmute::CpuState& s, transmute::GuestMemory&) {

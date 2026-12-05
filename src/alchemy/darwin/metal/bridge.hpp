@@ -237,6 +237,11 @@ void install_listener_dispatch(Runtime& r);
 // Invokes a _Block_copy'd guest block (ownership passes) with `arguments` on
 // the completion thread, from any thread (buffer deallocators).
 void run_block_later(Address block, std::vector<std::uint64_t> arguments);
+// Runs pure-C++ compilation `host_work` on a bounded host worker pool and
+// then runs `guest_delivery` on the completion thread. Returns false without
+// running either callback when ALCHEMY_METAL_ASYNC_COMPILE=0 or no completion
+// thread is available (caller falls back to synchronous execution).
+bool run_async_compile(std::function<void()> host_work, std::function<void()> guest_delivery);
 // Waits on behalf of a guest thread, polling for process stops.
 void wait_for(const std::function<bool(std::uint64_t timeout_ns)>& wait, std::string_view operation);
 

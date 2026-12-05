@@ -1370,6 +1370,11 @@ Rect Win32WindowServer::frame_rect(WindowId window) const {
     require_main_thread("frame_rect");
     const ThreadDpiScope dpi_scope;   // physical pixels whatever the caller's DPI awareness
     const auto target = record(window, "frame_rect");
+    // A full-size-content window's AppKit content covers its entire frame (as on
+    // macOS and Linux X11/Wayland); returning content_rect keeps setFrame: and
+    // content_rect in 1:1 agreement so the top titlebar and side borders never
+    // clip the guest's composited backing store.
+    if (target->full_screen || (target->style_mask & style::full_size_content_view)) return content_rect(window);
     const auto frame = normal_frame(target->hwnd);
     const auto screens = layout();
     return screens.to_points(PixelRect{frame.left, frame.top, frame.right, frame.bottom},
@@ -1377,7 +1382,7 @@ Rect Win32WindowServer::frame_rect(WindowId window) const {
 }
 
 Rect Win32WindowServer::frame_for_content(Rect content, std::uint64_t style_mask) const {
-    if (style_mask & style::full_screen) return content;
+    if (style_mask & (style::full_screen | style::full_size_content_view)) return content;
     const auto screens = layout();
     const auto scale = screens.monitors()[screens.monitor_for_rect(content)].pixels.scale;
     const auto styles = win32_style(style_mask, 0, false);
@@ -1388,7 +1393,7 @@ Rect Win32WindowServer::frame_for_content(Rect content, std::uint64_t style_mask
 }
 
 Rect Win32WindowServer::content_for_frame(Rect frame, std::uint64_t style_mask) const {
-    if (style_mask & style::full_screen) return frame;
+    if (style_mask & (style::full_screen | style::full_size_content_view)) return frame;
     const auto screens = layout();
     const auto scale = screens.monitors()[screens.monitor_for_rect(frame)].pixels.scale;
     const auto styles = win32_style(style_mask, 0, false);
@@ -1494,6 +1499,12 @@ void Win32WindowServer::zoom(WindowId window) {
                      SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED);
     }
     rethrow_pending();
+}
+
+std::optional<bool> Win32WindowServer::is_zoomed(WindowId window) const {
+    require_main_thread("is_zoomed");
+    const auto target = record(window, "is_zoomed");
+    return IsZoomed(target->hwnd) != FALSE;
 }
 
 void Win32WindowServer::set_full_screen(WindowId window, bool full_screen) {

@@ -152,6 +152,7 @@ std::shared_ptr<Buffer> Buffer::create_placed(std::shared_ptr<PlacementMemory> p
     result->memory.offset = heap.offset + offset;
     result->memory.size = requirements.size;
     result->memory.mapped = heap.mapped ? heap.mapped + offset : nullptr;
+    result->heap_offset = offset;
     result->placement_ = std::move(placement);
     check(d.vk.vkBindBufferMemory(d.device, result->buffer, result->memory.memory, result->memory.offset), "vkBindBufferMemory");
     VkBufferDeviceAddressInfo address{VK_STRUCTURE_TYPE_BUFFER_DEVICE_ADDRESS_INFO};
@@ -560,6 +561,7 @@ std::shared_ptr<Texture> Texture::create(std::shared_ptr<Device> owner, const Te
         result->memory.offset = heap.offset + offset;
         result->memory.size = requirements.size;
         result->memory.mapped = nullptr;
+        result->heap_offset = offset;
         result->backing = std::move(placement);
     } else {
         result->memory = d.allocate(requirements, MemoryKind::device_local, true);

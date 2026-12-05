@@ -134,6 +134,7 @@ public:
     void set_content_limits(WindowId window, Size minimum, Size maximum) override;
     void miniaturize(WindowId window, bool miniaturized) override;
     void zoom(WindowId window) override;
+    std::optional<bool> is_zoomed(WindowId window) const override;
     void set_full_screen(WindowId window, bool full_screen) override;
     void begin_window_drag(WindowId window) override;
     void set_capture_excluded(WindowId window, bool excluded) override;
