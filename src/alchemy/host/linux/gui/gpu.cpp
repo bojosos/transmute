@@ -46,18 +46,36 @@ Result<void*> vulkan_get_instance_proc_addr() {
 
 Result<void*> air_translator_symbol(const char* name) {
     static void* const module = []() -> void* {
-        std::string path;
+        auto try_load = [](const std::string& path) -> void* {
+            if (path.empty() || path.find('/') == std::string::npos) return nullptr;
+            // A path with a slash: dlopen loads that file, no search.
+            return dlopen(path.c_str(), RTLD_NOW | RTLD_LOCAL);
+        };
         if (const char* named = std::getenv("ALCHEMY_M2V_CAPI"); named && *named) {
-            path = named;
-        } else {
-            std::string executable(4096, '\0');
-            const auto length = readlink("/proc/self/exe", executable.data(), executable.size());
-            if (length <= 0 || static_cast<std::size_t>(length) >= executable.size()) return nullptr;
-            executable.resize(static_cast<std::size_t>(length));
-            path = executable.substr(0, executable.find_last_of('/') + 1) + "libm2v_capi.so";
+            return try_load(named);
         }
-        // A path with a slash: dlopen loads that file, no search.
-        return dlopen(path.c_str(), RTLD_NOW | RTLD_LOCAL);
+        std::string executable(4096, '\0');
+        const auto length = readlink("/proc/self/exe", executable.data(), executable.size());
+        if (length > 0 && static_cast<std::size_t>(length) < executable.size()) {
+            executable.resize(static_cast<std::size_t>(length));
+            const auto slash = executable.find_last_of('/');
+            if (slash != std::string::npos) {
+                const std::string exe_dir = executable.substr(0, slash + 1);
+                if (void* h = try_load(exe_dir + "libm2v_capi.so")) return h;
+                if (void* h = try_load(exe_dir + "runtimes/m2v-capi/libm2v_capi.so")) return h;
+            }
+        }
+        std::string data_dir;
+        if (const char* xdg = std::getenv("XDG_DATA_HOME"); xdg && xdg[0] == '/') {
+            data_dir = std::string(xdg) + "/alchemy/";
+        } else if (const char* home = std::getenv("HOME"); home && home[0] == '/') {
+            data_dir = std::string(home) + "/.local/share/alchemy/";
+        }
+        if (!data_dir.empty()) {
+            if (void* h = try_load(data_dir + "runtimes/m2v-capi/libm2v_capi.so")) return h;
+            if (void* h = try_load(data_dir + "libm2v_capi.so")) return h;
+        }
+        return nullptr;
     }();
     if (!module) return Error::not_found;
     void* const entry = dlsym(module, name);

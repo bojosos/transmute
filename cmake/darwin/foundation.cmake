@@ -40,7 +40,6 @@ list(APPEND ALCHEMY_GUI_SOURCES
     src/alchemy/darwin/foundation/predicate.cpp
     src/alchemy/darwin/foundation/calendar.cpp
     src/alchemy/darwin/foundation/byte_count.cpp
-    src/alchemy/darwin/foundation/xml.cpp
     src/alchemy/darwin/foundation/guest.cpp
     src/alchemy/darwin/foundation/class_objects.cpp
     src/alchemy/darwin/foundation/sorting.cpp

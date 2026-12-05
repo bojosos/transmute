@@ -2,6 +2,7 @@
 // behave as their headers say. On the null backend every call must fail with
 // Error::unsupported (or return its documented neutral value).
 #include "alchemy/host/crypto.hpp"
+#include "alchemy/host/desktop.hpp"
 #include "alchemy/host/dns_sd.hpp"
 #include "alchemy/host/files.hpp"
 #include "alchemy/host/host.hpp"
@@ -589,6 +590,10 @@ void null_backend() {
     require(host::http::Session::open("test", {}).error() == host::Error::unsupported &&
                 host::http::user_proxy().error() == host::Error::unsupported,
         "null HTTP fails");
+    host::desktop::Shortcut sc{"test", "Test App", "/bin/true", {}, {}, {}, {}};
+    require(host::desktop::create_shortcut(sc).error() == host::Error::unsupported &&
+                host::desktop::remove_shortcut("/tmp/test.desktop").error() == host::Error::unsupported,
+            "null desktop fails");
 }
 
 void http_area() {
@@ -875,6 +880,7 @@ void certificate_area() {
 }
 
 void power_area();
+void desktop_area();
 
 void dns_sd_area() {
     namespace dns_sd = host::dns_sd;
@@ -1436,6 +1442,46 @@ void real_backend() {
     require(host::system::host_name() && !host::system::host_name()->empty() && host::system::host_name(false), "host names");
     require(host::system::user_name() && !host::system::user_name()->empty(), "user name");
     run_area("power", power_area);
+    run_area("desktop", desktop_area);
+}
+
+void desktop_area() {
+    const auto tmp = host::system::known_directory(host::system::Directory::temporary);
+    require(static_cast<bool>(tmp), "desktop: temporary directory");
+    const auto dir = std::filesystem::path(std::u8string(tmp->begin(), tmp->end())) /
+                     ("alchemy-desktop-test-" + std::to_string(host::process::current_pid()));
+    std::error_code ec;
+    std::filesystem::remove_all(dir, ec);
+    const auto saved = host::process::environment("ALCHEMY_DESKTOP_DIR");
+    const auto dir_u8 = dir.u8string();
+    require(static_cast<bool>(host::process::set_environment(
+        "ALCHEMY_DESKTOP_DIR", std::string_view(reinterpret_cast<const char*>(dir_u8.data()), dir_u8.size()))),
+        "desktop: set ALCHEMY_DESKTOP_DIR");
+    struct Cleanup {
+        std::filesystem::path dir;
+        std::optional<std::string> saved;
+        ~Cleanup() {
+            static_cast<void>(host::process::set_environment("ALCHEMY_DESKTOP_DIR", saved));
+            std::error_code e;
+            std::filesystem::remove_all(dir, e);
+        }
+    } cleanup{dir, saved};
+
+    const auto self = host::process::image_path(host::process::current_pid());
+    require(static_cast<bool>(self) && !self->empty(), "desktop: image_path");
+    host::desktop::Shortcut sc;
+    sc.id = "Alchemy Test App";
+    sc.name = "Alchemy Test App";
+    sc.executable = *self;
+    sc.arguments = {"run", "--root", "C:/Some Path/root", "Demo.app"};
+    sc.comment = "Test launcher";
+    const auto created = host::desktop::create_shortcut(sc);
+    require(static_cast<bool>(created) && !created->empty(), "desktop: create_shortcut");
+    const auto created_path = std::filesystem::path(std::u8string(created->begin(), created->end()));
+    require(std::filesystem::is_regular_file(created_path), "desktop: shortcut file exists");
+    require(static_cast<bool>(host::desktop::remove_shortcut(*created)), "desktop: remove_shortcut");
+    require(!std::filesystem::exists(created_path), "desktop: shortcut file removed");
+    require(static_cast<bool>(host::desktop::remove_shortcut(*created)), "desktop: remove_shortcut is idempotent");
 }
 
 // Power requests and the power source (a container without a session

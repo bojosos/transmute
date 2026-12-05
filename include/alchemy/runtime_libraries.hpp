@@ -1,9 +1,11 @@
 #pragma once
 
 #include <filesystem>
+#include <optional>
 #include <span>
 #include <string>
 #include <string_view>
+#include <vector>
 
 namespace alchemy {
 
@@ -50,5 +52,35 @@ void verify_runtime_library(const RuntimeLibraryIdentity& identity, const std::f
 
 // Lower-case hexadecimal SHA-256 of a file's contents.
 [[nodiscard]] std::string sha256_file(const std::filesystem::path& file);
+
+// Expands a runtime directory: if `directory/provenance.json` exists, returns
+// {canonical(directory)}; otherwise returns sorted direct subdirectories that
+// contain a `provenance.json` (ignoring `.bak-*` backup directories).
+[[nodiscard]] std::vector<std::filesystem::path> expand_runtime_directory(const std::filesystem::path& directory);
+
+// Discovers guest runtime pack directories in priority order:
+//   1. explicit `--runtime-dir` paths (expanded, preserving non-expanded leaves for diagnostics)
+//   2. ALCHEMY_RUNTIME_DIR environment variable (';' on Windows, ':' on POSIX)
+//   3. when `allow_auto` is true and ALCHEMY_NO_AUTO_RUNTIME is not truthy:
+//      <exe_dir>/runtimes, <exe_dir>/runtime,
+//      <configured_root>/.alchemy/runtimes, <configured_root>/Library/Alchemy/runtimes,
+//      <user_data>/runtimes
+// Returns canonical deduplicated leaf directories preserving priority order.
+[[nodiscard]] std::vector<std::filesystem::path> discover_runtime_directories(
+    std::span<const std::filesystem::path> explicit_directories,
+    const std::optional<std::filesystem::path>& configured_root,
+    const std::vector<std::string>& environment,
+    bool allow_auto = true);
+
+struct RuntimePackInfo {
+    std::filesystem::path directory;
+    std::string upstream;
+    std::vector<std::string> libraries;
+    bool valid{};
+    std::string error;
+};
+
+[[nodiscard]] std::vector<RuntimePackInfo> inspect_runtime_directories(
+    std::span<const std::filesystem::path> runtime_directories);
 
 } // namespace alchemy

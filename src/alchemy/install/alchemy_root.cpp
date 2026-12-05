@@ -2,11 +2,14 @@
 // include/alchemy/alchemy_root.hpp). Project-authored, MIT.
 
 #include "alchemy/alchemy_root.hpp"
+#include "alchemy/bundle.hpp"
+#include "alchemy/host/files.hpp"
 #include "alchemy/host/process.hpp"
 #include "alchemy/host/system.hpp"
 #include "alchemy/path.hpp"
 #include "alchemy/install/install_internal.hpp"
 
+#include <algorithm>
 #include <cstdlib>
 #include <cstring>
 
@@ -375,6 +378,213 @@ std::vector<InstalledLink> read_link_list(const std::filesystem::path& file) {
         result.push_back(std::move(link));
     }
     return result;
+}
+
+namespace {
+
+std::string ascii_lower(std::string_view text) {
+    std::string out(text);
+    for (auto& c : out) if (c >= 'A' && c <= 'Z') c = static_cast<char>(c - 'A' + 'a');
+    return out;
+}
+
+std::filesystem::path root_config_path(const std::filesystem::path& root) {
+    return root / ".alchemy" / "config.tsv";
+}
+
+void write_root_env_file(const std::filesystem::path& root,
+                         const std::vector<std::pair<std::string, std::string>>& entries) {
+    const auto canonical = create_alchemy_root(root);
+    const auto file = root_config_path(canonical);
+    std::filesystem::create_directories(file.parent_path());
+    const auto tmp = std::filesystem::path(file).concat(".tmp" + std::to_string(host::process::current_pid()));
+    {
+        std::ofstream output(tmp, std::ios::binary | std::ios::trunc);
+        output << "alchemy-config\t1\n";
+        for (const auto& [k, v] : entries) output << "env\t" << k << '\t' << v << '\n';
+        if (!output) throw std::runtime_error("cannot write Alchemy root config: " + generic_text(tmp));
+    }
+    std::filesystem::rename(tmp, file);
+}
+
+void validate_env_pair(std::string_view key, std::string_view value) {
+    if (key.empty() || key.find_first_of("=\t\r\n") != std::string_view::npos || key.find('\0') != std::string_view::npos)
+        throw std::runtime_error("invalid environment variable name: " + std::string(key));
+    if (value.find_first_of("\t\r\n") != std::string_view::npos || value.find('\0') != std::string_view::npos)
+        throw std::runtime_error("environment variable value cannot contain tab, newline or NUL");
+}
+
+void remove_desktop_records(const std::filesystem::path& root, const std::string& bundle_name, std::ostream& log) {
+    std::error_code error;
+    const auto record = root / ".alchemy" / "desktop" / utf8_path(bundle_name + ".tsv");
+    if (!std::filesystem::is_regular_file(record, error)) return;
+    std::ifstream input(record, std::ios::binary);
+    std::string line;
+    while (std::getline(input, line)) {
+        if (!line.empty() && line.back() == '\r') line.pop_back();
+        const auto tab = line.find('\t');
+        if (tab == std::string::npos || tab + 1 >= line.size()) continue;
+        const auto kind = line.substr(0, tab);
+        const auto target = line.substr(tab + 1);
+        if (kind == "shortcut" || kind == "icon") {
+            const auto path = utf8_path(target);
+            if (std::filesystem::exists(std::filesystem::symlink_status(path, error))) {
+                std::filesystem::remove(path, error);
+                log << "Removed " << kind << ' ' << target << '\n';
+            }
+        }
+    }
+    input.close();
+    std::filesystem::remove(record, error);
+}
+
+} // namespace
+
+std::vector<std::pair<std::string, std::string>> read_root_env(const std::filesystem::path& root) {
+    std::vector<std::pair<std::string, std::string>> entries;
+    std::error_code error;
+    const auto file = root_config_path(root);
+    if (!std::filesystem::is_regular_file(file, error)) return entries;
+    std::ifstream input(file, std::ios::binary);
+    if (!input) return entries;
+    std::string line;
+    if (!std::getline(input, line)) return entries;
+    if (!line.empty() && line.back() == '\r') line.pop_back();
+    if (line != "alchemy-config\t1")
+        throw std::runtime_error("unsupported Alchemy root config header: " + generic_text(file));
+    while (std::getline(input, line)) {
+        if (!line.empty() && line.back() == '\r') line.pop_back();
+        if (line.empty()) continue;
+        const auto tab1 = line.find('\t');
+        if (tab1 == std::string::npos) continue;
+        const auto tab2 = line.find('\t', tab1 + 1);
+        if (tab2 == std::string::npos) continue;
+        if (line.substr(0, tab1) != "env") continue;
+        const auto key = line.substr(tab1 + 1, tab2 - tab1 - 1);
+        const auto val = line.substr(tab2 + 1);
+        auto it = std::find_if(entries.begin(), entries.end(), [&](const auto& e) { return e.first == key; });
+        if (it != entries.end()) it->second = val;
+        else entries.emplace_back(key, val);
+    }
+    return entries;
+}
+
+void set_root_env(const std::filesystem::path& root, std::string_view key, std::string_view value) {
+    validate_env_pair(key, value);
+    auto entries = read_root_env(root);
+    auto it = std::find_if(entries.begin(), entries.end(), [&](const auto& e) { return e.first == key; });
+    if (it != entries.end()) it->second = std::string(value);
+    else entries.emplace_back(std::string(key), std::string(value));
+    std::sort(entries.begin(), entries.end(), [](const auto& a, const auto& b) { return a.first < b.first; });
+    write_root_env_file(root, entries);
+}
+
+bool unset_root_env(const std::filesystem::path& root, std::string_view key) {
+    auto entries = read_root_env(root);
+    const auto before = entries.size();
+    entries.erase(std::remove_if(entries.begin(), entries.end(), [&](const auto& e) { return e.first == key; }),
+                  entries.end());
+    if (entries.size() == before) return false;
+    write_root_env_file(root, entries);
+    return true;
+}
+
+std::vector<std::string> apply_root_env(const std::filesystem::path& root, std::vector<std::string> environment) {
+    const auto overrides = read_root_env(root);
+    for (const auto& [key, val] : overrides) {
+        const std::string entry = key + "=" + val;
+        bool replaced = false;
+        for (auto& existing : environment) {
+            if (existing.size() > key.size() && existing.compare(0, key.size(), key) == 0 && existing[key.size()] == '=') {
+                existing = entry;
+                replaced = true;
+                break;
+            }
+        }
+        if (!replaced) environment.push_back(entry);
+    }
+    return environment;
+}
+
+std::vector<InstalledApp> list_installed_apps(const std::filesystem::path& root) {
+    std::vector<InstalledApp> apps;
+    std::error_code error;
+    const auto canonical = std::filesystem::canonical(root, error);
+    const auto base = error ? root : canonical;
+    const auto apps_dir = base / "Applications";
+    if (!std::filesystem::is_directory(apps_dir, error)) return apps;
+    for (const auto& entry : std::filesystem::directory_iterator(apps_dir, error)) {
+        if (!entry.is_directory(error)) continue;
+        const auto name = generic_text(entry.path().filename());
+        if (ascii_lower(entry.path().extension().generic_string()) != ".app") continue;
+        InstalledApp app;
+        app.bundle_name = name;
+        app.path = entry.path();
+        app.guest_path = "/Applications/" + name;
+        app.display_name = generic_text(entry.path().stem());
+        try {
+            const auto info = read_bundle_info(entry.path());
+            app.executable = info.executable;
+            app.identifier = info.identifier;
+            app.version = info.version;
+            app.icon_file = info.icon_file;
+            if (!info.display_name.empty()) app.display_name = info.display_name;
+            else if (!info.name.empty()) app.display_name = info.name;
+        } catch (const std::exception&) {
+        }
+        const auto manifest = base / ".alchemy" / "links" / utf8_path(name + ".tsv");
+        if (std::filesystem::is_regular_file(manifest, error)) {
+            try { app.link_count = read_manifest(manifest).size(); } catch (const std::exception&) {}
+        }
+        apps.push_back(std::move(app));
+    }
+    std::sort(apps.begin(), apps.end(), [](const InstalledApp& a, const InstalledApp& b) {
+        return ascii_lower(a.bundle_name) < ascii_lower(b.bundle_name);
+    });
+    return apps;
+}
+
+InstalledApp resolve_installed_app(const std::filesystem::path& root, std::string_view query) {
+    if (query.empty()) throw std::runtime_error("application name must not be empty");
+    const auto apps = list_installed_apps(root);
+    const auto q_lower = ascii_lower(query);
+    const auto q_stem = q_lower.ends_with(".app") ? q_lower.substr(0, q_lower.size() - 4) : q_lower;
+
+    // 1. Exact bundle name match (case-sensitive, then case-insensitive)
+    for (const auto& app : apps) if (app.bundle_name == query) return app;
+    for (const auto& app : apps) {
+        const auto lower = ascii_lower(app.bundle_name);
+        if (lower == q_lower || lower == q_stem + ".app") return app;
+    }
+    // 2. Display name or bundle identifier match
+    std::vector<const InstalledApp*> matches;
+    for (const auto& app : apps) {
+        if (ascii_lower(app.display_name) == q_lower ||
+            (!app.identifier.empty() && ascii_lower(app.identifier) == q_lower))
+            matches.push_back(&app);
+    }
+    if (matches.size() == 1) return *matches.front();
+    if (matches.size() > 1) {
+        std::string names;
+        for (const auto* m : matches) {
+            if (!names.empty()) names += ", ";
+            names += m->bundle_name;
+        }
+        throw std::runtime_error("ambiguous application name '" + std::string(query) + "': matches " + names);
+    }
+    throw std::runtime_error("no installed application matching '" + std::string(query) + "' in " + generic_text(root));
+}
+
+void uninstall_app(const std::filesystem::path& root, std::string_view query, std::ostream& log) {
+    const auto canonical = std::filesystem::canonical(root);
+    const auto app = resolve_installed_app(canonical, query);
+    if (const auto status = host::files::remove_tree(path_utf8(app.path)); !status)
+        throw std::runtime_error("cannot remove " + generic_text(app.path) + ": " + std::string(host::name(status.error())));
+    log << "Removed " << generic_text(app.path) << '\n';
+    std::error_code error;
+    const auto manifest = canonical / ".alchemy" / "links" / utf8_path(app.bundle_name + ".tsv");
+    if (std::filesystem::remove(manifest, error)) log << "Removed link manifest " << generic_text(manifest) << '\n';
+    remove_desktop_records(canonical, app.bundle_name, log);
 }
 
 } // namespace alchemy

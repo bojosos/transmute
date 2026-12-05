@@ -2,10 +2,16 @@
 // manifest-backed path resolution and guest /Applications mapping.
 
 #include "alchemy/alchemy_root.hpp"
+#include "alchemy/bundle.hpp"
+#include "alchemy/darwin/compression/xar.hpp"
+#include "alchemy/darwin/compression/zlib_codec.hpp"
 #include "alchemy/darwin_services.hpp"
+#include "alchemy/host/process.hpp"
 #include "alchemy/path.hpp"
 #include "alchemy/process.hpp"
+#include "alchemy/runtime_libraries.hpp"
 
+#include <cstdio>
 #include <filesystem>
 #include <fstream>
 #include <iostream>
@@ -304,6 +310,299 @@ void unconfigured_paths_unchanged() {
     require(alchemy::resolve_installed_links(sample) == sample, "unconfigured resolution changed a path");
 }
 
+void write_bytes(const std::filesystem::path& path, const std::vector<std::uint8_t>& bytes) {
+    std::filesystem::create_directories(path.parent_path());
+    std::ofstream out(path, std::ios::binary | std::ios::trunc);
+    out.write(reinterpret_cast<const char*>(bytes.data()), static_cast<std::streamsize>(bytes.size()));
+}
+
+void push_le16(std::vector<std::uint8_t>& out, std::uint16_t v) {
+    out.push_back(static_cast<std::uint8_t>(v & 0xffU));
+    out.push_back(static_cast<std::uint8_t>((v >> 8) & 0xffU));
+}
+void push_le32(std::vector<std::uint8_t>& out, std::uint32_t v) {
+    out.push_back(static_cast<std::uint8_t>(v & 0xffU));
+    out.push_back(static_cast<std::uint8_t>((v >> 8) & 0xffU));
+    out.push_back(static_cast<std::uint8_t>((v >> 16) & 0xffU));
+    out.push_back(static_cast<std::uint8_t>((v >> 24) & 0xffU));
+}
+void push_be32(std::vector<std::uint8_t>& out, std::uint32_t v) {
+    out.push_back(static_cast<std::uint8_t>((v >> 24) & 0xffU));
+    out.push_back(static_cast<std::uint8_t>((v >> 16) & 0xffU));
+    out.push_back(static_cast<std::uint8_t>((v >> 8) & 0xffU));
+    out.push_back(static_cast<std::uint8_t>(v & 0xffU));
+}
+
+struct ZipInput {
+    std::string name;
+    std::string content;
+    std::uint16_t method{}; // 0 = stored, 8 = deflate
+    std::uint32_t unix_mode{0100644U};
+};
+
+std::vector<std::uint8_t> build_zip(const std::vector<ZipInput>& entries) {
+    std::vector<std::uint8_t> zip;
+    std::vector<std::uint8_t> cd;
+    for (const auto& e : entries) {
+        const std::vector<std::uint8_t> raw(e.content.begin(), e.content.end());
+        const auto crc = alchemy::export_fill::crc32_update(0, raw);
+        const auto payload = e.method == 8 ? alchemy::export_fill::deflate_raw(raw, 6) : raw;
+        const auto local_off = static_cast<std::uint32_t>(zip.size());
+        push_le32(zip, 0x04034b50U);
+        push_le16(zip, 20);
+        push_le16(zip, 0);
+        push_le16(zip, e.method);
+        push_le16(zip, 0);
+        push_le16(zip, 0);
+        push_le32(zip, crc);
+        push_le32(zip, static_cast<std::uint32_t>(payload.size()));
+        push_le32(zip, static_cast<std::uint32_t>(raw.size()));
+        push_le16(zip, static_cast<std::uint16_t>(e.name.size()));
+        push_le16(zip, 0);
+        zip.insert(zip.end(), e.name.begin(), e.name.end());
+        zip.insert(zip.end(), payload.begin(), payload.end());
+
+        push_le32(cd, 0x02014b50U);
+        push_le16(cd, (3U << 8) | 20U); // Unix
+        push_le16(cd, 20);
+        push_le16(cd, 0);
+        push_le16(cd, e.method);
+        push_le16(cd, 0);
+        push_le16(cd, 0);
+        push_le32(cd, crc);
+        push_le32(cd, static_cast<std::uint32_t>(payload.size()));
+        push_le32(cd, static_cast<std::uint32_t>(raw.size()));
+        push_le16(cd, static_cast<std::uint16_t>(e.name.size()));
+        push_le16(cd, 0);
+        push_le16(cd, 0);
+        push_le16(cd, 0);
+        push_le16(cd, 0);
+        push_le32(cd, e.unix_mode << 16);
+        push_le32(cd, local_off);
+        cd.insert(cd.end(), e.name.begin(), e.name.end());
+    }
+    const auto cd_off = static_cast<std::uint32_t>(zip.size());
+    zip.insert(zip.end(), cd.begin(), cd.end());
+    push_le32(zip, 0x06054b50U);
+    push_le16(zip, 0);
+    push_le16(zip, 0);
+    push_le16(zip, static_cast<std::uint16_t>(entries.size()));
+    push_le16(zip, static_cast<std::uint16_t>(entries.size()));
+    push_le32(zip, static_cast<std::uint32_t>(cd.size()));
+    push_le32(zip, cd_off);
+    push_le16(zip, 0);
+    return zip;
+}
+
+void append_cpio_odc(std::vector<std::uint8_t>& out, const std::string& name, std::uint32_t mode, const std::string& data) {
+    char header[80]{};
+    const std::size_t nsize = name.size() + 1;
+    std::snprintf(header, sizeof(header), "070707%06o%06o%06o%06o%06o%06o%06o%011o%06o%011o",
+                  0U, 1U, static_cast<unsigned>(mode), 0U, 0U, 1U, 0U, 0U,
+                  static_cast<unsigned>(nsize), static_cast<unsigned>(data.size()));
+    out.insert(out.end(), header, header + 76);
+    out.insert(out.end(), name.begin(), name.end());
+    out.push_back(0);
+    out.insert(out.end(), data.begin(), data.end());
+}
+
+std::vector<std::uint8_t> gzip_bytes(std::span<const std::uint8_t> input) {
+    const auto deflated = alchemy::export_fill::deflate_raw(input, 6);
+    const auto crc = alchemy::export_fill::crc32_update(0, input);
+    std::vector<std::uint8_t> gz{0x1F, 0x8B, 0x08, 0x00, 0, 0, 0, 0, 0x00, 0x03};
+    gz.insert(gz.end(), deflated.begin(), deflated.end());
+    push_le32(gz, crc);
+    push_le32(gz, static_cast<std::uint32_t>(input.size()));
+    return gz;
+}
+
+std::vector<std::uint8_t> make_fake_png(std::uint32_t width, std::uint32_t height) {
+    std::vector<std::uint8_t> png{0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A};
+    push_be32(png, 13);
+    png.insert(png.end(), {'I', 'H', 'D', 'R'});
+    push_be32(png, width);
+    push_be32(png, height);
+    png.insert(png.end(), {8, 6, 0, 0, 0});
+    push_be32(png, 0); // dummy CRC
+    return png;
+}
+
+std::vector<std::uint8_t> make_fake_icns() {
+    const auto p128 = make_fake_png(128, 128);
+    const auto p256 = make_fake_png(256, 256);
+    std::vector<std::uint8_t> icns{'i', 'c', 'n', 's', 0, 0, 0, 0};
+    icns.insert(icns.end(), {'i', 'c', '0', '7'});
+    push_be32(icns, static_cast<std::uint32_t>(8 + p128.size()));
+    icns.insert(icns.end(), p128.begin(), p128.end());
+    icns.insert(icns.end(), {'i', 'c', '0', '8'});
+    push_be32(icns, static_cast<std::uint32_t>(8 + p256.size()));
+    icns.insert(icns.end(), p256.begin(), p256.end());
+    const auto total = static_cast<std::uint32_t>(icns.size());
+    icns[4] = static_cast<std::uint8_t>((total >> 24) & 0xffU);
+    icns[5] = static_cast<std::uint8_t>((total >> 16) & 0xffU);
+    icns[6] = static_cast<std::uint8_t>((total >> 8) & 0xffU);
+    icns[7] = static_cast<std::uint8_t>(total & 0xffU);
+    return icns;
+}
+
+void runtime_discovery_and_bottle_cli() {
+    Scratch scratch;
+    const auto root = alchemy::create_alchemy_root(scratch.base / "bottle");
+    // Runtime pack expansion + discovery + inspection.
+    const auto pack_a = root / ".alchemy" / "runtimes" / "alchemy-expat-arm64";
+    const auto pack_b = scratch.base / "extra-runtimes" / "alchemy-sqlite-arm64";
+    const auto pack_bak = root / ".alchemy" / "runtimes" / "alchemy-expat-arm64.bak-old";
+    write(pack_a / "libexpat.1.dylib", "expat-bytes");
+    write(pack_a / "provenance.json",
+          "{\"source\":\"https://github.com/libexpat/libexpat\",\"outputs\":[{\"name\":\"libexpat.1.dylib\",\"sha256\":\"" +
+              alchemy::sha256_file(pack_a / "libexpat.1.dylib") + "\"}]}");
+    write(pack_bak / "provenance.json", "{\"source\":\"ignored\",\"outputs\":[]}");
+    write(pack_b / "libsqlite3.dylib", "sqlite-bytes");
+    write(pack_b / "provenance.json",
+          "{\"source\":\"https://www.sqlite.org\",\"outputs\":[{\"name\":\"libsqlite3.dylib\",\"sha256\":\"" +
+              alchemy::sha256_file(pack_b / "libsqlite3.dylib") + "\"}]}");
+
+    const auto expanded = alchemy::expand_runtime_directory(root / ".alchemy" / "runtimes");
+    require(expanded.size() == 1 && expanded[0].filename() == "alchemy-expat-arm64",
+            "expand_runtime_directory skips .bak-* and finds canonical packs");
+    const std::vector<std::string> env{"ALCHEMY_RUNTIME_DIR=" + alchemy::path_utf8(scratch.base / "extra-runtimes")};
+    const auto discovered = alchemy::discover_runtime_directories({}, root, env, true);
+    require(discovered.size() >= 2, "discover_runtime_directories finds env and root runtimes");
+    const auto inspected = alchemy::inspect_runtime_directories(std::span(discovered.data(), 2));
+    require(inspected.size() == 2 && inspected[0].valid && inspected[1].valid, "inspect_runtime_directories validates SHA-256");
+
+    const std::vector<std::string> env_no_auto{"ALCHEMY_NO_AUTO_RUNTIME=1"};
+    require(alchemy::discover_runtime_directories({}, root, env_no_auto, true).empty(),
+            "ALCHEMY_NO_AUTO_RUNTIME=1 disables auto-discovery");
+
+    // Per-root environment overrides (.alchemy/config.tsv).
+    alchemy::set_root_env(root, "FOO", "bar=1");
+    alchemy::set_root_env(root, "METAL_HUD", "1");
+    const auto root_env = alchemy::read_root_env(root);
+    require(root_env.size() == 2 && root_env[0].first == "FOO" && root_env[0].second == "bar=1", "read/set_root_env");
+    const auto merged = alchemy::apply_root_env(root, {"FOO=old", "KEEP=yes"});
+    require(std::find(merged.begin(), merged.end(), "FOO=bar=1") != merged.end() &&
+                std::find(merged.begin(), merged.end(), "METAL_HUD=1") != merged.end() &&
+                std::find(merged.begin(), merged.end(), "KEEP=yes") != merged.end(),
+            "apply_root_env merges overrides");
+    require(alchemy::unset_root_env(root, "FOO") && !alchemy::unset_root_env(root, "FOO") &&
+                alchemy::read_root_env(root).size() == 1,
+            "unset_root_env");
+
+    // BundleInfo + list/resolve/uninstall + .icns icon + isolated desktop shortcut lifecycle.
+    const auto app_src = scratch.base / "src" / "Fancy.app";
+    write(app_src / "Contents" / "Info.plist",
+          "<plist><dict>"
+          "<key>CFBundleExecutable</key><string>FancyBin</string>"
+          "<key>CFBundleDisplayName</key><string>Fancy Studio</string>"
+          "<key>CFBundleIdentifier</key><string>com.example.fancy</string>"
+          "<key>CFBundleShortVersionString</key><string>2.5.1</string>"
+          "<key>CFBundleIconFile</key><string>AppIcon</string>"
+          "</dict></plist>");
+    write(app_src / "Contents" / "MacOS" / "FancyBin", "binary");
+    write_bytes(app_src / "Contents" / "Resources" / "AppIcon.icns", make_fake_icns());
+
+    const auto info = alchemy::read_bundle_info(app_src);
+    require(info.executable == "FancyBin" && info.display_name == "Fancy Studio" &&
+                info.identifier == "com.example.fancy" && info.version == "2.5.1" && info.icon_file == "AppIcon",
+            "read_bundle_info extracts all fields");
+
+    const auto desktop_dir = scratch.base / "desktop";
+    const auto saved_desktop = alchemy::host::process::environment("ALCHEMY_DESKTOP_DIR");
+    static_cast<void>(alchemy::host::process::set_environment("ALCHEMY_DESKTOP_DIR", alchemy::path_utf8(desktop_dir)));
+    struct DesktopRestore {
+        std::optional<std::string> saved;
+        ~DesktopRestore() { static_cast<void>(alchemy::host::process::set_environment("ALCHEMY_DESKTOP_DIR", saved)); }
+    } restore_desktop{saved_desktop};
+
+    alchemy::InstallOptions opts;
+    opts.source = app_src;
+    opts.root = root;
+    opts.allow_native_symlinks = false;
+    opts.create_desktop_shortcut = true;
+    std::ostringstream log;
+    const auto res = alchemy::install_package(opts, log);
+    require(res.desktop_icon.has_value() && std::filesystem::is_regular_file(*res.desktop_icon),
+            "extract_bundle_icon wrote host icon file");
+    require(res.desktop_shortcut.has_value() && std::filesystem::is_regular_file(*res.desktop_shortcut),
+            "install_app created desktop shortcut in ALCHEMY_DESKTOP_DIR");
+
+    const auto listed = alchemy::list_installed_apps(root);
+    require(listed.size() == 1 && listed[0].bundle_name == "Fancy.app" && listed[0].display_name == "Fancy Studio" &&
+                listed[0].version == "2.5.1" && listed[0].identifier == "com.example.fancy",
+            "list_installed_apps returns installed bundle metadata");
+    require(alchemy::resolve_installed_app(root, "Fancy").bundle_name == "Fancy.app", "resolve by stem");
+    require(alchemy::resolve_installed_app(root, "fancy.app").bundle_name == "Fancy.app", "resolve case-insensitive");
+    require(alchemy::resolve_installed_app(root, "Fancy Studio").bundle_name == "Fancy.app", "resolve by display name");
+    require(alchemy::resolve_installed_app(root, "com.example.fancy").bundle_name == "Fancy.app", "resolve by bundle ID");
+
+    std::ostringstream uninstall_log;
+    alchemy::uninstall_app(root, "Fancy Studio", uninstall_log);
+    require(alchemy::list_installed_apps(root).empty(), "uninstall_app removed bundle");
+    require(!std::filesystem::exists(*res.desktop_shortcut) && !std::filesystem::exists(*res.desktop_icon),
+            "uninstall_app removed desktop shortcut and extracted icon");
+}
+
+void native_zip_and_pkg_install() {
+    Scratch scratch;
+    const auto root = alchemy::create_alchemy_root(scratch.base / "pkg-root");
+
+    // 1. Native .zip with Stored + DEFLATE entries and Unix S_IFLNK framework symlinks.
+    const auto zip_path = scratch.base / "ZippedApp-darwin-arm64.zip";
+    write_bytes(zip_path, build_zip({
+        {"ZippedApp.app/Contents/Info.plist",
+         "<plist><dict><key>CFBundleExecutable</key><string>Zipped</string></dict></plist>", 8, 0100644U},
+        {"ZippedApp.app/Contents/MacOS/Zipped", "zip-main-binary", 0, 0100755U},
+        {"ZippedApp.app/Contents/Frameworks/Lib.framework/Versions/A/Lib", "zip-lib-binary", 8, 0100755U},
+        {"ZippedApp.app/Contents/Frameworks/Lib.framework/Versions/Current", "A", 0, 0120777U},
+        {"ZippedApp.app/Contents/Frameworks/Lib.framework/Lib", "Versions/Current/Lib", 8, 0120777U},
+        {"__MACOSX/ZippedApp.app/._Info.plist", "resource-fork", 0, 0100644U},
+    }));
+    {
+        alchemy::InstallOptions opts;
+        opts.source = zip_path;
+        opts.root = root;
+        opts.infer_framework_links = false; // links must come purely from ZIP S_IFLNK entries!
+        opts.allow_native_symlinks = false;
+        std::ostringstream log;
+        const auto res = alchemy::install_package(opts, log);
+        require(res.links.size() == 2 && res.inferred.empty(), "ZIP S_IFLNK links recovered without inference");
+        require(read(res.destination / "Contents" / "Frameworks" / "Lib.framework" / "Lib") == "zip-lib-binary",
+                "ZIP symlink resolves to framework payload");
+    }
+
+    // 2. Native .pkg (XAR + gzip-compressed odc CPIO Payload with S_IFLNK symlink).
+    std::vector<std::uint8_t> cpio;
+    append_cpio_odc(cpio, "./Packaged.app", 0040755U, "");
+    append_cpio_odc(cpio, "./Packaged.app/Contents", 0040755U, "");
+    append_cpio_odc(cpio, "./Packaged.app/Contents/MacOS", 0040755U, "");
+    append_cpio_odc(cpio, "./Packaged.app/Contents/Info.plist", 0100644U,
+                    "<plist><dict><key>CFBundleExecutable</key><string>Packaged</string></dict></plist>");
+    append_cpio_odc(cpio, "./Packaged.app/Contents/MacOS/Packaged", 0100755U, "pkg-main-binary");
+    append_cpio_odc(cpio, "./Packaged.app/Contents/MacOS/Alias", 0120777U, "Packaged");
+    append_cpio_odc(cpio, "TRAILER!!!", 0, "");
+
+    alchemy::gui::completion_kit::xar::Archive xar_arch;
+    auto& payload_node = xar_arch.add(nullptr, "Payload");
+    payload_node.contents = gzip_bytes(cpio);
+    const auto pkg_bytes = alchemy::gui::completion_kit::xar::write(
+        xar_arch, [](std::span<const std::uint8_t>) { return std::vector<std::uint8_t>(20, 0); });
+    const auto pkg_path = scratch.base / "Packaged.pkg";
+    write_bytes(pkg_path, pkg_bytes);
+    {
+        alchemy::InstallOptions opts;
+        opts.source = pkg_path;
+        opts.root = root;
+        opts.infer_framework_links = false;
+        opts.allow_native_symlinks = false;
+        std::ostringstream log;
+        const auto res = alchemy::install_package(opts, log);
+        require(res.links.size() == 1, "PKG CPIO S_IFLNK recovered");
+        require(read(res.destination / "Contents" / "MacOS" / "Alias") == "pkg-main-binary",
+                "PKG symlink resolves to executable");
+    }
+}
+
 } // namespace
 
 int main() {
@@ -312,6 +611,8 @@ int main() {
         inferred_install_and_resolution();
         link_list_install();
         runtime_links_and_system_directories(); runtime_links_shared_between_processes();
+        runtime_discovery_and_bottle_cli();
+        native_zip_and_pkg_install();
         unconfigured_paths_unchanged();
         std::cout << "Alchemy install tests passed\n";
         return 0;

@@ -11,11 +11,17 @@ add_library(alchemy_core
     src/alchemy/inspection.cpp
     src/alchemy/install/alchemy_root.cpp
     src/alchemy/install/install.cpp
+    src/alchemy/install/icon.cpp
+    src/alchemy/install/archive_install.cpp
+    src/alchemy/darwin/compression/zlib_codec.cpp
+    src/alchemy/darwin/compression/bzip2.cpp
+    src/alchemy/darwin/compression/xar.cpp
+    src/alchemy/darwin/foundation/xml.cpp
     src/alchemy/perf.cpp
     src/alchemy/process.cpp)
 target_link_libraries(alchemy_core PUBLIC transmute_core)
 if(WIN32)
-    target_link_libraries(alchemy_core PRIVATE mincore bcrypt advapi32 ws2_32 iphlpapi normaliz)
+    target_link_libraries(alchemy_core PRIVATE mincore bcrypt advapi32 ws2_32 iphlpapi normaliz ole32 shell32)
 endif()
 # src: provider sources include each other as "alchemy/<path>" (src-rooted).
 target_include_directories(alchemy_core PUBLIC include src)

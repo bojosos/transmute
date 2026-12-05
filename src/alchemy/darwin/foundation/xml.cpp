@@ -384,7 +384,8 @@ std::vector<Node*> select(Node* context, std::string_view path, Status& status, 
             s.predicates.insert(s.predicates.begin(), text.substr(open + 1, text.size() - open - 2));
             text = trim(std::string_view(text).substr(0, open));
         }
-        if (text.find("::") != std::string::npos || text.find('|') != std::string::npos || text.find('(') != std::string::npos && text != "text()" && text != "node()") {
+        if (text.find("::") != std::string::npos || text.find('|') != std::string::npos ||
+            (text.find('(') != std::string::npos && text != "text()" && text != "node()")) {
             unsupported("step \"" + text + "\"");
             return {};
         }

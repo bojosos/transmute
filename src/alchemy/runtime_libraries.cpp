@@ -1,6 +1,9 @@
 #include "alchemy/runtime_libraries.hpp"
+#include "alchemy/host/process.hpp"
+#include "alchemy/host/system.hpp"
 #include "alchemy/path.hpp"
 
+#include <algorithm>
 #include <array>
 #include <cstdint>
 #include <fstream>
@@ -375,6 +378,158 @@ std::string sha256_file(const std::filesystem::path& file) {
     }
     if (!input.eof()) throw std::runtime_error("cannot read " + utf8(file));
     return hash.hex();
+}
+
+namespace {
+
+std::optional<std::string> env_lookup(const std::vector<std::string>& environment, std::string_view key) {
+    for (const auto& entry : environment) {
+        if (entry.size() > key.size() && entry.compare(0, key.size(), key) == 0 && entry[key.size()] == '=')
+            return entry.substr(key.size() + 1);
+    }
+    return std::nullopt;
+}
+
+bool is_truthy_flag(std::string_view value) {
+    return value == "1" || value == "true" || value == "TRUE" || value == "yes" || value == "YES" || value == "on" || value == "ON";
+}
+
+std::vector<std::string> split_path_list(std::string_view list) {
+    std::vector<std::string> out;
+#ifdef _WIN32
+    constexpr char sep = ';';
+#else
+    constexpr char sep = ':';
+#endif
+    std::size_t pos = 0;
+    while (pos <= list.size()) {
+        const auto next = list.find(sep, pos);
+        const auto piece = list.substr(pos, next == std::string_view::npos ? std::string_view::npos : next - pos);
+        if (!piece.empty()) out.emplace_back(piece);
+        if (next == std::string_view::npos) break;
+        pos = next + 1;
+    }
+    return out;
+}
+
+} // namespace
+
+std::vector<std::filesystem::path> expand_runtime_directory(const std::filesystem::path& directory) {
+    std::vector<std::filesystem::path> result;
+    std::error_code error;
+    if (directory.empty() || !std::filesystem::is_directory(directory, error)) return result;
+    if (std::filesystem::is_regular_file(directory / "provenance.json", error)) {
+        const auto canonical = std::filesystem::canonical(directory, error);
+        result.push_back(error ? directory : canonical);
+        return result;
+    }
+    std::vector<std::filesystem::path> children;
+    for (const auto& entry : std::filesystem::directory_iterator(directory, std::filesystem::directory_options::skip_permission_denied, error)) {
+        if (!entry.is_directory(error)) continue;
+        const auto name = utf8(entry.path().filename());
+        if (name.find(".bak-") != std::string::npos) continue;
+        if (std::filesystem::is_regular_file(entry.path() / "provenance.json", error)) {
+            const auto canonical = std::filesystem::canonical(entry.path(), error);
+            children.push_back(error ? entry.path() : canonical);
+        }
+    }
+    std::sort(children.begin(), children.end());
+    return children;
+}
+
+std::vector<std::filesystem::path> discover_runtime_directories(
+    std::span<const std::filesystem::path> explicit_directories,
+    const std::optional<std::filesystem::path>& configured_root,
+    const std::vector<std::string>& environment,
+    bool allow_auto) {
+    std::vector<std::filesystem::path> result;
+    const auto push_unique = [&](const std::filesystem::path& candidate) {
+        for (const auto& existing : result) {
+            if (same_directory(existing, candidate) || existing == candidate) return;
+        }
+        result.push_back(candidate);
+    };
+    const auto add_expanded = [&](const std::filesystem::path& dir, bool preserve_unexpanded) {
+        auto expanded = expand_runtime_directory(dir);
+        if (!expanded.empty()) {
+            for (const auto& leaf : expanded) push_unique(leaf);
+        } else if (preserve_unexpanded && !dir.empty()) {
+            push_unique(dir);
+        }
+    };
+
+    for (const auto& dir : explicit_directories) add_expanded(dir, true);
+
+    if (const auto env_dirs = env_lookup(environment, "ALCHEMY_RUNTIME_DIR"); env_dirs && !env_dirs->empty()) {
+        for (const auto& item : split_path_list(*env_dirs)) add_expanded(utf8_path(item), true);
+    }
+
+    if (allow_auto) {
+        if (const auto disabled = env_lookup(environment, "ALCHEMY_NO_AUTO_RUNTIME"); disabled && is_truthy_flag(*disabled))
+            allow_auto = false;
+    }
+    if (!allow_auto) return result;
+
+    if (const auto exe = host::process::image_path(host::process::current_pid()); exe && !exe->empty()) {
+        const auto exe_dir = utf8_path(*exe).parent_path();
+        add_expanded(exe_dir / "runtimes", false);
+        add_expanded(exe_dir / "runtime", false);
+    }
+    if (configured_root && !configured_root->empty()) {
+        add_expanded(*configured_root / ".alchemy" / "runtimes", false);
+        add_expanded(*configured_root / "Library" / "Alchemy" / "runtimes", false);
+    }
+    if (const auto data = host::system::known_directory(host::system::Directory::data); data && !data->empty()) {
+        add_expanded(utf8_path(*data) / "runtimes", false);
+    }
+    return result;
+}
+
+std::vector<RuntimePackInfo> inspect_runtime_directories(std::span<const std::filesystem::path> runtime_directories) {
+    std::vector<RuntimePackInfo> infos;
+    infos.reserve(runtime_directories.size());
+    for (const auto& dir : runtime_directories) {
+        RuntimePackInfo info;
+        info.directory = dir;
+        const auto provenance_path = dir / "provenance.json";
+        std::error_code error;
+        if (!std::filesystem::is_regular_file(provenance_path, error)) {
+            info.error = "missing provenance.json";
+            infos.push_back(std::move(info));
+            continue;
+        }
+        try {
+            const auto provenance = JsonReader(read_file(provenance_path, 4 * 1024 * 1024)).document();
+            if (const auto* src = provenance.member("source"); src && src->string()) info.upstream = *src->string();
+            const auto* outputs = provenance.member("outputs");
+            if (!outputs || !outputs->array()) {
+                info.error = "provenance.json has no outputs array";
+                infos.push_back(std::move(info));
+                continue;
+            }
+            bool all_ok = true;
+            for (const auto& output : *outputs->array()) {
+                const auto* name = output.member("name");
+                const auto* hash = output.member("sha256");
+                if (!name || !name->string() || !hash || !hash->string()) continue;
+                info.libraries.push_back(*name->string());
+                const auto file = dir / utf8_path(*name->string());
+                if (!std::filesystem::is_regular_file(file, error)) {
+                    all_ok = false;
+                    if (info.error.empty()) info.error = "missing " + *name->string();
+                } else if (sha256_file(file) != *hash->string()) {
+                    all_ok = false;
+                    if (info.error.empty()) info.error = "SHA-256 mismatch for " + *name->string();
+                }
+            }
+            info.valid = all_ok && !info.upstream.empty() && !info.libraries.empty();
+            if (info.valid == false && info.error.empty()) info.error = "incomplete provenance.json";
+        } catch (const std::exception& failure) {
+            info.error = failure.what();
+        }
+        infos.push_back(std::move(info));
+    }
+    return infos;
 }
 
 } // namespace alchemy

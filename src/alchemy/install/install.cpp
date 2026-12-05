@@ -3,9 +3,12 @@
 // Project-authored, MIT.
 
 #include "alchemy/alchemy_root.hpp"
+#include "alchemy/bundle.hpp"
+#include "alchemy/host/desktop.hpp"
+#include "alchemy/host/files.hpp"
+#include "alchemy/host/process.hpp"
 #include "alchemy/path.hpp"
 #include "alchemy/install/install_internal.hpp"
-#include "alchemy/host/files.hpp"
 
 #include <algorithm>
 #include <cstring>
@@ -288,6 +291,40 @@ InstallResult install_app(const InstallOptions& options, std::ostream& log) {
             << link.representation << (guessed ? ", inferred" : "") << "]\n";
     }
     log << "  manifest " << generic_text(manifest) << '\n';
+
+    if (options.create_desktop_shortcut) {
+        std::string display_name = generic_text(destination.stem());
+        try {
+            const auto info = read_bundle_info(destination);
+            if (!info.display_name.empty()) display_name = info.display_name;
+            else if (!info.name.empty()) display_name = info.name;
+        } catch (const std::exception&) {
+        }
+        const auto icon = extract_bundle_icon(destination, root);
+        const auto launcher = host::process::image_path(host::process::current_pid());
+        if (launcher && !launcher->empty()) {
+            host::desktop::Shortcut sc;
+            sc.id = generic_text(destination.stem());
+            sc.name = display_name;
+            sc.executable = *launcher;
+            sc.arguments = {"run", "--root", path_utf8(root), name};
+            sc.comment = "Launch " + display_name + " via Alchemy";
+            if (icon) sc.icon_path = path_utf8(*icon);
+            const auto created = host::desktop::create_shortcut(sc);
+            if (created) {
+                result.desktop_shortcut = utf8_path(*created);
+                result.desktop_icon = icon;
+                const auto record_dir = root / ".alchemy" / "desktop";
+                std::filesystem::create_directories(record_dir, error);
+                std::ofstream rec(record_dir / utf8_path(name + ".tsv"), std::ios::binary | std::ios::trunc);
+                rec << "shortcut\t" << *created << '\n';
+                if (icon) rec << "icon\t" << path_utf8(*icon) << '\n';
+                log << "  shortcut " << *created << '\n';
+            } else if (created.error() != host::Error::unsupported) {
+                log << "  shortcut skipped (" << error_text(created.error()) << ")\n";
+            }
+        }
+    }
     return result;
 }
 

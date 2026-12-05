@@ -76,12 +76,15 @@ void forget_installed_link(const std::filesystem::path& host);
 [[nodiscard]] std::vector<InstalledLink> read_link_list(const std::filesystem::path& file);
 
 struct InstallOptions {
-    std::filesystem::path source;                 // an extracted .app directory
+    std::filesystem::path source;                 // an extracted .app directory (or .zip/.pkg/.dmg for install_package)
     std::filesystem::path root;                   // the Alchemy root
     std::optional<std::filesystem::path> links;   // link list recovered from the disk image
     bool infer_framework_links{true};             // repair 0-byte framework placeholders
     bool replace{};                               // replace an existing installation
     bool allow_native_symlinks{true};             // try unprivileged native symlinks first
+    bool create_desktop_shortcut{false};          // create a host Start Menu / XDG desktop launcher
+    std::optional<std::filesystem::path> seven_zip;  // optional explicit 7z/7zz executable for .dmg / xz-pbzx
+    std::optional<std::string> app_name;          // selector when an archive contains multiple .app bundles
 };
 
 struct InstallResult {
@@ -91,6 +94,8 @@ struct InstallResult {
     std::size_t bytes{};
     std::vector<InstalledLink> links;
     std::vector<std::string> inferred;            // link paths repaired by inference
+    std::optional<std::filesystem::path> desktop_shortcut;
+    std::optional<std::filesystem::path> desktop_icon;
 };
 
 // Copies the bundle into <root>/Applications/<name>.app, recreates its links,
@@ -98,5 +103,38 @@ struct InstallResult {
 // forms (absolute targets, targets leaving the bundle, ambiguous framework
 // versions) fail explicitly before anything is written.
 InstallResult install_app(const InstallOptions& options, std::ostream& log);
+
+// Installs an application from a .app directory, .zip archive, .pkg installer
+// (XAR + gzip/bzip2/pbzx + CPIO), or .dmg disk image (via 7z/7zz).
+InstallResult install_package(const InstallOptions& options, std::ostream& log);
+
+// Extracts the largest embedded PNG from a bundle's .icns icon and writes a
+// host-native icon file (.ico on Windows, .png on Linux) under
+// <root>/.alchemy/icons/<App>.{ico,png}. Returns nullopt if no usable icon exists.
+[[nodiscard]] std::optional<std::filesystem::path> extract_bundle_icon(
+    const std::filesystem::path& bundle, const std::filesystem::path& root);
+
+// Per-root environment overrides stored in <root>/.alchemy/config.tsv.
+[[nodiscard]] std::vector<std::pair<std::string, std::string>> read_root_env(const std::filesystem::path& root);
+void set_root_env(const std::filesystem::path& root, std::string_view key, std::string_view value);
+bool unset_root_env(const std::filesystem::path& root, std::string_view key);
+[[nodiscard]] std::vector<std::string> apply_root_env(const std::filesystem::path& root,
+                                                      std::vector<std::string> environment);
+
+struct InstalledApp {
+    std::string bundle_name;          // "Demo.app"
+    std::string display_name;         // CFBundleDisplayName, CFBundleName, or stem
+    std::string identifier;           // CFBundleIdentifier
+    std::string version;              // CFBundleShortVersionString or CFBundleVersion
+    std::string executable;           // CFBundleExecutable
+    std::string icon_file;            // CFBundleIconFile or CFBundleIconName
+    std::filesystem::path path;       // <root>/Applications/Demo.app
+    std::string guest_path;           // /Applications/Demo.app
+    std::size_t link_count{};
+};
+
+[[nodiscard]] std::vector<InstalledApp> list_installed_apps(const std::filesystem::path& root);
+[[nodiscard]] InstalledApp resolve_installed_app(const std::filesystem::path& root, std::string_view query);
+void uninstall_app(const std::filesystem::path& root, std::string_view query, std::ostream& log);
 
 } // namespace alchemy

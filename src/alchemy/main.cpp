@@ -1,4 +1,5 @@
 #include "alchemy/alchemy_root.hpp"
+#include "alchemy/bundle.hpp"
 #include "alchemy/darwin_process.hpp"
 #include "alchemy/darwin/launchd/client.hpp"
 #include "alchemy/engine_adapter.hpp"
@@ -9,6 +10,7 @@
 #include "alchemy/path.hpp"
 #include "alchemy/inspection.hpp"
 #include "alchemy/perf.hpp"
+#include "alchemy/runtime_libraries.hpp"
 #ifdef ALCHEMY_WITH_GUI
 #include "alchemy/gui/install.hpp"
 #endif
@@ -50,18 +52,25 @@ std::uint64_t number(std::string_view text) {
 void usage() {
     std::cout << "Alchemy: ARM64 macOS application compatibility on x64 Windows and Linux\n"
                  "Usage: alchemy [options] program [arguments...]\n"
-                 "       alchemy doctor [options] program\n"
+                 "       alchemy init [--root DIRECTORY | DIRECTORY]\n"
                  "       alchemy install [--root DIRECTORY] [--links FILE] [--replace] [--no-infer]\n"
-                 "                       [--no-native-links] Bundle.app\n"
+                 "                       [--no-native-links] [--desktop | --no-desktop]\n"
+                 "                       [--app NAME] [--7z PATH] <Bundle.app | .zip | .pkg | .dmg>\n"
+                 "       alchemy list [--root DIRECTORY] [--json]\n"
+                 "       alchemy run [options] <AppName> [arguments...]\n"
+                 "       alchemy uninstall [--root DIRECTORY] <AppName>\n"
+                 "       alchemy env [--root DIRECTORY] [--set KEY=VALUE]... [--unset KEY]... [--json]\n"
+                 "       alchemy doctor [options] program\n"
                  "       alchemy launchd [--root DIRECTORY] [options]  the session launchd (started on demand)\n"
                  "Options: --jit --jit-stats --load-base ADDRESS --root DIRECTORY\n"
-                 "         --dylib-dir DIRECTORY --runtime-dir DIRECTORY --instruction-limit COUNT\n"
+                 "         --dylib-dir DIRECTORY --runtime-dir DIRECTORY --no-auto-runtime\n"
+                 "         --instruction-limit COUNT\n"
                  "         --fd N=MODE:TARGET  the program starts with descriptor N (3..4095) open on\n"
                  "                 TARGET: a host path (file, named pipe) or handle:VALUE (an inherited\n"
                  "                 handle); MODE r, w (create/truncate), a (append) or rw\n"
                  "Doctor:  --deps --scan-bundle --json\n"
                  "Root:    guest /Applications and /Library live in the Alchemy root (--root, ALCHEMY_ROOT,\n"
-                 "         or the root containing the program; install defaults to root in the\n"
+                 "         or the root containing the program; install/init/list/run/env default to root in the\n"
                  "         per-user Alchemy data directory: %LOCALAPPDATA%\\Alchemy\\root on Windows,\n"
                  "         $XDG_DATA_HOME/alchemy/root or ~/.local/share/alchemy/root on Linux)\n"
                  "Profile: ARM64 headless runtime, independent Darwin replacements\n";
@@ -75,8 +84,202 @@ std::optional<std::string> environment_value(const std::vector<std::string>& env
     return std::nullopt;
 }
 
+std::filesystem::path resolve_bottle_root(const std::optional<std::filesystem::path>& explicit_root,
+                                          const std::vector<std::string>& environment) {
+    if (explicit_root) return *explicit_root;
+    if (const auto value = environment_value(environment, "ALCHEMY_ROOT"); value && !value->empty())
+        return alchemy::utf8_path(*value);
+    return alchemy::default_alchemy_root();
+}
+
+std::string json_escape(std::string_view text) {
+    std::string out;
+    out.reserve(text.size() + 2);
+    out.push_back('"');
+    for (unsigned char c : text) {
+        switch (c) {
+        case '"': out += "\\\""; break;
+        case '\\': out += "\\\\"; break;
+        case '\b': out += "\\b"; break;
+        case '\f': out += "\\f"; break;
+        case '\n': out += "\\n"; break;
+        case '\r': out += "\\r"; break;
+        case '\t': out += "\\t"; break;
+        default:
+            if (c < 0x20U) {
+                static constexpr char hex[] = "0123456789abcdef";
+                out += "\\u00";
+                out.push_back(hex[(c >> 4) & 0xfU]);
+                out.push_back(hex[c & 0xfU]);
+            } else {
+                out.push_back(static_cast<char>(c));
+            }
+            break;
+        }
+    }
+    out.push_back('"');
+    return out;
+}
+
+int init_root_cmd(const std::vector<std::string>& arguments, const std::vector<std::string>& environment) {
+    std::optional<std::filesystem::path> root;
+    for (std::size_t index = 2; index < arguments.size(); ++index) {
+        const auto& arg = arguments[index];
+        if (arg == "--root") {
+            if (++index == arguments.size()) throw std::runtime_error("--root requires a value");
+            root = alchemy::utf8_path(arguments[index]);
+        } else if (!arg.starts_with('-') && !root) {
+            root = alchemy::utf8_path(arg);
+        } else {
+            throw std::runtime_error("unknown init option: " + arg);
+        }
+    }
+    const auto created = alchemy::create_alchemy_root(resolve_bottle_root(root, environment));
+    std::cout << alchemy::path_utf8(created) << '\n';
+    return 0;
+}
+
+int list_apps_cmd(const std::vector<std::string>& arguments, const std::vector<std::string>& environment) {
+    std::optional<std::filesystem::path> root;
+    bool json = false;
+    for (std::size_t index = 2; index < arguments.size(); ++index) {
+        const auto& arg = arguments[index];
+        if (arg == "--json") json = true;
+        else if (arg == "--root") {
+            if (++index == arguments.size()) throw std::runtime_error("--root requires a value");
+            root = alchemy::utf8_path(arguments[index]);
+        } else {
+            throw std::runtime_error("unknown list option: " + arg);
+        }
+    }
+    const auto effective_root = resolve_bottle_root(root, environment);
+    const auto apps = alchemy::list_installed_apps(effective_root);
+    if (json) {
+        std::cout << "[\n";
+        for (std::size_t i = 0; i < apps.size(); ++i) {
+            const auto& app = apps[i];
+            std::cout << "  {\"bundle\":" << json_escape(app.bundle_name)
+                      << ",\"name\":" << json_escape(app.display_name)
+                      << ",\"identifier\":" << json_escape(app.identifier)
+                      << ",\"version\":" << json_escape(app.version)
+                      << ",\"guest_path\":" << json_escape(app.guest_path)
+                      << ",\"links\":" << app.link_count << '}'
+                      << (i + 1 < apps.size() ? ",\n" : "\n");
+        }
+        std::cout << "]\n";
+        return 0;
+    }
+    if (apps.empty()) {
+        std::cout << "No applications installed in " << alchemy::path_utf8(effective_root) << '\n';
+        return 0;
+    }
+    for (const auto& app : apps) {
+        std::cout << app.display_name;
+        if (!app.version.empty()) std::cout << " (" << app.version << ")";
+        std::cout << "\t" << app.guest_path;
+        if (!app.identifier.empty()) std::cout << "\t" << app.identifier;
+        std::cout << '\n';
+    }
+    return 0;
+}
+
+int uninstall_cmd(const std::vector<std::string>& arguments, const std::vector<std::string>& environment) {
+    std::optional<std::filesystem::path> root;
+    std::size_t index = 2;
+    for (; index < arguments.size(); ++index) {
+        const auto& arg = arguments[index];
+        if (arg == "--") { ++index; break; }
+        if (!arg.starts_with('-')) break;
+        if (arg == "--root") {
+            if (++index == arguments.size()) throw std::runtime_error("--root requires a value");
+            root = alchemy::utf8_path(arguments[index]);
+        } else {
+            throw std::runtime_error("unknown uninstall option: " + arg);
+        }
+    }
+    if (index + 1 != arguments.size()) throw std::runtime_error("uninstall requires one application name");
+    alchemy::uninstall_app(resolve_bottle_root(root, environment), arguments[index], std::cout);
+    return 0;
+}
+
+int env_cmd(const std::vector<std::string>& arguments, const std::vector<std::string>& environment) {
+    std::optional<std::filesystem::path> root;
+    std::vector<std::filesystem::path> explicit_runtimes;
+    std::vector<std::pair<std::string, std::string>> to_set;
+    std::vector<std::string> to_unset;
+    bool json = false;
+    bool allow_auto = true;
+    for (std::size_t index = 2; index < arguments.size(); ++index) {
+        const auto& arg = arguments[index];
+        if (arg == "--json") json = true;
+        else if (arg == "--no-auto-runtime") allow_auto = false;
+        else if (arg == "--root" || arg == "--runtime-dir" || arg == "--set" || arg == "--unset") {
+            if (++index == arguments.size()) throw std::runtime_error(arg + " requires a value");
+            if (arg == "--root") root = alchemy::utf8_path(arguments[index]);
+            else if (arg == "--runtime-dir") explicit_runtimes.push_back(alchemy::utf8_path(arguments[index]));
+            else if (arg == "--unset") to_unset.push_back(arguments[index]);
+            else {
+                const auto& kv = arguments[index];
+                const auto eq = kv.find('=');
+                if (eq == std::string::npos || eq == 0)
+                    throw std::runtime_error("--set expects KEY=VALUE");
+                to_set.emplace_back(kv.substr(0, eq), kv.substr(eq + 1));
+            }
+        } else {
+            throw std::runtime_error("unknown env option: " + arg);
+        }
+    }
+    const auto effective_root = resolve_bottle_root(root, environment);
+    for (const auto& [k, v] : to_set) alchemy::set_root_env(effective_root, k, v);
+    for (const auto& k : to_unset) static_cast<void>(alchemy::unset_root_env(effective_root, k));
+
+    std::error_code ec;
+    const bool root_exists = std::filesystem::is_regular_file(effective_root / std::filesystem::path(alchemy::alchemy_root_marker), ec);
+    const auto root_env = root_exists ? alchemy::read_root_env(effective_root)
+                                      : std::vector<std::pair<std::string, std::string>>{};
+    const auto effective_env = root_exists ? alchemy::apply_root_env(effective_root, environment) : environment;
+    const auto runtime_dirs = alchemy::discover_runtime_directories(
+        explicit_runtimes, root_exists ? std::optional<std::filesystem::path>(effective_root) : std::nullopt,
+        effective_env, allow_auto);
+    const auto packs = alchemy::inspect_runtime_directories(runtime_dirs);
+
+    if (json) {
+        std::cout << "{\n  \"root\": " << json_escape(alchemy::path_utf8(effective_root))
+                  << ",\n  \"root_initialized\": " << (root_exists ? "true" : "false")
+                  << ",\n  \"env\": {";
+        for (std::size_t i = 0; i < root_env.size(); ++i) {
+            if (i) std::cout << ',';
+            std::cout << json_escape(root_env[i].first) << ':' << json_escape(root_env[i].second);
+        }
+        std::cout << "},\n  \"runtimes\": [\n";
+        for (std::size_t i = 0; i < packs.size(); ++i) {
+            const auto& p = packs[i];
+            std::cout << "    {\"directory\":" << json_escape(alchemy::path_utf8(p.directory))
+                      << ",\"upstream\":" << json_escape(p.upstream)
+                      << ",\"valid\":" << (p.valid ? "true" : "false")
+                      << ",\"libraries\":" << p.libraries.size();
+            if (!p.error.empty()) std::cout << ",\"error\":" << json_escape(p.error);
+            std::cout << '}' << (i + 1 < packs.size() ? ",\n" : "\n");
+        }
+        std::cout << "  ]\n}\n";
+        return 0;
+    }
+
+    std::cout << "Root: " << alchemy::path_utf8(effective_root) << (root_exists ? " (initialized)" : " (not initialized)") << '\n';
+    std::cout << "Runtimes (" << packs.size() << "):\n";
+    for (const auto& p : packs) {
+        std::cout << "  " << alchemy::path_utf8(p.directory)
+                  << " [" << (p.valid ? "ok" : ("invalid: " + p.error))
+                  << ", " << p.libraries.size() << " libs]\n";
+    }
+    std::cout << "Environment (" << root_env.size() << "):\n";
+    for (const auto& [k, v] : root_env) std::cout << "  " << k << '=' << v << '\n';
+    return 0;
+}
+
 int install(const std::vector<std::string>& arguments, const std::vector<std::string>& environment) {
     alchemy::InstallOptions options;
+    options.create_desktop_shortcut = true;
     std::optional<std::filesystem::path> root;
     std::size_t index = 2;
     for (; index < arguments.size(); ++index) {
@@ -86,26 +289,20 @@ int install(const std::vector<std::string>& arguments, const std::vector<std::st
         if (argument == "--replace") options.replace = true;
         else if (argument == "--no-infer") options.infer_framework_links = false;
         else if (argument == "--no-native-links") options.allow_native_symlinks = false;
-        else if (argument == "--root" || argument == "--links") {
+        else if (argument == "--desktop") options.create_desktop_shortcut = true;
+        else if (argument == "--no-desktop") options.create_desktop_shortcut = false;
+        else if (argument == "--root" || argument == "--links" || argument == "--app" || argument == "--7z") {
             if (++index == arguments.size()) throw std::runtime_error(argument + " requires a value");
             if (argument == "--root") root = alchemy::utf8_path(arguments[index]);
-            else options.links = alchemy::utf8_path(arguments[index]);
+            else if (argument == "--links") options.links = alchemy::utf8_path(arguments[index]);
+            else if (argument == "--app") options.app_name = arguments[index];
+            else options.seven_zip = alchemy::utf8_path(arguments[index]);
         } else throw std::runtime_error("unknown install option: " + argument);
     }
-    if (index + 1 != arguments.size()) throw std::runtime_error("install accepts one .app directory");
-    const auto lower = [](std::string value) {
-        for (auto& character : value) if (character >= 'A' && character <= 'Z') character = static_cast<char>(character - 'A' + 'a');
-        return value;
-    };
-    if (lower(arguments[index]).ends_with(".dmg"))
-        throw std::runtime_error("disk images are extracted by scripts/alchemy_install_dmg.ps1, which records their links");
+    if (index + 1 != arguments.size()) throw std::runtime_error("install accepts one .app directory or .zip/.pkg/.dmg archive");
     options.source = alchemy::utf8_path(arguments[index]);
-    if (!root) {
-        if (const auto value = environment_value(environment, "ALCHEMY_ROOT"); value && !value->empty()) root = alchemy::utf8_path(*value);
-        else root = alchemy::default_alchemy_root();
-    }
-    options.root = *root;
-    const auto result = alchemy::install_app(options, std::cout);
+    options.root = resolve_bottle_root(root, environment);
+    const auto result = alchemy::install_package(options, std::cout);
     std::cout << "Guest path: /Applications/" << alchemy::guest_path_string(result.destination.filename()) << '\n';
     return 0;
 }
@@ -116,7 +313,11 @@ int launch(const std::vector<std::string>& arguments, const std::vector<std::str
             usage();
             return 1;
         }
+        if (arguments[1] == "init") return init_root_cmd(arguments, environment);
         if (arguments[1] == "install") return install(arguments, environment);
+        if (arguments[1] == "list") return list_apps_cmd(arguments, environment);
+        if (arguments[1] == "uninstall") return uninstall_cmd(arguments, environment);
+        if (arguments[1] == "env") return env_cmd(arguments, environment);
         // The session launchd (src/alchemy/darwin/launchd/): started by launchctl and SMJobSubmit.
         if (arguments[1] == "launchd") {
 #ifdef ALCHEMY_WITH_GUI
@@ -138,11 +339,12 @@ int launch(const std::vector<std::string>& arguments, const std::vector<std::str
         }
 #endif
         const bool inspect = arguments[index] == "doctor";
-        if (inspect) ++index;
+        const bool run_installed = arguments[index] == "run";
+        if (inspect || run_installed) ++index;
         alchemy::RunOptions options;
         std::optional<std::filesystem::path> root;
         std::optional<alchemy::ChildLaunch> child;
-        bool json = false, recursive = false, scan_bundle = false;
+        bool json = false, recursive = false, scan_bundle = false, allow_auto_runtime = true;
         for (; index < arguments.size(); ++index) {
             const auto& argument = arguments[index];
             if (argument == "--help" || argument == "-h") {
@@ -153,6 +355,7 @@ int launch(const std::vector<std::string>& arguments, const std::vector<std::str
             if (!argument.starts_with('-')) break;
             if (argument == "--jit") { options.jit = true; options.launch_options.push_back(argument); }
             else if (argument == "--jit-stats") { options.jit = true; options.jit_stats = true; options.launch_options.push_back("--jit"); }
+            else if (argument == "--no-auto-runtime") { allow_auto_runtime = false; options.launch_options.push_back(argument); }
             else if (!inspect && argument == "--alchemy-child-spec") {
                 // Internal: this process is a guest child (darwin_process.hpp).
                 if (++index == arguments.size()) throw std::runtime_error(argument + " requires a value");
@@ -199,18 +402,40 @@ int launch(const std::vector<std::string>& arguments, const std::vector<std::str
             if (root) alchemy::configure_alchemy_root(*root);
             return alchemy::run_child_tool(*child, options.launch_options);
         }
-        if (index == arguments.size()) throw std::runtime_error("missing guest executable path");
+        if (index == arguments.size())
+            throw std::runtime_error(run_installed ? "missing installed application name" : "missing guest executable path");
         // The Alchemy root: explicit, from the environment, or the root that
         // contains the program. Without one, guest paths keep the drive mapping.
         const auto& program = arguments[index++];
         if (!root) {
-            if (const auto value = environment_value(environment, "ALCHEMY_ROOT"); value && !value->empty()) root = alchemy::utf8_path(*value);
-            else if (!program.starts_with('/')) root = alchemy::find_alchemy_root(alchemy::utf8_path(program));
+            if (const auto value = environment_value(environment, "ALCHEMY_ROOT"); value && !value->empty()) {
+                root = alchemy::utf8_path(*value);
+            } else if (run_installed) {
+                root = alchemy::default_alchemy_root();
+            } else if (program.starts_with('/')) {
+                try {
+                    const auto candidate = alchemy::default_alchemy_root();
+                    std::error_code ec;
+                    if (std::filesystem::is_regular_file(candidate / std::filesystem::path(alchemy::alchemy_root_marker), ec))
+                        root = candidate;
+                } catch (const std::exception&) {
+                }
+            } else {
+                root = alchemy::find_alchemy_root(alchemy::utf8_path(program));
+            }
         }
         if (root) alchemy::configure_alchemy_root(*root);
-        // A guest-style /Applications/... program path names the root's copy.
-        const auto mapped = program.starts_with('/') ? alchemy::guest_root_host_path(program) : std::nullopt;
-        const auto path = mapped ? *mapped : alchemy::utf8_path(program);
+        std::filesystem::path path;
+        if (run_installed) {
+            path = alchemy::resolve_installed_app(*root, program).path;
+        } else {
+            // A guest-style /Applications/... program path names the root's copy.
+            const auto mapped = program.starts_with('/') ? alchemy::guest_root_host_path(program) : std::nullopt;
+            path = mapped ? *mapped : alchemy::utf8_path(program);
+        }
+        auto launch_env = child ? child->envp : (root ? alchemy::apply_root_env(*root, environment) : environment);
+        options.runtime_directories = alchemy::discover_runtime_directories(
+            options.runtime_directories, root, launch_env, allow_auto_runtime);
         if (inspect) {
             if (index != arguments.size()) throw std::runtime_error("doctor accepts one image path");
             return alchemy::inspect_program(path, options, recursive, scan_bundle, json, std::cout);
@@ -218,8 +443,7 @@ int launch(const std::vector<std::string>& arguments, const std::vector<std::str
         const std::vector<std::string> guest_arguments(arguments.begin() + static_cast<std::ptrdiff_t>(index),
                                                        arguments.end());
         if (child) options.child = std::make_shared<const alchemy::ChildLaunch>(std::move(*child));
-        const auto result = alchemy::run_program(path, guest_arguments, options, {},
-                                                 options.child ? options.child->envp : environment);
+        const auto result = alchemy::run_program(path, guest_arguments, options, {}, launch_env);
         alchemy::trace_exit_phase("process state released");
         if (options.jit_stats) {
             std::cerr << "Alchemy JIT: native guest instructions " << result.jit.native_guest_instructions
@@ -287,7 +511,9 @@ std::vector<std::string> host_environment() {
 // --load-base from the raw arguments, before anything allocates: the options
 // launch() reads, up to the program path. Empty when absent or not a number.
 static std::optional<std::uint64_t> early_load_base(int argc, wchar_t** argv) {
-    for (int index = 1; index < argc; ++index) {
+    int index = 1;
+    if (index < argc && std::wstring_view(argv[index]) == L"run") ++index;
+    for (; index < argc; ++index) {
         const std::wstring_view argument(argv[index]);
         if (argument.empty() || argument[0] != L'-' || argument == L"--") return std::nullopt;
         const bool valued = argument == L"--load-base" || argument == L"--dylib-dir" || argument == L"--root" ||

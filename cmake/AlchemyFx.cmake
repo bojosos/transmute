@@ -37,7 +37,7 @@ alchemy_hash_map_options(alchemy_core_fx)
 target_compile_features(alchemy_core_fx PUBLIC cxx_std_20)
 target_link_libraries(alchemy_core_fx PUBLIC alchemy_fx_engine)
 if(WIN32)
-    target_link_libraries(alchemy_core_fx PRIVATE mincore bcrypt advapi32 ws2_32 iphlpapi normaliz)
+    target_link_libraries(alchemy_core_fx PRIVATE mincore bcrypt advapi32 ws2_32 iphlpapi normaliz ole32 shell32)
 endif()
 # The host backend's libraries for alchemy_core's sources (cmake/AlchemyHost.cmake; none on Windows).
 if(ALCHEMY_HOST_LINK_LIBRARIES)

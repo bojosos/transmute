@@ -6,6 +6,7 @@
 #include <array>
 #include <fstream>
 #include <limits>
+#include <optional>
 #include <stdexcept>
 #include <string>
 #include <string_view>
@@ -79,6 +80,35 @@ public:
         return result;
     }
 
+    BundleInfo bundle_info() const {
+        auto position = object(root_);
+        const auto marker = bytes_[position++];
+        if ((marker >> 4) != 13) fail();
+        const auto count = length(marker & 15, position);
+        if (count > count_ || count > (offsets_ - position) / reference_size_ / 2) fail();
+        BundleInfo info;
+        std::string fallback_version, fallback_icon;
+        for (std::uint64_t index = 0; index < count; ++index) {
+            const auto key_ref = integer(position + index * reference_size_, reference_size_);
+            const auto key_name = maybe_string(key_ref);
+            if (!key_name) continue;
+            const auto value_ref = integer(position + (count + index) * reference_size_, reference_size_);
+            const auto value = maybe_string(value_ref);
+            if (!value) continue;
+            if (*key_name == "CFBundleExecutable") info.executable = *value;
+            else if (*key_name == "CFBundleName") info.name = *value;
+            else if (*key_name == "CFBundleDisplayName") info.display_name = *value;
+            else if (*key_name == "CFBundleIdentifier") info.identifier = *value;
+            else if (*key_name == "CFBundleShortVersionString") info.version = *value;
+            else if (*key_name == "CFBundleVersion") fallback_version = *value;
+            else if (*key_name == "CFBundleIconFile") info.icon_file = *value;
+            else if (*key_name == "CFBundleIconName") fallback_icon = *value;
+        }
+        if (info.version.empty()) info.version = fallback_version;
+        if (info.icon_file.empty()) info.icon_file = fallback_icon;
+        return info;
+    }
+
 private:
     [[noreturn]] static void fail() { throw std::runtime_error("malformed binary bundle plist"); }
     std::uint64_t integer(std::uint64_t position, unsigned size) const {
@@ -126,10 +156,63 @@ private:
         }
         return result;
     }
+    std::optional<std::string> maybe_string(std::uint64_t reference) const {
+        if (reference >= count_) return std::nullopt;
+        auto position = object(reference);
+        const auto marker = bytes_[static_cast<std::size_t>(position)];
+        const auto kind = marker >> 4;
+        if (kind != 5 && kind != 6) return std::nullopt;
+        return string(reference);
+    }
     const std::vector<std::uint8_t>& bytes_;
     unsigned offset_size_{}, reference_size_{};
     std::uint64_t count_{}, root_{}, offsets_{};
 };
+
+std::string xml_decode_entities(std::string_view raw) {
+    std::string result;
+    for (std::size_t index = 0; index < raw.size(); ++index) {
+        if (raw[index] != '&') { result.push_back(raw[index]); continue; }
+        const auto semicolon = raw.find(';', index);
+        if (semicolon == std::string_view::npos) throw std::runtime_error("invalid plist XML entity");
+        const auto entity = raw.substr(index, semicolon - index + 1);
+        if (entity == "&amp;") result.push_back('&');
+        else if (entity == "&lt;") result.push_back('<');
+        else if (entity == "&gt;") result.push_back('>');
+        else if (entity == "&quot;") result.push_back('"');
+        else if (entity == "&apos;") result.push_back('\'');
+        else throw std::runtime_error("unsupported plist XML entity");
+        index = semicolon;
+    }
+    return result;
+}
+
+std::optional<std::string> xml_optional_string(std::string_view xml, std::string_view key_name) {
+    const std::string tag = "<key>" + std::string(key_name) + "</key>";
+    const auto key_position = xml.find(tag);
+    if (key_position == std::string_view::npos) return std::nullopt;
+    auto position = key_position + tag.size();
+    while (position < xml.size() && (xml[position] == ' ' || xml[position] == '\t' ||
+           xml[position] == '\r' || xml[position] == '\n')) ++position;
+    if (!xml.substr(position).starts_with("<string>")) return std::nullopt;
+    position += 8;
+    const auto end = xml.find("</string>", position);
+    if (end == std::string_view::npos) return std::nullopt;
+    return xml_decode_entities(xml.substr(position, end - position));
+}
+
+BundleInfo xml_bundle_info(std::string_view xml) {
+    BundleInfo info;
+    if (auto v = xml_optional_string(xml, "CFBundleExecutable")) info.executable = std::move(*v);
+    if (auto v = xml_optional_string(xml, "CFBundleName")) info.name = std::move(*v);
+    if (auto v = xml_optional_string(xml, "CFBundleDisplayName")) info.display_name = std::move(*v);
+    if (auto v = xml_optional_string(xml, "CFBundleIdentifier")) info.identifier = std::move(*v);
+    if (auto v = xml_optional_string(xml, "CFBundleShortVersionString")) info.version = std::move(*v);
+    else if (auto v2 = xml_optional_string(xml, "CFBundleVersion")) info.version = std::move(*v2);
+    if (auto v = xml_optional_string(xml, "CFBundleIconFile")) info.icon_file = std::move(*v);
+    else if (auto v2 = xml_optional_string(xml, "CFBundleIconName")) info.icon_file = std::move(*v2);
+    return info;
+}
 
 std::string xml_executable(std::string_view xml) {
     constexpr std::string_view key = "<key>CFBundleExecutable</key>";
@@ -145,21 +228,7 @@ std::string xml_executable(std::string_view xml) {
     position += 8;
     const auto end = xml.find("</string>", position);
     if (end == std::string_view::npos) throw std::runtime_error("unterminated bundle executable string");
-    std::string result;
-    for (auto index = position; index < end; ++index) {
-        if (xml[index] != '&') { result.push_back(xml[index]); continue; }
-        const auto semicolon = xml.find(';', index);
-        if (semicolon == std::string_view::npos || semicolon >= end) throw std::runtime_error("invalid plist XML entity");
-        const auto entity = xml.substr(index, semicolon - index + 1);
-        if (entity == "&amp;") result.push_back('&');
-        else if (entity == "&lt;") result.push_back('<');
-        else if (entity == "&gt;") result.push_back('>');
-        else if (entity == "&quot;") result.push_back('"');
-        else if (entity == "&apos;") result.push_back('\'');
-        else throw std::runtime_error("unsupported plist XML entity");
-        index = semicolon;
-    }
-    return result;
+    return xml_decode_entities(xml.substr(position, end - position));
 }
 
 bool macho_file(const std::filesystem::path& path) {
@@ -172,6 +241,14 @@ bool macho_file(const std::filesystem::path& path) {
 }
 
 } // namespace
+
+BundleInfo read_bundle_info(const std::filesystem::path& bundle) {
+    if (!std::filesystem::is_directory(bundle)) throw std::runtime_error("application bundle directory does not exist");
+    const auto root = std::filesystem::canonical(bundle);
+    const auto bytes = read_plist(root / "Contents" / "Info.plist");
+    const auto text = std::string_view(reinterpret_cast<const char*>(bytes.data()), bytes.size());
+    return text.starts_with("bplist00") ? BinaryPlist(bytes).bundle_info() : xml_bundle_info(text);
+}
 
 std::filesystem::path discover_program(const std::filesystem::path& path) {
     if (std::filesystem::is_regular_file(path)) return std::filesystem::canonical(path);
