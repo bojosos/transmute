@@ -165,7 +165,8 @@ ClangOutput compile_rewritten(const RewriteResult& rewritten, const CompileOptio
         const auto path = prelude_path(key, mark);
         std::error_code error;
         std::filesystem::create_directories(prelude_directory(), error);
-        std::string header = "#include <metal_stdlib>\n";
+        // metal_stdlib is chained via -include-pch (or -include fallback) in build_pch().
+        std::string header;
         header.append(source, 0, mark.first);
         header += "\n";
         header += user_code_end;

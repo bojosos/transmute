@@ -389,6 +389,8 @@ void cache_flush() {
     }
 }
 
+void abi_set_child_launch_flags(std::vector<std::wstring>) {}
+
 } // namespace transmute::fx
 
 // ---- host TLS callbacks (test process) --------------------------------------------------

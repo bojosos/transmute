@@ -4225,6 +4225,40 @@ bool ReferenceEngine::execute(std::uint32_t instruction) {
             static_cast<std::uint32_t>(state_.v[rn][0]), false, state_), 0};
         return false;
     }
+    if ((instruction & 0xfffffc00U) == 0x1e7e0000U) { // FJCVTZS Wd, Dn (FEAT_JSCVT)
+        const std::uint64_t bits = state_.v[rn][0];
+        const bool fz = (state_.fpcr & (1U << 24)) != 0;
+        const unsigned exp = static_cast<unsigned>((bits >> 52) & 0x7ffU);
+        const std::uint64_t frac = bits & ((1ULL << 52) - 1);
+        const bool sign = (bits >> 63) != 0;
+        std::uint32_t result = 0;
+        bool z = true;
+        if (exp == 0x7ffU) {
+            record_fp_exception(state_, 0, 8); // IOC
+            z = false;
+        } else if (exp == 0 && frac != 0 && fz) {
+            record_fp_exception(state_, 7, 15); // IDC
+            z = false;
+        } else if (exp == 0 && frac == 0) {
+            z = !sign;
+        } else {
+            const double v = std::bit_cast<double>(bits);
+            const double t = std::trunc(v);
+            if (t < -2147483648.0 || t > 2147483647.0) {
+                z = false;
+                record_fp_exception(state_, 0, 8); // IOC
+            }
+            if (t != v) {
+                z = false;
+                record_fp_exception(state_, 4, 12); // IXC
+            }
+            const double r = std::fmod(t, 4294967296.0);
+            result = static_cast<std::uint32_t>(static_cast<std::int64_t>(r));
+        }
+        set_reg(rd, result, false);
+        state_.nzcv = z ? 0x40000000U : 0U;
+        return false;
+    }
     const auto half_precision_convert_class = instruction & 0xfffffc00U;
     if (half_precision_convert_class == 0x1e23c000U || // FCVT H, S
         half_precision_convert_class == 0x1e63c000U || // FCVT H, D
@@ -6808,6 +6842,41 @@ bool ReferenceEngine::execute(std::uint32_t instruction) {
         state_.v[rd] = result;
         return false;
     }
+    // FEAT_I8MM: SMMLA (0x4e80a400), UMMLA (0x6e80a400), USMMLA (0x4e80ac00).
+    const auto i8mm_mmla_class = instruction & 0xffe0fc00U;
+    if (i8mm_mmla_class == 0x4e80a400U || i8mm_mmla_class == 0x6e80a400U ||
+        i8mm_mmla_class == 0x4e80ac00U) {
+        const bool left_unsigned = i8mm_mmla_class == 0x6e80a400U || i8mm_mmla_class == 0x4e80ac00U;
+        const bool right_unsigned = i8mm_mmla_class == 0x6e80a400U;
+        const auto rm = (instruction >> 16) & 31U;
+        const auto left = state_.v[rn];
+        const auto right = state_.v[rm];
+        const auto accumulator = state_.v[rd];
+        const auto byte_at = [](const auto& vector, unsigned byte) -> std::uint8_t {
+            return static_cast<std::uint8_t>((vector[byte / 8] >> ((byte % 8) * 8)) & 0xffU);
+        };
+        std::array<std::uint64_t, 2> result{};
+        for (unsigned i = 0; i < 2; ++i) {
+            for (unsigned j = 0; j < 2; ++j) {
+                const unsigned lane = 2 * i + j;
+                const unsigned word = lane / 2;
+                const unsigned shift = (lane % 2) * 32;
+                std::int64_t sum = static_cast<std::int64_t>((accumulator[word] >> shift) & UINT32_MAX);
+                for (unsigned k = 0; k < 8; ++k) {
+                    const auto a = byte_at(left, 8 * i + k);
+                    const auto b = byte_at(right, 8 * j + k);
+                    const std::int64_t first = left_unsigned ? static_cast<std::int64_t>(a)
+                                                             : static_cast<std::int64_t>(std::bit_cast<std::int8_t>(a));
+                    const std::int64_t second = right_unsigned ? static_cast<std::int64_t>(b)
+                                                               : static_cast<std::int64_t>(std::bit_cast<std::int8_t>(b));
+                    sum += first * second;
+                }
+                result[word] |= (static_cast<std::uint64_t>(sum) & UINT32_MAX) << shift;
+            }
+        }
+        state_.v[rd] = result;
+        return false;
+    }
     const auto doubling_high_vector_class = instruction & 0xbf20fc00U;
     const auto doubling_high_scalar_class = instruction & 0xff20fc00U;
     const auto doubling_high_indexed_vector_class = instruction & 0xbf00f400U;
@@ -8017,6 +8086,71 @@ bool ReferenceEngine::execute(std::uint32_t instruction) {
             set_reg(rn, pre_index ? address : old_base + displacement, true, true);
         }
         return false;
+    }
+
+    // FEAT_SHA3 (EOR3, BCAX, RAX1, XAR) and FEAT_SHA512 (SHA512H, SHA512H2, SHA512SU1, SHA512SU0).
+    if ((instruction & 0xff000000U) == 0xce000000U) {
+        const auto rm = (instruction >> 16) & 31U;
+        const auto ra = (instruction >> 10) & 31U;
+        const auto ror64 = [](std::uint64_t v, unsigned n) -> std::uint64_t {
+            n &= 63U;
+            return n ? (v >> n) | (v << (64U - n)) : v;
+        };
+        const auto key = instruction & 0xffe0fc00U;
+        if ((instruction & 0xffe08000U) == 0xce000000U) { // EOR3
+            const auto& n = state_.v[rn]; const auto& m = state_.v[rm]; const auto& av = state_.v[ra];
+            state_.v[rd] = {n[0] ^ m[0] ^ av[0], n[1] ^ m[1] ^ av[1]};
+            return false;
+        }
+        if ((instruction & 0xffe08000U) == 0xce200000U) { // BCAX
+            const auto& n = state_.v[rn]; const auto& m = state_.v[rm]; const auto& av = state_.v[ra];
+            state_.v[rd] = {n[0] ^ (m[0] & ~av[0]), n[1] ^ (m[1] & ~av[1])};
+            return false;
+        }
+        if (key == 0xce608c00U) { // RAX1
+            const auto& n = state_.v[rn]; const auto& m = state_.v[rm];
+            state_.v[rd] = {n[0] ^ ror64(m[0], 63), n[1] ^ ror64(m[1], 63)};
+            return false;
+        }
+        if ((instruction & 0xffe00000U) == 0xce800000U) { // XAR
+            const unsigned imm = (instruction >> 10) & 63U;
+            const auto& n = state_.v[rn]; const auto& m = state_.v[rm];
+            state_.v[rd] = {ror64(n[0] ^ m[0], imm), ror64(n[1] ^ m[1], imm)};
+            return false;
+        }
+        if (key == 0xce608000U) { // SHA512H
+            const auto x = state_.v[rn]; const auto y = state_.v[rm]; const auto wv = state_.v[rd];
+            std::array<std::uint64_t, 2> t{};
+            auto s1 = ror64(y[1], 14) ^ ror64(y[1], 18) ^ ror64(y[1], 41);
+            t[1] = ((y[1] & x[0]) ^ (~y[1] & x[1])) + s1 + wv[1];
+            const auto tmp = t[1] + y[0];
+            s1 = ror64(tmp, 14) ^ ror64(tmp, 18) ^ ror64(tmp, 41);
+            t[0] = ((tmp & y[1]) ^ (~tmp & x[0])) + s1 + wv[0];
+            state_.v[rd] = t;
+            return false;
+        }
+        if (key == 0xce608400U) { // SHA512H2
+            const auto x = state_.v[rn]; const auto y = state_.v[rm]; const auto wv = state_.v[rd];
+            std::array<std::uint64_t, 2> t{};
+            auto s0 = ror64(y[0], 28) ^ ror64(y[0], 34) ^ ror64(y[0], 39);
+            t[1] = ((x[0] & y[1]) ^ (x[0] & y[0]) ^ (y[1] & y[0])) + s0 + wv[1];
+            s0 = ror64(t[1], 28) ^ ror64(t[1], 34) ^ ror64(t[1], 39);
+            t[0] = ((t[1] & y[0]) ^ (t[1] & y[1]) ^ (y[1] & y[0])) + s0 + wv[0];
+            state_.v[rd] = t;
+            return false;
+        }
+        if (key == 0xce608800U) { // SHA512SU1
+            const auto wv = state_.v[rd]; const auto x = state_.v[rn]; const auto y = state_.v[rm];
+            const auto s1 = [&](std::uint64_t v) { return ror64(v, 19) ^ ror64(v, 61) ^ (v >> 6); };
+            state_.v[rd] = {wv[0] + s1(x[0]) + y[0], wv[1] + s1(x[1]) + y[1]};
+            return false;
+        }
+        if ((instruction & 0xfffffc00U) == 0xcec08000U) { // SHA512SU0
+            const auto wv = state_.v[rd]; const auto x = state_.v[rn];
+            const auto s0 = [&](std::uint64_t v) { return ror64(v, 1) ^ ror64(v, 8) ^ (v >> 7); };
+            state_.v[rd] = {wv[0] + s0(wv[1]), wv[1] + s0(x[0])};
+            return false;
+        }
     }
 
     if ((instruction & 0xfc000000U) == 0x14000000U ||

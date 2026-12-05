@@ -178,6 +178,11 @@ FX_TEST(live_code_source_image_code) {
     FX_CHECK(!source.image_code(module.text_end));   // registered, but the module's data
     FX_CHECK(!source.image_code(module.base));
     FX_CHECK(!source.image_code(jit));               // registered code memory outside any module
+    // Non-image code memory excludes module text even when also registered.
+    FX_CHECK(!rt::in_non_image_code_memory(module.text_begin));
+    FX_CHECK(!rt::in_non_image_code_memory(module.text_end - 4));
+    FX_CHECK(rt::in_non_image_code_memory(module.text_end));
+    FX_CHECK(rt::in_non_image_code_memory(jit));
     // Isolate-local copies of image text (register_guest_code_copy, e.g. V8
     // embedded builtins) are image code while paired, whereas copies of
     // non-image code or module data are not.

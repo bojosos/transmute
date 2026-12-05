@@ -278,6 +278,22 @@ void fast_lookup_scrub(std::uint64_t pc) noexcept {
     }
 }
 
+void fast_lookup_scrub_batch(const std::uint64_t* pcs, std::size_t count) noexcept {
+    if (count == 0) return;
+    SharedLock lock(g_registry);
+    for (ThreadState* ts : g_threads) {
+        std::uint64_t* const fl = ts->ctx->fast_lookup;
+        if (!fl) continue;
+        for (std::size_t i = 0; i < count; ++i) {
+            const std::uint64_t pc = pcs[i];
+            std::atomic_ref<std::uint64_t> key(fl[2 * fast_lookup_index(pc)]);
+            std::uint64_t expected = pc;
+            key.compare_exchange_strong(expected, kFastLookupEmpty, std::memory_order_seq_cst,
+                                        std::memory_order_relaxed);
+        }
+    }
+}
+
 void registered_threads(std::vector<std::pair<std::uint32_t, GuestContext*>>& threads) {
     SharedLock lock(g_registry);
     threads.clear();

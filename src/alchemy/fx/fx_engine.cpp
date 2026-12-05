@@ -2254,6 +2254,14 @@ FX_GENERATED_ABI bool leaf_call(fx::GuestContext& ctx) {
     }
 }
 
+FX_GENERATED_ABI bool jit_write_protect_leaf(fx::GuestContext& ctx, void* data) {
+    const auto* shared = static_cast<const FxEngine::Shared*>(data);
+    // First call must run FxEngine::jit_write_window to register existing MAP_JIT ranges.
+    if (!shared->explicit_flush_active.load(std::memory_order_acquire)) return false;
+    fx::guest_jit_write_window(ctx.x[0] == 0);
+    return true;
+}
+
 FX_GENERATED_ABI bool custom_leaf_call(fx::GuestContext& ctx, void* data) {
     const auto& custom = *static_cast<const FxEngine::Shared::CustomLeaf*>(data);
     return custom.leaf(ctx.x, custom.data);
@@ -2362,7 +2370,16 @@ void FxEngine::install_native_entry(std::uint64_t pc) {
             shared_->native_entries.fetch_add(1, std::memory_order_relaxed);
             return;
         }
-        fp_leaf = kind >= kLeafSincosfStret;
+        if (kind == kLeafJitWriteProtect) {
+            fx::register_host_leaf(pc, &jit_write_protect_leaf, shared_.get(), &FxEngine::host_callback,
+                                   reinterpret_cast<void*>(pc));
+            shared_->native_entry[index].store(1, std::memory_order_release);
+            shared_->native_entries.fetch_add(1, std::memory_order_relaxed);
+            return;
+        }
+        // None of the built-in memory/string/cache/math leaves read x[31] (sp),
+        // so use the no-sp leaf adapter to skip an unnecessary stack-pointer store.
+        fp_leaf = kind >= kLeafMemcpy;
         switch (kind) {
         case kLeafMemcpy: leaf = &leaf_call<kLeafMemcpy>; break;
         case kLeafBcopy: leaf = &leaf_call<kLeafBcopy>; break;

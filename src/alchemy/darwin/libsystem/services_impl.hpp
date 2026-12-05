@@ -593,10 +593,18 @@ inline std::optional<SysctlValue> sysctl_named(std::string_view name) {
     if (name == "machdep.cpu.brand_string") return sysctl_string(host_cpu_brand());
     if (name == "hw.optional.neon" || name == "hw.optional.AdvSIMD" || name == "hw.optional.floatingpoint" ||
         name == "hw.optional.arm64") return sysctl_integer(1, 4);
-    // FEAT_CRC32 (CRC32{B,H,W,X}, CRC32C*) is part of every Apple arm64 CPU and
-    // both engines execute it; Qt Core refuses to start without it.
-    if (name == "hw.optional.armv8_crc32" || name == "hw.optional.arm.FEAT_CRC32") return sysctl_integer(1, 4);
-    // Other optional ISA features are reported absent so guests keep baseline code paths.
+    // Features executed natively by fx and guaranteed by the reference interpreter (a64.cpp).
+    if (name == "hw.optional.armv8_crc32" || name == "hw.optional.arm.FEAT_CRC32" ||
+        name == "hw.optional.armv8_1_atomics" || name == "hw.optional.arm.FEAT_LSE" ||
+        name == "hw.optional.arm.FEAT_DotProd" || name == "hw.optional.arm.FEAT_LRCPC" ||
+        name == "hw.optional.arm.FEAT_FRINTTS" || name == "hw.optional.arm.FEAT_PMULL" ||
+        name == "hw.optional.arm.FEAT_JSCVT" || name == "hw.optional.arm.FEAT_I8MM" ||
+        name == "hw.optional.armv8_2_fhm" || name == "hw.optional.arm.FEAT_FHM" ||
+        name == "hw.optional.armv8_2_sha3" || name == "hw.optional.arm.FEAT_SHA3" ||
+        name == "hw.optional.armv8_2_sha512" || name == "hw.optional.arm.FEAT_SHA512") {
+        return sysctl_integer(1, 4);
+    }
+    // Other optional ISA features (SVE, SME, BF16, full FP16, etc.) are reported absent.
     if (name.starts_with("hw.optional.")) return sysctl_integer(0, 4);
     // vm.loadavg: struct loadavg { fixpt_t ldavg[3]; long fscale; }, 24 bytes on arm64.
     if (name == "vm.loadavg") {
@@ -643,13 +651,18 @@ inline constexpr std::array<SysctlMib, 18> sysctl_mibs{{
     {2, 2, "vm.loadavg", 0}}};
 // Names without fixed numbers get private MIBs {sysctl_private, index}.
 inline constexpr int sysctl_private = 0x414c;
-inline constexpr std::array<std::string_view, 27> sysctl_private_names{
+inline constexpr std::array<std::string_view, 41> sysctl_private_names{
     "hw.physicalcpu", "hw.physicalcpu_max", "hw.logicalcpu", "hw.logicalcpu_max", "hw.perflevel0.physicalcpu",
     "hw.perflevel0.logicalcpu", "hw.nperflevels", "hw.cputype", "hw.cpusubtype", "hw.optional.neon",
     "hw.optional.AdvSIMD", "hw.optional.floatingpoint", "hw.optional.arm64", "hw.optional.armv8_crc32", "machdep.cpu.brand_string",
     "machdep.cpu.core_count", "machdep.cpu.thread_count", "kern.osproductversion", "hw.memsize_usable",
     "hw.packages", "hw.cpu64bit_capable", "kern.maxfilesperproc", "kern.maxfiles", "sysctl.proc_translated", "kern.osrevision",
-    "hw.optional.arm.FEAT_CRC32", "kern.hv_vmm_present"};
+    "hw.optional.arm.FEAT_CRC32", "kern.hv_vmm_present",
+    "hw.optional.armv8_1_atomics", "hw.optional.arm.FEAT_LSE", "hw.optional.arm.FEAT_DotProd",
+    "hw.optional.arm.FEAT_LRCPC", "hw.optional.arm.FEAT_FRINTTS", "hw.optional.arm.FEAT_PMULL",
+    "hw.optional.arm.FEAT_JSCVT", "hw.optional.arm.FEAT_I8MM", "hw.optional.armv8_2_fhm",
+    "hw.optional.arm.FEAT_FHM", "hw.optional.armv8_2_sha3", "hw.optional.arm.FEAT_SHA3",
+    "hw.optional.armv8_2_sha512", "hw.optional.arm.FEAT_SHA512"};
 
 inline std::uint64_t sysctl_output(transmute::GuestMemory& memory, const SysctlValue& value, std::uint64_t output,
     std::uint64_t length, std::uint64_t replacement, std::uint64_t replacement_size) {

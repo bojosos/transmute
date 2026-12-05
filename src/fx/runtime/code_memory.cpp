@@ -145,6 +145,12 @@ bool read_pdata_words(const std::uint32_t* entry, std::uint32_t& begin, std::uin
 
 bool in_registered_code_memory(std::uint64_t address) noexcept { return in_registered_ranges(address); }
 
+bool in_non_image_code_memory(std::uint64_t address) noexcept {
+    if (!in_registered_ranges(address)) return false;
+    const auto* module = find_guest_module(address & ~std::uint64_t{0xfff});
+    return !(module && address >= module->text_begin && address < module->text_end);
+}
+
 bool in_explicit_flush_code_memory(std::uint64_t address) noexcept {
     return in_range_set(g_explicit_flush_ranges, address);
 }
@@ -396,15 +402,18 @@ void unregister_guest_code_memory(std::uint64_t base, std::uint64_t size) {
 void register_explicit_flush_code_memory(std::uint64_t base, std::uint64_t size) {
     if (size == 0) return;
     const auto end = base + size < base ? ~std::uint64_t{0} : base + size;
-    std::lock_guard lock(rt::g_explicit_flush_mutex);
-    const auto* set = rt::g_explicit_flush_ranges.load(std::memory_order_acquire);
-    if (set) {
-        const auto it = rt::range_at_or_after(set->ranges, base);
-        if (it != set->ranges.end() && it->first <= base && end <= it->second) return;
+    {
+        std::lock_guard lock(rt::g_explicit_flush_mutex);
+        const auto* set = rt::g_explicit_flush_ranges.load(std::memory_order_acquire);
+        if (set) {
+            const auto it = rt::range_at_or_after(set->ranges, base);
+            if (it != set->ranges.end() && it->first <= base && end <= it->second) return;
+        }
+        auto ranges = set ? set->ranges : std::vector<std::pair<std::uint64_t, std::uint64_t>>{};
+        ranges.emplace_back(base, end);
+        rt::publish_into(rt::g_explicit_flush_ranges, rt::g_explicit_flush_sets, std::move(ranges));
     }
-    auto ranges = set ? set->ranges : std::vector<std::pair<std::uint64_t, std::uint64_t>>{};
-    ranges.emplace_back(base, end);
-    rt::publish_into(rt::g_explicit_flush_ranges, rt::g_explicit_flush_sets, std::move(ranges));
+    rt::unprotect_explicit_flush_pages(base, end);
 }
 
 void unregister_explicit_flush_code_memory(std::uint64_t base, std::uint64_t size) {

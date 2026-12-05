@@ -45,7 +45,7 @@ void lookup_install(std::uint64_t pc, const void* host) noexcept {
     if (encode(pc, host, value)) slot(pc).store(value, std::memory_order_release);
 }
 
-void lookup_remove(std::uint64_t pc, const void* host) noexcept {
+void lookup_remove_noscrub(std::uint64_t pc, const void* host) noexcept {
     table_shadow_scrub(host);   // every path that drops an entry comes here
     std::uint64_t value;
     if (encode(pc, host, value)) {
@@ -55,6 +55,10 @@ void lookup_remove(std::uint64_t pc, const void* host) noexcept {
         // scrubbed below or observe the cleared g_table slot on their re-check.
         s.compare_exchange_strong(expected, 0, std::memory_order_seq_cst, std::memory_order_relaxed);
     }
+}
+
+void lookup_remove(std::uint64_t pc, const void* host) noexcept {
+    lookup_remove_noscrub(pc, host);
     fast_lookup_scrub(pc);
 }
 

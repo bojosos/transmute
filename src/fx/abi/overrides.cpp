@@ -264,10 +264,38 @@ std::wstring resolve_program(const std::wstring& program, const wchar_t* directo
     return {};
 }
 
+std::mutex g_child_launch_flags_lock;
+std::vector<std::wstring> g_child_launch_flags;
+
+std::wstring quote_win32_arg(std::wstring_view arg) {
+    if (!arg.empty() && arg.find_first_of(L" \t\n\v\"") == std::wstring_view::npos) return std::wstring(arg);
+    std::wstring out;
+    out.push_back(L'"');
+    std::size_t backslashes = 0;
+    for (wchar_t ch : arg) {
+        if (ch == L'\\') {
+            ++backslashes;
+        } else if (ch == L'"') {
+            out.append(backslashes * 2 + 1, L'\\');
+            out.push_back(L'"');
+            backslashes = 0;
+        } else {
+            if (backslashes) {
+                out.append(backslashes, L'\\');
+                backslashes = 0;
+            }
+            out.push_back(ch);
+        }
+    }
+    if (backslashes) out.append(backslashes * 2, L'\\');
+    out.push_back(L'"');
+    return out;
+}
+
 std::wstring arm64_launch_line(const std::wstring& image, const std::wstring& arguments) {
     wchar_t self[MAX_PATH * 2] = {};
     GetModuleFileNameW(nullptr, self, static_cast<DWORD>(std::size(self)));
-    return L"\"" + std::wstring(self) + L"\" -- \"" + image + L"\"" + arguments;
+    return abi_format_arm64_launch_line(self, image, arguments);
 }
 
 // Returns the image when the call targets an ARM64 executable, else empty.
@@ -1473,6 +1501,11 @@ constexpr OverrideEntry kOverrides[] = {
 } // namespace
 
 bool guest_processor_feature(std::uint32_t feature) noexcept {
+    // Fallback values for newer ARM64 PF_ARM_* feature codes if built with an older SDK.
+    constexpr std::uint32_t kPfArmV83Jscvt = 44;
+    constexpr std::uint32_t kPfArmSha3 = 64;
+    constexpr std::uint32_t kPfArmSha512 = 65;
+    constexpr std::uint32_t kPfArmV82I8mm = 66;
     const auto& host = cpu_features();
     switch (feature) {
     case PF_COMPARE_EXCHANGE_DOUBLE:
@@ -1489,6 +1522,10 @@ bool guest_processor_feature(std::uint32_t feature) noexcept {
     case PF_ARM_V81_ATOMIC_INSTRUCTIONS_AVAILABLE:   // LSE -> lock-prefixed x64
     case PF_ARM_V83_LRCPC_INSTRUCTIONS_AVAILABLE:    // LDAPR/LDAPUR/STLUR
     case PF_ARM_V82_DP_INSTRUCTIONS_AVAILABLE:       // SDOT/UDOT
+    case kPfArmV83Jscvt:                             // FJCVTZS (translator + a64 fallback)
+    case kPfArmSha3:                                 // EOR3/BCAX/RAX1/XAR (translator + a64 fallback)
+    case kPfArmSha512:                               // SHA512H/H2/SU0/SU1 (translator + a64 fallback)
+    case kPfArmV82I8mm:                              // SMMLA/UMMLA/USMMLA + USDOT/SUDOT (translator + a64 fallback)
         return true;
     case PF_ARM_V8_CRYPTO_INSTRUCTIONS_AVAILABLE:    // AES/PMULL/SHA1/SHA256
         return host.aes && host.pclmul && host.sha;
@@ -1497,11 +1534,8 @@ bool guest_processor_feature(std::uint32_t feature) noexcept {
         return IsProcessorFeaturePresent(feature) != FALSE;
     default:
         // x86 features (MMX, SSE*, AVX*, RDTSC, ...) and ARM extensions fx
-        // does not execute (SVE, SME, BF16, LSE2) are absent. JSCVT, FP16
-        // (with FHM), I8MM, SHA3 and SHA512 have translator emitters but no
-        // interpreter fallback (FP16 also needs host F16C), so they stay
-        // unreported until the translator guarantees them: guests (numpy,
-        // OIDN) pick code paths from these bits.
+        // does not guarantee end-to-end (SVE, SME, BF16, LSE2, full FP16) stay
+        // absent so guests choose supported code paths.
         return false;
     }
 }
@@ -1543,3 +1577,28 @@ std::size_t override_count() noexcept {
 }
 
 } // namespace transmute::fx::abi
+
+namespace transmute::fx {
+
+void abi_set_child_launch_flags(std::vector<std::wstring> flags) {
+    std::lock_guard lock(abi::g_child_launch_flags_lock);
+    abi::g_child_launch_flags = std::move(flags);
+}
+
+std::wstring abi_format_arm64_launch_line(const std::wstring& self_exe, const std::wstring& image,
+                                          const std::wstring& arguments) {
+    std::vector<std::wstring> flags;
+    {
+        std::lock_guard lock(abi::g_child_launch_flags_lock);
+        flags = abi::g_child_launch_flags;
+    }
+    std::wstring line = L"\"" + self_exe + L"\"";
+    for (const auto& flag : flags) {
+        line.push_back(L' ');
+        line += abi::quote_win32_arg(flag);
+    }
+    line += L" -- \"" + image + L"\"" + arguments;
+    return line;
+}
+
+} // namespace transmute::fx

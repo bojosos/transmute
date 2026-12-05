@@ -206,7 +206,9 @@ inline std::size_t lookup_index(std::uint64_t pc) noexcept {
 }
 void lookup_install(std::uint64_t pc, const void* host) noexcept;
 void lookup_remove(std::uint64_t pc, const void* host) noexcept;
+void lookup_remove_noscrub(std::uint64_t pc, const void* host) noexcept;
 void fast_lookup_scrub(std::uint64_t pc) noexcept;
+void fast_lookup_scrub_batch(const std::uint64_t* pcs, std::size_t count) noexcept;
 
 // ---- table shadows (GuestContext::table_shadow, runtime.hpp) ------------------------------
 void table_shadow_initialize();   // after generate_stubs
@@ -418,12 +420,17 @@ private:
     mutable bool data_page_ok_{};
     mutable std::vector<std::pair<std::uint64_t, std::uint32_t>> reads_;
 };
-// Inside memory registered with register_guest_code_memory (not image
-// text). Lock-free.
+// Inside memory registered with register_guest_code_memory. Lock-free.
 bool in_registered_code_memory(std::uint64_t address) noexcept;
+// Registered guest code memory that is NOT a guest module's immutable text
+// section (volatile JIT buffers, V8 copies, dynamic code). Lock-free.
+bool in_non_image_code_memory(std::uint64_t address) noexcept;
 // Inside memory registered with register_explicit_flush_code_memory (Darwin
 // MAP_JIT). Lock-free.
 bool in_explicit_flush_code_memory(std::uint64_t address) noexcept;
+// Restores guest write permission on already-SMC-protected non-aliased pages
+// inside [begin, end) when a range becomes explicit-flush (MAP_JIT).
+void unprotect_explicit_flush_pages(std::uint64_t begin, std::uint64_t end);
 // register_guest_code_copy: if `address` is in a copy of guest code, sets
 // `delta` (copy - source) and returns true. Lock-free.
 bool guest_code_copy_delta(std::uint64_t address, std::int64_t& delta) noexcept;

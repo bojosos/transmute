@@ -2,6 +2,8 @@
 // invalidation finer than a page, SMC coherence under concurrent execution,
 // and the merging of registered guest code ranges.
 
+#include "fx/host/vm.hpp"
+#include "fx/runtime/shared_memory.hpp"
 #include "fx/runtime/tests/test_support.hpp"
 #include "fx/testing/test.hpp"
 
@@ -483,5 +485,61 @@ FX_TEST(explicit_flush_code_memory_skips_smc_protection_and_flushes_on_demand) {
     FX_CHECK_EQ(run(a), 33u);
     FX_CHECK_EQ(run(b), 22u);
     unregister_explicit_flush_code_memory(a, 0x1000);
+    set_mini_translator(false);
+}
+
+// Pages translated BEFORE register_explicit_flush_code_memory (e.g., before the
+// first pthread_jit_write_protect_np call) have their SMC write protection
+// lifted immediately so subsequent writes incur zero SMC faults.
+FX_TEST(explicit_flush_registration_unprotects_existing_pages) {
+    init();
+    set_mini_translator(true);
+    GuestCode code({});
+    const auto a = code.at(0);
+    code.words()[0] = movz(0, 7);
+    code.words()[1] = kRet;
+    FX_CHECK_EQ(run(a), 7u);
+    FX_CHECK(guest_page_protection(a) != 0u);   // SMC-protected before MAP_JIT activation
+    register_explicit_flush_code_memory(a, 0x1000);
+    FX_CHECK_EQ(guest_page_protection(a), 0u);  // lifted immediately upon activation
+    const auto s0 = runtime_stats();
+    code.words()[0] = movz(0, 9);
+    const auto s1 = runtime_stats();
+    FX_CHECK_EQ(s1.smc_write_faults - s0.smc_write_faults, 0u);
+    FX_CHECK_EQ(run(a), 7u);   // stale until explicit flush
+    flush_guest_code(a, 8);
+    FX_CHECK_EQ(run(a), 9u);
+    unregister_explicit_flush_code_memory(a, 0x1000);
+    set_mini_translator(false);
+}
+
+// An unrelated shared-memory alias elsewhere in the address space must not
+// disable flush_guest_code's shared-lock fast path (epoch must not bump on an
+// empty flush) or re-enable SMC write protection on non-aliased MAP_JIT pages.
+FX_TEST(unrelated_shared_alias_keeps_explicit_flush_fast_path) {
+    init();
+    set_mini_translator(true);
+    const std::uint64_t sh_a = 0x0000'0570'0000'0000ULL;
+    const std::uint64_t sh_b = 0x0000'0571'0000'0000ULL;
+    map_shared_guest_memory(sh_a, 0x10000, 0, host::vm::kReadWrite);
+    alias_guest_memory(sh_b, sh_a, 0x10000, host::vm::kReadWrite);
+    FX_CHECK(rt::shared_memory_has_alias(sh_a, sh_a + 0x1000));
+    FX_CHECK(rt::shared_memory_has_alias(sh_b, sh_b + 0x1000));
+
+    GuestCode code({});
+    const auto a = code.at(0);
+    FX_CHECK(!rt::shared_memory_has_alias(a, a + 0x1000));
+    register_explicit_flush_code_memory(a, 0x1000);
+    code.words()[0] = movz(0, 55);
+    code.words()[1] = kRet;
+    FX_CHECK_EQ(run(a), 55u);
+    FX_CHECK_EQ(guest_page_protection(a), 0u);
+    const auto epoch_before = rt::invalidation_epoch();
+    flush_guest_code(code.at(200), 16);   // empty flush on non-aliased range
+    FX_CHECK_EQ(rt::invalidation_epoch(), epoch_before);
+    unregister_explicit_flush_code_memory(a, 0x1000);
+    unmap_shared_guest_memory(sh_b, 0x10000);
+    FX_CHECK(!rt::shared_memory_has_alias(sh_a, sh_a + 0x1000));
+    unmap_shared_guest_memory(sh_a, 0x10000);
     set_mini_translator(false);
 }

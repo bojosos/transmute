@@ -187,9 +187,76 @@ private:
     std::vector<std::pair<std::string, Spawned>> spares_;   // oldest first
 };
 
+// Parses clang -### stderr to extract the direct -cc1 invocation (skipping
+// clang's driver startup / toolchain discovery on every shader compile).
+// Returns empty on failure so callers fall back to driver arguments.
+std::vector<std::string> parse_cc1_command(const std::string& stderr_text) {
+    std::istringstream lines(stderr_text);
+    std::string line;
+    while (std::getline(lines, line)) {
+        if (line.find("\"-cc1\"") == std::string::npos) continue;
+        std::vector<std::string> tokens;
+        std::size_t i = 0;
+        const std::size_t n = line.size();
+        while (i < n) {
+            while (i < n && (line[i] == ' ' || line[i] == '\t' || line[i] == '\r')) ++i;
+            if (i >= n) break;
+            std::string token;
+            if (line[i] == '"') {
+                ++i;
+                while (i < n && line[i] != '"') {
+                    if (line[i] == '\\' && i + 1 < n) ++i;
+                    token.push_back(line[i++]);
+                }
+                if (i < n && line[i] == '"') ++i;
+            } else {
+                while (i < n && line[i] != ' ' && line[i] != '\t' && line[i] != '\r') token.push_back(line[i++]);
+            }
+            if (!token.empty()) tokens.push_back(std::move(token));
+        }
+        // Token 0 is the clang executable path; token 1 must be "-cc1".
+        if (tokens.size() >= 2 && tokens[1] == "-cc1") {
+            tokens.erase(tokens.begin());
+            return tokens;
+        }
+    }
+    return {};
+}
+
+// Resolves driver args to cached direct -cc1 args (probed once via `clang -###`
+// per unique argument list). ALCHEMY_MSL_CC1=0 disables.
+const std::vector<std::string>& resolve_cc1_args(const std::string& program, const std::vector<std::string>& driver_args) {
+    static const bool disabled = environment("ALCHEMY_MSL_CC1") == "0";
+    if (disabled) return driver_args;
+    std::string key = program;
+    for (const auto& arg : driver_args) key += '\n' + arg;
+    static std::mutex mutex;
+    static std::map<std::string, std::vector<std::string>> cache;
+    {
+        std::lock_guard lock(mutex);
+        if (const auto found = cache.find(key); found != cache.end()) return found->second;
+    }
+    std::vector<std::string> probe_args;
+    probe_args.reserve(driver_args.size() + 1);
+    probe_args.push_back("-###");
+    probe_args.insert(probe_args.end(), driver_args.begin(), driver_args.end());
+    std::vector<std::string> resolved;
+    try {
+        const auto probe = run_process(program, probe_args, {});
+        if (probe.exit_code == 0) resolved = parse_cc1_command(probe.err);
+    } catch (const std::exception&) {
+    }
+    if (resolved.empty()) resolved = driver_args;
+    std::lock_guard lock(mutex);
+    auto [it, _] = cache.emplace(std::move(key), std::move(resolved));
+    return it->second;
+}
+
 ProcessResult run_clang_warm(const std::vector<std::string>& args, std::string_view input) {
     static WarmPool* pool = new WarmPool;   // never destroyed: spares outlive static destruction
-    return pool->run(clang_path(), args, input);
+    const auto& program = clang_path();
+    const auto& effective = resolve_cc1_args(program, args);
+    return pool->run(program, effective, input);
 }
 #endif
 
@@ -253,19 +320,68 @@ std::vector<Diagnostic> parse_diagnostics(const std::string& err, bool& had_erro
     return diagnostics;
 }
 
+std::string prefer_x64_clang(std::string value) {
+    // Prefer the 64-bit host clang next to a 32-bit one (VS ships both).
+    const std::filesystem::path configured = utf8_path(value);
+    if (!value.empty() && configured.parent_path().filename() == "bin" &&
+        configured.parent_path().parent_path().filename() != "x64") {
+        const auto x64 = configured.parent_path().parent_path() / "x64" / "bin" / configured.filename();
+        std::error_code error;
+        if (std::filesystem::is_regular_file(x64, error)) return path_utf8(x64);
+    }
+    return value;
+}
+
 const std::string& clang_path() {
-    static const std::string path = [] {
-        auto value = environment("ALCHEMY_MSL_CLANG");
-        if (value.empty()) value = ALCHEMY_MSL_CLANG_DEFAULT_PATH;
-        // Prefer the 64-bit host clang next to a 32-bit one (VS ships both).
-        const std::filesystem::path configured(value);
-        if (!value.empty() && configured.parent_path().filename() == "bin" &&
-            configured.parent_path().parent_path().filename() != "x64") {
-            const auto x64 = configured.parent_path().parent_path() / "x64" / "bin" / configured.filename();
+    static const std::string path = []() -> std::string {
+#ifdef _WIN32
+        constexpr std::string_view clang_name = "clang.exe";
+        constexpr char path_sep = ';';
+#else
+        constexpr std::string_view clang_name = "clang";
+        constexpr char path_sep = ':';
+#endif
+        const auto exists_file = [](const std::filesystem::path& candidate) {
             std::error_code error;
-            if (std::filesystem::exists(x64, error)) value = x64.string();
+            return !candidate.empty() && std::filesystem::is_regular_file(candidate, error);
+        };
+        // 1. Explicit override.
+        if (auto value = environment("ALCHEMY_MSL_CLANG"); !value.empty()) return prefer_x64_clang(std::move(value));
+        // 2. Bundled next to the running executable (portable packaged installs).
+        if (const auto self = host::process::image_path(host::process::current_pid()); self && !self->empty()) {
+            const auto exe_dir = utf8_path(*self).parent_path();
+            for (const auto& candidate : {exe_dir / clang_name,
+                                          exe_dir / "toolchain" / "bin" / clang_name,
+                                          exe_dir / "runtimes" / "clang" / "bin" / clang_name}) {
+                if (exists_file(candidate)) return path_utf8(candidate);
+            }
         }
-        return value;
+        // 3. Per-user Alchemy data directory.
+        if (const auto data = host::system::known_directory(host::system::Directory::data); data && !data->empty()) {
+            const auto candidate = utf8_path(*data) / "toolchain" / "bin" / clang_name;
+            if (exists_file(candidate)) return path_utf8(candidate);
+        }
+        // 4. Configure-time default (only if present on this machine).
+        if (std::string configured = ALCHEMY_MSL_CLANG_DEFAULT_PATH; !configured.empty()) {
+            configured = prefer_x64_clang(std::move(configured));
+            if (exists_file(utf8_path(configured))) return configured;
+        }
+        // 5. System PATH fallback.
+        if (const auto path_env = host::process::environment("PATH"); path_env && !path_env->empty()) {
+            std::size_t begin = 0;
+            while (begin <= path_env->size()) {
+                const auto end = path_env->find(path_sep, begin);
+                const auto entry = std::string_view(*path_env).substr(
+                    begin, end == std::string_view::npos ? std::string_view::npos : end - begin);
+                if (!entry.empty()) {
+                    const auto candidate = utf8_path(entry) / clang_name;
+                    if (exists_file(candidate)) return prefer_x64_clang(path_utf8(candidate));
+                }
+                if (end == std::string_view::npos) break;
+                begin = end + 1;
+            }
+        }
+        return {};
     }();
     return path;
 }
@@ -568,6 +684,9 @@ std::uint64_t ir_configuration_hash(const CompileOptions& options) {
 #ifdef ALCHEMY_MSL_FRONTEND
     std::uint64_t hash = fnv1a(alchemy::msl::toolchain().version + "\n" + clang_path());
     for (const auto& arg : ir_arguments(options)) hash = fnv1a(arg + "\n", hash);
+    // Distinguish chained prelude PCHs (over metal_stdlib.pch) from standalone ones.
+    const auto base_pch = stdlib_pch(options);
+    hash = fnv1a(base_pch.empty() ? "prelude-standalone\n" : ("prelude-chain:" + base_pch.filename().string() + "\n"), hash);
     return hash;
 #else
     (void)options;
@@ -581,6 +700,15 @@ ClangOutput build_pch(std::string_view header, const std::filesystem::path& outp
     auto staging = output;
     staging += ".tmp" + std::to_string(host::process::current_pid()) + "-" + std::to_string(host::process::current_thread_id());
     auto args = ir_arguments(options);
+    // Chain over the precompiled metal_stdlib PCH when available so prelude
+    // builds skip re-parsing the entire standard library from text.
+    if (const auto base_pch = stdlib_pch(options); !base_pch.empty()) {
+        args.push_back("-include-pch");
+        args.push_back(base_pch.string());
+    } else {
+        args.push_back("-include");
+        args.push_back("metal_stdlib");
+    }
     for (const auto* arg : {"-c", "-Xclang", "-emit-pch", "-o"}) args.push_back(arg);
     args.push_back(staging.string());
     args.push_back("-");
@@ -610,8 +738,10 @@ ClangOutput compile_to_ir(std::string_view source, const CompileOptions& options
                           bool syntax_only) {
     ClangOutput result;
 #ifdef ALCHEMY_MSL_FRONTEND
+    // User macros in options.macros were already expanded by preprocess() before
+    // rewrite(); omitting -D flags here keeps WarmPool keys uniform across
+    // macro-variant shaders (Blender, ANGLE, Tint).
     auto args = ir_arguments(options);
-    for (const auto& [name, value] : options.macros) args.push_back("-D" + name + "=" + value);
     if (syntax_only) args.push_back("-fsyntax-only");
     else for (const auto* arg : {"-S", "-emit-llvm", "-o", "-"}) args.push_back(arg);
     if (!prelude.empty()) {

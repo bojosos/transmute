@@ -529,6 +529,16 @@ void mach_and_identity() {
     require(f.call("_sysctlnametomib", {f.string("hw.physicalcpu"), mib, mib_count}) == 0, "sysctlnametomib");
     f.engine.write64(length, 4);
     require(f.call("_sysctl", {mib, 2, value, length, 0, 0}) == 0 && f.engine.read32(value) >= 1, "sysctl private MIB");
+    for (const auto* feat : {"hw.optional.armv8_1_atomics", "hw.optional.arm.FEAT_LSE", "hw.optional.arm.FEAT_DotProd",
+                             "hw.optional.arm.FEAT_LRCPC", "hw.optional.arm.FEAT_FRINTTS", "hw.optional.arm.FEAT_PMULL",
+                             "hw.optional.arm.FEAT_JSCVT", "hw.optional.arm.FEAT_I8MM", "hw.optional.arm.FEAT_FHM",
+                             "hw.optional.arm.FEAT_SHA3", "hw.optional.arm.FEAT_SHA512"}) {
+        f.engine.write64(length, 4);
+        require(f.call("_sysctlbyname", {f.string(feat), value, length, 0, 0}) == 0 && f.engine.read32(value) == 1, feat);
+    }
+    f.engine.write64(length, 4);
+    require(f.call("_sysctlbyname", {f.string("hw.optional.arm.FEAT_SVE"), value, length, 0, 0}) == 0 &&
+        f.engine.read32(value) == 0, "hw.optional.arm.FEAT_SVE absent");
     require(f.call("_sysctlbyname", {f.string("hw.nonexistent"), value, length, 0, 0}) == UINT64_MAX, "unknown sysctl");
     // passwd for the virtual user.
     const auto record = f.call("_getpwuid", {f.call("_getuid", {})});

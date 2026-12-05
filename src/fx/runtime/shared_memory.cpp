@@ -44,6 +44,12 @@ std::atomic<bool> g_shared_aliases{false};
 
 namespace {
 
+struct AliasRangeSet {
+    std::vector<std::pair<std::uint64_t, std::uint64_t>> ranges;
+};
+std::atomic<const AliasRangeSet*> g_alias_ranges{nullptr};
+std::vector<std::unique_ptr<AliasRangeSet>> g_alias_range_sets;
+
 namespace vm = host::vm;
 
 constexpr std::uint64_t kPage = 0x1000;
@@ -88,6 +94,27 @@ struct State {
 State& S() {
     static State* const s = new State();   // never destroyed
     return *s;
+}
+
+// Called under S().lock (exclusive): rebuilds the lock-free snapshot of all
+// guest ranges currently mapped by any section with more than one view.
+void publish_alias_ranges(const State& s) {
+    std::vector<std::pair<std::uint64_t, std::uint64_t>> ranges;
+    for (const auto& [base, view] : s.views) {
+        if (view.section->views.size() > 1) ranges.emplace_back(base, base + view.size);
+    }
+    auto set = std::make_unique<AliasRangeSet>();
+    for (const auto& r : ranges) {
+        if (r.first >= r.second) continue;
+        if (!set->ranges.empty() && r.first <= set->ranges.back().second) {
+            set->ranges.back().second = std::max(set->ranges.back().second, r.second);
+        } else {
+            set->ranges.push_back(r);
+        }
+    }
+    g_shared_aliases.store(!set->ranges.empty(), std::memory_order_release);
+    g_alias_ranges.store(set.get(), std::memory_order_release);
+    g_alias_range_sets.push_back(std::move(set));
 }
 
 using Exclusive = host::ExclusiveLock;
@@ -188,8 +215,8 @@ void map_piece(State& s, std::uint64_t begin, std::uint64_t end, const std::shar
     s.placeholders.erase(it);
     if (protect != initial) vm::protect(view, static_cast<std::size_t>(end - begin), protect);
     section->views.push_back(begin);
-    if (section->views.size() > 1) g_shared_aliases.store(true, std::memory_order_release);
     s.views.emplace(begin, View{end - begin, section, offset, reservation, bytes ? bytes : end - begin});
+    if (section->views.size() > 1) publish_alias_ranges(s);
 }
 
 // Coalesces the placeholder at `begin` with its neighbours of the same
@@ -223,9 +250,11 @@ void unmap_view(State& s, std::map<std::uint64_t, View>::iterator it) {
     const std::uint64_t begin = it->first, end = begin + it->second.size;
     if (!vm::unmap_view_to_placeholder(host(begin))) fail("cannot unmap a view", begin);
     auto& views = it->second.section->views;
+    const bool was_aliased = views.size() > 1;
     views.erase(std::remove(views.begin(), views.end(), begin), views.end());
     s.placeholders.emplace(begin, Piece{end, it->second.reservation});
     s.views.erase(it);
+    if (was_aliased) publish_alias_ranges(s);
     coalesce(s, begin);
 }
 
@@ -285,6 +314,17 @@ bool committed_in(std::uint64_t begin, std::uint64_t end) {
         at = std::min(end, info.base + info.size);
     }
     return false;
+}
+
+bool shared_memory_has_alias(std::uint64_t begin, std::uint64_t end) noexcept {
+    if (end <= begin || !g_shared_aliases.load(std::memory_order_acquire)) return false;
+    const auto* set = g_alias_ranges.load(std::memory_order_acquire);
+    if (!set || set->ranges.empty()) return false;
+    const auto& r = set->ranges;
+    auto it = std::upper_bound(r.begin(), r.end(), begin,
+                               [](std::uint64_t a, const auto& range) { return a < range.first; });
+    if (it != r.begin() && std::prev(it)->second > begin) return true;
+    return it != r.end() && it->first < end;
 }
 
 void shared_memory_aliases(std::uint64_t page, std::vector<std::uint64_t>& out) {
@@ -588,6 +628,7 @@ void unmap_shared_guest_range(std::uint64_t base, std::uint64_t size) {
             }
             if (!rt::vm::unmap_view_to_placeholder(rt::host(begin))) rt::fail("cannot unmap a view", begin);
             auto& views = view.section->views;
+            const bool was_aliased = views.size() > 1;
             views.erase(std::remove(views.begin(), views.end(), begin), views.end());
             s.views.erase(found);
             s.placeholders.emplace(begin, rt::Piece{view_end, view.reservation});
@@ -611,6 +652,7 @@ void unmap_shared_guest_range(std::uint64_t base, std::uint64_t size) {
                               view.bytes - (cut_end - begin));
                 restore(cut_end, view_end);
             }
+            if (was_aliased) rt::publish_alias_ranges(s);
             rt::coalesce(s, cut_begin);
         }
     }

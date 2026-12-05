@@ -640,6 +640,11 @@ FX_TEST(override_processor_identity) {
         {PF_ARM_V81_ATOMIC_INSTRUCTIONS_AVAILABLE, true},
         {PF_ARM_V8_CRC32_INSTRUCTIONS_AVAILABLE, true},
         {PF_ARM_V83_LRCPC_INSTRUCTIONS_AVAILABLE, true},
+        {PF_ARM_V82_DP_INSTRUCTIONS_AVAILABLE, true},
+        {44 /* PF_ARM_V83_JSCVT_INSTRUCTIONS_AVAILABLE */, true},
+        {64 /* PF_ARM_SHA3_INSTRUCTIONS_AVAILABLE */, true},
+        {65 /* PF_ARM_SHA512_INSTRUCTIONS_AVAILABLE */, true},
+        {66 /* PF_ARM_V82_I8MM_INSTRUCTIONS_AVAILABLE */, true},
         {PF_FASTFAIL_AVAILABLE, true},
         {PF_XMMI64_INSTRUCTIONS_AVAILABLE, false},
         {PF_AVX2_INSTRUCTIONS_AVAILABLE, false},
@@ -1051,4 +1056,13 @@ FX_TEST(override_create_process_gives_host_children_the_host_processor) {
     FX_CHECK_EQ(child_sees(missing, 0), std::string("AMD64"));
     DeleteFileW(out);
     SetEnvironmentVariableW(L"PROCESSOR_ARCHITECTURE", had ? saved : nullptr);
+}
+
+FX_TEST(override_child_launch_flags_forwarded) {
+    abi_set_child_launch_flags({L"--dll-dir", L"C:\\Program Files\\Arm64 Dlls", L"--no-cache",
+                                L"--cache-dir", L"C:\\fx cache\\dir"});
+    const std::wstring line = abi_format_arm64_launch_line(L"C:\\bin\\transmute-fx.exe", L"C:\\app\\child.exe", L" --foo bar");
+    abi_set_child_launch_flags({});
+    FX_CHECK(line == L"\"C:\\bin\\transmute-fx.exe\" --dll-dir \"C:\\Program Files\\Arm64 Dlls\" --no-cache "
+                     L"--cache-dir \"C:\\fx cache\\dir\" -- \"C:\\app\\child.exe\" --foo bar");
 }

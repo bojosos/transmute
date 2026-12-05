@@ -549,7 +549,10 @@ enum class Kill { invalidated, evicted };
 // Map lock held exclusively. The region's code stays mapped (stale threads,
 // fault sites); it just becomes unreachable from the map, the lookup table,
 // links and RSBs. Its chunk can be reclaimed once all its regions are dead.
-void kill(Region& r, Kill why = Kill::invalidated) {
+// When `batch_pcs` and `batch_code` are supplied (invalidate_locked), per-thread
+// fast_lookup and RSB scrubs are collected and executed in one registry sweep.
+void kill_core(Region& r, Kill why, std::vector<std::uint64_t>* batch_pcs,
+               std::vector<std::pair<std::uint64_t, std::uint64_t>>* batch_code) {
     if (r.dead) return;
     r.dead = true;
     if (!r.retired) {
@@ -560,7 +563,12 @@ void kill(Region& r, Kill why = Kill::invalidated) {
     for (const auto& e : r.entries) {
         const MapEntry* entry = g.entries.find(e.guest_pc);
         if (entry && entry->region == &r) {
-            lookup_remove(e.guest_pc, entry->host);
+            if (batch_pcs) {
+                lookup_remove_noscrub(e.guest_pc, entry->host);
+                batch_pcs->push_back(e.guest_pc);
+            } else {
+                lookup_remove(e.guest_pc, entry->host);
+            }
             g.entries.erase(e.guest_pc);
             unlink_target(e.guest_pc);
         }
@@ -580,15 +588,19 @@ void kill(Region& r, Kill why = Kill::invalidated) {
     });
     const auto begin = reinterpret_cast<std::uint64_t>(r.code);
     const auto end = begin + r.size;
-    const void* redispatch = g_stubs.rsb_redispatch;
-    for_each_context([&](GuestContext& ctx) {
-        for (auto& entry : ctx.rsb) {
-            const auto host = reinterpret_cast<std::uint64_t>(entry.host_entry);
-            if (host >= begin && host < end) entry.host_entry = redispatch;
-        }
-        if (ctx.hw_rsb_free < kHwRsbEntries)
-            for (auto& gpc : ctx.hw_rsb_guest) gpc = 1;
-    });
+    if (batch_code) {
+        batch_code->emplace_back(begin, end);
+    } else {
+        const void* redispatch = g_stubs.rsb_redispatch;
+        for_each_context([&](GuestContext& ctx) {
+            for (auto& entry : ctx.rsb) {
+                const auto host = reinterpret_cast<std::uint64_t>(entry.host_entry);
+                if (host >= begin && host < end) entry.host_entry = redispatch;
+            }
+            if (ctx.hw_rsb_free < kHwRsbEntries)
+                for (auto& gpc : ctx.hw_rsb_guest) gpc = 1;
+        });
+    }
     if (why == Kill::evicted) {
         count(g_counters.evicted_regions);
         return;
@@ -596,6 +608,8 @@ void kill(Region& r, Kill why = Kill::invalidated) {
     count(g_counters.invalidated_regions);
     count(g_counters.arena_dead, r.size);
 }
+
+void kill(Region& r, Kill why = Kill::invalidated) { kill_core(r, why, nullptr, nullptr); }
 
 // Map lock held exclusively, after the page's regions that had to die were
 // killed. Gives a page fx write-protected its guest protection back, unless
@@ -653,7 +667,7 @@ bool invalidate_locked(std::uint64_t begin, std::uint64_t end, bool restore_prot
     });
     // Shared guest memory mapped at other addresses too (shared_memory.cpp):
     // a change through one address changes the code at all of them.
-    if (g_shared_aliases.load(std::memory_order_acquire) && end - begin <= (64u << 20)) {
+    if (end - begin <= (64u << 20) && shared_memory_has_alias(begin, end)) {
         std::vector<std::uint64_t> aliases;
         shared_memory_aliases(begin, end, aliases);
         for (const std::uint64_t alias : aliases) {
@@ -663,7 +677,15 @@ bool invalidate_locked(std::uint64_t begin, std::uint64_t end, bool restore_prot
             if (restore_protection) alias_pages.push_back(alias);
         }
     }
-    for (Region* r : victims) kill(*r);
+    std::vector<std::uint64_t> batch_pcs;
+    std::vector<std::pair<std::uint64_t, std::uint64_t>> batch_code;
+    if (!victims.empty()) {
+        batch_pcs.reserve(victims.size() * 2);
+        batch_code.reserve(victims.size());
+        for (Region* r : victims) kill_core(*r, Kill::invalidated, &batch_pcs, &batch_code);
+        fast_lookup_scrub_batch(batch_pcs.data(), batch_pcs.size());
+        std::sort(batch_code.begin(), batch_code.end());
+    }
     if (!g.readonly_ranges.empty()) forget_readonly(begin & ~(kPage - 1), end);
     if (restore_protection) {
         for_each_listed([](std::uint64_t page) { restore_page(page); });
@@ -671,8 +693,19 @@ bool invalidate_locked(std::uint64_t begin, std::uint64_t end, bool restore_prot
     }
     g.epoch.fetch_add(1, std::memory_order_acq_rel);
     if (!victims.empty()) {
-        // Threads still inside dead code leave it at their next safe point.
-        for_each_context([](GuestContext& ctx) { ctx.interrupt_pending = 1; });
+        // Scrub RSBs for all killed regions and interrupt threads in one pass.
+        const void* redispatch = g_stubs.rsb_redispatch;
+        for_each_context([&](GuestContext& ctx) {
+            for (auto& entry : ctx.rsb) {
+                const auto host = reinterpret_cast<std::uint64_t>(entry.host_entry);
+                auto it = std::upper_bound(batch_code.begin(), batch_code.end(), host,
+                                           [](std::uint64_t a, const auto& range) { return a < range.first; });
+                if (it != batch_code.begin() && host < std::prev(it)->second) entry.host_entry = redispatch;
+            }
+            if (ctx.hw_rsb_free < kHwRsbEntries)
+                for (auto& gpc : ctx.hw_rsb_guest) gpc = 1;
+            ctx.interrupt_pending = 1;
+        });
         count(g_counters.invalidation_interrupts);
     }
     return !victims.empty();
@@ -691,12 +724,7 @@ bool explicit_flush_skip_protect() noexcept {
 
 bool page_explicit_flush(std::uint64_t page) {
     if (!explicit_flush_skip_protect() || !in_explicit_flush_code_memory(page)) return false;
-    if (g_shared_aliases.load(std::memory_order_acquire)) {
-        std::vector<std::uint64_t> aliases;
-        shared_memory_aliases(page, aliases);
-        if (!aliases.empty()) return false;
-    }
-    return true;
+    return !shared_memory_has_alias(page, page + kPage);
 }
 
 // Map lock held exclusively. Write-protects one guest page unless fx already
@@ -732,7 +760,8 @@ bool protect_pages(const Region& r) {
     for_each_page(r, [&](std::uint64_t page) { newly_protected |= protect_page(page); });
     // The same pages mapped elsewhere (shared guest memory): protect them there too.
     if (shared) {
-        for (const auto& [begin, end] : r.guest_ranges) shared_memory_aliases(begin, end, aliases);
+        for (const auto& [begin, end] : r.guest_ranges)
+            if (shared_memory_has_alias(begin, end)) shared_memory_aliases(begin, end, aliases);
         for (const std::uint64_t alias : aliases) newly_protected |= protect_page(alias);
     }
     return newly_protected;
@@ -905,8 +934,8 @@ const void* install(const TranslatedRegion& t, std::uint64_t pc, std::uint64_t e
                              array_bytes<PinnedRegister>(t.pins.size()) + array_bytes<FaultMap>(t.fault_maps.size()) +
                              array_bytes<PinnedRegister>(t.fault_map_regs.size()) + array_bytes<Range>(t.guest_ranges.size());
     const bool counted = t.tier == 0 && t.tier_counter != 0;
-    const CodeStream stream = source && in_registered_code_memory(t.guest_start) ? CodeStream::volatile_code
-                                                                                 : CodeStream::stable;
+    const CodeStream stream = source && in_non_image_code_memory(t.guest_start) ? CodeStream::volatile_code
+                                                                                : CodeStream::stable;
     const CodeBlock block = code_allocate(t.code.size(), meta, counted, stream);
     // Released after the map lock below (installed or not): until then
     // reclaim leaves the chunk alone.
@@ -975,7 +1004,7 @@ const void* install(const TranslatedRegion& t, std::uint64_t pc, std::uint64_t e
     if (!source && g.epoch.load(std::memory_order_acquire) != epoch) return nullptr;
     const bool newly_protected = protect_pages(*region);
     if (source && !verify_reads(*source)) return nullptr;                   // modified meanwhile: retry
-    if (source && in_registered_code_memory(pc) && !page_explicit_flush(pc & ~(kPage - 1)))
+    if (source && in_non_image_code_memory(pc) && !page_explicit_flush(pc & ~(kPage - 1)))
         region->guest_hash = guest_bytes_hash(*region);
     if (!source && newly_protected) {
         if (recheck) *recheck = true;
@@ -1084,7 +1113,7 @@ namespace {
 // budget and window (TierConfig::jit_*). Formation only: not in the cache key.
 TranslateOptions first_tier_options(std::uint64_t pc) {
     TranslateOptions topts = jit_translate_options();
-    if (in_registered_code_memory(pc)) {
+    if (in_non_image_code_memory(pc)) {
         topts.lazy_max_instructions = tier_config().jit_budget;
         topts.window_forward = tier_config().jit_window_forward;
         topts.window_backward = tier_config().jit_window_backward;
@@ -1336,7 +1365,7 @@ const void* translate_and_install(std::uint64_t pc) {
         // Reused per thread: no allocations for the source's read log or the
         // region's vectors once warm.
         thread_local LiveCodeSource source;
-        const bool registered = in_registered_code_memory(pc);
+        const bool registered = in_non_image_code_memory(pc);
         if (registered && attempt == 0) {
             std::lock_guard reusable(g.translate);
             apply_reusable_drops();
@@ -1530,7 +1559,25 @@ struct Preload {
 Preload g_preload;
 std::atomic<bool> g_preload_stop{false};
 std::atomic<std::uint64_t> g_preload_hint{0};   // last pc a guest thread installed from the cache itself
+std::atomic<std::uint64_t> g_preload_bytes{0};
 constexpr std::size_t kPreloadChunk = 32;
+
+// TRANSMUTE_FX_PRELOAD_MB=<n>: caps total arena code bytes installed by the
+// background preloader (0 = unbounded, the default).
+std::uint64_t preload_budget_bytes() noexcept {
+    static const std::uint64_t limit = []() -> std::uint64_t {
+        char value[32] = {};
+        if (host::get_env("TRANSMUTE_FX_PRELOAD_MB", value, sizeof(value)) <= 0) return 0;
+        const auto mb = std::strtoull(value, nullptr, 10);
+        return mb << 20;
+    }();
+    return limit;
+}
+
+bool preload_budget_reached() noexcept {
+    const auto limit = preload_budget_bytes();
+    return limit != 0 && g_preload_bytes.load(std::memory_order_relaxed) >= limit;
+}
 
 // g_preload.lock held. Splits the range of `m` holding `cursor` so that the
 // part from `cursor` is handed out next. False if no range holds it.
@@ -1551,7 +1598,10 @@ void preload_chunk(std::uint64_t base, std::uint64_t& cursor, std::uint64_t end,
     std::uint64_t pcs[kPreloadChunk];
     found = cache_region_starts(base, cursor, end, pcs, kPreloadChunk);
     for (std::size_t i = 0; i < found; ++i) {
-        if (g_preload_stop.load(std::memory_order_relaxed)) return;
+        if (g_preload_stop.load(std::memory_order_relaxed) || preload_budget_reached()) {
+            found = 0;
+            return;
+        }
         const std::uint64_t pc = pcs[i];
         for (int attempt = 0; attempt < 2; ++attempt) {
             // Lock-free: install's check under the map lock is authoritative.
@@ -1560,6 +1610,7 @@ void preload_chunk(std::uint64_t base, std::uint64_t& cursor, std::uint64_t end,
             if (!cache_lookup(pc, region) || !region_is_valid(region, pc)) break;
             bool recheck = false;
             if (install(region, pc, epoch, nullptr, &recheck)) {
+                g_preload_bytes.fetch_add(region.code.size(), std::memory_order_relaxed);
                 count(g_counters.preloaded);
                 break;
             }
@@ -2137,6 +2188,29 @@ void link_exit(std::uint64_t field, std::uint64_t target_pc, const void* host) {
         forget_pending(target_pc, r, index);   // an unlinked exit of a live region is pending
     }
     patch_link(*r, index, *entry);
+    // Once the final entry of a cold inline cache site is permanently filled,
+    // no entry at this site can ever become empty again: patch the trailing
+    // `jmp ic_miss` directly to `s.lookup` (which e->original targets) so
+    // polymorphic misses skip the redundant empty-slot check forever.
+    if (fill) {
+        const bool has_next_slot =
+            index + 1 < r->exits.size() && r->exits[index + 1].ic_offset == e->ic_offset + kInlineCacheStride;
+        const std::uint32_t jmp_off = e->rel32_offset + 4;
+        if (!has_next_slot && jmp_off + 5 <= r->size && r->code[jmp_off] == 0xE9) {
+            const auto field_addr = reinterpret_cast<std::uintptr_t>(r->code + jmp_off + 1);
+            if ((field_addr & 63u) <= 60u) {
+                const auto lookup_target =
+                    reinterpret_cast<std::intptr_t>(r->code + e->rel32_offset + 4) + e->original;
+                const auto jmp_next = reinterpret_cast<std::intptr_t>(r->code + jmp_off + 5);
+                const auto rel = lookup_target - jmp_next;
+                if (rel >= INT32_MIN && rel <= INT32_MAX) {
+                    const auto rel32 = static_cast<std::int32_t>(rel);
+                    std::atomic_ref<std::int32_t>(*reinterpret_cast<std::int32_t*>(r->code + jmp_off + 1))
+                        .store(rel32, std::memory_order_release);
+                }
+            }
+        }
+    }
 }
 
 std::size_t exit_refs_for_tests(std::size_t* linked) {
@@ -2288,12 +2362,8 @@ std::atomic<bool> g_deferred_any{false};   // !g.deferred_pages.empty(), read wi
 // Map lock held exclusively; `page` is in g.protected_pages. False if the
 // fault must take the exact path.
 bool defer_page(std::uint64_t page) {
-    if (!in_registered_code_memory(page) || !in_registered_code_memory(page + kPage - 1)) return false;
-    if (g_shared_aliases.load(std::memory_order_acquire)) {
-        std::vector<std::uint64_t> aliases;
-        shared_memory_aliases(page, aliases);
-        if (!aliases.empty()) return false;
-    }
+    if (!in_non_image_code_memory(page) || !in_non_image_code_memory(page + kPage - 1)) return false;
+    if (shared_memory_has_alias(page, page + kPage)) return false;
     const auto it = g.protected_pages.find(page);
     const vm::Protection now = current_protection(page);
     if (now != 0 && (now & 0xff) == (read_only_for(it->second) & 0xff))
@@ -2360,6 +2430,39 @@ WriteFault smc_handle_write_fault(std::uint64_t address, std::uint64_t& changes)
     }
     count(g_counters.smc_fault_ticks, ticks_now() - start);
     return WriteFault::smc;
+}
+
+void unprotect_explicit_flush_pages(std::uint64_t begin, std::uint64_t end) {
+    if (!explicit_flush_skip_protect() || end <= begin) return;
+    const auto first = begin & ~(kPage - 1);
+    {
+        SharedLock shared(g.map);
+        if (g.protected_pages.empty()) return;
+    }
+    ExclusiveLock lock(g.map);
+    if (g.protected_pages.empty()) return;
+    std::vector<std::uint64_t> to_restore;
+    if ((end - first) / kPage > g.protected_pages.size()) {
+        for (const auto& [page, saved] : g.protected_pages) {
+            (void)saved;
+            if (page >= first && page < end && !shared_memory_has_alias(page, page + kPage))
+                to_restore.push_back(page);
+        }
+    } else {
+        for (auto page = first; page < end; page += kPage) {
+            if (g.protected_pages.count(page) && !shared_memory_has_alias(page, page + kPage))
+                to_restore.push_back(page);
+        }
+    }
+    for (const std::uint64_t page : to_restore) {
+        auto it = g.protected_pages.find(page);
+        if (it == g.protected_pages.end()) continue;
+        const vm::Protection now = current_protection(page);
+        if (now != 0 && (now & 0xff) == (read_only_for(it->second) & 0xff))
+            vm::protect(reinterpret_cast<void*>(page), kPage, it->second);
+        g.protected_pages.erase(it);
+        ++g.protection_changes;
+    }
 }
 
 } // namespace transmute::fx::rt
@@ -2681,17 +2784,36 @@ void flush_guest_code(std::uint64_t address, std::uint64_t size) {
     // no overlapping translation yet. Check under the shared map lock first so
     // an empty flush does not stall translators or bump the invalidation epoch.
     const auto first = address & ~(rt::kPage - 1);
-    if (end - first <= 64 * rt::kPage && !rt::g_shared_aliases.load(std::memory_order_acquire)) {
+    if (!rt::shared_memory_has_alias(first, end)) {
         rt::SharedLock shared(rt::g.map);
         bool needs_exclusive = false;
-        for (auto page = first; page < end && !needs_exclusive; page += rt::kPage) {
-            if (!rt::g.protected_pages.empty() && rt::g.protected_pages.count(page)) {
-                needs_exclusive = true;
-                break;
+        const bool sparse = end - first > 64 * rt::kPage;
+        if (sparse) {
+            for (const auto& [page, saved] : rt::g.protected_pages) {
+                (void)saved;
+                if (page >= first && page < end) {
+                    needs_exclusive = true;
+                    break;
+                }
             }
-            rt::g.pages.for_each(page, [&](rt::Region* r) {
-                if (rt::overlaps(*r, address, end)) needs_exclusive = true;
-            });
+            if (!needs_exclusive) {
+                rt::g.pages.for_each_page([&](std::uint64_t page) {
+                    if (needs_exclusive || page < first || page >= end) return;
+                    rt::g.pages.for_each(page, [&](rt::Region* r) {
+                        if (rt::overlaps(*r, address, end)) needs_exclusive = true;
+                    });
+                });
+            }
+        } else {
+            for (auto page = first; page < end && !needs_exclusive; page += rt::kPage) {
+                if (!rt::g.protected_pages.empty() && rt::g.protected_pages.count(page)) {
+                    needs_exclusive = true;
+                    break;
+                }
+                rt::g.pages.for_each(page, [&](rt::Region* r) {
+                    if (rt::overlaps(*r, address, end)) needs_exclusive = true;
+                });
+            }
         }
         if (!needs_exclusive) return;
     }

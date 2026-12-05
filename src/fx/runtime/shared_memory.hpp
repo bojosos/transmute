@@ -15,6 +15,12 @@ namespace transmute::fx::rt {
 // True once any shared memory is mapped at more than one address.
 extern std::atomic<bool> g_shared_aliases;
 
+// Lock-free check whether any aliased shared-memory view (a section mapped at
+// more than one guest address) overlaps [begin, end). Avoids acquiring the
+// shared-memory lock or disabling flush_guest_code's fast path for unrelated
+// ranges (e.g., V8 MAP_JIT code) when data buffers are aliased elsewhere.
+bool shared_memory_has_alias(std::uint64_t begin, std::uint64_t end) noexcept;
+
 // The other guest addresses (4 KiB pages) that map the same page as `page`.
 // Appends to `out`; nothing for unshared pages. Callable under the region
 // map lock (the shared-memory lock nests inside it).

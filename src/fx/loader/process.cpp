@@ -315,6 +315,23 @@ int launch_guest_process(const LaunchOptions& options) {
     config.dll_directories = options.dll_directories;
     loader_configure(config);
     {
+        std::vector<std::wstring> child_flags;
+        for (const auto& dir : options.dll_directories) {
+            if (dir.empty()) continue;
+            const std::wstring abs_dir = full_path(dir);
+            child_flags.push_back(L"--dll-dir");
+            child_flags.push_back(!abs_dir.empty() ? abs_dir : dir);
+        }
+        if (!options.runtime.enable_translation_cache) child_flags.push_back(L"--no-cache");
+        if (!options.runtime.cache_directory.empty()) {
+            const std::wstring abs_cache = full_path(options.runtime.cache_directory);
+            child_flags.push_back(L"--cache-dir");
+            child_flags.push_back(!abs_cache.empty() ? abs_cache : options.runtime.cache_directory);
+        }
+        if (options.runtime.profile) child_flags.push_back(L"--profile");
+        abi_set_child_launch_flags(std::move(child_flags));
+    }
+    {
         std::lock_guard lock(s.lock);
         s.image_path = path;
         s.command_line = options.command_line.empty() ? build_guest_command_line(path, {})
