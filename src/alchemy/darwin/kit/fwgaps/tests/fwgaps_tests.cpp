@@ -312,6 +312,28 @@ void media(Fixture& f) {
     static_cast<void>(f.send(f.send(f.cls("WKContentRuleListStore"), "defaultStore"), "lookUpContentRuleListForIdentifier:completionHandler:",
                              {f.cf.string("rules"), lookup}));
     require(lookup_code == 7, "no content rule list is found (WKErrorContentRuleListStoreLookUpFailed)");
+    // Modern WebKit model classes, WKBackForwardList, WKHTTPCookieStore, and WKWebView properties.
+    require(f.cls("WKNavigation") != 0 && f.cls("WKBackForwardList") != 0 && f.cls("WKHTTPCookieStore") != 0 &&
+                f.cls("WKWebpagePreferences") != 0 && f.cls("WKScriptMessage") != 0,
+            "modern WebKit model classes declared");
+    alchemy::CallRegs wkv_frame{};
+    wkv_frame.set_d(2, 100.0);
+    wkv_frame.set_d(3, 100.0);
+    const auto wkv = f.objc.send(f.send(f.cls("WKWebView"), "alloc"), "initWithFrame:", wkv_frame).x0;
+    const auto bfl = f.send(wkv, "backForwardList");
+    require(bfl != 0 && f.send(bfl, "currentItem") == 0 && f.call(cf, "_CFArrayGetCount", {f.send(bfl, "backList")}) == 0,
+            "WKWebView backForwardList");
+    static_cast<void>(f.send(wkv, "setCustomUserAgent:", {f.cf.string("AlchemyTest/1.0")}));
+    require(f.cf.utf8(f.send(wkv, "customUserAgent")) == "AlchemyTest/1.0", "WKWebView customUserAgent");
+    const auto cookie_store = f.send(f.send(f.cls("WKWebsiteDataStore"), "defaultDataStore"), "httpCookieStore");
+    require(cookie_store != 0, "WKWebsiteDataStore httpCookieStore");
+    bool cookies_called{};
+    const auto cookie_cb = bridge->make_block([&](transmute::CpuState& s, transmute::GuestMemory&) {
+        cookies_called = (f.call(cf, "_CFArrayGetCount", {s.x[1]}) == 0);
+    });
+    static_cast<void>(f.send(cookie_store, "getAllCookies:", {cookie_cb}));
+    bridge->forget_block(cookie_cb);
+    require(cookies_called, "WKHTTPCookieStore getAllCookies:");
     // Inkscape and LibreOffice: no ATS platform font maps to a CGFont; LibreOffice's dispatcher target.
     require(f.call(cg, "_CGFontCreateWithPlatformFont", {f.block(8)}) == 0, "CGFontCreateWithPlatformFont");
     const auto dispatcher = f.call(carbon, "_GetEventDispatcherTarget");

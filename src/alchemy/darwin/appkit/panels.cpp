@@ -170,6 +170,7 @@ struct PrintInfoState final : ObjectPayload {
     bool horizontally_centered{true}, vertically_centered{true};
     Address paper_name{}, printer{};          // +1
     Address dictionary{};                     // +1 NSMutableDictionary (-dictionary; job disposition, saving URL)
+    Address print_settings{};                 // +1 NSMutableDictionary (-printSettings; synced with PMPrintSettings)
     Address pm_settings{}, pm_format{}, pm_session{};   // +1 PrintCore objects (-PMPrintSettings ...), made on demand
 };
 struct GestureState final : ObjectPayload {
@@ -951,6 +952,7 @@ void AppKit::install_panels() {
         to->paper_name = retain(to->paper_name);
         to->printer = retain(to->printer);
         to->dictionary = to->dictionary ? send_id(to->dictionary, "mutableCopy") : 0;
+        to->print_settings = to->print_settings ? send_id(to->print_settings, "mutableCopy") : 0;
         to->pm_settings = to->pm_format = to->pm_session = 0;   // the copy makes its own PrintCore objects
         s.x[0] = copy;
     });
@@ -1096,6 +1098,11 @@ void AppKit::install_panels() {
         const auto url = send_id(dictionary, "objectForKey:", {auto_string("NSJobSavingURL")});
         const bool save = disposition && cf.utf8(disposition) == "NSPrintSaveJob" && url;
         static_cast<void>(pm("_PMSessionSetDestination", {session, settings, save ? 2u : 1u, save ? auto_string("application/pdf") : 0, save ? url : 0}));
+        if (state->print_settings) {
+            for (const auto& [k, v] : cf.dictionary_entries(state->print_settings)) {
+                static_cast<void>(pm("_PMPrintSettingsSetValue", {settings, k, v, 0}));
+            }
+        }
         return settings;
     };
     method(print_info, "PMPrintSettings", [settings_of](CpuState& s, GuestMemory&) { s.x[0] = settings_of(s.x[0]); }, "^v@:");
@@ -1161,8 +1168,10 @@ void AppKit::install_panels() {
         state->orientation = landscape ? 1 : 0;
         state->paper = landscape ? Size{std::max(width, height), std::min(width, height)} : Size{std::min(width, height), std::max(width, height)};
     }, "v@:");
-    method(print_info, "printSettings", [](CpuState&, GuestMemory&) {
-        unsupported("-[NSPrintInfo printSettings] (PrintCore's key / value dictionary is not kept; use PMPrintSettingsSetValue)");
+    method(print_info, "printSettings", [this, pi](CpuState& s, GuestMemory&) {
+        const auto state = pi(s.x[0]);
+        if (!state->print_settings) state->print_settings = cf.dictionary({}, true);
+        s.x[0] = state->print_settings;
     });
     method(print_info, "dealloc", [this, pi, pm](CpuState& s, GuestMemory&) {
         if (const auto state = objc.find_host_state<PrintInfoState>(s.x[0])) {
@@ -1171,6 +1180,7 @@ void AppKit::install_panels() {
             release(std::exchange(state->paper_name, 0));
             release(std::exchange(state->printer, 0));
             release(std::exchange(state->dictionary, 0));
+            release(std::exchange(state->print_settings, 0));
         }
         static_cast<void>(objc.send_super(s.x[0], print_info, sel("dealloc")));
     }, "v@:");

@@ -179,26 +179,45 @@ void own_content(Fixture& f, gui::testing::FakeWindowServer& server) {
     for (std::size_t i = 0; i < listed_pixels.size(); i += 4) require(!green(&listed_pixels[i]), "no host pixel in the window image");
 
     // A stream: frames of the display at 144 x 90 (ten points per pixel).
-    Address sample{};
+    Address sample{}, second_sample{};
     const auto output_class = f.objc.register_native_class("SCKTestOutput", f.cls("NSObject"), 8);
-    static_cast<void>(f.objc.add_native_method(output_class, "stream:didOutputSampleBuffer:ofType:", [&f, &sample](transmute::CpuState& s, transmute::GuestMemory&) {
+    static_cast<void>(f.objc.add_native_method(output_class, "stream:didOutputSampleBuffer:ofType:", [&f, &sample, &second_sample](transmute::CpuState& s, transmute::GuestMemory&) {
         if (!sample) sample = f.call(cf, "_CFRetain", {s.x[3]});
+        else if (!second_sample) second_sample = f.call(cf, "_CFRetain", {s.x[3]});
     }, false, "v@:@^{opaqueCMSampleBuffer=}q"));
     const auto output = f.send(f.send(output_class, "alloc"), "init");
     static_cast<void>(f.send(config, "setWidth:", {144}));
     static_cast<void>(f.send(config, "setHeight:", {90}));
+    // macOS 14 SCScreenshotManager +captureSampleBufferWithFilter:configuration:completionHandler:.
+    Address shot_sample{};
+    const auto shot_sample_handler = block(f, "sck_test_shot_sample", [&f, &shot_sample](transmute::CpuState& s, transmute::GuestMemory&) {
+        shot_sample = f.call(cf, "_CFRetain", {s.x[1]});
+    });
+    static_cast<void>(f.send(f.cls("SCScreenshotManager"), "captureSampleBufferWithFilter:configuration:completionHandler:",
+                             {filter, config, shot_sample_handler}));
+    for (int i = 0; i < 100 && !shot_sample; ++i) pump(0.01);
+    require(shot_sample != 0 && f.call(cm, "_CMSampleBufferGetImageBuffer", {shot_sample}) != 0,
+            "captureSampleBufferWithFilter returned real CMSampleBuffer");
+
     const auto stream = f.send(f.send(f.cls("SCStream"), "alloc"), "initWithFilter:configuration:delegate:", {filter, config, 0});
     const auto error = f.process.allocate_guest(8);
     require(f.send(stream, "addStreamOutput:type:sampleHandlerQueue:error:", {output, 1, 0, error}) == 0 && f.engine.read64(error) != 0,
             "no audio output");
     require(f.send(stream, "addStreamOutput:type:sampleHandlerQueue:error:", {output, 0, 0, error}) == 1, "a screen output");
     static_cast<void>(f.send(stream, "startCaptureWithCompletionHandler:", {0}));
-    for (int i = 0; i < 100 && !sample; ++i) pump(0.01);
+    for (int i = 0; i < 120 && !second_sample; ++i) pump(0.01);
     static_cast<void>(f.send(stream, "stopCaptureWithCompletionHandler:", {0}));
-    require(sample != 0, "a stream frame");
+    require(sample != 0 && second_sample != 0, "first and second stream frames");
     const auto attachments = f.call(cm, "_CMSampleBufferGetSampleAttachmentsArray", {sample, 0});
     const auto status_key = f.engine.read64(f.symbol("/System/Library/Frameworks/ScreenCaptureKit.framework/Versions/A/ScreenCaptureKit", "_SCStreamFrameInfoStatus"));
+    const auto dirty_key = f.engine.read64(f.symbol("/System/Library/Frameworks/ScreenCaptureKit.framework/Versions/A/ScreenCaptureKit", "_SCStreamFrameInfoDirtyRects"));
     require(attachments && f.cf.number_value(f.cf.dictionary_value(f.cf.element(attachments, 0), status_key)) == 0.0, "frame status complete");
+    require(f.call(cf, "_CFArrayGetCount", {f.cf.dictionary_value(f.cf.element(attachments, 0), dirty_key)}) == 1, "first frame has dirty rect");
+    const auto attachments2 = f.call(cm, "_CMSampleBufferGetSampleAttachmentsArray", {second_sample, 0});
+    require(attachments2 && f.cf.number_value(f.cf.dictionary_value(f.cf.element(attachments2, 0), status_key)) == 2.0,
+            "unchanged second frame reports SCFrameStatusIdle");
+    require(f.call(cf, "_CFArrayGetCount", {f.cf.dictionary_value(f.cf.element(attachments2, 0), dirty_key)}) == 0,
+            "idle frame has empty dirty rects");
     const auto surface = f.call(cv, "_CVPixelBufferGetIOSurface", {f.call(cm, "_CMSampleBufferGetImageBuffer", {sample})});
     require(surface && f.call(iosurface, "_IOSurfaceGetWidth", {surface}) == 144 && f.call(iosurface, "_IOSurfaceGetHeight", {surface}) == 90, "the frame's surface");
     const auto base = f.call(iosurface, "_IOSurfaceGetBaseAddress", {surface}), row = f.call(iosurface, "_IOSurfaceGetBytesPerRow", {surface});

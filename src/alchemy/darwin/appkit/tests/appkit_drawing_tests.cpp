@@ -1436,6 +1436,14 @@ void panels_and_models(Fixture& f) {
     static_cast<void>(f.id(info, "setOrientation:", {1}));
     require(f.send(info, "paperSize").d(0) == 792 && f.id(info, "orientation") == 1, "landscape print info");
     static_cast<void>(f.id(info, "setOrientation:", {0}));
+    const auto print_settings = f.id(info, "printSettings");
+    require(print_settings != 0, "NSPrintInfo -printSettings returns mutable dictionary");
+    static_cast<void>(f.id(print_settings, "setObject:forKey:", {f.str("duplex"), f.str("com.example.mode")}));
+    require(f.text(f.id(print_settings, "objectForKey:", {f.str("com.example.mode")})) == "duplex",
+            "NSPrintInfo -printSettings stores values");
+    const auto info_copy = f.id(info, "copy");
+    require(f.text(f.id(f.id(info_copy, "printSettings"), "objectForKey:", {f.str("com.example.mode")})) == "duplex",
+            "NSPrintInfo copy preserves printSettings");
 
     // Gesture recognizers attach to views.
     const auto view = f.with_rect(f.id(f.cls("NSView"), "alloc"), "initWithFrame:", {{0, 0}, {50, 50}});

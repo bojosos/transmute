@@ -1255,4 +1255,160 @@ Result<std::vector<std::u16string>> spelling_suggestions(std::string_view langua
     return guesses;
 }
 
+// ---- desktop notifications (org.freedesktop.Notifications via sd-bus, notify-send fallback) ----
+namespace {
+
+std::mutex notification_mutex;
+std::map<std::string, std::uint32_t> active_notifications;
+
+void close_dbus_notification(std::uint32_t desktop_id) {
+    if (!desktop_id) return;
+    const auto* api = sd_bus();
+    if (!api) return;
+    void* bus = nullptr;
+    if (api->open_user(&bus) < 0 || !bus) return;
+    BusError error;
+    void* reply = nullptr;
+    static_cast<void>(api->call_method(bus, "org.freedesktop.Notifications", "/org/freedesktop/Notifications",
+                                       "org.freedesktop.Notifications", "CloseNotification", &error, &reply, "u", desktop_id));
+    if (reply) api->message_unref(reply);
+    api->error_free(&error);
+    if (api->flush_close_unref) api->flush_close_unref(bus);
+    else api->unref(bus);
+}
+
+std::optional<std::uint32_t> send_dbus_notification(const UserNotification& notification, std::uint32_t replaces_id,
+                                                    const std::string& app_name, const std::string& summary,
+                                                    const std::string& body) {
+    const auto* api = sd_bus();
+    if (!api) return std::nullopt;
+    void* bus = nullptr;
+    if (api->open_user(&bus) < 0 || !bus) return std::nullopt;
+    const auto close_bus = [&] {
+        if (api->flush_close_unref) api->flush_close_unref(bus);
+        else api->unref(bus);
+    };
+    void* message = nullptr;
+    if (api->message_new_method_call(bus, &message, "org.freedesktop.Notifications", "/org/freedesktop/Notifications",
+                                     "org.freedesktop.Notifications", "Notify") < 0 ||
+        !message) {
+        close_bus();
+        return std::nullopt;
+    }
+    const char* app_cstr = app_name.c_str();
+    const char* icon_cstr = "";
+    const char* summary_cstr = summary.c_str();
+    const char* body_cstr = body.c_str();
+    const std::int32_t expire_timeout = -1;
+    bool ok = api->message_append_basic(message, 's', app_cstr) >= 0 &&
+              api->message_append_basic(message, 'u', &replaces_id) >= 0 &&
+              api->message_append_basic(message, 's', icon_cstr) >= 0 &&
+              api->message_append_basic(message, 's', summary_cstr) >= 0 &&
+              api->message_append_basic(message, 's', body_cstr) >= 0 &&
+              api->message_open_container(message, 'a', "s") >= 0 &&
+              api->message_close_container(message) >= 0 &&
+              api->message_open_container(message, 'a', "{sv}") >= 0;
+    if (ok && notification.silent) {
+        const char* hint_key = "suppress-sound";
+        const int flag = 1;
+        ok = api->message_open_container(message, 'e', "sv") >= 0 &&
+             api->message_append_basic(message, 's', hint_key) >= 0 &&
+             api->message_open_container(message, 'v', "b") >= 0 &&
+             api->message_append_basic(message, 'b', &flag) >= 0 &&
+             api->message_close_container(message) >= 0 &&
+             api->message_close_container(message) >= 0;
+    }
+    if (ok) ok = api->message_close_container(message) >= 0 && api->message_append_basic(message, 'i', &expire_timeout) >= 0;
+
+    std::optional<std::uint32_t> returned;
+    if (ok) {
+        BusError error;
+        void* reply = nullptr;
+        if (api->call(bus, message, 2'000'000ULL, &error, &reply) >= 0 && reply) {
+            std::uint32_t id = 0;
+            if (api->message_read_basic(reply, 'u', &id) >= 0) returned = id;
+        }
+        if (reply) api->message_unref(reply);
+        api->error_free(&error);
+    }
+    api->message_unref(message);
+    close_bus();
+    return returned;
+}
+
+} // namespace
+
+Result<bool> notifications_supported() { return true; }
+
+Status post_notification(const UserNotification& notification) {
+    const std::string key = notification.id;
+    std::uint32_t replaces_id = 0;
+    {
+        std::lock_guard lock(notification_mutex);
+        if (!key.empty()) {
+            const auto it = active_notifications.find(key);
+            if (it != active_notifications.end()) replaces_id = it->second;
+        }
+    }
+    if (is_cloaked() || !has_display()) {
+        if (!key.empty()) {
+            std::lock_guard lock(notification_mutex);
+            active_notifications[key] = replaces_id;
+        }
+        return {};
+    }
+    const std::string app_name = notification.app_name.empty() ? "Alchemy" : notification.app_name;
+    const std::string summary = notification.title.empty() ? app_name : notification.title;
+    std::string body;
+    if (!notification.subtitle.empty() && !notification.body.empty()) body = notification.subtitle + "\n" + notification.body;
+    else if (!notification.subtitle.empty()) body = notification.subtitle;
+    else body = notification.body;
+
+    if (const auto desktop_id = send_dbus_notification(notification, replaces_id, app_name, summary, body)) {
+        if (!key.empty()) {
+            std::lock_guard lock(notification_mutex);
+            active_notifications[key] = *desktop_id;
+        }
+        return {};
+    }
+    // Fallback to notify-send when no D-Bus notification daemon responded.
+    std::vector<std::string> args = {"notify-send", "--app-name=" + app_name, "--", summary};
+    if (!body.empty()) args.push_back(body);
+    if (const auto status = launch(args); !status && status.error() != Error::not_found) return status;
+    if (!key.empty()) {
+        std::lock_guard lock(notification_mutex);
+        active_notifications[key] = 0;
+    }
+    return {};
+}
+
+Status withdraw_notification(std::string_view id) {
+    std::uint32_t desktop_id = 0;
+    {
+        std::lock_guard lock(notification_mutex);
+        const auto it = active_notifications.find(std::string(id));
+        if (it == active_notifications.end()) return {};
+        desktop_id = it->second;
+        active_notifications.erase(it);
+    }
+    if (!is_cloaked() && has_display()) close_dbus_notification(desktop_id);
+    return {};
+}
+
+Status clear_notifications() {
+    std::vector<std::uint32_t> ids;
+    {
+        std::lock_guard lock(notification_mutex);
+        for (const auto& [key, desktop_id] : active_notifications) {
+            static_cast<void>(key);
+            if (desktop_id) ids.push_back(desktop_id);
+        }
+        active_notifications.clear();
+    }
+    if (!is_cloaked() && has_display()) {
+        for (const auto desktop_id : ids) close_dbus_notification(desktop_id);
+    }
+    return {};
+}
+
 } // namespace alchemy::host::ui

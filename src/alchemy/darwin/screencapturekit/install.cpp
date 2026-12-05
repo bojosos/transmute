@@ -219,6 +219,8 @@ struct StreamState final : ObjectPayload {
     std::vector<StreamOutput> outputs;
     gui::TimerId timer{};
     std::uint32_t in_flight{};
+    std::uint64_t last_frame_hash{};
+    bool has_last_frame{};
 };
 
 } // namespace
@@ -511,54 +513,10 @@ void install_screencapturekit(gui::InstallContext&) {
         return capture->compose(area, width, height, windows, background);
     };
 
-    // ---- SCScreenshotManager ----
-    support.method(screenshot_class, "captureImageWithFilter:configuration:completionHandler:", [capture, frame, complete](CpuState& c, GuestMemory&) {
-        Rect area; double scale{};
-        const auto image = capture->cg_image(frame(c.x[2], c.x[3], area, scale));
-        complete(c.x[4], image, image ? 0 : gui::security::bridge()->error(error_domain, sc_stream_error_user_declined, "No content to capture"));
-    }, "v@:@@@?", true);
-    support.method(screenshot_class, "captureImageInRect:completionHandler:", [capture, complete](CpuState& c, GuestMemory&) {
-        const Rect area{{sk::real(c, 0), sk::real(c, 1)}, {sk::real(c, 2), sk::real(c, 3)}};
-        const auto displays = capture->displays();
-        const double scale = displays.empty() ? 1 : displays.front().scale;
-        const auto image = capture->cg_image(capture->compose(area, static_cast<std::uint32_t>(std::lround(area.size.width * scale)),
-                                                              static_cast<std::uint32_t>(std::lround(area.size.height * scale)),
-                                                              capture->windows(true), {0, 0, 0, 255}));
-        complete(c.x[2], image, image ? 0 : gui::security::bridge()->error(error_domain, sc_stream_error_user_declined, "No content to capture"));
-    }, "v@:{CGRect={CGPoint=dd}{CGSize=dd}}@?", true);
-
-    // +[SCShareableContent infoForFilter:]: the filter's style, scale and content rectangle.
-    struct InfoState final : ObjectPayload { std::int64_t style{}; double scale{1}; Rect rect; };
-    support.method(content_class, "infoForFilter:", [sp, make, info_class, resolve](CpuState& c, GuestMemory&) {
-        const auto filter = c.x[2] ? sp->objc.find_host_state<FilterState>(c.x[2]) : nullptr;
-        const auto made = make(info_class);
-        const auto state = sp->objc.host_state<InfoState>(made);
-        if (filter) {
-            Rect area; double scale{};
-            static_cast<void>(resolve(*filter, area, scale));
-            state->style = filter->single_window ? 1 : 2;
-            state->scale = scale;
-            state->rect = {{0, 0}, area.size};
-        }
-        c.x[0] = sp->send_id(made, "autorelease");
-    }, "@@:@", true);
-    support.method(info_class, "style", [sp](CpuState& c, GuestMemory&) { c.x[0] = static_cast<Address>(sp->objc.host_state<InfoState>(c.x[0])->style); }, "q@:");
-    support.method(info_class, "pointPixelScale", [sp](CpuState& c, GuestMemory&) {
-        c.v[0] = {std::bit_cast<std::uint32_t>(static_cast<float>(sp->objc.host_state<InfoState>(c.x[0])->scale)), 0};
-    }, "f@:");
-    support.method(info_class, "contentRect", [sp, rect_return](CpuState& c, GuestMemory&) { rect_return(c, sp->objc.host_state<InfoState>(c.x[0])->rect); },
-                   "{CGRect={CGPoint=dd}{CGSize=dd}}@:");
-
-    // ---- SCStream ----
-    const auto stream_of = [sp](Address self) { return sp->objc.host_state<StreamState>(self); };
-    support.method(stream_class, "initWithFilter:configuration:delegate:", [sp, stream_of](CpuState& c, GuestMemory&) {
-        const auto state = stream_of(c.x[0]);
-        state->filter = sp->retain(c.x[2]);
-        state->configuration = sp->send_id(c.x[3], "retain");
-        state->delegate = c.x[4];
-    }, "@@:@@@");
     // +1 CMSampleBuffer of `image` ('BGRA' IOSurface-backed pixel buffer) with its frame info attachments.
-    const auto sample_buffer = [sp, key_object](const Image& image, const Rect& content, double scale) -> Address {
+    const auto sample_buffer = [sp, key_object](const Image& image, const Rect& content, double scale,
+                                                std::int64_t frame_status = 0, bool dirty = true) -> Address {
+        if (!image.width || !image.height) return 0;
         const auto number = [sp](std::int64_t value) { return sp->cf.integer(value); };
         std::vector<std::pair<Address, Address>> entries{
             {sp->cf.string("IOSurfaceWidth"), number(image.width)}, {sp->cf.string("IOSurfaceHeight"), number(image.height)},
@@ -601,18 +559,93 @@ void install_screencapturekit(gui::InstallContext&) {
                 static_cast<void>(sp->call(core_foundation, "_CFDictionarySetValue", {dictionary, key_object(key), value}));
                 sp->release(value);
             };
-            set("SCStreamFrameInfoStatus", sp->cf.integer(0));   // SCFrameStatusComplete
+            set("SCStreamFrameInfoStatus", sp->cf.integer(frame_status));
             set("SCStreamFrameInfoDisplayTime", sp->cf.integer(static_cast<std::int64_t>(sp->call(sk::libsystem_library, "_mach_absolute_time", {}))));
             set("SCStreamFrameInfoScaleFactor", sp->cf.real(scale));
             set("SCStreamFrameInfoContentScale", sp->cf.real(1));
             CallRegs rect;
             rect.set_d(0, 0); rect.set_d(1, 0); rect.set_d(2, content.size.width); rect.set_d(3, content.size.height);
-            set("SCStreamFrameInfoContentRect", sp->call(core_graphics, "_CGRectCreateDictionaryRepresentation", rect).x0);
+            const auto content_rect = sp->call(core_graphics, "_CGRectCreateDictionaryRepresentation", rect).x0;
+            set("SCStreamFrameInfoContentRect", content_rect);
+            if (dirty) {
+                CallRegs drect;
+                drect.set_d(0, 0); drect.set_d(1, 0); drect.set_d(2, image.width); drect.set_d(3, image.height);
+                const auto dirty_dict = sp->call(core_graphics, "_CGRectCreateDictionaryRepresentation", drect).x0;
+                const auto dirty_arr = sp->cf.array(std::vector<Address>{dirty_dict});
+                sp->release(dirty_dict);
+                set("SCStreamFrameInfoDirtyRects", dirty_arr);
+            } else {
+                set("SCStreamFrameInfoDirtyRects", sp->cf.array({}));
+            }
         }
         return sample;
     };
+
+    // ---- SCScreenshotManager ----
+    support.method(screenshot_class, "captureImageWithFilter:configuration:completionHandler:", [capture, frame, complete](CpuState& c, GuestMemory&) {
+        Rect area; double scale{};
+        const auto image = capture->cg_image(frame(c.x[2], c.x[3], area, scale));
+        complete(c.x[4], image, image ? 0 : gui::security::bridge()->error(error_domain, sc_stream_error_user_declined, "No content to capture"));
+    }, "v@:@@@?", true);
+    support.method(screenshot_class, "captureSampleBufferWithFilter:configuration:completionHandler:",
+                   [frame, sample_buffer, complete](CpuState& c, GuestMemory&) {
+                       Rect area; double scale{};
+                       const auto img = frame(c.x[2], c.x[3], area, scale);
+                       const auto sample = sample_buffer(img, area, scale, 0, true);
+                       complete(c.x[4], sample,
+                                sample ? 0 : gui::security::bridge()->error(error_domain, sc_stream_error_user_declined, "No content to capture"));
+                   },
+                   "v@:@@@?", true);
+    support.method(screenshot_class, "captureImageInRect:completionHandler:", [capture, complete](CpuState& c, GuestMemory&) {
+        const Rect area{{sk::real(c, 0), sk::real(c, 1)}, {sk::real(c, 2), sk::real(c, 3)}};
+        const auto displays = capture->displays();
+        const double scale = displays.empty() ? 1 : displays.front().scale;
+        const auto image = capture->cg_image(capture->compose(area, static_cast<std::uint32_t>(std::lround(area.size.width * scale)),
+                                                              static_cast<std::uint32_t>(std::lround(area.size.height * scale)),
+                                                              capture->windows(true), {0, 0, 0, 255}));
+        complete(c.x[2], image, image ? 0 : gui::security::bridge()->error(error_domain, sc_stream_error_user_declined, "No content to capture"));
+    }, "v@:{CGRect={CGPoint=dd}{CGSize=dd}}@?", true);
+
+    // +[SCShareableContent infoForFilter:]: the filter's style, scale and content rectangle.
+    struct InfoState final : ObjectPayload { std::int64_t style{}; double scale{1}; Rect rect; };
+    support.method(content_class, "infoForFilter:", [sp, make, info_class, resolve](CpuState& c, GuestMemory&) {
+        const auto filter = c.x[2] ? sp->objc.find_host_state<FilterState>(c.x[2]) : nullptr;
+        const auto made = make(info_class);
+        const auto state = sp->objc.host_state<InfoState>(made);
+        if (filter) {
+            Rect area; double scale{};
+            static_cast<void>(resolve(*filter, area, scale));
+            state->style = filter->single_window ? 1 : 2;
+            state->scale = scale;
+            state->rect = {{0, 0}, area.size};
+        }
+        c.x[0] = sp->send_id(made, "autorelease");
+    }, "@@:@", true);
+    support.method(info_class, "style", [sp](CpuState& c, GuestMemory&) { c.x[0] = static_cast<Address>(sp->objc.host_state<InfoState>(c.x[0])->style); }, "q@:");
+    support.method(info_class, "pointPixelScale", [sp](CpuState& c, GuestMemory&) {
+        c.v[0] = {std::bit_cast<std::uint32_t>(static_cast<float>(sp->objc.host_state<InfoState>(c.x[0])->scale)), 0};
+    }, "f@:");
+    support.method(info_class, "contentRect", [sp, rect_return](CpuState& c, GuestMemory&) { rect_return(c, sp->objc.host_state<InfoState>(c.x[0])->rect); },
+                   "{CGRect={CGPoint=dd}{CGSize=dd}}@:");
+
+    // ---- SCStream ----
+    const auto stream_of = [sp](Address self) { return sp->objc.host_state<StreamState>(self); };
+    support.method(stream_class, "initWithFilter:configuration:delegate:", [sp, stream_of](CpuState& c, GuestMemory&) {
+        const auto state = stream_of(c.x[0]);
+        state->filter = sp->retain(c.x[2]);
+        state->configuration = sp->send_id(c.x[3], "retain");
+        state->delegate = c.x[4];
+    }, "@@:@@@");
     // One frame to every screen output (on its queue), within the queue depth.
-    const auto tick = [sp, frame, sample_buffer](Address stream) {
+    const auto hash_image = [](const Image& img) -> std::uint64_t {
+        std::uint64_t h = 1469598103934665603ULL;
+        h = (h ^ img.width) * 1099511628211ULL;
+        h = (h ^ img.height) * 1099511628211ULL;
+        const std::size_t step = std::max<std::size_t>(1, img.bgra.size() / 4096);
+        for (std::size_t i = 0; i < img.bgra.size(); i += step) h = (h ^ img.bgra[i]) * 1099511628211ULL;
+        return h;
+    };
+    const auto tick = [sp, frame, sample_buffer, hash_image](Address stream) {
         const auto state = sp->objc.find_host_state<StreamState>(stream);
         if (!state) return;
         std::vector<StreamOutput> outputs;
@@ -630,7 +663,16 @@ void install_screencapturekit(gui::InstallContext&) {
         Rect area; double scale{};
         const auto image = frame(filter, config, area, scale);
         if (!image.width) return;
-        const auto sample = sample_buffer(image, area, scale);
+        const auto h = hash_image(image);
+        bool changed = true;
+        {
+            std::lock_guard lock(state->mutex);
+            changed = !state->has_last_frame || state->last_frame_hash != h;
+            state->last_frame_hash = h;
+            state->has_last_frame = true;
+        }
+        const std::int64_t frame_status = changed ? 0 : 2;   // SCFrameStatusComplete (0) or SCFrameStatusIdle (2)
+        const auto sample = sample_buffer(image, area, scale, frame_status, changed);
         if (!sample) return;
         const auto bridge = gui::security::bridge();
         for (const auto& output : outputs) {
@@ -736,6 +778,9 @@ void install_screencapturekit(gui::InstallContext&) {
     }
     support.method(stream_class, "dealloc", [sp, stream_class](CpuState& c, GuestMemory&) {
         if (const auto state = sp->objc.find_host_state<StreamState>(c.x[0])) {
+            gui::TimerId timer{};
+            { std::lock_guard lock(state->mutex); timer = std::exchange(state->timer, 0); }
+            if (timer && gui::main_run_loop_available()) gui::main_run_loop().cancel_timer(timer);
             for (auto& output : state->outputs) sp->release(std::exchange(output.output, 0));
             sp->release(std::exchange(state->filter, 0));
             sp->release(std::exchange(state->configuration, 0));

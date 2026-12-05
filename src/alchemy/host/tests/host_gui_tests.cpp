@@ -80,6 +80,11 @@ void null_backend() {
     require(host::ui::spelling_languages().error() == host::Error::unsupported &&
                 host::ui::check_spelling("en-US", u"teh").error() == host::Error::unsupported,
         "null spell checking fails");
+    require(host::ui::notifications_supported().error() == host::Error::unsupported &&
+                host::ui::post_notification({"id", "App", "Title", "", "Body", false}).error() == host::Error::unsupported &&
+                host::ui::withdraw_notification("id").error() == host::Error::unsupported &&
+                host::ui::clear_notifications().error() == host::Error::unsupported,
+        "null notifications fail");
     require(host::ui::wait_for_input({}, 0, false).error() == host::Error::unsupported && !host::ui::is_gui_thread(),
         "null run-loop waits fail");
     require(host::gpu::decode_image(std::vector<std::uint8_t>(8, 1)).error() == host::Error::unsupported &&
@@ -610,6 +615,19 @@ void real_backend() {
                 static_cast<bool>(host::ui::desktop_picture()),
             "shell settings answer");
     require(static_cast<bool>(host::ui::reveal_files({})), "revealing nothing opens nothing");
+    {
+        const auto supported = host::ui::notifications_supported();
+        require(supported && *supported, "desktop notifications supported on real backend");
+        if (const auto cloak = host::process::environment("ALCHEMY_GUI_CLOAK"); cloak && !cloak->empty() && *cloak != "0") {
+            require(static_cast<bool>(host::ui::post_notification({"test-1", "AlchemyTest", "Hello", "Sub", "Body", true})),
+                    "cloaked post_notification succeeds");
+            require(static_cast<bool>(host::ui::withdraw_notification("test-1")), "cloaked withdraw_notification succeeds");
+            require(static_cast<bool>(host::ui::clear_notifications()), "cloaked clear_notifications succeeds");
+        } else {
+            require(static_cast<bool>(host::ui::withdraw_notification("nonexistent-test-id")),
+                    "withdrawing unknown notification is a no-op");
+        }
+    }
     // Vulkan: the loader is the system's (or there is none).
     {
         const auto loader = host::gpu::vulkan_get_instance_proc_addr();

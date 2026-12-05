@@ -35,5 +35,9 @@ void enable_windows(std::span<const std::uintptr_t>) {}
 Result<std::vector<std::string>> spelling_languages() { return Error::unsupported; }
 Result<std::vector<Misspelling>> check_spelling(std::string_view, std::u16string_view) { return Error::unsupported; }
 Result<std::vector<std::u16string>> spelling_suggestions(std::string_view, std::u16string_view) { return Error::unsupported; }
+Result<bool> notifications_supported() { return Error::unsupported; }
+Status post_notification(const UserNotification&) { return Error::unsupported; }
+Status withdraw_notification(std::string_view) { return Error::unsupported; }
+Status clear_notifications() { return Error::unsupported; }
 
 } // namespace alchemy::host::ui

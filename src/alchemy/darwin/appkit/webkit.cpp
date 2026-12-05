@@ -3,6 +3,8 @@
 
 #include "alchemy/darwin/quartzcore/graphics_support.hpp"
 
+#include <array>
+#include <bit>
 #include <map>
 
 // WebKit: the framework identity (QLab's changelog window and Sparkle's
@@ -25,9 +27,13 @@ namespace {
 // host state, so the views' own values live in this side table, keyed by
 // the view and dropped in -dealloc.
 struct ViewValues {
-    Address configuration{}, preferences{}, main_frame{};   // +1
-    Address navigation_delegate{}, ui_delegate{}, frame_load_delegate{}, policy_delegate{};   // weak
+    Address configuration{}, preferences{}, main_frame{}, back_forward_list{}, custom_user_agent{};   // +1
+    Address navigation_delegate{}, ui_delegate{}, frame_load_delegate{}, policy_delegate{};           // weak
     bool draws_background{true};
+    bool allows_back_forward_gestures{};
+    bool allows_magnification{};
+    double magnification{1.0};
+    double page_zoom{1.0};
 };
 struct WebKitViews {
     std::mutex mutex;
@@ -256,7 +262,9 @@ void install_webkit(Support& support) {
                 std::lock_guard lock(views->mutex);
                 if (const auto it = views->views.find(s.x[0]); it != views->views.end()) { gone = it->second; views->views.erase(it); }
             }
-            for (const auto object : {gone.configuration, gone.preferences, gone.main_frame}) sp->release(object);
+            for (const auto object : {gone.configuration, gone.preferences, gone.main_frame, gone.back_forward_list,
+                                      gone.custom_user_agent})
+                sp->release(object);
             static_cast<void>(sp->objc.send_super(s.x[0], cls, sp->objc.selector("dealloc")));
         }, "v@:");
     };
@@ -331,9 +339,139 @@ void install_webkit(Support& support) {
         std::lock_guard lock(views->mutex);
         put_bool(s, values(s.x[0]).draws_background);
     }, "B@:");
-    // Nothing is ever loaded: no URL, title, history or progress.
-    for (const auto* name : {"URL", "title", "backForwardList", "serverTrust"})
+    // Modern WebKit model classes (navigation, security origin, frames, script messages, history, cookies).
+    const auto wk_navigation = support.declare_class("WKNavigation", "NSObject", webkit_library);
+    Props(support, wk_navigation).lifecycle().integer("effectiveContentMode", nullptr, 0);
+
+    const auto wk_origin = support.declare_class("WKSecurityOrigin", "NSObject", webkit_library);
+    Props(support, wk_origin).lifecycle().object("protocol", nullptr).object("host", nullptr).integer("port", nullptr, 0);
+
+    const auto wk_frame_info = support.declare_class("WKFrameInfo", "NSObject", webkit_library);
+    Props(support, wk_frame_info)
+        .lifecycle()
+        .boolean("isMainFrame", nullptr, true)
+        .object("request", nullptr)
+        .object("securityOrigin", nullptr)
+        .object("webView", nullptr);
+
+    const auto wk_nav_action = support.declare_class("WKNavigationAction", "NSObject", webkit_library);
+    Props(support, wk_nav_action)
+        .lifecycle()
+        .object("sourceFrame", nullptr)
+        .object("targetFrame", nullptr)
+        .integer("navigationType", nullptr, -1)
+        .object("request", nullptr)
+        .integer("modifierFlags", nullptr, 0)
+        .integer("buttonNumber", nullptr, 0);
+
+    const auto wk_nav_response = support.declare_class("WKNavigationResponse", "NSObject", webkit_library);
+    Props(support, wk_nav_response)
+        .lifecycle()
+        .boolean("isForMainFrame", nullptr, true)
+        .object("response", nullptr)
+        .boolean("canShowMIMEType", nullptr, true);
+
+    const auto wk_script_msg = support.declare_class("WKScriptMessage", "NSObject", webkit_library);
+    Props(support, wk_script_msg)
+        .lifecycle()
+        .object("body", nullptr)
+        .object("webView", nullptr)
+        .object("frameInfo", nullptr)
+        .object("name", nullptr);
+
+    const auto wk_bf_item = support.declare_class("WKBackForwardListItem", "NSObject", webkit_library);
+    Props(support, wk_bf_item).lifecycle().object("URL", nullptr).object("title", nullptr).object("initialURL", nullptr);
+
+    const auto wk_bf_list = support.declare_class("WKBackForwardList", "NSObject", webkit_library);
+    Props(support, wk_bf_list).lifecycle();
+    for (const auto* name : {"currentItem", "backItem", "forwardItem"})
+        support.method(wk_bf_list, name, [](CpuState& s, GuestMemory&) { s.x[0] = 0; }, "@@:");
+    for (const auto* name : {"backList", "forwardList"})
+        support.method(wk_bf_list, name, [sp](CpuState& s, GuestMemory&) { s.x[0] = sp->send_id(sp->cf.array({}), "autorelease"); }, "@@:");
+    support.method(wk_bf_list, "itemAtIndex:", [](CpuState& s, GuestMemory&) { s.x[0] = 0; }, "@@:q");
+
+    const auto wk_webpage_prefs = support.declare_class("WKWebpagePreferences", "NSObject", webkit_library);
+    Props(support, wk_webpage_prefs)
+        .lifecycle()
+        .integer("preferredContentMode", "setPreferredContentMode:", 0)
+        .boolean("allowsContentJavaScript", "setAllowsContentJavaScript:", true);
+
+    const auto wk_cookie_store = support.declare_class("WKHTTPCookieStore", "NSObject", webkit_library);
+    Props(support, wk_cookie_store).lifecycle();
+    support.method(wk_cookie_store, "getAllCookies:", [sp](CpuState& s, GuestMemory&) {
+        if (s.x[2]) static_cast<void>(rt::invoke_block(*sp, s.x[2], {rt::array(*sp, std::span<const Address>{})}));
+    }, "v@:@?");
+    for (const auto* name : {"setCookie:completionHandler:", "deleteCookie:completionHandler:"}) {
+        support.method(wk_cookie_store, name, [sp](CpuState& s, GuestMemory&) {
+            if (s.x[3]) static_cast<void>(rt::invoke_block(*sp, s.x[3], {}));
+        }, "v@:@@?");
+    }
+    for (const auto* name : {"addObserver:", "removeObserver:"})
+        support.method(wk_cookie_store, name, [](CpuState&, GuestMemory&) {}, "v@:@");
+
+    const auto data_store_cls = support.objc.find_class("WKWebsiteDataStore");
+    if (data_store_cls) {
+        support.method(data_store_cls, "httpCookieStore", [sp, make](CpuState& s, GuestMemory&) {
+            auto store = bag_object(*sp, s.x[0], "httpCookieStore");
+            if (!store) {
+                store = make("WKHTTPCookieStore");
+                bag_set_object(*sp, s.x[0], "httpCookieStore", store);
+                sp->release(store);
+                store = bag_object(*sp, s.x[0], "httpCookieStore");
+            }
+            s.x[0] = store;
+        }, "@@:");
+    }
+
+    // Nothing is ever loaded: no URL, title, history or progress (backForwardList is a real empty list).
+    for (const auto* name : {"URL", "title", "serverTrust"})
         support.method(web_view, name, [](CpuState& s, GuestMemory&) { s.x[0] = 0; }, "@@:");
+    support.method(web_view, "backForwardList", [sp, views, values, make](CpuState& s, GuestMemory&) {
+        Address list{};
+        {
+            std::lock_guard lock(views->mutex);
+            list = values(s.x[0]).back_forward_list;
+        }
+        if (!list) {
+            list = make("WKBackForwardList");
+            std::lock_guard lock(views->mutex);
+            values(s.x[0]).back_forward_list = list;
+        }
+        s.x[0] = list;
+    }, "@@:");
+    view_object(web_view, "customUserAgent", "setCustomUserAgent:", &ViewValues::custom_user_agent, true);
+    support.method(web_view, "allowsBackForwardNavigationGestures", [views, values](CpuState& s, GuestMemory&) {
+        std::lock_guard lock(views->mutex);
+        put_bool(s, values(s.x[0]).allows_back_forward_gestures);
+    }, "B@:");
+    support.method(web_view, "setAllowsBackForwardNavigationGestures:", [views, values](CpuState& s, GuestMemory&) {
+        std::lock_guard lock(views->mutex);
+        values(s.x[0]).allows_back_forward_gestures = flag(s, 2);
+    }, "v@:B");
+    support.method(web_view, "allowsMagnification", [views, values](CpuState& s, GuestMemory&) {
+        std::lock_guard lock(views->mutex);
+        put_bool(s, values(s.x[0]).allows_magnification);
+    }, "B@:");
+    support.method(web_view, "setAllowsMagnification:", [views, values](CpuState& s, GuestMemory&) {
+        std::lock_guard lock(views->mutex);
+        values(s.x[0]).allows_magnification = flag(s, 2);
+    }, "v@:B");
+    support.method(web_view, "magnification", [views, values](CpuState& s, GuestMemory&) {
+        std::lock_guard lock(views->mutex);
+        put_d(s, 0, values(s.x[0]).magnification);
+    }, "d@:");
+    support.method(web_view, "setMagnification:", [views, values](CpuState& s, GuestMemory&) {
+        std::lock_guard lock(views->mutex);
+        values(s.x[0]).magnification = std::bit_cast<double>(s.v[0][0]);
+    }, "v@:d");
+    support.method(web_view, "pageZoom", [views, values](CpuState& s, GuestMemory&) {
+        std::lock_guard lock(views->mutex);
+        put_d(s, 0, values(s.x[0]).page_zoom);
+    }, "d@:");
+    support.method(web_view, "setPageZoom:", [views, values](CpuState& s, GuestMemory&) {
+        std::lock_guard lock(views->mutex);
+        values(s.x[0]).page_zoom = std::bit_cast<double>(s.v[0][0]);
+    }, "v@:d");
     for (const auto* name : {"isLoading", "canGoBack", "canGoForward", "hasOnlySecureContent"})
         support.method(web_view, name, [](CpuState& s, GuestMemory&) { s.x[0] = 0; }, "B@:");
     support.method(web_view, "estimatedProgress", [](CpuState& s, GuestMemory&) { put_d(s, 0, 0); }, "d@:");
@@ -432,8 +570,8 @@ void install_webkit(Support& support) {
     support.method(legacy, "mainFrameURL", [](CpuState& s, GuestMemory&) { s.x[0] = 0; }, "@@:");
     support.method(legacy, "setMainFrameURL:", [](CpuState&, GuestMemory&) { no_engine("-[WebView setMainFrameURL:]"); }, "v@:@");
 
-    // String constants Sparkle and QLab bind.
-    for (const auto* name : {"WebActionNavigationTypeKey", "WebActionElementKey", "WebActionButtonKey",
+    // String constants Sparkle, QLab, and modern WKWebView clients bind.
+    for (const auto* name : {"WKErrorDomain", "WebActionNavigationTypeKey", "WebActionElementKey", "WebActionButtonKey",
                              "WebActionModifierFlagsKey", "WebActionOriginalURLKey", "WebElementLinkURLKey"}) {
         const auto symbol = "_" + std::string(name);
         if (!support.process.resolve(webkit_library, symbol)) support.string_constant(webkit_library, symbol, name);

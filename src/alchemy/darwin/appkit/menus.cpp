@@ -1,4 +1,5 @@
 #include "alchemy/gui/value_provider.hpp"
+#include "alchemy/host/ui.hpp"
 
 #include <algorithm>
 
@@ -168,9 +169,8 @@ void Provider::install_menus() {
     extend("NSMenu", "menuBarHeight", [](CpuState& s, GuestMemory&) { fill::return_real(s, 0.0); }, false, "d@:");
 
     // ---- NSUserNotificationCenter / NSUserNotification (deprecated Foundation API) ----
-    // Notifications are denied, as with UserNotifications: delivering or
-    // scheduling shows nothing and no notification is ever delivered or
-    // pending, so the lists stay empty and the delegate is never called.
+    // Bridged to host::ui desktop notifications when supported; falls back cleanly
+    // to silent no-ops and empty lists on backends without notifications (null).
     const auto notification = objc.find_class("NSUserNotification") ? objc.find_class("NSUserNotification")
                                                                      : cls(fill::foundation, "NSUserNotification", "NSObject");
     static_cast<void>(notification);
@@ -180,10 +180,19 @@ void Provider::install_menus() {
         object_property("NSUserNotification", name);
     integer_property("NSUserNotification", "hasActionButton", "setHasActionButton:", 1, "B");
     integer_property("NSUserNotification", "hasReplyButton", "setHasReplyButton:", 0, "B");
-    extend("NSUserNotification", "isPresented", [](CpuState& s, GuestMemory&) { s.x[0] = 0; }, false, "B@:");
+    extend("NSUserNotification", "isPresented", [this](CpuState& s, GuestMemory&) {
+        s.x[0] = stored_integer(s.x[0], "presented") ? 1 : 0;
+    }, false, "B@:");
     extend("NSUserNotification", "isRemote", [](CpuState& s, GuestMemory&) { s.x[0] = 0; }, false, "B@:");
     const auto center = objc.find_class("NSUserNotificationCenter") ? objc.find_class("NSUserNotificationCenter")
                                                                      : cls(fill::foundation, "NSUserNotificationCenter", "NSObject");
+    struct LegacyNotificationState {
+        std::mutex lock;
+        std::vector<Address> delivered;
+        std::vector<Address> scheduled;
+        bool supported{host::ui::notifications_supported().value_or(false)};
+    };
+    const auto legacy_state = std::make_shared<LegacyNotificationState>();
     extend("NSUserNotificationCenter", "defaultUserNotificationCenter", [this, center](CpuState& s, GuestMemory&) {
         std::lock_guard lock(mutex);
         auto& instance = singletons[{center, "defaultUserNotificationCenter"}];
@@ -197,12 +206,120 @@ void Provider::install_menus() {
     extend("NSUserNotificationCenter", "setDelegate:", [this](CpuState& s, GuestMemory&) {
         store_integer(s.x[0], "delegate", static_cast<std::int64_t>(s.x[2]));
     }, false, "v@:@");
-    for (const auto* selector : {"deliverNotification:", "scheduleNotification:", "removeDeliveredNotification:", "removeScheduledNotification:",
-                                 "setScheduledNotifications:"})
-        extend("NSUserNotificationCenter", selector, [](CpuState&, GuestMemory&) {}, false, "v@:@");
-    extend("NSUserNotificationCenter", "removeAllDeliveredNotifications", [](CpuState&, GuestMemory&) {}, false, "v@:");
-    for (const auto* selector : {"deliveredNotifications", "scheduledNotifications"})
-        extend("NSUserNotificationCenter", selector, [this](CpuState& s, GuestMemory&) { s.x[0] = bridge->autorelease(cf.array({})); });
+    extend("NSUserNotificationCenter", "deliverNotification:", [this, legacy_state](CpuState& s, GuestMemory&) {
+        const auto note = s.x[2];
+        if (!note || !legacy_state->supported) return;
+        const auto id_obj = stored(note, "identifier");
+        const std::string id = id_obj ? cf.utf8(id_obj) : ("nsun-" + std::to_string(note));
+        host::ui::UserNotification payload;
+        payload.id = id;
+        payload.app_name = "Alchemy";
+        if (const auto t = stored(note, "title")) payload.title = cf.utf8(t);
+        if (const auto sub = stored(note, "subtitle")) payload.subtitle = cf.utf8(sub);
+        if (const auto body = stored(note, "informativeText")) payload.body = cf.utf8(body);
+        payload.silent = stored(note, "soundName") == 0;
+        static_cast<void>(host::ui::post_notification(payload));
+        store_integer(note, "presented", 1);
+        Address replaced{};
+        {
+            std::lock_guard lock(legacy_state->lock);
+            auto it = std::find_if(legacy_state->delivered.begin(), legacy_state->delivered.end(), [&](Address existing) {
+                if (existing == note) return true;
+                const auto eid = stored(existing, "identifier");
+                return id_obj && eid && cf.utf8(eid) == id;
+            });
+            if (it != legacy_state->delivered.end()) replaced = std::exchange(*it, retain(note));
+            else legacy_state->delivered.push_back(retain(note));
+        }
+        release(replaced);
+        if (const auto delegate = static_cast<Address>(stored_integer(s.x[0], "delegate"))) {
+            const auto sel = objc.selector("userNotificationCenter:didDeliverNotification:");
+            if (objc.responds(delegate, sel)) {
+                CallRegs args{};
+                args.x[2] = s.x[0];
+                args.x[3] = note;
+                static_cast<void>(objc.send(delegate, sel, args));
+            }
+        }
+    }, false, "v@:@");
+    extend("NSUserNotificationCenter", "scheduleNotification:", [this, legacy_state](CpuState& s, GuestMemory&) {
+        if (!s.x[2] || !legacy_state->supported) return;
+        std::lock_guard lock(legacy_state->lock);
+        legacy_state->scheduled.push_back(retain(s.x[2]));
+    }, false, "v@:@");
+    extend("NSUserNotificationCenter", "removeDeliveredNotification:", [this, legacy_state](CpuState& s, GuestMemory&) {
+        const auto note = s.x[2];
+        if (!note || !legacy_state->supported) return;
+        const auto id_obj = stored(note, "identifier");
+        const std::string id = id_obj ? cf.utf8(id_obj) : ("nsun-" + std::to_string(note));
+        Address dropped{};
+        {
+            std::lock_guard lock(legacy_state->lock);
+            auto it = std::find(legacy_state->delivered.begin(), legacy_state->delivered.end(), note);
+            if (it != legacy_state->delivered.end()) {
+                dropped = *it;
+                legacy_state->delivered.erase(it);
+            }
+        }
+        static_cast<void>(host::ui::withdraw_notification(id));
+        release(dropped);
+    }, false, "v@:@");
+    extend("NSUserNotificationCenter", "removeScheduledNotification:", [this, legacy_state](CpuState& s, GuestMemory&) {
+        if (!s.x[2] || !legacy_state->supported) return;
+        Address dropped{};
+        {
+            std::lock_guard lock(legacy_state->lock);
+            auto it = std::find(legacy_state->scheduled.begin(), legacy_state->scheduled.end(), s.x[2]);
+            if (it != legacy_state->scheduled.end()) {
+                dropped = *it;
+                legacy_state->scheduled.erase(it);
+            }
+        }
+        release(dropped);
+    }, false, "v@:@");
+    extend("NSUserNotificationCenter", "setScheduledNotifications:", [this, legacy_state](CpuState& s, GuestMemory&) {
+        if (!legacy_state->supported) return;
+        std::vector<Address> next;
+        if (s.x[2]) {
+            for (const auto item : cf.array_values(s.x[2])) next.push_back(retain(item));
+        }
+        std::vector<Address> old;
+        {
+            std::lock_guard lock(legacy_state->lock);
+            old = std::exchange(legacy_state->scheduled, std::move(next));
+        }
+        for (const auto item : old) release(item);
+    }, false, "v@:@");
+    extend("NSUserNotificationCenter", "removeAllDeliveredNotifications", [this, legacy_state](CpuState&, GuestMemory&) {
+        if (!legacy_state->supported) return;
+        std::vector<Address> old;
+        {
+            std::lock_guard lock(legacy_state->lock);
+            old = std::exchange(legacy_state->delivered, {});
+        }
+        static_cast<void>(host::ui::clear_notifications());
+        for (const auto item : old) release(item);
+    }, false, "v@:");
+    extend("NSUserNotificationCenter", "deliveredNotifications", [this, legacy_state](CpuState& s, GuestMemory&) {
+        std::vector<Address> copy;
+        {
+            std::lock_guard lock(legacy_state->lock);
+            for (const auto item : legacy_state->delivered) copy.push_back(retain(item));
+        }
+        const auto array = cf.array(copy);
+        for (const auto item : copy) release(item);
+        s.x[0] = bridge->autorelease(array);
+    });
+    extend("NSUserNotificationCenter", "scheduledNotifications", [this, legacy_state](CpuState& s, GuestMemory&) {
+        std::vector<Address> copy;
+        {
+            std::lock_guard lock(legacy_state->lock);
+            for (const auto item : legacy_state->scheduled) copy.push_back(retain(item));
+        }
+        const auto array = cf.array(copy);
+        for (const auto item : copy) release(item);
+        s.x[0] = bridge->autorelease(array);
+    });
 }
 
 } // namespace alchemy::gui::values

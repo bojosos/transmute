@@ -201,4 +201,23 @@ struct StackFrame {
 };
 [[nodiscard]] Result<std::vector<StackFrame>> sample_thread_stack(std::uint64_t thread_id, std::size_t max_frames);
 
+// ---- desktop notifications (UserNotifications, NSUserNotificationCenter) ----
+struct UserNotification {
+    std::string id;                    // stable identifier for replacement / withdrawal
+    std::string app_name;              // fallback title / sender label
+    std::string title;
+    std::string subtitle;
+    std::string body;
+    bool silent{};                     // suppress default notification sound
+};
+// True when the host backend supports desktop notifications (Error::unsupported on null).
+[[nodiscard]] Result<bool> notifications_supported();
+// Delivers or replaces a desktop notification. In cloaked runs (ALCHEMY_GUI_CLOAK)
+// no desktop popup is shown and the call succeeds silently.
+[[nodiscard]] Status post_notification(const UserNotification& notification);
+// Withdraws a previously posted notification if displayed (no-op if unknown).
+[[nodiscard]] Status withdraw_notification(std::string_view id);
+// Withdraws all notifications posted by this process.
+[[nodiscard]] Status clear_notifications();
+
 } // namespace alchemy::host::ui
