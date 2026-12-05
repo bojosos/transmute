@@ -10,17 +10,25 @@
 //   10 ms at a time, with the frames the server already holds ahead of them as `queued`; recording hands `capture`
 //   each fragment the server delivers. Callbacks run on the main loop's thread with its lock held, so once a stop
 //   (which takes the lock) returns, none is running and none starts until the next start.
+// - Loopback: a record stream on the output sink's monitor source (preferring the sink carrying an active
+//   playback stream of the target process when `include` is true, else the server's default sink). PulseAudio
+//   monitor sources capture the full sink mix rather than filtering arbitrary include/exclude process trees.
 // - The microphone's privacy setting: Linux desktops keep none a program can read (portals ask per use), so the
 //   answer is unknown.
 #include "alchemy/host/audio.hpp"
 #include "alchemy/host/time.hpp"
 
 #include <pulse/pulseaudio.h>
+#include <unistd.h>
 
 #include <algorithm>
 #include <atomic>
+#include <cerrno>
 #include <chrono>
+#include <csignal>
+#include <cstdlib>
 #include <cstring>
+#include <limits>
 #include <mutex>
 #include <optional>
 #include <string>
@@ -378,19 +386,10 @@ public:
     }
 };
 
-// Process loopback: PulseAudio's sink monitors carry everything a sink plays, not one process tree's audio (or
-// everything but it); that needs PipeWire's per-stream links. Unsupported here.
-Result<InputStream*> open_loopback(const LoopbackTarget&, std::uint32_t, std::uint32_t, Capture) { return Error::unsupported; }
+namespace {
 
-Result<InputStream*> open_input(std::string_view uid, std::uint32_t sample_rate, std::uint32_t channels, Capture capture) {
-    auto* s = Server::get();
-    if (!s) return Error::unsupported;
-    if (!capture) return Error::invalid_argument;
-    const auto endpoint = find(s, uid, true);
-    if (!endpoint) return Error::not_found;
-    pa_sample_spec spec{};
-    pa_channel_map map{};
-    if (!spec_for(*endpoint, sample_rate, channels, spec, map)) return Error::invalid_argument;
+Result<InputStream*> open_record_stream(Server* s, const char* stream_name, const std::string& source_name,
+                                        const pa_sample_spec& spec, const pa_channel_map& map, Capture capture) {
     auto* in = new InputStream();
     in->server = s;
     in->capture = std::move(capture);
@@ -399,7 +398,7 @@ Result<InputStream*> open_input(std::string_view uid, std::uint32_t sample_rate,
     in->mask = speaker_mask(map);
     in->format = {in->rate, in->channels, in->mask};
     Lock lock(s);
-    in->stream = pa_stream_new(s->context, "Alchemy input", &spec, &map);
+    in->stream = pa_stream_new(s->context, stream_name, &spec, &map);
     if (!in->stream) {
         delete in;
         return Error::no_memory;
@@ -410,12 +409,121 @@ Result<InputStream*> open_input(std::string_view uid, std::uint32_t sample_rate,
     attr.maxlength = static_cast<std::uint32_t>(-1);
     attr.fragsize = spec.rate * chunk_ms / 1000 * static_cast<std::uint32_t>(sizeof(float) * spec.channels);
     const auto flags = static_cast<pa_stream_flags_t>(PA_STREAM_START_CORKED | PA_STREAM_ADJUST_LATENCY);
-    if (pa_stream_connect_record(in->stream, endpoint->uid.c_str(), &attr, flags) < 0 || !in->wait_ready()) {
+    if (pa_stream_connect_record(in->stream, source_name.c_str(), &attr, flags) < 0 || !in->wait_ready()) {
         in->release();
         delete in;
         return Error::io;
     }
     return in;
+}
+
+// Resolves a PulseAudio sink monitor source for loopback capture: prefers the sink of an active
+// sink input owned by `target_pid` when `include` is true, else the server's default sink, else
+// the first sink that exposes a monitor source. Empty when no monitor source exists.
+std::string resolve_monitor_source(Server* s, std::uint32_t target_pid, bool include) {
+    struct SinkInfo {
+        std::uint32_t index{PA_INVALID_INDEX};
+        std::string name;
+        std::uint32_t monitor_source{PA_INVALID_INDEX};
+        std::string monitor_source_name;
+    };
+    struct Query {
+        Server* server{};
+        std::string default_sink;
+        std::vector<SinkInfo> sinks;
+        std::uint32_t target_pid{};
+        std::uint32_t matched_sink{PA_INVALID_INDEX};
+    } query{s, {}, {}, target_pid, PA_INVALID_INDEX};
+
+    Lock lock(s);
+    const bool got_server = s->wait(pa_context_get_server_info(s->context, [](pa_context*, const pa_server_info* info, void* data) {
+        auto* q = static_cast<Query*>(data);
+        if (info && info->default_sink_name) q->default_sink = info->default_sink_name;
+        pa_threaded_mainloop_signal(q->server->loop, 0);
+    }, &query));
+    const bool got_sinks = s->wait(pa_context_get_sink_info_list(s->context, [](pa_context*, const pa_sink_info* info, int eol, void* data) {
+        auto* q = static_cast<Query*>(data);
+        if (eol) { pa_threaded_mainloop_signal(q->server->loop, 0); return; }
+        if (!info) return;
+        q->sinks.push_back({info->index, info->name ? info->name : "", info->monitor_source,
+                            info->monitor_source_name ? info->monitor_source_name : ""});
+    }, &query));
+    if (!got_server || !got_sinks || query.sinks.empty()) return {};
+
+    if (include && target_pid != 0) {
+        static_cast<void>(s->wait(pa_context_get_sink_input_info_list(s->context, [](pa_context*, const pa_sink_input_info* info, int eol, void* data) {
+            auto* q = static_cast<Query*>(data);
+            if (eol) { pa_threaded_mainloop_signal(q->server->loop, 0); return; }
+            if (!info || !info->proplist || q->matched_sink != PA_INVALID_INDEX) return;
+            const char* pid_text = pa_proplist_gets(info->proplist, PA_PROP_APPLICATION_PROCESS_ID);
+            if (!pid_text || !*pid_text) return;
+            char* end = nullptr;
+            const unsigned long parsed = std::strtoul(pid_text, &end, 10);
+            if (end && *end == '\0' && parsed == q->target_pid && info->sink != PA_INVALID_INDEX) q->matched_sink = info->sink;
+        }, &query)));
+    }
+
+    const auto monitor_of = [](const SinkInfo& sink) -> std::string {
+        if (!sink.monitor_source_name.empty()) return sink.monitor_source_name;
+        if (sink.monitor_source != PA_INVALID_INDEX && !sink.name.empty()) return sink.name + ".monitor";
+        return {};
+    };
+    if (query.matched_sink != PA_INVALID_INDEX) {
+        for (const auto& sink : query.sinks)
+            if (sink.index == query.matched_sink)
+                if (auto name = monitor_of(sink); !name.empty()) return name;
+    }
+    if (!query.default_sink.empty()) {
+        for (const auto& sink : query.sinks)
+            if (sink.name == query.default_sink)
+                if (auto name = monitor_of(sink); !name.empty()) return name;
+    }
+    for (const auto& sink : query.sinks)
+        if (auto name = monitor_of(sink); !name.empty()) return name;
+    return {};
+}
+
+} // namespace
+
+// Loopback capture over a PulseAudio/PipeWire output sink's monitor source. PulseAudio monitor sources
+// tap the full output mix of the resolved sink (preferring the sink carrying an active stream of the
+// target process when `target.include` is true, falling back to the server's default sink); per-PID
+// include/exclude isolation of arbitrary process trees is not exposed by PulseAudio monitor sources.
+Result<InputStream*> open_loopback(const LoopbackTarget& target, std::uint32_t sample_rate, std::uint32_t channels, Capture capture) {
+    if (!capture) return Error::invalid_argument;
+    auto* s = Server::get();
+    if (!s) return Error::unsupported;
+    const auto self_pid = static_cast<std::uint32_t>(getpid());
+    const std::uint32_t target_pid = target.process_id ? target.process_id : self_pid;
+    if (target.process_id && target.process_id != self_pid) {
+        if (target.process_id > static_cast<std::uint32_t>(std::numeric_limits<pid_t>::max())) return Error::not_found;
+        if (kill(static_cast<pid_t>(target.process_id), 0) < 0)
+            return errno == EPERM ? Error::access_denied : Error::not_found;
+    }
+    if (channels > PA_CHANNELS_MAX) return Error::invalid_argument;
+    pa_sample_spec spec{};
+    spec.format = PA_SAMPLE_FLOAT32NE;
+    spec.rate = sample_rate ? sample_rate : 48000;
+    spec.channels = static_cast<std::uint8_t>(channels ? channels : 2);
+    pa_channel_map map{};
+    if (!pa_sample_spec_valid(&spec) || !pa_channel_map_init_auto(&map, spec.channels, PA_CHANNEL_MAP_DEFAULT))
+        return Error::invalid_argument;
+    const auto monitor = resolve_monitor_source(s, target_pid, target.include);
+    if (monitor.empty()) return Error::unsupported;
+    return open_record_stream(s, "Alchemy loopback", monitor, spec, map, std::move(capture));
+}
+
+Result<InputStream*> open_input(std::string_view uid, std::uint32_t sample_rate, std::uint32_t channels, Capture capture) {
+    auto* s = Server::get();
+    if (!s) return Error::unsupported;
+    if (!capture) return Error::invalid_argument;
+    const auto endpoint = find(s, uid, true);
+    if (!endpoint) return Error::not_found;
+    if (channels > PA_CHANNELS_MAX) return Error::invalid_argument;
+    pa_sample_spec spec{};
+    pa_channel_map map{};
+    if (!spec_for(*endpoint, sample_rate, channels, spec, map)) return Error::invalid_argument;
+    return open_record_stream(s, "Alchemy input", endpoint->uid, spec, map, std::move(capture));
 }
 
 InputFormat input_format(const InputStream* stream) noexcept { return stream ? stream->format : InputFormat{}; }

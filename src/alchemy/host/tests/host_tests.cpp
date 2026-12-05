@@ -607,6 +607,93 @@ void http_area() {
     require(!cancelled.send({}) && cancelled.failure().kind == http::Failure::Kind::cancelled, "a cancelled request fails as cancelled");
     auto invalid = http::Request::open(*session, {false, "", 80, "GET", "/"}, {}, 5000, {});
     require(!invalid.send({}) && invalid.failure().kind != http::Failure::Kind::none, "a request without a host fails");
+#if defined(ALCHEMY_HOST_LINUX)
+    // End-to-end PAC auto-proxy against a loopback HTTP server (no external network).
+    {
+        namespace net = host::net;
+        const std::string pac_script =
+            "var fallback = \"PROXY default-proxy.test:8888\";\n"
+            "function FindProxyForURL(url, host) {\n"
+            "    if (isPlainHostName(host)) return \"DIRECT\";\n"
+            "    if (dnsDomainIs(host, \".internal.test\")) return \"PROXY internal-proxy.test:8080; DIRECT\";\n"
+            "    if (shExpMatch(url, \"https://special.example.test/*\")) return \"PROXY p1.test:3128; PROXY p2.test:3129\";\n"
+            "    if (isInNet(host, \"10.0.0.0\", \"255.0.0.0\")) return \"DIRECT\";\n"
+            "    if (host.toLowerCase().indexOf(\"corp\") >= 0) return \"PROXY corp.test:8000\";\n"
+            "    return fallback;\n"
+            "}\n";
+        const std::string response =
+            "HTTP/1.1 200 OK\r\n"
+            "Content-Type: application/x-ns-proxy-autoconfig\r\n"
+            "Content-Length: " + std::to_string(pac_script.size()) + "\r\n"
+            "Connection: close\r\n\r\n" + pac_script;
+
+        auto listener_handle = net::open_socket(net::Family::ipv4, net::SocketType::stream);
+        require(static_cast<bool>(listener_handle), "PAC test listener socket");
+        struct CloseSocket {
+            host::Handle h;
+            ~CloseSocket() { if (h) net::close_socket(h); }
+        } listener{*listener_handle};
+        require(net::bind(listener.h, net::Address::ipv4({127, 0, 0, 1})) && net::listen(listener.h, 8), "bind and listen PAC server");
+        const auto bound = net::local_address(listener.h);
+        require(bound && bound->port != 0, "PAC server port");
+
+        std::atomic<bool> stop{false};
+        std::thread server([&, listen_h = listener.h] {
+            std::array<std::byte, 1024> req_buf{};
+            while (!stop.load(std::memory_order_acquire)) {
+                const auto ready = net::ready(listen_h, net::ready_readable, 20'000'000ULL);
+                if (!ready || !(*ready & net::ready_readable)) continue;
+                const auto accepted = net::accept(listen_h);
+                if (!accepted) continue;
+                CloseSocket client{accepted->socket};
+                std::string received;
+                for (int tries = 0; tries < 50 && received.find("\r\n\r\n") == std::string::npos; ++tries) {
+                    const auto r = net::ready(client.h, net::ready_readable, 10'000'000ULL);
+                    if (!r || !(*r & (net::ready_readable | net::ready_hang_up))) continue;
+                    const auto got = net::receive(client.h, req_buf);
+                    if (!got || *got == 0) break;
+                    received.append(reinterpret_cast<const char*>(req_buf.data()), *got);
+                }
+                std::size_t sent = 0;
+                while (sent < response.size()) {
+                    const auto w = net::ready(client.h, net::ready_writable, 500'000'000ULL);
+                    if (!w || !(*w & net::ready_writable)) break;
+                    const auto chunk = net::send(client.h, std::as_bytes(std::span(response.data() + sent, response.size() - sent)));
+                    if (!chunk) {
+                        if (chunk.error() == host::Error::would_block) continue;
+                        break;
+                    }
+                    if (*chunk == 0) break;
+                    sent += *chunk;
+                }
+                static_cast<void>(net::shutdown(client.h, net::Shutdown::send));
+            }
+        });
+        struct JoinGuard {
+            std::atomic<bool>& flag;
+            std::thread& thread;
+            ~JoinGuard() { flag.store(true, std::memory_order_release); if (thread.joinable()) thread.join(); }
+        } guard{stop, server};
+
+        const std::string pac_url = "http://127.0.0.1:" + std::to_string(bound->port) + "/proxy.pac";
+        const auto direct_plain = http::auto_proxy(pac_url, "http://intranet/home", 5000);
+        require(direct_plain && direct_plain->empty(), "PAC isPlainHostName -> DIRECT");
+        const auto internal = http::auto_proxy(pac_url, "http://app.internal.test/api", 5000);
+        require(internal && *internal == "internal-proxy.test:8080", "PAC dnsDomainIs -> PROXY");
+        const auto special = http::auto_proxy(pac_url, "https://special.example.test/page", 5000);
+        require(special && *special == "p1.test:3128;p2.test:3129", "PAC shExpMatch -> proxy list");
+        const auto subnet = http::auto_proxy(pac_url, "http://10.1.2.3/data", 5000);
+        require(subnet && subnet->empty(), "PAC isInNet -> DIRECT");
+        const auto corp = http::auto_proxy(pac_url, "http://MYCORP.example.test/", 5000);
+        require(corp && *corp == "corp.test:8000", "PAC toLowerCase + indexOf -> PROXY");
+        const auto outside = http::auto_proxy(pac_url, "http://outside.example.test/", 5000);
+        require(outside && *outside == "default-proxy.test:8888", "PAC default fallback -> PROXY");
+        require(!http::auto_proxy("http://127.0.0.1:1/missing.pac", "http://outside.example.test/", 2000),
+            "PAC unreachable URL fails cleanly");
+        require(http::auto_proxy(pac_url, "", 2000).error() == host::Error::invalid_argument,
+            "PAC empty target URL is invalid_argument");
+    }
+#endif
 }
 
 void crypto_area() {
@@ -810,16 +897,45 @@ void dns_sd_area() {
         require(answered && !found.empty() && host::net::is_loopback(found[0]), "localhost resolves to loopback");
     }
     lookup.cancel();
-    if (dns_sd::available() != dns_sd::Failure::none) return;   // Windows before 1809
+    const auto avail = dns_sd::available();
+    if (avail != dns_sd::Failure::none) {
+        // Without a running DNS-SD responder (Windows before 1809, or Linux without avahi-daemon),
+        // every discovery call fails immediately with Failure::not_running and never hangs.
+        require(avail == dns_sd::Failure::not_running, "unavailable DNS-SD reports not_running");
+        auto b = dns_sd::browse("_alchemytest._tcp.local", 0, [](dns_sd::Failure, const std::vector<dns_sd::Pointer>&) {}, failure);
+        require(!b && failure == dns_sd::Failure::not_running, "browse without responder reports not_running");
+        auto d = dns_sd::browse_domains([] {}, failure);
+        require(!d && failure == dns_sd::Failure::not_running, "browse_domains without responder reports not_running");
+        auto r = dns_sd::resolve("test._alchemytest._tcp.local", 0, [](dns_sd::Failure, const dns_sd::Instance*) {}, failure);
+        require(!r && failure == dns_sd::Failure::not_running, "resolve without responder reports not_running");
+        dns_sd::Registration reg{"test._alchemytest._tcp.local", "localhost.local", 12345, 0, {{"k", "v"}}};
+        auto g = dns_sd::register_service(reg, [](dns_sd::Failure, std::string_view) {}, failure);
+        require(!g && failure == dns_sd::Failure::not_running, "register_service without responder reports not_running");
+        return;
+    }
     auto domains = dns_sd::browse_domains([&] {
         std::lock_guard lock(mutex);
         domain = true;
         changed.notify_all();
     }, failure);
     require(domains && failure == dns_sd::Failure::none, "browse domains");
-    std::unique_lock lock(mutex);
-    changed.wait_for(lock, std::chrono::seconds(10), [&] { return domain; });
-    require(domain, "the local. domain is reported");
+    {
+        std::unique_lock lock(mutex);
+        changed.wait_for(lock, std::chrono::seconds(10), [&] { return domain; });
+        require(domain, "the local. domain is reported");
+    }
+    domains.cancel();
+    auto b = dns_sd::browse("_alchemytest._tcp.local", 0, [](dns_sd::Failure, const std::vector<dns_sd::Pointer>&) {}, failure);
+    require(b && failure == dns_sd::Failure::none, "browse starts");
+    b.cancel();
+    auto r = dns_sd::resolve("nonexistent._alchemytest._tcp.local", 0, [](dns_sd::Failure, const dns_sd::Instance*) {}, failure);
+    require(r && failure == dns_sd::Failure::none, "resolve starts");
+    r.cancel();
+    dns_sd::Registration reg{"alchemy-test-" + std::to_string(host::process::current_pid()) + "._alchemytest._tcp.local",
+                             "localhost.local", 12345, 0, {{"v", "1"}, {"flag", std::nullopt}}};
+    auto g = dns_sd::register_service(reg, [](dns_sd::Failure, std::string_view) {}, failure);
+    require(g && failure == dns_sd::Failure::none, "register_service starts");
+    g.cancel();
 }
 
 void locale_area() {
