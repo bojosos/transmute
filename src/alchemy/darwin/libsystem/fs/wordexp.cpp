@@ -97,6 +97,7 @@ private:
             return i + 1;
         }
         if (c == '`') {
+            if (flags_ & wrde_nocmd) throw Failure{wrde_cmdsub};
             std::string command;
             for (++i; i < s.size() && s[i] != '`'; ++i) {
                 if (s[i] == '\\' && i + 1 < s.size() && std::string_view("$`\\").find(s[i + 1]) != std::string_view::npos) ++i;
@@ -121,6 +122,7 @@ private:
                 append(word, std::to_string(arithmetic(expression)), quoted);
                 return end + 2;
             }
+            if (flags_ & wrde_nocmd) throw Failure{wrde_cmdsub};
             const auto end = closing(s, i + 2, 1);
             append(word, substitute(std::string(s.substr(i + 2, end - (i + 2)))), quoted);
             return end + 1;

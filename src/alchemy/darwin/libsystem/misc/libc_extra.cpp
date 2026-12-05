@@ -716,8 +716,15 @@ void install_time_and_ctype(const std::shared_ptr<State>& state) {
         return 1;
     }, 0);
     // Setting the clock needs root: EPERM, as for an unprivileged process on Darwin.
-    for (const auto name : {"_settimeofday", "_clock_settime", "_adjtime"})
+    for (const auto name : {"_settimeofday", "_adjtime"})
         install(state, name, [](auto&, auto&) -> std::uint64_t { throw LibcError{1}; });
+    install(state, "_clock_settime", [](auto& s, auto& m) -> std::uint64_t {
+        if (static_cast<std::uint32_t>(s.x[0]) != 0 || !s.x[1]) throw LibcError{einval};   // only CLOCK_REALTIME is settable
+        const auto sec = std::bit_cast<std::int64_t>(m.read64(s.x[1]));
+        const auto nsec = std::bit_cast<std::int64_t>(m.read64(s.x[1] + 8));
+        if (sec < 0 || nsec < 0 || nsec >= 1'000'000'000) throw LibcError{einval};
+        throw LibcError{1};   // EPERM
+    });
     // <ctype.h> BSD extensions in the C locale.
     install(state, "_digittoint", [](auto& s, auto&) -> std::uint64_t {
         const auto c = static_cast<std::uint32_t>(s.x[0]);
@@ -873,7 +880,7 @@ void install_io_and_paths(const std::shared_ptr<State>& state) {
     };
     for (const bool directory : {false, true})
         install(state, directory ? "_dirname_r" : "_basename_r", [split, directory](auto& s, auto& m) -> std::uint64_t {
-            const auto result = split(s.x[0] ? text(m, s.x[0], 1024) : std::string(), directory);
+            const auto result = split(s.x[0] ? text(m, s.x[0]) : std::string(), directory);
             if (result.size() >= 1024) throw LibcError{63};   // ENAMETOOLONG
             if (!s.x[1]) throw LibcError{einval};
             put(m, s.x[1], result);

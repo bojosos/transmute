@@ -353,17 +353,30 @@ std::function<bool(std::uint64_t)> install_darwin_locale(ProcessContext& context
         if (!wide && !localized) continue;
         for (const auto long_long : {false, true}) install(context, std::string(wide ? "_wcs" : "_str") + (unsigned_value ? (long_long ? "toull" : "toul") : (long_long ? "toll" : "tol")) + (localized ? "_l" : ""), [state, unsigned_value, wide, localized](auto& s, auto& m) {
             if (localized) state->check_locale(s.x[3]);
-            if (s.x[2] != 0 && (s.x[2] < 2 || s.x[2] > 36)) throw LocaleError{einval};
+            const auto base = static_cast<std::int32_t>(s.x[2]);
+            if (base != 0 && (base < 2 || base > 36)) {
+                if (s.x[1]) m.write64(s.x[1], s.x[0]);
+                state->context.set_errno(einval);
+                return std::uint64_t{0};
+            }
             std::string input;
             if (wide) { for (const auto value : wide_string(m, s.x[0])) { if (value > 127) throw LocaleError{eilseq}; input += static_cast<char>(value); } }
             else input = string(m, s.x[0]);
             char* end = nullptr;
             errno = 0;
-            const auto value = unsigned_value ? std::strtoull(input.c_str(), &end, static_cast<int>(s.x[2])) : static_cast<unsigned long long>(std::strtoll(input.c_str(), &end, static_cast<int>(s.x[2])));
-            if (s.x[1]) m.write64(s.x[1], checked(s.x[0], static_cast<std::uint64_t>(end - input.c_str()) * (wide ? 4 : 1)));
+            const auto value = unsigned_value ? std::strtoull(input.c_str(), &end, base) : static_cast<unsigned long long>(std::strtoll(input.c_str(), &end, base));
+            auto consumed = static_cast<std::size_t>(end - input.c_str());
+            if (consumed == 0 && (base == 0 || base == 16)) {
+                std::size_t at = 0;
+                while (at < input.size() && (input[at] == ' ' || (input[at] >= '\t' && input[at] <= '\r'))) ++at;
+                if (at < input.size() && (input[at] == '+' || input[at] == '-')) ++at;
+                if (at + 1 < input.size() && input[at] == '0' && (input[at + 1] == 'x' || input[at + 1] == 'X'))
+                    consumed = at + 1;
+            }
+            if (s.x[1]) m.write64(s.x[1], checked(s.x[0], static_cast<std::uint64_t>(consumed) * (wide ? 4 : 1)));
             if (errno == ERANGE) state->context.set_errno(erange);
             return static_cast<std::uint64_t>(value);
-        });
+        }, 0);
     }
     // Catalog lookup failure is a valid API result. No Apple message catalogs are supplied.
     install(context, "_catopen", [](auto&, auto&) -> std::uint64_t { throw LocaleError{enoent}; });

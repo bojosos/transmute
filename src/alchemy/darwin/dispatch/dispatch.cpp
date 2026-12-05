@@ -346,7 +346,7 @@ struct Dispatch : std::enable_shared_from_this<Dispatch> {
         {
             std::lock_guard lock(metadata);
             const auto found = queues.find(address);
-            if (found == queues.end() || found->second->released) throw std::runtime_error("dispatch_queue_set_specific of an invalid queue");
+            if (found == queues.end()) throw std::runtime_error("dispatch_queue_set_specific of an invalid queue");
             auto& table = found->second->specifics;
             if (const auto old = table.find(key); old != table.end()) { previous = old->second; table.erase(old); }
             if (context) table.emplace(key, std::pair{context, destructor});
@@ -358,16 +358,19 @@ struct Dispatch : std::enable_shared_from_this<Dispatch> {
         if (!key || !address) return 0;
         std::lock_guard lock(metadata);
         const auto found = queues.find(address);
-        if (found == queues.end() || found->second->released) return 0;
+        if (found == queues.end()) return 0;
         const auto value = found->second->specifics.find(key);
         return value == found->second->specifics.end() ? 0 : value->second.first;
     }
     void run_destructors() {
-        std::vector<std::pair<std::uint64_t, std::uint64_t>> pending;
-        std::vector<std::uint64_t> targets;
-        { std::lock_guard lock(metadata); pending.swap(pending_destructors); targets.swap(pending_target_releases); }
-        for (const auto& [context, destructor] : pending) static_cast<void>(call_address(destructor, {context}));
-        for (const auto target : targets) reference(target, false);
+        for (;;) {
+            std::vector<std::pair<std::uint64_t, std::uint64_t>> pending;
+            std::vector<std::uint64_t> targets;
+            { std::lock_guard lock(metadata); pending.swap(pending_destructors); targets.swap(pending_target_releases); }
+            if (pending.empty() && targets.empty()) return;
+            for (const auto& [context, destructor] : pending) static_cast<void>(call_address(destructor, {context}));
+            for (const auto target : targets) reference(target, false);
+        }
     }
 
     std::shared_ptr<Semaphore> lookup(std::uint64_t address) {
@@ -398,6 +401,7 @@ struct Dispatch : std::enable_shared_from_this<Dispatch> {
                 if (retain) {
                     if (value.references == UINT64_MAX) throw std::runtime_error("dispatch reference count overflow");
                     ++value.references;
+                    value.released = false;
                 } else {
                     if (value.references == 0) throw std::runtime_error("over-released Alchemy dispatch queue");
                     if (--value.references == 0) {
@@ -641,7 +645,7 @@ struct Dispatch : std::enable_shared_from_this<Dispatch> {
     std::shared_ptr<Queue> queue(std::uint64_t address) {
         std::lock_guard lock(metadata);
         const auto found = queues.find(address);
-        if (found == queues.end() || found->second->released) throw std::runtime_error("invalid Alchemy dispatch queue handle");
+        if (found == queues.end()) throw std::runtime_error("invalid Alchemy dispatch queue handle");
         return found->second;
     }
     bool is_queue(std::uint64_t address) {
@@ -729,7 +733,7 @@ struct Dispatch : std::enable_shared_from_this<Dispatch> {
             // The queue drains as work items of its target (dispatch_set_target_queue).
             for (unsigned index = 0; index < count; ++index) {
                 Work work;
-                work.action = [self = shared_from_this(), address] { self->drain(address); };
+                work.action = [self = shared_from_this(), address] { self->drain(address); self->run_destructors(); };
                 async(target, std::move(work));
             }
             return;

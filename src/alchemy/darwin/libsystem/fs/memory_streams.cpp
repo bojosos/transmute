@@ -120,8 +120,9 @@ public:
     }
     std::uint64_t seek(transmute::GuestMemory& memory, std::int64_t offset, int whence) override {
         const auto base = static_cast<std::int64_t>(whence == 0 ? 0 : whence == 1 ? position_ : length_);
+        if (offset > 0 && base > INT64_MAX - offset) throw ServiceError{84};   // EOVERFLOW
+        if (offset < -base) throw ServiceError{einval};
         const auto target = base + offset;
-        if (target < 0) throw ServiceError{einval};
         position_ = static_cast<std::uint64_t>(target);
         publish(memory);
         return position_;

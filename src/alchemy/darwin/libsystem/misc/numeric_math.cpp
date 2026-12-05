@@ -75,6 +75,143 @@ template<class R> R rounded(R input, unsigned mode) {
 template<class R> std::int32_t gamma_sign(R x) {
     return x < R{} && std::floor(x) != x && static_cast<std::int64_t>(std::floor(x)) % 2 != 0 ? -1 : 1;
 }
+template<class R> bool is_snan(R value) noexcept {
+    using U = std::conditional_t<sizeof(R) == 4, std::uint32_t, std::uint64_t>;
+    constexpr U kExpMask = sizeof(R) == 4 ? static_cast<U>(0x7f800000u) : static_cast<U>(0x7ff0000000000000ull);
+    constexpr U kSignBit = sizeof(R) == 4 ? static_cast<U>(0x80000000u) : static_cast<U>(0x8000000000000000ull);
+    constexpr U kQuietBit = sizeof(R) == 4 ? static_cast<U>(0x00400000u) : static_cast<U>(0x0008000000000000ull);
+    const U bits = std::bit_cast<U>(value) & ~kSignBit;
+    return bits > kExpMask && (bits & kQuietBit) == 0;
+}
+template<class R> R quiet_snan(R value) noexcept {
+    using U = std::conditional_t<sizeof(R) == 4, std::uint32_t, std::uint64_t>;
+    constexpr U kQuietBit = sizeof(R) == 4 ? static_cast<U>(0x00400000u) : static_cast<U>(0x0008000000000000ull);
+    std::feraiseexcept(FE_INVALID);
+    return std::bit_cast<R>(std::bit_cast<U>(value) | kQuietBit);
+}
+template<class R> R ieee_pow(R x, R y) {
+    // IEEE-754 / C99 exact identities: avoids glibc 2.39 powf(FLT_MAX, 1.0f)
+    // raising spurious FE_INEXACT | FE_OVERFLOW under FE_UPWARD.
+    if (y == R{0}) return is_snan(x) ? quiet_snan(x) : R{1};
+    if (y == R{1}) return is_snan(x) ? quiet_snan(x) : x;
+    if (x == R{1}) return is_snan(y) ? quiet_snan(y) : R{1};
+    return std::pow(x, y);
+}
+template<class R> R ieee_asinh(R x) {
+    // On platforms where long double has >=64-bit significand (x86-64 / aarch64 Linux),
+    // compute binary64 asinh via long double to avoid glibc 2.39's >1.5 ULP error near
+    // 0x1.fbdd0eedf8143p-3 while keeping exact rounding and FP exception flags.
+    if constexpr (sizeof(R) == 8 && std::numeric_limits<long double>::digits >= 64) {
+        if (x == R{0} || std::isinf(x)) return x;
+        if (std::isnan(x)) return is_snan(x) ? quiet_snan(x) : x;
+        if (std::fabs(x) < 0x1p-28) return std::fma(-x, 0x1p-60, x);
+        const int saved_round = std::fegetround();
+        std::fesetround(FE_TONEAREST);
+        const volatile long double vld = std::asinh(static_cast<long double>(x));
+        std::feclearexcept(FE_ALL_EXCEPT);
+        std::fesetround(saved_round);
+        const long double ld = vld;
+        const volatile double result_value = static_cast<double>(ld);
+        std::feraiseexcept(FE_INEXACT);
+        return result_value;
+    } else {
+        return std::asinh(x);
+    }
+}
+template<class R> R ieee_log(R x) {
+    if (x == R{1}) return R{0};
+    return std::log(x);
+}
+template<class R> R ieee_log10(R x) {
+    if (x == R{1}) return R{0};
+    return std::log10(x);
+}
+template<class R> R ieee_log2(R x) {
+    if (x == R{1}) return R{0};
+    return std::log2(x);
+}
+template<class R> R ieee_fmod(R x, R y) {
+    if (std::isnan(x)) return is_snan(x) ? quiet_snan(x) : x;
+    if (std::isnan(y)) return is_snan(y) ? quiet_snan(y) : y;
+    if (std::isinf(x) || y == R{0}) { std::feraiseexcept(FE_INVALID); return std::numeric_limits<R>::quiet_NaN(); }
+    const R r = std::fmod(x, y);
+    return r == R{0} ? std::copysign(R{0}, x) : r;
+}
+template<class R> R ieee_logb(R x) {
+    if (x == R{0}) { std::feraiseexcept(FE_DIVBYZERO); return -std::numeric_limits<R>::infinity(); }
+    if (std::isinf(x)) return std::numeric_limits<R>::infinity();
+    if (std::isnan(x)) return is_snan(x) ? quiet_snan(x) : x;
+    return std::logb(x);
+}
+template<class R> std::int32_t ieee_ilogb(R x) {
+    if (x == R{0} || std::isnan(x)) { std::feraiseexcept(FE_INVALID); return INT32_MIN; }
+    if (std::isinf(x)) { std::feraiseexcept(FE_INVALID); return INT32_MAX; }
+    return std::ilogb(x);
+}
+template<class R> R ieee_hypot(R x, R y) {
+    if (std::isinf(x) || std::isinf(y)) {
+        if (is_snan(x) || is_snan(y)) std::feraiseexcept(FE_INVALID);
+        return std::numeric_limits<R>::infinity();
+    }
+    if (std::isnan(x)) return is_snan(x) ? quiet_snan(x) : x;
+    if (std::isnan(y)) return is_snan(y) ? quiet_snan(y) : y;
+    return std::hypot(x, y);
+}
+template<class R> R ieee_remainder(R x, R y) {
+    if (std::isnan(x)) return is_snan(x) ? quiet_snan(x) : x;
+    if (std::isnan(y)) return is_snan(y) ? quiet_snan(y) : y;
+    if (std::isinf(x) || y == R{0}) { std::feraiseexcept(FE_INVALID); return std::numeric_limits<R>::quiet_NaN(); }
+    return std::remainder(x, y);
+}
+template<class R> R ieee_fma(R x, R y, R z) {
+    if ((std::isinf(x) && y == R{0}) || (x == R{0} && std::isinf(y))) {
+        std::feraiseexcept(FE_INVALID);
+        return std::numeric_limits<R>::quiet_NaN();
+    }
+    return std::fma(x, y, z);
+}
+template<class R> R ieee_scalbn(R x, std::int64_t n) {
+    if (!std::isfinite(x) || x == R{0} || n == 0) return is_snan(x) ? quiet_snan(x) : x;
+    if constexpr (sizeof(R) == 4) {
+        if (n > 127) {
+            x *= 0x1p127f;
+            n -= 127;
+            if (n > 127) {
+                x *= 0x1p127f;
+                n -= 127;
+                if (n > 127) n = 127;
+            }
+        } else if (n < -126) {
+            x *= 0x1p-102f;
+            n += 102;
+            if (n < -126) {
+                x *= 0x1p-102f;
+                n += 102;
+                if (n < -126) n = -126;
+            }
+        }
+        return x * std::bit_cast<float>(static_cast<std::uint32_t>(n + 127) << 23);
+    } else {
+        if (n > 1023) {
+            x *= 0x1p1023;
+            n -= 1023;
+            if (n > 1023) {
+                x *= 0x1p1023;
+                n -= 1023;
+                if (n > 1023) n = 1023;
+            }
+        } else if (n < -1022) {
+            x *= 0x1p-969;
+            n += 969;
+            if (n < -1022) {
+                x *= 0x1p-969;
+                n += 969;
+                if (n < -1022) n = -1022;
+            }
+        }
+        return x * std::bit_cast<double>(static_cast<std::uint64_t>(n + 1023) << 52);
+    }
+}
 // signgam: the int lgamma, lgammaf and lgammal store Γ's sign in (math.h).
 template<class R> void install_precision(ProcessContext& context, std::string suffix, std::uint64_t signgam) {
     const auto install = [&](std::string name, transmute::GuestCallHandler handler) {
@@ -85,7 +222,7 @@ template<class R> void install_precision(ProcessContext& context, std::string su
                 { FloatingEnvironment environment(s.fpcr); handler(s, m); status = environment.status(); error = errno; }
                 if (error == EDOM) status |= 1;
                 if (error == ERANGE) {
-                    const bool pole = ((operation == "log" || operation == "log2" || operation == "log10") && first == R{}) ||
+                    const bool pole = ((operation == "log" || operation == "log2" || operation == "log10" || operation == "logb") && first == R{}) ||
                         (operation == "log1p" && first == R{-1}) || (operation == "atanh" && std::abs(first) == R{1}) ||
                         (operation == "pow" && first == R{} && second < R{});
                     if (pole) status |= 2;
@@ -97,10 +234,10 @@ template<class R> void install_precision(ProcessContext& context, std::string su
     };
     const std::pair<const char*, R(*)(R)> unary[]{
         {"sqrt",std::sqrt},{"sin",std::sin},{"cos",std::cos},{"tan",std::tan},{"asin",std::asin},{"acos",std::acos},
-        {"atan",std::atan},{"exp",std::exp},{"log",std::log},{"log10",std::log10},{"floor",std::floor},{"ceil",std::ceil},
-        {"fabs",std::fabs},{"exp2",std::exp2},{"acosh",std::acosh},{"asinh",std::asinh},{"atanh",std::atanh},{"cbrt",std::cbrt},
-        {"cosh",std::cosh},{"erf",std::erf},{"erfc",std::erfc},{"expm1",std::expm1},{"log1p",std::log1p},{"log2",std::log2},
-        {"sinh",std::sinh},{"tanh",std::tanh},{"trunc",std::trunc},{"logb",std::logb},{"round",std::round},
+        {"atan",std::atan},{"exp",std::exp},{"log",ieee_log<R>},{"log10",ieee_log10<R>},{"floor",std::floor},{"ceil",std::ceil},
+        {"fabs",std::fabs},{"exp2",std::exp2},{"acosh",std::acosh},{"asinh",ieee_asinh<R>},{"atanh",std::atanh},{"cbrt",std::cbrt},
+        {"cosh",std::cosh},{"erf",std::erf},{"erfc",std::erfc},{"expm1",std::expm1},{"log1p",std::log1p},{"log2",ieee_log2<R>},
+        {"sinh",std::sinh},{"tanh",std::tanh},{"trunc",std::trunc},{"logb",ieee_logb<R>},{"round",std::round},
         {"__exp10",[](R value) { return std::pow(R{10}, value); }}}; // ___exp10 and ___exp10f
     for (const auto& [name, function] : unary) install(name, [function](auto& s, auto&) { result(s, function(argument<R>(s, 0))); });
     install("lgamma", [signgam](auto& s, auto& m) {
@@ -109,11 +246,11 @@ template<class R> void install_precision(ProcessContext& context, std::string su
         result(s, std::lgamma(x));
     });
     const std::pair<const char*, R(*)(R,R)> binary[]{
-        {"pow",std::pow},{"atan2",std::atan2},{"fmod",std::fmod},{"hypot",std::hypot},{"copysign",std::copysign},{"nextafter",std::nextafter}};
+        {"pow",ieee_pow<R>},{"atan2",std::atan2},{"fmod",ieee_fmod<R>},{"hypot",ieee_hypot<R>},{"copysign",std::copysign},{"nextafter",std::nextafter}};
     for (const auto& [name, function] : binary) install(name, [function](auto& s, auto&) { result(s, function(argument<R>(s, 0), argument<R>(s, 1))); });
     install("frexp", [](auto& s, auto& m) { int exponent{}; const auto value = std::frexp(argument<R>(s, 0), &exponent); m.write32(s.x[0], static_cast<std::uint32_t>(exponent)); result(s, value); });
-    install("ldexp", [](auto& s, auto&) { result(s, std::ldexp(argument<R>(s, 0), static_cast<std::int32_t>(s.x[0]))); });
-    install("scalbn", [](auto& s, auto&) { result(s, std::scalbn(argument<R>(s, 0), static_cast<std::int32_t>(s.x[0]))); });
+    install("ldexp", [](auto& s, auto&) { result(s, ieee_scalbn<R>(argument<R>(s, 0), static_cast<std::int32_t>(s.x[0]))); });
+    install("scalbn", [](auto& s, auto&) { result(s, ieee_scalbn<R>(argument<R>(s, 0), static_cast<std::int32_t>(s.x[0]))); });
     install("modf", [](auto& s, auto& m) {
         R whole{}; const auto value = std::modf(argument<R>(s, 0), &whole);
         if constexpr (sizeof(R) == 4) m.write32(s.x[0], std::bit_cast<std::uint32_t>(whole)); else m.write64(s.x[0], std::bit_cast<std::uint64_t>(whole));
@@ -146,8 +283,8 @@ template<class R> void install_precision(ProcessContext& context, std::string su
 struct Wide { std::uint64_t low{}, high{}; };
 bool greater_equal(Wide left, Wide right) { return left.high > right.high || (left.high == right.high && left.low >= right.low); }
 Wide subtract(Wide left, Wide right) { return {left.low - right.low, left.high - right.high - (left.low < right.low ? 1ULL : 0ULL)}; }
-std::uint32_t exception_status(std::uint32_t flags) { return (flags & 31U) | ((flags & 32U) ? 128U : 0U); }
-std::uint32_t exception_flags(std::uint32_t status) { return (status & 31U) | ((status & 128U) ? 32U : 0U); }
+std::uint32_t exception_status(std::uint32_t flags) { return (flags & 0x9fU) | ((flags & 32U) ? 128U : 0U); }
+std::uint32_t exception_flags(std::uint32_t status) { return (status & 0x9fU) | ((status & 128U) ? 32U : 0U); }
 } // namespace
 
 transmute::GuestCallHandler numeric_floating_handler(transmute::GuestCallHandler handler);
@@ -178,8 +315,9 @@ R ieee_fminmax(R a, R b) noexcept {
 // __sincospi_stret, fegetexceptflag/fesetexceptflag, and the complex conj/cproj/creal/cimag.
 // Every name is installed only where no provider exports it yet (some float forms already exist).
 template<class R> void install_precision_extra(ProcessContext& context, const std::string& suffix) {
-    // Float and double forms other providers own (leftovers.cpp, machsys.cpp, libsystem_misc.cpp, support.cpp).
-    static const std::array<std::string_view, 7> owned_elsewhere{"_nearbyintf", "_fmaf", "_remainder", "_remainderf", "_ilogbf", "_nanf", "_nan"};
+    // Only _nan/_nanf stay fill-only for leftovers; _nearbyintf/_fmaf/_remainder/_remainderf/_ilogbf
+    // are installed here so they execute inside FloatingEnvironment with exact IEEE exception flags.
+    static const std::array<std::string_view, 2> owned_elsewhere{"_nanf", "_nan"};
     const auto missing = [&](const std::string& name) {
         const auto symbol = "_" + name + suffix;
         return std::find(owned_elsewhere.begin(), owned_elsewhere.end(), symbol) == owned_elsewhere.end() &&
@@ -198,9 +336,9 @@ template<class R> void install_precision_extra(ProcessContext& context, const st
     install("fmax", [](auto& s, auto&) { result(s, ieee_fminmax<R, true>(argument<R>(s, 0), argument<R>(s, 1))); });
     install("fmin", [](auto& s, auto&) { result(s, ieee_fminmax<R, false>(argument<R>(s, 0), argument<R>(s, 1))); });
     install("fdim", [](auto& s, auto&) { result(s, std::fdim(argument<R>(s, 0), argument<R>(s, 1))); });
-    install("fma", [](auto& s, auto&) { result(s, std::fma(argument<R>(s, 0), argument<R>(s, 1), argument<R>(s, 2))); });
+    install("fma", [](auto& s, auto&) { result(s, ieee_fma<R>(argument<R>(s, 0), argument<R>(s, 1), argument<R>(s, 2))); });
     install("tgamma", [](auto& s, auto&) { result(s, std::tgamma(argument<R>(s, 0))); });
-    install("remainder", [](auto& s, auto&) { result(s, std::remainder(argument<R>(s, 0), argument<R>(s, 1))); });
+    install("remainder", [](auto& s, auto&) { result(s, ieee_remainder<R>(argument<R>(s, 0), argument<R>(s, 1))); });
     // remquo(x, y, int* quo): the low bits of the quotient with its sign.
     install("remquo", [](auto& s, auto& m) {
         int quotient{};
@@ -208,8 +346,8 @@ template<class R> void install_precision_extra(ProcessContext& context, const st
         if (s.x[0]) m.write32(s.x[0], static_cast<std::uint32_t>(quotient));
         result(s, value);
     });
-    install("ilogb", [](auto& s, auto&) { s.x[0] = static_cast<std::uint32_t>(std::ilogb(argument<R>(s, 0))); });
-    install("scalbln", [](auto& s, auto&) { result(s, std::scalbln(argument<R>(s, 0), static_cast<long>(std::clamp<std::int64_t>(static_cast<std::int64_t>(s.x[0]), std::numeric_limits<long>::min(), std::numeric_limits<long>::max())))); });
+    install("ilogb", [](auto& s, auto&) { s.x[0] = static_cast<std::uint32_t>(ieee_ilogb<R>(argument<R>(s, 0))); });
+    install("scalbln", [](auto& s, auto&) { result(s, ieee_scalbn<R>(argument<R>(s, 0), static_cast<std::int64_t>(s.x[0]))); });
     install("nexttoward", [](auto& s, auto&) {
         if constexpr (sizeof(R) == 4) result(s, static_cast<R>(std::nexttoward(argument<R>(s, 0), static_cast<long double>(argument<double>(s, 1)))));
         else result(s, std::nextafter(argument<R>(s, 0), argument<R>(s, 1)));

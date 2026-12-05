@@ -116,7 +116,7 @@ std::string number(Reader& reader, std::size_t width, char conversion) {
     const auto peek = [&] { return value.size() < width ? reader.peek() : -1; };
     if (peek() == '+' || peek() == '-') take();
     const bool floating = std::string_view("fFeEgGaA").find(conversion) != std::string_view::npos;
-    unsigned base = conversion == 'o' ? 8U : conversion == 'x' || conversion == 'X' ? 16U : 10U;
+    unsigned base = conversion == 'o' ? 8U : conversion == 'x' || conversion == 'X' || conversion == 'p' ? 16U : 10U;
     if ((floating || conversion == 'i' || base == 16) && peek() == '0') {
         take();
         if (peek() == 'x' || peek() == 'X') { take(); base = 16; }
@@ -186,7 +186,7 @@ std::uint64_t scan(ProcessContext& process, std::uint64_t stream, std::uint64_t 
         }
         if (at == format.size()) throw std::runtime_error("incomplete Darwin fscanf conversion");
         const auto conversion = format[at++];
-        if (std::string_view("%diuoxXfFeEgGaAcsn[").find(conversion) == std::string_view::npos)
+        if (std::string_view("%diuoxXpfFeEgGaAcsn[").find(conversion) == std::string_view::npos)
             throw std::runtime_error(std::string("unsupported Darwin fscanf conversion %") + conversion);
         // Scan set: [chars], [^chars], ']' first taken literally, a-b ranges.
         std::array<bool, 256> member{};
@@ -253,6 +253,10 @@ std::uint64_t scan(ProcessContext& process, std::uint64_t stream, std::uint64_t 
                 else memory.write64(destination, std::bit_cast<std::uint64_t>(result));
                 ++assigned;
             }
+        } else if (conversion == 'p') {
+            const auto result = std::strtoull(value.c_str(), &end, 16);
+            if (end != value.c_str() + value.size()) return assigned;
+            if (!suppress) { integer(memory, destination, static_cast<std::uint64_t>(result), "l"); ++assigned; }
         } else {
             const auto base = conversion == 'i' ? 0 : conversion == 'o' ? 8 : conversion == 'x' || conversion == 'X' ? 16 : 10;
             const auto result = conversion == 'd' || conversion == 'i'

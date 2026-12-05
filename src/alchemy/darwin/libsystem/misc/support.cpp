@@ -105,23 +105,116 @@ std::vector<std::uint32_t> decode(std::string_view input) {
     return result;
 }
 std::string error_text(std::int32_t value) {
-    static constexpr std::pair<std::int32_t, const char*> errors[] = {
-        {0, "Undefined error: 0"}, {1, "Operation not permitted"}, {2, "No such file or directory"},
-        {3, "No such process"}, {4, "Interrupted system call"}, {5, "Input/output error"},
-        {6, "Device not configured"}, {7, "Argument list too long"}, {8, "Exec format error"},
-        {9, "Bad file descriptor"}, {10, "No child processes"}, {11, "Resource deadlock avoided"},
-        {12, "Cannot allocate memory"}, {13, "Permission denied"}, {14, "Bad address"},
-        {16, "Resource busy"}, {17, "File exists"}, {18, "Cross-device link"}, {19, "Operation not supported by device"},
-        {20, "Not a directory"}, {21, "Is a directory"}, {22, "Invalid argument"},
-        {23, "Too many open files in system"}, {24, "Too many open files"}, {25, "Inappropriate ioctl for device"},
-        {27, "File too large"}, {28, "No space left on device"}, {29, "Illegal seek"},
-        {30, "Read-only file system"}, {31, "Too many links"}, {32, "Broken pipe"},
-        {33, "Numerical argument out of domain"}, {34, "Result too large"}, {35, "Resource temporarily unavailable"},
-        {45, "Operation not supported"}, {60, "Operation timed out"}, {61, "Connection refused"},
-        {63, "File name too long"}, {66, "Directory not empty"}, {78, "Function not implemented"},
-        {84, "Value too large to be stored in data type"}, {89, "Operation canceled"}, {92, "Illegal byte sequence"}
+    static constexpr std::array<const char*, 107> errors{
+        "Undefined error: 0",
+        "Operation not permitted",
+        "No such file or directory",
+        "No such process",
+        "Interrupted system call",
+        "Input/output error",
+        "Device not configured",
+        "Argument list too long",
+        "Exec format error",
+        "Bad file descriptor",
+        "No child processes",
+        "Resource deadlock avoided",
+        "Cannot allocate memory",
+        "Permission denied",
+        "Bad address",
+        "Block device required",
+        "Resource busy",
+        "File exists",
+        "Cross-device link",
+        "Operation not supported by device",
+        "Not a directory",
+        "Is a directory",
+        "Invalid argument",
+        "Too many open files in system",
+        "Too many open files",
+        "Inappropriate ioctl for device",
+        "Text file busy",
+        "File too large",
+        "No space left on device",
+        "Illegal seek",
+        "Read-only file system",
+        "Too many links",
+        "Broken pipe",
+        "Numerical argument out of domain",
+        "Result too large",
+        "Resource temporarily unavailable",
+        "Operation now in progress",
+        "Operation already in progress",
+        "Socket operation on non-socket",
+        "Destination address required",
+        "Message too long",
+        "Protocol wrong type for socket",
+        "Protocol not available",
+        "Protocol not supported",
+        "Socket type not supported",
+        "Operation not supported",
+        "Protocol family not supported",
+        "Address family not supported by protocol family",
+        "Address already in use",
+        "Can't assign requested address",
+        "Network is down",
+        "Network is unreachable",
+        "Network dropped connection on reset",
+        "Software caused connection abort",
+        "Connection reset by peer",
+        "No buffer space available",
+        "Socket is already connected",
+        "Socket is not connected",
+        "Can't send after socket shutdown",
+        "Too many references: can't splice",
+        "Operation timed out",
+        "Connection refused",
+        "Too many levels of symbolic links",
+        "File name too long",
+        "Host is down",
+        "No route to host",
+        "Directory not empty",
+        "Too many processes",
+        "Too many users",
+        "Disc quota exceeded",
+        "Stale NFS file handle",
+        "Too many levels of remote in path",
+        "RPC struct is bad",
+        "RPC version wrong",
+        "RPC prog. not avail",
+        "Program version wrong",
+        "Bad procedure for program",
+        "No locks available",
+        "Function not implemented",
+        "Inappropriate file type or format",
+        "Authentication error",
+        "Need authenticator",
+        "Device power is off",
+        "Device error",
+        "Value too large to be stored in data type",
+        "Bad executable (or shared library)",
+        "Bad CPU type in executable",
+        "Shared library version mismatch",
+        "Malformed Mach-o file",
+        "Operation canceled",
+        "Identifier removed",
+        "No message of desired type",
+        "Illegal byte sequence",
+        "Attribute not found",
+        "Bad message",
+        "EMULTIHOP (Reserved)",
+        "No message available on STREAM",
+        "ENOLINK (Reserved)",
+        "No STREAM resources",
+        "Not a STREAM",
+        "Protocol error",
+        "STREAM ioctl timeout",
+        "Operation not supported on socket",
+        "Policy not found",
+        "State not recoverable",
+        "Previous owner died",
+        "Interface output queue is full",
     };
-    for (const auto& [number, message] : errors) if (value == number) return message;
+    if (value >= 0 && static_cast<std::size_t>(value) < errors.size()) return errors[static_cast<std::size_t>(value)];
     return "Unknown error: " + std::to_string(value);
 }
 std::int64_t floor_div(std::int64_t number, std::int64_t divisor) {
@@ -378,11 +471,6 @@ void install_darwin_support(ProcessContext& context) {
         const bool second = (s.x[4] & 0xffffffffU) == 1 && at_least(s.x[5] & 0xffffffffU, s.x[6] & 0xffffffffU, s.x[7] & 0xffffffffU);
         return static_cast<std::uint64_t>(first || second);
     });
-    missing("_remainderf", [](auto& s, auto&) {
-        const auto value = std::remainder(std::bit_cast<float>(static_cast<std::uint32_t>(s.v[0][0])),
-                                          std::bit_cast<float>(static_cast<std::uint32_t>(s.v[1][0])));
-        s.v[0] = {std::bit_cast<std::uint32_t>(value), 0}; return s.x[0];
-    });
     for (const auto move : {false, true}) install(state, move ? "___memmove_chk" : "___memcpy_chk", [move](auto& s, auto& m) {
         if (s.x[2] > s.x[3]) throw std::runtime_error("Darwin fortified memory copy exceeds destination bound");
         m.copy_bytes(s.x[0], s.x[1], s.x[2], move); return s.x[0];
@@ -557,7 +645,11 @@ void install_darwin_support(ProcessContext& context) {
     install(state, "_qsort", sorter(Comparator::plain));
     install(state, "_qsort_r", sorter(Comparator::thunk));
     install(state, "_qsort_b", sorter(Comparator::block));
-    install(state, "_strerror", [state](auto& s, auto&) { return state->error_buffer(false, error_text(std::bit_cast<std::int32_t>(static_cast<std::uint32_t>(s.x[0])))); }, 0);
+    install(state, "_strerror", [state](auto& s, auto&) {
+        const auto code = std::bit_cast<std::int32_t>(static_cast<std::uint32_t>(s.x[0]));
+        if (code < 0 || code >= 107) state->context.set_errno(einval);
+        return state->error_buffer(false, error_text(code));
+    }, 0);
     {
         // const char* const sys_errlist[sys_nerr]: strerror's messages for 0 .. ELAST (sys_nerr is 107), in one block.
         constexpr std::int32_t count = 107;
@@ -577,7 +669,19 @@ void install_darwin_support(ProcessContext& context) {
         }
         context.install_export(std::string(system_library), "_sys_errlist", {list, ExportKind::data});
     }
-    install(state, "_strerror_r", [](auto& s, auto& m) { const auto value = error_text(std::bit_cast<std::int32_t>(static_cast<std::uint32_t>(s.x[0]))); if (s.x[2] <= value.size()) return std::uint64_t{erange}; put_text(m, s.x[1], value); return std::uint64_t{0}; });
+    install(state, "_strerror_r", [](auto& s, auto& m) {
+        const auto code = std::bit_cast<std::int32_t>(static_cast<std::uint32_t>(s.x[0]));
+        const bool known = code >= 0 && code < 107;
+        const auto value = error_text(code);
+        if (s.x[2] > 0) {
+            const auto copy = std::min<std::size_t>(value.size(), static_cast<std::size_t>(s.x[2] - 1));
+            if (copy) m.write_bytes(s.x[1], {reinterpret_cast<const std::uint8_t*>(value.data()), copy});
+            m.write8(add(s.x[1], copy), 0);
+        }
+        if (!known) return std::uint64_t{einval};
+        if (s.x[2] <= value.size()) return std::uint64_t{erange};
+        return std::uint64_t{0};
+    });
     install(state, "_perror", [state](auto& s, auto& m) { const auto error = m.read32(state->context.current_thread()->errno_address); std::string value = s.x[0] ? text(m, s.x[0]) : ""; if (!value.empty()) value += ": "; value += error_text(std::bit_cast<std::int32_t>(error)) + '\n'; std::span bytes(reinterpret_cast<const std::uint8_t*>(value.data()), value.size()); while (!bytes.empty()) { const auto result = state->context.output(2, bytes); if (result.error || !result.bytes_written || result.bytes_written > bytes.size()) throw std::runtime_error("Darwin perror output failed"); bytes = bytes.subspan(result.bytes_written); } return s.x[0]; });
     install(state, "_strsignal", [state](auto& s, auto&) {
         static constexpr const char* descriptions[] = {"Unknown signal", "Hangup", "Interrupt", "Quit", "Illegal instruction", "Trace/BPT trap", "Abort trap", "EMT trap", "Floating point exception", "Killed", "Bus error", "Segmentation fault", "Bad system call", "Broken pipe", "Alarm clock", "Terminated", "Urgent I/O condition", "Stopped (signal)", "Stopped", "Continued", "Child exited", "Stopped (tty input)", "Stopped (tty output)", "I/O possible", "Cputime limit exceeded", "Filesize limit exceeded", "Virtual timer expired", "Profiling timer expired", "Window size changes", "Information request", "User defined signal 1", "User defined signal 2"};

@@ -119,11 +119,6 @@ void install_libsystem_misc(Provider& p) {
         return_double(s, static_cast<double>(static_cast<std::int64_t>(s.x[0])) - static_cast<double>(static_cast<std::int64_t>(s.x[1])));
         return s.x[0];
     });
-    // double remainder(double, double): IEEE remainder.
-    p.libsystem("_remainder", [](CpuState& s, GuestMemory&) -> std::uint64_t {
-        return_double(s, std::remainder(std::bit_cast<double>(s.v[0][0]), std::bit_cast<double>(s.v[1][0])));
-        return s.x[0];
-    });
     // int pthread_main_np(void): the thread that entered main().
     p.libsystem("_pthread_main_np", [&process](CpuState&, GuestMemory&) -> std::uint64_t {
         return &process.calling_engine() == &process.main_engine() ? 1 : 0;

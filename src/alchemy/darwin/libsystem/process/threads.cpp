@@ -142,6 +142,7 @@ struct DarwinThreads::Impl : std::enable_shared_from_this<Impl> {
     std::map<std::uint64_t, std::uint64_t> keys;
     std::map<std::uint64_t, unsigned> mutex_shared, condition_attributes;
     std::map<std::uint64_t, std::string> names;
+    std::map<std::uint64_t, std::pair<std::uint32_t, std::int32_t>> thread_qos;
     std::map<std::uint64_t, std::pair<unsigned, unsigned>> cancel_modes;
     // pthread_cancel requests not yet acted on, by thread identity, and how many (so cancellation points cost one
     // load while there are none).
@@ -534,6 +535,7 @@ struct DarwinThreads::Impl : std::enable_shared_from_this<Impl> {
                     (worker->joined || (worker->detached && worker->finished));
                 if (!gone) { ++entry; continue; }
                 handles.erase(worker->context->identity);
+                thread_qos.erase(worker->context->identity);
                 done.push_back(worker);
                 entry = workers.erase(entry);
             }
@@ -551,11 +553,17 @@ struct DarwinThreads::Impl : std::enable_shared_from_this<Impl> {
         if (!accessible(memory, state.x[0], 8) || state.x[2] == 0) { state.x[0] = einval; return; }
         reap();
         ThreadAttribute attribute;
+        std::uint32_t attr_qos = 0;
+        std::int32_t attr_relative = 0;
         if (state.x[1] != 0) {
             std::lock_guard lock(metadata);
             const auto found = thread_attributes.find(state.x[1]);
             if (found == thread_attributes.end()) { state.x[0] = einval; return; }
             attribute = found->second;
+            if (accessible(memory, state.x[1], 60, false)) {
+                attr_qos = memory.read32(state.x[1] + 52);
+                attr_relative = static_cast<std::int32_t>(memory.read32(state.x[1] + 56));
+            }
         }
         const auto output = state.x[0];
         auto worker = std::make_shared<Worker>();
@@ -580,6 +588,7 @@ struct DarwinThreads::Impl : std::enable_shared_from_this<Impl> {
             }
             workers.emplace(worker->handle, worker);
             handles.emplace(worker->context->identity, worker->handle);
+            if (attr_qos != 0) thread_qos[worker->context->identity] = {attr_qos, attr_relative};
             ++worker_generation;
         }
         memory.write64(output, worker->handle);
@@ -620,6 +629,7 @@ struct DarwinThreads::Impl : std::enable_shared_from_this<Impl> {
             std::lock_guard lock(metadata);
             workers.erase(worker->handle);
             handles.erase(worker->context->identity);
+            thread_qos.erase(worker->context->identity);
             ++worker_generation;
             process.release_thread(*worker->engine);
             process.release_guest(worker->handle);
@@ -1052,12 +1062,32 @@ struct DarwinThreads::Impl : std::enable_shared_from_this<Impl> {
             m.write_bytes(s.x[1], {reinterpret_cast<const std::uint8_t*>(name.data()), static_cast<std::size_t>(count)});
             m.write8(s.x[1] + count, 0); s.x[0] = 0;
         });
-        add("_pthread_set_qos_class_self_np", [](auto&, auto& s, auto&) {
+        add("_pthread_set_qos_class_self_np", [](auto& self, auto& s, auto&) {
             // QoS is a scheduling hint; valid classes are accepted, the host scheduler is unchanged.
             const auto qos = static_cast<std::uint32_t>(s.x[0]);
             const auto relative = static_cast<std::int32_t>(static_cast<std::uint32_t>(s.x[1]));
             const bool known = qos == 0x21 || qos == 0x19 || qos == 0x15 || qos == 0x11 || qos == 0x09 || qos == 0;
-            s.x[0] = known && relative <= 0 && relative >= -15 ? 0 : einval;
+            if (!known || relative > 0 || relative < -15) { s.x[0] = einval; return; }
+            const auto identity = self.process.current_thread()->identity;
+            std::lock_guard lock(self.metadata);
+            self.thread_qos[identity] = {qos ? qos : 0x15U, relative};
+            s.x[0] = 0;
+        });
+        add("_pthread_get_qos_class_np", [](auto& self, auto& s, auto& m) {
+            if ((s.x[1] && !accessible(m, s.x[1], 4)) || (s.x[2] && !accessible(m, s.x[2], 4))) { s.x[0] = einval; return; }
+            const auto own = self.self();
+            const auto current = self.process.current_thread()->identity;
+            std::lock_guard lock(self.metadata);
+            std::optional<std::uint64_t> identity;
+            if (s.x[0] == own) identity = current;
+            else for (const auto& [thread, handle] : self.handles) if (handle == s.x[0]) { identity = thread; break; }
+            if (!identity) { s.x[0] = esrch; return; }
+            const auto found = self.thread_qos.find(*identity);
+            const auto [qos, relative] = found == self.thread_qos.end()
+                ? std::pair<std::uint32_t, std::int32_t>{0x15U, 0} : found->second;
+            if (s.x[1]) m.write32(s.x[1], qos);
+            if (s.x[2]) m.write32(s.x[2], static_cast<std::uint32_t>(relative));
+            s.x[0] = 0;
         });
         // int pthread_cancel(pthread_t): a request the thread acts on at its next cancellation point with
         // cancellation enabled: pthread_testcancel, pthread_cond_wait/timedwait (also while waiting, after taking

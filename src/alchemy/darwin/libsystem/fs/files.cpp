@@ -826,6 +826,11 @@ void DarwinServices::Impl::install_python_services() {
             if (error) throw ServiceError{static_cast<std::uint32_t>(error)};
             return std::uint64_t{0};
         }
+        if (command == 48 && record) {   // F_NOCACHE (advisory I/O cache hint)
+            std::lock_guard lock(record->mutex);
+            if (record->closed) throw ServiceError{ebadf};
+            return std::uint64_t{0};
+        }
         if (command == 50 && record) {
             if (record->socket || record->queue) throw ServiceError{45};
             std::optional<std::string> virtual_path;

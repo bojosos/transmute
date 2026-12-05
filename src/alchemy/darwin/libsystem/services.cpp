@@ -258,10 +258,23 @@ void DarwinServices::Impl::install_all() {
     install("_atoi", [](auto& s, auto& m) { const auto value = text(m, s.x[0]); return static_cast<std::uint64_t>(std::strtoll(value.c_str(), nullptr, 10)); });
     for (const auto unsigned_value : {false, true}) install(unsigned_value ? "_strtoull" : "_strtoll", [this, unsigned_value](auto& s, auto& m) {
         const auto source = text(m, s.x[0]);
-        if (s.x[2] != 0 && (s.x[2] < 2 || s.x[2] > 36)) throw ServiceError{einval};
+        if (s.x[2] != 0 && (s.x[2] < 2 || s.x[2] > 36)) {
+            if (s.x[1]) m.write64(s.x[1], s.x[0]);
+            context.set_errno(einval);
+            return std::uint64_t{0};
+        }
         char* end = nullptr;
         errno = 0;
-        const auto value = unsigned_value ? std::strtoull(source.c_str(), &end, static_cast<int>(s.x[2])) : static_cast<unsigned long long>(std::strtoll(source.c_str(), &end, static_cast<int>(s.x[2])));
+        const auto base = static_cast<int>(s.x[2]);
+        const auto value = unsigned_value ? std::strtoull(source.c_str(), &end, base) : static_cast<unsigned long long>(std::strtoll(source.c_str(), &end, base));
+        // C99/Darwin: "0xz" in base 0 or 16 parses "0" with *endptr at 'x' (Windows UCRT stops at '0').
+        if (end == source.c_str() && (base == 0 || base == 16)) {
+            std::size_t at = 0;
+            while (at < source.size() && space(source[at])) ++at;
+            if (at < source.size() && (source[at] == '+' || source[at] == '-')) ++at;
+            if (at + 1 < source.size() && source[at] == '0' && (source[at + 1] == 'x' || source[at + 1] == 'X'))
+                end = const_cast<char*>(source.c_str() + at + 1);
+        }
         if (s.x[1]) m.write64(s.x[1], add(s.x[0], static_cast<std::size_t>(end - source.c_str())));
         if (errno) context.set_errno(host_error(errno));
         return static_cast<std::uint64_t>(value);
@@ -308,6 +321,7 @@ void DarwinServices::Impl::install_all() {
         const auto mode = text(m, s.x[1], 16);
         if (mode.empty() || std::string_view("rwa").find(mode[0]) == std::string_view::npos || (mode[0] == 'r' && !record->readable) ||
             (mode[0] != 'r' && !record->writable)) throw ServiceError{einval};
+        if (mode[0] == 'a') { std::lock_guard lock(record->mutex); record->flags |= 8ULL; }   // O_APPEND
         return new_stream(static_cast<int>(s.x[0]));
     }, 0);
     install("_fclose", [this](auto& s, auto& m) {
@@ -510,6 +524,7 @@ void DarwinServices::Impl::install_all() {
         const auto value = guest_path_string(directory);
         auto address = s.x[0];
         if (!address) address = allocate(std::max<std::uint64_t>(value.size() + 1, s.x[1]));
+        else if (s.x[1] == 0) throw ServiceError{einval};
         else if (s.x[1] <= value.size()) throw ServiceError{erange};
         put_text(m, address, value);
         return address;

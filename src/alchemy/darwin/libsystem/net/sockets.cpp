@@ -1259,7 +1259,15 @@ void DarwinServices::Impl::install_network_services() {
         const auto family = host_family(static_cast<int>(s.x[0])); if (family == net::Family::unspecified) throw ServiceError{47};
         const auto size = family == net::Family::ipv4 ? 4U : 16U; std::array<std::uint8_t, 16> bytes{};
         validate(m, s.x[1], size, false); m.read_bytes(s.x[1], std::span(bytes.data(), size));
-        const auto output = net::host_text(family == net::Family::ipv4 ? net::Address::ipv4({bytes[0], bytes[1], bytes[2], bytes[3]}) : net::Address::ipv6(bytes));
+        std::string output;
+        if (family == net::Family::ipv6 &&
+            std::all_of(bytes.begin(), bytes.begin() + 12, [](std::uint8_t b) { return b == 0; }) &&
+            ((bytes[12] | bytes[13] | bytes[14]) != 0 || bytes[15] > 1)) {
+            output = "::" + std::to_string(bytes[12]) + "." + std::to_string(bytes[13]) + "." +
+                     std::to_string(bytes[14]) + "." + std::to_string(bytes[15]);
+        } else {
+            output = net::host_text(family == net::Family::ipv4 ? net::Address::ipv4({bytes[0], bytes[1], bytes[2], bytes[3]}) : net::Address::ipv6(bytes));
+        }
         if (output.size() >= s.x[3]) throw ServiceError{enospc};
         validate(m, s.x[2], output.size() + 1, true); put_text(m, s.x[2], output); return s.x[2];
     }, 0);

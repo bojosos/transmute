@@ -2,6 +2,8 @@
 #include "alchemy/darwin/libsystem/install.hpp"
 
 #include <array>
+#include <chrono>
+#include <condition_variable>
 #include <map>
 #include <memory>
 #include <mutex>
@@ -15,9 +17,17 @@ namespace {
 constexpr std::uint64_t pthread_attr_magic = 0x5448524441545452ULL;   // darwin_threads' initialized attribute
 constexpr std::uint64_t qos_user_interactive = 0x21, qos_default = 0x15;
 
+struct Dependency {
+    std::mutex mutex;
+    std::condition_variable ready;
+    bool fulfilled{};
+    std::uint64_t value{};
+};
+
 struct Threads {
     std::mutex mutex;
     std::map<std::uint64_t, std::int32_t> ceilings;   // pthread_mutex_t* or pthread_mutexattr_t* -> priority ceiling
+    std::map<std::uint64_t, std::shared_ptr<Dependency>> dependencies;   // pthread_dependency_t* -> state
     std::int32_t concurrency{};
 };
 
@@ -105,6 +115,62 @@ void install_libsystem_threads_extra(Provider& p) {
         return EngineAdapter(p.process().calling_engine()).call(s.x[0], std::array<std::uint64_t, 1>{s.x[1]}) & 0xffffffffULL;
     });
     p.libsystem("_pthread_jit_write_freeze_callbacks_np", [](CpuState&, GuestMemory&) -> std::uint64_t { return 0; });
+    // pthread_cpu_number_np(size_t *cpu_number_out): report a valid logical CPU index.
+    p.libsystem("_pthread_cpu_number_np", [](CpuState& s, GuestMemory& m) -> std::uint64_t {
+        if (!s.x[0]) return einval;
+        m.write64(s.x[0], 0);
+        return 0;
+    });
+    // pthread_dependency_{init,fulfill,wait}_np: one-shot producer/consumer synchronization
+    // primitive from <pthread/dependency_private.h>.
+    p.libsystem("_pthread_dependency_init_np", [state](CpuState& s, GuestMemory&) -> std::uint64_t {
+        if (!s.x[0]) return 0;
+        std::lock_guard lock(state->mutex);
+        state->dependencies[s.x[0]] = std::make_shared<Dependency>();
+        return 0;
+    });
+    p.libsystem("_pthread_dependency_fulfill_np", [state](CpuState& s, GuestMemory&) -> std::uint64_t {
+        if (!s.x[0]) return 0;
+        std::shared_ptr<Dependency> dep;
+        {
+            std::lock_guard lock(state->mutex);
+            auto& slot = state->dependencies[s.x[0]];
+            if (!slot) slot = std::make_shared<Dependency>();
+            dep = slot;
+        }
+        {
+            std::lock_guard lock(dep->mutex);
+            dep->value = s.x[1];
+            dep->fulfilled = true;
+        }
+        dep->ready.notify_all();
+        return 0;
+    });
+    p.libsystem("_pthread_dependency_wait_np", [p, state](CpuState& s, GuestMemory&) -> std::uint64_t {
+        if (!s.x[0]) return 0;
+        std::shared_ptr<Dependency> dep;
+        {
+            std::lock_guard lock(state->mutex);
+            const auto found = state->dependencies.find(s.x[0]);
+            if (found == state->dependencies.end()) return 0;
+            dep = found->second;
+        }
+        std::uint64_t result = 0;
+        {
+            std::unique_lock lock(dep->mutex);
+            while (!dep->fulfilled && !p.process().requested_exit().has_value()) {
+                dep->ready.wait_for(lock, std::chrono::milliseconds(10));
+            }
+            result = dep->value;
+        }
+        {
+            std::lock_guard lock(state->mutex);
+            if (const auto found = state->dependencies.find(s.x[0]); found != state->dependencies.end() && found->second == dep) {
+                state->dependencies.erase(found);
+            }
+        }
+        return result;
+    });
     // Darwin has no unnamed POSIX semaphores: sem_init, sem_destroy and sem_getvalue fail with ENOSYS.
     for (const auto* name : {"_sem_init", "_sem_destroy", "_sem_getvalue"})
         p.libsystem(name, [](CpuState&, GuestMemory&) -> std::uint64_t { throw Errno{enosys}; });

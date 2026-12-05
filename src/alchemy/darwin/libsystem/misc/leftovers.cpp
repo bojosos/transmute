@@ -323,9 +323,6 @@ void Leftovers::install() {
     // ---- math ----
     raw(libsystem, "_nan", [](CpuState& s, GuestMemory&) { return_real(s, std::numeric_limits<double>::quiet_NaN()); });
     raw(libsystem, "_nanf", [](CpuState& s, GuestMemory&) { return_real32(s, std::numeric_limits<float>::quiet_NaN()); });
-    raw(libsystem, "_fmaf", [](CpuState& s, GuestMemory&) { return_real32(s, std::fmaf(real32(s, 0), real32(s, 1), real32(s, 2))); });
-    // Round to nearest, ties to even (the default rounding mode), without raising inexact.
-    raw(libsystem, "_nearbyintf", [](CpuState& s, GuestMemory&) { return_real32(s, std::nearbyintf(real32(s, 0))); });
     constant(libsystem, "___math_errhandling", 2);   // MATH_ERREXCEPT
 
     // ---- locale (over the locale provider) ----
@@ -421,11 +418,6 @@ void Leftovers::install() {
 
     // ---- threads and queues ----
     // QoS is a scheduling hint the host scheduler does not take.
-    fn(libsystem, "_pthread_get_qos_class_np", [](CpuState& s, GuestMemory& m) -> Address {
-        if (s.x[1]) m.write32(s.x[1], 0x15);   // QOS_CLASS_DEFAULT
-        if (s.x[2]) m.write32(s.x[2], 0);
-        return 0;
-    });
     fn(libsystem, "_pthread_override_qos_class_start_np", [this](CpuState& s, GuestMemory&) -> Address {
         const auto qos = static_cast<std::uint32_t>(s.x[1]);
         if (qos != 0x21 && qos != 0x19 && qos != 0x15 && qos != 0x11 && qos != 0x09) { set_errno(einval); return 0; }

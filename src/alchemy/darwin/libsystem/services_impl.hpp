@@ -990,8 +990,11 @@ inline std::string format_text(const transmute::GuestMemory& memory, std::string
                 throw std::runtime_error("unsupported Darwin printf pointer modifiers");
             render([&](char* out, std::size_t size) { return std::snprintf(out, size, "0x%llx", static_cast<unsigned long long>(value)); });
         } else if (std::string_view("eEfFgGaA").find(conversion) != std::string_view::npos) {
+            const double floating = std::bit_cast<double>(value);
+            if ((conversion == 'a' || conversion == 'A') && !string_precision && floating == 0.0)
+                spec += ".0";
             spec += conversion;
-            render([&](char* out, std::size_t size) { return std::snprintf(out, size, spec.c_str(), std::bit_cast<double>(value)); });
+            render([&](char* out, std::size_t size) { return std::snprintf(out, size, spec.c_str(), floating); });
         } else {
             const auto wide = length == "l" || length == "ll" || length == "z" || length == "t" || length == "j";
             spec += "ll";
@@ -1219,10 +1222,18 @@ inline std::uint64_t scan(transmute::GuestMemory& memory, std::uint64_t input_ad
     };
     for (std::size_t at = 0; at < specification.size();) {
         if (space(specification[at])) { while (at < specification.size() && space(specification[at])) ++at; while (position < input.size() && space(input[position])) ++position; continue; }
-        if (specification[at] != '%') { if (position == input.size() || specification[at] != input[position]) break; ++at; ++position; continue; }
+        if (specification[at] != '%') {
+            if (position == input.size()) return assigned == 0 ? UINT32_MAX : assigned;
+            if (specification[at] != input[position]) break;
+            ++at; ++position; continue;
+        }
         ++at;
         if (at == specification.size()) throw std::runtime_error("incomplete Darwin scanf conversion");
-        if (specification[at] == '%') { if (position == input.size() || input[position] != '%') break; ++at; ++position; continue; }
+        if (specification[at] == '%') {
+            if (position == input.size()) return assigned == 0 ? UINT32_MAX : assigned;
+            if (input[position] != '%') break;
+            ++at; ++position; continue;
+        }
         const bool suppress = specification[at] == '*';
         if (suppress) ++at;
         const auto width_begin = at;
@@ -1272,7 +1283,7 @@ inline std::uint64_t scan(transmute::GuestMemory& memory, std::uint64_t input_ad
             position += count;
             continue;
         }
-        if (std::string_view("diuoxXfFeEgGaAcsn").find(conversion) == std::string_view::npos)
+        if (std::string_view("diuoxXfFeEgGaAcsnp").find(conversion) == std::string_view::npos)
             throw std::runtime_error(std::string("unsupported Darwin scanf conversion %") + conversion);
         std::uint64_t destination = 0;
         if (!suppress) { destination = memory.read64(arguments); arguments = add(arguments, 8); }
@@ -1295,7 +1306,32 @@ inline std::uint64_t scan(transmute::GuestMemory& memory, std::uint64_t input_ad
             if (!length.empty() && length != "l" && length != "L") throw std::runtime_error("unsupported Darwin scanf float length");
             const auto number = std::strtod(token.c_str(), &end);
             if (end == token.c_str()) break;
+            // C99 scanf greedy input item: a trailing exponent marker without digits is a matching failure.
+            if (*end != '\0') {
+                const std::string_view matched(token.c_str(), static_cast<std::size_t>(end - token.c_str()));
+                const std::size_t start = (!matched.empty() && (matched[0] == '+' || matched[0] == '-')) ? 1 : 0;
+                const bool is_hex = matched.size() >= start + 2 && matched[start] == '0' &&
+                    (matched[start + 1] == 'x' || matched[start + 1] == 'X');
+                const bool is_special = matched.size() > start &&
+                    (matched[start] == 'i' || matched[start] == 'I' || matched[start] == 'n' || matched[start] == 'N');
+                if (!is_special) {
+                    const bool incomplete_exp = is_hex
+                        ? ((*end == 'p' || *end == 'P') && matched.find_first_of("pP", start + 2) == std::string_view::npos)
+                        : ((*end == 'e' || *end == 'E') && matched.find_first_of("eE", start) == std::string_view::npos);
+                    if (incomplete_exp) break;
+                }
+            }
             if (!suppress) { if (length.empty()) memory.write32(destination, std::bit_cast<std::uint32_t>(static_cast<float>(number))); else memory.write64(destination, std::bit_cast<std::uint64_t>(number)); ++assigned; }
+        } else if (conversion == 'p') {
+            if (!length.empty()) throw std::runtime_error("unsupported Darwin scanf pointer length");
+            if (token.size() >= 5 && token.compare(0, 5, "(nil)") == 0) {
+                if (!suppress) { memory.write64(destination, 0); ++assigned; }
+                position += 5;
+                continue;
+            }
+            const auto number = std::strtoull(token.c_str(), &end, 16);
+            if (end == token.c_str()) break;
+            if (!suppress) { memory.write64(destination, static_cast<std::uint64_t>(number)); ++assigned; }
         } else {
             const auto base = conversion == 'i' ? 0 : (conversion == 'o' ? 8 : (conversion == 'x' || conversion == 'X' ? 16 : 10));
             const auto number = conversion == 'd' || conversion == 'i' ? static_cast<unsigned long long>(std::strtoll(token.c_str(), &end, base)) : std::strtoull(token.c_str(), &end, base);

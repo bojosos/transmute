@@ -2150,6 +2150,14 @@ FX_GENERATED_ABI bool leaf_pow(fx::GuestContext& ctx) {
     if ((ctx.fpcr & kNonDefaultFpcrMask) != 0) return false;
     const R x = fp_arg<R>(ctx, 0), y = fp_arg<R>(ctx, 1);
     if (!is_finite_fast(x) || !is_finite_fast(y)) return false;
+    if (y == R{0} || x == R{1}) {
+        fp_ret(ctx, R{1});
+        return true;
+    }
+    if (y == R{1}) {
+        fp_ret(ctx, x);
+        return true;
+    }
     if (x == R{0} && !signbit_fast(x) && y > R{0}) {
         fp_ret(ctx, R{0});
         return true;

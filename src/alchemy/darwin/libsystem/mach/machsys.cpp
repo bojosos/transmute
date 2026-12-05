@@ -905,9 +905,6 @@ void Machsys::install_libc() {
         std::lock_guard lock(atomic_mutex);
         if (!bytes.empty()) { m.read_bytes(s.x[2], bytes); m.write_bytes(s.x[1], bytes); }
     });
-    raw(libsystem, "_ilogbf", [](CpuState& s, GuestMemory&) {
-        s.x[0] = static_cast<std::uint64_t>(static_cast<std::int64_t>(std::ilogb(real32(s, 0))));
-    });
     // in6addr_loopback (::1).
     std::array<std::uint8_t, 16> loopback{};
     loopback[15] = 1;
@@ -933,9 +930,34 @@ void Machsys::install_libc() {
     });
     raw(libsystem, "_pthread_mutexattr_getpolicy_np", [this](CpuState& s, GuestMemory& m) {
         if (!s.x[0] || !s.x[1]) { s.x[0] = e_inval; return; }
-        std::lock_guard lock(mutex);
-        const auto found = mutex_policies.find(s.x[0]);
-        m.write32(s.x[1], found == mutex_policies.end() ? 3 : found->second);
+        std::optional<std::uint32_t> stored;
+        {
+            std::lock_guard lock(mutex);
+            if (const auto found = mutex_policies.find(s.x[0]); found != mutex_policies.end())
+                stored = found->second;
+        }
+        std::uint32_t policy = 3;   // _PTHREAD_MUTEX_POLICY_FIRSTFIT
+        if (stored) {
+            policy = *stored;
+        } else {
+            std::optional<std::string> env;
+            if (process.resolve(libsystem, "_getenv")) {
+                const auto key = process.allocate_guest(32);
+                const std::string_view name = "PTHREAD_MUTEX_DEFAULT_POLICY";
+                m.write_bytes(key, {reinterpret_cast<const std::uint8_t*>(name.data()), name.size()});
+                m.write8(key + name.size(), 0);
+                const auto value = call(libsystem, "_getenv", {key});
+                process.release_guest(key);
+                if (value) {
+                    const auto text = m.read_string(value, 1, 32);
+                    env.emplace(text.begin(), text.end());
+                }
+            } else {
+                env = host::process::environment("PTHREAD_MUTEX_DEFAULT_POLICY");
+            }
+            if (env && *env == "1") policy = 1;   // _PTHREAD_MUTEX_POLICY_FAIRSHARE
+        }
+        m.write32(s.x[1], policy);
         s.x[0] = 0;
     });
     // PTHREAD_PRIO_NONE (0), _INHERIT (1) and _PROTECT (2) are stored on the

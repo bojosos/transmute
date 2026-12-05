@@ -159,14 +159,79 @@ public:
             if (std::isspace(static_cast<unsigned char>(c))) { skip_space(); continue; }
             if (c != '%') { if (at_ >= in_.size() || in_[at_] != c) return false; ++at_; continue; }
             if (++index >= format.size()) return false;
+            int width = 0;
+            while (index < format.size() && std::isdigit(static_cast<unsigned char>(format[index]))) {
+                width = width * 10 + (format[index++] - '0');
+                if (width > 64) return false;
+            }
+            if (index >= format.size()) return false;
+            char modifier = 0;
             char conversion = format[index];
-            if (conversion == 'E' || conversion == 'O') { if (++index >= format.size()) return false; conversion = format[index]; }
-            if (!field(conversion)) return false;
+            if (conversion == 'E' || conversion == 'O') {
+                modifier = conversion;
+                if (++index >= format.size()) return false;
+                conversion = format[index];
+                if (conversion == '%') return false;
+            }
+            if (!field(conversion, width, modifier)) return false;
         }
         return true;
     }
+    void finalize() {
+        const auto is_leap = [](std::int64_t y) { return y % 4 == 0 && (y % 100 != 0 || y % 400 == 0); };
+        const auto civil_days = [](std::int64_t y, int m, int d) -> std::int64_t {
+            // Days since 1970-01-01 (Howard Hinnant's algorithm).
+            y -= (m <= 2) ? 1 : 0;
+            const auto era = (y >= 0 ? y : y - 399) / 400;
+            const auto yoe = static_cast<std::int64_t>(y - era * 400);
+            const auto doy = (153 * (m + (m > 2 ? -3 : 9)) + 2) / 5 + d - 1;
+            const auto doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+            return era * 146097 + doe - 719468;
+        };
+        const auto wday_of = [&](std::int64_t y, int m0, int d) -> std::int32_t {
+            const auto days = civil_days(y, m0 + 1, d);
+            return static_cast<std::int32_t>(((days % 7) + 11) % 7);
+        };
+        static constexpr std::array<int, 12> month_offsets{0, 31, 59, 90, 120, 151, 181, 212, 243, 273, 304, 334};
+        const auto from_yday = [&](std::int64_t y, std::int32_t yday) {
+            while (yday < 0) { --y; yday += is_leap(y) ? 366 : 365; }
+            while (yday >= (is_leap(y) ? 366 : 365)) { yday -= is_leap(y) ? 366 : 365; ++y; }
+            tm_.year = static_cast<std::int32_t>(y - 1900);
+            tm_.yday = yday;
+            const bool leap = is_leap(y);
+            int mon = 11;
+            while (mon > 0 && yday < month_offsets[static_cast<std::size_t>(mon)] + (mon > 1 && leap ? 1 : 0)) --mon;
+            tm_.mon = mon;
+            tm_.mday = yday - (month_offsets[static_cast<std::size_t>(mon)] + (mon > 1 && leap ? 1 : 0)) + 1;
+            if (!(set_ & kWday)) tm_.wday = wday_of(y, tm_.mon, tm_.mday);
+        };
+        if ((set_ & (kYear | kMon | kMday)) == (kYear | kMon | kMday)) {
+            const auto y = static_cast<std::int64_t>(tm_.year) + 1900;
+            if (!(set_ & kYday) && tm_.mon >= 0 && tm_.mon < 12 && tm_.mday >= 1 && tm_.mday <= 31)
+                tm_.yday = month_offsets[static_cast<std::size_t>(tm_.mon)] + (tm_.mon > 1 && is_leap(y) ? 1 : 0) + tm_.mday - 1;
+            if (!(set_ & kWday) && tm_.mon >= 0 && tm_.mon < 12 && tm_.mday >= 1 && tm_.mday <= 31)
+                tm_.wday = wday_of(y, tm_.mon, tm_.mday);
+        } else if ((set_ & (kYear | kYday)) == (kYear | kYday) && !(set_ & (kMon | kMday))) {
+            from_yday(static_cast<std::int64_t>(tm_.year) + 1900, tm_.yday);
+        } else if ((set_ & kYear) && week_kind_ != 0 && !(set_ & (kMon | kMday | kYday))) {
+            const auto y = static_cast<std::int64_t>(tm_.year) + 1900;
+            const auto wday = (set_ & kWday) ? tm_.wday : (week_kind_ == 'U' ? 0 : 1);
+            const auto jan1 = wday_of(y, 0, 1);
+            std::int32_t yday = 0;
+            if (week_kind_ == 'U') {
+                yday = ((7 - jan1) % 7) + (week_value_ - 1) * 7 + wday;
+            } else if (week_kind_ == 'W') {
+                yday = ((8 - jan1) % 7) + (week_value_ - 1) * 7 + ((wday + 6) % 7);
+            } else {
+                const auto jan4_mon = (wday_of(y, 0, 4) + 6) % 7;
+                yday = (3 - jan4_mon) + (week_value_ - 1) * 7 + ((wday + 6) % 7);
+            }
+            from_yday(y, yday);
+        }
+    }
 
 private:
+    static constexpr std::uint32_t kWday = 1, kMon = 2, kMday = 4, kYear = 8, kYday = 16;
     void skip_space() { while (at_ < in_.size() && std::isspace(static_cast<unsigned char>(in_[at_]))) ++at_; }
     bool number(int digits, int minimum, int maximum, std::int32_t& out) {
         skip_space();
@@ -197,22 +262,24 @@ private:
         }
         return false;
     }
-    bool field(char conversion) {
+    bool field(char conversion, int width, char) {
         std::int32_t value{};
         switch (conversion) {
         case '%': if (at_ >= in_.size() || in_[at_] != '%') return false; ++at_; return true;
-        case 'n': case 't': skip_space(); return true;
-        case 'a': case 'A': if (!name(day_names, 7, tm_.wday)) return false; set_ |= 1; return true;
-        case 'b': case 'B': case 'h': return name(month_names, 12, tm_.mon);
-        case 'C': if (!number(2, 0, 99, value)) return false; century_ = value; apply_year(); return true;
-        case 'd': case 'e': return number(2, 1, 31, tm_.mday);
+        case 'n': case 't':
+            if (at_ >= in_.size() || !std::isspace(static_cast<unsigned char>(in_[at_]))) return false;
+            skip_space(); return true;
+        case 'a': case 'A': if (!name(day_names, 7, tm_.wday)) return false; set_ |= kWday; return true;
+        case 'b': case 'B': case 'h': if (!name(month_names, 12, tm_.mon)) return false; set_ |= kMon; return true;
+        case 'C': if (!number(width ? width : 2, 0, 99, value)) return false; century_ = value; apply_year(); set_ |= kYear; return true;
+        case 'd': case 'e': if (!number(width ? width : 2, 1, 31, tm_.mday)) return false; set_ |= kMday; return true;
         case 'D': return parse("%m/%d/%y");
         case 'F': return parse("%Y-%m-%d");
-        case 'H': case 'k': return number(2, 0, 23, tm_.hour);
-        case 'I': case 'l': if (!number(2, 1, 12, value)) return false; tm_.hour = value % 12; return true;
-        case 'j': if (!number(3, 1, 366, value)) return false; tm_.yday = value - 1; return true;
-        case 'm': if (!number(2, 1, 12, value)) return false; tm_.mon = value - 1; return true;
-        case 'M': return number(2, 0, 59, tm_.min);
+        case 'H': case 'k': return number(width ? width : 2, 0, 23, tm_.hour);
+        case 'I': case 'l': if (!number(width ? width : 2, 1, 12, value)) return false; tm_.hour = value % 12; return true;
+        case 'j': if (!number(width ? width : 3, 1, 366, value)) return false; tm_.yday = value - 1; set_ |= kYday; return true;
+        case 'm': if (!number(width ? width : 2, 1, 12, value)) return false; tm_.mon = value - 1; set_ |= kMon; return true;
+        case 'M': return number(width ? width : 2, 0, 59, tm_.min);
         case 'p': {
             skip_space();
             if (at_ + 2 > in_.size()) return false;
@@ -225,19 +292,29 @@ private:
         }
         case 'r': return parse("%I:%M:%S %p");
         case 'R': return parse("%H:%M");
-        case 'S': return number(2, 0, 60, tm_.sec);
+        case 'S': return number(width ? width : 2, 0, 60, tm_.sec);
         case 'T': case 'X': return parse("%H:%M:%S");
         case 'x': return parse("%m/%d/%y");
         case 'c': return parse("%a %b %e %H:%M:%S %Y");
-        case 'u': if (!number(1, 1, 7, value)) return false; tm_.wday = value % 7; return true;
-        case 'w': return number(1, 0, 6, tm_.wday);
-        case 'U': case 'W': case 'V': return number(2, 0, 53, value);   // parsed, not applied (as Darwin)
-        case 'y': if (!number(2, 0, 99, value)) return false; year2_ = value; apply_year(); return true;
-        case 'Y': if (!number(4, -9999, 9999, value)) return false; tm_.year = value - 1900; return true;
+        case 'u': if (!number(1, 1, 7, value)) return false; tm_.wday = value % 7; set_ |= kWday; return true;
+        case 'w': if (!number(1, 0, 6, tm_.wday)) return false; set_ |= kWday; return true;
+        case 'U': case 'W': case 'V':
+            if (!number(2, conversion == 'V' ? 1 : 0, 53, value)) return false;
+            week_kind_ = conversion; week_value_ = value; return true;
+        case 'y': if (!number(width ? width : 2, 0, 99, value)) return false; year2_ = value; apply_year(); set_ |= kYear; return true;
+        case 'Y': {
+            const int digits = width ? width : 4;
+            const int bound = digits > 4 ? 9999999 : 9999;
+            if (!number(digits, -bound, bound, value)) return false;
+            tm_.year = value - 1900; set_ |= kYear; return true;
+        }
         case 'Z': {
             skip_space();
             const auto start = at_;
-            while (at_ < in_.size() && std::isalpha(static_cast<unsigned char>(in_[at_]))) ++at_;
+            while (at_ < in_.size() && (std::isalnum(static_cast<unsigned char>(in_[at_])) || in_[at_] == '+' || in_[at_] == '-' || in_[at_] == '_')) {
+                if (at_ - start >= 32) return false;
+                ++at_;
+            }
             const auto zone = in_.substr(start, at_ - start);
             if (zone == "GMT" || zone == "UTC" || zone == "Z") { tm_.isdst = 0; tm_.gmtoff = 0; return true; }
             return !zone.empty();
@@ -279,6 +356,7 @@ private:
             const auto y = yoe + era * 400 + (m <= 2 ? 1 : 0);
             tm_.year = static_cast<std::int32_t>(y - 1900); tm_.mon = static_cast<std::int32_t>(m - 1); tm_.mday = static_cast<std::int32_t>(d);
             tm_.gmtoff = 0;
+            set_ |= kYear | kMon | kMday | kWday;
             return true;
         }
         default:
@@ -294,6 +372,8 @@ private:
     Tm& tm_;
     std::uint32_t& set_;
     int century_{-1}, year2_{-1};
+    char week_kind_{};
+    int week_value_{};
 };
 
 std::vector<std::uint32_t> wide_string(const GuestMemory& memory, std::uint64_t address) {
@@ -783,6 +863,7 @@ void install_libsystem_runtime(Provider& p) {
         std::uint32_t set = 0;
         TimeParser parser(input, tm, set);
         if (!parser.parse(format)) return 0;
+        parser.finalize();
         const std::array<std::int32_t, 9> out{tm.sec, tm.min, tm.hour, tm.mday, tm.mon, tm.year, tm.wday, tm.yday, tm.isdst};
         for (std::size_t index = 0; index < out.size(); ++index) m.write32(s.x[2] + index * 4, static_cast<std::uint32_t>(out[index]));
         m.write64(s.x[2] + 40, static_cast<std::uint64_t>(tm.gmtoff));
