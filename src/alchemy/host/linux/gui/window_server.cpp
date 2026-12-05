@@ -28,6 +28,7 @@
 //   (INCR transfers too). XFixes reports other owners for the change count.
 // - Cursors come from the cursor theme by name (xcb-cursor; the core cursor
 //   font's names as fallbacks); images become Render ARGB cursors.
+#include "alchemy/host/linux/gui/wayland.hpp"
 #include "alchemy/host/linux/gui/x11.hpp"
 #include "alchemy/host/gpu.hpp"
 #include "alchemy/host/ui.hpp"
@@ -2581,7 +2582,14 @@ private:
 
 } // namespace
 
-std::unique_ptr<WindowSystem> create_window_server() { return std::make_unique<X11WindowServer>(); }
+std::unique_ptr<WindowSystem> create_window_server() {
+    if (linux_gui::wayland::force_wayland()) return linux_gui::wayland::create_window_server();
+    if (linux_gui::wayland::prefer_wayland()) {
+        auto wayland_server = linux_gui::wayland::create_window_server();
+        if (wayland_server && wayland_server->interactive()) return wayland_server;
+    }
+    return std::make_unique<X11WindowServer>();
+}
 
 namespace {
 
@@ -2607,6 +2615,7 @@ void read_edid(xcb_connection_t* connection, xcb_randr_output_t output, Monitor&
 } // namespace
 
 Result<PixelSize> window_client_size(std::uintptr_t window) {
+    if (auto wayland_size = linux_gui::wayland::window_client_size(window)) return *wayland_size;
     linux_gui::AnyConnection any;
     if (!any.connection) return Error::unsupported;
     auto* reply = xcb_get_geometry_reply(any.connection, xcb_get_geometry(any.connection, static_cast<xcb_window_t>(window)), nullptr);
@@ -2618,6 +2627,11 @@ Result<PixelSize> window_client_size(std::uintptr_t window) {
 
 // RandR 1.5 monitors (with their outputs' EDID), else the root window.
 Result<std::vector<Monitor>> monitors() {
+    if (linux_gui::wayland::active() || linux_gui::wayland::force_wayland()) return linux_gui::wayland::monitors();
+    if (linux_gui::wayland::prefer_wayland() && !linux_gui::connection()) {
+        if (auto wayland_monitors = linux_gui::wayland::monitors(); wayland_monitors && !wayland_monitors->empty())
+            return wayland_monitors;
+    }
     linux_gui::AnyConnection any;
     if (!any.connection) return Error::unsupported;
     std::vector<Monitor> result;

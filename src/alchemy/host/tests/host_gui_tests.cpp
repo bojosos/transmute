@@ -16,9 +16,18 @@
 #include "alchemy/host/ui.hpp"
 
 #if defined(ALCHEMY_HOST_LINUX)
+#include <dlfcn.h>
+#include <fcntl.h>
+#include <sys/mman.h>
+#include <unistd.h>
 #include <xcb/xcb.h>
+#include <condition_variable>
 #include <cstdlib>
 #include <cstring>
+#include <deque>
+#include <filesystem>
+#include <functional>
+#include <mutex>
 #endif
 
 #include <algorithm>
@@ -574,6 +583,7 @@ void speech_area() {
 
 #if defined(ALCHEMY_HOST_LINUX)
 void linux_desktop_gui_features();
+void linux_wayland_mock_compositor_test();
 #endif
 
 void real_backend() {
@@ -654,6 +664,7 @@ void real_backend() {
     require(host::ui::sample_thread_stack(sleeper_id, 24).error() != host::Error::none, "an exited thread cannot be sampled");
 #if defined(ALCHEMY_HOST_LINUX)
     linux_desktop_gui_features();
+    linux_wayland_mock_compositor_test();
 #endif
 }
 
@@ -976,6 +987,793 @@ void linux_desktop_gui_features() {
         hidpi->destroy_window(win);
         hidpi->shutdown();
     }
+}
+
+namespace wayland_mock {
+
+struct wl_display;
+struct wl_event_loop;
+struct wl_event_source;
+struct wl_client;
+struct wl_global;
+struct wl_resource;
+struct wl_shm_buffer;
+
+struct wl_message {
+    const char* name;
+    const char* signature;
+    const struct wl_interface** types;
+};
+struct wl_interface {
+    const char* name;
+    int version;
+    int method_count;
+    const wl_message* methods;
+    int event_count;
+    const wl_message* events;
+};
+struct wl_array {
+    std::size_t size;
+    std::size_t alloc;
+    void* data;
+};
+
+using wl_global_bind_func_t = void (*)(wl_client*, void*, std::uint32_t, std::uint32_t);
+using wl_resource_destroy_func_t = void (*)(wl_resource*);
+using wl_event_loop_fd_func_t = int (*)(int, std::uint32_t, void*);
+
+struct ServerApi {
+    wl_display* (*display_create)() = nullptr;
+    void (*display_destroy)(wl_display*) = nullptr;
+    int (*display_add_socket)(wl_display*, const char*) = nullptr;
+    int (*display_init_shm)(wl_display*) = nullptr;
+    wl_event_loop* (*display_get_event_loop)(wl_display*) = nullptr;
+    void (*display_flush_clients)(wl_display*) = nullptr;
+    std::uint32_t (*display_next_serial)(wl_display*) = nullptr;
+    int (*event_loop_dispatch)(wl_event_loop*, int) = nullptr;
+    wl_event_source* (*event_loop_add_fd)(wl_event_loop*, int, std::uint32_t, wl_event_loop_fd_func_t, void*) = nullptr;
+    int (*event_source_remove)(wl_event_source*) = nullptr;
+    wl_global* (*global_create)(wl_display*, const wl_interface*, int, void*, wl_global_bind_func_t) = nullptr;
+    void (*global_destroy)(wl_global*) = nullptr;
+    wl_resource* (*resource_create)(wl_client*, const wl_interface*, int, std::uint32_t) = nullptr;
+    void (*resource_destroy)(wl_resource*) = nullptr;
+    void (*resource_set_implementation)(wl_resource*, const void*, void*, wl_resource_destroy_func_t) = nullptr;
+    void* (*resource_get_user_data)(wl_resource*) = nullptr;
+    void (*resource_post_event)(wl_resource*, std::uint32_t, ...) = nullptr;
+    wl_shm_buffer* (*shm_buffer_get)(wl_resource*) = nullptr;
+    void (*shm_buffer_begin_access)(wl_shm_buffer*) = nullptr;
+    void (*shm_buffer_end_access)(wl_shm_buffer*) = nullptr;
+    void* (*shm_buffer_get_data)(wl_shm_buffer*) = nullptr;
+    std::int32_t (*shm_buffer_get_width)(wl_shm_buffer*) = nullptr;
+    std::int32_t (*shm_buffer_get_height)(wl_shm_buffer*) = nullptr;
+    std::int32_t (*shm_buffer_get_stride)(wl_shm_buffer*) = nullptr;
+
+    const wl_interface* wl_compositor_interface = nullptr;
+    const wl_interface* wl_surface_interface = nullptr;
+    const wl_interface* wl_region_interface = nullptr;
+    const wl_interface* wl_output_interface = nullptr;
+    const wl_interface* wl_seat_interface = nullptr;
+    const wl_interface* wl_pointer_interface = nullptr;
+    const wl_interface* wl_keyboard_interface = nullptr;
+
+    wl_interface xdg_wm_base{};
+    wl_interface xdg_positioner{};
+    wl_interface xdg_surface{};
+    wl_interface xdg_toplevel{};
+    wl_interface xdg_popup{};
+};
+
+const ServerApi* load_server_api() {
+    static const ServerApi* const api = []() -> const ServerApi* {
+        void* client_lib = ::dlopen("libwayland-client.so.0", RTLD_NOW | RTLD_LOCAL);
+        void* server_lib = ::dlopen("libwayland-server.so.0", RTLD_NOW | RTLD_LOCAL);
+        if (!client_lib || !server_lib) return nullptr;
+        auto* a = new ServerApi;
+        const auto bind = [&](auto& slot, const char* name) {
+            slot = reinterpret_cast<std::remove_reference_t<decltype(slot)>>(::dlsym(server_lib, name));
+            return slot != nullptr;
+        };
+        if (!bind(a->display_create, "wl_display_create") ||
+            !bind(a->display_destroy, "wl_display_destroy") ||
+            !bind(a->display_add_socket, "wl_display_add_socket") ||
+            !bind(a->display_init_shm, "wl_display_init_shm") ||
+            !bind(a->display_get_event_loop, "wl_display_get_event_loop") ||
+            !bind(a->display_flush_clients, "wl_display_flush_clients") ||
+            !bind(a->display_next_serial, "wl_display_next_serial") ||
+            !bind(a->event_loop_dispatch, "wl_event_loop_dispatch") ||
+            !bind(a->event_loop_add_fd, "wl_event_loop_add_fd") ||
+            !bind(a->event_source_remove, "wl_event_source_remove") ||
+            !bind(a->global_create, "wl_global_create") ||
+            !bind(a->global_destroy, "wl_global_destroy") ||
+            !bind(a->resource_create, "wl_resource_create") ||
+            !bind(a->resource_destroy, "wl_resource_destroy") ||
+            !bind(a->resource_set_implementation, "wl_resource_set_implementation") ||
+            !bind(a->resource_get_user_data, "wl_resource_get_user_data") ||
+            !bind(a->resource_post_event, "wl_resource_post_event") ||
+            !bind(a->shm_buffer_get, "wl_shm_buffer_get") ||
+            !bind(a->shm_buffer_begin_access, "wl_shm_buffer_begin_access") ||
+            !bind(a->shm_buffer_end_access, "wl_shm_buffer_end_access") ||
+            !bind(a->shm_buffer_get_data, "wl_shm_buffer_get_data") ||
+            !bind(a->shm_buffer_get_width, "wl_shm_buffer_get_width") ||
+            !bind(a->shm_buffer_get_height, "wl_shm_buffer_get_height") ||
+            !bind(a->shm_buffer_get_stride, "wl_shm_buffer_get_stride") ||
+            !bind(a->wl_compositor_interface, "wl_compositor_interface") ||
+            !bind(a->wl_surface_interface, "wl_surface_interface") ||
+            !bind(a->wl_region_interface, "wl_region_interface") ||
+            !bind(a->wl_output_interface, "wl_output_interface") ||
+            !bind(a->wl_seat_interface, "wl_seat_interface") ||
+            !bind(a->wl_pointer_interface, "wl_pointer_interface") ||
+            !bind(a->wl_keyboard_interface, "wl_keyboard_interface")) {
+            delete a;
+            return nullptr;
+        }
+        static const wl_interface* kNull[8] = {};
+        static const wl_interface* t_pos[] = {&a->xdg_positioner};
+        static const wl_interface* t_xsurf[2] = {&a->xdg_surface, a->wl_surface_interface};
+        static const wl_interface* t_tl[] = {&a->xdg_toplevel};
+        static const wl_interface* t_pop[] = {&a->xdg_popup, &a->xdg_surface, &a->xdg_positioner};
+        static const wl_interface* t_parent[] = {&a->xdg_toplevel};
+        static const wl_interface* t_seat1[2] = {a->wl_seat_interface, nullptr};
+        static const wl_interface* t_seat2[3] = {a->wl_seat_interface, nullptr, nullptr};
+        static const wl_interface* t_menu[4] = {a->wl_seat_interface, nullptr, nullptr, nullptr};
+        static const wl_interface* t_out[1] = {a->wl_output_interface};
+        static const wl_interface* t_repos[] = {&a->xdg_positioner, nullptr};
+
+        static const wl_message wm_reqs[] = {
+            {"destroy", "", kNull}, {"create_positioner", "n", t_pos},
+            {"get_xdg_surface", "no", t_xsurf}, {"pong", "u", kNull},
+        };
+        static const wl_message wm_evts[] = {{"ping", "u", kNull}};
+        a->xdg_wm_base = {"xdg_wm_base", 6, 4, wm_reqs, 1, wm_evts};
+
+        static const wl_message pos_reqs[] = {
+            {"destroy", "", kNull}, {"set_size", "ii", kNull}, {"set_anchor_rect", "iiii", kNull},
+            {"set_anchor", "u", kNull}, {"set_gravity", "u", kNull}, {"set_constraint_adjustment", "u", kNull},
+            {"set_offset", "ii", kNull}, {"set_reactive", "3", kNull}, {"set_parent_size", "3ii", kNull},
+            {"set_parent_configure", "3u", kNull},
+        };
+        a->xdg_positioner = {"xdg_positioner", 6, 10, pos_reqs, 0, nullptr};
+
+        static const wl_message xs_reqs[] = {
+            {"destroy", "", kNull}, {"get_toplevel", "n", t_tl}, {"get_popup", "n?oo", t_pop},
+            {"set_window_geometry", "iiii", kNull}, {"ack_configure", "u", kNull},
+        };
+        static const wl_message xs_evts[] = {{"configure", "u", kNull}};
+        a->xdg_surface = {"xdg_surface", 6, 5, xs_reqs, 1, xs_evts};
+
+        static const wl_message tl_reqs[] = {
+            {"destroy", "", kNull}, {"set_parent", "?o", t_parent}, {"set_title", "s", kNull},
+            {"set_app_id", "s", kNull}, {"show_window_menu", "ouii", t_menu}, {"move", "ou", t_seat1},
+            {"resize", "ouu", t_seat2}, {"set_max_size", "ii", kNull}, {"set_min_size", "ii", kNull},
+            {"set_maximized", "", kNull}, {"unset_maximized", "", kNull}, {"set_fullscreen", "?o", t_out},
+            {"unset_fullscreen", "", kNull}, {"set_minimized", "", kNull},
+        };
+        static const wl_message tl_evts[] = {
+            {"configure", "iia", kNull}, {"close", "", kNull}, {"configure_bounds", "4ii", kNull},
+            {"wm_capabilities", "5a", kNull},
+        };
+        a->xdg_toplevel = {"xdg_toplevel", 6, 14, tl_reqs, 4, tl_evts};
+
+        static const wl_message pop_reqs[] = {
+            {"destroy", "", kNull}, {"grab", "ou", t_seat1}, {"reposition", "3ou", t_repos},
+        };
+        static const wl_message pop_evts[] = {
+            {"configure", "iiii", kNull}, {"popup_done", "", kNull}, {"repositioned", "3u", kNull},
+        };
+        a->xdg_popup = {"xdg_popup", 6, 3, pop_reqs, 3, pop_evts};
+        return a;
+    }();
+    return api;
+}
+
+class Compositor {
+public:
+    Compositor() {
+        api_ = load_server_api();
+        if (!api_) return;
+        std::string tmpl = "/tmp/alchemy-wl-test-XXXXXX";
+        std::vector<char> buf(tmpl.begin(), tmpl.end());
+        buf.push_back('\0');
+        char* dir = ::mkdtemp(buf.data());
+        if (!dir) return;
+        runtime_dir_ = dir;
+        socket_name_ = "alchemy-wayland-mock";
+
+        {
+            ScopedEnv xdg("XDG_RUNTIME_DIR");
+            xdg.set(runtime_dir_.c_str());
+            display_ = api_->display_create();
+            if (!display_ || api_->display_add_socket(display_, socket_name_.c_str()) != 0) {
+                cleanup();
+                return;
+            }
+        }
+
+        api_->display_init_shm(display_);
+        loop_ = api_->display_get_event_loop(display_);
+        if (::pipe2(wake_pipe_, O_CLOEXEC | O_NONBLOCK) != 0) {
+            cleanup();
+            return;
+        }
+        wake_source_ = api_->event_loop_add_fd(loop_, wake_pipe_[0], 1, &on_wake, this);
+        g_compositor_ = api_->global_create(display_, api_->wl_compositor_interface, 4, this, &bind_compositor);
+        g_output_ = api_->global_create(display_, api_->wl_output_interface, 4, this, &bind_output);
+        g_wm_base_ = api_->global_create(display_, &api_->xdg_wm_base, 4, this, &bind_wm_base);
+        g_seat_ = api_->global_create(display_, api_->wl_seat_interface, 7, this, &bind_seat);
+
+        running_ = true;
+        thread_ = std::thread([this] {
+            while (running_) {
+                api_->event_loop_dispatch(loop_, 20);
+                api_->display_flush_clients(display_);
+            }
+        });
+        ready_ = true;
+    }
+
+    ~Compositor() {
+        running_ = false;
+        if (wake_pipe_[1] >= 0) {
+            char b = 1;
+            static_cast<void>(::write(wake_pipe_[1], &b, 1));
+        }
+        if (thread_.joinable()) thread_.join();
+        cleanup();
+    }
+
+    bool ready() const noexcept { return ready_; }
+    const std::string& runtime_dir() const noexcept { return runtime_dir_; }
+    const std::string& socket_name() const noexcept { return socket_name_; }
+
+    void run_on_server(std::function<void()> fn) {
+        std::mutex m;
+        std::condition_variable cv;
+        bool done = false;
+        {
+            std::lock_guard lk(tasks_mutex_);
+            tasks_.push_back([&] {
+                fn();
+                api_->display_flush_clients(display_);
+                std::lock_guard d(m);
+                done = true;
+                cv.notify_one();
+            });
+        }
+        char b = 1;
+        static_cast<void>(::write(wake_pipe_[1], &b, 1));
+        std::unique_lock lk(m);
+        cv.wait(lk, [&] { return done; });
+    }
+
+    void send_resize(std::int32_t w, std::int32_t h) {
+        run_on_server([this, w, h] {
+            if (!toplevel_res_ || !xdg_surface_res_) return;
+            wl_array states{0, 0, nullptr};
+            api_->resource_post_event(toplevel_res_, 0, w, h, &states);
+            api_->resource_post_event(xdg_surface_res_, 0, api_->display_next_serial(display_));
+        });
+    }
+
+    void send_pointer_and_keyboard() {
+        run_on_server([this] {
+            if (pointer_res_ && surface_res_) {
+                api_->resource_post_event(pointer_res_, 0, api_->display_next_serial(display_), surface_res_, 20 * 256, 30 * 256);
+                api_->resource_post_event(pointer_res_, 2, 100u, 50 * 256, 60 * 256);
+                api_->resource_post_event(pointer_res_, 3, api_->display_next_serial(display_), 101u, 0x110u, 1u);
+                api_->resource_post_event(pointer_res_, 3, api_->display_next_serial(display_), 102u, 0x110u, 0u);
+                api_->resource_post_event(pointer_res_, 4, 103u, 0u, -10 * 256);
+                api_->resource_post_event(pointer_res_, 5);
+            }
+            if (keyboard_res_ && surface_res_) {
+                wl_array keys{0, 0, nullptr};
+                api_->resource_post_event(keyboard_res_, 1, api_->display_next_serial(display_), surface_res_, &keys);
+                api_->resource_post_event(keyboard_res_, 3, api_->display_next_serial(display_), 200u, 30u /* KEY_A */, 1u);
+                api_->resource_post_event(keyboard_res_, 3, api_->display_next_serial(display_), 201u, 30u /* KEY_A */, 0u);
+                api_->resource_post_event(keyboard_res_, 2, api_->display_next_serial(display_), surface_res_);
+            }
+        });
+    }
+
+    struct Snapshot {
+        std::string title;
+        std::uint32_t ack_count{};
+        std::uint32_t commit_count{};
+        std::int32_t committed_scale{};
+        std::int32_t committed_width{};
+        std::int32_t committed_height{};
+        std::vector<std::uint8_t> committed_pixels;
+    };
+
+    Snapshot snapshot() {
+        Snapshot s;
+        run_on_server([&] {
+            s.title = last_title_;
+            s.ack_count = ack_count_;
+            s.commit_count = commit_count_;
+            s.committed_scale = committed_scale_;
+            s.committed_width = committed_w_;
+            s.committed_height = committed_h_;
+            s.committed_pixels = committed_pixels_;
+        });
+        return s;
+    }
+
+private:
+    void cleanup() {
+        if (wake_source_ && api_) { api_->event_source_remove(wake_source_); wake_source_ = nullptr; }
+        if (wake_pipe_[0] >= 0) { ::close(wake_pipe_[0]); wake_pipe_[0] = -1; }
+        if (wake_pipe_[1] >= 0) { ::close(wake_pipe_[1]); wake_pipe_[1] = -1; }
+        if (g_seat_ && api_) { api_->global_destroy(g_seat_); g_seat_ = nullptr; }
+        if (g_wm_base_ && api_) { api_->global_destroy(g_wm_base_); g_wm_base_ = nullptr; }
+        if (g_output_ && api_) { api_->global_destroy(g_output_); g_output_ = nullptr; }
+        if (g_compositor_ && api_) { api_->global_destroy(g_compositor_); g_compositor_ = nullptr; }
+        if (display_ && api_) { api_->display_destroy(display_); display_ = nullptr; }
+        if (!runtime_dir_.empty()) {
+            std::error_code ec;
+            std::filesystem::remove_all(runtime_dir_, ec);
+            runtime_dir_.clear();
+        }
+    }
+
+    static int on_wake(int fd, std::uint32_t, void* data) {
+        auto& self = *static_cast<Compositor*>(data);
+        char buf[64];
+        while (::read(fd, buf, sizeof(buf)) > 0) {}
+        std::deque<std::function<void()>> batch;
+        {
+            std::lock_guard lk(self.tasks_mutex_);
+            batch.swap(self.tasks_);
+        }
+        for (auto& fn : batch) fn();
+        return 0;
+    }
+
+    struct CompositorImpl {
+        void (*create_surface)(wl_client*, wl_resource*, std::uint32_t);
+        void (*create_region)(wl_client*, wl_resource*, std::uint32_t);
+    };
+    struct SurfaceImpl {
+        void (*destroy)(wl_client*, wl_resource*);
+        void (*attach)(wl_client*, wl_resource*, wl_resource*, std::int32_t, std::int32_t);
+        void (*damage)(wl_client*, wl_resource*, std::int32_t, std::int32_t, std::int32_t, std::int32_t);
+        void (*frame)(wl_client*, wl_resource*, std::uint32_t);
+        void (*set_opaque_region)(wl_client*, wl_resource*, wl_resource*);
+        void (*set_input_region)(wl_client*, wl_resource*, wl_resource*);
+        void (*commit)(wl_client*, wl_resource*);
+        void (*set_buffer_transform)(wl_client*, wl_resource*, std::int32_t);
+        void (*set_buffer_scale)(wl_client*, wl_resource*, std::int32_t);
+        void (*damage_buffer)(wl_client*, wl_resource*, std::int32_t, std::int32_t, std::int32_t, std::int32_t);
+        void (*offset)(wl_client*, wl_resource*, std::int32_t, std::int32_t);
+    };
+    struct RegionImpl {
+        void (*destroy)(wl_client*, wl_resource*);
+        void (*add)(wl_client*, wl_resource*, std::int32_t, std::int32_t, std::int32_t, std::int32_t);
+        void (*subtract)(wl_client*, wl_resource*, std::int32_t, std::int32_t, std::int32_t, std::int32_t);
+    };
+    struct OutputImpl { void (*release)(wl_client*, wl_resource*); };
+    struct SeatImpl {
+        void (*get_pointer)(wl_client*, wl_resource*, std::uint32_t);
+        void (*get_keyboard)(wl_client*, wl_resource*, std::uint32_t);
+        void (*get_touch)(wl_client*, wl_resource*, std::uint32_t);
+        void (*release)(wl_client*, wl_resource*);
+    };
+    struct PointerImpl {
+        void (*set_cursor)(wl_client*, wl_resource*, std::uint32_t, wl_resource*, std::int32_t, std::int32_t);
+        void (*release)(wl_client*, wl_resource*);
+    };
+    struct KeyboardImpl { void (*release)(wl_client*, wl_resource*); };
+    struct XdgWmBaseImpl {
+        void (*destroy)(wl_client*, wl_resource*);
+        void (*create_positioner)(wl_client*, wl_resource*, std::uint32_t);
+        void (*get_xdg_surface)(wl_client*, wl_resource*, std::uint32_t, wl_resource*);
+        void (*pong)(wl_client*, wl_resource*, std::uint32_t);
+    };
+    struct XdgSurfaceImpl {
+        void (*destroy)(wl_client*, wl_resource*);
+        void (*get_toplevel)(wl_client*, wl_resource*, std::uint32_t);
+        void (*get_popup)(wl_client*, wl_resource*, std::uint32_t, wl_resource*, wl_resource*);
+        void (*set_window_geometry)(wl_client*, wl_resource*, std::int32_t, std::int32_t, std::int32_t, std::int32_t);
+        void (*ack_configure)(wl_client*, wl_resource*, std::uint32_t);
+    };
+    struct XdgToplevelImpl {
+        void (*destroy)(wl_client*, wl_resource*);
+        void (*set_parent)(wl_client*, wl_resource*, wl_resource*);
+        void (*set_title)(wl_client*, wl_resource*, const char*);
+        void (*set_app_id)(wl_client*, wl_resource*, const char*);
+        void (*show_window_menu)(wl_client*, wl_resource*, wl_resource*, std::uint32_t, std::int32_t, std::int32_t);
+        void (*move)(wl_client*, wl_resource*, wl_resource*, std::uint32_t);
+        void (*resize)(wl_client*, wl_resource*, wl_resource*, std::uint32_t, std::uint32_t);
+        void (*set_max_size)(wl_client*, wl_resource*, std::int32_t, std::int32_t);
+        void (*set_min_size)(wl_client*, wl_resource*, std::int32_t, std::int32_t);
+        void (*set_maximized)(wl_client*, wl_resource*);
+        void (*unset_maximized)(wl_client*, wl_resource*);
+        void (*set_fullscreen)(wl_client*, wl_resource*, wl_resource*);
+        void (*unset_fullscreen)(wl_client*, wl_resource*);
+        void (*set_minimized)(wl_client*, wl_resource*);
+    };
+
+    static void destroy_res(wl_client*, wl_resource* res) { load_server_api()->resource_destroy(res); }
+
+    static void bind_compositor(wl_client* client, void* data, std::uint32_t ver, std::uint32_t id) {
+        auto& self = *static_cast<Compositor*>(data);
+        auto* res = self.api_->resource_create(client, self.api_->wl_compositor_interface, static_cast<int>(ver), id);
+        static const CompositorImpl impl = {
+            [](wl_client* c, wl_resource* r, std::uint32_t sid) {
+                auto& s = *static_cast<Compositor*>(load_server_api()->resource_get_user_data(r));
+                auto* surf = s.api_->resource_create(c, s.api_->wl_surface_interface, 4, sid);
+                if (!s.surface_res_) s.surface_res_ = surf;
+                static const SurfaceImpl simpl = {
+                    [](wl_client*, wl_resource* sr) {
+                        auto& st = *static_cast<Compositor*>(load_server_api()->resource_get_user_data(sr));
+                        if (st.surface_res_ == sr) st.surface_res_ = nullptr;
+                        st.api_->resource_destroy(sr);
+                    },
+                    [](wl_client*, wl_resource* sr, wl_resource* buf, std::int32_t, std::int32_t) {
+                        auto& st = *static_cast<Compositor*>(load_server_api()->resource_get_user_data(sr));
+                        if (sr == st.surface_res_) st.pending_buffer_ = buf;
+                    },
+                    [](wl_client*, wl_resource*, std::int32_t, std::int32_t, std::int32_t, std::int32_t) {},
+                    [](wl_client*, wl_resource*, std::uint32_t) {},
+                    [](wl_client*, wl_resource*, wl_resource*) {},
+                    [](wl_client*, wl_resource*, wl_resource*) {},
+                    [](wl_client*, wl_resource* sr) {
+                        auto& st = *static_cast<Compositor*>(load_server_api()->resource_get_user_data(sr));
+                        if (sr != st.surface_res_) return;
+                        if (!st.initial_configured_ && st.xdg_surface_res_ && st.toplevel_res_) {
+                            st.initial_configured_ = true;
+                            wl_array states{0, 0, nullptr};
+                            st.api_->resource_post_event(st.toplevel_res_, 0, 0, 0, &states);
+                            st.api_->resource_post_event(st.xdg_surface_res_, 0, st.api_->display_next_serial(st.display_));
+                        }
+                        if (st.pending_buffer_) {
+                            if (auto* shm = st.api_->shm_buffer_get(st.pending_buffer_)) {
+                                st.api_->shm_buffer_begin_access(shm);
+                                st.committed_w_ = st.api_->shm_buffer_get_width(shm);
+                                st.committed_h_ = st.api_->shm_buffer_get_height(shm);
+                                const std::int32_t stride = st.api_->shm_buffer_get_stride(shm);
+                                const auto* px = static_cast<const std::uint8_t*>(st.api_->shm_buffer_get_data(shm));
+                                st.committed_pixels_.assign(px, px + static_cast<std::size_t>(stride) * st.committed_h_);
+                                st.api_->shm_buffer_end_access(shm);
+                                st.committed_scale_ = st.pending_scale_;
+                                ++st.commit_count_;
+                            }
+                            st.api_->resource_post_event(st.pending_buffer_, 0 /* wl_buffer.release */);
+                            st.pending_buffer_ = nullptr;
+                        }
+                    },
+                    [](wl_client*, wl_resource*, std::int32_t) {},
+                    [](wl_client*, wl_resource* sr, std::int32_t factor) {
+                        auto& st = *static_cast<Compositor*>(load_server_api()->resource_get_user_data(sr));
+                        if (sr == st.surface_res_) st.pending_scale_ = factor;
+                    },
+                    [](wl_client*, wl_resource*, std::int32_t, std::int32_t, std::int32_t, std::int32_t) {},
+                    [](wl_client*, wl_resource*, std::int32_t, std::int32_t) {},
+                };
+                s.api_->resource_set_implementation(surf, &simpl, &s, nullptr);
+            },
+            [](wl_client* c, wl_resource* r, std::uint32_t rid) {
+                auto& s = *static_cast<Compositor*>(load_server_api()->resource_get_user_data(r));
+                auto* reg = s.api_->resource_create(c, s.api_->wl_region_interface, 1, rid);
+                static const RegionImpl rimpl = {
+                    &destroy_res,
+                    [](wl_client*, wl_resource*, std::int32_t, std::int32_t, std::int32_t, std::int32_t) {},
+                    [](wl_client*, wl_resource*, std::int32_t, std::int32_t, std::int32_t, std::int32_t) {},
+                };
+                s.api_->resource_set_implementation(reg, &rimpl, &s, nullptr);
+            },
+        };
+        self.api_->resource_set_implementation(res, &impl, &self, nullptr);
+    }
+
+    static void bind_output(wl_client* client, void* data, std::uint32_t ver, std::uint32_t id) {
+        auto& self = *static_cast<Compositor*>(data);
+        auto* res = self.api_->resource_create(client, self.api_->wl_output_interface, static_cast<int>(ver), id);
+        static const OutputImpl impl = {&destroy_res};
+        self.api_->resource_set_implementation(res, &impl, &self, nullptr);
+        self.api_->resource_post_event(res, 0, 0, 0, 520, 290, 0, "Alchemy", "MockHiDPI", 0);
+        self.api_->resource_post_event(res, 1, 0x3u, 3840, 2160, 60000);
+        if (ver >= 2) self.api_->resource_post_event(res, 3, 2);
+        if (ver >= 4) self.api_->resource_post_event(res, 4, "MOCK-DP-1");
+        if (ver >= 2) self.api_->resource_post_event(res, 2);
+    }
+
+    static void bind_wm_base(wl_client* client, void* data, std::uint32_t ver, std::uint32_t id) {
+        auto& self = *static_cast<Compositor*>(data);
+        auto* res = self.api_->resource_create(client, &self.api_->xdg_wm_base, static_cast<int>(ver), id);
+        static const XdgWmBaseImpl impl = {
+            &destroy_res,
+            [](wl_client*, wl_resource*, std::uint32_t) {},
+            [](wl_client* c, wl_resource* r, std::uint32_t xsid, wl_resource* surf) {
+                auto& s = *static_cast<Compositor*>(load_server_api()->resource_get_user_data(r));
+                s.surface_res_ = surf;
+                auto* xs = s.api_->resource_create(c, &s.api_->xdg_surface, 4, xsid);
+                s.xdg_surface_res_ = xs;
+                s.initial_configured_ = false;
+                static const XdgSurfaceImpl xsimpl = {
+                    [](wl_client*, wl_resource* xr) {
+                        auto& st = *static_cast<Compositor*>(load_server_api()->resource_get_user_data(xr));
+                        if (st.xdg_surface_res_ == xr) st.xdg_surface_res_ = nullptr;
+                        st.api_->resource_destroy(xr);
+                    },
+                    [](wl_client* c2, wl_resource* xr, std::uint32_t tlid) {
+                        auto& st = *static_cast<Compositor*>(load_server_api()->resource_get_user_data(xr));
+                        auto* tl = st.api_->resource_create(c2, &st.api_->xdg_toplevel, 4, tlid);
+                        st.toplevel_res_ = tl;
+                        static const XdgToplevelImpl tlimpl = {
+                            [](wl_client*, wl_resource* tr) {
+                                auto& m = *static_cast<Compositor*>(load_server_api()->resource_get_user_data(tr));
+                                if (m.toplevel_res_ == tr) m.toplevel_res_ = nullptr;
+                                m.api_->resource_destroy(tr);
+                            },
+                            [](wl_client*, wl_resource*, wl_resource*) {},
+                            [](wl_client*, wl_resource* tr, const char* title) {
+                                auto& m = *static_cast<Compositor*>(load_server_api()->resource_get_user_data(tr));
+                                m.last_title_ = title ? title : "";
+                            },
+                            [](wl_client*, wl_resource*, const char*) {},
+                            [](wl_client*, wl_resource*, wl_resource*, std::uint32_t, std::int32_t, std::int32_t) {},
+                            [](wl_client*, wl_resource*, wl_resource*, std::uint32_t) {},
+                            [](wl_client*, wl_resource*, wl_resource*, std::uint32_t, std::uint32_t) {},
+                            [](wl_client*, wl_resource*, std::int32_t, std::int32_t) {},
+                            [](wl_client*, wl_resource*, std::int32_t, std::int32_t) {},
+                            [](wl_client*, wl_resource*) {},
+                            [](wl_client*, wl_resource*) {},
+                            [](wl_client*, wl_resource*, wl_resource*) {},
+                            [](wl_client*, wl_resource*) {},
+                            [](wl_client*, wl_resource*) {},
+                        };
+                        st.api_->resource_set_implementation(tl, &tlimpl, &st, nullptr);
+                    },
+                    [](wl_client*, wl_resource*, std::uint32_t, wl_resource*, wl_resource*) {},
+                    [](wl_client*, wl_resource*, std::int32_t, std::int32_t, std::int32_t, std::int32_t) {},
+                    [](wl_client*, wl_resource* xr, std::uint32_t) {
+                        auto& st = *static_cast<Compositor*>(load_server_api()->resource_get_user_data(xr));
+                        ++st.ack_count_;
+                    },
+                };
+                s.api_->resource_set_implementation(xs, &xsimpl, &s, nullptr);
+            },
+            [](wl_client*, wl_resource*, std::uint32_t) {},
+        };
+        self.api_->resource_set_implementation(res, &impl, &self, nullptr);
+    }
+
+    static void bind_seat(wl_client* client, void* data, std::uint32_t ver, std::uint32_t id) {
+        auto& self = *static_cast<Compositor*>(data);
+        auto* res = self.api_->resource_create(client, self.api_->wl_seat_interface, static_cast<int>(ver), id);
+        static const SeatImpl impl = {
+            [](wl_client* c, wl_resource* r, std::uint32_t pid) {
+                auto& s = *static_cast<Compositor*>(load_server_api()->resource_get_user_data(r));
+                auto* p = s.api_->resource_create(c, s.api_->wl_pointer_interface, 7, pid);
+                s.pointer_res_ = p;
+                static const PointerImpl pimpl = {
+                    [](wl_client*, wl_resource*, std::uint32_t, wl_resource*, std::int32_t, std::int32_t) {},
+                    [](wl_client*, wl_resource* pr) {
+                        auto& st = *static_cast<Compositor*>(load_server_api()->resource_get_user_data(pr));
+                        if (st.pointer_res_ == pr) st.pointer_res_ = nullptr;
+                        st.api_->resource_destroy(pr);
+                    },
+                };
+                s.api_->resource_set_implementation(p, &pimpl, &s, nullptr);
+            },
+            [](wl_client* c, wl_resource* r, std::uint32_t kid) {
+                auto& s = *static_cast<Compositor*>(load_server_api()->resource_get_user_data(r));
+                auto* k = s.api_->resource_create(c, s.api_->wl_keyboard_interface, 7, kid);
+                s.keyboard_res_ = k;
+                static const KeyboardImpl kimpl = {
+                    [](wl_client*, wl_resource* kr) {
+                        auto& st = *static_cast<Compositor*>(load_server_api()->resource_get_user_data(kr));
+                        if (st.keyboard_res_ == kr) st.keyboard_res_ = nullptr;
+                        st.api_->resource_destroy(kr);
+                    },
+                };
+                s.api_->resource_set_implementation(k, &kimpl, &s, nullptr);
+                // Minimal XKB v1 keymap mapping evdev KEY_A (30 -> XKB keycode 38) to 'a'.
+                static constexpr char kMinimalKeymap[] = R"XKB(
+xkb_keymap {
+  xkb_keycodes "(unnamed)" {
+    minimum = 8;
+    maximum = 255;
+    <AC01> = 38;
+  };
+  xkb_types "(unnamed)" {
+    type "ONE_LEVEL" { modifiers = none; level_name[Level1] = "Any"; };
+  };
+  xkb_compatibility "(unnamed)" {
+    interpret.useModMapMods = AnyLevel;
+    interpret.repeat = False;
+  };
+  xkb_symbols "(unnamed)" {
+    key <AC01> { [ a ] };
+  };
+};
+)XKB";
+                const std::size_t sz = sizeof(kMinimalKeymap);
+                const int fd = ::memfd_create("alchemy-mock-keymap", MFD_CLOEXEC);
+                if (fd >= 0) {
+                    if (::ftruncate(fd, static_cast<off_t>(sz)) == 0 &&
+                        ::write(fd, kMinimalKeymap, sz) == static_cast<ssize_t>(sz)) {
+                        s.api_->resource_post_event(k, 0 /* keymap */, 1u /* xkb_v1 */, fd,
+                                                    static_cast<std::uint32_t>(sz));
+                    }
+                    ::close(fd);
+                }
+                s.api_->resource_post_event(k, 5 /* repeat_info */, 25, 400);
+            },
+            [](wl_client*, wl_resource*, std::uint32_t) {},
+            &destroy_res,
+        };
+        self.api_->resource_set_implementation(res, &impl, &self, nullptr);
+        self.api_->resource_post_event(res, 0 /* capabilities */, 3u /* pointer | keyboard */);
+        if (ver >= 2) self.api_->resource_post_event(res, 1 /* name */, "mock-seat");
+    }
+
+    const ServerApi* api_{};
+    wl_display* display_{};
+    wl_event_loop* loop_{};
+    wl_event_source* wake_source_{};
+    wl_global* g_compositor_{};
+    wl_global* g_output_{};
+    wl_global* g_wm_base_{};
+    wl_global* g_seat_{};
+    wl_resource* surface_res_{};
+    wl_resource* xdg_surface_res_{};
+    wl_resource* toplevel_res_{};
+    wl_resource* pointer_res_{};
+    wl_resource* keyboard_res_{};
+    wl_resource* pending_buffer_{};
+    std::int32_t pending_scale_{1};
+    bool initial_configured_{};
+    std::string last_title_;
+    std::uint32_t ack_count_{};
+    std::uint32_t commit_count_{};
+    std::int32_t committed_scale_{};
+    std::int32_t committed_w_{};
+    std::int32_t committed_h_{};
+    std::vector<std::uint8_t> committed_pixels_;
+
+    int wake_pipe_[2]{-1, -1};
+    std::mutex tasks_mutex_;
+    std::deque<std::function<void()>> tasks_;
+    std::atomic<bool> running_{false};
+    std::thread thread_;
+    std::string runtime_dir_;
+    std::string socket_name_;
+    bool ready_{};
+};
+
+} // namespace wayland_mock
+
+// Isolated in-process mock Wayland compositor test (headless-safe; never touches
+// any user desktop or Xvfb session; skips cleanly if libwayland isn't installed).
+void linux_wayland_mock_compositor_test() {
+    namespace gui = alchemy::gui;
+    if (!wayland_mock::load_server_api()) {
+        std::cout << "libwayland-client/server not installed: Wayland mock compositor test skipped\n";
+        return;
+    }
+
+    wayland_mock::Compositor compositor;
+    require(compositor.ready(), "mock Wayland compositor started");
+
+    ScopedEnv xdg_runtime("XDG_RUNTIME_DIR");
+    ScopedEnv wl_display("WAYLAND_DISPLAY");
+    ScopedEnv backend("ALCHEMY_LINUX_BACKEND");
+    xdg_runtime.set(compositor.runtime_dir().c_str());
+    wl_display.set(compositor.socket_name().c_str());
+    backend.unset();   // verify automatic Wayland backend selection
+
+    auto server = host::ui::create_window_server();
+    require(server != nullptr && server->interactive(), "Wayland WindowSystem connects to mock compositor");
+    require(host::gpu::vulkan_surface_extension() == "VK_KHR_wayland_surface",
+            "vulkan_surface_extension reports VK_KHR_wayland_surface while Wayland is active");
+
+    const auto screens = server->screens();
+    require(screens.size() == 1 && screens[0].backing_scale == 2.0 &&
+                screens[0].pixel_width == 3840 && screens[0].pixel_height == 2160 &&
+                std::abs(screens[0].frame.size.width - 1920.0) < 0.5 &&
+                std::abs(screens[0].frame.size.height - 1080.0) < 0.5,
+            "Wayland screens() reports 2x HiDPI wl_output");
+    const auto mons = host::ui::monitors();
+    require(mons && mons->size() == 1 && (*mons)[0].primary && (*mons)[0].left == 0 && (*mons)[0].top == 0 &&
+                (*mons)[0].width == 3840 && (*mons)[0].height == 2160,
+            "Wayland monitors() reflects wl_output");
+
+    struct Sink final : gui::WindowEventSink {
+        bool resized{};
+        gui::Size resized_to{};
+        bool entered{}, moved{}, clicked{}, scrolled{};
+        bool became_key{}, resigned_key{}, key_a_down{};
+        std::string key_a_chars;
+
+        void handle_event(const gui::Event& e) override {
+            if (e.kind == gui::EventKind::notification) {
+                if (e.notification == gui::Notification::resized) { resized = true; resized_to = e.rect.size; }
+                else if (e.notification == gui::Notification::became_key) became_key = true;
+                else if (e.notification == gui::Notification::resigned_key) resigned_key = true;
+            } else if (e.kind == gui::EventKind::input) {
+                if (e.type == gui::event_type::mouse_entered) entered = true;
+                else if (e.type == gui::event_type::mouse_moved) moved = true;
+                else if (e.type == gui::event_type::left_mouse_down && e.click_count == 1) clicked = true;
+                else if (e.type == gui::event_type::scroll_wheel && e.delta_y > 0) scrolled = true;
+                else if (e.type == gui::event_type::key_down && e.key_code == 0x00) {
+                    key_a_down = true;
+                    key_a_chars = e.characters;
+                }
+            }
+        }
+    };
+
+    auto sink = std::make_shared<Sink>();
+    gui::WindowDesc desc;
+    desc.content_rect = {{0, 0}, {100, 60}};
+    desc.title = "Alchemy Wayland Mock";
+    desc.visible = true;
+    desc.accepts_mouse_moved = true;
+    const gui::WindowId win = server->create_window(desc, sink);
+    const auto native = reinterpret_cast<std::uintptr_t>(server->native_handle(win));
+    require(native != 0 && server->backing_scale(win) == 2.0, "Wayland window created at 2x backing scale");
+
+    const auto csz0 = host::ui::window_client_size(native);
+    require(csz0 && csz0->width == 200 && csz0->height == 120, "Wayland window_client_size is 2x points (200x120)");
+
+    for (int i = 0; i < 20 && compositor.snapshot().ack_count < 1; ++i) {
+        server->dispatch_messages();
+        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    }
+    require(compositor.snapshot().title == "Alchemy Wayland Mock" && compositor.snapshot().ack_count >= 1,
+            "xdg_toplevel title and initial configure acked");
+
+    // Compositor resize (160x90 pt -> 320x180 px) also exercises run_loop wait_for_input on Wayland fd.
+    std::thread resize_trigger([&] {
+        std::this_thread::sleep_for(std::chrono::milliseconds(15));
+        compositor.send_resize(160, 90);
+    });
+    const auto woken = host::ui::wait_for_input({}, 1000, true);
+    resize_trigger.join();
+    require(woken && *woken == 0, "wait_for_input wakes on Wayland display fd");
+    server->dispatch_messages();
+    require(sink->resized && sink->resized_to.width == 160.0 && sink->resized_to.height == 90.0,
+            "Wayland xdg_toplevel configure resize delivered");
+    const auto csz1 = host::ui::window_client_size(native);
+    require(csz1 && csz1->width == 320 && csz1->height == 180, "Wayland window_client_size updated to 320x180");
+
+    // present_bitmap commits a valid wl_shm buffer with exact BGRA pixels at buffer_scale 2.
+    std::vector<std::uint8_t> bgra(320u * 180u * 4u);
+    for (std::uint32_t y = 0; y < 180; ++y)
+        for (std::uint32_t x = 0; x < 320; ++x) {
+            const std::size_t off = (static_cast<std::size_t>(y) * 320u + x) * 4u;
+            bgra[off + 0] = static_cast<std::uint8_t>(x & 0xff);
+            bgra[off + 1] = static_cast<std::uint8_t>(y & 0xff);
+            bgra[off + 2] = 0x5au;
+            bgra[off + 3] = 0xffu;
+        }
+    server->present_bitmap(win, {320, 180, 320 * 4, bgra.data()});
+    for (int i = 0; i < 40 && compositor.snapshot().commit_count < 1; ++i) {
+        server->dispatch_messages();
+        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    }
+    const auto snap = compositor.snapshot();
+    require(snap.committed_width == 320 && snap.committed_height == 180 && snap.committed_scale == 2 &&
+                snap.committed_pixels == bgra,
+            "Wayland present_bitmap committed exact 320x180 SHM pixels at scale 2");
+
+    // Synthetic pointer + keyboard events reach WindowEventSink.
+    compositor.send_pointer_and_keyboard();
+    for (int i = 0; i < 60 && !(sink->scrolled && sink->resigned_key); ++i) {
+        server->dispatch_messages();
+        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    }
+    require(sink->entered && sink->moved && sink->clicked && sink->scrolled,
+            "Wayland pointer events reached WindowEventSink");
+    require(sink->became_key && sink->key_a_down && sink->key_a_chars == "a" && sink->resigned_key,
+            "Wayland keyboard events reached WindowEventSink");
+
+    server->destroy_window(win);
+    server->shutdown();
+    server.reset();
+    require(host::gpu::vulkan_surface_extension() == "VK_KHR_xcb_surface",
+            "vulkan_surface_extension reverts to XCB after Wayland shutdown");
 }
 #endif
 

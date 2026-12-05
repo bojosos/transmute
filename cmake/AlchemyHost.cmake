@@ -66,9 +66,11 @@ endif()
 file(GLOB alchemy_host_gui_sources CONFIGURE_DEPENDS
     "${PROJECT_SOURCE_DIR}/src/alchemy/host/${ALCHEMY_HOST}/gui/*.cpp")
 list(APPEND ALCHEMY_GUI_SOURCES ${alchemy_host_gui_sources})
-# The Linux GUI areas speak X11 through XCB, with xkbcommon for keyboards, RandR
-# for screens, XFixes for clipboard changes, Render for colour cursors and
-# ScreenSaver for idle time (`apt install libxcb1-dev libxcb-xkb-dev
+# The Linux GUI areas speak native Wayland (wayland_window_server.cpp loads
+# libwayland-client.so.0 and libwayland-cursor.so.0 at run time via dlopen,
+# needing no extra dev packages) and X11 through XCB, with xkbcommon for
+# keyboards, RandR for screens, XFixes for clipboard changes, Render for colour
+# cursors and ScreenSaver for idle time (`apt install libxcb1-dev libxcb-xkb-dev
 # libxcb-cursor-dev libxcb-icccm4-dev libxcb-randr0-dev libxcb-xfixes0-dev
 # libxcb-render0-dev libxcb-render-util0-dev libxcb-screensaver0-dev
 # libxkbcommon-dev libxkbcommon-x11-dev`).

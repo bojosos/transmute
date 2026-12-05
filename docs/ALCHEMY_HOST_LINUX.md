@@ -2,7 +2,7 @@
 
 This page maps each host area to Linux. The Linux backends are in progress.
 
-## State (2026-11-10)
+## State (2026-12-05)
 
 * **Build.** Clang 21 on Ubuntu 26.04 (x86-64) builds `alchemy`, `alchemy-fx`,
   `alchemy_host_tests` and `fx_host_tests`:
@@ -43,8 +43,11 @@ This page maps each host area to Linux. The Linux backends are in progress.
   named mutexes and semaphores as FIFOs), time, vm, sections (memfd, POSIX
   shared memory), net (BSD sockets), ipc (abstract UNIX sockets), system
   (power requests and sleep/wake notifications through logind), debug, locale and icu (the distribution's
-  ICU), crypto and http (OpenSSL 3, libcurl; data protection below), and
-  dns_sd's address lookups. The debug area's fatal-fault handler passes each
+  ICU), crypto and http (OpenSSL 3, libcurl, GSettings `org.gnome.system.proxy`
+  and built-in PAC `auto_proxy` evaluation; data protection below), and
+  `dns_sd` (address lookups plus Avahi DNS-SD `available`, `browse`,
+  `browse_domains`, `resolve` and `register_service` via runtime
+  `dlopen("libavahi-client.so.3")`). The debug area's fatal-fault handler passes each
   fault to the fx engine's
   handler first (a guarded read or a guest fault is the engine's), in either
   installation order.
@@ -70,28 +73,42 @@ This page maps each host area to Linux. The Linux backends are in progress.
     and HOME and XDG_RUNTIME_DIR are private, so no prompt can reach a
     desktop. GLib falls back to `$XDG_RUNTIME_DIR/bus`, so unsetting
     DBUS_SESSION_BUS_ADDRESS alone is not enough.
-* **The window server** (`src/alchemy/host/linux/gui/window_server.cpp`)
-  speaks X11 through XCB, with xkbcommon for keys (the packages are listed
-  in `cmake/AlchemyHost.cmake`). It covers:
-  * top-level windows;
-  * expose, move, resize, focus and close notifications;
-  * mouse buttons, click counts, the wheel and motion;
-  * keys with macOS key codes and NSEvent function-key characters;
-  * `present_bitmap` through PutImage;
-  * a run-loop wait that polls the X socket with the handles;
-  * screens: RandR 1.5 monitors, the primary one at AppKit's origin, the
-    window manager's work area as the visible frame;
-  * the X CLIPBOARD selection for UTF-8 text and PNG images, both ways (INCR
-    transfers too; XFixes counts other clients' changes);
-  * cursors from the cursor theme (the core cursor font's names as
-    fallbacks), Render ARGB cursors from images, XFixes hiding;
-  * HiDPI backing scale (`GDK_SCALE`, `QT_SCALE_FACTOR`, `Xft.dpi` from
-    `RESOURCE_MANAGER`), live `backing_changed` notifications;
-  * drag and drop (XDND v5, `text/uri-list` and UTF-8 text payloads);
-  * IME / XKB Compose dead keys (`xkbcommon-compose`);
-  * cursor confinement (`xcb_grab_pointer`) and relative mouse mode (XInput2
-    `XI_RawMotion` via `dlopen("libxcb-xinput.so.0")` with pointer-warp
-    fallback).
+* **The window server** (`src/alchemy/host/linux/gui/window_server.cpp`,
+  `wayland_window_server.cpp`) supports both native Wayland and X11/XCB,
+  selecting Wayland automatically when `WAYLAND_DISPLAY` connects cleanly
+  with seamless fallback to X11/Xvfb (override via
+  `ALCHEMY_LINUX_BACKEND=wayland|x11`):
+  * **Native Wayland** (`gui/wayland_window_server.cpp`, runtime
+    `dlopen("libwayland-client.so.0")` and `libwayland-cursor.so.0`, zero
+    extra link dependencies): `xdg_wm_base` / `xdg_toplevel` /
+    `zxdg_decoration_manager_v1` SSD, double-buffered `memfd` `wl_shm`
+    `present_bitmap`, HiDPI `wl_output.scale` + `wp_fractional_scale_v1` +
+    `wp_viewporter`, `wl_keyboard` + `xkbcommon-compose`, `wl_pointer` +
+    cursor themes/custom images + `zwp_pointer_constraints_v1` +
+    `zwp_relative_pointer_v1`, `wl_data_device` clipboard & DnD, Wayland
+    display fd polling in `gui/run_loop.cpp`, and `VK_KHR_wayland_surface`
+    in `gui/gpu.cpp`. Tested headless in `alchemy_gui_host` against an
+    in-process `libwayland-server.so.0` mock compositor.
+  * **X11/XCB** (`gui/window_server.cpp`, with xkbcommon for keys; packages
+    listed in `cmake/AlchemyHost.cmake`):
+    * top-level windows, expose, move, resize, focus and close notifications;
+    * mouse buttons, click counts, the wheel and motion;
+    * keys with macOS key codes and NSEvent function-key characters;
+    * `present_bitmap` through PutImage;
+    * a run-loop wait that polls the X socket with the handles;
+    * screens: RandR 1.5 monitors, the primary one at AppKit's origin, the
+      window manager's work area as the visible frame;
+    * the X CLIPBOARD selection for UTF-8 text and PNG images, both ways
+      (INCR transfers too; XFixes counts other clients' changes);
+    * cursors from the cursor theme (the core cursor font's names as
+      fallbacks), Render ARGB cursors from images, XFixes hiding;
+    * HiDPI backing scale (`GDK_SCALE`, `QT_SCALE_FACTOR`, `Xft.dpi` from
+      `RESOURCE_MANAGER`), live `backing_changed` notifications;
+    * drag and drop (XDND v5, `text/uri-list` and UTF-8 text payloads);
+    * IME / XKB Compose dead keys (`xkbcommon-compose`);
+    * cursor confinement (`xcb_grab_pointer`) and relative mouse mode
+      (XInput2 `XI_RawMotion` via `dlopen("libxcb-xinput.so.0")` with
+      pointer-warp fallback).
 * **The ui area** (`gui/ui.cpp`): idle time (X ScreenSaver), the keyboard
   kind (the XKB layout), appearance, accessibility and desktop picture get/set
   from GSettings/GTK, the pixel under the pointer, a timerfd frame timer,
@@ -102,10 +119,10 @@ This page maps each host area to Linux. The Linux backends are in progress.
   via runtime `libgtk-3.so.0`; non-blocking `Error::unsupported` when cloaked
   or headless).
 * **Vulkan and OpenGL** (`gui/gpu.cpp`, `gui/gl.cpp`):
-  * Vulkan: the system loader (`libvulkan.so.1`) and `VK_KHR_xcb_surface`
-    windows. On WSL the device is Mesa's lavapipe (`apt install libvulkan1
-    mesa-vulkan-drivers`). The MSL compiler runs the distribution's clang as on
-    Windows.
+  * Vulkan: the system loader (`libvulkan.so.1`) with `VK_KHR_wayland_surface`
+    on Wayland sessions and `VK_KHR_xcb_surface` on X11 sessions. On WSL the
+    device is Mesa's lavapipe (`apt install libvulkan1 mesa-vulkan-drivers`).
+    The MSL compiler runs the distribution's clang as on Windows.
   * OpenGL (`CGL`): runtime `dlopen("libEGL.so.1")` preferring
     `EGL_PLATFORM_SURFACELESS_MESA` (works headless without `DISPLAY` as well
     as under X11), supporting both Core Profile (4.6 down to 3.2) and
@@ -115,7 +132,9 @@ This page maps each host area to Linux. The Linux backends are in progress.
 * **Media** (`gui/audio.cpp`, `midi.cpp`, `camera.cpp`, `speech.cpp`,
   `media_codec.cpp`). `apt install libpulse-dev libasound2-dev`, and for
   codecs `libgstreamer1.0-dev libgstreamer-plugins-base1.0-dev`.
-  * audio: PulseAudio's client library (PipeWire and WSLg serve it);
+  * audio: PulseAudio's client library (PipeWire and WSLg serve it),
+    including playback, capture and monitor-source loopback capture
+    (`open_loopback`);
   * MIDI: ALSA's sequencer (none in WSL);
   * cameras: V4L2, NV12 and YUYV (none in WSL);
   * speech: unsupported (speech-dispatcher only speaks aloud; eSpeak NG is
@@ -217,11 +236,14 @@ This page maps each host area to Linux. The Linux backends are in progress.
     real X input through `xdotool`, `gui_window_events` reports clicks,
     double clicks, the wheel, shifted keys, arrows, function keys and
     modifier changes;
-  * QLab draws its welcome window (fontconfig stand-ins for the Windows
-    families CoreText names);
-  * Blender headless (`-b`, a Python expression adding a mesh) and Blender
-    4.5 LTS GUI on Xvfb + Mesa lavapipe (full 3D viewport, splash screen,
-    outliner, properties and timeline);
+  * QLab 5.6.3 draws its welcome window (fontconfig stand-ins for the
+    Windows families CoreText names);
+  * Swift ARM64 guest suite (9/10 fixtures pass under `alchemy-fx`);
+  * Blender 4.5.14 LTS headless Cycles CPU render (`-b`, 320x240 8 spp) and
+    Blender 4.5.14 LTS GUI on Xvfb + Mesa lavapipe + `libm2v_capi.so` (full
+    3D viewport, splash screen, outliner, properties and timeline; set
+    `ALCHEMY_METAL_DEVICE_NAME` when running on lavapipe without
+    `VK_KHR_fragment_shader_barycentric`);
   * Google Chrome 155 multi-process GUI on Xvfb with V8 JIT: software
     compositor (`--disable-gpu`), bundled SwiftShader WebGL 2, and default
     Skia Graphite / Dawn Metal + ANGLE Metal on Mesa lavapipe with
@@ -248,9 +270,9 @@ This page maps each host area to Linux. The Linux backends are in progress.
   `net::export_socket` go through it. Only the same user's processes are
   served.
 * **Not done yet:**
-  * native Wayland window-server backend (X11/XCB covers desktop and XWayland);
   * case-insensitive lookups under the Alchemy root (WSL's kernel has no ext4
     casefold);
+  * `NSSpeechSynthesizer` (no permissive offline Linux TTS library);
   * the x64 reference JIT and the PE personality (Windows-only by design).
 * **Guest runs on WSL.** WSL sessions inherit WSLg's `DISPLAY=:0` (the
   desktop): set `DISPLAY` to a private `Xvfb` display or unset it. Don't set
@@ -259,10 +281,12 @@ This page maps each host area to Linux. The Linux backends are in progress.
   `ubuntu-24.04` with Clang 21 and runs the headless tests in
   `scripts/ci/linux_tests.txt` (209 tests, including `alchemy_gui_devices` and
   `alchemy_gui_opengl`) and the display-backed GUI tests in
-  `scripts/ci/linux_xvfb_tests.txt` (8 tests) on Xvfb. The `conformance-linux`
-  job runs all six open-source conformance suites (`scripts/conformance/`,
-  2,606 tests / 1,104 baseline passes, 0 regressions) under the Linux
-  `alchemy-fx` build.
+  `scripts/ci/linux_xvfb_tests.txt` (8 tests, including `alchemy_gui_host`'s
+  in-process Wayland mock compositor and PulseAudio loopback) on Xvfb. The
+  `conformance-linux` job runs all six open-source conformance suites
+  (`scripts/conformance/`, 2,606 tests: 1,104/1,104 baseline passes plus 118
+  newly passing and `dispatch/context_for_key` = 1,223 total passes, 0
+  regressions) under the Linux `alchemy-fx` build.
 
 The macOS layer (`src/alchemy/darwin/`, the loader, the Objective-C
 runtime) talks to the operating system only through the host API in
