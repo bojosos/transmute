@@ -1,11 +1,10 @@
-# Building Alchemy: Ninja and the shared compiler cache
+# Building Alchemy: Windows (Ninja + sccache) and Linux (Clang + ccache)
 
-Many sessions build at once on one machine, and each worktree compiles nearly the same
-sources. The shared compiler cache compiles each object once, and makes it a cache hit in every
-other worktree.
-
-It is opt-in. Without `TRANSMUTE_COMPILER_CACHE` the build is the same as before: the Visual
-Studio generator, `/MP`, and `/Zi`.
+On Windows, Ninja with an optional shared `sccache` lets multiple worktrees
+compile nearly the same sources once and reuse object cache hits across builds.
+It is opt-in: without `TRANSMUTE_COMPILER_CACHE`, the plain Visual Studio
+generator (`/MP` and `/Zi`) works as well ([TRANSMUTE.md](TRANSMUTE.md)).
+For Linux x64 builds (`ALCHEMY_HOST=linux`), see [Linux (x64)](#linux-x64) below.
 
 ## One-time setup (per machine)
 
@@ -48,10 +47,13 @@ cmake -S . -B build -G "Ninja Multi-Config" -DCMAKE_CONFIGURATION_TYPES=Release 
 cmake --build build --config Release --target alchemy-fx <test targets> -- -j 4
 ```
 
-* `-j` is Ninja's job count: one compiler per job. On the shared machine use `-j 4`, or
-  `-j 2` when three or more builds are running. The wave build locks still apply.
-* Never build `alchemy_llvm_runtimes`, `alchemy_swift_runtime` or `alchemy_expat_runtime`
-  from a worktree. They rewrite shared artifacts.
+* `-j` is Ninja's job count: one compiler per job. Use `-j 4` (or `-j 2` when
+  several builds run concurrently on the same machine).
+* Never build the guest runtime targets (`alchemy_llvm_runtimes`,
+  `alchemy_swift_runtime`, `alchemy_expat_runtime`, `alchemy_libxml2_runtime`,
+  `alchemy_libxslt_runtime`, `alchemy_libcurl_runtime`, `alchemy_libffi_runtime`,
+  `alchemy_sqlite_runtime`, `alchemy_icu_runtime`) from a secondary worktree:
+  they write into shared `artifacts/` directories.
 * `sccache --show-stats` (in `$env:TRANSMUTE_SCCACHE_DIR`) shows the hits and misses for this
   checkout's server.
 
@@ -93,3 +95,30 @@ cmake --build build --config Release --target alchemy-fx <test targets> -- -j 4
 * **The cache-built binary works:** Chrome strict headless `--dump-dom` with it exits 0 with
   `data-js="ran"`.
 * **The executables differ only in the link timestamp.**
+
+## Linux (x64)
+
+Alchemy's Linux host backend (`ALCHEMY_HOST=linux`) and poison-header boundary
+build (`ALCHEMY_HOST=null`) are built and tested in CI on Ubuntu 24.04 with
+Clang 21, LLD, Ninja, and `ccache` (`.github/workflows/ci.yml` lists the exact
+`apt-get` `-dev` packages):
+
+```sh
+cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release \
+  -DCMAKE_C_COMPILER=clang -DCMAKE_CXX_COMPILER=clang++ -DCMAKE_LINKER_TYPE=LLD \
+  -DCMAKE_C_COMPILER_LAUNCHER=ccache -DCMAKE_CXX_COMPILER_LAUNCHER=ccache \
+  -DTRANSMUTE_WITH_FX=ON -DALCHEMY_HOST=linux
+cmake --build build --target alchemy-fx
+```
+
+To build and run the full Linux CI test sets (headless and Xvfb GUI suites):
+
+```sh
+python3 scripts/ci/linux_ctest.py build build scripts/ci/linux_tests.txt
+python3 scripts/ci/linux_ctest.py test build scripts/ci/linux_tests.txt
+xvfb-run -a -s "-screen 0 1280x800x24 -noreset" \
+  python3 scripts/ci/linux_ctest.py test build scripts/ci/linux_xvfb_tests.txt
+```
+
+See [ALCHEMY_HOST_LINUX.md](ALCHEMY_HOST_LINUX.md) for host dependencies,
+runtime details, and current Linux status.

@@ -1,6 +1,6 @@
 """fx_neon_cost.py: SIMD&FP lowering cost table (owner: neon/fp).
 
-  python tools/fx_neon_cost.py --tool build-fx-simd/Release/fx_neon_cost.exe
+  python tools/fx_neon_cost.py --tool build/Release/fx_neon_cost.exe
          [--before-env "TRANSMUTE_FX_NEON=oldshl,nozero64;TRANSMUTE_FX_FP=oldimm,oldmask,oldcvt"]
          [--out artifacts/fx-neon-cost] [--top 40]
 
@@ -400,9 +400,10 @@ def measure(rows):
     return out
 
 def main():
+    repo = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
     ap = argparse.ArgumentParser()
     ap.add_argument("--tool", required=True)
-    ap.add_argument("--out", default=r"C:\dev\transmute\artifacts\fx-neon-cost")
+    ap.add_argument("--out", default=os.path.join(repo, "artifacts", "fx-neon-cost"))
     ap.add_argument("--before-env", default="TRANSMUTE_FX_NEON=oldshl,nozero64;TRANSMUTE_FX_FP=oldimm,oldmask,oldcvt")
     ap.add_argument("--top", type=int, default=40)
     ap.add_argument("--fresh", action="store_true", help="recompute costs (keep supported/forms)")

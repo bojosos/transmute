@@ -1,12 +1,13 @@
 # Alchemy Quartz 2D, CoreText and ImageIO
 
-Owner: Q. Sources: `src/alchemy/darwin/coregraphics/` (with `imageio/`) and
+Sources: `src/alchemy/darwin/coregraphics/` (with `imageio/`) and
 `src/alchemy/darwin/coretext/`, built as part of the fx GUI set
-(`cmake/darwin/coregraphics.cmake`, `cmake/darwin/coretext.cmake`). Direct2D,
-DirectWrite and WIC are behind `host::gpu` (`src/alchemy/host/win32/gui/`).
-All of it is project-authored (MIT). It uses only Windows system components:
-Direct2D (`d2d1.dll`), DirectWrite (`dwrite.dll`) and WIC. No Apple code, headers or
-binaries are involved.
+(`cmake/darwin/coregraphics.cmake`, `cmake/darwin/coretext.cmake`). All host
+drawing, text layout and image I/O live behind `host::gpu`
+(`src/alchemy/host/win32/gui/` using Direct2D, DirectWrite and WIC on Windows;
+`src/alchemy/host/linux/gui/` using Cairo, Pango, FreeType, fontconfig,
+HarfBuzz, libpng, TurboJPEG, libtiff and giflib on Linux). All of it is
+project-authored (MIT); no Apple code, headers or binaries are involved.
 
 ## Scope
 
@@ -59,12 +60,14 @@ Unsupported behaviour fails explicitly (`unsupported: Alchemy Quartz: ...`). Kno
 
 ## Backend model
 
-A bitmap context owns a software Direct2D render target over a WIC bitmap in
-premultiplied BGRA. The guest's pixel memory is authoritative: each drawing operation
-copies the affected guest pixels in, draws, and writes them back. As a result,
-`CGBitmapContextGetData` always shows the current pixels, and guest writes between draws
-are preserved ("flush semantics", see `d2d.hpp` and `context.cpp`). The factories are
-created on first use, never at install time.
+A bitmap context owns a software `host::gpu` 2D surface in premultiplied BGRA
+(Direct2D over a WIC bitmap on Windows; a Cairo image surface on Linux). The
+guest's pixel memory is authoritative: each drawing operation copies the
+affected guest pixels in, draws, and writes them back. As a result,
+`CGBitmapContextGetData` always shows the current pixels, and guest writes
+between draws are preserved ("flush semantics", see `surface.cpp`,
+`host_gpu.hpp` and `context.cpp`). Host factories are created on first use,
+never at install time.
 
 Font mapping keeps the Apple names visible to the guest: `CTFontCopyPostScriptName` and
 `CopyFamilyName` return the Apple names. The table and its style-suffix rules are in

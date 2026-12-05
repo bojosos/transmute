@@ -213,7 +213,10 @@ needed: its installer has no Swift dependencies.
 
 ### Download needing approval
 
-Nothing has been downloaded. Approval is needed for:
+### Acquisition and provenance (initial setup)
+
+The Swift guest runtime is built locally from pinned swift.org releases into
+git-ignored `artifacts/` (never committed to the repository):
 
 1. **Swift toolchain for Windows x64**, from the swift.org release page:
    `https://download.swift.org/swift-6.2-release/windows10/swift-6.2-RELEASE/swift-6.2-RELEASE-windows10.exe`.
@@ -223,17 +226,16 @@ Nothing has been downloaded. Approval is needed for:
    its `swiftc` and `clang`, never a macOS SDK.
 2. **Sources at the same tag** (`swift-6.2-RELEASE`), as git sparse checkouts
    under ignored `artifacts/alchemy-swift-source/`:
-   * `https://github.com/swiftlang/swift`. Only `stdlib/`, `include/swift/`,
-     `lib/Demangling`, `cmake/`, `utils/` (gyb, availability macros), and
-     `LICENSE.txt`/`NOTICE.txt` are needed. This is about 150 MB sparse.
-   * `https://github.com/swiftlang/swift-corelibs-libdispatch`, for
-     `src/swift` (the Dispatch overlay) and `LICENSE`.
+   * `https://github.com/swiftlang/swift` (sparse: `stdlib/`, `include/swift/`,
+     `lib/Demangling`, `cmake/`, `utils/`, `LICENSE.txt`/`NOTICE.txt`).
+   * `https://github.com/swiftlang/swift-corelibs-libdispatch` (sparse: `src/swift`
+     for the Dispatch overlay and `LICENSE`).
    * Optional, read-only reference for S5 semantics:
      `https://github.com/swiftlang/swift-foundation`.
 
 All three are Apache 2.0 with the Runtime Library Exception. Provenance
-(URL, tag, commit SHA, licenses) would be recorded in
-`artifacts/alchemy-swift/provenance.json` and in
+(URL, tag, commit SHA, licenses) is recorded in
+`artifacts/alchemy-swift-arm64/provenance.json` and in
 `runtime/THIRD_PARTY_NOTICES.md`, as for the LLVM runtimes.
 
 ## Open-source stdlib modules beyond the core
@@ -319,7 +321,7 @@ Not provided yet (OpenCombine lacks them, and no measured app imports them):
 `Publishers.CombineLatest3`/`4`, `Merge5`-`8`, `Retry`, `Throttle` and
 `CollectByTime`.
 
-Guest test: `alchemy_swift_combine` (`tests/fixtures/macos/swift_combine`),
+Guest test: `alchemy_swift_combine` (`tests/fixtures/macos/swift_combine.swift`),
 registered once the runtime directory has Combine. `collect()` and `reduce`
 need the Objective-C metadata reader to accept the zero-size ivar entries of
 runtime-instantiated generic Swift classes. The Foundation side of Combine (the
@@ -364,7 +366,7 @@ reach libSystem's `os_log_with_args` as a C `va_list`, which formats them
 (`%@` and the `{public}`/`{private}` annotations included). The CoreMedia
 overlay adds `CMSampleBuffer.imageBuffer`.
 
-Guest test: `alchemy_swift_foundation` (`tests/fixtures/macos/swift_foundation`),
+Guest test: `alchemy_swift_foundation` (`tests/fixtures/macos/swift_foundation.swift`),
 registered once the runtime directory has libswiftObjectiveC.
 
 ## OBS's overlay members: CoreFoundation, CoreMediaIO, CoreMedia, Foundation
@@ -411,8 +413,8 @@ timer source type and `dispatch_source_set_timer`. An infinite interval means
 the timer fires once.
 
 Guest tests: `alchemy_swift_overlay_members`
-(`tests/fixtures/macos/swift_overlay_members`) and `alchemy_swift_dispatch_timer`
-(`tests/fixtures/macos/swift_dispatch_timer`).
+(`tests/fixtures/macos/swift_overlay_members.swift`) and `alchemy_swift_dispatch_timer`
+(`tests/fixtures/macos/swift_dispatch_timer.swift`).
 
 ## SwiftUI as declarations
 
@@ -572,4 +574,4 @@ The link stubs bind those AppKit classes to AppKit.framework, read from the
 header's `@interface` names, and CoreGraphics' `CG*`/`kCG*` names to
 CoreGraphics.framework.
 
-Guest test: `alchemy_swift_swiftui_app` (`tests/fixtures/macos/swift_swiftui_app`).
+Guest test: `alchemy_swift_swiftui_app` (`tests/fixtures/macos/swift_swiftui_app.swift`).

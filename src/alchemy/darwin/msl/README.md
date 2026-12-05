@@ -2,7 +2,7 @@
 
 Metal Shading Language source -> Vulkan SPIR-V plus the reflection Metal needs,
 for `-[MTLDevice newLibraryWithSource:...]` in alchemy-fx's Metal-on-Vulkan
-provider (`src/alchemy/metal`, A5). The contract, including the fixed resource
+provider (`src/alchemy/darwin/metal`). The contract, including the fixed resource
 model, is `include/alchemy/msl/compiler.hpp`. Everything here is
 project-authored (MIT): the standard library in `runtime/msl` was written from
 the public MSL specification, and no Apple header, SDK or binary is used.

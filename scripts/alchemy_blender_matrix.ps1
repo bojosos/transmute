@@ -1,5 +1,5 @@
 param(
-    [string] $Exe = "$PSScriptRoot/../build-alchemy-fx/Release/alchemy-fx.exe",
+    [string] $Exe = "$PSScriptRoot/../build/Release/alchemy-fx.exe",
     [ValidateSet('off', 'zero', 'trap')] [string] $Probe = 'zero',
     [string[]] $Stages = @('version', 'factory', 'python', 'render'),
     [string] $OutDir = "$PSScriptRoot/../artifacts/alchemy-blender/runs",
@@ -13,7 +13,9 @@ param(
 $ErrorActionPreference = 'Stop'
 $R = (Resolve-Path "$PSScriptRoot/..").Path -replace '\\', '/'
 # Artifacts live in the main checkout (absent from git worktrees).
-$A = if (Test-Path "$R/artifacts/alchemy-blender") { "$R/artifacts" } else { 'C:/dev/transmute/artifacts' }
+$commonDir = (& git -C $R rev-parse --path-format=absolute --git-common-dir 2>$null)
+$mainRoot = if ($LASTEXITCODE -eq 0 -and $commonDir) { Split-Path $commonDir -Parent } else { $R }
+$A = if (Test-Path "$R/artifacts/alchemy-blender") { "$R/artifacts" } else { ($mainRoot -replace '\\', '/') + '/artifacts' }
 $Blender = "$A/alchemy-blender/extracted/Blender/Blender.app/Contents/MacOS/Blender"
 $Runtime = "$A/alchemy-llvm-arm64"
 New-Item -ItemType Directory -Force $OutDir | Out-Null

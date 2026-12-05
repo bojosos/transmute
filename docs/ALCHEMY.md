@@ -1,23 +1,26 @@
 # Alchemy command-line runtime
 
-Alchemy is an independent macOS application compatibility layer on x64
-Windows. Transmute executes ARM64 instructions; Alchemy loads Mach-O programs,
-resolves their dependencies, implements Darwin startup and library conventions,
-and translates supported operating-system requests to host facilities.
+Alchemy is an independent macOS application compatibility layer on x64 Windows
+and x64 Linux ([ALCHEMY_HOST_LINUX.md](ALCHEMY_HOST_LINUX.md)). Transmute/fx
+executes ARM64 instructions; Alchemy loads Mach-O programs, resolves their
+dependencies, implements Darwin startup and library conventions, and translates
+supported operating-system requests through its host API (`include/alchemy/host/`).
 
 ## Run and inspect
 
-Build with the normal Transmute CMake commands. `alchemy.exe` is placed beside
-`transmute.exe` in the selected configuration directory.
+Build with the CMake commands in [ALCHEMY_BUILD.md](ALCHEMY_BUILD.md).
+`alchemy` (reference/headless engine) and `alchemy-fx` (production fx engine
+with GUI providers, built with `-DTRANSMUTE_WITH_FX=ON`) are placed in the
+selected configuration directory (`build\Release\` on Windows, `build/` on Linux).
 
 ```powershell
-build\Release\alchemy.exe doctor C:\path\to\program
-build\Release\alchemy.exe C:\path\to\program argument
+build\Release\alchemy-fx.exe doctor C:\path\to\program
+build\Release\alchemy-fx.exe C:\path\to\program argument
 build\Release\alchemy.exe --jit --load-base 0x180000000 C:\path\to\program
 build\Release\alchemy.exe --jit-stats --dylib-dir C:\guest\libraries C:\path\to\program
-build\Release\alchemy.exe --runtime-dir artifacts\alchemy-llvm-arm64 C:\path\to\cpp_program
-build\Release\alchemy.exe doctor --deps --scan-bundle --json C:\path\to\Blender.app
-build\Release\alchemy.exe install --root C:\Alchemy C:\extracted\QLab.app
+build\Release\alchemy-fx.exe --runtime-dir artifacts\alchemy-llvm-arm64 C:\path\to\cpp_program
+build\Release\alchemy-fx.exe doctor --deps --scan-bundle --json C:\path\to\Blender.app
+build\Release\alchemy-fx.exe install --root C:\Alchemy C:\extracted\QLab.app
 scripts\alchemy_install_dmg.ps1 -Dmg C:\Downloads\QLab.dmg -Root C:\Alchemy
 ```
 
@@ -36,16 +39,21 @@ original target is recorded in a manifest, and the loader and guest file
 services resolve links through it. Guest `/Applications` and `/Library`
 map into the root. See the [QLab audit](ALCHEMY_QLAB_AUDIT.md#installing-with-alchemy-install).
 
-The default execution mode is the reference interpreter. `--jit` uses the
-existing x64 translator with interpreter fallback. `--jit-stats` enables JIT
-and prints actual translated-instruction counts on stderr. Guest output remains
-on its chosen stdout/stderr channel. Successful execution returns the guest
-exit status; compatibility failures return a nonzero status and a diagnostic.
-`--instruction-limit` sets the existing per-invocation instruction budget,
-including initializer calls. Options precede the program path; subsequent
-arguments belong to the guest.
+`alchemy-fx` runs guest code through the fx engine ([FX_ENGINE.md](FX_ENGINE.md))
+and includes the full GUI framework provider set (AppKit, Quartz 2D, CoreText,
+ImageIO, QuartzCore, Metal-on-Vulkan, OpenGL, media, Security, CFNetwork).
+`alchemy` defaults to the reference interpreter; `--jit` uses the legacy
+Windows-only x64 block translator with interpreter fallback, and `--jit-stats`
+prints translated-instruction counts on stderr. Guest output remains on its
+chosen stdout/stderr channel. Successful execution returns the guest exit
+status; compatibility failures return a nonzero status and a diagnostic.
+`--instruction-limit` sets the reference engine's per-invocation instruction
+budget, `--fd N=MODE:TARGET` pre-opens guest file descriptors, and `alchemy
+launchd` runs the on-demand session launchd daemon. Options precede the program
+path; subsequent arguments belong to the guest.
 
-The expanded host profile requires x64 Windows 10 or Windows Server 2016.
+Supported hosts are x64 Windows 10/11 (or Windows Server 2016+) and x64 Linux
+(`ALCHEMY_HOST=linux`; see [ALCHEMY_HOST_LINUX.md](ALCHEMY_HOST_LINUX.md)).
 
 ## Supported behavior
 
@@ -83,30 +91,27 @@ The expanded host profile requires x64 Windows 10 or Windows Server 2016.
 - Guest child processes (fork/exec, popen, system) under a launcher; see
   [Installers and child processes](#installers-and-child-processes).
 
-`--runtime-dir` selects independently built ARM64 guest runtime libraries.
-These are LLVM's libc++, libc++abi and libunwind, and Expat's
-`/usr/lib/libexpat.1.dylib` (`scripts/build_alchemy_expat.ps1`), and libxml2's
-`/usr/lib/libxml2.2.dylib` (`scripts/build_alchemy_libxml2.ps1`), with libxslt's
-`/usr/lib/libxslt.1.dylib` and `/usr/lib/libexslt.0.dylib` (`scripts/build_alchemy_libxslt.ps1`), and
-curl's `/usr/lib/libcurl.4.dylib` (`scripts/build_alchemy_libcurl.ps1`). Only the
-allow-listed Apple identities are accepted, and only with a matching
+`--runtime-dir` selects independently built ARM64 guest runtime libraries:
+LLVM's `libc++`, `libc++abi` and `libunwind` (`scripts/build_alchemy_llvm.ps1`),
+Expat's `/usr/lib/libexpat.1.dylib` (`scripts/build_alchemy_expat.ps1`),
+libxml2 (`scripts/build_alchemy_libxml2.ps1`), libxslt/libexslt
+(`scripts/build_alchemy_libxslt.ps1`), libcurl (`scripts/build_alchemy_libcurl.ps1`),
+vendored libffi, SQLite and ICU ([ALCHEMY_OSS_RUNTIMES.md](ALCHEMY_OSS_RUNTIMES.md)),
+and the Swift 6.2 stdlib, overlays and frameworks ([ALCHEMY_SWIFT.md](ALCHEMY_SWIFT.md)).
+Only the allow-listed Apple identities are accepted, and only with a matching
 `provenance.json` beside them. See [runtime build instructions](../runtime/README.md#runtime-identity-allow-list).
-Without those libraries, `/usr/lib/libc++.1.dylib` remains a declaration-only
-identity for programs importing no C++ exports. See [runtime build instructions](../runtime/README.md)
-and [expansion validation](ALCHEMY_EXPANSION.md) for the exact C++ profile and gates.
-Unsupported strong symbols fail before execution. Authenticated pointers/arm64e, unsupported formatting,
-Mach traps, custom dynamic linkers, and encrypted code fail explicitly.
-Code-signature blobs are retained as bounded metadata; the starter does not
-implement macOS trust enforcement. Strings and formatted output have a 1 MiB
-limit; files and mapped images are limited to 512 MiB each, with up to 256 loaded
-modules. Locale support is currently C/POSIX with ASCII conversion; UTF-8
-locale requests fail. Private file mappings are copies. Under alchemy-fx,
-`mmap(MAP_SHARED)` and `shm_open` objects are host file sections shared
-between Alchemy processes (ALCHEMY_PROCESS.md, "Shared memory"). Other shared
-or fixed-address VM behavior, partial region protection/unmapping, signal delivery,
-and custom pthread stack addresses or unsupported scheduling attributes remain
-unsupported. Explicit pthread stack sizes use Transmute's configurable stacks;
-the original Python executable's 16 MiB main stack is allocated by the engine.
+Without those libraries, `/usr/lib/libc++.1.dylib` and `/usr/lib/libxml2.2.dylib`
+remain declaration-only identities for programs importing no exports from them.
+Unsupported strong symbols fail before execution. Authenticated pointers/arm64e,
+custom dynamic linkers, and encrypted code fail explicitly. Code-signature blobs
+are retained as bounded metadata; Alchemy does not implement macOS trust
+enforcement. Under `libSystem`, `setlocale`/`newlocale` stay C/POSIX (while
+CoreFoundation and Foundation use the host locale and ICU via `host::locale` and
+`host::icu`). Under `alchemy-fx`, `mmap(MAP_SHARED)` and `shm_open` objects are
+host file sections shared between Alchemy processes ([ALCHEMY_PROCESS.md](ALCHEMY_PROCESS.md)),
+`vm_remap` supports writable shared aliases and immutable code copies, and
+in-process `sigaction` signal delivery and Mach IPC are implemented. Custom
+pthread stack addresses and cross-process signal delivery remain unsupported.
 
 ## Installers and child processes
 
@@ -160,11 +165,12 @@ program run in its command-line mode), which installs headless as root
   `alchemy-fx`. The values are headless-correct: geometry, `CGColor`, no
   displays, no Carbon events or hot keys, no printers, UTType, `Gestalt`,
   Launch Services without applications, `NSUserDefaults` (volatile),
-  `NSAppleEventManager`, and the process manager. Some AppKit classes are
-  shells with their real superclasses. Drawing, text layout, image codecs,
-  HIShape, HITheme, `CFSocket` and `CFDateFormatter` fail with "unsupported
-  in a headless process" when called (`src/alchemy/frameworks/installer_frameworks.cpp`).
-  GUI providers replace these shells by registering over them.
+  `NSAppleEventManager`, and the process manager. In `alchemy.exe`, some AppKit
+  classes are headless shells (`src/alchemy/darwin/shells.hpp` and per-framework
+  `*_headless.cpp` files) that fail with "unsupported in a headless process"
+  when drawing, text layout or image codecs are called. In `alchemy-fx`, the
+  full GUI providers own those names directly
+  ([ALCHEMY_PROVIDERS.md](ALCHEMY_PROVIDERS.md)).
 - **Diagnostics.** `ALCHEMY_TRACE_CALLS=_open,_fork` (symbol prefixes, or
   `*`) logs provider calls with their first arguments and results to stderr.
 
@@ -183,24 +189,15 @@ Standalone engine, loader, and Darwin suites test malformed inputs, mapping
 permissions, unavailable reservations, trap accounting, syscall errors, partial
 output, and checked guest pointers. The original Windows suite remains enabled.
 
-The Release build passed all 11 configured CTest groups on September 30, 2026,
-including the optional external smoke tests. The supplied executable's SHA-256
-remained `63097a1ee99e51840230c98692bade514ed5bbdfe4ef5005f0b4a4f9ad8d6602`.
-It printed exactly `Hello World from MacOS: 27\n`, returned 0, and executed 22
-native guest instructions in JIT mode with zero interpreter fallback
-instructions. Interpreter and relocated runs produced the same result.
-
-The expanded Release suite passed all 20 configured groups on October 1, 2026,
-including the existing Windows shards and guest LLVM C++17, cross-dylib
-exception, plugin and late-loaded TLS workloads. See the
-[verification results](ALCHEMY_EXPANSION.md#verified-result) and
-[official Blender bundle audit](ALCHEMY_BLENDER_AUDIT.md).
-
-The bounded object-profile integration passed all 31 Alchemy groups on its
-final Release build, including 15 new object-profile groups. The final full
-shared-checkout run also exposed a separately owned Windows OpenGL regression.
-See [object-profile results](ALCHEMY_OBJC_CF.md#verified-result) for the exact
-workloads, JIT evidence, and remaining engine gate.
+CI (`.github/workflows/ci.yml`) runs the full Windows core and fx suites, 209
+headless + 8 Xvfb GUI tests on Linux (`scripts/ci/linux_tests.txt` and
+`scripts/ci/linux_xvfb_tests.txt`), and six open-source conformance suites on
+both Windows and Linux against real macOS baselines
+([scripts/conformance/README.md](../scripts/conformance/README.md)). Early
+milestone verification logs are preserved in
+[ALCHEMY_EXPANSION.md](ALCHEMY_EXPANSION.md),
+[ALCHEMY_OBJC_CF.md](ALCHEMY_OBJC_CF.md), and
+[ALCHEMY_BLENDER_AUDIT.md](ALCHEMY_BLENDER_AUDIT.md).
 
 Use this configuration option to test a user-owned binary without copying it:
 
@@ -246,23 +243,19 @@ Public distribution requires review of applicable licenses, interoperability
 rules, and branding; Apple's software licenses can be reviewed at its
 [license index](https://www.apple.com/legal/sla/).
 
-## Next milestones
+## Milestones and ongoing work
 
-The [bundled Python milestone](ALCHEMY_PYTHON.md) records direct execution of
-the original bundled interpreter, real scripts and native-extension callbacks,
-alongside the SDK-free embedding launcher and measured instruction progression.
-The [Python audit](ALCHEMY_PYTHON_AUDIT.md)
-preserves the bundle's interpreter, library and extension inventory.
-The [Python dependency follow-up](ALCHEMY_PYTHON_FOLLOWUP.md) records continued
-C runtime, file, Foundation and bounded dispatch work from the earlier wave.
+The initial CLI, bundled Python ([ALCHEMY_PYTHON.md](ALCHEMY_PYTHON.md)),
+AppKit/Quartz2D/Metal GUI, multi-process Chrome ([ALCHEMY_CHROME_AUDIT.md](ALCHEMY_CHROME_AUDIT.md)),
+VS Code ([ALCHEMY_VSCODE.md](ALCHEMY_VSCODE.md)), QLab ([ALCHEMY_QLAB_AUDIT.md](ALCHEMY_QLAB_AUDIT.md)),
+and Linux host ([ALCHEMY_HOST_LINUX.md](ALCHEMY_HOST_LINUX.md)) milestones are
+implemented. Ongoing tracks live in [ROADMAP.md](../ROADMAP.md):
 
-1. Expand Python standard-library/native-module coverage and stock C++ ABI
-   validation through named workloads, adding measured libc/POSIX requirements.
-2. Expand the general Objective-C/CoreFoundation profile through named
-   command-line workloads, then audit-selected non-windowing framework services.
-3. App bundles, AppKit windowing, graphics, input, audio, and Metal translation.
-4. Installation and launch tools with application-specific compatibility and
-   performance certification.
+1. Raise conformance pass rates across the six open-source suites on Windows
+   and Linux.
+2. Add case-insensitive root lookups on Linux and close remaining desktop gaps.
+3. Grow `runtime/include` into an ABI-exact Alchemy SDK and self-hosting macOS
+   toolchain ([ALCHEMY_TOOLCHAIN_PLAN.md](ALCHEMY_TOOLCHAIN_PLAN.md)).
+4. Continue closing fx code-generation and multi-process memory gaps.
 
-Each milestone needs named workloads and acceptance tests. OS boot and kernel
-drivers are outside this user-space application runtime.
+OS boot and kernel drivers are outside this user-space application runtime.

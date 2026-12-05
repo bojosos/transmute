@@ -1,9 +1,13 @@
 # Alchemy on fx, and macOS Blender headless (2026-10-02)
 
-Alchemy normally runs on the checked-memory reference engine (`a64.cpp` plus the
-old JIT). This note records Alchemy on the fx engine (`alchemy-fx.exe`), the
-state of the official macOS ARM64 Blender 4.5.14 in background mode on x64
-Windows, and what remains.
+> Historical bring-up record for `alchemy-fx` and headless macOS Blender 4.5.14
+> on x64 Windows. Interactive GUI, Metal-on-Vulkan, Chrome 155, VS Code 1.142,
+> and Linux host support landed later ([ALCHEMY.md](ALCHEMY.md),
+> [ALCHEMY_PROVIDERS.md](ALCHEMY_PROVIDERS.md), [ALCHEMY_HOST_LINUX.md](ALCHEMY_HOST_LINUX.md)).
+
+`alchemy-fx` compiles Alchemy's sources against `transmute::FxEngine`
+(`src/alchemy/fx/`, `cmake/AlchemyFx.cmake`), while `alchemy` keeps the
+checked-memory reference engine (`a64.cpp` plus the legacy Windows JIT).
 
 ## Status
 
@@ -49,8 +53,8 @@ this; see "Interactive Blender" below.
 prelude `alchemy_fx_prelude.hpp`). Build it with:
 
 ```powershell
-cmake -S . -B build-alchemy-fx -G "Visual Studio 17 2022" -A x64 -DTRANSMUTE_WITH_FX=ON
-cmake --build build-alchemy-fx --config Release --target alchemy-fx
+cmake -S . -B build -G "Ninja Multi-Config" -DCMAKE_CONFIGURATION_TYPES=Release -DTRANSMUTE_WITH_FX=ON
+cmake --build build --config Release --target alchemy-fx
 ```
 
 - **Memory.** Guest memory is host memory at the guest address. Optional
@@ -117,12 +121,20 @@ cmake --build build-alchemy-fx --config Release --target alchemy-fx
 | Objective-C | Real protocols: `__objc_protolist`/`__objc_protorefs`, all `protocol_t` fields, canonicalization by name across images, class/category protocol lists, rollback. `objc_enumerationMutation` calls the installed handler or fails explicitly |
 | CoreFoundation / Foundation | All 209 CF, 40 Foundation and 54 libobjc imports of Blender's load graph resolve. `CFLocaleCopyCurrent` builds a real CFLocale bridged to NSLocale from the host locale. `NSSearchPathForDirectoriesInDomains`, CF-object bridge classes, constant literal classes |
 | libSystem | Blocks runtime, dispatch queues, `setjmp`/`longjmp`, ucontext, regex, glob and others. `bzero`/`bcopy` keep x0, because Apple clang tail-calls `bzero` for `return memset(p, 0, n)`, which broke `BLI_mempool_calloc`. Path-valued environment (TMP, TEMP, TMPDIR, HOME) becomes `/Volumes/C/...`, with TMPDIR supplied if absent. `gettimeofday` fills timezone. `exp10`/`exp10f`. Blocked workers stop cleanly at exit |
-| Frameworks (`darwin_frameworks.cpp`) | Headless providers for every Apple framework and `/usr/lib` identity in the graph. Doctor reports 0 missing identities. Metal has no device. OpenAL 1.1 has no device. CoreGraphics has zero displays. IOKit, CoreVideo, AudioUnit and CoreServices return real failure codes. iconv. AppKit, Metal and QuartzCore classes. `LSSharedFileListCreate`/`CopySnapshot` return a list object and an empty +1 CFArray (Blender's `fsmenu_read_system` does not NULL-check) |
+| Frameworks (`src/alchemy/darwin/frameworks.cpp`) | Headless providers for every Apple framework and `/usr/lib` identity in the graph. Doctor reports 0 missing identities. Metal has no device. OpenAL 1.1 has no device. CoreGraphics has zero displays. IOKit, CoreVideo, AudioUnit and CoreServices return real failure codes. iconv. AppKit, Metal and QuartzCore classes. `LSSharedFileListCreate`/`CopySnapshot` return a list object and an empty +1 CFArray (Blender's `fsmenu_read_system` does not NULL-check) |
 | Mach VM | `vm_remap` of an immutable source is an exact copy with the source protection (libffi trampolines) |
 
-## Remaining work (Alchemy)
+## Remaining work (as of the 2026-10-02 bring-up)
 
-Nothing blocks the headless path. Open items, each failing explicitly today:
+Most items listed during the initial headless bring-up below have since been
+implemented in the GUI/fx builds (in-process `sigaction` signal delivery,
+dispatch target-queue hierarchies / data / I/O / Mach sources, ObjC weak
+references, CFError/NSError, non-file NSURL, NSMutableString, binary plists,
+CFRunLoop/NSRunLoop in `src/alchemy/darwin/runloop/`, and interactive AppKit /
+QuartzCore / Metal-on-Vulkan / MSL under `cmake/darwin/`). Current per-framework
+status lives in each `src/alchemy/darwin/<framework>/README.md`.
+
+Original bring-up notes preserved below:
 
 - **abort.** `abort()` and `___stack_chk_fail` throw `runtime_error` and exit 1.
   They should call `alchemy::terminate_by_signal(6, ...)` and exit 134 with a
@@ -147,7 +159,7 @@ Nothing blocks the headless path. Open items, each failing explicitly today:
 - **CF / Foundation.** Missing: CFError/NSError objects, non-file NSURL,
   NSMutableString, binary plists, block notification observers, NSRunLoop
   timers and ports (alchemy-fx GUI builds provide CFRunLoop, NSRunLoop and
-  NSTimer, `src/alchemy/runloop`; ports remain missing). MacRoman and Windows-1252 conversions accept ASCII only.
+  NSTimer, `src/alchemy/darwin/runloop`; ports remain missing). MacRoman and Windows-1252 conversions accept ASCII only.
 - **OS version profile.** Resolved: every interface answers macOS 14.0 /
   Darwin 23.0.0 (`include/alchemy/darwin_version.hpp`): sysctl
   `kern.osrelease`/`kern.osproductversion`/`kern.osversion`, `uname`,

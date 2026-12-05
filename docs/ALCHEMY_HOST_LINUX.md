@@ -1,6 +1,7 @@
 # A Linux host for Alchemy
 
-This page maps each host area to Linux. The Linux backends are in progress.
+This page documents Alchemy's Linux host backend (`ALCHEMY_HOST=linux`), how
+each host area and fx seam maps to Linux, and what runs in CI.
 
 ## State (2026-12-05)
 
@@ -221,9 +222,9 @@ This page maps each host area to Linux. The Linux backends are in progress.
     no glyph.
 
   `alchemy_gui_host` checks fonts with DejaVu Sans on Linux and Arial on
-  Windows. `ALCHEMY_HOST_TEST_SKIP_AREAS` (images, fonts, canvas,
-  raster_text, midi, audio, platform, media_codecs) leaves out the areas
-  that aren't written yet.
+  Windows. `ALCHEMY_HOST_TEST_SKIP_AREAS` can omit specific host-test areas
+  when an environment lacks a host service (Linux CI sets `power` because
+  logind's `Inhibit` requires desktop polkit rights).
 * **What runs** (cloaked, `ALCHEMY_NETWORK=loopback`):
   * the console Mach-O fixtures (hello, dylib_app, weak_import, syscalls);
   * Blender's CPython 3.11 (`--version`, `-c` with json/hashlib/re/os,
@@ -291,63 +292,55 @@ This page maps each host area to Linux. The Linux backends are in progress.
 The macOS layer (`src/alchemy/darwin/`, the loader, the Objective-C
 runtime) talks to the operating system only through the host API in
 `include/alchemy/host/` (see [ALCHEMY_PROVIDERS.md](ALCHEMY_PROVIDERS.md)).
-Windows is `src/alchemy/host/win32/`. A Linux port is
-`src/alchemy/host/linux/` plus the fx engine's own host seams, listed
-below. Nothing in `src/alchemy/darwin/` changes.
+Windows is `src/alchemy/host/win32/`, Linux is `src/alchemy/host/linux/`, and
+fx has its own host seams under `src/fx/host/`. Nothing in `src/alchemy/darwin/`
+branches on the host OS.
 
-* **Starting.** Copy `src/alchemy/host/null/`: it implements every call as
-  a failure. Replace the calls one by one, and add `linux` to the
-  `ALCHEMY_HOST` values in `cmake/AlchemyHost.cmake`.
-* **Building.** The null backend's Windows build already proves that the
-  macOS layer compiles without OS headers. In that build, CMake places
-  poison copies of the OS headers first on the macOS layer's include path,
-  so any stray OS include fails the build.
-  * `alchemy-fx`, `alchemy` and `alchemy_host_tests` build and link against
-    `host/null` (`ALCHEMY_HOST=null`) with 56 OS headers poisoned. This was
-    first verified at the end of the refactor wave, on 2026-10-18.
-  * The null `alchemy-fx` runs: it prints its usage and fails explicitly at
-    its first host call.
+* **Boundary verification (`ALCHEMY_HOST=null`).** The null backend fails every
+  call and places poison copies of 56 OS headers first on the macOS layer's
+  include path, so any stray OS include fails the build. CI builds and tests
+  both `ALCHEMY_HOST=linux` and `ALCHEMY_HOST=null` on Ubuntu 24.04.
 
 ## Host API areas
 
-| Area | Windows backend today | Linux calls |
+| Area | Windows backend | Linux backend (`src/alchemy/host/linux/`) |
 | --- | --- | --- |
-| `vm` | VirtualQuery, VirtualLock, GetSystemInfo | `/proc/self/maps` (or `mincore`) for queries, `mlock`/`munlock`, `sysconf(_SC_PAGESIZE)`. Page size 4 KiB; on arm64 hosts often 16 or 64 KiB (see "Linux arm64"). |
-| `sections` | CreateFileMapping, MapViewOfFile, DuplicateHandle across processes | `memfd_create` + `ftruncate` + `mmap(MAP_SHARED)`. Passing a section to another process is passing its descriptor (`SCM_RIGHTS`). |
-| `files` | CreateFileW, Get/SetFileInformationByHandle, LockFileEx, MoveFileExW, reparse points, NTFS streams for xattrs, SDDL for modes | `openat2`/`openat`, `pread`/`pwrite`, `statx`, `renameat2`, `linkat`/`symlinkat`, `getdents64`, `fcntl(F_OFD_SETLK)` (POSIX record locks), `getxattr` family (`user.` namespace), native modes and owners, `inotify`/`fanotify` for change watching. Darwin semantics stay in libsystem; most of them map more directly than on Windows. |
-| `net` | WinSock (incl. AF_UNIX), WSAPoll, GetAdaptersAddresses | BSD sockets (AF_UNIX native), `poll`/`epoll`, `getaddrinfo`, `getifaddrs` + netlink for adapters. |
-| `dns_sd` | the windns DNS-SD client (DnsServiceBrowse, DnsServiceResolve, DnsServiceRegister), GetAddrInfoW | Avahi over D-Bus (`ServiceBrowser`, `ServiceResolver`, `EntryGroup`, `HostNameResolver`), or a built-in mDNS responder; `getaddrinfo` (nss-mdns) for `.local` names. |
-| `http` | WinHTTP (NSURLSession, CFNetwork, PAC) | libcurl, or no host stack at all: NSURLSession implemented over the `net` area and the `crypto` TLS stack. Proxy settings from the environment (`http_proxy`) or GSettings. |
-| `process` | CreateProcessW + handle lists, job objects, Toolhelp, LoadLibrary | `posix_spawn`/`clone3` with an explicit descriptor list, `pidfd_open` + `poll` for exit watching, `/proc` for process lists, `dlopen`/`dlsym`. A process tree that dies together: `PR_SET_PDEATHSIG` or a cgroup instead of a job object. |
-| `ipc` | Named pipes (Mach transport), DuplicateHandle, WSADuplicateSocket | UNIX domain sockets (`SOCK_SEQPACKET`) with `SCM_RIGHTS` to pass descriptors. Simpler than the Windows transport: rights travel in-band with messages. |
-| `sync` | Events, named semaphores, WaitForMultipleObjects, thread-pool timers | `eventfd`, `timerfd`, `epoll` as the multi-wait; futexes for in-process waits; cross-process semaphores in a shared `memfd` (`sem_init(pshared)`). |
-| `time` | QueryUnbiasedInterruptTimePrecise, GetSystemTimePreciseAsFileTime | `clock_gettime(CLOCK_MONOTONIC)` (mach_absolute_time excludes sleep, like MONOTONIC), `CLOCK_REALTIME`, `clock_nanosleep`. |
-| `locale` | NLS (LCMapStringEx, CompareStringEx, NormalizeString), ICU time zones | ICU (the system `libicu`) for collation, normalization, case mapping and time zones; `/etc/localtime` and `TZ` for the zone. |
-| `crypto` | BCrypt, NCrypt, Cert*, DPAPI, SChannel | `getrandom`; OpenSSL (libcrypto/libssl) or a bundled library for digests, ciphers, keys, X.509 and TLS; data protection with a per-user key in the Secret Service (libsecret), never a local key file. |
-| `system` | GlobalMemoryStatusEx, power APIs, registry, adapters | `/proc/meminfo`, `sysinfo`, PSI (`/proc/pressure/memory`) for memory pressure, `/sys/class/power_supply` for battery, UPower or logind (D-Bus) for sleep/wake and power assertions (inhibitors), `uname`, `gethostname`. |
-| `ui` | Win32 windows, messages, DPI, clipboard, OLE drag and drop, IMM, DWM cloak, TaskDialog, shell | Wayland (xdg-shell, xdg-decoration, fractional-scale, text-input-v3, data-device for clipboard and drag and drop, xdg-desktop-portal for file dialogs) with X11 (XCB) as a fallback; "cloaked" runs as an off-screen or headless compositor (e.g. `weston --backend=headless`). |
-| `audio` | WASAPI device enumeration, output and capture streams, the microphone consent store | PulseAudio's client library for devices and streams (PipeWire and WSLg serve it). |
+| `vm` | VirtualQuery, VirtualLock, GetSystemInfo | `PROCMAP_QUERY` (Linux 6.11+) with `/proc/self/maps` fallback, `mlock`/`munlock`, `sysconf(_SC_PAGESIZE)`. |
+| `sections` | CreateFileMapping, MapViewOfFile, DuplicateHandle across processes | `memfd_create` + `ftruncate` + `mmap(MAP_SHARED)`; cross-process export via `fd_broker.cpp` (`SCM_RIGHTS`). |
+| `files` | CreateFileW, Get/SetFileInformationByHandle, LockFileEx, MoveFileExW, reparse points, NTFS streams for xattrs, SDDL for modes | `openat`, `pread`/`pwrite`, `statx`, `renameat2`, `linkat`/`symlinkat`, `getdents64`, `fcntl` record locks, `getxattr` (`user.` namespace), native modes/owners, `inotify` tree watch. |
+| `net` | WinSock (incl. AF_UNIX), WSAPoll, GetAdaptersAddresses | BSD sockets (AF_UNIX native), `poll`, `getaddrinfo`, `getifaddrs`; cross-process export via `fd_broker.cpp`. |
+| `dns_sd` | windns DNS-SD client (`DnsServiceBrowse`/`Resolve`/`Register`), `GetAddrInfoW` | `getaddrinfo` plus Avahi DNS-SD (`available`, `browse`, `browse_domains`, `resolve`, `register_service`) via runtime `dlopen("libavahi-client.so.3")`. |
+| `http` | WinHTTP (NSURLSession, CFNetwork, PAC) | `libcurl` over OpenSSL 3; proxy settings from environment and GSettings (`org.gnome.system.proxy`) plus built-in PAC `auto_proxy` evaluation. |
+| `process` | CreateProcessW + handle lists, job objects, Toolhelp, LoadLibrary | `fork` + `execve` with spawn gate, `pidfd_open`, `/proc` inspection, `dlopen`/`dlsym`. |
+| `ipc` | Named pipes (Mach transport), DuplicateHandle, WSADuplicateSocket | Abstract UNIX domain sockets with `SCM_RIGHTS` descriptor passing (`fd_broker.cpp`). |
+| `sync` | Events, named semaphores, WaitForMultipleObjects, thread-pool timers | `eventfd`, `timerfd`, `poll`, named mutexes/semaphores over FIFOs. |
+| `time` | QueryUnbiasedInterruptTimePrecise, GetSystemTimePreciseAsFileTime | `clock_gettime(CLOCK_MONOTONIC)` / `CLOCK_REALTIME`, `clock_nanosleep`. |
+| `locale` / `icu` | NLS (`LCMapStringEx`, `CompareStringEx`, `NormalizeString`), Windows `icu.dll` | Distribution `libicu` for collation, normalization, case mapping, encodings and time zones; `/etc/localtime` and `TZ`. |
+| `crypto` | BCrypt, NCrypt, Cert*, DPAPI, SChannel | `getrandom`, OpenSSL 3 (`libcrypto`/`libssl`) for digests, ciphers, keys, X.509 and TLS; `protect`/`unprotect` via AES-256-GCM with per-user key in Secret Service (`libsecret`, dlopen'd, never prompts). |
+| `system` | GlobalMemoryStatusEx, power APIs, registry, adapters | `/proc/meminfo`, `/proc/stat`, `sysinfo`, `/sys/class/power_supply`, logind D-Bus power inhibitors and `watch_sleep`, `uname`, `gethostname`. |
+| `ui` | Win32 windows, messages, DPI, clipboard, OLE drag and drop, IMM, DWM cloak, TaskDialog, shell | Native Wayland (`wayland_window_server.cpp`, runtime-loaded `libwayland-client.so.0` + `libwayland-cursor.so.0`: xdg-shell, SSD, `wl_shm`, fractional scale/viewporter, XKB Compose, pointer constraints/relative motion, `wl_data_device`) with automatic X11/XCB fallback (`window_server.cpp`), GSettings/GTK appearance & alerts, `xdg-desktop-portal` file dialogs, Hunspell, `xdg-open`/`FileManager1`. |
+| `audio` | WASAPI device enumeration, output, capture and process loopback streams, microphone consent store | PulseAudio client library (served by PipeWire and WSLg): playback, capture and monitor-source loopback capture (`open_loopback`). |
 | `midi` | WinMM `midiIn*`/`midiOut*` | ALSA sequencer. |
-| `speech` | SAPI 5 `ISpVoice` speaking into a memory stream | Unsupported: speech-dispatcher speaks to the output itself, and eSpeak NG is GPL. |
-| `camera` | Media Foundation source readers (`MFEnumDeviceSources`, NV12 output) and the webcam consent store | V4L2, converting to NV12. |
-| `media_codec` | Media Foundation encoder transforms (`MFTEnumEx`: H.264, HEVC and AAC; the system's own and the drivers' hardware encoders) | GStreamer, opened at run time, with the system's own plug-ins (software, VA-API, V4L2 memory-to-memory, as installed); none listed otherwise. |
-| `gpu` | Vulkan loader + `vkCreateWin32SurfaceKHR`; D2D, DirectWrite and WIC under CoreGraphics, CoreText and ImageIO | Vulkan with `VK_KHR_wayland_surface`/`xcb_surface` (Vulkan code is unchanged). The 2D stack needs a replacement for D2D/DirectWrite/WIC: Skia, or Cairo + FreeType + HarfBuzz + libpng/libjpeg, behind the same `gpu` area calls. This is the largest single piece of a port. |
-| `debug` | SetUnhandledExceptionFilter and SetErrorMode, RtlLookupFunctionEntry/RtlVirtualUnwind, RtlCaptureStackBackTrace, GetModuleHandleEx | `sigaction` for SIGSEGV/SIGBUS/SIGILL/SIGFPE on an alternate stack, `backtrace()` or libunwind, `dladdr` for module and offset. |
+| `speech` | SAPI 5 `ISpVoice` speaking into a memory stream | Unsupported (`Error::unsupported`; speech-dispatcher only speaks aloud, eSpeak NG is GPL). |
+| `camera` | Media Foundation source readers (`MFEnumDeviceSources`, NV12 output) and webcam consent store | V4L2 (NV12 and YUYV). |
+| `media_codec` | Media Foundation encoder/decoder transforms (`MFTEnumEx`) | GStreamer (`dlopen` at run time) using whatever plug-ins the host system has installed. |
+| `gpu` / `gl` | Vulkan loader + `VK_KHR_win32_surface`; Direct2D, DirectWrite, GDI raster text, WIC; WGL | Vulkan loader (`libvulkan.so.1`) + `VK_KHR_wayland_surface` / `VK_KHR_xcb_surface`; Cairo, Pango, FreeType, fontconfig, HarfBuzz, libpng, TurboJPEG, libtiff, giflib; runtime-loaded `libEGL.so.1` (surfaceless Mesa + X11, Core & Compatibility profiles). |
+| `debug` | SetUnhandledExceptionFilter, SetErrorMode, RtlVirtualUnwind, RtlCaptureStackBackTrace | `sigaction` on alternate stack (cooperates with fx's fault handler), `backtrace()`, `dladdr`. |
 | network policy (`ALCHEMY_NETWORK`) | in `src/alchemy/host/common/`, above the backends | unchanged: every backend inherits it. |
 
 ## fx engine host seams
 
-The engine has its own seams under `src/fx/host/`. Their exact list and
-state are in [FX_HOST_SEAMS.md](FX_HOST_SEAMS.md).
+The engine has its own seams under `src/fx/host/` (`win32` and `linux`). Their
+exact list and state are in [FX_HOST_SEAMS.md](FX_HOST_SEAMS.md).
 
-| Seam | Windows today | Linux |
+| Seam | Windows (`src/fx/host/win32/`) | Linux (`src/fx/host/linux/`) |
 | --- | --- | --- |
-| Faults (guest memory faults, JIT traps) | vectored exception handler (VEH) | `sigaction(SIGSEGV/SIGBUS/SIGILL)` with `SA_SIGINFO` on an alternate signal stack; `ucontext_t` instead of `CONTEXT` |
-| Calling convention of generated host code | Win64 (`jit_x64_windows.cpp`: shadow space, `rcx/rdx/r8/r9`, callee-saved `xmm6-15`) | System V AMD64 (`rdi/rsi/rdx/rcx/r8/r9`, no shadow space, no callee-saved xmm) on x64 hosts; AAPCS64 on arm64 hosts |
-| Guest memory placeholders and views (VA = guest VA) | `VirtualAlloc2(MEM_RESERVE_PLACEHOLDER)` + `MapViewOfFile3(MEM_REPLACE_PLACEHOLDER)` | `mmap(PROT_NONE, MAP_NORESERVE)` reservations, `mmap(MAP_FIXED_NOREPLACE)` / `MAP_FIXED` over them, `memfd` for shared and file-backed views, `mremap` |
-| Thread context and TLS | `GetThreadContext`, TEB-based TLS | `pthread_getspecific`/`__thread`, `ucontext_t` from the signal handler |
-| Code cache file mapping | file mapping of the code cache | `mmap` of the cache file (`MAP_SHARED`), `memfd` + dual mapping (RW and RX) if W^X is enforced |
-| PE-specific pieces | unwind tables for generated code (`RtlAddFunctionTable`), SEH | `.eh_frame` registration (`__register_frame`) for generated code |
+| Faults (guest memory faults, JIT traps) | vectored exception handler (VEH) | `sigaction(SIGSEGV/SIGBUS/SIGILL/SIGTRAP)` with `SA_SIGINFO` on an alternate signal stack; `ucontext_t` |
+| Calling convention of generated host code | Win64 (`rcx/rdx/r8/r9`, shadow space, callee-saved `xmm6-15`) | Keeps Win64 in generated code; C++ helpers/callbacks/stubs carry `FX_GENERATED_ABI` (`ms_abi`) on System V hosts |
+| Guest memory placeholders and views (VA = guest VA) | `VirtualAlloc2(MEM_RESERVE_PLACEHOLDER)` + `MapViewOfFile3(MEM_REPLACE_PLACEHOLDER)` | `mmap(PROT_NONE)` reservations, `mmap(MAP_FIXED)` / `memfd` shared and file-backed views, `PROCMAP_QUERY` / `/proc/self/maps` |
+| Thread context and TLS | `GetThreadContext`, TEB-based TLS | `pthread_getspecific`/`thread_local`, `ucontext_t` from signal handler |
+| Code cache file mapping | file mapping of the code cache | `mmap` of the cache file (`MAP_PRIVATE` / `MAP_SHARED`) |
+| Unwind metadata for generated code | `RtlInstallFunctionTableCallback` (Win64 `UNWIND_INFO`) | DWARF CFI (`.eh_frame` translated from Win64 `UNWIND_INFO`, registered via `__register_frame`) |
 
 ## What a Linux arm64 host could skip or simplify
 

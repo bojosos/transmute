@@ -18,15 +18,15 @@
       plus dlopen / NSClassFromString string candidates.
 
 .EXAMPLE
-  scripts/alchemy_chrome_inventory.ps1 -Alchemy build-c/Release/alchemy-fx.exe `
-    -Root C:\dev\transmute\artifacts\alchemy-root-chrome -OutDirectory $scratch\inventory `
+  scripts/alchemy_chrome_inventory.ps1 -Alchemy build/Release/alchemy-fx.exe `
+    -Root artifacts\alchemy-root-chrome -OutDirectory $scratch\inventory `
     -Dump $scratch\runs\p2\objc-dump.json -Probe $scratch\runs\p2\stderr.txt
 #>
 param(
     [Parameter(Mandatory = $true)][string]$Alchemy,
     [Parameter(Mandatory = $true)][string]$Root,
     [string]$Bundle = 'Applications\Google Chrome.app',
-    [string[]]$RuntimeDir = @('C:\dev\transmute\artifacts\alchemy-llvm-arm64'),
+    [string[]]$RuntimeDir = @((Join-Path $PSScriptRoot '..\artifacts\alchemy-llvm-arm64')),
     [Parameter(Mandatory = $true)][string]$OutDirectory,
     [string]$Dump = '',
     [string[]]$Probe = @(),

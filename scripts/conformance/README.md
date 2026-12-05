@@ -50,13 +50,15 @@ python -I scripts/conformance/conformance.py report all
 `run <suite> --filter <regex>` reruns a subset and merges it into the stored results.
 `report <suite> --write-baseline` records the current results as the new baseline. It keeps
 existing owners, notes and XFAIL labels, and labels the expected failures each suite knows about.
-The default `alchemy-fx` is `build-ninja\Release\alchemy-fx.exe` in this checkout. `--alchemy`
-selects another. `repro <file.c>` builds one source against the sysroot and runs it the same way.
+The default `alchemy-fx` is `build\Release\alchemy-fx.exe` on Windows (falling back to
+`build-fx` / `build-ninja`) and `build/alchemy-fx` on POSIX (falling back to `build-linux`).
+`--alchemy` selects another. `repro <file.c>` builds one source against the sysroot and runs it the same way.
 
 ## In CI
 
-The `conformance` job in `.github/workflows/ci.yml` builds the suites on a hosted Windows runner,
-runs them under the fx job's `alchemy-fx` and judges them with `gate`:
+The `conformance` (Windows) and `conformance-linux` (Ubuntu) jobs in `.github/workflows/ci.yml`
+build the suites on hosted runners, run them under each platform's `alchemy-fx` and judge them
+with `gate`:
 
 ```
 python -I scripts/conformance/conformance.py gate all --alchemy <alchemy-fx.exe> --jobs 4 --tsv results.tsv

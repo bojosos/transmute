@@ -28,7 +28,9 @@ $script:M4Root = (Resolve-Path "$PSScriptRoot/../..").Path
 # Both targets run at this client size (unless -ClientWidth/-ClientHeight), so
 # captures and references match pixel for pixel.
 $script:M4DefaultClient = @(1600, 900)
-$script:M4Artifacts = if (Test-Path "$script:M4Root/artifacts/alchemy-blender") { "$script:M4Root/artifacts" } else { 'C:/dev/transmute/artifacts' }
+$commonDir = (& git -C $script:M4Root rev-parse --path-format=absolute --git-common-dir 2>$null)
+$mainRoot = if ($LASTEXITCODE -eq 0 -and $commonDir) { Split-Path $commonDir -Parent } else { $script:M4Root }
+$script:M4Artifacts = if (Test-Path "$script:M4Root/artifacts/alchemy-blender") { "$script:M4Root/artifacts" } else { "$mainRoot/artifacts" }
 
 # ---- Blender 4.5 layout ---------------------------------------------------------------
 # Points and regions of the factory-startup screen, measured on Blender 4.5.14

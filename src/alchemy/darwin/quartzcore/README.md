@@ -38,12 +38,13 @@ The pages outlive the surface object while GPU work may use them.
 IOSurfaceSetPurgeable keeps the state per surface; pages are never purged.
 
 **Host dependencies:** Vulkan through `host::gpu` (the loader and window
-surfaces; vulkan-1.dll on win32), `host::ui` (window client sizes, the frame
-timer), `host::sections` (the IOSurfaceID counter), the window server for
-presentation.
+surfaces; `vulkan-1.dll` on win32, `libvulkan.so.1` on linux), `host::ui`
+(window client sizes, the frame timer), `host::sections` (the IOSurfaceID
+counter), the window server for presentation.
 
-**Unsupported (explicit failures):** for example planar IOSurfaces,
-CoreImage kernels, and some CIImage source pixel formats. Layer composition
+**Unsupported (explicit failures):** for example CoreImage kernels and some
+CIImage source pixel formats (planar IOSurfaces via `kIOSurfacePlaneInfo` are
+supported). Layer composition
 uses the 2D (affine) part of each transform: rotated, sheared and masked
 layers are drawn as groups (offscreen at the same resolution, the `mask`
 layer's alpha applied, then resampled bilinearly into place), and scaled
@@ -93,7 +94,7 @@ private storage through a blit on the `kCARendererMetalCommandQueue`
 option's queue. No change tracking: `-updateBounds` is the whole bounds.
 `-nextFrameTime` is one 60 Hz frame later while a layer animates, else
 infinity. Other texture formats stop explicitly, and so does
-`+rendererWithCGLContext:options:` (no OpenGL context exists). Test:
+`+rendererWithCGLContext:options:` (`CARenderer` renders to Metal textures only). Test:
 `tests/renderer_tests.cpp` (ctest `alchemy_gui_quartzcore_renderer`).
 
 **Animations (presentation values):** while a layer has animations, the

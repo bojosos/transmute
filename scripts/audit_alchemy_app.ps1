@@ -18,8 +18,8 @@
 #>
 param(
     [Parameter(Mandatory = $true)][string]$Bundle,
-    [string]$Alchemy = "$PSScriptRoot/../build-q/Release/alchemy-fx.exe",
-    [string]$RuntimeDirectory = 'C:/dev/transmute/artifacts/alchemy-llvm-arm64',
+    [string]$Alchemy = "$PSScriptRoot/../build/Release/alchemy-fx.exe",
+    [string]$RuntimeDirectory = "$PSScriptRoot/../artifacts/alchemy-llvm-arm64",
     [string]$LlvmBin = 'C:/Program Files/Microsoft Visual Studio/2022/Professional/VC/Tools/Llvm/bin',
     [string]$OutputDirectory = "$PSScriptRoot/../artifacts/alchemy-qlab/audit"
 )

@@ -20,10 +20,11 @@ param(
     [string] $RefFx,
     [string] $RefCacheDir,
     [string[]] $RefEnv = @(),
-    [string] $Script = 'C:\dev\transmute\tests\fx\bench\pybench.py'
+    [string] $Script = "$PSScriptRoot\..\tests\fx\bench\pybench.py"
 )
 $ErrorActionPreference = 'Stop'
-$arm = "C:\dev\transmute\artifacts\arm64-stage\Blender Foundation\Blender 4.5\blender.exe"
+$repo = (Resolve-Path "$PSScriptRoot\..").Path
+$arm = Join-Path $repo "artifacts\arm64-stage\Blender Foundation\Blender 4.5\blender.exe"
 $native = "C:\Program Files\Blender Foundation\Blender 4.5\blender.exe"
 
 function Start-Bench([string]$mode, [long]$mask) {

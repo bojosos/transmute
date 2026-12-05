@@ -1,51 +1,45 @@
 # fx host seams
 
 Every place where the fx engine depends on the host operating system, what
-it is, where it lives, its Linux counterpart, whether it is on a hot path,
-and whether it now goes through a seam in `src/fx/host/` or stays where it
-is (and why). Written by the refactor wave's group r4
-(`docs/ALCHEMY_BRIEF_REFACTOR_R4.md`).
+it is, where it lives, its Win32 and Linux backends, whether it is on a hot
+path, and whether it goes through a seam in `src/fx/host/` or stays in place
+(and why).
 
 ## Summary
 
 * **The seam layer** is `src/fx/host/`: one header per area (`sync`, `time`,
   `thread`, `process`, `vm`, `fault`, `guard`, `unwind`, `env`, `file`,
-  `text`, `sample`, `diagnostics`) and the Win32 backend in `src/fx/host/win32/`. CMake picks the
-  backend (`TRANSMUTE_FX_HOST=win32`, `src/fx/host/component.cmake`); there
-  are no virtual calls. `src/fx/host/host.hpp` has the rules.
+  `text`, `sample`, `diagnostics`) with backends in `src/fx/host/win32/` and
+  `src/fx/host/linux/`. CMake picks the backend (`TRANSMUTE_FX_HOST=win32|linux`,
+  `src/fx/host/component.cmake`); there are no virtual calls. `src/fx/host/host.hpp`
+  has the rules.
 * **Zero cost on hot paths.** The calls that run per lookup, per
   translation or per guest memory copy are inline in the backend's headers
-  (`win32/sync.hpp`, `win32/time.hpp`, `win32/thread.hpp`,
-  `win32/fault.hpp`, `win32/guard.hpp`), which declare the few kernel32
-  functions they need exactly as the SDK does (`win32/kernel32.hpp`), so
-  they don't pull in `windows.h`. Out-of-line seams wrap system calls only.
+  (`win32/{sync,time,thread,fault,guard}.hpp`, `linux/{sync,time,thread,fault,guard}.hpp`).
+  On Windows, `win32/kernel32.hpp` declares the few kernel32 functions needed
+  so fx headers stay free of `windows.h`. Out-of-line seams wrap system calls only.
   The performance gate (below) measures the result.
-* **Done (behind a seam, no OS header left):** the runtime core
-  (`runtime/`, with the sampling profiler since batch 2), the translator's
-  tick counter and image-audit tool, the interpreter's memory queries, the
-  whole translation cache (`cache/` except tests), the guest
-  vectored-handler list, the seh scratch memory and diagnostics,
-  `transmute-fx`'s `main.cpp`, and the Alchemy engine adapter
-  (`src/alchemy/fx/`). The core-type statistics diagnostic, Windows
-  hybrid-CPU code throughout, moved into the backend
-  (`src/fx/host/win32/corestats.cpp`, `host/diagnostics.hpp`).
-* **Documented and left in place:**
-  * the **Win64 calling convention and unwind format of generated code**
-    (stubs, translator, abi thunks, `src/jit_x64_windows.cpp`): a SysV port
-    is a code-generation change, not a seam;
-  * the **PE guest personality** (`loader/`, `abi/`, `seh/`'s winnt.h
-    guest layouts, the `cache/aot.cpp` PE AOT driver): it implements
-    Windows for Windows ARM64 guests by calling the host's Windows, so a
-    Linux host builds Alchemy without it;
-  * nothing else: batch 2 moved the diagnostic samplers and the image-audit
-    tool behind seams.
-* **Before:** 27 non-test fx files (plus the adapter's 2) included
-  `windows.h`, `dbghelp.h` or `psapi.h`; every runtime file got `windows.h`
-  through `runtime_internal.hpp`. **After batch 1:** 17. **After batch 2:** 9,
-  all PE core (list at the end).
-* **Boundary check.** `scripts/check_host_boundary.ps1` (integrator, on
-  `integ/refactor-host`) already exempts `src/fx/host/` and scans `src/fx/`.
-  The files this wave cleaned leave its allow list (see "Allow-list changes").
+* **Behind seams (no OS header left):** the runtime core (`runtime/`, including
+  the sampling profiler), the translator's tick counter and image-audit tool,
+  the interpreter's memory queries, the whole translation cache (`cache/`
+  except tests), the guest vectored-handler list, the seh scratch memory and
+  diagnostics (with `src/fx/seh/arm64_nt.hpp` providing portable ARM64
+  exception layouts on Linux), `transmute-fx`'s `main.cpp`, and the Alchemy
+  engine adapter (`src/alchemy/fx/`). Core-type statistics (`TRANSMUTE_FX_CORESTATS`)
+  live in the backend (`host/diagnostics.hpp`).
+* **Kept in place by design:**
+  * **Generated code calling convention:** translated code keeps the Win64
+    convention on every host; on System V (Linux) hosts, `FX_GENERATED_ABI`
+    (`include/transmute/fx/context.hpp`) annotates C++ helpers, callbacks, and
+    entry stubs with `ms_abi`, while `host_call_bridge` uses System V for calls
+    from system libraries.
+  * **The PE guest personality** (`loader/`, `abi/`, `seh/`'s `winnt.h`
+    Windows build, the `cache/aot.cpp` PE AOT driver): implements Windows for
+    Windows ARM64 guests over host Win32 DLLs, so Linux builds Alchemy without
+    it (`src/fx/runtime/pe_absent.cpp` supplies the external Mach-O registry).
+* **Boundary check.** `scripts/check_host_boundary.ps1` (`alchemy_host_boundary`)
+  exempts `src/fx/host/` and enforces `scripts/host_boundary_allow.txt`, which
+  holds only the 9 Windows PE-personality files listed at the end.
 
 ## The seams
 
@@ -77,7 +71,7 @@ exit, cache files, diagnostics.
 
 | What | Where | Windows | Linux | Hot | Status |
 | --- | --- | --- | --- | --- | --- |
-| Win64 convention of generated code: enter stub (saves rbx, rbp, rdi, rsi, r12-r15, xmm6-15; 32-byte shadow space), host-call bridge (rcx/rdx/r8/r9 + xmm0-3 slots), helper calls `helpers[id]` with rcx = GuestContext | `src/fx/runtime/stubs.cpp:12`, `:25`; `src/fx/translator/emit_context.hpp:106`; `src/fx/runtime/dispatcher.cpp:442` (`host_call_bridge_entry`) | Win64 ABI | SysV: rdi/rsi/rdx/rcx/r8/r9, no shadow space, xmm callee-volatile, red zone | hot | **left**: a code-generation change (register assignment, frame layout, every helper call site) with its own perf risk; needs a `CallConv` description the stubs and emitters consume |
+| Win64 convention of generated code: enter stub (saves rbx, rbp, rdi, rsi, r12-r15, xmm6-15; 32-byte shadow space), host-call bridge (rcx/rdx/r8/r9 + xmm0-3 slots), helper calls `helpers[id]` with rcx = GuestContext | `src/fx/runtime/stubs.cpp:12`, `:25`; `src/fx/translator/emit_context.hpp:106`; `src/fx/runtime/dispatcher.cpp:442` (`host_call_bridge_entry`) | Win64 ABI | Keeps Win64 in generated code; C++ crossings annotated `FX_GENERATED_ABI` (`ms_abi`) on Linux; `host_call_bridge` uses SysV | hot | **done** (Win64 kept across hosts via `FX_GENERATED_ABI`) |
 | The reference interpreter's JIT (`fx_oracle`) | `src/jit_x64_windows.cpp:1279` | Win64 leaf regions, rcx = CpuState | SysV | hot (tests, one-instruction fallback) | **left**: same reason |
 | PE abi thunks call host Win64 DLL exports and read `gs:[0x68]` (TEB LastErrorValue) | `src/fx/abi/thunk_gen.cpp:50` | Win64, TEB | not built (PE guests only) | hot | **left**: PE personality |
 | Unwind data of the code arena: UNWIND_INFO blocks built by `build_unwind`, RUNTIME_FUNCTION-shaped `host::UnwindEntry`s | `src/fx/runtime/stubs.cpp:87`, `src/fx/runtime/arena.cpp:50`, `src/fx/host/linux/unwind.cpp` | Win64 unwind codes | DWARF CFI (`.eh_frame` CIE + FDEs translated from Win64 `UNWIND_INFO` in `linux/unwind.cpp`) | warm (C++ exceptions through guest frames) | **done** |
@@ -159,7 +153,7 @@ do in `runtime_test_stubs.cpp`).
 | PE loader: image mapping as kernel image sections (`SEC_IMAGE_NO_EXECUTE`: the kernel lays out the sections and applies relocations), imports, TLS, activation contexts, the PE process model (ExitProcess with guest DLL_PROCESS_DETACH, a process-detach TLS callback, the PEB to the guest entry) | `src/fx/loader/image.cpp:200`, `loader.cpp`, `search.cpp`, `tls.cpp:283`, `process.cpp:362`, `loader_internal.hpp` | `CreateFileMappingW(SEC_IMAGE_NO_EXECUTE)`, `LoadLibraryExW`, `NtCurrentTeb`, `ActivateActCtx`, `ExitProcess` | not built: a Linux host has no Win32 DLLs to bind PE imports to (that is Wine's job). If PE guests were ever wanted there, the image mapping becomes the copy path image.cpp already has (read the sections, relocate in user mode) over `host::vm`, and the process model maps to `atexit`/`_exit` | **left** (image.cpp is PE image loading, not generic file mapping) |
 | `transmute-fx` command line driver: process QoS, idle priority for AOT helpers, paths | `src/fx/loader/main.cpp` -> `host::process`, `host::file::full_path` | `Get/SetProcessInformation(ProcessPowerThrottling)`, `SetPriorityClass`, `GetModuleFileNameW`, `GetFullPathNameW` | `setpriority`, `/proc/self/exe`, `realpath` | **done** (batch 2) |
 | Win32 API bridging: thunks, overrides of memory, module, thread, fiber, unwind and exception APIs | `src/fx/abi/bind.cpp:192`, `overrides.cpp:994`, `overrides_crt.cpp`, `overrides_fiber.cpp`, `diagnostics.cpp` | the Win32 API it emulates | not built (no host Win32 API to bridge to); Alchemy's Mach-O guests reach the host through `src/alchemy/host/` instead | **left** |
-| Guest SEH: ARM64 `.pdata/.xdata` unwinding, exception dispatch, guest function tables | `src/fx/seh/seh.hpp:6` (winnt.h `ARM64_NT_CONTEXT`, `DISPATCHER_CONTEXT_ARM64`, `IMAGE_ARM64_RUNTIME_FUNCTION_ENTRY`, `EXCEPTION_RECORD` layouts) | guest ABI types from winnt.h; no host calls left in `seh/` (this wave moved `dispatch.cpp`'s, `guest_call.cpp`'s and `diag.cpp`'s) | the same layouts, defined by fx (`fx/seh/arm64_nt.hpp`, to write); the dispatch logic is host-independent | **left**: needs fx's own copies of those layouts (public documentation, static_asserts against winnt.h on Windows); Mach-O guests use `seh` too (the fault hook), so this is the one personality piece a Linux Alchemy needs |
+| Guest SEH: ARM64 `.pdata/.xdata` unwinding, exception dispatch, guest function tables | `src/fx/seh/seh.hpp`, `src/fx/seh/arm64_nt.hpp` | guest ABI types from `winnt.h` on Windows | portable ARM64 layout definitions in `src/fx/seh/arm64_nt.hpp`; dispatch logic is host-independent | **done** (Linux builds `fx_seh` over `arm64_nt.hpp`) |
 | PE AOT driver and PE parsing | `src/fx/cache/aot.cpp` (its lock file now goes through `host::file`), `pe_view.cpp` (parsing is pure) | — | builds unchanged on the seams (`host::file`) | **done** for the OS calls; PE-only by purpose |
 
 ### Diagnostics (batch 2: behind seams)

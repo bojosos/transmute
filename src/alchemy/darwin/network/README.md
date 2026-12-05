@@ -10,8 +10,9 @@ CFNetwork, Foundation's URL loading, Bonjour and Network.framework.
   Network.framework's nw_path_monitor over the host's adapters
   (network_framework.cpp); NSOperationQueue for block operations.
 - **Host dependencies:** the host `http` area (requests, PAC; WinHTTP on
-  Windows), `dns_sd` (Bonjour; the Windows DNS-SD client) and `time`
-  (timers), and `net` (interfaces, the DNS configuration and sockets for
+  Windows, `libcurl` + GSettings/PAC on Linux), `dns_sd` (Bonjour; Windows
+  DNS-SD client on Windows, `getaddrinfo` + runtime-loaded Avahi on Linux),
+  `time` (timers), and `net` (interfaces, DNS configuration and sockets for
   libresolv). Every request passes the ALCHEMY_NETWORK policy.
 - **Unsupported, failing explicitly:** URL schemes without a host HTTP
   transport; NSURLProtocol registrations are recorded but never consulted.

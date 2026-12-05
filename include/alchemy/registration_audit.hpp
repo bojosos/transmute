@@ -3,9 +3,9 @@
 // Registration audit: who registers each provider export, Objective-C class
 // and native method, and which names are registered more than once.
 //
-// It is the to-do list of the provider refactor (docs/ALCHEMY_BRIEF_REFACTOR.md):
-// each export and each selector should have exactly one owner, so install
-// order stops mattering. Off by default; when off, every hook is one relaxed
+// Enforces the single-owner provider model (docs/ALCHEMY_PROVIDERS.md):
+// each export and each selector has exactly one owner, so install order
+// does not matter. Off by default; when off, every hook is one relaxed
 // atomic load.
 //
 //   ALCHEMY_REGISTRATION_AUDIT=1        report (text) on stderr once the

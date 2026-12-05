@@ -2,7 +2,7 @@ param(
     # The Mach-O program (GUI fixture or Blender.app) run under alchemy-fx.
     [string] $Program = '',
     [string[]] $ProgramArgs = @(),
-    [string] $Exe = "$PSScriptRoot/../build-wf-gui/Release/alchemy-fx.exe",
+    [string] $Exe = "$PSScriptRoot/../build/Release/alchemy-fx.exe",
     # alchemy-fx --runtime-dir (default: artifacts/alchemy-llvm-arm64 when present).
     [string] $RuntimeDir = '',
     [string] $OutDir = "$PSScriptRoot/../artifacts/alchemy-gui-harness",
@@ -82,8 +82,8 @@ param(
 # line > other stderr), the presented-frame count and every modal dialog.
 #
 # Example (fixture a with real input):
-#   scripts/alchemy_gui_harness.ps1 -Exe build-wf-gui/Release/alchemy-fx.exe `
-#     -Program build-wf-gui/macos/gui_window_events -ProgramArgs --interactive `
+#   scripts/alchemy_gui_harness.ps1 -Exe build/Release/alchemy-fx.exe `
+#     -Program build/macos/gui_window_events -ProgramArgs --interactive `
 #     -Actions 'wait-line ready;click 50 40;wheel 2 50 40;type ab;key q;wait-exit 10' `
 #     -Expect 'mouse down button=0;scroll dx=;key down keyCode=12'
 $ErrorActionPreference = 'Stop'

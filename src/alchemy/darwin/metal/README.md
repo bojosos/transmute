@@ -27,7 +27,9 @@ compile through `darwin/msl/`. Without Vulkan headers at build time only
 `metal_fx.cpp` in alchemy-fx (`darwin/shells.hpp`).
 
 **Host dependencies:** `host::gpu` (the Vulkan loader and window-surface
-extension; vulkan-1.dll on win32), `host::ui` (monitor identities).
+extension; `vulkan-1.dll` on win32, `libvulkan.so.1` with
+`VK_KHR_wayland_surface`/`VK_KHR_xcb_surface` on linux), `host::ui` (monitor
+identities).
 
 **Argument buffers, tier 2** (`bindless.cpp`): one device-wide descriptor
 set (arrays of sampled images, storage images and samplers; update after

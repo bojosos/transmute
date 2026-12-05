@@ -1,9 +1,8 @@
 # Alchemy providers: how the macOS layer is organized
 
-Alchemy runs macOS arm64 programs on Windows by implementing the macOS
-frameworks itself, as host-side **providers** (Wine-style). This page is
-the pattern for reading, changing and extending them. The refactor wave
-([ALCHEMY_BRIEF_REFACTOR.md](ALCHEMY_BRIEF_REFACTOR.md)) introduced it.
+Alchemy runs macOS arm64 programs on x64 Windows and x64 Linux by implementing
+the macOS frameworks itself, as host-side **providers** (Wine-style). This page
+is the pattern for reading, changing and extending them.
 
 ```text
 guest Mach-O ─▶ loader / dyld (macho, module_loader) ─▶ exports
@@ -12,7 +11,7 @@ guest Mach-O ─▶ loader / dyld (macho, module_loader) ─▶ exports
                                                         ▼
    host API:    include/alchemy/host/*.hpp                host-neutral calls
                                                         │
-   backends:    src/alchemy/host/win32/ (null/, later linux/)  the only OS code
+   backends:    src/alchemy/host/{win32,linux,null}/      the only OS code
 engine: fx (src/fx/...), with its own host seams (src/fx/host/)
 ```
 
@@ -196,23 +195,26 @@ else changes.
   common types:
   * `host::Error`, which names POSIX error kinds, not their values;
   * `Result<T>`, `Status`, `Handle` and `OwnedHandle`.
-* **Areas:** `vm`, `sections`, `files`, `net`, `dns_sd`, `http`,
-  `process`, `ipc`, `sync`, `time`, `locale`, `crypto`, `system`, `ui`,
-  `audio`, `midi`, `gpu` and `debug` (crash reports).
+* **Areas:** `audio`, `camera`, `crypto`, `debug`, `dns_sd`, `files`, `gl`,
+  `gpu`, `http`, `icu`, `ipc`, `locale`, `media_codec`, `midi`, `net`,
+  `network_policy`, `process`, `sections`, `speech`, `sync`, `system`, `time`,
+  `ui`, and `vm`.
 * **Owners:** each header names its owning group, and calls written for
   another group are listed in that header.
 * **Backend code:** `src/alchemy/host/<backend>/gui/` holds the fx-only
-  areas: the window server's Win32 half, D2D, DirectWrite and WIC, WASAPI,
-  WinMM and Vulkan surfaces.
-* **Backends:** CMake picks one with `ALCHEMY_HOST=win32|null`. Calls are
+  areas: the window server, 2D drawing, text layout and image codecs (D2D,
+  DirectWrite, WIC, WASAPI, WinMM, WGL, Media Foundation, SAPI on `win32`;
+  Wayland, X11/XCB, Cairo, Pango, FreeType, fontconfig, libpng/TurboJPEG/libtiff/giflib,
+  PulseAudio, ALSA, V4L2, EGL, GStreamer on `linux`), and Vulkan surfaces.
+* **Backends:** CMake picks one with `ALCHEMY_HOST=win32|linux|null`. Calls are
   free functions or small concrete classes, with no virtual dispatch.
 * **The network policy** (`ALCHEMY_NETWORK`) sits above the backends, in
   `src/alchemy/host/common/`.
 * **The null backend** fails every call. A null build puts poison copies
   of the OS headers first on the macOS layer's include path. That build
   succeeding proves the boundary.
-* **Linux:** see [ALCHEMY_HOST_LINUX.md](ALCHEMY_HOST_LINUX.md) for what a
-  Linux backend would map each area to.
+* **Linux:** see [ALCHEMY_HOST_LINUX.md](ALCHEMY_HOST_LINUX.md) for the Linux
+  backend implementation, CI suites and remaining items.
 
 ## Paths before the refactor
 

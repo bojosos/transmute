@@ -5,8 +5,9 @@ Appends guest symbol names (DbgHelp, from the guest image's PDB) to every
 is symbolized from artifacts/blender-symbols (blender_private.pdb)."""
 import ctypes, ctypes.wintypes as wt, os, re, sys
 
-STAGE = r"C:\dev\transmute\artifacts\arm64-stage\Blender Foundation\Blender 4.5"
-DEFAULT = {"blender.exe": (os.path.join(STAGE, "blender.exe"), r"C:\dev\transmute\artifacts\blender-symbols")}
+REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+STAGE = os.path.join(REPO, "artifacts", "arm64-stage", "Blender Foundation", "Blender 4.5")
+DEFAULT = {"blender.exe": (os.path.join(STAGE, "blender.exe"), os.path.join(REPO, "artifacts", "blender-symbols"))}
 
 dbghelp = ctypes.WinDLL("dbghelp.dll")
 SYMOPT_UNDNAME, SYMOPT_DEFERRED_LOADS, SYMOPT_LOAD_ANYTHING = 0x2, 0x4, 0x40

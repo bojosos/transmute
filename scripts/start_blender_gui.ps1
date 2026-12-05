@@ -22,7 +22,7 @@ if ($InstructionLimit -lt 1) { throw 'InstructionLimit must be positive' }
 $repository = (Resolve-Path -LiteralPath (Join-Path $PSScriptRoot '..')).Path
 $stagePath = (Resolve-Path -LiteralPath $Stage).Path
 $runtime = if ($RuntimeExecutable) { (Resolve-Path -LiteralPath $RuntimeExecutable).Path }
-    elseif ($Engine -eq 'fx') { Join-Path $repository 'build-fx-integ\Release\transmute-fx.exe' }
+    elseif ($Engine -eq 'fx') { Join-Path $repository 'build\Release\transmute-fx.exe' }
     else { Join-Path $repository 'build\Release\transmute.exe' }
 $blender = Join-Path $stagePath 'blender.exe'
 $shared = Join-Path $stagePath 'blender.shared'

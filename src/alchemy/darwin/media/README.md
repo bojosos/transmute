@@ -142,8 +142,9 @@ processes in the process tree (`kAudioProcessPropertyPID`, `kAudioProcessPropert
 `AudioHardwareCreateAggregateDevice` / `AudioHardwareDestroyAggregateDevice` support tap-only
 aggregate devices (`kAudioAggregateDeviceTapListKey`, optional main sub-device,
 `kAudioAggregateDeviceIsPrivateKey`), whose IOProcs and AUHAL input capture through
-`host::audio::open_loopback` (WASAPI process loopback on Windows; silent in cloaked runs unless
-`ALCHEMY_AUDIO_INPUT=device`, and unsupported on Linux/null). Muting the tapped process
+`host::audio::open_loopback` (WASAPI process loopback on Windows, PulseAudio
+monitor-source loopback on Linux; silent in cloaked runs unless
+`ALCHEMY_AUDIO_INPUT=device`, and unsupported on null). Muting the tapped process
 (`CATapMuted` and `CATapMutedWhenTapped`) is explicitly refused with
 `kAudioHardwareUnsupportedOperationError`, because Windows process loopback cannot silence the
 source process; multi-process taps, per-device stream taps, and aggregate devices of real
@@ -153,10 +154,13 @@ sub-devices are likewise refused with `kAudioHardwareUnsupportedOperationError`.
 units (AUAudioUnit), other components (`AudioComponentRegister` registers none),
 real-subdevice aggregate devices and audio ducking. Block IOProcs run on the I/O thread, not their queue.
 
-**Host dependencies:** `host::audio` (endpoints, output and capture streams, the microphone
-privacy setting; WASAPI / MMDevice on win32), `host::camera` (Media Foundation on win32),
-`host::midi` (ports, input, output; WinMM on win32), `host::time`,
-`host::process`. Adapters: `hal_host.cpp`, `midi_host.cpp`, `capture_host.cpp`.
+**Host dependencies:** `host::audio` (endpoints, output, capture and loopback
+streams, microphone privacy setting; WASAPI / MMDevice on win32, PulseAudio on
+linux), `host::camera` (Media Foundation on win32, V4L2 on linux),
+`host::midi` (ports, input, output; WinMM on win32, ALSA sequencer on linux),
+`host::media_codec` (Media Foundation on win32, runtime-loaded GStreamer on
+linux), `host::time`, `host::process`. Adapters: `hal_host.cpp`,
+`midi_host.cpp`, `capture_host.cpp`.
 
 **Unsupported (explicit failures):** for example AVAssetReader output that
 needs encoding, sample-rate conversion or channel remapping, and audio-mix

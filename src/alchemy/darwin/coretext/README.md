@@ -1,6 +1,7 @@
 # CoreText
 
-**Covers:** fonts and font descriptors over DirectWrite, attributed strings,
+**Covers:** fonts and font descriptors over `host::gpu` (DirectWrite on win32;
+Pango, FreeType, fontconfig and HarfBuzz on linux), attributed strings,
 lines, frames and the typesetter. NSFont, NSFontManager and AppKit's text
 attribute keys are CoreText's (`font_exports.cpp`), as is NSAttributedString
 in alchemy-fx (`attributed.cpp`).
@@ -10,7 +11,8 @@ in alchemy-fx (`attributed.cpp`).
 in alchemy-fx (`darwin/shells.hpp`, `darwin/foundation/headless_shells.hpp`).
 
 **Host dependencies:** `host::gpu` fonts and text layout (DirectWrite on
-win32, dwrite.dll loaded at run time); drawing goes through CoreGraphics.
+win32, `dwrite.dll` loaded at run time; Pango/FreeType/fontconfig/HarfBuzz on
+linux); drawing goes through CoreGraphics.
 
 **Glyph names** come from the 'post' table (formats 1.0, 2.0 and 2.5): a
 face without them (format 3.0, CFF fonts) names no glyphs.
@@ -44,10 +46,10 @@ CTFontDrawImageFromAdaptiveImageProviderAtPoint draws the provider's image
 for that square at the context's device scale. Line layout does not place
 them (kCTAdaptiveImageProviderAttributeName is kept, not laid out).
 
-**Not registered:** CTRunDelegate and CTGlyphInfo (the host's line layout
-has no inline objects or glyph substitutions), CTRubyAnnotation, font
-features (CTFontCopyFeatures, CTFontDescriptorCreateCopyWithFeature) and
-CTFontManagerCopyAvailableFontURLs and CTFontManagerCreateFontDescriptorsFromData.
+**Not provided yet:** CTGlyphInfo (the host's line layout has no glyph
+substitutions), CTRubyAnnotation, OpenType font feature queries
+(`CTFontDescriptorCreateCopyWithFeature`; `CTFontCopyFeatures` answers NULL),
+and `CTFontManagerCopyAvailableFontURLs`.
 
 **Unsupported (explicit failures):** for example CTFramesetterCreateFrame
 with a non-rectangular path, decimal tab stops, and live mutable string

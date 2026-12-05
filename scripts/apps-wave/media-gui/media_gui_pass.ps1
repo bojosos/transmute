@@ -12,7 +12,7 @@
 param(
     [Parameter(Mandatory)][string]$OutDir,
     [string[]]$Only = @(),
-    [string]$Exe = (Join-Path $PSScriptRoot '..\..\..\build-ninja\Release\alchemy-fx.exe'),
+    [string]$Exe = (Join-Path $PSScriptRoot '..\..\..\build\Release\alchemy-fx.exe'),
     [string]$Base = $env:ALCHEMY_APPS_MEDIA_DIR,
     [string[]]$ExtraRuntimeDir = @(),
     [string]$Notes = $env:ALCHEMY_APPS_NOTES

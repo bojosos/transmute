@@ -1,5 +1,5 @@
 param(
-    [string] $Exe = "$PSScriptRoot/../build-wf-gui/Release/alchemy-fx.exe",
+    [string] $Exe = "$PSScriptRoot/../build/Release/alchemy-fx.exe",
     [string] $App = "$PSScriptRoot/../artifacts/alchemy-blender/extracted/Blender/Blender.app",
     # alchemy-fx --runtime-dir (the ARM64 LLVM runtime).
     [string] $RuntimeDir = "$PSScriptRoot/../artifacts/alchemy-llvm-arm64",

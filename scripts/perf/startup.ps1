@@ -18,12 +18,14 @@ param(
     [int] $TimeoutSeconds = 240, [double] $QuitSeconds = 3
 )
 $root = (Resolve-Path "$PSScriptRoot/../..").Path
-$artifacts = if (Test-Path "$root/artifacts/alchemy-blender") { "$root/artifacts" } else { 'C:/dev/transmute/artifacts' }
+$commonDir = (& git -C $root rev-parse --path-format=absolute --git-common-dir 2>$null)
+$mainRoot = if ($LASTEXITCODE -eq 0 -and $commonDir) { Split-Path $commonDir -Parent } else { $root }
+$artifacts = if (Test-Path "$root/artifacts/alchemy-blender") { "$root/artifacts" } else { "$mainRoot/artifacts" }
 if (-not $OutDir) { $OutDir = "$artifacts/alchemy-blender/perf/startup-$(Get-Date -Format 'yyyyMMdd-HHmmss')-$Target$(if ($Cold) { '-cold' })" }
 New-Item -ItemType Directory -Force $OutDir | Out-Null
 $OutDir = (Resolve-Path $OutDir).Path
 $probe = (Resolve-Path "$PSScriptRoot/startup_probe.py").Path
-if (-not $Exe -and $Target -eq 'alchemy') { $Exe = "$root/build-wf-gui/Release/alchemy-fx.exe" }
+if (-not $Exe -and $Target -eq 'alchemy') { $Exe = "$root/build/Release/alchemy-fx.exe" }
 
 function Guest([string] $Path) { "/Volumes/$($Path.Substring(0, 1))/$($Path.Substring(3) -replace '\\', '/')" }
 function Load() { [math]::Round(((Get-Counter '\Processor(_Total)\% Processor Time' -SampleInterval 1 -MaxSamples 2).CounterSamples.CookedValue | Measure-Object -Average).Average) }

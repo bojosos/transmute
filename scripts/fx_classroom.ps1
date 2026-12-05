@@ -9,15 +9,16 @@ param(
     [string[]] $Modes = @('native', 'fx'),
     [int] $Runs = 1,
     [int] $ExitGraceSeconds = 30,
-    [string] $OutDir = 'C:\dev\transmute\artifacts\fx-classroom',
+    [string] $OutDir = "$PSScriptRoot\..\artifacts\fx-classroom",
     [long] $Affinity = 0,   # processor mask (0 = unrestricted); e.g. 1 = first logical processor
     [switch] $ControlledScheduling
 )
 $ErrorActionPreference = 'Stop'
 if ($ControlledScheduling) { . "$PSScriptRoot/fx_bench_control.ps1" }
-$arm = "C:\dev\transmute\artifacts\arm64-stage\Blender Foundation\Blender 4.5\blender.exe"
+$repo = (Resolve-Path "$PSScriptRoot\..").Path
+$arm = Join-Path $repo "artifacts\arm64-stage\Blender Foundation\Blender 4.5\blender.exe"
 $native = "C:\Program Files\Blender Foundation\Blender 4.5\blender.exe"
-$scene = "C:\dev\transmute\artifacts\scene\classroom\classroom.blend"
+$scene = Join-Path $repo "artifacts\scene\classroom\classroom.blend"
 $outdir = $OutDir
 New-Item -ItemType Directory -Force $outdir | Out-Null
 $expr = "import bpy; s=bpy.context.scene; s.cycles.samples=$Samples; s.render.resolution_percentage=$Percent"

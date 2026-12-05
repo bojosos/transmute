@@ -1,61 +1,11 @@
 # fx follow-ups
 
-## In flight (3 October 2026)
-
-- FPSR at host-code boundaries (macOS numpy: 4 failing tests). The engine
-  agent hit the usage limit mid-way, at "rebuild, then run the numpy suite".
-  Fix contract: ctx.fpsr/ctx.fpcr must be architectural whenever host code
-  receives a GuestContext&. Paths: svc exits, register_host_callback, host
-  entries, the fault hook, interrupt requests, and the seh context capture.
-  Fold the MXCSR flags into ctx.fpsr before each call and reload MXCSR after
-  it. Windows check: `tests/fx/bench/np_fpflags.py` already matches native.
-- Codex investigation: docs/FX_CLASSROOM_PROFILE.md. VTune measured 2.13x
-  retired instructions and 1.44x cycles against native. Its plan:
-  1. Embree movemask fusion: done (ABI 19). The shift/mask vectors are
-     proven by vector value facts (MOVI, compare lane masks, or a flag
-     checked once after each defining load); the USHR #31 form is fused too.
-     `mask_reduce` 3.41 -> 1.89-2.51 x native (thread cycles, noisy laptop;
-     paired 0.59-0.85 of Codex's inline-guard build, which gave 2.71). The rest of that loop (interrupt check, Q-index address
-     arithmetic, the ADDV scalar result write) keeps it near 2x: native is
-     unrolled by two. Results: docs/FX_CLASSROOM_PROFILE.md.
-  2. Optimizing tier: done, on by default (ABI 21; `notier2` turns it
-     off). Tier-up counts loop iterations per region (regions without
-     loops are final; Classroom 10%: 418 tier-ups, 129 ms JIT). Tier-2
-     code: covered interrupt checks dropped, two-pass loop-header states
-     with carried dirty values, liveness-based dead stores, GPR copy
-     aliases, TBL indices precomputed outside loops, 8^depth pin weights.
-     noise_fbm loop 257 -> 218 host instructions (context 34+18 -> 19+10),
-     Embree node loops 86 -> 82 and 85 -> 82; profile-weighted estimate
-     over Classroom's hot regions: plain needs 4.1% more instructions.
-     Pattern kernels: texture 0.91-0.92x, the rest within placement noise.
-     Remaining: edge frequencies (a tier-0 edge profile) would let entry
-     states be chosen at every merge point (static weights made it worse);
-     Embree's loop-invariant offsets need registers the region does not
-     have (pin lending, `t2lend`, measured slower); exact FMAX/FMIN cost 24
-     of Embree's 82 instructions; disp32 V-register operands (no free GPR
-     for a second base in the hot regions). Timing under a quiet machine
-     (pattern bench same-binary A/B: `-BaselineCore notier2`; pybench).
-     Results: docs/FX_CLASSROOM_PROFILE.md section 4.
-  3. A smaller hot-code footprint: done (ABI 20, cache format 5). Rare paths
-     (exit tails, RSB-miss lookups, switch fallbacks, interpret/trap exits)
-     in a cold section per region, continuation entry stubs in line, rel8
-     back edges, movups context moves, fewer alignment NOPs, and regions
-     that cover whole .pdata functions (up to 16384 instructions): 17-21% of
-     the hot guest code was translated twice. Classroom 10%, regions at 90%:
-     expansion 4.57 -> 3.77 (body 3.15), duplicated guest code 58 KB -> 7 KB;
-     blender.exe static code -3.7%, embree4.dll -4.0%. Knobs `oldlayout`,
-     `oldcap`, `coldentries`, `loopalign`. Results and what was not done:
-     docs/FX_CLASSROOM_PROFILE.md. Remaining: forward branch relaxation
-     (~0.9% of hot bodies), disp32 vector context operands (~8%: needs a
-     second base register or a context layout change), hot-region placement
-     once tier 2 is on (the only hotness signal at install time).
-- Measuring: other agents' and Codex's renders share this laptop. Use
-  `scripts/fx_classroom_pair.ps1` / `fx_pybench_pair.ps1` (simultaneous
-  pairs) or `fx_classroom_study.ps1` / `fx_pattern_bench.ps1` (Codex). Never
-  trust a single unpaired wall time.
-
-Queued work that is not owned by a running agent yet. Newest requests at the
-bottom of each section.
+Open correctness and performance items for the fx engine. Completed wave items
+(FPSR bracketing at host-code boundaries, Embree movemask fusion, tier-2
+optimizing translation, hot/cold code layout, exact NZCV with raw-form exits
+and skip links, code-arena reclamation, and section-backed `alias_guest_memory`
+/ `map_shared_guest_memory`) are documented in [FX_ENGINE.md](FX_ENGINE.md),
+[FX_PERF_WAVE2.md](FX_PERF_WAVE2.md), and [ALCHEMY_MEMORY.md](ALCHEMY_MEMORY.md).
 
 ## Correctness
 
@@ -82,14 +32,6 @@ bottom of each section.
   unreported. The translator has emitters for them, but the interpreter has no
   fallback, and FP16 needs host F16C. Report them once the translator guarantees
   them: numpy and OIDN choose code paths from these bits.
-
-- The inlining agent tried skipping NZCV materialization at BL/RET when the
-  flags are dead (the `abi_flags` model in FX_ENGINE.md). In 3 of 6 runs,
-  8-thread Classroom then differed by one pixel. It reverted that, so the code
-  still materializes there. Native Cycles also shows a one-pixel
-  nondeterminism about once in 29 runs, so this may be noise. Check before
-  re-enabling: same-exe A/B over ~30 runs each, and confirm what
-  `abi_flags` currently elides.
 
 ## Performance
 
@@ -139,12 +81,6 @@ bottom of each section.
   walks in full at every start: for blender.exe that is 254k regions (~450
   MiB of code into the 1 GiB arena). `--aot-background` writes the cold
   `.fxa` instead; consider making that the default for `--aot`.
-
-## Alchemy / macOS personality (requests from the Alchemy session)
-
-- `alias_guest_memory(dst, src, size, protect)` / `unalias_guest_memory`:
-  shared-memory aliasing for `vm_remap` with writable sources. It needs
-  section-backed guest regions (CreateFileMapping + MapViewOfFile3 into
-  placeholders). Darwin uses 16 KiB pages and Windows views use 64 KiB. Read-only
-  trampoline pages (libffi) are handled in the Alchemy shim by copy +
-  read-only + `register_guest_code_memory`.
+- See also the open items in [FX_PERF_WAVE2.md](FX_PERF_WAVE2.md) (RET flag
+  stores, `libc_calls` host-call overhead, indirect calls, dead-target scan
+  under `alchemy-fx`).

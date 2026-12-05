@@ -21,11 +21,11 @@ guest runtimes ship with are in [runtime/THIRD_PARTY_NOTICES.md](runtime/THIRD_P
 | [libaom](https://aomedia.googlesource.com/aom) v3.15.2 test vectors | BSD-2-Clause, with the Alliance for Open Media Patent License 1.0 (`PATENTS`) | `third_party/libaom/` | Two AV1 decoder test vectors from libaom's test-data storage with their per-frame MD5s, and `LICENSE` and `PATENTS`, unmodified; URLs, sizes and hashes in `PROVENANCE.md`. Test data only: nothing is compiled. |
 | [libxml2](https://gitlab.gnome.org/GNOME/libxml2) 2.15.4 | MIT (`dict.c` and `list.c`: ISC-style notices of the same terms) | `third_party/libxml2/` | The library sources the upstream CMake build lists for the enabled features, with the headers and `codegen` tables they include, all public headers and `Copyright`, unmodified, hashes in `PROVENANCE.md`. Built into the guest `/usr/lib/libxml2.2.dylib` by `scripts/build_alchemy_libxml2.ps1`. |
 | [libxslt](https://gitlab.gnome.org/GNOME/libxslt) 1.1.45 (with libexslt 0.8.25) | MIT | `third_party/libxslt/` | The library sources of `libxslt/` and `libexslt/` the upstream CMake build lists, the headers they include, all public headers, the config templates and `Copyright`, unmodified, hashes in `PROVENANCE.md`. Built into the guest `/usr/lib/libxslt.1.dylib` and `/usr/lib/libexslt.0.dylib` by `scripts/build_alchemy_libxslt.ps1`. |
-| [curl](https://curl.se/) 8.23.0 (libcurl) | curl (MIT-style) | `third_party/curl/` | `lib/Makefile.inc`, the library sources of its `CSOURCES` with the headers they include, the public headers of `include/curl/` and `COPYING`, unmodified, hashes in `PROVENANCE.md`. Built into the guest `/usr/lib/libcurl.4.dylib` by `scripts/build_alchemy_libcurl.ps1`. |
+| [curl](https://curl.se/) 8.23.0 (libcurl) | curl (MIT-style) | `third_party/curl/` | `lib/Makefile.inc`, the library sources of its `CSOURCES` with the headers they include, the public headers of `third_party/curl/include/curl/` and `COPYING`, unmodified, hashes in `PROVENANCE.md`. Built into the guest `/usr/lib/libcurl.4.dylib` by `scripts/build_alchemy_libcurl.ps1`. |
 | [libffi](https://github.com/libffi/libffi) 3.8.0 | MIT | `third_party/libffi/` | The common sources, the aarch64 port and `libffi.map.in`, unmodified, hashes in `PROVENANCE.md`. Built into the guest `/usr/lib/libffi.dylib` by `scripts/build_alchemy_libffi.ps1` (configuration in `runtime/libffi/`). |
 | [SQLite](https://www.sqlite.org) 3.54.1 (amalgamation) | Public domain | `third_party/sqlite/` | `sqlite3.c`, `sqlite3.h` and `sqlite3ext.h`, unmodified, hashes in `PROVENANCE.md`. Built into the guest `/usr/lib/libsqlite3.dylib` by `scripts/build_alchemy_sqlite.ps1` (configuration in `runtime/sqlite/`). |
 | [ICU4C](https://github.com/unicode-org/icu) 79.1, part of the common library | Unicode-3.0 (with the third-party notices in its `LICENSE`) | `third_party/icu/` | `LICENSE`, 68 sources and the headers of `source/common/`, and `source/data/in/uts46.nrm`, unmodified, hashes in `PROVENANCE.md`. Built into the guest `/usr/lib/libicucore.A.dylib` by `scripts/build_alchemy_icu.ps1`. |
-| m2v-capi (project-authored) | **LGPL-3.0-or-later** | `external/m2v-capi/` | The C ABI over metal2vulkan, with its own `COPYING.LESSER` and `COPYING`. Not MIT, and not compiled into anything else: it builds a separate DLL ([below](#loaded-at-run-time-when-present-m2v_capidll-metal2vulkan)). |
+| m2v-capi (project-authored) | **LGPL-3.0-or-later** | `external/m2v-capi/` | The C ABI over metal2vulkan, with its own `COPYING.LESSER` and `COPYING`. Not MIT, and not compiled into anything else: it builds a separate shared library (`m2v_capi.dll` on Windows, `libm2v_capi.so` on Linux; [below](#loaded-at-run-time-when-present-m2v_capidll--libm2v_capiso-metal2vulkan)). |
 
 Nothing else is vendored. In particular:
 
@@ -66,7 +66,9 @@ Applications that are run or audited (Chrome, Blender, QLab and others) are
 installed by the user into `artifacts/` from their official downloads. They are
 never committed, and no part of them is copied into the repository.
 
-## Loaded from the build machine at run time (not redistributed)
+## Loaded from the host system at run time (not redistributed)
+
+### Windows host
 
 | Component | License | Use |
 | --- | --- | --- |
@@ -76,22 +78,40 @@ never committed, and no part of them is copied into the repository.
 | Vulkan-Headers (LunarG Vulkan SDK) | Apache-2.0 OR MIT | Build-time declarations |
 | ICU, the system copy of Windows 10 1903 and later (`System32\icu.dll`) | The ICU license (Unicode, Inc.) | `host::icu` (`include/alchemy/host/icu.hpp`): string encodings, transforms, case mapping and text breaks for CoreFoundation and Foundation. The host's copy is loaded; nothing from ICU is in the repository. |
 
+### Linux host (`ALCHEMY_HOST=linux`)
+
+The Linux host backend links or `dlopen`s standard distribution libraries on the
+host machine (see `cmake/AlchemyHost.cmake` and `.github/workflows/ci.yml`);
+none of them are vendored or redistributed in this repository:
+
+* **Windowing, 2D, fonts and images:** XCB, xkbcommon, Cairo, Pango, FreeType,
+  fontconfig, HarfBuzz, libpng, libjpeg-turbo, libtiff, giflib, and optional
+  runtime-loaded `libwayland-client.so.0`, `libwayland-cursor.so.0`,
+  `libxcb-xinput.so.0`, `libgtk-3.so.0`, and Hunspell.
+* **Graphics:** system Vulkan loader (`libvulkan.so.1`), Mesa/EGL
+  (`libEGL.so.1` via `dlopen`), and Clang/LLVM for MSL compilation.
+* **Networking, security, locale and media:** OpenSSL 3, libcurl, system ICU
+  (`libicuuc`/`libicui18n`), PulseAudio client library, ALSA sequencer, and
+  optional runtime-loaded `libavahi-client.so.3`, `libsecret`, and GStreamer
+  plug-ins.
+
 ## Tools used, not shipped
 
 | Tool | License | Use |
 | --- | --- | --- |
-| [sccache](https://github.com/mozilla/sccache) 0.18.0 | Apache-2.0 | Optional shared compiler cache (`TRANSMUTE_COMPILER_CACHE`, [docs/ALCHEMY_BUILD.md](docs/ALCHEMY_BUILD.md)) |
-| MSVC, Windows SDK, CMake, Ninja | their own licenses | Host build |
-| Clang and LLD from Visual Studio's LLVM | Apache-2.0 WITH LLVM-exception | ARM64 PE and Mach-O test fixtures, guest runtimes |
+| [sccache](https://github.com/mozilla/sccache) 0.18.0 / [ccache](https://ccache.dev/) | Apache-2.0 / GPL-3.0-or-later | Optional shared compiler caches (`TRANSMUTE_COMPILER_CACHE` on Windows, `ccache` on Linux; [docs/ALCHEMY_BUILD.md](docs/ALCHEMY_BUILD.md)) |
+| MSVC, Windows SDK, CMake, Ninja | their own licenses | Windows host build |
+| Clang and LLD (Visual Studio LLVM on Windows; LLVM 21 on Linux) | Apache-2.0 WITH LLVM-exception | Host build (Linux), ARM64 PE and Mach-O test fixtures, guest runtimes |
 | Swift 6.2 Windows toolchain (swift.org) | Apache-2.0 WITH Swift-exception | Builds the guest Swift runtime and fixtures |
 | SPIRV-Tools `spirv-val`, glslang `glslangValidator` (Vulkan SDK) | Apache-2.0 (glslang: BSD-3-Clause and others) | Shader validation in tests |
 
-## Loaded at run time when present: m2v_capi.dll (metal2vulkan)
+## Loaded at run time when present: m2v_capi.dll / libm2v_capi.so (metal2vulkan)
 
 `-[MTLDevice newLibraryWithData:error:]` (precompiled Metal libraries; ANGLE's built-in shaders in
 Chrome) is translated by [metal2vulkan](https://github.com/steelbrain/metal2vulkan), a Rust
-AIR-to-SPIR-V translator. It is used only through `m2v_capi.dll`:
-* **What it is:** a separate DLL built from `external/m2v-capi/` by `scripts/m2v/build_capi.ps1` into
+AIR-to-SPIR-V translator. It is used only through `m2v_capi.dll` (Windows) or `libm2v_capi.so` (Linux):
+* **What it is:** a separate shared library built from `external/m2v-capi/` by
+  `scripts/m2v/build_capi.ps1` (Windows) or `scripts/m2v/build_capi.sh` (Linux) into
   the git-ignored `artifacts/m2v-capi/`. Neither CI nor the default build builds it.
 * **How Alchemy uses it:** alchemy-fx loads it by name at run time (`ALCHEMY_M2V_CAPI`, or next to
   the executable) through `host::gpu::air_translator_symbol`, and calls its C ABI

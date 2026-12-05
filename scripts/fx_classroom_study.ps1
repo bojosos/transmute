@@ -1,6 +1,6 @@
 # Serial, alternating Classroom comparisons. Do not run alongside other benchmarks.
 param(
-    [string]$Fx = "$PSScriptRoot/../build-fx-investigate/Release/transmute-fx.exe",
+    [string]$Fx = "$PSScriptRoot/../build/Release/transmute-fx.exe",
     [string]$BaselineFx = '',
     [string]$OutDir = "$PSScriptRoot/../artifacts/fx-investigate/study",
     [string[]]$Configs = @('native', 'default', 'carrydirty', 'noinline'),

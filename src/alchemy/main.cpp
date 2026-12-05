@@ -48,7 +48,7 @@ std::uint64_t number(std::string_view text) {
 }
 
 void usage() {
-    std::cout << "Alchemy: ARM64 macOS application compatibility on x64 Windows\n"
+    std::cout << "Alchemy: ARM64 macOS application compatibility on x64 Windows and Linux\n"
                  "Usage: alchemy [options] program [arguments...]\n"
                  "       alchemy doctor [options] program\n"
                  "       alchemy install [--root DIRECTORY] [--links FILE] [--replace] [--no-infer]\n"

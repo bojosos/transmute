@@ -1,6 +1,11 @@
 # Alchemy network and security providers
 
-Owner: v-netsec (wave 1). Sources: `src/alchemy/security/` (`cmake/gui/security.cmake`) and `src/alchemy/network/` (`cmake/gui/network.cmake`). These are project-authored providers over Windows CryptoAPI, CNG, SChannel, DPAPI, WinHTTP, Winsock and IP Helper. No Apple code is used.
+Sources: `src/alchemy/darwin/security/` (`cmake/darwin/security.cmake`) and
+`src/alchemy/darwin/network/` (`cmake/darwin/network.cmake`), implemented over
+the host `crypto`, `http`, `dns_sd`, `net` and `time` areas
+(`include/alchemy/host/`): CryptoAPI/CNG/SChannel/DPAPI/WinHTTP/Winsock/windns
+on Windows, and OpenSSL 3/libsecret/libcurl/BSD sockets on Linux. No Apple code
+is used. See each directory's `README.md` for the latest per-API summary.
 
 ## Placement
 
@@ -33,7 +38,7 @@ The following CoreFoundation, libSystem and SystemConfiguration exports are inst
   - Every validity, requirement and signing-information query returns `errSecCSUnimplemented`.
   - Empty authorizations can be created. Any right, including `AuthorizationExecuteWithPrivileges`, is denied with `errAuthorizationDenied`.
   - SecTransform returns an `errSecUnimplemented` CFError.
-- **Other APIs.** `SecRandomCopyBytes` and `CCRandomGenerateBytes` use BCryptGenRandom. CommonCrypto `CC_MD5`/`SHA1`/`SHA224`/`SHA256`/`SHA384`/`SHA512` (one-shot and Init/Update/Final, with contexts in guest memory at Apple's sizes) and `CCHmac*` are implemented in-house. `CCCrypt` and `CCCryptor` are not provided because no audited image imports them.
+- **Other APIs.** `SecRandomCopyBytes` and `CCRandomGenerateBytes` use `host::crypto::random_bytes`. CommonCrypto `CC_MD5`/`SHA1`/`SHA224`/`SHA256`/`SHA384`/`SHA512` (one-shot and Init/Update/Final, with contexts in guest memory at Apple's sizes), `CCHmac*`, `CC_MD4_*`, and symmetric `CCCrypt`/`CCCryptor*` (`cc_cryptor.cpp`) are implemented.
 
 ## CFNetwork and Foundation URL loading
 
@@ -79,9 +84,10 @@ QLab advertises and discovers workspaces with NSNetService/NSNetServiceBrowser, 
   - TXT values cross the Windows API as UTF-16 text, so binary TXT values are not preserved.
   - `setTXTRecordData:` on a published NSNetService registers the service again.
   - `includesPeerToPeer` is stored but has no effect, because Windows has no peer-to-peer transport.
+  - `DNSServiceQueryRecord` supports unicast record queries over libresolv's exchange.
   - Not provided, so these calls are unresolved or unrecognized:
     - `NSNetServiceListenForConnections`, stream access and `startMonitoring`
-    - `DNSServiceQueryRecord`, the record add/update/remove calls, `EnumerateDomains` and `NATPortMapping`
+    - the record add/update/remove calls, `EnumerateDomains` and `NATPortMapping`
 
 ## Tests
 

@@ -1,15 +1,22 @@
 # Alchemy child processes
 
-Alchemy runs Darwin child processes on a Windows host. A guest can create
-pipes, `fork` and `exec`, call `posix_spawn`, `popen` and `system`, wait for
-its children and signal them. The work is split across these files:
+Alchemy runs Darwin child processes on Windows and Linux hosts (via
+`include/alchemy/host/process.hpp`, `sections.hpp`, `ipc.hpp` and `net.hpp`).
+A guest can create pipes, `fork` and `exec`, call `posix_spawn`, `popen` and
+`system`, wait for its children and signal them. The Darwin layer is split
+across these files:
 
 - `src/alchemy/darwin/libsystem/process/process_model.cpp`: the libSystem interface, part of `DarwinServices`.
 - `src/alchemy/darwin/libsystem/process/launch.cpp`: launch specifications, exec target resolution and process creation.
 - `src/alchemy/darwin/libsystem/process/shell.cpp`: the built-in shell.
 - `include/alchemy/darwin_process.hpp`: the contract between them.
 
-The model works with both engines (`alchemy.exe` and `alchemy-fx.exe`).
+The model works with both engines (`alchemy` and `alchemy-fx`). On Linux, host
+spawning uses `fork` + `execve` with `pidfd_open`, `memfd` sections, and an
+abstract-socket descriptor broker (`src/alchemy/host/linux/fd_broker.cpp`,
+`SCM_RIGHTS`; see [ALCHEMY_HOST_LINUX.md](ALCHEMY_HOST_LINUX.md)). The
+sections below describe the shared Darwin model and the Windows host mechanics
+(`GetModuleFileNameW`, handle inheritance, job objects) where first designed.
 
 ## Children are Alchemy processes
 

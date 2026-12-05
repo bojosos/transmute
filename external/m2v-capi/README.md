@@ -2,8 +2,9 @@
 
 A C ABI over [metal2vulkan](https://github.com/steelbrain/metal2vulkan), which translates Apple's
 Metal AIR (precompiled Metal libraries, `.metallib`) to Vulkan SPIR-V, with the pipeline layouts and
-per-draw binding instructions to run them. alchemy-fx loads the built `m2v_capi.dll` at run time
-for `-[MTLDevice newLibraryWithData:error:]`. Without the DLL that call fails explicitly, as before.
+per-draw binding instructions to run them. alchemy-fx loads the built shared library (`m2v_capi.dll`
+on Windows, `libm2v_capi.so` on Linux) at run time for `-[MTLDevice newLibraryWithData:error:]`.
+Without it that call fails explicitly, as before.
 
 ## License
 
@@ -24,14 +25,22 @@ with it, and its source is offered) is listed in `THIRD_PARTY_NOTICES.md` at the
 
 ## Build
 
+Windows:
+
 ```powershell
 scripts/m2v/build_capi.ps1            # -> artifacts/m2v-capi/m2v_capi.dll
 ```
 
+Linux:
+
+```sh
+scripts/m2v/build_capi.sh             # -> artifacts/m2v-capi/libm2v_capi.so
+```
+
 It needs Rust 1.98.1, which `rust-toolchain.toml` selects through rustup. The first build fetches
 metal2vulkan and the crates.io dependencies `Cargo.lock` pins, and takes about a quarter of an hour.
-Point alchemy-fx at the DLL with `ALCHEMY_M2V_CAPI=<path>\m2v_capi.dll`, or place the DLL next to
-`alchemy-fx.exe`.
+Point alchemy-fx at the built library with `ALCHEMY_M2V_CAPI=<path>`, or place `m2v_capi.dll` /
+`libm2v_capi.so` next to `alchemy-fx`.
 
 ## ABI
 

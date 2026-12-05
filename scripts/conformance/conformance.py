@@ -127,8 +127,14 @@ class Context:
         self.clangxx = self.llvm / f"clang++{exe}" if self.llvm else None
         # --native runs the programs directly: only on real macOS, for ground truth.
         self.native = args.native
-        default_alchemy = (REPO / "build-ninja" / "Release" / "alchemy-fx.exe" if os.name == "nt"
-                           else REPO / "build-linux" / "alchemy-fx")
+        candidates = (
+            [REPO / "build" / "Release" / "alchemy-fx.exe",
+             REPO / "build-fx" / "Release" / "alchemy-fx.exe",
+             REPO / "build-ninja" / "Release" / "alchemy-fx.exe"]
+            if os.name == "nt"
+            else [REPO / "build" / "alchemy-fx", REPO / "build-linux" / "alchemy-fx"]
+        )
+        default_alchemy = next((p for p in candidates if p.is_file()), candidates[0])
         self.alchemy = pathlib.Path(args.alchemy) if args.alchemy else default_alchemy
         self.llvm_source = pathlib.Path(args.llvm_source)
         self.runtime_dirs = [pathlib.Path(p) for p in (args.runtime_dir or [REPO / "artifacts" / "alchemy-llvm-arm64"])]
@@ -757,7 +763,7 @@ def main():
     default_sources = pathlib.Path(r"C:\dev\conformance") if os.name == "nt" else pathlib.Path.home() / "conformance"
     ap.add_argument("--sources", default=str(default_sources))
     ap.add_argument("--out", default=str(default_sources / "out"))
-    ap.add_argument("--alchemy", help="alchemy-fx binary (default: <repo>/build-ninja/Release/alchemy-fx.exe on Windows, <repo>/build-linux/alchemy-fx on POSIX)")
+    ap.add_argument("--alchemy", help="alchemy-fx binary (default: <repo>/build/Release/alchemy-fx.exe on Windows, <repo>/build/alchemy-fx on POSIX, with build-fx/build-ninja/build-linux fallback)")
     ap.add_argument("--runtime-dir", action="append", help="guest runtime dirs (default: the LLVM runtimes)")
     ap.add_argument("--llvm-source", default=str(REPO / "artifacts" / "alchemy-llvm-source"),
                     help="LLVM checkout of the guest libc++ (its headers)")

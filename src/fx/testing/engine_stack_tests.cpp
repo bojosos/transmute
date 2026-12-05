@@ -106,9 +106,19 @@ FX_TEST(engine_worker_stacks_are_sized_and_disjoint) {
 }
 
 FX_TEST(pe_image_reports_stack_reserve) {
+#ifdef FX_SOURCE_DIR
+    const std::filesystem::path source_dir = FX_SOURCE_DIR;
+#else
+    const std::filesystem::path source_dir = ".";
+#endif
+#ifdef FX_BINARY_DIR
+    const std::filesystem::path binary_dir = FX_BINARY_DIR;
+#else
+    const std::filesystem::path binary_dir = "build";
+#endif
     const std::filesystem::path blender =
-        "C:/dev/transmute/artifacts/arm64-stage/Blender Foundation/Blender 4.5/blender.exe";
-    const std::filesystem::path small = "C:/dev/transmute/build/return42_arm64.exe";
+        source_dir / "artifacts/arm64-stage/Blender Foundation/Blender 4.5/blender.exe";
+    const std::filesystem::path small = binary_dir / "return42_arm64.exe";
     for (const auto& [path, expected] : {std::pair{blender, 2 * kMiB}, std::pair{small, kMiB}}) {
         if (!std::filesystem::exists(path)) continue;
         std::ifstream file(path, std::ios::binary);

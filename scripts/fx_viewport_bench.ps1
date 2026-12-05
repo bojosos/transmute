@@ -2,11 +2,11 @@
 # Opens a real window, runs tests/fixtures/blender_viewport_bench.py, prints per-step
 # times side by side. The window must stay unoccluded: DWM throttles hidden presents.
 param(
-    [string] $Fx = 'C:\dev\transmute\build-fx-integ\Release\transmute-fx.exe',
+    [string] $Fx = "$PSScriptRoot\..\build\Release\transmute-fx.exe",
     [string[]] $Modes = @('native', 'fx'),
-    [string] $OutDir = 'C:\dev\transmute\artifacts\fx-gui',
+    [string] $OutDir = "$PSScriptRoot\..\artifacts\fx-gui",
     [string] $Native = 'C:\Program Files\Blender Foundation\Blender 4.5\blender.exe',
-    [string] $Arm = 'C:\dev\transmute\artifacts\arm64-stage\Blender Foundation\Blender 4.5\blender.exe'
+    [string] $Arm = "$PSScriptRoot\..\artifacts\arm64-stage\Blender Foundation\Blender 4.5\blender.exe"
 )
 $ErrorActionPreference = 'Stop'
 New-Item -ItemType Directory -Force $OutDir | Out-Null

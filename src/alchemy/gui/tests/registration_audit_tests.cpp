@@ -1,9 +1,7 @@
 // Registration audit (alchemy/registration_audit.hpp): a name registered more
 // than once is reported with every owner in registration order, and the full
-// provider set (run_program's installers) stays at or under the ratchets
-// below. The provider refactor (docs/ALCHEMY_BRIEF_REFACTOR.md) lowers them as
-// it removes duplicates: lower them in the commit that removes some. The
-// target is 0 for both.
+// provider set (run_program's installers) stays at the zero ratchets below
+// (docs/ALCHEMY_PROVIDERS.md).
 #include "alchemy/gui/tests/fill_fixture.hpp"
 #include "alchemy/registration_audit.hpp"
 #include "alchemy/registration_inventory.hpp"

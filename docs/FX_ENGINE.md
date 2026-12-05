@@ -211,7 +211,7 @@ aliased, duplicated or cut: its written pages exist only in it.
     NOTES_CORE.md has the details, docs/FX_CLASSROOM_PROFILE.md the
     measurements.
   - Indirect: the stub_indirect lookup inlined on the target in rcx
-    (fx/runtime/runtime.hpp encoding, `host = ctx->arena_base + (u32)entry`,
+    (`src/fx/runtime/runtime.hpp` encoding, `host = ctx->arena_base + (u32)entry`,
     one predicted `jmp` per site); misses and misaligned targets store
     `ctx->pc` and take `jmp [r15+stub_indirect_live]` (an empty slot "hits"
     the miss stub at arena offset 0, which stores rcx as `ctx->pc`).
@@ -234,7 +234,7 @@ aliased, duplicated or cut: its written pages exist only in it.
     through register copies: V8's `mov x17, xT; br x17`) from a
     table that is not a label table (V8's Ignition dispatch table, in the
     heap) checks the runtime's shadow of the table at xB
-    (`GuestContext::table_shadow`, fx/runtime/runtime.hpp, table_shadow.cpp):
+    (`GuestContext::table_shadow`, `src/fx/runtime/runtime.hpp`, table_shadow.cpp):
     `pc[xI] == xT` jumps to `host[xI]` (about seven instructions, one small
     table instead of the 8 MiB lookup table), else to `miss[xI]`: an empty
     slot exits (`ExitReason::table_shadow`) and the runtime fills it with the

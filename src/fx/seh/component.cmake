@@ -26,4 +26,5 @@ fx_add_test(fx_seh_tests
         ${CMAKE_CURRENT_LIST_DIR}/tests/call_guest_stub.cpp
     LIBS fx_seh
 )
+target_compile_definitions(fx_seh_tests PRIVATE FX_SOURCE_DIR="${PROJECT_SOURCE_DIR}")
 endif()

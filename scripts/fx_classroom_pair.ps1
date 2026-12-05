@@ -8,12 +8,13 @@ param(
     [int] $Pairs = 6,
     [int] $Threads = 1,
     [long[]] $Masks = @(1, 4),
-    [string] $OutDir = 'C:\dev\transmute\artifacts\fx-classroom-pair'
+    [string] $OutDir = "$PSScriptRoot\..\artifacts\fx-classroom-pair"
 )
 $ErrorActionPreference = 'Stop'
-$arm = "C:\dev\transmute\artifacts\arm64-stage\Blender Foundation\Blender 4.5\blender.exe"
+$repo = (Resolve-Path "$PSScriptRoot\..").Path
+$arm = Join-Path $repo "artifacts\arm64-stage\Blender Foundation\Blender 4.5\blender.exe"
 $native = "C:\Program Files\Blender Foundation\Blender 4.5\blender.exe"
-$scene = "C:\dev\transmute\artifacts\scene\classroom\classroom.blend"
+$scene = Join-Path $repo "artifacts\scene\classroom\classroom.blend"
 New-Item -ItemType Directory -Force $OutDir | Out-Null
 $expr = "import bpy; s=bpy.context.scene; s.cycles.samples=$Samples; s.render.resolution_percentage=$Percent"
 

@@ -10,7 +10,7 @@ both the OpenGL and the Vulkan backends:
   -GpuBackend vulkan -SnapshotRuntime -WindowGeometry 80,80,1280,800
 ```
 
-`-Engine fx` (the default) uses `build-fx-integ\Release\transmute-fx.exe`;
+`-Engine fx` (the default) uses `build\Release\transmute-fx.exe` (override with `-RuntimeExecutable`);
 `-Engine legacy` keeps the `transmute.exe --jit` path described below. Under
 Vulkan the ARM64 `vulkan-1.dll` loader loads the native x64 ICD; it is
 called through ordinary host thunks. The first Vulkan start compiles shaders

@@ -1,6 +1,6 @@
 # Run from an Administrator PowerShell window for hardware counters.
 param(
-    [string]$Fx = "$PSScriptRoot/../build-fx-investigate/Release/transmute-fx.exe",
+    [string]$Fx = "$PSScriptRoot/../build/Release/transmute-fx.exe",
     [string]$OutDir = "$PSScriptRoot/../artifacts/fx-investigate/vtune-admin",
     [int]$Percent = 25,
     [int]$Samples = 64
@@ -25,7 +25,7 @@ try {
         $savedEnv[$name] = [Environment]::GetEnvironmentVariable($name, 'Process')
         [Environment]::SetEnvironmentVariable($name, $null, 'Process')
     }
-    $env:TRANSMUTE_FX_CACHE_DIR = "$repo/build-fx-investigate/cache"
+    $env:TRANSMUTE_FX_CACHE_DIR = "$repo/artifacts/fx-investigate/cache"
     $self.ProcessorAffinity = [IntPtr]1
     foreach ($mode in 'native', 'fx') {
         [string[]]$target = if ($mode -eq 'native') { @($native) } else { @($Fx, $arm) }

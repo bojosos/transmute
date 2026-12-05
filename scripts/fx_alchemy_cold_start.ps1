@@ -20,7 +20,10 @@ param(
     [int] $TimeoutSeconds = 600
 )
 $ErrorActionPreference = 'Stop'
-$artifacts = 'C:/dev/transmute/artifacts'
+$root = (Resolve-Path "$PSScriptRoot/..").Path -replace '\\', '/'
+$commonDir = (& git -C $root rev-parse --path-format=absolute --git-common-dir 2>$null)
+$mainRoot = if ($LASTEXITCODE -eq 0 -and $commonDir) { (Split-Path $commonDir -Parent) -replace '\\', '/' } else { $root }
+$artifacts = if (Test-Path "$root/artifacts/alchemy-blender") { "$root/artifacts" } else { "$mainRoot/artifacts" }
 $app = "$artifacts/alchemy-blender/extracted/Blender/Blender.app"
 $runtime = "$artifacts/alchemy-llvm-arm64"
 if (-not $OutDir) { $OutDir = Join-Path $env:TEMP "fx-cold-start-$(Get-Date -Format 'yyyyMMdd-HHmmss')-$Mode" }

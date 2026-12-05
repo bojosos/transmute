@@ -20,11 +20,9 @@ libproc, SysV IPC), for `/usr/lib/libSystem.B.dylib` and its re-exports.
   `mach/task_headless.cpp` (alchemy.exe: mach_port_deallocate, task_info,
   thread_policy_*), with the empty `mach/task_fx.cpp` in alchemy-fx, where
   `mach/mach_exports.cpp` owns those names.
-* **Host dependencies:** Win32 files, handles, virtual memory and sections,
-  waits, Winsock, process creation in a kill-on-close job, named semaphores
-  and file mappings (SysV), and NT process information. Phase 2 moves them
-  behind `include/alchemy/host/` (vm, sections, files, net, process, ipc,
-  sync, time).
+* **Host dependencies:** `include/alchemy/host/` (`vm`, `sections`, `files`,
+  `net`, `process`, `ipc`, `sync`, `time`, `system`, `locale`), implemented
+  for Win32 (`src/alchemy/host/win32/`) and Linux (`src/alchemy/host/linux/`).
 * **stdio** (core): FILE objects over descriptors (`services.cpp`, `fs/files.cpp`), or over a
   backend without one (`fs/memory_streams.cpp`: fmemopen, open_memstream, open_wmemstream,
   funopen). Nothing is buffered: every write reaches the descriptor at once, so setvbuf,
@@ -153,14 +151,14 @@ libproc, SysV IPC), for `/usr/lib/libSystem.B.dylib` and its re-exports.
   YPERR_NODOM, the map calls YPERR_YPBIND) and Sun RPC (`clnt_create` fails with
   RPC_PMAPFAILURE; the XDR codecs stop explicitly, since no client handle can exist). `crypt`
   (the traditional and extended DES hashes), `encrypt` and `setkey` use `misc/crypt_des.hpp`
-  (DES from FIPS 46-3's tables). Attribute lists
-  (`getattrlist` family) answer ENOTSUP, `fchflags` ENOSYS as `chflags`, no file carries an ACL.
+  (DES from FIPS 46-3's tables). No file carries an ACL.
   `proc_pidfdinfo` describes this process's vnode descriptors only. Another thread's registers
   (`thread_get_state`, `thread_set_state`, `thread_abort(_safely)`) are not reachable.
 * **Unsupported** (each fails explicitly): guest signal delivery to other
   processes and asynchronous signals (SIGALRM, SIGCHLD), real credentials (a virtual user 1000, or root with
-  ALCHEMY_SUPERUSER=1), SysV shared memory, launchd services, sandboxing,
-  terminfo.
+  ALCHEMY_SUPERUSER=1), SysV shared memory, sandboxing, and external terminfo
+  databases beyond the built-in `xterm-256color` entry (session launchd jobs
+  are handled by `darwin/launchd/`).
 * **Tests:** `tests/`, `mach/tests/`, `vm/tests/`. The headless
   `tests/alchemy_{darwin,services,threads,mach_vm,native,numeric,network}_tests.cpp`
   are at the repository root.

@@ -1,12 +1,13 @@
 # Google Chrome 155 (macOS arm64) audit
 
-This is a first measurement of what the official macOS Google Chrome needs
-from Alchemy. It is a probe and an inventory, and nothing was implemented for
-Chrome. [ALCHEMY_CHROME_GAPS.md](ALCHEMY_CHROME_GAPS.md) has the complete
-import and Objective-C inventory, and the numbers below come from it.
-Statements about Chrome's internals come from Chromium's public source
-design. They are marked *(design)* where no run confirmed them. Chrome's
-code was not disassembled, and no guest binary was changed.
+This log records Chrome 155 under Alchemy from the initial static inventory
+through stages 1–4, real-web site matrices, benchmarks, and follow-up fixes.
+[ALCHEMY_CHROME_GAPS.md](ALCHEMY_CHROME_GAPS.md) has the import and
+Objective-C inventory. Statements about Chrome's internals come from Chromium's
+public source design (marked *(design)* where unconfirmed). Chrome's code was
+not disassembled, and no guest binary was changed. For Linux x64 results
+(SwiftShader, Dawn Metal / ANGLE Metal on lavapipe + `libm2v_capi.so`), see
+[ALCHEMY_HOST_LINUX.md](ALCHEMY_HOST_LINUX.md).
 
 ## Real web and performance (2026-10-20)
 
@@ -811,12 +812,13 @@ frameworks sessions' app checks had it on 10/14 and 2/4 runs of a branch, agains
 
 ### Open, worst first
 
-1. **fx code arena exhaustion** (gap 1). It needs fx runtime design work, for which a follow-up is proposed:
-   * Reclaim invalidated translations once no thread can be in them: an epoch at the dispatcher, then a free list,
-     or a flush of the translation part of the arena at a safepoint. The stubs and the ABI thunks would then need an
-     area of their own.
-   * Map persistent-cache translations from the cache file, shared and executable, instead of copying them into
-     every process's arena. That saves about 0.4 GB of private memory per process and 40 % of each arena (gap 4).
+1. **fx code arena exhaustion (gap 1 — fixed 2026-10-21; see [ALCHEMY_MEMORY.md](ALCHEMY_MEMORY.md)):**
+   * Dead translation chunks are now reclaimed once no thread can be in them
+     (the JIT churn page that previously killed a renderer after 50 s runs
+     900 s at ~100 MB arena).
+   * Remaining memory opportunity: map persistent-cache translations from the
+     cache file shared and executable instead of copying into each process's
+     arena.
 2. **The SwiftShader GPU process**, now about 27 fps after `5332015` (gap 3).
    * The rest is SwiftShader's and Skia's work under translation: raster 16 ms and `SwapBuffers` 12 ms per frame on
      the GPU main thread.
@@ -972,9 +974,8 @@ ran at 100 % load from other sessions throughout, so timings only show that noth
 
 ## Stage 4 result (2026-10-19): the GPU process, in software
 
-Stage 4 ([brief](ALCHEMY_BRIEF_CHROME_STAGE4.md)) is done on `integ/chrome-s4`, but not as the brief planned. It
-lands with the GPU process running ANGLE and Skia Graphite on Chrome's bundled SwiftShader, so on the CPU. Chrome's
-GPU stack doesn't reach Alchemy's Metal. Within this wave's rules, nothing in Chrome 155 on macOS reaches the
+Stage 4 is done on `integ/chrome-s4`, landing with the GPU process running ANGLE and Skia Graphite on Chrome's bundled SwiftShader, so on the CPU. (Hardware/lavapipe Metal via `m2v-capi` came later; see `external/m2v-capi/README.md` and `ALCHEMY_HOST_LINUX.md`.) Chrome's
+GPU stack doesn't reach Alchemy's Metal in that initial wave. Within that wave's rules, nothing in Chrome 155 on macOS reached the
 hardware GPU (below).
 
 * **The run.** `scripts/chrome/run_windowed.ps1 -SwiftShader` adds `--use-gl=angle --use-angle=swiftshader
@@ -1184,7 +1185,7 @@ hardware GPU (below).
 
 ## Stage 3 result (2026-10-19): V8 with its JIT on
 
-Stage 3 of the [staged plan](#staged-plan) ([brief](ALCHEMY_BRIEF_CHROME_STAGE3.md)) is done on
+Stage 3 of the [staged plan](#staged-plan) is done on
 `integ/chrome-s3`.
 
 * **Goal met.** Strict headless `--dump-dom` **without** `--js-flags=--jitless` exits 0 with
@@ -1309,8 +1310,7 @@ at 0-15 % load, median 2.34 s (main) vs 2.28 s (stage 3); windowed startup, 3 in
 
 ## Stage 2 result (2026-10-19)
 
-Stage 2 ([ALCHEMY_BRIEF_CHROME_STAGE2.md](ALCHEMY_BRIEF_CHROME_STAGE2.md))
-is done on `integ/chrome-s2`. Windowed Chrome 155 runs cloaked with
+Stage 2 is done on `integ/chrome-s2`. Windowed Chrome 155 runs cloaked with
 `ALCHEMY_NETWORK=loopback` and no injected input. Its software compositor's
 frames reach the window and the capture, and it quits with exit 0.
 

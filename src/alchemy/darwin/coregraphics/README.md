@@ -1,7 +1,7 @@
 # CoreGraphics
 
-**Covers:** Quartz 2D drawing over Direct2D (contexts, paths, colors, color
-spaces, gradients, images, geometry), ImageIO over WIC (`imageio/`), and
+**Covers:** Quartz 2D drawing over `host::gpu` (contexts, paths, colors, color
+spaces, gradients, images, geometry), ImageIO (`imageio/`), and
 AppKit's drawing classes on top of it (`appkit_drawing.cpp`:
 NSGraphicsContext, NSBezierPath, NSString / NSImage drawing). Quartz
 Display Services over the window server's screens (`displays.cpp`: display
@@ -19,9 +19,10 @@ explicit failures of drawing and image codecs. `coregraphics_fx.cpp` is its empt
 (`darwin/shells.hpp`).
 
 **Host dependencies:** `host::gpu`: the 2D surface, geometry and brushes
-(`surface.cpp` wraps them; Direct2D on win32, d2d1.dll loaded at run time),
-image frames for ImageIO (WIC), fonts for glyph drawing; the window
-server's screens; `host::ui` (input idle time, keyboard kind).
+(`surface.cpp` wraps them; Direct2D on win32, Cairo on linux),
+image frames for ImageIO (WIC on win32; libpng, TurboJPEG, libtiff, giflib on
+linux), fonts for glyph drawing; the window server's screens; `host::ui`
+(input idle time, keyboard kind).
 
 **Events (`graphics_gaps.cpp`):** CGEvent creation (keyboard, mouse,
 scroll), copies, every field getter and setter, flags, timestamps and

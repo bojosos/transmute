@@ -1,18 +1,17 @@
 # Refactor wave: later-wave items
 
-The provider refactor wave ([ALCHEMY_BRIEF_REFACTOR.md](ALCHEMY_BRIEF_REFACTOR.md))
+The provider refactor wave ([ALCHEMY_PROVIDERS.md](ALCHEMY_PROVIDERS.md))
 excluded behaviour fixes on purpose. Each group listed what it left for a
-later wave. This page gathers those lists in one place and says what the
-follow-up branch `mac/refactor-followups` did with each item.
+later wave. This page records those items, what `mac/refactor-followups` did
+with the immediate ones, and what has since landed (notably the Linux host
+backends).
 
 Sources:
 
 * **r1, r2, r3:** the groups' final reports (`r1-final.md`, `r2-final.md`,
-  `r3-final.md`) and `r1-errno-fidelity.md`, in the wave's side-session
-  notes.
+  `r3-final.md`) and `r1-errno-fidelity.md`, from the wave's notes.
 * **r4:** [FX_HOST_SEAMS.md](FX_HOST_SEAMS.md), the items marked **left**.
-* **integ:** the integrator's wave result, "Later waves", in
-  [ALCHEMY_BRIEF_REFACTOR.md](ALCHEMY_BRIEF_REFACTOR.md).
+* **integ:** the integrator's wave summary.
 
 Sizes: **S** is under a day with its test, **M** is a few days or needs an
 app regression, **L** is a wave of its own.
@@ -36,14 +35,14 @@ app regression, **L** is a wave of its own.
 | 13 | r4, integ | `TRANSMUTE_FX_SAMPLE` plus `TRANSMUTE_FX_CORESTATS` can hang Blender headless | fx diagnostics | M | **defer**: pre-existing, diagnostic-only (both are opt-in measurement switches), and reproducing it needs Blender runs at length |
 | 14 | r2 | NSURL volume capacity keys now need `GetVolumeInformationW` to succeed as well as `GetDiskFreeSpaceExW` | host files | S | **defer**: no such volume on this machine, so no failing test can be written; revisit if a guest reports missing capacity keys |
 | 15 | r2 | `HttpExchange::read` before send gives `NSURLErrorUnknown` (restored and pinned) | http | — | **no action**: a note for whoever changes URL loading's order |
-| 16 | r1 | Linux backends for process, files, sections, sync, time, net, ipc | host | L | **defer**: Linux is out of scope until the user asks |
-| 17 | r2 | Linux backends for locale, crypto, dns_sd (ICU, OpenSSL, Avahi) and http (libcurl) | host | L | **defer**: Linux |
-| 18 | r3 | Linux backends for ui, gpu, audio, midi | host | L | **defer**: Linux |
-| 19 | integ | A Linux backend from the null build (`ALCHEMY_HOST_LINUX.md`) | host | L | **defer**: Linux |
-| 20 | r4 | Win64 calling convention and unwind format of generated code (SysV for Linux) | fx translator | L | **defer**: a code-generation change for Linux |
-| 21 | r4 | PE guest personality left on Win32 (loader, abi, seh, PE AOT) | fx | — | **no action**: Windows-on-Windows by purpose; a Linux host builds without it |
-| 22 | r4 | `std::wstring` paths in `GuestModule`, MSVC `/alternatename`, CRT `_stricmp`, x86 intrinsics | fx | M | **defer**: compiler and Linux portability, not behaviour |
-| 23 | r1 | Callers' remaining non-Windows fallback branches | host callers | M | **defer**: they go when the Linux backends exist (#16–#19) |
+| 16 | r1 | Linux backends for process, files, sections, sync, time, net, ipc | host | L | **done** (`src/alchemy/host/linux/`, [ALCHEMY_HOST_LINUX.md](ALCHEMY_HOST_LINUX.md)) |
+| 17 | r2 | Linux backends for locale, crypto, dns_sd (ICU, OpenSSL, Avahi) and http (libcurl) | host | L | **done** (`src/alchemy/host/linux/`, [ALCHEMY_HOST_LINUX.md](ALCHEMY_HOST_LINUX.md)) |
+| 18 | r3 | Linux backends for ui, gpu, audio, midi | host | L | **done** (`src/alchemy/host/linux/gui/`: Wayland/X11, Cairo/Pango/Vulkan/EGL, PulseAudio, ALSA, V4L2, GStreamer) |
+| 19 | integ | A Linux backend from the null build (`ALCHEMY_HOST_LINUX.md`) | host | L | **done** (in CI on `ubuntu-24.04`) |
+| 20 | r4 | Win64 calling convention and unwind format of generated code on Linux | fx translator | L | **done** (generated code keeps Win64 via `FX_GENERATED_ABI` `ms_abi`; DWARF `.eh_frame` unwind in `src/fx/host/linux/unwind.cpp`) |
+| 21 | r4 | PE guest personality left on Win32 (loader, abi, seh, PE AOT) | fx | — | **no action**: Windows-on-Windows by purpose; a Linux host builds without it (`src/fx/runtime/pe_absent.cpp`, `src/fx/seh/arm64_nt.hpp`) |
+| 22 | r4 | `std::wstring` paths in `GuestModule`, MSVC `/alternatename`, CRT `_stricmp`, x86 intrinsics | fx | M | **done** for Linux/Clang buildability (remaining cleanup optional) |
+| 23 | r1 | Callers' remaining non-Windows fallback branches | host callers | M | **done** (replaced by `ALCHEMY_HOST=linux`) |
 | 24 | r1 | errno residuals that would need new `host::Error` kinds | host | — | **covered by #3**: no row needed a new kind |
 
 ## What was done

@@ -1,4 +1,4 @@
-# Input scenario toolkit for the Alchemy GUI (M4: input works). Dot-source it.
+﻿# Input scenario toolkit for the Alchemy GUI (M4: input works). Dot-source it.
 #
 # Drives a GUI program (Blender.app under alchemy-fx, or native x64 Blender
 # for reference images) with REAL input (SendInput), waits for presented
@@ -474,7 +474,9 @@ function Start-AlchemyGuiTarget {
     )
     $root = (Resolve-Path "$PSScriptRoot/..").Path
     # Artifacts live in the main checkout (absent from worktrees).
-    $artifacts = if (Test-Path "$root/artifacts/alchemy-blender") { "$root/artifacts" } else { 'C:/dev/transmute/artifacts' }
+    $commonDir = (& git -C $root rev-parse --path-format=absolute --git-common-dir 2>$null)
+    $mainRoot = if ($LASTEXITCODE -eq 0 -and $commonDir) { Split-Path $commonDir -Parent } else { $root }
+    $artifacts = if (Test-Path "$root/artifacts/alchemy-blender") { "$root/artifacts" } else { "$mainRoot/artifacts" }
     New-Item -ItemType Directory -Force $OutDir | Out-Null
     $OutDir = (Resolve-Path $OutDir).Path
     $psi = New-Object System.Diagnostics.ProcessStartInfo
@@ -488,7 +490,7 @@ function Start-AlchemyGuiTarget {
         NativeSettleMs = 600 }
     function Quote([string] $a) { if ($a -notmatch '[\s"]') { return $a }; '"' + ($a -replace '(\\*)"', '$1$1\"') + '"' }
     if ($Target -eq 'alchemy') {
-        if (-not $Exe) { $Exe = "$root/build-wf-gui/Release/alchemy-fx.exe" }
+        if (-not $Exe) { $Exe = "$root/build/Release/alchemy-fx.exe" }
         if (-not $App) { $App = "$artifacts/alchemy-blender/extracted/Blender/Blender.app" }
         if (-not $RuntimeDir) { $RuntimeDir = "$artifacts/alchemy-llvm-arm64" }
         $psi.FileName = (Resolve-Path $Exe).Path

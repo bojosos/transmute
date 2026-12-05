@@ -22,7 +22,8 @@ CoreText's.
 settings, spell checking), `host::gpu` (image files, system text
 rasterizing), `host::locale` (case mapping). On win32: user32, gdi32,
 shell32, ole32, windowscodecs, comctl32 (TaskDialogIndirect), the Windows
-Spell Checking API.
+Spell Checking API. On linux: Wayland / X11-XCB, GSettings/GTK,
+`xdg-desktop-portal`, `xdg-open`/`FileManager1`, and Hunspell.
 
 **Unsupported (explicit failures):** for example horizontal
 NSCollectionViewFlowLayout scrolling, planar

@@ -12,13 +12,18 @@ ones go through here and which are left in place.
   code arena), `env`, `file` (the translation cache's files), `text`,
   `sample` (diagnostic thread sampling) and `diagnostics` (backend-owned
   diagnostics: core-type statistics).
-* **Backends:** `win32/` only. `TRANSMUTE_FX_HOST` (CMake, `component.cmake`)
-  selects one; `TRANSMUTE_FX_HOST_<BACKEND>=1` picks its inline headers.
-* **Hot calls are inline** in `<backend>/*.hpp`; `win32/kernel32.hpp`
+* **Backends:** `win32/` and `linux/`. `TRANSMUTE_FX_HOST` (CMake,
+  `component.cmake`) selects one; `TRANSMUTE_FX_HOST_<BACKEND>=1` picks its
+  inline headers.
+* **Hot calls are inline** in `<backend>/*.hpp`; on Windows, `win32/kernel32.hpp`
   declares the few kernel32 functions they need exactly as the SDK does, so
   fx headers stay free of `windows.h`.
 * **Adding a call:** put it in its area's header, implement it in every
   backend, and test it in `tests/host_tests.cpp` (behaviour every backend
-  has) or `tests/host_win32_tests.cpp` (agreement with the Win32 API).
-* **Not here:** the Win64 calling convention of generated code and the PE
-  guest personality (`loader/`, `abi/`, `seh/` layouts); see the document.
+  has), `tests/host_win32_tests.cpp` (agreement with the Win32 API), or
+  `tests/host_linux_tests.cpp` (Linux backend specifics).
+* **Not here:** generated code keeps the Win64 calling convention across hosts
+  (using `FX_GENERATED_ABI` `ms_abi` on System V hosts), and the PE guest
+  personality (`loader/`, `abi/`, `seh/` Win32 layouts) is Windows-only
+  (Linux uses `src/fx/runtime/pe_absent.cpp` and `src/fx/seh/arm64_nt.hpp`);
+  see `docs/FX_HOST_SEAMS.md`.

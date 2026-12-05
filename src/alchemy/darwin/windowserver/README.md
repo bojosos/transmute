@@ -15,8 +15,10 @@ back pixels and the Windows desktop is never captured.
 **Host dependencies:** `host::ui::create_window_server()`, a
 `host::ui::WindowSystem`. On win32 that is `src/alchemy/host/win32/gui/`
 (`window_*.cpp`, `keymap`, `clipboard_codec`, `cloak`: user32, gdi32,
-imm32, ole32, shell32, shcore, dwmapi). The null backend has none, so
-`window_server_available()` is false there.
+imm32, ole32, shell32, shcore, dwmapi). On linux that is
+`src/alchemy/host/linux/gui/` (native Wayland via `wayland_window_server.cpp`
+with automatic X11/XCB fallback via `window_server.cpp`). The null backend has
+none, so `window_server_available()` is false there.
 
 **Unsupported:** see the explicit failures in
-`src/alchemy/host/win32/gui/window_*.cpp`.
+`src/alchemy/host/win32/gui/window_*.cpp` and `src/alchemy/host/linux/gui/`.

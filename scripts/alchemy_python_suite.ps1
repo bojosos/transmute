@@ -7,12 +7,12 @@ param(
 )
 # Python acceptance workloads (same arguments, environment and expected
 # stdout as tests/alchemy_python_tests.cpp), run as separate processes.
-$R = 'C:/dev/transmute'
+$R = (Resolve-Path "$PSScriptRoot/..").Path -replace '\\', '/'
 $PH = "$R/artifacts/alchemy-blender/extracted/Blender/Blender.app/Contents/Resources/4.5/python"
 $RT = "$R/artifacts/alchemy-python/runtime"
 $MAC = "$R/build/alchemy-expansion/macos"
 $FIX = "$R/tests/fixtures/macos"
-function G([string] $p) { '/Volumes/C' + $p.Substring(2) }
+function G([string] $p) { '/Volumes/' + $p.Substring(0, 1).ToUpper() + $p.Substring(2) }
 
 function Quote([string] $a) {
     if ($a -notmatch '[\s"]') { return $a }

@@ -17,7 +17,7 @@ param(
     [Parameter(Mandatory)][string]$Program,
     [string[]]$GuestArgs = @(),
     # Guest runtimes: LLVM's libc++ and friends, and Expat's /usr/lib/libexpat.1.dylib.
-    [string[]]$RuntimeDir = @('C:\dev\transmute\artifacts\alchemy-llvm-arm64', 'C:\dev\transmute\artifacts\alchemy-expat-arm64'),
+    [string[]]$RuntimeDir = @((Join-Path $PSScriptRoot '..\..\artifacts\alchemy-llvm-arm64'), (Join-Path $PSScriptRoot '..\..\artifacts\alchemy-expat-arm64')),
     [int]$Timeout = 300,
     [string]$User = 'creative',
     [hashtable]$Env = @{},

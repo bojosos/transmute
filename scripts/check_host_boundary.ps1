@@ -1,4 +1,4 @@
-# Host boundary check (ctest alchemy_host_boundary; docs/ALCHEMY_BRIEF_REFACTOR.md).
+# Host boundary check (ctest alchemy_host_boundary; docs/ALCHEMY_PROVIDERS.md).
 #
 # Outside the host backends (src/alchemy/host/<backend>/), fx's own host seams
 # (src/fx/host/) and tests, no source may include an OS header: Windows

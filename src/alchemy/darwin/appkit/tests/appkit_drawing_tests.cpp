@@ -400,9 +400,17 @@ void nib_archives() {
 // Every compiled nib of the user's local QLab copy (read only; skipped when
 // absent): the app's own, localized ones and the frameworks' (Sparkle), each
 // variant of a nib bundle (keyedobjects.nib, keyedobjects-101300.nib, ...).
+std::filesystem::path qlab_app_path() {
+    if (const char* override_path = std::getenv("ALCHEMY_QLAB_APP")) return override_path;
+#ifdef ALCHEMY_SOURCE_DIR
+    return std::filesystem::path(ALCHEMY_SOURCE_DIR) / "artifacts/dmg/qlab/QLab 5.6.3/QLab.app";
+#else
+    return "artifacts/dmg/qlab/QLab 5.6.3/QLab.app";
+#endif
+}
+
 void qlab_nibs() {
-    std::filesystem::path app = "C:/dev/transmute/artifacts/dmg/qlab/QLab 5.6.3/QLab.app";
-    if (const char* override_path = std::getenv("ALCHEMY_QLAB_APP")) app = override_path;
+    const std::filesystem::path app = qlab_app_path();
     std::error_code error;
     if (!std::filesystem::is_directory(app, error)) {
         std::cout << "QLab nib sweep skipped: " << app.string() << " is absent\n";
@@ -615,8 +623,7 @@ void rtf_documents() {
 
 // QLab's license agreement (read only; skipped when absent): it parses and starts with its title.
 void qlab_rtf() {
-    std::filesystem::path app = "C:/dev/transmute/artifacts/dmg/qlab/QLab 5.6.3/QLab.app";
-    if (const char* override_path = std::getenv("ALCHEMY_QLAB_APP")) app = override_path;
+    const std::filesystem::path app = qlab_app_path();
     const auto file = app / "Contents/Resources/Base.lproj/eula.rtf";
     std::error_code error;
     if (!std::filesystem::is_regular_file(file, error)) { std::cout << "QLab RTF skipped: " << file.string() << " is absent\n"; return; }
@@ -629,8 +636,7 @@ void qlab_rtf() {
 
 // QLab's compiled asset catalog (read only; skipped when absent).
 void qlab_asset_catalog() {
-    std::filesystem::path app = "C:/dev/transmute/artifacts/dmg/qlab/QLab 5.6.3/QLab.app";
-    if (const char* override_path = std::getenv("ALCHEMY_QLAB_APP")) app = override_path;
+    const std::filesystem::path app = qlab_app_path();
     const auto file = app / "Contents/Resources/Assets.car";
     std::error_code error;
     if (!std::filesystem::is_regular_file(file, error)) {

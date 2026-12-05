@@ -1,5 +1,5 @@
 param(
-    [string] $AlchemyFx = "$PSScriptRoot/../build-wf-verify/Release/alchemy-fx.exe",
+    [string] $AlchemyFx = "$PSScriptRoot/../build/Release/alchemy-fx.exe",
     [string] $TransmuteFx = '',
     [string] $Native = "$PSScriptRoot/../artifacts/x64/blender-4.5.14-windows-x64/blender.exe",
     [string[]] $Modes = @('native', 'windows-arm64-fx', 'macos-arm64-alchemy'),

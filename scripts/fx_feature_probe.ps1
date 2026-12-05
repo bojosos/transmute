@@ -2,12 +2,12 @@
 # Runs tests/fixtures/blender_feature_probe.py, screenshots the viewport during the
 # viewport-render steps, and prints a pass/fail table per mode.
 param(
-    [string] $Fx = 'C:\dev\transmute\build-fx-integ\Release\transmute-fx.exe',
+    [string] $Fx = "$PSScriptRoot\..\build\Release\transmute-fx.exe",
     [string[]] $Modes = @('native', 'fx'),
     [string] $Backend = 'opengl',
-    [string] $OutDir = 'C:\dev\transmute\artifacts\fx-features',
+    [string] $OutDir = "$PSScriptRoot\..\artifacts\fx-features",
     [string] $Native = 'C:\Program Files\Blender Foundation\Blender 4.5\blender.exe',
-    [string] $Arm = 'C:\dev\transmute\artifacts\arm64-stage\Blender Foundation\Blender 4.5\blender.exe',
+    [string] $Arm = "$PSScriptRoot\..\artifacts\arm64-stage\Blender Foundation\Blender 4.5\blender.exe",
     [int] $TimeoutSeconds = 1200
 )
 $ErrorActionPreference = 'Stop'

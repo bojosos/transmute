@@ -73,10 +73,10 @@
   storage, so CFGetAllocator reports the default allocator;
   CFAllocatorSetDefault is not provided. Ctest
   `alchemy_gui_corefoundation_allocators`.
-- **Host dependencies:** time zone and locale data (std::chrono tzdb,
-  host::locale); ICU (host::icu, System32 icu.dll on Windows) for encodings,
-  case mapping, transforms and character clusters. Phase 2 moves the rest
-  behind the host `time` and `locale` areas.
+- **Host dependencies:** time, time zones and locale data (`host::time`,
+  `host::locale`); ICU (`host::icu`: `System32\icu.dll` on Windows, system
+  `libicu` on Linux) for encodings, case mapping, transforms and character
+  clusters.
 - **Unsupported, failing explicitly:**
   * custom CFSet and CFBag callbacks;
   * kCFCopyStringSetCallBacks is not exported (sets take only the standard

@@ -9,7 +9,7 @@
 #     alchemy-fx) with target_sources(alchemy_core PRIVATE ...);
 #   - appends its GUI sources (alchemy-fx only) to ALCHEMY_GUI_SOURCES, and may
 #     append to ALCHEMY_GUI_INCLUDE_DIRECTORIES, ALCHEMY_GUI_COMPILE_DEFINITIONS
-#     and ALCHEMY_GUI_LINK_LIBRARIES, as a cmake/gui/ fragment does;
+#     and ALCHEMY_GUI_LINK_LIBRARIES (consumed by cmake/AlchemyGui.cmake);
 #   - lists, in ALCHEMY_HEADLESS_ONLY_SOURCES, the headless shells that only
 #     alchemy.exe needs: a file (<name>_headless.cpp by convention) that
 #     registers names the framework's GUI provider owns in alchemy-fx. It is

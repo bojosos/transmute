@@ -132,6 +132,7 @@ function(alchemy_gui_appkit_tests)
     # Software view drawing, standard controls and nib loading over the
     # fake window server (headless; parses the user's QLab nibs when present).
     alchemy_gui_add_unit_test(alchemy_gui_appkit_drawing src/alchemy/darwin/appkit/tests/appkit_drawing_tests.cpp)
+    target_compile_definitions(alchemy_gui_appkit_drawing PRIVATE ALCHEMY_SOURCE_DIR="${PROJECT_SOURCE_DIR}")
     # QLab's controls: the host-only geometry and formatting cores (no guest),
     # and the controls over AppKit and the fake window server (drawing, mouse
     # tracking, nib decoding from project-authored NIBArchives).

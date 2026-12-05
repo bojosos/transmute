@@ -4,11 +4,12 @@ param(
     [string] $Fx = "",
     [string[]] $Modes = @('native', 'fx'),
     [int] $Runs = 5,
-    [string] $OutDir = 'C:\dev\transmute\artifacts\fx-tiny-bench',
+    [string] $OutDir = "$PSScriptRoot\..\artifacts\fx-tiny-bench",
     [switch] $Stats
 )
 $ErrorActionPreference = 'Stop'
-$arm = "C:\dev\transmute\artifacts\arm64-stage\Blender Foundation\Blender 4.5\blender.exe"
+$repo = (Resolve-Path "$PSScriptRoot\..").Path
+$arm = Join-Path $repo "artifacts\arm64-stage\Blender Foundation\Blender 4.5\blender.exe"
 $native = "C:\Program Files\Blender Foundation\Blender 4.5\blender.exe"
 New-Item -ItemType Directory -Force $OutDir | Out-Null
 $expr = 'import bpy; s=bpy.context.scene; s.render.resolution_x=16; s.render.resolution_y=16; s.render.resolution_percentage=100; s.cycles.samples=1'

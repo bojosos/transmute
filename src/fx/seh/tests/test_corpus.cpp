@@ -23,8 +23,25 @@ namespace fs = std::filesystem;
 
 namespace {
 
-const wchar_t* kBlenderDir = L"C:\\dev\\transmute\\artifacts\\arm64-stage\\Blender Foundation\\Blender 4.5";
-const wchar_t* kCorpusDir = L"C:\\dev\\transmute\\build-fx-corpus\\fx\\arm64";
+std::wstring env_or_source_subpath(const wchar_t* env_name, const wchar_t* relative) {
+    if (const DWORD n = GetEnvironmentVariableW(env_name, nullptr, 0); n > 1) {
+        std::wstring value(n - 1, L'\0');
+        if (GetEnvironmentVariableW(env_name, value.data(), n) == n - 1) return value;
+    }
+#ifdef FX_SOURCE_DIR
+    return (fs::path(FX_SOURCE_DIR) / relative).wstring();
+#else
+    return fs::path(relative).wstring();
+#endif
+}
+
+std::wstring blender_dir() {
+    return env_or_source_subpath(L"TRANSMUTE_BLENDER_DIR", L"artifacts/arm64-stage/Blender Foundation/Blender 4.5");
+}
+
+std::wstring corpus_dir() {
+    return env_or_source_subpath(L"TRANSMUTE_FX_CORPUS_DIR", L"build-fx-corpus/fx/arm64");
+}
 
 // An image mapped at its own buffer address (guest VA == host VA).
 struct MappedImage {
@@ -413,7 +430,7 @@ void run_simulation(const wchar_t* root, const char* label, std::uint32_t stride
 
 } // namespace
 
-FX_TEST(corpus_parse_blender) { run_parse(kBlenderDir, "blender"); }
-FX_TEST(corpus_parse_fx_corpus) { run_parse(kCorpusDir, "fx corpus"); }
-FX_TEST(corpus_simulate_corpus_prologs_epilogs) { run_simulation(kCorpusDir, "fx corpus", 1); }
-FX_TEST(corpus_simulate_blender_prologs_epilogs) { run_simulation(kBlenderDir, "blender", 1); }
+FX_TEST(corpus_parse_blender) { run_parse(blender_dir().c_str(), "blender"); }
+FX_TEST(corpus_parse_fx_corpus) { run_parse(corpus_dir().c_str(), "fx corpus"); }
+FX_TEST(corpus_simulate_corpus_prologs_epilogs) { run_simulation(corpus_dir().c_str(), "fx corpus", 1); }
+FX_TEST(corpus_simulate_blender_prologs_epilogs) { run_simulation(blender_dir().c_str(), "blender", 1); }

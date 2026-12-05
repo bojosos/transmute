@@ -67,7 +67,7 @@ void end_thread_context();
 
 // Fixture paths.
 std::wstring fixture(const wchar_t* name);          // fx_loader_fixtures/<name>
-std::wstring legacy_fixture(const wchar_t* name);   // C:\dev\transmute\build\<name>
+std::wstring legacy_fixture(const wchar_t* name);   // <build>/<name> (FXL_LEGACY_FIXTURE_DIR)
 bool exists(const std::wstring& path);
 
 // Resets the loader and stubs between tests.

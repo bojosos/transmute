@@ -1,8 +1,9 @@
 # OpenGL and AGL
 
 `/System/Library/Frameworks/OpenGL.framework` and `AGL.framework` (alchemy-fx), over the host's
-OpenGL driver (`host::gl`: WGL on win32). The decision and the estimate behind it (WGL rather than
-OpenGL over Vulkan) are in the frameworks wave's notes, 2026-10-25.
+OpenGL driver (`host::gl`: WGL on win32, runtime-loaded `libEGL.so.1` / Mesa on linux). The
+decision and the estimate behind it (WGL rather than OpenGL over Vulkan) are in the frameworks
+wave's notes, 2026-10-25.
 
 * **Real:**
   * **The gl\* entry points** (`gl_exports.cpp`, 965 names in `gl_functions.inc`): OpenGL 1.0–4.1, both

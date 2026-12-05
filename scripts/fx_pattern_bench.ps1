@@ -1,6 +1,6 @@
 # Compile and compare Classroom-inspired patterns. Results are per timed operation.
 param(
-    [string]$Fx = "$PSScriptRoot/../build-fx-investigate/Release/transmute-fx.exe",
+    [string]$Fx = "$PSScriptRoot/../build/Release/transmute-fx.exe",
     [string]$BaselineFx = '',
     [string]$Core = '',
     [string]$BaselineCore = '',    # TRANSMUTE_FX_CORE for the baseline mode (same-binary A/B, e.g. notier2)

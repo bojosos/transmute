@@ -65,10 +65,13 @@ harness copies to `probe.json`. When it finishes, it sets the window title to
 "probe done". The harness then saves the window capture as
 `capture\window-1-settled.bmp`. Captures stay out of git.
 
-```
-powershell -File scripts\vscode\run_vscode.ps1 -Exe build-ninja\Release\alchemy-fx.exe -OutDir <scratch> `
+```powershell
+powershell -File scripts\vscode\run_vscode.ps1 -Exe build\Release\alchemy-fx.exe -OutDir <scratch> `
     -Root artifacts\alchemy-root-vscode -RuntimeDir artifacts\alchemy-llvm-arm64 -Probe -Frames 2 -Settle 15
 ```
+
+(On Linux x64, VS Code 1.142 also passes the same full `probe-extension` suite
+under `alchemy-fx` on Xvfb with V8 JIT; see [ALCHEMY_HOST_LINUX.md](ALCHEMY_HOST_LINUX.md).)
 
 ## Results (2026-10-21)
 

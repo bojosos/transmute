@@ -28,7 +28,7 @@ param(
     [Parameter(Mandatory = $true)][string]$Dmg,
     [string]$Root = '',
     [string]$App = '',
-    [string]$Alchemy = "$PSScriptRoot/../build-q/Release/alchemy.exe",
+    [string]$Alchemy = "$PSScriptRoot/../build/Release/alchemy.exe",
     [string]$SevenZip = 'C:\Program Files\7-Zip\7z.exe',
     [string]$Staging = '',
     [switch]$Replace,

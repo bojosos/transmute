@@ -132,9 +132,33 @@ curl calls.
 
 A Mach-O whose install name lies under `/usr/lib` or `/System/Library` is
 normally rejected, because those identities belong to Alchemy's host
-providers. `include/alchemy/runtime_libraries.hpp` lists the exceptions:
-`libc++.1`, `libc++abi` and `libunwind` from LLVM, `libexpat.1` from Expat,
-and `libxml2.2` from libxml2, `libxslt.1` and `libexslt.0` from libxslt, and `libcurl.4` from curl. Each entry names its upstream repository and build script. The loader
+providers. `include/alchemy/runtime_libraries.hpp` and
+`src/alchemy/runtime_libraries.cpp` list the exceptions:
+
+- **LLVM** (`scripts/build_alchemy_llvm.ps1`): `/usr/lib/libc++.1.dylib`,
+  `/usr/lib/libc++abi.dylib`, `/usr/lib/libunwind.dylib` (declaration-only
+  provider fallback when absent).
+- **Expat** (`scripts/build_alchemy_expat.ps1`): `/usr/lib/libexpat.1.dylib`.
+- **libxml2, libxslt, libcurl** (`scripts/build_alchemy_libxml2.ps1`,
+  `scripts/build_alchemy_libxslt.ps1`, `scripts/build_alchemy_libcurl.ps1`):
+  `/usr/lib/libxml2.2.dylib` (provider fallback), `/usr/lib/libxslt.1.dylib`,
+  `/usr/lib/libexslt.0.dylib`, `/usr/lib/libcurl.4.dylib`.
+- **Vendored `/usr/lib` runtimes** ([docs/ALCHEMY_OSS_RUNTIMES.md](../docs/ALCHEMY_OSS_RUNTIMES.md)):
+  `/usr/lib/libffi.dylib` (`scripts/build_alchemy_libffi.ps1`),
+  `/usr/lib/libsqlite3.dylib` (`scripts/build_alchemy_sqlite.ps1`),
+  `/usr/lib/libicucore.A.dylib` (`scripts/build_alchemy_icu.ps1`).
+- **Swift 6.2 runtime, overlays and frameworks** ([docs/ALCHEMY_SWIFT.md](../docs/ALCHEMY_SWIFT.md),
+  `scripts/build_alchemy_swift.ps1`): `/usr/lib/swift/libswiftCore.dylib`,
+  `libswiftDarwin`, `libswift_Concurrency`, `libswiftObservation`,
+  `libswiftSynchronization`, `libswiftObjectiveC`, `libswiftCoreFoundation`,
+  `libswiftCoreGraphics`, `libswiftFoundation`, `libswiftos`, `libswiftDispatch`,
+  `libswiftOSLog`, `libswiftAVFoundation`, `libswiftCoreAudio`,
+  `libswiftCoreMIDI`, `libswiftCoreMedia`, `libswiftCoreMediaIO`,
+  `libswiftMetal`, `libswift_StringProcessing`, `libswiftUniformTypeIdentifiers`,
+  plus `Combine.framework`, `CryptoKit.framework`, `SwiftUI.framework`, and
+  `DeveloperToolsSupport.framework`.
+
+Each entry names its upstream repository and build script. The loader
 and `doctor` accept an allow-listed identity only when all of these hold:
 
 - The file is found through `--runtime-dir`. `--dylib-dir` and `@rpath` never
@@ -145,7 +169,8 @@ and `doctor` accept an allow-listed identity only when all of these hold:
 
 Any other case fails with the requirement that was not met. The LLVM
 and libxml2 identities stay declaration-only provider identities when no runtime
-directory supplies them. A missing libexpat is a missing dependency.
+directory supplies them. Other missing runtime libraries fail as missing
+dependencies.
 
 Reference specifications: [LLVM vendor build instructions](https://libcxx.llvm.org/VendorDocumentation.html),
 [LLVM ABI guarantees](https://libcxx.llvm.org/ABIGuarantees.html),

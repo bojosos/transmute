@@ -19,8 +19,17 @@ import subprocess
 import sys
 import tempfile
 
-LLVM = pathlib.Path(r"C:\Program Files\Microsoft Visual Studio\2022\Professional\VC\Tools\Llvm\bin")
-STAGE = pathlib.Path(r"C:\dev\transmute\artifacts\arm64-stage\Blender Foundation\Blender 4.5")
+import shutil
+
+REPO = pathlib.Path(__file__).resolve().parents[1]
+_LLVM_CANDIDATES = [
+    pathlib.Path(r"C:\Program Files\Microsoft Visual Studio\2022") / ed / r"VC\Tools\Llvm\bin"
+    for ed in ("Enterprise", "Professional", "Community", "BuildTools")
+]
+_CLANG_IN_PATH = shutil.which("clang")
+LLVM = next((p for p in _LLVM_CANDIDATES if (p / "clang.exe").is_file()),
+            pathlib.Path(_CLANG_IN_PATH).parent if _CLANG_IN_PATH else _LLVM_CANDIDATES[1])
+STAGE = REPO / "artifacts" / "arm64-stage" / "Blender Foundation" / "Blender 4.5"
 
 
 def module_path(name):
