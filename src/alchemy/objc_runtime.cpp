@@ -194,6 +194,7 @@ struct ObjcRuntime::Impl {
         std::string name;
         std::uint32_t size{16};
         bool metaclass{};
+        bool shared_meta{};     // objc_duplicateClass shares the original's metaclass
         std::atomic<bool> registered{true};
         bool protocol_marker{}; // The shared class-map entry of protocol objects; not a class.
         bool block{};           // A Blocks isa class: its objects live outside the object store.
@@ -327,6 +328,9 @@ struct ObjcRuntime::Impl {
     std::unordered_map<Address, std::shared_ptr<Monitor>> monitors;
     // Hooks the Swift runtime installs (objc_setHook_*); guest functions.
     std::atomic<Address> get_class_hook{0}, image_name_hook{0}, lazy_namer_hook{0}, copy_fixup_handler{0};
+    // _objc_debug_realized_class_generation_count (guest uint64 data symbol).
+    Address realized_class_generation_slot{};
+    std::atomic<std::uint64_t> realized_class_generation{0};
     // Diagnostics: the message probe (ALCHEMY_PROBE_MISSING=zero) and the
     // class dump (ALCHEMY_DUMP_OBJC=<file>).
     std::atomic<bool> probe_messages{ProcessContext::probe_mode() == ProcessContext::ProbeMode::zero};
@@ -388,6 +392,10 @@ struct ObjcRuntime::Impl {
         for (const auto& property : value->properties) property_records.insert(property.address);
         classes.emplace(value->address, value);
         class_table.insert(value->address, value.get());
+        if (!value->metaclass && realized_class_generation_slot) {
+            const auto next = realized_class_generation.fetch_add(1, std::memory_order_acq_rel) + 1;
+            process.main_engine().write64(realized_class_generation_slot, next);
+        }
     }
     void retire_class(Address address) {
         const auto found = classes.find(address);
@@ -756,8 +764,23 @@ struct ObjcRuntime::Impl {
             std::vector<std::pair<Address, Address>> observers;
             { std::lock_guard lock(will_initialize_mutex); observers = will_initialize; }
             for (const auto& [function, context] : observers) static_cast<void>(invoke_imp(function, {context, address}));
-            if (const auto entry = method(value.meta, sel_initialize))
+            if (const auto entry = method(value.meta, sel_initialize)) {
+                // objc4 wraps +initialize in an autorelease pool so temporary
+                // objects created during class initialization are drained immediately.
+                Address pool_token{};
+                { std::lock_guard lock(mutex); pool_token = next_pool++; }
+                auto thread = process.current_thread();
+                thread->autorelease_pools.push_back({pool_token, {}});
+                struct PoolGuard {
+                    Impl& self;
+                    std::shared_ptr<ThreadContext> thread;
+                    Address token;
+                    ~PoolGuard() {
+                        try { self.drain(*thread, token); } catch (const std::exception&) {}
+                    }
+                } guard{*this, std::move(thread), pool_token};
                 static_cast<void>(invoke_imp(entry->implementation, {address, sel_initialize}));
+            }
             { std::lock_guard lock(value.initialize_mutex); value.state = Class::State::complete; }
             value.initialized.store(true, std::memory_order_release);
             value.initialize_changed.notify_all();
@@ -1043,7 +1066,8 @@ struct ObjcRuntime::Impl {
         if (value.metaclass || !value.registered) throw std::runtime_error("cannot allocate an unregistered class or metaclass");
         if (extra > (1ULL << 30)) throw std::runtime_error("Objective-C extra instance bytes exceed limit");
         initialize(address);
-        const auto object = process.objects().create(value.size + extra, address, ObjectKind::instance, {}, [this, address](Address self) {
+        const auto aligned_size = std::max<std::uint64_t>((static_cast<std::uint64_t>(value.size) + 7ULL) & ~7ULL, 8ULL);
+        const auto object = process.objects().create(aligned_size + extra, address, ObjectKind::instance, {}, [this, address](Address self) {
             if (const auto imp = class_imp(address, sel_dealloc)) static_cast<void>(invoke_imp(imp, {self, sel_dealloc}));
         });
         try {
@@ -1875,6 +1899,10 @@ struct ObjcRuntime::Impl {
         process.install_export(objc_library, "_objc_msgSendSuper", {exported_super});
         const auto empty_cache = arena_allocate(32, 16);
         process.install_export(objc_library, "__objc_empty_cache", {empty_cache, ExportKind::data});
+        realized_class_generation_slot = arena_allocate(8, 8);
+        process.main_engine().write64(realized_class_generation_slot, 0);
+        process.install_export(objc_library, "__objc_debug_realized_class_generation_count",
+            {realized_class_generation_slot, ExportKind::data});
         process.objects().set_weak_clearer([this](Address object) { clear_weak(object); });
         const auto alloc_init = [this](auto& s, auto&) {
             if (!s.x[0]) return;
@@ -1895,13 +1923,14 @@ struct ObjcRuntime::Impl {
         function("_objc_opt_class", [optimized](auto& s, auto& m) { optimized(s, m, "class"); });
         function("_objc_opt_respondsToSelector", [optimized](auto& s, auto& m) { optimized(s, m, "respondsToSelector:", true); });
         function("_objc_opt_isKindOfClass", [optimized](auto& s, auto& m) { optimized(s, m, "isKindOfClass:", true); });
-        function("_sel_registerName", [this](auto& s, auto& m) { s.x[0] = selector(text(m, s.x[0])); });
-        function("_sel_getUid", [this](auto& s, auto& m) { s.x[0] = selector(text(m, s.x[0])); });
+        function("_sel_registerName", [this](auto& s, auto& m) { s.x[0] = s.x[0] ? selector(text(m, s.x[0])) : 0; });
+        function("_sel_getUid", [this](auto& s, auto& m) { s.x[0] = s.x[0] ? selector(text(m, s.x[0])) : 0; });
         function("_sel_getName", [this](auto& s, auto&) { std::lock_guard lock(mutex);
             if (s.x[0] && !selector_addresses.contains(s.x[0])) throw std::runtime_error("invalid Objective-C selector"); });
         function("_sel_isEqual", [](auto& s, auto&) { s.x[0] = s.x[0] == s.x[1]; });
         const auto find = [this](auto& s, auto& m) {
             const auto name_address = s.x[0];
+            if (!name_address) { s.x[0] = 0; return; }
             const auto name = text(m, name_address);
             {
                 std::lock_guard lock(mutex);
@@ -1946,8 +1975,12 @@ struct ObjcRuntime::Impl {
             s.x[0] = !s.x[0] ? 0 : is_class(s.x[0]) ? cls(s.x[0])->super : m.read64(s.x[0] + 8);
         });
         function("_class_isMetaClass", [this](auto& s, auto&) { std::lock_guard lock(mutex); s.x[0] = s.x[0] && cls(s.x[0])->metaclass; });
-        function("_class_getInstanceSize", [this](auto& s, auto&) { std::lock_guard lock(mutex); s.x[0] = s.x[0] ? cls(s.x[0])->size : 0; });
+        function("_class_getInstanceSize", [this](auto& s, auto&) {
+            std::lock_guard lock(mutex);
+            s.x[0] = s.x[0] ? ((static_cast<std::uint64_t>(cls(s.x[0])->size) + 7ULL) & ~7ULL) : 0;
+        });
         function("_class_getInstanceVariable", [this](auto& s, auto& m) {
+            if (!s.x[0] || !s.x[1]) { s.x[0] = 0; return; }
             const auto name = text(m, s.x[1]); std::lock_guard lock(mutex); auto address = s.x[0]; s.x[0] = 0;
             while (address) { const auto value = cls(address);
                 for (const auto& ivar : value->ivars) if (ivar.name == name) { s.x[0] = ivar_descriptor(address, ivar); return; }
@@ -1982,17 +2015,32 @@ struct ObjcRuntime::Impl {
         function("_property_getAttributes", [this](auto& s, auto& m) { std::lock_guard lock(mutex);
             if (!property_records.contains(s.x[0])) throw std::runtime_error("invalid Objective-C property"); s.x[0] = m.read64(s.x[0] + 8); });
         // ---- runtime API (objc/runtime.h) beyond the dispatch core ----
-        // int class_getVersion(Class) / void class_setVersion(Class, int): 0 until set.
+        // int class_getVersion(Class) / void class_setVersion(Class, int): 0 until set
+        // for ordinary classes, 7 (OBJC_META_VERSION) for metaclasses.
         function("_class_getVersion", [this](auto& s, auto&) {
-            std::lock_guard lock(mutex); const auto found = class_versions.find(s.x[0]);
-            s.x[0] = found == class_versions.end() ? 0 : static_cast<std::uint32_t>(found->second); });
+            if (!s.x[0]) { s.x[0] = 0; return; }
+            std::lock_guard lock(mutex);
+            const auto found = class_versions.find(s.x[0]);
+            if (found != class_versions.end()) { s.x[0] = static_cast<std::uint32_t>(found->second); return; }
+            s.x[0] = cls(s.x[0])->metaclass ? 7U : 0U; });
         function("_class_setVersion", [this](auto& s, auto&) {
             std::lock_guard lock(mutex); if (s.x[0]) class_versions[s.x[0]] = static_cast<std::int32_t>(s.x[1]); });
-        // const char* class_getImageName(Class): the image that defines the class; NULL for
-        // classes made at run time (and Alchemy's own provider classes).
+        // const char* class_getImageName(Class): invokes registered getImageName
+        // hook first, then falls back to the defining image (NULL for dynamic/provider classes).
         function("_class_getImageName", [this](auto& s, auto&) {
+            if (!s.x[0]) { s.x[0] = 0; return; }
+            if (const auto hook = image_name_hook.load(std::memory_order_acquire)) {
+                const auto out = arena_allocate(8);
+                auto& engine = process.calling_engine();
+                engine.write64(out, 0);
+                const std::array<Address, 2> args{s.x[0], out};
+                if (engine.invoke_callback(hook, args) & 0xff) {
+                    s.x[0] = engine.read64(out);
+                    return;
+                }
+            }
             Address module{};
-            { std::lock_guard lock(mutex); module = s.x[0] ? cls(s.x[0])->module : 0; }
+            { std::lock_guard lock(mutex); module = cls(s.x[0])->module; }
             s.x[0] = module ? image_name(module) : 0; });
         // const char** objc_copyImageNames(unsigned* count): the images with Objective-C metadata.
         function("_objc_copyImageNames", [this](auto& s, auto& m) {
@@ -2189,7 +2237,9 @@ struct ObjcRuntime::Impl {
         // void* object_getIndexedIvars(id): the extra bytes after the instance (class_createInstance).
         function("_object_getIndexedIvars", [this](auto& s, auto&) {
             if (!s.x[0]) return;
-            std::lock_guard lock(mutex); s.x[0] += cls(object_class(s.x[0]))->size; });
+            std::lock_guard lock(mutex);
+            s.x[0] += std::max<std::uint64_t>((static_cast<std::uint64_t>(cls(object_class(s.x[0]))->size) + 7ULL) & ~7ULL, 8ULL);
+        });
         // Class variables are the metaclass's instance variables.
         function("_class_getClassVariable", [this](auto& s, auto& m) {
             const auto name = s.x[0] && s.x[1] ? text(m, s.x[1]) : std::string();
@@ -2314,7 +2364,9 @@ struct ObjcRuntime::Impl {
         function("_method_getTypeEncoding", [this](auto& s, auto& m) { if (!s.x[0]) return; std::lock_guard lock(mutex);
             if (!method_owners.contains(s.x[0])) throw std::runtime_error("invalid Objective-C Method");
             s.x[0] = m.read64(s.x[0] + 8); });
-        function("_class_addMethod", [this](auto& s, auto& m) { auto value = make_method(text(m, s.x[1]), s.x[2], text(m, s.x[3]));
+        function("_class_addMethod", [this](auto& s, auto& m) {
+            if (!s.x[0] || !s.x[1] || !s.x[2]) { s.x[0] = 0; return; }
+            auto value = make_method(text(m, s.x[1]), s.x[2], s.x[3] ? text(m, s.x[3]) : std::string());
             std::lock_guard lock(mutex); auto target = cls(s.x[0]); const auto [it, added] = target->methods.emplace(value.selector, value);
             static_cast<void>(it); if (added) { method_owners[value.descriptor] = target->address; flush_caches(); } s.x[0] = added; });
         // objc4 SPI the conformance suite links:
@@ -2376,6 +2428,7 @@ struct ObjcRuntime::Impl {
             if (!known_image(s.x[1])) throw std::runtime_error("_objc_load_image: an image the loader did not map");
         });
         function("_class_replaceMethod", [this](auto& s, auto& m) {
+            if (!s.x[0] || !s.x[1]) { s.x[0] = 0; return; }
             const auto name = text(m, s.x[1]); const auto sel = selector(name);
             if (!s.x[2]) throw std::runtime_error("Objective-C method has null implementation");
             std::lock_guard lock(mutex); const auto target = cls(s.x[0]);
@@ -2385,7 +2438,7 @@ struct ObjcRuntime::Impl {
                 flush_caches();
                 return; // Existing Method identity and type encoding are preserved.
             }
-            auto value = make_method(name, s.x[2], text(m, s.x[3]));
+            auto value = make_method(name, s.x[2], s.x[3] ? text(m, s.x[3]) : std::string());
             target->methods[sel] = value; method_owners[value.descriptor] = target->address; s.x[0] = 0;
             flush_caches();
         });
@@ -2416,49 +2469,64 @@ struct ObjcRuntime::Impl {
             const auto result = native_class(name, s.x[0], 8, false, 0, s.x[2]); { std::lock_guard lock(mutex); cls(result)->registered = false; } s.x[0] = result; });
         function("_objc_registerClassPair", [this](auto& s, auto&) { std::lock_guard lock(mutex); cls(s.x[0])->registered = true; });
         // Class objc_duplicateClass(Class original, const char* name, size_t extraBytes): a registered copy under
-        // a new name with the original's superclass, instance layout and variables, protocols, properties and
-        // methods (each its own Method, so method_setImplementation on one leaves the other), class methods
-        // included; Nil for a name in use. Foundation's KVO makes its classes this way.
+        // a new name sharing original's metaclass (as objc4 does), with the original's superclass, instance
+        // layout and variables, protocols, properties and methods (each its own Method, so
+        // method_setImplementation on one leaves the other); Nil for a name in use.
         function("_objc_duplicateClass", [this](auto& s, auto& m) {
             const auto name = s.x[0] && s.x[1] ? text(m, s.x[1]) : std::string();
-            Address superclass{};
-            std::uint32_t size{};
-            {
-                std::lock_guard lock(mutex);
-                if (name.empty() || names.contains(name)) { s.x[0] = 0; return; }
-                const auto original = cls(s.x[0]);
-                if (original->metaclass) throw std::runtime_error("objc_duplicateClass of a metaclass");
-                superclass = original->super;
-                size = original->size;
-            }
-            const auto copy = native_class(name, superclass, size, false, 0, s.x[2]);
+            const auto extra = s.x[2];
             std::lock_guard lock(mutex);
+            if (name.empty() || names.contains(name) || extra > (1U << 26)) { s.x[0] = 0; return; }
             const auto original = cls(s.x[0]);
-            const auto target = cls(copy);
+            if (original->metaclass) throw std::runtime_error("objc_duplicateClass of a metaclass");
+            auto target = std::make_shared<Class>();
+            target->address = arena_allocate(40 + extra, 16);
             auto& memory = process.main_engine();
-            for (const auto& [from, to] : std::array<std::pair<Address, Address>, 2>{{{original->address, copy}, {original->meta, target->meta}}}) {
-                const auto source = cls(from);
-                const auto destination = cls(to);
-                for (const auto& [selector, method] : source->methods) {
-                    Method duplicate{arena_allocate(24), method.selector, method.implementation, method.types};
-                    memory.write64(duplicate.descriptor, duplicate.selector);
-                    memory.write64(duplicate.descriptor + 8, duplicate.types);
-                    memory.write64(duplicate.descriptor + 16, duplicate.implementation);
-                    destination->methods[selector] = duplicate;
-                    method_owners[duplicate.descriptor] = to;
-                }
-                destination->properties = source->properties;
-                destination->protocols = source->protocols;
-                destination->native_protocols = source->native_protocols;
+            if (extra) memory.fill_bytes(target->address + 40, 0, extra);
+            target->meta = original->meta;
+            target->shared_meta = true;
+            target->super = original->super;
+            target->name = name;
+            target->name_address = string(name);
+            target->size = original->size;
+            target->native = original->native;
+            target->registered = true;
+            target->ivars = original->ivars;
+            target->properties = original->properties;
+            target->protocols = original->protocols;
+            target->native_protocols = original->native_protocols;
+            for (const auto& [sel, meth] : original->methods) {
+                Method duplicate{arena_allocate(24), meth.selector, meth.implementation, meth.types};
+                memory.write64(duplicate.descriptor, duplicate.selector);
+                memory.write64(duplicate.descriptor + 8, duplicate.types);
+                memory.write64(duplicate.descriptor + 16, duplicate.implementation);
+                target->methods[sel] = duplicate;
+                method_owners[duplicate.descriptor] = target->address;
             }
-            target->ivars = original->ivars;   // the original's property_t entries stay registered as its own
+            memory.write64(target->address, target->meta);
+            memory.write64(target->address + 8, target->super);
+            publish_class(target);
+            names.emplace(target->name, target->address);
             flush_caches();
-            s.x[0] = copy;
+            s.x[0] = target->address;
         });
-        function("_objc_disposeClassPair", [this](auto& s, auto&) { std::lock_guard lock(mutex); const auto value = cls(s.x[0]);
-            if (value->registered) throw std::runtime_error("disposing registered Objective-C classes is unsupported");
+        function("_objc_disposeClassPair", [this](auto& s, auto&) {
+            if (!s.x[0]) return;
+            std::lock_guard lock(mutex);
+            const auto value = cls(s.x[0]);
+            if (value->metaclass) return;
             flush_caches();
-            names.erase(value->name); retire_class(value->meta); retire_class(value->address); });
+            if (const auto found = names.find(value->name); found != names.end() && found->second == value->address)
+                names.erase(found);
+            for (const auto& [sel, entry] : value->methods) { static_cast<void>(sel); method_owners.erase(entry.descriptor); }
+            if (!value->shared_meta && value->meta) {
+                if (const auto meta_it = classes.find(value->meta); meta_it != classes.end()) {
+                    for (const auto& [sel, entry] : meta_it->second->methods) { static_cast<void>(sel); method_owners.erase(entry.descriptor); }
+                }
+                retire_class(value->meta);
+            }
+            retire_class(value->address);
+        });
         function("_class_createInstance", [this](auto& s, auto&) { s.x[0] = s.x[0] ? allocate(s.x[0], s.x[1]) : 0; });
         function("_objc_alloc", [optimized](auto& s, auto& m) { optimized(s, m, "alloc"); });
         function("_objc_allocWithZone", [optimized](auto& s, auto& m) { s.x[1] = 0; optimized(s, m, "allocWithZone:", true); });
@@ -2894,8 +2962,62 @@ struct ObjcRuntime::Impl {
         // Classes are their own copies (dictionary keys).
         add_native(root, "copy", [](auto&, auto&) {}, true);
         add_native(root, "copyWithZone:", [](auto&, auto&) {}, true, "@@:^v");
+        for (const bool class_method : {false, true}) {
+            add_native(root, "debugDescription", [this](auto& s, auto&) {
+                const auto desc = selector("description");
+                s.x[0] = class_responds(object_class(s.x[0]), desc) ? send_message(s.x[0], 0, desc, {}).x0 : 0;
+            }, class_method);
+        }
+        add_native(root, "_isDeallocating", [this](auto& s, auto&) {
+            const auto view = s.x[0] && !immortal(s.x[0]) ? process.objects().peek(s.x[0]) : std::nullopt;
+            s.x[0] = view && view->destroying ? 1 : 0;
+        }, false, "B@:");
+        add_native(root, "_isDeallocating", [](auto& s, auto&) { s.x[0] = 0; }, true, "B@:");
+        add_native(root, "_tryRetain", [this](auto& s, auto&) {
+            s.x[0] = s.x[0] && (immortal(s.x[0]) || process.objects().try_retain(s.x[0])) ? 1 : 0;
+        }, false, "B@:");
+        add_native(root, "_tryRetain", [](auto& s, auto&) { s.x[0] = 1; }, true, "B@:");
+        add_native(root, "allowsWeakReference", [this](auto& s, auto&) {
+            const auto view = s.x[0] && !immortal(s.x[0]) ? process.objects().peek(s.x[0]) : std::nullopt;
+            s.x[0] = (view && view->destroying) ? 0 : 1;
+        }, false, "B@:");
+        add_native(root, "retainWeakReference", [this](auto& s, auto&) {
+            s.x[0] = s.x[0] && (immortal(s.x[0]) || process.objects().try_retain(s.x[0])) ? 1 : 0;
+        }, false, "B@:");
         protocol_class = native_class("Protocol", root, 8);
         protocol_marker->meta = protocol_class;
+        {
+            // Canonical built-in <NSObject> protocol adopted by NSObject itself.
+            std::lock_guard lock(mutex);
+            const auto proto_addr = arena_allocate(96, 8);
+            auto& memory = process.main_engine();
+            memory.fill_bytes(proto_addr, 0, 96);
+            const auto proto_name = string("NSObject");
+            memory.write64(proto_addr, protocol_class);
+            memory.write64(proto_addr + 8, proto_name);
+            memory.write32(proto_addr + 64, 96);
+            auto proto = std::make_shared<Protocol>();
+            proto->address = proto_addr;
+            proto->name = "NSObject";
+            proto->name_address = proto_name;
+            proto->methods[0] = {
+                {"isEqual:", "B24@0:8@16", 0}, {"hash", "Q16@0:8", 0}, {"superclass", "#16@0:8", 0},
+                {"class", "#16@0:8", 0}, {"self", "@16@0:8", 0}, {"performSelector:", "@24@0:8:16", 0},
+                {"performSelector:withObject:", "@32@0:8:16@24", 0},
+                {"performSelector:withObject:withObject:", "@40@0:8:16@24@32", 0},
+                {"isProxy", "B16@0:8", 0}, {"isKindOfClass:", "B24@0:8#16", 0},
+                {"isMemberOfClass:", "B24@0:8#16", 0}, {"conformsToProtocol:", "B24@0:8@16", 0},
+                {"respondsToSelector:", "B24@0:8:16", 0}, {"retain", "@16@0:8", 0},
+                {"release", "Vv16@0:8", 0}, {"autorelease", "@16@0:8", 0},
+                {"retainCount", "Q16@0:8", 0}, {"zone", "^{_NSZone=}16@0:8", 0},
+                {"description", "@16@0:8", 0},
+            };
+            proto->methods[2] = {{"debugDescription", "@16@0:8", 0}};
+            protocols.emplace(proto_addr, proto);
+            protocol_names.emplace("NSObject", proto_addr);
+            add_protocol_alias(proto_addr, proto_addr);
+            cls(root)->protocols.push_back(proto_addr);
+        }
         add_native(protocol_class, "name", [this](auto& s, auto&) { std::lock_guard lock(mutex); s.x[0] = protocol(s.x[0])->name_address; }, false, "r*@:");
         add_native(protocol_class, "conformsTo:", [this](auto& s, auto&) { std::lock_guard lock(mutex);
             s.x[0] = s.x[2] && protocol_conforms(canonical_protocol(s.x[0]), canonical_protocol(s.x[2])); }, false, "B@:@");
@@ -3094,7 +3216,7 @@ void ObjcRuntime::prepare_images(std::span<const ImageRuntimeInfo> runtime_image
             auto& transaction = impl_->images.at(image.module_id);
             for (const auto& info : image.classes) {
                 if (ignored(info.address)) continue;
-                if (impl_->classes.contains(info.address) || (!info.is_metaclass && impl_->names.contains(info.name)))
+                if (impl_->classes.contains(info.address))
                     throw std::runtime_error("duplicate Objective-C class " + info.name);
                 auto value = std::make_shared<Impl::Class>();
                 value->address = info.address; value->meta = info.metaclass; value->super = info.superclass;
@@ -3106,6 +3228,7 @@ void ObjcRuntime::prepare_images(std::span<const ImageRuntimeInfo> runtime_image
                 value->forbids_associated_objects = info.forbids_associated_objects;
                 transaction.classes.push_back(value->address);
                 impl_->publish_class(value);
+                // Duplicate class names across images keep the first registered class in `names` (as objc4 does).
                 if (!value->metaclass) impl_->names.emplace(value->name, value->address);
                 for (const auto& method : info.methods) { auto entry = impl_->make_method(method.selector, method.implementation, method.types);
                     value->methods[entry.selector] = entry; impl_->method_owners[entry.descriptor] = value->address; }
@@ -3168,7 +3291,9 @@ void ObjcRuntime::prepare_images(std::span<const ImageRuntimeInfo> runtime_image
                     std::set<Address> seen; auto parent = value->address;
                     while (parent) { if (!seen.insert(parent).second) throw std::runtime_error("cyclic Objective-C superclass metadata"); parent = impl_->cls(parent)->super; }
                     const auto start = instance_start.contains(info.address) ? instance_start.at(info.address) : info.instance_start;
-                    if (value->size < 8 || (value->super && (value->size < impl_->cls(value->super)->size ||
+                    // A zero-ivar root class (no `Class isa;` ivar) legitimately has instanceStart == 0, instanceSize == 0.
+                    const bool zero_ivar_root = !value->super && value->size == 0 && start == 0;
+                    if ((!zero_ivar_root && value->size < 8) || (value->super && (value->size < impl_->cls(value->super)->size ||
                         start < impl_->cls(value->super)->size)))
                         throw std::runtime_error("Objective-C instance layout of " + value->name + " (start " +
                             std::to_string(start) + ", size " + std::to_string(value->size) +
@@ -3197,7 +3322,7 @@ void ObjcRuntime::prepare_images(std::span<const ImageRuntimeInfo> runtime_image
             static_cast<void>(adopt(image.protocol_references));
             for (const auto& info : image.classes) if (!ignored(info.address)) impl_->cls(info.address)->protocols = adopt(info.protocols);
             for (const auto& category : image.categories) {
-                if (ignored(category.target_class)) continue;   // objc4 drops the categories of ignored classes
+                if (!category.target_class || ignored(category.target_class)) continue;   // objc4 drops categories of missing/ignored classes
                 const auto target = impl_->cls(category.target_class);
                 if (target->metaclass) throw std::runtime_error("Objective-C category target is a metaclass");
                 const auto append = [&](Address owner, const auto& methods) {
@@ -3293,7 +3418,10 @@ void ObjcRuntime::rollback_images(std::span<const Address> ids) {
         for (const auto address : image.classes) {
             const auto position = impl_->classes.find(address); if (position == impl_->classes.end()) continue;
             const auto value = position->second;
-            if (!value->metaclass) impl_->names.erase(value->name);
+            if (!value->metaclass) {
+                if (const auto named = impl_->names.find(value->name); named != impl_->names.end() && named->second == address)
+                    impl_->names.erase(named);
+            }
             for (const auto& [sel, entry] : value->methods) { static_cast<void>(sel); impl_->method_owners.erase(entry.descriptor); }
             impl_->retire_class(address);
         }

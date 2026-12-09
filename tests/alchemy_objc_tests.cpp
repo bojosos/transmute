@@ -387,9 +387,122 @@ void test_probe_messages() {
     require(unsupported(object), "strict mode did not return after the probe");
     f.call("_objc_release", {object});
 }
+void test_objc4_conformance_fixes() {
+    Fixture f;
+    const auto root = f.runtime.find_class("NSObject");
+    const auto root_meta = f.call("_object_getClass", {root});
+
+    // 1. Metaclass version defaults to 7 (OBJC_META_VERSION); class defaults to 0.
+    require(f.call("_class_getVersion", {root}) == 0, "NSObject version must default to 0");
+    require(f.call("_class_getVersion", {root_meta}) == 7, "metaclass version must default to 7");
+
+    // 2. NULL string/class guards return 0 instead of throwing.
+    require(f.call("_class_getInstanceVariable", {root, 0}) == 0 &&
+            f.call("_class_getInstanceVariable", {0, f.string("isa")}) == 0, "class_getInstanceVariable NULL guard");
+    require(f.call("_class_addMethod", {root, 0, 0, 0}) == 0 &&
+            f.call("_class_replaceMethod", {root, 0, 0, 0}) == 0, "class_addMethod/replaceMethod NULL guard");
+    require(f.call("_objc_getClass", {0}) == 0 && f.call("_sel_registerName", {0}) == 0, "getClass/sel_registerName NULL guard");
+
+    // 3. _class_getImageName invokes registered image_name_hook.
+    const auto hook_name = f.string("/Custom/Image.dylib");
+    const auto img_hook = f.engine.register_guest_call([hook_name](auto& s, auto& m) {
+        m.write64(s.x[1], hook_name);
+        s.x[0] = 1;
+    });
+    const auto prev_slot = f.process.allocate_guest(8);
+    f.call("_objc_setHook_getImageName", {img_hook, prev_slot});
+    require(f.call("_class_getImageName", {root}) == hook_name, "class_getImageName did not invoke getImageName hook");
+    f.call("_objc_setHook_getImageName", {0, prev_slot});
+
+    // 4. Word-aligned class_getInstanceSize, shared metaclass on objc_duplicateClass, and disposing registered pairs.
+    const auto gen_export = f.process.resolve(alchemy::objc_library, "__objc_debug_realized_class_generation_count");
+    require(gen_export.has_value(), "_objc_debug_realized_class_generation_count missing");
+    const auto gen_before = f.engine.read64(gen_export->address);
+    const auto pair = f.call("_objc_allocateClassPair", {root, f.string("AlignedPair"), 0});
+    require(pair && f.call("_class_addIvar", {pair, f.string("flag"), 1, 0, f.string("c")}) == 1, "add 1-byte ivar");
+    f.call("_objc_registerClassPair", {pair});
+    require(f.call("_class_getInstanceSize", {pair}) == 16, "class_getInstanceSize must word-align 9 -> 16");
+    require(f.engine.read64(gen_export->address) > gen_before, "realized class generation did not increment");
+    const auto dup = f.call("_objc_duplicateClass", {pair, f.string("AlignedDup"), 0});
+    require(dup && f.call("_object_getClass", {dup}) == f.call("_object_getClass", {pair}),
+            "objc_duplicateClass must share original's metaclass");
+    f.call("_objc_disposeClassPair", {dup});
+    require(f.call("_objc_getClass", {f.string("AlignedDup")}) == 0 && f.call("_objc_getClass", {f.string("AlignedPair")}) == pair,
+            "disposing duplicate class must not disturb original or its metaclass");
+    f.call("_objc_disposeClassPair", {pair});
+    require(f.call("_objc_getClass", {f.string("AlignedPair")}) == 0, "disposing registered class pair failed");
+
+    // 5. NSObject adopts <NSObject>, implements debugDescription and _isDeallocating.
+    const auto nsobject_proto = f.call("_objc_getProtocol", {f.string("NSObject")});
+    require(nsobject_proto != 0 && f.call("_class_conformsToProtocol", {root, nsobject_proto}) == 1,
+            "NSObject must adopt <NSObject> protocol");
+    require(f.call("_class_respondsToSelector", {root_meta, f.runtime.selector("debugDescription")}) == 1 &&
+            f.call("_class_respondsToSelector", {root, f.runtime.selector("_isDeallocating")}) == 1,
+            "NSObject missing +debugDescription or -_isDeallocating");
+    const auto inst = f.runtime.allocate(root);
+    require(f.call("_objc_msgSend", {inst, f.runtime.selector("_isDeallocating")}) == 0, "-_isDeallocating on live object");
+    f.call("_objc_release", {inst});
+
+    // 6. +initialize wraps execution in an autorelease pool.
+    std::atomic<int> temp_deallocs{0};
+    const auto temp_cls = f.runtime.register_native_class("InitTemp", root);
+    static_cast<void>(f.runtime.add_native_method(temp_cls, "dealloc", [&f, &temp_deallocs](auto& s, auto&) {
+        ++temp_deallocs;
+        f.process.objects().dispose(s.x[0]);
+    }, false, "v@:"));
+    const auto init_cls = f.runtime.register_native_class("InitPoolHost", root);
+    static_cast<void>(f.runtime.add_native_method(init_cls, "initialize", [&f, temp_cls](auto&, auto&) {
+        const auto tmp = f.runtime.allocate(temp_cls);
+        f.call("_objc_autorelease", {tmp});
+    }, true, "v@:"));
+    static_cast<void>(f.runtime.add_native_method(init_cls, "ping", [](auto& s, auto&) { s.x[0] = 9; }, true));
+    require(f.call("_objc_msgSend", {init_cls, f.runtime.selector("ping")}) == 9 && temp_deallocs.load() == 1,
+            "+initialize did not drain its autorelease pool");
+
+    // 7. Zero-ivar root class + weak-missing category + duplicate class name across images.
+    constexpr Address data = 0x310000000ULL;
+    f.engine.map_memory(data, 4096);
+    const auto write_str = [&](Address at, std::string_view v) {
+        f.engine.write_bytes(at, {reinterpret_cast<const std::uint8_t*>(v.data()), v.size() + 1});
+    };
+    write_str(data + 1024, "ZeroRoot"); write_str(data + 1056, "WeakCat");
+    const Address zcls = data + 64, zmeta = data + 128, zro = data + 192, zmro = data + 288, zcat = data + 384;
+    f.engine.write64(data, zcls);
+    f.engine.write64(zcls, zmeta); f.engine.write64(zcls + 8, 0); f.engine.write64(zcls + 32, zro);
+    f.engine.write64(zmeta, zmeta); f.engine.write64(zmeta + 8, zcls); f.engine.write64(zmeta + 32, zmro);
+    f.engine.write32(zro, 2); f.engine.write32(zro + 4, 0); f.engine.write32(zro + 8, 0); f.engine.write64(zro + 24, data + 1024);
+    f.engine.write32(zmro, 3); f.engine.write32(zmro + 4, 40); f.engine.write32(zmro + 8, 40); f.engine.write64(zmro + 24, data + 1024);
+    f.engine.write64(data + 8, zcat);
+    f.engine.write64(zcat, data + 1056); f.engine.write64(zcat + 8, 0);
+    alchemy::ImageRuntimeInfo img1; img1.module_id = 91; img1.begin = data; img1.end = data + 4096;
+    img1.sections = {{"__DATA", "__objc_classlist", data, 8, 0}, {"__DATA", "__objc_catlist", data + 8, 8, 0}};
+    f.runtime.prepare_images(std::span(&img1, 1));
+    require(f.call("_objc_getClass", {f.string("ZeroRoot")}) == zcls && f.call("_class_getInstanceSize", {zcls}) == 0,
+            "zero-ivar root class failed to realize");
+    const auto zobj = f.runtime.allocate(zcls);
+    require(zobj != 0, "zero-ivar root class allocation failed");
+    f.process.objects().dispose(zobj);
+
+    // Second image defining duplicate class name "ZeroRoot" keeps first in objc_getClass.
+    constexpr Address data2 = 0x320000000ULL;
+    f.engine.map_memory(data2, 4096);
+    write_str(data2 + 1024, "ZeroRoot");
+    const Address dcls = data2 + 64, dmeta = data2 + 128, dro = data2 + 192, dmro = data2 + 288;
+    f.engine.write64(data2, dcls);
+    f.engine.write64(dcls, dmeta); f.engine.write64(dcls + 8, 0); f.engine.write64(dcls + 32, dro);
+    f.engine.write64(dmeta, dmeta); f.engine.write64(dmeta + 8, dcls); f.engine.write64(dmeta + 32, dmro);
+    f.engine.write32(dro, 2); f.engine.write32(dro + 4, 0); f.engine.write32(dro + 8, 0); f.engine.write64(dro + 24, data2 + 1024);
+    f.engine.write32(dmro, 3); f.engine.write32(dmro + 4, 40); f.engine.write32(dmro + 8, 40); f.engine.write64(dmro + 24, data2 + 1024);
+    alchemy::ImageRuntimeInfo img2; img2.module_id = 92; img2.begin = data2; img2.end = data2 + 4096;
+    img2.sections = {{"__DATA", "__objc_classlist", data2, 8, 0}};
+    f.runtime.prepare_images(std::span(&img2, 1));
+    require(f.call("_objc_getClass", {f.string("ZeroRoot")}) == zcls, "duplicate class must keep first definition");
+    const std::array<Address, 1> id2{92}; f.runtime.rollback_images(id2);
+    require(f.call("_objc_getClass", {f.string("ZeroRoot")}) == zcls, "rolling back duplicate image must not erase first class");
+}
 }
 int main() {
-    try { test_dispatch(false); test_dispatch(true); test_ownership_and_pools(); test_concurrent_initialization(); test_dynamic_registration(); test_protected_transaction_rollback(); test_protocols(); test_ivar_sliding(); test_probe_messages(); }
+    try { test_dispatch(false); test_dispatch(true); test_ownership_and_pools(); test_concurrent_initialization(); test_dynamic_registration(); test_protected_transaction_rollback(); test_protocols(); test_ivar_sliding(); test_probe_messages(); test_objc4_conformance_fixes(); }
     catch (const std::exception& error) { std::cerr << error.what() << '\n'; return 1; }
     std::cout << "Alchemy Objective-C tests passed\n";
 }

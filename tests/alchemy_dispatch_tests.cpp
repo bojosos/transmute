@@ -288,6 +288,16 @@ void test_object_semantics() {
     std::lock_guard lock(gate);
     require(finalized.size() == 2 && std::find(finalized.begin(), finalized.end(), 0x5150) != finalized.end() &&
             std::find(finalized.begin(), finalized.end(), 0x6160) != finalized.end(), "finalizers by context");
+
+    // 4 distinct global priority queues: HIGH(2), DEFAULT(0), LOW(-2), BACKGROUND(INT16_MIN).
+    const auto q_high = f.call("_dispatch_get_global_queue", {2, 0});
+    const auto q_def = f.call("_dispatch_get_global_queue", {0, 0});
+    const auto q_low = f.call("_dispatch_get_global_queue", {static_cast<std::uint64_t>(-2), 0});
+    const auto q_bg = f.call("_dispatch_get_global_queue", {static_cast<std::uint64_t>(static_cast<std::int64_t>(INT16_MIN)), 0});
+    require(q_high && q_def && q_low && q_bg, "missing global priority queue");
+    require(q_high != q_def && q_def != q_low && q_low != q_bg, "global priority queues must be distinct");
+    require(f.call("_dispatch_get_global_queue", {0x09, 0}) == q_bg, "QOS_CLASS_BACKGROUND did not map to background global queue");
+    require(f.call("_dispatch_queue_get_qos_class", {q_bg, 0}) == 0x09, "background queue QoS mismatch");
 }
 } // namespace
 

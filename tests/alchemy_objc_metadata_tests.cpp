@@ -190,8 +190,15 @@ void protocols_and_references() {
     f.engine.write32(first + 64, 96); f.engine.write64(base + 2368, base + 2401);
     rejects([&] { static_cast<void>(f.parse()); }, "invalid protocol reference");
     f.engine.write64(base + 2368, second);
+    // __objc_catlist2 (Swift stub / weak categories) is accepted with the same category_t layout,
+    // and categories with a missing weak target class (target_class == 0) decode cleanly.
+    f.text(base + 2600, "StubCat");
+    f.engine.write64(base + 2520, base + 2600); f.engine.write64(base + 2528, 0);
+    f.engine.write64(base + 32, base + 2520);
     f.image.sections.push_back({"__DATA", "__objc_catlist2", base + 32, 8, 0});
-    rejects([&] { static_cast<void>(f.parse()); }, "Swift stub categories");
+    const auto with_cat2 = f.parse();
+    require(with_cat2[0].categories.size() == 1 && with_cat2[0].categories[0].name == "StubCat" &&
+            with_cat2[0].categories[0].target_class == 0, "__objc_catlist2 weak-target category failed");
 }
 } // namespace
 // RO_FORBIDS_ASSOCIATED_OBJECTS (0x400, on Swift actor classes) is accepted and recorded; other unknown bits are not.

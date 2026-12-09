@@ -75,8 +75,6 @@ public:
                     malformed("unsupported image-info flags (GC or preoptimized metadata)");
                 class_properties = (flags & 0x40U) != 0;
             }
-            if (section.size && section.name == "__objc_catlist2")
-                malformed("unsupported Swift stub categories (__objc_catlist2)");
         }
         std::set<std::uint64_t> classes, categories, listed;
         std::vector<std::uint64_t> pending;
@@ -90,8 +88,9 @@ public:
                     result.classes.push_back(std::move(ordinary));
                     result.classes.push_back(std::move(meta));
                 });
-            } else if (section.name == "__objc_catlist") {
+            } else if (section.name == "__objc_catlist" || section.name == "__objc_catlist2") {
                 pointers(section, [&](auto address) {
+                    if (!address) return;
                     if (!categories.insert(address).second) malformed("duplicate category-list entry");
                     result.categories.push_back(category(address, class_properties));
                 });
@@ -122,15 +121,30 @@ public:
                 range(section.address, section.size);
                 for (std::uint64_t offset = 0; offset < section.size; offset += 8) result.class_references.push_back(add(section.address, offset));
             } else if (section.name == "__objc_nlclslist") {
-                pointers(section, [&](auto address) { result.nonlazy_classes.push_back(address); });
+                pointers(section, [&](auto address) { if (address) result.nonlazy_classes.push_back(address); });
             } else if (section.name == "__objc_nlcatlist") {
-                pointers(section, [&](auto address) { result.nonlazy_categories.push_back(address); });
+                pointers(section, [&](auto address) { if (address) result.nonlazy_categories.push_back(address); });
             }
         }
-        for (const auto address : result.nonlazy_classes)
-            if (!classes.contains(address)) malformed("nonlazy class absent from class list");
-        for (const auto address : result.nonlazy_categories)
-            if (!categories.contains(address)) malformed("nonlazy category absent from category list");
+        // A class or category in __objc_nlclslist/__objc_nlcatlist may be omitted
+        // from __objc_classlist/__objc_catlist in some clang/ld outputs; decode it
+        // on demand just as objc4 does.
+        for (const auto address : result.nonlazy_classes) {
+            if (!classes.contains(address)) {
+                auto ordinary = klass(address, false);
+                auto meta = klass(ordinary.metaclass, true);
+                if (ordinary.name != meta.name) malformed("class and metaclass names differ");
+                classes.insert(address);
+                result.classes.push_back(std::move(ordinary));
+                result.classes.push_back(std::move(meta));
+            }
+        }
+        for (const auto address : result.nonlazy_categories) {
+            if (!categories.contains(address)) {
+                categories.insert(address);
+                result.categories.push_back(category(address, class_properties));
+            }
+        }
         const auto queue = [&](const std::vector<ObjcProtocolReference>& references) {
             for (const auto& entry : references) pending.push_back(entry.protocol);
         };
@@ -427,8 +441,9 @@ private:
         ObjcCategoryInfo result;
         result.address = address;
         result.name = string(memory_.read64(address));
+        // A weak-linked target class resolves to 0 when absent; the runtime drops
+        // the category cleanly instead of rejecting the image.
         result.target_class = memory_.read64(add(address, 8));
-        if (!result.target_class) malformed("category has no target class");
         result.instance_methods = methods(memory_.read64(add(address, 16)));
         result.class_methods = methods(memory_.read64(add(address, 24)));
         result.protocols = protocol_list(memory_.read64(add(address, 32)));

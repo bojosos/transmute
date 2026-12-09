@@ -56,6 +56,7 @@ struct Channel {
     std::uint32_t open_error{};   // a path channel whose open failed: every operation and the cleanup report it
     std::uint64_t high_water{UINT64_MAX}, low_water{}, interval{};
     std::vector<Address> barriers;   // copied blocks waiting for pending operations to finish
+    std::shared_ptr<std::mutex> stream_gate{std::make_shared<std::mutex>()};
 };
 
 struct Operation {
@@ -294,6 +295,7 @@ void install_dispatch_objects(Support& support) {
         std::int32_t descriptor{};
         std::uint64_t type{}, high_water{UINT64_MAX}, low_water{};
         std::uint32_t open_error{};
+        std::shared_ptr<std::mutex> stream_gate;
         {
             std::lock_guard lock(channels->mutex);
             const auto found = channels->operations.find(s.x[0]);
@@ -306,10 +308,29 @@ void install_dispatch_objects(Support& support) {
             open_error = channel.open_error;
             high_water = std::max<std::uint64_t>(1, channel.high_water);
             low_water = channel.low_water;
+            stream_gate = channel.stream_gate;
         }
+        std::unique_lock<std::mutex> stream_lock;
+        if (type == io_stream && stream_gate) stream_lock = std::unique_lock<std::mutex>(*stream_gate);
         const auto stopped = [&] {
             std::lock_guard lock(channels->mutex);
             return channels->objects.at(operation.channel).stopped;
+        };
+        const auto wait_stream_ready = [&](std::uint32_t events) -> std::uint32_t {
+            if (type != io_stream) return 0;
+            GuestBlock pollfd_buf(support, 8, false);
+            for (;;) {
+                if (stopped() || support.process.requested_exit()) return error_canceled;
+                m.write32(pollfd_buf, static_cast<std::uint32_t>(descriptor));
+                m.write32(pollfd_buf + 4, events);
+                const auto ready = static_cast<std::int64_t>(support.call(libsystem, "_poll", {pollfd_buf, 1, 20}));
+                if (ready < 0) {
+                    const auto err = guest_errno(support);
+                    if (err == 4) continue;   // EINTR
+                    return err;
+                }
+                if (ready > 0) return 0;
+            }
         };
         std::uint32_t error{};
         if (open_error) {
@@ -332,6 +353,7 @@ void install_dispatch_objects(Support& support) {
                 if (stopped()) { error = error_canceled; break; }
                 const auto want = std::min({chunk, high_water - std::min(high_water, held_size), operation.length - consumed});
                 if (!want) { hand_over(false, 0); continue; }   // the high-water mark is reached
+                if (const auto wait_err = wait_stream_ready(1 /*POLLIN*/)) { error = wait_err; break; }
                 const auto count = static_cast<std::int64_t>(type == io_random
                     ? support.call(libsystem, "_pread", {static_cast<Address>(descriptor), buffer, want, static_cast<Address>(operation.offset + static_cast<std::int64_t>(consumed))})
                     : support.call(libsystem, "_read", {static_cast<Address>(descriptor), buffer, want}));
@@ -356,6 +378,7 @@ void install_dispatch_objects(Support& support) {
             std::uint64_t written{};
             while (written < size) {
                 if (stopped()) { error = error_canceled; break; }
+                if (const auto wait_err = wait_stream_ready(4 /*POLLOUT*/)) { error = wait_err; break; }
                 const auto count = static_cast<std::int64_t>(type == io_random
                     ? support.call(libsystem, "_pwrite", {static_cast<Address>(descriptor), bytes + written, size - written, static_cast<Address>(operation.offset + static_cast<std::int64_t>(written))})
                     : support.call(libsystem, "_write", {static_cast<Address>(descriptor), bytes + written, size - written}));
@@ -370,6 +393,7 @@ void install_dispatch_objects(Support& support) {
             if (remaining) static_cast<void>(support.call(libsystem, "_dispatch_release", {remaining}));
             static_cast<void>(support.call(libsystem, "_dispatch_release", {operation.data}));
         }
+        if (stream_lock.owns_lock()) stream_lock.unlock();
         finish(operation);
         s.x[0] = 0;
     }, "alchemy.internal");

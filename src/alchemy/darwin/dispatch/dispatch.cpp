@@ -172,7 +172,7 @@ struct Dispatch : std::enable_shared_from_this<Dispatch> {
         bool known_child{};              // PROC: the pid was a child of this process at creation
     };
     struct TimerTask { std::uint64_t when{}; std::function<void()> fire, drop; };
-    struct Task { std::uint64_t id{}; std::function<void()> run; };
+    struct Task { std::uint64_t id{}; int priority{2}; std::function<void()> run; };
 
     explicit Dispatch(ProcessContext& context) : process(context) {}
     ProcessContext& process;
@@ -214,7 +214,7 @@ struct Dispatch : std::enable_shared_from_this<Dispatch> {
     };
     std::map<std::uint64_t, std::shared_ptr<BlockState>> dispatch_blocks;
     std::uint64_t block_invoke{}, block_dispose{}, block_descriptor{};
-    std::array<std::uint64_t, 3> global{};
+    std::array<std::uint64_t, 4> global{};
     std::uint64_t main_queue{}, concurrent_attribute{}, serial_attribute{};
     std::uint64_t worker_entry{}, timer_entry{};
     // Worker pool: idle guest workers take host tasks (queue drains, apply
@@ -530,15 +530,27 @@ struct Dispatch : std::enable_shared_from_this<Dispatch> {
         tasks.erase(found);
         return true;
     }
-    // Hands `run` to an idle worker or a new one. False when the task will not
-    // run (the process is exiting).
-    bool start_task(std::function<void()> run) {
+    int queue_priority_locked(std::uint64_t address, const Queue& value) const {
+        if (address == global[0]) return 3;
+        if (address == global[1]) return 2;
+        if (address == global[2]) return 1;
+        if (address == global[3]) return 0;
+        if (value.qos >= 0x19) return 3;
+        if (value.qos == 0x11) return 1;
+        if (value.qos == 0x09) return 0;
+        return 2;
+    }
+    // Hands `run` to an idle worker or a new one, ordered by priority (HIGH > DEFAULT > LOW > BACKGROUND).
+    // False when the task will not run (the process is exiting).
+    bool start_task(std::function<void()> run, int priority = 2) {
         std::uint64_t id;
         bool spawn_worker;
         {
             std::lock_guard lock(metadata);
             id = next_task++;
-            tasks.push_back({id, std::move(run)});
+            auto pos = tasks.begin();
+            while (pos != tasks.end() && pos->priority >= priority) ++pos;
+            tasks.insert(pos, Task{id, priority, std::move(run)});
             spawn_worker = tasks.size() > waiting_workers;
         }
         if (!spawn_worker) { pool_changed.notify_one(); return true; }
@@ -725,9 +737,13 @@ struct Dispatch : std::enable_shared_from_this<Dispatch> {
     void activate(std::uint64_t address, unsigned count) {
         if (!count) return;
         std::uint64_t target{};
+        int priority = 2;
         {
             std::lock_guard lock(metadata);
-            if (const auto found = queues.find(address); found != queues.end()) target = found->second->target;
+            if (const auto found = queues.find(address); found != queues.end()) {
+                target = found->second->target;
+                priority = queue_priority_locked(address, *found->second);
+            }
         }
         if (target) {
             // The queue drains as work items of its target (dispatch_set_target_queue).
@@ -740,7 +756,7 @@ struct Dispatch : std::enable_shared_from_this<Dispatch> {
         }
         for (unsigned index = 0; index < count; ++index) {
             bool started{};
-            try { started = start_task([self = shared_from_this(), address] { self->drain(address); self->run_destructors(); }); }
+            try { started = start_task([self = shared_from_this(), address] { self->drain(address); self->run_destructors(); }, priority); }
             catch (...) {
                 std::lock_guard lock(metadata);
                 if (const auto found = queues.find(address); found != queues.end()) --found->second->active;
@@ -1087,6 +1103,11 @@ struct Dispatch : std::enable_shared_from_this<Dispatch> {
                 }
                 selected = target;
                 if (!target_queue->second->immortal) ++target_queue->second->references;
+            } else {
+                if (target == global[0]) value.qos = 0x19;
+                else if (target == global[2]) value.qos = 0x11;
+                else if (target == global[3]) value.qos = 0x09;
+                else value.qos = 0x15;
             }
             const auto previous = std::exchange(value.target, selected);
             if (previous) pending_target_releases.push_back(previous);
@@ -1713,7 +1734,8 @@ struct Dispatch : std::enable_shared_from_this<Dispatch> {
         switch (identifier) {
         case 2: case 0x21: case 0x19: return global[0];
         case 0: case 0x15: return global[1];
-        case -2: case 0x11: case INT16_MIN: case 0x09: return global[2];
+        case -2: case 0x11: return global[2];
+        case INT16_MIN: case 0x09: return global[3];
         default: return 0;
         }
     }
@@ -1869,7 +1891,9 @@ struct Dispatch : std::enable_shared_from_this<Dispatch> {
 
 void Dispatch::install_queues() {
     main_queue = new_queue(Kind::main, "com.apple.main-thread", true);
-    const std::array<const char*, 3> names{"com.apple.root.user-initiated-qos", "com.apple.root.default-qos", "com.apple.root.utility-qos"};
+    const std::array<const char*, 4> names{
+        "com.apple.root.user-initiated-qos", "com.apple.root.default-qos",
+        "com.apple.root.utility-qos", "com.apple.root.background-qos"};
     for (std::size_t index = 0; index < global.size(); ++index) global[index] = new_queue(Kind::concurrent, names[index], true);
     concurrent_attribute = process.allocate_guest(64);
     serial_attribute = process.allocate_guest(64);
@@ -1940,6 +1964,7 @@ void Dispatch::install_queues() {
         else if (s.x[0] == self.global[0]) qos = 0x19;
         else if (s.x[0] == self.global[1]) qos = 0x15;
         else if (s.x[0] == self.global[2]) qos = 0x11;
+        else if (s.x[0] == self.global[3]) qos = 0x09;
         else { const auto value = self.queue(s.x[0]); std::lock_guard lock(self.metadata); qos = value->qos; }
         if (s.x[1]) m.write32(s.x[1], 0);
         return qos;
