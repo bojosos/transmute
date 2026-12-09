@@ -27,6 +27,8 @@ void DarwinServices::Impl::install_extra() {
         if (directory && !s.x[2]) throw ServiceError{eisdir};
         if (!directory && s.x[2]) throw ServiceError{enotdir};
         if (!std::filesystem::remove(name, error)) throw ServiceError{error ? host_error(error) : enoent};
+        invalidate_case_cache(name.parent_path());
+        notify_vnode_path(name, 0x1);
         return std::uint64_t{0};
     });
     install("_fdopendir", [this](auto& s, auto& m) { const auto record = file(static_cast<int>(s.x[0])); if (!record->directory) throw ServiceError{enotdir}; return new_directory(m, record->path, static_cast<int>(s.x[0])); }, 0);
@@ -156,8 +158,22 @@ void DarwinServices::Impl::install_extra() {
         if (error) throw ServiceError{host_error(error)};
         return std::uint64_t{0};
     });
-    install("_remove", [this](auto& s, auto& m) { std::error_code error; if (!std::filesystem::remove(filesystem_path(m, s.x[0]), error)) throw ServiceError{error ? host_error(error) : enoent}; return std::uint64_t{0}; });
-    install("_link", [this](auto& s, auto& m) { std::error_code error; std::filesystem::create_hard_link(filesystem_path(m, s.x[0]), filesystem_path(m, s.x[1]), error); if (error) throw ServiceError{host_error(error)}; return std::uint64_t{0}; });
+    install("_remove", [this](auto& s, auto& m) {
+        const auto target = filesystem_path(m, s.x[0]);
+        std::error_code error;
+        if (!std::filesystem::remove(target, error)) throw ServiceError{error ? host_error(error) : enoent};
+        invalidate_case_cache(target.parent_path());
+        notify_vnode_path(target, 0x1);
+        return std::uint64_t{0};
+    });
+    install("_link", [this](auto& s, auto& m) {
+        const auto target = filesystem_path(m, s.x[1]);
+        std::error_code error;
+        std::filesystem::create_hard_link(filesystem_path(m, s.x[0]), target, error);
+        if (error) throw ServiceError{host_error(error)};
+        invalidate_case_cache(target.parent_path());
+        return std::uint64_t{0};
+    });
     install("_symlink", [this](auto& s, auto& m) {
         const auto target = text(m, s.x[0]);
         auto value = std::filesystem::path(std::u8string(reinterpret_cast<const char8_t*>(target.data()), target.size()));
@@ -170,7 +186,7 @@ void DarwinServices::Impl::install_extra() {
         if (target.empty()) throw ServiceError{enoent};
         if (libsystem::symlink_record(link)) throw ServiceError{eexist};
         std::error_code error; std::filesystem::create_symlink(value, link, error);
-        if (!error) return std::uint64_t{0};
+        if (!error) { invalidate_case_cache(link.parent_path()); return std::uint64_t{0}; }
         { std::error_code existing; if (std::filesystem::exists(std::filesystem::symlink_status(link, existing))) throw ServiceError{eexist}; }
         // Without host symlink privilege a link inside the Alchemy root is a
         // recorded run-time link (junction / hard link; see alchemy_root.hpp).
@@ -195,6 +211,7 @@ void DarwinServices::Impl::install_extra() {
             if (code >= 0) throw ServiceError{host_error(code)};
             throw ServiceError{host_error(failure.code())};
         }
+        invalidate_case_cache(link.parent_path());
         return std::uint64_t{0};
     });
     install("_readlink", [this](auto& s, auto& m) {
@@ -213,11 +230,48 @@ void DarwinServices::Impl::install_extra() {
         return static_cast<std::uint64_t>(count);
     });
     install("_realpath", [this](auto& s, auto& m) {
+        if (!s.x[0]) throw ServiceError{einval};
+        const auto raw = text(m, s.x[0]);
+        if (raw.empty()) throw ServiceError{enoent};
+        // POSIX/Darwin realpath must verify intermediate components exist and are
+        // directories BEFORE collapsing ".." (e.g. "/usr/null/.." -> ENOENT).
+        if (raw.find("..") != std::string::npos) {
+            const bool is_abs = !raw.empty() && raw.front() == '/';
+            std::vector<std::string> stack;
+            std::size_t pos = 0;
+            while (pos < raw.size()) {
+                while (pos < raw.size() && raw[pos] == '/') ++pos;
+                if (pos >= raw.size()) break;
+                const auto slash = raw.find('/', pos);
+                const auto part = raw.substr(pos, slash == std::string::npos ? std::string::npos : slash - pos);
+                pos = slash == std::string::npos ? raw.size() : slash + 1;
+                if (part == ".") continue;
+                if (part == "..") {
+                    if (!stack.empty()) {
+                        std::string prefix = is_abs ? "/" : "";
+                        for (std::size_t i = 0; i < stack.size(); ++i) {
+                            if (i) prefix.push_back('/');
+                            prefix += stack[i];
+                        }
+                        if (prefix != "/" && !(prefix == "/Volumes" && !guest_root_mapping().host_generic.empty())) {
+                            const auto host_prefix = translate_path(prefix);
+                            std::error_code ec;
+                            const auto st = std::filesystem::status(host_prefix, ec);
+                            if (ec || !std::filesystem::exists(st)) throw ServiceError{ec ? host_error(ec) : enoent};
+                            if (!std::filesystem::is_directory(st)) throw ServiceError{enotdir};
+                        }
+                        stack.pop_back();
+                    }
+                } else {
+                    stack.push_back(part);
+                }
+            }
+        }
         // The guest root is "/": it maps to the host drive (with the Alchemy root's directories in
         // it), whose own name would otherwise come back as /Volumes/<drive>.
         // So is /Volumes, whose host directory is in the Alchemy root.
-        if (const auto guest = text(m, s.x[0]); !guest.empty() && guest.front() == '/') {
-            auto normalized = std::filesystem::path(guest).lexically_normal().generic_string();
+        if (!raw.empty() && raw.front() == '/') {
+            auto normalized = std::filesystem::path(raw).lexically_normal().generic_string();
             if (normalized.size() > 1 && normalized.back() == '/') normalized.pop_back();
             if (normalized == "/" || (normalized == "/Volumes" && !guest_root_mapping().host_generic.empty())) {
                 const auto address = s.x[1] ? s.x[1] : allocate(normalized.size() + 1);
@@ -912,18 +966,23 @@ void DarwinServices::Impl::install_python_services() {
         std::lock_guard lock(mutex); context.working_directory = record->path; return std::uint64_t{0};
     });
     install("_mkdirat", [this](auto& s, auto& m) {
-        const auto created = host::files::create_directory(path_text(filesystem_path_at(m, s.x[0], s.x[1])), false);
+        const auto dir = filesystem_path_at(m, s.x[0], s.x[1]);
+        const auto created = host::files::create_directory(path_text(dir), false);
         if (!created) throw ServiceError{file_failure(created.error())};
+        invalidate_case_cache(dir.parent_path());
         return std::uint64_t{0};
     });
     install("_renameat", [this](auto& s, auto& m) {
-        rename_path(filesystem_path_at(m, s.x[0], s.x[1]), filesystem_path_at(m, s.x[2], s.x[3]));
+        rename_and_notify(filesystem_path_at(m, s.x[0], s.x[1]), filesystem_path_at(m, s.x[2], s.x[3], CaseResolveMode::parent_only));
         return std::uint64_t{0};
     });
     install("_linkat", [this](auto& s, auto& m) {
         if (s.x[4]) throw ServiceError{enosys};
-        std::error_code error; std::filesystem::create_hard_link(filesystem_path_at(m, s.x[0], s.x[1]), filesystem_path_at(m, s.x[2], s.x[3]), error);
-        if (error) throw ServiceError{host_error(error)}; return std::uint64_t{0};
+        const auto dst = filesystem_path_at(m, s.x[2], s.x[3]);
+        std::error_code error; std::filesystem::create_hard_link(filesystem_path_at(m, s.x[0], s.x[1]), dst, error);
+        if (error) throw ServiceError{host_error(error)};
+        invalidate_case_cache(dst.parent_path());
+        return std::uint64_t{0};
     });
     install("_readlinkat", [this](auto& s, auto& m) {
         if (!s.x[3]) throw ServiceError{einval};
@@ -947,11 +1006,12 @@ void DarwinServices::Impl::install_python_services() {
         const auto link = filesystem_path_at(m, s.x[1], s.x[2]);
         if (libsystem::symlink_record(link)) throw ServiceError{eexist};
         std::error_code error; std::filesystem::create_symlink(target, link, error);
-        if (!error) return std::uint64_t{0};
+        if (!error) { invalidate_case_cache(link.parent_path()); return std::uint64_t{0}; }
         // As symlink(2): a link the host cannot create is a symlink record.
         { std::error_code existing; if (std::filesystem::exists(std::filesystem::symlink_status(link, existing))) throw ServiceError{eexist}; }
         { std::error_code parent; if (!std::filesystem::is_directory(link.parent_path(), parent)) throw ServiceError{enoent}; }
         if (value.empty() || !libsystem::add_symlink_record(link, value)) throw ServiceError{host_error(error)};
+        invalidate_case_cache(link.parent_path());
         return std::uint64_t{0};
     });
     // Reuse the established checked Darwin layouts by calling the existing
@@ -1209,18 +1269,14 @@ void DarwinServices::Impl::install_libsystem_files() {
         const auto flags = s.x[2];
         if (flags & 2) throw ServiceError{45};          // RENAME_SWAP: no atomic exchange on the host
         if (flags & ~0x4ULL) throw ServiceError{einval}; // RENAME_EXCL is the only other flag
-        const auto from = filesystem_path(m, s.x[0]), to = filesystem_path(m, s.x[1]);
-        if (!(flags & 4)) { rename_path(from, to); return std::uint64_t{0}; }
-        // Without replacing, the host refuses an existing target atomically.
-        if (const auto renamed = host::files::rename(path_text(from), path_text(to), false); !renamed) throw ServiceError{file_failure(renamed.error())};
+        const auto from = filesystem_path(m, s.x[0]), to = filesystem_path(m, s.x[1], true, CaseResolveMode::parent_only);
+        rename_and_notify(from, to, (flags & 4) == 0);
         return std::uint64_t{0};
     });
     install("_renameatx_np", [this](auto& s, auto& m) {
         if (s.x[4] & ~0x4ULL) throw ServiceError{(s.x[4] & 2) ? 45U : einval};
-        const auto from = path_at(m, s.x[0], s.x[1]), to = path_at(m, s.x[2], s.x[3]);
-        std::error_code error;
-        if ((s.x[4] & 4) && std::filesystem::exists(std::filesystem::symlink_status(to, error))) throw ServiceError{eexist};
-        rename_path(from, to);
+        const auto from = path_at(m, s.x[0], s.x[1]), to = path_at(m, s.x[2], s.x[3], CaseResolveMode::parent_only);
+        rename_and_notify(from, to, (s.x[4] & 4) == 0);
         return std::uint64_t{0};
     });
     // copyfile(from, to, state, flags): data and metadata copies of regular files and trees.

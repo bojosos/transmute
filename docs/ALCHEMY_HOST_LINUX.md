@@ -270,9 +270,17 @@ each host area and fx seam maps to Linux, and what runs in CI.
   `process::duplicate_into`, `sections::duplicate_into` and
   `net::export_socket` go through it. Only the same user's processes are
   served.
+* **Case-insensitive Alchemy root lookups** (`src/alchemy/path_case.cpp`).
+  macOS apps expect APFS-style case-insensitive, case-preserving lookups inside
+  the Alchemy root (`/Applications`, `/Library`, `/Users`, `/etc`, `/opt`,
+  `/private`, `/usr`, `/var`), while Linux filesystems (and WSL kernels without
+  ext4 casefold) are case-sensitive. Paths inside the configured Alchemy root
+  pass through `resolve_alchemy_root_case`: exact hits stay a single `lstat`,
+  misses consult a bounded mtime-validated directory cache (ASCII fast path +
+  `host::locale::map` for non-ASCII UTF-8), new leaves preserve requested
+  casing, and renames handle case-only and case-colliding targets cleanly.
+  Paths outside the root remain native case-sensitive.
 * **Not done yet:**
-  * case-insensitive lookups under the Alchemy root (WSL's kernel has no ext4
-    casefold);
   * `NSSpeechSynthesizer` (no permissive offline Linux TTS library);
   * the x64 reference JIT and the PE personality (Windows-only by design).
 * **Guest runs on WSL.** WSL sessions inherit WSLg's `DISPLAY=:0` (the

@@ -919,6 +919,23 @@ void test_b16(Fixture& f) {
             "getdate with a directory as DATEMSK");
     f.sys("_unsetenv", {f.text("DATEMSK")});
     std::filesystem::remove_all(directory, ignored);
+
+    // BSD <vis.h>: vis/strvis/strnvis/strvisx/unvis/strunvis/strunvisx round-trips.
+    {
+        const auto enc = f.process.allocate_guest(256);
+        const auto dec = f.process.allocate_guest(256);
+        const auto src = f.text("hi\t\n\\A\x01\xff");
+        const auto vis_len = f.sys("_strvis", {enc, src, 0x0002 /*VIS_CSTYLE*/ | 0x0008 /*VIS_TAB*/ | 0x0010 /*VIS_NL*/});
+        require(vis_len > 0 && f.read(enc).find("\\t\\n\\\\") != std::string::npos, "strvis CSTYLE encoding failed");
+        const auto dec_len = f.sys("_strunvis", {dec, enc});
+        require(dec_len == 8 && f.read(dec) == "hi\t\n\\A\x01\xff", "strunvis round-trip failed");
+        // HTTP1808 (%XX) round-trip via strvis / strunvisx.
+        const auto http_len = f.sys("_strvis", {enc, f.text("a b/c"), 0x0080 /*VIS_HTTP1808*/});
+        require(http_len > 0 && f.read(enc) == "a%20b%2fc", "strvis HTTP1808 failed: " + f.read(enc));
+        require(f.sys("_strunvisx", {dec, enc, 0x0080}) == 5 && f.read(dec) == "a b/c", "strunvisx HTTP1808 failed");
+        // strnvis respects destination buffer size (ENOSPC).
+        require(f.sys("_strnvis", {enc, 3, f.text("hello"), 0}) == UINT64_MAX && errno_value() == 28, "strnvis ENOSPC check failed");
+    }
 }
 
 // B17 (process/identity.cpp, fs/files.cpp): the gaps the audited apps reach.

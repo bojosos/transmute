@@ -178,6 +178,11 @@ struct TerminalShared {
     std::uint16_t rows, columns, xpixel, ypixel;   // struct winsize
     std::uint32_t foreground;   // tcsetpgrp (0: none)
     std::uint32_t unlocked;     // unlockpt
+    // Cross-process line discipline state: queued canonical VEOF pulses and
+    // pending foreground process-group signals (bitmask 1 << (sig - 1)).
+    std::atomic<std::uint32_t> eof_pending;
+    std::atomic<std::uint32_t> pending_signals;
+    std::atomic<std::uint32_t> pending_pgrp;
 };
 struct Terminal {
     std::uint32_t number{};
@@ -187,6 +192,11 @@ struct Terminal {
     std::mutex gate;
     // Master side: the slave end until this process first opens /dev/ttys<number>.
     std::shared_ptr<NetworkSocket> unopened;
+    // Master socket reference (for flushing canonical line_buf on tcsetattr ~ICANON).
+    std::weak_ptr<NetworkSocket> master_socket;
+    // Master-side line discipline buffers (protected by `gate`).
+    std::deque<std::uint8_t> echo_buf;
+    std::vector<std::uint8_t> line_buf;
     ~Terminal();
 };
 
@@ -293,23 +303,80 @@ inline void rename_link(const std::filesystem::path& from, const std::filesystem
     std::filesystem::rename(from, to, error);
     if (error) throw ServiceError{host_error(error)};
 }
-inline void rename_path(const std::filesystem::path& from, const std::filesystem::path& to) {
+inline void rename_path(const std::filesystem::path& from, const std::filesystem::path& to_requested, bool replace = true) {
     std::error_code error;
-    if (from.lexically_normal() == to.lexically_normal()) {   // rename onto itself does nothing
-        if (!std::filesystem::exists(std::filesystem::symlink_status(from, error))) throw ServiceError{2};
+    const auto norm_from = from.lexically_normal();
+    const auto norm_to = to_requested.lexically_normal();
+    const auto existing_to = resolve_alchemy_root_case(norm_to, CaseResolveMode::full).lexically_normal();
+    const auto existing_status = std::filesystem::symlink_status(existing_to, error);
+    const bool target_exists = !error && std::filesystem::exists(existing_status);
+    error.clear();
+
+    if (!replace && target_exists) throw ServiceError{17};   // EEXIST
+
+    if (target_exists && norm_from == existing_to) {
+        if (norm_from == norm_to) {   // exact same path: no-op
+            if (!std::filesystem::exists(std::filesystem::symlink_status(from, error))) throw ServiceError{2};
+            return;
+        }
+        // Case-only rename (e.g. foo.txt -> Foo.txt) inside Alchemy root.
+        if (installed_link(from) || installed_link(norm_to) || is_host_link(from) || is_host_link(norm_to)) {
+            rename_link(from, norm_to);
+        } else {
+            std::filesystem::rename(from, norm_to, error);
+            if (error) throw ServiceError{host_error(error)};
+        }
+        invalidate_case_cache(norm_from.parent_path());
+        invalidate_case_cache(norm_to.parent_path());
         return;
     }
-    if (installed_link(from) || installed_link(to) || is_host_link(from) || is_host_link(to)) { rename_link(from, to); return; }
-    std::filesystem::rename(from, to, error);
-    if (!error) return;
-    const auto failure = host_error(error);
-    std::error_code ignored;
-    if (failure == 13 && !std::filesystem::is_directory(from, ignored)) {   // EACCES
-        const auto bytes = from.u8string(), target = to.u8string();
-        if (host::files::rename(std::string(reinterpret_cast<const char*>(bytes.data()), bytes.size()),
-                                std::string(reinterpret_cast<const char*>(target.data()), target.size()), true)) return;
+
+    // If a distinct entry exists at a different casing on a case-sensitive host,
+    // replace it atomically first, then update casing to match `norm_to`.
+    const bool replace_other_case = target_exists && existing_to != norm_to;
+    const auto first_target = replace_other_case ? existing_to : norm_to;
+
+    if (installed_link(from) || installed_link(first_target) || is_host_link(from) || is_host_link(first_target)) {
+        rename_link(from, first_target);
+        if (replace_other_case) rename_link(existing_to, norm_to);
+        invalidate_case_cache(norm_from.parent_path());
+        invalidate_case_cache(norm_to.parent_path());
+        return;
     }
-    throw ServiceError{failure};
+
+    if (!replace) {
+        const auto bytes = from.u8string(), target = first_target.u8string();
+        if (const auto renamed = host::files::rename(
+                std::string(reinterpret_cast<const char*>(bytes.data()), bytes.size()),
+                std::string(reinterpret_cast<const char*>(target.data()), target.size()), false);
+            !renamed) {
+            throw ServiceError{file_failure(renamed.error())};
+        }
+        invalidate_case_cache(norm_from.parent_path());
+        invalidate_case_cache(norm_to.parent_path());
+        return;
+    }
+
+    std::filesystem::rename(from, first_target, error);
+    if (error) {
+        const auto failure = host_error(error);
+        std::error_code ignored;
+        if ((failure == 13 || failure == 17) && !std::filesystem::is_directory(from, ignored)) {   // EACCES / EEXIST
+            const auto bytes = from.u8string(), target = first_target.u8string();
+            if (!host::files::rename(std::string(reinterpret_cast<const char*>(bytes.data()), bytes.size()),
+                                     std::string(reinterpret_cast<const char*>(target.data()), target.size()), true))
+                throw ServiceError{failure};
+        } else {
+            throw ServiceError{failure};
+        }
+    }
+    if (replace_other_case) {
+        std::error_code case_err;
+        std::filesystem::rename(existing_to, norm_to, case_err);
+        if (case_err) throw ServiceError{host_error(case_err)};
+    }
+    invalidate_case_cache(norm_from.parent_path());
+    invalidate_case_cache(norm_to.parent_path());
 }
 
 inline bool is_random_device(const std::filesystem::path& path) {
@@ -1539,6 +1606,8 @@ public:
     struct AlternateStack { std::uint64_t base{}, size{}; bool disabled{true}, active{}; };
     std::map<std::uint64_t, AlternateStack> alternate_stacks;
     std::function<bool(std::uint32_t)> deliver_pending_signals;
+    std::function<void(std::uint64_t)> deliver_self_signal;
+    std::function<void(std::uint32_t, std::uint64_t)> signal_foreground_group;
     // Discards a pending `signal` everywhere (its disposition became SIG_IGN). Caller holds `mutex`.
     void discard_pending_signal(std::uint64_t signal) {
         const auto bit = ~(1U << (signal - 1));
@@ -1555,6 +1624,8 @@ public:
     bool real_timer_thread{};
     std::uint64_t real_timer_owner{};   // the thread that armed it: its mask decides whether SIGALRM is pending
     std::map<std::uint64_t, std::array<std::uint64_t, 2>> resource_limits;
+    std::mutex vnode_watchers_mutex;
+    std::vector<std::weak_ptr<VnodeState>> vnode_watchers;
     std::uint64_t creation_mask{022};
 
     // ---- process model (process/process_model.cpp) ------------------------------------
@@ -1651,12 +1722,14 @@ public:
                 state.x[1] = 0;
             }));
     }
-    std::filesystem::path path(const transmute::GuestMemory& memory, std::uint64_t address) {
-        return translate_path(text(memory, address));
+    std::filesystem::path path(const transmute::GuestMemory& memory, std::uint64_t address,
+                               CaseResolveMode mode = CaseResolveMode::full) {
+        return translate_path(text(memory, address), mode);
     }
     // A path the call changes (`write`): the fonts view refuses it (EROFS).
-    std::filesystem::path filesystem_path(const transmute::GuestMemory& memory, std::uint64_t address, bool write = true) {
-        const auto result = path(memory, address);
+    std::filesystem::path filesystem_path(const transmute::GuestMemory& memory, std::uint64_t address, bool write = true,
+                                          CaseResolveMode mode = CaseResolveMode::full) {
+        const auto result = path(memory, address, mode);
         if (is_random_device(result)) throw ServiceError{eperm};
         if (write) refuse_read_only(result);
         return result;
@@ -1693,7 +1766,7 @@ public:
         if (text(record.path) == text(utf8_path(guest_root_mapping().host_generic + "/.alchemy/Volumes"))) return std::string("/Volumes");
         return std::nullopt;
     }
-    std::filesystem::path translate_path(std::string_view value) {
+    std::filesystem::path translate_path(std::string_view value, CaseResolveMode mode = CaseResolveMode::full) {
         if (value.empty()) throw ServiceError{enoent};
         auto result = std::filesystem::path(std::u8string(
             reinterpret_cast<const char8_t*>(value.data()), value.size())).lexically_normal();
@@ -1746,7 +1819,7 @@ public:
                 if (!fonts) throw ServiceError{enoent};
                 result = *fonts;
                 if (normalized.size() > 22) result /= utf8_path(normalized.substr(22));
-            } else if (auto in_root = guest_root_host_path(normalized)) {
+            } else if (auto in_root = guest_root_host_path(normalized, mode)) {
                 result = std::move(*in_root);
             }
         }
@@ -1758,7 +1831,7 @@ public:
                 result = context.working_directory / result;
             }
         }
-        return result.lexically_normal();
+        return resolve_alchemy_root_case(result.lexically_normal(), mode);
     }
     // Zero-filled (engine heap blocks and fresh guest mappings both are).
     std::uint64_t allocate(std::uint64_t size, std::uint64_t alignment = 16) {
@@ -2114,31 +2187,43 @@ public:
         if (record->closed) throw ServiceError{ebadf};
         record->cloexec = value;
     }
+    int nofile_limit_locked() const {
+        if (const auto found = resource_limits.find(8); found != resource_limits.end())
+            return static_cast<int>(std::min<std::uint64_t>(found->second[0], 4096ULL));
+        return 4096;
+    }
+    int nofile_limit() {
+        std::lock_guard lock(mutex);
+        return nofile_limit_locked();
+    }
     int add_file(std::shared_ptr<File> value) {
         if (overlay) {
+            const int limit = nofile_limit();
             // POSIX: the lowest free descriptor (a closed standard stream included).
-            int descriptor = 0; while (descriptor < 4096 && overlay->slots.contains(descriptor)) ++descriptor;
-            if (descriptor == 4096) throw ServiceError{emfile};
+            int descriptor = 0; while (descriptor < limit && overlay->slots.contains(descriptor)) ++descriptor;
+            if (descriptor >= limit) throw ServiceError{emfile};
             const bool cloexec = value->cloexec;
             overlay->slots[descriptor] = OverlaySlot{std::move(value), cloexec};
             return descriptor;
         }
         std::lock_guard lock(mutex);
-        int descriptor = 3; while (descriptor < 4096 && files.contains(descriptor)) ++descriptor;
-        if (descriptor == 4096) throw ServiceError{emfile};
+        const int limit = nofile_limit_locked();
+        int descriptor = 3; while (descriptor < limit && files.contains(descriptor)) ++descriptor;
+        if (descriptor >= limit) throw ServiceError{emfile};
         files.emplace(descriptor, std::move(value)); return descriptor;
     }
     int duplicate(int descriptor, int minimum, std::optional<int> destination = {}, bool cloexec = false) {
-        if (minimum < 0 || minimum >= 4096 || (destination && (*destination < 0 || *destination >= 4096)))
-            throw ServiceError{einval};
+        const int limit = nofile_limit();
+        if (minimum < 0 || minimum >= limit || (destination && (*destination < 0 || *destination >= limit)))
+            throw ServiceError{destination ? ebadf : einval};
         if (overlay) {
             const auto found = overlay->slots.find(descriptor);
             if (found == overlay->slots.end()) throw ServiceError{ebadf};
             if (destination == descriptor) return descriptor;
             int result = destination.value_or(minimum);
             if (!destination) {
-                while (result < 4096 && overlay->slots.contains(result)) ++result;
-                if (result == 4096) throw ServiceError{emfile};
+                while (result < limit && overlay->slots.contains(result)) ++result;
+                if (result >= limit) throw ServiceError{emfile};
             }
             overlay->slots[result] = OverlaySlot{found->second.file, cloexec};
             return result;
@@ -2178,9 +2263,10 @@ public:
         int result = destination.value_or(std::max(3, minimum));
         {
             std::lock_guard lock(mutex);
+            const int cur_limit = nofile_limit_locked();
             if (!destination) {
-                while (result < 4096 && files.contains(result)) ++result;
-                if (result == 4096) {
+                while (result < cur_limit && files.contains(result)) ++result;
+                if (result >= cur_limit) {
                     throw ServiceError{emfile};
                 }
             }
@@ -2198,20 +2284,23 @@ public:
         }
         return result;
     }
-    std::filesystem::path path_at(transmute::GuestMemory& memory, std::uint64_t descriptor, std::uint64_t address) {
+    std::filesystem::path path_at(transmute::GuestMemory& memory, std::uint64_t descriptor, std::uint64_t address,
+                                  CaseResolveMode mode = CaseResolveMode::full) {
         const auto value = text(memory, address);
         const auto candidate = std::filesystem::path(std::u8string(reinterpret_cast<const char8_t*>(value.data()), value.size()));
         if (candidate.is_absolute() || candidate.has_root_directory() || candidate.has_root_name() || static_cast<std::int32_t>(descriptor) == -2)
-            return path(memory, address);
+            return path(memory, address, mode);
         const auto record = file(static_cast<int>(descriptor));
         std::lock_guard lock(record->mutex);
         if (record->closed) throw ServiceError{ebadf};
         if (!record->directory) throw ServiceError{enotdir};
-        if (const auto guest = virtual_directory(*record)) return translate_path((*guest == "/" ? std::string("/") : *guest + "/") + value);
-        return (record->path / candidate).lexically_normal();
+        if (const auto guest = virtual_directory(*record))
+            return translate_path((*guest == "/" ? std::string("/") : *guest + "/") + value, mode);
+        return resolve_alchemy_root_case((record->path / candidate).lexically_normal(), mode);
     }
-    std::filesystem::path filesystem_path_at(transmute::GuestMemory& memory, std::uint64_t descriptor, std::uint64_t address) {
-        const auto result = path_at(memory, descriptor, address);
+    std::filesystem::path filesystem_path_at(transmute::GuestMemory& memory, std::uint64_t descriptor, std::uint64_t address,
+                                             CaseResolveMode mode = CaseResolveMode::full) {
+        const auto result = path_at(memory, descriptor, address, mode);
         if (is_random_device(result)) throw ServiceError{eperm};
         refuse_read_only(result);
         return result;
@@ -2471,6 +2560,7 @@ public:
         const auto opened = host::files::open(path_text(name), access_of(flags), create,
             (flags & 0x200) && !(mode & 0200) ? host::files::open_create_read_only : 0);
         if (!opened) throw ServiceError{file_failure(opened.error())};
+        if (flags & 0x200) invalidate_case_cache(name.parent_path());
         std::shared_ptr<File> record;
         try { record = std::make_shared<File>(); }
         catch (...) { host::close(*opened); throw; }
@@ -2562,7 +2652,8 @@ public:
     std::uint64_t read(transmute::GuestMemory& memory, int descriptor, std::uint64_t address, std::uint64_t size) {
         if (size > INT64_MAX) throw ServiceError{einval};
         auto record = descriptor_file(descriptor);
-        if (record && record->socket) return network_io(memory, record, address, size, 0, false);
+        if (record && record->socket)
+            return record->socket->terminal ? terminal_read(memory, record, address, size) : network_io(memory, record, address, size, 0, false);
         if (record) { if (record->directory) throw ServiceError{eisdir}; if (!record->readable) throw ServiceError{ebadf}; }
         else if (descriptor != 0) throw ServiceError{ebadf};
         if (record && record->pipe) return pipe_read(memory, record, address, size);
@@ -2975,6 +3066,9 @@ public:
     std::shared_ptr<Terminal> terminal_for(std::uint32_t number);
     void attach_terminal(const std::shared_ptr<NetworkSocket>& socket, std::uint32_t number, bool master);
     std::uint64_t terminal_write(transmute::GuestMemory& memory, const std::shared_ptr<File>& record, std::uint64_t address, std::uint64_t size);
+    std::uint64_t terminal_read(transmute::GuestMemory& memory, const std::shared_ptr<File>& record, std::uint64_t address, std::uint64_t size);
+    void deliver_terminal_signal(TerminalShared& shared, std::uint64_t signal);
+    void check_terminal_signals(TerminalShared& shared);
     std::uint64_t terminal_stat(transmute::GuestMemory& memory, std::uint64_t result, const NetworkSocket& socket);
     std::optional<std::uint64_t> terminal_ioctl(transmute::GuestMemory& memory, const std::shared_ptr<File>& record, std::uint64_t request, std::uint64_t argument);
     std::shared_ptr<NetworkSocket> terminal_socket(int descriptor);   // the descriptor's terminal end, or null
@@ -2994,6 +3088,16 @@ public:
     std::uint64_t network_read_hint(const std::shared_ptr<File>& record);
     std::shared_ptr<VnodeState> vnode_watch(const std::shared_ptr<File>& record);
     std::uint32_t vnode_poll(VnodeState& state);
+    void notify_vnode_path(const std::filesystem::path& target, std::uint32_t note, const std::filesystem::path& renamed_to = {});
+    void rename_and_notify(const std::filesystem::path& from, const std::filesystem::path& to, bool replace = true) {
+        const auto existing_to = resolve_alchemy_root_case(to.lexically_normal(), CaseResolveMode::full).lexically_normal();
+        std::error_code ec;
+        const bool replaced_other = replace && existing_to != from.lexically_normal() &&
+            std::filesystem::exists(std::filesystem::symlink_status(existing_to, ec));
+        rename_path(from, to, replace);
+        if (replaced_other) notify_vnode_path(existing_to, 0x1); // NOTE_DELETE on overwritten target
+        notify_vnode_path(from, 0x20, to);                       // NOTE_RENAME on moved entry
+    }
     std::uint64_t network_poll(transmute::CpuState& state, transmute::GuestMemory& memory, bool select_mode);
     std::uint64_t syscall(std::uint64_t number, transmute::CpuState& state, transmute::GuestMemory& memory);
 };

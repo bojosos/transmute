@@ -61,28 +61,37 @@ void DarwinServices::Impl::install_process_identity() {
         if (s.x[2]) { const auto count = std::min<std::uint64_t>(value.size(), s.x[2] - 1); validate(m, s.x[1], count + 1, true); put_text(m, s.x[1], value.substr(0, static_cast<std::size_t>(count))); }
         return static_cast<std::uint64_t>(value.size() + 1);
     }, 0);
-    install("_getrlimit", [this](auto& s, auto& m) {
+    const auto default_rlimit = [this](std::uint64_t resource) -> std::array<std::uint64_t, 2> {
+        if (resource == 3) {
+            const auto bounds = context.calling_engine().stack_bounds();
+            return {bounds.second - bounds.first, bounds.second - bounds.first};
+        }
+        if (resource == 4) return {0, 0};
+        if (resource == 7) return {1, 1};
+        if (resource == 8) return {4096, INT64_MAX};
+        return {INT64_MAX, INT64_MAX};
+    };
+    install("_getrlimit", [this, default_rlimit](auto& s, auto& m) {
         if (s.x[0] > 8) throw ServiceError{einval}; validate(m, s.x[1], 16, true);
-        const auto resource = s.x[0]; std::array<std::uint64_t, 2> value{INT64_MAX, INT64_MAX};
-        if (resource == 3) { const auto bounds = context.calling_engine().stack_bounds(); value = {bounds.second - bounds.first, bounds.second - bounds.first}; }
-        else if (resource == 4) value = {0, 0};
-        else if (resource == 7) value = {1, 1};
-        else if (resource == 8) value = {4096, 4096};
+        const auto resource = s.x[0];
+        auto value = default_rlimit(resource);
         { std::lock_guard lock(mutex); const auto found = resource_limits.find(resource); if (found != resource_limits.end()) value = found->second; }
         m.write64(s.x[1], value[0]); m.write64(s.x[1] + 8, value[1]); return std::uint64_t{0};
     });
-    install("_setrlimit", [this](auto& s, auto& m) {
+    install("_setrlimit", [this, default_rlimit](auto& s, auto& m) {
         if (s.x[0] > 8) throw ServiceError{einval}; validate(m, s.x[1], 16, false);
+        const auto resource = s.x[0];
         const auto soft = m.read64(s.x[1]), hard = m.read64(s.x[1] + 8);
         if (soft > hard) throw ServiceError{einval};
-        // Guest resource enforcement cannot be mapped safely to host-global
-        // limits. Accept an unchanged query result, reject actual changes.
-        const auto temporary = context.allocate_guest(16);
-        const std::array<std::uint64_t, 2> query_args{s.x[0], temporary};
-        try { static_cast<void>(EngineAdapter(context.calling_engine()).call(context.resolve(system_library, "_getrlimit")->address, query_args));
-            const auto unchanged = m.read64(temporary) == soft && m.read64(temporary + 8) == hard;
-            context.release_guest(temporary); if (!unchanged) throw ServiceError{enosys};
-        } catch (...) { if (m.query_region(temporary)) context.release_guest(temporary); throw; }
+        const auto baseline = default_rlimit(resource);
+        std::lock_guard lock(mutex);
+        auto current = baseline;
+        if (const auto found = resource_limits.find(resource); found != resource_limits.end()) current = found->second;
+        if (soft == current[0] && hard == current[1]) return std::uint64_t{0};
+        // Engine stack bounds cannot grow dynamically past the mapped stack.
+        if (resource == 3 && (soft > baseline[1] || hard > baseline[1])) throw ServiceError{enosys};
+        if (hard > current[1] && !superuser) throw ServiceError{eperm};
+        resource_limits[resource] = {soft, hard};
         return std::uint64_t{0};
     });
     // getrusage(RUSAGE_SELF 0 / RUSAGE_CHILDREN -1): ru_utime and ru_stime (struct timeval) from this process's

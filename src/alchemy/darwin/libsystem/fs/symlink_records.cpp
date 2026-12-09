@@ -1,6 +1,7 @@
 #include "alchemy/darwin/libsystem/fs/symlink_records.hpp"
 
 #include "alchemy/alchemy_root.hpp"
+#include "alchemy/path.hpp"
 
 #include <fstream>
 #include <map>
@@ -28,6 +29,14 @@ std::string key_of(const std::string& text) {
     auto key = text;
 #ifdef _WIN32
     for (auto& character : key) if (character >= 'A' && character <= 'Z') character = static_cast<char>(character - 'A' + 'a');
+#else
+    const auto& root = guest_root_mapping().host_generic;
+    if (!root.empty() && key.size() > root.size() + 1 && key[root.size()] == '/' &&
+        path_detail::same_host_prefix(key, root)) {
+        for (std::size_t i = root.size() + 1; i < key.size(); ++i) {
+            if (key[i] >= 'A' && key[i] <= 'Z') key[i] = static_cast<char>(key[i] - 'A' + 'a');
+        }
+    }
 #endif
     return key;
 }

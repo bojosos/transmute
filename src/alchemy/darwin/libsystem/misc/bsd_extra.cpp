@@ -644,14 +644,7 @@ void install_libsystem_bsd_extra(Provider& p) {
         s.v[0][0] = result.v[0][0]; s.v[0][1] = result.v[0][1];
         return result.x0;
     });
-    // const char* querylocale(int mask, locale_t): "C", the only locale (the mask names categories, LC_ALL_MASK 0x3f).
-    const auto locale_name = process.allocate_guest(2);
-    put_string(static_cast<GuestMemory&>(process.main_engine()), locale_name, "C");
-    p.libsystem("_querylocale", [locale_name](CpuState& s, GuestMemory&) -> std::uint64_t {
-        const auto mask = static_cast<std::uint32_t>(s.x[0]);
-        if (!mask || (mask & ~0x3fU)) throw Errno{einval};
-        return locale_name;
-    }, 0);
+    // _querylocale is installed by install_darwin_locale (misc/locale.cpp).
 
     // ---- setmode(3)/getmode(3) ----
     // void* setmode(const char* mode): an octal mode or chmod(1) symbolic clauses ([ugoa]*[+-=][rwxXstugo]*...),
@@ -1100,6 +1093,313 @@ void install_libsystem_bsd_extra(Provider& p) {
         if (outcome) return fail(outcome);
         return result;
     }, 0);
+    // ---- BSD <vis.h> encoding/decoding family ----
+    {
+        constexpr std::uint32_t kEnospc = 28;
+        constexpr int kVisOctal = 0x0001, kVisCstyle = 0x0002, kVisSp = 0x0004, kVisTab = 0x0008,
+                      kVisNl = 0x0010, kVisSafe = 0x0020, kVisNoslash = 0x0040, kVisHttp1808 = 0x0080,
+                      kVisMimeStyle = 0x0100, kVisGlob = 0x1000, kVisDq = 0x8000, kVisAll = 0x10000;
+        const auto vis_encode_one = [](unsigned char c, int flag, unsigned char nextc, std::string_view extra) -> std::string {
+            auto hex_digit = [](unsigned v) -> char { return static_cast<char>(v < 10 ? ('0' + v) : ('a' + v - 10)); };
+            auto hex_upper = [](unsigned v) -> char { return static_cast<char>(v < 10 ? ('0' + v) : ('A' + v - 10)); };
+            const bool is_extra = extra.find(static_cast<char>(c)) != std::string_view::npos;
+            if (flag & kVisHttp1808) {
+                const bool ok = (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') ||
+                                std::string_view("$-_.+!*'(),").find(static_cast<char>(c)) != std::string_view::npos;
+                if (!ok || is_extra || (flag & kVisAll)) {
+                    return std::string{'%', hex_digit(c >> 4), hex_digit(c & 0x0f)};
+                }
+                return std::string(1, static_cast<char>(c));
+            }
+            if (flag & kVisMimeStyle) {
+                const bool ok = (c >= 33 && c <= 126 && c != '=') || ((c == ' ' || c == '\t') && nextc != '\n' && nextc != '\r');
+                if (!ok || is_extra || (flag & kVisAll)) {
+                    return std::string{'=', hex_upper(c >> 4), hex_upper(c & 0x0f)};
+                }
+                return std::string(1, static_cast<char>(c));
+            }
+            const bool is_graph = (c >= 33 && c <= 126);
+            const bool need_glob = (flag & kVisGlob) && (c == '*' || c == '?' || c == '[' || c == '#');
+            const bool need_dq = (flag & kVisDq) && (c == '"');
+            const bool is_safe_pass = (flag & kVisSafe) && (c == '\b' || c == '\a' || c == '\r');
+            const bool is_white_pass = (c == ' ' && !(flag & kVisSp)) ||
+                                       (c == '\t' && !(flag & kVisTab)) ||
+                                       (c == '\n' && !(flag & kVisNl));
+            if (!(flag & kVisAll) && !is_extra && !need_glob && !need_dq &&
+                ((is_graph && c != '\\') || is_white_pass || is_safe_pass)) {
+                return std::string(1, static_cast<char>(c));
+            }
+            if (c == '\\' && !(flag & kVisAll) && !is_extra) {
+                return (flag & kVisNoslash) ? std::string("\\") : std::string("\\\\");
+            }
+            if (flag & kVisCstyle) {
+                switch (c) {
+                case '\n': return "\\n";
+                case '\r': return "\\r";
+                case '\b': return "\\b";
+                case '\a': return "\\a";
+                case '\v': return "\\v";
+                case '\t': return "\\t";
+                case '\f': return "\\f";
+                case ' ': return "\\s";
+                case '\0':
+                    if (nextc < '0' || nextc > '7') return "\\0";
+                    return "\\000";
+                default: break;
+                }
+            }
+            if ((flag & kVisOctal) || is_extra || is_graph || c == ' ' || c == '\t' || c == '\n') {
+                return std::string{'\\', static_cast<char>('0' + ((c >> 6) & 7)),
+                                   static_cast<char>('0' + ((c >> 3) & 7)),
+                                   static_cast<char>('0' + (c & 7))};
+            }
+            std::string out;
+            unsigned char ch = c;
+            if (ch & 0x80) {
+                out += "\\M";
+                ch &= 0x7f;
+                if (ch < 32 || ch == 127) {
+                    out += '^';
+                    out += static_cast<char>(ch == 127 ? '?' : (ch + '@'));
+                } else {
+                    out += '-';
+                    out += static_cast<char>(ch);
+                }
+                return out;
+            }
+            out += "\\^";
+            out += static_cast<char>(ch == 127 ? '?' : (ch + '@'));
+            return out;
+        };
+
+        // char* vis(char* dst, int c, int flag, int nextc)
+        p.libsystem("_vis", [vis_encode_one](CpuState& s, GuestMemory& m) -> std::uint64_t {
+            if (!s.x[0]) throw Errno{einval};
+            const auto encoded = vis_encode_one(static_cast<unsigned char>(s.x[1]),
+                static_cast<int>(s.x[2]), static_cast<unsigned char>(s.x[3]), {});
+            m.write_bytes(s.x[0], std::span(reinterpret_cast<const std::uint8_t*>(encoded.data()), encoded.size()));
+            m.write8(s.x[0] + encoded.size(), 0);
+            return s.x[0] + encoded.size();
+        }, 0);
+
+        // char* nvis(char* dst, size_t dlen, int c, int flag, int nextc)
+        p.libsystem("_nvis", [vis_encode_one](CpuState& s, GuestMemory& m) -> std::uint64_t {
+            if (!s.x[0]) throw Errno{einval};
+            const auto encoded = vis_encode_one(static_cast<unsigned char>(s.x[2]),
+                static_cast<int>(s.x[3]), static_cast<unsigned char>(s.x[4]), {});
+            if (encoded.size() + 1 > s.x[1]) throw Errno{kEnospc};
+            m.write_bytes(s.x[0], std::span(reinterpret_cast<const std::uint8_t*>(encoded.data()), encoded.size()));
+            m.write8(s.x[0] + encoded.size(), 0);
+            return s.x[0] + encoded.size();
+        }, 0);
+
+        const auto run_strvis = [vis_encode_one](GuestMemory& m, std::uint64_t dst, std::size_t dlen,
+            bool bounded_dst, const std::string& src, int flag, std::string_view extra) -> std::uint64_t {
+            if (!dst) throw Errno{einval};
+            std::string out;
+            out.reserve(src.size() * 2);
+            for (std::size_t i = 0; i < src.size(); ++i) {
+                const unsigned char c = static_cast<unsigned char>(src[i]);
+                const unsigned char nextc = (i + 1 < src.size()) ? static_cast<unsigned char>(src[i + 1]) : 0;
+                out += vis_encode_one(c, flag, nextc, extra);
+            }
+            if (bounded_dst) {
+                if (dlen == 0 || out.size() + 1 > dlen) {
+                    if (dlen > 0) m.write8(dst, 0);
+                    throw Errno{kEnospc};
+                }
+            }
+            if (!out.empty()) m.write_bytes(dst, std::span(reinterpret_cast<const std::uint8_t*>(out.data()), out.size()));
+            m.write8(dst + out.size(), 0);
+            return static_cast<std::uint64_t>(out.size());
+        };
+
+        p.libsystem("_strvis", [run_strvis](CpuState& s, GuestMemory& m) -> std::uint64_t {
+            const auto src = bounded_string(m, s.x[1], 1024 * 1024);
+            return run_strvis(m, s.x[0], 0, false, src, static_cast<int>(s.x[2]), {});
+        });
+        p.libsystem("_strnvis", [run_strvis](CpuState& s, GuestMemory& m) -> std::uint64_t {
+            const auto src = bounded_string(m, s.x[2], 1024 * 1024);
+            return run_strvis(m, s.x[0], static_cast<std::size_t>(s.x[1]), true, src, static_cast<int>(s.x[3]), {});
+        });
+        p.libsystem("_strvisx", [run_strvis](CpuState& s, GuestMemory& m) -> std::uint64_t {
+            const auto len = static_cast<std::size_t>(s.x[2]);
+            std::string src(len, '\0');
+            if (len) m.read_bytes(s.x[1], std::span(reinterpret_cast<std::uint8_t*>(src.data()), len));
+            return run_strvis(m, s.x[0], 0, false, src, static_cast<int>(s.x[3]), {});
+        });
+        p.libsystem("_strsvis", [run_strvis](CpuState& s, GuestMemory& m) -> std::uint64_t {
+            const auto src = bounded_string(m, s.x[1], 1024 * 1024);
+            const auto extra = s.x[3] ? bounded_string(m, s.x[3], 4096) : std::string{};
+            return run_strvis(m, s.x[0], 0, false, src, static_cast<int>(s.x[2]), extra);
+        });
+        p.libsystem("_strsnvis", [run_strvis](CpuState& s, GuestMemory& m) -> std::uint64_t {
+            const auto src = bounded_string(m, s.x[2], 1024 * 1024);
+            const auto extra = s.x[4] ? bounded_string(m, s.x[4], 4096) : std::string{};
+            return run_strvis(m, s.x[0], static_cast<std::size_t>(s.x[1]), true, src, static_cast<int>(s.x[3]), extra);
+        });
+        p.libsystem("_strsvisx", [run_strvis](CpuState& s, GuestMemory& m) -> std::uint64_t {
+            const auto len = static_cast<std::size_t>(s.x[2]);
+            std::string src(len, '\0');
+            if (len) m.read_bytes(s.x[1], std::span(reinterpret_cast<std::uint8_t*>(src.data()), len));
+            const auto extra = s.x[4] ? bounded_string(m, s.x[4], 4096) : std::string{};
+            return run_strvis(m, s.x[0], 0, false, src, static_cast<int>(s.x[3]), extra);
+        });
+
+        // Stateful BSD unvis(char* cp, int c, int* astate, int flag)
+        const auto unvis_step = [](unsigned char& out, int c, int& astate, int flag) -> int {
+            constexpr int kUnvisValid = 1, kUnvisValidPush = 2, kUnvisNoChar = 3, kUnvisSynBad = -1, kUnvisError = -2;
+            constexpr int kUnvisEnd = 1, kVisNoEscape = 0x0400;
+            constexpr int kSGround = 0, kSStart = 1, kSMeta = 2, kSMeta1 = 3, kSCtrl = 4, kSOctal2 = 5, kSOctal3 = 6,
+                          kSHex1 = 7, kSHex2 = 8, kSMime1 = 9, kSMime2 = 10, kSEatCr = 11;
+            const auto hex_val = [](int ch) -> int {
+                if (ch >= '0' && ch <= '9') return ch - '0';
+                if (ch >= 'a' && ch <= 'f') return ch - 'a' + 10;
+                if (ch >= 'A' && ch <= 'F') return ch - 'A' + 10;
+                return -1;
+            };
+            const int state = astate & 0xff;
+            if (flag & kUnvisEnd) {
+                if (state == kSOctal2 || state == kSOctal3) { astate = kSGround; return kUnvisValid; }
+                return state == kSGround ? kUnvisNoChar : kUnvisSynBad;
+            }
+            const unsigned char uc = static_cast<unsigned char>(c);
+            switch (state) {
+            case kSGround:
+                out = 0;
+                if (uc == '\\' && !(flag & kVisNoEscape)) { astate = kSStart; return 0; }
+                if ((flag & kVisHttp1808) && uc == '%') { astate = kSHex1; return 0; }
+                if ((flag & kVisMimeStyle) && uc == '=') { astate = kSMime1; return 0; }
+                out = uc;
+                return kUnvisValid;
+            case kSStart:
+                switch (uc) {
+                case '\\': out = '\\'; astate = kSGround; return kUnvisValid;
+                case '0': case '1': case '2': case '3': case '4': case '5': case '6': case '7':
+                    out = static_cast<unsigned char>(uc - '0'); astate = kSOctal2; return 0;
+                case 'M': out = 0x80; astate = kSMeta; return 0;
+                case '^': out = 0; astate = kSCtrl; return 0;
+                case 'n': out = '\n'; astate = kSGround; return kUnvisValid;
+                case 'r': out = '\r'; astate = kSGround; return kUnvisValid;
+                case 'b': out = '\b'; astate = kSGround; return kUnvisValid;
+                case 'a': out = '\a'; astate = kSGround; return kUnvisValid;
+                case 'v': out = '\v'; astate = kSGround; return kUnvisValid;
+                case 't': out = '\t'; astate = kSGround; return kUnvisValid;
+                case 'f': out = '\f'; astate = kSGround; return kUnvisValid;
+                case 's': out = ' '; astate = kSGround; return kUnvisValid;
+                case 'E': out = 0x1b; astate = kSGround; return kUnvisValid;
+                case '\n': case '$': astate = kSGround; return kUnvisNoChar;
+                default: astate = kSGround; return kUnvisSynBad;
+                }
+            case kSMeta:
+                if (uc == '-') { astate = kSMeta1; return 0; }
+                if (uc == '^') { astate = kSCtrl; return 0; }
+                astate = kSGround; return kUnvisSynBad;
+            case kSMeta1:
+                out = static_cast<unsigned char>(out | uc);
+                astate = kSGround;
+                return kUnvisValid;
+            case kSCtrl:
+                if (uc == '?') out = static_cast<unsigned char>(out | 0x7f);
+                else out = static_cast<unsigned char>(out | (uc & 0x1f));
+                astate = kSGround;
+                return kUnvisValid;
+            case kSOctal2:
+                if (uc >= '0' && uc <= '7') {
+                    out = static_cast<unsigned char>((out << 3) | (uc - '0'));
+                    astate = kSOctal3;
+                    return 0;
+                }
+                astate = kSGround;
+                return kUnvisValidPush;
+            case kSOctal3:
+                astate = kSGround;
+                if (uc >= '0' && uc <= '7') {
+                    out = static_cast<unsigned char>((out << 3) | (uc - '0'));
+                    return kUnvisValid;
+                }
+                return kUnvisValidPush;
+            case kSHex1:
+                if (const int v = hex_val(uc); v >= 0) { out = static_cast<unsigned char>(v << 4); astate = kSHex2; return 0; }
+                astate = kSGround; return kUnvisSynBad;
+            case kSHex2:
+                astate = kSGround;
+                if (const int v = hex_val(uc); v >= 0) { out = static_cast<unsigned char>(out | v); return kUnvisValid; }
+                return kUnvisSynBad;
+            case kSMime1:
+                if (uc == '\n') { astate = kSGround; return kUnvisNoChar; }
+                if (uc == '\r') { astate = kSEatCr; return 0; }
+                if (const int v = hex_val(uc); v >= 0) { out = static_cast<unsigned char>(v << 4); astate = kSMime2; return 0; }
+                astate = kSGround; return kUnvisSynBad;
+            case kSMime2:
+                astate = kSGround;
+                if (const int v = hex_val(uc); v >= 0) { out = static_cast<unsigned char>(out | v); return kUnvisValid; }
+                return kUnvisSynBad;
+            case kSEatCr:
+                astate = kSGround;
+                if (uc == '\n') return kUnvisNoChar;
+                out = uc;
+                return kUnvisValid;
+            default:
+                astate = kSGround;
+                return kUnvisError;
+            }
+        };
+
+        p.libsystem("_unvis", [unvis_step](CpuState& s, GuestMemory& m) -> std::uint64_t {
+            if (!s.x[0] || !s.x[2]) throw Errno{einval};
+            unsigned char out = m.read8(s.x[0]);
+            int state = static_cast<int>(m.read32(s.x[2]));
+            const int rc = unvis_step(out, static_cast<int>(s.x[1]), state, static_cast<int>(s.x[3]));
+            m.write8(s.x[0], out);
+            m.write32(s.x[2], static_cast<std::uint32_t>(state));
+            return static_cast<std::uint64_t>(static_cast<std::int64_t>(rc));
+        });
+
+        const auto run_strunvis = [unvis_step](GuestMemory& m, std::uint64_t dst, std::size_t dlen,
+            bool bounded_dst, std::uint64_t src_addr, int flag) -> std::uint64_t {
+            if (!dst || !src_addr) throw Errno{einval};
+            const auto src = bounded_string(m, src_addr, 1024 * 1024);
+            std::string out;
+            out.reserve(src.size());
+            int state = 0;
+            unsigned char ch = 0;
+            std::size_t i = 0;
+            while (i < src.size()) {
+                const int rc = unvis_step(ch, static_cast<unsigned char>(src[i]), state, flag);
+                if (rc == 1) { out.push_back(static_cast<char>(ch)); ++i; }
+                else if (rc == 2) { out.push_back(static_cast<char>(ch)); } // push back src[i]
+                else if (rc == 0 || rc == 3) { ++i; }
+                else { throw Errno{einval}; }
+            }
+            const int fin = unvis_step(ch, 0, state, flag | 1);
+            if (fin == 1) out.push_back(static_cast<char>(ch));
+            else if (fin != 3 && fin != 0) throw Errno{einval};
+            if (bounded_dst) {
+                if (dlen == 0 || out.size() + 1 > dlen) {
+                    if (dlen > 0) m.write8(dst, 0);
+                    throw Errno{kEnospc};
+                }
+            }
+            if (!out.empty()) m.write_bytes(dst, std::span(reinterpret_cast<const std::uint8_t*>(out.data()), out.size()));
+            m.write8(dst + out.size(), 0);
+            return static_cast<std::uint64_t>(out.size());
+        };
+
+        p.libsystem("_strunvis", [run_strunvis](CpuState& s, GuestMemory& m) -> std::uint64_t {
+            return run_strunvis(m, s.x[0], 0, false, s.x[1], 0);
+        });
+        p.libsystem("_strunvisx", [run_strunvis](CpuState& s, GuestMemory& m) -> std::uint64_t {
+            return run_strunvis(m, s.x[0], 0, false, s.x[1], static_cast<int>(s.x[2]));
+        });
+        p.libsystem("_strnunvis", [run_strunvis](CpuState& s, GuestMemory& m) -> std::uint64_t {
+            return run_strunvis(m, s.x[0], static_cast<std::size_t>(s.x[1]), true, s.x[2], 0);
+        });
+        p.libsystem("_strnunvisx", [run_strunvis](CpuState& s, GuestMemory& m) -> std::uint64_t {
+            return run_strunvis(m, s.x[0], static_cast<std::size_t>(s.x[1]), true, s.x[2], static_cast<int>(s.x[3]));
+        });
+    }
+
     // _RuneLocale* _CurrentRuneLocale: the C locale's table.
     if (const auto rune = process.resolve(libsystem_library, "__DefaultRuneLocale")) {
         std::array<std::uint8_t, 8> pointer{};

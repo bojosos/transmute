@@ -532,24 +532,48 @@ void DarwinServices::Impl::install_all() {
     install("_chdir", [this](auto& s, auto& m) { const auto value = path(m, s.x[0]); if (is_random_device(value)) throw ServiceError{enotdir}; std::error_code error; if (!std::filesystem::is_directory(value, error)) throw ServiceError{error ? host_error(error) : enotdir};
         if (overlay) { overlay->cwd = std::filesystem::absolute(value); return std::uint64_t{0}; }
         std::lock_guard lock(mutex); context.working_directory = std::filesystem::absolute(value); return std::uint64_t{0}; });
-    install("_mkdir", [this](auto& s, auto& m) { std::error_code error; const auto result = std::filesystem::create_directory(filesystem_path(m, s.x[0]), error); if (error) throw ServiceError{host_error(error)}; if (!result) throw ServiceError{eexist}; return std::uint64_t{0}; });
+    install("_mkdir", [this](auto& s, auto& m) {
+        const auto value = filesystem_path(m, s.x[0]);
+        std::error_code error;
+        const auto result = std::filesystem::create_directory(value, error);
+        if (error) throw ServiceError{host_error(error)};
+        if (!result) throw ServiceError{eexist};
+        invalidate_case_cache(value.parent_path());
+        return std::uint64_t{0};
+    });
     install("_unlink", [this](auto& s, auto& m) {
         const auto value = filesystem_path(m, s.x[0]); std::error_code error;
-        if (libsystem::remove_symlink_record(value)) return std::uint64_t{0};
+        if (libsystem::remove_symlink_record(value)) { invalidate_case_cache(value.parent_path()); return std::uint64_t{0}; }
         remove_unix_socket_file(value);
         // A link is removed itself, never what it points to: a recorded one (junction or hard link), or any host
         // symlink or junction (lstat reports those as links), recorded or not (another process may have made it).
         if (const bool recorded = installed_link(value).has_value(); recorded || is_host_link(value)) {
             if (!std::filesystem::remove(value, error)) throw ServiceError{error ? host_error(error) : enoent};
             if (recorded) forget_installed_link(value);
+            invalidate_case_cache(value.parent_path());
             return std::uint64_t{0};
         }
         if (std::filesystem::is_directory(value, error)) throw ServiceError{eisdir};
         if (!std::filesystem::remove(value, error)) throw ServiceError{error ? host_error(error) : enoent};
+        invalidate_case_cache(value.parent_path());
+        notify_vnode_path(value, 0x1);
         return std::uint64_t{0};
     });
-    install("_rmdir", [this](auto& s, auto& m) { const auto value = path(m, s.x[0]); if (is_random_device(value)) throw ServiceError{enotdir}; refuse_read_only(value); std::error_code error; if (!std::filesystem::is_directory(value, error)) throw ServiceError{error ? host_error(error) : enotdir}; if (!std::filesystem::remove(value, error)) throw ServiceError{error ? host_error(error) : enoent}; return std::uint64_t{0}; });
-    install("_rename", [this](auto& s, auto& m) { rename_path(filesystem_path(m, s.x[0]), filesystem_path(m, s.x[1])); return std::uint64_t{0}; });
+    install("_rmdir", [this](auto& s, auto& m) {
+        const auto value = path(m, s.x[0]);
+        if (is_random_device(value)) throw ServiceError{enotdir};
+        refuse_read_only(value);
+        std::error_code error;
+        if (!std::filesystem::is_directory(value, error)) throw ServiceError{error ? host_error(error) : enotdir};
+        if (!std::filesystem::remove(value, error)) throw ServiceError{error ? host_error(error) : enoent};
+        invalidate_case_cache(value.parent_path());
+        notify_vnode_path(value, 0x1);
+        return std::uint64_t{0};
+    });
+    install("_rename", [this](auto& s, auto& m) {
+        rename_and_notify(filesystem_path(m, s.x[0]), filesystem_path(m, s.x[1], true, CaseResolveMode::parent_only));
+        return std::uint64_t{0};
+    });
     install("_opendir", [this](auto& s, auto& m) { return new_directory(m, path(m, s.x[0])); }, 0);
     install("_readdir", [this](auto& s, auto& m) {
         std::lock_guard lock(mutex);

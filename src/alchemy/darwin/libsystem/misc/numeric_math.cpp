@@ -130,6 +130,113 @@ template<class R> R ieee_log2(R x) {
     if (x == R{1}) return R{0};
     return std::log2(x);
 }
+template<class R> R ieee_atan(R x) {
+    if (std::isnan(x)) return is_snan(x) ? quiet_snan(x) : x;
+    if (x == R{0}) return x;
+    const R ax = std::fabs(x);
+    constexpr R kTiny = sizeof(R) == 8 ? static_cast<R>(0x1p-27) : static_cast<R>(0x1p-12);
+    if (ax < kTiny) {
+        const int r = std::fegetround();
+        R res = x;
+        if ((x > R{0} && (r == FE_DOWNWARD || r == FE_TOWARDZERO)) ||
+            (x < R{0} && (r == FE_UPWARD || r == FE_TOWARDZERO))) {
+            res = std::nextafter(x, R{0});
+        }
+        std::feraiseexcept(FE_INEXACT | (std::fabs(res) < std::numeric_limits<R>::min() ? FE_UNDERFLOW : 0));
+        return res;
+    }
+    return std::atan(x);
+}
+template<class R> R ieee_atan2(R y, R x) {
+    if (std::isnan(y)) return is_snan(y) ? quiet_snan(y) : y;
+    if (std::isnan(x)) return is_snan(x) ? quiet_snan(x) : x;
+    if (std::isinf(x) && x > R{0} && std::isfinite(y)) return std::copysign(R{0}, y);
+    return std::atan2(y, x);
+}
+template<class R> R ieee_exp2(R x) {
+    if (std::isnan(x)) return is_snan(x) ? quiet_snan(x) : x;
+    if (std::isinf(x)) return x > R{0} ? x : R{0};
+    if (x == R{0}) return R{1};
+    const R res = std::exp2(x);
+    if (res == R{0}) std::feraiseexcept(FE_UNDERFLOW | FE_INEXACT);
+    else if (res < std::numeric_limits<R>::min() && std::floor(x) != x)
+        std::feraiseexcept(FE_UNDERFLOW | FE_INEXACT);
+    return res;
+}
+template<class R> R ieee_log1p(R x) {
+    if (std::isnan(x)) return is_snan(x) ? quiet_snan(x) : x;
+    if (x == R{0}) return x;
+    const R ax = std::fabs(x);
+    if (ax < std::numeric_limits<R>::min()) {
+        std::feraiseexcept(FE_UNDERFLOW | FE_INEXACT);
+        const int r = std::fegetround();
+        if (r == FE_DOWNWARD || (x > R{0} && r == FE_TOWARDZERO)) return std::nextafter(x, R{-1});
+        return x;
+    }
+    return std::log1p(x);
+}
+template<class R> R ieee_erf(R x) {
+    if constexpr (sizeof(R) == 4) {
+        if (std::isnan(x)) return is_snan(x) ? quiet_snan(x) : x;
+        if (x == R{0}) return x;
+        if (std::isinf(x)) return std::copysign(R{1}, x);
+        const int saved_round = std::fegetround();
+        std::fesetround(FE_TONEAREST);
+        const volatile double vd = std::erf(static_cast<double>(x));
+        std::feclearexcept(FE_ALL_EXCEPT);
+        std::fesetround(saved_round);
+        const double d = vd;
+        const volatile float vf = static_cast<float>(d);
+        const float f = vf;
+        std::feraiseexcept(FE_INEXACT | (std::fabs(f) < std::numeric_limits<float>::min() ? FE_UNDERFLOW : 0));
+        return f;
+    } else {
+        return std::erf(x);
+    }
+}
+template<class R> R ieee_tgamma(R x) {
+    if constexpr (sizeof(R) == 4) {
+        if (std::isnan(x)) return is_snan(x) ? quiet_snan(x) : x;
+        if (x == R{0}) { std::feraiseexcept(FE_DIVBYZERO); return std::copysign(std::numeric_limits<R>::infinity(), x); }
+        if (std::isinf(x)) {
+            if (x > R{0}) return x;
+            std::feraiseexcept(FE_INVALID);
+            return std::numeric_limits<R>::quiet_NaN();
+        }
+        if (x < R{0} && std::floor(x) == x) {
+            std::feraiseexcept(FE_INVALID);
+            return std::numeric_limits<R>::quiet_NaN();
+        }
+        const int saved_round = std::fegetround();
+        std::fesetround(FE_TONEAREST);
+        const volatile double vd = std::tgamma(static_cast<double>(x));
+        std::feclearexcept(FE_ALL_EXCEPT);
+        std::fesetround(saved_round);
+        const double d = vd;
+        if (d == 0.0) {
+            std::feraiseexcept(FE_UNDERFLOW | FE_INEXACT);
+            return std::copysign(R{0}, static_cast<float>(d));
+        }
+        if (std::isinf(d)) {
+            std::feraiseexcept(FE_OVERFLOW | FE_INEXACT);
+            const float inf = std::copysign(std::numeric_limits<float>::infinity(), static_cast<float>(d));
+            if (saved_round == FE_TOWARDZERO || (inf > 0 && saved_round == FE_DOWNWARD) || (inf < 0 && saved_round == FE_UPWARD))
+                return std::copysign(std::numeric_limits<float>::max(), inf);
+            return inf;
+        }
+        const volatile float vf = static_cast<float>(d);
+        const float f = vf;
+        const bool exact_small_int = x > R{0} && std::floor(x) == x && static_cast<double>(f) == d;
+        if (!exact_small_int) {
+            std::feraiseexcept(FE_INEXACT);
+            if (std::fabs(f) < std::numeric_limits<float>::min()) std::feraiseexcept(FE_UNDERFLOW);
+            if (std::isinf(f)) std::feraiseexcept(FE_OVERFLOW);
+        }
+        return f;
+    } else {
+        return std::tgamma(x);
+    }
+}
 template<class R> R ieee_fmod(R x, R y) {
     if (std::isnan(x)) return is_snan(x) ? quiet_snan(x) : x;
     if (std::isnan(y)) return is_snan(y) ? quiet_snan(y) : y;
@@ -234,9 +341,9 @@ template<class R> void install_precision(ProcessContext& context, std::string su
     };
     const std::pair<const char*, R(*)(R)> unary[]{
         {"sqrt",std::sqrt},{"sin",std::sin},{"cos",std::cos},{"tan",std::tan},{"asin",std::asin},{"acos",std::acos},
-        {"atan",std::atan},{"exp",std::exp},{"log",ieee_log<R>},{"log10",ieee_log10<R>},{"floor",std::floor},{"ceil",std::ceil},
-        {"fabs",std::fabs},{"exp2",std::exp2},{"acosh",std::acosh},{"asinh",ieee_asinh<R>},{"atanh",std::atanh},{"cbrt",std::cbrt},
-        {"cosh",std::cosh},{"erf",std::erf},{"erfc",std::erfc},{"expm1",std::expm1},{"log1p",std::log1p},{"log2",ieee_log2<R>},
+        {"atan",ieee_atan<R>},{"exp",std::exp},{"log",ieee_log<R>},{"log10",ieee_log10<R>},{"floor",std::floor},{"ceil",std::ceil},
+        {"fabs",std::fabs},{"exp2",ieee_exp2<R>},{"acosh",std::acosh},{"asinh",ieee_asinh<R>},{"atanh",std::atanh},{"cbrt",std::cbrt},
+        {"cosh",std::cosh},{"erf",ieee_erf<R>},{"erfc",std::erfc},{"expm1",std::expm1},{"log1p",ieee_log1p<R>},{"log2",ieee_log2<R>},
         {"sinh",std::sinh},{"tanh",std::tanh},{"trunc",std::trunc},{"logb",ieee_logb<R>},{"round",std::round},
         {"__exp10",[](R value) { return std::pow(R{10}, value); }}}; // ___exp10 and ___exp10f
     for (const auto& [name, function] : unary) install(name, [function](auto& s, auto&) { result(s, function(argument<R>(s, 0))); });
@@ -246,7 +353,7 @@ template<class R> void install_precision(ProcessContext& context, std::string su
         result(s, std::lgamma(x));
     });
     const std::pair<const char*, R(*)(R,R)> binary[]{
-        {"pow",ieee_pow<R>},{"atan2",std::atan2},{"fmod",ieee_fmod<R>},{"hypot",ieee_hypot<R>},{"copysign",std::copysign},{"nextafter",std::nextafter}};
+        {"pow",ieee_pow<R>},{"atan2",ieee_atan2<R>},{"fmod",ieee_fmod<R>},{"hypot",ieee_hypot<R>},{"copysign",std::copysign},{"nextafter",std::nextafter}};
     for (const auto& [name, function] : binary) install(name, [function](auto& s, auto&) { result(s, function(argument<R>(s, 0), argument<R>(s, 1))); });
     install("frexp", [](auto& s, auto& m) { int exponent{}; const auto value = std::frexp(argument<R>(s, 0), &exponent); m.write32(s.x[0], static_cast<std::uint32_t>(exponent)); result(s, value); });
     install("ldexp", [](auto& s, auto&) { result(s, ieee_scalbn<R>(argument<R>(s, 0), static_cast<std::int32_t>(s.x[0]))); });
@@ -337,7 +444,7 @@ template<class R> void install_precision_extra(ProcessContext& context, const st
     install("fmin", [](auto& s, auto&) { result(s, ieee_fminmax<R, false>(argument<R>(s, 0), argument<R>(s, 1))); });
     install("fdim", [](auto& s, auto&) { result(s, std::fdim(argument<R>(s, 0), argument<R>(s, 1))); });
     install("fma", [](auto& s, auto&) { result(s, ieee_fma<R>(argument<R>(s, 0), argument<R>(s, 1), argument<R>(s, 2))); });
-    install("tgamma", [](auto& s, auto&) { result(s, std::tgamma(argument<R>(s, 0))); });
+    install("tgamma", [](auto& s, auto&) { result(s, ieee_tgamma<R>(argument<R>(s, 0))); });
     install("remainder", [](auto& s, auto&) { result(s, ieee_remainder<R>(argument<R>(s, 0), argument<R>(s, 1))); });
     // remquo(x, y, int* quo): the low bits of the quotient with its sign.
     install("remquo", [](auto& s, auto& m) {

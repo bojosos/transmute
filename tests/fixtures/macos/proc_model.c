@@ -418,6 +418,7 @@ static void test_pty(void) {
     check(tcgetattr(slave, &attributes) == 0 && (attributes.c_oflag & 3) == 3 && (attributes.c_iflag & ICRNL), t, "default attributes", (long)attributes.c_oflag);
     check(write(slave, "a\n", 2) == 2 && read_until(master, b, sizeof b, '\n') == 3 && same(b, "a\r\n"), t, "output ONLCR", b[0]);
     check(write(master, "b\r", 2) == 2 && read_until(slave, b, sizeof b, '\n') == 2 && same(b, "b\n"), t, "input ICRNL", b[0]);
+    check(read_until(master, b, sizeof b, '\n') == 3 && same(b, "b\r\n"), t, "input ECHO", b[0]);
     attributes.c_oflag &= ~(unsigned long)OPOST;
     check(tcsetattr(slave, TCSANOW, &attributes) == 0, t, "tcsetattr", errno);
     check(write(slave, "c\n", 2) == 2 && read_until(master, b, sizeof b, '\n') == 2 && same(b, "c\n"), t, "raw output", b[0]);

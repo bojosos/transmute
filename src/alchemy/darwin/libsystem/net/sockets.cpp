@@ -437,7 +437,8 @@ int DarwinServices::Impl::add_socket(std::shared_ptr<NetworkSocket> socket) {
     auto record = std::make_shared<File>(); record->socket = std::move(socket);
     record->readable = record->writable = true; record->flags = 2;
     std::lock_guard lock(mutex);
-    for (int descriptor = 3; descriptor < 4096; ++descriptor) if (!files.contains(descriptor)) {
+    const int limit = nofile_limit_locked();
+    for (int descriptor = 3; descriptor < limit; ++descriptor) if (!files.contains(descriptor)) {
         files.emplace(descriptor, record); return descriptor;
     }
     throw ServiceError{emfile};
@@ -467,6 +468,14 @@ std::uint16_t DarwinServices::Impl::network_ready(const std::shared_ptr<File>& r
         const auto peeked = net::receive(socket->handle, byte, net::message_peek);
         if (peeked && *peeked == 0) ready |= 16;
     }
+    if (socket->terminal) {
+        if (socket->terminal_master) {
+            std::lock_guard tlock(socket->terminal->gate);
+            if (!socket->terminal->echo_buf.empty()) ready |= events & (1 | 0x40 | 0x80);
+        } else if (socket->terminal->shared && socket->terminal->shared->eof_pending.load(std::memory_order_acquire) > 0) {
+            ready |= events & (1 | 0x40 | 0x80);
+        }
+    }
     return static_cast<std::uint16_t>(ready);
 }
 // EVFILT_VNODE: the watched file or directory is opened again (attributes
@@ -483,6 +492,7 @@ struct DarwinServices::Impl::VnodeState {
     host::Handle handle, change;
     bool directory{}, deleted{};
     std::string path;
+    std::string watched_path;
     std::int64_t write{}, changed{};
     std::uint64_t size{}, subdirectories{}, links{};
     std::uint32_t attributes{};
@@ -524,7 +534,9 @@ std::shared_ptr<DarwinServices::Impl::VnodeState> DarwinServices::Impl::vnode_wa
     state->handle = *opened;
     const auto snapshot = vnode_snapshot(state->handle);
     if (!snapshot.ok) throw ServiceError{file_failure(host::files::info(state->handle).error())};
-    state->path = snapshot.path; state->write = snapshot.write; state->changed = snapshot.changed;
+    state->path = snapshot.path;
+    state->watched_path = path_text(record->path.lexically_normal());
+    state->write = snapshot.write; state->changed = snapshot.changed;
     state->size = snapshot.size; state->attributes = snapshot.attributes; state->links = snapshot.links;
     state->deleted = snapshot.deleted;
     state->directory = record->directory || host::files::info(state->handle)->directory;
@@ -534,17 +546,52 @@ std::shared_ptr<DarwinServices::Impl::VnodeState> DarwinServices::Impl::vnode_wa
         state->change = *watch;
         state->subdirectories = vnode_subdirectories(state->path.empty() ? record->path : utf8_path(state->path));
     }
+    {
+        std::lock_guard lock(vnode_watchers_mutex);
+        std::erase_if(vnode_watchers, [](const auto& w) { return w.expired(); });
+        vnode_watchers.push_back(state);
+    }
     return state;
+}
+void DarwinServices::Impl::notify_vnode_path(const std::filesystem::path& target, std::uint32_t note, const std::filesystem::path& renamed_to) {
+    const auto target_norm = path_text(target.lexically_normal());
+    const auto to_norm = renamed_to.empty() ? std::string{} : path_text(renamed_to.lexically_normal());
+    std::vector<std::shared_ptr<VnodeState>> live;
+    {
+        std::lock_guard lock(vnode_watchers_mutex);
+        for (auto it = vnode_watchers.begin(); it != vnode_watchers.end();) {
+            if (auto locked = it->lock()) { live.push_back(std::move(locked)); ++it; }
+            else it = vnode_watchers.erase(it);
+        }
+    }
+    const auto same_path = [](std::string_view a, std::string_view b) {
+        if (a.size() != b.size()) return false;
+#ifdef _WIN32
+        return path_detail::same_ascii_ci(a, b);
+#else
+        return a == b;
+#endif
+    };
+    for (const auto& watcher : live) {
+        std::lock_guard lock(watcher->gate);
+        if (same_path(watcher->watched_path, target_norm)) {
+            watcher->pending |= note;
+            if ((note & 0x20U) && !to_norm.empty()) watcher->watched_path = to_norm;
+            if (note & 0x1U) watcher->deleted = true;
+            watcher->next = {};
+        }
+    }
 }
 std::uint32_t DarwinServices::Impl::vnode_poll(VnodeState& state) {
     constexpr std::uint32_t note_delete = 0x1, note_write = 0x2, note_extend = 0x4, note_attrib = 0x8, note_link = 0x10, note_rename = 0x20;
     std::lock_guard lock(state.gate);
+    const std::uint32_t sync_notes = std::exchange(state.pending, 0);
     const auto now = std::chrono::steady_clock::now();
-    if (state.deleted || now < state.next) return 0;
+    if (state.deleted || now < state.next) return sync_notes;
     state.next = now + std::chrono::milliseconds(20);
     const auto snapshot = vnode_snapshot(state.handle);
-    if (!snapshot.ok) return 0;
-    std::uint32_t notes = 0;
+    if (!snapshot.ok) return sync_notes;
+    std::uint32_t notes = sync_notes;
     if (snapshot.deleted) { notes |= note_delete; state.deleted = true; }
     if (!snapshot.path.empty() && !state.path.empty() && snapshot.path != state.path) notes |= note_rename;
     if (state.directory) {
@@ -579,7 +626,12 @@ std::uint64_t DarwinServices::Impl::network_read_hint(const std::shared_ptr<File
         if (record->socket->listening) return 1;
         const auto count = net::readable_bytes(record->socket->handle);
         if (!count) throw ServiceError{network_error(count.error())};
-        return static_cast<std::uint64_t>(*count);
+        std::uint64_t total = static_cast<std::uint64_t>(*count);
+        if (record->socket->terminal && record->socket->terminal_master) {
+            std::lock_guard tlock(record->socket->terminal->gate);
+            total += record->socket->terminal->echo_buf.size();
+        }
+        return total;
     }
     std::lock_guard lock(record->mutex); if (record->closed) throw ServiceError{ebadf};
     if (record->random_device) return 1;

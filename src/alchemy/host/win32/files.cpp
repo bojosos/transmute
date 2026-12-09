@@ -666,9 +666,11 @@ Status rename(std::string_view from, std::string_view to, bool replace) {
             const auto code = GetLastError();
             CloseHandle(file);
             if (renamed) return {};
-            // A file system or host without POSIX renames (FAT, older Windows) falls back.
+            // A file system or host without POSIX renames (FAT, older Windows), or
+            // a case-colliding overwrite where NTFS POSIX semantics rejects a
+            // different-cased existing entry with ERROR_ALREADY_EXISTS, falls back.
             if (code != ERROR_INVALID_PARAMETER && code != ERROR_NOT_SUPPORTED && code != ERROR_INVALID_FUNCTION &&
-                code != ERROR_ACCESS_DENIED)
+                code != ERROR_ACCESS_DENIED && code != ERROR_ALREADY_EXISTS)
                 return win32::error(code);
         }
     }

@@ -214,6 +214,7 @@ void DarwinServices::Impl::install_memory_streams() {
         const bool readable = mode[0] == 'r' || plus, writable = mode[0] != 'r' || plus;
         auto buffer = s.x[0];
         const bool owned = !buffer;
+        if (owned && !plus) throw ServiceError{einval};
         if (owned) {
             buffer = guest_call(context, "_calloc", {1, s.x[1]});
             if (!buffer) throw ServiceError{enomem};

@@ -487,10 +487,48 @@ void test_thread_reaping() {
     f.threads.join_workers();
 }
 
+void test_normal_mutex_and_suspended_create() {
+    Fixture f;
+    // 1. PTHREAD_MUTEX_NORMAL cross-thread unlock releases a self-relocking owner.
+    const auto mtx = data + 1024;
+    require(f.call("_pthread_mutex_lock", {mtx}) == 0, "normal mutex initial lock");
+    std::atomic<bool> unlocked_by_worker{false};
+    const auto unlocker = f.engine.register_guest_call([&](auto& s, auto&) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(20));
+        const auto rc = f.process.resolve(system_library, "_pthread_mutex_unlock");
+        const auto res = f.process.calling_engine().invoke_callback(rc->address, std::array<std::uint64_t, 1>{mtx});
+        if (res == 0) unlocked_by_worker.store(true);
+        s.x[0] = res;
+    });
+    require(f.call("_pthread_create", {data + 1152, 0, unlocker, 0}) == 0, "unlocker thread create");
+    // Self-relock blocks until the worker unlocks mtx (must NOT return EDEADLK!).
+    require(f.call("_pthread_mutex_lock", {mtx}) == 0, "normal mutex self-relock did not block & succeed");
+    require(f.call("_pthread_mutex_unlock", {mtx}) == 0, "normal mutex final unlock");
+    require(f.call("_pthread_join", {f.engine.read64(data + 1152), 0}) == 0, "unlocker join");
+    require(unlocked_by_worker.load(), "worker did not unlock normal mutex");
+
+    // 2. _pthread_create_suspended_np stays paused until ___alchemy_thread_resume.
+    std::atomic<bool> started{false};
+    const auto suspended_fn = f.engine.register_guest_call([&](auto& s, auto&) {
+        started.store(true);
+        s.x[0] = 0x55;
+    });
+    require(f.call("_pthread_create_suspended_np", {data + 1280, 0, suspended_fn, 0}) == 0, "suspended create");
+    const auto th = f.engine.read64(data + 1280);
+    std::this_thread::sleep_for(std::chrono::milliseconds(30));
+    require(!started.load(), "suspended thread ran before resume");
+    const auto mach_port = f.call("_pthread_mach_thread_np", {th});
+    require(mach_port != 0, "pthread_mach_thread_np failed");
+    require(f.call("___alchemy_thread_resume", {mach_port}) == 0, "thread resume failed");
+    require(f.call("_pthread_join", {th, data + 1312}) == 0, "suspended thread join");
+    require(started.load() && f.engine.read64(data + 1312) == 0x55, "resumed thread did not return expected value");
+}
+
 int main() {
     try {
         const auto stage = [](std::string_view name) { std::cout << "[stage] " << name << std::endl; };
         stage("test_mutex_keys_and_once()"); test_mutex_keys_and_once();
+        stage("test_normal_mutex_and_suspended_create()"); test_normal_mutex_and_suspended_create();
         stage("test_condition_wakeup_order()"); test_condition_wakeup_order();
         stage("test_introspection_hook()"); test_introspection_hook();
         stage("test_thread_reaping()"); test_thread_reaping();

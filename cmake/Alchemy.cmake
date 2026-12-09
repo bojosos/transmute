@@ -6,6 +6,7 @@ add_library(alchemy_core
     src/alchemy/objc_runtime.cpp
     src/alchemy/objc_metadata.cpp
     src/alchemy/bundle.cpp
+    src/alchemy/path_case.cpp
     src/alchemy/module_loader.cpp
     src/alchemy/runtime_libraries.cpp
     src/alchemy/inspection.cpp

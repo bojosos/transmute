@@ -1,5 +1,6 @@
 #include "alchemy/alchemy_root.hpp"
 #include "alchemy/darwin_services.hpp"
+#include "alchemy/engine_adapter.hpp"
 #include "alchemy/process.hpp"
 #include "alchemy/path.hpp"
 #include "alchemy/released_ranges.hpp"
@@ -339,10 +340,33 @@ void locale_and_scanning() {
     const auto wide = f.context.allocate_guest(32), byte = f.string("A");
     require(f.call("_mbrtowc_l", {wide, byte, 1, 0, locale}) == 1 && f.engine.read32(wide) == 'A',
         "Darwin wchar conversion wrong");
-    const auto invalid = f.context.allocate_guest(1);
-    static_cast<transmute::GuestMemory&>(f.engine).write8(invalid, 0xff);
-    require(f.call("_mbrtowc_l", {wide, invalid, 1, 0, locale}) == UINT64_MAX &&
-        f.engine.read32(f.call("___error", {})) == 92, "invalid C-locale byte accepted");
+    const auto high_byte = f.context.allocate_guest(1);
+    static_cast<transmute::GuestMemory&>(f.engine).write8(high_byte, 0xff);
+    // Darwin C locale ("NONE" encoding) maps 0x80..0xff 1:1.
+    require(f.call("_mbrtowc_l", {wide, high_byte, 1, 0, locale}) == 1 && f.engine.read32(wide) == 0xff,
+        "Darwin C-locale 8-bit passthrough wrong");
+    // UTF-8 locale supports multibyte sequences, rejects invalid bytes with EILSEQ, and reports its name via querylocale.
+    const auto utf8_loc = f.call("_newlocale", {63, f.string("en_US.UTF-8"), 0});
+    require(utf8_loc && f.call("___mb_cur_max_l", {utf8_loc}) == 4, "UTF-8 locale MB_CUR_MAX wrong");
+    require(get(f.engine, f.call("_querylocale", {2, utf8_loc})) == "en_US.UTF-8", "querylocale did not report UTF-8 locale name");
+    require(f.call("_mbrtowc_l", {wide, high_byte, 1, 0, utf8_loc}) == UINT64_MAX &&
+        f.engine.read32(f.call("___error", {})) == 92, "invalid UTF-8 byte accepted");
+    const auto utf8_str = f.string("\xc3\xa9\xf0\x9f\x98\x80"); // U+00E9 + U+1F600
+    const auto mbst = f.context.allocate_guest(128);
+    static_cast<transmute::GuestMemory&>(f.engine).fill_bytes(mbst, 0, 128);
+    // Split 2-byte UTF-8 sequence across two mbrtowc_l calls.
+    require(f.call("_mbrtowc_l", {wide, utf8_str, 1, mbst, utf8_loc}) == UINT64_MAX - 1, "incomplete UTF-8 did not return -2");
+    require(f.call("_mbrtowc_l", {wide, utf8_str + 1, 1, mbst, utf8_loc}) == 1 && f.engine.read32(wide) == 0x00e9,
+        "split 2-byte UTF-8 decode failed");
+    require(f.call("_mbrtowc_l", {wide, utf8_str + 2, 4, mbst, utf8_loc}) == 4 && f.engine.read32(wide) == 0x1f600,
+        "4-byte UTF-8 decode failed");
+    const auto out_mb = f.context.allocate_guest(8);
+    require(f.call("_wcrtomb_l", {out_mb, 0x1f600, mbst, utf8_loc}) == 4 &&
+        static_cast<transmute::GuestMemory&>(f.engine).read8(out_mb) == 0xf0 &&
+        static_cast<transmute::GuestMemory&>(f.engine).read8(out_mb + 3) == 0x80, "4-byte UTF-8 encode failed");
+    require(f.call("_iswalpha_l", {0x00e9, utf8_loc}) == 1 && f.call("_towupper_l", {0x00e9, utf8_loc}) == 0x00c9,
+        "UTF-8 Unicode iswalpha/towupper failed");
+    require(f.call("_freelocale", {utf8_loc}) == 0, "UTF-8 locale cleanup failed");
     const auto integer = f.context.allocate_guest(8), number = f.context.allocate_guest(8);
     const auto word = f.context.allocate_guest(32), count = f.context.allocate_guest(8);
     f.slot(0, integer); f.slot(1, number); f.slot(2, word); f.slot(3, count);
@@ -803,11 +827,44 @@ void freed_large_blocks() {
             "write with unmapped buffer returns EFAULT");
 }
 
+void libc_conformance_fixes() {
+    Fixture f;
+    // 1. fmemopen(NULL, ...) requires '+' in mode (EINVAL otherwise).
+    require(f.call("_fmemopen", {0, 64, f.string("r")}) == 0 && f.engine.read32(f.call("___error", {})) == 22,
+            "fmemopen(NULL, 'r') must fail EINVAL");
+    require(f.call("_fmemopen", {0, 64, f.string("w")}) == 0 && f.engine.read32(f.call("___error", {})) == 22,
+            "fmemopen(NULL, 'w') must fail EINVAL");
+    const auto mem_fp = f.call("_fmemopen", {0, 64, f.string("w+")});
+    require(mem_fp != 0 && f.call("_fclose", {mem_fp}) == 0, "fmemopen(NULL, 'w+') must succeed");
+
+    // 2. realpath must verify intermediate components exist before collapsing '..'.
+    const auto rp_buf = f.context.allocate_guest(1024);
+    require(f.call("_realpath", {f.string("/nonexistent_alchemy_dir_12345/.."), rp_buf}) == 0 &&
+            f.engine.read32(f.call("___error", {})) == 2, "realpath collapsed '..' past missing dir");
+
+    // 4. setrlimit(RLIMIT_NOFILE) stores and enforces soft limit.
+    const auto lim = f.context.allocate_guest(16);
+    require(f.call("_getrlimit", {8, lim}) == 0, "getrlimit(RLIMIT_NOFILE)");
+    const auto saved_cur = f.engine.read64(lim), saved_max = f.engine.read64(lim + 8);
+    f.engine.write64(lim, 6); f.engine.write64(lim + 8, saved_max);
+    require(f.call("_setrlimit", {8, lim}) == 0, "setrlimit(RLIMIT_NOFILE, 6) failed");
+    std::vector<std::uint64_t> fds;
+    for (int i = 0; i < 6; ++i) {
+        const auto fd = f.call("_open", {f.string("/dev/urandom"), 0});
+        if (fd == UINT64_MAX) { require(f.engine.read32(f.call("___error", {})) == 24, "expected EMFILE"); break; }
+        fds.push_back(fd);
+    }
+    require(fds.size() == 3, "RLIMIT_NOFILE=6 must allow exactly 3 descriptors beyond stdio");
+    for (const auto fd : fds) static_cast<void>(f.call("_close", {fd}));
+    f.engine.write64(lim, saved_cur); f.engine.write64(lim + 8, saved_max);
+    require(f.call("_setrlimit", {8, lim}) == 0, "restore RLIMIT_NOFILE failed");
+}
+
 int main(int argc, char** argv) {
     try {
         memory_and_format(); files_stdio_syscalls(); environment_clock_mapping(); termination_wrappers(); locale_and_scanning(); guest_path_roundtrips();
         jumps_and_contexts(); blocks_runtime(); mach_and_identity(); patterns_and_directories(); libc_leftovers();
-        runtime_link_renames(); volumes_lookups(); freed_large_blocks();
+        runtime_link_renames(); volumes_lookups(); freed_large_blocks(); libc_conformance_fixes();
         if (argc == 2) compiled_fixture(argv[1]);
         std::cout << "Alchemy Darwin services tests passed\n";
         return 0;

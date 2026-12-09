@@ -278,11 +278,47 @@ void locale_parse(bool jit) {
     static_cast<void>(f.call("_freelocale", {locale}));
     f.context.set_errno(0); static_cast<void>(f.call("_strtold_l", {input,end,locale}));
     require(f.engine.read32(f.context.thread(f.engine)->errno_address) == 22, "freed locale identity was accepted");
+    // strtod/strtof/strtold canonicalize qNaN bit patterns to ARM64 Darwin.
+    const auto pos_nan = f.allocation(4), neg_nan = f.allocation(5);
+    static_cast<transmute::GuestMemory&>(f.engine).write_bytes(pos_nan, std::array<std::uint8_t, 4>{'n', 'a', 'n', 0});
+    static_cast<transmute::GuestMemory&>(f.engine).write_bytes(neg_nan, std::array<std::uint8_t, 5>{'-', 'n', 'a', 'n', 0});
+    require(f.call("_strtod", {pos_nan, 0}).d0 == 0x7ff8000000000000ULL, "strtod('nan') canonical qNaN mismatch");
+    require(f.call("_strtod", {neg_nan, 0}).d0 == 0xfff8000000000000ULL, "strtod('-nan') canonical qNaN mismatch");
+    require(static_cast<std::uint32_t>(f.call("_strtof", {pos_nan, 0}).d0) == 0x7fc00000U, "strtof('nan') canonical qNaN mismatch");
+    require(f.call("_strtold", {pos_nan, 0}).d0 == 0x7ff8000000000000ULL, "strtold('nan') canonical qNaN mismatch");
+}
+void ieee_math_guards(bool jit) {
+    Fixture f(jit);
+    const auto bits64 = [](double x) { return std::bit_cast<std::uint64_t>(x); };
+    const auto bits32 = [](float x) { return std::uint64_t{std::bit_cast<std::uint32_t>(x)}; };
+    // 1. atan(0x1p-1022) must NOT raise FE_UNDERFLOW (FPSR bit 3 = 0x8), MUST raise FE_INEXACT (bit 4 = 0x10).
+    const auto a = f.call("_atan", {}, {bits64(0x1p-1022)});
+    require(std::bit_cast<double>(a.d0) == 0x1p-1022 && (a.fpsr & 0x8) == 0 && (a.fpsr & 0x10) != 0,
+            "atan(DBL_MIN) raised spurious FE_UNDERFLOW");
+    // 2. atan2f(1.0f, +inf) is exact +0.0f with no exceptions.
+    const auto r_atan2f = f.call("_atan2f", {}, {bits32(1.0f), bits32(std::numeric_limits<float>::infinity())});
+    require(static_cast<std::uint32_t>(r_atan2f.d0) == 0u && (r_atan2f.fpsr & 0x1f) == 0,
+            "atan2f(1, +inf) not exact +0.0f");
+    // 3. exp2f(-150.0f) underflows to 0 with FE_UNDERFLOW | FE_INEXACT (0x18).
+    const auto e2 = f.call("_exp2f", {}, {bits32(-150.0f)});
+    require(static_cast<std::uint32_t>(e2.d0) == 0u && (e2.fpsr & 0x18) == 0x18,
+            "exp2f(-150) missing FE_UNDERFLOW|FE_INEXACT");
+    // 4. log1pf(0x1p-140f) raises FE_UNDERFLOW | FE_INEXACT.
+    const auto l1 = f.call("_log1pf", {}, {bits32(0x1p-140f)});
+    require(std::bit_cast<float>(static_cast<std::uint32_t>(l1.d0)) == 0x1p-140f && (l1.fpsr & 0x18) == 0x18,
+            "log1pf(subnormal) missing FE_UNDERFLOW|FE_INEXACT");
+    // 5. erff and tgammaf evaluated via double match within 0.5 ULP.
+    const auto ef = f.call("_erff", {}, {bits32(0.5f)});
+    require(std::bit_cast<float>(static_cast<std::uint32_t>(ef.d0)) == static_cast<float>(std::erf(0.5)),
+            "erff(0.5) accuracy mismatch");
+    const auto tg = f.call("_tgammaf", {}, {bits32(5.0f)});
+    require(std::bit_cast<float>(static_cast<std::uint32_t>(tg.d0)) == 24.0f && (tg.fpsr & 0x1f) == 0,
+            "tgammaf(5.0) must be exact 24.0");
 }
 } // namespace
 int main() {
     try {
-        for (const auto jit : {false, true}) { blas(jit); lapack(jit); helpers(jit); locale_parse(jit); least_squares(jit); }
+        for (const auto jit : {false, true}) { blas(jit); lapack(jit); helpers(jit); locale_parse(jit); ieee_math_guards(jit); least_squares(jit); }
         std::cout << "Alchemy numeric tests passed\n"; return 0;
     } catch (const std::exception& error) { std::cerr << error.what() << '\n'; return 1; }
 }

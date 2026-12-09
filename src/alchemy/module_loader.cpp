@@ -246,8 +246,9 @@ struct ModuleLoader::Implementation {
             for (const auto& directory : directories) candidates.push_back(directory / name_path.filename());
         }
         for (const auto& candidate : candidates) {
+            const auto resolved = resolve_alchemy_root_case(candidate);
             std::error_code error;
-            if (std::filesystem::is_regular_file(candidate, error)) return installed_real_path(candidate);
+            if (std::filesystem::is_regular_file(resolved, error)) return installed_real_path(resolved);
         }
         return std::nullopt;
     }

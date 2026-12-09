@@ -68,6 +68,7 @@ struct DarwinThreads::Impl : std::enable_shared_from_this<Impl> {
         std::mutex mutex;
         std::condition_variable changed;
         bool detached{}, joining{}, joined{}, finished{};
+        unsigned suspend_count{};
         std::uint64_t result{};
         std::uint64_t stack_size{};   // as libpthread reports it (pthread_get_stacksize_np)
         std::uint64_t start_routine{};
@@ -304,7 +305,9 @@ struct DarwinThreads::Impl : std::enable_shared_from_this<Impl> {
         std::unique_lock lock(value->gate);
         if (value->owner == identity) {
             if (value->type == 2) { ++value->depth; return 0; }
-            return attempt ? ebusy : edeadlk;
+            if (attempt) return ebusy;
+            if (value->type == 1) return edeadlk;
+            // PTHREAD_MUTEX_NORMAL (type == 0): self-relock blocks until another thread unlocks.
         }
         if (attempt && value->owner != 0) return ebusy;
         ++value->waiters;
@@ -322,7 +325,10 @@ struct DarwinThreads::Impl : std::enable_shared_from_this<Impl> {
         if (!value) return einval;
         const auto identity = process.current_thread()->identity;
         std::lock_guard lock(value->gate);
-        if (value->owner != identity) return eperm;
+        if (value->owner == 0) return eperm;
+        // PTHREAD_MUTEX_NORMAL (type == 0) permits cross-thread unlock when held;
+        // ERRORCHECK (1) and RECURSIVE (2) require the unlocking thread to own the lock.
+        if (value->type != 0 && value->owner != identity) return eperm;
         if (--value->depth == 0) {
             value->owner = 0;
             value->changed.notify_one();
@@ -548,7 +554,7 @@ struct DarwinThreads::Impl : std::enable_shared_from_this<Impl> {
         }
     }
 
-    void create(transmute::CpuState& state, transmute::GuestMemory& memory) {
+    void create(transmute::CpuState& state, transmute::GuestMemory& memory, bool start_suspended = false) {
         if (stopping()) { state.x[0] = eagain; return; }
         if (!accessible(memory, state.x[0], 8) || state.x[2] == 0) { state.x[0] = einval; return; }
         reap();
@@ -568,6 +574,7 @@ struct DarwinThreads::Impl : std::enable_shared_from_this<Impl> {
         const auto output = state.x[0];
         auto worker = std::make_shared<Worker>();
         worker->detached = attribute.detached;
+        worker->suspend_count = start_suspended ? 1U : 0U;
         worker->stack_size = (attribute.stack_size ? attribute.stack_size : darwin_default_stack_size) + pthread_t_offset;
         worker->start_routine = state.x[2];
         const auto entry = introspection_hook.load() ? start_trampoline : state.x[2];
@@ -604,6 +611,13 @@ struct DarwinThreads::Impl : std::enable_shared_from_this<Impl> {
                 std::uint64_t instructions = 0;
                 try {
                     const GuestStopScope stoppable;   // caught below
+                    {
+                        std::unique_lock gate(worker->mutex);
+                        while (worker->suspend_count > 0 && !owned->stopping()) {
+                            worker->changed.wait_for(gate, poll_period);
+                        }
+                        if (owned->stopping()) throw GuestThreadStop{};
+                    }
                     static_cast<void>(owned->tsd_array(worker->context->identity, worker->handle, *worker->engine));
                     instructions = worker->engine->run().instructions;
                     worker->result = worker->context->exit_value.value_or(worker->engine->state().x[0]);
@@ -899,10 +913,31 @@ struct DarwinThreads::Impl : std::enable_shared_from_this<Impl> {
             }
             return text.str();
         });
-        add("_pthread_create", [](auto& self, auto& s, auto& m) { self.create(s, m); });
+        add("_pthread_create", [](auto& self, auto& s, auto& m) { self.create(s, m, false); });
+        add("_pthread_create_suspended_np", [](auto& self, auto& s, auto& m) { self.create(s, m, true); });
         // pthread_create_from_mach_thread: pthread_create for a caller that is a Mach thread, which every
         // thread here can call pthread_create from.
-        add("_pthread_create_from_mach_thread", [](auto& self, auto& s, auto& m) { self.create(s, m); });
+        add("_pthread_create_from_mach_thread", [](auto& self, auto& s, auto& m) { self.create(s, m, false); });
+        // Internal hook called by machsys _thread_resume to release a thread created with
+        // pthread_create_suspended_np (KERN_SUCCESS 0, KERN_INVALID_ARGUMENT 4, KERN_FAILURE 5).
+        add("___alchemy_thread_resume", [](auto& self, auto& s, auto&) {
+            const auto port = static_cast<std::uint32_t>(s.x[0]);
+            std::shared_ptr<Worker> worker;
+            {
+                std::lock_guard lock(self.metadata);
+                for (const auto& [identity, handle] : self.handles) {
+                    if (static_cast<std::uint32_t>(identity) == port) {
+                        if (const auto found = self.workers.find(handle); found != self.workers.end()) worker = found->second;
+                        break;
+                    }
+                }
+            }
+            if (!worker) { s.x[0] = 4; return; }   // KERN_INVALID_ARGUMENT
+            std::lock_guard lock(worker->mutex);
+            if (worker->suspend_count == 0) { s.x[0] = 5; return; }   // KERN_FAILURE (not suspended)
+            if (--worker->suspend_count == 0) worker->changed.notify_all();
+            s.x[0] = 0;   // KERN_SUCCESS
+        });
         // pthread_introspection_hook_t pthread_introspection_hook_install(hook): the previous hook.
         add("_pthread_introspection_hook_install", [](auto& self, auto& s, auto&) { s.x[0] = self.introspection_hook.exchange(s.x[0]); });
         add("___alchemy_pthread_started", [](auto& self, auto& s, auto&) {

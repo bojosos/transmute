@@ -603,6 +603,173 @@ void native_zip_and_pkg_install() {
     }
 }
 
+void case_insensitive_root_lookups() {
+    Scratch scratch;
+    const auto root = alchemy::create_alchemy_root(scratch.base / "root");
+    const auto app = root / "Applications" / "Demo.app";
+    write(app / "Contents" / "Info.plist", "plist-data");
+    write(app / "Contents" / "MacOS" / "Demo", "demo-bin");
+    const auto case_dir = root / "Users" / "alchemy" / "CaseDir";
+    write(case_dir / "Hello.txt", "hello-world");
+    write(case_dir / "Other.txt", "other-data");
+    // Non-ASCII UTF-8 filename ("Café.txt") for Unicode case-folding check.
+    write(case_dir / alchemy::utf8_path("Caf\xc3\xa9.txt"), "coffee");
+
+    // 1. Direct resolver tests (run with skip_exact_fast_path=true so both
+    //    Windows and Linux exercise the full directory-scan + cache path).
+    alchemy::invalidate_case_cache();
+    {
+        const auto hit = alchemy::resolve_case_insensitive_relative(
+            root, "applications/demo.app/contents/info.plist", alchemy::CaseResolveMode::full, true);
+        require(generic(hit) == generic(app / "Contents" / "Info.plist"),
+                "case resolver did not match existing file: " + generic(hit));
+
+        // Missing leaf resolves parent casing and preserves requested leaf casing.
+        const auto new_leaf = alchemy::resolve_case_insensitive_relative(
+            root, "applications/demo.app/contents/NewFile.TXT", alchemy::CaseResolveMode::full, true);
+        require(generic(new_leaf) == generic(app / "Contents" / "NewFile.TXT"),
+                "case resolver lost requested leaf casing: " + generic(new_leaf));
+
+        // parent_only keeps leaf verbatim even when a different-case entry exists.
+        const auto parent_only = alchemy::resolve_case_insensitive_relative(
+            root, "applications/demo.app/contents/INFO.PLIST", alchemy::CaseResolveMode::parent_only, true);
+        require(generic(parent_only) == generic(app / "Contents" / "INFO.PLIST"),
+                "parent_only resolver overwrote requested leaf casing: " + generic(parent_only));
+
+        // Missing intermediate dir keeps remaining tail verbatim.
+        const auto missing = alchemy::resolve_case_insensitive_relative(
+            root, "applications/demo.app/NoSuchDir/Sub/Item.txt", alchemy::CaseResolveMode::full, true);
+        require(generic(missing) == generic(app / "NoSuchDir" / "Sub" / "Item.txt"),
+                "missing intermediate dir altered tail: " + generic(missing));
+
+        // Non-ASCII UTF-8 folding ("CAFÉ.TXT" -> "Café.txt").
+        const auto unicode_hit = alchemy::resolve_case_insensitive_relative(
+            root, "users/alchemy/casedir/CAF\xc3\x89.TXT", alchemy::CaseResolveMode::full, true);
+        require(generic(unicode_hit) == generic(case_dir / alchemy::utf8_path("Caf\xc3\xa9.txt")),
+                "non-ASCII UTF-8 folding failed: " + generic(unicode_hit));
+
+        // Cache invalidation picks up newly created files in the same directory.
+        write(case_dir / "Fresh.txt", "fresh");
+        alchemy::invalidate_case_cache(case_dir);
+        const auto fresh_hit = alchemy::resolve_case_insensitive_relative(
+            root, "users/alchemy/casedir/FRESH.TXT", alchemy::CaseResolveMode::full, true);
+        require(generic(fresh_hit) == generic(case_dir / "Fresh.txt"),
+                "cache invalidation missed newly created file: " + generic(fresh_hit));
+    }
+
+    // 2. End-to-end guest DarwinServices tests inside the configured Alchemy root.
+    alchemy::configure_alchemy_root(root);
+    const auto top_ci = alchemy::guest_root_host_path("/applications/Demo.app/Contents/MacOS/Demo");
+    require(top_ci && read(*top_ci) == "demo-bin", "lowercase /applications did not map into Alchemy root");
+
+    const auto outside_dir = scratch.base / "Outside";
+    write(outside_dir / "CaseSensitive.txt", "outside");
+
+    {
+        transmute::ReferenceEngine engine{transmute::ExecutionStart{0}};
+        alchemy::ProcessContext context{engine, [](unsigned, auto bytes) { return alchemy::OutputResult{bytes.size(), 0}; }};
+        alchemy::DarwinServices services{context};
+        context.working_directory = root / "Users" / "alchemy";
+        auto& memory = static_cast<transmute::GuestMemory&>(engine);
+        const auto call = [&](std::string_view name, std::initializer_list<std::uint64_t> args) {
+            const auto symbol = context.resolve(system_library, name);
+            require(symbol.has_value(), "service missing: " + std::string(name));
+            return engine.invoke_callback(symbol->address, std::span(args.begin(), args.size()));
+        };
+        const auto guest_str = [&](std::string_view value) {
+            const auto address = context.allocate_guest(value.size() + 1);
+            memory.write_bytes(address, std::span(reinterpret_cast<const std::uint8_t*>(value.data()), value.size()));
+            memory.write8(address + value.size(), 0);
+            return address;
+        };
+        const auto read_fd = [&](int fd) {
+            const auto buf = context.allocate_guest(256);
+            const auto n = call("_read", {static_cast<std::uint64_t>(fd), buf, 256});
+            std::string out(static_cast<std::size_t>(n), '\0');
+            for (std::size_t i = 0; i < out.size(); ++i) out[i] = static_cast<char>(memory.read8(buf + i));
+            return out;
+        };
+
+        // Case-mismatched absolute open + stat + opendir.
+        const auto fd = static_cast<int>(call("_open", {guest_str("/applications/demo.app/contents/macos/demo"), 0}));
+        require(fd >= 0, "case-insensitive _open failed");
+        require(read_fd(fd) == "demo-bin", "case-insensitive _open read wrong content");
+        require(call("_close", {static_cast<std::uint64_t>(fd)}) == 0, "_close failed");
+
+        const auto st_buf = context.allocate_guest(144);
+        require(call("_stat", {guest_str("/USERS/ALCHEMY/CASED\x49R/HELLO.TXT"), st_buf}) == 0, "case-insensitive _stat failed");
+        const auto dir_ptr = call("_opendir", {guest_str("/users/alchemy/casedir")});
+        require(dir_ptr != 0, "case-insensitive _opendir failed");
+        require(call("_closedir", {dir_ptr}) == 0, "_closedir failed");
+
+        // chdir + relative open, and openat(dirfd, ...).
+        require(call("_chdir", {guest_str("/users/alchemy/casedir")}) == 0, "case-insensitive _chdir failed");
+        const auto rel_fd = static_cast<int>(call("_open", {guest_str("HELLO.TXT"), 0}));
+        require(rel_fd >= 0 && read_fd(rel_fd) == "hello-world", "relative case-insensitive _open failed");
+        require(call("_close", {static_cast<std::uint64_t>(rel_fd)}) == 0, "_close rel_fd failed");
+
+        const auto dir_fd = static_cast<int>(call("_open", {guest_str("/users/alchemy/casedir"), 0x100000}));
+        require(dir_fd >= 0, "_open(O_DIRECTORY) failed");
+        const auto at_fd = static_cast<int>(call("_openat", {static_cast<std::uint64_t>(dir_fd), guest_str("hello.txt"), 0}));
+        require(at_fd >= 0 && read_fd(at_fd) == "hello-world", "case-insensitive _openat failed");
+        require(call("_close", {static_cast<std::uint64_t>(at_fd)}) == 0, "_close at_fd failed");
+        require(call("_close", {static_cast<std::uint64_t>(dir_fd)}) == 0, "_close dir_fd failed");
+
+        const auto current_errno = [&] { return memory.read32(call("___error", {})); };
+
+        // ARM64 Darwin open(2) reads variadic `mode` from slot 0 on the callback stack when O_CREAT is set.
+        engine.write64((engine.state().sp - 256) & ~15ULL, 0644);
+
+        // O_CREAT | O_EXCL must fail with EEXIST (17) on case collision.
+        const auto excl_fd = call("_open", {guest_str("/users/alchemy/casedir/HELLO.TXT"), 0x0001 | 0x200 | 0x800});
+        require(excl_fd == UINT64_MAX && current_errno() == 17, "O_CREAT|O_EXCL did not fail with EEXIST on case collision");
+
+        // O_CREAT | O_TRUNC overwrites existing Hello.txt in place (no duplicate sibling).
+        const auto trunc_fd = static_cast<int>(call("_open", {guest_str("/users/alchemy/casedir/HELLO.TXT"), 0x0001 | 0x200 | 0x400}));
+        require(trunc_fd >= 0, "O_CREAT|O_TRUNC failed");
+        const auto updated = guest_str("updated");
+        require(call("_write", {static_cast<std::uint64_t>(trunc_fd), updated, 7}) == 7, "_write failed");
+        require(call("_close", {static_cast<std::uint64_t>(trunc_fd)}) == 0, "_close trunc_fd failed");
+        require(read(case_dir / "Hello.txt") == "updated", "O_CREAT|O_TRUNC did not update existing Hello.txt");
+
+        // Case-only rename: hello.txt -> Renamed.TXT updates on-disk casing cleanly.
+        require(call("_rename", {guest_str("/users/alchemy/casedir/hello.txt"), guest_str("/users/alchemy/casedir/Renamed.TXT")}) == 0,
+                "case-only _rename failed");
+        const auto after_rename = alchemy::resolve_case_insensitive_relative(
+            root, "users/alchemy/casedir/renamed.txt", alchemy::CaseResolveMode::full, true);
+        require(generic(after_rename) == generic(case_dir / "Renamed.TXT"),
+                "case-only rename did not update filename casing: " + generic(after_rename));
+        require(read(case_dir / "Renamed.TXT") == "updated", "case-only rename lost content");
+
+        // renamex_np with RENAME_EXCL (0x4) fails with EEXIST on case collision.
+        const auto excl_ren = call("_renamex_np", {
+            guest_str("/users/alchemy/casedir/other.txt"),
+            guest_str("/users/alchemy/casedir/RENAMED.TXT"),
+            0x4
+        });
+        require(excl_ren == UINT64_MAX && current_errno() == 17, "_renamex_np(RENAME_EXCL) did not fail with EEXIST");
+
+        // Case-colliding rename replaces destination with requested casing.
+        const auto collide_rc = call("_rename", {guest_str("/users/alchemy/casedir/other.txt"), guest_str("/users/alchemy/casedir/RENAMED.TXT")});
+        const auto collide_err = current_errno();
+        require(collide_rc == 0,
+                "case-colliding _rename failed (rc=" + std::to_string(collide_rc) + ", errno=" + std::to_string(collide_err) + ")");
+        const auto after_collide = alchemy::resolve_case_insensitive_relative(
+            root, "users/alchemy/casedir/renamed.txt", alchemy::CaseResolveMode::full, true);
+        require(generic(after_collide) == generic(case_dir / "RENAMED.TXT"),
+                "case-colliding rename did not take destination casing: " + generic(after_collide));
+        require(read(case_dir / "RENAMED.TXT") == "other-data", "case-colliding rename did not replace contents");
+
+#ifndef _WIN32
+        // Outside the Alchemy root, Linux stays strictly case-sensitive.
+        const auto outside_wrong = generic(outside_dir / "casesensitive.txt");
+        const auto outside_fd = call("_open", {guest_str(outside_wrong), 0});
+        require(outside_fd == UINT64_MAX && current_errno() == 2,
+                "path outside Alchemy root unexpectedly resolved case-insensitively on Linux");
+#endif
+    }
+}
+
 } // namespace
 
 int main() {
@@ -613,6 +780,7 @@ int main() {
         runtime_links_and_system_directories(); runtime_links_shared_between_processes();
         runtime_discovery_and_bottle_cli();
         native_zip_and_pkg_install();
+        case_insensitive_root_lookups();
         unconfigured_paths_unchanged();
         std::cout << "Alchemy install tests passed\n";
         return 0;

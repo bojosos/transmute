@@ -7,12 +7,13 @@
 // master writes the slave reads, and the other way. Both ends carry the
 // Terminal, whose attributes are in the named section "alchemy-pty-<n>", so
 // every process with an end (a child's inherited slave, a reopened
-// /dev/ttys<n>) sees one termios and one window size. Of the line discipline
-// only the byte mappings apply: output OPOST|ONLCR (the slave's "\n" reads
-// "\r\n" on the master) and input ICRNL, INLCR and IGNCR (the master's
-// writes). There is no echo, canonical-mode line editing, or signal
-// generation (ISIG, SIGWINCH): programs that put the terminal in raw mode, as
-// shells and REPLs do, do not need them.
+// /dev/ttys<n>) sees one termios and one window size. The master-side line
+// discipline implements input mapping (ICRNL/INLCR/IGNCR), output mapping
+// (OPOST|ONLCR), echo (ECHO/ECHOE/ECHOK/ECHOKE/ECHONL/ECHOCTL), canonical
+// line editing (ICANON: VERASE/VKILL/VWERASE/VEOF/VEOL/VEOL2), signal
+// generation (ISIG: VINTR/VQUIT/VSUSP), and TIOCSWINSZ SIGWINCH delivery.
+// Raw-mode programs (shells, REPLs, curses) clear ICANON/ECHO/ISIG and bypass
+// line editing cleanly.
 //
 // The host's own console (standard streams that are a console) has real
 // termios too: tcgetattr/tcsetattr map ICANON, ECHO and ISIG onto its input
@@ -53,42 +54,72 @@ std::optional<std::uint32_t> device_number(std::string_view path) {
 
 // A new terminal's attributes (<sys/ttydefaults.h>; a pty's cflag is CS8 | CREAD | HUPCL).
 void initialize(TerminalShared& shared) {
-    shared = {};
     shared.iflag = 0x2b02;   // BRKINT | ICRNL | IXON | IXANY | IMAXBEL
     shared.oflag = 0x3;      // OPOST | ONLCR
     shared.cflag = 0x4b00;   // CREAD | CS8 | HUPCL
     shared.lflag = 0x5cb;    // ECHOKE | ECHOE | ECHO | ECHOCTL | ISIG | ICANON | IEXTEN
     constexpr std::uint8_t cc[20] = {4, 0xff, 0xff, 0x7f, 0x17, 0x15, 0x12, 0xff, 3, 0x1c, 0x1a, 0x19, 0x11, 0x13, 0x16, 0x0f, 1, 0, 0x14, 0xff};
     std::memcpy(shared.cc, cc, sizeof(cc));
+    std::memset(shared.reserved, 0, sizeof(shared.reserved));
     shared.ispeed = shared.ospeed = 38400;
+    shared.rows = shared.columns = shared.xpixel = shared.ypixel = 0;
+    shared.foreground = 0;
+    shared.unlocked = 0;
+    shared.eof_pending.store(0, std::memory_order_relaxed);
+    shared.pending_signals.store(0, std::memory_order_relaxed);
+    shared.pending_pgrp.store(0, std::memory_order_relaxed);
 }
 
-// TIOCSWINSZ, openpty: the struct winsize at `address`.
-void set_window_size(const transmute::GuestMemory& memory, std::uint64_t address, TerminalShared& shared) {
+// TIOCSWINSZ, openpty: the struct winsize at `address`. Returns true when any field changed.
+bool set_window_size(const transmute::GuestMemory& memory, std::uint64_t address, TerminalShared& shared) {
     std::array<std::uint8_t, winsize_size> value{};
     memory.read_bytes(address, value);
-    std::memcpy(reinterpret_cast<std::uint8_t*>(&shared) + termios_size, value.data(), value.size());
+    auto* dest = reinterpret_cast<std::uint8_t*>(&shared) + termios_size;
+    const bool changed = std::memcmp(dest, value.data(), value.size()) != 0;
+    std::memcpy(dest, value.data(), value.size());
+    return changed;
 }
 
-// The bytes `input` becomes on the way to the other end.
-std::vector<std::uint8_t> mapped(std::span<const std::uint8_t> input, const TerminalShared& shared, bool master) {
+// Darwin termios lflag bits (<sys/termios.h>).
+constexpr std::uint64_t kEchoKe = 0x1, kEchoE = 0x2, kEchoK = 0x4, kEcho = 0x8, kEchoNl = 0x10,
+                        kEchoCtl = 0x40, kIsig = 0x80, kIcanon = 0x100, kIexten = 0x400, kNoFlsh = 0x80000000ULL;
+constexpr std::uint8_t kVDisable = 0xff;
+
+bool is_ctrl_echo(std::uint8_t byte, std::uint64_t lflag) {
+    return (lflag & kEchoCtl) != 0 && ((byte < 0x20 && byte != '\t' && byte != '\n' && byte != '\r') || byte == 0x7f);
+}
+
+void append_echo_raw(Terminal& term, std::uint8_t byte, const TerminalShared& shared) {
+    if (byte == '\n' && (shared.oflag & 0x3) == 0x3) term.echo_buf.push_back('\r');
+    term.echo_buf.push_back(byte);
+}
+
+void append_echo_char(Terminal& term, std::uint8_t byte, const TerminalShared& shared) {
+    if (is_ctrl_echo(byte, shared.lflag)) {
+        term.echo_buf.push_back('^');
+        term.echo_buf.push_back(byte == 0x7f ? static_cast<std::uint8_t>('?') : static_cast<std::uint8_t>(byte + '@'));
+    } else {
+        append_echo_raw(term, byte, shared);
+    }
+}
+
+void append_erase_visual(Terminal& term, std::uint8_t removed, const TerminalShared& shared) {
+    const unsigned cols = is_ctrl_echo(removed, shared.lflag) ? 2U : 1U;
+    for (unsigned i = 0; i < cols; ++i) {
+        term.echo_buf.push_back('\b');
+        term.echo_buf.push_back(' ');
+        term.echo_buf.push_back('\b');
+    }
+}
+
+// Slave-to-master output mapping (OPOST | ONLCR).
+std::vector<std::uint8_t> map_slave_output(std::span<const std::uint8_t> input, const TerminalShared& shared) {
     std::vector<std::uint8_t> out;
     out.reserve(input.size() + input.size() / 8);
-    if (master) {
-        const auto iflag = shared.iflag;
-        for (auto byte : input) {
-            if (byte == '\r') {
-                if (iflag & 0x80) continue;          // IGNCR
-                if (iflag & 0x100) byte = '\n';      // ICRNL
-            } else if (byte == '\n' && (iflag & 0x40)) byte = '\r';   // INLCR
-            out.push_back(byte);
-        }
-    } else {
-        const bool newline = (shared.oflag & 0x3) == 0x3;   // OPOST | ONLCR
-        for (const auto byte : input) {
-            if (byte == '\n' && newline) out.push_back('\r');
-            out.push_back(byte);
-        }
+    const bool newline = (shared.oflag & 0x3) == 0x3;   // OPOST | ONLCR
+    for (const auto byte : input) {
+        if (byte == '\n' && newline) out.push_back('\r');
+        out.push_back(byte);
     }
     return out;
 }
@@ -151,6 +182,7 @@ int DarwinServices::Impl::open_master_terminal(std::uint64_t flags) {
     initialize(*terminal->shared);
     auto [master, slave] = connected_stream_pair();
     master->terminal = terminal; master->terminal_master = true;
+    terminal->master_socket = master;
     if (flags & 4) master->status_flags |= 4U;   // O_NONBLOCK
     terminal->unopened = std::move(slave);
     { std::lock_guard lock(mutex); terminals[terminal->number] = terminal; }
@@ -180,6 +212,7 @@ void DarwinServices::Impl::attach_terminal(const std::shared_ptr<NetworkSocket>&
     }
     socket->terminal = std::move(terminal);
     socket->terminal_master = master;
+    if (master) socket->terminal->master_socket = socket;
 }
 
 std::optional<int> DarwinServices::Impl::open_pseudo_terminal(const std::filesystem::path& name, std::uint64_t flags) {
@@ -221,31 +254,209 @@ std::optional<int> DarwinServices::Impl::open_pseudo_terminal(const std::filesys
     return add_file(std::move(record));
 }
 
+void DarwinServices::Impl::deliver_terminal_signal(TerminalShared& shared, std::uint64_t signal) {
+    const auto group = shared.foreground;
+    if (!group || !signal || signal > 31) return;
+    const auto bit = 1U << static_cast<unsigned>(signal - 1);
+    shared.pending_pgrp.store(group, std::memory_order_release);
+    shared.pending_signals.fetch_or(bit, std::memory_order_acq_rel);
+    if (group == own_pgid && !fork_child) {
+        shared.pending_signals.fetch_and(~bit, std::memory_order_acq_rel);
+    }
+    if (signal_foreground_group) signal_foreground_group(group, signal);
+}
+
+void DarwinServices::Impl::check_terminal_signals(TerminalShared& shared) {
+    if (!deliver_self_signal || fork_child) return;
+    if (shared.pending_pgrp.load(std::memory_order_acquire) != own_pgid) return;
+    const auto bits = shared.pending_signals.exchange(0, std::memory_order_acq_rel);
+    for (unsigned s = 1; s <= 31; ++s) {
+        if (bits & (1U << (s - 1))) deliver_self_signal(s);
+    }
+}
+
+std::uint64_t DarwinServices::Impl::terminal_read(transmute::GuestMemory& memory, const std::shared_ptr<File>& record,
+    std::uint64_t address, std::uint64_t size) {
+    const auto& socket = *record->socket;
+    auto& terminal = *socket.terminal;
+    if (!size) return 0;
+    if (socket.terminal_master) {
+        std::vector<std::uint8_t> echoed;
+        {
+            std::lock_guard lock(terminal.gate);
+            if (!terminal.echo_buf.empty()) {
+                const auto take = static_cast<std::size_t>(std::min<std::uint64_t>(size, terminal.echo_buf.size()));
+                echoed.assign(terminal.echo_buf.begin(), terminal.echo_buf.begin() + static_cast<std::ptrdiff_t>(take));
+                terminal.echo_buf.erase(terminal.echo_buf.begin(), terminal.echo_buf.begin() + static_cast<std::ptrdiff_t>(take));
+            }
+        }
+        if (!echoed.empty()) {
+            validate(memory, address, echoed.size(), true);
+            memory.write_bytes(address, echoed);
+            return echoed.size();
+        }
+        return network_io(memory, record, address, size, 0, false);
+    }
+    // Slave side: deliver cross-process terminal signals and honor queued VEOF pulses.
+    check_terminal_signals(*terminal.shared);
+    if (terminal.shared->eof_pending.load(std::memory_order_acquire) > 0) {
+        bool has_socket_bytes = false;
+        {
+            std::lock_guard slock(record->socket->gate);
+            if (!record->closed && !record->socket->closed) {
+                if (const auto avail = host::net::readable_bytes(record->socket->handle); avail && *avail > 0)
+                    has_socket_bytes = true;
+            }
+        }
+        if (!has_socket_bytes) {
+            std::uint32_t expected = terminal.shared->eof_pending.load(std::memory_order_acquire);
+            while (expected > 0 && !terminal.shared->eof_pending.compare_exchange_weak(expected, expected - 1, std::memory_order_acq_rel)) {}
+            if (expected > 0) return 0;
+        }
+    }
+    return network_io(memory, record, address, size, 0, false);
+}
+
 std::uint64_t DarwinServices::Impl::terminal_write(transmute::GuestMemory& memory, const std::shared_ptr<File>& record,
     std::uint64_t address, std::uint64_t size) {
     const auto& socket = *record->socket;
+    auto& terminal = *socket.terminal;
+    auto& shared = *terminal.shared;
     const auto count = static_cast<std::size_t>(std::min<std::uint64_t>(size, 65536));   // a short write, as a terminal's
     validate(memory, address, count, false);
     std::vector<std::uint8_t> input(count);
     memory.read_bytes(address, input);
-    const auto output = mapped(input, *socket.terminal->shared, socket.terminal_master);
-    if (output == input) return network_io(memory, record, address, count, 0, true);
-    const auto temporary = context.allocate_guest(std::max<std::size_t>(output.size(), 1));
-    std::uint64_t sent;
-    try {
-        memory.write_bytes(temporary, output);
-        sent = network_io(memory, record, temporary, output.size(), 0, true);
-    } catch (...) { context.release_guest(temporary); throw; }
-    context.release_guest(temporary);
-    if (sent == output.size()) return count;
-    // A short send: the input bytes whose mapping went out whole (at least one).
-    std::uint64_t consumed = 0, covered = 0;
-    for (const auto byte : input) {
-        const auto width = mapped(std::span(&byte, 1), *socket.terminal->shared, socket.terminal_master).size();
-        if (covered + width > sent) break;
-        covered += width; ++consumed;
+
+    if (!socket.terminal_master) {
+        const auto output = map_slave_output(input, shared);
+        if (output == input) return network_io(memory, record, address, count, 0, true);
+        const auto temporary = context.allocate_guest(std::max<std::size_t>(output.size(), 1));
+        std::uint64_t sent;
+        try {
+            memory.write_bytes(temporary, output);
+            sent = network_io(memory, record, temporary, output.size(), 0, true);
+        } catch (...) { context.release_guest(temporary); throw; }
+        context.release_guest(temporary);
+        if (sent == output.size()) return count;
+        std::uint64_t consumed = 0, covered = 0;
+        for (const auto byte : input) {
+            const auto width = map_slave_output(std::span(&byte, 1), shared).size();
+            if (covered + width > sent) break;
+            covered += width; ++consumed;
+        }
+        return std::max<std::uint64_t>(consumed, sent ? 1 : 0);
     }
-    return std::max<std::uint64_t>(consumed, sent ? 1 : 0);
+
+    // Master-side synchronous line discipline: input flags, ISIG, ICANON editing, and ECHO.
+    std::vector<std::uint8_t> to_slave;
+    std::vector<std::uint64_t> signals;
+    to_slave.reserve(count);
+    {
+        std::lock_guard lock(terminal.gate);
+        const auto iflag = shared.iflag;
+        const auto lflag = shared.lflag;
+        const auto matches_cc = [&](std::size_t idx, std::uint8_t b) {
+            return shared.cc[idx] != kVDisable && b == shared.cc[idx];
+        };
+        for (auto byte : input) {
+            if (byte == '\r') {
+                if (iflag & 0x80) continue;        // IGNCR
+                if (iflag & 0x100) byte = '\n';    // ICRNL
+            } else if (byte == '\n' && (iflag & 0x40)) {
+                byte = '\r';                       // INLCR
+            }
+            if (lflag & kIsig) {
+                std::uint64_t sig = 0;
+                if (matches_cc(8, byte)) sig = 2;       // VINTR -> SIGINT
+                else if (matches_cc(9, byte)) sig = 3;  // VQUIT -> SIGQUIT
+                else if (matches_cc(10, byte)) sig = 18; // VSUSP -> SIGTSTP
+                if (sig) {
+                    if (lflag & kEcho) append_echo_char(terminal, byte, shared);
+                    if (!(lflag & kNoFlsh)) terminal.line_buf.clear();
+                    signals.push_back(sig);
+                    continue;
+                }
+            }
+            if (!(lflag & kIcanon)) {
+                if (!terminal.line_buf.empty()) {
+                    to_slave.insert(to_slave.end(), terminal.line_buf.begin(), terminal.line_buf.end());
+                    terminal.line_buf.clear();
+                }
+                if (lflag & kEcho) append_echo_char(terminal, byte, shared);
+                to_slave.push_back(byte);
+                continue;
+            }
+            // Canonical mode (ICANON): VERASE, VWERASE, VKILL, VEOF, VEOL/VEOL2/'\n'.
+            if (matches_cc(3, byte)) {   // VERASE
+                if (!terminal.line_buf.empty()) {
+                    const auto removed = terminal.line_buf.back();
+                    terminal.line_buf.pop_back();
+                    if (lflag & kEcho) {
+                        if (lflag & kEchoE) append_erase_visual(terminal, removed, shared);
+                        else append_echo_char(terminal, byte, shared);
+                    }
+                }
+                continue;
+            }
+            if ((lflag & kIexten) && matches_cc(4, byte)) {   // VWERASE
+                while (!terminal.line_buf.empty() && (terminal.line_buf.back() == ' ' || terminal.line_buf.back() == '\t')) {
+                    const auto removed = terminal.line_buf.back();
+                    terminal.line_buf.pop_back();
+                    if ((lflag & kEcho) && (lflag & kEchoE)) append_erase_visual(terminal, removed, shared);
+                }
+                while (!terminal.line_buf.empty() && terminal.line_buf.back() != ' ' && terminal.line_buf.back() != '\t') {
+                    const auto removed = terminal.line_buf.back();
+                    terminal.line_buf.pop_back();
+                    if ((lflag & kEcho) && (lflag & kEchoE)) append_erase_visual(terminal, removed, shared);
+                }
+                continue;
+            }
+            if (matches_cc(5, byte)) {   // VKILL
+                if (lflag & kEcho) {
+                    if ((lflag & kEchoKe) && (lflag & kEchoE)) {
+                        while (!terminal.line_buf.empty()) {
+                            append_erase_visual(terminal, terminal.line_buf.back(), shared);
+                            terminal.line_buf.pop_back();
+                        }
+                    } else {
+                        append_echo_char(terminal, byte, shared);
+                        if (lflag & kEchoK) append_echo_raw(terminal, '\n', shared);
+                    }
+                }
+                terminal.line_buf.clear();
+                continue;
+            }
+            if (matches_cc(0, byte)) {   // VEOF
+                if (!terminal.line_buf.empty()) {
+                    to_slave.insert(to_slave.end(), terminal.line_buf.begin(), terminal.line_buf.end());
+                    terminal.line_buf.clear();
+                } else {
+                    shared.eof_pending.fetch_add(1, std::memory_order_acq_rel);
+                }
+                continue;
+            }
+            const bool is_eol = byte == '\n' || matches_cc(1, byte) || matches_cc(2, byte);
+            terminal.line_buf.push_back(byte);
+            if ((lflag & kEcho) || (byte == '\n' && (lflag & kEchoNl))) {
+                append_echo_char(terminal, byte, shared);
+            }
+            if (is_eol) {
+                to_slave.insert(to_slave.end(), terminal.line_buf.begin(), terminal.line_buf.end());
+                terminal.line_buf.clear();
+            }
+        }
+    }
+
+    if (!to_slave.empty()) {
+        const auto temporary = context.allocate_guest(to_slave.size());
+        try {
+            memory.write_bytes(temporary, to_slave);
+            static_cast<void>(network_io(memory, record, temporary, to_slave.size(), 0, true));
+        } catch (...) { context.release_guest(temporary); throw; }
+        context.release_guest(temporary);
+    }
+    for (const auto sig : signals) deliver_terminal_signal(shared, sig);
+    return count;
 }
 
 std::uint64_t DarwinServices::Impl::terminal_stat(transmute::GuestMemory& memory, std::uint64_t result, const NetworkSocket& socket) {
@@ -272,7 +483,28 @@ std::optional<std::uint64_t> DarwinServices::Impl::terminal_ioctl(transmute::Gue
         const auto at = argument(termios_size, false);
         std::array<std::uint8_t, termios_size> value{};
         memory.read_bytes(at, value);
-        std::memcpy(bytes, value.data(), value.size());
+        const bool flush = request == 0x80487416;
+        std::vector<std::uint8_t> to_flush;
+        std::shared_ptr<NetworkSocket> master_sock;
+        {
+            std::lock_guard lock(socket.terminal->gate);
+            const auto old_lflag = shared.lflag;
+            std::memcpy(bytes, value.data(), value.size());
+            if (flush) {
+                socket.terminal->line_buf.clear();
+                socket.terminal->echo_buf.clear();
+                shared.eof_pending.store(0, std::memory_order_release);
+            } else if ((old_lflag & kIcanon) && !(shared.lflag & kIcanon) && !socket.terminal->line_buf.empty()) {
+                to_flush.swap(socket.terminal->line_buf);
+                master_sock = socket.terminal->master_socket.lock();
+            }
+        }
+        if (!to_flush.empty() && master_sock) {
+            std::lock_guard slock(master_sock->gate);
+            if (!master_sock->closed && master_sock->handle) {
+                static_cast<void>(host::net::send(master_sock->handle, std::as_bytes(std::span(to_flush)), 0));
+            }
+        }
         return 0;
     }
     case 0x40087468: {   // TIOCGWINSZ
@@ -280,7 +512,9 @@ std::optional<std::uint64_t> DarwinServices::Impl::terminal_ioctl(transmute::Gue
         return 0;
     }
     case 0x80087467: {   // TIOCSWINSZ
-        set_window_size(memory, argument(winsize_size, false), shared);
+        if (set_window_size(memory, argument(winsize_size, false), shared)) {
+            deliver_terminal_signal(shared, 28);   // SIGWINCH
+        }
         return 0;
     }
     case 0x40807453: {   // TIOCPTYGNAME: the master's slave name (libuv tells the ends apart by it)
@@ -307,7 +541,14 @@ std::optional<std::uint64_t> DarwinServices::Impl::terminal_ioctl(transmute::Gue
     case 0x40047473:   // TIOCOUTQ: written bytes are already sent
         memory.write32(argument(4, true), 0);
         return 0;
-    case 0x80047410: case 0x2000740d: case 0x2000740e: case 0x20007471:   // TIOCFLUSH, TIOCEXCL, TIOCNXCL, TIOCNOTTY
+    case 0x80047410: {   // TIOCFLUSH
+        std::lock_guard lock(socket.terminal->gate);
+        socket.terminal->line_buf.clear();
+        socket.terminal->echo_buf.clear();
+        shared.eof_pending.store(0, std::memory_order_release);
+        return 0;
+    }
+    case 0x2000740d: case 0x2000740e: case 0x20007471:   // TIOCEXCL, TIOCNXCL, TIOCNOTTY
         return 0;
     default:
         return std::nullopt;
@@ -455,7 +696,28 @@ void DarwinServices::Impl::install_terminals() {
         validate(m, s.x[2], termios_size, false);
         std::array<std::uint8_t, termios_size> value{};
         m.read_bytes(s.x[2], value);
-        std::memcpy(socket->terminal->shared, value.data(), value.size());
+        const bool flush = (s.x[1] & ~0x10ULL) == 2;   // TCSAFLUSH
+        std::vector<std::uint8_t> to_flush;
+        std::shared_ptr<NetworkSocket> master_sock;
+        {
+            std::lock_guard lock(socket->terminal->gate);
+            const auto old_lflag = socket->terminal->shared->lflag;
+            std::memcpy(socket->terminal->shared, value.data(), value.size());
+            if (flush) {
+                socket->terminal->line_buf.clear();
+                socket->terminal->echo_buf.clear();
+                socket->terminal->shared->eof_pending.store(0, std::memory_order_release);
+            } else if ((old_lflag & kIcanon) && !(socket->terminal->shared->lflag & kIcanon) && !socket->terminal->line_buf.empty()) {
+                to_flush.swap(socket->terminal->line_buf);
+                master_sock = socket->terminal->master_socket.lock();
+            }
+        }
+        if (!to_flush.empty() && master_sock) {
+            std::lock_guard slock(master_sock->gate);
+            if (!master_sock->closed && master_sock->handle) {
+                static_cast<void>(host::net::send(master_sock->handle, std::as_bytes(std::span(to_flush)), 0));
+            }
+        }
         return std::uint64_t{0};
     });
     install("_tcgetpgrp", [this](auto& s, auto&) {

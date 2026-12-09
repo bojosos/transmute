@@ -1,18 +1,22 @@
 #define _CRT_SECURE_NO_WARNINGS
 #include "alchemy/darwin_locale.hpp"
+#include "alchemy/host/locale.hpp"
 
 #include <algorithm>
 #include <array>
 #include <bit>
 #include <cerrno>
 #include <climits>
+#include <cmath>
 #include <cstdlib>
 #include <locale.h>
 #include <map>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <stdexcept>
 #include <string>
+#include <string_view>
 
 namespace alchemy {
 namespace {
@@ -43,24 +47,211 @@ std::vector<std::uint32_t> wide_string(const transmute::GuestMemory& memory, std
     }
     throw std::runtime_error("Darwin wide string exceeds limit");
 }
-std::uint32_t character_flags(std::uint32_t value) {
-    if (value > 127) return 0;
-    std::uint32_t flags = 0;
-    const bool upper = value >= 'A' && value <= 'Z', lower = value >= 'a' && value <= 'z';
-    const bool digit = value >= '0' && value <= '9', print = value >= 32 && value < 127;
-    if (upper || lower) flags |= 0x100;
-    if (value < 32 || value == 127) flags |= 0x200;
-    if (digit) flags |= 0x400;
-    if (print && value != 32) flags |= 0x800;
-    if (lower) flags |= 0x1000;
-    if (print && value != 32 && !upper && !lower && !digit) flags |= 0x2000;
-    if (value == 32 || (value >= 9 && value <= 13)) flags |= 0x4000;
-    if (upper) flags |= 0x8000;
-    if (digit || (value >= 'a' && value <= 'f') || (value >= 'A' && value <= 'F')) flags |= 0x10000;
-    if (value == 32 || value == 9) flags |= 0x20000;
-    if (print) flags |= 0x40000;
+std::uint32_t character_flags(std::uint32_t value, bool utf8 = false) {
+    if (value <= 127) {
+        std::uint32_t flags = 0;
+        const bool upper = value >= 'A' && value <= 'Z', lower = value >= 'a' && value <= 'z';
+        const bool digit = value >= '0' && value <= '9', print = value >= 32 && value < 127;
+        if (upper || lower) flags |= 0x100;
+        if (value < 32 || value == 127) flags |= 0x200;
+        if (digit) flags |= 0x400;
+        if (print && value != 32) flags |= 0x800;
+        if (lower) flags |= 0x1000;
+        if (print && value != 32 && !upper && !lower && !digit) flags |= 0x2000;
+        if (value == 32 || (value >= 9 && value <= 13)) flags |= 0x4000;
+        if (upper) flags |= 0x8000;
+        if (digit || (value >= 'a' && value <= 'f') || (value >= 'A' && value <= 'F')) flags |= 0x10000;
+        if (value == 32 || value == 9) flags |= 0x20000;
+        if (print) flags |= 0x40000;
+        return flags;
+    }
+    if (!utf8 || value > 0x10FFFF || (value >= 0xD800 && value <= 0xDFFF)) return 0;
+    if (value <= 0x9F) return 0x200; // C1 control characters
+    // Unicode whitespace (including NBSP, Ogham space, En/Em spaces, Ideographic space).
+    if (value == 0x00A0 || value == 0x1680 || (value >= 0x2000 && value <= 0x200A) ||
+        value == 0x2028 || value == 0x2029 || value == 0x202F || value == 0x205F || value == 0x3000) {
+        return 0x4000 | 0x40000 | (value != 0x2028 && value != 0x2029 ? 0x20000U : 0U);
+    }
+    // Latin-1 Supplement letters, Greek, Cyrillic, and general case-mapped letters.
+    std::uint32_t flags = 0x40000 | 0x800; // print | graph
+    const bool latin1_upper = (value >= 0x00C0 && value <= 0x00D6) || (value >= 0x00D8 && value <= 0x00DE);
+    const bool latin1_lower = (value >= 0x00DF && value <= 0x00F6) || (value >= 0x00F8 && value <= 0x00FF);
+    if (latin1_upper) { flags |= 0x100 | 0x8000; return flags; }
+    if (latin1_lower) { flags |= 0x100 | 0x1000; return flags; }
+    // General Unicode case detection via host::locale::map when available.
+    std::u16string u16;
+    if (value <= 0xFFFF) u16.push_back(static_cast<char16_t>(value));
+    else {
+        const std::uint32_t cp = value - 0x10000;
+        u16.push_back(static_cast<char16_t>(0xD800 + (cp >> 10)));
+        u16.push_back(static_cast<char16_t>(0xDC00 + (cp & 0x3FF)));
+    }
+    const auto lo = host::locale::map("und", u16, host::locale::Mapping::lower);
+    const auto hi = host::locale::map("und", u16, host::locale::Mapping::upper);
+    if (lo && *lo != u16) { flags |= 0x100 | 0x8000; return flags; }
+    if (hi && *hi != u16) { flags |= 0x100 | 0x1000; return flags; }
+    // Non-cased Unicode letter blocks (CJK, Hiragana, Katakana, Hangul, Hebrew, Arabic).
+    if ((value >= 0x0590 && value <= 0x06FF) || (value >= 0x3040 && value <= 0x30FF) ||
+        (value >= 0x4E00 && value <= 0x9FFF) || (value >= 0xAC00 && value <= 0xD7A3)) {
+        flags |= 0x100;
+    } else if (value <= 0x00BF) {
+        flags |= 0x2000; // Latin-1 punctuation/symbols
+    }
     return flags;
 }
+
+std::uint32_t unicode_case_map(std::uint32_t value, bool upper, bool utf8) {
+    if (value <= 127) {
+        return upper ? (value >= 'a' && value <= 'z' ? value - 32 : value)
+                     : (value >= 'A' && value <= 'Z' ? value + 32 : value);
+    }
+    if (!utf8 || value > 0x10FFFF || (value >= 0xD800 && value <= 0xDFFF)) return value;
+    // Fast Latin-1 path + fallback when host::locale is null backend.
+    if (upper && ((value >= 0x00E0 && value <= 0x00F6) || (value >= 0x00F8 && value <= 0x00FE))) return value - 32;
+    if (!upper && ((value >= 0x00C0 && value <= 0x00D6) || (value >= 0x00D8 && value <= 0x00DE))) return value + 32;
+    std::u16string u16;
+    if (value <= 0xFFFF) u16.push_back(static_cast<char16_t>(value));
+    else {
+        const std::uint32_t cp = value - 0x10000;
+        u16.push_back(static_cast<char16_t>(0xD800 + (cp >> 10)));
+        u16.push_back(static_cast<char16_t>(0xDC00 + (cp & 0x3FF)));
+    }
+    if (const auto mapped = host::locale::map("und", u16, upper ? host::locale::Mapping::upper : host::locale::Mapping::lower)) {
+        if (mapped->size() == 1) return (*mapped)[0];
+        if (mapped->size() == 2 && (*mapped)[0] >= 0xD800 && (*mapped)[0] <= 0xDBFF &&
+            (*mapped)[1] >= 0xDC00 && (*mapped)[1] <= 0xDFFF) {
+            return 0x10000u + ((static_cast<std::uint32_t>((*mapped)[0] - 0xD800) << 10) |
+                               static_cast<std::uint32_t>((*mapped)[1] - 0xDC00));
+        }
+    }
+    return value;
+}
+
+std::optional<std::string> canonical_locale_name(std::string_view name) {
+    if (name == "C" || name == "POSIX") return std::string("C");
+    if (name == "UTF-8") return std::string("UTF-8");
+    if (name == "C.UTF-8" || name == "C.utf8" || name == "POSIX.UTF-8" || name == "POSIX.utf8")
+        return std::string("C.UTF-8");
+    if (name == "en_US.UTF-8" || name == "en_US.utf8") return std::string("en_US.UTF-8");
+    if (name == "en_GB.UTF-8" || name == "en_GB.utf8") return std::string("en_GB.UTF-8");
+    if (name == "en_CA.UTF-8" || name == "en_AU.UTF-8" || name == "fr_FR.UTF-8" ||
+        name == "de_DE.UTF-8" || name == "es_ES.UTF-8" || name == "ja_JP.UTF-8" ||
+        name == "zh_CN.UTF-8" || name == "ko_KR.UTF-8") {
+        return std::string(name);
+    }
+    return std::nullopt;
+}
+
+bool is_utf8_name(std::string_view name) noexcept {
+    return name == "UTF-8" || name.ends_with(".UTF-8") || name.ends_with(".utf8");
+}
+
+struct Utf8State {
+    std::uint32_t cp{};
+    std::uint8_t remaining{};
+    std::uint8_t total{};
+};
+
+Utf8State read_mbstate(transmute::GuestMemory& m, std::uint64_t ps, const Utf8State& fallback) {
+    if (!ps) return fallback;
+    Utf8State st;
+    st.cp = m.read32(ps);
+    st.remaining = m.read8(checked(ps, 4));
+    st.total = m.read8(checked(ps, 5));
+    return st;
+}
+
+void write_mbstate(transmute::GuestMemory& m, std::uint64_t ps, Utf8State& fallback, const Utf8State& st) {
+    if (!ps) { fallback = st; return; }
+    if (st.remaining == 0) {
+        m.fill_bytes(ps, 0, 8);
+    } else {
+        m.write32(ps, st.cp);
+        m.write8(checked(ps, 4), st.remaining);
+        m.write8(checked(ps, 5), st.total);
+    }
+}
+
+std::uint64_t utf8_mbrtowc(transmute::GuestMemory& m, std::uint64_t pwc, std::uint64_t s, std::uint64_t n,
+                           std::uint64_t ps, Utf8State& internal) {
+    if (!s) {
+        write_mbstate(m, ps, internal, {});
+        return 0;
+    }
+    if (!n) return UINT64_MAX - 1;
+    Utf8State st = read_mbstate(m, ps, internal);
+    std::uint64_t consumed = 0;
+    while (consumed < n) {
+        const auto b = m.read8(checked(s, consumed));
+        if (st.remaining == 0) {
+            if (b < 0x80) {
+                if (pwc) m.write32(pwc, b);
+                write_mbstate(m, ps, internal, {});
+                return b == 0 ? 0 : 1;
+            }
+            if ((b & 0xE0) == 0xC0) {
+                if (b < 0xC2) throw LocaleError{eilseq};
+                st = {static_cast<std::uint32_t>(b & 0x1Fu), 1, 2};
+                ++consumed;
+            } else if ((b & 0xF0) == 0xE0) {
+                st = {static_cast<std::uint32_t>(b & 0x0Fu), 2, 3};
+                ++consumed;
+            } else if ((b & 0xF8) == 0xF0) {
+                if (b > 0xF4) throw LocaleError{eilseq};
+                st = {static_cast<std::uint32_t>(b & 0x07u), 3, 4};
+                ++consumed;
+            } else {
+                throw LocaleError{eilseq};
+            }
+        } else {
+            if ((b & 0xC0) != 0x80) throw LocaleError{eilseq};
+            if (st.remaining == st.total - 1) {
+                if (st.total == 3 && ((st.cp == 0 && b < 0xA0) || (st.cp == 0x0D && b >= 0xA0)))
+                    throw LocaleError{eilseq};
+                if (st.total == 4 && ((st.cp == 0 && b < 0x90) || (st.cp == 0x04 && b >= 0x90)))
+                    throw LocaleError{eilseq};
+            }
+            st.cp = (st.cp << 6) | static_cast<std::uint32_t>(b & 0x3Fu);
+            --st.remaining;
+            ++consumed;
+            if (st.remaining == 0) {
+                const auto cp = st.cp;
+                write_mbstate(m, ps, internal, {});
+                if (pwc) m.write32(pwc, cp);
+                return cp == 0 ? 0 : consumed;
+            }
+        }
+    }
+    write_mbstate(m, ps, internal, st);
+    return UINT64_MAX - 1;
+}
+
+std::size_t utf8_encode_cp(std::uint32_t wc, std::array<std::uint8_t, 4>& out) {
+    if (wc > 0x10FFFF || (wc >= 0xD800 && wc <= 0xDFFF)) throw LocaleError{eilseq};
+    if (wc < 0x80) { out[0] = static_cast<std::uint8_t>(wc); return 1; }
+    if (wc < 0x800) {
+        out[0] = static_cast<std::uint8_t>(0xC0 | (wc >> 6));
+        out[1] = static_cast<std::uint8_t>(0x80 | (wc & 0x3F));
+        return 2;
+    }
+    if (wc < 0x10000) {
+        out[0] = static_cast<std::uint8_t>(0xE0 | (wc >> 12));
+        out[1] = static_cast<std::uint8_t>(0x80 | ((wc >> 6) & 0x3F));
+        out[2] = static_cast<std::uint8_t>(0x80 | (wc & 0x3F));
+        return 3;
+    }
+    out[0] = static_cast<std::uint8_t>(0xF0 | (wc >> 18));
+    out[1] = static_cast<std::uint8_t>(0x80 | ((wc >> 12) & 0x3F));
+    out[2] = static_cast<std::uint8_t>(0x80 | ((wc >> 6) & 0x3F));
+    out[3] = static_cast<std::uint8_t>(0x80 | (wc & 0x3F));
+    return 4;
+}
+
+struct LocaleData {
+    // 0: COLLATE, 1: CTYPE, 2: MONETARY, 3: NUMERIC, 4: TIME, 5: MESSAGES
+    std::array<std::string, 6> categories{"C", "C", "C", "C", "C", "C"};
+    bool utf8_ctype() const noexcept { return is_utf8_name(categories[1]); }
+};
 
 class LocaleState {
 public:
@@ -80,12 +271,24 @@ public:
     _locale_t host_locale{};
 #endif
     std::mutex mutex;
-    std::map<std::uint64_t, bool> locales;
+    LocaleData global_locale;
+    std::map<std::uint64_t, LocaleData> locales;
     std::map<std::uint64_t, std::uint64_t> current_locales;
-    std::uint64_t locale_name{}, conventions{};
+    std::map<std::uint64_t, Utf8State> internal_mbrtowc_state;
+    std::map<std::string, std::uint64_t> name_strings;
+    std::uint64_t locale_name{}, utf8_codeset{}, conventions{};
     std::array<std::uint64_t, 7> environment_keys{};
     std::uint64_t language_key{};
     std::array<std::uint64_t, 58> language_info{};
+
+    std::uint64_t intern_name_locked(const std::string& name) {
+        if (const auto it = name_strings.find(name); it != name_strings.end()) return it->second;
+        const auto addr = context.allocate_guest(name.size() + 1);
+        write_string(context.calling_engine(), addr, name);
+        name_strings.emplace(name, addr);
+        return addr;
+    }
+
     std::string environment(std::uint64_t key) {
         const auto function = context.resolve(library, "_getenv");
         if (!function) throw std::runtime_error("Darwin locale requires getenv service");
@@ -93,31 +296,89 @@ public:
         const auto value = context.calling_engine().invoke_callback(function->address, arguments);
         return value ? string(context.calling_engine(), value) : std::string{};
     }
-    void select_environment(unsigned category) {
-        const auto supported = [](std::string_view name) { if (name != "C" && name != "POSIX") throw LocaleError{enoent}; };
-        const auto all = environment(environment_keys[0]);
-        if (!all.empty()) { supported(all); return; }
-        const auto select = [&](unsigned current) {
-            auto selected = environment(environment_keys[current]);
-            if (selected.empty()) selected = environment(language_key);
-            if (selected.empty()) selected = "C";
-            supported(selected);
-        };
-        // Validate every category before accepting LC_ALL. C and POSIX share
-        // the canonical C state, so no partial category mutation is necessary.
-        if (category == 0) for (unsigned current = 1; current < environment_keys.size(); ++current) select(current);
-        else select(category);
+
+    std::string resolve_env_category(unsigned category) {
+        // category is 1..6 (COLLATE..MESSAGES)
+        auto selected = environment(environment_keys[0]); // LC_ALL
+        if (selected.empty()) selected = environment(environment_keys[category]);
+        if (selected.empty()) selected = environment(language_key); // LANG
+        if (selected.empty()) selected = "C";
+        const auto canonical = canonical_locale_name(selected);
+        if (!canonical) throw LocaleError{enoent};
+        return *canonical;
     }
+
+    std::string set_global(unsigned category, const std::optional<std::string>& requested) {
+        // Validate every affected category BEFORE mutating global_locale.
+        std::array<std::string, 6> next;
+        {
+            std::lock_guard lock(mutex);
+            next = global_locale.categories;
+        }
+        if (requested) {
+            if (requested->empty()) {
+                if (category == 0) {
+                    for (unsigned cur = 1; cur <= 6; ++cur) next[cur - 1] = resolve_env_category(cur);
+                } else {
+                    next[category - 1] = resolve_env_category(category);
+                }
+            } else {
+                const auto canonical = canonical_locale_name(*requested);
+                if (!canonical) throw LocaleError{enoent};
+                if (category == 0) next.fill(*canonical);
+                else next[category - 1] = *canonical;
+            }
+            std::lock_guard lock(mutex);
+            global_locale.categories = next;
+        }
+        if (category != 0) return next[category - 1];
+        const bool uniform = std::all_of(next.begin() + 1, next.end(), [&](const std::string& s) { return s == next[0]; });
+        if (uniform) return next[0];
+        std::string composite;
+        for (std::size_t i = 0; i < next.size(); ++i) {
+            if (i) composite.push_back('/');
+            composite += next[i];
+        }
+        return composite;
+    }
+
     void check_locale(std::uint64_t handle) {
         if (handle == 0 || handle == UINT64_MAX) return;
         std::lock_guard lock(mutex);
         if (!locales.contains(handle)) throw LocaleError{einval};
     }
-    std::uint64_t new_locale() {
+
+    LocaleData snapshot_locale(std::uint64_t handle, bool localized) {
+        std::lock_guard lock(mutex);
+        if (localized) {
+            if (handle == 0) {
+                const auto id = context.current_thread()->identity;
+                if (const auto th = current_locales.find(id); th != current_locales.end() && th->second != UINT64_MAX) {
+                    if (const auto it = locales.find(th->second); it != locales.end()) return it->second;
+                }
+                return global_locale;
+            }
+            if (handle == UINT64_MAX) return global_locale;
+            const auto it = locales.find(handle);
+            if (it == locales.end()) throw LocaleError{einval};
+            return it->second;
+        }
+        const auto id = context.current_thread()->identity;
+        if (const auto th = current_locales.find(id); th != current_locales.end() && th->second != UINT64_MAX) {
+            if (const auto it = locales.find(th->second); it != locales.end()) return it->second;
+        }
+        return global_locale;
+    }
+
+    bool is_utf8(std::uint64_t handle, bool localized) {
+        return snapshot_locale(handle, localized).utf8_ctype();
+    }
+
+    std::uint64_t create_locale(const LocaleData& data) {
         const auto address = context.allocate_guest(8);
         context.calling_engine().write64(address, 0x434c4f43414c4521ULL);
         std::lock_guard lock(mutex);
-        locales.emplace(address, true);
+        locales.emplace(address, data);
         return address;
     }
 };
@@ -139,6 +400,8 @@ std::function<bool(std::uint64_t)> install_darwin_locale(ProcessContext& context
     const auto empty = context.allocate_guest(1), point = context.allocate_guest(2);
     write_string(memory, empty, ""); write_string(memory, point, ".");
     state->locale_name = context.allocate_guest(2); write_string(memory, state->locale_name, "C");
+    state->name_strings.emplace("C", state->locale_name);
+    state->utf8_codeset = context.allocate_guest(6); write_string(memory, state->utf8_codeset, "UTF-8");
     constexpr std::array<std::string_view, 7> category_keys{"LC_ALL", "LC_COLLATE", "LC_CTYPE", "LC_MONETARY", "LC_NUMERIC", "LC_TIME", "LC_MESSAGES"};
     for (std::size_t index = 0; index < category_keys.size(); ++index) {
         state->environment_keys[index] = context.allocate_guest(category_keys[index].size() + 1);
@@ -167,7 +430,8 @@ std::function<bool(std::uint64_t)> install_darwin_locale(ProcessContext& context
     language_value(52, "^[yY]"); language_value(53, "^[nN]");
     language_value(54, "yes"); language_value(55, "no"); language_value(57, "md");
     for (const auto localized : {false, true}) install(context, localized ? "_nl_langinfo_l" : "_nl_langinfo", [state, empty, localized](auto& s, auto&) {
-        if (localized) state->check_locale(s.x[1]);
+        const bool utf8 = state->is_utf8(localized ? s.x[1] : 0, localized);
+        if (s.x[0] == 0 && utf8) return state->utf8_codeset; // CODESET
         // POSIX specifies an empty string for an unrecognized item.
         return s.x[0] < state->language_info.size() ? state->language_info[static_cast<std::size_t>(s.x[0])] : empty;
     }, 0);
@@ -182,28 +446,57 @@ std::function<bool(std::uint64_t)> install_darwin_locale(ProcessContext& context
     context.install_export(std::string(library), "__DefaultRuneLocale", {rune, ExportKind::data});
     install(context, "_setlocale", [state](auto& s, auto& m) {
         if (s.x[0] > 6) throw LocaleError{einval};
-        if (s.x[1]) {
-            const auto name = string(m, s.x[1]);
-            if (name.empty()) state->select_environment(static_cast<unsigned>(s.x[0]));
-            else if (name != "C" && name != "POSIX") throw LocaleError{enoent};
-        }
-        return state->locale_name;
+        std::optional<std::string> requested;
+        if (s.x[1]) requested = string(m, s.x[1]);
+        const auto result = state->set_global(static_cast<unsigned>(s.x[0]), requested);
+        std::lock_guard lock(state->mutex);
+        return state->intern_name_locked(result);
     }, 0);
     install(context, "_localeconv", [state](auto&, auto&) { return state->conventions; });
     install(context, "_localeconv_l", [state](auto& s, auto&) { state->check_locale(s.x[0]); return state->conventions; });
-    install(context, "___mb_cur_max", [](auto&, auto&) { return std::uint64_t{1}; });
-    install(context, "___mb_cur_max_l", [state](auto& s, auto&) { state->check_locale(s.x[0]); return std::uint64_t{1}; });
+    install(context, "___mb_cur_max", [state](auto&, auto&) { return std::uint64_t{state->is_utf8(0, false) ? 4ULL : 1ULL}; });
+    install(context, "___mb_cur_max_l", [state](auto& s, auto&) { return std::uint64_t{state->is_utf8(s.x[0], true) ? 4ULL : 1ULL}; });
     install(context, "_newlocale", [state](auto& s, auto& m) {
         // Darwin masks use one bit per category, starting at COLLATE bit zero.
-        // They are independent of setlocale's category numbering.
         if (s.x[0] & ~63ULL) throw LocaleError{einval};
-        // A NULL name is the C locale (newlocale(3)).
-        const auto name = s.x[1] ? string(m, s.x[1]) : std::string("C");
-        if (name != "C" && name != "POSIX") throw LocaleError{enoent};
-        state->check_locale(s.x[2]);
-        return state->new_locale();
+        const auto mask = static_cast<std::uint32_t>(s.x[0]);
+        // A NULL name is the C locale (newlocale(3)); "" resolves from environment.
+        const std::string raw_name = s.x[1] ? string(m, s.x[1]) : std::string("C");
+        LocaleData base_data;
+        if (s.x[2] != 0) base_data = state->snapshot_locale(s.x[2], true);
+        if (raw_name.empty()) {
+            for (unsigned bit = 0; bit < 6; ++bit) {
+                if (mask & (1U << bit)) base_data.categories[bit] = state->resolve_env_category(bit + 1);
+            }
+        } else {
+            const auto canonical = canonical_locale_name(raw_name);
+            if (!canonical) throw LocaleError{enoent};
+            for (unsigned bit = 0; bit < 6; ++bit) {
+                if (mask & (1U << bit)) base_data.categories[bit] = *canonical;
+            }
+        }
+        if (s.x[2] != 0 && s.x[2] != UINT64_MAX) {
+            std::lock_guard lock(state->mutex);
+            if (const auto it = state->locales.find(s.x[2]); it != state->locales.end()) {
+                it->second = base_data;
+                return s.x[2];
+            }
+        }
+        return state->create_locale(base_data);
     }, 0);
-    install(context, "_duplocale", [state](auto& s, auto&) { state->check_locale(s.x[0]); return state->new_locale(); }, 0);
+    install(context, "_duplocale", [state](auto& s, auto&) {
+        const auto data = state->snapshot_locale(s.x[0], true);
+        return state->create_locale(data);
+    }, 0);
+    install(context, "_querylocale", [state](auto& s, auto&) {
+        const auto mask = static_cast<std::uint32_t>(s.x[0]);
+        if (!mask || (mask & ~0x3fU)) throw LocaleError{einval};
+        const auto data = state->snapshot_locale(s.x[1], true);
+        unsigned bit = 0;
+        while (bit < 6 && !(mask & (1U << bit))) ++bit;
+        std::lock_guard lock(state->mutex);
+        return state->intern_name_locked(data.categories[bit]);
+    }, 0);
     install(context, "_freelocale", [state](auto& s, auto&) {
         if (s.x[0] == 0 || s.x[0] == UINT64_MAX) throw LocaleError{einval};
         { std::lock_guard lock(state->mutex); if (!state->locales.erase(s.x[0])) throw LocaleError{einval}; }
@@ -224,16 +517,17 @@ std::function<bool(std::uint64_t)> install_darwin_locale(ProcessContext& context
         {"digit", 0x400}, {"graph", 0x800}, {"lower", 0x1000}, {"print", 0x40000},
         {"punct", 0x2000}, {"space", 0x4000}, {"upper", 0x8000}, {"xdigit", 0x10000}}};
     for (const auto& [name, mask] : classifications) for (const auto wide : {false, true}) for (const auto localized : {false, true}) {
-        install(context, std::string(wide ? "_isw" : "_is") + name + (localized ? "_l" : ""), [state, localized, mask](auto& s, auto&) {
-            if (localized) state->check_locale(s.x[1]);
-            return static_cast<std::uint64_t>((character_flags(static_cast<std::uint32_t>(s.x[0])) & mask) != 0);
+        install(context, std::string(wide ? "_isw" : "_is") + name + (localized ? "_l" : ""), [state, wide, localized, mask](auto& s, auto&) {
+            const bool utf8 = wide && state->is_utf8(localized ? s.x[1] : 0, localized);
+            if (localized && !wide) state->check_locale(s.x[1]);
+            return static_cast<std::uint64_t>((character_flags(static_cast<std::uint32_t>(s.x[0]), utf8) & mask) != 0);
         });
     }
     for (const auto upper : {false, true}) for (const auto wide : {false, true}) for (const auto localized : {false, true})
-        install(context, std::string(wide ? "_tow" : "_to") + (upper ? "upper" : "lower") + (localized ? "_l" : ""), [state, upper, localized](auto& s, auto&) {
-            if (localized) state->check_locale(s.x[1]);
-            const auto value = static_cast<std::uint32_t>(s.x[0]);
-            return static_cast<std::uint64_t>(upper ? (value >= 'a' && value <= 'z' ? value - 32 : value) : (value >= 'A' && value <= 'Z' ? value + 32 : value));
+        install(context, std::string(wide ? "_tow" : "_to") + (upper ? "upper" : "lower") + (localized ? "_l" : ""), [state, upper, wide, localized](auto& s, auto&) {
+            const bool utf8 = wide && state->is_utf8(localized ? s.x[1] : 0, localized);
+            if (localized && !wide) state->check_locale(s.x[1]);
+            return static_cast<std::uint64_t>(unicode_case_map(static_cast<std::uint32_t>(s.x[0]), upper, utf8));
         });
     install(context, "_wctype", [classifications](auto& s, auto& m) {
         const auto name = string(m, s.x[0]);
@@ -241,13 +535,20 @@ std::function<bool(std::uint64_t)> install_darwin_locale(ProcessContext& context
         return std::uint64_t{0};
     });
     for (const auto localized : {false, true}) install(context, localized ? "_iswctype_l" : "_iswctype", [state, localized](auto& s, auto&) {
-        if (localized) state->check_locale(s.x[2]);
-        return static_cast<std::uint64_t>((character_flags(static_cast<std::uint32_t>(s.x[0])) & s.x[1]) != 0);
+        const bool utf8 = state->is_utf8(localized ? s.x[2] : 0, localized);
+        return static_cast<std::uint64_t>((character_flags(static_cast<std::uint32_t>(s.x[0]), utf8) & s.x[1]) != 0);
     });
     install(context, "_isascii", [](auto& s, auto&) { return static_cast<std::uint64_t>(s.x[0] <= 127); });
-    install(context, "___maskrune", [](auto& s, auto&) { return static_cast<std::uint64_t>(character_flags(static_cast<std::uint32_t>(s.x[0]))) & s.x[1]; });
-    install(context, "___tolower", [](auto& s, auto&) { const auto value = static_cast<std::uint32_t>(s.x[0]); return static_cast<std::uint64_t>(value >= 'A' && value <= 'Z' ? value + 32 : value); });
-    install(context, "___toupper", [](auto& s, auto&) { const auto value = static_cast<std::uint32_t>(s.x[0]); return static_cast<std::uint64_t>(value >= 'a' && value <= 'z' ? value - 32 : value); });
+    install(context, "___maskrune", [state](auto& s, auto&) {
+        const bool utf8 = state->is_utf8(0, false);
+        return static_cast<std::uint64_t>(character_flags(static_cast<std::uint32_t>(s.x[0]), utf8)) & s.x[1];
+    });
+    install(context, "___tolower", [state](auto& s, auto&) {
+        return static_cast<std::uint64_t>(unicode_case_map(static_cast<std::uint32_t>(s.x[0]), false, state->is_utf8(0, false)));
+    });
+    install(context, "___toupper", [state](auto& s, auto&) {
+        return static_cast<std::uint64_t>(unicode_case_map(static_cast<std::uint32_t>(s.x[0]), true, state->is_utf8(0, false)));
+    });
     install(context, "_toascii", [](auto& s, auto&) { return s.x[0] & 127; });
     for (const auto wide : {false, true}) for (const auto localized : {false, true}) {
         install(context, std::string(wide ? "_wcscoll" : "_strcoll") + (localized ? "_l" : ""), [state, wide, localized](auto& s, auto& m) {
@@ -268,62 +569,179 @@ std::function<bool(std::uint64_t)> install_darwin_locale(ProcessContext& context
     for (const auto move : {false, true}) install(context, move ? "_wmemmove" : "_wmemcpy", [move](auto& s, auto& m) { if (s.x[2] > UINT64_MAX / 4) throw LocaleError{einval}; m.copy_bytes(s.x[0], s.x[1], s.x[2] * 4, move); return s.x[0]; });
     install(context, "_wmemset", [](auto& s, auto& m) { if (s.x[2] > 1024 * 1024) throw LocaleError{einval}; for (std::uint64_t at = 0; at < s.x[2]; ++at) m.write32(checked(s.x[0], at * 4), static_cast<std::uint32_t>(s.x[1])); return s.x[0]; });
     for (const auto localized : {false, true}) {
-        install(context, localized ? "_btowc_l" : "_btowc", [state, localized](auto& s, auto&) { if (localized) state->check_locale(s.x[1]); return s.x[0] <= 127 ? s.x[0] : UINT32_MAX; });
-        install(context, localized ? "_wctob_l" : "_wctob", [state, localized](auto& s, auto&) { if (localized) state->check_locale(s.x[1]); return s.x[0] <= 127 ? s.x[0] : UINT32_MAX; });
+        install(context, localized ? "_btowc_l" : "_btowc", [state, localized](auto& s, auto&) {
+            const bool utf8 = state->is_utf8(localized ? s.x[1] : 0, localized);
+            const auto ch = static_cast<std::int32_t>(s.x[0]);
+            if (ch < 0 || ch > (utf8 ? 127 : 255)) return static_cast<std::uint64_t>(UINT32_MAX);
+            return static_cast<std::uint64_t>(static_cast<std::uint32_t>(ch));
+        });
+        install(context, localized ? "_wctob_l" : "_wctob", [state, localized](auto& s, auto&) {
+            const bool utf8 = state->is_utf8(localized ? s.x[1] : 0, localized);
+            const auto wc = static_cast<std::uint32_t>(s.x[0]);
+            return wc <= (utf8 ? 127U : 255U) ? static_cast<std::uint64_t>(wc) : static_cast<std::uint64_t>(UINT32_MAX);
+        });
         install(context, localized ? "_mbrtowc_l" : "_mbrtowc", [state, localized](auto& s, auto& m) {
-            if (localized) state->check_locale(s.x[4]);
-            if (!s.x[1]) { if (s.x[3]) m.fill_bytes(s.x[3], 0, 128); return std::uint64_t{0}; }
-            if (!s.x[2]) return UINT64_MAX - 1;
-            const auto value = m.read8(s.x[1]);
-            if (value > 127) throw LocaleError{eilseq};
-            if (s.x[0]) m.write32(s.x[0], value);
-            if (s.x[3]) m.fill_bytes(s.x[3], 0, 128);
-            return static_cast<std::uint64_t>(value != 0);
+            const bool utf8 = state->is_utf8(localized ? s.x[4] : 0, localized);
+            if (!utf8) {
+                // Darwin C/POSIX ("NONE") encoding maps every byte 0x00..0xff 1:1.
+                if (!s.x[1]) { if (s.x[3]) m.fill_bytes(s.x[3], 0, 128); return std::uint64_t{0}; }
+                if (!s.x[2]) return UINT64_MAX - 1;
+                const auto value = m.read8(s.x[1]);
+                if (s.x[0]) m.write32(s.x[0], value);
+                if (s.x[3]) m.fill_bytes(s.x[3], 0, 128);
+                return static_cast<std::uint64_t>(value != 0);
+            }
+            Utf8State internal{};
+            const auto tid = state->context.current_thread()->identity;
+            if (!s.x[3]) { std::lock_guard lock(state->mutex); internal = state->internal_mbrtowc_state[tid]; }
+            const auto res = utf8_mbrtowc(m, s.x[0], s.x[1], s.x[2], s.x[3], internal);
+            if (!s.x[3]) { std::lock_guard lock(state->mutex); state->internal_mbrtowc_state[tid] = internal; }
+            return res;
         });
         install(context, localized ? "_mbrlen_l" : "_mbrlen", [state, localized](auto& s, auto& m) {
-            if (localized) state->check_locale(s.x[3]);
-            if (!s.x[0]) { if (s.x[2]) m.fill_bytes(s.x[2], 0, 128); return std::uint64_t{0}; }
-            if (!s.x[1]) return UINT64_MAX - 1;
-            const auto value = m.read8(s.x[0]); if (value > 127) throw LocaleError{eilseq};
-            if (s.x[2]) m.fill_bytes(s.x[2], 0, 128);
-            return static_cast<std::uint64_t>(value != 0);
+            const bool utf8 = state->is_utf8(localized ? s.x[3] : 0, localized);
+            if (!utf8) {
+                if (!s.x[0]) { if (s.x[2]) m.fill_bytes(s.x[2], 0, 128); return std::uint64_t{0}; }
+                if (!s.x[1]) return UINT64_MAX - 1;
+                const auto value = m.read8(s.x[0]);
+                if (s.x[2]) m.fill_bytes(s.x[2], 0, 128);
+                return static_cast<std::uint64_t>(value != 0);
+            }
+            Utf8State internal{};
+            const auto tid = state->context.current_thread()->identity;
+            if (!s.x[2]) { std::lock_guard lock(state->mutex); internal = state->internal_mbrtowc_state[tid]; }
+            const auto res = utf8_mbrtowc(m, 0, s.x[0], s.x[1], s.x[2], internal);
+            if (!s.x[2]) { std::lock_guard lock(state->mutex); state->internal_mbrtowc_state[tid] = internal; }
+            return res;
         });
-        install(context, localized ? "_mbtowc_l" : "_mbtowc", [state, localized](auto& s, auto& m) { if (localized) state->check_locale(s.x[3]); if (!s.x[1]) return std::uint64_t{0}; if (!s.x[2]) throw LocaleError{eilseq}; const auto value = m.read8(s.x[1]); if (value > 127) throw LocaleError{eilseq}; if (s.x[0]) m.write32(s.x[0], value); return static_cast<std::uint64_t>(value != 0); });
-        // wctomb(s, wc) and mblen(s, n): the stateless forms (the C locale's ASCII encoding has no
-        // shift state, so a NULL s answers 0).
-        install(context, localized ? "_wctomb_l" : "_wctomb", [state, localized](auto& s, auto& m) { if (localized) state->check_locale(s.x[2]); if (!s.x[0]) return std::uint64_t{0}; if (static_cast<std::uint32_t>(s.x[1]) > 127) throw LocaleError{eilseq}; m.write8(s.x[0], static_cast<std::uint8_t>(s.x[1])); return std::uint64_t{1}; });
-        install(context, localized ? "_mblen_l" : "_mblen", [state, localized](auto& s, auto& m) { if (localized) state->check_locale(s.x[2]); if (!s.x[0]) return std::uint64_t{0}; if (!s.x[1]) throw LocaleError{eilseq}; const auto value = m.read8(s.x[0]); if (value > 127) throw LocaleError{eilseq}; return static_cast<std::uint64_t>(value != 0); });
-        install(context, localized ? "_wcrtomb_l" : "_wcrtomb", [state, localized](auto& s, auto& m) { if (localized) state->check_locale(s.x[3]); if (!s.x[0]) { if (s.x[2]) m.fill_bytes(s.x[2], 0, 128); return std::uint64_t{1}; } if (s.x[1] > 127) throw LocaleError{eilseq}; m.write8(s.x[0], static_cast<std::uint8_t>(s.x[1])); if (s.x[2]) m.fill_bytes(s.x[2], 0, 128); return std::uint64_t{1}; });
+        install(context, localized ? "_mbtowc_l" : "_mbtowc", [state, localized](auto& s, auto& m) {
+            const bool utf8 = state->is_utf8(localized ? s.x[3] : 0, localized);
+            if (!s.x[1]) return std::uint64_t{0};
+            if (!s.x[2]) throw LocaleError{eilseq};
+            if (!utf8) {
+                const auto value = m.read8(s.x[1]);
+                if (s.x[0]) m.write32(s.x[0], value);
+                return static_cast<std::uint64_t>(value != 0);
+            }
+            Utf8State tmp{};
+            const auto res = utf8_mbrtowc(m, s.x[0], s.x[1], s.x[2], 0, tmp);
+            if (res == UINT64_MAX - 1) throw LocaleError{eilseq};
+            return res;
+        });
+        install(context, localized ? "_wctomb_l" : "_wctomb", [state, localized](auto& s, auto& m) {
+            const bool utf8 = state->is_utf8(localized ? s.x[2] : 0, localized);
+            if (!s.x[0]) return std::uint64_t{0};
+            const auto wc = static_cast<std::uint32_t>(s.x[1]);
+            if (!utf8) {
+                if (wc > 255) throw LocaleError{eilseq};
+                m.write8(s.x[0], static_cast<std::uint8_t>(wc));
+                return std::uint64_t{1};
+            }
+            std::array<std::uint8_t, 4> bytes{};
+            const auto len = utf8_encode_cp(wc, bytes);
+            m.write_bytes(s.x[0], std::span(bytes.data(), len));
+            return static_cast<std::uint64_t>(len);
+        });
+        install(context, localized ? "_mblen_l" : "_mblen", [state, localized](auto& s, auto& m) {
+            const bool utf8 = state->is_utf8(localized ? s.x[2] : 0, localized);
+            if (!s.x[0]) return std::uint64_t{0};
+            if (!s.x[1]) throw LocaleError{eilseq};
+            if (!utf8) return static_cast<std::uint64_t>(m.read8(s.x[0]) != 0);
+            Utf8State tmp{};
+            const auto res = utf8_mbrtowc(m, 0, s.x[0], s.x[1], 0, tmp);
+            if (res == UINT64_MAX - 1) throw LocaleError{eilseq};
+            return res;
+        });
+        install(context, localized ? "_wcrtomb_l" : "_wcrtomb", [state, localized](auto& s, auto& m) {
+            const bool utf8 = state->is_utf8(localized ? s.x[3] : 0, localized);
+            if (!s.x[0]) { if (s.x[2]) m.fill_bytes(s.x[2], 0, 128); return std::uint64_t{1}; }
+            const auto wc = static_cast<std::uint32_t>(s.x[1]);
+            if (!utf8) {
+                if (wc > 255) throw LocaleError{eilseq};
+                m.write8(s.x[0], static_cast<std::uint8_t>(wc));
+                if (s.x[2]) m.fill_bytes(s.x[2], 0, 128);
+                return std::uint64_t{1};
+            }
+            std::array<std::uint8_t, 4> bytes{};
+            const auto len = utf8_encode_cp(wc, bytes);
+            m.write_bytes(s.x[0], std::span(bytes.data(), len));
+            if (s.x[2]) m.fill_bytes(s.x[2], 0, 128);
+            return static_cast<std::uint64_t>(len);
+        });
         for (const auto bounded : {false, true}) {
             install(context, std::string(bounded ? "_mbsnrtowcs" : "_mbsrtowcs") + (localized ? "_l" : ""), [state, localized, bounded](auto& s, auto& m) {
-                if (localized) state->check_locale(s.x[bounded ? 5 : 4]);
-                const auto source = m.read64(s.x[1]);
-                const auto maximum = bounded ? s.x[2] : 1024 * 1024;
+                const bool utf8 = state->is_utf8(localized ? s.x[bounded ? 5 : 4] : 0, localized);
+                const auto ps = s.x[bounded ? 4 : 3];
+                auto cursor = m.read64(s.x[1]);
+                const auto max_bytes = bounded ? s.x[2] : std::uint64_t{1024 * 1024};
                 const auto capacity = s.x[0] ? s.x[bounded ? 3 : 2] : UINT64_MAX;
-                std::uint64_t count = 0;
-                for (; count < maximum && count < capacity; ++count) {
-                    const auto value = m.read8(checked(source, count));
-                    if (value > 127) throw LocaleError{eilseq};
-                    if (s.x[0]) m.write32(checked(s.x[0], count * 4), value);
-                    if (!value) { if (s.x[0]) m.write64(s.x[1], 0); return count; }
+                std::uint64_t count = 0, used = 0;
+                Utf8State internal{};
+                while (used < max_bytes && count < capacity) {
+                    if (!utf8) {
+                        const auto value = m.read8(cursor);
+                        if (s.x[0]) m.write32(checked(s.x[0], count * 4), value);
+                        if (!value) { if (s.x[0]) m.write64(s.x[1], 0); return count; }
+                        ++cursor; ++used; ++count;
+                    } else {
+                        const auto avail = max_bytes - used;
+                        const auto tmp_dst = s.x[0] ? checked(s.x[0], count * 4) : std::uint64_t{0};
+                        std::uint64_t step{};
+                        try {
+                            step = utf8_mbrtowc(m, tmp_dst, cursor, avail, ps, internal);
+                        } catch (const LocaleError&) {
+                            if (s.x[0]) m.write64(s.x[1], cursor);
+                            throw;
+                        }
+                        if (step == UINT64_MAX - 1) {
+                            cursor = checked(cursor, avail);
+                            used = max_bytes;
+                            break;
+                        }
+                        if (step == 0) { if (s.x[0]) m.write64(s.x[1], 0); return count; }
+                        cursor = checked(cursor, step);
+                        used += step;
+                        ++count;
+                    }
                 }
-                if (s.x[0]) m.write64(s.x[1], checked(source, count));
+                if (s.x[0]) m.write64(s.x[1], cursor);
                 return count;
             });
             install(context, std::string(bounded ? "_wcsnrtombs" : "_wcsrtombs") + (localized ? "_l" : ""), [state, localized, bounded](auto& s, auto& m) {
-                if (localized) state->check_locale(s.x[bounded ? 5 : 4]);
-                const auto source = m.read64(s.x[1]);
-                const auto maximum = bounded ? s.x[2] : 1024 * 1024;
+                const bool utf8 = state->is_utf8(localized ? s.x[bounded ? 5 : 4] : 0, localized);
+                auto cursor = m.read64(s.x[1]);
+                const auto max_wchars = bounded ? s.x[2] : std::uint64_t{1024 * 1024};
                 const auto capacity = s.x[0] ? s.x[bounded ? 3 : 2] : UINT64_MAX;
-                std::uint64_t count = 0;
-                for (; count < maximum && count < capacity; ++count) {
-                    const auto value = m.read32(checked(source, count * 4));
-                    if (value > 127) throw LocaleError{eilseq};
-                    if (s.x[0]) m.write8(checked(s.x[0], count), static_cast<std::uint8_t>(value));
-                    if (!value) { if (s.x[0]) m.write64(s.x[1], 0); return count; }
+                std::uint64_t wcount = 0, bcount = 0;
+                while (wcount < max_wchars) {
+                    const auto value = m.read32(checked(cursor, wcount * 4));
+                    std::array<std::uint8_t, 4> bytes{};
+                    std::size_t len = 1;
+                    if (!utf8) {
+                        if (value > 255) { if (s.x[0]) m.write64(s.x[1], checked(cursor, wcount * 4)); throw LocaleError{eilseq}; }
+                        bytes[0] = static_cast<std::uint8_t>(value);
+                    } else {
+                        try { len = utf8_encode_cp(value, bytes); }
+                        catch (const LocaleError&) { if (s.x[0]) m.write64(s.x[1], checked(cursor, wcount * 4)); throw; }
+                    }
+                    if (!value) {
+                        if (s.x[0]) {
+                            if (bcount >= capacity) { m.write64(s.x[1], checked(cursor, wcount * 4)); return bcount; }
+                            m.write8(checked(s.x[0], bcount), 0);
+                            m.write64(s.x[1], 0);
+                        }
+                        return bcount;
+                    }
+                    if (s.x[0] && bcount + len > capacity) {
+                        m.write64(s.x[1], checked(cursor, wcount * 4));
+                        return bcount;
+                    }
+                    if (s.x[0]) m.write_bytes(checked(s.x[0], bcount), std::span(bytes.data(), len));
+                    bcount += len;
+                    ++wcount;
                 }
-                if (s.x[0]) m.write64(s.x[1], checked(source, count * 4));
-                return count;
+                if (s.x[0]) m.write64(s.x[1], checked(cursor, wcount * 4));
+                return bcount;
             });
         }
     }
@@ -344,7 +762,20 @@ std::function<bool(std::uint64_t)> install_darwin_locale(ProcessContext& context
 #endif
             if (s.x[1]) m.write64(s.x[1], checked(s.x[0], static_cast<std::uint64_t>(end - input.c_str()) * (wide ? 4 : 1)));
             if (errno == ERANGE) state->context.set_errno(erange);
-            s.v[0] = floating == 0 ? std::array<std::uint64_t, 2>{std::bit_cast<std::uint32_t>(static_cast<float>(value)), 0} : std::array<std::uint64_t, 2>{std::bit_cast<std::uint64_t>(value), 0};
+            // Canonicalize quiet NaN bit patterns to match ARM64 Darwin (UCRT sets
+            // sign bit / all-ones payload on "nan").
+            if (std::isnan(value)) {
+                std::size_t at = 0;
+                while (at < input.size() && (input[at] == ' ' || (input[at] >= '\t' && input[at] <= '\r'))) ++at;
+                const bool negative = at < input.size() && input[at] == '-';
+                if (floating == 0) {
+                    s.v[0] = {negative ? 0xffc00000ULL : 0x7fc00000ULL, 0};
+                } else {
+                    s.v[0] = {negative ? 0xfff8000000000000ULL : 0x7ff8000000000000ULL, 0};
+                }
+            } else {
+                s.v[0] = floating == 0 ? std::array<std::uint64_t, 2>{std::bit_cast<std::uint32_t>(static_cast<float>(value)), 0} : std::array<std::uint64_t, 2>{std::bit_cast<std::uint64_t>(value), 0};
+            }
             return s.x[0];
         });
     }

@@ -179,8 +179,144 @@ void test_curses(Fixture& f) {
     require(f.call(curses, "_isendwin") == 1 && terminal.output().find("\x1b[?1049l") != std::string::npos, "endwin");
 }
 
+void test_pty_line_discipline(Fixture& f) {
+    const auto ends = f.process.allocate_guest(8);
+    require(f.call(sys, "_openpty", {ends, ends + 4, 0, 0, 0}) == 0, "openpty");
+    const auto master = static_cast<Address>(f.engine.read32(ends));
+    const auto slave = static_cast<Address>(f.engine.read32(ends + 4));
+    const auto buf = f.process.allocate_guest(512);
+    const auto poll_fd = f.process.allocate_guest(8);
+
+    const auto read_str = [&](Address fd, std::size_t max_bytes = 256) {
+        const auto n = static_cast<std::int64_t>(f.call(sys, "_read", {fd, buf, max_bytes}));
+        std::string out;
+        if (n > 0) {
+            out.resize(static_cast<std::size_t>(n));
+            for (std::size_t i = 0; i < out.size(); ++i) out[i] = static_cast<char>(f.memory().read8(buf + i));
+        }
+        return std::pair{n, out};
+    };
+    const auto write_str = [&](Address fd, std::string_view s) {
+        const auto addr = f.text(s);
+        require(f.call(sys, "_write", {fd, addr, s.size()}) == s.size(), "pty write");
+    };
+    const auto is_readable = [&](Address fd) {
+        f.engine.write32(poll_fd, static_cast<std::uint32_t>(fd));
+        f.engine.write32(poll_fd + 4, 1);
+        return static_cast<std::int32_t>(f.call(sys, "_poll", {poll_fd, 1, 0})) > 0;
+    };
+
+    // 1. Canonical mode: input is buffered until '\n', echoed immediately to master,
+    //    and VERASE (\x7f) edits the line with ECHOE ("\b \b").
+    write_str(master, "ab");
+    require(!is_readable(slave), "canonical mode must not deliver partial line before newline");
+    require(is_readable(master), "master must have echoed bytes ready");
+    {
+        const auto [n, echo] = read_str(master);
+        require(n == 2 && echo == "ab", "ECHO mismatch: " + echo);
+    }
+    write_str(master, "\x7f" "c\r");
+    {
+        const auto [n, echo] = read_str(master);
+        require(echo == "\b \bc\r\n", "ECHOE + ICRNL + ONLCR echo mismatch: " + echo);
+        static_cast<void>(n);
+    }
+    {
+        const auto [n, line] = read_str(slave);
+        require(n == 3 && line == "ac\n", "VERASE edited line mismatch: " + line);
+    }
+
+    // 2. VWERASE (\x17) erases last word; VKILL (\x15) clears entire line.
+    write_str(master, "foo bar\x17" "baz\n");
+    static_cast<void>(read_str(master)); // drain echo
+    {
+        const auto [n, line] = read_str(slave);
+        require(n == 8 && line == "foo baz\n", "VWERASE mismatch: " + line);
+    }
+    write_str(master, "discard\x15" "ok\n");
+    static_cast<void>(read_str(master)); // drain echo
+    {
+        const auto [n, line] = read_str(slave);
+        require(n == 3 && line == "ok\n", "VKILL mismatch: " + line);
+    }
+
+    // 3. VEOF (\x04) flushes non-empty partial line; on empty line delivers 0-byte EOF without closing PTY.
+    write_str(master, "eof\x04");
+    static_cast<void>(read_str(master));
+    {
+        const auto [n, partial] = read_str(slave);
+        require(n == 3 && partial == "eof", "VEOF flush partial line failed: " + partial);
+    }
+    write_str(master, "\x04");
+    require(is_readable(slave), "VEOF on empty line must make slave poll readable");
+    {
+        const auto [n, empty] = read_str(slave);
+        require(n == 0 && empty.empty(), "VEOF on empty line must return 0");
+    }
+    write_str(master, "still-alive\n");
+    static_cast<void>(read_str(master));
+    {
+        const auto [n, alive] = read_str(slave);
+        require(n == 12 && alive == "still-alive\n", "PTY did not stay open after VEOF");
+    }
+
+    // 4. ISIG (VINTR -> SIGINT) and TIOCSWINSZ -> SIGWINCH to foreground pgrp.
+    static std::vector<int> caught;
+    caught.clear();
+    const auto sig_handler = f.process.install_function("_pty_test_sig_handler", [](transmute::CpuState& s, transmute::GuestMemory&) {
+        caught.push_back(static_cast<int>(s.x[0]));
+        s.x[0] = 0;
+    });
+    const auto sa = f.process.allocate_guest(16);
+    f.engine.write64(sa, sig_handler);
+    f.engine.write32(sa + 8, 0);
+    f.engine.write32(sa + 12, 0);
+    require(f.call(sys, "_sigaction", {2 /*SIGINT*/, sa, 0}) == 0, "sigaction SIGINT");
+    require(f.call(sys, "_sigaction", {28 /*SIGWINCH*/, sa, 0}) == 0, "sigaction SIGWINCH");
+    const auto own_pgid = f.call(sys, "_getpgrp");
+    require(f.call(sys, "_tcsetpgrp", {slave, own_pgid}) == 0, "tcsetpgrp");
+
+    write_str(master, "drop\x03");
+    {
+        const auto [n, echo] = read_str(master);
+        require(echo == "drop^C", "ISIG VINTR ECHOCTL mismatch: " + echo);
+        static_cast<void>(n);
+    }
+    require(!is_readable(slave), "ISIG VINTR must flush line_buf and not forward Ctrl-C");
+    require(caught.size() == 1 && caught[0] == 2, "VINTR did not deliver SIGINT");
+
+    const auto winsz = f.process.allocate_guest(8);
+    f.engine.write32(winsz, 40 | (120u << 16));
+    f.engine.write32(winsz + 4, 0);
+    alchemy::CallRegs regs{};
+    regs.x[0] = master; regs.x[1] = 0x80087467;
+    regs.push_variadic(winsz);
+    require(alchemy::engine_call_regs(f.engine, f.symbol(sys, "_ioctl"), regs).x0 == 0, "TIOCSWINSZ");
+    require(caught.size() == 2 && caught[1] == 28, "TIOCSWINSZ did not deliver SIGWINCH");
+    // Unchanged winsize must NOT re-fire SIGWINCH.
+    require(alchemy::engine_call_regs(f.engine, f.symbol(sys, "_ioctl"), regs).x0 == 0, "TIOCSWINSZ same");
+    require(caught.size() == 2, "unchanged TIOCSWINSZ unexpectedly fired SIGWINCH");
+
+    // 5. Raw mode (~ICANON & ~ECHO & ~ISIG) passes Ctrl-C directly with no echo or signal.
+    const auto termios_buf = f.process.allocate_guest(72);
+    require(f.call(sys, "_tcgetattr", {slave, termios_buf}) == 0, "tcgetattr");
+    const auto lflag = f.engine.read64(termios_buf + 24);
+    f.engine.write64(termios_buf + 24, lflag & ~std::uint64_t{0x188}); // clear ICANON | ISIG | ECHO
+    require(f.call(sys, "_tcsetattr", {slave, 0, termios_buf}) == 0, "tcsetattr raw");
+    write_str(master, "\x03");
+    require(!is_readable(master), "raw mode with ~ECHO must not echo");
+    require(caught.size() == 2, "raw mode with ~ISIG must not deliver SIGINT");
+    {
+        const auto [n, raw] = read_str(slave);
+        require(n == 1 && raw == "\x03", "raw mode did not forward Ctrl-C verbatim");
+    }
+
+    static_cast<void>(f.call(sys, "_close", {slave}));
+    static_cast<void>(f.call(sys, "_close", {master}));
+}
+
 } // namespace
 
 int main() {
-    return run("terminal", {{"readline", test_readline}, {"terminfo", test_terminfo}, {"curses", test_curses}});
+    return run("terminal", {{"readline", test_readline}, {"terminfo", test_terminfo}, {"curses", test_curses}, {"pty_line_discipline", test_pty_line_discipline}});
 }

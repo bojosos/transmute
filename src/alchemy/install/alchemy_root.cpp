@@ -30,9 +30,7 @@ std::string generic_text(const std::filesystem::path& path) {
 
 std::string link_key(std::string_view value) {
     std::string result(value);
-#ifdef _WIN32
     for (auto& character : result) if (character >= 'A' && character <= 'Z') character = static_cast<char>(character - 'A' + 'a');
-#endif
     return result;
 }
 
@@ -121,7 +119,7 @@ std::optional<std::string> root_relative(const std::filesystem::path& host) {
     if (!current.root) return std::nullopt;
     const auto value = generic_text(host.lexically_normal());
     if (value.size() <= current.generic.size() + 1 || value[current.generic.size()] != '/' ||
-        link_key(value.substr(0, current.generic.size())) != link_key(current.generic)) return std::nullopt;
+        !path_detail::same_host_prefix(value, current.generic)) return std::nullopt;
     return value.substr(current.generic.size() + 1);
 }
 
@@ -214,11 +212,13 @@ void configure_alchemy_root(const std::filesystem::path& root) {
     current.generic = generic_text(canonical);
     current.links = std::move(links);
     guest_root_mapping().host_generic = current.generic;
+    invalidate_case_cache();
 }
 
 void clear_alchemy_root() {
     state() = {};
     guest_root_mapping().host_generic.clear();
+    invalidate_case_cache();
 }
 
 std::optional<std::filesystem::path> configured_alchemy_root() { return state().root; }

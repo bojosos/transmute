@@ -1294,6 +1294,23 @@ void DarwinServices::Impl::install_process_services() {
     };
     deliver_pending_signals = deliver_pending;
     const auto deliver_self = [generate](std::uint64_t signal) -> std::uint64_t { return generate(signal, true, std::nullopt, std::nullopt); };
+    deliver_self_signal = [deliver_self](std::uint64_t signal) {
+        try { static_cast<void>(deliver_self(signal)); } catch (const ServiceError&) {}
+    };
+    signal_foreground_group = [this, deliver_self, signal_child](std::uint32_t group, std::uint64_t signal) {
+        if (!group || !signal || signal > 31) return;
+        {
+            std::lock_guard lock(children_mutex);
+            for (auto& [identity, child] : children) {
+                static_cast<void>(identity);
+                if (child.pseudo_status || !child.waitable || child.pgid != group) continue;
+                try { static_cast<void>(signal_child(child, signal)); } catch (const ServiceError&) {}
+            }
+        }
+        if (group == own_pgid && !fork_child) {
+            try { static_cast<void>(deliver_self(signal)); } catch (const ServiceError&) {}
+        }
+    };
     const auto kill = [this, deliver_self, signal_child](std::int64_t pid, std::uint64_t signal) -> std::uint64_t {
         if (signal > 31) throw ServiceError{einval};
         if (pid > 0) {
