@@ -2,6 +2,7 @@
 
 #include "alchemy/darwin/quartzcore/quartzcore_vulkan.hpp"
 #include "alchemy/gui/runloop.hpp"
+#include "alchemy/gui/window_server.hpp"
 #include "alchemy/host/process.hpp"
 #include "alchemy/host/sections.hpp"
 #include "alchemy/mach_kernel_objects.hpp"

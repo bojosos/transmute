@@ -42,7 +42,6 @@ target_compile_definitions(alchemy_core PUBLIC ALCHEMY_HOST_${alchemy_host_upper
 set(ALCHEMY_HOST_POISON_DIRECTORY "")
 if(ALCHEMY_HOST STREQUAL "null")
     set(ALCHEMY_HOST_POISON_DIRECTORY "${CMAKE_BINARY_DIR}/alchemy-host-poison")
-    file(REMOVE_RECURSE "${ALCHEMY_HOST_POISON_DIRECTORY}")
     set(alchemy_host_poisoned windows.h winsock2.h ws2tcpip.h mswsock.h afunix.h winhttp.h wininet.h bcrypt.h ncrypt.h
                               wincrypt.h schannel.h sspi.h security.h mmdeviceapi.h audioclient.h functiondiscoverykeys_devpkey.h
                               mmsystem.h mmreg.h d2d1.h d2d1_1.h d2d1_1helper.h dwrite.h dwrite_3.h wincodec.h dwmapi.h
@@ -56,9 +55,28 @@ if(ALCHEMY_HOST STREQUAL "null")
     if(WIN32)
         list(APPEND alchemy_host_poisoned unistd.h pthread.h)
     endif()
+    # Write poison headers only if missing or changed so incremental null builds stay fast.
     foreach(header IN LISTS alchemy_host_poisoned)
-        file(WRITE "${ALCHEMY_HOST_POISON_DIRECTORY}/${header}"
-            "#error \"<${header}> is an OS header: only src/alchemy/host/<backend>/ may include it (ALCHEMY_HOST=null boundary check)\"\n")
+        set(poison_path "${ALCHEMY_HOST_POISON_DIRECTORY}/${header}")
+        set(poison_tmp "${poison_path}.tmp")
+        set(poison_content "#error \"<${header}> is an OS header: only src/alchemy/host/<backend>/ may include it (ALCHEMY_HOST=null boundary check)\"\n")
+        file(WRITE "${poison_tmp}" "${poison_content}")
+        if(EXISTS "${poison_path}")
+            file(SHA256 "${poison_path}" existing_hash)
+            file(SHA256 "${poison_tmp}" new_hash)
+            if(existing_hash STREQUAL new_hash)
+                file(REMOVE "${poison_tmp}")
+                continue()
+            endif()
+        endif()
+        file(RENAME "${poison_tmp}" "${poison_path}")
+    endforeach()
+    # Remove any stale poison header no longer in the list.
+    file(GLOB_RECURSE existing_poisons RELATIVE "${ALCHEMY_HOST_POISON_DIRECTORY}" "${ALCHEMY_HOST_POISON_DIRECTORY}/*.h")
+    foreach(existing IN LISTS existing_poisons)
+        if(NOT existing IN_LIST alchemy_host_poisoned)
+            file(REMOVE "${ALCHEMY_HOST_POISON_DIRECTORY}/${existing}")
+        endif()
     endforeach()
     target_include_directories(alchemy_core BEFORE PRIVATE "${ALCHEMY_HOST_POISON_DIRECTORY}")
 endif()

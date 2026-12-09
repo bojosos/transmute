@@ -1,5 +1,7 @@
 #include "alchemy/gui/value_provider.hpp"
 
+#include "alchemy/engine_adapter.hpp"
+
 #include <algorithm>
 #include <cmath>
 #include <cstring>

@@ -1,6 +1,7 @@
 #include "alchemy/darwin/security/security_internal.hpp"
 
 #include "alchemy/darwin/security/keys.hpp"
+#include "alchemy/gui/install.hpp"
 
 // Security.framework provider entry point and shared object helpers.
 // Identity: /System/Library/Frameworks/Security.framework/Versions/A/Security

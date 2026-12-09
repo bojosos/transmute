@@ -1,4 +1,5 @@
 #include "alchemy/darwin/kit/support/support_kit.hpp"
+#include "alchemy/engine_adapter.hpp"
 
 // -[NSNotificationCenter addObserverForName:object:queue:usingBlock:] on top
 // of Foundation's selector-based observers (foundation_extra.cpp delivers

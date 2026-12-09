@@ -23,6 +23,7 @@
 #include <cstdlib>
 #include <algorithm>
 #include <functional>
+#include <iostream>
 #include <atomic>
 #include <chrono>
 #include <cmath>

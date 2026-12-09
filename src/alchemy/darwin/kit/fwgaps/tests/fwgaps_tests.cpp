@@ -6,7 +6,7 @@
 // coverage, CGL failures). The CoreServices, Security, SecurityInterface,
 // SystemConfiguration, OpenDirectory and libobjc pieces and the vDSP kernels
 // are tested in their frameworks' tests/ (alchemy_gui_framework_cases).
-#include "alchemy/gui/tests/fill_fixture.hpp"
+#include "alchemy/gui/tests/strict_imports_check.hpp"
 #include "alchemy/darwin_frameworks.hpp"
 #include "alchemy/darwin/security/bridge.hpp"
 

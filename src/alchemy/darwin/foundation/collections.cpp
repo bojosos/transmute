@@ -1,4 +1,5 @@
 #include "alchemy/darwin/kit/completion/completion_kit.hpp"
+#include "alchemy/engine_adapter.hpp"
 
 #include <algorithm>
 #include <unordered_map>

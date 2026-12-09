@@ -3,7 +3,7 @@
 // destination and IPP message data functions are real; PPD files are not
 // parsed; PrintCore's settings, page formats, papers and sessions are real,
 // with no printers (a file destination prints a PDF).
-#include "alchemy/gui/tests/fill_fixture.hpp"
+#include "alchemy/gui/tests/strict_imports_check.hpp"
 
 #include <array>
 #include <windows.h>

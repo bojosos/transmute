@@ -1,5 +1,7 @@
 #include "alchemy/darwin/security/bridge.hpp"
 
+#include "alchemy/engine_adapter.hpp"
+#include "alchemy/gui/install.hpp"
 #include "alchemy/placeholder_exports.hpp"
 #include "alchemy/registration_audit.hpp"
 

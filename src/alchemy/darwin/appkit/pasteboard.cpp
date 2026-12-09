@@ -1,4 +1,6 @@
 #include "alchemy/darwin/kit/support/support_kit.hpp"
+#include "alchemy/engine_adapter.hpp"
+#include "alchemy/gui/window_server.hpp"
 
 #include <algorithm>
 #include <array>

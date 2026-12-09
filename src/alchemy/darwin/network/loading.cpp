@@ -5,6 +5,7 @@
 #include "alchemy/host/crypto.hpp"
 
 #include "alchemy/darwin_threads.hpp"
+#include "alchemy/engine_adapter.hpp"
 #include "alchemy/host/files.hpp"
 #include "alchemy/path.hpp"
 

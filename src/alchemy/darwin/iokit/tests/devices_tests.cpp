@@ -3,7 +3,7 @@
 // notifications follow the static registry; power assertions are real host
 // power requests; power sources reflect the host; Bluetooth, controllers,
 // Wi-Fi, location and LocalAuthentication report "none"/"unsupported".
-#include "alchemy/gui/tests/fill_fixture.hpp"
+#include "alchemy/gui/tests/strict_imports_check.hpp"
 #include "alchemy/engine_adapter.hpp"
 #include "alchemy/host/process.hpp"
 

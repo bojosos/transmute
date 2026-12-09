@@ -1,5 +1,6 @@
 #include "alchemy/darwin/kit/fwgaps/fwgaps.hpp"
 
+#include "alchemy/engine_adapter.hpp"
 #include "alchemy/gui/cg_event_record.hpp"
 #include "alchemy/host/ui.hpp"
 

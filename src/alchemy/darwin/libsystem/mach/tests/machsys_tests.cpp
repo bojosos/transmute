@@ -2,7 +2,7 @@
 // Qt WebEngine images resolve, and each area behaves as documented in
 // src/alchemy/darwin/libsystem/mach/machsys.cpp (Mach IPC failures, launchd data objects,
 // sandbox answers, task/thread queries, libc leftovers, os_unfair_lock).
-#include "alchemy/gui/tests/fill_fixture.hpp"
+#include "alchemy/gui/tests/strict_imports_check.hpp"
 
 namespace {
 using namespace fill_test;

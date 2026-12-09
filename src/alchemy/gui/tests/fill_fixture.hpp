@@ -34,11 +34,6 @@ inline void require(bool value, std::string_view message) {
     if (!value) throw std::runtime_error(std::string(message));
 }
 
-struct Import { const char* library; const char* symbol; };
-inline constexpr Import strict_imports[] = {
-#include "alchemy/gui/tests/strict_imports.inc"
-};
-
 struct Fixture {
     transmute::ReferenceEngine engine{transmute::ExecutionStart{0}};
     alchemy::ProcessContext process{engine, [](unsigned, std::span<const std::uint8_t> bytes) {
@@ -103,22 +98,6 @@ struct Fixture {
         return found;
     }
 };
-
-// Every strict-mode import of `libraries` resolves.
-inline void imports_resolve(Fixture& f, std::initializer_list<std::string_view> libraries) {
-    std::size_t checked = 0;
-    for (const auto& item : strict_imports) {
-        bool selected = false;
-        for (const auto library : libraries) selected = selected || library == item.library;
-        if (!selected) continue;
-        require(f.process.resolve(item.library, item.symbol).has_value(),
-                std::string("strict import unresolved: ") + item.library + " " + item.symbol);
-        ++checked;
-    }
-    require(checked > 0, "no strict imports selected");
-    for (const auto library : libraries)
-        require(alchemy::ProcessContext::is_provider_library(library), "not a provider identity: " + std::string(library));
-}
 
 // FILL_TEST_ONLY=<name>[,<name>...] runs a subset (debugging aid).
 inline int run(std::string_view suite, const std::vector<std::pair<const char*, std::function<void(Fixture&)>>>& tests) {

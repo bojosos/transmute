@@ -1,5 +1,6 @@
 #include "alchemy/darwin/accelerate/install.hpp"
 #include "alchemy/gui/fill_provider.hpp"
+#include "alchemy/registration_audit.hpp"
 
 #include <algorithm>
 #include <bit>

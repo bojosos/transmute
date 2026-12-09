@@ -1,6 +1,7 @@
 #include "alchemy/darwin/libsystem/install.hpp"
 #include "alchemy/darwin/libsystem/mach/mach_ipc.hpp"
 
+#include "alchemy/engine_adapter.hpp"
 #include "alchemy/gui/fill_provider.hpp"
 #include "alchemy/mach_port_events.hpp"
 

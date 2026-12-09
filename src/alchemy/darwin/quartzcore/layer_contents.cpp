@@ -1,4 +1,5 @@
 #include "alchemy/darwin/kit/support/support_kit.hpp"
+#include "alchemy/gui/window_server.hpp"
 #include "alchemy/host/process.hpp"
 #include "alchemy/path.hpp"
 

@@ -2,6 +2,7 @@
 #include "alchemy/darwin/launchd/service_management.hpp"
 
 #include "alchemy/darwin/corefoundation/cf_allocators.hpp"
+#include "alchemy/engine_adapter.hpp"
 
 #include <bit>
 #include <cmath>

@@ -3,6 +3,7 @@
 
 #include "alchemy/engine_adapter.hpp"
 #include "alchemy/gui/runloop.hpp"
+#include "alchemy/gui/window_server.hpp"
 
 #include <algorithm>
 #include <bit>

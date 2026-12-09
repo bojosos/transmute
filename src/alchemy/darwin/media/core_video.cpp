@@ -1,5 +1,7 @@
 #include "alchemy/darwin/media/media.hpp"
 
+#include "alchemy/engine_adapter.hpp"
+
 #include <algorithm>
 #include <array>
 #include <atomic>

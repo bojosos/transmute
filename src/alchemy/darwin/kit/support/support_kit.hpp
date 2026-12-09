@@ -29,9 +29,6 @@
 
 #include "alchemy/call_regs.hpp"
 #include "alchemy/core_foundation.hpp"
-#include "alchemy/engine_adapter.hpp"
-#include "alchemy/gui/install.hpp"
-#include "alchemy/gui/window_server.hpp"
 #include "alchemy/object_store.hpp"
 #include "alchemy/objc_runtime.hpp"
 #include "alchemy/process_context.hpp"
@@ -47,6 +44,7 @@
 #include <string_view>
 #include <vector>
 
+namespace alchemy::gui { struct InstallContext; }
 namespace alchemy::gui::quartzcore::tree { struct Layer; }
 
 namespace alchemy::gui::support_kit {

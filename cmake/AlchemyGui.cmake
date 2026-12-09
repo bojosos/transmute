@@ -100,7 +100,7 @@ if(TRANSMUTE_WITH_FX)
 endif()
 
 # ---- sources ----------------------------------------------------------------
-set(ALCHEMY_GUI_SOURCES src/alchemy/gui/install.cpp src/alchemy/gui/value_provider.cpp)
+set(ALCHEMY_GUI_SOURCES src/alchemy/gui/install.cpp src/alchemy/gui/fill_provider.cpp src/alchemy/gui/value_provider.cpp)
 set(ALCHEMY_GUI_INCLUDE_DIRECTORIES)
 set(ALCHEMY_GUI_COMPILE_DEFINITIONS)
 set(ALCHEMY_GUI_LINK_LIBRARIES)

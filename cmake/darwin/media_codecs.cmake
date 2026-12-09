@@ -9,6 +9,22 @@ enable_language(C)
 set(alchemy_codec_root "${PROJECT_SOURCE_DIR}/third_party")
 set(alchemy_codec_gen "${CMAKE_CURRENT_BINARY_DIR}/alchemy_codecs")
 
+# Write generated headers/stubs only when content changes so CMake reconfigures
+# never touch mtimes and force unnecessary recompilation of vendored C codecs.
+function(alchemy_codec_write_if_changed path content)
+    set(tmp "${path}.tmp")
+    file(WRITE "${tmp}" "${content}")
+    if(EXISTS "${path}")
+        file(SHA256 "${path}" existing_hash)
+        file(SHA256 "${tmp}" new_hash)
+        if(existing_hash STREQUAL new_hash)
+            file(REMOVE "${tmp}")
+            return()
+        endif()
+    endif()
+    file(RENAME "${tmp}" "${path}")
+endfunction()
+
 function(alchemy_codec_library name)
     add_library(${name} STATIC ${ARGN})
     set_target_properties(${name} PROPERTIES C_STANDARD 11 FOLDER third_party)
@@ -20,7 +36,7 @@ function(alchemy_codec_library name)
 endfunction()
 
 # ---- minimp3: the header holds the implementation ----------------------------
-file(WRITE "${alchemy_codec_gen}/minimp3_impl.c"
+alchemy_codec_write_if_changed("${alchemy_codec_gen}/minimp3_impl.c"
     "#define MINIMP3_IMPLEMENTATION\n#define MINIMP3_FLOAT_OUTPUT\n#define MINIMP3_NO_SIMD\n#include \"minimp3.h\"\n")
 alchemy_codec_library(alchemy_minimp3 "${alchemy_codec_gen}/minimp3_impl.c")
 target_include_directories(alchemy_minimp3 PUBLIC "${alchemy_codec_root}/minimp3")
@@ -37,7 +53,7 @@ target_compile_definitions(alchemy_opus PRIVATE OPUS_BUILD USE_ALLOCA)
 
 # ---- libFLAC: the library only (not the GPL tools), without Ogg ---------------
 set(alchemy_flac "${alchemy_codec_root}/flac")
-file(WRITE "${alchemy_codec_gen}/flac/config.h" [=[
+alchemy_codec_write_if_changed("${alchemy_codec_gen}/flac/config.h" [=[
 #define CPU_IS_BIG_ENDIAN 0
 #define CPU_IS_LITTLE_ENDIAN 1
 #define ENABLE_64_BIT_WORDS 1
@@ -88,7 +104,7 @@ endif()
 # ---- dav1d: the AV1 decoder, C only, 8 and 16 bits per component ------------
 # The *_tmpl.c sources compile once per bit depth, as dav1d's meson build does.
 set(alchemy_dav1d "${alchemy_codec_root}/dav1d")
-file(WRITE "${alchemy_codec_gen}/dav1d/config.h" [=[
+alchemy_codec_write_if_changed("${alchemy_codec_gen}/dav1d/config.h" [=[
 #define ARCH_AARCH64 0
 #define ARCH_ARM 0
 #define ARCH_LOONGARCH 0
@@ -131,7 +147,7 @@ file(WRITE "${alchemy_codec_gen}/dav1d/config.h" [=[
 #define _CRT_DECLARE_NONSTDC_NAMES 1
 #endif
 ]=])
-file(WRITE "${alchemy_codec_gen}/dav1d/vcs_version.h" "#define DAV1D_VERSION \"1.5.4\"\n")
+alchemy_codec_write_if_changed("${alchemy_codec_gen}/dav1d/vcs_version.h" "#define DAV1D_VERSION \"1.5.4\"\n")
 file(STRINGS "${alchemy_dav1d}/config/sources.txt" alchemy_dav1d_listed)
 file(STRINGS "${alchemy_dav1d}/config/tmpl_sources.txt" alchemy_dav1d_tmpl_listed)
 set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS

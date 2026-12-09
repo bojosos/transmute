@@ -4,7 +4,7 @@
 // documented error codes; with the host's audio and MIDI devices hidden
 // (ALCHEMY_AUDIO_DEVICES/ALCHEMY_MIDI_DEVICES=none) the device lists are empty;
 // MIDI clients, packet lists and caption-appearance defaults are real.
-#include "alchemy/gui/tests/fill_fixture.hpp"
+#include "alchemy/gui/tests/strict_imports_check.hpp"
 #include "alchemy/darwin/media/media.hpp"
 
 #include <cstdlib>

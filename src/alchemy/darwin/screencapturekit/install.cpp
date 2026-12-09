@@ -3,8 +3,10 @@
 #include "alchemy/darwin/kit/support/support_kit.hpp"
 #include "alchemy/darwin/security/bridge.hpp"
 #include "alchemy/darwin/windowserver/presented_pixels.hpp"
+#include "alchemy/gui/install.hpp"
 #include "alchemy/gui/layer_contents.hpp"
 #include "alchemy/gui/runloop.hpp"
+#include "alchemy/gui/window_server.hpp"
 
 #include <algorithm>
 #include <array>

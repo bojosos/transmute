@@ -1,4 +1,5 @@
 #include "alchemy/darwin/coreml/install.hpp"
+#include "alchemy/gui/install.hpp"
 #include "alchemy/gui/value_provider.hpp"
 
 #include "alchemy/darwin/security/bridge.hpp"

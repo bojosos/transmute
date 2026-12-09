@@ -10,8 +10,6 @@
 // host-only helpers (text conversion, DER) may run anywhere.
 
 #include "alchemy/core_foundation.hpp"
-#include "alchemy/engine_adapter.hpp"
-#include "alchemy/gui/install.hpp"
 #include "alchemy/objc_runtime.hpp"
 #include "alchemy/process_context.hpp"
 
@@ -28,6 +26,8 @@
 #include <string_view>
 #include <utility>
 #include <vector>
+
+namespace alchemy::gui { struct InstallContext; }
 
 namespace alchemy::gui::security {
 

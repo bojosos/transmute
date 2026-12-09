@@ -1,5 +1,6 @@
 #include "alchemy/darwin/appkit/windows/windows_internal.hpp"
 #include "alchemy/darwin/kit/support/support_kit.hpp"
+#include "alchemy/gui/window_server.hpp"
 
 #include <algorithm>
 #include <cmath>

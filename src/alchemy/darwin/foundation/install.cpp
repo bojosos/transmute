@@ -1,4 +1,5 @@
 #include "alchemy/darwin/foundation/install.hpp"
+#include "alchemy/gui/install.hpp"
 
 #include "alchemy/darwin/kit/fwgaps/fwgaps.hpp"
 #include "alchemy/darwin/kit/completion/data/providers.hpp"

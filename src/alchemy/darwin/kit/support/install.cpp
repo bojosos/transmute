@@ -1,5 +1,7 @@
 #include "alchemy/darwin/kit/support/support_kit.hpp"
 #include "alchemy/darwin/foundation/install.hpp"
+#include "alchemy/engine_adapter.hpp"
+#include "alchemy/gui/install.hpp"
 
 #include "alchemy/host/process.hpp"
 #include "alchemy/registration_audit.hpp"
