@@ -3,6 +3,7 @@
 // Project-authored, MIT.
 
 #include "alchemy/alchemy_root.hpp"
+#include "alchemy/app_profiles.hpp"
 #include "alchemy/bundle.hpp"
 #include "alchemy/host/desktop.hpp"
 #include "alchemy/host/files.hpp"
@@ -294,58 +295,73 @@ InstallResult install_app(const InstallOptions& options, std::ostream& log) {
     log << "  manifest " << generic_text(manifest) << '\n';
 
     if (options.create_desktop_shortcut) {
-        std::string display_name = generic_text(destination.stem());
+        InstalledApp app;
+        app.bundle_name = name;
+        app.path = destination;
+        app.display_name = generic_text(destination.stem());
         try {
             const auto info = read_bundle_info(destination);
-            if (!info.display_name.empty()) display_name = info.display_name;
-            else if (!info.name.empty()) display_name = info.name;
+            if (!info.display_name.empty()) app.display_name = info.display_name;
+            else if (!info.name.empty()) app.display_name = info.name;
         } catch (const std::exception&) {
         }
-        const auto icon = extract_bundle_icon(destination, root);
-        auto launcher = host::process::image_path(host::process::current_pid());
-#ifndef ALCHEMY_WITH_GUI
-        if (launcher && !launcher->empty()) {
-            const auto exe_path = utf8_path(*launcher);
-            const auto gui_name = exe_path.extension() == ".exe" ? "alchemy-fx.exe" : "alchemy-fx";
-            const auto gui_sibling = exe_path.parent_path() / gui_name;
-            if (std::filesystem::is_regular_file(gui_sibling, error)) launcher = path_utf8(gui_sibling);
-        }
-#endif
-        if (launcher && !launcher->empty()) {
-            host::desktop::Shortcut sc;
-            sc.id = generic_text(destination.stem());
-            std::error_code def_ec;
-            std::filesystem::path def_root;
-            try { def_root = std::filesystem::weakly_canonical(default_alchemy_root(), def_ec); } catch (...) {}
-            const auto canon_root = std::filesystem::weakly_canonical(root, def_ec);
-            if (!def_root.empty() && canon_root != def_root) {
-                std::uint32_t hash = 2166136261U;
-                for (unsigned char c : path_utf8(canon_root)) { hash ^= c; hash *= 16777619U; }
-                static constexpr char hex[] = "0123456789abcdef";
-                sc.id.push_back('-');
-                for (int shift = 28; shift >= 0; shift -= 4) sc.id.push_back(hex[(hash >> shift) & 0xfU]);
-            }
-            sc.name = display_name;
-            sc.executable = *launcher;
-            sc.arguments = {"run", "--root", path_utf8(root), name};
-            sc.comment = "Launch " + display_name + " via Alchemy";
-            if (icon) sc.icon_path = path_utf8(*icon);
-            const auto created = host::desktop::create_shortcut(sc);
-            if (created) {
-                result.desktop_shortcut = utf8_path(*created);
-                result.desktop_icon = icon;
-                const auto record_dir = root / ".alchemy" / "desktop";
-                std::filesystem::create_directories(record_dir, error);
-                std::ofstream rec(record_dir / utf8_path(name + ".tsv"), std::ios::binary | std::ios::trunc);
-                rec << "shortcut\t" << *created << '\n';
-                if (icon) rec << "icon\t" << path_utf8(*icon) << '\n';
-                log << "  shortcut " << *created << '\n';
-            } else if (created.error() != host::Error::unsupported) {
-                log << "  shortcut skipped (" << error_text(created.error()) << ")\n";
-            }
-        }
+        result.desktop_icon = extract_bundle_icon(destination, root);
+        result.desktop_shortcut = create_app_shortcut(root, app, log);
     }
     return result;
+}
+
+std::optional<std::filesystem::path> create_app_shortcut(const std::filesystem::path& root,
+                                                         const InstalledApp& app,
+                                                         std::ostream& log) {
+    std::error_code error;
+    const auto destination = app.path;
+    const std::string name = app.bundle_name.empty() ? generic_text(destination.filename()) : app.bundle_name;
+    const std::string display_name = app.display_name.empty() ? generic_text(destination.stem()) : app.display_name;
+    const auto icon = extract_bundle_icon(destination, root);
+    auto launcher = host::process::image_path(host::process::current_pid());
+#ifndef ALCHEMY_WITH_GUI
+    if (launcher && !launcher->empty()) {
+        const auto exe_path = utf8_path(*launcher);
+        const auto gui_name = exe_path.extension() == ".exe" ? "alchemy-fx.exe" : "alchemy-fx";
+        const auto gui_sibling = exe_path.parent_path() / gui_name;
+        if (std::filesystem::is_regular_file(gui_sibling, error)) launcher = path_utf8(gui_sibling);
+    }
+#endif
+    if (!launcher || launcher->empty()) return std::nullopt;
+
+    host::desktop::Shortcut sc;
+    sc.id = generic_text(destination.stem());
+    std::error_code def_ec;
+    std::filesystem::path def_root;
+    try { def_root = std::filesystem::weakly_canonical(default_alchemy_root(), def_ec); } catch (...) {}
+    const auto canon_root = std::filesystem::weakly_canonical(root, def_ec);
+    if (!def_root.empty() && canon_root != def_root) {
+        std::uint32_t hash = 2166136261U;
+        for (unsigned char c : path_utf8(canon_root)) { hash ^= c; hash *= 16777619U; }
+        static constexpr char hex[] = "0123456789abcdef";
+        sc.id.push_back('-');
+        for (int shift = 28; shift >= 0; shift -= 4) sc.id.push_back(hex[(hash >> shift) & 0xfU]);
+    }
+    sc.name = display_name;
+    sc.executable = *launcher;
+    sc.arguments = {"run", "--root", path_utf8(root), name};
+    sc.comment = "Launch " + display_name + " via Alchemy";
+    if (icon) sc.icon_path = path_utf8(*icon);
+    const auto created = host::desktop::create_shortcut(sc);
+    if (created) {
+        const auto record_dir = root / ".alchemy" / "desktop";
+        std::filesystem::create_directories(record_dir, error);
+        std::ofstream rec(record_dir / utf8_path(name + ".tsv"), std::ios::binary | std::ios::trunc);
+        rec << "shortcut\t" << *created << '\n';
+        if (icon) rec << "icon\t" << path_utf8(*icon) << '\n';
+        log << "  shortcut " << *created << '\n';
+        return utf8_path(*created);
+    }
+    if (created.error() != host::Error::unsupported) {
+        log << "  shortcut skipped (" << error_text(created.error()) << ")\n";
+    }
+    return std::nullopt;
 }
 
 } // namespace alchemy

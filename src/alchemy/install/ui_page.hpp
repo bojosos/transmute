@@ -27,8 +27,8 @@ body{
   color:var(--text);height:100vh;display:flex;overflow:hidden;font-size:14px;
 }
 .sidebar{
-  width:250px;flex-shrink:0;background:rgba(18,21,31,.88);backdrop-filter:blur(20px);
-  border-right:1px solid var(--border);display:flex;flex-direction:column;padding:20px 14px;gap:18px;
+  width:258px;flex-shrink:0;background:rgba(18,21,31,.88);backdrop-filter:blur(20px);
+  border-right:1px solid var(--border);display:flex;flex-direction:column;padding:20px 14px;gap:16px;
 }
 .brand{display:flex;align-items:center;gap:11px;padding:4px 8px}
 .logo{
@@ -52,6 +52,14 @@ body{
   padding:2px 7px;border-radius:999px;font-weight:600;
 }
 .badge.green{background:rgba(61,220,151,.18);color:var(--green)}
+.badge.amber{background:rgba(255,184,77,.18);color:var(--amber)}
+.update-banner{
+  background:rgba(118,131,255,.14);border:1px solid var(--border-hi);border-radius:10px;
+  padding:10px 12px;font-size:12px;display:flex;flex-direction:column;gap:6px;
+}
+.update-banner.hidden{display:none}
+.update-banner a{color:#b8c1ff;font-weight:600;text-decoration:none}
+.update-banner a:hover{text-decoration:underline}
 .bottle-box{
   margin-top:auto;background:rgba(255,255,255,.03);border:1px solid var(--border);
   border-radius:12px;padding:12px;display:flex;flex-direction:column;gap:8px;
@@ -109,25 +117,33 @@ body{
   font-size:11px;padding:3px 8px;border-radius:999px;background:rgba(255,255,255,.06);color:var(--muted);
 }
 .pill.live{background:rgba(61,220,151,.16);color:var(--green)}
+.pill.verified{background:rgba(61,220,151,.14);color:var(--green)}
+.pill.playable{background:rgba(118,131,255,.16);color:#b8c1ff}
+.pill.experimental{background:rgba(255,184,77,.16);color:var(--amber)}
 .inspector{
-  width:390px;flex-shrink:0;border-left:1px solid var(--border);background:rgba(18,21,31,.9);
-  display:flex;flex-direction:column;overflow-y:auto;padding:20px;gap:16px;
+  width:410px;flex-shrink:0;border-left:1px solid var(--border);background:rgba(18,21,31,.9);
+  display:flex;flex-direction:column;overflow-y:auto;padding:20px;gap:14px;
 }
 .inspector.hidden{display:none}
+.recipe-box{
+  background:rgba(118,131,255,.08);border:1px solid rgba(118,131,255,.25);
+  border-radius:10px;padding:11px 12px;display:flex;flex-direction:column;gap:6px;font-size:12px;
+}
 .field{display:flex;flex-direction:column;gap:6px}
 .field label{font-size:11.5px;color:var(--muted);font-weight:600}
-.field input,.field select{
+.field input,.field select,.field textarea{
   background:var(--bg);border:1px solid var(--border);border-radius:9px;
   padding:8px 11px;color:var(--text);font:inherit;outline:none;
 }
-.field input:focus,.field select:focus{border-color:var(--border-hi)}
+.field textarea{font-family:ui-monospace,Consolas,monospace;font-size:12px;min-height:66px;resize:vertical}
+.field input:focus,.field select:focus,.field textarea:focus{border-color:var(--border-hi)}
 .logbox{
   background:#07090d;border:1px solid var(--border);border-radius:10px;padding:12px;
   font-family:ui-monospace,Consolas,monospace;font-size:11.5px;line-height:1.45;
-  color:#cbd5e1;white-space:pre-wrap;word-break:break-word;max-height:260px;overflow-y:auto;
+  color:#cbd5e1;white-space:pre-wrap;word-break:break-word;max-height:240px;overflow-y:auto;
 }
 .dropzone{
-  border:2px dashed rgba(118,131,255,.4);border-radius:16px;padding:38px 24px;text-align:center;
+  border:2px dashed rgba(118,131,255,.4);border-radius:16px;padding:34px 24px;text-align:center;
   background:rgba(118,131,255,.05);transition:.18s;cursor:pointer;
 }
 .dropzone.over{background:rgba(118,131,255,.15);border-color:var(--accent)}
@@ -138,7 +154,7 @@ body{
 .toast{
   position:fixed;right:22px;bottom:22px;background:#1e2436;border:1px solid var(--border-hi);
   color:#fff;padding:10px 16px;border-radius:10px;box-shadow:0 12px 30px rgba(0,0,0,.45);
-  font-size:13px;opacity:0;pointer-events:none;transition:.2s;
+  font-size:13px;opacity:0;pointer-events:none;transition:.2s;z-index:50;
 }
 .toast.show{opacity:1}
 .empty{
@@ -158,11 +174,16 @@ body{
     <button data-tab="running"><span>Running &amp; Logs</span><span class="badge green" id="runCount">0</span></button>
     <button data-tab="env"><span>Environment</span><span class="badge" id="envCount">0</span></button>
   </nav>
+  <div class="update-banner hidden" id="updateBanner"></div>
   <div class="bottle-box">
     <label>Active Bottle (Root)</label>
     <div class="bottle-path" id="rootPath">Loading...</div>
     <div class="row">
       <button class="btn sm" style="flex:1" id="switchRootBtn">Switch Bottle…</button>
+      <button class="btn sm" id="updateBtn" title="Check GitHub Releases for updates">Updates</button>
+    </div>
+    <div class="row">
+      <button class="btn sm" style="flex:1" id="diagBtn" title="Download system & app diagnostics">Diagnostics</button>
       <button class="btn danger sm" id="quitBtn" title="Stop Alchemy Desktop UI">Quit</button>
     </div>
   </div>
@@ -188,7 +209,10 @@ body{
 inline constexpr std::string_view ui_html_script = R"ALCHEMY_UI(
 <script>
 const TOKEN = "__ALCHEMY_TOKEN__";
-const state = { tab: "library", apps: [], procs: [], env: [], status: {}, selected: null, search: "", doctor: null, activeLogId: null, openedInitial: false, prefillPath: "" };
+const state = {
+  tab: "library", apps: [], procs: [], env: [], status: {}, selected: null,
+  search: "", doctor: null, activeLogId: null, openedInitial: false, prefillPath: ""
+};
 
 async function api(path, opts = {}) {
   const headers = Object.assign({}, opts.headers || {});
@@ -264,6 +288,7 @@ function renderLibrary(area) {
       const live = runningProcFor(a);
       const sel = state.selected && state.selected.bundle_name === a.bundle_name;
       const mono = esc((a.display_name || a.bundle_name || "?").slice(0, 2).toUpperCase());
+      const rBadge = a.recipe ? `<span class="pill ${esc(a.recipe.tier)}">${esc(a.recipe.tier)}</span>` : "";
       return `<div class="card ${sel ? "selected" : ""}" onclick="selectApp('${esc(a.bundle_name)}')">
         <div class="card-top">
           <div class="icon-wrap"><img src="/api/icon?app=${encodeURIComponent(a.bundle_name)}" onerror="this.style.display='none';this.nextElementSibling.style.display='block'"><span class="monogram" style="display:none">${mono}</span></div>
@@ -273,7 +298,10 @@ function renderLibrary(area) {
           </div>
         </div>
         <div class="card-foot">
-          <span class="pill ${live ? "live" : ""}">${live ? "Running · PID " + live.pid : (a.version ? "v" + esc(a.version) : "ARM64")}</span>
+          <div class="row" style="gap:6px;flex-wrap:wrap">
+            <span class="pill ${live ? "live" : ""}">${live ? "Running · PID " + live.pid : (a.version ? "v" + esc(a.version) : "ARM64")}</span>
+            ${rBadge}
+          </div>
           ${live
             ? `<button class="btn danger sm" onclick="event.stopPropagation();stopProc('${esc(live.id)}')">Stop</button>`
             : `<button class="btn primary sm" onclick="event.stopPropagation();launchApp('${esc(a.bundle_name)}')">Launch</button>`}
@@ -281,7 +309,9 @@ function renderLibrary(area) {
       </div>`;
     }).join("")}</div>`;
 }
+)ALCHEMY_UI";
 
+inline constexpr std::string_view ui_html_script_2 = R"ALCHEMY_UI(
 function renderInspector() {
   const el = document.getElementById("inspector");
   if (!state.selected || state.tab !== "library") { el.classList.add("hidden"); return; }
@@ -290,29 +320,53 @@ function renderInspector() {
   el.classList.remove("hidden");
   const live = runningProcFor(app);
   const doc = state.doctor && state.doctor.app === app.bundle_name ? state.doctor : null;
+  const prof = app.profile || { preset: "auto", args: "", env_text: "", use_recipe: true, customized: false };
+  const effectivePreset = prof.customized ? prof.preset : ((app.recipe && prof.use_recipe && app.recipe.recommended_preset) || prof.preset || "auto");
+  const recipeHtml = app.recipe ? `
+    <div class="recipe-box">
+      <div class="row" style="justify-content:space-between">
+        <b>Compatibility Preset · ${esc(app.recipe.name)}</b>
+        <span class="pill ${esc(app.recipe.tier)}">${esc(app.recipe.tier)}</span>
+      </div>
+      <div style="color:var(--muted);line-height:1.4">${esc(app.recipe.notes)}</div>
+      <label class="row" style="font-size:12px;color:var(--text);margin-top:2px">
+        <input type="checkbox" id="useRecipeChk" ${prof.use_recipe ? "checked" : ""}> Apply built-in recipe defaults
+      </label>
+    </div>` : "";
   el.innerHTML = `
     <div class="row" style="justify-content:space-between">
       <div style="font-size:17px;font-weight:700">${esc(app.display_name || app.bundle_name)}</div>
       <button class="btn sm" onclick="state.selected=null;renderInspector()">✕</button>
     </div>
-    <div class="app-sub" style="white-space:normal">${esc(app.guest_path)} · ${app.link_count} links</div>
+    <div class="app-sub" style="white-space:normal">${esc(app.guest_path)} · ${app.link_count} links ${prof.customized ? "· Saved profile" : ""}</div>
+    ${recipeHtml}
     <div class="field">
       <label>Graphics / Renderer Preset</label>
       <select id="presetSel">
-        <option value="auto">Automatic (Default Metal / Vulkan / GL)</option>
-        <option value="opengl">Force SDL OpenGL (SDL_RENDER_DRIVER=opengl)</option>
-        <option value="vulkan">Prefer Metal / Vulkan (--rendering-driver metal / --graphics=vulkan)</option>
+        <option value="auto" ${effectivePreset === "auto" ? "selected" : ""}>Automatic (Default Metal / Vulkan / GL)</option>
+        <option value="opengl" ${effectivePreset === "opengl" ? "selected" : ""}>Force SDL OpenGL (SDL_RENDER_DRIVER=opengl)</option>
+        <option value="vulkan" ${effectivePreset === "vulkan" ? "selected" : ""}>Prefer Vulkan / MoltenVK (--rendering-driver vulkan / --graphics=vulkan)</option>
       </select>
     </div>
     <div class="field">
       <label>Extra Launch Arguments</label>
-      <input id="extraArgs" placeholder="e.g. --window --project-manager">
+      <input id="extraArgs" value="${esc(prof.args)}" placeholder="e.g. --window --project-manager">
+    </div>
+    <div class="field">
+      <label>Per-App Environment Overrides (KEY=VALUE per line)</label>
+      <textarea id="appEnvText" placeholder="SDL_RENDER_DRIVER=opengl">${esc(prof.env_text)}</textarea>
+    </div>
+    <div class="row">
+      <button class="btn sm" style="flex:1" onclick="saveProfile('${esc(app.bundle_name)}')">Save Profile</button>
+      <button class="btn sm" onclick="resetProfile('${esc(app.bundle_name)}')">Reset</button>
+      <button class="btn sm" onclick="createShortcut('${esc(app.bundle_name)}')">${app.has_shortcut ? "Update Shortcut" : "Add Shortcut"}</button>
     </div>
     <div class="row">
       ${live
         ? `<button class="btn danger" style="flex:1" onclick="stopProc('${esc(live.id)}')">Stop (PID ${live.pid})</button>`
         : `<button class="btn primary" style="flex:1" onclick="launchApp('${esc(app.bundle_name)}',true)">Launch App</button>`}
       <button class="btn" onclick="runDoctor('${esc(app.bundle_name)}')">Doctor</button>
+      <button class="btn" onclick="downloadDiagnostics('${esc(app.bundle_name)}')" title="Export diagnostics report">Diag</button>
       <button class="btn danger" onclick="uninstallApp('${esc(app.bundle_name)}')">Remove</button>
     </div>
     <div class="field">
@@ -329,16 +383,20 @@ function renderInstall(area) {
     <div class="section-head"><h2>Install macOS ARM64 Package</h2></div>
     <div class="dropzone" id="dropzone">
       <div style="font-size:17px;font-weight:700;margin-bottom:6px">Drop a .dmg, .zip, or .pkg file here</div>
-      <div style="color:var(--muted);margin-bottom:14px">or choose a local archive / extracted .app path below</div>
+      <div style="color:var(--muted);margin-bottom:14px">or use the native browser below to pick a package file or extracted .app folder</div>
       <input type="file" id="filePick" accept=".dmg,.zip,.pkg" style="display:none">
-      <button class="btn primary" onclick="document.getElementById('filePick').click()">Choose Package File…</button>
+      <div class="row" style="justify-content:center">
+        <button class="btn primary" onclick="browseForInstall('package')">Browse Package…</button>
+        <button class="btn" onclick="browseForInstall('app')">Browse .app Folder…</button>
+        <button class="btn" onclick="document.getElementById('filePick').click()">Upload File…</button>
+      </div>
     </div>
     <div style="margin-top:20px;background:var(--card);border:1px solid var(--border);border-radius:14px;padding:18px;display:flex;flex-direction:column;gap:12px">
       <div class="field"><label>Install from Local Host Path (.app, .dmg, .zip, .pkg)</label>
         <input id="localPath" placeholder="C:\\path\\to\\Game.dmg or /home/user/Game.zip"></div>
       <div class="row">
         <label class="row" style="color:var(--muted);font-size:13px"><input type="checkbox" id="optReplace" checked> Replace if installed</label>
-        <label class="row" style="color:var(--muted);font-size:13px"><input type="checkbox" id="optShortcut"> Create desktop shortcut</label>
+        <label class="row" style="color:var(--muted);font-size:13px"><input type="checkbox" id="optShortcut" checked> Create desktop shortcut</label>
         <button class="btn primary" style="margin-left:auto" onclick="installLocal()">Install Now</button>
       </div>
       <div class="logbox" id="installLog">Ready to install.</div>
@@ -389,14 +447,87 @@ function renderEnv(area) {
 function switchTab(t) { state.tab = t; render(); }
 )ALCHEMY_UI";
 
-inline constexpr std::string_view ui_html_script_2 = R"ALCHEMY_UI(
+inline constexpr std::string_view ui_html_script_3 = R"ALCHEMY_UI(
 function selectApp(bundle) { state.selected = state.apps.find(a => a.bundle_name === bundle) || null; render(); }
 
-async function launchApp(bundle, fromInspector = false) {
-  const preset = fromInspector ? (document.getElementById("presetSel")?.value || "auto") : "auto";
-  const extra_args = fromInspector ? (document.getElementById("extraArgs")?.value || "") : "";
+async function saveProfile(bundle) {
+  const preset = document.getElementById("presetSel")?.value || "auto";
+  const args = document.getElementById("extraArgs")?.value || "";
+  const env_text = document.getElementById("appEnvText")?.value || "";
+  const chk = document.getElementById("useRecipeChk");
+  const use_recipe = chk ? chk.checked : true;
   try {
-    const res = await api("/api/launch", { method:"POST", headers:{"Content-Type":"application/json"}, body:JSON.stringify({ app:bundle, preset, args:extra_args }) });
+    await api("/api/profile", { method:"POST", headers:{"Content-Type":"application/json"},
+      body:JSON.stringify({ app:bundle, preset, args, env_text, use_recipe }) });
+    toast("Saved profile for " + bundle);
+    await refreshAll();
+  } catch (e) { toast("Save failed: " + e.message); }
+}
+
+async function resetProfile(bundle) {
+  try {
+    await api("/api/profile", { method:"POST", headers:{"Content-Type":"application/json"},
+      body:JSON.stringify({ app:bundle, reset:true }) });
+    toast("Reset profile for " + bundle);
+    await refreshAll();
+  } catch (e) { toast("Reset failed: " + e.message); }
+}
+
+async function createShortcut(bundle) {
+  try {
+    const res = await api("/api/shortcut", { method:"POST", headers:{"Content-Type":"application/json"},
+      body:JSON.stringify({ app:bundle }) });
+    toast("Shortcut created: " + (res.shortcut || bundle));
+    await refreshAll();
+  } catch (e) { toast("Shortcut failed: " + e.message); }
+}
+
+function downloadDiagnostics(bundle = "") {
+  const url = "/api/diagnostics" + (bundle ? ("?app=" + encodeURIComponent(bundle)) : "");
+  window.location.href = url;
+  toast("Exporting diagnostics report…");
+}
+
+async function browseForInstall(mode) {
+  try {
+    const res = await api("/api/browse", { method:"POST", headers:{"Content-Type":"application/json"},
+      body:JSON.stringify({ mode }) });
+    if (!res.cancelled && res.path) {
+      const lp = document.getElementById("localPath");
+      if (lp) lp.value = res.path;
+      toast("Selected " + res.path);
+    }
+  } catch (e) {
+    if (mode === "package") document.getElementById("filePick")?.click();
+    else toast("Native folder picker unavailable — paste the path below");
+  }
+}
+
+async function checkUpdates(manual = false) {
+  try {
+    const res = await api("/api/updates" + (manual ? "?force=1" : ""));
+    const banner = document.getElementById("updateBanner");
+    if (res.update_available && res.latest) {
+      banner.innerHTML = `<div><b>Update available:</b> ${esc(res.latest)} (current v${esc(res.current)})</div>
+        <a href="${esc(res.url)}" target="_blank" rel="noopener">Open GitHub Release →</a>`;
+      banner.classList.remove("hidden");
+      if (manual) toast("Update available: " + res.latest);
+    } else if (manual) {
+      toast(res.checked ? ("Up to date (v" + res.current + ")") : (res.error || "Could not check updates"));
+    }
+  } catch (e) {
+    if (manual) toast("Update check failed: " + e.message);
+  }
+}
+
+async function launchApp(bundle, fromInspector = false) {
+  const payload = { app: bundle };
+  if (fromInspector) {
+    payload.preset = document.getElementById("presetSel")?.value || "auto";
+    payload.args = document.getElementById("extraArgs")?.value || "";
+  }
+  try {
+    const res = await api("/api/launch", { method:"POST", headers:{"Content-Type":"application/json"}, body:JSON.stringify(payload) });
     state.activeLogId = res.id;
     toast("Launched " + bundle + " (PID " + res.pid + ")");
     await refreshAll();
@@ -413,10 +544,32 @@ async function runDoctor(bundle) {
   renderInspector();
   try {
     const res = await api("/api/doctor?app=" + encodeURIComponent(bundle));
-    const missingDeps = (res.missing_dependencies || []).length;
-    const unresolved = (res.unresolved_symbols || []).length;
-    const status = (missingDeps === 0 && unresolved === 0) ? "HEALTHY (0 missing deps, 0 unresolved symbols)" : `${missingDeps} missing deps, ${unresolved} unresolved symbols`;
-    state.doctor = { app: bundle, summary: status + "\n\n" + JSON.stringify(res, null, 2).slice(0, 3000) };
+    const missingDeps = [];
+    const badImports = [];
+    const reqs = [];
+    for (const img of (res.images || [])) {
+      for (const d of (img.dependencies || [])) {
+        if (d.status === "missing" && !d.weak) missingDeps.push(d.identity);
+      }
+      for (const imp of (img.imports || [])) {
+        if ((imp.status === "unresolved" || imp.status === "unsupported") && !imp.weak) {
+          badImports.push((imp.library ? (imp.library + ":") : "") + imp.symbol);
+        }
+      }
+      for (const r of (img.requirements || [])) reqs.push(r);
+    }
+    const uniq = arr => [...new Set(arr)];
+    const uDeps = uniq(missingDeps), uImps = uniq(badImports), uReqs = uniq(reqs);
+    const lines = [];
+    if (res.supported) {
+      lines.push("HEALTHY (" + (res.images || []).length + " images checked, 0 missing deps, 0 unresolved symbols)");
+    } else {
+      lines.push("ISSUES DETECTED (" + uDeps.length + " missing deps, " + uImps.length + " unresolved/unsupported symbols)");
+      if (uReqs.length) lines.push("\nRequirements:\n  - " + uReqs.slice(0, 12).join("\n  - "));
+      if (uDeps.length) lines.push("\nMissing libraries:\n  - " + uDeps.slice(0, 12).join("\n  - "));
+      if (uImps.length) lines.push("\nUnresolved/unsupported symbols:\n  - " + uImps.slice(0, 15).join("\n  - "));
+    }
+    state.doctor = { app: bundle, summary: lines.join("\n") };
     renderInspector();
   } catch (e) {
     state.doctor = { app: bundle, summary: "Doctor error: " + e.message };
@@ -490,8 +643,18 @@ document.querySelectorAll(".nav button").forEach(b => b.onclick = () => switchTa
 document.getElementById("searchInput").oninput = e => { state.search = e.target.value; render(); };
 document.getElementById("refreshBtn").onclick = refreshAll;
 document.getElementById("quickInstallBtn").onclick = () => switchTab("install");
+document.getElementById("updateBtn").onclick = () => checkUpdates(true);
+document.getElementById("diagBtn").onclick = () => downloadDiagnostics(state.selected ? state.selected.bundle_name : "");
 document.getElementById("switchRootBtn").onclick = async () => {
-  const next = prompt("Enter path to an Alchemy bottle (root directory):", state.status.root || "");
+  let next = "";
+  try {
+    const res = await api("/api/browse", { method:"POST", headers:{"Content-Type":"application/json"},
+      body:JSON.stringify({ mode:"folder", initial_dir: state.status.root || "" }) });
+    if (res.cancelled) return;
+    next = res.path || "";
+  } catch {
+    next = prompt("Enter path to an Alchemy bottle (root directory):", state.status.root || "") || "";
+  }
   if (!next || next === state.status.root) return;
   try {
     await api("/api/root", { method:"POST", headers:{"Content-Type":"application/json"}, body:JSON.stringify({ root:next, create:true }) });
@@ -506,7 +669,7 @@ document.getElementById("quitBtn").onclick = async () => {
   setTimeout(() => window.close(), 150);
 };
 
-refreshAll();
+refreshAll().then(() => checkUpdates(false));
 setInterval(() => { if (state.procs.some(p => p.running)) refreshAll(); }, 3000);
 </script>
 </body>

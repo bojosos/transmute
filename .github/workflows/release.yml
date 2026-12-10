@@ -42,6 +42,16 @@ on:
         required: false
         default: true
         type: boolean
+      include_swift:
+        description: 'Build and bundle Swift 6.2 + Combine + SwiftUI ARM64 guest runtime pack'
+        required: false
+        default: true
+        type: boolean
+      include_msl_clang:
+        description: 'Build and bundle minimal backend-less clang for self-contained runtime MSL shaders & AIR 1.x upgrade'
+        required: false
+        default: true
+        type: boolean
 
 permissions:
   contents: write
@@ -57,6 +67,8 @@ jobs:
       draft: ${{ steps.resolve.outputs.draft }}
       include_m2v: ${{ steps.resolve.outputs.include_m2v }}
       include_runtimes: ${{ steps.resolve.outputs.include_runtimes }}
+      include_swift: ${{ steps.resolve.outputs.include_swift }}
+      include_msl_clang: ${{ steps.resolve.outputs.include_msl_clang }}
     steps:
       - id: resolve
         run: |
@@ -66,12 +78,16 @@ jobs:
             draft="${{ inputs.draft }}"
             include_m2v="${{ inputs.include_m2v }}"
             include_runtimes="${{ inputs.include_runtimes }}"
+            include_swift="${{ inputs.include_swift }}"
+            include_msl_clang="${{ inputs.include_msl_clang }}"
           else
             tag="${GITHUB_REF_NAME}"
             if [[ "$tag" == *-* ]]; then prerelease="true"; else prerelease="false"; fi
             draft="false"
             include_m2v="true"
             include_runtimes="true"
+            include_swift="true"
+            include_msl_clang="true"
           fi
           version="${tag#v}"
           echo "tag=$tag" >> "$GITHUB_OUTPUT"
@@ -80,6 +96,8 @@ jobs:
           echo "draft=$draft" >> "$GITHUB_OUTPUT"
           echo "include_m2v=$include_m2v" >> "$GITHUB_OUTPUT"
           echo "include_runtimes=$include_runtimes" >> "$GITHUB_OUTPUT"
+          echo "include_swift=$include_swift" >> "$GITHUB_OUTPUT"
+          echo "include_msl_clang=$include_msl_clang" >> "$GITHUB_OUTPUT"
           echo "Release tag=$tag version=$version prerelease=$prerelease draft=$draft"
 
   guest-runtimes:
@@ -149,6 +167,27 @@ jobs:
           & scripts/build_alchemy_icu.ps1 -Clang $clang -Jobs 4
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
+      - name: Restore cached Swift 6.2 guest runtime pack
+        id: swift-cache
+        if: needs.meta.outputs.include_swift == 'true'
+        uses: actions/cache@v4
+        with:
+          path: artifacts/alchemy-swift-arm64
+          key: guest-swift-runtime-v1-${{ hashFiles('scripts/build_alchemy_swift.ps1', 'scripts/alchemy_swift_gyb.py', 'runtime/swift/**', 'runtime/include/**', 'third_party/opencombine/**') }}
+
+      - name: Build Swift 6.2 + Combine + SwiftUI guest runtime pack (if cache miss)
+        if: needs.meta.outputs.include_swift == 'true' && steps.swift-cache.outputs.cache-hit != 'true'
+        run: |
+          . scripts/dev/build_env.ps1 -CacheDirectory "$env:RUNNER_TEMP\sccache"
+          if (!(Test-Path -LiteralPath 'artifacts/alchemy-llvm-source')) {
+            & git -c core.longpaths=true clone --filter=blob:none --sparse --depth 1 --branch llvmorg-19.1.5 https://github.com/llvm/llvm-project.git artifacts/alchemy-llvm-source
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            & git -C artifacts/alchemy-llvm-source sparse-checkout set libcxx libcxxabi libunwind compiler-rt runtimes cmake llvm/cmake
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          }
+          & scripts/build_alchemy_swift.ps1 -Fetch -FetchToolchain -Jobs 4
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
       - name: Stage clean runtime pack bundle
         run: |
           $stage = Join-Path $env:RUNNER_TEMP 'guest-runtimes'
@@ -160,7 +199,7 @@ jobs:
               New-Item -ItemType Directory -Force -Path $dest | Out-Null
               Copy-Item -LiteralPath (Join-Path $_.FullName 'provenance.json') -Destination (Join-Path $dest 'provenance.json') -Force
               Get-ChildItem -LiteralPath $_.FullName -File |
-                Where-Object { $_.Extension -in @('.dylib', '') -or $_.Name -in @('Combine', 'CryptoKit', 'SwiftUI', 'DeveloperToolsSupport') } |
+                Where-Object { $_.Extension -in @('.dylib', '') -or $_.Name -in @('Combine', 'CryptoKit', 'SwiftUI', 'DeveloperToolsSupport') -or $_.Name -like 'LICENSE*' } |
                 ForEach-Object { Copy-Item -LiteralPath $_.FullName -Destination (Join-Path $dest $_.Name) -Force }
               Write-Host "Prepared runtime pack: $($_.Name)"
             }
@@ -178,7 +217,7 @@ jobs:
     needs: [meta, guest-runtimes]
     if: ${{ !cancelled() && (needs.guest-runtimes.result == 'success' || needs.guest-runtimes.result == 'skipped') }}
     runs-on: windows-latest
-    timeout-minutes: 150
+    timeout-minutes: 210
     defaults:
       run:
         shell: powershell
@@ -216,6 +255,21 @@ jobs:
         if: needs.meta.outputs.include_m2v == 'true'
         run: |
           & scripts/m2v/build_capi.ps1 -Jobs 4
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Restore cached minimal MSL clang.exe (Windows)
+        id: msl-clang-win-cache
+        if: needs.meta.outputs.include_msl_clang == 'true'
+        uses: actions/cache@v4
+        with:
+          path: artifacts/alchemy-msl-clang-win64
+          key: msl-clang-win64-v1-${{ hashFiles('scripts/build_msl_clang.ps1') }}
+
+      - name: Build minimal backend-less MSL clang.exe (if cache miss)
+        if: needs.meta.outputs.include_msl_clang == 'true' && steps.msl-clang-win-cache.outputs.cache-hit != 'true'
+        run: |
+          . scripts/dev/build_env.ps1 -CacheDirectory "$env:RUNNER_TEMP\sccache"
+          & scripts/build_msl_clang.ps1 -Fetch -Jobs 4
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
       - name: Configure Windows x64 Release
@@ -275,10 +329,19 @@ jobs:
             if (-not (Test-Path (Join-Path $smoke 'runtimes\alchemy-llvm-arm64\libc++.1.dylib'))) {
               throw 'Bundled libc++.1.dylib missing from release zip'
             }
+            if ('${{ needs.meta.outputs.include_swift }}' -eq 'true' -and
+                -not (Test-Path (Join-Path $smoke 'runtimes\alchemy-swift-arm64\libswiftCore.dylib'))) {
+              throw 'Bundled libswiftCore.dylib missing from release zip'
+            }
           }
           if ('${{ needs.meta.outputs.include_m2v }}' -eq 'true') {
             if (-not (Test-Path (Join-Path $smoke 'm2v_capi.dll'))) {
               throw 'Bundled m2v_capi.dll missing from release zip'
+            }
+          }
+          if ('${{ needs.meta.outputs.include_msl_clang }}' -eq 'true') {
+            if (-not (Test-Path (Join-Path $smoke 'toolchain\bin\clang.exe'))) {
+              throw 'Bundled toolchain/bin/clang.exe missing from release zip'
             }
           }
 
@@ -312,7 +375,7 @@ jobs:
           wget -q https://apt.llvm.org/llvm.sh
           sudo bash llvm.sh 21
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends ninja-build ccache \
+          sudo apt-get install -y --no-install-recommends ninja-build ccache 7zip \
             libxcb1-dev libxcb-xkb-dev libxcb-cursor-dev libxcb-icccm4-dev libxcb-randr0-dev \
             libxcb-xfixes0-dev libxcb-render0-dev libxcb-render-util0-dev libxcb-screensaver0-dev \
             libxkbcommon-dev libxkbcommon-x11-dev \
@@ -351,6 +414,20 @@ jobs:
       - name: Build libm2v_capi.so (AIR-to-Vulkan translator)
         if: needs.meta.outputs.include_m2v == 'true'
         run: bash scripts/m2v/build_capi.sh --jobs 4
+
+      - name: Restore cached minimal MSL clang (Linux)
+        id: msl-clang-linux-cache
+        if: needs.meta.outputs.include_msl_clang == 'true'
+        uses: actions/cache@v4
+        with:
+          path: artifacts/alchemy-msl-clang-linux-x64
+          key: msl-clang-linux-x64-v1-${{ hashFiles('scripts/build_msl_clang.sh') }}
+
+      - name: Build minimal backend-less MSL clang (if cache miss)
+        if: needs.meta.outputs.include_msl_clang == 'true' && steps.msl-clang-linux-cache.outputs.cache-hit != 'true'
+        run: |
+          CC=/usr/lib/llvm-21/bin/clang CXX=/usr/lib/llvm-21/bin/clang++ \
+            bash scripts/build_msl_clang.sh --fetch --jobs 4
 
       - name: Configure & Build Linux x64 Release
         run: |
@@ -391,9 +468,15 @@ jobs:
           "$dir/alchemy-fx" list --root /tmp/alchemy-smoke-root --json
           if [[ "${{ needs.meta.outputs.include_runtimes }}" == "true" ]]; then
             test -f "$dir/runtimes/alchemy-llvm-arm64/libc++.1.dylib"
+            if [[ "${{ needs.meta.outputs.include_swift }}" == "true" ]]; then
+              test -f "$dir/runtimes/alchemy-swift-arm64/libswiftCore.dylib"
+            fi
           fi
           if [[ "${{ needs.meta.outputs.include_m2v }}" == "true" ]]; then
             test -f "$dir/libm2v_capi.so"
+          fi
+          if [[ "${{ needs.meta.outputs.include_msl_clang }}" == "true" ]]; then
+            test -x "$dir/toolchain/bin/clang"
           fi
 
       - name: Upload Linux release asset

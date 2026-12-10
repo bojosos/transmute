@@ -18,6 +18,7 @@ param(
     [string]$OutputDir = 'dist/alchemy-win64',
     [string]$ArtifactsDir = 'artifacts',
     [string]$M2vCapi = '',
+    [string]$MslClang = '',
     [string]$Version = '0.1.0',
     [string]$ArchivePath = '',
     [switch]$Zip,
@@ -98,11 +99,57 @@ if (Test-Path -LiteralPath $artifactsRoot -PathType Container) {
         $null = New-Item -ItemType Directory -Force -Path $dest
         Copy-Item -LiteralPath $prov -Destination (Join-Path $dest 'provenance.json') -Force
         Get-ChildItem -LiteralPath $dir.FullName -File |
-            Where-Object { $_.Extension -in @('.dylib', '') -or $_.Name -in @('Combine', 'CryptoKit', 'SwiftUI', 'DeveloperToolsSupport') } |
+            Where-Object { $_.Extension -in @('.dylib', '') -or $_.Name -in @('Combine', 'CryptoKit', 'SwiftUI', 'DeveloperToolsSupport') -or $_.Name -like 'LICENSE*' } |
             ForEach-Object { Copy-Item -LiteralPath $_.FullName -Destination (Join-Path $dest $_.Name) -Force }
         ++$stagedRuntimes
         Write-Host "Staged runtime: runtimes/$($dir.Name)"
     }
+}
+
+# 3b. Optional bundled 7-Zip (for zero-config .dmg extraction on clean user machines)
+$sevenZipExe = @(
+    $env:ALCHEMY_7Z,
+    (Get-Command 7z.exe -ErrorAction SilentlyContinue | Select-Object -ExpandProperty Source -ErrorAction SilentlyContinue),
+    'C:\Program Files\7-Zip\7z.exe',
+    'C:\Program Files (x86)\7-Zip\7z.exe'
+) | Where-Object { $_ -and (Test-Path -LiteralPath $_ -PathType Leaf) } | Select-Object -First 1
+if ($sevenZipExe) {
+    $szDir = Split-Path -Parent $sevenZipExe
+    $toolsOut = Join-Path $outRoot 'tools'
+    $null = New-Item -ItemType Directory -Force -Path $toolsOut
+    Copy-Item -LiteralPath $sevenZipExe -Destination (Join-Path $toolsOut '7z.exe') -Force
+    foreach ($extra in @('7z.dll', 'License.txt')) {
+        $extraSrc = Join-Path $szDir $extra
+        if (Test-Path -LiteralPath $extraSrc -PathType Leaf) {
+            $destName = if ($extra -eq 'License.txt') { '7z-License.txt' } else { $extra }
+            Copy-Item -LiteralPath $extraSrc -Destination (Join-Path $toolsOut $destName) -Force
+        }
+    }
+    Write-Host "Staged DMG extractor: tools/7z.exe"
+} else {
+    Write-Host "Note: 7z.exe not found; .dmg extraction will look for user-installed 7-Zip at runtime"
+}
+
+# 3c. Optional self-contained runtime MSL compiler (minimal backend-less clang.exe)
+$mslClangCandidates = @()
+if ($MslClang) { $mslClangCandidates += $MslClang }
+if ($env:ALCHEMY_MSL_CLANG_BUNDLE) { $mslClangCandidates += $env:ALCHEMY_MSL_CLANG_BUNDLE }
+$mslClangCandidates += @(
+    (Join-Path $artifactsRoot 'alchemy-msl-clang-win64/clang.exe'),
+    (Join-Path $artifactsRoot 'alchemy-msl-clang/clang.exe')
+)
+$mslClangSrc = $mslClangCandidates | Where-Object { $_ -and (Test-Path -LiteralPath $_ -PathType Leaf) } | Select-Object -First 1
+if ($mslClangSrc) {
+    $tcOut = Join-Path $outRoot 'toolchain/bin'
+    $null = New-Item -ItemType Directory -Force -Path $tcOut
+    Copy-Item -LiteralPath $mslClangSrc -Destination (Join-Path $tcOut 'clang.exe') -Force
+    $licSrc = Join-Path (Split-Path -Parent $mslClangSrc) 'LLVM-LICENSE.txt'
+    if (Test-Path -LiteralPath $licSrc -PathType Leaf) {
+        Copy-Item -LiteralPath $licSrc -Destination (Join-Path $outRoot 'toolchain/LLVM-LICENSE.txt') -Force
+    }
+    Write-Host "Staged self-contained MSL compiler: toolchain/bin/clang.exe"
+} else {
+    Write-Host "Note: bundled minimal clang.exe not found; runtime MSL source compilation will use host Clang if installed"
 }
 
 # 4. Licenses, notices, and Quick Start README

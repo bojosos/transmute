@@ -343,6 +343,11 @@ struct ModuleLoader::Implementation {
                     load_companion(*module, dependency.install_name, static_cast<std::int32_t>(module->dependencies.size()));
                     continue;
                 }
+                if (const auto* rt = runtime_library_identity(dependency.install_name)) {
+                    throw std::runtime_error("missing guest dylib: " + dependency.install_name +
+                                             " (requires Alchemy guest runtime pack in runtimes/ or --runtime-dir; built by " +
+                                             std::string(rt->build_script) + ")");
+                }
                 throw std::runtime_error("missing guest dylib: " + dependency.install_name);
             }
             auto* target = load(*path, module, global);

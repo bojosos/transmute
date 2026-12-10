@@ -1,10 +1,12 @@
 #include "alchemy/darwin/kit/completion/graphics/providers.hpp"
 #include "alchemy/darwin/kit/completion/runtime/common.hpp"
-
 #include "alchemy/darwin/quartzcore/graphics_support.hpp"
+#include "alchemy/host/process.hpp"
 
 #include <array>
+#include <atomic>
 #include <bit>
+#include <cstdio>
 #include <map>
 
 // WebKit: the framework identity (QLab's changelog window and Sparkle's
@@ -40,8 +42,21 @@ struct WebKitViews {
     std::map<Address, ViewValues> views;
 };
 
-[[noreturn]] void no_engine(std::string_view what) {
-    unsupported("WebKit " + std::string(what) + ": Alchemy has no HTML engine, so web content cannot be loaded or shown");
+void log_no_engine_once(std::string_view what) {
+    static std::atomic<bool> logged{false};
+    if (!logged.exchange(true) || host::process::environment("ALCHEMY_TRACE_WEBKIT").value_or("") == "1") {
+        std::fprintf(stderr, "[alchemy webkit] %.*s: no embedded HTML engine; reporting WKErrorUnknown\n",
+                     static_cast<int>(what.size()), what.data());
+        std::fflush(stderr);
+    }
+}
+
+void maybe_strict_abort(std::string_view what) {
+    if (host::process::environment("ALCHEMY_WEBKIT_STRICT").value_or("") == "1") {
+        unsupported("WebKit " + std::string(what) +
+                    ": Alchemy has no HTML engine, so web content cannot be loaded or shown");
+    }
+    log_no_engine_once(what);
 }
 
 } // namespace
@@ -477,11 +492,38 @@ void install_webkit(Support& support) {
     support.method(web_view, "estimatedProgress", [](CpuState& s, GuestMemory&) { put_d(s, 0, 0); }, "d@:");
     support.method(web_view, "stopLoading", [](CpuState&, GuestMemory&) {}, "v@:");
     for (const auto* name : {"loadHTMLString:baseURL:", "loadData:MIMEType:characterEncodingName:baseURL:",
-                             "loadFileURL:allowingReadAccessToURL:", "loadRequest:", "evaluateJavaScript:completionHandler:",
+                             "loadFileURL:allowingReadAccessToURL:", "loadRequest:",
                              "reload", "reloadFromOrigin", "goBack", "goForward"}) {
         const std::string what = std::string("-[WKWebView ") + name + "]";
-        support.method(web_view, name, [what](CpuState&, GuestMemory&) { no_engine(what); }, "@@:@@");
+        support.method(web_view, name, [sp, views, values, what](CpuState& s, GuestMemory&) {
+            maybe_strict_abort(what);
+            const auto self = s.x[0];
+            Address delegate{};
+            {
+                std::lock_guard lock(views->mutex);
+                delegate = values(self).navigation_delegate;
+            }
+            if (delegate) {
+                const auto sel = sp->objc.selector("webView:didFailProvisionalNavigation:withError:");
+                if ((sp->send_id(delegate, "respondsToSelector:", {sel}) & 0xff) != 0) {
+                    const auto err = rt::error(*sp, "WKErrorDomain", 1,
+                                               "Alchemy WebKit: no embedded HTML engine is available");
+                    static_cast<void>(sp->send_id(delegate, "webView:didFailProvisionalNavigation:withError:",
+                                                  {self, 0, err}));
+                }
+            }
+            s.x[0] = 0;
+        }, "@@:@@");
     }
+    support.method(web_view, "evaluateJavaScript:completionHandler:", [sp](CpuState& s, GuestMemory&) {
+        maybe_strict_abort("-[WKWebView evaluateJavaScript:completionHandler:]");
+        const auto handler = s.x[3];
+        if (handler) {
+            const auto err = rt::error(*sp, "WKErrorDomain", 1,
+                                       "Alchemy WebKit: JavaScript evaluation unavailable without HTML engine");
+            static_cast<void>(rt::invoke_block(*sp, handler, {0, err}));
+        }
+    }, "v@:@@?");
 
     // ---- legacy WebKit: WebPreferences, WebView, WebFrame -----------------------------------------
     const auto web_preferences = support.declare_class("WebPreferences", "NSObject", webkit_library);
@@ -522,7 +564,27 @@ void install_webkit(Support& support) {
     for (const auto* name : {"loadData:MIMEType:textEncodingName:baseURL:", "loadHTMLString:baseURL:", "loadRequest:",
                              "loadAlternateHTMLString:baseURL:forUnreachableURL:", "reload"}) {
         const std::string what = std::string("-[WebFrame ") + name + "]";
-        support.method(frame, name, [what](CpuState&, GuestMemory&) { no_engine(what); }, "v@:@@@@");
+        support.method(frame, name, [sp, views, values, what](CpuState& s, GuestMemory&) {
+            maybe_strict_abort(what);
+            const auto self = s.x[0];
+            const auto view = static_cast<Address>(bag_integer(*sp, self, "webView").value_or(0));
+            if (view) {
+                Address delegate{};
+                {
+                    std::lock_guard lock(views->mutex);
+                    delegate = values(view).frame_load_delegate;
+                }
+                if (delegate) {
+                    const auto sel = sp->objc.selector("webView:didFailProvisionalLoadWithError:forFrame:");
+                    if ((sp->send_id(delegate, "respondsToSelector:", {sel}) & 0xff) != 0) {
+                        const auto err = rt::error(*sp, "WebKitErrorDomain", 101,
+                                                   "Alchemy WebKit: no embedded HTML engine is available");
+                        static_cast<void>(sp->send_id(delegate, "webView:didFailProvisionalLoadWithError:forFrame:",
+                                                      {view, err, self}));
+                    }
+                }
+            }
+        }, "v@:@@@@");
     }
 
     const auto legacy = support.declare_class("WebView", "NSView", webkit_library);
@@ -568,7 +630,26 @@ void install_webkit(Support& support) {
     support.method(legacy, "stopLoading:", [](CpuState&, GuestMemory&) {}, "v@:@");
     support.method(legacy, "isLoading", [](CpuState& s, GuestMemory&) { s.x[0] = 0; }, "B@:");
     support.method(legacy, "mainFrameURL", [](CpuState& s, GuestMemory&) { s.x[0] = 0; }, "@@:");
-    support.method(legacy, "setMainFrameURL:", [](CpuState&, GuestMemory&) { no_engine("-[WebView setMainFrameURL:]"); }, "v@:@");
+    support.method(legacy, "setMainFrameURL:", [sp, views, values](CpuState& s, GuestMemory&) {
+        maybe_strict_abort("-[WebView setMainFrameURL:]");
+        const auto self = s.x[0];
+        Address delegate{}, main_frame{};
+        {
+            std::lock_guard lock(views->mutex);
+            const auto& v = values(self);
+            delegate = v.frame_load_delegate;
+            main_frame = v.main_frame;
+        }
+        if (delegate) {
+            const auto sel = sp->objc.selector("webView:didFailProvisionalLoadWithError:forFrame:");
+            if ((sp->send_id(delegate, "respondsToSelector:", {sel}) & 0xff) != 0) {
+                const auto err = rt::error(*sp, "WebKitErrorDomain", 101,
+                                           "Alchemy WebKit: no embedded HTML engine is available");
+                static_cast<void>(sp->send_id(delegate, "webView:didFailProvisionalLoadWithError:forFrame:",
+                                              {self, err, main_frame}));
+            }
+        }
+    }, "v@:@");
 
     // String constants Sparkle, QLab, and modern WKWebView clients bind.
     for (const auto* name : {"WKErrorDomain", "WebActionNavigationTypeKey", "WebActionElementKey", "WebActionButtonKey",

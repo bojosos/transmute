@@ -5,6 +5,7 @@
 // Error::unsupported.
 #include "alchemy/host/audio.hpp"
 #include "alchemy/host/camera.hpp"
+#include "alchemy/host/gl.hpp"
 #include "alchemy/host/gpu.hpp"
 #include "alchemy/host/host.hpp"
 #include "alchemy/host/media_codec.hpp"
@@ -2078,6 +2079,107 @@ void image_report(const std::string& list) {
     }
 }
 
+void gl_direct_surface_and_cursor_area() {
+    auto server = host::ui::create_window_server();
+    if (!server || !server->interactive()) return;
+
+    struct NullSink final : alchemy::gui::WindowEventSink {
+        void handle_event(const alchemy::gui::Event&) override {}
+    };
+    auto sink = std::make_shared<NullSink>();
+
+    alchemy::gui::WindowDesc desc;
+    desc.title = "Alchemy GL Surface Test";
+    desc.content_rect = {{40, 40}, {160, 120}};
+    desc.style_mask = alchemy::gui::style::titled;
+    desc.visible = true;
+
+    const auto win = server->create_window(desc, sink);
+    server->show(win, alchemy::gui::ShowCommand::order_front);
+
+    // Cursor parity: nested hide/unhide reference counting, transparent cursor, and reset-to-arrow.
+    alchemy::gui::Image invisible;
+    invisible.width = 16;
+    invisible.height = 16;
+    invisible.rgba.assign(16 * 16 * 4, 0);
+    const auto blank_cursor = server->create_cursor(invisible, {0, 0});
+    server->set_cursor(blank_cursor);
+    server->set_cursor_visible(false);
+    server->set_cursor_visible(false);
+    server->set_cursor_visible(true);
+    server->set_cursor_visible(true);
+    server->set_cursor(0);
+    server->destroy_cursor(blank_cursor);
+
+    host::gl::Format fmt;
+    fmt.core = false;
+    fmt.double_buffer = true;
+    fmt.color_bits = 24;
+    fmt.alpha_bits = 8;
+    auto ctx_res = host::gl::create_context(fmt, nullptr);
+    if (!ctx_res) {
+        server->destroy_window(win);
+        return;
+    }
+    host::gl::Context* ctx = *ctx_res;
+    require(static_cast<bool>(host::gl::make_current(ctx)), "gl make_current succeeds");
+
+    using GlGen = void (*)(std::int32_t, std::uint32_t*);
+    using GlDel = void (*)(std::int32_t, const std::uint32_t*);
+    using GlBindFb = void (*)(std::uint32_t, std::uint32_t);
+    using GlBindRb = void (*)(std::uint32_t, std::uint32_t);
+    using GlRbStorage = void (*)(std::uint32_t, std::uint32_t, std::int32_t, std::int32_t);
+    using GlFbRb = void (*)(std::uint32_t, std::uint32_t, std::uint32_t, std::uint32_t);
+    auto* gen_fb = reinterpret_cast<GlGen>(host::gl::proc("glGenFramebuffers"));
+    auto* del_fb = reinterpret_cast<GlDel>(host::gl::proc("glDeleteFramebuffers"));
+    auto* bind_fb = reinterpret_cast<GlBindFb>(host::gl::proc("glBindFramebuffer"));
+    auto* gen_rb = reinterpret_cast<GlGen>(host::gl::proc("glGenRenderbuffers"));
+    auto* del_rb = reinterpret_cast<GlDel>(host::gl::proc("glDeleteRenderbuffers"));
+    auto* bind_rb = reinterpret_cast<GlBindRb>(host::gl::proc("glBindRenderbuffer"));
+    auto* rb_storage = reinterpret_cast<GlRbStorage>(host::gl::proc("glRenderbufferStorage"));
+    auto* fb_rb = reinterpret_cast<GlFbRb>(host::gl::proc("glFramebufferRenderbuffer"));
+
+    std::uint32_t fbo = 0, rbo = 0;
+    if (gen_fb && bind_fb && gen_rb && bind_rb && rb_storage && fb_rb) {
+        gen_fb(1, &fbo);
+        gen_rb(1, &rbo);
+        bind_fb(0x8D40 /* GL_FRAMEBUFFER */, fbo);
+        bind_rb(0x8D41 /* GL_RENDERBUFFER */, rbo);
+        rb_storage(0x8D41, 0x8058 /* GL_RGBA8 */, 160, 120);
+        fb_rb(0x8D40, 0x8CE0 /* GL_COLOR_ATTACHMENT0 */, 0x8D41, rbo);
+    }
+
+    auto surf1 = host::gl::create_surface(ctx, server->native_handle(win), 0, 0, 160, 120);
+    if (surf1) {
+        host::gl::resize_surface(*surf1, 4, 6, 140, 100);
+        require(static_cast<bool>(host::gl::present_surface(ctx, *surf1, fbo, 160, 120, 0)),
+                "host::gl::present_surface blits cleanly");
+        host::gl::destroy_surface(*surf1);
+        server->destroy_window(win);
+
+        // Order 2: parent window destroyed while child surface is still attached.
+        const auto win2 = server->create_window(desc, sink);
+        server->show(win2, alchemy::gui::ShowCommand::order_front);
+        auto surf2 = host::gl::create_surface(ctx, server->native_handle(win2), 0, 0, 160, 120);
+        require(static_cast<bool>(surf2), "host::gl::create_surface #2 succeeds");
+        require(static_cast<bool>(host::gl::present_surface(ctx, *surf2, fbo, 160, 120, 0)),
+                "host::gl::present_surface #2 succeeds");
+        server->destroy_window(win2);
+        require(!host::gl::present_surface(ctx, *surf2, fbo, 160, 120, 0),
+                "present_surface after parent destroy returns error cleanly");
+        host::gl::destroy_surface(*surf2);
+        std::cout << "direct OpenGL surface test passed (" << host::backend() << ")\n";
+    } else {
+        require(surf1.error() == host::Error::unsupported, "unexpected create_surface error");
+        server->destroy_window(win);
+    }
+
+    require(static_cast<bool>(host::gl::make_current(ctx)), "gl context remains usable after surface teardown");
+    if (del_fb && fbo) del_fb(1, &fbo);
+    if (del_rb && rbo) del_rb(1, &rbo);
+    host::gl::destroy_context(ctx);
+}
+
 int main() {
     try {
         if (const auto report = host::process::environment("ALCHEMY_HOST_TEST_IMAGE_REPORT")) {
@@ -2121,6 +2223,7 @@ int main() {
             run_area("camera", camera_area);
             run_area("speech", speech_area);
             run_area("platform", real_backend);
+            run_area("gl_surface", gl_direct_surface_and_cursor_area);
             run_area("media_codecs", media_codecs);
         }
     } catch (const std::exception& error) {

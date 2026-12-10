@@ -11,6 +11,7 @@ add_library(alchemy_core
     src/alchemy/runtime_libraries.cpp
     src/alchemy/inspection.cpp
     src/alchemy/install/alchemy_root.cpp
+    src/alchemy/install/app_profiles.cpp
     src/alchemy/install/install.cpp
     src/alchemy/install/icon.cpp
     src/alchemy/install/launcher_script.cpp
@@ -58,6 +59,17 @@ else()
     target_compile_options(alchemy PRIVATE ${ALCHEMY_GNU_WARNINGS})
 endif()
 
+# Host Clang used as fallback default path for runtime MSL compilation (even when BUILD_TESTING=OFF).
+get_filename_component(alchemy_llvm_bin "${TRANS_MUTE_CLANG_CL}" DIRECTORY)
+set(alchemy_clang_hints "${alchemy_llvm_bin}" "${TRANS_MUTE_LLVM_HINT}")
+if(CMAKE_GENERATOR_INSTANCE)
+    list(APPEND alchemy_clang_hints "${CMAKE_GENERATOR_INSTANCE}/VC/Tools/Llvm/x64/bin" "${CMAKE_GENERATOR_INSTANCE}/VC/Tools/Llvm/bin")
+endif()
+if(DEFINED ENV{VCINSTALLDIR})
+    list(APPEND alchemy_clang_hints "$ENV{VCINSTALLDIR}/Tools/Llvm/x64/bin" "$ENV{VCINSTALLDIR}/Tools/Llvm/bin")
+endif()
+find_program(ALCHEMY_CLANG clang HINTS ${alchemy_clang_hints})
+
 if(BUILD_TESTING)
     foreach(group IN ITEMS engine macho darwin threads services objects objc objc_metadata core_foundation mach_vm native numeric network frameworks install)
         add_executable(alchemy_${group}_tests tests/alchemy_${group}_tests.cpp)
@@ -76,11 +88,7 @@ if(BUILD_TESTING)
     # alone, with room to spare.
     set_tests_properties(alchemy_threads PROPERTIES RUN_SERIAL TRUE TIMEOUT 180)
     set(ALCHEMY_EXTERNAL_SMOKE_BINARY "" CACHE FILEPATH "Optional user-owned Mach-O smoke binary; never copied or distributed")
-    get_filename_component(alchemy_llvm_bin "${TRANS_MUTE_CLANG_CL}" DIRECTORY)
-    find_program(ALCHEMY_CLANG clang HINTS "${alchemy_llvm_bin}"
-        "${TRANS_MUTE_LLVM_HINT}" "${CMAKE_GENERATOR_INSTANCE}/VC/Tools/Llvm/bin")
-    find_program(ALCHEMY_LD64_LLD ld64.lld HINTS "${alchemy_llvm_bin}"
-        "${TRANS_MUTE_LLVM_HINT}" "${CMAKE_GENERATOR_INSTANCE}/VC/Tools/Llvm/bin")
+    find_program(ALCHEMY_LD64_LLD ld64.lld HINTS ${alchemy_clang_hints})
     if(ALCHEMY_CLANG AND ALCHEMY_LD64_LLD)
         set(macos_dir "${CMAKE_CURRENT_BINARY_DIR}/macos")
         file(MAKE_DIRECTORY "${macos_dir}")

@@ -17,6 +17,7 @@ BUILD_DIR="$REPO_ROOT/build-linux"
 ARTIFACTS_DIR="$REPO_ROOT/artifacts"
 OUTPUT_DIR="$REPO_ROOT/dist/alchemy-linux-x64"
 M2V_CAPI="${ALCHEMY_M2V_CAPI:-}"
+MSL_CLANG="${ALCHEMY_MSL_CLANG_BUNDLE:-}"
 VERSION="0.1.0"
 ARCHIVE_PATH=""
 MAKE_TAR=0
@@ -27,6 +28,7 @@ while [[ $# -gt 0 ]]; do
         --artifacts-dir) ARTIFACTS_DIR="$2"; shift 2 ;;
         --output-dir) OUTPUT_DIR="$2"; shift 2 ;;
         --m2v-capi) M2V_CAPI="$2"; shift 2 ;;
+        --msl-clang) MSL_CLANG="$2"; shift 2 ;;
         --version) VERSION="$2"; shift 2 ;;
         --archive-path) ARCHIVE_PATH="$2"; shift 2 ;;
         --tar) MAKE_TAR=1; shift ;;
@@ -110,7 +112,7 @@ if [[ -d "$ARTIFACTS_DIR" ]]; then
             [[ -f "$f" ]] || continue
             fname="$(basename "$f")"
             if [[ "$fname" == *.dylib || "$fname" == Combine || "$fname" == CryptoKit || \
-                  "$fname" == SwiftUI || "$fname" == DeveloperToolsSupport ]]; then
+                  "$fname" == SwiftUI || "$fname" == DeveloperToolsSupport || "$fname" == LICENSE* ]]; then
                 cp -f "$f" "$dest/$fname"
             fi
         done
@@ -118,6 +120,35 @@ if [[ -d "$ARTIFACTS_DIR" ]]; then
         echo "Staged runtime: runtimes/$base"
     done
 fi
+
+# Optional bundled 7zz (standalone 7-Zip binary for zero-config .dmg extraction)
+seven_zip_bin=""
+for cand in "${ALCHEMY_7Z:-}" "$(command -v 7zz || true)" "$(command -v 7zzs || true)"; do
+    if [[ -n "$cand" && -f "$cand" ]]; then
+        seven_zip_bin="$cand"
+        break
+    fi
+done
+if [[ -n "$seven_zip_bin" ]]; then
+    mkdir -p "$OUTPUT_DIR/tools"
+    cp -f "$seven_zip_bin" "$OUTPUT_DIR/tools/7zz"
+    chmod +x "$OUTPUT_DIR/tools/7zz"
+    echo "Staged DMG extractor: tools/7zz"
+fi
+
+# Optional bundled minimal MSL clang (self-contained runtime newLibraryWithSource:)
+for cand in "$MSL_CLANG" "$ARTIFACTS_DIR/alchemy-msl-clang-linux-x64/clang" "$ARTIFACTS_DIR/alchemy-msl-clang/clang"; do
+    if [[ -n "$cand" && -f "$cand" ]]; then
+        mkdir -p "$OUTPUT_DIR/toolchain/bin"
+        cp -f "$cand" "$OUTPUT_DIR/toolchain/bin/clang"
+        chmod +x "$OUTPUT_DIR/toolchain/bin/clang"
+        if [[ -f "$(dirname "$cand")/LLVM-LICENSE.txt" ]]; then
+            cp -f "$(dirname "$cand")/LLVM-LICENSE.txt" "$OUTPUT_DIR/toolchain/LLVM-LICENSE.txt"
+        fi
+        echo "Staged self-contained MSL compiler: toolchain/bin/clang"
+        break
+    fi
+done
 
 for doc in THIRD_PARTY_NOTICES.md LICENSE; do
     if [[ -f "$REPO_ROOT/$doc" ]]; then

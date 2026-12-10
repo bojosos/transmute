@@ -57,6 +57,7 @@
 #include <memory>
 #include <optional>
 #include <set>
+#include <mutex>
 #include <stdexcept>
 #include <string>
 #include <thread>
@@ -65,6 +66,11 @@ namespace alchemy::host::linux_gui {
 
 namespace {
 xcb_connection_t* g_connection = nullptr;
+int g_screen_number = 0;
+bool g_xfixes_available = false;
+std::mutex g_x11_state_mutex;
+std::thread::id g_window_thread{};
+std::set<xcb_window_t> g_live_xids;
 std::deque<xcb_generic_event_t*>& pending() {
     static auto* queue = new std::deque<xcb_generic_event_t*>;
     return *queue;
@@ -72,6 +78,19 @@ std::deque<xcb_generic_event_t*>& pending() {
 } // namespace
 
 xcb_connection_t* connection() noexcept { return g_connection; }
+int screen_number() noexcept { return g_screen_number; }
+bool xfixes_available() noexcept { return g_xfixes_available; }
+
+bool is_window_thread() noexcept {
+    std::lock_guard lock(g_x11_state_mutex);
+    return g_window_thread != std::thread::id{} && g_window_thread == std::this_thread::get_id();
+}
+
+bool window_alive(xcb_window_t xid) noexcept {
+    if (xid == XCB_NONE) return false;
+    std::lock_guard lock(g_x11_state_mutex);
+    return g_live_xids.contains(xid);
+}
 
 bool events_queued() noexcept {
     if (!g_connection) return false;
@@ -456,8 +475,17 @@ public:
         confine_rect_.reset();
         drag_ = {};
         for (auto& [id, record] : windows_) xcb_destroy_window(connection_, record.xid);
+        {
+            std::lock_guard lock(linux_gui::g_x11_state_mutex);
+            for (const auto& [id, record] : windows_) linux_gui::g_live_xids.erase(record.xid);
+        }
         windows_.clear();
         by_xid_.clear();
+        cursor_hide_count_ = 0;
+        if (blank_cursor_ != XCB_NONE) {
+            xcb_free_cursor(connection_, blank_cursor_);
+            blank_cursor_ = XCB_NONE;
+        }
         key_window_ = 0;
         pending_focus_ = 0;
         compose_window_ = 0;
@@ -490,7 +518,7 @@ public:
                 XCB_EVENT_MASK_KEY_RELEASE | XCB_EVENT_MASK_BUTTON_PRESS | XCB_EVENT_MASK_BUTTON_RELEASE |
                 XCB_EVENT_MASK_POINTER_MOTION | XCB_EVENT_MASK_ENTER_WINDOW | XCB_EVENT_MASK_LEAVE_WINDOW |
                 XCB_EVENT_MASK_FOCUS_CHANGE | XCB_EVENT_MASK_PROPERTY_CHANGE,
-            current_cursor_};   // set_cursor's cursor (XCB_NONE: the parent's)
+            effective_cursor()};
         xcb_create_window(connection_, XCB_COPY_FROM_PARENT, record.xid, screen_->root, static_cast<std::int16_t>(pixels.x),
                           static_cast<std::int16_t>(pixels.y), static_cast<std::uint16_t>(record.pixel_width),
                           static_cast<std::uint16_t>(record.pixel_height), 0, XCB_WINDOW_CLASS_INPUT_OUTPUT,
@@ -514,6 +542,10 @@ public:
         set_class(record.xid);
         windows_[record.id] = record;
         by_xid_[record.xid] = record.id;
+        {
+            std::lock_guard lock(linux_gui::g_x11_state_mutex);
+            linux_gui::g_live_xids.insert(record.xid);
+        }
         set_title(record.id, description.title);
         if (description.parent) set_parent(record.id, description.parent);
         if (description.visible) show(record.id, ShowCommand::order_front);
@@ -534,6 +566,10 @@ public:
             compose_window_ = 0;
         }
         if (pointer_grab_window_ == xid) release_pointer_grab();
+        {
+            std::lock_guard lock(linux_gui::g_x11_state_mutex);
+            linux_gui::g_live_xids.erase(xid);
+        }
         xcb_destroy_window(connection_, xid);
         by_xid_.erase(xid);
         windows_.erase(window);
@@ -768,7 +804,24 @@ public:
         const xcb_render_pictforminfo_t* format = nullptr;
         if (const auto* formats = render_formats())
             format = xcb_render_util_find_standard_format(formats, XCB_PICT_STANDARD_ARGB_32);
-        if (!format) return system_cursor(SystemCursor::arrow);   // no Render: the arrow stands in
+        if (!format) {
+            bool all_transparent = true;
+            for (std::size_t i = 3; i < static_cast<std::size_t>(image.width) * image.height * 4; i += 4) {
+                if (image.rgba[i] != 0) {
+                    all_transparent = false;
+                    break;
+                }
+            }
+            if (all_transparent) {
+                const xcb_cursor_t blank = make_blank_cursor();
+                if (blank != XCB_NONE) {
+                    const CursorId id = next_cursor_++;
+                    custom_cursors_[id] = blank;
+                    return id;
+                }
+            }
+            return system_cursor(SystemCursor::arrow);   // no Render: the arrow stands in
+        }
         // Render cursors take premultiplied ARGB32 (BGRA in memory on little-endian hosts).
         const double scale = backing_scale_;
         const auto width = static_cast<std::uint16_t>(std::clamp<long>(std::lround(image.width * scale), 1, 1024));
@@ -781,9 +834,9 @@ public:
                 const std::size_t src = (static_cast<std::size_t>(sy) * image.width + sx) * 4;
                 const std::size_t dst = (static_cast<std::size_t>(y) * width + x) * 4;
                 const unsigned alpha = image.rgba[src + 3];
-                argb[dst + 0] = static_cast<std::uint8_t>(image.rgba[src + 2] * alpha / 255);
-                argb[dst + 1] = static_cast<std::uint8_t>(image.rgba[src + 1] * alpha / 255);
-                argb[dst + 2] = static_cast<std::uint8_t>(image.rgba[src + 0] * alpha / 255);
+                argb[dst + 0] = static_cast<std::uint8_t>((image.rgba[src + 2] * alpha + 127) / 255);
+                argb[dst + 1] = static_cast<std::uint8_t>((image.rgba[src + 1] * alpha + 127) / 255);
+                argb[dst + 2] = static_cast<std::uint8_t>((image.rgba[src + 0] * alpha + 127) / 255);
                 argb[dst + 3] = static_cast<std::uint8_t>(alpha);
             }
         }
@@ -811,7 +864,7 @@ public:
     void destroy_cursor(CursorId id) override {
         const auto it = custom_cursors_.find(id);
         if (it == custom_cursors_.end()) return;   // system cursors stay
-        if (current_cursor_ == it->second) apply_cursor(XCB_NONE);
+        if (current_cursor_ == it->second) apply_cursor(load_system_cursor(SystemCursor::arrow));
         xcb_free_cursor(connection_, it->second);
         custom_cursors_.erase(it);
         xcb_flush(connection_);
@@ -822,16 +875,17 @@ public:
         xcb_cursor_t cursor = XCB_NONE;
         if (const auto it = custom_cursors_.find(id); it != custom_cursors_.end()) cursor = it->second;
         else if (id >= 1 && id <= static_cast<CursorId>(SystemCursor::wait) + 1) cursor = load_system_cursor(static_cast<SystemCursor>(id - 1));
+        else cursor = load_system_cursor(SystemCursor::arrow);
         apply_cursor(cursor);
     }
 
     void set_cursor_visible(bool visible) override {
-        if (!open() || !xfixes_ || visible == cursor_visible_) return;
-        // XFixes hides the cursor while it is over this client's windows.
-        if (visible) xcb_xfixes_show_cursor(connection_, screen_->root);
-        else xcb_xfixes_hide_cursor(connection_, screen_->root);
-        cursor_visible_ = visible;
-        xcb_flush(connection_);
+        if (!open()) return;
+        const bool was_hidden = cursor_hide_count_ > 0;
+        if (!visible) ++cursor_hide_count_;
+        else if (cursor_hide_count_ > 0) --cursor_hide_count_;
+        const bool now_hidden = cursor_hide_count_ > 0;
+        if (was_hidden != now_hidden) apply_effective_cursor();
     }
 
     void warp_cursor(Point screen_location) override {
@@ -1185,7 +1239,14 @@ private:
         auto iterator = xcb_setup_roots_iterator(xcb_get_setup(connection_));
         for (int i = 0; i < preferred && iterator.rem; ++i) xcb_screen_next(&iterator);
         screen_ = iterator.data;
-        if (!linux_gui::g_connection) linux_gui::g_connection = connection_;
+        if (!linux_gui::g_connection) {
+            linux_gui::g_connection = connection_;
+            linux_gui::g_screen_number = preferred;
+        }
+        {
+            std::lock_guard lock(linux_gui::g_x11_state_mutex);
+            linux_gui::g_window_thread = std::this_thread::get_id();
+        }
         wm_protocols_ = atom("WM_PROTOCOLS");
         wm_delete_window_ = atom("WM_DELETE_WINDOW");
         wm_change_state_ = atom("WM_CHANGE_STATE");
@@ -1244,6 +1305,7 @@ private:
             if (auto* version = xcb_xfixes_query_version_reply(connection_, xcb_xfixes_query_version(connection_, 5, 0), nullptr)) {
                 std::free(version);
                 xfixes_ = true;
+                linux_gui::g_xfixes_available = true;
                 xfixes_event_ = xfixes->first_event;
                 xcb_xfixes_select_selection_input(connection_, clipboard_window_, clipboard_,
                                                   XCB_XFIXES_SELECTION_EVENT_MASK_SET_SELECTION_OWNER |
@@ -1514,10 +1576,32 @@ private:
         return cursor;
     }
 
-    // X cursors belong to windows: set_cursor's cursor goes on every window
-    // (and on the ones created later).
-    void apply_cursor(xcb_cursor_t cursor) {
-        current_cursor_ = cursor;
+    xcb_cursor_t make_blank_cursor() {
+        if (!connection_ || !screen_) return XCB_NONE;
+        const xcb_pixmap_t empty = xcb_generate_id(connection_);
+        xcb_create_pixmap(connection_, 1, empty, screen_->root, 1, 1);
+        const xcb_gcontext_t gc = xcb_generate_id(connection_);
+        const std::uint32_t zero = 0;
+        xcb_create_gc(connection_, gc, empty, XCB_GC_FOREGROUND, &zero);
+        const xcb_point_t pt{0, 0};
+        xcb_poly_point(connection_, XCB_COORD_MODE_ORIGIN, empty, gc, 1, &pt);
+        const xcb_cursor_t cursor = xcb_generate_id(connection_);
+        xcb_create_cursor(connection_, cursor, empty, empty, 0, 0, 0, 0, 0, 0, 0, 0);
+        xcb_free_gc(connection_, gc);
+        xcb_free_pixmap(connection_, empty);
+        return cursor;
+    }
+
+    xcb_cursor_t effective_cursor() {
+        if (cursor_hide_count_ > 0) {
+            if (blank_cursor_ == XCB_NONE) blank_cursor_ = make_blank_cursor();
+            return blank_cursor_;
+        }
+        return current_cursor_;
+    }
+
+    void apply_effective_cursor() {
+        const xcb_cursor_t cursor = effective_cursor();
         for (const auto& [id, record] : windows_) xcb_change_window_attributes(connection_, record.xid, XCB_CW_CURSOR, &cursor);
         if (pointer_grabbed_) {
             const std::uint16_t mask = XCB_EVENT_MASK_BUTTON_PRESS | XCB_EVENT_MASK_BUTTON_RELEASE | XCB_EVENT_MASK_POINTER_MOTION |
@@ -1525,6 +1609,13 @@ private:
             xcb_change_active_pointer_grab(connection_, cursor, XCB_CURRENT_TIME, mask);
         }
         xcb_flush(connection_);
+    }
+
+    // X cursors belong to windows: set_cursor's cursor goes on every window
+    // (and on the ones created later).
+    void apply_cursor(xcb_cursor_t cursor) {
+        current_cursor_ = cursor;
+        apply_effective_cursor();
     }
 
     // ---- pointer confinement and relative mouse mode ----
@@ -1595,7 +1686,7 @@ private:
             if (auto* reply = xcb_grab_pointer_reply(
                     connection_,
                     xcb_grab_pointer(connection_, 1, target->xid, mask, XCB_GRAB_MODE_ASYNC, XCB_GRAB_MODE_ASYNC, target->xid,
-                                     current_cursor_, XCB_CURRENT_TIME),
+                                     effective_cursor(), XCB_CURRENT_TIME),
                     nullptr)) {
                 if (reply->status == XCB_GRAB_STATUS_SUCCESS) {
                     pointer_grabbed_ = true;
@@ -2564,7 +2655,8 @@ private:
     std::map<CursorId, xcb_cursor_t> custom_cursors_;
     CursorId next_cursor_{1000};
     xcb_cursor_t current_cursor_{XCB_NONE};
-    bool cursor_visible_{true};
+    xcb_cursor_t blank_cursor_{XCB_NONE};
+    int cursor_hide_count_{0};
     WindowId confine_window_{};
     std::optional<Rect> confine_rect_;
     bool pointer_grabbed_{};

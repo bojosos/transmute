@@ -352,14 +352,18 @@ const std::string& clang_path() {
             const auto exe_dir = utf8_path(*self).parent_path();
             for (const auto& candidate : {exe_dir / clang_name,
                                           exe_dir / "toolchain" / "bin" / clang_name,
+                                          exe_dir / "tools" / clang_name,
                                           exe_dir / "runtimes" / "clang" / "bin" / clang_name}) {
                 if (exists_file(candidate)) return path_utf8(candidate);
             }
         }
         // 3. Per-user Alchemy data directory.
         if (const auto data = host::system::known_directory(host::system::Directory::data); data && !data->empty()) {
-            const auto candidate = utf8_path(*data) / "toolchain" / "bin" / clang_name;
-            if (exists_file(candidate)) return path_utf8(candidate);
+            const auto data_dir = utf8_path(*data);
+            for (const auto& candidate : {data_dir / "toolchain" / "bin" / clang_name,
+                                          data_dir / "tools" / clang_name}) {
+                if (exists_file(candidate)) return path_utf8(candidate);
+            }
         }
         // 4. Configure-time default (only if present on this machine).
         if (std::string configured = ALCHEMY_MSL_CLANG_DEFAULT_PATH; !configured.empty()) {
@@ -381,6 +385,33 @@ const std::string& clang_path() {
                 begin = end + 1;
             }
         }
+        // 6. Standard host LLVM / Visual Studio Clang installations.
+#ifdef _WIN32
+        if (const auto vc = environment("VCINSTALLDIR"); !vc.empty()) {
+            const auto vc_clang = utf8_path(vc) / "Tools" / "Llvm" / "x64" / "bin" / clang_name;
+            if (exists_file(vc_clang)) return path_utf8(vc_clang);
+        }
+        for (const char* fallback : {
+                 "C:/Program Files/LLVM/bin/clang.exe",
+                 "C:/Program Files/Microsoft Visual Studio/2022/Enterprise/VC/Tools/Llvm/x64/bin/clang.exe",
+                 "C:/Program Files/Microsoft Visual Studio/2022/Professional/VC/Tools/Llvm/x64/bin/clang.exe",
+                 "C:/Program Files/Microsoft Visual Studio/2022/Community/VC/Tools/Llvm/x64/bin/clang.exe",
+                 "C:/Program Files/Microsoft Visual Studio/2022/BuildTools/VC/Tools/Llvm/x64/bin/clang.exe",
+                 "C:/Program Files (x86)/Microsoft Visual Studio/2019/Enterprise/VC/Tools/Llvm/x64/bin/clang.exe",
+                 "C:/Program Files (x86)/Microsoft Visual Studio/2019/Professional/VC/Tools/Llvm/x64/bin/clang.exe",
+                 "C:/Program Files (x86)/Microsoft Visual Studio/2019/Community/VC/Tools/Llvm/x64/bin/clang.exe"}) {
+            if (exists_file(utf8_path(fallback))) return fallback;
+        }
+#else
+        for (const char* fallback : {
+                 "/usr/lib/llvm-21/bin/clang",
+                 "/usr/lib/llvm-20/bin/clang",
+                 "/usr/lib/llvm-19/bin/clang",
+                 "/usr/lib/llvm-18/bin/clang",
+                 "/usr/bin/clang"}) {
+            if (exists_file(utf8_path(fallback))) return fallback;
+        }
+#endif
         return {};
     }();
     return path;

@@ -45,6 +45,13 @@ Name: "english"; MessagesFile: "compiler:Default.isl"
 [Tasks]
 Name: "desktopicon"; Description: "Create a &Desktop shortcut"; GroupDescription: "Shortcuts:"
 Name: "addtopath"; Description: "Add &alchemy-fx CLI to user PATH"; GroupDescription: "Command Line:"; Flags: checkedonce
+Name: "associatedmg"; Description: "Open macOS &DMG disk images (.dmg) with Alchemy"; GroupDescription: "File Associations:"; Flags: checkedonce
+
+[Registry]
+Root: HKCU; Subkey: "Software\Classes\.dmg"; ValueType: string; ValueName: ""; ValueData: "Alchemy.DiskImage"; Flags: uninsdeletevalue; Tasks: associatedmg
+Root: HKCU; Subkey: "Software\Classes\Alchemy.DiskImage"; ValueType: string; ValueName: ""; ValueData: "macOS Disk Image (Alchemy)"; Flags: uninsdeletekey; Tasks: associatedmg
+Root: HKCU; Subkey: "Software\Classes\Alchemy.DiskImage\DefaultIcon"; ValueType: string; ValueName: ""; ValueData: "{app}\Alchemy.exe,0"; Tasks: associatedmg
+Root: HKCU; Subkey: "Software\Classes\Alchemy.DiskImage\shell\open\command"; ValueType: string; ValueName: ""; ValueData: """{app}\Alchemy.exe"" ""%1"""; Tasks: associatedmg
 
 [Files]
 Source: "{#SourceDir}\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs createallsubdirs

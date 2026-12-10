@@ -1,4 +1,5 @@
 #include "alchemy/alchemy_root.hpp"
+#include "alchemy/app_profiles.hpp"
 #include "alchemy/bundle.hpp"
 #include "alchemy/darwin_process.hpp"
 #include "alchemy/darwin/launchd/client.hpp"
@@ -428,7 +429,7 @@ int launch(const std::vector<std::string>& arguments, const std::vector<std::str
         alchemy::RunOptions options;
         std::optional<std::filesystem::path> root;
         std::optional<alchemy::ChildLaunch> child;
-        bool json = false, recursive = false, scan_bundle = false, allow_auto_runtime = true;
+        bool json = false, recursive = false, scan_bundle = false, allow_auto_runtime = true, apply_profile = true;
         for (; index < arguments.size(); ++index) {
             const auto& argument = arguments[index];
             if (argument == "--help" || argument == "-h") {
@@ -440,6 +441,7 @@ int launch(const std::vector<std::string>& arguments, const std::vector<std::str
             if (argument == "--jit") { options.jit = true; options.launch_options.push_back(argument); }
             else if (argument == "--jit-stats") { options.jit = true; options.jit_stats = true; options.launch_options.push_back("--jit"); }
             else if (argument == "--no-auto-runtime") { allow_auto_runtime = false; options.launch_options.push_back(argument); }
+            else if (argument == "--no-profile") { apply_profile = false; }
             else if (!inspect && argument == "--alchemy-child-spec") {
                 // Internal: this process is a guest child (darwin_process.hpp).
                 if (++index == arguments.size()) throw std::runtime_error(argument + " requires a value");
@@ -517,8 +519,10 @@ int launch(const std::vector<std::string>& arguments, const std::vector<std::str
         }
         if (root) alchemy::configure_alchemy_root(*root);
         std::filesystem::path path;
+        std::optional<alchemy::InstalledApp> installed_app;
         if (run_installed) {
-            path = alchemy::resolve_installed_app(*root, program).path;
+            installed_app = alchemy::resolve_installed_app(*root, program);
+            path = installed_app->path;
         } else {
             // A guest-style /Applications/... program path names the root's copy.
             const auto mapped = program.starts_with('/') ? alchemy::guest_root_host_path(program) : std::nullopt;
@@ -561,6 +565,15 @@ int launch(const std::vector<std::string>& arguments, const std::vector<std::str
             options.runtime_directories, root, launch_env, allow_auto_runtime);
         std::vector<std::string> guest_arguments(arguments.begin() + static_cast<std::ptrdiff_t>(index),
                                                  arguments.end());
+        if (!child && !inspect && run_installed && apply_profile && root && installed_app) {
+            const auto eff = alchemy::resolve_effective_launch(*root, *installed_app);
+            launch_env = alchemy::merge_environment_overrides(std::move(launch_env), eff.env);
+            if (!eff.arguments.empty()) {
+                std::vector<std::string> merged = eff.arguments;
+                merged.insert(merged.end(), guest_arguments.begin(), guest_arguments.end());
+                guest_arguments = std::move(merged);
+            }
+        }
         if (!child && (!inspect || !scan_bundle)) {
             if (auto resolved = alchemy::resolve_shebang_launcher(path, guest_arguments, launch_env)) {
                 path = std::move(resolved->host_path);

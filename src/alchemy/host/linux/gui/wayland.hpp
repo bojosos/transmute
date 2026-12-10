@@ -64,4 +64,21 @@ void cancel_read() noexcept;
 // no Wayland window server is open yet.
 [[nodiscard]] Result<std::vector<ui::Monitor>> monitors();
 
+// The active Wayland display connection (nullptr when Wayland is inactive).
+[[nodiscard]] wl_display* display() noexcept;
+// True when called on the thread that opened the active Wayland window server.
+[[nodiscard]] bool is_window_thread() noexcept;
+
+// Desync child wl_subsurface (input-transparent) for direct EGL OpenGL presentation.
+struct Subsurface;
+[[nodiscard]] Subsurface* create_subsurface(std::uintptr_t parent_native_window,
+                                            std::int32_t px_x, std::int32_t px_y,
+                                            std::int32_t px_w, std::int32_t px_h) noexcept;
+void resize_subsurface(Subsurface* sub,
+                       std::int32_t px_x, std::int32_t px_y,
+                       std::int32_t px_w, std::int32_t px_h) noexcept;
+[[nodiscard]] bool subsurface_alive(const Subsurface* sub) noexcept;
+[[nodiscard]] wl_surface* subsurface_wl_surface(const Subsurface* sub) noexcept;
+void destroy_subsurface(Subsurface* sub) noexcept;
+
 } // namespace alchemy::host::linux_gui::wayland

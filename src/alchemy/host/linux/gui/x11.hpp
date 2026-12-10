@@ -14,6 +14,14 @@ namespace alchemy::host::linux_gui {
 
 // The open connection, or nullptr before the window server opened one.
 [[nodiscard]] xcb_connection_t* connection() noexcept;
+// The screen index associated with connection() (0 when unopened).
+[[nodiscard]] int screen_number() noexcept;
+// True when called on the thread that opened the active X11 window server.
+[[nodiscard]] bool is_window_thread() noexcept;
+// Thread-safe check whether `xid` is currently a live window created by X11WindowServer.
+[[nodiscard]] bool window_alive(xcb_window_t xid) noexcept;
+// True when the active X11 connection negotiated XFixes 5.0 (used for input-transparent child shapes).
+[[nodiscard]] bool xfixes_available() noexcept;
 // Events already read from the socket and queued by XCB (a poll of the
 // socket would miss them).
 [[nodiscard]] bool events_queued() noexcept;

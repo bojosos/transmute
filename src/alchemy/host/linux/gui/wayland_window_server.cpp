@@ -55,6 +55,7 @@
 #include <stdexcept>
 #include <string>
 #include <string_view>
+#include <thread>
 #include <utility>
 #include <vector>
 
@@ -63,6 +64,8 @@ struct wl_proxy;
 struct wl_display;
 struct wl_registry;
 struct wl_compositor;
+struct wl_subcompositor;
+struct wl_subsurface;
 struct wl_shm;
 struct wl_shm_pool;
 struct wl_buffer;
@@ -98,6 +101,16 @@ struct zwp_relative_pointer_v1;
 struct wl_cursor_theme;
 
 namespace alchemy::host::linux_gui::wayland {
+
+struct Subsurface {
+    wl_surface* child_surface{};
+    wl_subsurface* subsurface{};
+    wp_viewport* viewport{};
+    wl_surface* parent_surface{};
+    double scale{1.0};
+    std::int32_t px_x{}, px_y{}, px_w{1}, px_h{1};
+    bool alive{};
+};
 
 namespace {
 
@@ -231,6 +244,8 @@ struct WlClientApi {
     // Core interfaces resolved directly from libwayland-client.so.0.
     const wl_interface* wl_registry_interface = nullptr;
     const wl_interface* wl_compositor_interface = nullptr;
+    const wl_interface* wl_subcompositor_interface = nullptr;
+    const wl_interface* wl_subsurface_interface = nullptr;
     const wl_interface* wl_shm_interface = nullptr;
     const wl_interface* wl_shm_pool_interface = nullptr;
     const wl_interface* wl_buffer_interface = nullptr;
@@ -525,6 +540,8 @@ const WlClientApi* wl_client_api() noexcept {
             return nullptr;
         }
         init_extension_interfaces(*loaded);
+        loaded->wl_subcompositor_interface = reinterpret_cast<const wl_interface*>(dlsym(lib, "wl_subcompositor_interface"));
+        loaded->wl_subsurface_interface = reinterpret_cast<const wl_interface*>(dlsym(lib, "wl_subsurface_interface"));
         return loaded;
     }();
     return api;
@@ -895,6 +912,7 @@ class WaylandWindowServer;
 
 std::mutex g_registry_mutex;
 WaylandWindowServer* g_active_server = nullptr;
+std::thread::id g_window_thread{};
 std::map<std::uintptr_t, RegisteredSurface> g_surfaces;
 
 // ---- Output / SHM / Data offer / Cursor / Window records ----
@@ -993,6 +1011,7 @@ struct WindowRecord {
     std::vector<std::unique_ptr<ShmSlot>> shm_slots;
     ShmSlot* last_slot{};
     std::optional<PendingBitmap> pending_bitmap;
+    std::vector<Subsurface*> subsurfaces;
 };
 
 class WaylandWindowServer final : public ui::WindowSystem {
@@ -1035,7 +1054,98 @@ public:
         api_->display_flush(display_);
     }
 
-    // ---- Run loop hooks ----
+    // ---- Run loop & EGL subsurface hooks ----
+    wl_display* raw_display() const noexcept { return display_; }
+
+    Subsurface* create_subsurface_impl(std::uintptr_t parent_native_window,
+                                       std::int32_t px_x, std::int32_t px_y,
+                                       std::int32_t px_w, std::int32_t px_h) noexcept {
+        if (!display_ || !api_ || !compositor_ || !subcompositor_) return nullptr;
+        auto* parent_surf = reinterpret_cast<wl_surface*>(parent_native_window);
+        const auto it = by_surface_.find(parent_surf);
+        if (it == by_surface_.end() || !it->second) return nullptr;
+        auto& parent = *it->second;
+
+        auto* child = reinterpret_cast<wl_surface*>(api_->proxy_marshal_flags(
+            reinterpret_cast<wl_proxy*>(compositor_), 0 /* create_surface */,
+            api_->wl_surface_interface, compositor_version_, 0, nullptr));
+        if (!child) return nullptr;
+
+        // Empty input region so pointer/hover/DnD hit-test through to the parent window.
+        if (auto* empty_region = reinterpret_cast<wl_region*>(api_->proxy_marshal_flags(
+                reinterpret_cast<wl_proxy*>(compositor_), 1 /* create_region */,
+                api_->wl_region_interface, compositor_version_, 0, nullptr))) {
+            api_->proxy_marshal_flags(reinterpret_cast<wl_proxy*>(child), 5 /* set_input_region */,
+                                      nullptr, compositor_version_, 0, empty_region);
+            api_->proxy_marshal_flags(reinterpret_cast<wl_proxy*>(empty_region), 0 /* destroy */,
+                                      nullptr, 1, kWlMarshalFlagDestroy);
+        }
+
+        auto* wl_sub = reinterpret_cast<wl_subsurface*>(api_->proxy_marshal_flags(
+            reinterpret_cast<wl_proxy*>(subcompositor_), 1 /* get_subsurface */,
+            api_->wl_subsurface_interface, 1, 0, nullptr, child, parent.surface));
+        if (!wl_sub) {
+            api_->proxy_marshal_flags(reinterpret_cast<wl_proxy*>(child), 0 /* destroy */,
+                                      nullptr, compositor_version_, kWlMarshalFlagDestroy);
+            return nullptr;
+        }
+        // Desync so eglSwapBuffers on the child commits independently without waiting on parent commits.
+        api_->proxy_marshal_flags(reinterpret_cast<wl_proxy*>(wl_sub), 5 /* set_desync */, nullptr, 1, 0);
+
+        wp_viewport* vp = nullptr;
+        if (viewporter_) {
+            vp = reinterpret_cast<wp_viewport*>(api_->proxy_marshal_flags(
+                reinterpret_cast<wl_proxy*>(viewporter_), 1 /* get_viewport */,
+                &api_->ext.wp_viewport, 1, 0, nullptr, child));
+        }
+
+        auto* out = new (std::nothrow) Subsurface{};
+        if (!out) {
+            if (vp) api_->proxy_marshal_flags(reinterpret_cast<wl_proxy*>(vp), 0, nullptr, 1, kWlMarshalFlagDestroy);
+            api_->proxy_marshal_flags(reinterpret_cast<wl_proxy*>(wl_sub), 0, nullptr, 1, kWlMarshalFlagDestroy);
+            api_->proxy_marshal_flags(reinterpret_cast<wl_proxy*>(child), 0, nullptr, compositor_version_, kWlMarshalFlagDestroy);
+            return nullptr;
+        }
+        out->child_surface = child;
+        out->subsurface = wl_sub;
+        out->viewport = vp;
+        out->parent_surface = parent.surface;
+        out->alive = true;
+        parent.subsurfaces.push_back(out);
+        configure_subsurface_geometry(parent, *out, px_x, px_y, px_w, px_h);
+        api_->display_flush(display_);
+        return out;
+    }
+
+    void resize_subsurface_impl(Subsurface* sub,
+                                std::int32_t px_x, std::int32_t px_y,
+                                std::int32_t px_w, std::int32_t px_h) noexcept {
+        if (!sub || !sub->alive || !display_ || !api_) return;
+        const auto it = by_surface_.find(sub->parent_surface);
+        if (it == by_surface_.end() || !it->second) return;
+        const std::int32_t w = std::max<std::int32_t>(1, px_w);
+        const std::int32_t h = std::max<std::int32_t>(1, px_h);
+        if (sub->px_x == px_x && sub->px_y == px_y && sub->px_w == w && sub->px_h == h &&
+            sub->scale == it->second->scale) {
+            return;
+        }
+        configure_subsurface_geometry(*it->second, *sub, px_x, px_y, w, h);
+        api_->display_flush(display_);
+    }
+
+    void destroy_subsurface_impl(Subsurface* sub) noexcept {
+        if (!sub) return;
+        if (sub->alive && display_ && api_) {
+            if (const auto it = by_surface_.find(sub->parent_surface); it != by_surface_.end() && it->second) {
+                auto& subs = it->second->subsurfaces;
+                subs.erase(std::remove(subs.begin(), subs.end(), sub), subs.end());
+            }
+            teardown_subsurface_proxies(*sub);
+            api_->display_flush(display_);
+        }
+        delete sub;
+    }
+
     int display_fd() const noexcept {
         return (display_ && api_) ? api_->display_get_fd(display_) : -1;
     }
@@ -1337,9 +1447,9 @@ public:
             for (std::uint32_t x = 0; x < image.width; ++x) {
                 const std::size_t idx = (static_cast<std::size_t>(y) * image.width + x) * 4;
                 const unsigned alpha = image.rgba[idx + 3];
-                dst[idx + 0] = static_cast<std::uint8_t>(image.rgba[idx + 2] * alpha / 255);
-                dst[idx + 1] = static_cast<std::uint8_t>(image.rgba[idx + 1] * alpha / 255);
-                dst[idx + 2] = static_cast<std::uint8_t>(image.rgba[idx + 0] * alpha / 255);
+                dst[idx + 0] = static_cast<std::uint8_t>((image.rgba[idx + 2] * alpha + 127) / 255);
+                dst[idx + 1] = static_cast<std::uint8_t>((image.rgba[idx + 1] * alpha + 127) / 255);
+                dst[idx + 2] = static_cast<std::uint8_t>((image.rgba[idx + 0] * alpha + 127) / 255);
                 dst[idx + 3] = static_cast<std::uint8_t>(alpha);
             }
         }
@@ -1372,9 +1482,12 @@ public:
     }
 
     void set_cursor_visible(bool visible) override {
-        if (!open() || visible == cursor_visible_) return;
-        cursor_visible_ = visible;
-        apply_cursor();
+        if (!open()) return;
+        const bool was_hidden = cursor_hide_count_ > 0;
+        if (!visible) ++cursor_hide_count_;
+        else if (cursor_hide_count_ > 0) --cursor_hide_count_;
+        const bool now_hidden = cursor_hide_count_ > 0;
+        if (was_hidden != now_hidden) apply_cursor();
     }
 
     void warp_cursor(Point screen_location) override {
@@ -1688,6 +1801,7 @@ private:
         if (register_active_) {
             std::lock_guard lock(g_registry_mutex);
             g_active_server = this;
+            g_window_thread = std::this_thread::get_id();
         }
         return true;
     }
@@ -1828,6 +1942,11 @@ private:
                     api_->proxy_destroy(reinterpret_cast<wl_proxy*>(shm_));
                 shm_ = nullptr;
             }
+            if (subcompositor_) {
+                api_->proxy_marshal_flags(reinterpret_cast<wl_proxy*>(subcompositor_), 0 /* destroy */, nullptr, 1,
+                                          kWlMarshalFlagDestroy);
+                subcompositor_ = nullptr;
+            }
             if (compositor_) {
                 api_->proxy_destroy(reinterpret_cast<wl_proxy*>(compositor_));
                 compositor_ = nullptr;
@@ -1858,6 +1977,68 @@ private:
             if (!compose_table_) compose_table_ = xkb_compose_table_new_from_locale(xkb_context_, "C", XKB_COMPOSE_COMPILE_NO_FLAGS);
             if (compose_table_) compose_state_ = xkb_compose_state_new(compose_table_, XKB_COMPOSE_STATE_NO_FLAGS);
         }
+    }
+
+    void teardown_subsurface_proxies(Subsurface& sub) noexcept {
+        if (!api_) return;
+        if (sub.viewport) {
+            api_->proxy_marshal_flags(reinterpret_cast<wl_proxy*>(sub.viewport), 0 /* destroy */,
+                                      nullptr, 1, kWlMarshalFlagDestroy);
+            sub.viewport = nullptr;
+        }
+        if (sub.subsurface) {
+            api_->proxy_marshal_flags(reinterpret_cast<wl_proxy*>(sub.subsurface), 0 /* destroy */,
+                                      nullptr, 1, kWlMarshalFlagDestroy);
+            sub.subsurface = nullptr;
+        }
+        if (sub.child_surface) {
+            api_->proxy_marshal_flags(reinterpret_cast<wl_proxy*>(sub.child_surface), 0 /* destroy */,
+                                      nullptr, compositor_version_, kWlMarshalFlagDestroy);
+            sub.child_surface = nullptr;
+        }
+        sub.alive = false;
+    }
+
+    void detach_subsurfaces(WindowRecord& record) noexcept {
+        for (auto* sub : record.subsurfaces) {
+            if (sub && sub->alive) teardown_subsurface_proxies(*sub);
+        }
+        record.subsurfaces.clear();
+    }
+
+    void configure_subsurface_geometry(WindowRecord& parent, Subsurface& sub,
+                                       std::int32_t px_x, std::int32_t px_y,
+                                       std::int32_t px_w, std::int32_t px_h) noexcept {
+        const double scale = parent.scale > 0.0 ? parent.scale : 1.0;
+        sub.scale = scale;
+        sub.px_x = px_x;
+        sub.px_y = px_y;
+        sub.px_w = std::max<std::int32_t>(1, px_w);
+        sub.px_h = std::max<std::int32_t>(1, px_h);
+        const std::int32_t logical_x = static_cast<std::int32_t>(std::lround(sub.px_x / scale));
+        const std::int32_t logical_y = static_cast<std::int32_t>(std::lround(sub.px_y / scale));
+        const std::int32_t logical_w = std::max<std::int32_t>(1, static_cast<std::int32_t>(std::lround(sub.px_w / scale)));
+        const std::int32_t logical_h = std::max<std::int32_t>(1, static_cast<std::int32_t>(std::lround(sub.px_h / scale)));
+
+        api_->proxy_marshal_flags(reinterpret_cast<wl_proxy*>(sub.subsurface), 1 /* set_position */,
+                                  nullptr, 1, 0, logical_x, logical_y);
+        if (sub.viewport) {
+            if (compositor_version_ >= 3) {
+                api_->proxy_marshal_flags(reinterpret_cast<wl_proxy*>(sub.child_surface), 8 /* set_buffer_scale */,
+                                          nullptr, compositor_version_, 0, 1);
+            }
+            api_->proxy_marshal_flags(reinterpret_cast<wl_proxy*>(sub.viewport), 2 /* set_destination */,
+                                      nullptr, 1, 0, logical_w, logical_h);
+        } else if (compositor_version_ >= 3) {
+            const std::int32_t int_scale = std::max<std::int32_t>(1, static_cast<std::int32_t>(std::lround(scale)));
+            const std::int32_t buf_scale =
+                (sub.px_w % int_scale == 0 && sub.px_h % int_scale == 0) ? int_scale : 1;
+            api_->proxy_marshal_flags(reinterpret_cast<wl_proxy*>(sub.child_surface), 8 /* set_buffer_scale */,
+                                      nullptr, compositor_version_, 0, buf_scale);
+        }
+        // Subsurface creation & set_position are double-buffered on the parent surface.
+        api_->proxy_marshal_flags(reinterpret_cast<wl_proxy*>(parent.surface), 6 /* commit */,
+                                  nullptr, compositor_version_, 0);
     }
 
     // ---- Surface registry helpers ----
@@ -2050,6 +2231,7 @@ private:
         record.last_slot = nullptr;
 
         if (record.surface) {
+            detach_subsurfaces(record);
             unregister_surface(record.surface);
             by_surface_.erase(record.surface);
             api_->proxy_marshal_flags(reinterpret_cast<wl_proxy*>(record.surface), 0 /* destroy */, nullptr,
@@ -2419,7 +2601,7 @@ private:
 
     void apply_cursor() {
         if (!pointer_ || pointer_enter_serial_ == 0) return;
-        if (!cursor_visible_) {
+        if (cursor_hide_count_ > 0) {
             api_->proxy_marshal_flags(reinterpret_cast<wl_proxy*>(pointer_), 0 /* set_cursor */, nullptr,
                                       seat_version_, 0, pointer_enter_serial_, nullptr, 0, 0);
             api_->display_flush(display_);
@@ -2894,6 +3076,11 @@ private:
         if (std::strcmp(iface, "wl_compositor") == 0 && !self.compositor_) {
             self.compositor_ = reinterpret_cast<wl_compositor*>(
                 bind_global(self.api_->wl_compositor_interface, 6, self.compositor_version_));
+        } else if (std::strcmp(iface, "wl_subcompositor") == 0 && !self.subcompositor_ &&
+                   self.api_->wl_subcompositor_interface && self.api_->wl_subsurface_interface) {
+            std::uint32_t v = 0;
+            self.subcompositor_ = reinterpret_cast<wl_subcompositor*>(
+                bind_global(self.api_->wl_subcompositor_interface, 1, v));
         } else if (std::strcmp(iface, "wl_shm") == 0 && !self.shm_) {
             self.shm_ = reinterpret_cast<wl_shm*>(bind_global(self.api_->wl_shm_interface, 2, self.shm_version_));
             if (self.shm_) {
@@ -3857,6 +4044,7 @@ private:
     wl_display* display_{};
     wl_registry* registry_{};
     wl_compositor* compositor_{};
+    wl_subcompositor* subcompositor_{};
     wl_shm* shm_{};
     xdg_wm_base* xdg_wm_base_{};
     zxdg_decoration_manager_v1* decoration_manager_{};
@@ -3930,7 +4118,7 @@ private:
     std::map<CursorId, CustomCursor> custom_cursors_;
     CursorId next_cursor_{1000};
     CursorId current_cursor_id_{1};   // SystemCursor::arrow
-    bool cursor_visible_{true};
+    int cursor_hide_count_{0};
 
     WindowId confine_window_{};
     std::optional<Rect> confine_rect_;
@@ -4068,6 +4256,59 @@ Result<std::vector<ui::Monitor>> monitors() {
     WaylandWindowServer probe(false);
     if (!probe.interactive()) return Error::unsupported;
     return probe.current_monitors();
+}
+
+wl_display* display() noexcept {
+    std::lock_guard lock(g_registry_mutex);
+    return g_active_server ? g_active_server->raw_display() : nullptr;
+}
+
+bool is_window_thread() noexcept {
+    std::lock_guard lock(g_registry_mutex);
+    return g_active_server != nullptr && g_window_thread == std::this_thread::get_id();
+}
+
+Subsurface* create_subsurface(std::uintptr_t parent_native_window,
+                              std::int32_t px_x, std::int32_t px_y,
+                              std::int32_t px_w, std::int32_t px_h) noexcept {
+    WaylandWindowServer* srv = nullptr;
+    {
+        std::lock_guard lock(g_registry_mutex);
+        if (!g_active_server || g_window_thread != std::this_thread::get_id()) return nullptr;
+        srv = g_active_server;
+    }
+    return srv->create_subsurface_impl(parent_native_window, px_x, px_y, px_w, px_h);
+}
+
+void resize_subsurface(Subsurface* sub,
+                       std::int32_t px_x, std::int32_t px_y,
+                       std::int32_t px_w, std::int32_t px_h) noexcept {
+    WaylandWindowServer* srv = nullptr;
+    {
+        std::lock_guard lock(g_registry_mutex);
+        if (!g_active_server || g_window_thread != std::this_thread::get_id()) return;
+        srv = g_active_server;
+    }
+    srv->resize_subsurface_impl(sub, px_x, px_y, px_w, px_h);
+}
+
+bool subsurface_alive(const Subsurface* sub) noexcept {
+    return sub != nullptr && sub->alive && sub->child_surface != nullptr;
+}
+
+wl_surface* subsurface_wl_surface(const Subsurface* sub) noexcept {
+    return (sub && sub->alive) ? sub->child_surface : nullptr;
+}
+
+void destroy_subsurface(Subsurface* sub) noexcept {
+    if (!sub) return;
+    WaylandWindowServer* srv = nullptr;
+    {
+        std::lock_guard lock(g_registry_mutex);
+        srv = g_active_server;
+    }
+    if (srv) srv->destroy_subsurface_impl(sub);
+    else delete sub;
 }
 
 } // namespace alchemy::host::linux_gui::wayland

@@ -124,7 +124,14 @@ public:
                 // imports a Swift-mangled name the provider lacks.
                 add_companion(*selected.image, dependency.install_name,
                     static_cast<std::int32_t>(selected.dependencies.size() + 1), path, runpaths);
-            } else if (!dependency.weak) unsupported_ = true;
+            } else if (!dependency.weak) {
+                if (const auto* rt = runtime_library_identity(dependency.install_name)) {
+                    selected.requirements.push_back("missing guest runtime library " + dependency.install_name +
+                                                    " (provide via --runtime-dir or runtimes/; built by " +
+                                                    std::string(rt->build_script) + ")");
+                }
+                unsupported_ = true;
+            }
             selected.dependencies.push_back(std::move(report));
             selected.targets.push_back(target);
             if (target && recursive_) add(*target, runpaths);

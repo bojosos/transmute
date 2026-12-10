@@ -7,10 +7,12 @@ param(
     # The guest LLVM C++ runtime libswiftCore links (scripts/build_alchemy_llvm.ps1).
     [string]$LlvmRuntimeDirectory = "$PSScriptRoot/../artifacts/alchemy-llvm-arm64",
     # Mach-O LLD (the swift.org toolchain's ld64.lld does not link for macOS).
-    [string]$Linker = 'C:/Program Files/Microsoft Visual Studio/2022/Professional/VC/Tools/Llvm/bin/ld64.lld.exe',
+    # Leave empty to auto-discover from Visual Studio / LLVM / PATH.
+    [string]$Linker = '',
     [ValidateSet('core', 'all')][string]$Library = 'all',
     [int]$Jobs = [Environment]::ProcessorCount,
-    [switch]$Fetch
+    [switch]$Fetch,
+    [switch]$FetchToolchain
 )
 # Builds the open-source Swift 6.2 runtime and standard library as guest
 # ARM64 Mach-O libraries for the /usr/lib/swift identities (see
@@ -43,14 +45,90 @@ if ($actual -ne $dispatchCommit) { throw "Expected libdispatch $swiftTag commit 
 
 $swift = Slash (Resolve-Path -LiteralPath "$SourceDirectory/swift").Path
 $llvm = Slash (Resolve-Path -LiteralPath $LlvmSourceDirectory).Path
-$toolchain = (Resolve-Path -LiteralPath $ToolchainDirectory).Path
-$bin = Join-Path $toolchain 'LocalApp/Programs/Swift/Toolchains/6.2.0+Asserts/usr/bin'
+
+function Find-SwiftToolchainBin {
+    $candidates = @()
+    if ($ToolchainDirectory) {
+        $candidates += (Join-Path $ToolchainDirectory 'LocalApp/Programs/Swift/Toolchains/6.2.0+Asserts/usr/bin')
+        $candidates += (Join-Path $ToolchainDirectory 'Toolchains/6.2.0+Asserts/usr/bin')
+        $candidates += $ToolchainDirectory
+    }
+    if ($env:LOCALAPPDATA) {
+        $candidates += (Join-Path $env:LOCALAPPDATA 'Programs/Swift/Toolchains/6.2.0+Asserts/usr/bin')
+    }
+    $candidates += 'C:/Program Files/Swift/Toolchains/6.2.0+Asserts/usr/bin'
+    $onPath = Get-Command swift-frontend.exe -ErrorAction SilentlyContinue | Select-Object -ExpandProperty Source -ErrorAction SilentlyContinue
+    if ($onPath) { $candidates += (Split-Path -Parent $onPath) }
+    foreach ($dir in $candidates) {
+        if ($dir -and (Test-Path -LiteralPath (Join-Path $dir 'swift-frontend.exe') -PathType Leaf)) {
+            return (Resolve-Path -LiteralPath $dir).Path
+        }
+    }
+    return $null
+}
+
+$bin = Find-SwiftToolchainBin
+if (-not $bin) {
+    if (-not $FetchToolchain) {
+        throw "Swift 6.2 Windows toolchain not found under $ToolchainDirectory or %LOCALAPPDATA%\Programs\Swift. Pass -FetchToolchain to install the pinned swift-6.2-RELEASE toolchain."
+    }
+    $installerUrl = 'https://download.swift.org/swift-6.2-release/windows10/swift-6.2-RELEASE/swift-6.2-RELEASE-windows10.exe'
+    $expectedSha = '80fbbc17d4f9edec74a83abbefeb9ff418ffc2158cd347111583c45e47f9789b'
+    $dlDir = Join-Path $repo 'artifacts/downloads'
+    $null = New-Item -ItemType Directory -Force -Path $dlDir
+    $installerPath = Join-Path $dlDir 'swift-6.2-RELEASE-windows10.exe'
+    if (!(Test-Path -LiteralPath $installerPath -PathType Leaf)) {
+        Write-Host "Downloading pinned Swift 6.2 Windows toolchain..."
+        & curl.exe -fL --retry 3 -o $installerPath $installerUrl
+        if ($LASTEXITCODE -ne 0) { throw "Failed to download Swift 6.2 installer from $installerUrl" }
+    }
+    $actualSha = (Get-FileHash -LiteralPath $installerPath -Algorithm SHA256).Hash.ToLowerInvariant()
+    if ($actualSha -ne $expectedSha) {
+        throw "Swift installer SHA-256 mismatch: expected $expectedSha, got $actualSha"
+    }
+    Write-Host "Installing Swift 6.2 toolchain (per-user silent)..."
+    $proc = Start-Process -FilePath $installerPath -ArgumentList '/quiet', '/norestart', 'InstallPerUser=1' -Wait -PassThru
+    if ($proc.ExitCode -ne 0 -and $proc.ExitCode -ne 3010) {
+        throw "Swift 6.2 installer failed with exit code $($proc.ExitCode)"
+    }
+    $bin = Find-SwiftToolchainBin
+    if (-not $bin) { throw 'Swift 6.2 toolchain installed but swift-frontend.exe could not be located' }
+}
+
 $frontend = Join-Path $bin 'swift-frontend.exe'
 $clang = Join-Path $bin 'clang.exe'
 $linker = $Linker
-foreach ($tool in @($frontend, $clang, $linker)) { if (!(Test-Path -LiteralPath $tool)) { throw "Swift toolchain tool missing: $tool" } }
-# The toolchain's own runtime DLLs (rtl.msi) live at the extraction root.
-$env:PATH = "$bin;$toolchain;$env:PATH"
+if (-not $linker -or !(Test-Path -LiteralPath $linker -PathType Leaf)) {
+    $linkerCandidates = @()
+    if ($env:VCINSTALLDIR) {
+        $linkerCandidates += (Join-Path $env:VCINSTALLDIR 'Tools/Llvm/x64/bin/ld64.lld.exe')
+        $linkerCandidates += (Join-Path $env:VCINSTALLDIR 'Tools/Llvm/bin/ld64.lld.exe')
+    }
+    $linkerCandidates += @(
+        'C:/Program Files/Microsoft Visual Studio/2022/Enterprise/VC/Tools/Llvm/x64/bin/ld64.lld.exe',
+        'C:/Program Files/Microsoft Visual Studio/2022/Enterprise/VC/Tools/Llvm/bin/ld64.lld.exe',
+        'C:/Program Files/Microsoft Visual Studio/2022/Professional/VC/Tools/Llvm/x64/bin/ld64.lld.exe',
+        'C:/Program Files/Microsoft Visual Studio/2022/Professional/VC/Tools/Llvm/bin/ld64.lld.exe',
+        'C:/Program Files/Microsoft Visual Studio/2022/Community/VC/Tools/Llvm/x64/bin/ld64.lld.exe',
+        'C:/Program Files/Microsoft Visual Studio/2022/Community/VC/Tools/Llvm/bin/ld64.lld.exe',
+        'C:/Program Files/Microsoft Visual Studio/2022/BuildTools/VC/Tools/Llvm/x64/bin/ld64.lld.exe',
+        'C:/Program Files/LLVM/bin/ld64.lld.exe',
+        (Get-Command ld64.lld.exe -ErrorAction SilentlyContinue | Select-Object -ExpandProperty Source -ErrorAction SilentlyContinue)
+    )
+    $linker = $linkerCandidates | Where-Object { $_ -and (Test-Path -LiteralPath $_ -PathType Leaf) } | Select-Object -First 1
+}
+foreach ($tool in @($frontend, $clang, $linker)) { if (-not $tool -or !(Test-Path -LiteralPath $tool)) { throw "Swift toolchain tool missing: $tool" } }
+# The toolchain's own runtime DLLs live either at the extraction root or in Swift/Runtimes/6.2.0/usr/bin.
+$extraPath = @($bin)
+if (Test-Path -LiteralPath $ToolchainDirectory -PathType Container) { $extraPath += (Resolve-Path -LiteralPath $ToolchainDirectory).Path }
+foreach ($rtBin in @(
+    (Join-Path $env:LOCALAPPDATA 'Programs/Swift/Runtimes/6.2.0/usr/bin'),
+    'C:/Program Files/Swift/Runtimes/6.2.0/usr/bin',
+    'C:/Program Files (x86)/Swift/Runtimes/6.2.0/usr/bin'
+)) {
+    if ($rtBin -and (Test-Path -LiteralPath $rtBin -PathType Container)) { $extraPath += $rtBin }
+}
+$env:PATH = (($extraPath -join ';') + ";$env:PATH")
 $null = New-Item -ItemType Directory -Force -Path $OutputDirectory
 $out = Slash (Resolve-Path -LiteralPath $OutputDirectory).Path
 $obj = "$out/obj"

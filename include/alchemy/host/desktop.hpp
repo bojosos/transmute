@@ -8,6 +8,8 @@
 
 #include "alchemy/host/host.hpp"
 
+#include <cstdint>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -28,5 +30,24 @@ struct Shortcut {
 [[nodiscard]] Result<std::string> create_shortcut(const Shortcut& shortcut);
 // Removes the desktop shortcut at `path` (succeeding if already absent).
 [[nodiscard]] Status remove_shortcut(std::string_view path);
+
+// Native host file/folder picker (Win32 IFileOpenDialog, Linux zenity/kdialog).
+enum class BrowseKind : std::uint8_t { file, folder };
+
+struct BrowseFilter {
+    std::string label;                // e.g. "macOS Packages (*.dmg, *.zip, *.pkg)"
+    std::string pattern;              // semicolon-separated globs, e.g. "*.dmg;*.zip;*.pkg"
+};
+
+struct BrowseRequest {
+    BrowseKind kind{BrowseKind::file};
+    std::string title;
+    std::string initial_directory;
+    std::vector<BrowseFilter> filters;
+};
+
+// Returns the selected host path, nullopt if the user cancelled, or
+// Error::unsupported when no interactive native dialog is available.
+[[nodiscard]] Result<std::optional<std::string>> browse_path(const BrowseRequest& request);
 
 } // namespace alchemy::host::desktop

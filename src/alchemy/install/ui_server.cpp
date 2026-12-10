@@ -1,6 +1,10 @@
 #include "alchemy/ui_server.hpp"
 #include "alchemy/alchemy_root.hpp"
+#include "alchemy/app_profiles.hpp"
+#include "alchemy/host/crypto.hpp"
+#include "alchemy/host/desktop.hpp"
 #include "alchemy/host/files.hpp"
+#include "alchemy/host/http.hpp"
 #include "alchemy/host/net.hpp"
 #include "alchemy/host/process.hpp"
 #include "alchemy/host/system.hpp"
@@ -203,30 +207,6 @@ std::map<std::string, JsonField> parse_flat_json(std::string_view body) {
     return out;
 }
 
-std::vector<std::string> split_cli_args(std::string_view text) {
-    std::vector<std::string> out;
-    std::size_t i = 0;
-    while (i < text.size()) {
-        while (i < text.size() && (text[i] == ' ' || text[i] == '\t')) ++i;
-        if (i >= text.size()) break;
-        std::string cur;
-        while (i < text.size() && text[i] != ' ' && text[i] != '\t') {
-            if (text[i] == '"' || text[i] == '\'') {
-                const char q = text[i++];
-                while (i < text.size() && text[i] != q) {
-                    if (q == '"' && text[i] == '\\' && i + 1 < text.size()) ++i;
-                    cur.push_back(text[i++]);
-                }
-                if (i < text.size()) ++i;
-            } else {
-                cur.push_back(text[i++]);
-            }
-        }
-        if (!cur.empty()) out.push_back(std::move(cur));
-    }
-    return out;
-}
-
 std::string ascii_lower(std::string_view s) {
     std::string out(s);
     for (char& c : out) if (c >= 'A' && c <= 'Z') c = static_cast<char>(c - 'A' + 'a');
@@ -365,6 +345,7 @@ struct HttpResponse {
     int status{200};
     std::string status_text{"OK"};
     std::string content_type{"application/json; charset=utf-8"};
+    std::string content_disposition;
     std::vector<std::uint8_t> body;
 };
 
@@ -477,14 +458,236 @@ std::optional<HttpRequest> read_http_request(host::Handle sock) {
 void write_http_response(host::Handle sock, const HttpResponse& resp) {
     std::ostringstream hdr;
     hdr << "HTTP/1.1 " << resp.status << ' ' << resp.status_text << "\r\n"
-        << "Content-Type: " << resp.content_type << "\r\n"
-        << "Content-Length: " << resp.body.size() << "\r\n"
+        << "Content-Type: " << resp.content_type << "\r\n";
+    if (!resp.content_disposition.empty()) {
+        hdr << "Content-Disposition: " << resp.content_disposition << "\r\n";
+    }
+    hdr << "Content-Length: " << resp.body.size() << "\r\n"
         << "Cache-Control: no-store\r\n"
         << "X-Content-Type-Options: nosniff\r\n"
         << "Connection: close\r\n\r\n";
     const auto h = hdr.str();
     if (!send_all(sock, std::span(reinterpret_cast<const std::uint8_t*>(h.data()), h.size()))) return;
     if (!resp.body.empty()) static_cast<void>(send_all(sock, resp.body));
+}
+
+std::vector<std::pair<std::string, std::string>> parse_env_lines(std::string_view text) {
+    std::vector<std::pair<std::string, std::string>> out;
+    std::size_t pos = 0;
+    while (pos < text.size()) {
+        const auto nl = text.find('\n', pos);
+        auto line = text.substr(pos, nl == std::string_view::npos ? text.size() - pos : nl - pos);
+        if (!line.empty() && line.back() == '\r') line.remove_suffix(1);
+        while (!line.empty() && (line.front() == ' ' || line.front() == '\t')) line.remove_prefix(1);
+        if (!line.empty() && line.front() != '#') {
+            const auto eq = line.find('=');
+            if (eq != std::string_view::npos && eq > 0) {
+                std::string k(line.substr(0, eq));
+                while (!k.empty() && (k.back() == ' ' || k.back() == '\t')) k.pop_back();
+                const std::string v(line.substr(eq + 1));
+                if (!k.empty()) out.emplace_back(std::move(k), v);
+            }
+        }
+        if (nl == std::string_view::npos) break;
+        pos = nl + 1;
+    }
+    return out;
+}
+
+std::array<int, 3> parse_semver(std::string_view tag) {
+    if (!tag.empty() && (tag.front() == 'v' || tag.front() == 'V')) tag.remove_prefix(1);
+    std::array<int, 3> parts{0, 0, 0};
+    std::size_t idx = 0;
+    int cur = 0;
+    bool have_digit = false;
+    for (char c : tag) {
+        if (c >= '0' && c <= '9') {
+            cur = cur * 10 + (c - '0');
+            have_digit = true;
+        } else if (c == '.' && idx < 2) {
+            parts[idx++] = cur;
+            cur = 0;
+            have_digit = false;
+        } else {
+            break;
+        }
+    }
+    if (have_digit && idx < 3) parts[idx] = cur;
+    return parts;
+}
+
+bool is_newer_version(std::string_view current, std::string_view latest) {
+    if (latest.empty() || current == "dev") return false;
+    const auto cur = parse_semver(current);
+    const auto lat = parse_semver(latest);
+    return lat > cur;
+}
+
+std::string extract_json_string_field(std::string_view json, std::string_view key) {
+    const std::string needle = "\"" + std::string(key) + "\"";
+    const auto at = json.find(needle);
+    if (at == std::string_view::npos) return {};
+    std::size_t i = at + needle.size();
+    while (i < json.size() && (json[i] == ' ' || json[i] == '\t' || json[i] == '\r' || json[i] == '\n')) ++i;
+    if (i >= json.size() || json[i] != ':') return {};
+    ++i;
+    while (i < json.size() && (json[i] == ' ' || json[i] == '\t' || json[i] == '\r' || json[i] == '\n')) ++i;
+    if (i >= json.size() || json[i] != '"') return {};
+    ++i;
+    std::string out;
+    while (i < json.size() && json[i] != '"') {
+        if (json[i] == '\\' && i + 1 < json.size()) {
+            ++i;
+            if (json[i] == '/' || json[i] == '"' || json[i] == '\\') out.push_back(json[i]);
+            else out.push_back(json[i]);
+        } else {
+            out.push_back(json[i]);
+        }
+        ++i;
+    }
+    return out;
+}
+
+struct UpdateCheckResult {
+    bool checked{};
+    bool update_available{};
+    std::string current;
+    std::string latest;
+    std::string url{"https://github.com/bojosos/transmute/releases"};
+    std::string error;
+    std::chrono::steady_clock::time_point fetched_at{};
+};
+
+UpdateCheckResult query_github_latest_release(std::string_view current_version) {
+    UpdateCheckResult res;
+    res.current = std::string(current_version);
+    res.fetched_at = std::chrono::steady_clock::now();
+    if (host::process::environment("ALCHEMY_NO_UPDATE_CHECK").value_or("") == "1" ||
+        host::process::environment("ALCHEMY_GUI_CLOAK").value_or("") == "1") {
+        res.error = "update check disabled in environment";
+        return res;
+    }
+    const auto session = host::http::Session::open("Alchemy/" + res.current, host::http::Proxy{});
+    if (!session) {
+        res.error = "HTTP client unavailable";
+        return res;
+    }
+    host::http::Target target;
+    target.secure = true;
+    target.host = "api.github.com";
+    target.port = 443;
+    target.method = "GET";
+    target.path = "/repos/bojosos/transmute/releases/latest";
+
+    const host::http::Headers headers{
+        {"Accept", "application/vnd.github+json"},
+        {"X-GitHub-Api-Version", "2022-11-28"},
+    };
+    auto trust = [](const std::vector<std::vector<std::uint8_t>>& chain) -> bool {
+        if (chain.empty()) return false;
+        const auto leaf = host::crypto::Certificate::parse(
+            host::ConstBytes{reinterpret_cast<const std::byte*>(chain.front().data()), chain.front().size()});
+        if (!leaf) return false;
+        host::crypto::ChainRequest req;
+        req.leaf = *leaf;
+        for (std::size_t i = 1; i < chain.size(); ++i) {
+            if (const auto inter = host::crypto::Certificate::parse(
+                    host::ConstBytes{reinterpret_cast<const std::byte*>(chain[i].data()), chain[i].size()})) {
+                req.intermediates.push_back(*inter);
+            }
+        }
+        req.policies.push_back(host::crypto::ChainPolicy{true, true, "api.github.com"});
+        const auto eval = host::crypto::evaluate_chain(req);
+        return eval && eval->failure == host::crypto::ChainFailure::none;
+    };
+
+    auto req = host::http::Request::open(*session, target, headers, 5000, trust);
+    const auto head = req.send({});
+    if (!head) {
+        res.error = "could not reach GitHub Releases";
+        return res;
+    }
+    if (head->status == 404) {
+        res.checked = true;
+        res.latest = res.current;
+        return res;
+    }
+    if (head->status != 200) {
+        res.error = "GitHub API returned HTTP " + std::to_string(head->status);
+        return res;
+    }
+    std::string body;
+    std::array<std::byte, 4096> chunk{};
+    while (body.size() < 256 * 1024) {
+        const auto got = req.read(chunk);
+        if (!got || *got == 0) break;
+        body.append(reinterpret_cast<const char*>(chunk.data()), *got);
+    }
+    res.checked = true;
+    res.latest = extract_json_string_field(body, "tag_name");
+    if (const auto html_url = extract_json_string_field(body, "html_url"); !html_url.empty()) {
+        res.url = html_url;
+    }
+    res.update_available = is_newer_version(res.current, res.latest);
+    return res;
+}
+
+bool tool_present(const std::filesystem::path& exe_dir, std::initializer_list<const char*> names) {
+    std::error_code ec;
+    for (const char* name : names) {
+        if (!exe_dir.empty()) {
+            if (std::filesystem::is_regular_file(exe_dir / "tools" / name, ec)) return true;
+            if (std::filesystem::is_regular_file(exe_dir / name, ec)) return true;
+        }
+        if (find_in_path(name)) return true;
+    }
+    return false;
+}
+
+bool msl_clang_present(const std::filesystem::path& exe_dir) {
+    std::error_code ec;
+    if (const auto env = host::process::environment("ALCHEMY_MSL_CLANG");
+        env && !env->empty() && std::filesystem::is_regular_file(utf8_path(*env), ec)) {
+        return true;
+    }
+#ifdef _WIN32
+    constexpr const char* name = "clang.exe";
+#else
+    constexpr const char* name = "clang";
+#endif
+    if (!exe_dir.empty()) {
+        for (const auto& cand : {exe_dir / name,
+                                 exe_dir / "toolchain" / "bin" / name,
+                                 exe_dir / "tools" / name,
+                                 exe_dir / "runtimes" / "clang" / "bin" / name}) {
+            if (std::filesystem::is_regular_file(cand, ec)) return true;
+        }
+    }
+    if (const auto data = host::system::known_directory(host::system::Directory::data); data && !data->empty()) {
+        const auto d = utf8_path(*data);
+        if (std::filesystem::is_regular_file(d / "toolchain" / "bin" / name, ec) ||
+            std::filesystem::is_regular_file(d / "tools" / name, ec)) {
+            return true;
+        }
+    }
+#ifdef _WIN32
+    if (tool_present(exe_dir, {"clang.exe"})) return true;
+    for (const char* fb : {
+             "C:/Program Files/LLVM/bin/clang.exe",
+             "C:/Program Files/Microsoft Visual Studio/2022/Enterprise/VC/Tools/Llvm/x64/bin/clang.exe",
+             "C:/Program Files/Microsoft Visual Studio/2022/Professional/VC/Tools/Llvm/x64/bin/clang.exe",
+             "C:/Program Files/Microsoft Visual Studio/2022/Community/VC/Tools/Llvm/x64/bin/clang.exe",
+             "C:/Program Files/Microsoft Visual Studio/2022/BuildTools/VC/Tools/Llvm/x64/bin/clang.exe"}) {
+        if (std::filesystem::is_regular_file(utf8_path(fb), ec)) return true;
+    }
+#else
+    if (tool_present(exe_dir, {"clang", "clang-21", "clang-20", "clang-19"})) return true;
+    for (const char* fb : {"/usr/lib/llvm-21/bin/clang", "/usr/lib/llvm-20/bin/clang",
+                           "/usr/lib/llvm-19/bin/clang", "/usr/bin/clang"}) {
+        if (std::filesystem::is_regular_file(utf8_path(fb), ec)) return true;
+    }
+#endif
+    return false;
 }
 
 } // namespace
@@ -502,6 +705,7 @@ struct UiServer::Impl {
     std::filesystem::path active_root;
     std::vector<ManagedProcess> processes;
     std::uint64_t next_proc_id{1};
+    std::optional<UpdateCheckResult> cached_update;
 
     explicit Impl(UiOptions opts) : options(std::move(opts)), token(generate_token()) {
         active_root = options.root.empty() ? default_alchemy_root() : options.root;
@@ -540,10 +744,12 @@ struct UiServer::Impl {
 
         if (req.method == "GET" && (req.path == "/" || req.path == "/index.html")) {
             std::string page;
-            page.reserve(ui_detail::ui_html.size() + ui_detail::ui_html_script.size() + ui_detail::ui_html_script_2.size() + 64);
+            page.reserve(ui_detail::ui_html.size() + ui_detail::ui_html_script.size() +
+                         ui_detail::ui_html_script_2.size() + ui_detail::ui_html_script_3.size() + 64);
             page.append(ui_detail::ui_html);
             page.append(ui_detail::ui_html_script);
             page.append(ui_detail::ui_html_script_2);
+            page.append(ui_detail::ui_html_script_3);
             const std::string_view marker = "__ALCHEMY_TOKEN__";
             if (const auto pos = page.find(marker); pos != std::string::npos) {
                 page.replace(pos, marker.size(), token);
@@ -566,11 +772,26 @@ struct UiServer::Impl {
             std::error_code ec;
             const bool init = std::filesystem::is_regular_file(root / std::filesystem::path(alchemy_root_marker), ec);
             const auto rts = effective_runtime_dirs(root);
+            const auto packs = inspect_runtime_directories(rts);
+            std::size_t valid_packs = 0;
+            for (const auto& pk : packs) if (pk.valid) ++valid_packs;
+            bool has_swift = false;
+            if (const auto* swift_id = runtime_library_identity("/usr/lib/swift/libswiftCore.dylib")) {
+                has_swift = !find_runtime_library(*swift_id, rts).empty();
+            }
+            const auto self_exe = host::process::image_path(host::process::current_pid());
+            const auto exe_dir = self_exe ? utf8_path(*self_exe).parent_path() : std::filesystem::path{};
 #ifdef _WIN32
             constexpr const char* host_name = "Windows x64";
+            const bool has_7z = tool_present(exe_dir, {"7z.exe", "7zz.exe", "7za.exe"}) ||
+                                std::filesystem::is_regular_file("C:\\Program Files\\7-Zip\\7z.exe", ec);
+            const bool has_m2v = std::filesystem::is_regular_file(exe_dir / "m2v_capi.dll", ec);
 #else
             constexpr const char* host_name = "Linux x64";
+            const bool has_7z = tool_present(exe_dir, {"7zz", "7z", "7za"});
+            const bool has_m2v = std::filesystem::is_regular_file(exe_dir / "libm2v_capi.so", ec);
 #endif
+            const bool has_clang = msl_clang_present(exe_dir);
 #ifndef ALCHEMY_VERSION_STRING
 #define ALCHEMY_VERSION_STRING "dev"
 #endif
@@ -582,6 +803,11 @@ struct UiServer::Impl {
                << ",\"desktop\":" << (options.exit_on_close ? "true" : "false")
                << ",\"initial_install_path\":" << json_escape(options.initial_install_path)
                << ",\"runtime_dirs\":" << rts.size()
+               << ",\"valid_runtime_packs\":" << valid_packs
+               << ",\"has_swift\":" << (has_swift ? "true" : "false")
+               << ",\"has_m2v\":" << (has_m2v ? "true" : "false")
+               << ",\"has_7z\":" << (has_7z ? "true" : "false")
+               << ",\"has_clang\":" << (has_clang ? "true" : "false")
                << ",\"running_count\":" << running_count << "}";
             return json_response(js.str());
         }
@@ -599,16 +825,253 @@ struct UiServer::Impl {
             for (std::size_t i = 0; i < apps.size(); ++i) {
                 if (i) js << ',';
                 const auto& a = apps[i];
+                const auto recipe = match_app_recipe(a.identifier, a.bundle_name, a.display_name);
+                const auto prof = read_app_profile(root, a.bundle_name);
+                const bool has_sc = has_app_shortcut(root, a.bundle_name);
                 js << "{\"bundle_name\":" << json_escape(a.bundle_name)
                    << ",\"display_name\":" << json_escape(a.display_name)
                    << ",\"identifier\":" << json_escape(a.identifier)
                    << ",\"version\":" << json_escape(a.version)
                    << ",\"executable\":" << json_escape(a.executable)
                    << ",\"guest_path\":" << json_escape(a.guest_path)
-                   << ",\"link_count\":" << a.link_count << "}";
+                   << ",\"link_count\":" << a.link_count
+                   << ",\"has_shortcut\":" << (has_sc ? "true" : "false")
+                   << ",\"recipe\":";
+                if (recipe) {
+                    js << "{\"id\":" << json_escape(recipe->id)
+                       << ",\"name\":" << json_escape(recipe->name)
+                       << ",\"tier\":" << json_escape(recipe->tier)
+                       << ",\"recommended_preset\":" << json_escape(recipe->recommended_preset)
+                       << ",\"notes\":" << json_escape(recipe->notes)
+                       << ",\"requires_swift\":" << (recipe->requires_swift ? "true" : "false") << "}";
+                } else {
+                    js << "null";
+                }
+                std::string env_text;
+                for (const auto& [ek, ev] : prof.env) {
+                    if (!env_text.empty()) env_text.push_back('\n');
+                    env_text += ek + "=" + ev;
+                }
+                js << ",\"profile\":{\"preset\":" << json_escape(prof.preset)
+                   << ",\"args\":" << json_escape(prof.args)
+                   << ",\"env_text\":" << json_escape(env_text)
+                   << ",\"use_recipe\":" << (prof.use_recipe ? "true" : "false")
+                   << ",\"customized\":" << (prof.customized ? "true" : "false") << "}}";
             }
             js << "]}";
             return json_response(js.str());
+        }
+
+        if (req.method == "POST" && req.path == "/api/profile") {
+            const auto body = parse_flat_json(std::string_view(reinterpret_cast<const char*>(req.body.data()), req.body.size()));
+            if (!body.contains("app") || body.at("app").str.empty()) return error_response(400, "Bad Request", "missing app");
+            std::filesystem::path root;
+            {
+                std::lock_guard lock(mutex);
+                root = active_root;
+            }
+            try {
+                const auto app = resolve_installed_app(root, body.at("app").str);
+                if (body.contains("reset") && body.at("reset").boolean) {
+                    static_cast<void>(reset_app_profile(root, app.bundle_name));
+                    return json_response("{\"ok\":true,\"reset\":true}");
+                }
+                AppProfile prof = read_app_profile(root, app.bundle_name);
+                if (body.contains("preset")) prof.preset = body.at("preset").str;
+                if (body.contains("args")) prof.args = body.at("args").str;
+                if (body.contains("env_text")) prof.env = parse_env_lines(body.at("env_text").str);
+                if (body.contains("use_recipe") && body.at("use_recipe").is_bool) prof.use_recipe = body.at("use_recipe").boolean;
+                write_app_profile(root, app.bundle_name, prof);
+                return json_response("{\"ok\":true}");
+            } catch (const std::exception& e) {
+                return error_response(400, "Bad Request", e.what());
+            }
+        }
+
+        if (req.method == "POST" && req.path == "/api/browse") {
+            const auto body = parse_flat_json(std::string_view(reinterpret_cast<const char*>(req.body.data()), req.body.size()));
+            const std::string mode = body.contains("mode") ? body.at("mode").str : "package";
+            host::desktop::BrowseRequest breq;
+            if (body.contains("initial_dir")) breq.initial_directory = body.at("initial_dir").str;
+            if (mode == "folder" || mode == "bottle") {
+                breq.kind = host::desktop::BrowseKind::folder;
+                breq.title = "Select Alchemy Bottle Directory";
+            } else if (mode == "app") {
+                breq.kind = host::desktop::BrowseKind::folder;
+                breq.title = "Select Extracted macOS .app Bundle Folder";
+            } else {
+                breq.kind = host::desktop::BrowseKind::file;
+                breq.title = "Select macOS Package (.dmg, .zip, .pkg)";
+                breq.filters = {
+                    {"macOS Packages (*.dmg;*.zip;*.pkg)", "*.dmg;*.zip;*.pkg"},
+                    {"All Files (*.*)", "*.*"},
+                };
+            }
+            const auto picked = host::desktop::browse_path(breq);
+            if (!picked) {
+                if (picked.error() == host::Error::unsupported)
+                    return error_response(501, "Not Implemented", "native file picker unavailable in this environment");
+                return error_response(500, "Internal Server Error", "file dialog failed");
+            }
+            if (!*picked) return json_response("{\"cancelled\":true}");
+            return json_response("{\"cancelled\":false,\"path\":" + json_escape(**picked) + "}");
+        }
+
+        if (req.method == "POST" && req.path == "/api/shortcut") {
+            const auto body = parse_flat_json(std::string_view(reinterpret_cast<const char*>(req.body.data()), req.body.size()));
+            if (!body.contains("app") || body.at("app").str.empty()) return error_response(400, "Bad Request", "missing app");
+            std::filesystem::path root;
+            {
+                std::lock_guard lock(mutex);
+                root = active_root;
+            }
+            try {
+                const auto app = resolve_installed_app(root, body.at("app").str);
+                std::ostringstream log;
+                const auto created = create_app_shortcut(root, app, log);
+                if (!created) return error_response(501, "Not Implemented", "desktop shortcuts are unavailable on this host");
+                return json_response("{\"ok\":true,\"shortcut\":" + json_escape(path_utf8(*created)) + "}");
+            } catch (const std::exception& e) {
+                return error_response(400, "Bad Request", e.what());
+            }
+        }
+
+        if (req.method == "GET" && req.path == "/api/updates") {
+            const auto q = parse_query(req.query);
+            const bool force = q.contains("force") && q.at("force") == "1";
+#ifndef ALCHEMY_VERSION_STRING
+#define ALCHEMY_VERSION_STRING "dev"
+#endif
+            UpdateCheckResult res;
+            bool need_fetch = true;
+            {
+                std::lock_guard lock(mutex);
+                if (!force && cached_update &&
+                    (std::chrono::steady_clock::now() - cached_update->fetched_at) < std::chrono::minutes(15)) {
+                    res = *cached_update;
+                    need_fetch = false;
+                }
+            }
+            if (need_fetch) {
+                res = query_github_latest_release(ALCHEMY_VERSION_STRING);
+                std::lock_guard lock(mutex);
+                cached_update = res;
+            }
+            std::ostringstream js;
+            js << "{\"checked\":" << (res.checked ? "true" : "false")
+               << ",\"update_available\":" << (res.update_available ? "true" : "false")
+               << ",\"current\":" << json_escape(res.current)
+               << ",\"latest\":" << json_escape(res.latest)
+               << ",\"url\":" << json_escape(res.url)
+               << ",\"error\":" << json_escape(res.error) << "}";
+            return json_response(js.str());
+        }
+
+        if (req.method == "GET" && req.path == "/api/diagnostics") {
+            const auto q = parse_query(req.query);
+            const std::string app_query = q.contains("app") ? q.at("app") : "";
+            std::filesystem::path root;
+            std::vector<ManagedProcess> proc_snapshot;
+            {
+                std::lock_guard lock(mutex);
+                poll_processes_locked();
+                root = active_root;
+                proc_snapshot = processes;
+            }
+            const auto self_exe = host::process::image_path(host::process::current_pid());
+            const auto exe_dir = self_exe ? utf8_path(*self_exe).parent_path() : std::filesystem::path{};
+            const auto rts = effective_runtime_dirs(root);
+            std::ostringstream out;
+            std::error_code diag_ec;
+#ifdef _WIN32
+            constexpr const char* host_os = "Windows x64";
+            const bool has_7z = tool_present(exe_dir, {"7z.exe", "7zz.exe", "7za.exe"}) ||
+                                std::filesystem::is_regular_file("C:\\Program Files\\7-Zip\\7z.exe", diag_ec);
+            const bool has_m2v = std::filesystem::is_regular_file(exe_dir / "m2v_capi.dll", diag_ec);
+#else
+            constexpr const char* host_os = "Linux x64";
+            const bool has_7z = tool_present(exe_dir, {"7zz", "7z", "7za"});
+            const bool has_m2v = std::filesystem::is_regular_file(exe_dir / "libm2v_capi.so", diag_ec);
+#endif
+            const bool has_clang = msl_clang_present(exe_dir);
+#ifndef ALCHEMY_VERSION_STRING
+#define ALCHEMY_VERSION_STRING "dev"
+#endif
+            out << "=== Alchemy Diagnostics Report ===\n";
+            out << "Version: " << ALCHEMY_VERSION_STRING << "\n";
+            out << "Host OS: " << host_os << "\n";
+            if (const auto mem = host::system::memory()) {
+                out << "Host RAM: " << (mem->physical / (1024ULL * 1024ULL)) << " MiB total, "
+                    << (mem->available / (1024ULL * 1024ULL)) << " MiB available\n";
+            }
+            out << "Binary: " << (self_exe ? *self_exe : "<unknown>") << "\n";
+            out << "Bottle root: " << path_utf8(root) << "\n";
+            out << "Tools: 7-Zip=" << (has_7z ? "available" : "missing")
+                << ", m2v_capi=" << (has_m2v ? "bundled" : "not-adjacent")
+                << ", runtime-msl-clang=" << (has_clang ? "available" : "missing") << "\n";
+            bool has_swift = false;
+            if (const auto* swift_id = runtime_library_identity("/usr/lib/swift/libswiftCore.dylib")) {
+                has_swift = !find_runtime_library(*swift_id, rts).empty();
+            }
+            const auto packs = inspect_runtime_directories(rts);
+            out << "Runtime packs (" << packs.size() << "):\n";
+            for (const auto& pk : packs) {
+                out << "  - " << path_utf8(pk.directory) << " [" << (pk.valid ? "valid" : "invalid: " + pk.error)
+                    << ", " << pk.libraries.size() << " libs]\n";
+            }
+            out << "Swift runtime pack: " << (has_swift ? "present (verified)" : "not detected") << "\n";
+
+            if (!app_query.empty()) {
+                out << "\n=== Selected Application ===\n";
+                try {
+                    configure_alchemy_root(root);
+                    const auto app = resolve_installed_app(root, app_query);
+                    out << "Bundle: " << app.bundle_name << " (" << app.display_name << ")\n";
+                    out << "Identifier: " << app.identifier << "  Version: " << app.version << "\n";
+                    if (const auto recipe = match_app_recipe(app.identifier, app.bundle_name, app.display_name)) {
+                        out << "Matched Recipe: " << recipe->id << " [" << recipe->tier << "] - " << recipe->notes << "\n";
+                    }
+                    const auto prof = read_app_profile(root, app.bundle_name);
+                    out << "Saved Profile: preset=" << prof.preset << ", use_recipe=" << (prof.use_recipe ? "true" : "false")
+                        << ", args=\"" << prof.args << "\"\n";
+                    auto target = app.path;
+                    auto env = apply_root_env(root, host::process::environment_block());
+                    if (auto resolved = resolve_shebang_launcher(target, {}, env)) target = std::move(resolved->host_path);
+                    RunOptions ropt;
+                    ropt.runtime_directories = rts;
+                    out << "\n=== Doctor Inspection ===\n";
+                    static_cast<void>(inspect_program(target, ropt, true, true, true, out));
+                    out << "\n";
+                } catch (const std::exception& e) {
+                    out << "Inspection error: " << e.what() << "\n";
+                }
+            }
+
+            if (!proc_snapshot.empty()) {
+                out << "\n=== Recent Session Launches ===\n";
+                for (const auto& p : proc_snapshot) {
+                    if (!app_query.empty() && p.bundle_name != app_query) continue;
+                    out << "[" << p.id << "] " << p.bundle_name << " PID=" << p.pid
+                        << (p.running ? " (running)" : " (exited " + std::to_string(p.exit_code) + ")") << "\n";
+                    std::ifstream in(p.log_path, std::ios::binary);
+                    if (in) {
+                        in.seekg(0, std::ios::end);
+                        const auto len = in.tellg();
+                        constexpr std::streamoff tail = 8 * 1024;
+                        if (len > tail) in.seekg(len - tail);
+                        else in.seekg(0);
+                        std::ostringstream ss;
+                        ss << in.rdbuf();
+                        out << ss.str() << "\n";
+                    }
+                }
+            }
+            const std::string report = out.str();
+            HttpResponse r;
+            r.content_type = "text/plain; charset=utf-8";
+            r.content_disposition = "attachment; filename=\"alchemy-diagnostics.txt\"";
+            r.body.assign(report.begin(), report.end());
+            return r;
         }
 
         if (req.method == "GET" && req.path == "/api/icon") {
@@ -802,8 +1265,12 @@ struct UiServer::Impl {
         if (req.method == "POST" && req.path == "/api/launch") {
             const auto body = parse_flat_json(std::string_view(reinterpret_cast<const char*>(req.body.data()), req.body.size()));
             if (!body.contains("app") || body.at("app").str.empty()) return error_response(400, "Bad Request", "missing app");
-            const std::string preset = body.contains("preset") ? body.at("preset").str : "auto";
-            const auto extra = body.contains("args") ? split_cli_args(body.at("args").str) : std::vector<std::string>{};
+            const std::optional<std::string_view> preset_override =
+                (body.contains("preset") && !body.at("preset").str.empty())
+                    ? std::optional<std::string_view>(body.at("preset").str)
+                    : std::nullopt;
+            const std::optional<std::string_view> args_override =
+                body.contains("args") ? std::optional<std::string_view>(body.at("args").str) : std::nullopt;
 
             std::filesystem::path root;
             std::string proc_id;
@@ -814,6 +1281,7 @@ struct UiServer::Impl {
             }
             try {
                 const auto app = resolve_installed_app(root, body.at("app").str);
+                const auto eff = resolve_effective_launch(root, app, preset_override, args_override);
                 const auto self_exe = host::process::image_path(host::process::current_pid());
                 if (!self_exe) return error_response(500, "Internal Server Error", "unable to locate alchemy binary");
 
@@ -832,43 +1300,29 @@ struct UiServer::Impl {
 
                 host::process::Spawn sp;
                 sp.program = *self_exe;
-                sp.arguments = {"run", "--root", path_utf8(root)};
+                sp.arguments = {"run", "--no-profile", "--root", path_utf8(root)};
                 for (const auto& rt : effective_runtime_dirs(root)) {
                     sp.arguments.push_back("--runtime-dir");
                     sp.arguments.push_back(path_utf8(rt));
                 }
                 sp.arguments.push_back(app.bundle_name);
-                for (const auto& a : extra) sp.arguments.push_back(a);
-                if (extra.empty()) {
-                    const auto lower = ascii_lower(app.bundle_name);
-                    if (preset == "vulkan") {
-                        if (lower.find("godot") != std::string::npos) {
-                            sp.arguments.push_back("--rendering-driver");
-                            sp.arguments.push_back("metal");
-                        } else if (lower.find("ppsspp") != std::string::npos) {
-                            sp.arguments.push_back("--graphics=vulkan");
-                        }
-                    } else if (preset == "opengl" && lower.find("supertux") != std::string::npos) {
-                        sp.arguments.push_back("--renderer");
-                        sp.arguments.push_back("opengl");
-                    }
-                }
+                for (const auto& a : eff.arguments) sp.arguments.push_back(a);
                 sp.standard_output = inh_out;
                 sp.standard_error = inh_err;
                 sp.end_with_parent = true;
 
-                std::optional<std::string> prev_sdl;
+                std::vector<std::pair<std::string, std::optional<std::string>>> prev_env;
                 host::Result<host::process::Child> spawned(host::Error::other);
                 {
                     std::lock_guard lock(mutex);
-                    if (preset == "opengl") {
-                        prev_sdl = host::process::environment("SDL_RENDER_DRIVER");
-                        static_cast<void>(host::process::set_environment("SDL_RENDER_DRIVER", std::string_view("opengl")));
+                    for (const auto& [ek, ev] : eff.env) {
+                        prev_env.emplace_back(ek, host::process::environment(ek));
+                        static_cast<void>(host::process::set_environment(ek, std::string_view(ev)));
                     }
                     spawned = host::process::spawn(sp);
-                    if (preset == "opengl") {
+                    for (auto it = prev_env.rbegin(); it != prev_env.rend(); ++it) {
                         static_cast<void>(host::process::set_environment(
-                            "SDL_RENDER_DRIVER", prev_sdl ? std::optional<std::string_view>(*prev_sdl) : std::nullopt));
+                            it->first, it->second ? std::optional<std::string_view>(*it->second) : std::nullopt));
                     }
                 }
                 if (inh_out) host::close(inh_out);

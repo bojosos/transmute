@@ -58,18 +58,6 @@
 # ---- third-party tools and headers (referenced, never vendored) ---------------
 # runtime/THIRD_PARTY_NOTICES.md lists them. All are optional at configure
 # time: the subsystems that need them fail explicitly at run time instead.
-set(alchemy_gui_llvm_hints)
-if(CMAKE_GENERATOR_INSTANCE)
-    list(APPEND alchemy_gui_llvm_hints "${CMAKE_GENERATOR_INSTANCE}/VC/Tools/Llvm/x64/bin")
-endif()
-if(DEFINED ENV{VCINSTALLDIR})
-    list(APPEND alchemy_gui_llvm_hints "$ENV{VCINSTALLDIR}/Tools/Llvm/x64/bin")
-endif()
-find_file(ALCHEMY_LIBCLANG_DLL libclang.dll HINTS ${alchemy_gui_llvm_hints} NO_DEFAULT_PATH
-    DOC "Host x64 libclang.dll (LLVM 19.1.5) loaded at run time by the MSL compiler")
-find_path(ALCHEMY_CLANG_C_INCLUDE clang-c/Index.h
-    HINTS "${PROJECT_SOURCE_DIR}/artifacts/alchemy-llvm-source/clang/include"
-    DOC "Directory containing clang-c/Index.h (LLVM 19.1.5) for the MSL compiler")
 file(GLOB alchemy_gui_vulkan_sdks LIST_DIRECTORIES true "C:/VulkanSDK/*")
 list(SORT alchemy_gui_vulkan_sdks COMPARE NATURAL ORDER DESCENDING)
 set(alchemy_gui_vulkan_hints)
@@ -88,17 +76,13 @@ find_path(ALCHEMY_VULKAN_INCLUDE vulkan/vulkan.h HINTS ${alchemy_gui_vulkan_incl
 find_program(ALCHEMY_SPIRV_VAL spirv-val HINTS ${alchemy_gui_vulkan_bin_hints}
     DOC "spirv-val for MSL compiler tests (test-only)")
 if(TRANSMUTE_WITH_FX)
-    foreach(variable IN ITEMS ALCHEMY_LIBCLANG_DLL ALCHEMY_CLANG_C_INCLUDE ALCHEMY_VULKAN_INCLUDE ALCHEMY_SPIRV_VAL)
+    foreach(variable IN ITEMS ALCHEMY_CLANG ALCHEMY_VULKAN_INCLUDE ALCHEMY_SPIRV_VAL)
         if(${variable})
             message(STATUS "Alchemy GUI: ${variable} = ${${variable}}")
         else()
             message(STATUS "Alchemy GUI: ${variable} not found")
         endif()
     endforeach()
-    if(NOT ALCHEMY_CLANG_C_INCLUDE)
-        message(STATUS "Alchemy GUI: clang-c headers are fetched with "
-            "`git -C artifacts/alchemy-llvm-source sparse-checkout add clang/include/clang-c`")
-    endif()
 endif()
 
 # ---- sources ----------------------------------------------------------------

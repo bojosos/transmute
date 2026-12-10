@@ -2,6 +2,7 @@
 // manifest-backed path resolution and guest /Applications mapping.
 
 #include "alchemy/alchemy_root.hpp"
+#include "alchemy/app_profiles.hpp"
 #include "alchemy/bundle.hpp"
 #include "alchemy/darwin/compression/xar.hpp"
 #include "alchemy/darwin/compression/zlib_codec.hpp"
@@ -920,7 +921,108 @@ void ui_server_roundtrip() {
     require(env_list.find("SDL_RENDER_DRIVER") != std::string::npos && env_list.find("opengl") != std::string::npos,
             "GET /api/env returns saved override");
 
+    // Install a minimal Godot-like bundle into the bottle and verify recipe, profile, and diagnostics APIs.
+    const auto fake_app = root / "Applications" / "Godot.app";
+    write(fake_app / "Contents" / "Info.plist",
+          "<?xml version=\"1.0\" encoding=\"UTF-8\"?><plist version=\"1.0\"><dict>"
+          "<key>CFBundleIdentifier</key><string>org.godotengine.godot</string>"
+          "<key>CFBundleName</key><string>Godot</string>"
+          "<key>CFBundleExecutable</key><string>Godot</string>"
+          "<key>CFBundleShortVersionString</key><string>4.7</string>"
+          "</dict></plist>\n");
+    write(fake_app / "Contents" / "MacOS" / "Godot", "stub");
+
+    const auto apps_resp = http_call("GET /api/apps HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n");
+    require(apps_resp.find("200 OK") != std::string::npos &&
+                apps_resp.find("\"id\":\"godot\"") != std::string::npos &&
+                apps_resp.find("\"tier\":\"verified\"") != std::string::npos,
+            "GET /api/apps attaches matched compatibility recipe");
+
+    const std::string prof_body =
+        "{\"app\":\"Godot.app\",\"preset\":\"vulkan\",\"args\":\"--project-manager\",\"env_text\":\"FOO=bar\\nBAZ=1\",\"use_recipe\":true}";
+    const auto prof_save = http_call("POST /api/profile HTTP/1.1\r\nHost: 127.0.0.1\r\nX-Alchemy-Token: " +
+                                     server.token() + "\r\nContent-Length: " + std::to_string(prof_body.size()) +
+                                     "\r\nConnection: close\r\n\r\n" + prof_body);
+    require(prof_save.find("200 OK") != std::string::npos, "POST /api/profile saves per-app profile");
+
+    const auto apps_after = http_call("GET /api/apps HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n");
+    require(apps_after.find("\"preset\":\"vulkan\"") != std::string::npos &&
+                apps_after.find("--project-manager") != std::string::npos &&
+                apps_after.find("\"customized\":true") != std::string::npos,
+            "GET /api/apps reflects saved per-app profile");
+
+    const auto diag = http_call("GET /api/diagnostics?app=Godot.app HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n");
+    require(diag.find("200 OK") != std::string::npos &&
+                diag.find("Alchemy Diagnostics Report") != std::string::npos &&
+                diag.find("Matched Recipe: godot") != std::string::npos,
+            "GET /api/diagnostics returns diagnostic bundle");
+
+    const auto prev_no_upd = alchemy::host::process::environment("ALCHEMY_NO_UPDATE_CHECK");
+    static_cast<void>(alchemy::host::process::set_environment("ALCHEMY_NO_UPDATE_CHECK", std::string_view("1")));
+    const auto upd = http_call("GET /api/updates?force=1 HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n");
+    static_cast<void>(alchemy::host::process::set_environment(
+        "ALCHEMY_NO_UPDATE_CHECK", prev_no_upd ? std::optional<std::string_view>(*prev_no_upd) : std::nullopt));
+    require(upd.find("200 OK") != std::string::npos && upd.find("\"update_available\":false") != std::string::npos,
+            "GET /api/updates respects ALCHEMY_NO_UPDATE_CHECK");
+
+    const auto prev_cloak = alchemy::host::process::environment("ALCHEMY_GUI_CLOAK");
+    static_cast<void>(alchemy::host::process::set_environment("ALCHEMY_GUI_CLOAK", std::string_view("1")));
+    const std::string browse_body = "{\"mode\":\"folder\"}";
+    const auto browse_resp = http_call("POST /api/browse HTTP/1.1\r\nHost: 127.0.0.1\r\nX-Alchemy-Token: " +
+                                       server.token() + "\r\nContent-Length: " + std::to_string(browse_body.size()) +
+                                       "\r\nConnection: close\r\n\r\n" + browse_body);
+    static_cast<void>(alchemy::host::process::set_environment(
+        "ALCHEMY_GUI_CLOAK", prev_cloak ? std::optional<std::string_view>(*prev_cloak) : std::nullopt));
+    require(browse_resp.find("501 Not Implemented") != std::string::npos,
+            "POST /api/browse returns 501 when cloaked");
+
     server.stop();
+}
+
+void app_profiles_and_recipes() {
+    Scratch temp;
+    const auto root = alchemy::create_alchemy_root(temp.base / "root");
+
+    const auto r_godot = alchemy::match_app_recipe("org.godotengine.godot", "Godot.app", "Godot");
+    require(r_godot && r_godot->id == "godot" && r_godot->tier == "verified", "matches Godot recipe");
+    const auto r_tux = alchemy::match_app_recipe("org.supertuxproject.supertux2", "SuperTux.app", "SuperTux");
+    require(r_tux && r_tux->id == "supertux" && r_tux->recommended_preset == "opengl", "matches SuperTux recipe");
+    const auto r_vsc = alchemy::match_app_recipe("com.microsoft.VSCode", "Visual Studio Code.app", "Code");
+    require(r_vsc && r_vsc->id == "vscode" && !r_vsc->default_args.empty(), "matches VS Code recipe with sandbox flags");
+    const auto r_none = alchemy::match_app_recipe("com.example.unknown", "Unknown.app", "Unknown");
+    require(!r_none, "unknown bundle returns no recipe");
+
+    const auto split = alchemy::split_launch_args("--foo \"hello world\" 'single arg' --flag=1");
+    require(split.size() == 4 && split[1] == "hello world" && split[2] == "single arg", "split_launch_args handles quotes");
+
+    alchemy::InstalledApp tux;
+    tux.bundle_name = "SuperTux.app";
+    tux.display_name = "SuperTux";
+    tux.identifier = "org.supertuxproject.supertux2";
+    const auto default_eff = alchemy::resolve_effective_launch(root, tux);
+    require(default_eff.preset == "opengl" && !default_eff.env.empty(), "recipe default preset applies when uncustomized");
+
+    alchemy::AppProfile prof;
+    prof.preset = "vulkan";
+    prof.args = "--window \"my level\"";
+    prof.env = {{"CUSTOM_KEY", "42"}};
+    prof.use_recipe = false;
+    alchemy::write_app_profile(root, tux.bundle_name, prof);
+    const auto loaded = alchemy::read_app_profile(root, tux.bundle_name);
+    require(loaded.customized && loaded.preset == "vulkan" && loaded.args == prof.args &&
+                !loaded.use_recipe && loaded.env.size() == 1 && loaded.env[0].first == "CUSTOM_KEY",
+            "app profile persists cleanly across read/write");
+
+    const auto custom_eff = alchemy::resolve_effective_launch(root, tux);
+    require(custom_eff.preset == "vulkan" && custom_eff.arguments.size() == 2 &&
+                custom_eff.arguments[1] == "my level" && custom_eff.env.size() == 1,
+            "customized profile overrides recipe defaults");
+
+    const auto merged = alchemy::merge_environment_overrides({"A=1", "CUSTOM_KEY=0"}, custom_eff.env);
+    require(merged.size() == 2 && merged[1] == "CUSTOM_KEY=42", "merge_environment_overrides updates existing key in place");
+
+    require(alchemy::reset_app_profile(root, tux.bundle_name), "reset_app_profile removes saved file");
+    require(!alchemy::read_app_profile(root, tux.bundle_name).customized, "profile returns to default after reset");
 }
 
 } // namespace
@@ -935,6 +1037,7 @@ int main() {
         native_zip_and_pkg_install();
         case_insensitive_root_lookups();
         shebang_launcher_resolution();
+        app_profiles_and_recipes();
         ui_server_roundtrip();
         unconfigured_paths_unchanged();
         std::cout << "Alchemy install tests passed\n";

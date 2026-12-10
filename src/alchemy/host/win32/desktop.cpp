@@ -9,6 +9,8 @@
 #include <filesystem>
 #include <string>
 #include <string_view>
+#include <thread>
+#include <vector>
 
 namespace alchemy::host::desktop {
 namespace {
@@ -148,6 +150,99 @@ Status remove_shortcut(std::string_view path) {
     const DWORD err = GetLastError();
     if (err == ERROR_FILE_NOT_FOUND || err == ERROR_PATH_NOT_FOUND) return {};
     return win32::error(err);
+}
+
+namespace {
+
+Result<std::optional<std::string>> browse_path_sta(const BrowseRequest& request) {
+    const HRESULT init = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
+    const bool initialized = SUCCEEDED(init);
+    if (FAILED(init) && init != RPC_E_CHANGED_MODE) return Error::io;
+    struct ComGuard {
+        bool active{};
+        ~ComGuard() { if (active) CoUninitialize(); }
+    } com_guard{initialized};
+
+    IFileOpenDialog* dialog = nullptr;
+    HRESULT hr = CoCreateInstance(CLSID_FileOpenDialog, nullptr, CLSCTX_INPROC_SERVER, IID_IFileOpenDialog,
+                                  reinterpret_cast<void**>(&dialog));
+    if (FAILED(hr) || !dialog) return Error::io;
+    struct DialogGuard {
+        IFileOpenDialog* ptr{};
+        ~DialogGuard() { if (ptr) ptr->Release(); }
+    } dialog_guard{dialog};
+
+    DWORD options = 0;
+    if (SUCCEEDED(dialog->GetOptions(&options))) {
+        options |= FOS_FORCEFILESYSTEM | FOS_NOCHANGEDIR | FOS_PATHMUSTEXIST;
+        if (request.kind == BrowseKind::folder) options |= FOS_PICKFOLDERS;
+        else options |= FOS_FILEMUSTEXIST;
+        static_cast<void>(dialog->SetOptions(options));
+    }
+
+    if (!request.title.empty()) {
+        const std::wstring title = widen(request.title);
+        static_cast<void>(dialog->SetTitle(title.c_str()));
+    }
+
+    if (!request.initial_directory.empty()) {
+        const std::wstring init_dir = widen(request.initial_directory);
+        IShellItem* folder = nullptr;
+        if (SUCCEEDED(SHCreateItemFromParsingName(init_dir.c_str(), nullptr, IID_IShellItem,
+                                                  reinterpret_cast<void**>(&folder))) && folder) {
+            static_cast<void>(dialog->SetFolder(folder));
+            folder->Release();
+        }
+    }
+
+    std::vector<std::wstring> filter_strings;
+    std::vector<COMDLG_FILTERSPEC> specs;
+    if (request.kind == BrowseKind::file && !request.filters.empty()) {
+        filter_strings.reserve(request.filters.size() * 2);
+        specs.reserve(request.filters.size());
+        for (const auto& f : request.filters) {
+            filter_strings.push_back(widen(f.label));
+            filter_strings.push_back(widen(f.pattern));
+        }
+        for (std::size_t i = 0; i < request.filters.size(); ++i) {
+            specs.push_back({filter_strings[i * 2].c_str(), filter_strings[i * 2 + 1].c_str()});
+        }
+        static_cast<void>(dialog->SetFileTypes(static_cast<UINT>(specs.size()), specs.data()));
+        static_cast<void>(dialog->SetFileTypeIndex(1));
+    }
+
+    hr = dialog->Show(nullptr);
+    if (hr == HRESULT_FROM_WIN32(ERROR_CANCELLED)) return std::optional<std::string>{std::nullopt};
+    if (FAILED(hr)) return Error::io;
+
+    IShellItem* item = nullptr;
+    hr = dialog->GetResult(&item);
+    if (FAILED(hr) || !item) return Error::io;
+    struct ItemGuard {
+        IShellItem* ptr{};
+        ~ItemGuard() { if (ptr) ptr->Release(); }
+    } item_guard{item};
+
+    PWSTR file_path = nullptr;
+    hr = item->GetDisplayName(SIGDN_FILESYSPATH, &file_path);
+    if (FAILED(hr) || !file_path) return Error::io;
+    const std::string utf8 = narrow(file_path);
+    CoTaskMemFree(file_path);
+    return std::optional<std::string>{utf8};
+}
+
+} // namespace
+
+Result<std::optional<std::string>> browse_path(const BrowseRequest& request) {
+    wchar_t cloak[16]{};
+    if (GetEnvironmentVariableW(L"ALCHEMY_GUI_CLOAK", cloak, 16) == 1 && cloak[0] == L'1') {
+        return Error::unsupported;
+    }
+    // Run on a dedicated STA thread so callers on MTA worker threads always succeed.
+    Result<std::optional<std::string>> result(Error::io);
+    std::thread sta_thread([&] { result = browse_path_sta(request); });
+    sta_thread.join();
+    return result;
 }
 
 } // namespace alchemy::host::desktop
