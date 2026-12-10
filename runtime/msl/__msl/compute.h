@@ -146,11 +146,36 @@ template<typename T> inline T simd_broadcast_first(T x) {
 inline bool simd_all(bool x) { return __msl_group1<bool>(__SPV_GNU_All, 0u, x); }
 inline bool simd_any(bool x) { return __msl_group1<bool>(__SPV_GNU_Any, 0u, x); }
 inline bool simd_is_first() { return __msl_group0<bool>(__SPV_GNU_Elect); }
+inline bool simd_is_helper_thread() { return __msl_builtin_input<bool>(29u); }
 inline simd_vote simd_ballot(bool x) { return simd_vote(__msl_group1<ulong>(__SPV_GNU_Ballot, 0u, x)); }
 inline simd_vote simd_active_threads_mask() { return simd_ballot(true); }
 template<typename T> inline T quad_shuffle_xor(T x, ushort mask) {
     return T(__msl_group2<decltype(__raw(x))>(__SPV_GNU_QuadSwap, __raw(x), uint(mask))); }
 template<typename T> inline T quad_shuffle(T x, ushort lane) { return quad_broadcast(x, lane); }
+
+// ---- indirect draw / dispatch argument structs -----------------------------------------
+struct MTLDrawPrimitivesIndirectArguments {
+    uint vertexCount;
+    uint instanceCount;
+    uint vertexStart;
+    uint baseInstance;
+};
+struct MTLDrawIndexedPrimitivesIndirectArguments {
+    uint indexCount;
+    uint instanceCount;
+    uint indexStart;
+    int baseVertex;
+    uint baseInstance;
+};
+struct MTLDispatchThreadgroupsIndirectArguments {
+    uint threadgroupsPerGrid[3];
+};
+struct MTLDrawPatchIndirectArguments {
+    uint patchCount;
+    uint instanceCount;
+    uint patchStart;
+    uint baseInstance;
+};
 
 // ---- fragment functions ----------------------------------------------------------------
 template<typename T, enable_if_t<!__is_packed<T>::value, int> = 0> inline T dfdx(T x) { return T(__msl_deriv(__SPV_DPdx, __raw(x))); }
@@ -161,3 +186,8 @@ inline void discard_fragment() { __msl_discard(); }
 inline uint get_num_samples() { return __msl_raster_sample_count(); }
 
 } // namespace metal
+
+using metal::MTLDrawPrimitivesIndirectArguments;
+using metal::MTLDrawIndexedPrimitivesIndirectArguments;
+using metal::MTLDispatchThreadgroupsIndirectArguments;
+using metal::MTLDrawPatchIndirectArguments;

@@ -1230,6 +1230,7 @@ private:
         case Builtin::point_size: return PointSize;
         case Builtin::clip_distance: m_.capability(spv::capability::ClipDistance); return ClipDistance;
         case Builtin::front_facing: return FrontFacing;
+        case Builtin::helper_invocation: return HelperInvocation;
         case Builtin::point_coord: return PointCoord;
         case Builtin::barycentric_coord: case Builtin::barycentric_coord_no_perspective:
             m_.capability(spv::capability::FragmentBarycentricKHR);
@@ -1327,6 +1328,9 @@ private:
             const auto info = value_op(sop::Load, t_vec(t_u32(), 2), {var});
             return convert_builtin(value_op(sop::CompositeExtract, t_u32(), {info, b == Builtin::patch_id ? 0U : 1U}), t_u32(), t);
         }
+        if (b == Builtin::helper_invocation && entry_.stage != Stage::fragment) {
+            return convert_builtin(m_.constant_bool(false), t_bool(), t);
+        }
         const auto spirv = builtin_spirv(b);
         std::uint32_t type;
         bool array = false;
@@ -1334,7 +1338,7 @@ private:
         case Builtin::position: type = t_vec(t_f32(), 4); break;
         case Builtin::point_coord: type = t_vec(t_f32(), 2); break;
         case Builtin::barycentric_coord: case Builtin::barycentric_coord_no_perspective: type = t_vec(t_f32(), 3); break;
-        case Builtin::front_facing: type = t_bool(); break;
+        case Builtin::front_facing: case Builtin::helper_invocation: type = t_bool(); break;
         case Builtin::thread_position_in_grid: case Builtin::thread_position_in_threadgroup:
         case Builtin::threadgroup_position_in_grid: case Builtin::threadgroups_per_grid: type = t_vec(t_u32(), 3); break;
         case Builtin::sample_mask: type = t_u32(); array = true; break;

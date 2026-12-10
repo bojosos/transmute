@@ -536,7 +536,11 @@ void DarwinServices::Impl::install_all() {
         const auto value = filesystem_path(m, s.x[0]);
         std::error_code error;
         const auto result = std::filesystem::create_directory(value, error);
-        if (error) throw ServiceError{host_error(error)};
+        if (error) {
+            std::error_code exists_error;
+            if (std::filesystem::exists(value, exists_error) && !exists_error) throw ServiceError{eexist};
+            throw ServiceError{host_error(error)};
+        }
         if (!result) throw ServiceError{eexist};
         invalidate_case_cache(value.parent_path());
         return std::uint64_t{0};

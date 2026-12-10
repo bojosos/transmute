@@ -283,6 +283,30 @@ inline half4 unpack_unorm4x8_to_half(uint x) { return half4(unpack_unorm4x8_to_f
 inline half4 unpack_snorm4x8_to_half(uint x) { return half4(unpack_snorm4x8_to_float(x)); }
 inline half2 unpack_unorm2x16_to_half(uint x) { return half2(unpack_unorm2x16_to_float(x)); }
 inline half2 unpack_snorm2x16_to_half(uint x) { return half2(unpack_snorm2x16_to_float(x)); }
+inline float3 unpack_unorm565_to_float(ushort x) {
+    return float3(float(x & 0x1fu) / 31.0f, float((x >> 5) & 0x3fu) / 63.0f, float((x >> 11) & 0x1fu) / 31.0f);
+}
+inline half3 unpack_unorm565_to_half(ushort x) { return half3(unpack_unorm565_to_float(x)); }
+inline ushort pack_float_to_unorm565(float3 x) {
+    const uint r = uint(round(saturate(x.x) * 31.0f)) & 0x1fu;
+    const uint g = uint(round(saturate(x.y) * 63.0f)) & 0x3fu;
+    const uint b = uint(round(saturate(x.z) * 31.0f)) & 0x1fu;
+    return ushort(r | (g << 5) | (b << 11));
+}
+inline ushort pack_half_to_unorm565(half3 x) { return pack_float_to_unorm565(float3(x)); }
+inline float4 unpack_unorm10a2_to_float(uint x) {
+    return float4(float(x & 0x3ffu) / 1023.0f, float((x >> 10) & 0x3ffu) / 1023.0f,
+                  float((x >> 20) & 0x3ffu) / 1023.0f, float((x >> 30) & 0x3u) / 3.0f);
+}
+inline half4 unpack_unorm10a2_to_half(uint x) { return half4(unpack_unorm10a2_to_float(x)); }
+inline uint pack_float_to_unorm10a2(float4 x) {
+    const uint r = uint(round(saturate(x.x) * 1023.0f)) & 0x3ffu;
+    const uint g = uint(round(saturate(x.y) * 1023.0f)) & 0x3ffu;
+    const uint b = uint(round(saturate(x.z) * 1023.0f)) & 0x3ffu;
+    const uint a = uint(round(saturate(x.w) * 3.0f)) & 0x3u;
+    return r | (g << 10) | (b << 20) | (a << 30);
+}
+inline uint pack_half_to_unorm10a2(half4 x) { return pack_float_to_unorm10a2(float4(x)); }
 
 // ---- matrix functions ------------------------------------------------------------------
 template<typename T, int C, int R> inline matrix<T, R, C> transpose(matrix<T, C, R> m) {

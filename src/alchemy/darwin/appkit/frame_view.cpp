@@ -219,6 +219,18 @@ void AppKit::install_frame_views() {
     // NSWindowButton: close 0, miniaturize 1, zoom 2; the toolbar and
     // document buttons do not exist (nil, as for a window without them).
     method(w, "standardWindowButton:", [this](CpuState& s, GuestMemory&) { s.x[0] = standard_window_button(s.x[0], s.x[2]); }, "@@:Q");
+    class_method(w, "standardWindowButton:forStyleMask:", [this, widget](CpuState& s, GuestMemory&) {
+        const auto which = s.x[2];
+        const auto style_mask = s.x[3];
+        if (which >= 3 || !(style_mask & style::titled)) { s.x[0] = 0; return; }
+        CallRegs bounds;
+        put_rect(bounds, 0, {{0, 0}, {button_width, button_height}});
+        const auto btn = send(send(widget, "alloc").x0, "initWithFrame:", bounds).x0;
+        static_cast<void>(send_id(btn, "setBordered:", {0}));
+        static_cast<void>(send_id(btn, "setAction:", {sel(button_actions[which])}));
+        static_cast<void>(send_id(btn, "setEnabled:", {(style_mask & button_styles[which]) ? 1ULL : 0ULL}));
+        s.x[0] = autorelease(btn);
+    }, "@@:QQ");
     method(w, "contentLayoutRect", [this](CpuState& s, GuestMemory&) {
         const auto size = content_rect(s.x[0]).size;
         const bool full_size = (window_state(s.x[0])->style & style::full_size_content_view) != 0;

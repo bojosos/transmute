@@ -162,7 +162,13 @@ void install_font_exports(Quartz& q) {
              "NSFontFaceAttribute|NSFontFaceAttribute", "NSFontTraitsAttribute|NSCTFontTraitsAttribute",
              "NSFontSymbolicTrait|NSCTFontSymbolicTrait", "NSFontWeightTrait|NSCTFontWeightTrait",
              "NSFontWidthTrait|NSCTFontProportionTrait", "NSFontSlantTrait|NSCTFontSlantTrait",
-             "NSFontVisibleNameAttribute|NSFontVisibleNameAttribute", "NSFontMatrixAttribute|NSFontMatrixAttribute"}) {
+             "NSFontVisibleNameAttribute|NSFontVisibleNameAttribute", "NSFontMatrixAttribute|NSFontMatrixAttribute",
+             "NSFontTextStyleLargeTitle|UICTFontTextStyleTitle0", "NSFontTextStyleTitle1|UICTFontTextStyleTitle1",
+             "NSFontTextStyleTitle2|UICTFontTextStyleTitle2", "NSFontTextStyleTitle3|UICTFontTextStyleTitle3",
+             "NSFontTextStyleHeadline|UICTFontTextStyleHeadline", "NSFontTextStyleSubheadline|UICTFontTextStyleSubhead",
+             "NSFontTextStyleBody|UICTFontTextStyleBody", "NSFontTextStyleCallout|UICTFontTextStyleCallout",
+             "NSFontTextStyleFootnote|UICTFontTextStyleFootnote", "NSFontTextStyleCaption1|UICTFontTextStyleCaption1",
+             "NSFontTextStyleCaption2|UICTFontTextStyleCaption2"}) {
         const std::string_view text = entry;
         const auto bar = text.find('|');
         q.string_constant(appkit_library, "_" + std::string(text.substr(0, bar)), text.substr(bar + 1));

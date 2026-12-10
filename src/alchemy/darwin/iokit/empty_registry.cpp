@@ -42,7 +42,13 @@ public:
         });
         // IOServiceGetMatchingService and IORegistryEntryCreateCFProperty are
         // IOKit's headless shell (darwin/shells.hpp).
-        function(iokit, "_IODisplayCreateInfoDictionary", [](CpuState& s, GuestMemory&) { s.x[0] = 0; });
+        // Real macOS IODisplayCreateInfoDictionary returns a valid (+1) CFDictionary
+        // even when service is 0; callers like SDL2 pass it directly to CFRelease.
+        function(iokit, "_IODisplayCreateInfoDictionary", [this](CpuState& s, GuestMemory&) {
+            const std::array<std::uint64_t, 4> create{
+                0, 0, callbacks("_kCFTypeDictionaryKeyCallBacks"), callbacks("_kCFTypeDictionaryValueCallBacks")};
+            s.x[0] = cf.invoke("CFDictionaryCreateMutable", create);
+        });
     }
 };
 

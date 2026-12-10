@@ -249,7 +249,7 @@ void AppKit::window_did_resize(Address target, const std::shared_ptr<WindowState
 // either way the views and delegate see it once.
 static void apply_content(AppKit& kit, Address target, Rect content) {
     const auto state = kit.window_state(target);
-    if (!state->id) { state->last_content = content; return; }
+    if (!state->id || (state->style & style::full_screen) != 0) { state->last_content = content; return; }
     auto& server = require_window_server("NSWindow frame change");
     server.set_content_rect(state->id, kit.to_server_content(target, content));
     kit.window_did_resize(target, state, kit.from_server_content(target, server.content_rect(state->id)));
@@ -1365,6 +1365,14 @@ void AppKit::install_window() {
     class_method(w, "setAllowsAutomaticWindowTabbing:", [this](CpuState& s, GuestMemory&) { allows_tabbing = bool_arg(s, 2); }, "v@:B");
     method(w, "isOpaque", [this](CpuState& s, GuestMemory&) { return_bool(s, window_state(s.x[0])->opaque); }, "B@:");
     method(w, "setOpaque:", [this](CpuState& s, GuestMemory&) { window_state(s.x[0])->opaque = bool_arg(s, 2); }, "v@:B");
+    method(w, "isOneShot", [this](CpuState& s, GuestMemory&) { return_bool(s, window_state(s.x[0])->one_shot); }, "B@:");
+    method(w, "setOneShot:", [this](CpuState& s, GuestMemory&) { window_state(s.x[0])->one_shot = bool_arg(s, 2); }, "v@:B");
+    method(w, "mouseConfinementRect", [this](CpuState& s, GuestMemory&) {
+        return_rect(s, window_state(s.x[0])->mouse_confinement);
+    }, "{CGRect={CGPoint=dd}{CGSize=dd}}@:");
+    method(w, "setMouseConfinementRect:", [this](CpuState& s, GuestMemory&) {
+        window_state(s.x[0])->mouse_confinement = rect_arg(s);
+    }, "v@:{CGRect={CGPoint=dd}{CGSize=dd}}");
     method(w, "hasShadow", [this](CpuState& s, GuestMemory&) { return_bool(s, window_state(s.x[0])->has_shadow); }, "B@:");
     method(w, "setHasShadow:", [this](CpuState& s, GuestMemory&) { window_state(s.x[0])->has_shadow = bool_arg(s, 2); }, "v@:B");
     method(w, "backgroundColor", [this](CpuState& s, GuestMemory&) {

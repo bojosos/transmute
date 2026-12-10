@@ -17,6 +17,10 @@ std::map<WindowId, Pixels>& store() {
     static std::map<WindowId, Pixels> value;
     return value;
 }
+WindowId& latest_window() {
+    static WindowId value{};
+    return value;
+}
 
 } // namespace
 
@@ -35,6 +39,7 @@ void record(const WindowServer& server, WindowId window, const WindowServer::Bit
         if (x1 <= x0 || y1 <= y0) return;
     }
     std::lock_guard lock(mutex());
+    latest_window() = window;
     auto& kept = store()[window];
     if (kept.width != pixels.width || kept.height != pixels.height) {
         kept.width = pixels.width;
@@ -54,9 +59,19 @@ std::optional<Pixels> snapshot(WindowId window) {
     return found->second;
 }
 
+std::optional<Pixels> latest_snapshot() {
+    std::lock_guard lock(mutex());
+    if (const auto id = latest_window()) {
+        if (const auto found = store().find(id); found != store().end()) return found->second;
+    }
+    if (store().empty()) return std::nullopt;
+    return store().begin()->second;
+}
+
 void forget(WindowId window) {
     std::lock_guard lock(mutex());
     store().erase(window);
+    if (latest_window() == window) latest_window() = 0;
 }
 
 } // namespace alchemy::gui::presented

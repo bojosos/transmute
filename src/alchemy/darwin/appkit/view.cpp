@@ -682,6 +682,21 @@ void AppKit::install_view() {
     // not produce; the value is kept for the getter.
     method(v, "allowedTouchTypes", [this](CpuState& s, GuestMemory&) { s.x[0] = view_state(s.x[0])->allowed_touch_types; }, "Q@:");
     method(v, "setAllowedTouchTypes:", [this](CpuState& s, GuestMemory&) { view_state(s.x[0])->allowed_touch_types = s.x[2]; }, "v@:Q");
+    // Deprecated macOS 10.6-10.12 synonym for NSTouchTypeMaskIndirect (1 << 1), still used by SDL2/SDL3.
+    method(v, "acceptsTouchEvents", [this](CpuState& s, GuestMemory&) {
+        return_bool(s, (view_state(s.x[0])->allowed_touch_types & 2ULL) != 0);
+    }, "B@:");
+    method(v, "setAcceptsTouchEvents:", [this](CpuState& s, GuestMemory&) {
+        auto& mask = view_state(s.x[0])->allowed_touch_types;
+        if (bool_arg(s, 2)) mask |= 2ULL;
+        else mask &= ~2ULL;
+    }, "v@:B");
+    method(v, "wantsRestingTouches", [this](CpuState& s, GuestMemory&) {
+        return_bool(s, view_state(s.x[0])->wants_resting_touches);
+    }, "B@:");
+    method(v, "setWantsRestingTouches:", [this](CpuState& s, GuestMemory&) {
+        view_state(s.x[0])->wants_resting_touches = bool_arg(s, 2);
+    }, "v@:B");
     method(v, "userInterfaceLayoutDirection", [this](CpuState& s, GuestMemory&) {
         s.x[0] = static_cast<Address>(view_state(s.x[0])->layout_direction);
     }, "q@:");
@@ -1002,7 +1017,14 @@ void AppKit::install_view() {
     method(v, "setLayerContentsRedrawPolicy:", [this](CpuState& s, GuestMemory&) {
         view_state(s.x[0])->redraw_policy = static_cast<std::int64_t>(s.x[2]);
     }, "v@:q");
+    method(v, "layerContentsPlacement", [this](CpuState& s, GuestMemory&) {
+        s.x[0] = static_cast<Address>(view_state(s.x[0])->layer_contents_placement);
+    }, "q@:");
+    method(v, "setLayerContentsPlacement:", [this](CpuState& s, GuestMemory&) {
+        view_state(s.x[0])->layer_contents_placement = static_cast<std::int64_t>(s.x[2]);
+    }, "v@:q");
     method(v, "wantsUpdateLayer", [](CpuState& s, GuestMemory&) { s.x[0] = 0; }, "B@:");
+    method(v, "updateLayer", [](CpuState&, GuestMemory&) {}, "v@:");
     method(v, "makeBackingLayer", [this](CpuState& s, GuestMemory&) {
         const auto layer_class = objc.find_class("CALayer");
         if (!layer_class) fail("QuartzCore CALayer is missing");

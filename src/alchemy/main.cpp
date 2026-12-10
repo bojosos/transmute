@@ -4,6 +4,7 @@
 #include "alchemy/darwin/launchd/client.hpp"
 #include "alchemy/engine_adapter.hpp"
 #include "alchemy/host/process.hpp"
+#include "alchemy/host/system.hpp"
 #include "alchemy/process.hpp"
 #include "alchemy/process_context.hpp"
 #include "alchemy/macho.hpp"
@@ -470,6 +471,13 @@ int launch(const std::vector<std::string>& arguments, const std::vector<std::str
             }
         }
         auto launch_env = child ? child->envp : (root ? alchemy::apply_root_env(*root, environment) : environment);
+        // Darwin processes always see POSIX HOME in environ; Windows normally sets
+        // USERPROFILE instead, so synthesize a guest-path HOME for top-level launches.
+        if (!child && !environment_value(launch_env, "HOME")) {
+            if (const auto home = alchemy::host::system::known_directory(alchemy::host::system::Directory::home)) {
+                launch_env.push_back("HOME=" + alchemy::guest_path_string(alchemy::utf8_path(*home)));
+            }
+        }
         options.runtime_directories = alchemy::discover_runtime_directories(
             options.runtime_directories, root, launch_env, allow_auto_runtime);
         if (inspect) {

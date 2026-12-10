@@ -456,5 +456,27 @@ alias glIsVertexArrayAPPLE glIsVertexArray
 alias glFlushRenderAPPLE glFlush
 alias glFinishRenderAPPLE glFinish
 
+# ARB_draw_buffers, ARB_occlusion_query, ARB_draw_instanced, ARB_instanced_arrays,
+# ARB_draw_buffers_blend, ARB_color_buffer_float, ARB_multisample, ARB_sample_shading
+alias glDrawBuffersARB glDrawBuffers
+alias glGenQueriesARB glGenQueries
+alias glDeleteQueriesARB glDeleteQueries
+alias glIsQueryARB glIsQuery
+alias glBeginQueryARB glBeginQuery
+alias glEndQueryARB glEndQuery
+alias glGetQueryivARB glGetQueryiv
+alias glGetQueryObjectivARB glGetQueryObjectiv
+alias glGetQueryObjectuivARB glGetQueryObjectuiv
+alias glDrawArraysInstancedARB glDrawArraysInstanced
+alias glDrawElementsInstancedARB glDrawElementsInstanced
+alias glVertexAttribDivisorARB glVertexAttribDivisor
+alias glBlendEquationiARB glBlendEquationi
+alias glBlendEquationSeparateiARB glBlendEquationSeparatei
+alias glBlendFunciARB glBlendFunci
+alias glBlendFuncSeparateiARB glBlendFuncSeparatei
+alias glClampColorARB glClampColor
+alias glSampleCoverageARB glSampleCoverage
+alias glMinSampleShadingARB glMinSampleShading
+
 # APPLE_texture_range (a storage hint: the provider answers it without the driver)
 void glTextureRangeAPPLE(GLenum target, GLsizei length, const void *pointer)

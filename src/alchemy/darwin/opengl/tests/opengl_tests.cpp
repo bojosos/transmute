@@ -156,7 +156,12 @@ void core_profile(Fixture& f) {
 
 void legacy_profile(Fixture& f) {
     const auto ctx = make_current(f, {pfa_opengl_profile, profile_legacy, pfa_depth_size, 24, 0});
-    require(f.call(gl, "_glGetString", {gl_extensions}) != 0, "a legacy profile has an extension string");
+    const auto ext_ptr = f.call(gl, "_glGetString", {gl_extensions});
+    require(ext_ptr != 0, "a legacy profile has an extension string");
+    const auto ext_str = f.read_text(ext_ptr);
+    require(ext_str.find("GL_ARB_texture_storage") == std::string::npos &&
+                ext_str.find("GL_ARB_clip_control") == std::string::npos,
+            "legacy GL_EXTENSIONS hides post-4.1 extensions");
     // Immediate mode with float arguments, through the EXT framebuffer names.
     const auto names = f.block(8);
     f.call(gl, "_glGenFramebuffersEXT", {1, names});
@@ -204,6 +209,21 @@ void appkit_contexts(Fixture& f) {
     const auto binding = f.block(4);
     f.call(gl, "_glGetIntegerv", {0x8CA6 /* GL_FRAMEBUFFER_BINDING */, binding});
     require(f.engine.read32(binding) == 0, "the drawable is framebuffer 0");
+    f.call(gl, "_glGetIntegerv", {0x0C32 /* GL_DOUBLEBUFFER */, binding});
+    require(f.engine.read32(binding) == 1, "the drawable reports GL_DOUBLEBUFFER == 1");
+    const auto gl_major = f.block(4), gl_minor = f.block(4), gl_num_ext = f.block(4);
+    f.call(gl, "_glGetIntegerv", {0x821B /* GL_MAJOR_VERSION */, gl_major});
+    f.call(gl, "_glGetIntegerv", {0x821C /* GL_MINOR_VERSION */, gl_minor});
+    require(f.engine.read32(gl_major) < 4 || (f.engine.read32(gl_major) == 4 && f.engine.read32(gl_minor) <= 1),
+            "reported OpenGL version is capped to 4.1");
+    f.call(gl, "_glGetIntegerv", {0x821D /* GL_NUM_EXTENSIONS */, gl_num_ext});
+    const auto ext_count = f.engine.read32(gl_num_ext);
+    for (std::uint32_t i = 0; i < ext_count; ++i) {
+        const auto ext_ptr = f.call(gl, "_glGetStringi", {gl_extensions, i});
+        const auto ext = ext_ptr ? f.read_text(ext_ptr) : std::string{};
+        require(ext != "GL_ARB_texture_storage" && ext != "GL_ARB_clip_control" && ext != "GL_ARB_buffer_storage",
+                "post-4.1 extensions with unexported procs are filtered out: " + ext);
+    }
     call_floats(f, "_glClearColor", {1.0f, 0.0f, 0.0f, 1.0f});
     f.call(gl, "_glClear", {gl_color_buffer_bit});
     f.send(context, "flushBuffer");
@@ -291,8 +311,11 @@ void opengl_layer(Fixture& f) {
 
 const Case opengl_case("opengl", [](Fixture& f) {
     require(alchemy::ProcessContext::is_provider_library(agl), "AGL identity");
+    require(alchemy::ProcessContext::provider_override("/System/Library/Frameworks/OpenGL.framework/Libraries/libGL.dylib") == gl,
+            "libGL.dylib aliases OpenGL.framework");
     for (const auto* name : {"_CGLChoosePixelFormat", "_CGLTexImageIOSurface2D", "_glGenFramebuffersEXT", "_glBindVertexArrayAPPLE",
-                             "_glUniformMatrix4x3dv", "_glTexImage3D", "_glMultiTexCoord4fvARB", "_glFlushRenderAPPLE", "_glVertexAttribL4dv"})
+                             "_glUniformMatrix4x3dv", "_glTexImage3D", "_glMultiTexCoord4fvARB", "_glFlushRenderAPPLE", "_glVertexAttribL4dv",
+                             "_glDrawBuffersARB", "_glBeginQueryARB", "_glDrawArraysInstancedARB", "_glVertexAttribDivisorARB"})
         static_cast<void>(f.symbol(gl, name));
     // No current context: calls answer nothing, glGetError GL_INVALID_OPERATION.
     require(f.call(gl, "_glGetString", {gl_version}) == 0, "glGetString without a context");

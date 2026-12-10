@@ -24,6 +24,10 @@ const Case iokit_registry_case("iokit_registry", [](Fixture& f) {
         require(mac != 0, "IOMACAddress not found through the parents");
         static_cast<void>(f.call(iokit, "_IOObjectRelease", {entry}));
     }
+    // IODisplayCreateInfoDictionary returns a +1 CFDictionaryRef (SDL2 passes it straight to CFRelease).
+    const auto info = f.call(iokit, "_IODisplayCreateInfoDictionary", {0, 0});
+    require(info != 0, "IODisplayCreateInfoDictionary returns a valid CFDictionaryRef");
+    static_cast<void>(f.call("/System/Library/Frameworks/CoreFoundation.framework/Versions/A/CoreFoundation", "_CFRelease", {info}));
 });
 
 } // namespace

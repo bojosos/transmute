@@ -423,7 +423,14 @@ Status remove_open(Handle file) {
 Status create_directory(std::string_view path, bool owner_only) {
     OwnerOnly owner;
     if (owner_only && !owner.make()) return win32::last_error();
-    if (!CreateDirectoryW(win32::widen(path).c_str(), owner_only ? &owner.attributes : nullptr)) return win32::last_error();
+    const auto wide = win32::widen(path);
+    if (!CreateDirectoryW(wide.c_str(), owner_only ? &owner.attributes : nullptr)) {
+        const DWORD code = GetLastError();
+        if (code == ERROR_ACCESS_DENIED && GetFileAttributesW(wide.c_str()) != INVALID_FILE_ATTRIBUTES) {
+            return win32::error(ERROR_ALREADY_EXISTS);
+        }
+        return win32::error(code);
+    }
     return {};
 }
 

@@ -1352,7 +1352,7 @@ void Win32WindowServer::set_content_rect(WindowId window, Rect content) {
     const auto target = record(window, "set_content_rect");
     trace("set_content_rect %llu {%.1f,%.1f %.1fx%.1f}", static_cast<unsigned long long>(window), content.origin.x,
           content.origin.y, content.size.width, content.size.height);
-    if (target->full_screen) fail("set_content_rect: the window is in full screen");
+    if (target->full_screen) return;
     apply_content_rect(*target, content, 0);
     rethrow_pending();
 }

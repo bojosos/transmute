@@ -510,6 +510,30 @@ struct PatchIn { patch_control_point<CP> cp; };
     require(patch_fn != 0 && f.send(patch_fn, "patchType") == 2 && f.send(patch_fn, "patchControlPointCount") == 4,
             "MTLFunction reports patchType=Quad(2) and patchControlPointCount=4");
     for (const auto o : {patch_fn, patch_lib}) static_cast<void>(f.send(o, "release"));
+
+    // MTLFunction.functionConstantsDictionary returns MTLFunctionConstant entries with Apple MTLDataType values.
+    const auto fc_err = f.block(8);
+    f.engine.write64(fc_err, 0);
+    const auto fc_lib = f.send(d, "newLibraryWithSource:options:error:", {f.cf.string(R"(
+#include <metal_stdlib>
+using namespace metal;
+constant bool kFlag [[function_constant(1)]];
+constant uint kScale [[function_constant(7)]];
+kernel void fc_main(device uint* out [[buffer(0)]]) { out[0] = kFlag ? kScale : 0u; }
+)"), 0, fc_err});
+    require(fc_lib != 0, "function constant kernel compiles");
+    const auto fc_fn = f.send(fc_lib, "newFunctionWithName:", {f.cf.string("fc_main")});
+    const auto fc_dict = f.send(fc_fn, "functionConstantsDictionary");
+    require(fc_dict != 0 && f.send(fc_dict, "count") == 2, "functionConstantsDictionary contains both function constants");
+    const auto c_flag = f.send(fc_dict, "objectForKey:", {f.cf.string("kFlag")});
+    const auto c_scale = f.send(fc_dict, "objectForKey:", {f.cf.string("kScale")});
+    require(c_flag != 0 && f.send(c_flag, "index") == 1 && f.send(c_flag, "type") == 53 /* MTLDataTypeBool */ &&
+                f.send(c_flag, "required") == 1,
+            "kFlag reports index=1, MTLDataTypeBool(53), required=YES");
+    require(c_scale != 0 && f.send(c_scale, "index") == 7 && f.send(c_scale, "type") == 33 /* MTLDataTypeUInt */ &&
+                f.send(c_scale, "required") == 1,
+            "kScale reports index=7, MTLDataTypeUInt(33), required=YES");
+    for (const auto o : {fc_fn, fc_lib}) static_cast<void>(f.send(o, "release"));
 }
 
 } // namespace

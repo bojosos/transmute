@@ -510,6 +510,10 @@ void AppKit::install_application() {
     method(a, "currentEvent", [this](CpuState& s, GuestMemory&) { std::lock_guard lock(mutex); s.x[0] = current_event; });
     method(a, "mainMenu", [this](CpuState& s, GuestMemory&) { s.x[0] = app_state()->main_menu; });
     method(a, "setMainMenu:", [this](CpuState& s, GuestMemory&) { assign(app_state()->main_menu, s.x[2]); }, "v@:@");
+    // Private AppKit hook that SDL2 (SDLApplication) and SDL3 (SDL3Application)
+    // call during video init to register the application menu.
+    method(a, "appleMenu", [this](CpuState& s, GuestMemory&) { s.x[0] = app_state()->apple_menu; });
+    method(a, "setAppleMenu:", [this](CpuState& s, GuestMemory&) { assign(app_state()->apple_menu, s.x[2]); }, "v@:@");
     // NSResponder's menu on the application object is the main menu (Qt's
     // Cocoa plugin installs its menu loader's menu with -[NSApp setMenu:]).
     method(a, "menu", [this](CpuState& s, GuestMemory&) { s.x[0] = app_state()->main_menu; });

@@ -257,6 +257,8 @@ struct WindowState final : ResponderState {
     Address toolbar{}, toolbar_view{}, tab_bar_view{}, tab_group{}, tab{}, tabbing_identifier{};
     double strip{};
     std::uint64_t sharing_type{1};
+    bool one_shot{};
+    Rect mouse_confinement{};
 };
 
 struct CursorRect { Rect rect; Address cursor{}; };   // view (bounds) coordinates; cursor +1
@@ -307,6 +309,8 @@ struct ViewState final : ResponderState {
     Address accessibility_overrides{};        // +1 NSMutableDictionary (-accessibilitySetOverrideValue:forAttribute:)
     std::map<std::int64_t, Address> tracking_rects;   // tag -> NSTrackingArea (held by tracking_areas)
     bool draws_concurrently{};
+    bool wants_resting_touches{};
+    std::int64_t layer_contents_placement{};
     std::int64_t layout_direction{};          // NSUserInterfaceLayoutDirection (0 left to right)
     // State of AppKit subclasses (controls, scroll views, text views...):
     // one object carries one payload, so subclasses extend the view this way.
@@ -325,7 +329,7 @@ struct GuideState final : ObjectPayload {
 };
 
 struct ApplicationState final : ResponderState {
-    Address delegate{}, main_menu{}, windows_menu{}, services_menu{}, help_menu{};   // menus +1
+    Address delegate{}, main_menu{}, apple_menu{}, windows_menu{}, services_menu{}, help_menu{};   // menus +1
     Address icon_image{}, appearance{};       // +1
     std::int64_t activation_policy{}, presentation_options{};
     std::int64_t attention_requests{};

@@ -1035,6 +1035,17 @@ void install_identity(const std::shared_ptr<State>& state) {
         return std::uint64_t{0};
     });
     install(state, "_sys_dcache_flush", [](auto&, auto&) { return std::uint64_t{0}; });
+    // int sys_cache_control(int function, void* start, size_t len) (<libkern/OSCacheControl.h>):
+    // kCacheFunctionPrepareForExecution = 1, kCacheFunctionFlushDcache = 2.
+    install(state, "_sys_cache_control", [state](auto& s, auto&) {
+        const auto fn = static_cast<std::int32_t>(s.x[0]);
+        if (fn == 1) {
+            static_cast<void>(invalidate_engine_code(state->context.calling_engine(), s.x[1], s.x[2]));
+            return std::uint64_t{0};
+        }
+        if (fn == 2) return std::uint64_t{0};
+        return std::uint64_t{45};   // ENOTSUP
+    });
     // __clear_cache(begin, end): compiler-rt's instruction-cache flush over [begin, end).
     install(state, "___clear_cache", [state](auto& s, auto&) {
         if (s.x[1] > s.x[0]) static_cast<void>(invalidate_engine_code(state->context.calling_engine(), s.x[0], s.x[1] - s.x[0]));

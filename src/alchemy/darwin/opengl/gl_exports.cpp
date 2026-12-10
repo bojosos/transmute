@@ -15,7 +15,9 @@
 #include <span>
 #include <stdexcept>
 #include <string>
+#include <unordered_set>
 #include <utility>
+#include <vector>
 
 // The gl* entry points of OpenGL.framework (gl_functions.inc: OpenGL 1.0-4.1, compatibility and
 // core, and the EXT/ARB/APPLE names macOS keeps), each a call into the host driver's function of
@@ -51,8 +53,10 @@ using transmute::GuestMemory;
 using Slot = std::uint64_t;
 
 constexpr std::uint32_t gl_invalid_operation = 0x0502;
+constexpr std::uint32_t gl_version = 0x1F02, gl_extensions = 0x1F03, gl_shading_language_version = 0x8B8C;
+constexpr std::uint32_t gl_major_version = 0x821B, gl_minor_version = 0x821C, gl_num_extensions = 0x821D;
 constexpr std::uint32_t gl_framebuffer_binding = 0x8CA6, gl_read_framebuffer_binding = 0x8CAA, gl_draw_buffer = 0x0C01,
-    gl_read_buffer = 0x0C02, gl_draw_buffer0 = 0x8825, gl_color_attachment0 = 0x8CE0, gl_back = 0x0405;
+    gl_read_buffer = 0x0C02, gl_doublebuffer = 0x0C32, gl_draw_buffer0 = 0x8825, gl_color_attachment0 = 0x8CE0, gl_back = 0x0405;
 constexpr std::size_t maximum_arguments = 16;
 
 struct Entry {
@@ -233,6 +237,177 @@ transmute::GuestCallHandler error_handler(Binding& binding) {
     };
 }
 
+// OpenGL.framework on macOS caps OpenGL at 4.1 (and gl_functions.inc exports the 1.0-4.1
+// surface plus standard <= 4.1 ARB/EXT/APPLE aliases). Clamp host 4.2-4.6 drivers' version
+// strings and hide post-4.1 / unexported-entry-point extensions so guest loaders (GLAD, GLEW,
+// Irrlicht, etc.) stay on their native macOS 4.1 path instead of calling unexported GL 4.2+ procs.
+std::string clamp_version_string(std::string_view raw, int max_major, int max_minor) {
+    std::size_t i = 0;
+    int major = 0;
+    std::size_t major_digits = 0;
+    while (i < raw.size() && raw[i] >= '0' && raw[i] <= '9') {
+        major = major * 10 + (raw[i++] - '0');
+        ++major_digits;
+    }
+    if (!major_digits || i >= raw.size() || raw[i] != '.') return std::string(raw);
+    ++i;
+    int minor = 0;
+    std::size_t minor_digits = 0;
+    while (i < raw.size() && raw[i] >= '0' && raw[i] <= '9') {
+        minor = minor * 10 + (raw[i++] - '0');
+        ++minor_digits;
+    }
+    if (!minor_digits) return std::string(raw);
+    if (major < max_major || (major == max_major && minor <= max_minor)) return std::string(raw);
+    return std::to_string(max_major) + "." + std::to_string(max_minor) + std::string(raw.substr(i));
+}
+
+bool supported_extension(std::string_view ext) {
+    static const std::unordered_set<std::string_view> allowed = {
+        // Pure enum / format / GLSL / state extensions (no extra entry points)
+        "GL_ARB_arrays_of_arrays",
+        "GL_ARB_compressed_texture_pixel_storage",
+        "GL_ARB_conservative_depth",
+        "GL_ARB_depth_buffer_float",
+        "GL_ARB_depth_clamp",
+        "GL_ARB_depth_texture",
+        "GL_ARB_explicit_attrib_location",
+        "GL_ARB_fragment_coord_conventions",
+        "GL_ARB_framebuffer_sRGB",
+        "GL_ARB_gpu_shader5",
+        "GL_ARB_gpu_shader_fp64",
+        "GL_ARB_half_float_pixel",
+        "GL_ARB_half_float_vertex",
+        "GL_ARB_map_buffer_alignment",
+        "GL_ARB_occlusion_query2",
+        "GL_ARB_pixel_buffer_object",
+        "GL_ARB_point_sprite",
+        "GL_ARB_seamless_cube_map",
+        "GL_ARB_shader_bit_encoding",
+        "GL_ARB_shader_texture_lod",
+        "GL_ARB_shading_language_100",
+        "GL_ARB_shading_language_420pack",
+        "GL_ARB_shading_language_packing",
+        "GL_ARB_shadow",
+        "GL_ARB_texture_border_clamp",
+        "GL_ARB_texture_buffer_object_rgb32",
+        "GL_ARB_texture_compression_bptc",
+        "GL_ARB_texture_compression_rgtc",
+        "GL_ARB_texture_cube_map",
+        "GL_ARB_texture_cube_map_array",
+        "GL_ARB_texture_env_add",
+        "GL_ARB_texture_env_combine",
+        "GL_ARB_texture_env_crossbar",
+        "GL_ARB_texture_env_dot3",
+        "GL_ARB_texture_float",
+        "GL_ARB_texture_gather",
+        "GL_ARB_texture_mirrored_repeat",
+        "GL_ARB_texture_non_power_of_two",
+        "GL_ARB_texture_rectangle",
+        "GL_ARB_texture_rg",
+        "GL_ARB_texture_rgb10_a2ui",
+        "GL_ARB_texture_swizzle",
+        "GL_ARB_vertex_array_bgra",
+        "GL_ARB_vertex_type_2_10_10_10_rev",
+        "GL_EXT_abgr",
+        "GL_EXT_bgra",
+        "GL_EXT_blend_minmax",
+        "GL_EXT_framebuffer_sRGB",
+        "GL_EXT_packed_depth_stencil",
+        "GL_EXT_packed_float",
+        "GL_EXT_packed_pixels",
+        "GL_EXT_rescale_normal",
+        "GL_EXT_separate_specular_color",
+        "GL_EXT_shadow_funcs",
+        "GL_EXT_stencil_wrap",
+        "GL_EXT_texture_array",
+        "GL_EXT_texture_compression_dxt1",
+        "GL_EXT_texture_compression_rgtc",
+        "GL_EXT_texture_compression_s3tc",
+        "GL_EXT_texture_cube_map",
+        "GL_EXT_texture_edge_clamp",
+        "GL_EXT_texture_env_add",
+        "GL_EXT_texture_env_combine",
+        "GL_EXT_texture_env_dot3",
+        "GL_EXT_texture_filter_anisotropic",
+        "GL_EXT_texture_lod_bias",
+        "GL_EXT_texture_mirror_clamp",
+        "GL_EXT_texture_rectangle",
+        "GL_EXT_texture_shared_exponent",
+        "GL_EXT_texture_snorm",
+        "GL_EXT_texture_sRGB",
+        "GL_EXT_texture_sRGB_decode",
+        "GL_NV_depth_clamp",
+        "GL_NV_fog_distance",
+        "GL_NV_texgen_reflection",
+        "GL_SGIS_generate_mipmap",
+        "GL_SGIS_texture_edge_clamp",
+        "GL_SGIS_texture_lod",
+        // Extensions whose entry points are exported in gl_functions.inc
+        "GL_APPLE_flush_render",
+        "GL_APPLE_texture_range",
+        "GL_APPLE_vertex_array_object",
+        "GL_ARB_ES2_compatibility",
+        "GL_ARB_blend_func_extended",
+        "GL_ARB_color_buffer_float",
+        "GL_ARB_copy_buffer",
+        "GL_ARB_draw_buffers",
+        "GL_ARB_draw_buffers_blend",
+        "GL_ARB_draw_elements_base_vertex",
+        "GL_ARB_draw_indirect",
+        "GL_ARB_draw_instanced",
+        "GL_ARB_framebuffer_object",
+        "GL_ARB_get_program_binary",
+        "GL_ARB_instanced_arrays",
+        "GL_ARB_map_buffer_range",
+        "GL_ARB_multisample",
+        "GL_ARB_multitexture",
+        "GL_ARB_occlusion_query",
+        "GL_ARB_provoking_vertex",
+        "GL_ARB_sample_shading",
+        "GL_ARB_sampler_objects",
+        "GL_ARB_separate_shader_objects",
+        "GL_ARB_shader_subroutine",
+        "GL_ARB_sync",
+        "GL_ARB_tessellation_shader",
+        "GL_ARB_texture_multisample",
+        "GL_ARB_timer_query",
+        "GL_ARB_transform_feedback2",
+        "GL_ARB_transform_feedback3",
+        "GL_ARB_uniform_buffer_object",
+        "GL_ARB_vertex_array_object",
+        "GL_ARB_vertex_attrib_64bit",
+        "GL_ARB_vertex_buffer_object",
+        "GL_ARB_viewport_array",
+        "GL_EXT_blend_color",
+        "GL_EXT_blend_equation_separate",
+        "GL_EXT_blend_func_separate",
+        "GL_EXT_framebuffer_blit",
+        "GL_EXT_framebuffer_multisample",
+        "GL_EXT_framebuffer_object",
+    };
+    return allowed.contains(ext);
+}
+
+std::string filter_extensions_string(const char* raw) {
+    std::string out;
+    const std::string_view sv(raw);
+    std::size_t pos = 0;
+    while (pos < sv.size()) {
+        while (pos < sv.size() && sv[pos] == ' ') ++pos;
+        const std::size_t start = pos;
+        while (pos < sv.size() && sv[pos] != ' ') ++pos;
+        if (pos > start) {
+            const auto token = sv.substr(start, pos - start);
+            if (supported_extension(token)) {
+                if (!out.empty()) out.push_back(' ');
+                out.append(token);
+            }
+        }
+    }
+    return out;
+}
+
 // The driver's strings copied into guest memory, once per distinct text (immortal, as the
 // driver's are); one per process.
 struct Strings {
@@ -240,27 +415,91 @@ struct Strings {
     ProcessContext& process;
     std::mutex mutex;
     std::map<std::string, std::uint64_t, std::less<>> copies;
+    std::map<host::gl::Context*, std::vector<std::uint64_t>> indexed_extensions;
 
-    std::uint64_t copy(GuestMemory& m, const char* text) {
-        std::lock_guard lock(mutex);
-        auto& slot = copies[text];
+    std::uint64_t copy_locked(GuestMemory& m, std::string_view text) {
+        auto& slot = copies[std::string(text)];
         if (!slot) {
-            const auto length = std::strlen(text);
-            slot = process.allocate_guest(length + 1, 1);
-            m.write_bytes(slot, std::span(reinterpret_cast<const std::uint8_t*>(text), length + 1));
+            slot = process.allocate_guest(text.size() + 1, 1);
+            m.write_bytes(slot, std::span(reinterpret_cast<const std::uint8_t*>(text.data()), text.size()));
+            m.write8(slot + text.size(), 0);
         }
         return slot;
+    }
+
+    std::uint64_t copy(GuestMemory& m, std::string_view text) {
+        std::lock_guard lock(mutex);
+        return copy_locked(m, text);
+    }
+
+    std::size_t refresh_indexed_extensions(GuestMemory& m, host::gl::Context* ctx, std::int32_t host_count) {
+        std::vector<std::string> filtered;
+        if (auto* get_stringi = reinterpret_cast<const char* (*)(std::uint32_t, std::uint32_t)>(gl_proc("glGetStringi"))) {
+            filtered.reserve(static_cast<std::size_t>(host_count));
+            for (std::int32_t i = 0; i < host_count; ++i) {
+                if (const char* ext = get_stringi(gl_extensions, static_cast<std::uint32_t>(i))) {
+                    if (supported_extension(ext)) filtered.emplace_back(ext);
+                }
+            }
+        }
+        std::lock_guard lock(mutex);
+        auto& slots = indexed_extensions[ctx];
+        slots.clear();
+        slots.reserve(filtered.size());
+        for (const auto& ext : filtered) slots.push_back(copy_locked(m, ext));
+        return slots.size();
+    }
+
+    std::uint64_t indexed_extension(GuestMemory& m, host::gl::Context* ctx, std::uint32_t index) {
+        {
+            std::lock_guard lock(mutex);
+            const auto it = indexed_extensions.find(ctx);
+            if (it != indexed_extensions.end()) return index < it->second.size() ? it->second[index] : 0;
+        }
+        std::int32_t host_count = 0;
+        if (auto* get_int = reinterpret_cast<void (*)(std::uint32_t, std::int32_t*)>(gl_proc("glGetIntegerv")))
+            get_int(gl_num_extensions, &host_count);
+        if (host_count > 0) static_cast<void>(refresh_indexed_extensions(m, ctx, host_count));
+        std::lock_guard lock(mutex);
+        const auto it = indexed_extensions.find(ctx);
+        return (it != indexed_extensions.end() && index < it->second.size()) ? it->second[index] : 0;
     }
 };
 
 transmute::GuestCallHandler string_handler(Binding& binding, std::shared_ptr<Strings> strings, bool indexed) {
     return [&binding, strings = std::move(strings), indexed](CpuState& s, GuestMemory& m) {
         auto* function = resolve(binding);
-        const char* text = !function ? nullptr
-            : indexed ? reinterpret_cast<const char* (*)(std::uint32_t, std::uint32_t)>(function)(
-                            static_cast<std::uint32_t>(s.x[0]), static_cast<std::uint32_t>(s.x[1]))
-                      : reinterpret_cast<const char* (*)(std::uint32_t)>(function)(static_cast<std::uint32_t>(s.x[0]));
-        s.x[0] = text ? strings->copy(m, text) : 0;
+        if (!function) {
+            s.x[0] = 0;
+            return;
+        }
+        const auto pname = static_cast<std::uint32_t>(s.x[0]);
+        if (indexed) {
+            const auto index = static_cast<std::uint32_t>(s.x[1]);
+            if (pname == gl_extensions) {
+                if (auto* ctx = host::gl::current()) {
+                    s.x[0] = strings->indexed_extension(m, ctx, index);
+                    return;
+                }
+            }
+            const char* text = reinterpret_cast<const char* (*)(std::uint32_t, std::uint32_t)>(function)(pname, index);
+            s.x[0] = text ? strings->copy(m, text) : 0;
+            return;
+        }
+        const char* text = reinterpret_cast<const char* (*)(std::uint32_t)>(function)(pname);
+        if (!text) {
+            s.x[0] = 0;
+            return;
+        }
+        if (pname == gl_version) {
+            s.x[0] = strings->copy(m, clamp_version_string(text, 4, 1));
+        } else if (pname == gl_shading_language_version) {
+            s.x[0] = strings->copy(m, clamp_version_string(text, 4, 10));
+        } else if (pname == gl_extensions) {
+            s.x[0] = strings->copy(m, filter_extensions_string(text));
+        } else {
+            s.x[0] = strings->copy(m, text);
+        }
     };
 }
 
@@ -286,7 +525,7 @@ std::int32_t integer(std::uint32_t pname) {
 }
 
 // The handler of `name` with framebuffer 0 standing for the current context's drawable.
-transmute::GuestCallHandler framebuffer_zero(std::string_view name, transmute::GuestCallHandler call) {
+transmute::GuestCallHandler framebuffer_zero(std::string_view name, transmute::GuestCallHandler call, std::shared_ptr<Strings> strings) {
     if (name == "glBindFramebuffer" || name == "glBindFramebufferEXT")
         return [call = std::move(call)](CpuState& s, GuestMemory& m) {
             if (static_cast<std::uint32_t>(s.x[1]) == 0)
@@ -303,7 +542,7 @@ transmute::GuestCallHandler framebuffer_zero(std::string_view name, transmute::G
             call(s, m);
         };
     }
-    if (name == "glDrawBuffers")
+    if (name == "glDrawBuffers" || name == "glDrawBuffersARB")
         return [call = std::move(call)](CpuState& s, GuestMemory& m) {
             const auto stand_in = default_framebuffer(host::gl::current());
             const auto count = static_cast<std::int32_t>(s.x[0]);
@@ -317,18 +556,46 @@ transmute::GuestCallHandler framebuffer_zero(std::string_view name, transmute::G
             if (auto* draw = reinterpret_cast<void (*)(std::int32_t, const std::uint32_t*)>(gl_proc("glDrawBuffers"))) draw(count, buffers.data());
         };
     if (name == "glGetIntegerv")
-        return [call = std::move(call)](CpuState& s, GuestMemory& m) {
+        return [call = std::move(call), strings = std::move(strings)](CpuState& s, GuestMemory& m) {
             call(s, m);
-            const auto stand_in = default_framebuffer(host::gl::current());
-            if (!stand_in || !s.x[1]) return;
+            auto* ctx = host::gl::current();
+            if (!ctx || !s.x[1]) return;
             const auto pname = static_cast<std::uint32_t>(s.x[0]);
+            if (pname == gl_major_version) {
+                if (static_cast<std::int32_t>(m.read32(s.x[1])) > 4) m.write32(s.x[1], 4);
+                return;
+            }
+            if (pname == gl_minor_version) {
+                const auto host_major = integer(gl_major_version);
+                const auto minor = static_cast<std::int32_t>(m.read32(s.x[1]));
+                if (host_major > 4 || (host_major == 4 && minor > 1)) m.write32(s.x[1], 1);
+                return;
+            }
+            if (pname == gl_num_extensions) {
+                const auto host_count = static_cast<std::int32_t>(m.read32(s.x[1]));
+                if (host_count > 0) {
+                    const auto filtered = strings->refresh_indexed_extensions(m, ctx, host_count);
+                    m.write32(s.x[1], static_cast<std::uint32_t>(filtered));
+                }
+                return;
+            }
+            const auto stand_in = default_framebuffer(ctx);
+            if (!stand_in) return;
             if (pname == gl_framebuffer_binding || pname == gl_read_framebuffer_binding) {
                 if (m.read32(s.x[1]) == stand_in) m.write32(s.x[1], 0);
             } else if (pname == gl_draw_buffer || pname == gl_draw_buffer0 || pname == gl_read_buffer) {
                 const auto binding = pname == gl_read_buffer ? gl_read_framebuffer_binding : gl_framebuffer_binding;
                 if (m.read32(s.x[1]) == gl_color_attachment0 && static_cast<std::uint32_t>(integer(binding)) == stand_in)
                     m.write32(s.x[1], gl_back);
+            } else if (pname == gl_doublebuffer) {
+                m.write32(s.x[1], 1);
             }
+        };
+    if (name == "glGetBooleanv")
+        return [call = std::move(call)](CpuState& s, GuestMemory& m) {
+            call(s, m);
+            const auto stand_in = default_framebuffer(host::gl::current());
+            if (stand_in && s.x[1] && static_cast<std::uint32_t>(s.x[0]) == gl_doublebuffer) m.write8(s.x[1], 1);
         };
     return call;
 }
@@ -371,7 +638,7 @@ void install_gl_exports(ProcessContext& process) {
         else if (name == "glGetStringi") handler = string_handler(binding, strings, true);
         else if (name == "glGetError") handler = error_handler(binding);
         else if (name == "glTextureRangeAPPLE") handler = [](CpuState&, GuestMemory&) {};
-        else handler = framebuffer_zero(name, call_handler(binding));
+        else handler = framebuffer_zero(name, call_handler(binding), strings);
         static_cast<void>(process.install_function("_" + std::string(name), std::move(handler), std::string(opengl_library)));
     }
 }

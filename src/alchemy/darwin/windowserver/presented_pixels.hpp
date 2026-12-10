@@ -35,6 +35,8 @@ struct Pixels {
     std::vector<std::uint8_t> bgra;
 };
 [[nodiscard]] std::optional<Pixels> snapshot(WindowId window);
+// Most recently presented software/OpenGL layer-tree window snapshot, or nullopt.
+[[nodiscard]] std::optional<Pixels> latest_snapshot();
 
 // Drops a destroyed window's copy (AppKit, when it destroys the window-server window).
 void forget(WindowId window);

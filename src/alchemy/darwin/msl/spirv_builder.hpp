@@ -99,7 +99,7 @@ namespace builtin {
 enum : std::uint32_t { Position = 0, PointSize = 1, ClipDistance = 3, PrimitiveId = 7, InvocationId = 8, Layer = 9,
     TessLevelOuter = 11, TessLevelInner = 12, TessCoord = 13,
     ViewportIndex = 10, FragCoord = 15, PointCoord = 16, FrontFacing = 17, SampleId = 18, SampleMask = 20,
-    FragDepth = 22, NumWorkgroups = 24, WorkgroupSize = 25, WorkgroupId = 26, LocalInvocationId = 27,
+    FragDepth = 22, HelperInvocation = 23, NumWorkgroups = 24, WorkgroupSize = 25, WorkgroupId = 26, LocalInvocationId = 27,
     GlobalInvocationId = 28, LocalInvocationIndex = 29, SubgroupSize = 36, NumSubgroups = 38, SubgroupId = 40,
     SubgroupLocalInvocationId = 41, VertexIndex = 42, InstanceIndex = 43, BaseVertex = 4424, BaseInstance = 4425,
     FragStencilRefEXT = 5014, BaryCoordKHR = 5286, BaryCoordNoPerspKHR = 5287,

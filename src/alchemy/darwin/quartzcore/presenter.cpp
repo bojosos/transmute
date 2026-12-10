@@ -1,4 +1,5 @@
 #include "alchemy/darwin/quartzcore/presenter.hpp"
+#include "alchemy/darwin/windowserver/presented_pixels.hpp"
 
 #include "alchemy/perf.hpp"
 #include "alchemy/fx_profile_window.hpp"
@@ -126,7 +127,40 @@ void poll_capture_request(const std::filesystem::path& directory) {
         if (!source->can_serve(window)) continue;
         if (!chosen || source->last_sequence() > chosen->last_sequence()) chosen = source;
     }
-    if (!chosen) return;   // nothing presented to that window yet: stays pending
+    if (!chosen) {
+        // Fall back to the latest OpenGL / layer-tree software bitmap snapshot when
+        // no Vulkan CAMetalLayer presenter has presented to `window` yet.
+        if (const auto snap = window ? presented::snapshot(static_cast<WindowId>(window)) : presented::latest_snapshot();
+            snap && snap->width && snap->height && !snap->bgra.empty()) {
+            std::filesystem::remove(request, error);
+            const auto out_path = std::filesystem::path(std::u8string(path.begin(), path.end()));
+            auto temporary = out_path;
+            temporary += ".tmp";
+            const auto bytes = static_cast<std::uint32_t>(snap->bgra.size());
+            const auto put = [](std::ofstream& out, std::uint32_t value, int size) {
+                for (int index = 0; index < size; ++index) out.put(static_cast<char>((value >> (8 * index)) & 0xff));
+            };
+            {
+                std::ofstream out(temporary, std::ios::binary | std::ios::trunc);
+                if (out) {
+                    out.put('B'); out.put('M');
+                    put(out, 54 + bytes, 4); put(out, 0, 4); put(out, 54, 4);
+                    put(out, 40, 4); put(out, snap->width, 4);
+                    put(out, static_cast<std::uint32_t>(-static_cast<std::int32_t>(snap->height)), 4);
+                    put(out, 1, 2); put(out, 32, 2); put(out, 0, 4); put(out, bytes, 4);
+                    put(out, 2835, 4); put(out, 2835, 4); put(out, 0, 4); put(out, 0, 4);
+                    out.write(reinterpret_cast<const char*>(snap->bgra.data()), static_cast<std::streamsize>(snap->bgra.size()));
+                }
+            }
+            std::filesystem::rename(temporary, out_path, error);
+            if (!error && present_trace_enabled()) {
+                std::fprintf(stderr, "[alchemy present] captured layer-tree frame (%ux%u) to %s\n",
+                             snap->width, snap->height, out_path.string().c_str());
+                std::fflush(stderr);
+            }
+        }
+        return;
+    }
     // Consume the request before writing: the harness may write the next one
     // as soon as the image exists.
     std::filesystem::remove(request, error);

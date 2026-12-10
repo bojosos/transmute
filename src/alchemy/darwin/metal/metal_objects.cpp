@@ -6,6 +6,7 @@
 #include "alchemy/darwin/metal/foreign_pipeline.hpp"
 #include "alchemy/darwin/metal/formats.hpp"
 #include "alchemy/darwin/metal/interop.hpp"
+#include "alchemy/host/process.hpp"
 #include "alchemy/host/time.hpp"
 #include "alchemy/msl/compiler.hpp"
 #include "alchemy/perf.hpp"
@@ -1924,7 +1925,12 @@ void install_library_and_function() {
     r.method(classes.library, "installName", [](CpuState& s, GuestMemory&) { s.x[0] = 0; });
     r.method(classes.library, "newFunctionWithName:", on<LibraryState>(library_what, [&r](LibraryState& l, CpuState& s, GuestMemory&) {
         std::string error;
-        s.x[0] = new_function(l, l.device, r.utf8(s.x[2]), nullptr, error);
+        const auto fname = r.utf8(s.x[2]);
+        s.x[0] = new_function(l, l.device, fname, nullptr, error);
+        if (!s.x[0] && host::process::environment("ALCHEMY_TRACE_METAL_ERRORS").value_or("") == "1") {
+            std::fprintf(stderr, "[alchemy metal] newFunctionWithName(%s) failed: %s\n", fname.c_str(), error.c_str());
+            std::fflush(stderr);
+        }
     }), false, "@@:@");
     r.method(classes.library, "newFunctionWithName:constantValues:error:", on<LibraryState>(library_what,
         [&r](LibraryState& l, CpuState& s, GuestMemory& m) {
@@ -2058,6 +2064,82 @@ void install_library_and_function() {
         }
         s.x[0] = static_cast<std::uint64_t>(-1);
     }), false, "q@:");
+    struct FunctionConstantState final : Held {
+        std::string name;
+        std::uint64_t type{};
+        std::uint64_t index{};
+        bool required{};
+    };
+    const auto fc_cls = r.define_class("AlchemyMTLFunctionConstant", "NSObject", false);
+    r.install_dealloc(fc_cls);
+    r.method(fc_cls, "name", on<FunctionConstantState>("MTLFunctionConstant", [&r](FunctionConstantState& c, CpuState& s, GuestMemory&) {
+        s.x[0] = r.autorelease(r.cf.string(c.name));
+    }), false, "@@:");
+    r.method(fc_cls, "type", on<FunctionConstantState>("MTLFunctionConstant", [](FunctionConstantState& c, CpuState& s, GuestMemory&) {
+        s.x[0] = c.type;
+    }), false, "Q@:");
+    r.method(fc_cls, "index", on<FunctionConstantState>("MTLFunctionConstant", [](FunctionConstantState& c, CpuState& s, GuestMemory&) {
+        s.x[0] = c.index;
+    }), false, "Q@:");
+    r.method(fc_cls, "required", on<FunctionConstantState>("MTLFunctionConstant", [](FunctionConstantState& c, CpuState& s, GuestMemory&) {
+        s.x[0] = c.required ? 1 : 0;
+    }), false, "B@:");
+    r.method(cls, "functionConstantsDictionary", on<FunctionState>(what, [&r, fc_cls](FunctionState& f, CpuState& s, GuestMemory&) {
+        const auto msl_type_to_mtl = [](const msl::Type& t) -> std::uint64_t {
+            std::uint64_t base = 0;
+            switch (t.scalar) {
+            case msl::Scalar::float32: base = 3; break;
+            case msl::Scalar::half: base = 16; break;
+            case msl::Scalar::int32: base = 29; break;
+            case msl::Scalar::uint32: base = 33; break;
+            case msl::Scalar::int16: base = 37; break;
+            case msl::Scalar::uint16: base = 41; break;
+            case msl::Scalar::int8: base = 45; break;
+            case msl::Scalar::uint8: base = 49; break;
+            case msl::Scalar::boolean: base = 53; break;
+            case msl::Scalar::int64: base = 81; break;
+            case msl::Scalar::uint64: base = 85; break;
+            case msl::Scalar::bfloat: base = 121; break;
+            default: return 0;
+            }
+            const auto comps = (t.kind == msl::Type::Kind::vector && t.components >= 2 && t.components <= 4) ? t.components : 1U;
+            return base + (comps - 1U);
+        };
+        std::vector<std::pair<Address, Address>> entries;
+        if (!f.foreign && f.function) {
+            const auto& refl = f.function->reflection();
+            for (const auto& fc : refl.function_constants) {
+                auto st = std::make_shared<FunctionConstantState>();
+                st->name = fc.name;
+                st->type = fc.type < refl.types.size() ? msl_type_to_mtl(refl.types[fc.type]) : 0;
+                st->index = fc.index;
+                st->required = fc.required;
+                entries.emplace_back(r.cf.string(fc.name), r.create(fc_cls, std::move(st)));
+            }
+        } else if (f.foreign && f.foreign->library) {
+            if (const auto* info = f.foreign->library->function(f.foreign->name)) {
+                for (const auto& fc : (*info)["constants"].items()) {
+                    const auto* cname = fc["name"].as_string();
+                    if (!cname) continue;
+                    auto st = std::make_shared<FunctionConstantState>();
+                    st->name = *cname;
+                    st->type = fc["type"].as_u64().value_or(0);
+                    st->index = fc["index"].as_u64().value_or(0);
+                    st->required = fc["required"].as_bool().value_or(true);
+                    entries.emplace_back(r.cf.string(st->name), r.create(fc_cls, std::move(st)));
+                }
+            }
+        }
+        const auto dict = r.cf.dictionary(entries);
+        for (const auto& [k, v] : entries) { r.release(k); r.release(v); }
+        s.x[0] = r.autorelease(dict);
+    }), false, "@@:");
+    r.method(cls, "vertexAttributes", [&r](CpuState& s, GuestMemory&) {
+        s.x[0] = r.autorelease(r.cf.array({}));
+    }, false, "@@:");
+    r.method(cls, "stageInputAttributes", [&r](CpuState& s, GuestMemory&) {
+        s.x[0] = r.autorelease(r.cf.array({}));
+    }, false, "@@:");
     r.method(cls, "newArgumentEncoderWithBufferIndex:", on<FunctionState>(what, [&r](FunctionState& f, CpuState& s, GuestMemory&) {
         if (f.foreign)
             throw std::runtime_error("Alchemy Metal: argument encoders of precompiled-library functions are not implemented (" +
@@ -3329,9 +3411,17 @@ void install_device() {
                 value->device = device;
                 return r.create(classes.library, std::move(value));
             } catch (const air::TranslatorError& failure) {
+                if (host::process::environment("ALCHEMY_TRACE_METAL_ERRORS").value_or("") == "1") {
+                    std::fprintf(stderr, "[alchemy metal] metallib (%zu B) failed: %s\n", bytes.size(), failure.what());
+                    std::fflush(stderr);
+                }
                 r.set_error(m, error_out, "MTLLibraryErrorDomain", 3, std::string("Alchemy AIR translator: ") + failure.what());
                 return 0;
             }
+        }
+        if (host::process::environment("ALCHEMY_TRACE_METAL_ERRORS").value_or("") == "1") {
+            std::fprintf(stderr, "[alchemy metal] metallib unavailable (%zu B): %s\n", bytes.size(), why.c_str());
+            std::fflush(stderr);
         }
         r.set_error(m, error_out, "MTLLibraryErrorDomain", 1, "precompiled Metal libraries (metallib) are not translated" +
                     (why.empty() ? std::string() : " (" + why + ")"));
@@ -3555,6 +3645,10 @@ void install_device() {
         } catch (const VulkanError&) {
             throw;
         } catch (const std::exception& failure) {
+            if (host::process::environment("ALCHEMY_TRACE_METAL_ERRORS").value_or("") == "1") {
+                std::fprintf(stderr, "[alchemy metal] newRenderPipelineState failed: %s\n", failure.what());
+                std::fflush(stderr);
+            }
             r.set_error(m, error_out, "MTLLibraryErrorDomain", 2, failure.what());   // MTLLibraryErrorInternal
             if (reflection_out) m.write64(reflection_out, 0);
             s.x[0] = 0;

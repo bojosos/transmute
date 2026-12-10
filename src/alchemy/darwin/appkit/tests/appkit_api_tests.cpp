@@ -245,6 +245,24 @@ void windows(Fixture& f) {
     require(near(time, 0.2), "0.2 seconds per 150 points of height change: " + std::to_string(time));
     static_cast<void>(f.id(target, "setToolbarStyle:", {3}));
     require(f.id(target, "toolbarStyle") == 3, "the toolbar style is kept");
+    // SDL2/SDL3/Godot window & view compatibility hooks.
+    static_cast<void>(f.id(target, "setOneShot:", {1}));
+    require((f.id(target, "isOneShot") & 0xff) == 1, "-setOneShot:");
+    CallRegs confine;
+    appkit::put_rect(confine, 0, {{10, 20}, {100, 80}});
+    static_cast<void>(f.msg(target, "setMouseConfinementRect:", confine));
+    const auto confined = f.rect(f.msg(target, "mouseConfinementRect"));
+    require(near(confined.origin.x, 10) && near(confined.size.width, 100), "-setMouseConfinementRect:");
+    const auto std_btn = f.id(f.cls("NSWindow"), "standardWindowButton:forStyleMask:", {0, 15});
+    require(std_btn != 0, "+[NSWindow standardWindowButton:forStyleMask:]");
+    const auto cv = f.id(target, "contentView");
+    static_cast<void>(f.id(cv, "setAcceptsTouchEvents:", {1}));
+    require((f.id(cv, "acceptsTouchEvents") & 0xff) == 1, "-setAcceptsTouchEvents:");
+    static_cast<void>(f.id(cv, "setWantsRestingTouches:", {1}));
+    require((f.id(cv, "wantsRestingTouches") & 0xff) == 1, "-setWantsRestingTouches:");
+    static_cast<void>(f.id(cv, "setLayerContentsPlacement:", {2}));
+    require(f.id(cv, "layerContentsPlacement") == 2, "-setLayerContentsPlacement:");
+    static_cast<void>(f.id(cv, "updateLayer"));
 }
 
 void menus(Fixture& f) {
@@ -284,6 +302,9 @@ void menus(Fixture& f) {
     require((f.id(f.id(popup, "menu"), "showsStateColumn") & 0xff) == 0, "the state column is the menu's");
     static_cast<void>(f.id(popup, "setAutoenablesItems:", {0}));
     require((f.id(f.id(popup, "menu"), "autoenablesItems") & 0xff) == 0, "item enabling is the menu's");
+    // Private -[NSApplication setAppleMenu:] hook used by SDL2/SDL3.
+    static_cast<void>(f.id(f.app, "setAppleMenu:", {menu}));
+    require(f.id(f.app, "appleMenu") == menu, "-setAppleMenu: / -appleMenu");
 }
 
 void images_and_cursors(Fixture& f) {

@@ -1297,6 +1297,37 @@ fragment float4 dual_f(texture2d<float> c [[texture(0)]], depth2d<float> d [[tex
         require(spirv_has_opcode(obj.spirv, 5294), "object SPIR-V emits OpEmitMeshTasksEXT");
         require(spirv_has_opcode(mesh.spirv, 5295), "mesh SPIR-V emits OpSetMeshOutputsEXT");
     }
+    {
+        // MoltenVK / Godot 4 MSL additions: simd_is_helper_thread(), unorm565/unorm10a2 pack/unpack,
+        // and MTLDrawPrimitivesIndirectArguments / MTLDispatchThreadgroupsIndirectArguments.
+        const auto r = msl::compile(R"(
+#include <metal_stdlib>
+using namespace metal;
+struct MvkIn { uint packed [[user(locn0)]] [[flat]]; };
+fragment float4 mvk_frag(MvkIn in [[stage_in]], device uint* out [[buffer(0)]]) {
+    float3 rgb = unpack_unorm565_to_float(ushort(in.packed & 0xffffu));
+    float4 rgba = unpack_unorm10a2_to_float(in.packed);
+    if (!simd_is_helper_thread()) {
+        out[0] = uint(pack_float_to_unorm565(rgb)) ^ pack_float_to_unorm10a2(rgba);
+    }
+    return float4(rgb, rgba.a);
+}
+kernel void mvk_indirect(device MTLDrawPrimitivesIndirectArguments* draw_args [[buffer(0)]],
+                         device MTLDispatchThreadgroupsIndirectArguments* disp_args [[buffer(1)]]) {
+    draw_args[0].vertexCount = 3u;
+    draw_args[0].instanceCount = 1u;
+    draw_args[0].vertexStart = 0u;
+    draw_args[0].baseInstance = 0u;
+    disp_args[0].threadgroupsPerGrid[0] = 1u;
+}
+)", {});
+        require(r.success(), "MoltenVK MSL helpers compile: " + msl::format_diagnostics(r.diagnostics));
+        const auto& frag = function(r, "mvk_frag");
+        const auto& kern = function(r, "mvk_indirect");
+        validate_spirv(frag.spirv, "mvk_frag");
+        validate_spirv(kern.spirv, "mvk_indirect");
+        require(has_builtin(frag.reflection, Builtin::helper_invocation), "simd_is_helper_thread uses HelperInvocation builtin");
+    }
     test_interface_signedness();
     std::cout << "reflection: ok\n";
 }
