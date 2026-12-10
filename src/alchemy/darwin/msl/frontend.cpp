@@ -405,7 +405,7 @@ std::vector<std::string> common_arguments(const CompileOptions& options) {
 std::uint64_t stdlib_fingerprint() {
     static const std::uint64_t value = [] {
         // Bump the layout number when stdlib_directory() writes other files.
-        std::uint64_t hash = fnv1a("alchemy-msl stdlib layout 2");
+        std::uint64_t hash = fnv1a("alchemy-msl stdlib layout 3");
         for (std::size_t i = 0; i < stdlib_file_count; ++i) {
             hash = fnv1a(stdlib_files[i].path, hash);
             hash = fnv1a(std::string_view(reinterpret_cast<const char*>(stdlib_files[i].data), stdlib_files[i].size), hash);
@@ -454,7 +454,9 @@ const std::filesystem::path& stdlib_directory() {
                      "metal_relational", "metal_matrix", "metal_pack", "metal_texture", "metal_atomic", "metal_compute",
                      "metal_graphics", "metal_simdgroup", "metal_quadgroup", "metal_types", "metal_numeric",
                      "metal_limits", "metal_type_traits", "metal_array", "metal_utility", "metal_functional",
-                     "metal_initializer_list", "metal_tensor", "metal_simdgroup_matrix", "metal_uniform"}) {
+                     "metal_initializer_list", "metal_tensor", "metal_simdgroup_matrix", "metal_uniform",
+                     "metal_raytracing", "metal_mesh", "metal_visible_function_table",
+                     "metal_intersection_function_table"}) {
                 std::ofstream file(staging / name, std::ios::binary);
                 file << "#include <metal_stdlib>\n";
             }

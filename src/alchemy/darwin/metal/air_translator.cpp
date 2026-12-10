@@ -149,6 +149,16 @@ TranslatorDevice::TranslatorDevice(Device& device) {
     VkPhysicalDeviceDynamicRenderingLocalReadFeaturesKHR local_read{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DYNAMIC_RENDERING_LOCAL_READ_FEATURES_KHR};
 #endif
     VkPhysicalDeviceVertexAttributeDivisorFeaturesKHR divisor{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VERTEX_ATTRIBUTE_DIVISOR_FEATURES_KHR};
+#ifdef VK_EXT_SHADER_ATOMIC_FLOAT_EXTENSION_NAME
+    VkPhysicalDeviceShaderAtomicFloatFeaturesEXT atomic_float{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_ATOMIC_FLOAT_FEATURES_EXT};
+#endif
+#if defined(VK_KHR_ACCELERATION_STRUCTURE_EXTENSION_NAME) && defined(VK_KHR_RAY_QUERY_EXTENSION_NAME)
+    VkPhysicalDeviceAccelerationStructureFeaturesKHR accel{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ACCELERATION_STRUCTURE_FEATURES_KHR};
+    VkPhysicalDeviceRayQueryFeaturesKHR rq{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_RAY_QUERY_FEATURES_KHR};
+#endif
+#ifdef VK_EXT_MESH_SHADER_EXTENSION_NAME
+    VkPhysicalDeviceMeshShaderFeaturesEXT mesh{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MESH_SHADER_FEATURES_EXT};
+#endif
     enabled.pNext = &v11;
     v11.pNext = &v12;
     v12.pNext = &v13;
@@ -172,6 +182,28 @@ TranslatorDevice::TranslatorDevice(Device& device) {
         divisor.vertexAttributeInstanceRateDivisor = VK_TRUE;
         *tail = &divisor; tail = &divisor.pNext;
     }
+#ifdef VK_EXT_SHADER_ATOMIC_FLOAT_EXTENSION_NAME
+    if (device.shader_atomic_float) {
+        atomic_float = device.shader_atomic_float_features;
+        atomic_float.pNext = nullptr;
+        *tail = &atomic_float; tail = &atomic_float.pNext;
+    }
+#endif
+#if defined(VK_KHR_ACCELERATION_STRUCTURE_EXTENSION_NAME) && defined(VK_KHR_RAY_QUERY_EXTENSION_NAME)
+    if (device.acceleration_structure && device.ray_query) {
+        accel.accelerationStructure = VK_TRUE;
+        rq.rayQuery = VK_TRUE;
+        *tail = &accel; tail = &accel.pNext;
+        *tail = &rq; tail = &rq.pNext;
+    }
+#endif
+#ifdef VK_EXT_MESH_SHADER_EXTENSION_NAME
+    if (device.mesh_shader) {
+        mesh.taskShader = VK_TRUE;
+        mesh.meshShader = VK_TRUE;
+        *tail = &mesh; tail = &mesh.pNext;
+    }
+#endif
     std::vector<const char*> extensions;
     for (const auto& name : device.device_extensions) extensions.push_back(name.c_str());
     handle_ = a.device_create_vulkan(device.vk.vkGetInstanceProcAddr, device.instance, device.physical, VK_API_VERSION_1_3, &enabled,

@@ -62,6 +62,7 @@ if ($M2vCapi) { $m2vCandidates += $M2vCapi }
 if ($env:ALCHEMY_M2V_CAPI) { $m2vCandidates += $env:ALCHEMY_M2V_CAPI }
 $m2vCandidates += @(
     (Join-Path $buildRoot "$Config/m2v_capi.dll"),
+    (Join-Path $buildRoot 'm2v_capi.dll'),
     (Join-Path $artifactsRoot 'm2v-capi/m2v_capi.dll'),
     (Join-Path $artifactsRoot 'm2v-capi/bin/m2v_capi.dll'),
     (Join-Path $artifactsRoot 'm2v-capi/Release/m2v_capi.dll')
@@ -70,6 +71,15 @@ $m2vSrc = $m2vCandidates | Where-Object { $_ -and (Test-Path -LiteralPath $_ -Pa
 if ($m2vSrc) {
     Copy-Item -LiteralPath $m2vSrc -Destination (Join-Path $outRoot 'm2v_capi.dll') -Force
     Write-Host "Staged AIR translator: m2v_capi.dll"
+    foreach ($lgplDoc in @('COPYING', 'COPYING.LESSER')) {
+        $lgplSrc = Join-Path $repoRoot "external/m2v-capi/$lgplDoc"
+        if (Test-Path -LiteralPath $lgplSrc -PathType Leaf) {
+            Copy-Item -LiteralPath $lgplSrc -Destination (Join-Path $outRoot $lgplDoc) -Force
+            Write-Host "Staged AIR translator license: $lgplDoc"
+        }
+    }
+} else {
+    Write-Host "Note: m2v_capi.dll not found; precompiled .metallib translation will be unavailable until built via scripts/m2v/build_capi.ps1"
 }
 
 # 3. Canonical guest runtime libraries (preserve provenance.json verbatim)

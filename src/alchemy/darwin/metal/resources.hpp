@@ -394,4 +394,67 @@ public:
     void release(std::uint64_t bytes) { used -= bytes; }
 };
 
+// ---- Acceleration structures (VK_KHR_acceleration_structure) -----------------------------
+
+struct AccelerationStructureSizes {
+    std::uint64_t acceleration_structure_size{};
+    std::uint64_t build_scratch_size{};
+    std::uint64_t refit_scratch_size{};
+};
+
+struct AccelerationStructureTriangleGeometry {
+    std::shared_ptr<Buffer> vertex_buffer;
+    std::uint64_t vertex_offset{};
+    std::uint32_t vertex_format{30};   // MTLAttributeFormatFloat3 = 30
+    std::uint64_t vertex_stride{12};
+    std::shared_ptr<Buffer> index_buffer;
+    std::uint64_t index_offset{};
+    std::uint32_t index_type{1};       // MTLIndexTypeUInt16 = 0, UInt32 = 1
+    std::uint32_t triangle_count{};
+    std::shared_ptr<Buffer> transform_buffer;
+    std::uint64_t transform_offset{};
+    bool opaque{true};
+};
+
+class AccelerationStructure {
+public:
+    static std::shared_ptr<AccelerationStructure> create(std::shared_ptr<Device> device, std::uint64_t size);
+    ~AccelerationStructure();
+    AccelerationStructure(const AccelerationStructure&) = delete;
+    AccelerationStructure& operator=(const AccelerationStructure&) = delete;
+
+    const std::shared_ptr<Device> device;
+    const std::uint64_t size;
+    std::shared_ptr<Buffer> storage;
+#ifdef VK_KHR_ACCELERATION_STRUCTURE_EXTENSION_NAME
+    VkAccelerationStructureKHR handle{};
+    VkAccelerationStructureTypeKHR kind{VK_ACCELERATION_STRUCTURE_TYPE_GENERIC_KHR};
+#endif
+    std::uint64_t device_address{};
+    std::string label;
+
+    // Ensures a typed VkAccelerationStructureKHR exists in `storage` for build/copy.
+    void ensure_created(bool top_level);
+
+private:
+    AccelerationStructure(std::shared_ptr<Device> owner, std::uint64_t bytes) : device(std::move(owner)), size(bytes) {}
+    std::mutex mutex_;
+};
+
+struct AccelerationStructureBuildDesc {
+    bool is_instance{};
+    std::uint32_t usage{};
+    // Primitive (BLAS) triangle geometries.
+    std::vector<AccelerationStructureTriangleGeometry> triangles;
+    // Instance (TLAS) descriptors.
+    std::shared_ptr<Buffer> instance_buffer;
+    std::uint64_t instance_offset{};
+    std::uint32_t instance_stride{64};
+    std::uint32_t instance_count{};
+    std::vector<std::shared_ptr<AccelerationStructure>> instanced;
+};
+
+[[nodiscard]] AccelerationStructureSizes query_acceleration_structure_sizes(Device& device,
+                                                                            const AccelerationStructureBuildDesc& desc);
+
 } // namespace alchemy::metal

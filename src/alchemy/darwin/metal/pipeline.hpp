@@ -218,6 +218,56 @@ private:
     VkShaderModule patch_vertex_module_{}, patch_control_module_{};   // tessellation_stages()
 };
 
+// ---- mesh render pipelines (Metal 3, VK_EXT_mesh_shader) -------------------------------
+
+struct MeshRenderPipelineDescriptor {
+    std::shared_ptr<ShaderFunction> object, mesh, fragment;
+    std::array<ColorAttachmentState, 8> colors{};
+    std::uint32_t depth_format{}, stencil_format{};
+    std::uint32_t sample_count{1};
+    bool alpha_to_coverage{}, alpha_to_one{}, rasterization{true};
+    std::uint32_t max_total_threads_per_object_threadgroup{};
+    std::uint32_t max_total_threads_per_mesh_threadgroup{};
+    std::uint32_t payload_memory_length{};
+    std::string label;
+};
+
+class MeshRenderPipeline {
+public:
+    static std::shared_ptr<MeshRenderPipeline> create(std::shared_ptr<Device> device,
+                                                      const MeshRenderPipelineDescriptor& descriptor);
+    ~MeshRenderPipeline();
+    MeshRenderPipeline(const MeshRenderPipeline&) = delete;
+    MeshRenderPipeline& operator=(const MeshRenderPipeline&) = delete;
+    const std::shared_ptr<Device> device;
+    MeshRenderPipelineDescriptor descriptor;
+    // Stage descriptor layouts: [0] = mesh (set 0), [1] = fragment (set 1), [2] = object (set 3).
+    std::array<StageLayout, 3> stages{};
+    StageLayout empty_set2{};
+    VkPipelineLayout layout{};
+    bool bindless{};
+    std::uint32_t max_total_threads_per_object_threadgroup{};
+    std::uint32_t max_total_threads_per_mesh_threadgroup{};
+    std::uint32_t object_thread_execution_width{};
+    std::uint32_t mesh_thread_execution_width{};
+    [[nodiscard]] VkPipeline pipeline(const std::array<std::uint32_t, 3>& object_threads,
+                                      const std::array<std::uint32_t, 3>& mesh_threads,
+                                      std::uint32_t raster = 0);
+    [[nodiscard]] const msl::Reflection* object_reflection() const noexcept {
+        return descriptor.object ? &descriptor.object->reflection() : nullptr;
+    }
+    [[nodiscard]] const msl::Reflection& mesh_reflection() const noexcept { return linked_mesh_.reflection; }
+    [[nodiscard]] const msl::Reflection* fragment_reflection() const noexcept {
+        return descriptor.fragment ? &linked_fragment_.reflection : nullptr;
+    }
+private:
+    explicit MeshRenderPipeline(std::shared_ptr<Device> owner) : device(std::move(owner)) {}
+    std::mutex mutex_;
+    std::map<std::array<std::uint32_t, 7>, VkPipeline> variants_;
+    msl::Function linked_mesh_, linked_fragment_;
+    VkShaderModule object_module_{}, mesh_module_{}, fragment_module_{};
+};
+
 // ---- compute pipelines ----------------------------------------------------------------
 
 class ComputePipeline {

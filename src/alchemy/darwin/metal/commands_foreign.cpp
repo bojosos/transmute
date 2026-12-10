@@ -132,6 +132,7 @@ void CommandBuffer::set_render_pipeline(std::shared_ptr<air::ForeignPipeline> pi
     retain(pipeline);
     foreign_render_ = std::move(pipeline);
     render_pipeline_.reset();
+    mesh_pipeline_.reset();
 }
 
 void CommandBuffer::set_compute_pipeline(std::shared_ptr<air::ForeignPipeline> pipeline) {
@@ -414,10 +415,32 @@ void CommandBuffer::foreign_draw(std::uint32_t primitive, const json::Value& dra
     bound_topology_ = UINT32_MAX;
     for (auto& stage : render_stages_) stage.dirty = true;
     native_state_lost_ = true;
-    // The translated pipeline's viewport and scissor are dynamic without a count.
-    if (!viewports_.empty()) device->vk.vkCmdSetViewport(command, 0, 1, viewports_.data());
-    const VkRect2D scissor = scissors_.empty() ? VkRect2D{{0, 0}, extent_} : scissors_.front();
-    device->vk.vkCmdSetScissor(command, 0, 1, &scissor);
+    // The translated pipeline's viewport and scissor are dynamic (with or without count).
+    const auto& graphics_info = pipeline.pipeline->info()["graphics"];
+    const auto& dyn = graphics_info["dynamic_states"];
+    const auto has_dyn = [&](VkDynamicState want) {
+        for (const auto& ds : dyn.items())
+            if (ds.as_u64() == static_cast<std::uint64_t>(want)) return true;
+        return false;
+    };
+    const std::uint32_t fixed_vp = std::max<std::uint32_t>(1, static_cast<std::uint32_t>(graphics_info["viewport_count"].as_u64().value_or(1)));
+    if (has_dyn(VK_DYNAMIC_STATE_VIEWPORT_WITH_COUNT)) {
+        if (!viewports_.empty())
+            device->vk.vkCmdSetViewportWithCount(command, static_cast<std::uint32_t>(viewports_.size()), viewports_.data());
+    } else if (!viewports_.empty()) {
+        std::vector<VkViewport> vps(fixed_vp, viewports_.front());
+        for (std::uint32_t i = 0; i < std::min<std::size_t>(viewports_.size(), vps.size()); ++i) vps[i] = viewports_[i];
+        device->vk.vkCmdSetViewport(command, 0, fixed_vp, vps.data());
+    }
+    const std::uint32_t scissor_count = has_dyn(VK_DYNAMIC_STATE_SCISSOR_WITH_COUNT)
+                                            ? std::max<std::uint32_t>(1, static_cast<std::uint32_t>(viewports_.size()))
+                                            : fixed_vp;
+    std::vector<VkRect2D> sc(scissor_count, VkRect2D{{0, 0}, extent_});
+    for (std::uint32_t i = 0; i < std::min<std::size_t>(scissors_.size(), sc.size()); ++i) sc[i] = scissors_[i];
+    if (has_dyn(VK_DYNAMIC_STATE_SCISSOR_WITH_COUNT))
+        device->vk.vkCmdSetScissorWithCount(command, scissor_count, sc.data());
+    else
+        device->vk.vkCmdSetScissor(command, 0, scissor_count, sc.data());
     device->vk.vkCmdSetPrimitiveTopology(command, topology);
     device->vk.vkCmdSetPrimitiveRestartEnable(command, primitive == 2 || primitive == 4 ? VK_TRUE : VK_FALSE);
     foreign_bind(pipeline, planned.plan->info(), state, commands["descriptor_ranges"], VK_PIPELINE_BIND_POINT_GRAPHICS);
@@ -442,7 +465,7 @@ void CommandBuffer::foreign_draw(std::uint32_t primitive, const json::Value& dra
         bound_vertex_buffers_[binding < 31 ? binding : 0] = VK_NULL_HANDLE;   // the native path rebinds
     }
 
-    const auto& call = draw["Draw"].is_null() ? commands["draw"] : commands["draw"];
+    const auto& call = commands["draw"];
     if (const auto* d = call.find("Draw")) {
         device->vk.vkCmdDraw(command, u32((*d)["vertex_count"], "vertex_count"), u32((*d)["instance_count"], "instance_count"),
                              u32((*d)["first_vertex"], "first_vertex"), u32((*d)["first_instance"], "first_instance"));

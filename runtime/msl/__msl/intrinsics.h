@@ -89,3 +89,34 @@ uint __msl_raster_sample_count() __attribute__((const));
 // Kernels: true for a thread outside a non-uniform dispatchThreads: grid
 // (kernel grid push constants, compiler.hpp); the wrapper returns at entry.
 bool __msl_kernel_outside_grid() __attribute__((const));
+
+// Inline ray tracing (SPV_KHR_ray_query). Non-const/non-pure so clang keeps
+// exact initialization, proceed loop and committed-hit query ordering.
+typedef float __msl_float2 __attribute__((ext_vector_type(2)));
+typedef float __msl_float3 __attribute__((ext_vector_type(3)));
+typedef float __msl_float4 __attribute__((ext_vector_type(4)));
+void __msl_rq_init(uint slot, uint accel_index, uint flags, uint mask,
+                   __msl_float3 origin, float tmin,
+                   __msl_float3 direction, float tmax);
+bool __msl_rq_proceed(uint slot);
+void __msl_rq_terminate(uint slot);
+uint __msl_rq_type(uint slot);
+float __msl_rq_t(uint slot);
+uint __msl_rq_prim_id(uint slot);
+uint __msl_rq_geom_id(uint slot);
+__msl_float2 __msl_rq_bary(uint slot);
+bool __msl_rq_front_face(uint slot);
+uint __msl_rq_inst_id(uint slot);
+uint __msl_rq_inst_custom_id(uint slot);
+__msl_float3 __msl_rq_obj_to_world_col(uint slot, uint col);
+__msl_float3 __msl_rq_world_to_obj_col(uint slot, uint col);
+
+// Metal 3 object and mesh shaders (SPV_EXT_mesh_shader).
+__local void* __msl_payload_ptr(ulong size) __attribute__((const));
+void __msl_object_init_grid();
+void __msl_object_set_grid(uint x, uint y, uint z);
+void __msl_mesh_set_counts(uint max_vertices, uint primitive_count);
+void __msl_mesh_set_index(uint prim, uint corner, uint vertex_index);
+void __msl_mesh_pos(uint vertex_index, __msl_float4 pos);
+template<typename T> void __msl_mesh_vout(uint location, uint is_signed, uint vertex_index, T value);
+template<typename T> void __msl_mesh_pout(uint location, uint is_signed, uint prim_index, T value);

@@ -19,7 +19,7 @@ namespace alchemy::msl::detail {
 namespace {
 
 constexpr std::uint32_t format_magic = 0x4c534d41;   // "AMSL"
-constexpr std::uint32_t format_version = 4;   // 2: BufferBinding::arguments; 3: Reflection::patch; 4: sampler compare bindings
+constexpr std::uint32_t format_version = 5;   // 2: BufferBinding::arguments; 3: Reflection::patch; 4: sampler compare bindings; 5: RT + mesh
 
 // One description of every field, used by both directions.
 struct Writer {
@@ -123,12 +123,19 @@ template<typename A> void io(A& a, VertexAttribute& v) { io(a, v.index); io(a, v
 template<typename A> void io(A& a, Varying& v) { io(a, v.name); io(a, v.type); io(a, v.location); io(a, v.interpolation); }
 template<typename A> void io(A& a, FragmentOutput& v) { io(a, v.color); io(a, v.index); io(a, v.type); }
 template<typename A> void io(A& a, FunctionConstant& v) { io(a, v.index); io(a, v.name); io(a, v.type); io(a, v.required); }
+template<typename A> void io(A& a, AccelerationStructureBinding& v) {
+    io(a, v.index); io(a, v.name); io(a, v.descriptor); io(a, v.used); io(a, v.function_constant);
+}
+template<typename A> void io(A& a, MeshReflection& v) {
+    io(a, v.max_vertices); io(a, v.max_primitives); io(a, v.topology); io(a, v.payload_size);
+}
 template<typename A> void io(A& a, ThreadgroupMemory& v) { io(a, v.index); io(a, v.name); io(a, v.type); io(a, v.spec_id); }
 template<typename A> void io(A& a, Reflection& v) {
     io(a, v.stage); io(a, v.types); io(a, v.argument_table); io(a, v.argument_table_size); io(a, v.buffers);
     io(a, v.textures); io(a, v.samplers); io(a, v.constexpr_samplers); io(a, v.argument_buffers);
-    io(a, v.function_constants);
-    io(a, v.builtins); io(a, v.stage_in); io(a, v.patch); io(a, v.outputs); io(a, v.inputs); io(a, v.color_outputs); io(a, v.color_inputs); io(a, v.depth);
+    io(a, v.acceleration_structures); io(a, v.function_constants);
+    io(a, v.builtins); io(a, v.stage_in); io(a, v.patch); io(a, v.mesh); io(a, v.outputs); io(a, v.primitive_outputs);
+    io(a, v.inputs); io(a, v.color_outputs); io(a, v.color_inputs); io(a, v.depth);
     io(a, v.writes_sample_mask); io(a, v.writes_stencil); io(a, v.early_fragment_tests); io(a, v.discards);
     io(a, v.max_total_threads_per_threadgroup); io(a, v.threadgroup_memory); io(a, v.uses_simdgroup_operations); io(a, v.bindless);
     io(a, v.notes);

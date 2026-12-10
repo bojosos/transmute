@@ -254,16 +254,29 @@ void precompiled(Fixture& f) {
     const auto color = f.send(f.send(descriptor, "colorAttachments"), "objectAtIndexedSubscript:", {0});
     static_cast<void>(f.send(color, "setPixelFormat:", {70}));   // RGBA8Unorm
     f.engine.write64(error, 0);
-    const auto render = f.send(d, "newRenderPipelineStateWithDescriptor:error:", {descriptor, error});
+    const auto render_refl_out = f.block(8);
+    f.engine.write64(render_refl_out, 0);
+    const auto render = f.send(d, "newRenderPipelineStateWithDescriptor:options:reflection:error:",
+                               {descriptor, 3, render_refl_out, error});
     require(render != 0, "a render pipeline state of precompiled functions: " +
                              (f.engine.read64(error) ? f.cf.utf8(f.send(f.engine.read64(error), "localizedDescription")) : std::string()));
+    require(f.engine.read64(render_refl_out) != 0, "precompiled render pipeline synthesizes MTLRenderPipelineReflection");
+    require(f.send(render, "supportIndirectCommandBuffers") == 1, "precompiled render pipeline supports ICBs");
 
     const auto kernel = f.send(library, "newFunctionWithName:", {f.cf.string("generate2DMipmaps")});
     require(kernel != 0 && f.send(kernel, "functionType") == 3, "generate2DMipmaps (kernel)");
     f.engine.write64(error, 0);
-    const auto compute = f.send(d, "newComputePipelineStateWithFunction:error:", {kernel, error});
+    const auto compute_desc = make(f, "MTLComputePipelineDescriptor");
+    static_cast<void>(f.send(compute_desc, "setComputeFunction:", {kernel}));
+    static_cast<void>(f.send(compute_desc, "setThreadGroupSizeIsMultipleOfThreadExecutionWidth:", {1}));
+    const auto compute_refl_out = f.block(8);
+    f.engine.write64(compute_refl_out, 0);
+    const auto compute = f.send(d, "newComputePipelineStateWithDescriptor:options:reflection:error:",
+                                {compute_desc, 3, compute_refl_out, error});
     require(compute != 0 && f.send(compute, "maxTotalThreadsPerThreadgroup") >= 32 && f.send(compute, "threadExecutionWidth") == 32,
             "a compute pipeline state of a precompiled kernel answers its thread limits");
+    require(f.engine.read64(compute_refl_out) != 0 && f.send(compute, "supportIndirectCommandBuffers") == 1,
+            "precompiled compute pipeline synthesizes reflection and supports ICBs");
 }
 
 // MTLBinaryArchive: adding a compute pipeline creates it (into the device's
@@ -479,6 +492,24 @@ kernel void add_ten(device uint* out [[buffer(0)]]) { out[0] = 32u + 10u; }
             "asynchronously compiled pipeline executes correctly");
     for (const auto o : {queue, out, async_refl.load(), async_pipe.load(), fn, async_lib.load()})
         static_cast<void>(f.send(o, "release"));
+
+    // Post-tessellation vertex function patchType / patchControlPointCount.
+    const auto patch_err = f.block(8);
+    f.engine.write64(patch_err, 0);
+    const auto patch_lib = f.send(d, "newLibraryWithSource:options:error:", {f.cf.string(R"(
+#include <metal_stdlib>
+using namespace metal;
+struct CP { float4 pos [[attribute(0)]]; };
+struct PatchIn { patch_control_point<CP> cp; };
+[[patch(quad, 4)]] vertex float4 patch_vs(PatchIn in [[stage_in]], float2 uv [[position_in_patch]]) {
+    return in.cp[0].pos * (1.0f - uv.x) + in.cp[1].pos * uv.x;
+}
+)"), 0, patch_err});
+    require(patch_lib != 0, "patch vertex function compiles");
+    const auto patch_fn = f.send(patch_lib, "newFunctionWithName:", {f.cf.string("patch_vs")});
+    require(patch_fn != 0 && f.send(patch_fn, "patchType") == 2 && f.send(patch_fn, "patchControlPointCount") == 4,
+            "MTLFunction reports patchType=Quad(2) and patchControlPointCount=4");
+    for (const auto o : {patch_fn, patch_lib}) static_cast<void>(f.send(o, "release"));
 }
 
 } // namespace

@@ -357,8 +357,9 @@ VkPipeline ForeignPipeline::create_render(const json::Value& specialization_key,
     VkPipelineInputAssemblyStateCreateInfo assembly{VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO};
     assembly.topology = topology;
     VkPipelineViewportStateCreateInfo viewport{VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_STATE_CREATE_INFO};
-    viewport.viewportCount = dynamic(VK_DYNAMIC_STATE_VIEWPORT_WITH_COUNT) ? 0 : 1;
-    viewport.scissorCount = dynamic(VK_DYNAMIC_STATE_SCISSOR_WITH_COUNT) ? 0 : 1;
+    const std::uint32_t fixed_viewports = std::max(1U, u32_or(g["viewport_count"], 1));
+    viewport.viewportCount = dynamic(VK_DYNAMIC_STATE_VIEWPORT_WITH_COUNT) ? 0 : fixed_viewports;
+    viewport.scissorCount = dynamic(VK_DYNAMIC_STATE_SCISSOR_WITH_COUNT) ? 0 : fixed_viewports;
     VkPipelineRasterizationStateCreateInfo raster{VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO};
     raster.rasterizerDiscardEnable = g["rasterizer_discard"].as_bool().value_or(false);
     raster.polygonMode = raster_bits & raster_variant::fill_lines ? VK_POLYGON_MODE_LINE : VK_POLYGON_MODE_FILL;

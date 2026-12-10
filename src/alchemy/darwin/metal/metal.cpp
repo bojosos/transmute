@@ -322,6 +322,18 @@ void run_block_later(Address block, std::vector<std::uint64_t> arguments) {
     completion_thread()->post_block(block, std::move(arguments));
 }
 
+void run_on_completion_thread(std::function<void()> work) {
+    if (const auto thread = try_completion_thread()) {
+        thread->post([work = std::move(work)]() mutable {
+            auto& process = runtime().process;
+            if (engine_stop_requested(process.calling_engine())) return;
+            work();
+        });
+        return;
+    }
+    work();
+}
+
 bool run_async_compile(std::function<void()> host_work, std::function<void()> guest_delivery) {
     if (!async_compile_enabled()) return false;
     const auto thread = try_completion_thread();

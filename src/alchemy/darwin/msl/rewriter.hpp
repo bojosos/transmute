@@ -92,6 +92,12 @@ struct InterfaceSampler {
     std::string name;
 };
 
+struct InterfaceAccelerationStructure {
+    std::uint32_t index{};
+    std::string name;
+    std::optional<std::uint32_t> function_constant;
+};
+
 // A [[buffer]] argument of samplers only (ArgumentBufferSamplers): the
 // wrapper passes a static struct whose sampler handles name the elements of
 // the k-th argument-buffer binding (sampler handle bit 62 | k << 32 | element).
@@ -124,12 +130,14 @@ struct EntryPoint {
     std::vector<InterfaceTexture> textures;
     std::vector<InterfaceSampler> samplers;
     std::vector<InterfaceArgumentBuffer> argument_buffers;   // k = position
+    std::vector<InterfaceAccelerationStructure> acceleration_structures;
     std::vector<InterfaceThreadgroup> threadgroups;
     std::vector<InterfaceBuiltin> builtin_inputs;
     std::vector<InterfaceBuiltin> builtin_outputs;
     std::vector<InterfaceVarying> attributes;     // vertex [[stage_in]] (location = attribute index)
     std::vector<InterfaceVarying> inputs;         // fragment varyings
-    std::vector<InterfaceVarying> outputs;        // vertex varyings
+    std::vector<InterfaceVarying> outputs;        // vertex / mesh per-vertex varyings
+    std::vector<InterfaceVarying> primitive_outputs;   // mesh per-primitive varyings
     struct Color { std::uint32_t color{}, index{}; TypeSpelling type; std::string name; };
     std::vector<Color> colors;
     std::vector<Color> color_inputs;              // fragment [[color(n)]] inputs (framebuffer fetch)
@@ -137,6 +145,7 @@ struct EntryPoint {
     bool writes_stencil{}, writes_sample_mask{}, early_fragment_tests{}, invariant_position{};
     std::uint32_t max_total_threads_per_threadgroup{};
     std::optional<Patch> patch;                   // [[patch(kind, N)]] vertex (post-tessellation)
+    std::optional<MeshReflection> mesh;           // [[object]] / [[mesh]] metadata
     std::vector<std::string> notes;
 };
 

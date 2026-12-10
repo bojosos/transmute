@@ -17,11 +17,13 @@
 #include "alchemy/darwin/metal/gpu_identity.hpp"
 
 #include <array>
-#include <iomanip>
 #include <atomic>
 #include <bit>
-#include <memory>
 #include <chrono>
+#include <filesystem>
+#include <fstream>
+#include <iomanip>
+#include <memory>
 #include <thread>
 
 namespace {
@@ -44,6 +46,29 @@ void descriptors(Fixture& f) {
     require(f.send(log, "level") == 0 && f.send(log, "bufferSize") == 0, "log state descriptor defaults");
     static_cast<void>(f.send(log, "setLevel:", {4}));   // MTLLogLevelError
     require(f.send(log, "level") == 4, "level");
+
+    // Metal 3 mesh pipeline and RT acceleration structure descriptors.
+    const auto mesh = make(f, "MTLMeshRenderPipelineDescriptor");
+    require(f.send(mesh, "rasterSampleCount") == 1 && f.send(mesh, "isRasterizationEnabled") == 1,
+            "MTLMeshRenderPipelineDescriptor defaults");
+    static_cast<void>(f.send(mesh, "setPayloadMemoryLength:", {256}));
+    const auto mesh_copy = f.send(mesh, "copy");
+    require(mesh_copy != mesh && f.send(mesh_copy, "payloadMemoryLength") == 256, "mesh descriptor copies");
+    static_cast<void>(f.send(mesh, "reset"));
+    require(f.send(mesh, "payloadMemoryLength") == 0, "mesh descriptor resets");
+
+    const auto tri = f.send(f.cls("MTLAccelerationStructureTriangleGeometryDescriptor"), "descriptor");
+    require(tri != 0 && f.send(tri, "vertexFormat") == 30 && f.send(tri, "indexType") == 1 &&
+            f.send(tri, "allowDuplicateIntersectionFunctionInvocation") == 1,
+            "MTLAccelerationStructureTriangleGeometryDescriptor defaults");
+    static_cast<void>(f.send(tri, "setOpaque:", {1}));
+    static_cast<void>(f.send(tri, "setTriangleCount:", {42}));
+    require(f.send(tri, "isOpaque") == 1 && f.send(tri, "triangleCount") == 42, "triangle geometry descriptor properties");
+
+    const auto prim_as = f.send(f.cls("MTLPrimitiveAccelerationStructureDescriptor"), "descriptor");
+    require(prim_as != 0 && f.send(prim_as, "motionKeyframeCount") == 1, "MTLPrimitiveAccelerationStructureDescriptor defaults");
+    const auto inst_as = f.send(f.cls("MTLInstanceAccelerationStructureDescriptor"), "descriptor");
+    require(inst_as != 0 && f.send(inst_as, "instanceDescriptorStride") == 64, "MTLInstanceAccelerationStructureDescriptor defaults");
 }
 
 void counter_names(Fixture& f) {
@@ -138,11 +163,90 @@ void residency_and_io(Fixture& f) {
     for (const auto object : {set, a, b, queue, descriptor}) static_cast<void>(f.send(object, "release"));
 
     const auto error = f.block(8);
-    // The URL is never opened: any object stands in for it.
-    require(f.send(d, "newIOHandleWithURL:error:", {f.cf.string("file:///nonexistent.bin"), error}) == 0, "no Metal IO handle");
+    // Missing or non-URL object fails cleanly in MTLIOErrorDomain.
+    require(f.send(d, "newIOHandleWithURL:error:", {f.cf.string("file:///nonexistent.bin"), error}) == 0, "non-URL fails");
     const auto failure = f.engine.read64(error);
-    require(failure != 0 && f.cf.utf8(f.send(failure, "domain")) == "MTLIOErrorDomain" && f.send(failure, "code") == 2,
-            "MTLIOErrorDomain / MTLIOErrorInternal");
+    require(failure != 0 && f.cf.utf8(f.send(failure, "domain")) == "MTLIOErrorDomain" && f.send(failure, "code") == 1,
+            "MTLIOErrorDomain / MTLIOErrorURLInvalid");
+
+    // Real MTLIOCommandQueue: loadBuffer, loadBytes, loadTexture, signalEvent.
+    const auto tag = static_cast<std::uint64_t>(std::chrono::steady_clock::now().time_since_epoch().count());
+    const auto host_file = std::filesystem::weakly_canonical(std::filesystem::temp_directory_path()) /
+                           ("alchemy_metal_io_" + std::to_string(tag) + ".bin");
+    std::vector<std::uint8_t> payload(64);
+    for (std::size_t i = 0; i < payload.size(); ++i) payload[i] = static_cast<std::uint8_t>(0x30 + i);
+    {
+        std::ofstream out(host_file, std::ios::binary | std::ios::trunc);
+        out.write(reinterpret_cast<const char*>(payload.data()), static_cast<std::streamsize>(payload.size()));
+    }
+    std::string guest_file = host_file.generic_string();
+    if (f.process.map_guest_path && !host_file.root_name().empty()) {
+        const auto drive = host_file.root_name().string();
+        guest_file = "/Volumes/" + drive.substr(0, 1) + "/" + host_file.relative_path().generic_string();
+    }
+    const auto file_url = f.send(f.cls("NSURL"), "fileURLWithPath:isDirectory:", {f.cf.string(guest_file), 0});
+    f.engine.write64(error, 0);
+    const auto handle = f.send(d, "newIOFileHandleWithURL:error:", {file_url, error});
+    require(handle != 0 && f.engine.read64(error) == 0, "newIOFileHandleWithURL:error: opens file");
+    const auto io_q_desc = make(f, "MTLIOCommandQueueDescriptor");
+    static_cast<void>(f.send(io_q_desc, "setType:", {1}));   // Serial
+    const auto io_q = f.send(d, "newIOCommandQueueWithDescriptor:error:", {io_q_desc, error});
+    require(io_q != 0 && f.send(io_q, "device") == d, "newIOCommandQueueWithDescriptor:error:");
+
+    const auto dst_buf = f.send(d, "newBufferWithLength:options:", {64, 0});
+    const auto dst_bytes = f.block(32);
+    const auto tex_desc = make(f, "MTLTextureDescriptor");
+    static_cast<void>(f.send(tex_desc, "setPixelFormat:", {70}));   // RGBA8Unorm
+    static_cast<void>(f.send(tex_desc, "setWidth:", {4}));
+    static_cast<void>(f.send(tex_desc, "setHeight:", {4}));
+    const auto dst_tex = f.send(d, "newTextureWithDescriptor:", {tex_desc});
+    const auto io_ev = f.send(d, "newSharedEvent");
+
+    const auto io_cb = f.send(io_q, "commandBuffer");
+    require(io_cb != 0 && f.send(io_cb, "status") == 0, "MTLIOCommandBuffer starts pending");
+    static_cast<void>(f.send(io_cb, "loadBuffer:offset:size:sourceHandle:sourceHandleOffset:", {dst_buf, 8, 32, handle, 4}));
+    static_cast<void>(f.send(io_cb, "loadBytes:size:sourceHandle:sourceHandleOffset:", {dst_bytes, 16, handle, 16}));
+    const auto sz = f.block(24), org = f.block(24);
+    f.engine.write64(sz, 4); f.engine.write64(sz + 8, 4); f.engine.write64(sz + 16, 1);
+    f.engine.write64(org, 0); f.engine.write64(org + 8, 0); f.engine.write64(org + 16, 0);
+    alchemy::CallRegs lt{};
+    lt.x[2] = dst_tex; lt.x[3] = 0; lt.x[4] = 0; lt.x[5] = sz; lt.x[6] = 16; lt.x[7] = 64;
+    lt.push_stack(org);
+    lt.push_stack(handle);
+    lt.push_stack(0);
+    static_cast<void>(f.objc.send(io_cb,
+        "loadTexture:slice:level:size:sourceBytesPerRow:sourceBytesPerImage:destinationOrigin:sourceHandle:sourceHandleOffset:", lt));
+    static_cast<void>(f.send(io_cb, "signalEvent:value:", {io_ev, 7}));
+    static_cast<void>(f.send(io_cb, "commit"));
+    static_cast<void>(f.send(io_cb, "waitUntilCompleted"));
+    require(f.send(io_cb, "status") == 3 && f.send(io_cb, "error") == 0, "MTLIOCommandBuffer completes cleanly");
+    require(f.send(io_ev, "signaledValue") == 7, "MTLIOCommandBuffer signals shared event");
+
+    const auto buf_ptr = f.send(dst_buf, "contents");
+    bool buf_ok = true;
+    for (std::uint64_t i = 0; i < 32; ++i)
+        buf_ok &= f.memory().read8(buf_ptr + 8 + i) == static_cast<std::uint8_t>(0x30 + 4 + i);
+    require(buf_ok, "MTLIO loadBuffer: copied exact file slice");
+    bool bytes_ok = true;
+    for (std::uint64_t i = 0; i < 16; ++i)
+        bytes_ok &= f.memory().read8(dst_bytes + i) == static_cast<std::uint8_t>(0x30 + 16 + i);
+    require(bytes_ok, "MTLIO loadBytes: copied exact file slice");
+    const auto tex_readback = f.block(64);
+    const auto reg = f.block(48);
+    f.engine.write64(reg, 0); f.engine.write64(reg + 8, 0); f.engine.write64(reg + 16, 0);
+    f.engine.write64(reg + 24, 4); f.engine.write64(reg + 32, 4); f.engine.write64(reg + 40, 1);
+    alchemy::CallRegs gb{};
+    gb.x[2] = tex_readback; gb.x[3] = 16; gb.x[4] = 64; gb.x[5] = reg; gb.x[6] = 0; gb.x[7] = 0;
+    static_cast<void>(f.objc.send(dst_tex, "getBytes:bytesPerRow:bytesPerImage:fromRegion:mipmapLevel:slice:", gb));
+    bool tex_ok = true;
+    for (std::uint64_t i = 0; i < 64; ++i)
+        tex_ok &= f.memory().read8(tex_readback + i) == static_cast<std::uint8_t>(0x30 + i);
+    require(tex_ok, "MTLIO loadTexture: populated texture texels");
+
+    for (const auto object : {io_ev, dst_tex, tex_desc, dst_buf, io_q, io_q_desc, handle})
+        static_cast<void>(f.send(object, "release"));
+    std::error_code ignored_ec;
+    std::filesystem::remove(host_file, ignored_ec);
 }
 
 Address device(Fixture& f) {

@@ -58,7 +58,8 @@ struct DeviceProfile {
     std::uint32_t argument_buffers_tier{};          // MTLArgumentBuffersTier1 = 0, Tier2 = 1
     std::uint32_t read_write_texture_tier{};        // MTLReadWriteTextureTierNone/1/2
     bool barycentric_coordinates{}, bc_compression{}, float32_filtering{}, float32_blending{},
-        depth24_stencil8{}, query_texture_lod{true}, shader_draw_parameters{};
+        depth24_stencil8{}, query_texture_lod{true}, shader_draw_parameters{},
+        raytracing{}, mesh_shaders{};
     std::uint32_t texture_sample_counts{};          // VkSampleCountFlags valid for color and depth targets
     // VkResolveModeFlags of multisample depth and stencil resolves
     // (MTLMultisampleDepthResolveFilter Min/Max need MIN/MAX).
@@ -137,6 +138,14 @@ public:
     // VK_KHR/EXT_vertex_attribute_divisor vertexAttributeInstanceRateDivisor:
     // MTLVertexStepFunctionPerInstance with a stepRate above 1.
     bool vertex_attribute_divisor{};
+    // VK_EXT_shader_atomic_float: atomic_fetch_add/min/max on float buffers & images.
+    bool shader_atomic_float{};
+#ifdef VK_EXT_SHADER_ATOMIC_FLOAT_EXTENSION_NAME
+    VkPhysicalDeviceShaderAtomicFloatFeaturesEXT shader_atomic_float_features{};
+#endif
+    // Metal 3 inline ray tracing (VK_KHR_acceleration_structure + VK_KHR_ray_query)
+    // and mesh shaders (VK_EXT_mesh_shader).
+    bool acceleration_structure{}, ray_query{}, mesh_shader{};
     std::uint32_t timestamp_valid_bits{};           // of the queue family
     // The GPU's timestamp counter now, in the ticks timestamp queries write
     // (VK_KHR/EXT_calibrated_timestamps); nullopt without the extension.

@@ -57,14 +57,25 @@ for exe in alchemy-fx alchemy fx-cache-fold; do
     fi
 done
 
+staged_m2v=0
 for candidate in "$M2V_CAPI" "$BUILD_DIR/Release/libm2v_capi.so" "$BUILD_DIR/libm2v_capi.so" \
                  "$ARTIFACTS_DIR/m2v-capi/libm2v_capi.so" "$ARTIFACTS_DIR/m2v-capi/lib/libm2v_capi.so"; do
     if [[ -n "$candidate" && -f "$candidate" ]]; then
         cp -f "$candidate" "$OUTPUT_DIR/libm2v_capi.so"
         echo "Staged AIR translator: libm2v_capi.so"
+        for lgpl_doc in COPYING COPYING.LESSER; do
+            if [[ -f "$REPO_ROOT/external/m2v-capi/$lgpl_doc" ]]; then
+                cp -f "$REPO_ROOT/external/m2v-capi/$lgpl_doc" "$OUTPUT_DIR/$lgpl_doc"
+                echo "Staged AIR translator license: $lgpl_doc"
+            fi
+        done
+        staged_m2v=1
         break
     fi
 done
+if [[ "$staged_m2v" -eq 0 ]]; then
+    echo "Note: libm2v_capi.so not found; precompiled .metallib translation will be unavailable until built"
+fi
 
 staged_runtimes=0
 if [[ -d "$ARTIFACTS_DIR" ]]; then

@@ -310,8 +310,8 @@ bool valid_builtin(Stage stage, Builtin builtin, bool input) {
         return (stage == Stage::vertex && !input) || (stage == Stage::fragment && input);
     // SIMD-group lane and width are fragment inputs too (MSL 2.2).
     case Builtin::thread_index_in_simdgroup: case Builtin::threads_per_simdgroup:
-        return (stage == Stage::kernel || stage == Stage::fragment) && input;
-    default: return stage == Stage::kernel && input;
+        return (stage == Stage::kernel || stage == Stage::fragment || stage == Stage::object || stage == Stage::mesh) && input;
+    default: return (stage == Stage::kernel || stage == Stage::object || stage == Stage::mesh) && input;
     }
 }
 
@@ -405,6 +405,7 @@ private:
         std::vector<std::vector<std::size_t>> params;   // significant indices per parameter (attributes removed)
         std::vector<std::vector<Attribute>> param_attributes;
         std::uint32_t line{};
+        std::size_t start_token{};
     };
 
     std::vector<std::string> files_;           // before tokens_: filled by tokenize
@@ -426,6 +427,95 @@ private:
     // two different spellings (in different scopes) are not resolved.
     std::map<std::string, std::string> aliases_;
     std::set<std::string> ambiguous_aliases_;
+    std::set<std::string> mesh_vertex_writers_;
+    std::set<std::string> mesh_prim_writers_;
+
+    std::string resolve_alias_text(std::string text) const {
+        for (int depth = 0; depth < 16; ++depth) {
+            std::string key;
+            for (const auto c : text) if (c != ' ') key += c;
+            if (key.rfind("::", 0) == 0) key = key.substr(2);
+            auto found = aliases_.find(key);
+            if (found == aliases_.end()) {
+                const auto colon = key.rfind("::");
+                if (colon == std::string::npos) break;
+                found = aliases_.find(key.substr(colon + 2));
+                if (found == aliases_.end()) break;
+            }
+            text = found->second;
+        }
+        return text;
+    }
+
+    static bool is_acceleration_structure_type(std::string_view input) {
+        std::string s;
+        for (const auto c : input) if (c != ' ') s += c;
+        for (const auto* prefix : {"const", "metal::", "raytracing::", "::"}) {
+            const std::size_t len = std::string_view(prefix).size();
+            while (s.rfind(prefix, 0) == 0) s.erase(0, len);
+        }
+        while (!s.empty() && (s.back() == '&' || s.back() == '*')) s.pop_back();
+        if (s == "instance_acceleration_structure" || s == "primitive_acceleration_structure") return true;
+        return s.rfind("acceleration_structure<", 0) == 0 || s == "acceleration_structure";
+    }
+
+    static bool is_mesh_grid_properties_type(std::string_view input) {
+        std::string s;
+        for (const auto c : input) if (c != ' ') s += c;
+        for (const auto* prefix : {"const", "metal::", "::"}) {
+            const std::size_t len = std::string_view(prefix).size();
+            while (s.rfind(prefix, 0) == 0) s.erase(0, len);
+        }
+        while (!s.empty() && s.back() == '&') s.pop_back();
+        return s == "mesh_grid_properties";
+    }
+
+    struct ParsedMeshType {
+        std::string vertex_type;
+        std::string prim_type;
+        std::uint32_t max_vertices{};
+        std::uint32_t max_primitives{};
+        std::uint32_t topology{2};   // 0 point, 1 line, 2 triangle
+    };
+
+    bool parse_mesh_type(std::string_view input, ParsedMeshType& out) const {
+        std::string resolved = resolve_alias_text(std::string(input));
+        std::string s;
+        for (const auto c : resolved) if (c != ' ') s += c;
+        for (const auto* prefix : {"const", "metal::", "::"}) {
+            const std::size_t len = std::string_view(prefix).size();
+            while (s.rfind(prefix, 0) == 0) s.erase(0, len);
+        }
+        while (!s.empty() && s.back() == '&') s.pop_back();
+        if (s.rfind("mesh<", 0) != 0 || s.back() != '>') return false;
+        const auto inner = s.substr(5, s.size() - 6);
+        std::vector<std::string> args;
+        std::string cur;
+        int depth = 0;
+        for (const char c : inner) {
+            if (c == '<' || c == '(') ++depth;
+            else if (c == '>' || c == ')') --depth;
+            if (c == ',' && depth == 0) { args.push_back(cur); cur.clear(); continue; }
+            cur += c;
+        }
+        if (!cur.empty()) args.push_back(cur);
+        if (args.size() < 4 || args.size() > 5) return false;
+        const auto mv = evaluate_integer(args[2]);
+        const auto mp = evaluate_integer(args[3]);
+        if (!mv || !mp || *mv == 0 || *mp == 0) return false;
+        out.vertex_type = args[0];
+        out.prim_type = args[1];
+        out.max_vertices = *mv;
+        out.max_primitives = *mp;
+        out.topology = 2;
+        if (args.size() == 5) {
+            const auto& t = args[4];
+            if (t.find("point") != std::string::npos) out.topology = 0;
+            else if (t.find("line") != std::string::npos) out.topology = 1;
+            else out.topology = 2;
+        }
+        return true;
+    }
 
     void record_alias(std::size_t s, std::size_t e) {
         std::string name, type;
@@ -1119,6 +1209,8 @@ private:
             if (attribute.name == "vertex") stage = Stage::vertex;
             else if (attribute.name == "fragment") stage = Stage::fragment;
             else if (attribute.name == "kernel") stage = Stage::kernel;
+            else if (attribute.name == "object") stage = Stage::object;
+            else if (attribute.name == "mesh") stage = Stage::mesh;
         }
         // Attributes after the parameter list ([[...]] before the body).
         if (rparen < open) strip_attributes(rparen + 1, open, attributes);
@@ -1127,6 +1219,7 @@ private:
             entry.stage = *stage;
             entry.path = scope.path;
             entry.line = line_of(s);
+            entry.start_token = s;
             entry.attributes = attributes;
             if (stage_token < sig_.size()) T(stage_token).removed = true;
             std::size_t name_at = lparen;
@@ -1592,8 +1685,7 @@ private:
                     patch.control_points = static_cast<std::uint32_t>(*count);
                 }
                 entry.patch = patch;
-            } else if (attribute.name == "visible" || attribute.name == "stitchable" ||
-                       attribute.name == "object" || attribute.name == "mesh" || attribute.name == "intersection")
+            } else if (attribute.name == "visible" || attribute.name == "stitchable" || attribute.name == "intersection")
                 error(attribute.line, "[[" + attribute.name + "]] functions are unsupported");
             else if (attribute.name == "required_threads_per_threadgroup")
                 entry.notes.push_back("required_threads_per_threadgroup is ignored");
@@ -1604,6 +1696,7 @@ private:
         // Kernels: Vulkan runs whole workgroups, so the threads past a
         // non-uniform dispatchThreads: grid return before anything else.
         if (entry.stage == Stage::kernel) body << "    if (__msl_kernel_outside_grid()) return;\n";
+        if (entry.stage == Stage::object) body << "    __msl_object_init_grid();\n";
         std::vector<std::string> args;
         std::uint32_t next_input = 0;
         implicit_indices(pending);
@@ -1680,6 +1773,16 @@ private:
                     }
                     if (buffer.index >= maximum_buffers) {
                         error(attribute.line, "buffer index " + std::to_string(buffer.index) + " out of range");
+                        continue;
+                    }
+                    if (is_acceleration_structure_type(resolve_alias_text(type))) {
+                        InterfaceAccelerationStructure accel;
+                        accel.index = buffer.index;
+                        accel.name = name;
+                        accel.function_constant = condition_index;
+                        body << "    " << type << ' ' << var << "; " << var << ".__h = " << buffer.index << "u;\n";
+                        args.push_back(var);
+                        entry.acceleration_structures.push_back(std::move(accel));
                         continue;
                     }
                     std::string pointee = type;
@@ -1793,8 +1896,8 @@ private:
                     args.push_back(var);
                     entry.samplers.push_back(std::move(sampler));
                 } else if (kind == "threadgroup") {
-                    if (entry.stage != Stage::kernel) {
-                        error(attribute.line, "[[threadgroup]] parameters are only valid in kernels");
+                    if (entry.stage != Stage::kernel && entry.stage != Stage::object && entry.stage != Stage::mesh) {
+                        error(attribute.line, "[[threadgroup]] parameters are only valid in kernel, object or mesh functions");
                         continue;
                     }
                     InterfaceThreadgroup group;
@@ -1865,6 +1968,27 @@ private:
                     body << "    " << type << ' ' << var << " = metal::__msl_color_in<" << type << ">(" << *color << "u);\n";
                     args.push_back(var);
                     entry.color_inputs.push_back({*color, 0, resolve_spelling(type), name});
+                } else if (kind == "payload") {
+                    if (entry.stage != Stage::object && entry.stage != Stage::mesh) {
+                        error(attribute.line, "[[payload]] parameters are only valid in [[object]] and [[mesh]] functions");
+                        continue;
+                    }
+                    std::string pointee = type;
+                    const bool is_ref = !pointee.empty() && pointee.back() == '&';
+                    const bool is_ptr = !pointee.empty() && pointee.back() == '*';
+                    if (!is_ref && !is_ptr) {
+                        error(attribute.line, "[[payload]] parameter '" + name + "' must be a reference or pointer");
+                        continue;
+                    }
+                    pointee.pop_back();
+                    while (!pointee.empty() && pointee.back() == ' ') pointee.pop_back();
+                    auto clean = pointee;
+                    for (const auto* word : {"__local ", "const ", "volatile ", "object_data "}) {
+                        std::size_t at;
+                        while ((at = clean.find(word)) != std::string::npos) clean.erase(at, std::string_view(word).size());
+                    }
+                    body << "    " << pointee << "* " << var << " = (" << pointee << "*)__msl_payload_ptr(sizeof(" << clean << "));\n";
+                    args.push_back(is_ref ? "*" + var : var);
                 } else if (kind == "raster_order_group") {
                     handled = false;
                     continue;
@@ -1896,6 +2020,82 @@ private:
                         }
                         args.push_back(var);
                     }
+                }
+            }
+            if (!handled && entry.stage == Stage::object && is_mesh_grid_properties_type(resolve_alias_text(type))) {
+                handled = true;
+                body << "    metal::mesh_grid_properties " << var << "{};\n";
+                args.push_back(var);
+            }
+            if (!handled && entry.stage == Stage::mesh) {
+                ParsedMeshType parsed;
+                if (parse_mesh_type(type, parsed)) {
+                    handled = true;
+                    MeshReflection mr;
+                    mr.max_vertices = parsed.max_vertices;
+                    mr.max_primitives = parsed.max_primitives;
+                    mr.topology = parsed.topology;
+                    entry.mesh = mr;
+
+                    std::uint32_t next_loc = 0;
+                    std::ostringstream spec_code;
+                    if (const auto* vdef = find_struct(parsed.vertex_type)) {
+                        const bool emit_writer = mesh_vertex_writers_.insert(vdef->qualified).second;
+                        if (emit_writer) {
+                            spec_code << "namespace metal { template<> struct __mesh_vertex_writer<::" << vdef->qualified
+                                      << "> { static inline void write(uint __idx, const ::" << vdef->qualified << "& __v) {\n";
+                        }
+                        for (const auto& member : vdef->members) {
+                            if (find_attribute(member.attributes, "position")) {
+                                if (emit_writer) spec_code << "    __msl_mesh_pos(__idx, __v." << member.name << ".v);\n";
+                                continue;
+                            }
+                            InterfaceVarying v;
+                            v.member = member.name;
+                            v.name = member.name;
+                            v.location = next_loc++;
+                            v.type = resolve_spelling(member.type);
+                            if (const auto* u = find_attribute(member.attributes, "user"); u && !u->args.empty())
+                                v.name = u->args[0];
+                            if (find_attribute(member.attributes, "flat")) v.interpolation = Interpolation::flat;
+                            if (emit_writer)
+                                spec_code << "    __msl_mesh_v_field<decltype(__v." << member.name << ")>(" << v.location
+                                          << "u, __idx, __v." << member.name << ");\n";
+                            entry.outputs.push_back(std::move(v));
+                        }
+                        if (emit_writer) spec_code << "} }; }\n";
+                    }
+                    if (parsed.prim_type != "void") {
+                        if (const auto* pdef = find_struct(parsed.prim_type)) {
+                            const bool emit_writer = mesh_prim_writers_.insert(pdef->qualified).second;
+                            if (emit_writer) {
+                                spec_code << "namespace metal { template<> struct __mesh_prim_writer<::" << pdef->qualified
+                                          << "> { static inline void write(uint __idx, const ::" << pdef->qualified << "& __p) {\n";
+                            }
+                            for (const auto& member : pdef->members) {
+                                InterfaceVarying v;
+                                v.member = member.name;
+                                v.name = member.name;
+                                v.location = next_loc++;
+                                v.type = resolve_spelling(member.type);
+                                v.interpolation = Interpolation::flat;
+                                if (const auto* u = find_attribute(member.attributes, "user"); u && !u->args.empty())
+                                    v.name = u->args[0];
+                                if (emit_writer)
+                                    spec_code << "    __msl_mesh_p_field<decltype(__p." << member.name << ")>(" << v.location
+                                              << "u, __idx, __p." << member.name << ");\n";
+                                entry.primitive_outputs.push_back(std::move(v));
+                            }
+                            if (emit_writer) spec_code << "} }; }\n";
+                        }
+                    }
+                    if (const auto s_code = spec_code.str(); !s_code.empty()) {
+                        auto& tok = T(pending.start_token);
+                        tok.before += std::string("\n") + user_code_end + s_code + user_code_begin + "# " +
+                                      std::to_string(tok.line) + " \"" + files_[tok.file] + "\"\n";
+                    }
+                    body << "    " << type << ' ' << var << "{};\n";
+                    args.push_back(var);
                 }
             }
             if (!handled) error(line, "entry point parameter '" + name + "' has no MSL attribute");
@@ -2237,7 +2437,7 @@ private:
 
     static std::string rename_word(const std::string& word) {
         static const std::map<std::string_view, std::string_view> renames = {
-            {"device", "__global"}, {"constant", "__global"}, {"threadgroup", "__local"}, {"thread", ""},
+            {"device", "__global"}, {"constant", "__global"}, {"threadgroup", "__local"}, {"object_data", "__local"}, {"thread", ""},
             {"global", "__msl_id_global"}, {"local", "__msl_id_local"}, {"generic", "__msl_id_generic"},
             {"read_only", "__msl_id_read_only"}, {"write_only", "__msl_id_write_only"},
             {"read_write", "__msl_id_read_write"}, {"pipe", "__msl_id_pipe"}, {"kernel", "__msl_id_kernel"},
@@ -2327,7 +2527,7 @@ private:
                     s += 3;
                     continue;
                 }
-                if (token.text == "threadgroup_imageblock" || token.text == "ray_data" || token.text == "object_data") {
+                if (token.text == "threadgroup_imageblock" || token.text == "ray_data") {
                     error(token.line, "the '" + token.text + "' address space is unsupported");
                     continue;
                 }
@@ -2368,7 +2568,7 @@ TypeSpelling parse_type_spelling(std::string_view input) {
         if (!current.empty()) words.push_back(current);
         for (auto& w : words) {
             if (w == "const" || w == "volatile" || w == "__global" || w == "__local" || w == "device" ||
-                w == "constant" || w == "thread" || w == "threadgroup" || w == "struct" || w == "&" || w == "*")
+                w == "constant" || w == "thread" || w == "threadgroup" || w == "object_data" || w == "struct" || w == "&" || w == "*")
                 continue;
             text += w;
         }

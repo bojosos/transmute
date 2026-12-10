@@ -31,6 +31,7 @@
 #include <array>
 #include <bit>
 #include <cstdint>
+#include <filesystem>
 #include <functional>
 #include <memory>
 #include <mutex>
@@ -190,6 +191,12 @@ void install_objects(Runtime& runtime);
 [[nodiscard]] Address system_device_object();
 // The host event of a guest MTLEvent / MTLSharedEvent.
 [[nodiscard]] std::shared_ptr<Event> event_of(Address object);
+// Host helpers shared with residency.cpp (MTLIO).
+[[nodiscard]] std::filesystem::path host_path_from_url(Address url);
+[[nodiscard]] std::shared_ptr<Buffer> buffer_of_object(Address object);
+[[nodiscard]] std::shared_ptr<Texture> texture_of_object_ptr(Address object);
+// Posts host work onto the Metal completion thread (runs synchronously if unavailable).
+void run_on_completion_thread(std::function<void()> work);
 
 // ---- g3: IOSurface-backed textures (surface_textures.cpp) ---------------------------------
 // -[MTLDevice newTextureWithDescriptor:iosurface:plane:], -[MTLTexture

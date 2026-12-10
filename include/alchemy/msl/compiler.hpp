@@ -98,10 +98,14 @@
 
 namespace alchemy::msl {
 
-enum class Stage : std::uint32_t { vertex, fragment, kernel };
+enum class Stage : std::uint32_t { vertex, fragment, kernel, object, mesh };
 
 [[nodiscard]] constexpr std::uint32_t stage_descriptor_set(Stage stage) noexcept {
-    return stage == Stage::fragment ? 1U : 0U;
+    switch (stage) {
+    case Stage::fragment: return 1U;
+    case Stage::object: return 3U;
+    default: return 0U;   // vertex, kernel, mesh -> set 0
+    }
 }
 inline constexpr std::uint32_t argument_table_binding = 0;
 inline constexpr std::uint32_t texture_binding_base = 16;
@@ -122,6 +126,9 @@ inline constexpr std::uint32_t color_input_binding_base = 224;
 //   272 + k  k-th ArgumentBufferSamplers used by sample_compare / gather_compare
 inline constexpr std::uint32_t sampler_compare_binding_base = 256;
 inline constexpr std::uint32_t argument_buffer_compare_sampler_binding_base = 272;
+// Inline ray tracing (Metal 3 / VK_KHR_acceleration_structure + VK_KHR_ray_query):
+// acceleration_structure<...> at [[buffer(n)]] takes binding 288 + n in its stage's set.
+inline constexpr std::uint32_t acceleration_structure_binding_base = 288;
 // Argument buffers holding textures and samplers (bindless, M2): one
 // device-wide descriptor set at this index for every stage. A texture or
 // sampler read from an argument buffer is an MTLResourceID, its index into
@@ -208,7 +215,8 @@ enum class Access : std::uint32_t { read, write, read_write, sample };
 
 // ---- reflection -------------------------------------------------------------------------
 enum class DescriptorType : std::uint32_t { uniform_buffer, storage_buffer, sampled_image, storage_image, sampler,
-    uniform_texel_buffer, storage_texel_buffer, input_attachment /* addition by A6, wave 2 */ };
+    uniform_texel_buffer, storage_texel_buffer, input_attachment /* addition by A6, wave 2 */,
+    acceleration_structure /* Metal 3 ray query */ };
 
 struct Descriptor {
     std::uint32_t set{}, binding{};
@@ -406,6 +414,22 @@ enum class Builtin : std::uint32_t { vertex_id, instance_id, base_vertex, base_i
     thread_index_in_simdgroup, simdgroup_index_in_threadgroup, threads_per_simdgroup, simdgroups_per_threadgroup,
     barycentric_coord, barycentric_coord_no_perspective, position_in_patch, patch_id };
 
+struct AccelerationStructureBinding {
+    std::uint32_t index{};                // [[buffer(n)]]
+    std::string name;
+    Descriptor descriptor;                // set = stage set, binding = 288 + index, acceleration_structure
+    bool used{true};
+    std::optional<std::uint32_t> function_constant;
+};
+
+// Metal 3 mesh / object stage metadata (SPV_EXT_mesh_shader).
+struct MeshReflection {
+    std::uint32_t max_vertices{};
+    std::uint32_t max_primitives{};
+    std::uint32_t topology{2};            // 0 = point, 1 = line, 2 = triangle
+    std::uint32_t payload_size{};         // bytes in TaskPayloadWorkgroupEXT (0 if none)
+};
+
 struct Reflection {
     Stage stage{Stage::vertex};
     std::vector<Type> types;              // every type referenced below, by index
@@ -416,12 +440,15 @@ struct Reflection {
     std::vector<SamplerBinding> samplers;
     std::vector<ConstexprSampler> constexpr_samplers;
     std::vector<ArgumentBufferSamplers> argument_buffers;   // addition by A6, wave 2
+    std::vector<AccelerationStructureBinding> acceleration_structures;   // Metal 3 ray query
     std::vector<FunctionConstant> function_constants;
     std::vector<Builtin> builtins;        // builtins the entry point reads or writes
-    // Vertex.
+    // Vertex / Mesh.
     std::vector<VertexAttribute> stage_in;
     std::optional<Patch> patch;           // a post-tessellation vertex function (M5)
-    std::vector<Varying> outputs;         // vertex outputs besides [[position]]/[[point_size]]/[[clip_distance]]
+    std::optional<MeshReflection> mesh;   // Metal 3 [[object]] or [[mesh]] stage metadata
+    std::vector<Varying> outputs;         // vertex / mesh per-vertex outputs besides [[position]]/[[point_size]]/[[clip_distance]]
+    std::vector<Varying> primitive_outputs;   // mesh per-primitive outputs (PerPrimitiveEXT)
     // Fragment.
     std::vector<Varying> inputs;
     std::vector<FragmentOutput> color_outputs;

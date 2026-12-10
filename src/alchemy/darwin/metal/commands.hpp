@@ -138,8 +138,8 @@ struct RenderPass {
 struct Viewport { double x{}, y{}, width{}, height{}, znear{}, zfar{1}; };
 struct Scissor { std::uint64_t x{}, y{}, width{}, height{}; };
 
-enum class Stage : std::uint32_t { vertex = 0, fragment = 1, kernel = 2 };
-enum class EncoderKind : std::uint32_t { none, render, compute, blit };
+enum class Stage : std::uint32_t { vertex = 0, fragment = 1, kernel = 2, object = 3, mesh = 4 };
+enum class EncoderKind : std::uint32_t { none, render, compute, blit, acceleration_structure };
 
 class IndirectCommandBuffer;
 
@@ -158,6 +158,7 @@ public:
     void begin_render(const RenderPass& pass);
     void begin_compute(bool concurrent, EncoderSamples samples = {});
     void begin_blit(EncoderSamples samples = {});
+    void begin_acceleration_structure(EncoderSamples samples = {});
     void end_encoding();
     void push_debug_group(const std::string& name);
     void pop_debug_group();
@@ -172,9 +173,11 @@ public:
     void set_attribute_stride(Stage stage, std::uint32_t index, std::uint64_t stride);
     void set_texture(Stage stage, std::uint32_t index, std::shared_ptr<Texture> texture);
     void set_sampler(Stage stage, std::uint32_t index, std::shared_ptr<Sampler> sampler);
+    void set_acceleration_structure(Stage stage, std::uint32_t index, std::shared_ptr<AccelerationStructure> acceleration_structure);
 
     // Render state.
     void set_render_pipeline(std::shared_ptr<RenderPipeline> pipeline);
+    void set_render_pipeline(std::shared_ptr<MeshRenderPipeline> pipeline);
     void set_viewports(std::span<const Viewport> viewports);
     void set_scissors(std::span<const Scissor> scissors);
     void set_cull_mode(std::uint32_t mode);           // MTLCullMode
@@ -194,6 +197,25 @@ public:
     void draw_indirect(std::uint32_t primitive, const std::shared_ptr<Buffer>& indirect, std::uint64_t offset);
     void draw_indexed_indirect(std::uint32_t primitive, std::uint32_t index_type, const std::shared_ptr<Buffer>& index_buffer,
                                std::uint64_t index_offset, const std::shared_ptr<Buffer>& indirect, std::uint64_t offset);
+    // Mesh shader draws (Metal 3, VK_EXT_mesh_shader).
+    void draw_mesh_threadgroups(const std::array<std::uint32_t, 3>& groups,
+                                const std::array<std::uint32_t, 3>& object_threads,
+                                const std::array<std::uint32_t, 3>& mesh_threads);
+    void draw_mesh_threads(const std::array<std::uint32_t, 3>& grid,
+                           const std::array<std::uint32_t, 3>& object_threads,
+                           const std::array<std::uint32_t, 3>& mesh_threads);
+    void draw_mesh_threadgroups_indirect(const std::shared_ptr<Buffer>& indirect, std::uint64_t offset,
+                                         const std::array<std::uint32_t, 3>& object_threads,
+                                         const std::array<std::uint32_t, 3>& mesh_threads);
+    // Acceleration structure commands (Metal 3, VK_KHR_acceleration_structure).
+    void build_acceleration_structure(const std::shared_ptr<AccelerationStructure>& dst,
+                                      const AccelerationStructureBuildDesc& desc,
+                                      const std::shared_ptr<Buffer>& scratch, std::uint64_t scratch_offset,
+                                      const std::shared_ptr<AccelerationStructure>& refit_src = nullptr);
+    void copy_acceleration_structure(const std::shared_ptr<AccelerationStructure>& src,
+                                     const std::shared_ptr<AccelerationStructure>& dst, bool compact);
+    void write_compacted_size(const std::shared_ptr<AccelerationStructure>& as,
+                              const std::shared_ptr<Buffer>& buffer, std::uint64_t offset);
     // memoryBarrierWithScope: (MTLBarrierScope bits) in render and compute encoders.
     // Tessellation (M5): setTessellationFactorBuffer:offset:instanceStride:,
     // setTessellationFactorScale:, and drawPatches / drawIndexedPatches, direct
@@ -316,6 +338,7 @@ private:
         std::array<Binding, 31> buffers{};
         std::vector<std::shared_ptr<Texture>> textures = std::vector<std::shared_ptr<Texture>>(128);
         std::array<std::shared_ptr<Sampler>, 16> samplers{};
+        std::array<std::shared_ptr<AccelerationStructure>, 31> acceleration_structures{};
         bool dirty{true};
         VkDescriptorSet set{};
     };
@@ -352,6 +375,7 @@ private:
     VkDescriptorSet allocate_set(VkDescriptorSetLayout layout);
     VkDescriptorSet write_set(StageState& state, const StageLayout& layout, const msl::Reflection* reflection);
     void flush_render(std::uint32_t primitive);
+    void flush_mesh_render(const std::array<std::uint32_t, 3>& object_threads, const std::array<std::uint32_t, 3>& mesh_threads);
     // Translated pipelines (commands_foreign.cpp): the BindState of what is
     // bound, the plan's descriptor sets and push constants, and the draw or
     // dispatch the translator's commands describe.
@@ -419,13 +443,14 @@ private:
     VkExtent2D extent_{};
     std::uint32_t pass_layers_{1};
     std::shared_ptr<RenderPipeline> render_pipeline_;
+    std::shared_ptr<MeshRenderPipeline> mesh_pipeline_;
     std::shared_ptr<air::ForeignPipeline> foreign_render_, foreign_compute_;
     std::vector<VkImageView> foreign_views_;   // destroyed with the command buffer's resources
     std::map<std::string, VkImageView> foreign_view_cache_;
     VkPipeline bound_pipeline_{};
     VkPipelineLayout bound_layout_{};
     std::shared_ptr<DepthStencilState> depth_stencil_;
-    std::array<StageState, 2> render_stages_{};
+    std::array<StageState, 4> render_stages_{};   // [0] vertex, [1] fragment, [2] mesh, [3] object
     std::uint32_t bound_topology_{UINT32_MAX};
     std::array<VkBuffer, 31> bound_vertex_buffers_{};
     std::shared_ptr<Buffer> tessellation_factors_;
@@ -482,6 +507,7 @@ struct IndirectRenderCommand {
     enum class Kind : std::uint32_t { none, draw, draw_indexed, draw_patches, draw_indexed_patches };
     Kind kind{Kind::none};
     std::shared_ptr<RenderPipeline> pipeline;   // not inherited
+    std::shared_ptr<air::ForeignPipeline> foreign;   // precompiled metallib pipeline, not inherited
     std::array<IndirectBinding, 31> vertex{}, fragment{};   // not inherited
     std::uint32_t primitive{}, vertex_start{}, count{}, instance_count{}, base_instance{};   // count: vertices or indices
     std::uint32_t index_type{};
@@ -497,6 +523,7 @@ struct IndirectComputeCommand {
     enum class Kind : std::uint32_t { none, threadgroups, threads };
     Kind kind{Kind::none};
     std::shared_ptr<ComputePipeline> pipeline;   // not inherited
+    std::shared_ptr<air::ForeignPipeline> foreign;   // precompiled metallib pipeline, not inherited
     std::array<IndirectBinding, 31> buffers{};   // not inherited
     std::array<std::uint32_t, 31> threadgroup_memory{};
     std::array<std::uint32_t, 3> grid{}, threads{};

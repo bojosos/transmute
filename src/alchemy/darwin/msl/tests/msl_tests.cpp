@@ -1259,6 +1259,44 @@ fragment float4 dual_f(texture2d<float> c [[texture(0)]], depth2d<float> d [[tex
                     t.arguments[3].stride == 8 && t.arguments[4].offset == 40 && t.argument_length == 48,
                 "argument buffer texture and sampler members are 8-byte MTLResourceIDs read through the bindless set");
     }
+    {
+        // Metal 3 inline ray tracing (SPV_KHR_ray_query).
+        const auto r = compile_fixture("ray_query.metal");
+        const auto& k = function(r, "trace_primary");
+        validate_spirv(k.spirv, "ray_query.trace_primary");
+        require(k.reflection.stage == Stage::kernel, "ray_query stage");
+        require(k.reflection.acceleration_structures.size() == 1 &&
+                    k.reflection.acceleration_structures[0].index == 0 &&
+                    k.reflection.acceleration_structures[0].descriptor.binding == msl::acceleration_structure_binding_base &&
+                    k.reflection.acceleration_structures[0].descriptor.type == DescriptorType::acceleration_structure &&
+                    k.reflection.acceleration_structures[0].used,
+                "ray_query acceleration_structure reflection");
+        require(spirv_has_opcode(k.spirv, 4472) && spirv_has_opcode(k.spirv, 4473) && spirv_has_opcode(k.spirv, 4477),
+                "ray_query SPIR-V emits OpTypeRayQueryKHR, OpRayQueryInitializeKHR, OpRayQueryProceedKHR");
+    }
+    {
+        // Metal 3 object + mesh shaders (SPV_EXT_mesh_shader).
+        const auto r = compile_fixture("mesh_shader.metal");
+        const auto& obj = function(r, "obj_main");
+        const auto& mesh = function(r, "mesh_main");
+        validate_spirv(obj.spirv, "mesh_shader.obj_main");
+        validate_spirv(mesh.spirv, "mesh_shader.mesh_main");
+        require(obj.reflection.stage == Stage::object && obj.reflection.argument_table.set == 3 &&
+                    obj.reflection.mesh && obj.reflection.mesh->payload_size >= 16,
+                "object stage descriptor set 3 and payload reflection");
+        require(mesh.reflection.stage == Stage::mesh && mesh.reflection.mesh &&
+                    mesh.reflection.mesh->max_vertices == 3 && mesh.reflection.mesh->max_primitives == 1 &&
+                    mesh.reflection.mesh->topology == 2 && mesh.reflection.mesh->payload_size >= 16,
+                "mesh stage topology, counts, and payload reflection");
+        require(mesh.reflection.outputs.size() == 1 && mesh.reflection.outputs[0].name == "uv",
+                "mesh per-vertex outputs");
+        require(mesh.reflection.primitive_outputs.size() == 2 &&
+                    mesh.reflection.primitive_outputs[0].name == "color" &&
+                    mesh.reflection.primitive_outputs[1].name == "prim_id",
+                "mesh per-primitive outputs");
+        require(spirv_has_opcode(obj.spirv, 5294), "object SPIR-V emits OpEmitMeshTasksEXT");
+        require(spirv_has_opcode(mesh.spirv, 5295), "mesh SPIR-V emits OpSetMeshOutputsEXT");
+    }
     test_interface_signedness();
     std::cout << "reflection: ok\n";
 }
@@ -1312,6 +1350,24 @@ fragment float4 fs_mismatch(Mismatch in [[stage_in]]) { return in.b; }
     const auto mismatch = msl::link(vs, function(r, "fs_mismatch"));
     require(!mismatch.success(), "varying type mismatch is an error");
     require(!msl::link(fs, vs).success(), "link() checks stages");
+    {
+        // Mesh-to-fragment link patches PerPrimitiveEXT onto fragment inputs matching primitive_outputs.
+        const auto mr = compile_fixture("mesh_shader.metal");
+        const auto& mesh = function(mr, "mesh_main");
+        const auto& mfrag = function(mr, "mesh_frag");
+        const auto mlinked = msl::link(mesh, mfrag);
+        require(mlinked.success(), "mesh link: " + msl::format_diagnostics(mlinked.diagnostics));
+        validate_spirv(mlinked.fragment.spirv, "mesh_shader.linked_frag");
+        bool has_per_prim = false;
+        for (std::size_t i = 5; i < mlinked.fragment.spirv.size();) {
+            const auto count = mlinked.fragment.spirv[i] >> 16;
+            if (!count) break;
+            if ((mlinked.fragment.spirv[i] & 0xffff) == 71 && count == 3 && mlinked.fragment.spirv[i + 2] == 5271)
+                has_per_prim = true;
+            i += count;
+        }
+        require(has_per_prim, "linked mesh fragment SPIR-V carries PerPrimitiveEXT decoration");
+    }
     std::cout << "link: ok\n";
 }
 

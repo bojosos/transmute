@@ -112,6 +112,22 @@ void load_device(VulkanFunctions& table, VkDevice device) {
     if (!table.name) throw VulkanError("Alchemy Metal: Vulkan device lacks " #name);
     ALCHEMY_VK_DEVICE_FUNCTIONS(ALCHEMY_VK_LOAD)
 #undef ALCHEMY_VK_LOAD
+#define ALCHEMY_VK_OPT(name) \
+    table.name = reinterpret_cast<PFN_##name>(table.vkGetDeviceProcAddr(device, #name));
+#ifdef VK_KHR_ACCELERATION_STRUCTURE_EXTENSION_NAME
+    ALCHEMY_VK_OPT(vkCreateAccelerationStructureKHR)
+    ALCHEMY_VK_OPT(vkDestroyAccelerationStructureKHR)
+    ALCHEMY_VK_OPT(vkGetAccelerationStructureBuildSizesKHR)
+    ALCHEMY_VK_OPT(vkGetAccelerationStructureDeviceAddressKHR)
+    ALCHEMY_VK_OPT(vkCmdBuildAccelerationStructuresKHR)
+    ALCHEMY_VK_OPT(vkCmdCopyAccelerationStructureKHR)
+    ALCHEMY_VK_OPT(vkCmdWriteAccelerationStructuresPropertiesKHR)
+#endif
+#ifdef VK_EXT_MESH_SHADER_EXTENSION_NAME
+    ALCHEMY_VK_OPT(vkCmdDrawMeshTasksEXT)
+    ALCHEMY_VK_OPT(vkCmdDrawMeshTasksIndirectEXT)
+#endif
+#undef ALCHEMY_VK_OPT
 }
 
 } // namespace alchemy::metal

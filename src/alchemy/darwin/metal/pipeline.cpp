@@ -93,6 +93,13 @@ VkDescriptorType descriptor_type(msl::DescriptorType type) {
     case msl::DescriptorType::sampler: return VK_DESCRIPTOR_TYPE_SAMPLER;
     case msl::DescriptorType::uniform_texel_buffer: return VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER;
     case msl::DescriptorType::storage_texel_buffer: return VK_DESCRIPTOR_TYPE_STORAGE_TEXEL_BUFFER;
+    case msl::DescriptorType::input_attachment: return VK_DESCRIPTOR_TYPE_INPUT_ATTACHMENT;
+    case msl::DescriptorType::acceleration_structure:
+#ifdef VK_KHR_ACCELERATION_STRUCTURE_EXTENSION_NAME
+        return VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR;
+#else
+        throw std::runtime_error("VK_KHR_acceleration_structure not supported by Vulkan headers");
+#endif
     }
     throw std::runtime_error("invalid MSL descriptor type");
 }
@@ -371,6 +378,14 @@ StageLayout make_stage_layout(Device& device, const msl::Reflection* reflection,
         for (std::size_t index = 0; index < reflection->constexpr_samplers.size(); ++index)
             result.bindings.push_back({reflection->constexpr_samplers[index].descriptor.binding, VK_DESCRIPTOR_TYPE_SAMPLER,
                                        1, stages, &result.immutable_samplers[index]});
+        if (!reflection->acceleration_structures.empty()) {
+            if (!device.acceleration_structure)
+                throw std::runtime_error("acceleration_structure shader bindings need VK_KHR_acceleration_structure, which " +
+                                         device.profile().name + " lacks");
+            for (const auto& as : reflection->acceleration_structures)
+                result.bindings.push_back({as.descriptor.binding, descriptor_type(as.descriptor.type),
+                                           std::max(1U, as.descriptor.count), stages, nullptr});
+        }
     }
     VkDescriptorSetLayoutCreateInfo info{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO};
     info.bindingCount = static_cast<std::uint32_t>(result.bindings.size());
@@ -818,6 +833,256 @@ VkPipeline RenderPipeline::build_locked(std::uint32_t wanted, std::uint32_t rast
     pipelines_[wanted + 4 * raster] = result;
     note_pipeline_created(d);
     return result;
+}
+
+// ---- mesh render pipelines (Metal 3, VK_EXT_mesh_shader) -------------------------------
+
+std::shared_ptr<MeshRenderPipeline> MeshRenderPipeline::create(std::shared_ptr<Device> device,
+                                                               const MeshRenderPipelineDescriptor& descriptor) {
+#ifndef VK_EXT_MESH_SHADER_EXTENSION_NAME
+    (void)device; (void)descriptor;
+    throw std::runtime_error("Metal mesh render pipelines need VK_EXT_mesh_shader");
+#else
+    if (!device->mesh_shader)
+        throw std::runtime_error("Metal mesh render pipelines need VK_EXT_mesh_shader, which " + device->profile().name + " lacks");
+    if (!descriptor.mesh) throw std::runtime_error("No mesh function set");
+    if (descriptor.mesh->stage() != msl::Stage::mesh)
+        throw std::runtime_error("meshFunction " + descriptor.mesh->name() + " is not a mesh function");
+    if (descriptor.object && descriptor.object->stage() != msl::Stage::object)
+        throw std::runtime_error("objectFunction " + descriptor.object->name() + " is not an object function");
+    if (descriptor.fragment && descriptor.fragment->stage() != msl::Stage::fragment)
+        throw std::runtime_error("fragmentFunction " + descriptor.fragment->name() + " is not a fragment function");
+
+    std::shared_ptr<MeshRenderPipeline> result(new MeshRenderPipeline(std::move(device)));
+    auto& d = *result->device;
+    result->descriptor = descriptor;
+    result->linked_mesh_ = *descriptor.mesh->function;
+    if (descriptor.fragment) {
+        auto linked = msl::link(*descriptor.mesh->function, *descriptor.fragment->function);
+        if (!linked.success()) throw std::runtime_error(msl::format_diagnostics(linked.diagnostics));
+        result->linked_mesh_ = std::move(linked.vertex);
+        result->linked_fragment_ = std::move(linked.fragment);
+    }
+
+    result->stages[0] = make_stage_layout(d, &result->linked_mesh_.reflection, VK_SHADER_STAGE_MESH_BIT_EXT,
+                                          &descriptor.mesh->constants);
+    result->stages[1] = make_stage_layout(d, descriptor.fragment ? &result->linked_fragment_.reflection : nullptr,
+                                          VK_SHADER_STAGE_FRAGMENT_BIT,
+                                          descriptor.fragment ? &descriptor.fragment->constants : nullptr);
+    if (descriptor.object) {
+        result->stages[2] = make_stage_layout(d, &descriptor.object->reflection(), VK_SHADER_STAGE_TASK_BIT_EXT,
+                                              &descriptor.object->constants);
+    }
+    result->bindless = result->linked_mesh_.reflection.bindless ||
+                       (descriptor.fragment && result->linked_fragment_.reflection.bindless) ||
+                       (descriptor.object && descriptor.object->reflection().bindless);
+
+    VkDescriptorSetLayout sets[4] = {result->stages[0].set_layout, result->stages[1].set_layout, VK_NULL_HANDLE, VK_NULL_HANDLE};
+    std::uint32_t set_count = 2;
+    if (descriptor.object) {
+        if (result->bindless) {
+            sets[2] = bindless_layout(d).layout;
+        } else {
+            result->empty_set2 = make_stage_layout(d, nullptr, 0);
+            sets[2] = result->empty_set2.set_layout;
+        }
+        sets[3] = result->stages[2].set_layout;
+        set_count = 4;
+    } else if (result->bindless) {
+        sets[2] = bindless_layout(d).layout;
+        set_count = 3;
+    }
+    VkPipelineLayoutCreateInfo layout{VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO};
+    layout.setLayoutCount = set_count;
+    layout.pSetLayouts = sets;
+    check(d.vk.vkCreatePipelineLayout(d.device, &layout, nullptr, &result->layout), "vkCreatePipelineLayout");
+
+    if (descriptor.object)
+        result->object_module_ = create_module(d, descriptor.object->function->spirv, descriptor.object->name());
+    result->mesh_module_ = create_module(d, result->linked_mesh_.spirv, result->linked_mesh_.name);
+    if (descriptor.fragment)
+        result->fragment_module_ = create_module(d, result->linked_fragment_.spirv, result->linked_fragment_.name);
+
+    const auto dev_max = d.profile().max_total_threads_per_threadgroup;
+    result->object_thread_execution_width = d.profile().thread_execution_width;
+    result->mesh_thread_execution_width = d.profile().thread_execution_width;
+    auto obj_max = dev_max;
+    if (descriptor.object && descriptor.object->reflection().max_total_threads_per_threadgroup)
+        obj_max = std::min(obj_max, descriptor.object->reflection().max_total_threads_per_threadgroup);
+    if (descriptor.max_total_threads_per_object_threadgroup)
+        obj_max = std::min(obj_max, descriptor.max_total_threads_per_object_threadgroup);
+    result->max_total_threads_per_object_threadgroup = obj_max;
+
+    auto mesh_max = dev_max;
+    if (result->linked_mesh_.reflection.max_total_threads_per_threadgroup)
+        mesh_max = std::min(mesh_max, result->linked_mesh_.reflection.max_total_threads_per_threadgroup);
+    if (descriptor.max_total_threads_per_mesh_threadgroup)
+        mesh_max = std::min(mesh_max, descriptor.max_total_threads_per_mesh_threadgroup);
+    result->max_total_threads_per_mesh_threadgroup = mesh_max;
+
+    static_cast<void>(result->pipeline({1, 1, 1}, {1, 1, 1}, 0));
+    return result;
+#endif
+}
+
+MeshRenderPipeline::~MeshRenderPipeline() {
+    Device* owner = device.get();
+    std::vector<VkPipeline> pipelines;
+    for (const auto& [key, value] : variants_) pipelines.push_back(value);
+    auto stage_layouts = stages;
+    auto empty_layout = empty_set2;
+    const auto pipeline_layout = layout;
+    const std::array<VkShaderModule, 3> modules{object_module_, mesh_module_, fragment_module_};
+    owner->defer([owner, pipelines, stage_layouts, empty_layout, pipeline_layout, modules]() mutable {
+        for (const auto pipeline : pipelines) if (pipeline) owner->vk.vkDestroyPipeline(owner->device, pipeline, nullptr);
+        if (pipeline_layout) owner->vk.vkDestroyPipelineLayout(owner->device, pipeline_layout, nullptr);
+        for (auto& stage : stage_layouts) destroy_stage_layout(*owner, stage);
+        destroy_stage_layout(*owner, empty_layout);
+        for (const auto module : modules) if (module) owner->vk.vkDestroyShaderModule(owner->device, module, nullptr);
+    });
+}
+
+VkPipeline MeshRenderPipeline::pipeline(const std::array<std::uint32_t, 3>& object_threads,
+                                        const std::array<std::uint32_t, 3>& mesh_threads,
+                                        std::uint32_t raster) {
+#ifndef VK_EXT_MESH_SHADER_EXTENSION_NAME
+    (void)object_threads; (void)mesh_threads; (void)raster;
+    throw std::runtime_error("Metal mesh render pipelines need VK_EXT_mesh_shader");
+#else
+    const std::array<std::uint32_t, 3> ot = descriptor.object
+        ? std::array<std::uint32_t, 3>{std::max(1U, object_threads[0]), std::max(1U, object_threads[1]), std::max(1U, object_threads[2])}
+        : std::array<std::uint32_t, 3>{1, 1, 1};
+    const std::array<std::uint32_t, 3> mt = {
+        std::max(1U, mesh_threads[0]), std::max(1U, mesh_threads[1]), std::max(1U, mesh_threads[2])};
+    const std::array<std::uint32_t, 7> key{ot[0], ot[1], ot[2], mt[0], mt[1], mt[2], raster};
+    std::lock_guard lock(mutex_);
+    if (const auto found = variants_.find(key); found != variants_.end()) return found->second;
+
+    auto& d = *device;
+    Specialization object_constants, mesh_constants, fragment_constants;
+    const std::uint32_t samples = std::max(1U, descriptor.sample_count);
+    if (descriptor.object) {
+        for (const auto& [id, bytes] : descriptor.object->constants) object_constants.add(id, bytes.data(), bytes.size());
+        object_constants.add(msl::reserved_spec_id::workgroup_size_x, &ot[0], 4);
+        object_constants.add(msl::reserved_spec_id::workgroup_size_y, &ot[1], 4);
+        object_constants.add(msl::reserved_spec_id::workgroup_size_z, &ot[2], 4);
+        object_constants.add(msl::reserved_spec_id::raster_sample_count, &samples, 4);
+    }
+    for (const auto& [id, bytes] : descriptor.mesh->constants) mesh_constants.add(id, bytes.data(), bytes.size());
+    mesh_constants.add(msl::reserved_spec_id::workgroup_size_x, &mt[0], 4);
+    mesh_constants.add(msl::reserved_spec_id::workgroup_size_y, &mt[1], 4);
+    mesh_constants.add(msl::reserved_spec_id::workgroup_size_z, &mt[2], 4);
+    mesh_constants.add(msl::reserved_spec_id::raster_sample_count, &samples, 4);
+    if (descriptor.fragment) {
+        for (const auto& [id, bytes] : descriptor.fragment->constants) fragment_constants.add(id, bytes.data(), bytes.size());
+        fragment_constants.add(msl::reserved_spec_id::raster_sample_count, &samples, 4);
+    }
+
+    VkPipelineShaderStageCreateInfo shader_stages[3]{};
+    std::uint32_t stage_count = 0;
+    const auto add_stage = [&](VkShaderStageFlagBits stage, VkShaderModule module, const char* name,
+                               const VkSpecializationInfo* constants) {
+        auto& info = shader_stages[stage_count++];
+        info = {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO};
+        info.stage = stage;
+        info.module = module;
+        info.pName = name;
+        info.pSpecializationInfo = constants;
+    };
+    if (descriptor.object)
+        add_stage(VK_SHADER_STAGE_TASK_BIT_EXT, object_module_, descriptor.object->name().c_str(), object_constants.finish());
+    add_stage(VK_SHADER_STAGE_MESH_BIT_EXT, mesh_module_, linked_mesh_.name.c_str(), mesh_constants.finish());
+    if (descriptor.fragment && descriptor.rasterization)
+        add_stage(VK_SHADER_STAGE_FRAGMENT_BIT, fragment_module_, linked_fragment_.name.c_str(), fragment_constants.finish());
+
+    VkPipelineViewportStateCreateInfo viewport{VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_STATE_CREATE_INFO};
+    VkPipelineRasterizationStateCreateInfo rasterization{VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO};
+    rasterization.polygonMode = raster & raster_variant::fill_lines ? VK_POLYGON_MODE_LINE : VK_POLYGON_MODE_FILL;
+    rasterization.depthClampEnable = (raster & raster_variant::depth_clamp) != 0;
+    rasterization.rasterizerDiscardEnable = descriptor.rasterization ? VK_FALSE : VK_TRUE;
+    rasterization.lineWidth = 1.0F;
+    VkPipelineMultisampleStateCreateInfo multisample{VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO};
+    multisample.rasterizationSamples = static_cast<VkSampleCountFlagBits>(samples);
+    multisample.alphaToCoverageEnable = descriptor.alpha_to_coverage;
+    multisample.alphaToOneEnable = descriptor.alpha_to_one && d.features10.alphaToOne;
+    VkPipelineDepthStencilStateCreateInfo depth{VK_STRUCTURE_TYPE_PIPELINE_DEPTH_STENCIL_STATE_CREATE_INFO};
+
+    std::vector<VkFormat> color_formats;
+    std::vector<VkPipelineColorBlendAttachmentState> blends;
+    std::uint32_t color_count = 0;
+    for (std::uint32_t index = 0; index < descriptor.colors.size(); ++index)
+        if (descriptor.colors[index].pixel_format) color_count = index + 1;
+    for (std::uint32_t index = 0; index < color_count; ++index) {
+        const auto& color = descriptor.colors[index];
+        const auto format = color.pixel_format ? d.texture_format(color.pixel_format) : VK_FORMAT_UNDEFINED;
+        if (color.pixel_format && format == VK_FORMAT_UNDEFINED)
+            throw std::runtime_error("unsupported color attachment MTLPixelFormat " + std::to_string(color.pixel_format));
+        color_formats.push_back(format);
+        VkPipelineColorBlendAttachmentState blend{};
+        const auto* info = pixel_format_info(color.pixel_format);
+        blend.blendEnable = color.blending && info && !info->integer() ? VK_TRUE : VK_FALSE;
+        blend.srcColorBlendFactor = blend_factor(color.source_rgb);
+        blend.dstColorBlendFactor = blend_factor(color.destination_rgb);
+        blend.colorBlendOp = static_cast<VkBlendOp>(color.rgb_operation);
+        blend.srcAlphaBlendFactor = blend_factor(color.source_alpha);
+        blend.dstAlphaBlendFactor = blend_factor(color.destination_alpha);
+        blend.alphaBlendOp = static_cast<VkBlendOp>(color.alpha_operation);
+        blend.colorWriteMask = color.pixel_format ? write_mask(color.write_mask) : 0;
+        blends.push_back(blend);
+    }
+    VkPipelineColorBlendStateCreateInfo blend_state{VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO};
+    blend_state.attachmentCount = static_cast<std::uint32_t>(blends.size());
+    blend_state.pAttachments = blends.data();
+
+    const VkDynamicState dynamic_states[] = {
+        VK_DYNAMIC_STATE_VIEWPORT_WITH_COUNT, VK_DYNAMIC_STATE_SCISSOR_WITH_COUNT,
+        VK_DYNAMIC_STATE_CULL_MODE, VK_DYNAMIC_STATE_FRONT_FACE,
+        VK_DYNAMIC_STATE_DEPTH_TEST_ENABLE, VK_DYNAMIC_STATE_DEPTH_WRITE_ENABLE,
+        VK_DYNAMIC_STATE_DEPTH_COMPARE_OP, VK_DYNAMIC_STATE_DEPTH_BOUNDS_TEST_ENABLE,
+        VK_DYNAMIC_STATE_STENCIL_TEST_ENABLE, VK_DYNAMIC_STATE_STENCIL_OP,
+        VK_DYNAMIC_STATE_STENCIL_COMPARE_MASK, VK_DYNAMIC_STATE_STENCIL_WRITE_MASK,
+        VK_DYNAMIC_STATE_STENCIL_REFERENCE, VK_DYNAMIC_STATE_DEPTH_BIAS,
+        VK_DYNAMIC_STATE_DEPTH_BIAS_ENABLE, VK_DYNAMIC_STATE_BLEND_CONSTANTS};
+    VkPipelineDynamicStateCreateInfo dynamic{VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO};
+    dynamic.dynamicStateCount = static_cast<std::uint32_t>(std::size(dynamic_states));
+    dynamic.pDynamicStates = dynamic_states;
+
+    VkPipelineRenderingCreateInfo rendering{VK_STRUCTURE_TYPE_PIPELINE_RENDERING_CREATE_INFO};
+    rendering.colorAttachmentCount = static_cast<std::uint32_t>(color_formats.size());
+    rendering.pColorAttachmentFormats = color_formats.data();
+    if (descriptor.depth_format) {
+        rendering.depthAttachmentFormat = d.texture_format(descriptor.depth_format);
+        if (!pixel_format_info(descriptor.depth_format) || !pixel_format_info(descriptor.depth_format)->has_depth())
+            throw std::runtime_error("depthAttachmentPixelFormat is not a depth format");
+    }
+    if (descriptor.stencil_format) {
+        rendering.stencilAttachmentFormat = d.texture_format(descriptor.stencil_format);
+        if (!pixel_format_info(descriptor.stencil_format) || !pixel_format_info(descriptor.stencil_format)->has_stencil())
+            throw std::runtime_error("stencilAttachmentPixelFormat is not a stencil format");
+    }
+
+    VkGraphicsPipelineCreateInfo info{VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO};
+    info.pNext = &rendering;
+    info.stageCount = stage_count;
+    info.pStages = shader_stages;
+    info.pViewportState = &viewport;
+    info.pRasterizationState = &rasterization;
+    info.pMultisampleState = &multisample;
+    info.pDepthStencilState = &depth;
+    info.pColorBlendState = &blend_state;
+    info.pDynamicState = &dynamic;
+    info.layout = layout;
+    VkPipeline result{};
+    {
+        perf::Scope timed(perf::mtl_pipeline_create_ticks, perf::mtl_pipelines_created);
+        const auto serial = d.pipeline_creation_lock();
+        check(d.vk.vkCreateGraphicsPipelines(d.device, d.pipeline_cache, 1, &info, nullptr, &result), "vkCreateGraphicsPipelines");
+    }
+    d.set_name(VK_OBJECT_TYPE_PIPELINE, reinterpret_cast<std::uint64_t>(result), descriptor.label);
+    variants_.emplace(key, result);
+    note_pipeline_created(d);
+    return result;
+#endif
 }
 
 // ---- compute pipelines ---------------------------------------------------------------------

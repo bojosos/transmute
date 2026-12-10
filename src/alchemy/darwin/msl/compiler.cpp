@@ -12,14 +12,16 @@
 #include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <cstring>
 #include <filesystem>
-#include <mutex>
-#include <thread>
 #include <fstream>
 #include <iostream>
 #include <map>
+#include <mutex>
+#include <set>
 #include <sstream>
 #include <stdexcept>
+#include <thread>
 
 // MSL -> SPIR-V compiler driver (owner: A6). See include/alchemy/msl/compiler.hpp
 // and README.md: clang -E -> rewriter -> clang -O2 -emit-llvm -> IR parser ->
@@ -148,10 +150,13 @@ CompileResult compile_uncached(std::string_view source, const CompileOptions& op
 constexpr std::uint32_t spv_op_decorate = 71, spv_op_variable = 59, spv_decoration_location = 30;
 constexpr std::uint32_t spv_storage_input = 1;
 
-// Rewrites the Location decorations of Input variables: old location -> new.
-void remap_input_locations(std::vector<std::uint32_t>& spirv, const std::map<std::uint32_t, std::uint32_t>& remap) {
-    if (spirv.size() < 5 || remap.empty()) return;
+// Rewrites the Location decorations of Input variables: old location -> new,
+// and optionally marks per-primitive inputs with PerPrimitiveEXT + MeshShadingEXT.
+void patch_fragment_inputs(std::vector<std::uint32_t>& spirv, const std::map<std::uint32_t, std::uint32_t>& remap,
+                           const std::set<std::uint32_t>& per_primitive_locations) {
+    if (spirv.size() < 5 || (remap.empty() && per_primitive_locations.empty())) return;
     std::map<std::uint32_t, bool> inputs;   // variable id -> is Input
+    std::vector<std::uint32_t> per_prim_vars;
     for (std::size_t i = 5; i < spirv.size();) {
         const auto count = spirv[i] >> 16, opcode = spirv[i] & 0xffff;
         if (count == 0) break;
@@ -163,11 +168,70 @@ void remap_input_locations(std::vector<std::uint32_t>& spirv, const std::map<std
         if (count == 0) break;
         if (opcode == spv_op_decorate && count == 4 && spirv[i + 2] == spv_decoration_location &&
             inputs.count(spirv[i + 1])) {
-            const auto found = remap.find(spirv[i + 3]);
-            if (found != remap.end()) spirv[i + 3] = found->second;
+            auto loc = spirv[i + 3];
+            if (const auto found = remap.find(loc); found != remap.end()) {
+                loc = found->second;
+                spirv[i + 3] = loc;
+            }
+            if (per_primitive_locations.count(loc)) per_prim_vars.push_back(spirv[i + 1]);
         }
         i += count;
     }
+    if (per_prim_vars.empty()) return;
+    // Insert Capability MeshShadingEXT (5283), Extension "SPV_EXT_mesh_shader",
+    // and OpDecorate <var> PerPrimitiveEXT (5271) in SPIR-V section order.
+    auto insert_words = [&](std::size_t pos, const std::vector<std::uint32_t>& w) {
+        spirv.insert(spirv.begin() + static_cast<std::ptrdiff_t>(pos), w.begin(), w.end());
+    };
+    constexpr std::uint32_t op_capability = 17, op_extension = 10, op_ext_inst_import = 11, op_memory_model = 14,
+                            op_decorate = 71, cap_mesh_shading = 5283, dec_per_primitive = 5271;
+    bool has_cap = false;
+    std::size_t cap_pos = 5;
+    for (std::size_t i = 5; i < spirv.size();) {
+        const auto count = spirv[i] >> 16, opcode = spirv[i] & 0xffff;
+        if (count == 0) break;
+        if (opcode == op_capability) {
+            if (count == 2 && spirv[i + 1] == cap_mesh_shading) has_cap = true;
+            cap_pos = i + count;
+        } else break;
+        i += count;
+    }
+    if (!has_cap) insert_words(cap_pos, {(2U << 16) | op_capability, cap_mesh_shading});
+
+    std::size_t ext_pos = 5;
+    for (std::size_t i = 5; i < spirv.size();) {
+        const auto count = spirv[i] >> 16, opcode = spirv[i] & 0xffff;
+        if (count == 0) break;
+        if (opcode == op_capability || opcode == op_extension) ext_pos = i + count;
+        else break;
+        i += count;
+    }
+    const std::string_view ext_name = "SPV_EXT_mesh_shader";
+    const std::size_t str_words = ext_name.size() / 4 + 1;
+    std::vector<std::uint32_t> ext_inst(1 + str_words, 0);
+    ext_inst[0] = (static_cast<std::uint32_t>(1 + str_words) << 16) | op_extension;
+    std::memcpy(ext_inst.data() + 1, ext_name.data(), ext_name.size());
+    insert_words(ext_pos, ext_inst);
+
+    std::size_t dec_pos = spirv.size();
+    for (std::size_t i = 5; i < spirv.size();) {
+        const auto count = spirv[i] >> 16, opcode = spirv[i] & 0xffff;
+        if (count == 0) break;
+        if (opcode == op_decorate) dec_pos = i + count;
+        else if (opcode == 19 || opcode == 20 || opcode == 21 || opcode == 22 || opcode == 30) {
+            if (dec_pos == spirv.size()) dec_pos = i;
+            break;
+        }
+        i += count;
+    }
+    (void)op_ext_inst_import; (void)op_memory_model;
+    std::vector<std::uint32_t> decs;
+    for (const auto var : per_prim_vars) {
+        decs.push_back((3U << 16) | op_decorate);
+        decs.push_back(var);
+        decs.push_back(dec_per_primitive);
+    }
+    insert_words(dec_pos, decs);
 }
 
 bool same_shape(const Type& a, const Type& b) {
@@ -181,7 +245,7 @@ std::string compiler_version() {
     // and the front end's version are folded in automatically.
     static const std::string value = [] {
         std::ostringstream out;
-        out << "alchemy-msl 14 stdlib-" << std::hex << detail::stdlib_fingerprint();
+        out << "alchemy-msl 15 stdlib-" << std::hex << detail::stdlib_fingerprint();
         const auto& tools = toolchain();
         if (tools.available) out << ' ' << tools.version;
         return out.str();
@@ -297,19 +361,27 @@ std::size_t seed_corpus(const std::filesystem::path& corpus, unsigned threads, s
 
 LinkResult link(const Function& vertex, const Function& fragment) {
     LinkResult result{vertex, fragment, {}};
-    if (vertex.stage != Stage::vertex || fragment.stage != Stage::fragment) {
-        result.diagnostics.push_back(error("link() needs a vertex and a fragment function"));
+    if ((vertex.stage != Stage::vertex && vertex.stage != Stage::mesh) || fragment.stage != Stage::fragment) {
+        result.diagnostics.push_back(error("link() needs a vertex or mesh function and a fragment function"));
         return result;
     }
     const auto& outputs = vertex.reflection.outputs;
+    const auto& prim_outputs = vertex.reflection.primitive_outputs;
     std::map<std::uint32_t, std::uint32_t> remap;
+    std::set<std::uint32_t> per_primitive_locations;
     for (auto& input : result.fragment.reflection.inputs) {
         const Varying* match = nullptr;
+        bool is_prim = false;
         for (const auto& output : outputs)
             if (output.name == input.name) match = &output;
         if (!match) {
+            for (const auto& output : prim_outputs)
+                if (output.name == input.name) { match = &output; is_prim = true; }
+        }
+        if (!match) {
             result.diagnostics.push_back(error("fragment input '" + input.name + "' of '" + fragment.name +
-                                               "' is not written by vertex function '" + vertex.name + "'"));
+                                               "' is not written by " + (vertex.stage == Stage::mesh ? "mesh" : "vertex") +
+                                               " function '" + vertex.name + "'"));
             continue;
         }
         const auto& in_types = fragment.reflection.types;
@@ -323,8 +395,9 @@ LinkResult link(const Function& vertex, const Function& fragment) {
         }
         if (input.location != match->location) remap[input.location] = match->location;
         input.location = match->location;
+        if (is_prim) per_primitive_locations.insert(match->location);
     }
-    if (!has_error(result.diagnostics)) remap_input_locations(result.fragment.spirv, remap);
+    if (!has_error(result.diagnostics)) patch_fragment_inputs(result.fragment.spirv, remap, per_primitive_locations);
     return result;
 }
 

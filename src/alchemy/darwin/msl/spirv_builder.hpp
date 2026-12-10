@@ -58,6 +58,15 @@ enum : std::uint32_t {
     GroupNonUniformBitwiseAnd = 359, GroupNonUniformBitwiseOr = 360, GroupNonUniformBitwiseXor = 361,
     GroupNonUniformQuadBroadcast = 365, GroupNonUniformQuadSwap = 366, TerminateInvocation = 4416,
     DemoteToHelperInvocation = 5380, ExecutionModeId = 331, DecorateId = 332, AtomicFAddEXT = 6035,
+    TypeRayQueryKHR = 4472, RayQueryInitializeKHR = 4473, RayQueryTerminateKHR = 4474,
+    RayQueryGenerateIntersectionKHR = 4475, RayQueryConfirmIntersectionKHR = 4476, RayQueryProceedKHR = 4477,
+    RayQueryGetIntersectionTypeKHR = 4479, EmitMeshTasksEXT = 5294, SetMeshOutputsEXT = 5295,
+    TypeAccelerationStructureKHR = 5341, RayQueryGetRayTMinKHR = 6016, RayQueryGetRayFlagsKHR = 6017,
+    RayQueryGetIntersectionTKHR = 6018, RayQueryGetIntersectionInstanceCustomIndexKHR = 6019,
+    RayQueryGetIntersectionInstanceIdKHR = 6020, RayQueryGetIntersectionGeometryIndexKHR = 6022,
+    RayQueryGetIntersectionPrimitiveIndexKHR = 6023, RayQueryGetIntersectionBarycentricsKHR = 6024,
+    RayQueryGetIntersectionFrontFaceKHR = 6025, RayQueryGetIntersectionObjectToWorldKHR = 6031,
+    RayQueryGetIntersectionWorldToObjectKHR = 6032,
 };
 } // namespace op
 
@@ -77,13 +86,14 @@ enum : std::uint32_t {
 
 namespace storage {
 enum : std::uint32_t { UniformConstant = 0, Input = 1, Uniform = 2, Output = 3, Workgroup = 4, CrossWorkgroup = 5,
-    Private = 6, Function = 7, PushConstant = 9, Image = 11, StorageBuffer = 12, PhysicalStorageBuffer = 5349 };
+    Private = 6, Function = 7, PushConstant = 9, Image = 11, StorageBuffer = 12, PhysicalStorageBuffer = 5349,
+    TaskPayloadWorkgroupEXT = 5402 };
 }
 namespace decoration {
 enum : std::uint32_t { SpecId = 1, Block = 2, ArrayStride = 6, BuiltIn = 11, NoPerspective = 13, Flat = 14, Patch = 15,
     Centroid = 16, Sample = 17, Invariant = 18, NonWritable = 24, NonReadable = 25, Location = 30, Component = 31,
     Index = 32, Binding = 33, DescriptorSet = 34, Offset = 35, Aliased = 20, Restrict = 19, InputAttachmentIndex = 43,
-    AliasedPointer = 5356, RestrictPointer = 5355, NonUniform = 5300 };
+    PerPrimitiveEXT = 5271, AliasedPointer = 5356, RestrictPointer = 5355, NonUniform = 5300 };
 }
 namespace builtin {
 enum : std::uint32_t { Position = 0, PointSize = 1, ClipDistance = 3, PrimitiveId = 7, InvocationId = 8, Layer = 9,
@@ -92,7 +102,8 @@ enum : std::uint32_t { Position = 0, PointSize = 1, ClipDistance = 3, PrimitiveI
     FragDepth = 22, NumWorkgroups = 24, WorkgroupSize = 25, WorkgroupId = 26, LocalInvocationId = 27,
     GlobalInvocationId = 28, LocalInvocationIndex = 29, SubgroupSize = 36, NumSubgroups = 38, SubgroupId = 40,
     SubgroupLocalInvocationId = 41, VertexIndex = 42, InstanceIndex = 43, BaseVertex = 4424, BaseInstance = 4425,
-    FragStencilRefEXT = 5014, BaryCoordKHR = 5286, BaryCoordNoPerspKHR = 5287 };
+    FragStencilRefEXT = 5014, BaryCoordKHR = 5286, BaryCoordNoPerspKHR = 5287,
+    PrimitivePointIndicesEXT = 5294, PrimitiveLineIndicesEXT = 5295, PrimitiveTriangleIndicesEXT = 5296 };
 }
 namespace capability {
 enum : std::uint32_t { Matrix = 0, Shader = 1, Geometry = 2, Tessellation = 3, Float16 = 9, Float64 = 10, Int64 = 11,
@@ -103,7 +114,8 @@ enum : std::uint32_t { Matrix = 0, Shader = 1, Geometry = 2, Tessellation = 3, F
     GroupNonUniformVote = 62, GroupNonUniformArithmetic = 63, GroupNonUniformBallot = 64,
     GroupNonUniformShuffle = 65, GroupNonUniformShuffleRelative = 66, GroupNonUniformQuad = 68,
     SampleRateShading = 35, ImageCubeArray = 34, DrawParameters = 4427, StorageBuffer16BitAccess = 4433,
-    StorageBuffer8BitAccess = 4448, StencilExportEXT = 5013, FragmentBarycentricKHR = 5284, ShaderLayer = 69, ShaderViewportIndex = 70,
+    StorageBuffer8BitAccess = 4448, RayQueryKHR = 4472, StencilExportEXT = 5013, MeshShadingEXT = 5283,
+    FragmentBarycentricKHR = 5284, ShaderLayer = 69, ShaderViewportIndex = 70,
     PhysicalStorageBufferAddresses = 5347, AtomicFloat32AddEXT = 6033, Int64Atomics = 12,
     MinLod = 42, DemoteToHelperInvocation = 5379, InputAttachment = 40, ShaderNonUniform = 5301,
     RuntimeDescriptorArray = 5302, SampledImageArrayNonUniformIndexing = 5307, StorageImageArrayNonUniformIndexing = 5309 };
@@ -140,6 +152,13 @@ public:
     std::uint32_t type_sampler() { return type({op::TypeSampler}); }
     std::uint32_t type_runtime_array(std::uint32_t element) { return type({op::TypeRuntimeArray, element}); }
     std::uint32_t type_sampled_image(std::uint32_t image) { return type({op::TypeSampledImage, image}); }
+    std::uint32_t type_matrix(std::uint32_t column, std::uint32_t columns) {
+        capability(capability::Matrix);
+        return type({op::TypeMatrix, column, columns});
+    }
+    std::uint32_t type_acceleration_structure() { return type({op::TypeAccelerationStructureKHR}); }
+    std::uint32_t type_ray_query() { return type({op::TypeRayQueryKHR}); }
+    std::uint32_t type_mesh_per_vertex();
 
     // ---- constants ----------------------------------------------------------------------
     std::uint32_t constant_u32(std::uint32_t value) { return constant(type_int(32, false), {value}); }

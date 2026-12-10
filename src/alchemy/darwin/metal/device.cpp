@@ -250,6 +250,27 @@ void Device::initialize(const DeviceOptions& options) {
 #endif
     const bool divisor = want_device(VK_KHR_VERTEX_ATTRIBUTE_DIVISOR_EXTENSION_NAME) ||
                          want_device(VK_EXT_VERTEX_ATTRIBUTE_DIVISOR_EXTENSION_NAME);
+#ifdef VK_EXT_SHADER_ATOMIC_FLOAT_EXTENSION_NAME
+    const bool atomic_float = want_device(VK_EXT_SHADER_ATOMIC_FLOAT_EXTENSION_NAME);
+#endif
+#if defined(VK_KHR_ACCELERATION_STRUCTURE_EXTENSION_NAME) && defined(VK_KHR_RAY_QUERY_EXTENSION_NAME) && \
+    defined(VK_KHR_DEFERRED_HOST_OPERATIONS_EXTENSION_NAME)
+    const bool want_rt = contains(device_available, VK_KHR_DEFERRED_HOST_OPERATIONS_EXTENSION_NAME) &&
+                         contains(device_available, VK_KHR_ACCELERATION_STRUCTURE_EXTENSION_NAME) &&
+                         contains(device_available, VK_KHR_RAY_QUERY_EXTENSION_NAME);
+    if (want_rt) {
+        want_device(VK_KHR_DEFERRED_HOST_OPERATIONS_EXTENSION_NAME);
+        want_device(VK_KHR_ACCELERATION_STRUCTURE_EXTENSION_NAME);
+        want_device(VK_KHR_RAY_QUERY_EXTENSION_NAME);
+    }
+#else
+    const bool want_rt = false;
+#endif
+#ifdef VK_EXT_MESH_SHADER_EXTENSION_NAME
+    const bool want_mesh = want_device(VK_EXT_MESH_SHADER_EXTENSION_NAME);
+#else
+    const bool want_mesh = false;
+#endif
     // [[stencil]] fragment outputs (SPV_EXT_shader_stencil_export).
     want_device(VK_EXT_SHADER_STENCIL_EXPORT_EXTENSION_NAME);
     // g3: IOSurface-backed textures copy straight into the surfaces' pages
@@ -266,6 +287,16 @@ void Device::initialize(const DeviceOptions& options) {
     VkPhysicalDeviceDynamicRenderingLocalReadFeaturesKHR supported_local_read{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DYNAMIC_RENDERING_LOCAL_READ_FEATURES_KHR};
 #endif
     VkPhysicalDeviceVertexAttributeDivisorFeaturesKHR supported_divisor{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VERTEX_ATTRIBUTE_DIVISOR_FEATURES_KHR};
+#ifdef VK_EXT_SHADER_ATOMIC_FLOAT_EXTENSION_NAME
+    VkPhysicalDeviceShaderAtomicFloatFeaturesEXT supported_atomic_float{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_ATOMIC_FLOAT_FEATURES_EXT};
+#endif
+#if defined(VK_KHR_ACCELERATION_STRUCTURE_EXTENSION_NAME) && defined(VK_KHR_RAY_QUERY_EXTENSION_NAME)
+    VkPhysicalDeviceAccelerationStructureFeaturesKHR supported_as{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ACCELERATION_STRUCTURE_FEATURES_KHR};
+    VkPhysicalDeviceRayQueryFeaturesKHR supported_rq{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_RAY_QUERY_FEATURES_KHR};
+#endif
+#ifdef VK_EXT_MESH_SHADER_EXTENSION_NAME
+    VkPhysicalDeviceMeshShaderFeaturesEXT supported_mesh{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MESH_SHADER_FEATURES_EXT};
+#endif
     VkPhysicalDeviceVulkan13Features supported13{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES};
     VkPhysicalDeviceVulkan12Features supported12{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES};
     VkPhysicalDeviceVulkan11Features supported11{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_1_FEATURES};
@@ -280,6 +311,18 @@ void Device::initialize(const DeviceOptions& options) {
     if (local_read) { *tail = &supported_local_read; tail = &supported_local_read.pNext; }
 #endif
     if (divisor) { *tail = &supported_divisor; tail = &supported_divisor.pNext; }
+#ifdef VK_EXT_SHADER_ATOMIC_FLOAT_EXTENSION_NAME
+    if (atomic_float) { *tail = &supported_atomic_float; tail = &supported_atomic_float.pNext; }
+#endif
+#if defined(VK_KHR_ACCELERATION_STRUCTURE_EXTENSION_NAME) && defined(VK_KHR_RAY_QUERY_EXTENSION_NAME)
+    if (want_rt) {
+        *tail = &supported_as; tail = &supported_as.pNext;
+        *tail = &supported_rq; tail = &supported_rq.pNext;
+    }
+#endif
+#ifdef VK_EXT_MESH_SHADER_EXTENSION_NAME
+    if (want_mesh) { *tail = &supported_mesh; tail = &supported_mesh.pNext; }
+#endif
     vk.vkGetPhysicalDeviceFeatures2(physical, &supported);
 
     std::string missing;
@@ -303,6 +346,16 @@ void Device::initialize(const DeviceOptions& options) {
     VkPhysicalDeviceDynamicRenderingLocalReadFeaturesKHR enabled_local_read{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DYNAMIC_RENDERING_LOCAL_READ_FEATURES_KHR};
 #endif
     VkPhysicalDeviceVertexAttributeDivisorFeaturesKHR enabled_divisor{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VERTEX_ATTRIBUTE_DIVISOR_FEATURES_KHR};
+#ifdef VK_EXT_SHADER_ATOMIC_FLOAT_EXTENSION_NAME
+    VkPhysicalDeviceShaderAtomicFloatFeaturesEXT enabled_atomic_float{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_ATOMIC_FLOAT_FEATURES_EXT};
+#endif
+#if defined(VK_KHR_ACCELERATION_STRUCTURE_EXTENSION_NAME) && defined(VK_KHR_RAY_QUERY_EXTENSION_NAME)
+    VkPhysicalDeviceAccelerationStructureFeaturesKHR enabled_as{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ACCELERATION_STRUCTURE_FEATURES_KHR};
+    VkPhysicalDeviceRayQueryFeaturesKHR enabled_rq{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_RAY_QUERY_FEATURES_KHR};
+#endif
+#ifdef VK_EXT_MESH_SHADER_EXTENSION_NAME
+    VkPhysicalDeviceMeshShaderFeaturesEXT enabled_mesh{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MESH_SHADER_FEATURES_EXT};
+#endif
 #define ALCHEMY_ENABLE(target, source, field) target.field = source.field;
     // Core 1.0: everything Metal's feature set maps to (no geometry shaders,
     // no wide lines, no float64, no robustness). Tessellation shaders run
@@ -373,6 +426,33 @@ void Device::initialize(const DeviceOptions& options) {
         *tail = &enabled_divisor; tail = &enabled_divisor.pNext;
         vertex_attribute_divisor = true;
     }
+#ifdef VK_EXT_SHADER_ATOMIC_FLOAT_EXTENSION_NAME
+    if (atomic_float) {
+        enabled_atomic_float = supported_atomic_float;
+        enabled_atomic_float.pNext = nullptr;
+        *tail = &enabled_atomic_float; tail = &enabled_atomic_float.pNext;
+        shader_atomic_float = true;
+        shader_atomic_float_features = enabled_atomic_float;
+    }
+#endif
+#if defined(VK_KHR_ACCELERATION_STRUCTURE_EXTENSION_NAME) && defined(VK_KHR_RAY_QUERY_EXTENSION_NAME)
+    if (want_rt && supported_as.accelerationStructure && supported_rq.rayQuery) {
+        enabled_as.accelerationStructure = VK_TRUE;
+        enabled_rq.rayQuery = VK_TRUE;
+        *tail = &enabled_as; tail = &enabled_as.pNext;
+        *tail = &enabled_rq; tail = &enabled_rq.pNext;
+        acceleration_structure = true;
+        ray_query = true;
+    }
+#endif
+#ifdef VK_EXT_MESH_SHADER_EXTENSION_NAME
+    if (want_mesh && supported_mesh.taskShader && supported_mesh.meshShader) {
+        enabled_mesh.taskShader = VK_TRUE;
+        enabled_mesh.meshShader = VK_TRUE;
+        *tail = &enabled_mesh; tail = &enabled_mesh.pNext;
+        mesh_shader = true;
+    }
+#endif
     features10 = enabled.features;
     features11 = enabled11;
     features11.pNext = nullptr;
@@ -421,6 +501,8 @@ void Device::initialize(const DeviceOptions& options) {
 
     build_profile();
     profile_.barycentric_coordinates = barycentric && supported_bary.fragmentShaderBarycentric;
+    profile_.raytracing = acceleration_structure && ray_query;
+    profile_.mesh_shaders = mesh_shader;
     // Diagnostics only (bring-up on GPUs without the extension): claim
     // barycentric support anyway. Shaders that read [[barycentric_coord]]
     // then fail to compile or link explicitly.
@@ -1027,7 +1109,7 @@ VkDescriptorPool Device::acquire_descriptor_pool() {
             return pool;
         }
     }
-    const VkDescriptorPoolSize sizes[] = {
+    std::vector<VkDescriptorPoolSize> sizes = {
         {VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, descriptor_pool_sets},
         {VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, descriptor_pool_sets * 16},
         {VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, descriptor_pool_sets * 4},
@@ -1036,10 +1118,13 @@ VkDescriptorPool Device::acquire_descriptor_pool() {
         {VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER, descriptor_pool_sets * 4},
         {VK_DESCRIPTOR_TYPE_STORAGE_TEXEL_BUFFER, descriptor_pool_sets * 4},
         {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, descriptor_pool_sets}};
+#ifdef VK_KHR_ACCELERATION_STRUCTURE_EXTENSION_NAME
+    if (acceleration_structure) sizes.push_back({VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR, descriptor_pool_sets * 2});
+#endif
     VkDescriptorPoolCreateInfo info{VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO};
     info.maxSets = descriptor_pool_sets;
-    info.poolSizeCount = static_cast<std::uint32_t>(std::size(sizes));
-    info.pPoolSizes = sizes;
+    info.poolSizeCount = static_cast<std::uint32_t>(sizes.size());
+    info.pPoolSizes = sizes.data();
     VkDescriptorPool pool{};
     check(vk.vkCreateDescriptorPool(device, &info, nullptr, &pool), "vkCreateDescriptorPool");
     return pool;

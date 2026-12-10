@@ -87,6 +87,21 @@ struct VulkanFunctions {
     // VK_KHR/EXT_calibrated_timestamps (optional; null without the extension).
     PFN_vkGetPhysicalDeviceCalibrateableTimeDomainsKHR vkGetPhysicalDeviceCalibrateableTimeDomainsKHR{};
     PFN_vkGetCalibratedTimestampsKHR vkGetCalibratedTimestampsKHR{};
+    // VK_KHR_acceleration_structure (optional; null without the extension).
+#ifdef VK_KHR_ACCELERATION_STRUCTURE_EXTENSION_NAME
+    PFN_vkCreateAccelerationStructureKHR vkCreateAccelerationStructureKHR{};
+    PFN_vkDestroyAccelerationStructureKHR vkDestroyAccelerationStructureKHR{};
+    PFN_vkGetAccelerationStructureBuildSizesKHR vkGetAccelerationStructureBuildSizesKHR{};
+    PFN_vkGetAccelerationStructureDeviceAddressKHR vkGetAccelerationStructureDeviceAddressKHR{};
+    PFN_vkCmdBuildAccelerationStructuresKHR vkCmdBuildAccelerationStructuresKHR{};
+    PFN_vkCmdCopyAccelerationStructureKHR vkCmdCopyAccelerationStructureKHR{};
+    PFN_vkCmdWriteAccelerationStructuresPropertiesKHR vkCmdWriteAccelerationStructuresPropertiesKHR{};
+#endif
+    // VK_EXT_mesh_shader (optional; null without the extension).
+#ifdef VK_EXT_MESH_SHADER_EXTENSION_NAME
+    PFN_vkCmdDrawMeshTasksEXT vkCmdDrawMeshTasksEXT{};
+    PFN_vkCmdDrawMeshTasksIndirectEXT vkCmdDrawMeshTasksIndirectEXT{};
+#endif
 };
 
 // Thrown for every Vulkan failure Metal cannot express as a documented

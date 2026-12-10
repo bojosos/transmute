@@ -45,6 +45,10 @@ struct UploadPool {
                      VK_BUFFER_USAGE_VERTEX_BUFFER_BIT | VK_BUFFER_USAGE_INDEX_BUFFER_BIT |
                      VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT |
                      VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT;
+#ifdef VK_KHR_ACCELERATION_STRUCTURE_EXTENSION_NAME
+        if (device->acceleration_structure)
+            info.usage |= VK_BUFFER_USAGE_ACCELERATION_STRUCTURE_BUILD_INPUT_READ_ONLY_BIT_KHR;
+#endif
         check(device->vk.vkCreateBuffer(device->device, &info, nullptr, &entry.buffer), "vkCreateBuffer");
         VkMemoryRequirements requirements{};
         device->vk.vkGetBufferMemoryRequirements(device->device, entry.buffer, &requirements);
@@ -640,6 +644,12 @@ VkDescriptorSet CommandBuffer::write_set(StageState& state, const StageLayout& l
     std::vector<VkDescriptorBufferInfo> buffers;
     std::vector<VkDescriptorImageInfo> images;
     std::vector<VkBufferView> texel_buffers;
+#ifdef VK_KHR_ACCELERATION_STRUCTURE_EXTENSION_NAME
+    std::vector<VkWriteDescriptorSetAccelerationStructureKHR> accel_writes;
+    std::vector<VkAccelerationStructureKHR> accel_handles;
+    accel_writes.reserve(reflection->acceleration_structures.size());
+    accel_handles.reserve(reflection->acceleration_structures.size());
+#endif
     std::size_t image_count = 0, texel_count = 0;
     for (const auto& texture : reflection->textures) {
         const auto count = std::max(1U, texture.descriptor.count);
@@ -814,6 +824,30 @@ VkDescriptorSet CommandBuffer::write_set(StageState& state, const StageLayout& l
         write.pImageInfo = &images.back();
         writes.push_back(write);
     }
+#ifdef VK_KHR_ACCELERATION_STRUCTURE_EXTENSION_NAME
+    for (const auto& as : reflection->acceleration_structures) {
+        const auto& bound = as.index < state.acceleration_structures.size() ? state.acceleration_structures[as.index] : nullptr;
+        if (!bound || !bound->handle) {
+            if (as.used)
+                throw std::runtime_error("Alchemy Metal: no built acceleration structure bound at buffer(" +
+                                         std::to_string(as.index) + ") for '" + as.name + "'");
+            continue;
+        }
+        retain(bound);
+        accel_handles.push_back(bound->handle);
+        VkWriteDescriptorSetAccelerationStructureKHR info{VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET_ACCELERATION_STRUCTURE_KHR};
+        info.accelerationStructureCount = 1;
+        info.pAccelerationStructures = &accel_handles.back();
+        accel_writes.push_back(info);
+        VkWriteDescriptorSet write{VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};
+        write.pNext = &accel_writes.back();
+        write.dstSet = set;
+        write.dstBinding = as.descriptor.binding;
+        write.descriptorCount = 1;
+        write.descriptorType = VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR;
+        writes.push_back(write);
+    }
+#endif
     device->vk.vkUpdateDescriptorSets(device->device, static_cast<std::uint32_t>(writes.size()), writes.data(), 0, nullptr);
     perf::add(perf::mtl_descriptor_writes, writes.size());
     return set;
@@ -827,6 +861,8 @@ CommandBuffer::StageState& CommandBuffer::stage_state(Stage stage) {
     switch (stage) {
     case Stage::vertex: require(EncoderKind::render, "vertex binding"); return render_stages_[0];
     case Stage::fragment: require(EncoderKind::render, "fragment binding"); return render_stages_[1];
+    case Stage::mesh: require(EncoderKind::render, "mesh binding"); return render_stages_[2];
+    case Stage::object: require(EncoderKind::render, "object binding"); return render_stages_[3];
     case Stage::kernel: require(EncoderKind::compute, "compute binding"); return compute_stage_;
     }
     throw std::runtime_error("invalid Metal stage");
@@ -997,6 +1033,7 @@ void CommandBuffer::begin_render(const RenderPass& pass) {
 
     // Metal's encoder defaults.
     render_pipeline_.reset();
+    mesh_pipeline_.reset();
     foreign_render_.reset();
     native_state_lost_ = false;
     depth_stencil_.reset();
@@ -1120,6 +1157,7 @@ void CommandBuffer::end_render() {
         queries_ = VK_NULL_HANDLE;
     }
     render_pipeline_.reset();
+    mesh_pipeline_.reset();
     pass_ = RenderPass{};
 }
 
@@ -1152,9 +1190,19 @@ void CommandBuffer::begin_blit(EncoderSamples samples) {
     blit_started_ = false;
 }
 
+void CommandBuffer::begin_acceleration_structure(EncoderSamples samples) {
+    if (encoder_ != EncoderKind::none) end_encoding();
+    recording();
+    full_barrier();
+    write_samples(samples.start, VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT);
+    end_samples_ = std::move(samples.end);
+    encoder_ = EncoderKind::acceleration_structure;
+}
+
 void CommandBuffer::end_encoding() {
     if (encoder_ == EncoderKind::render) end_render();
-    if (encoder_ == EncoderKind::compute || encoder_ == EncoderKind::blit) {
+    if (encoder_ == EncoderKind::compute || encoder_ == EncoderKind::blit ||
+        encoder_ == EncoderKind::acceleration_structure) {
         write_samples(end_samples_, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT);
         end_samples_.clear();
     }
@@ -1255,6 +1303,16 @@ void CommandBuffer::set_sampler(Stage stage, std::uint32_t index, std::shared_pt
     state.dirty = true;
 }
 
+void CommandBuffer::set_acceleration_structure(Stage stage, std::uint32_t index,
+                                               std::shared_ptr<AccelerationStructure> acceleration_structure) {
+    auto& state = stage_state(stage);
+    if (index >= state.acceleration_structures.size())
+        throw std::out_of_range("Metal acceleration structure buffer index " + std::to_string(index) + " exceeds 30");
+    retain(acceleration_structure);
+    state.acceleration_structures[index] = std::move(acceleration_structure);
+    state.dirty = true;
+}
+
 // ---- render state -------------------------------------------------------------------------
 
 void CommandBuffer::set_render_pipeline(std::shared_ptr<RenderPipeline> pipeline) {
@@ -1262,6 +1320,16 @@ void CommandBuffer::set_render_pipeline(std::shared_ptr<RenderPipeline> pipeline
     perf::add(perf::mtl_set_pipeline);
     retain(pipeline);
     render_pipeline_ = std::move(pipeline);
+    mesh_pipeline_.reset();
+    foreign_render_.reset();
+}
+
+void CommandBuffer::set_render_pipeline(std::shared_ptr<MeshRenderPipeline> pipeline) {
+    require(EncoderKind::render, "setRenderPipelineState:");
+    perf::add(perf::mtl_set_pipeline);
+    retain(pipeline);
+    mesh_pipeline_ = std::move(pipeline);
+    render_pipeline_.reset();
     foreign_render_.reset();
 }
 
@@ -1590,6 +1658,283 @@ void CommandBuffer::draw_indexed_indirect(std::uint32_t primitive, std::uint32_t
     if (trace_indirect()) indirect_traces_.push_back({indirect->buffer, offset, 20, pipeline_name(*render_pipeline_)});
 }
 
+void CommandBuffer::flush_mesh_render(const std::array<std::uint32_t, 3>& object_threads,
+                                      const std::array<std::uint32_t, 3>& mesh_threads) {
+    require(EncoderKind::render, "drawMesh");
+    if (!mesh_pipeline_) throw std::runtime_error("Metal mesh draw without a mesh render pipeline state");
+    if (native_state_lost_) restore_native_state();
+    const auto command = current_;
+    const auto pipeline = mesh_pipeline_->pipeline(object_threads, mesh_threads, raster_variant_);
+    perf::add(perf::mtl_draws);
+    if (pipeline != bound_pipeline_) {
+        device->vk.vkCmdBindPipeline(command, VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline);
+        bound_pipeline_ = pipeline;
+        perf::add(perf::mtl_pipeline_binds);
+    }
+    if (mesh_pipeline_->layout != bound_layout_) {
+        bound_layout_ = mesh_pipeline_->layout;
+        for (auto& stage : render_stages_) stage.dirty = true;
+        if (mesh_pipeline_->bindless) Bindless::of(*device)->bind(command, VK_PIPELINE_BIND_POINT_GRAPHICS, bound_layout_);
+    }
+    const auto* frag_refl = mesh_pipeline_->fragment_reflection();
+    if (frag_refl && !frag_refl->color_inputs.empty()) {
+        VkMemoryBarrier2 memory{VK_STRUCTURE_TYPE_MEMORY_BARRIER_2};
+        memory.srcStageMask = VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT;
+        memory.srcAccessMask = VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT;
+        memory.dstStageMask = VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT;
+        memory.dstAccessMask = VK_ACCESS_2_INPUT_ATTACHMENT_READ_BIT;
+        VkDependencyInfo dependency{VK_STRUCTURE_TYPE_DEPENDENCY_INFO};
+        dependency.dependencyFlags = VK_DEPENDENCY_BY_REGION_BIT;
+        dependency.memoryBarrierCount = 1;
+        dependency.pMemoryBarriers = &memory;
+        device->vk.vkCmdPipelineBarrier2(command, &dependency);
+    }
+    const auto bind_stage = [&](std::uint32_t stage_idx, std::uint32_t set_num, const StageLayout& layout,
+                                const msl::Reflection* refl) {
+        auto& stage = render_stages_[stage_idx];
+        if (!stage.dirty) return;
+        const auto set = write_set(stage, layout, refl);
+        if (set) {
+            device->vk.vkCmdBindDescriptorSets(command, VK_PIPELINE_BIND_POINT_GRAPHICS, bound_layout_, set_num, 1, &set, 0, nullptr);
+            perf::add(perf::mtl_vk_binds);
+        }
+        stage.dirty = false;
+    };
+    bind_stage(2, 0, mesh_pipeline_->stages[0], &mesh_pipeline_->mesh_reflection());
+    bind_stage(1, 1, mesh_pipeline_->stages[1], frag_refl);
+    if (mesh_pipeline_->descriptor.object)
+        bind_stage(3, 3, mesh_pipeline_->stages[2], mesh_pipeline_->object_reflection());
+}
+
+void CommandBuffer::draw_mesh_threadgroups(const std::array<std::uint32_t, 3>& groups,
+                                           const std::array<std::uint32_t, 3>& object_threads,
+                                           const std::array<std::uint32_t, 3>& mesh_threads) {
+#ifndef VK_EXT_MESH_SHADER_EXTENSION_NAME
+    (void)groups; (void)object_threads; (void)mesh_threads;
+    throw std::runtime_error("Metal mesh shaders require VK_EXT_mesh_shader");
+#else
+    if (!groups[0] || !groups[1] || !groups[2]) return;
+    if (!device->vk.vkCmdDrawMeshTasksEXT)
+        throw std::runtime_error("Metal drawMeshThreadgroups: VK_EXT_mesh_shader is unavailable");
+    flush_mesh_render(object_threads, mesh_threads);
+    device->vk.vkCmdDrawMeshTasksEXT(current_, groups[0], groups[1], groups[2]);
+#endif
+}
+
+void CommandBuffer::draw_mesh_threads(const std::array<std::uint32_t, 3>& grid,
+                                      const std::array<std::uint32_t, 3>& object_threads,
+                                      const std::array<std::uint32_t, 3>& mesh_threads) {
+    const auto& per = (mesh_pipeline_ && mesh_pipeline_->descriptor.object) ? object_threads : mesh_threads;
+    draw_mesh_threadgroups({div_up(grid[0], std::max(1U, per[0])),
+                            div_up(grid[1], std::max(1U, per[1])),
+                            div_up(grid[2], std::max(1U, per[2]))},
+                           object_threads, mesh_threads);
+}
+
+void CommandBuffer::draw_mesh_threadgroups_indirect(const std::shared_ptr<Buffer>& indirect, std::uint64_t offset,
+                                                    const std::array<std::uint32_t, 3>& object_threads,
+                                                    const std::array<std::uint32_t, 3>& mesh_threads) {
+#ifndef VK_EXT_MESH_SHADER_EXTENSION_NAME
+    (void)indirect; (void)offset; (void)object_threads; (void)mesh_threads;
+    throw std::runtime_error("Metal mesh shaders require VK_EXT_mesh_shader");
+#else
+    if (!indirect) throw std::runtime_error("Metal indirect mesh draw without an indirect buffer");
+    if (!device->vk.vkCmdDrawMeshTasksIndirectEXT)
+        throw std::runtime_error("Metal drawMeshThreadgroupsWithIndirectBuffer: VK_EXT_mesh_shader is unavailable");
+    flush_mesh_render(object_threads, mesh_threads);
+    retain(indirect);
+    device->vk.vkCmdDrawMeshTasksIndirectEXT(current_, indirect->buffer, offset, 1, 12);
+#endif
+}
+
+void CommandBuffer::build_acceleration_structure(const std::shared_ptr<AccelerationStructure>& dst,
+                                                 const AccelerationStructureBuildDesc& desc,
+                                                 const std::shared_ptr<Buffer>& scratch, std::uint64_t scratch_offset,
+                                                 const std::shared_ptr<AccelerationStructure>& refit_src) {
+    require(EncoderKind::acceleration_structure, "buildAccelerationStructure:");
+#ifndef VK_KHR_ACCELERATION_STRUCTURE_EXTENSION_NAME
+    (void)dst; (void)desc; (void)scratch; (void)scratch_offset; (void)refit_src;
+    throw std::runtime_error("Metal acceleration structures require VK_KHR_acceleration_structure");
+#else
+    if (!device->acceleration_structure || !device->vk.vkCmdBuildAccelerationStructuresKHR)
+        throw std::runtime_error("Metal acceleration structures are not supported on " + device->profile().name);
+    if (!dst || !scratch) throw std::runtime_error("Metal acceleration structure build with nil destination or scratch buffer");
+    dst->ensure_created(desc.is_instance);
+    retain(dst);
+    retain(scratch);
+    if (refit_src) retain(refit_src);
+
+    VkAccelerationStructureBuildGeometryInfoKHR build{VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_BUILD_GEOMETRY_INFO_KHR};
+    build.type = desc.is_instance ? VK_ACCELERATION_STRUCTURE_TYPE_TOP_LEVEL_KHR
+                                  : VK_ACCELERATION_STRUCTURE_TYPE_BOTTOM_LEVEL_KHR;
+    if (desc.usage & 1) build.flags |= VK_BUILD_ACCELERATION_STRUCTURE_ALLOW_UPDATE_BIT_KHR;
+    if (desc.usage & 2) build.flags |= VK_BUILD_ACCELERATION_STRUCTURE_PREFER_FAST_BUILD_BIT_KHR;
+    else build.flags |= VK_BUILD_ACCELERATION_STRUCTURE_PREFER_FAST_TRACE_BIT_KHR;
+    build.flags |= VK_BUILD_ACCELERATION_STRUCTURE_ALLOW_COMPACTION_BIT_KHR;
+    build.mode = refit_src ? VK_BUILD_ACCELERATION_STRUCTURE_MODE_UPDATE_KHR
+                           : VK_BUILD_ACCELERATION_STRUCTURE_MODE_BUILD_KHR;
+    build.srcAccelerationStructure = refit_src ? refit_src->handle : VK_NULL_HANDLE;
+    build.dstAccelerationStructure = dst->handle;
+    build.scratchData.deviceAddress = scratch->address + scratch_offset;
+
+    std::vector<VkAccelerationStructureGeometryKHR> geoms;
+    std::vector<VkAccelerationStructureBuildRangeInfoKHR> ranges;
+    if (desc.is_instance) {
+        VkDeviceAddress inst_addr = 0;
+        if (desc.instance_count > 0) {
+            if (!desc.instance_buffer)
+                throw std::runtime_error("Metal instance acceleration structure build without an instanceDescriptorBuffer");
+            const std::uint8_t* src_bytes = desc.instance_buffer->contents();
+            std::vector<std::uint8_t> staging;
+            const std::uint64_t stride = std::max<std::uint64_t>(64, desc.instance_stride);
+            const std::uint64_t total_src = stride * desc.instance_count;
+            if (!src_bytes) {
+                staging.resize(static_cast<std::size_t>(total_src));
+                desc.instance_buffer->read(desc.instance_offset, staging);
+                src_bytes = staging.data();
+            } else {
+                src_bytes += desc.instance_offset;
+            }
+            const auto up = upload(sizeof(VkAccelerationStructureInstanceKHR) * desc.instance_count, 16);
+            auto* out = reinterpret_cast<VkAccelerationStructureInstanceKHR*>(up.pointer);
+            for (std::uint32_t i = 0; i < desc.instance_count; ++i) {
+                const auto* s = src_bytes + stride * i;
+                VkAccelerationStructureInstanceKHR vk_inst{};
+                // Metal MTLPackedFloat4x3: 4 columns of 3 floats -> Vulkan 3x4 row-major.
+                float cols[12]{};
+                std::memcpy(cols, s, 48);
+                for (int r = 0; r < 3; ++r)
+                    for (int c = 0; c < 4; ++c)
+                        vk_inst.transform.matrix[r][c] = cols[c * 3 + r];
+                std::uint32_t opts{}, mask{}, sbt_off{}, as_idx{};
+                std::memcpy(&opts, s + 48, 4);
+                std::memcpy(&mask, s + 52, 4);
+                std::memcpy(&sbt_off, s + 56, 4);
+                std::memcpy(&as_idx, s + 60, 4);
+                std::uint32_t user_id = i;
+                if (stride >= 68) std::memcpy(&user_id, s + 64, 4);
+                vk_inst.instanceCustomIndex = user_id & 0xffffffU;
+                vk_inst.mask = mask & 0xffU;
+                vk_inst.instanceShaderBindingTableRecordOffset = sbt_off & 0xffffffU;
+                std::uint32_t flags = 0;
+                if (opts & 1) flags |= VK_GEOMETRY_INSTANCE_TRIANGLE_FACING_CULL_DISABLE_BIT_KHR;
+                if (opts & 2) flags |= VK_GEOMETRY_INSTANCE_TRIANGLE_FLIP_FACING_BIT_KHR;
+                if (opts & 4) flags |= VK_GEOMETRY_INSTANCE_FORCE_OPAQUE_BIT_KHR;
+                if (opts & 8) flags |= VK_GEOMETRY_INSTANCE_FORCE_NO_OPAQUE_BIT_KHR;
+                vk_inst.flags = flags;
+                if (as_idx < desc.instanced.size() && desc.instanced[as_idx]) {
+                    retain(desc.instanced[as_idx]);
+                    vk_inst.accelerationStructureReference = desc.instanced[as_idx]->device_address;
+                }
+                out[i] = vk_inst;
+            }
+            inst_addr = up.address;
+        }
+        VkAccelerationStructureGeometryKHR g{VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_GEOMETRY_KHR};
+        g.geometryType = VK_GEOMETRY_TYPE_INSTANCES_KHR;
+        g.geometry.instances = {VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_GEOMETRY_INSTANCES_DATA_KHR};
+        g.geometry.instances.arrayOfPointers = VK_FALSE;
+        g.geometry.instances.data.deviceAddress = inst_addr;
+        geoms.push_back(g);
+        VkAccelerationStructureBuildRangeInfoKHR r{};
+        r.primitiveCount = desc.instance_count;
+        ranges.push_back(r);
+    } else {
+        for (const auto& t : desc.triangles) {
+            if (t.vertex_buffer) retain(t.vertex_buffer);
+            if (t.index_buffer) retain(t.index_buffer);
+            if (t.transform_buffer) retain(t.transform_buffer);
+            VkAccelerationStructureGeometryKHR g{VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_GEOMETRY_KHR};
+            g.geometryType = VK_GEOMETRY_TYPE_TRIANGLES_KHR;
+            g.flags = t.opaque ? VK_GEOMETRY_OPAQUE_BIT_KHR : 0;
+            auto& tri = g.geometry.triangles;
+            tri = {VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_GEOMETRY_TRIANGLES_DATA_KHR};
+            tri.vertexFormat = t.vertex_format == 29 ? VK_FORMAT_R32G32_SFLOAT
+                             : (t.vertex_format == 25 || t.vertex_format == 26 || t.vertex_format == 27) ? VK_FORMAT_R16G16B16A16_SFLOAT
+                             : VK_FORMAT_R32G32B32_SFLOAT;
+            tri.vertexData.deviceAddress = t.vertex_buffer ? t.vertex_buffer->address + t.vertex_offset : 0;
+            tri.vertexStride = t.vertex_stride ? t.vertex_stride : 12;
+            const std::uint64_t avail = t.vertex_buffer && t.vertex_buffer->length > t.vertex_offset
+                ? (t.vertex_buffer->length - t.vertex_offset) / tri.vertexStride : 0;
+            tri.maxVertex = avail > 0 ? static_cast<std::uint32_t>(avail - 1) : 0;
+            tri.indexType = t.index_buffer ? (t.index_type == 0 ? VK_INDEX_TYPE_UINT16 : VK_INDEX_TYPE_UINT32)
+                                           : VK_INDEX_TYPE_NONE_KHR;
+            tri.indexData.deviceAddress = t.index_buffer ? t.index_buffer->address + t.index_offset : 0;
+            tri.transformData.deviceAddress = t.transform_buffer ? t.transform_buffer->address + t.transform_offset : 0;
+            geoms.push_back(g);
+            VkAccelerationStructureBuildRangeInfoKHR r{};
+            r.primitiveCount = t.triangle_count;
+            ranges.push_back(r);
+        }
+    }
+    build.geometryCount = static_cast<std::uint32_t>(geoms.size());
+    build.pGeometries = geoms.data();
+    const VkAccelerationStructureBuildRangeInfoKHR* range_ptr = ranges.data();
+    device->vk.vkCmdBuildAccelerationStructuresKHR(current_, 1, &build, &range_ptr);
+    barrier(VK_PIPELINE_STAGE_2_ACCELERATION_STRUCTURE_BUILD_BIT_KHR,
+            VK_ACCESS_2_ACCELERATION_STRUCTURE_WRITE_BIT_KHR,
+            VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,
+            VK_ACCESS_2_ACCELERATION_STRUCTURE_READ_BIT_KHR | VK_ACCESS_2_ACCELERATION_STRUCTURE_WRITE_BIT_KHR |
+            VK_ACCESS_2_SHADER_READ_BIT);
+#endif
+}
+
+void CommandBuffer::copy_acceleration_structure(const std::shared_ptr<AccelerationStructure>& src,
+                                                const std::shared_ptr<AccelerationStructure>& dst, bool compact) {
+    require(EncoderKind::acceleration_structure, "copyAccelerationStructure:");
+#ifndef VK_KHR_ACCELERATION_STRUCTURE_EXTENSION_NAME
+    (void)src; (void)dst; (void)compact;
+    throw std::runtime_error("Metal acceleration structures require VK_KHR_acceleration_structure");
+#else
+    if (!device->acceleration_structure || !device->vk.vkCmdCopyAccelerationStructureKHR)
+        throw std::runtime_error("Metal acceleration structures are not supported on " + device->profile().name);
+    if (!src || !dst || !src->handle) throw std::runtime_error("Metal acceleration structure copy with unbuilt source or nil destination");
+    dst->ensure_created(src->kind == VK_ACCELERATION_STRUCTURE_TYPE_TOP_LEVEL_KHR);
+    retain(src);
+    retain(dst);
+    VkCopyAccelerationStructureInfoKHR info{VK_STRUCTURE_TYPE_COPY_ACCELERATION_STRUCTURE_INFO_KHR};
+    info.src = src->handle;
+    info.dst = dst->handle;
+    info.mode = compact ? VK_COPY_ACCELERATION_STRUCTURE_MODE_COMPACT_KHR
+                        : VK_COPY_ACCELERATION_STRUCTURE_MODE_CLONE_KHR;
+    device->vk.vkCmdCopyAccelerationStructureKHR(current_, &info);
+    barrier(VK_PIPELINE_STAGE_2_ACCELERATION_STRUCTURE_COPY_BIT_KHR,
+            VK_ACCESS_2_ACCELERATION_STRUCTURE_WRITE_BIT_KHR,
+            VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,
+            VK_ACCESS_2_ACCELERATION_STRUCTURE_READ_BIT_KHR | VK_ACCESS_2_SHADER_READ_BIT);
+#endif
+}
+
+void CommandBuffer::write_compacted_size(const std::shared_ptr<AccelerationStructure>& as,
+                                         const std::shared_ptr<Buffer>& buffer, std::uint64_t offset) {
+    require(EncoderKind::acceleration_structure, "writeCompactedAccelerationStructureSize:");
+#ifndef VK_KHR_ACCELERATION_STRUCTURE_EXTENSION_NAME
+    (void)as; (void)buffer; (void)offset;
+    throw std::runtime_error("Metal acceleration structures require VK_KHR_acceleration_structure");
+#else
+    if (!device->acceleration_structure || !device->vk.vkCmdWriteAccelerationStructuresPropertiesKHR)
+        throw std::runtime_error("Metal acceleration structures are not supported on " + device->profile().name);
+    if (!as || !as->handle || !buffer)
+        throw std::runtime_error("Metal writeCompactedAccelerationStructureSize with nil or unbuilt resource");
+    retain(as);
+    retain(buffer);
+    VkQueryPoolCreateInfo qi{VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO};
+    qi.queryType = VK_QUERY_TYPE_ACCELERATION_STRUCTURE_COMPACTED_SIZE_KHR;
+    qi.queryCount = 1;
+    VkQueryPool pool{};
+    check(device->vk.vkCreateQueryPool(device->device, &qi, nullptr, &pool), "vkCreateQueryPool");
+    Device* owner = device.get();
+    on_complete([owner, pool] { owner->vk.vkDestroyQueryPool(owner->device, pool, nullptr); });
+    device->vk.vkCmdResetQueryPool(current_, pool, 0, 1);
+    device->vk.vkCmdWriteAccelerationStructuresPropertiesKHR(current_, 1, &as->handle,
+                                                             VK_QUERY_TYPE_ACCELERATION_STRUCTURE_COMPACTED_SIZE_KHR, pool, 0);
+    device->vk.vkCmdCopyQueryPoolResults(current_, pool, 0, 1, buffer->buffer, offset, 8,
+                                         VK_QUERY_RESULT_64_BIT | VK_QUERY_RESULT_WAIT_BIT);
+    barrier(VK_PIPELINE_STAGE_2_COPY_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT,
+            VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, VK_ACCESS_2_MEMORY_READ_BIT | VK_ACCESS_2_HOST_READ_BIT);
+#endif
+}
+
 void CommandBuffer::set_tessellation_factor_buffer(std::shared_ptr<Buffer> buffer, std::uint64_t offset,
                                                    std::uint32_t instance_stride) {
     // The control stage reads the factors as 32-bit words.
@@ -1684,8 +2029,8 @@ void CommandBuffer::execute_commands(const IndirectCommandBuffer& commands, std:
     if (encoder_ == EncoderKind::render) {
         if (std::uint64_t{first} + count > commands.render.size())
             throw std::runtime_error("executeCommandsInBuffer: the range is outside the render commands");
-        if (foreign_render_) throw std::runtime_error("Alchemy Metal: indirect command buffers with metallib pipelines are not translated");
         const auto pipeline = render_pipeline_;
+        const auto foreign = foreign_render_;
         const auto vertex = render_stages_[0].buffers, fragment = render_stages_[1].buffers;
         const auto factors = tessellation_factors_;
         const auto factor_offset = tessellation_factor_offset_;
@@ -1694,8 +2039,9 @@ void CommandBuffer::execute_commands(const IndirectCommandBuffer& commands, std:
             const auto& command = commands.render[i];
             if (command.kind == IndirectRenderCommand::Kind::none) continue;
             if (!commands.inherit_pipeline) {
-                if (!command.pipeline) throw std::runtime_error("indirect render command " + std::to_string(i) + " has no pipeline state");
-                set_render_pipeline(command.pipeline);
+                if (command.pipeline) set_render_pipeline(command.pipeline);
+                else if (command.foreign) set_render_pipeline(command.foreign);
+                else throw std::runtime_error("indirect render command " + std::to_string(i) + " has no pipeline state");
             }
             if (!commands.inherit_buffers) {
                 for (std::uint32_t index = 0; index < 31; ++index) {
@@ -1719,6 +2065,7 @@ void CommandBuffer::execute_commands(const IndirectCommandBuffer& commands, std:
         }
         // The encoder's own state applies again after the commands.
         render_pipeline_ = pipeline;
+        foreign_render_ = foreign;
         render_stages_[0].buffers = vertex;
         render_stages_[1].buffers = fragment;
         render_stages_[0].dirty = render_stages_[1].dirty = true;
@@ -1731,8 +2078,8 @@ void CommandBuffer::execute_commands(const IndirectCommandBuffer& commands, std:
     require(EncoderKind::compute, "executeCommandsInBuffer:withRange:");
     if (std::uint64_t{first} + count > commands.compute.size())
         throw std::runtime_error("executeCommandsInBuffer: the range is outside the compute commands");
-    if (foreign_compute_) throw std::runtime_error("Alchemy Metal: indirect command buffers with metallib pipelines are not translated");
     const auto pipeline = compute_pipeline_;
+    const auto foreign = foreign_compute_;
     const auto buffers = compute_stage_.buffers;
     const auto memory = threadgroup_memory_;
     for (std::uint32_t i = first; i < first + count; ++i) {
@@ -1740,8 +2087,9 @@ void CommandBuffer::execute_commands(const IndirectCommandBuffer& commands, std:
         if (command.kind == IndirectComputeCommand::Kind::none) continue;
         if (command.barrier) memory_barrier(1);
         if (!commands.inherit_pipeline) {
-            if (!command.pipeline) throw std::runtime_error("indirect compute command " + std::to_string(i) + " has no pipeline state");
-            set_compute_pipeline(command.pipeline);
+            if (command.pipeline) set_compute_pipeline(command.pipeline);
+            else if (command.foreign) set_compute_pipeline(command.foreign);
+            else throw std::runtime_error("indirect compute command " + std::to_string(i) + " has no pipeline state");
         }
         if (!commands.inherit_buffers)
             for (std::uint32_t index = 0; index < 31; ++index) bind(Stage::kernel, index, command.buffers[index]);
@@ -1751,6 +2099,7 @@ void CommandBuffer::execute_commands(const IndirectCommandBuffer& commands, std:
         else dispatch_threadgroups(command.grid, command.threads);
     }
     compute_pipeline_ = pipeline;
+    foreign_compute_ = foreign;
     compute_stage_.buffers = buffers;
     compute_stage_.dirty = true;
     threadgroup_memory_ = memory;

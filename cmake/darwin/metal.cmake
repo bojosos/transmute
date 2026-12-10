@@ -77,11 +77,22 @@ function(alchemy_gui_metal_tests)
     # Both are found in this checkout's artifacts/ or the main checkout's
     # (alchemy_local_artifact), so worktree gates run the test too; an empty
     # cached value is looked up again at every configure.
-    alchemy_local_artifact(alchemy_m2v_capi_default "m2v-capi/m2v_capi.dll")
+    if(WIN32)
+        set(alchemy_m2v_capi_filename "m2v_capi.dll")
+    else()
+        set(alchemy_m2v_capi_filename "libm2v_capi.so")
+    endif()
+    alchemy_local_artifact(alchemy_m2v_capi_default "m2v-capi/${alchemy_m2v_capi_filename}")
     set(ALCHEMY_M2V_CAPI "${alchemy_m2v_capi_default}" CACHE FILEPATH
-        "m2v_capi.dll (scripts/m2v/build_capi.ps1) for the alchemy_metal_air test")
+        "${alchemy_m2v_capi_filename} (scripts/m2v/build_capi.ps1) for precompiled metallib translation")
     if(NOT ALCHEMY_M2V_CAPI AND alchemy_m2v_capi_default)
         set_property(CACHE ALCHEMY_M2V_CAPI PROPERTY VALUE "${alchemy_m2v_capi_default}")
+    endif()
+    if(TARGET alchemy-fx AND ALCHEMY_M2V_CAPI AND EXISTS "${ALCHEMY_M2V_CAPI}")
+        add_custom_command(TARGET alchemy-fx POST_BUILD
+            COMMAND "${CMAKE_COMMAND}" -E copy_if_different "${ALCHEMY_M2V_CAPI}"
+                "$<TARGET_FILE_DIR:alchemy-fx>/${alchemy_m2v_capi_filename}"
+            COMMENT "Staging ${alchemy_m2v_capi_filename} beside alchemy-fx")
     endif()
     set(alchemy_m2v_test_library_default "")
     foreach(root IN LISTS alchemy_artifact_roots)

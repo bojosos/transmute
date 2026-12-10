@@ -93,6 +93,19 @@ std::uint32_t Module::type_function(std::uint32_t result_type, const std::vector
     return type(std::move(key));
 }
 
+std::uint32_t Module::type_mesh_per_vertex() {
+    const auto v4f = type_vector(type_float(32), 4);
+    const Words key = {op::TypeStruct, v4f, 0xfffffffeU};
+    const auto found = types_.find(key);
+    if (found != types_.end()) return found->second;
+    const auto result = id();
+    push(globals_, op::TypeStruct, {result, v4f});
+    types_.emplace(key, result);
+    decorate(result, decoration::Block);
+    member_decorate(result, 0, decoration::BuiltIn, {builtin::Position});
+    return result;
+}
+
 std::uint32_t Module::constant_f32(float value) {
     std::uint32_t bits;
     std::memcpy(&bits, &value, 4);

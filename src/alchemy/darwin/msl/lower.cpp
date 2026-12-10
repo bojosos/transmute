@@ -69,7 +69,7 @@ struct LoweringError : std::runtime_error {
 };
 [[noreturn]] void fail(const std::string& message) { throw LoweringError(message); }
 
-enum class Space { none, physical, stack, workgroup, constdata, constant };
+enum class Space { none, physical, stack, workgroup, constdata, constant, payload };
 
 struct Ptr {
     Space space{Space::none};
@@ -440,6 +440,7 @@ private:
                         const auto name = v->callee ? ir::demangled_identifier(v->callee->name) : std::string{};
                         if (name == "__msl_buffer") space = Space::physical;
                         else if (name == "__msl_threadgroup_storage" || name == "__msl_threadgroup_param") space = Space::workgroup;
+                        else if (name == "__msl_payload_ptr") space = Space::payload;
                         else fail("call returning a pointer: " + (v->callee ? v->callee->name : std::string("?")));
                         break;
                     }
@@ -468,6 +469,17 @@ private:
     std::unordered_map<Value*, std::uint64_t> constdata_offsets_;
     std::vector<std::uint8_t> constdata_;
     std::uint32_t constdata_var_{};
+    std::uint64_t payload_bytes_{};
+    std::uint32_t payload_var_{};
+    std::uint32_t obj_grid_var_{};
+    std::uint32_t rq_var_{};
+    std::map<std::uint32_t, std::uint32_t> accel_vars_;
+    std::set<std::uint32_t> used_accels_;
+    std::uint32_t mesh_per_vertex_var_{};
+    std::uint32_t mesh_indices_var_{};
+    std::map<std::uint32_t, std::uint32_t> mesh_vout_vars_;
+    std::map<std::uint32_t, std::uint32_t> mesh_pout_vars_;
+    std::set<std::uint32_t> used_prim_outputs_;
 
     static std::uint64_t round_up(std::uint64_t v, std::uint64_t a) { return a ? (v + a - 1) / a * a : v; }
 
@@ -488,6 +500,10 @@ private:
                     threadgroup_static_ = round_up(threadgroup_static_, align);
                     threadgroup_storage_offsets_[id] = threadgroup_static_;
                     threadgroup_static_ += size;
+                }
+                if (v->op == Opcode::call && v->callee && ir::demangled_identifier(v->callee->name) == "__msl_payload_ptr") {
+                    const auto size = const_int(v->operands[0]);
+                    payload_bytes_ = std::max(payload_bytes_, round_up(size, 4));
                 }
                 for (auto* operand : v->operands) collect_constdata(operand);
             }
@@ -666,12 +682,29 @@ private:
             }
             return constdata_var_;
         }
+        case Space::payload: {
+            if (!payload_var_) {
+                m_.extension("SPV_EXT_mesh_shader");
+                m_.capability(spv::capability::MeshShadingEXT);
+                const auto words = static_cast<std::uint32_t>(std::max<std::uint64_t>(1, (payload_bytes_ + 3) / 4));
+                const auto array = m_.type_array(t_u32(), c_u32(words));
+                payload_var_ = m_.variable(m_.type_pointer(spv::storage::TaskPayloadWorkgroupEXT, array),
+                                           spv::storage::TaskPayloadWorkgroupEXT);
+                m_.name(payload_var_, "alchemy_task_payload");
+                interface_.push_back(payload_var_);
+            }
+            return payload_var_;
+        }
         default: fail("no word array for this pointer");
         }
     }
     std::uint32_t storage_class(Space space) {
-        return space == Space::stack ? spv::storage::Function : space == Space::workgroup ? spv::storage::Workgroup
-                                                                                          : spv::storage::Private;
+        switch (space) {
+        case Space::stack: return spv::storage::Function;
+        case Space::workgroup: return spv::storage::Workgroup;
+        case Space::payload: return spv::storage::TaskPayloadWorkgroupEXT;
+        default: return spv::storage::Private;
+        }
     }
 
     std::uint32_t materialise(Ptr p) {
@@ -832,7 +865,7 @@ private:
     // may own the neighbouring bytes).
     void rmw(Space space, std::uint32_t word, std::uint32_t keep, std::uint32_t set) {
         const auto pointer = word_pointer(space, word);
-        if (space == Space::workgroup) {
+        if (space == Space::workgroup || space == Space::payload) {
             value_op(sop::AtomicAnd, t_u32(), {pointer, c_u32(scope_workgroup), c_u32(0), keep});
             value_op(sop::AtomicOr, t_u32(), {pointer, c_u32(scope_workgroup), c_u32(0), set});
             return;
@@ -2720,8 +2753,9 @@ private:
                 m_.emit(sop::MemoryBarrier, {c_u32(memory_scope), c_u32(semantics | sem_acq_rel)});
                 return;
             }
-            if (entry_.stage != Stage::kernel && scope == scope_workgroup)
-                fail("threadgroup_barrier outside a kernel function");
+            if (entry_.stage != Stage::kernel && entry_.stage != Stage::object && entry_.stage != Stage::mesh &&
+                scope == scope_workgroup)
+                fail("threadgroup_barrier outside a kernel, object or mesh function");
             if (scope == scope_subgroup) uses_simd_ = true;
             m_.emit(sop::ControlBarrier, {c_u32(scope), c_u32(scope), c_u32(semantics)});
             return;
@@ -2751,6 +2785,35 @@ private:
             const auto found = threadgroup_param_offsets_.find(index);
             if (found == threadgroup_param_offsets_.end()) fail("unknown [[threadgroup]] parameter");
             return bind_ptr(v, {Space::workgroup, found->second, 0});
+        }
+        if (name == "__msl_payload_ptr") {
+            word_array(Space::payload);
+            return bind_ptr(v, {Space::payload, 0, 0});
+        }
+        if (name.rfind("__msl_rq_", 0) == 0) {
+            return lower_ray_query(name, v, type);
+        }
+        if (name == "__msl_object_init_grid") {
+            const auto gvar = object_grid_var();
+            const auto ptype = m_.type_pointer(spv::storage::Workgroup, t_u32());
+            for (std::uint32_t c = 0; c < 3; ++c) {
+                const auto ptr = value_op(sop::AccessChain, ptype, {gvar, c_u32(c)});
+                m_.emit(sop::Store, {ptr, c_u32(0)});
+            }
+            m_.emit(sop::ControlBarrier, {c_u32(scope_workgroup), c_u32(scope_workgroup), c_u32(sem_acq_rel | sem_workgroup)});
+            return;
+        }
+        if (name == "__msl_object_set_grid") {
+            const auto gvar = object_grid_var();
+            const auto ptype = m_.type_pointer(spv::storage::Workgroup, t_u32());
+            for (std::uint32_t c = 0; c < 3; ++c) {
+                const auto ptr = value_op(sop::AccessChain, ptype, {gvar, c_u32(c)});
+                m_.emit(sop::Store, {ptr, id_of(ops[c])});
+            }
+            return;
+        }
+        if (name.rfind("__msl_mesh_", 0) == 0) {
+            return lower_mesh(name, v);
         }
         if (name == "__msl_fc_defined") return bind(v, function_constant_defined(static_cast<std::uint32_t>(const_int(ops[0]))));
         if (name == "__msl_raster_sample_count") {
@@ -2874,6 +2937,158 @@ private:
             return;
         }
         fail("call to unsupported function '" + full + "'");
+    }
+
+    // ---- ray query (SPV_KHR_ray_query) ------------------------------------------------------
+    std::uint32_t ray_query_var() {
+        if (!rq_var_) {
+            m_.extension("SPV_KHR_ray_query");
+            m_.capability(spv::capability::RayQueryKHR);
+            const auto rq_type = m_.type_ray_query();
+            rq_var_ = m_.variable(m_.type_pointer(spv::storage::Function, rq_type), spv::storage::Function);
+        }
+        return rq_var_;
+    }
+
+    std::uint32_t accel_var(std::uint32_t index) {
+        used_accels_.insert(index);
+        auto& var = accel_vars_[index];
+        if (!var) {
+            m_.extension("SPV_KHR_ray_query");
+            m_.capability(spv::capability::RayQueryKHR);
+            const auto as_type = m_.type_acceleration_structure();
+            var = m_.variable(m_.type_pointer(spv::storage::UniformConstant, as_type), spv::storage::UniformConstant);
+            m_.decorate(var, spv::decoration::DescriptorSet, {stage_descriptor_set(entry_.stage)});
+            m_.decorate(var, spv::decoration::Binding, {acceleration_structure_binding_base + index});
+            m_.name(var, "accel_" + std::to_string(index));
+            interface_.push_back(var);
+        }
+        return var;
+    }
+
+    void lower_ray_query(std::string_view name, Value* v, std::uint32_t type) {
+        const auto& ops = v->operands;
+        const auto rq = ray_query_var();
+        const auto committed = c_u32(1);   // RayQueryCommittedIntersectionKHR
+        if (name == "__msl_rq_init") {
+            const auto accel_index = static_cast<std::uint32_t>(const_int(ops[1]));
+            const auto as_val = value_op(sop::Load, m_.type_acceleration_structure(), {accel_var(accel_index)});
+            m_.emit(sop::RayQueryInitializeKHR, {rq, as_val, id_of(ops[2]), id_of(ops[3]), id_of(ops[4]),
+                                                 id_of(ops[5]), id_of(ops[6]), id_of(ops[7])});
+            return;
+        }
+        if (name == "__msl_rq_proceed") {
+            const auto res = value_op(sop::RayQueryProceedKHR, t_bool(), {rq});
+            if (v->type->is_int() && v->type->bits == 1) return bind(v, res);
+            return bind(v, value_op(sop::Select, type, {res, c_u32(1), c_u32(0)}));
+        }
+        if (name == "__msl_rq_terminate") {
+            m_.emit(sop::RayQueryTerminateKHR, {rq});
+            return;
+        }
+        if (name == "__msl_rq_type") return bind(v, value_op(sop::RayQueryGetIntersectionTypeKHR, t_u32(), {rq, committed}));
+        if (name == "__msl_rq_t") return bind(v, value_op(sop::RayQueryGetIntersectionTKHR, t_f32(), {rq, committed}));
+        if (name == "__msl_rq_prim_id") return bind(v, value_op(sop::RayQueryGetIntersectionPrimitiveIndexKHR, t_u32(), {rq, committed}));
+        if (name == "__msl_rq_geom_id") return bind(v, value_op(sop::RayQueryGetIntersectionGeometryIndexKHR, t_u32(), {rq, committed}));
+        if (name == "__msl_rq_bary") return bind(v, value_op(sop::RayQueryGetIntersectionBarycentricsKHR, t_vec(t_f32(), 2), {rq, committed}));
+        if (name == "__msl_rq_front_face") {
+            const auto b = value_op(sop::RayQueryGetIntersectionFrontFaceKHR, t_bool(), {rq, committed});
+            if (v->type->is_int() && v->type->bits == 1) return bind(v, b);
+            return bind(v, value_op(sop::Select, type, {b, c_u32(1), c_u32(0)}));
+        }
+        if (name == "__msl_rq_inst_id") return bind(v, value_op(sop::RayQueryGetIntersectionInstanceIdKHR, t_u32(), {rq, committed}));
+        if (name == "__msl_rq_inst_custom_id")
+            return bind(v, value_op(sop::RayQueryGetIntersectionInstanceCustomIndexKHR, t_u32(), {rq, committed}));
+        if (name == "__msl_rq_obj_to_world_col" || name == "__msl_rq_world_to_obj_col") {
+            const auto col = static_cast<std::uint32_t>(const_int(ops[1]));
+            const auto v3f = t_vec(t_f32(), 3);
+            const auto mat4x3 = m_.type_matrix(v3f, 4);
+            const auto op = name == "__msl_rq_obj_to_world_col" ? sop::RayQueryGetIntersectionObjectToWorldKHR
+                                                                : sop::RayQueryGetIntersectionWorldToObjectKHR;
+            const auto mat = value_op(op, mat4x3, {rq, committed});
+            return bind(v, value_op(sop::CompositeExtract, v3f, {mat, col}));
+        }
+        fail("unsupported ray query intrinsic " + std::string(name));
+    }
+
+    // ---- object & mesh shaders (SPV_EXT_mesh_shader) ----------------------------------------
+    std::uint32_t object_grid_var() {
+        if (!obj_grid_var_) {
+            const auto arr = m_.type_array(t_u32(), c_u32(3));
+            obj_grid_var_ = m_.variable(m_.type_pointer(spv::storage::Workgroup, arr), spv::storage::Workgroup);
+            m_.name(obj_grid_var_, "alchemy_object_mesh_grid");
+            interface_.push_back(obj_grid_var_);
+        }
+        return obj_grid_var_;
+    }
+
+    void lower_mesh(std::string_view name, Value* v) {
+        if (entry_.stage != Stage::mesh || !entry_.mesh) fail(std::string(name) + " outside a [[mesh]] function");
+        m_.extension("SPV_EXT_mesh_shader");
+        m_.capability(spv::capability::MeshShadingEXT);
+        const auto& ops = v->operands;
+        const auto max_v = entry_.mesh->max_vertices;
+        const auto max_p = entry_.mesh->max_primitives;
+        const auto topo = entry_.mesh->topology;
+        if (name == "__msl_mesh_set_counts") {
+            m_.emit(sop::SetMeshOutputsEXT, {id_of(ops[0]), id_of(ops[1])});
+            return;
+        }
+        if (name == "__msl_mesh_set_index") {
+            const auto elem = topo == 2 ? t_vec(t_u32(), 3) : topo == 1 ? t_vec(t_u32(), 2) : t_u32();
+            if (!mesh_indices_var_) {
+                const auto arr = m_.type_array(elem, c_u32(max_p));
+                mesh_indices_var_ = m_.variable(m_.type_pointer(spv::storage::Output, arr), spv::storage::Output);
+                const auto bi = topo == 2 ? spv::builtin::PrimitiveTriangleIndicesEXT
+                              : topo == 1 ? spv::builtin::PrimitiveLineIndicesEXT
+                                          : spv::builtin::PrimitivePointIndicesEXT;
+                m_.decorate(mesh_indices_var_, spv::decoration::BuiltIn, {bi});
+                interface_.push_back(mesh_indices_var_);
+            }
+            const auto ptype = m_.type_pointer(spv::storage::Output, t_u32());
+            std::uint32_t ptr{};
+            if (topo == 0) ptr = value_op(sop::AccessChain, ptype, {mesh_indices_var_, id_of(ops[0])});
+            else ptr = value_op(sop::AccessChain, ptype, {mesh_indices_var_, id_of(ops[0]), id_of(ops[1])});
+            m_.emit(sop::Store, {ptr, id_of(ops[2])});
+            return;
+        }
+        if (name == "__msl_mesh_pos") {
+            if (!mesh_per_vertex_var_) {
+                const auto st = m_.type_mesh_per_vertex();
+                const auto arr = m_.type_array(st, c_u32(max_v));
+                mesh_per_vertex_var_ = m_.variable(m_.type_pointer(spv::storage::Output, arr), spv::storage::Output);
+                interface_.push_back(mesh_per_vertex_var_);
+            }
+            const auto ptype = m_.type_pointer(spv::storage::Output, t_vec(t_f32(), 4));
+            const auto ptr = value_op(sop::AccessChain, ptype, {mesh_per_vertex_var_, id_of(ops[0]), c_u32(0)});
+            m_.emit(sop::Store, {ptr, id_of(ops[1])});
+            return;
+        }
+        if (name == "__msl_mesh_vout" || name == "__msl_mesh_pout") {
+            const bool is_prim = name == "__msl_mesh_pout";
+            const auto location = static_cast<std::uint32_t>(const_int(ops[0]));
+            const bool is_signed = const_int(ops[1]) != 0;
+            const auto index_id = id_of(ops[2]);
+            const auto val_type = interface_type(ops[3]->type, is_signed);
+            note_interface_shape(is_prim ? 'p' : 'o', location, ops[3]->type, is_signed);
+            auto& table = is_prim ? mesh_pout_vars_ : mesh_vout_vars_;
+            auto& var = table[location];
+            if (!var) {
+                const auto arr = m_.type_array(val_type, c_u32(is_prim ? max_p : max_v));
+                var = m_.variable(m_.type_pointer(spv::storage::Output, arr), spv::storage::Output);
+                m_.decorate(var, spv::decoration::Location, {location});
+                if (is_prim) m_.decorate(var, spv::decoration::PerPrimitiveEXT);
+                const auto* varying = find_varying(is_prim ? entry_.primitive_outputs : entry_.outputs, location);
+                if (varying) m_.name(var, varying->name);
+                interface_.push_back(var);
+            }
+            (is_prim ? used_prim_outputs_ : used_outputs_).insert(location);
+            const auto ptype = m_.type_pointer(spv::storage::Output, val_type);
+            const auto ptr = value_op(sop::AccessChain, ptype, {var, index_id});
+            m_.emit(sop::Store, {ptr, to_interface(id_of(ops[3]), ops[3]->type, val_type, is_signed)});
+            return;
+        }
+        fail("unsupported mesh intrinsic " + std::string(name));
     }
 
     std::uint32_t lower_group(std::uint32_t op, Value* v, std::uint32_t type) {
@@ -3263,6 +3478,17 @@ private:
             }
             return;
         case Opcode::ret:
+            if (entry_.stage == Stage::object) {
+                const auto gvar = object_grid_var();
+                m_.emit(sop::ControlBarrier, {c_u32(scope_workgroup), c_u32(scope_workgroup), c_u32(sem_acq_rel | sem_workgroup)});
+                const auto ptype = m_.type_pointer(spv::storage::Workgroup, t_u32());
+                const auto gx = value_op(sop::Load, t_u32(), {value_op(sop::AccessChain, ptype, {gvar, c_u32(0)})});
+                const auto gy = value_op(sop::Load, t_u32(), {value_op(sop::AccessChain, ptype, {gvar, c_u32(1)})});
+                const auto gz = value_op(sop::Load, t_u32(), {value_op(sop::AccessChain, ptype, {gvar, c_u32(2)})});
+                if (payload_var_) m_.emit(sop::EmitMeshTasksEXT, {gx, gy, gz, payload_var_});
+                else m_.emit(sop::EmitMeshTasksEXT, {gx, gy, gz});
+                return;
+            }
             m_.emit(sop::Return, {});
             return;
         case Opcode::unreachable:
@@ -3313,8 +3539,14 @@ private:
         case Stage::vertex: model = entry_.patch ? 2U : 0U; break;   // TessellationEvaluation for [[patch]]
         case Stage::fragment: model = 4; break;
         case Stage::kernel: model = 5; break;
+        case Stage::object: model = 5364; break;                     // TaskEXT
+        case Stage::mesh: model = 5365; break;                       // MeshEXT
         }
         m_.capability(spv::capability::Shader);
+        if (entry_.stage == Stage::object || entry_.stage == Stage::mesh) {
+            m_.extension("SPV_EXT_mesh_shader");
+            m_.capability(spv::capability::MeshShadingEXT);
+        }
         m_.entry_point(model, function_id_, entry_.name, interface_);
         if (entry_.patch) {
             m_.capability(spv::capability::Tessellation);
@@ -3329,9 +3561,17 @@ private:
                 if (entry_.depth == DepthOutput::less) m_.execution_mode(function_id_, 15);
             }
         }
-        if (entry_.stage == Stage::kernel) {
+        if (entry_.stage == Stage::kernel || entry_.stage == Stage::object || entry_.stage == Stage::mesh) {
             m_.execution_mode(function_id_, 17, {1, 1, 1});   // LocalSize, overridden by WorkgroupSize
             workgroup_size();
+        }
+        if (entry_.stage == Stage::mesh && entry_.mesh) {
+            m_.execution_mode(function_id_, 26, {entry_.mesh->max_vertices});           // OutputVertices
+            m_.execution_mode(function_id_, 5270, {entry_.mesh->max_primitives});       // OutputPrimitivesEXT
+            const auto topo_mode = entry_.mesh->topology == 0 ? 2U                      // OutputPoints
+                                 : entry_.mesh->topology == 1 ? 5269U                   // OutputLinesEXT
+                                                              : 5298U;                  // OutputTrianglesEXT
+            m_.execution_mode(function_id_, topo_mode);
         }
         m_.name(function_id_, entry_.name);
     }
@@ -3452,6 +3692,15 @@ private:
             s.compare = compare;
             r.constexpr_samplers.push_back(s);
         }
+        for (const auto& a : entry_.acceleration_structures) {
+            AccelerationStructureBinding binding;
+            binding.index = a.index;
+            binding.name = a.name;
+            binding.descriptor = {set, acceleration_structure_binding_base + a.index, DescriptorType::acceleration_structure, 1};
+            binding.used = used_accels_.count(a.index) != 0;
+            binding.function_constant = a.function_constant;
+            r.acceleration_structures.push_back(std::move(binding));
+        }
         std::set<std::uint32_t> constants_used = fc_value_used_;
         constants_used.insert(fc_defined_used_.begin(), fc_defined_used_.end());
         // A [[buffer(fc + n)]] index constant is reflected even when the
@@ -3483,6 +3732,14 @@ private:
             r.stage_in.push_back(std::move(attribute));
         }
         r.patch = entry_.patch;
+        if (entry_.mesh) {
+            r.mesh = *entry_.mesh;
+            r.mesh->payload_size = static_cast<std::uint32_t>(payload_bytes_);
+        } else if (entry_.stage == Stage::object) {
+            MeshReflection mr;
+            mr.payload_size = static_cast<std::uint32_t>(payload_bytes_);
+            r.mesh = mr;
+        }
         for (const auto& o : entry_.outputs) {
             Varying varying;
             varying.name = o.name;
@@ -3490,6 +3747,14 @@ private:
             varying.location = o.location;
             varying.interpolation = o.interpolation;
             r.outputs.push_back(std::move(varying));
+        }
+        for (const auto& o : entry_.primitive_outputs) {
+            Varying varying;
+            varying.name = o.name;
+            varying.type = add_reflection_type(r, reflected_spelling('p', o.location, o.type));
+            varying.location = o.location;
+            varying.interpolation = o.interpolation;
+            r.primitive_outputs.push_back(std::move(varying));
         }
         for (const auto& i : entry_.inputs) {
             if (!used_inputs_.count(i.location)) continue;

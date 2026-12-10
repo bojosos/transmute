@@ -36,11 +36,19 @@ VkDeviceSize buffer_image_granularity(const Device& d) {
     return std::max<VkDeviceSize>(1, properties.limits.bufferImageGranularity);
 }
 
-VkBufferCreateInfo buffer_info(VkDeviceSize length) {
+VkBufferCreateInfo buffer_info(const Device& d, VkDeviceSize length) {
     VkBufferCreateInfo info{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};
     // Vulkan buffers cannot be empty; fillBuffer works on 4-byte units.
     info.size = std::max<VkDeviceSize>(4, (length + 3) & ~VkDeviceSize{3});
     info.usage = all_buffer_usage;
+#ifdef VK_KHR_ACCELERATION_STRUCTURE_EXTENSION_NAME
+    if (d.acceleration_structure) {
+        info.usage |= VK_BUFFER_USAGE_ACCELERATION_STRUCTURE_BUILD_INPUT_READ_ONLY_BIT_KHR |
+                      VK_BUFFER_USAGE_ACCELERATION_STRUCTURE_STORAGE_BIT_KHR;
+    }
+#else
+    (void)d;
+#endif
     info.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
     return info;
 }
@@ -57,7 +65,7 @@ PlacementMemory::PlacementMemory(std::shared_ptr<Device> owner, VkDeviceSize siz
     // A memory type both buffers and optimal images accept (images of other
     // formats are checked when placed).
     VkDeviceBufferMemoryRequirements buffer_query{VK_STRUCTURE_TYPE_DEVICE_BUFFER_MEMORY_REQUIREMENTS};
-    const auto buffer = buffer_info(4);
+    const auto buffer = buffer_info(d, 4);
     buffer_query.pCreateInfo = &buffer;
     VkMemoryRequirements2 buffer_requirements{VK_STRUCTURE_TYPE_MEMORY_REQUIREMENTS_2};
     d.vk.vkGetDeviceBufferMemoryRequirements(d.device, &buffer_query, &buffer_requirements);
@@ -83,7 +91,7 @@ PlacementMemory::~PlacementMemory() {
 
 VkMemoryRequirements placed_buffer_requirements(Device& d, VkDeviceSize length) {
     VkDeviceBufferMemoryRequirements query{VK_STRUCTURE_TYPE_DEVICE_BUFFER_MEMORY_REQUIREMENTS};
-    const auto info = buffer_info(length);
+    const auto info = buffer_info(d, length);
     query.pCreateInfo = &info;
     VkMemoryRequirements2 requirements{VK_STRUCTURE_TYPE_MEMORY_REQUIREMENTS_2};
     d.vk.vkGetDeviceBufferMemoryRequirements(d.device, &query, &requirements);
@@ -104,7 +112,7 @@ std::shared_ptr<Buffer> Buffer::create(std::shared_ptr<Device> device, VkDeviceS
     auto& d = *result->device;
     result->length = length;
     result->options = options;
-    const auto info = buffer_info(length);
+    const auto info = buffer_info(d, length);
     check(d.vk.vkCreateBuffer(d.device, &info, nullptr, &result->buffer), "vkCreateBuffer");
     VkMemoryRequirements requirements{};
     d.vk.vkGetBufferMemoryRequirements(d.device, result->buffer, &requirements);
@@ -133,7 +141,7 @@ std::shared_ptr<Buffer> Buffer::create_placed(std::shared_ptr<PlacementMemory> p
     std::shared_ptr<Buffer> result(new Buffer(placement->device));
     result->length = length;
     result->options = options;
-    const auto info = buffer_info(length);
+    const auto info = buffer_info(d, length);
     check(d.vk.vkCreateBuffer(d.device, &info, nullptr, &result->buffer), "vkCreateBuffer");
     VkMemoryRequirements requirements{};
     d.vk.vkGetBufferMemoryRequirements(d.device, result->buffer, &requirements);
@@ -1088,6 +1096,109 @@ bool Heap::reserve(std::uint64_t bytes) {
         if (current + bytes > size) return false;
     } while (!used.compare_exchange_weak(current, current + bytes));
     return true;
+}
+
+// ---- Acceleration structures (VK_KHR_acceleration_structure) -----------------------------
+
+std::shared_ptr<AccelerationStructure> AccelerationStructure::create(std::shared_ptr<Device> device, std::uint64_t size) {
+    if (!device->acceleration_structure)
+        throw VulkanError("Alchemy Metal: acceleration structures need VK_KHR_acceleration_structure");
+    const std::uint64_t aligned = (std::max<std::uint64_t>(size, 256) + 255) & ~std::uint64_t{255};
+    std::shared_ptr<AccelerationStructure> result(new AccelerationStructure(std::move(device), aligned));
+    result->storage = Buffer::create(result->device, aligned, {StorageMode::private_, 0});
+    return result;
+}
+
+AccelerationStructure::~AccelerationStructure() {
+#ifdef VK_KHR_ACCELERATION_STRUCTURE_EXTENSION_NAME
+    if (!handle) return;
+    Device* owner = device.get();
+    const auto h = handle;
+    auto backing = storage;
+    owner->defer([owner, h, backing = std::move(backing)] {
+        if (owner->vk.vkDestroyAccelerationStructureKHR)
+            owner->vk.vkDestroyAccelerationStructureKHR(owner->device, h, nullptr);
+    });
+#endif
+}
+
+void AccelerationStructure::ensure_created(bool top_level) {
+#ifdef VK_KHR_ACCELERATION_STRUCTURE_EXTENSION_NAME
+    std::lock_guard lock(mutex_);
+    const auto wanted = top_level ? VK_ACCELERATION_STRUCTURE_TYPE_TOP_LEVEL_KHR
+                                  : VK_ACCELERATION_STRUCTURE_TYPE_BOTTOM_LEVEL_KHR;
+    if (handle && kind == wanted) return;
+    if (handle) {
+        Device* owner = device.get();
+        const auto old = handle;
+        owner->defer([owner, old] { owner->vk.vkDestroyAccelerationStructureKHR(owner->device, old, nullptr); });
+        handle = VK_NULL_HANDLE;
+    }
+    VkAccelerationStructureCreateInfoKHR info{VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_CREATE_INFO_KHR};
+    info.buffer = storage->buffer;
+    info.offset = 0;
+    info.size = size;
+    info.type = wanted;
+    check(device->vk.vkCreateAccelerationStructureKHR(device->device, &info, nullptr, &handle),
+          "vkCreateAccelerationStructureKHR");
+    kind = wanted;
+    VkAccelerationStructureDeviceAddressInfoKHR addr{VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_DEVICE_ADDRESS_INFO_KHR};
+    addr.accelerationStructure = handle;
+    device_address = device->vk.vkGetAccelerationStructureDeviceAddressKHR(device->device, &addr);
+#else
+    (void)top_level;
+    throw VulkanError("Alchemy Metal: built without VK_KHR_acceleration_structure headers");
+#endif
+}
+
+AccelerationStructureSizes query_acceleration_structure_sizes(Device& device, const AccelerationStructureBuildDesc& desc) {
+    AccelerationStructureSizes out{};
+#ifdef VK_KHR_ACCELERATION_STRUCTURE_EXTENSION_NAME
+    if (!device.acceleration_structure || !device.vk.vkGetAccelerationStructureBuildSizesKHR)
+        throw VulkanError("Alchemy Metal: acceleration structures are not supported on " + device.profile().name);
+    VkAccelerationStructureBuildGeometryInfoKHR build{VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_BUILD_GEOMETRY_INFO_KHR};
+    build.type = desc.is_instance ? VK_ACCELERATION_STRUCTURE_TYPE_TOP_LEVEL_KHR
+                                  : VK_ACCELERATION_STRUCTURE_TYPE_BOTTOM_LEVEL_KHR;
+    if (desc.usage & 1) build.flags |= VK_BUILD_ACCELERATION_STRUCTURE_ALLOW_UPDATE_BIT_KHR;
+    if (desc.usage & 2) build.flags |= VK_BUILD_ACCELERATION_STRUCTURE_PREFER_FAST_BUILD_BIT_KHR;
+    else build.flags |= VK_BUILD_ACCELERATION_STRUCTURE_PREFER_FAST_TRACE_BIT_KHR;
+    build.flags |= VK_BUILD_ACCELERATION_STRUCTURE_ALLOW_COMPACTION_BIT_KHR;
+    std::vector<VkAccelerationStructureGeometryKHR> geoms;
+    std::vector<std::uint32_t> counts;
+    if (desc.is_instance) {
+        VkAccelerationStructureGeometryKHR g{VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_GEOMETRY_KHR};
+        g.geometryType = VK_GEOMETRY_TYPE_INSTANCES_KHR;
+        g.geometry.instances = {VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_GEOMETRY_INSTANCES_DATA_KHR};
+        geoms.push_back(g);
+        counts.push_back(desc.instance_count);
+    } else {
+        for (const auto& t : desc.triangles) {
+            VkAccelerationStructureGeometryKHR g{VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_GEOMETRY_KHR};
+            g.geometryType = VK_GEOMETRY_TYPE_TRIANGLES_KHR;
+            g.flags = t.opaque ? VK_GEOMETRY_OPAQUE_BIT_KHR : 0;
+            auto& tri = g.geometry.triangles;
+            tri = {VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_GEOMETRY_TRIANGLES_DATA_KHR};
+            tri.vertexFormat = VK_FORMAT_R32G32B32_SFLOAT;
+            tri.vertexStride = t.vertex_stride ? t.vertex_stride : 12;
+            tri.maxVertex = t.triangle_count ? t.triangle_count * 3 : 0;
+            tri.indexType = t.index_buffer ? (t.index_type == 0 ? VK_INDEX_TYPE_UINT16 : VK_INDEX_TYPE_UINT32)
+                                           : VK_INDEX_TYPE_NONE_KHR;
+            geoms.push_back(g);
+            counts.push_back(t.triangle_count);
+        }
+    }
+    build.geometryCount = static_cast<std::uint32_t>(geoms.size());
+    build.pGeometries = geoms.data();
+    VkAccelerationStructureBuildSizesInfoKHR sizes{VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_BUILD_SIZES_INFO_KHR};
+    device.vk.vkGetAccelerationStructureBuildSizesKHR(device.device, VK_ACCELERATION_STRUCTURE_BUILD_TYPE_DEVICE_KHR,
+                                                      &build, counts.data(), &sizes);
+    out.acceleration_structure_size = sizes.accelerationStructureSize;
+    out.build_scratch_size = sizes.buildScratchSize;
+    out.refit_scratch_size = sizes.updateScratchSize;
+#else
+    (void)device; (void)desc;
+#endif
+    return out;
 }
 
 } // namespace alchemy::metal
