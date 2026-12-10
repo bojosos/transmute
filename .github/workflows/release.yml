@@ -190,7 +190,7 @@ jobs:
 
       - name: Fetch Vulkan-Headers (for full Metal-on-Vulkan GPU support)
         run: |
-          git clone --depth 1 https://github.com/KhronosGroup/Vulkan-Headers.git "$env:RUNNER_TEMP\Vulkan-Headers"
+          git clone --depth 1 --branch v1.4.357 https://github.com/KhronosGroup/Vulkan-Headers.git "$env:RUNNER_TEMP\Vulkan-Headers"
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
       - name: Download guest runtime packs

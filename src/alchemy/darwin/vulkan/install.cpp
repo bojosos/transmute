@@ -14,6 +14,39 @@
 #endif
 #include <vulkan/vulkan.h>
 
+// Vulkan-Headers >= 1.4.365 may omit beta VK_KHR_portability_subset declarations;
+// keep the ABI-stable MoltenVK portability-subset structs available regardless of SDK version.
+#ifndef VK_KHR_PORTABILITY_SUBSET_SPEC_VERSION
+constexpr VkStructureType kAlchemyStypePortabilitySubsetFeatures = static_cast<VkStructureType>(1000163000);
+constexpr VkStructureType kAlchemyStypePortabilitySubsetProperties = static_cast<VkStructureType>(1000163001);
+struct VkPhysicalDevicePortabilitySubsetFeaturesKHR {
+    VkStructureType sType;
+    void* pNext;
+    VkBool32 constantAlphaColorBlendFactors;
+    VkBool32 events;
+    VkBool32 imageViewFormatReinterpretation;
+    VkBool32 imageViewFormatSwizzle;
+    VkBool32 imageView2DOn3DImage;
+    VkBool32 multisampleArrayImage;
+    VkBool32 mutableComparisonSamplers;
+    VkBool32 pointPolygons;
+    VkBool32 samplerMipLodBias;
+    VkBool32 separateStencilMaskRef;
+    VkBool32 shaderSampleRateInterpolationFunctions;
+    VkBool32 tessellationIsolines;
+    VkBool32 tessellationPointMode;
+    VkBool32 triangleFans;
+    VkBool32 vertexAttributeAccessBeyondStride;
+};
+struct VkPhysicalDevicePortabilitySubsetPropertiesKHR {
+    VkStructureType sType;
+    void* pNext;
+    uint32_t minVertexInputBindingStrideAlignment;
+};
+#define VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PORTABILITY_SUBSET_FEATURES_KHR kAlchemyStypePortabilitySubsetFeatures
+#define VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PORTABILITY_SUBSET_PROPERTIES_KHR kAlchemyStypePortabilitySubsetProperties
+#endif
+
 #include "alchemy/darwin/quartzcore/quartzcore.hpp"
 #include "alchemy/engine_adapter.hpp"
 #include "alchemy/fx/fx_engine.hpp"
