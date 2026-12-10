@@ -32,6 +32,7 @@ std::optional<std::string> resolve_relative(std::string value, const LinkMap& li
 // A directory link at `link` to the directory `target` that needs no privilege
 // (host::files::create_junction: an NTFS junction on Windows).
 void make_junction(const std::filesystem::path& link, const std::filesystem::path& target);
+void remove_desktop_records(const std::filesystem::path& root, const std::string& bundle_name, std::ostream& log);
 
 } // namespace install_detail
 } // namespace alchemy

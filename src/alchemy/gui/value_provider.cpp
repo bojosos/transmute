@@ -1,4 +1,4 @@
-#include "alchemy/gui/value_provider.hpp"
+#include "alchemy/gui/value_kit_installers.hpp"
 #include "alchemy/darwin/appkit/controls_internal.hpp"
 #include "alchemy/darwin/corefoundation/install.hpp"
 #include "alchemy/darwin/coreservices/install.hpp"
@@ -319,7 +319,7 @@ void Provider::track_copy(std::string_view name) {
 }
 
 void install_values_kit(InstallContext& context) {
-    const auto provider = std::make_shared<Provider>(context);
+    const auto provider = std::make_shared<KitProvider>(context);
     install_network_framework(*provider);
     provider->install_appkit();
     install_coreservices_system_services(*provider);

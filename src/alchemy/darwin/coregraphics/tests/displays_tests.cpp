@@ -120,6 +120,25 @@ void fixed_screens(Fixture& f) {
                 f.call(cg, "_CGDisplayModeGetRefreshRate", {values.front()}).d(0) == 75, "CGDisplayCopyAllDisplayModes");
     f.process.objects().release(modes);
 
+    // Cooperative display capture (single display, kCGCaptureNoFill, all displays, unknown display).
+    require(f.id(cg, "_CGDisplayIsCaptured", {2}) == 0 && f.id(cg, "_CGShieldingWindowID", {2}) == 0, "initially uncaptured");
+    require(f.id(cg, "_CGDisplayCapture", {9}) == cg_illegal_argument, "capturing unknown display fails");
+    require(f.id(cg, "_CGDisplayCapture", {2}) == cg_success && f.id(cg, "_CGDisplayIsCaptured", {2}) == 1 &&
+                f.id(cg, "_CGShieldingWindowID", {2}) != 0,
+            "CGDisplayCapture captures display and assigns shielding window ID");
+    require(f.id(cg, "_CGDisplayCaptureWithOptions", {5, 1}) == cg_success && f.id(cg, "_CGDisplayIsCaptured", {5}) == 1 &&
+                f.id(cg, "_CGShieldingWindowID", {5}) == 0,
+            "kCGCaptureNoFill captures display without a shielding window");
+    require(f.id(cg, "_CGDisplayRelease", {2}) == cg_success && f.id(cg, "_CGDisplayIsCaptured", {2}) == 0 &&
+                f.id(cg, "_CGDisplayIsCaptured", {5}) == 1,
+            "CGDisplayRelease releases only the requested display");
+    require(f.id(cg, "_CGCaptureAllDisplays") == cg_success && f.id(cg, "_CGDisplayIsCaptured", {2}) == 1 &&
+                f.id(cg, "_CGDisplayIsCaptured", {5}) == 1,
+            "CGCaptureAllDisplays captures all online displays");
+    require(f.id(cg, "_CGReleaseAllDisplays") == cg_success && f.id(cg, "_CGDisplayIsCaptured", {2}) == 0 &&
+                f.id(cg, "_CGDisplayIsCaptured", {5}) == 0,
+            "CGReleaseAllDisplays releases all displays");
+
     // Reconfiguration callbacks and screen capture.
     require(f.id(cg, "_CGDisplayRegisterReconfigurationCallback", {0, 0}) == cg_illegal_argument, "NULL reconfiguration callback");
     require(f.id(cg, "_CGDisplayRegisterReconfigurationCallback", {0x1000, 7}) == cg_success &&

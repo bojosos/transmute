@@ -343,6 +343,11 @@ public:
         return std::nullopt;
     }
     virtual void set_full_screen(WindowId window, bool full_screen) = 0;
+    // Like set_full_screen, targeting a specific monitor when `screen` is set.
+    virtual void set_full_screen_on_screen(WindowId window, std::optional<ScreenId> screen, bool full_screen) {
+        static_cast<void>(screen);
+        set_full_screen(window, full_screen);
+    }
     // -[NSWindow performWindowDragWithEvent:]: the user moves `window` with
     // the mouse button that is down, as dragging its title bar does; returns
     // when the button is released. Window servers without it fail explicitly.

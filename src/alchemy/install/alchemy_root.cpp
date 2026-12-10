@@ -414,6 +414,10 @@ void validate_env_pair(std::string_view key, std::string_view value) {
         throw std::runtime_error("environment variable value cannot contain tab, newline or NUL");
 }
 
+} // namespace
+
+namespace install_detail {
+
 void remove_desktop_records(const std::filesystem::path& root, const std::string& bundle_name, std::ostream& log) {
     std::error_code error;
     const auto record = root / ".alchemy" / "desktop" / utf8_path(bundle_name + ".tsv");
@@ -438,7 +442,7 @@ void remove_desktop_records(const std::filesystem::path& root, const std::string
     std::filesystem::remove(record, error);
 }
 
-} // namespace
+} // namespace install_detail
 
 std::vector<std::pair<std::string, std::string>> read_root_env(const std::filesystem::path& root) {
     std::vector<std::pair<std::string, std::string>> entries;
@@ -584,7 +588,7 @@ void uninstall_app(const std::filesystem::path& root, std::string_view query, st
     std::error_code error;
     const auto manifest = canonical / ".alchemy" / "links" / utf8_path(app.bundle_name + ".tsv");
     if (std::filesystem::remove(manifest, error)) log << "Removed link manifest " << generic_text(manifest) << '\n';
-    remove_desktop_records(canonical, app.bundle_name, log);
+    install_detail::remove_desktop_records(canonical, app.bundle_name, log);
 }
 
 } // namespace alchemy

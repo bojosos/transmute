@@ -136,7 +136,12 @@ struct alignas(64) GuestContext {
     std::uint64_t guest_stack_limit;  // lowest committed/reserved address
     std::uint64_t host_mxcsr;     // host MXCSR saved at entry
     std::uint64_t nesting;        // host->guest call depth
-    std::uint64_t reserved_env[9];
+    // 1 while MXCSR carries live guest FP state (translated code and unbracketed
+    // plain import thunks); 0 whenever ctx.fpsr is authoritative (dispatcher,
+    // host threads, bracketed host callbacks/overrides).
+    std::uint32_t fp_mxcsr_live;
+    std::uint32_t fp_mxcsr_pad;
+    std::uint64_t reserved_env[8];
     // ---- scratch for translated code ---------------------------------------
     alignas(16) std::uint64_t spill[kSpillSlots];
     alignas(16) std::uint64_t vspill[32][2];

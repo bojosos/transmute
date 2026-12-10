@@ -890,6 +890,10 @@ FX_TEST(cli_option_parsing) {
     FX_REQUIRE(parse_cli(3, b, cli, error));
     FX_CHECK(cli.program.empty());
     FX_CHECK_EQ(cli.aot_images.size(), 1u);
+    FX_CHECK(!cli.aot_main && !cli.aot_background);
+    const wchar_t* bm[] = {L"transmute-fx", L"--aot-main", L"--aot", L"blender.exe"};
+    FX_REQUIRE(parse_cli(4, bm, cli, error));
+    FX_CHECK(cli.aot_main && !cli.aot_background && cli.aot_images.size() == 1u);
     const wchar_t* c[] = {L"transmute-fx", L"--", L"--weird.exe", L"x"};
     FX_REQUIRE(parse_cli(4, c, cli, error));
     FX_CHECK(cli.program == L"--weird.exe");

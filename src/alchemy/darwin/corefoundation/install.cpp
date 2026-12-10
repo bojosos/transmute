@@ -2,7 +2,8 @@
 
 #include "alchemy/darwin/corefoundation/cf_allocators.hpp"
 
-#include "alchemy/gui/value_provider.hpp"
+#include "alchemy/gui/install.hpp"
+#include "alchemy/gui/value_kit_installers.hpp"
 #include "alchemy/darwin/kit/fwgaps/fwgaps.hpp"
 #include "alchemy/darwin/kit/completion/runtime/common.hpp"
 #include "alchemy/darwin/kit/export_fill/export_fill.hpp"
@@ -17,11 +18,12 @@ void install_cf_urls(InstallContext& context);          // cf_urls.cpp
 void install_cf_plugins(InstallContext& context);       // cf_plugin.cpp
 } // namespace fill
 
-void install_corefoundation_additions(export_fill::Provider& provider, ObjcRuntime& objc, CoreFoundation& cf) {
-    export_fill::install_cf_extra(provider, objc, cf);
-    export_fill::install_cf_system(provider, cf);
-    export_fill::install_cf_preferences(provider, objc, cf);
-    export_fill::install_cf_locale(provider, objc, cf);
+void install_corefoundation_additions(InstallContext& context) {
+    export_fill::Provider provider(context.process);
+    export_fill::install_cf_extra(provider, context.objc, context.cf);
+    export_fill::install_cf_system(provider, context.cf);
+    export_fill::install_cf_preferences(provider, context.objc, context.cf);
+    export_fill::install_cf_locale(provider, context.objc, context.cf);
 }
 
 void install_corefoundation_file_descriptors(support_kit::Support& support) {
@@ -37,6 +39,6 @@ void install_corefoundation_sets_and_charsets(InstallContext& context) {
     fill::install_cf_plugins(context);
 }
 
-void install_corefoundation_string_clusters(values::Provider& frameworks) { frameworks.install_foundation(); }
+void install_corefoundation_string_clusters(values::KitProvider& frameworks) { frameworks.install_foundation(); }
 
 } // namespace alchemy::gui

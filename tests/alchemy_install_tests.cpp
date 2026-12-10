@@ -536,6 +536,23 @@ void runtime_discovery_and_bottle_cli() {
     require(alchemy::resolve_installed_app(root, "Fancy Studio").bundle_name == "Fancy.app", "resolve by display name");
     require(alchemy::resolve_installed_app(root, "com.example.fancy").bundle_name == "Fancy.app", "resolve by bundle ID");
 
+    // A second custom root gets a distinct shortcut filename (root-hash disambiguated),
+    // and --replace with --no-desktop cleans up the old desktop shortcut and icon.
+    const auto root2 = alchemy::create_alchemy_root(scratch.base / "root-two");
+    alchemy::InstallOptions opts2 = opts;
+    opts2.root = root2;
+    std::ostringstream log2;
+    const auto res2 = alchemy::install_package(opts2, log2);
+    require(res2.desktop_shortcut.has_value() && std::filesystem::is_regular_file(*res2.desktop_shortcut) &&
+                *res2.desktop_shortcut != *res.desktop_shortcut,
+            "distinct custom roots produce non-colliding desktop shortcuts");
+    opts2.replace = true;
+    opts2.create_desktop_shortcut = false;
+    std::ostringstream replace_log;
+    static_cast<void>(alchemy::install_package(opts2, replace_log));
+    require(!std::filesystem::exists(*res2.desktop_shortcut) && !std::filesystem::exists(*res2.desktop_icon),
+            "--replace with --no-desktop removed stale desktop shortcut and icon");
+
     std::ostringstream uninstall_log;
     alchemy::uninstall_app(root, "Fancy Studio", uninstall_log);
     require(alchemy::list_installed_apps(root).empty(), "uninstall_app removed bundle");

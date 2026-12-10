@@ -1,7 +1,10 @@
 #include "alchemy/darwin/systemconfiguration/system_configuration.hpp"
 
+#include "alchemy/core_foundation.hpp"
 #include "alchemy/gui/install.hpp"
 #include "alchemy/host/http.hpp"
+#include "alchemy/objc_runtime.hpp"
+#include "alchemy/process_context.hpp"
 
 #include <algorithm>
 #include <cctype>

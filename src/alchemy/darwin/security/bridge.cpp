@@ -1,4 +1,5 @@
 #include "alchemy/darwin/security/bridge.hpp"
+#include "alchemy/darwin/security/der.hpp"
 
 #include "alchemy/engine_adapter.hpp"
 #include "alchemy/gui/install.hpp"

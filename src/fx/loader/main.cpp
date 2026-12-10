@@ -83,7 +83,7 @@ int wmain(int argc, wchar_t** argv) {
         }
         AotOptions aot_options;
         aot_options.threads = cli.aot_threads;
-        aot_options.cold_file = cli.aot_background;
+        aot_options.cold_file = cli.aot_background || !cli.aot_main;
         bool aot_ok = true;
         for (const auto& image : cli.aot_images) {
             std::wstring aot_error;

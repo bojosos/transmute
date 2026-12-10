@@ -11,11 +11,11 @@
 // Every export has real semantics or fails with the interface's documented
 // error; absent interfaces stay unresolved and fail at bind.
 
-#include "alchemy/core_foundation.hpp"
-#include "alchemy/objc_runtime.hpp"
-#include "alchemy/process_context.hpp"
-
 #include <string_view>
+
+namespace alchemy {
+class ProcessContext;
+} // namespace alchemy
 
 namespace alchemy::export_fill {
 

@@ -7,10 +7,12 @@
 #include "alchemy/darwin/kit/export_fill/libraries.hpp"
 
 #include "alchemy/call_regs.hpp"
+#include "alchemy/core_foundation.hpp"
 #include "alchemy/engine_adapter.hpp"
 #include "alchemy/object_store.hpp"
 #include "alchemy/objc_runtime.hpp"
 #include "alchemy/placeholder_exports.hpp"
+#include "alchemy/process_context.hpp"
 #include "alchemy/registration_audit.hpp"
 
 #include <array>

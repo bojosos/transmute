@@ -403,6 +403,7 @@ struct WindowRecord {
     Rect content;                          // screen points (AppKit)
     int pixel_width{1}, pixel_height{1};   // physical X11 pixels
     bool visible{};
+    bool full_screen{};
     bool accepts_mouse_moved{};
     bool accepts_file_drops{};
     bool text_input_enabled{true};
@@ -672,9 +673,33 @@ public:
     }
 
     void set_full_screen(WindowId window, bool full_screen) override {
+        set_full_screen_on_screen(window, std::nullopt, full_screen);
+    }
+
+    void set_full_screen_on_screen(WindowId window, std::optional<ScreenId> screen, bool full_screen) override {
         auto& record = find(window, "set_full_screen");
+        if (full_screen && screen) {
+            for (const auto& monitor : monitors_) {
+                if (monitor.info.id == *screen) {
+                    const auto pixels = to_x(monitor.info.frame);
+                    const std::uint32_t xy[] = {static_cast<std::uint32_t>(pixels.x), static_cast<std::uint32_t>(pixels.y)};
+                    xcb_configure_window(connection_, record.xid, XCB_CONFIG_WINDOW_X | XCB_CONFIG_WINDOW_Y, xy);
+                    break;
+                }
+            }
+        }
         send_net_wm(record.xid, net_wm_state_, full_screen ? 1 : 0, net_wm_state_fullscreen_, 0);
         xcb_flush(connection_);
+        if (record.full_screen != full_screen) {
+            record.full_screen = full_screen;
+            Event event;
+            event.kind = EventKind::notification;
+            event.notification = full_screen ? Notification::entered_full_screen : Notification::exited_full_screen;
+            event.window = window;
+            event.owner = record.owner;
+            event.timestamp = monotonic_seconds();
+            deliver(record, event);
+        }
     }
 
     void set_accepts_mouse_moved(WindowId window, bool accepts) override {

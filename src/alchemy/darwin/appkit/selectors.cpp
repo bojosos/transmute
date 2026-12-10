@@ -1,7 +1,7 @@
 #include "alchemy/darwin/appkit/drawing.hpp"
 #include "alchemy/host/locale.hpp"
 #include "alchemy/host/ui.hpp"
-#include "alchemy/gui/value_provider.hpp"
+#include "alchemy/gui/value_kit_installers.hpp"
 
 #include <algorithm>
 #include <array>
@@ -76,7 +76,7 @@ std::string canonical_language(std::string text) {
 
 } // namespace
 
-void Provider::install_selectors() {
+void KitProvider::install_selectors() {
     const auto extend = [this](std::string_view name, std::string_view selector, transmute::GuestCallHandler handler,
                                bool class_method = false, std::string types = "@@:") {
         this->extend(name, selector, std::move(handler), class_method, std::move(types));

@@ -1,4 +1,4 @@
-#include "alchemy/gui/value_provider.hpp"
+#include "alchemy/gui/value_kit_installers.hpp"
 
 #include <stdexcept>
 #include <string>
@@ -17,7 +17,7 @@ using fill::system_configuration;
 
 } // namespace
 
-void Provider::install_iokit_gaps() {
+void KitProvider::install_iokit_gaps() {
     // Chromium binds SCDynamicStoreCopyValue through IOKit's ordinal.
     if (!has(iokit, "_SCDynamicStoreCopyValue"))
         if (const auto found = process.resolve(system_configuration, "_SCDynamicStoreCopyValue"))

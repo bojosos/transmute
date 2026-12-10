@@ -1246,11 +1246,21 @@ public:
     }
 
     void set_full_screen(WindowId window, bool full_screen) override {
+        set_full_screen_on_screen(window, std::nullopt, full_screen);
+    }
+
+    void set_full_screen_on_screen(WindowId window, std::optional<ScreenId> screen, bool full_screen) override {
         auto& record = find(window, "set_full_screen");
         if (!record.xdg_tl) return;
         if (full_screen) {
+            wl_output* target_output = nullptr;
+            if (screen) {
+                for (const auto* out : ordered_outputs_) {
+                    if (out->id == *screen) { target_output = out->proxy; break; }
+                }
+            }
             api_->proxy_marshal_flags(reinterpret_cast<wl_proxy*>(record.xdg_tl), 11 /* set_fullscreen */, nullptr,
-                                      xdg_wm_base_version_, 0, nullptr);
+                                      xdg_wm_base_version_, 0, target_output);
         } else {
             api_->proxy_marshal_flags(reinterpret_cast<wl_proxy*>(record.xdg_tl), 12 /* unset_fullscreen */, nullptr,
                                       xdg_wm_base_version_, 0);

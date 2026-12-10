@@ -1,4 +1,4 @@
-#include "alchemy/gui/value_provider.hpp"
+#include "alchemy/gui/value_kit_installers.hpp"
 
 #include <algorithm>
 #include <array>
@@ -77,7 +77,7 @@ std::vector<std::size_t> cluster_starts(const std::vector<std::uint16_t>& units,
 
 } // namespace
 
-void Provider::install_foundation() {
+void KitProvider::install_foundation() {
     // ---------------------------------------------------------------- Blocks in CF collections
     // Blocks are Objective-C objects (NSBlock subclasses). CF meets them as
     // collection values: a heap block joins the object store as a forwarding

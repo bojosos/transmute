@@ -60,11 +60,13 @@
 // for a window or device, with the framework's documented failure value or
 // an explicit "unsupported" error.
 
-#include "alchemy/core_foundation.hpp"
-#include "alchemy/objc_runtime.hpp"
-#include "alchemy/process_context.hpp"
+#include <filesystem>
+#include <memory>
 
 namespace alchemy {
+class CoreFoundation;
+class ObjcRuntime;
+class ProcessContext;
 namespace gui {
 
 // Everything an installer needs. The referenced objects live for the whole

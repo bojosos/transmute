@@ -1,6 +1,7 @@
 #include "alchemy/gui/install.hpp"
 
 #include "alchemy/engine_adapter.hpp"
+#include "alchemy/process_context.hpp"
 
 #include <array>
 #include <cstdint>

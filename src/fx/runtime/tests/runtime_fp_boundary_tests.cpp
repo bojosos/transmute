@@ -451,15 +451,144 @@ FX_TEST(fp_state_to_and_from_context) {
     ctx.fpcr = 0;
     _mm_setcsr(0x1f80u | 0x01u | 0x02u | 0x20u);   // IE, DE, PE
     fp_state_to_context(ctx);
+    FX_CHECK_EQ(ctx.fp_mxcsr_live, 0u);
     FX_CHECK_EQ(ctx.fpsr, kIdc | 0x08000000u | kIoc | kIxc);
     // The host cleared IOC and IXC and raised OFC in ctx.fpsr and set RP | FZ;
     // MXCSR still holds the stale IE | PE (and DE).
     ctx.fpsr = kIdc | kOfc;
     ctx.fpcr = (1u << 22) | kFpcrFz;
     fp_state_from_context(ctx);
+    FX_CHECK_EQ(ctx.fp_mxcsr_live, 1u);
     FX_CHECK_EQ(_mm_getcsr(), 0x1f80u | (2u << 13) | 0x8040u | 0x08u | 0x02u);   // RC up, FTZ|DAZ, OE, DE
     FX_CHECK_EQ(ctx.fpsr, kIdc);
+    ctx.fp_mxcsr_live = 0;
     _mm_setcsr(saved);
     ctx.fpsr = 0;
     ctx.fpcr = 0;
+}
+
+namespace {
+std::uint64_t g_nested_guest_pc = 0;
+void plain_host_calling_guest(GuestContext*) {
+    // Runs on the outer guest's MXCSR (no fp_state_to_context bracketing),
+    // like a plain import thunk into a host DLL (e.g. qsort calling back into
+    // a guest comparator through host_call_bridge / call_guest).
+    call_guest(g_nested_guest_pc, {});
+}
+} // namespace
+
+// Unbracketed plain import thunk -> nested guest callback: invoke() sees
+// ctx.fp_mxcsr_live == 1, folds the outer guest's MXCSR into ctx.fpsr before
+// entering the nested guest, and pushes the final FPSR/FPCR back into MXCSR
+// on return so flags cleared or raised and FPCR changes survive back to the
+// outer guest.
+FX_TEST(fp_boundary_plain_thunk_nested_callback) {
+    init();
+    GuestCode code({});
+    const auto pc = code.at(0), cont = code.at(2), plain_thunk = code.at(32),
+               inner = code.at(48), inner_cont = code.at(50), inner_cb = code.at(64);
+    g_nested_guest_pc = inner;
+
+    // Plain (unbracketed) host entry: calls plain_host_calling_guest directly
+    // on guest MXCSR without fp_state_to_context / fp_state_from_context.
+    x64::Assembler a;
+    a.mov(64, Gp::rbx, ptr(Gp::r15, x_disp(30)));
+    a.lea(64, Gp::rcx, ptr(Gp::r15, -kContextBias));
+    a.mov_imm64(Gp::rax, reinterpret_cast<std::uint64_t>(&plain_host_calling_guest));
+    a.call(Gp::rax);
+    a.mov(64, ptr(Gp::r15, d_pc), Gp::rbx);
+    a.jmp(ptr(Gp::r15, d_stub_indirect));
+    a.finalize();
+    void* entry = allocate_code(a.size());
+    std::memcpy(entry, a.data(), a.size());
+    register_host_entry(plain_thunk, entry);
+
+    // Nested guest function: captures FPSR on entry into x5, invokes a
+    // bracketed host callback that applies `g_boundary` (clearing/setting
+    // flags and changing FPCR), then returns.
+    register_host_callback(inner_cb, &boundary_callback, nullptr);
+    set_region_factory(inner, [&](std::uint64_t) {
+        RegionBuilder b(inner);
+        b.entry(inner);
+        auto& as = b.as();
+        as.mov(64, Gp::rax, ptr(Gp::r15, x_disp(30)));
+        as.mov(64, ptr(Gp::r15, x_disp(20)), Gp::rax);
+        emit_mrs_fpsr(as, 5);
+        const Label after = as.new_label();
+        b.call(inner_cont, after, inner_cb);
+        as.bind(after);
+        b.entry(inner_cont);
+        as.mov(64, Gp::rax, ptr(Gp::r15, x_disp(20)));
+        as.mov(64, ptr(Gp::r15, x_disp(30)), Gp::rax);
+        b.return_via_x30();
+        return b.finish();
+    });
+
+    set_region_factory(pc, [&](std::uint64_t) {
+        return boundary_region(pc, cont, [&](RegionBuilder& b, std::uint64_t at) {
+            const Label continuation = b.as().new_label();
+            b.call(at, continuation, plain_thunk);
+            b.as().bind(continuation);
+            b.entry(at);
+        });
+    });
+
+    Boundary boundary;
+    run_scenarios(pc, boundary);
+    // Also verify the nested guest's MRS FPSR itself observed the outer guest's
+    // live MXCSR flags (DZC | IOC).
+    GuestContext& ctx = ensure_thread_context();
+    g_boundary = &boundary;
+    boundary = {};
+    ctx.fpsr = 0;
+    ctx.fpcr = 0;
+    ctx.x[5] = 0;
+    call_guest_prepared(ctx, pc);
+    FX_CHECK_EQ(ctx.x[5] & kCumulative, std::uint64_t{kDzc | kIoc});
+    g_boundary = nullptr;
+    ctx.fpsr = 0;
+    ctx.fpcr = 0;
+
+    unregister_host_entry(plain_thunk);
+    unregister_host_entry(inner_cb);
+    set_region_factory(pc, nullptr);
+    set_region_factory(inner, nullptr);
+}
+
+// Host thread entering guest code (ctx.fp_mxcsr_live == 0): host MXCSR flags
+// and rounding mode are NOT folded into ctx.fpsr, and host MXCSR is restored
+// on return.
+FX_TEST(fp_boundary_host_thread_preserves_host_mxcsr) {
+    init();
+    GuestCode code({});
+    const auto pc = code.at(0);
+    set_region_factory(pc, [&](std::uint64_t) {
+        RegionBuilder b(pc);
+        b.entry(pc);
+        auto& a = b.as();
+        emit_mrs_fpsr(a, 1);   // must not see host MXCSR flags
+        // Raise DZC in guest.
+        a.mov_imm(Gp::rax, 0x3f800000);
+        a.movd(Xmm::xmm0, Gp::rax);
+        a.sse(x64::sse::xorps, Xmm::xmm1, Xmm::xmm1);
+        a.sse(x64::sse::divss, Xmm::xmm0, Xmm::xmm1);
+        b.return_via_x30();
+        return b.finish();
+    });
+    GuestContext& ctx = ensure_thread_context();
+    FX_CHECK_EQ(ctx.fp_mxcsr_live, 0u);
+    const unsigned saved = _mm_getcsr();
+    const unsigned host_csr = 0x1f80u | (3u << 13) | 0x21u;   // RZ + IE | PE
+    _mm_setcsr(host_csr);
+    ctx.fpsr = 0;
+    ctx.fpcr = 0;
+    ctx.x[1] = 0xdead;
+    call_guest_prepared(ctx, pc);
+    FX_CHECK_EQ(ctx.x[1] & kCumulative, 0u);
+    FX_CHECK_EQ(ctx.fpsr & kCumulative, kDzc);
+    FX_CHECK_EQ(ctx.fp_mxcsr_live, 0u);
+    FX_CHECK_EQ(_mm_getcsr(), host_csr);
+    _mm_setcsr(saved);
+    ctx.fpsr = 0;
+    set_region_factory(pc, nullptr);
 }

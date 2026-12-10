@@ -10,23 +10,28 @@
 // bracketed by these two sequences so that it sees ctx.fpsr and ctx.fpcr as
 // the architectural registers:
 //
-//   to_context    ctx.fpsr |= flags(MXCSR). MXCSR is left alone (ldmxcsr is
-//                 expensive, and after an inexact operation it would be needed
-//                 on nearly every call): from here on ctx.fpsr is
-//                 authoritative and MXCSR's flags are stale copies.
+//   to_context    ctx.fpsr |= flags(MXCSR); ctx.fp_mxcsr_live = 0. MXCSR is
+//                 left alone (ldmxcsr is expensive, and after an inexact
+//                 operation it would be needed on nearly every call): from
+//                 here on ctx.fpsr is authoritative and MXCSR's flags are
+//                 stale copies.
 //   from_context  MXCSR = fp_mxcsr_for_state(ctx.fpcr, ctx.fpsr) -- rounding,
 //                 FZ -> FTZ|DAZ, exceptions masked, the flags -- and the
-//                 mirrored bits leave ctx.fpsr again (as at a region entry).
-//                 Flags the host's own arithmetic raised in MXCSR are dropped;
-//                 DE (no FPSR bit) is left as it is. ldmxcsr only when the
-//                 value changes, which it does not in the common case (the
-//                 host changed neither ctx.fpsr's flags nor ctx.fpcr).
+//                 mirrored bits leave ctx.fpsr again (as at a region entry);
+//                 ctx.fp_mxcsr_live = 1. Flags the host's own arithmetic
+//                 raised in MXCSR are dropped; DE (no FPSR bit) is left as it
+//                 is. ldmxcsr only when the value changes, which it does not
+//                 in the common case (the host changed neither ctx.fpsr's
+//                 flags nor ctx.fpcr).
 //
-// With `thread_marker` (runtime only: the abi's override thunks run without
-// ThreadState access), ThreadState::fp_host is 1 between the two sequences,
-// so that leaving the host code another way (exit_to_dispatcher, a C++
-// exception unwinding to invoke) does not fold the stale MXCSR flags back
-// into ctx.fpsr.
+// Setting ctx.fp_mxcsr_live = 0 between the two sequences marks every
+// bracketed boundary uniformly (host callbacks, interrupt requests, abi
+// override thunks), so leaving host code another way (exit_to_dispatcher, a
+// C++ exception unwinding to invoke, or a nested call_guest) knows ctx.fpsr is
+// authoritative and MXCSR's flags are stale. Conversely, unbracketed host code
+// reached via a plain import thunk runs with ctx.fp_mxcsr_live == 1, so a
+// nested call_guest / host_call_bridge folds MXCSR into ctx.fpsr on entry and
+// pushes the final FPSR/FPCR back into MXCSR on exit.
 //
 // Header-only (x64 assembler, GuestContext offsets): fx_abi emits it without
 // linking fx_runtime. It must stay in step with emit_fp.cpp
@@ -41,24 +46,10 @@
 
 namespace transmute::fx::rt {
 
-// Offset of ThreadState::fp_host for the emitters (-1: none).
-inline constexpr std::int32_t kNoThreadMarker = -1;
-
-inline void emit_fp_thread_marker(x64::Assembler& a, std::int32_t offset, std::int32_t value) {
-    using x64::Gp;
-    const x64::Label none = a.new_label();
-    a.mov(64, Gp::rax, x64::ptr(Gp::r15, ctx_disp(offsetof(GuestContext, thread))));
-    a.test(64, Gp::rax, Gp::rax);
-    a.jcc_short(x64::Cond::e, none);
-    a.mov(32, x64::ptr(Gp::rax, offset), value);
-    a.bind(none);
-}
-
 // r15 = ctx + kContextBias. `scratch` is a 4-byte slot the code may use (for
 // example the callee shadow space before a call). Clobbers rax, rcx, rdx and
 // the host flags.
-inline void emit_fp_state_to_context(x64::Assembler& a, const x64::Mem& scratch,
-                                     std::int32_t thread_marker = kNoThreadMarker) {
+inline void emit_fp_state_to_context(x64::Assembler& a, const x64::Mem& scratch) {
     using x64::Gp;
     const x64::Mem fpsr = x64::ptr(Gp::r15, ctx_disp(offsetof(GuestContext, fpsr)));
     const x64::Label clean = a.new_label();
@@ -73,16 +64,14 @@ inline void emit_fp_state_to_context(x64::Assembler& a, const x64::Mem& scratch,
     a.or_(32, Gp::rcx, Gp::rax);
     a.alu(x64::Alu::or_, 32, fpsr, Gp::rcx);
     a.bind(clean);
-    if (thread_marker != kNoThreadMarker) emit_fp_thread_marker(a, thread_marker, 1);
+    a.mov(32, x64::ptr(Gp::r15, ctx_disp(offsetof(GuestContext, fp_mxcsr_live))), 0);
 }
 
 // Same registers and scratch rules as emit_fp_state_to_context.
-inline void emit_fp_state_from_context(x64::Assembler& a, const x64::Mem& scratch,
-                                       std::int32_t thread_marker = kNoThreadMarker) {
+inline void emit_fp_state_from_context(x64::Assembler& a, const x64::Mem& scratch) {
     using x64::Gp;
     const x64::Mem fpcr = x64::ptr(Gp::r15, ctx_disp(offsetof(GuestContext, fpcr)));
     const x64::Mem fpsr = x64::ptr(Gp::r15, ctx_disp(offsetof(GuestContext, fpsr)));
-    if (thread_marker != kNoThreadMarker) emit_fp_thread_marker(a, thread_marker, 0);
     // Control: RMode (23:22) -> RC (14:13) with the two bits swapped,
     // FZ (24) -> FTZ | DAZ, all exceptions masked (fp_mxcsr_for_fpcr).
     a.mov(32, Gp::rax, fpcr);
@@ -124,6 +113,7 @@ inline void emit_fp_state_from_context(x64::Assembler& a, const x64::Mem& scratc
     a.mov(32, scratch, Gp::rcx);
     a.ldmxcsr(scratch);
     a.bind(same);
+    a.mov(32, x64::ptr(Gp::r15, ctx_disp(offsetof(GuestContext, fp_mxcsr_live))), 1);
 }
 
 } // namespace transmute::fx::rt

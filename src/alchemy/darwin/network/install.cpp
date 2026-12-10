@@ -1,7 +1,7 @@
 #include "alchemy/darwin/network/install.hpp"
 #include "alchemy/darwin/network/network_internal.hpp"
 
-#include "alchemy/gui/value_provider.hpp"
+#include "alchemy/gui/value_kit_installers.hpp"
 
 #include "alchemy/gui/install.hpp"
 
@@ -33,6 +33,6 @@ void install_network(InstallContext& context) {
     network::install_network_connections(urls->b);
 }
 
-void install_network_framework(values::Provider& frameworks) { frameworks.install_network(); }
+void install_network_framework(values::KitProvider& frameworks) { frameworks.install_network(); }
 
 } // namespace alchemy::gui

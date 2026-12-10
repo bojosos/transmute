@@ -1,4 +1,4 @@
-#include "alchemy/gui/value_provider.hpp"
+#include "alchemy/gui/value_kit_installers.hpp"
 
 #include "alchemy/darwin_threads.hpp"
 #include "alchemy/host/net.hpp"
@@ -157,7 +157,7 @@ std::shared_ptr<Monitor> monitor_of(ObjcRuntime& objc, Address object) {
 
 } // namespace
 
-void Provider::install_network() {
+void KitProvider::install_network() {
     ProcessContext::add_provider_library(std::string(network));
     auto provider = std::make_shared<NetworkProvider>(*this);
     auto& n = *provider;

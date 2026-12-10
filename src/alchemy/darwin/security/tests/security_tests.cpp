@@ -5,6 +5,7 @@
 // SecureTransport client against an in-process SChannel TLS server. The legacy
 // SecKey calls, SecItemExport and SecCertificateCopyValues.
 #include "security_internal.hpp"
+#include "der.hpp"
 #include "code_signature.hpp"
 #include "keys.hpp"
 #include "tls.hpp"

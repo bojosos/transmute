@@ -1,4 +1,4 @@
-#include "alchemy/gui/value_provider.hpp"
+#include "alchemy/gui/value_kit_installers.hpp"
 
 #include <algorithm>
 #include <array>
@@ -116,7 +116,7 @@ struct SpellState {
 
 } // namespace
 
-void Provider::install_spelling() {
+void KitProvider::install_spelling() {
     if (!objc.find_class("NSSpellChecker")) static_cast<void>(cls(fill::appkit, "NSSpellChecker", "NSObject"));
     auto state = std::make_shared<SpellState>();
     {

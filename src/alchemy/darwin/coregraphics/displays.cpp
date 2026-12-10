@@ -4,6 +4,7 @@
 #include <algorithm>
 #include <atomic>
 #include <cmath>
+#include <map>
 #include <mutex>
 #include <utility>
 
@@ -49,6 +50,17 @@ struct Reconfiguration {
 };
 Reconfiguration& reconfiguration() {
     static Reconfiguration value;
+    return value;
+}
+
+struct CaptureState {
+    std::mutex mutex;
+    // Captured displays -> shielding CGWindowID (0 when kCGCaptureNoFill).
+    std::map<ScreenId, std::uint32_t> captured;
+    std::uint32_t next_shield_id{0x50000000U};
+};
+CaptureState& capture_state() {
+    static CaptureState value;
     return value;
 }
 
@@ -252,14 +264,63 @@ void Quartz::install_displays() {
     });
     // Displays are never mirrored: each is its own primary display.
     function(cg, "_CGDisplayPrimaryDisplay", [](CpuState& s, GuestMemory&) { s.x[0] = static_cast<std::uint32_t>(s.x[0]); });
-    // Capturing displays (exclusive use for full-screen drawing) is not
-    // available: the window server shares every display. Nothing is ever
-    // captured, so releasing succeeds.
-    constexpr std::int32_t cg_cannot_complete = 1004;
-    for (const auto* name : {"_CGDisplayCapture", "_CGDisplayCaptureWithOptions", "_CGCaptureAllDisplays", "_CGCaptureAllDisplaysWithOptions"})
-        function(cg, name, [](CpuState& s, GuestMemory&) { s.x[0] = static_cast<std::uint32_t>(cg_cannot_complete); });
-    for (const auto* name : {"_CGDisplayRelease", "_CGReleaseAllDisplays"})
-        function(cg, name, [](CpuState& s, GuestMemory&) { s.x[0] = cg_success; });
+    // Cooperative borderless fullscreen display capture: tracks captured
+    // displays per process without taking exclusive OS display lock, so
+    // full-screen games (SDL2, Unity, MoltenVK) that capture a display and
+    // create a CGShieldingWindowLevel borderless window work seamlessly.
+    const auto capture_one = [](ScreenId display, std::uint32_t options) -> std::uint32_t {
+        if (!display) return cg_illegal_argument;
+        const auto list = screens();
+        if (!list.empty() && !find_screen(list, display)) return cg_illegal_argument;
+        auto& cap = capture_state();
+        std::lock_guard lock(cap.mutex);
+        auto [it, inserted] = cap.captured.emplace(display, 0U);
+        if (inserted && !(options & 1U)) it->second = cap.next_shield_id++;
+        return cg_success;
+    };
+    const auto capture_all = [capture_one](std::uint32_t options) -> std::uint32_t {
+        const auto list = screens();
+        for (const auto& info : list) {
+            const auto err = capture_one(info.id, options);
+            if (err != cg_success) return err;
+        }
+        return cg_success;
+    };
+    function(cg, "_CGDisplayCapture", [capture_one](CpuState& s, GuestMemory&) {
+        s.x[0] = capture_one(static_cast<ScreenId>(s.x[0]), 0);
+    });
+    function(cg, "_CGDisplayCaptureWithOptions", [capture_one](CpuState& s, GuestMemory&) {
+        s.x[0] = capture_one(static_cast<ScreenId>(s.x[0]), static_cast<std::uint32_t>(s.x[1]));
+    });
+    function(cg, "_CGCaptureAllDisplays", [capture_all](CpuState& s, GuestMemory&) {
+        s.x[0] = capture_all(0);
+    });
+    function(cg, "_CGCaptureAllDisplaysWithOptions", [capture_all](CpuState& s, GuestMemory&) {
+        s.x[0] = capture_all(static_cast<std::uint32_t>(s.x[0]));
+    });
+    function(cg, "_CGDisplayRelease", [](CpuState& s, GuestMemory&) {
+        auto& cap = capture_state();
+        std::lock_guard lock(cap.mutex);
+        cap.captured.erase(static_cast<ScreenId>(s.x[0]));
+        s.x[0] = cg_success;
+    });
+    function(cg, "_CGReleaseAllDisplays", [](CpuState& s, GuestMemory&) {
+        auto& cap = capture_state();
+        std::lock_guard lock(cap.mutex);
+        cap.captured.clear();
+        s.x[0] = cg_success;
+    });
+    function(cg, "_CGDisplayIsCaptured", [](CpuState& s, GuestMemory&) {
+        auto& cap = capture_state();
+        std::lock_guard lock(cap.mutex);
+        return_bool(s, cap.captured.count(static_cast<ScreenId>(s.x[0])) != 0);
+    });
+    function(cg, "_CGShieldingWindowID", [](CpuState& s, GuestMemory&) {
+        auto& cap = capture_state();
+        std::lock_guard lock(cap.mutex);
+        const auto it = cap.captured.find(static_cast<ScreenId>(s.x[0]));
+        s.x[0] = it != cap.captured.end() ? it->second : 0U;
+    });
     // CGDisplaySetDisplayMode(display, mode, options): only the current mode exists.
     function(cg, "_CGDisplaySetDisplayMode", [mode_of](CpuState& s, GuestMemory&) {
         const auto list = screens();

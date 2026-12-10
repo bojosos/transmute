@@ -93,6 +93,7 @@ Result<std::string> create_shortcut(const Shortcut& shortcut) {
         << "Name=" << sanitize_value(shortcut.name.empty() ? shortcut.id : shortcut.name) << '\n'
         << "Exec=" << exec << '\n'
         << "Terminal=false\n"
+        << "StartupWMClass=" << sanitize_id(shortcut.id.empty() ? shortcut.name : shortcut.id) << '\n'
         << "Categories=Utility;\n";
     if (!shortcut.icon_path.empty()) out << "Icon=" << sanitize_value(shortcut.icon_path) << '\n';
     if (!shortcut.working_directory.empty()) out << "Path=" << sanitize_value(shortcut.working_directory) << '\n';

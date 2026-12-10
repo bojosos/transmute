@@ -1,4 +1,4 @@
-#include "alchemy/gui/value_provider.hpp"
+#include "alchemy/gui/value_kit_installers.hpp"
 
 #include <array>
 #include <atomic>
@@ -36,7 +36,7 @@ constexpr std::int64_t layout_attribute_bottom = 4;
 
 } // namespace
 
-void Provider::install_windows() {
+void KitProvider::install_windows() {
     if (!objc.find_class("NSWindow")) return;
     observe_appkit_lifetimes();   // NSWindow's -dealloc (AppKit's) clears its values
     track_dealloc("NSTitlebarAccessoryViewController");

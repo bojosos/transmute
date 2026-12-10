@@ -1,4 +1,4 @@
-#include "alchemy/gui/value_provider.hpp"
+#include "alchemy/gui/value_kit_installers.hpp"
 
 // libsandbox for Chrome's images, cut from darwin/coreservices/services.cpp
 // (install_services calls it in place): profiles cannot be compiled or
@@ -14,7 +14,7 @@ constexpr std::int32_t e_notsup = 45;
 
 } // namespace
 
-void Provider::install_sandbox() {
+void KitProvider::install_sandbox() {
     ProcessContext::add_provider_library(std::string(libsandbox));
     const auto params_class = cls(libsandbox, "__AlchemySandboxParams", "NSObject");
     object_properties(params_class, {"values"});

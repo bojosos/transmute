@@ -126,6 +126,7 @@ Result<std::string> create_shortcut(const Shortcut& shortcut) {
         const std::wstring icon = widen(shortcut.icon_path);
         static_cast<void>(link->SetIconLocation(icon.c_str(), 0));
     }
+    static_cast<void>(link->SetShowCmd(SW_SHOWMINNOACTIVE));
 
     IPersistFile* persist = nullptr;
     hr = link->QueryInterface(IID_IPersistFile, reinterpret_cast<void**>(&persist));

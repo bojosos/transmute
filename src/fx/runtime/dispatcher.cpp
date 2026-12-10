@@ -31,18 +31,18 @@ std::uint32_t fpsr_with_mxcsr_flags(std::uint32_t fpsr, std::uint32_t mxcsr) noe
 }
 
 // The C++ forms of fp_boundary.hpp's emit_fp_state_to_context /
-// emit_fp_state_from_context (with the ThreadState::fp_host marker).
+// emit_fp_state_from_context (updating ctx.fp_mxcsr_live).
 void fp_state_to_context(GuestContext& ctx) noexcept {
     ctx.fpsr = fp_read_fpsr(ctx.fpsr, _mm_getcsr());
-    if (auto* ts = static_cast<rt::ThreadState*>(ctx.thread)) ts->fp_host = 1;
+    ctx.fp_mxcsr_live = 0;
 }
 
 void fp_state_from_context(GuestContext& ctx) noexcept {
-    if (auto* ts = static_cast<rt::ThreadState*>(ctx.thread)) ts->fp_host = 0;
     const std::uint32_t current = _mm_getcsr();
     const std::uint32_t csr = fp_mxcsr_for_state(ctx.fpcr, ctx.fpsr) | (current & 0x2u);   // DE as it is
     ctx.fpsr &= ~kFpsrMxcsrMask;
     if (current != csr) _mm_setcsr(csr);
+    ctx.fp_mxcsr_live = 1;
 }
 
 } // namespace transmute::fx
@@ -322,32 +322,45 @@ void push_return_to_host(GuestContext& ctx) {
 // translated frames (unwind info from the arena) skips dispatch_exit.
 void invoke(GuestContext& ctx, std::uint64_t entry, const SavedState& saved) {
     auto& ts = *static_cast<ThreadState*>(ctx.thread);
+    const bool from_guest_mxcsr = ctx.fp_mxcsr_live != 0;
+    const unsigned saved_mxcsr = _mm_getcsr();
+    if (from_guest_mxcsr) {
+        // Reached from unbracketed host code called via a plain import thunk
+        // (e.g. host qsort calling back into a guest comparator): MXCSR still
+        // carries the outer guest's cumulative flags. Fold them into ctx.fpsr
+        // now so the nested guest sees them, and push the final FPSR/FPCR back
+        // into MXCSR on return instead of restoring stale flags.
+        ctx.fpsr = fpsr_with_mxcsr_flags(ctx.fpsr, saved_mxcsr);
+        ctx.fp_mxcsr_live = 0;
+    }
     struct Restore {
         GuestContext& ctx;
-        ThreadState& ts;
         const SavedState& saved;
         std::uint64_t host_rsp;
         unsigned mxcsr;
-        std::uint32_t fp_host;
+        bool from_guest_mxcsr;
         std::uintptr_t activation_cookie;
         int exceptions = std::uncaught_exceptions();
         ~Restore() {
             --ctx.nesting;
             ctx.host_rsp = host_rsp;
             // A C++ exception unwound translated frames past dispatch_exit:
-            // the guest's FPSR flags are still in MXCSR (region entry moved
-            // them there), keep them before MXCSR is restored -- unless it
-            // left host code at an FP boundary (a host callback), where
-            // ctx.fpsr is authoritative and MXCSR's flags are stale.
-            if (std::uncaught_exceptions() > exceptions && !ts.fp_host)
+            // if fp_mxcsr_live is still 1, the guest's FPSR flags live in
+            // MXCSR, so fold them before updating/restoring MXCSR.
+            if (std::uncaught_exceptions() > exceptions && ctx.fp_mxcsr_live) {
                 ctx.fpsr = fpsr_with_mxcsr_flags(ctx.fpsr, _mm_getcsr());
-            ts.fp_host = fp_host;
-            if (_mm_getcsr() != mxcsr) _mm_setcsr(mxcsr);
+                ctx.fp_mxcsr_live = 0;
+            }
+            if (from_guest_mxcsr) {
+                fp_state_from_context(ctx);
+            } else {
+                ctx.fp_mxcsr_live = 0;
+                if (_mm_getcsr() != mxcsr) _mm_setcsr(mxcsr);
+            }
             if (activation_cookie) host::deactivate_context(activation_cookie);
             restore_state(ctx, saved);
         }
-    } restore{ctx, ts, saved, ctx.host_rsp, _mm_getcsr(), ts.fp_host, 0};
-    ts.fp_host = 0;   // the nested run is guest code, not the caller's host code
+    } restore{ctx, saved, ctx.host_rsp, saved_mxcsr, from_guest_mxcsr, 0};
     // Borrowed host threads get the guest activation context for the duration
     // of the outermost guest entry only (see ThreadState::borrowed).
     if (ctx.nesting == 0 && ts.borrowed)
@@ -399,7 +412,9 @@ void run_guest(GuestContext& ctx) {
         // emit_fp.hpp fp_read_fpsr; IDC has no MXCSR bit and stays).
         const std::uint32_t entry_mxcsr = mxcsr_for_guest(ctx.fpcr, ctx.fpsr);
         ctx.fpsr &= ~kFpsrMxcsrMask;
+        ctx.fp_mxcsr_live = 1;
         const auto mxcsr = g_stubs.enter(&ctx, code, entry_mxcsr);
+        ctx.fp_mxcsr_live = 0;
         nzcv_normalize(ctx);   // a region exit's raw flags (context.hpp)
         ctx.fpsr = fpsr_with_mxcsr_flags(ctx.fpsr, mxcsr);
         const auto reason = ctx.exit_reason;
@@ -563,11 +578,11 @@ namespace transmute::fx {
 void set_svc_handler(SvcHandler handler) { rt::g_svc_handler.store(handler, std::memory_order_release); }
 
 [[noreturn]] void exit_to_dispatcher(GuestContext& ctx, ExitReason reason, std::uint64_t arg) {
-    // From host code at an FP boundary (a host callback, an interrupt
-    // request): ctx.fpsr is authoritative, so the stale MXCSR flags must not
-    // be folded in at the exit (the next region entry loads MXCSR from ctx).
-    if (auto* ts = static_cast<rt::ThreadState*>(ctx.thread); ts && ts->fp_host) {
-        ts->fp_host = 0;
+    // From host code at an FP boundary (a host callback, override thunk, or
+    // interrupt request): ctx.fpsr is authoritative (fp_mxcsr_live == 0), so
+    // the stale MXCSR flags must not be folded in at the exit (the next region
+    // entry loads MXCSR from ctx).
+    if (!ctx.fp_mxcsr_live) {
         _mm_setcsr(_mm_getcsr() & ~kMxcsrStatusMask);
     }
     ctx.exit_reason = static_cast<std::uint32_t>(reason);

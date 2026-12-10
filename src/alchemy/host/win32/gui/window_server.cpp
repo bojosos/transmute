@@ -1508,31 +1508,55 @@ std::optional<bool> Win32WindowServer::is_zoomed(WindowId window) const {
 }
 
 void Win32WindowServer::set_full_screen(WindowId window, bool full_screen) {
+    set_full_screen_on_screen(window, std::nullopt, full_screen);
+}
+
+void Win32WindowServer::set_full_screen_on_screen(WindowId window, std::optional<ScreenId> screen, bool full_screen) {
     require_main_thread("set_full_screen");
     const ThreadDpiScope dpi_scope;   // physical pixels whatever the caller's DPI awareness
     const auto target = record(window, "set_full_screen");
     trace("set_full_screen %llu %d", static_cast<unsigned long long>(window), full_screen ? 1 : 0);
-    if (full_screen == target->full_screen) return;
+    if (full_screen == target->full_screen && (!full_screen || !screen)) return;
     const auto hwnd = target->hwnd;
     if (full_screen) {
-        target->saved_placement = {sizeof(WINDOWPLACEMENT)};
-        if (!GetWindowPlacement(hwnd, &target->saved_placement)) fail_win32("GetWindowPlacement");
-        target->saved_style = GetWindowLongPtrW(hwnd, GWL_STYLE);
-        target->saved_ex_style = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
-        MONITORINFO info{sizeof(info)};
-        if (!GetMonitorInfoW(MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST), &info)) fail_win32("GetMonitorInfo");
-        const auto kept = target->saved_style & (WS_VISIBLE | WS_CLIPCHILDREN | WS_CLIPSIBLINGS);
-        SetWindowLongPtrW(hwnd, GWL_STYLE, WS_POPUP | kept);
-        SetWindowLongPtrW(hwnd, GWL_EXSTYLE,
-                          target->saved_ex_style & ~(WS_EX_DLGMODALFRAME | WS_EX_WINDOWEDGE | WS_EX_CLIENTEDGE |
-                                                     WS_EX_STATICEDGE));
+        const bool was_full_screen = target->full_screen;
+        if (!was_full_screen) {
+            target->saved_placement = {sizeof(WINDOWPLACEMENT)};
+            if (!GetWindowPlacement(hwnd, &target->saved_placement)) fail_win32("GetWindowPlacement");
+            target->saved_style = GetWindowLongPtrW(hwnd, GWL_STYLE);
+            target->saved_ex_style = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
+        }
+        RECT monitor_rect{};
+        bool found_target = false;
+        if (screen) {
+            for (const auto& mon : enumerate_monitors()) {
+                if (screen_id_for_monitor(reinterpret_cast<HMONITOR>(mon.handle)) == *screen) {
+                    monitor_rect = {mon.bounds.left, mon.bounds.top, mon.bounds.right, mon.bounds.bottom};
+                    found_target = true;
+                    break;
+                }
+            }
+        }
+        if (!found_target) {
+            MONITORINFO info{sizeof(info)};
+            if (!GetMonitorInfoW(MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST), &info)) fail_win32("GetMonitorInfo");
+            monitor_rect = info.rcMonitor;
+        }
+        if (!was_full_screen) {
+            const auto kept = target->saved_style & (WS_VISIBLE | WS_CLIPCHILDREN | WS_CLIPSIBLINGS);
+            SetWindowLongPtrW(hwnd, GWL_STYLE, WS_POPUP | kept);
+            SetWindowLongPtrW(hwnd, GWL_EXSTYLE,
+                              target->saved_ex_style & ~(WS_EX_DLGMODALFRAME | WS_EX_WINDOWEDGE | WS_EX_CLIENTEDGE |
+                                                         WS_EX_STATICEDGE));
+        }
         target->full_screen = true;
         target->applying_geometry = true;
-        SetWindowPos(hwnd, HWND_TOP, info.rcMonitor.left, info.rcMonitor.top,
-                     info.rcMonitor.right - info.rcMonitor.left, info.rcMonitor.bottom - info.rcMonitor.top,
+        const HWND insert_after = static_cast<std::int32_t>(target->level) > 0 ? HWND_TOPMOST : HWND_TOP;
+        SetWindowPos(hwnd, insert_after, monitor_rect.left, monitor_rect.top,
+                     monitor_rect.right - monitor_rect.left, monitor_rect.bottom - monitor_rect.top,
                      SWP_FRAMECHANGED | SWP_NOACTIVATE);
         target->applying_geometry = false;
-        notify(*target, Notification::entered_full_screen);
+        if (!was_full_screen) notify(*target, Notification::entered_full_screen);
     } else {
         target->full_screen = false;
         SetWindowLongPtrW(hwnd, GWL_STYLE,

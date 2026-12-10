@@ -1,4 +1,4 @@
-#include "alchemy/gui/value_provider.hpp"
+#include "alchemy/gui/value_kit_installers.hpp"
 
 // OpenDirectory constants (Chrome's images first imported them), cut from
 // darwin/coreservices/services.cpp (install_services calls it in place).
@@ -9,7 +9,7 @@ using fill::open_directory;
 
 } // namespace
 
-void Provider::install_open_directory() {
+void KitProvider::install_open_directory() {
     string(open_directory, "_kODAttributeTypeStandardOnly", "dsAttributesStandardAll");
     string(open_directory, "_kODAttributeTypeUniqueID", "dsAttrTypeStandard:UniqueID");
     string(open_directory, "_kODRecordTypeGroups", "dsRecTypeStandard:Groups");

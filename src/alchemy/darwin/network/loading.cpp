@@ -1,6 +1,7 @@
 #include "alchemy/darwin/network/http.hpp"
 #include "alchemy/darwin/network/cookies.hpp"
 #include "alchemy/darwin/network/websocket.hpp"
+#include "alchemy/darwin/security/der.hpp"
 #include "alchemy/darwin/security/tls.hpp"
 #include "alchemy/host/crypto.hpp"
 

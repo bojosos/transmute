@@ -217,6 +217,7 @@ InstallResult install_app(const InstallOptions& options, std::ostream& log) {
         log << "Removing previous installation " << generic_text(destination) << '\n';
         remove_tree(destination);
         std::filesystem::remove(manifest, error);
+        install_detail::remove_desktop_records(root, name, log);
     }
     result.destination = destination;
     result.manifest = manifest;
@@ -301,10 +302,29 @@ InstallResult install_app(const InstallOptions& options, std::ostream& log) {
         } catch (const std::exception&) {
         }
         const auto icon = extract_bundle_icon(destination, root);
-        const auto launcher = host::process::image_path(host::process::current_pid());
+        auto launcher = host::process::image_path(host::process::current_pid());
+#ifndef ALCHEMY_WITH_GUI
+        if (launcher && !launcher->empty()) {
+            const auto exe_path = utf8_path(*launcher);
+            const auto gui_name = exe_path.extension() == ".exe" ? "alchemy-fx.exe" : "alchemy-fx";
+            const auto gui_sibling = exe_path.parent_path() / gui_name;
+            if (std::filesystem::is_regular_file(gui_sibling, error)) launcher = path_utf8(gui_sibling);
+        }
+#endif
         if (launcher && !launcher->empty()) {
             host::desktop::Shortcut sc;
             sc.id = generic_text(destination.stem());
+            std::error_code def_ec;
+            std::filesystem::path def_root;
+            try { def_root = std::filesystem::weakly_canonical(default_alchemy_root(), def_ec); } catch (...) {}
+            const auto canon_root = std::filesystem::weakly_canonical(root, def_ec);
+            if (!def_root.empty() && canon_root != def_root) {
+                std::uint32_t hash = 2166136261U;
+                for (unsigned char c : path_utf8(canon_root)) { hash ^= c; hash *= 16777619U; }
+                static constexpr char hex[] = "0123456789abcdef";
+                sc.id.push_back('-');
+                for (int shift = 28; shift >= 0; shift -= 4) sc.id.push_back(hex[(hash >> shift) & 0xfU]);
+            }
             sc.name = display_name;
             sc.executable = *launcher;
             sc.arguments = {"run", "--root", path_utf8(root), name};

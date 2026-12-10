@@ -73,7 +73,11 @@ void usage() {
                  "         or the root containing the program; install/init/list/run/env default to root in the\n"
                  "         per-user Alchemy data directory: %LOCALAPPDATA%\\Alchemy\\root on Windows,\n"
                  "         $XDG_DATA_HOME/alchemy/root or ~/.local/share/alchemy/root on Linux)\n"
+#ifdef ALCHEMY_WITH_GUI
+                 "Profile: ARM64 GUI runtime (AppKit/Metal/Vulkan), independent Darwin replacements\n";
+#else
                  "Profile: ARM64 headless runtime, independent Darwin replacements\n";
+#endif
 }
 
 std::optional<std::string> environment_value(const std::vector<std::string>& environment, std::string_view key) {
@@ -424,6 +428,13 @@ int launch(const std::vector<std::string>& arguments, const std::vector<std::str
                 root = alchemy::find_alchemy_root(alchemy::utf8_path(program));
             }
         }
+        if (run_installed) {
+            std::error_code ec;
+            if (!root || !std::filesystem::is_regular_file(*root / std::filesystem::path(alchemy::alchemy_root_marker), ec))
+                throw std::runtime_error("Alchemy root is not initialized: " +
+                                         (root ? alchemy::path_utf8(*root) : std::string("<default>")) +
+                                         " (run 'alchemy init' or 'alchemy install <app>' first)");
+        }
         if (root) alchemy::configure_alchemy_root(*root);
         std::filesystem::path path;
         if (run_installed) {
@@ -432,6 +443,31 @@ int launch(const std::vector<std::string>& arguments, const std::vector<std::str
             // A guest-style /Applications/... program path names the root's copy.
             const auto mapped = program.starts_with('/') ? alchemy::guest_root_host_path(program) : std::nullopt;
             path = mapped ? *mapped : alchemy::utf8_path(program);
+            if (inspect) {
+                std::error_code ec;
+                if (!std::filesystem::exists(path, ec)) {
+                    std::optional<std::filesystem::path> cand = root;
+                    if (!cand) {
+                        try {
+                            const auto def = alchemy::default_alchemy_root();
+                            if (std::filesystem::is_regular_file(def / std::filesystem::path(alchemy::alchemy_root_marker), ec))
+                                cand = def;
+                        } catch (const std::exception&) {
+                        }
+                    }
+                    if (cand) {
+                        try {
+                            const auto resolved = alchemy::resolve_installed_app(*cand, program);
+                            if (!root) {
+                                root = *cand;
+                                alchemy::configure_alchemy_root(*root);
+                            }
+                            path = resolved.path;
+                        } catch (const std::exception&) {
+                        }
+                    }
+                }
+            }
         }
         auto launch_env = child ? child->envp : (root ? alchemy::apply_root_env(*root, environment) : environment);
         options.runtime_directories = alchemy::discover_runtime_directories(
@@ -550,6 +586,8 @@ int wmain(int argc, wchar_t** argv) {
 }
 #else
 int main(int argc, char** argv) {
+    alchemy::perf::start();
+    std::atexit([] { alchemy::trace_exit_phase("host exit"); });
     std::vector<std::string> arguments(argv, argv + argc);
     return launch(arguments, host_environment());
 }

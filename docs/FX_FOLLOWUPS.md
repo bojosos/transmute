@@ -13,13 +13,6 @@ and skip links, code-arena reclamation, and section-backed `alias_guest_memory`
   thread, OpenGL + viewport Cycles only, about 1 in 7 runs. fx-specific: native
   is 10/10 clean. No guest frames on the faulting thread. Vulkan is clean and is
   the GUI default.
-- Host code called through a plain import thunk runs on the guest MXCSR. If
-  it calls back into guest code (host_call_bridge, e.g. a qsort comparator),
-  the nested region entry loads MXCSR from `ctx.fpsr`, which lacks the flags
-  raised since the last region entry: the callback's MRS FPSR misses them and
-  its feclearexcept cannot clear them (invoke restores the old MXCSR after).
-  Folding there needs to know whether MXCSR is the guest's (thunk) or the
-  host's (host thread), e.g. from the bridge's caller.
 - Guest-visible ARM64 identity covers the environment (`PROCESSOR_*`),
   GetSystemInfo/GetNativeSystemInfo, IsWow64Process2 and
   GetMachineTypeAttributes. The registry (`CentralProcessor\0`), WMI and
@@ -28,10 +21,10 @@ and skip links, code-arena reclamation, and section-backed `alias_guest_memory`
   `PROCESSOR_*` values back. Children started by host code, such as the UCRT's
   `system()`/`_spawn*` or ShellExecute, or through CreateProcessAsUser, inherit
   `PROCESSOR_ARCHITECTURE=ARM64`.
-- IsProcessorFeaturePresent leaves JSCVT, FP16/FHM, I8MM, SHA3 and SHA512
-  unreported. The translator has emitters for them, but the interpreter has no
-  fallback, and FP16 needs host F16C. Report them once the translator guarantees
-  them: numpy and OIDN choose code paths from these bits.
+- Full `FEAT_FP16` (`PF_ARM_V82_FP16_INSTRUCTIONS_AVAILABLE` /
+  `hw.optional.arm.FEAT_FP16`) remains unreported pending complete host F16C
+  and interpreter fallback coverage (`JSCVT`, `FHM`, `I8MM`, `SHA3`, and
+  `SHA512` are implemented and reported).
 
 ## Performance
 
@@ -77,10 +70,6 @@ and skip links, code-arena reclamation, and section-backed `alias_guest_memory`
   runs at 5.6 fps, against 7.8 fps native.
 - "Dead upper lanes" query for vector reductions (ADDV etc.), so they can drop
   the remaining `insertps`.
-- `transmute-fx --aot <image>` still writes the main file, which the preloader
-  walks in full at every start: for blender.exe that is 254k regions (~450
-  MiB of code into the 1 GiB arena). `--aot-background` writes the cold
-  `.fxa` instead; consider making that the default for `--aot`.
 - See also the open items in [FX_PERF_WAVE2.md](FX_PERF_WAVE2.md) (RET flag
   stores, `libc_calls` host-call overhead, indirect calls, dead-target scan
   under `alchemy-fx`).

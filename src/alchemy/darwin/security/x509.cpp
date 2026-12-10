@@ -1,6 +1,7 @@
 #include "alchemy/darwin/security/x509.hpp"
 
 #include "alchemy/darwin/security/bridge.hpp"
+#include "alchemy/darwin/security/der.hpp"
 #include "alchemy/darwin/security/keys.hpp"
 
 #include <algorithm>

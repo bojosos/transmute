@@ -1,4 +1,4 @@
-#include "alchemy/gui/value_provider.hpp"
+#include "alchemy/gui/value_kit_installers.hpp"
 
 #include <array>
 #include <cstdio>
@@ -47,7 +47,7 @@ struct TextMarkerRange final : ObjectPayload { Address start{}, end{}; };   // r
 
 } // namespace
 
-void Provider::install_services() {
+void KitProvider::install_services() {
     // ---------------------------------------------------------------- AX client
     const auto value_class = cls(application_services, "__AXValue", "NSObject");
     const auto marker_class = cls(application_services, "__AXTextMarker", "NSObject");

@@ -17,7 +17,10 @@ void install_security(InstallContext& context) {
     install_gss(context);
 }
 
-void install_security_common_cryptor(export_fill::Provider& provider) { export_fill::install_cc_cryptor(provider); }
+void install_security_common_cryptor(InstallContext& context) {
+    export_fill::Provider provider(context.process);
+    export_fill::install_cc_cryptor(provider);
+}
 void install_security_cryptokit_host(support_kit::Support& support) { completion_kit::graphics::install_crypto(support); }
 
 } // namespace alchemy::gui

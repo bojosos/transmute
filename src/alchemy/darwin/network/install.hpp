@@ -6,11 +6,11 @@
 //   values kit:     install_network_framework
 
 namespace alchemy::gui::values {
-class Provider;
+class KitProvider;
 } // namespace alchemy::gui::values
 
 namespace alchemy::gui {
 
-void install_network_framework(values::Provider& frameworks);   // network_framework.cpp (nw_path_monitor)
+void install_network_framework(values::KitProvider& frameworks);   // network_framework.cpp (nw_path_monitor)
 
 } // namespace alchemy::gui

@@ -1,4 +1,4 @@
-#include "alchemy/gui/value_provider.hpp"
+#include "alchemy/gui/value_kit_installers.hpp"
 #include "alchemy/host/ui.hpp"
 
 #include <algorithm>
@@ -31,7 +31,7 @@ constexpr std::int64_t presentation_palette = 1, selection_any = 2;
 
 } // namespace
 
-void Provider::install_menus() {
+void KitProvider::install_menus() {
     if (!objc.find_class("NSMenu") || !objc.find_class("NSMenuItem")) return;
     // Their -dealloc / -copyWithZone: (AppKit's) clear and copy the macOS 14
     // fields below.

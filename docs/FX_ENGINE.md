@@ -635,8 +635,9 @@ writing `.fxa` atomically under `<stem>.aot.lock`. When the helper exits,
 the guest process maps the new files. The 20 s delay exists because a short
 render's JIT costs about 1 s, which a helper competing for the same 15 W
 power budget outweighs. AOT of all of blender.exe takes ~10 CPU-seconds and
-writes ~700 MiB. `transmute-fx --aot <image>` (explicit) still writes the
-main file.
+writes ~700 MiB. Explicit `transmute-fx --aot <image>` also writes the cold
+`.fxa` by default so large images are not preloaded into the arena on every
+start; pass `--aot-main` to write the preloaded main `.fxc` file instead.
 
 External modules (Mach-O images registered with `register_external_module`)
 cannot be AOT-translated from a file by a helper process. `aot_external_module`

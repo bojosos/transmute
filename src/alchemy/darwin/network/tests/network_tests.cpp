@@ -25,6 +25,7 @@
 #include "mdns.hpp"
 #include "tls.hpp"
 
+#include "alchemy/darwin/security/der.hpp"
 #include "alchemy/darwin/systemconfiguration/system_configuration.hpp"
 #include "alchemy/darwin_dispatch.hpp"
 #include "alchemy/darwin_frameworks.hpp"

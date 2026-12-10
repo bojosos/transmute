@@ -1,6 +1,7 @@
 #include "alchemy/darwin/security/keys.hpp"
 
 #include "alchemy/darwin/security/security_internal.hpp"
+#include "alchemy/darwin/security/der.hpp"
 #include "alchemy/host/crypto.hpp"
 
 #include <algorithm>

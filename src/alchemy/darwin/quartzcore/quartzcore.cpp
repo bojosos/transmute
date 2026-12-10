@@ -1,7 +1,10 @@
 #include "alchemy/darwin/quartzcore/quartzcore.hpp"
 
+#include "alchemy/core_foundation.hpp"
 #include "alchemy/engine_adapter.hpp"
+#include "alchemy/objc_runtime.hpp"
 #include "alchemy/perf.hpp"
+#include "alchemy/process_context.hpp"
 #include "alchemy/registration_audit.hpp"
 #include "alchemy/gui/install.hpp"
 #include "alchemy/gui/runloop.hpp"

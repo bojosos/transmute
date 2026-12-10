@@ -108,6 +108,9 @@ struct Support : std::enable_shared_from_this<Support> {
 };
 
 [[nodiscard]] Support* support() noexcept;   // the process instance (install_support_kit), or nullptr
+// Returns the existing process Support when it matches `context`, or creates
+// and records a new one (for tests that install completion_kit standalone).
+[[nodiscard]] std::shared_ptr<Support> ensure_support(InstallContext& context);
 
 // ---- IOSurface (iosurface.cpp) ---------------------------------------------------------
 struct SurfaceView {

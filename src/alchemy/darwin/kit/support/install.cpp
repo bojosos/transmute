@@ -23,6 +23,17 @@ void diagnostic(std::string_view text) {
 
 Support* support() noexcept { return process_support.get(); }
 
+std::shared_ptr<Support> ensure_support(InstallContext& context) {
+    if (process_support && &process_support->process == &context.process
+        && &process_support->objc == &context.objc && &process_support->cf == &context.cf) {
+        return process_support;
+    }
+    auto created = std::make_shared<Support>(context.process, context.objc, context.cf);
+    created->main_thread_id = host::process::current_thread_id();
+    process_support = created;
+    return created;
+}
+
 bool Support::on_main_thread() const { return host::process::current_thread_id() == main_thread_id; }
 
 void Support::function(std::string_view library, std::string symbol, Handler handler, const std::source_location& where) {

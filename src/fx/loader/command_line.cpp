@@ -119,6 +119,8 @@ bool parse_cli(int argc, const wchar_t* const* argv, CliOptions& out, std::wstri
             out.aot_images.push_back(image);
         } else if (arg == L"--aot-background") {
             out.aot_background = true;
+        } else if (arg == L"--aot-main") {
+            out.aot_main = true;
         } else if (arg == L"--aot-threads") {
             std::wstring n;
             if (!value(L"--aot-threads", n)) return false;
@@ -168,11 +170,12 @@ const wchar_t* cli_usage() {
            L"  --dll-dir <dir>     add a guest DLL directory (searched after the program's directory)\n"
            L"  --no-cache          disable the persistent translation cache\n"
            L"  --profile           enable runtime counters\n"
-           L"  --aot <image>       translate an ARM64 image ahead of time into the cache\n"
+           L"  --aot <image>       translate an ARM64 image ahead of time into a cold AOT\n"
+           L"                      file (<stem>.fxa) that lookups fall back to without preloading\n"
+           L"  --aot-main          with --aot: write the preloaded main cache file (.fxc) instead\n"
            L"  --aot-threads <n>   AOT worker threads (default: one per hardware thread)\n"
-           L"  --aot-background    with --aot: write the cold AOT file (<stem>.fxa) that lookups\n"
-           L"                      fall back to, at background priority, skipping images that\n"
-           L"                      have one (what background AOT of guest processes runs)\n"
+           L"  --aot-background    with --aot: write the cold AOT file (<stem>.fxa) at background\n"
+           L"                      priority, skipping images that already have one\n"
            L"  --cache-dir <dir>   translation cache directory (default: TRANSMUTE_FX_CACHE_DIR,\n"
            L"                      else %LOCALAPPDATA%\\transmute\\fx-cache)\n"
            L"  --stack-size <n>    default guest stack reserve for the main thread and threads\n"

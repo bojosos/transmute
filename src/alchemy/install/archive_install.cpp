@@ -746,8 +746,35 @@ InstallResult install_dmg(const InstallOptions& options, std::ostream& log) {
         }
         return out;
     };
-    auto apps = find_apps(0);
-    if (apps.empty()) apps = find_apps(1);
+    std::vector<const DmgEntry*> apps;
+    for (int depth = 0; depth <= 3 && apps.empty(); ++depth) apps = find_apps(depth);
+    if (apps.empty()) {
+        // Disk image with no .app: check for an installer .pkg inside the DMG.
+        std::vector<const DmgEntry*> pkgs;
+        for (int depth = 0; depth <= 2 && pkgs.empty(); ++depth) {
+            for (const auto& e : volume_entries) {
+                if (e.folder) continue;
+                const auto p = norm(e.path);
+                if (!ascii_lower(p).ends_with(".pkg")) continue;
+                if (static_cast<int>(std::count(p.begin(), p.end(), '/')) == depth) pkgs.push_back(&e);
+            }
+        }
+        if (pkgs.size() == 1) {
+            StagingDir pkg_stage;
+            const auto pkg_out = pkg_stage.path / "dmg_pkg";
+            std::filesystem::create_directories(pkg_out);
+            const auto extract_pkg = run_piped(sz_str, {
+                "x", "-y", "-bso0", "-bsp0", "-o" + path_utf8(pkg_out), "--", dmg_str, pkgs.front()->path
+            });
+            if (extract_pkg.exit_code != 0)
+                fail("7-Zip failed to extract nested .pkg from disk image (exit " +
+                     std::to_string(extract_pkg.exit_code) + "): " + extract_pkg.err);
+            InstallOptions pkg_opts = options;
+            pkg_opts.source = pkg_out / utf8_path(norm(pkgs.front()->path));
+            log << "Disk image contains installer package: " << norm(pkgs.front()->path) << '\n';
+            return install_pkg(pkg_opts, log);
+        }
+    }
     if (options.app_name && !options.app_name->empty()) {
         const auto want = ascii_lower(*options.app_name);
         const auto want_app = want.ends_with(".app") ? want : want + ".app";
@@ -775,7 +802,7 @@ InstallResult install_dmg(const InstallOptions& options, std::ostream& log) {
     const std::string norm_prefix = app_norm + "/";
     std::vector<const DmgEntry*> dmg_links;
     for (const auto& e : volume_entries) {
-        if (norm(e.path).starts_with(norm_prefix) && e.mode.starts_with('l')) dmg_links.push_back(&e);
+        if (norm(e.path).starts_with(norm_prefix) && (e.mode.starts_with('l') || !e.target.empty())) dmg_links.push_back(&e);
     }
     log << "Disk image: " << generic_text(options.source) << " -> " << app_norm
         << " (" << dmg_links.size() << " symbolic links)\n";

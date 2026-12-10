@@ -72,9 +72,12 @@ const Case coregraphics_events_case("coregraphics_events", [](Fixture& f) {
     static_cast<void>(f.regs(cg, "_CGAffineTransformDecompose", decompose));
     for (unsigned i = 0; i < 6; ++i)
         require(std::abs(std::bit_cast<double>(f.engine.read64(decomposed + i * 8)) - values[i]) < 1e-9, "transform components round trip");
-    // Display capture is not available; releasing succeeds.
-    require(static_cast<std::int32_t>(f.call(cg, "_CGDisplayCapture", {1})) == 1004 && f.call(cg, "_CGDisplayRelease", {1}) == 0 &&
-                static_cast<std::int32_t>(f.call(cg, "_CGCaptureAllDisplays")) == 1004, "display capture is refused");
+    // Cooperative display capture tracks per-display capture and shielding window ID.
+    require(f.call(cg, "_CGDisplayCapture", {1}) == 0 && f.call(cg, "_CGDisplayIsCaptured", {1}) == 1 &&
+                f.call(cg, "_CGShieldingWindowID", {1}) != 0 && f.call(cg, "_CGDisplayRelease", {1}) == 0 &&
+                f.call(cg, "_CGDisplayIsCaptured", {1}) == 0 && f.call(cg, "_CGShieldingWindowID", {1}) == 0 &&
+                f.call(cg, "_CGCaptureAllDisplays") == 0 && f.call(cg, "_CGReleaseAllDisplays") == 0,
+            "cooperative display capture round-trip");
 });
 
 } // namespace

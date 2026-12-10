@@ -30,8 +30,9 @@ void install_foundation_associated_objects(support_kit::Support& support) { supp
 void install_foundation_block_observers(support_kit::Support& support) { support_kit::install_notification_blocks(support); }
 void install_foundation_mutable_strings(support_kit::Support& support) { support_kit::install_mutable_string(support); }
 
-void install_foundation_value_classes(export_fill::Provider& provider, ObjcRuntime& objc, CoreFoundation& cf) {
-    export_fill::install_foundation_classes(provider, objc, cf);
+void install_foundation_value_classes(InstallContext& context) {
+    export_fill::Provider provider(context.process);
+    export_fill::install_foundation_classes(provider, context.objc, context.cf);
 }
 
 void install_foundation_distributed_notifications(support_kit::Support& support) { completion_kit::install_foundation(support); }

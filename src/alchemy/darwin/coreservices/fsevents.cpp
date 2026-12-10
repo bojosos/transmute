@@ -1,4 +1,4 @@
-#include "alchemy/gui/value_provider.hpp"
+#include "alchemy/gui/value_kit_installers.hpp"
 
 #include "alchemy/darwin_threads.hpp"
 #include "alchemy/host/files.hpp"
@@ -112,7 +112,7 @@ bool under(const std::string& path, const std::string& prefix) {
 
 } // namespace
 
-void Provider::install_fsevents() {
+void KitProvider::install_fsevents() {
     const auto stream_class = cls(core_services, "__FSEventStream", "NSObject");
     const auto state_of = [this](Address object) {
         auto value = object ? objc.find_host_state<Stream>(object) : nullptr;

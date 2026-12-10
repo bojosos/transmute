@@ -2485,9 +2485,9 @@ void register_host_entry(std::uint64_t guest_pc, const void* host_code) {
 // callback and loads them into MXCSR after it ([rsp+8], shadow space outside
 // the call, is its scratch slot; ThreadState::fp_host marks the callback).
 //   mov rbx, [x30]; mov [pc], rbx
-//   ctx.fpsr |= flags(MXCSR); ts->fp_host = 1
+//   ctx.fpsr |= flags(MXCSR); ctx.fp_mxcsr_live = 0
 //   lea rcx, [ctx]; mov rdx, user; mov rax, callback; call rax
-//   ts->fp_host = 0; MXCSR = state(ctx.fpcr, ctx.fpsr); ctx.fpsr &= ~mirrored
+//   MXCSR = state(ctx.fpcr, ctx.fpsr); ctx.fpsr &= ~mirrored; ctx.fp_mxcsr_live = 1
 //   cmp [pc], rbx; jne -> jmp [stub_indirect]          (callback moved pc)
 //   interrupt_pending ? pc = x30, exit(interrupt)       (a stop requested meanwhile)
 //   mov rbx, [x30]; RSB top == rbx ? pop, jmp entry : pc = rbx, jmp [stub_indirect]
@@ -2504,12 +2504,12 @@ const void* host_callback_code(HostCallback callback, void* user) {
     x64::Assembler a(160);
     a.mov(64, Gp::rbx, ptr(Gp::r15, x_disp(30)));
     a.mov(64, field(offsetof(GuestContext, pc)), Gp::rbx);
-    rt::emit_fp_state_to_context(a, ptr(Gp::rsp, 8), rt::kThreadFpHostOffset);
+    rt::emit_fp_state_to_context(a, ptr(Gp::rsp, 8));
     a.lea(64, Gp::rcx, ptr(Gp::r15, -kContextBias));
     a.mov_imm64(Gp::rdx, reinterpret_cast<std::uint64_t>(user));
     a.mov_imm64(Gp::rax, reinterpret_cast<std::uint64_t>(callback));
     a.call(Gp::rax);
-    rt::emit_fp_state_from_context(a, ptr(Gp::rsp, 8), rt::kThreadFpHostOffset);
+    rt::emit_fp_state_from_context(a, ptr(Gp::rsp, 8));
     const x64::Label redirect = a.new_label(), miss = a.new_label(), interrupt = a.new_label();
     a.cmp(64, Gp::rbx, field(offsetof(GuestContext, pc)));
     a.jcc(x64::Cond::ne, redirect);

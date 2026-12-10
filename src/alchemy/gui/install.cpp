@@ -37,9 +37,9 @@
 #include "alchemy/darwin/accelerate/install.hpp"
 #include "alchemy/darwin/applicationservices/install.hpp"
 #include "alchemy/darwin/diskarbitration/install.hpp"
+#include "alchemy/darwin/iokit/install.hpp"
 #include "alchemy/darwin/libsystem/install.hpp"
 #include "alchemy/darwin/security/install.hpp"
-#include "alchemy/darwin/kit/export_fill/export_fill.hpp"
 
 // GUI provider registration for alchemy-fx (ALCHEMY_WITH_GUI). The order is
 // part of the contract; see include/alchemy/gui/install.hpp.
@@ -69,8 +69,7 @@ constexpr Installer installers[] = {
     // (install_gss is part of install_security now.)
     {"install_zlib", compression::install_zlib},
     {"install_libsystem_gaps", libsystem::install_libsystem_gaps},
-    {"install_security_common_cryptor", [](gui::InstallContext& c) {
-        export_fill::Provider p(c.process); gui::install_security_common_cryptor(p); }},
+    {"install_security_common_cryptor", gui::install_security_common_cryptor},
     // The former install_framework_gaps (a renderer plug-in's non-drawing framework
     // symbols), one row per framework in its order:
     {"install_applicationservices", applicationservices::install_applicationservices},
@@ -79,14 +78,10 @@ constexpr Installer installers[] = {
     {"install_corefoundation_time_zones_and_uuids", gui::install_corefoundation_time_zones_and_uuids},
     {"install_foundation_file_attribute_keys", gui::install_foundation_file_attribute_keys},
     {"install_accelerate_bnns", accelerate::install_accelerate_bnns},
-    {"install_iokit_registry", [](gui::InstallContext& c) {   // owner: r3
-        export_fill::Provider p(c.process); export_fill::install_iokit_registry(p, c.objc, c.cf); }},
-    {"install_corefoundation_additions", [](gui::InstallContext& c) {
-        export_fill::Provider p(c.process); gui::install_corefoundation_additions(p, c.objc, c.cf); }},
-    {"install_foundation_value_classes", [](gui::InstallContext& c) {
-        export_fill::Provider p(c.process); gui::install_foundation_value_classes(p, c.objc, c.cf); }},
-    {"install_coreservices_collation_and_types", [](gui::InstallContext& c) {
-        export_fill::Provider p(c.process); gui::install_coreservices_collation_and_types(p, c.objc, c.cf); }},
+    {"install_iokit_registry", iokit::install_iokit_registry},   // owner: r3
+    {"install_corefoundation_additions", gui::install_corefoundation_additions},
+    {"install_foundation_value_classes", gui::install_foundation_value_classes},
+    {"install_coreservices_collation_and_types", gui::install_coreservices_collation_and_types},
     {"install_libsystem_services", libsystem::install_libsystem_services},
     {"install_dispatch_data", dispatch::install_dispatch_data},
     {"install_support_kit", gui::install_support_kit},     // its gap fillers never shadow another provider

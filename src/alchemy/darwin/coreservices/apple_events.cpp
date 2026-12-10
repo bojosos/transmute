@@ -1,4 +1,4 @@
-#include "alchemy/gui/value_provider.hpp"
+#include "alchemy/gui/value_kit_installers.hpp"
 
 #include "alchemy/engine_adapter.hpp"
 
@@ -262,7 +262,7 @@ std::optional<AeNode> coerce(const AeNode& node, std::uint32_t to) {
 
 } // namespace
 
-void Provider::install_apple_events() {
+void KitProvider::install_apple_events() {
     auto records = std::make_shared<std::map<Address, std::shared_ptr<AeRecord>>>();
     const auto make_handle = [this](std::span<const std::uint8_t> bytes) {
         const auto handle = malloc(8 + bytes.size());

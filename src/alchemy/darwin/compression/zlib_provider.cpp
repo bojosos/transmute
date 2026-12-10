@@ -1,5 +1,6 @@
 #include "alchemy/darwin/kit/export_fill/libraries.hpp"
 #include "alchemy/darwin/compression/zlib_codec.hpp"
+#include "alchemy/process_context.hpp"
 
 #include <stdexcept>
 #include <string>

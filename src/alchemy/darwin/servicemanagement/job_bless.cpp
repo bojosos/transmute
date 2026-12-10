@@ -1,4 +1,4 @@
-#include "alchemy/gui/value_provider.hpp"
+#include "alchemy/gui/value_kit_installers.hpp"
 
 // ServiceManagement: SMJobBless fails (no system launchd), in kSMErrorDomainLaunchd,
 // and login items cannot be enabled. The user-domain job calls are the session
@@ -8,7 +8,7 @@
 // Chrome's images first imported it.
 namespace alchemy::gui::values {
 
-void Provider::install_service_management() {
+void KitProvider::install_service_management() {
     raw(service_management, "_SMJobBless", [this](CpuState& s, GuestMemory&) {
         // Boolean SMJobBless(domain, label, auth, CFErrorRef *): no launchd.
         if (s.x[3]) memory().write64(s.x[3], bridge->error("CFErrorDomainLaunchd", 2, "No launchd exists under Alchemy"));   // kSMErrorInternalFailure

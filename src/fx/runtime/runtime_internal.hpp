@@ -480,18 +480,10 @@ struct ThreadState {
     // code. Its activation-context stack belongs to its owner: invoke() activates
     // the guest context only around each outermost entry and pops it on return.
     bool borrowed{};
-    // 1 while host code reached from translated code without a dispatcher exit
-    // runs between fp_state_to_context and fp_state_from_context (host
-    // callbacks, interrupt requests, bracketed host entries; fp_boundary.hpp):
-    // ctx.fpsr is authoritative and MXCSR's status flags are stale copies, so
-    // exit_to_dispatcher and invoke's unwinding path must not fold them in.
-    // invoke() saves it, clears it for the nested run and restores it.
-    std::uint32_t fp_host{};
     // Reclaim's handle for suspending and reading the thread (host::sample;
     // opened by the reclaimer, closed with the state).
     void* scan_handle{};
 };
-inline constexpr std::int32_t kThreadFpHostOffset = static_cast<std::int32_t>(offsetof(ThreadState, fp_host));
 
 ThreadState* current_thread_state() noexcept;
 // Classifies a fault (code, data address) against the calling thread's guest

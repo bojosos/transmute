@@ -1,3 +1,4 @@
+#include "alchemy/darwin/iokit/install.hpp"
 #include "alchemy/darwin/kit/export_fill/export_fill.hpp"
 
 #include "alchemy/darwin/metal/gpu_identity.hpp"
@@ -714,3 +715,12 @@ void install_iokit_registry(Provider& p, ObjcRuntime&, CoreFoundation& cf) {
 }
 
 } // namespace alchemy::export_fill
+
+namespace alchemy::iokit {
+
+void install_iokit_registry(gui::InstallContext& context) {
+    export_fill::Provider provider(context.process);
+    export_fill::install_iokit_registry(provider, context.objc, context.cf);
+}
+
+} // namespace alchemy::iokit

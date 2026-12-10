@@ -27,6 +27,7 @@ struct CliOptions {
     std::uint64_t stack_reserve = 0;       // --stack-size (0 = not given)
     std::vector<std::wstring> aot_images;
     bool aot_background = false;           // --aot-background: cold AOT files, idle priority
+    bool aot_main = false;                 // --aot-main: write the preloaded main .fxc instead of cold .fxa
     unsigned aot_threads = 0;              // --aot-threads (0 = one per hardware thread)
     std::wstring cache_directory;          // --cache-dir (empty = default)
     bool no_cache = false;

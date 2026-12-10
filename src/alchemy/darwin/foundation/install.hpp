@@ -23,13 +23,6 @@
 //                  install_foundation_scripting
 //   fwgaps:        install_foundation_property_list_serialization
 
-namespace alchemy {
-class CoreFoundation;
-class ObjcRuntime;
-} // namespace alchemy
-namespace alchemy::export_fill {
-class Provider;
-} // namespace alchemy::export_fill
 namespace alchemy::gui {
 struct InstallContext;
 } // namespace alchemy::gui
@@ -42,7 +35,7 @@ namespace alchemy::gui {
 void install_foundation_associated_objects(support_kit::Support& support);       // objc_assoc.cpp (libobjc's, here for now)
 void install_foundation_block_observers(support_kit::Support& support);          // notification_blocks.cpp
 void install_foundation_mutable_strings(support_kit::Support& support);          // mutable_string.cpp
-void install_foundation_value_classes(export_fill::Provider& provider, ObjcRuntime& objc, CoreFoundation& cf);   // value_classes.cpp
+void install_foundation_value_classes(InstallContext& context);   // value_classes.cpp
 // Its own installer-table row, in the former install_framework_gaps position:
 void install_foundation_file_attribute_keys(InstallContext& context);   // file_attribute_keys.cpp
 void install_foundation_distributed_notifications(support_kit::Support& support);  // distributed_notifications.cpp

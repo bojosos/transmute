@@ -1,4 +1,4 @@
-#include "alchemy/gui/value_provider.hpp"
+#include "alchemy/gui/value_kit_installers.hpp"
 
 #include <array>
 #include <bit>
@@ -110,7 +110,7 @@ constexpr std::array<std::pair<const char*, const char*>, 11> action_description
 
 } // namespace
 
-void Provider::install_appkit() {
+void KitProvider::install_appkit() {
     for (const auto* name : accessibility_constants) string(appkit, name, accessibility_value(name));
     for (const auto& [name, text] : search_constants) string(appkit, name, text);
     raw(appkit, "_NSAccessibilityActionDescription", [this](CpuState& s, GuestMemory&) {

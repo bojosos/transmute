@@ -9,8 +9,9 @@
 // (real behaviour, a documented failure value, or an explicit stop).
 //
 // The frameworks' entry points that share one instance are installed in order
-// by install_values_kit (value_provider.cpp; one installer-table row). They are
-// Provider members defined in each framework's directory:
+// by install_values_kit (value_provider.cpp; one installer-table row) through
+// values::KitProvider (value_kit_installers.hpp), defined in each framework's
+// directory:
 //   network           darwin/network/network_framework.cpp
 //   appkit            darwin/appkit/appkit_gaps.cpp
 //   services          darwin/coreservices/services.cpp (and the pieces it calls
@@ -96,26 +97,6 @@ public:
     std::mutex table_mutex;
     std::map<Address, std::shared_ptr<struct Properties>> table;
     std::set<Address> cleaned;
-
-    void install_network();
-    void install_appkit();
-    void install_services();
-    // install_services' pieces, each in its framework's directory (called in place).
-    void install_print_core();            // darwin/printing/print_core_gaps.cpp
-    void install_legacy_keychain();       // darwin/security/legacy_keychain.cpp
-    void install_sandbox();               // darwin/libsystem/misc/sandbox.cpp
-    void install_open_directory();        // darwin/opendirectory/constants.cpp
-    void install_iokit_gaps();            // darwin/iokit/iokit_gaps.cpp
-    void install_service_management();    // darwin/servicemanagement/job_bless.cpp
-    void install_disk_claims();           // darwin/diskarbitration/claims.cpp
-    void install_fsevents();              // darwin/coreservices/fsevents.cpp
-    void install_apple_events();          // darwin/coreservices/apple_events.cpp
-    void install_media();
-    void install_foundation();
-    void install_selectors();
-    void install_menus();
-    void install_windows();
-    void install_spelling();
 
     // Adds `selector` to the existing class `name` unless it (or a superclass)
     // implements it already.
