@@ -151,6 +151,7 @@ struct ModuleLoader::Implementation {
     std::vector<std::unique_ptr<Module>> modules;
     std::map<std::filesystem::path, Module*> by_source;
     std::map<std::uint64_t, Handle> handles;
+    std::vector<std::string> global_providers;
     std::map<std::string, std::uint64_t> guest_strings;
     std::vector<std::uint64_t> add_callbacks;
     std::vector<std::uint64_t> remove_callbacks;
@@ -330,6 +331,10 @@ struct ModuleLoader::Implementation {
         modules.push_back(std::move(selected));
         if (root) main = module;
         for (const auto& dependency : module->image.dependencies()) {
+            if (!ProcessContext::provider_override(dependency.install_name).empty()) {
+                module->dependencies.push_back(nullptr);
+                continue;
+            }
             const auto path = find_path(dependency.install_name, module);
             if (!path) {
                 if (dependency.install_name == "/usr/lib/libSystem.B.dylib") load_system_unwinder(module);
@@ -511,6 +516,10 @@ struct ModuleLoader::Implementation {
                 if (!searched.insert(library).second) continue;
                 if (auto value = provider_symbol(library, name)) return value;
             }
+        }
+        for (const auto& library : global_providers) {
+            if (!searched.insert(library).second) continue;
+            if (auto value = provider_symbol(library, name)) return value;
         }
         return std::nullopt;
     }
@@ -1017,7 +1026,9 @@ std::uint64_t ModuleLoader::open(std::string_view path, unsigned flags, std::uin
     {
         std::lock_guard lock(loader.mutex);
         if (path.empty()) selected = loader.main;
-        else {
+        else if (auto overridden = ProcessContext::provider_override(path); !overridden.empty()) {
+            provider = std::move(overridden);
+        } else {
             const auto source = loader.find_path(path, loader.containing(caller), true);
             if (!source) {
                 const auto identity = framework_provider_identity(path);
@@ -1046,6 +1057,10 @@ std::uint64_t ModuleLoader::open(std::string_view path, unsigned flags, std::uin
             }
         }
         if (!selected && provider.empty()) throw std::runtime_error("main module has not been loaded");
+        if (!provider.empty() && (flags & 4U) == 0 &&
+            std::find(loader.global_providers.begin(), loader.global_providers.end(), provider) == loader.global_providers.end()) {
+            loader.global_providers.push_back(provider);
+        }
     }
     loader.announce(added);
     if (selected) loader.initialize_module(*selected);

@@ -521,7 +521,9 @@ void ProcessContext::install_export(std::string library, std::string symbol, Run
 
 std::optional<RuntimeExport> ProcessContext::resolve(std::string_view library,
                                                    std::string_view symbol) const {
-    const auto selected = system_alias(library) ? libsystem : library;
+    const auto overridden = provider_override(library);
+    const std::string_view effective = overridden.empty() ? library : std::string_view(overridden);
+    const auto selected = system_alias(effective) ? libsystem : effective;
     const auto partner = reexport_partner(selected);
     {
         std::lock_guard lock(mutex_);
@@ -571,6 +573,11 @@ ProcessContext::ProbeMode ProcessContext::probe_mode() {
 namespace {
 std::mutex& added_provider_mutex() { static std::mutex value; return value; }
 std::set<std::string, std::less<>>& added_provider_libraries() { static std::set<std::string, std::less<>> value; return value; }
+struct ProviderOverrideRule {
+    ProcessContext::ProviderOverrideMatcher matcher;
+    std::string canonical;
+};
+std::vector<ProviderOverrideRule>& provider_override_rules() { static std::vector<ProviderOverrideRule> value; return value; }
 } // namespace
 
 void ProcessContext::add_provider_library(std::string library) {
@@ -578,19 +585,45 @@ void ProcessContext::add_provider_library(std::string library) {
     added_provider_libraries().insert(std::move(library));
 }
 
-bool ProcessContext::is_provider_library(std::string_view library) {
+void ProcessContext::add_provider_override(ProviderOverrideMatcher matcher, std::string canonical_library) {
+    std::lock_guard lock(added_provider_mutex());
+    auto& rules = provider_override_rules();
+    for (auto& rule : rules) {
+        if (rule.canonical == canonical_library) {
+            rule.matcher = std::move(matcher);
+            return;
+        }
+    }
+    rules.push_back(ProviderOverrideRule{std::move(matcher), std::move(canonical_library)});
+}
+
+std::string ProcessContext::provider_override(std::string_view library) {
+    std::vector<ProviderOverrideRule> rules;
     {
         std::lock_guard lock(added_provider_mutex());
-        if (added_provider_libraries().contains(library)) return true;
+        rules = provider_override_rules();
+    }
+    for (const auto& rule : rules) {
+        if (rule.matcher && rule.matcher(library)) return rule.canonical;
+    }
+    return {};
+}
+
+bool ProcessContext::is_provider_library(std::string_view library) {
+    const auto overridden = provider_override(library);
+    const std::string_view effective = overridden.empty() ? library : std::string_view(overridden);
+    {
+        std::lock_guard lock(added_provider_mutex());
+        if (added_provider_libraries().contains(effective)) return true;
     }
     if (probe_mode() != ProbeMode::off &&
-        (library.starts_with("/System/Library/Frameworks/") || library.starts_with("/usr/lib/")))
+        (effective.starts_with("/System/Library/Frameworks/") || effective.starts_with("/usr/lib/")))
         return true;
-    return library == libsystem || system_alias(library) || library == "/usr/lib/libc++.1.dylib" ||
-        library == "/usr/lib/libobjc.A.dylib" ||
-        library == "/System/Library/Frameworks/CoreFoundation.framework/Versions/A/CoreFoundation" ||
-        library == "/System/Library/Frameworks/Foundation.framework/Versions/C/Foundation" ||
-        library == "/System/Library/Frameworks/Accelerate.framework/Versions/A/Accelerate" || darwin_framework_library(library);
+    return effective == libsystem || system_alias(effective) || effective == "/usr/lib/libc++.1.dylib" ||
+        effective == "/usr/lib/libobjc.A.dylib" ||
+        effective == "/System/Library/Frameworks/CoreFoundation.framework/Versions/A/CoreFoundation" ||
+        effective == "/System/Library/Frameworks/Foundation.framework/Versions/C/Foundation" ||
+        effective == "/System/Library/Frameworks/Accelerate.framework/Versions/A/Accelerate" || darwin_framework_library(effective);
 }
 
 ObjectStore& ProcessContext::objects() noexcept { return *objects_; }

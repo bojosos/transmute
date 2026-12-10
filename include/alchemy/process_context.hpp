@@ -169,6 +169,12 @@ public:
     // (process-wide, additive; never removed). Installers call it before the
     // loader runs so the identity loads instead of being reported missing.
     static void add_provider_library(std::string library);
+    // Registers a process-wide override rule that redirects matching bundled or
+    // rpath dylibs (such as @rpath/libMoltenVK.dylib) to a host provider
+    // library before disk resolution. Deduplicated by canonical_library.
+    using ProviderOverrideMatcher = std::function<bool(std::string_view)>;
+    static void add_provider_override(ProviderOverrideMatcher matcher, std::string canonical_library);
+    [[nodiscard]] static std::string provider_override(std::string_view library);
     // Diagnostic probe (ALCHEMY_PROBE_MISSING=trap|zero, default off): Apple
     // system libraries without a provider load as empty providers and their
     // unresolved symbols bind to named stubs, so a trace shows which missing

@@ -301,6 +301,7 @@ private:
     }
     std::optional<std::filesystem::path> locate(std::string_view name, const std::filesystem::path& loader,
         const std::vector<std::filesystem::path>& runpaths) const {
+        if (!ProcessContext::provider_override(name).empty()) return {};
         std::vector<std::filesystem::path> candidates;
         if (name.starts_with("@rpath/")) {
             for (const auto& directory : runpaths) candidates.push_back(directory / utf8_path(name.substr(7)));

@@ -21,6 +21,7 @@
 #include "alchemy/darwin/addressbook/install.hpp"
 #include "alchemy/darwin/usernotifications/install.hpp"
 #include "alchemy/darwin/vision/install.hpp"
+#include "alchemy/darwin/vulkan/install.hpp"
 #include "alchemy/darwin/screencapturekit/install.hpp"
 #include "alchemy/darwin/skylight/install.hpp"
 #include "alchemy/darwin/quicklookui/install.hpp"
@@ -116,6 +117,7 @@ constexpr Installer installers[] = {
     {"install_addressbook", addressbook::install_addressbook},
     {"install_usernotifications", usernotifications::install_usernotifications},
     {"install_vision", vision::install_vision},
+    {"install_vulkan", vulkan::install_vulkan},
     {"install_screencapturekit", screencapturekit::install_screencapturekit},
     {"install_skylight", skylight::install_skylight},
     {"install_quicklookui", quicklookui::install_quicklookui},
