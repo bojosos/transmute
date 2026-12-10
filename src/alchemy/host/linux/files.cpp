@@ -550,10 +550,14 @@ Result<std::string> path_of(std::uint64_t device, std::uint64_t inode) {
         return lstat(path.c_str(), &info) == 0 && static_cast<std::uint64_t>(info.st_dev) == device &&
                static_cast<std::uint64_t>(info.st_ino) == inode;
     };
+    std::string previous;
     {
         std::lock_guard guard(g_paths_lock);
         const auto it = known_paths().find({device, inode});
-        if (it != known_paths().end() && matches(it->second)) return it->second;
+        if (it != known_paths().end()) {
+            if (matches(it->second)) return it->second;
+            previous = it->second;
+        }
     }
     // The volume: the mount whose device is `device`.
     std::string root;
@@ -565,14 +569,24 @@ Result<std::string> path_of(std::uint64_t device, std::uint64_t inode) {
         }
     }
     if (root.empty()) return Error::not_found;
-    // Breadth-first, on this volume only, up to a budget of entries.
-    std::vector<std::string> queue{root};
+    // Breadth-first, on this volume only, up to a budget of entries. If we saw
+    // this inode before (e.g. a rename in the same directory), check its old
+    // parent directory first so we do not exhaust the budget scanning `/`.
+    std::vector<std::string> queue;
+    if (!previous.empty()) {
+        if (const auto slash = previous.rfind('/'); slash != std::string::npos) {
+            const auto parent = slash == 0 ? std::string("/") : previous.substr(0, slash);
+            if (parent != root) queue.push_back(parent);
+        }
+    }
+    queue.push_back(root);
     std::size_t budget = 200000;
-    for (std::size_t next = 0; next < queue.size() && budget; ++next) {
+    for (std::size_t next = 0; next < queue.size() && budget > 0; ++next) {
         DIR* dir = opendir(queue[next].c_str());
         if (!dir) continue;
         while (const dirent* entry = readdir(dir)) {
-            if (!budget--) break;
+            if (budget == 0) break;
+            --budget;
             if (!std::strcmp(entry->d_name, ".") || !std::strcmp(entry->d_name, "..")) continue;
             const auto path = (queue[next] == "/" ? "" : queue[next]) + "/" + entry->d_name;
             if (entry->d_ino == inode && matches(path)) {

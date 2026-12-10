@@ -8,8 +8,10 @@
 #include "alchemy/darwin/quartzcore/quartzcore.hpp"
 #include "alchemy/darwin/windowserver/presented_pixels.hpp"
 
+#include "alchemy/fx_profile_window.hpp"
 #include "alchemy/gui/layer_contents.hpp"
 #include "alchemy/gui/runloop.hpp"
+#include "alchemy/perf.hpp"
 
 #include <algorithm>
 #include <atomic>
@@ -83,6 +85,7 @@ struct State {
     std::uint64_t next_order{};
     std::uint64_t compositions{};
     bool format_reported{}, transform_reported{};
+    std::vector<std::vector<std::uint8_t>> read_pool;   // reused host buffers for read_surface (avoids per-frame VirtualAlloc/Free)
 };
 State& state() { static State value; return value; }
 
@@ -178,12 +181,25 @@ struct Pixels {
 };
 
 bool all_opaque(const std::vector<std::uint8_t>& bgra) {
-    for (std::size_t i = 3; i < bgra.size(); i += 4)
-        if (bgra[i] != 255) return false;
+    const std::size_t pixels = bgra.size() / 4;
+    const auto* ptr = bgra.data();
+    std::uint32_t acc = 0xFF000000u;
+    std::size_t i = 0;
+    for (; i + 4 <= pixels; i += 4) {
+        std::uint32_t p0, p1, p2, p3;
+        std::memcpy(&p0, ptr + (i + 0) * 4, 4);
+        std::memcpy(&p1, ptr + (i + 1) * 4, 4);
+        std::memcpy(&p2, ptr + (i + 2) * 4, 4);
+        std::memcpy(&p3, ptr + (i + 3) * 4, 4);
+        acc &= p0 & p1 & p2 & p3;
+        if ((acc & 0xFF000000u) != 0xFF000000u) return false;
+    }
+    for (; i < pixels; ++i)
+        if (ptr[i * 4 + 3] != 255) return false;
     return true;
 }
 
-std::optional<Pixels> read_surface(Support& support, const SurfaceView& surface) {
+std::optional<Pixels> read_surface(Support& support, const SurfaceView& surface, std::vector<std::uint8_t>&& recycle = {}) {
     if (surface.pixel_format != format_bgra && !(surface.pixel_format == 0 && surface.bytes_per_element == 4)) {
         auto& s = state();
         if (!s.format_reported) {
@@ -195,7 +211,7 @@ std::optional<Pixels> read_surface(Support& support, const SurfaceView& surface)
         }
         return std::nullopt;
     }
-    Pixels pixels{surface.width, surface.height, {}, false};
+    Pixels pixels{surface.width, surface.height, std::move(recycle), false};
     pixels.bgra.resize(static_cast<std::size_t>(surface.width) * surface.height * 4);
     auto& memory = support.memory();
     const auto row_bytes = static_cast<std::size_t>(surface.width) * 4;
@@ -238,14 +254,14 @@ std::optional<Pixels> read_image(Support& support, Address image) {
     return pixels;
 }
 
-std::optional<Pixels> read_contents(Support& support, Address contents) {
+std::optional<Pixels> read_contents(Support& support, Address contents, std::vector<std::uint8_t>&& recycle = {}) {
     if (auto surface = surface_view(support, contents)) {
         // The window server's implicit synchronization: GPU writes to the
         // surface (IOSurface-backed MTLTextures, in this or the GPU process)
         // finish before the composition reads its pages.
         wait_for_surface_gpu_writes(support, contents);
         surface = surface_view(support, contents);
-        if (surface) return read_surface(support, *surface);
+        if (surface) return read_surface(support, *surface, std::move(recycle));
     }
     const auto image_class = support.objc.find_class("_AlchemyCGImage");
     if (image_class && support.objc.object_class(contents) == image_class) return read_image(support, contents);
@@ -303,18 +319,26 @@ bool shows_contents(const quartzcore::tree::Layer& layer) {
 }
 
 // Resolves every contents object of the tree into host pixels (`keep` owns them).
-void resolve(Support& support, quartzcore::tree::Layer& layer, std::vector<std::unique_ptr<Pixels>>& keep) {
+void resolve(Support& support, quartzcore::tree::Layer& layer, std::vector<std::unique_ptr<Pixels>>& keep,
+             std::vector<std::vector<std::uint8_t>>* pool = nullptr) {
     if (layer.contents_object && !layer.hidden && support.process.objects().try_retain(layer.contents_object)) {
         struct Release { Support& support; Address object; ~Release() { support.release(object); } } held{support, layer.contents_object};
-        if (auto pixels = read_contents(support, layer.contents_object)) {
+        std::vector<std::uint8_t> recycled;
+        if (pool && !pool->empty()) {
+            recycled = std::move(pool->back());
+            pool->pop_back();
+        }
+        if (auto pixels = read_contents(support, layer.contents_object, std::move(recycled))) {
             keep.push_back(std::make_unique<Pixels>(std::move(*pixels)));
             const auto& value = *keep.back();
             layer.contents = quartzcore::tree::Image{value.width, value.height, static_cast<std::size_t>(value.width) * 4,
                                                      value.bgra.data(), value.opaque};
+        } else if (pool && !recycled.empty()) {
+            pool->push_back(std::move(recycled));
         }
     }
     if (layer.hidden) return;
-    for (auto& child : layer.sublayers) resolve(support, child, keep);
+    for (auto& child : layer.sublayers) resolve(support, child, keep, pool);
 }
 
 // ALCHEMY_TRACE_LAYERS=1: the first composites of each window, and every
@@ -408,9 +432,12 @@ void composite_window(Support& support, WindowServer& server, WindowId window, R
         struct Release { Support& support; Address object; ~Release() { support.release(object); } } held{support, root};
         auto snapshot = quartzcore::snapshot_tree(support.objc, root);
         std::vector<std::unique_ptr<Pixels>> keep;
-        resolve(support, snapshot, keep);
+        resolve(support, snapshot, keep, &s.read_pool);
         if (layer_trace_enabled() && (composite.frames < 3 || composite.frames % 50 == 0)) dump_layer(snapshot, 0);
         const auto stats = tree::compose(snapshot, {s.roots[root].frame, content.height, scale}, target, clip);
+        for (auto& item : keep) {
+            if (s.read_pool.size() < 4 && !item->bgra.empty()) s.read_pool.push_back(std::move(item->bgra));
+        }
         if (stats.unsupported_transforms && !s.transform_reported) {
             s.transform_reported = true;
             diagnostic("unsupported: a CALayer whose transform maps it to nothing or reaches behind the viewer, or a transformed or masked layer larger than 8192 pixels, is not composited");
@@ -420,6 +447,8 @@ void composite_window(Support& support, WindowServer& server, WindowId window, R
     const Rect presented{{clip.x0 / scale, content.height - clip.y1 / scale}, {(clip.x1 - clip.x0) / scale, (clip.y1 - clip.y0) / scale}};
     server.present_bitmap(window, view, presented);
     gui::presented::record(server, window, view, presented);   // own-content capture (screencapturekit/)
+    perf::frame_presented();
+    fx_profile_window::frame_presented();
     ++composite.frames;
     ++s.compositions;
     if (quartzcore::present_trace_enabled() && (composite.frames <= 3 || composite.frames % 300 == 0)) {

@@ -2,15 +2,23 @@
 
 #include "alchemy/call_regs.hpp"
 #include "alchemy/core_foundation.hpp"
+#include "alchemy/darwin/quartzcore/presenter.hpp"
 #include "alchemy/engine_adapter.hpp"
+#include "alchemy/fx_profile_window.hpp"
 #include "alchemy/gui/fill_provider.hpp"
+#include "alchemy/gui/layer_contents.hpp"
 #include "alchemy/gui/runloop.hpp"
+#include "alchemy/gui/window_server.hpp"
+#include "alchemy/host/process.hpp"
 #include "alchemy/objc_runtime.hpp"
+#include "alchemy/perf.hpp"
 #include "alchemy/registration_audit.hpp"
 
 #include <array>
 #include <bit>
 #include <cmath>
+#include <cstdio>
+#include <cstring>
 #include <functional>
 #include <initializer_list>
 #include <map>
@@ -70,13 +78,32 @@ struct Drawable {
     Address sublayer{};                // the layer showing the drawable (retained when owns_layer)
     bool owns_layer{true};             // a sublayer made for a view; a CAOpenGLLayer presents itself
     Address surface{};                 // retained IOSurface the sublayer shows
+    std::int32_t surface_width{}, surface_height{};
+    Address surface_base{};
+    std::uint64_t surface_row{};
     bool shown{};                      // the sublayer has the surface as contents
+    host::gl::Surface* native_surface{};
+    gui::WindowId native_window{};
+    bool native_surface_failed{};
+    std::uint64_t direct_frames{};
+    std::vector<std::uint8_t> readback_pixels;
+    std::vector<std::uint8_t> flipped_pixels;
     std::uint32_t framebuffer{}, color{}, depth{};
     std::uint32_t resolve_framebuffer{}, resolve_color{};   // multisampled drawables
     std::int32_t width{}, height{};
     std::uint32_t samples{};
     bool depth_stencil{}, depth_only{};
 };
+
+bool direct_present_allowed() {
+    static const bool allowed = [] {
+        if (const auto toggle = host::process::environment("ALCHEMY_OPENGL_DIRECT_PRESENT"); toggle && *toggle == "0") return false;
+        if (!gui::quartzcore::present_capture_directory().empty()) return false;
+        if (const auto contents = host::process::environment("ALCHEMY_CONTENTS_CAPTURE"); contents && !contents->empty()) return false;
+        return true;
+    }();
+    return allowed;
+}
 
 struct PixelFormatState final : ObjectPayload { Address cgl{}; };
 struct ContextState final : ObjectPayload {
@@ -386,6 +413,10 @@ void NsOpenGl::detach(ContextState& state) {
     if (!state.drawable) return;
     auto d = std::move(state.drawable);
     auto* host_context = cgl_host_context(state.cgl);
+    if (d->native_surface) {
+        host::gl::destroy_surface(d->native_surface);
+        d->native_surface = nullptr;
+    }
     with_current(state.cgl, [&] {
         using Delete = void (*)(std::int32_t, const std::uint32_t*);
         const auto delete_framebuffers = gl_function<Delete>("glDeleteFramebuffers");
@@ -420,7 +451,106 @@ void NsOpenGl::flush(ContextState& state_ref) {
         return;
     }
     auto& d = *state->drawable;
-    std::vector<std::uint8_t> pixels;
+    // Fast path: blit the FBO directly into a child native surface of the host window (zero
+    // glReadPixels, zero IOSurface/CPU copy, zero GDI StretchDIBits). Falls back automatically
+    // when headless/FakeWindowServer, capture mode is active, CAOpenGLLayer, or unsupported.
+    if (d.owns_layer && d.view && !d.native_surface_failed && direct_present_allowed()) {
+        if (auto* const server = gui::layer_contents::presentation_server(); server) {
+            if (auto* const host_context = cgl_host_context(state->cgl); host_context) {
+                const auto window = send(d.view, "window");
+                const auto window_id = window ? static_cast<gui::WindowId>(send(window, "windowNumber")) : gui::WindowId{};
+                bool hidden = false;
+                if (objc_.responds(d.view, objc_.selector("isHiddenOrHasHiddenAncestor"))) {
+                    hidden = (send(d.view, "isHiddenOrHasHiddenAncestor") & 0xFF) != 0;
+                } else if (objc_.responds(d.view, objc_.selector("isHidden"))) {
+                    hidden = (send(d.view, "isHidden") & 0xFF) != 0;
+                }
+                bool simple_layer = true;
+                if (const auto view_layer = send(d.view, "layer"); view_layer) {
+                    if (const auto sublayers = send(view_layer, "sublayers"); sublayers && send(sublayers, "count") > 1)
+                        simple_layer = false;
+                }
+                if (window_id && !hidden && simple_layer && server->window_exists(window_id) && server->is_visible(window_id)) {
+                    if (void* const native_window = server->native_handle(window_id); native_window) {
+                        const auto bounds = objc_.send(d.view, "bounds");
+                        CallRegs convert{};
+                        for (unsigned i = 0; i < 4; ++i) convert.v[i] = bounds.v[i];
+                        convert.x[2] = 0;
+                        const auto rect = objc_.send(d.view, "convertRect:toView:", convert);
+                        if (rect.d(2) > 0 && rect.d(3) > 0) {
+                            const auto content = server->content_rect(window_id).size;
+                            const auto scale = server->backing_scale(window_id);
+                            const auto px_x = static_cast<std::int32_t>(std::lround(rect.d(0) * scale));
+                            const auto px_y = static_cast<std::int32_t>(std::lround((content.height - rect.d(1) - rect.d(3)) * scale));
+                            const auto px_w = std::max<std::int32_t>(1, static_cast<std::int32_t>(std::lround(rect.d(2) * scale)));
+                            const auto px_h = std::max<std::int32_t>(1, static_cast<std::int32_t>(std::lround(rect.d(3) * scale)));
+                            if (d.native_surface && d.native_window != window_id) {
+                                host::gl::destroy_surface(d.native_surface);
+                                d.native_surface = nullptr;
+                                d.native_window = 0;
+                            }
+                            if (!d.native_surface) {
+                                if (auto created = host::gl::create_surface(host_context, native_window, px_x, px_y, px_w, px_h)) {
+                                    d.native_surface = *created;
+                                    d.native_window = window_id;
+                                    if (d.shown && d.sublayer) {
+                                        static_cast<void>(send1(d.sublayer, "setContents:", 0));
+                                        d.shown = false;
+                                    }
+                                } else {
+                                    d.native_surface_failed = true;
+                                }
+                            }
+                            if (d.native_surface) {
+                                host::gl::resize_surface(d.native_surface, px_x, px_y, px_w, px_h);
+                                auto source = d.framebuffer;
+                                if (d.resolve_framebuffer) {
+                                    with_current(state->cgl, [&] {
+                                        using GetInteger = void (*)(std::uint32_t, std::int32_t*);
+                                        using BindFramebuffer = void (*)(std::uint32_t, std::uint32_t);
+                                        using Blit = void (*)(std::int32_t, std::int32_t, std::int32_t, std::int32_t, std::int32_t,
+                                                              std::int32_t, std::int32_t, std::int32_t, std::uint32_t, std::uint32_t);
+                                        const auto get_integer = gl_function<GetInteger>("glGetIntegerv");
+                                        const auto bind_framebuffer = gl_function<BindFramebuffer>("glBindFramebuffer");
+                                        const auto blit = gl_function<Blit>("glBlitFramebuffer");
+                                        if (!get_integer || !bind_framebuffer || !blit) return;
+                                        std::int32_t read_binding{}, draw_binding{};
+                                        get_integer(gl_read_framebuffer_binding, &read_binding);
+                                        get_integer(gl_framebuffer_binding, &draw_binding);
+                                        bind_framebuffer(gl_read_framebuffer, d.framebuffer);
+                                        bind_framebuffer(gl_draw_framebuffer, d.resolve_framebuffer);
+                                        blit(0, 0, d.width, d.height, 0, 0, d.width, d.height, gl_color_buffer_bit, gl_nearest);
+                                        bind_framebuffer(gl_draw_framebuffer, static_cast<std::uint32_t>(draw_binding));
+                                        bind_framebuffer(gl_read_framebuffer, static_cast<std::uint32_t>(read_binding));
+                                        source = d.resolve_framebuffer;
+                                    });
+                                }
+                                const auto swap_interval = cgl_swap_interval(state->cgl);
+                                if (host::gl::present_surface(host_context, d.native_surface, source, d.width, d.height, swap_interval)) {
+                                    ++d.direct_frames;
+                                    perf::frame_presented();
+                                    fx_profile_window::frame_presented();
+                                    if (gui::quartzcore::present_trace_enabled() && (d.direct_frames <= 3 || d.direct_frames % 300 == 0)) {
+                                        std::fprintf(stderr, "[alchemy opengl-direct] window %llu frame %llu: %dx%d -> %dx%d (vsync %d)\n",
+                                                     static_cast<unsigned long long>(window_id),
+                                                     static_cast<unsigned long long>(d.direct_frames), d.width, d.height, px_w, px_h,
+                                                     swap_interval);
+                                        std::fflush(stderr);
+                                    }
+                                    return;
+                                }
+                                host::gl::destroy_surface(d.native_surface);
+                                d.native_surface = nullptr;
+                                d.native_window = 0;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    const auto required_bytes = static_cast<std::size_t>(d.width) * static_cast<std::size_t>(d.height) * 4;
+    bool read_ok = false;
     with_current(state->cgl, [&] {
         using GetInteger = void (*)(std::uint32_t, std::int32_t*);
         using PixelStore = void (*)(std::uint32_t, std::int32_t);
@@ -464,20 +594,19 @@ void NsOpenGl::flush(ContextState& state_ref) {
         pixel_store(gl_pack_skip_rows, 0);
         pixel_store(gl_pack_skip_pixels, 0);
         pixel_store(gl_pack_alignment, 4);
-        pixels.resize(static_cast<std::size_t>(d.width) * static_cast<std::size_t>(d.height) * 4);
-        read_pixels(0, 0, d.width, d.height, gl_bgra, gl_unsigned_int_8_8_8_8_rev, pixels.data());
+        if (d.readback_pixels.size() < required_bytes) d.readback_pixels.resize(required_bytes);
+        read_pixels(0, 0, d.width, d.height, gl_bgra, gl_unsigned_int_8_8_8_8_rev, d.readback_pixels.data());
+        read_ok = true;
         for (std::size_t i = 0; i < pack.size(); ++i) pixel_store(pack[i], saved[i]);
         if (pack_buffer && bind_buffer) bind_buffer(gl_pixel_pack_buffer, static_cast<std::uint32_t>(pack_buffer));
         bind_framebuffer(gl_draw_framebuffer, static_cast<std::uint32_t>(draw_binding));
         bind_framebuffer(gl_read_framebuffer, static_cast<std::uint32_t>(read_binding));
         if (read_buffer && read_mode) read_buffer(static_cast<std::uint32_t>(read_mode));
     });
-    if (pixels.empty()) return;
+    if (!read_ok) return;
     // The surface the sublayer shows (rows top first, as GL's are bottom first).
     auto& memory = process_.calling_engine();
-    const auto surface_width = d.surface ? call(iosurface_library, "_IOSurfaceGetWidth", {d.surface}) : 0;
-    const auto surface_height = d.surface ? call(iosurface_library, "_IOSurfaceGetHeight", {d.surface}) : 0;
-    if (!d.surface || surface_width != static_cast<std::uint64_t>(d.width) || surface_height != static_cast<std::uint64_t>(d.height)) {
+    if (!d.surface || d.surface_width != d.width || d.surface_height != d.height) {
         const auto number = [&](std::int64_t value) { return cf_.integer(value, 9 /* kCFNumberSInt64Type */); };
         const std::array<std::pair<std::uint64_t, std::uint64_t>, 4> entries{{
             {cf_.string("IOSurfaceWidth"), number(d.width)}, {cf_.string("IOSurfaceHeight"), number(d.height)},
@@ -486,15 +615,21 @@ void NsOpenGl::flush(ContextState& state_ref) {
         if (!made) return;
         if (d.surface) call("/System/Library/Frameworks/CoreFoundation.framework/Versions/A/CoreFoundation", "_CFRelease", {d.surface});
         d.surface = made;
+        d.surface_width = d.width;
+        d.surface_height = d.height;
+        d.surface_base = call(iosurface_library, "_IOSurfaceGetBaseAddress", {d.surface});
+        d.surface_row = call(iosurface_library, "_IOSurfaceGetBytesPerRow", {d.surface});
         d.shown = false;
     }
-    const auto base = call(iosurface_library, "_IOSurfaceGetBaseAddress", {d.surface});
-    const auto row = call(iosurface_library, "_IOSurfaceGetBytesPerRow", {d.surface});
     static_cast<void>(call(iosurface_library, "_IOSurfaceLock", {d.surface, 0, 0}));
     const auto line = static_cast<std::size_t>(d.width) * 4;
-    for (std::int32_t y = 0; y < d.height; ++y)
-        memory.write_bytes(base + static_cast<std::uint64_t>(y) * row,
-                           std::span<const std::uint8_t>(pixels.data() + static_cast<std::size_t>(d.height - 1 - y) * line, line));
+    const auto surface_bytes = static_cast<std::size_t>(d.surface_row) * static_cast<std::size_t>(d.height);
+    if (d.flipped_pixels.size() < surface_bytes) d.flipped_pixels.resize(surface_bytes);
+    for (std::int32_t y = 0; y < d.height; ++y) {
+        std::memcpy(d.flipped_pixels.data() + static_cast<std::size_t>(y) * static_cast<std::size_t>(d.surface_row),
+                    d.readback_pixels.data() + static_cast<std::size_t>(d.height - 1 - y) * line, line);
+    }
+    memory.write_bytes(d.surface_base, std::span<const std::uint8_t>(d.flipped_pixels.data(), surface_bytes));
     static_cast<void>(call(iosurface_library, "_IOSurfaceUnlock", {d.surface, 0, 0}));
     if (!d.sublayer) return;
     if (!d.shown) {

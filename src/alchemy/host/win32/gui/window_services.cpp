@@ -129,19 +129,35 @@ HCURSOR make_cursor(const Image& image, Point hot_spot, double scale) {
     ReleaseDC(nullptr, screen);
     if (color == nullptr || bits == nullptr) fail_win32("CreateDIBSection (cursor)");
     auto* pixels = static_cast<std::uint8_t*>(bits);
+    // Win32 CreateIconIndirect requires a 1-bpp WORD-aligned AND mask (1 = transparent, 0 = opaque).
+    // When every pixel in hbmColor has alpha == 0 (e.g. an invisible cursor created by SDL2/games),
+    // Windows treats hbmColor as a legacy non-alpha bitmap and falls back to hbmMask; an all-zero
+    // mask would draw a solid black square instead of transparency.
+    const std::size_t mask_stride = ((static_cast<std::size_t>(width) + 15U) / 16U) * 2U;
+    std::vector<std::uint8_t> mask_bits(mask_stride * static_cast<std::size_t>(height), 0);
     for (LONG y = 0; y < height; ++y) {
         const auto source_y = std::min<std::uint32_t>(image.height - 1, static_cast<std::uint32_t>(y / scale));
         for (LONG x = 0; x < width; ++x) {
             const auto source_x = std::min<std::uint32_t>(image.width - 1, static_cast<std::uint32_t>(x / scale));
             const auto* source = image.rgba.data() + (static_cast<std::size_t>(source_y) * image.width + source_x) * 4;
             auto* target = pixels + (static_cast<std::size_t>(y) * width + x) * 4;
-            target[0] = source[2];
-            target[1] = source[1];
-            target[2] = source[0];
-            target[3] = source[3];
+            const std::uint8_t alpha = source[3];
+            if (alpha == 0) {
+                target[0] = 0;
+                target[1] = 0;
+                target[2] = 0;
+                target[3] = 0;
+                mask_bits[static_cast<std::size_t>(y) * mask_stride + (static_cast<std::size_t>(x) >> 3U)] |=
+                    static_cast<std::uint8_t>(0x80U >> (x & 7));
+            } else {
+                target[0] = static_cast<std::uint8_t>((static_cast<unsigned>(source[2]) * alpha + 127U) / 255U);
+                target[1] = static_cast<std::uint8_t>((static_cast<unsigned>(source[1]) * alpha + 127U) / 255U);
+                target[2] = static_cast<std::uint8_t>((static_cast<unsigned>(source[0]) * alpha + 127U) / 255U);
+                target[3] = alpha;
+            }
         }
     }
-    const auto mask = CreateBitmap(width, height, 1, 1, nullptr);
+    const auto mask = CreateBitmap(width, height, 1, 1, mask_bits.data());
     ICONINFO info{};
     info.fIcon = FALSE;
     info.xHotspot = static_cast<DWORD>(std::clamp<LONG>(std::lround(hot_spot.x * scale), 0, width - 1));

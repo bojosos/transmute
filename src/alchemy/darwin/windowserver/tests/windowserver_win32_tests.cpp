@@ -2,6 +2,7 @@
 // messages, the WndProc exception fence, geometry round trips, clipboard,
 // cursors, screens and keyboard translation. Windows stay hidden (nothing
 // appears on the desktop); the clipboard's previous text is restored.
+#include "alchemy/host/gl.hpp"
 #include "alchemy/host/win32/gui/keymap.hpp"
 #include "alchemy/host/win32/gui/window_server.hpp"
 
@@ -490,6 +491,15 @@ void test_cursors_and_keyboard(win32::Win32WindowServer& server) {
     }
     const auto custom = server.create_cursor(image, {8, 8});
     server.set_cursor(custom);
+    // An all-transparent cursor (e.g. SDL2 hiding the OS cursor while a game draws its own)
+    // must produce a valid transparent cursor (AND mask all 1s, not an opaque black square).
+    gui::Image invisible;
+    invisible.width = 16;
+    invisible.height = 16;
+    invisible.rgba.assign(16 * 16 * 4, 0);
+    const auto blank_cursor = server.create_cursor(invisible, {0, 0});
+    server.set_cursor(blank_cursor);
+    server.destroy_cursor(blank_cursor);
     server.set_cursor_visible(false);
     server.set_cursor_visible(true);
     server.set_cursor(arrow);
@@ -1112,6 +1122,89 @@ void test_initial_placement() {
     server.destroy_window(popup);
 }
 
+void test_opengl_direct_surface(win32::Win32WindowServer& server) {
+    if (!alchemy::host::gl::renderer()) return;
+    alchemy::host::gl::Format fmt;
+    fmt.double_buffer = true;
+    auto created_ctx = alchemy::host::gl::create_context(fmt, nullptr);
+    if (!created_ctx) return;
+    auto* ctx = *created_ctx;
+    if (!alchemy::host::gl::make_current(ctx)) {
+        alchemy::host::gl::destroy_context(ctx);
+        return;
+    }
+    using GenFn = void (*)(int, unsigned*);
+    using BindFn = void (*)(unsigned, unsigned);
+    using StorageFn = void (*)(unsigned, unsigned, int, int);
+    using AttachFn = void (*)(unsigned, unsigned, unsigned, unsigned);
+    using DeleteFn = void (*)(int, const unsigned*);
+    const auto gen_fb = reinterpret_cast<GenFn>(alchemy::host::gl::proc("glGenFramebuffers"));
+    const auto gen_rb = reinterpret_cast<GenFn>(alchemy::host::gl::proc("glGenRenderbuffers"));
+    const auto bind_fb = reinterpret_cast<BindFn>(alchemy::host::gl::proc("glBindFramebuffer"));
+    const auto bind_rb = reinterpret_cast<BindFn>(alchemy::host::gl::proc("glBindRenderbuffer"));
+    const auto rb_storage = reinterpret_cast<StorageFn>(alchemy::host::gl::proc("glRenderbufferStorage"));
+    const auto fb_attach = reinterpret_cast<AttachFn>(alchemy::host::gl::proc("glFramebufferRenderbuffer"));
+    const auto del_fb = reinterpret_cast<DeleteFn>(alchemy::host::gl::proc("glDeleteFramebuffers"));
+    const auto del_rb = reinterpret_cast<DeleteFn>(alchemy::host::gl::proc("glDeleteRenderbuffers"));
+    const auto blit_fb = alchemy::host::gl::proc("glBlitFramebuffer");
+    if (!gen_fb || !gen_rb || !bind_fb || !bind_rb || !rb_storage || !fb_attach || !blit_fb) {
+        alchemy::host::gl::destroy_context(ctx);
+        return;
+    }
+    unsigned fbo = 0, rbo = 0;
+    gen_fb(1, &fbo);
+    gen_rb(1, &rbo);
+    bind_rb(0x8D41, rbo);
+    rb_storage(0x8D41, 0x8058, 160, 120);
+    bind_fb(0x8D40, fbo);
+    fb_attach(0x8D40, 0x8CE0, 0x8D41, rbo);
+
+    // Order 1: normal destroy_surface before destroy_window.
+    auto sink = std::make_shared<RecordingSink>();
+    gui::WindowDesc desc;
+    desc.title = "GL Direct Surface";
+    desc.content_rect = {{40, 40}, {160, 120}};
+    const auto win = server.create_window(desc, sink);
+    server.show(win, gui::ShowCommand::order_front);
+    auto* parent_hwnd = static_cast<HWND>(server.native_handle(win));
+    auto surf = alchemy::host::gl::create_surface(ctx, parent_hwnd, 0, 0, 160, 120);
+    check(static_cast<bool>(surf), "create_surface succeeds on Win32 HWND");
+    if (surf) {
+        HWND child_hwnd = GetWindow(parent_hwnd, GW_CHILD);
+        check(child_hwnd != nullptr, "child GL surface HWND created");
+        if (child_hwnd) {
+            check(SendMessageW(child_hwnd, WM_NCHITTEST, 0, 0) == HTTRANSPARENT,
+                  "child GL surface passes pointer/cursor hit-testing through to parent");
+        }
+        alchemy::host::gl::resize_surface(*surf, 0, 0, 200, 150);
+        check(static_cast<bool>(alchemy::host::gl::present_surface(ctx, *surf, fbo, 160, 120, 0)),
+              "present_surface blits and swaps cleanly");
+        alchemy::host::gl::destroy_surface(*surf);
+    }
+    server.destroy_window(win);
+
+    // Order 2: parent window destroyed while child surface is still attached.
+    const auto win2 = server.create_window(desc, sink);
+    server.show(win2, gui::ShowCommand::order_front);
+    auto surf2 = alchemy::host::gl::create_surface(ctx, server.native_handle(win2), 0, 0, 160, 120);
+    check(static_cast<bool>(surf2), "create_surface #2 succeeds");
+    if (surf2) {
+        check(static_cast<bool>(alchemy::host::gl::present_surface(ctx, *surf2, fbo, 160, 120, 0)),
+              "present_surface #2 succeeds");
+        server.destroy_window(win2);
+        check(!alchemy::host::gl::present_surface(ctx, *surf2, fbo, 160, 120, 0),
+              "present_surface after parent destroy returns error cleanly");
+        alchemy::host::gl::destroy_surface(*surf2);
+    } else {
+        server.destroy_window(win2);
+    }
+
+    check(static_cast<bool>(alchemy::host::gl::make_current(ctx)), "context remains usable after surface teardown");
+    if (del_fb) del_fb(1, &fbo);
+    if (del_rb) del_rb(1, &rbo);
+    alchemy::host::gl::destroy_context(ctx);
+}
+
 } // namespace
 
 int main() {
@@ -1127,6 +1220,7 @@ int main() {
         test_exception_fence(server);
         test_clipboard(server);
         test_cursors_and_keyboard(server);
+        test_opengl_direct_surface(server);
         test_drag_operation_tables();
         test_drag_and_drop(server);
         test_child_windows_follow_parent(server);

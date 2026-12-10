@@ -660,6 +660,18 @@ void swap_buffers(Context* context) noexcept {
     if (lib.ok() && drv.display != egl_no_display) lib.swap_buffers(drv.display, context->surface);
 }
 
+Result<Surface*> create_surface(Context*, void*, std::int32_t, std::int32_t, std::int32_t, std::int32_t) {
+    return Error::unsupported;
+}
+
+void resize_surface(Surface*, std::int32_t, std::int32_t, std::int32_t, std::int32_t) noexcept {}
+
+Status present_surface(Context*, Surface*, std::uint32_t, std::int32_t, std::int32_t, std::int32_t) noexcept {
+    return Error::unsupported;
+}
+
+void destroy_surface(Surface*) noexcept {}
+
 void* proc(const char* name) noexcept { return lookup_proc(libraries(), name); }
 
 Result<Renderer> renderer() { return driver().renderer; }

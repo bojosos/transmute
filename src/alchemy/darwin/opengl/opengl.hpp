@@ -27,6 +27,8 @@ void install_nsopengl(gui::InstallContext& context);
 
 // The host context of a CGLContextObj (nullptr: not one).
 [[nodiscard]] host::gl::Context* cgl_host_context(std::uint64_t cgl_context);
+// The context's kCGLCPSwapInterval parameter (0 when unset or unknown).
+[[nodiscard]] std::int32_t cgl_swap_interval(std::uint64_t cgl_context);
 
 // A context drawing to a view has no framebuffer 0 of its own here: a framebuffer object stands
 // in for it. The gl* entry points then answer for framebuffer 0 with that object (binding it,

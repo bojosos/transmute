@@ -183,13 +183,13 @@ private:
 // The calling thread's current CGL context (the guest's object) per process.
 thread_local std::map<const Cgl*, Address> current_contexts;
 
-// Every live CGLContextObj's host context (cgl_host_context).
+// Every live CGLContextObj's host context and state (cgl_host_context / cgl_swap_interval).
 std::mutex& registry_mutex() {
     static std::mutex mutex;
     return mutex;
 }
-std::map<Address, host::gl::Context*>& registry() {
-    static std::map<Address, host::gl::Context*> map;
+std::map<Address, std::weak_ptr<Context>>& registry() {
+    static std::map<Address, std::weak_ptr<Context>> map;
     return map;
 }
 
@@ -581,11 +581,11 @@ void Cgl::install() {
                 made->share_group = self->object();
                 self->share_groups_[made->host] = made->share_group;
             }
-            self->contexts_[address] = std::move(made);
+            self->contexts_[address] = made;
         }
         {
             std::lock_guard lock(registry_mutex());
-            registry()[address] = *created;
+            registry()[address] = made;
         }
         m.write64(s.x[2], address);
         status(s, no_error);
@@ -832,7 +832,22 @@ void Cgl::install() {
 host::gl::Context* cgl_host_context(std::uint64_t cgl_context) {
     std::lock_guard lock(registry_mutex());
     const auto found = registry().find(cgl_context);
-    return found == registry().end() ? nullptr : found->second;
+    if (found == registry().end()) return nullptr;
+    const auto ctx = found->second.lock();
+    return ctx ? ctx->host : nullptr;
+}
+
+std::int32_t cgl_swap_interval(std::uint64_t cgl_context) {
+    std::shared_ptr<Context> ctx;
+    {
+        std::lock_guard lock(registry_mutex());
+        const auto found = registry().find(cgl_context);
+        if (found != registry().end()) ctx = found->second.lock();
+    }
+    if (!ctx) return 0;
+    std::lock_guard lock(ctx->state);
+    const auto found = ctx->parameters.find(cp_swap_interval);
+    return found != ctx->parameters.end() && !found->second.empty() ? found->second.front() : 0;
 }
 
 void install_cgl(gui::InstallContext& context) { std::make_shared<Cgl>(context)->install(); }

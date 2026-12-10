@@ -46,6 +46,30 @@ void destroy_context(Context* context) noexcept;
 // hidden, so nothing shows: the caller reads pixels back.
 void swap_buffers(Context* context) noexcept;
 
+// An optional native child drawable inside a host window (`WindowServer::native_handle`),
+// letting the OpenGL framework blit a context's framebuffer directly onto the window on the GPU
+// without CPU pixel readback. Backends without direct window surfaces answer Error::unsupported
+// from `create_surface`, and callers fall back to readback.
+struct Surface;
+
+// Creates a child presentation surface inside `parent_native_window` at client pixels
+// `(x, y, width, height)` (top-left origin) compatible with `context`. Must be called on the
+// thread that owns `parent_native_window` (returns Error::unsupported otherwise).
+[[nodiscard]] Result<Surface*> create_surface(Context* context, void* parent_native_window,
+                                              std::int32_t x, std::int32_t y,
+                                              std::int32_t width, std::int32_t height);
+// Updates the child surface's position and size inside its parent window (no-op if unchanged).
+void resize_surface(Surface* surface, std::int32_t x, std::int32_t y,
+                    std::int32_t width, std::int32_t height) noexcept;
+// Blits `(0, 0, src_width, src_height)` of `read_framebuffer` on `context` directly into
+// `surface`'s back buffer and swaps it, restoring GL framebuffer/scissor state and applying
+// `swap_interval` (0 = immediate, >=1 = vsync) when the host driver supports it.
+[[nodiscard]] Status present_surface(Context* context, Surface* surface,
+                                     std::uint32_t read_framebuffer,
+                                     std::int32_t src_width, std::int32_t src_height,
+                                     std::int32_t swap_interval) noexcept;
+void destroy_surface(Surface* surface) noexcept;
+
 // The driver's entry point `name` ("glGenBuffers"), or nullptr when the driver lacks it. Entry
 // points past OpenGL 1.1 are looked up through the current context, so call this with one
 // current; the result then holds for every context of the process.

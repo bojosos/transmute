@@ -11,6 +11,7 @@
 #include <GL/gl.h>
 
 #include <algorithm>
+#include <atomic>
 #include <condition_variable>
 #include <functional>
 #include <memory>
@@ -25,11 +26,24 @@
 
 namespace alchemy::host::gl {
 
+struct Surface;
+
 struct Context {
     HWND window{};
     HDC dc{};
     HGLRC rc{};
+    int pixel_format{};
+    PIXELFORMATDESCRIPTOR pfd{};
     Format format;
+    Surface* attached_surface{};
+};
+
+struct Surface {
+    HWND hwnd{};
+    HDC dc{};
+    Context* owner{};
+    std::int32_t x{}, y{}, width{}, height{};
+    std::int32_t swap_interval{-1};
 };
 
 namespace {
@@ -42,10 +56,16 @@ constexpr int context_major = 0x2091, context_minor = 0x2092, context_flags = 0x
 constexpr int profile_core = 0x1, profile_compatibility = 0x2, forward_compatible = 0x2;
 // GL_VENDOR, GL_RENDERER, GL_VERSION, GL_MAJOR_VERSION, GL_MINOR_VERSION.
 constexpr unsigned gl_vendor = 0x1F00, gl_renderer = 0x1F01, gl_version = 0x1F02, gl_major = 0x821B, gl_minor = 0x821C;
+// Framebuffer blit constants for direct GPU surface presentation.
+constexpr GLenum gl_read_framebuffer = 0x8CA8, gl_draw_framebuffer = 0x8CA9, gl_read_framebuffer_binding = 0x8CAA,
+                 gl_draw_framebuffer_binding = 0x8CA6, gl_color_attachment0 = 0x8CE0, gl_framebuffer_srgb = 0x8DB9;
 
 using ChooseFormatArb = BOOL(WINAPI*)(HDC, const int*, const FLOAT*, UINT, int*, UINT*);
 using FormatAttribsArb = BOOL(WINAPI*)(HDC, int, int, UINT, const int*, int*);
 using CreateContextArb = HGLRC(WINAPI*)(HDC, HGLRC, const int*);
+using SwapIntervalExt = BOOL(WINAPI*)(int);
+using BindFramebufferProc = void(APIENTRY*)(GLenum, GLuint);
+using BlitFramebufferProc = void(APIENTRY*)(GLint, GLint, GLint, GLint, GLint, GLint, GLint, GLint, GLbitfield, GLenum);
 
 thread_local Context* current_context{};
 
@@ -128,6 +148,55 @@ const wchar_t* window_class() {
     return name;
 }
 
+// Child presentation surface WndProc: passes all pointer/cursor hit-testing
+// transparently to the parent window (`HTTRANSPARENT`), suppresses GDI background
+// erase/paint flicker, and safely detaches any active WGL DC if the parent closes first.
+LRESULT CALLBACK surface_wnd_proc(HWND hwnd, UINT message, WPARAM wparam, LPARAM lparam) {
+    if (message == WM_NCHITTEST) return HTTRANSPARENT;
+    if (message == WM_ERASEBKGND) return 1;
+    if (message == WM_PAINT) {
+        ValidateRect(hwnd, nullptr);
+        return 0;
+    }
+    if (message == WM_CLOSE) {
+        DestroyWindow(hwnd);
+        return 0;
+    }
+    if (message == WM_DESTROY) {
+        if (auto* surface = reinterpret_cast<Surface*>(GetWindowLongPtrW(hwnd, GWLP_USERDATA))) {
+            SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
+            if (surface->dc && wglGetCurrentDC() == surface->dc) {
+                if (surface->owner && surface->owner->dc && surface->owner->rc) {
+                    wglMakeCurrent(surface->owner->dc, surface->owner->rc);
+                } else {
+                    wglMakeCurrent(nullptr, nullptr);
+                    current_context = nullptr;
+                }
+            }
+            if (surface->dc) {
+                ReleaseDC(hwnd, surface->dc);
+                surface->dc = nullptr;
+            }
+            surface->hwnd = nullptr;
+        }
+        return 0;
+    }
+    return DefWindowProcW(hwnd, message, wparam, lparam);
+}
+
+const wchar_t* surface_window_class() {
+    static const wchar_t* name = [] {
+        WNDCLASSEXW cls{sizeof(cls)};
+        cls.style = CS_OWNDC;
+        cls.lpfnWndProc = surface_wnd_proc;
+        cls.hInstance = GetModuleHandleW(nullptr);
+        cls.lpszClassName = L"AlchemyOpenGLSurface";
+        RegisterClassExW(&cls);
+        return cls.lpszClassName;
+    }();
+    return name;
+}
+
 HWND make_window() {
     HWND window{};
     window_thread().run_on([&] {
@@ -147,6 +216,7 @@ struct Probe {
     ChooseFormatArb choose{};
     FormatAttribsArb attributes{};
     CreateContextArb create{};
+    SwapIntervalExt swap_interval{};
     Result<Renderer> renderer{Error::unsupported};
 };
 
@@ -169,6 +239,7 @@ const Probe& probe() {
                 out.choose = reinterpret_cast<ChooseFormatArb>(wglGetProcAddress("wglChoosePixelFormatARB"));
                 out.attributes = reinterpret_cast<FormatAttribsArb>(wglGetProcAddress("wglGetPixelFormatAttribivARB"));
                 out.create = reinterpret_cast<CreateContextArb>(wglGetProcAddress("wglCreateContextAttribsARB"));
+                out.swap_interval = reinterpret_cast<SwapIntervalExt>(wglGetProcAddress("wglSwapIntervalEXT"));
                 const auto text = [](unsigned name) {
                     const auto* value = reinterpret_cast<const char*>(glGetString(name));
                     return std::string(value ? value : "");
@@ -270,6 +341,8 @@ Result<Context*> create_context(const Format& format, Context* share) {
         destroy_window(context->window);
         return Error::unsupported;
     }
+    context->pixel_format = chosen;
+    context->pfd = pfd;
     context->format = describe(context->dc, chosen, format.core, wgl);
     if (wgl.create) {
         // A core profile context of the highest version the driver has (as macOS gives 4.1 for any
@@ -296,6 +369,10 @@ Result<Context*> create_context(const Format& format, Context* share) {
 
 void destroy_context(Context* context) noexcept {
     if (!context) return;
+    if (context->attached_surface) {
+        context->attached_surface->owner = nullptr;
+        context->attached_surface = nullptr;
+    }
     if (current_context == context) static_cast<void>(make_current(nullptr));
     wglDeleteContext(context->rc);
     ReleaseDC(context->window, context->dc);
@@ -304,7 +381,14 @@ void destroy_context(Context* context) noexcept {
 }
 
 Status make_current(Context* context) {
-    if (!(context ? wglMakeCurrent(context->dc, context->rc) : wglMakeCurrent(nullptr, nullptr))) return win32::last_error();
+    HDC target_dc = nullptr;
+    HGLRC target_rc = nullptr;
+    if (context) {
+        target_dc = (context->attached_surface && context->attached_surface->dc) ? context->attached_surface->dc : context->dc;
+        target_rc = context->rc;
+    }
+    if (current_context == context && wglGetCurrentDC() == target_dc && wglGetCurrentContext() == target_rc) return {};
+    if (!wglMakeCurrent(target_dc, target_rc)) return win32::last_error();
     current_context = context;
     return {};
 }
@@ -315,6 +399,151 @@ Format format(const Context* context) noexcept { return context ? context->forma
 
 void swap_buffers(Context* context) noexcept {
     if (context && context->format.double_buffer) SwapBuffers(context->dc);
+}
+
+Result<Surface*> create_surface(Context* context, void* parent_native_window, std::int32_t x, std::int32_t y,
+                                std::int32_t width, std::int32_t height) {
+    if (!context || !parent_native_window || !context->format.double_buffer || !context->pixel_format)
+        return Error::unsupported;
+    auto* const parent = static_cast<HWND>(parent_native_window);
+    if (!IsWindow(parent) || GetWindowThreadProcessId(parent, nullptr) != GetCurrentThreadId())
+        return Error::unsupported;
+    const auto w = std::max<std::int32_t>(1, width);
+    const auto h = std::max<std::int32_t>(1, height);
+    const HWND child = CreateWindowExW(0, surface_window_class(), L"", WS_CHILD | WS_VISIBLE | WS_CLIPSIBLINGS | WS_CLIPCHILDREN,
+                                       x, y, w, h, parent, nullptr, GetModuleHandleW(nullptr), nullptr);
+    if (!child) return win32::last_error();
+    const HDC dc = GetDC(child);
+    if (!dc) {
+        const auto err = win32::last_error();
+        DestroyWindow(child);
+        return err;
+    }
+    if (!SetPixelFormat(dc, context->pixel_format, &context->pfd)) {
+        const auto err = win32::last_error();
+        ReleaseDC(child, dc);
+        DestroyWindow(child);
+        return err == Error::none ? Error::unsupported : err;
+    }
+    auto surface = std::make_unique<Surface>();
+    surface->hwnd = child;
+    surface->dc = dc;
+    surface->owner = context;
+    surface->x = x;
+    surface->y = y;
+    surface->width = w;
+    surface->height = h;
+    SetWindowLongPtrW(child, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(surface.get()));
+    if (context->attached_surface) context->attached_surface->owner = nullptr;
+    context->attached_surface = surface.get();
+    return surface.release();
+}
+
+void resize_surface(Surface* surface, std::int32_t x, std::int32_t y, std::int32_t width, std::int32_t height) noexcept {
+    if (!surface || !surface->hwnd) return;
+    const auto w = std::max<std::int32_t>(1, width);
+    const auto h = std::max<std::int32_t>(1, height);
+    if (surface->x == x && surface->y == y && surface->width == w && surface->height == h) return;
+    if (!IsWindow(surface->hwnd) || GetWindowThreadProcessId(surface->hwnd, nullptr) != GetCurrentThreadId()) return;
+    SetWindowPos(surface->hwnd, nullptr, x, y, w, h, SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOCOPYBITS | SWP_NOOWNERZORDER);
+    surface->x = x;
+    surface->y = y;
+    surface->width = w;
+    surface->height = h;
+}
+
+Status present_surface(Context* context, Surface* surface, std::uint32_t read_framebuffer,
+                       std::int32_t src_width, std::int32_t src_height, std::int32_t swap_interval) noexcept {
+    if (!context || !surface || !surface->hwnd || !surface->dc || src_width <= 0 || src_height <= 0 ||
+        surface->width <= 0 || surface->height <= 0 || !IsWindow(surface->hwnd))
+        return Error::invalid_argument;
+    const HDC prev_dc = wglGetCurrentDC();
+    const HGLRC prev_rc = wglGetCurrentContext();
+    const bool restore_other = (prev_rc != context->rc);
+    if (prev_dc != surface->dc || prev_rc != context->rc) {
+        if (!wglMakeCurrent(surface->dc, context->rc)) return win32::last_error();
+        if (!restore_other) current_context = context;
+    }
+    static std::atomic<BindFramebufferProc> cached_bind{nullptr};
+    static std::atomic<BlitFramebufferProc> cached_blit{nullptr};
+    auto* bind_fb = cached_bind.load(std::memory_order_acquire);
+    if (!bind_fb) {
+        bind_fb = reinterpret_cast<BindFramebufferProc>(wglGetProcAddress("glBindFramebuffer"));
+        if (!bind_fb) bind_fb = reinterpret_cast<BindFramebufferProc>(wglGetProcAddress("glBindFramebufferEXT"));
+        if (bind_fb) cached_bind.store(bind_fb, std::memory_order_release);
+    }
+    auto* blit_fb = cached_blit.load(std::memory_order_acquire);
+    if (!blit_fb) {
+        blit_fb = reinterpret_cast<BlitFramebufferProc>(wglGetProcAddress("glBlitFramebuffer"));
+        if (!blit_fb) blit_fb = reinterpret_cast<BlitFramebufferProc>(wglGetProcAddress("glBlitFramebufferEXT"));
+        if (blit_fb) cached_blit.store(blit_fb, std::memory_order_release);
+    }
+    if (!bind_fb || !blit_fb) {
+        if (restore_other) wglMakeCurrent(prev_dc, prev_rc);
+        return Error::unsupported;
+    }
+    GLint prev_read_fbo = 0, prev_draw_fbo = 0, prev_read_buf = 0, prev_draw_buf = 0;
+    glGetIntegerv(gl_read_framebuffer_binding, &prev_read_fbo);
+    glGetIntegerv(gl_draw_framebuffer_binding, &prev_draw_fbo);
+    glGetIntegerv(GL_READ_BUFFER, &prev_read_buf);
+    glGetIntegerv(GL_DRAW_BUFFER, &prev_draw_buf);
+    const GLboolean scissor_on = glIsEnabled(GL_SCISSOR_TEST);
+    const GLboolean srgb_on = glIsEnabled(gl_framebuffer_srgb);
+    if (scissor_on) glDisable(GL_SCISSOR_TEST);
+    if (srgb_on) glDisable(gl_framebuffer_srgb);
+
+    bind_fb(gl_read_framebuffer, read_framebuffer);
+    bind_fb(gl_draw_framebuffer, 0);
+    glReadBuffer(gl_color_attachment0);
+    glDrawBuffer(GL_BACK);
+    const GLenum filter = (context->format.samples > 1 || (src_width == surface->width && src_height == surface->height))
+                              ? GL_NEAREST
+                              : GL_LINEAR;
+    blit_fb(0, 0, src_width, src_height, 0, 0, surface->width, surface->height, GL_COLOR_BUFFER_BIT, filter);
+
+    if (scissor_on) glEnable(GL_SCISSOR_TEST);
+    if (srgb_on) glEnable(gl_framebuffer_srgb);
+    bind_fb(gl_draw_framebuffer, static_cast<GLuint>(prev_draw_fbo));
+    bind_fb(gl_read_framebuffer, static_cast<GLuint>(prev_read_fbo));
+    if (prev_draw_buf) glDrawBuffer(static_cast<GLenum>(prev_draw_buf));
+    if (prev_read_buf) glReadBuffer(static_cast<GLenum>(prev_read_buf));
+
+    const auto clamped_interval = swap_interval > 0 ? 1 : 0;
+    if (probe().swap_interval && surface->swap_interval != clamped_interval) {
+        probe().swap_interval(clamped_interval);
+        surface->swap_interval = clamped_interval;
+    }
+    const BOOL swapped = SwapBuffers(surface->dc);
+    if (restore_other) wglMakeCurrent(prev_dc, prev_rc);
+    return swapped ? Status{} : win32::last_error();
+}
+
+void destroy_surface(Surface* surface) noexcept {
+    if (!surface) return;
+    Context* owner = surface->owner;
+    if (owner && owner->attached_surface == surface) owner->attached_surface = nullptr;
+    surface->owner = nullptr;
+    if (surface->dc && wglGetCurrentDC() == surface->dc) {
+        if (owner && owner->dc && owner->rc) {
+            wglMakeCurrent(owner->dc, owner->rc);
+        } else {
+            wglMakeCurrent(nullptr, nullptr);
+            current_context = nullptr;
+        }
+    }
+    if (surface->hwnd) {
+        SetWindowLongPtrW(surface->hwnd, GWLP_USERDATA, 0);
+        if (surface->dc) {
+            ReleaseDC(surface->hwnd, surface->dc);
+            surface->dc = nullptr;
+        }
+        if (IsWindow(surface->hwnd)) {
+            if (GetWindowThreadProcessId(surface->hwnd, nullptr) == GetCurrentThreadId()) DestroyWindow(surface->hwnd);
+            else PostMessageW(surface->hwnd, WM_CLOSE, 0, 0);
+        }
+        surface->hwnd = nullptr;
+    }
+    delete surface;
 }
 
 void* proc(const char* name) noexcept {
