@@ -13,6 +13,8 @@ add_library(alchemy_core
     src/alchemy/install/alchemy_root.cpp
     src/alchemy/install/install.cpp
     src/alchemy/install/icon.cpp
+    src/alchemy/install/launcher_script.cpp
+    src/alchemy/install/ui_server.cpp
     src/alchemy/install/archive_install.cpp
     src/alchemy/darwin/compression/zlib_codec.cpp
     src/alchemy/darwin/compression/bzip2.cpp

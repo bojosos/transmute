@@ -113,6 +113,9 @@ InstallResult install_package(const InstallOptions& options, std::ostream& log);
 // <root>/.alchemy/icons/<App>.{ico,png}. Returns nullopt if no usable icon exists.
 [[nodiscard]] std::optional<std::filesystem::path> extract_bundle_icon(
     const std::filesystem::path& bundle, const std::filesystem::path& root);
+// Extracts the largest embedded PNG bytes directly from a bundle's .icns resource.
+[[nodiscard]] std::optional<std::vector<std::uint8_t>> extract_bundle_icon_png(
+    const std::filesystem::path& bundle);
 
 // Per-root environment overrides stored in <root>/.alchemy/config.tsv.
 [[nodiscard]] std::vector<std::pair<std::string, std::string>> read_root_env(const std::filesystem::path& root);

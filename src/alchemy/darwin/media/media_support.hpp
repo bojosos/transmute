@@ -65,6 +65,8 @@ std::uint64_t host_time_now();
 // device's I/O buffer frame size (kAudioDevicePropertyBufferFrameSize).
 std::shared_ptr<hal_io::DeviceIo> hal_device_io(std::uint32_t device);
 std::uint32_t hal_default_output();
+std::optional<std::uint32_t> hal_device_by_uid(std::string_view uid, bool input);
+std::string hal_device_uid(std::uint32_t device);
 std::uint32_t hal_buffer_frames(std::uint32_t device);
 std::int32_t hal_set_buffer_frames(std::uint32_t device, std::uint32_t frames);
 // The input devices (in the HAL's order), the default input device (0: none) and an input stream on

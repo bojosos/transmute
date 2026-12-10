@@ -132,6 +132,9 @@ struct Queue {
     std::unique_ptr<codecs::AudioDecoder> decoder;
     // Offline rendering: the format AudioQueueOfflineRender writes (no device while it is set).
     std::optional<af::Pcm> offline;
+    // Selected CoreAudio HAL device (0: system default output/input).
+    std::uint32_t device_id{};
+    std::string device_uid;
     // Input queues:
     bool input{};
     std::shared_ptr<hal_io::InputIo> input_io;
@@ -480,7 +483,12 @@ std::int32_t Queues::start(const std::shared_ptr<Queue>& q) {
         if (q->running) return 0;
     }
     if (q->input) {
-        const auto device = hal_default_input();
+        std::uint32_t selected{};
+        {
+            std::lock_guard lock(q->mutex);
+            selected = q->device_id;
+        }
+        const auto device = selected ? selected : hal_default_input();
         const auto input = hal_input_io(device);
         if (!input) return error::invalid_device;
         {
@@ -505,16 +513,18 @@ std::int32_t Queues::start(const std::shared_ptr<Queue>& q) {
         return 0;
     }
     bool offline{};
+    std::uint32_t selected{};
     {
         std::lock_guard lock(q->mutex);
         offline = q->offline.has_value();
+        selected = q->device_id;
         if (offline) q->running = true;   // AudioQueueOfflineRender plays it
     }
     if (offline) {
         notify(q, prop_is_running);
         return 0;
     }
-    const auto device = hal_default_output();
+    const auto device = selected ? selected : hal_default_output();
     const auto io = hal_device_io(device);
     if (!io) return error::invalid_device;
     auto self = shared_from_this();
@@ -855,7 +865,7 @@ void Queues::install() {
     });
     const auto property = [self](Queue& q, std::uint32_t id, std::vector<std::uint8_t>& out) -> std::int32_t {
         const auto u32 = [&](std::uint32_t value) { out.resize(4); std::memcpy(out.data(), &value, 4); };
-        const auto device = hal_device_io(hal_default_output());
+        const auto device = hal_device_io(q.device_id ? q.device_id : hal_default_output());
         switch (id) {
         case prop_is_running: u32(q.running ? 1 : 0); return 0;
         case prop_device_sample_rate: { const double rate = device ? device->rate() : 0; out.resize(8); std::memcpy(out.data(), &rate, 8); return 0; }
@@ -892,6 +902,10 @@ void Queues::install() {
     support_.function(audio_toolbox, "_AudioQueueGetPropertySize", [self, property, status](CpuState& s, GuestMemory& m) {
         const auto q = self->find(s.x[0]);
         if (!q) return status(s, error::param);
+        if (static_cast<std::uint32_t>(s.x[1]) == prop_current_device) {
+            if (s.x[2]) m.write32(s.x[2], 8);
+            return status(s, 0);
+        }
         std::vector<std::uint8_t> value;
         std::lock_guard lock(q->mutex);
         if (const auto result = property(*q, static_cast<std::uint32_t>(s.x[1]), value)) return status(s, result);
@@ -904,13 +918,18 @@ void Queues::install() {
         if (!q) return status(s, error::param);
         if (!s.x[2] || !s.x[3]) return status(s, error::param);
         std::vector<std::uint8_t> value;
-        std::lock_guard lock(q->mutex);
         if (static_cast<std::uint32_t>(s.x[1]) == prop_current_device) {
             if (m.read32(s.x[3]) < 8) return status(s, error::invalid_property_size);
-            m.write64(s.x[2], 0);   // NULL: the default output device
+            std::string uid;
+            {
+                std::lock_guard lock(q->mutex);
+                uid = q->device_uid;
+            }
+            m.write64(s.x[2], uid.empty() ? 0 : self->support_.cf.string(uid));
             m.write32(s.x[3], 8);
             return status(s, 0);
         }
+        std::lock_guard lock(q->mutex);
         if (const auto result = property(*q, static_cast<std::uint32_t>(s.x[1]), value)) return status(s, result);
         if (m.read32(s.x[3]) < value.size()) return status(s, error::invalid_property_size);
         if (!value.empty()) m.write_bytes(s.x[2], value);
@@ -922,15 +941,29 @@ void Queues::install() {
         const auto q = self->find(s.x[0]);
         if (!q) return status(s, error::param);
         const auto id = static_cast<std::uint32_t>(s.x[1]);
+        if (id == prop_current_device) {
+            if (!s.x[2] || s.x[3] < 8) return status(s, error::invalid_property_size);
+            const auto uid_ref = m.read64(s.x[2]);
+            std::string uid;
+            std::uint32_t dev_id = 0;
+            if (uid_ref) {
+                uid = self->support_.cf.utf8(uid_ref);
+                if (!uid.empty()) {
+                    const auto found = hal_device_by_uid(uid, q->input);
+                    if (!found) return status(s, error::invalid_device);
+                    dev_id = *found;
+                }
+            }
+            std::lock_guard lock(q->mutex);
+            q->device_id = dev_id;
+            q->device_uid = std::move(uid);
+            return status(s, 0);
+        }
         std::uint32_t value{};
         if (s.x[2] && s.x[3] >= 4) value = m.read32(s.x[2]);
         std::lock_guard lock(q->mutex);
         switch (id) {
         case prop_enable_level_metering: q->metering = value != 0; break;
-        case prop_current_device:
-            // A device UID (CFString): only the default output plays here; NULL selects it.
-            if (s.x[2] && s.x[3] >= 8 && m.read64(s.x[2])) return status(s, error::invalid_device);
-            break;
         case prop_magic_cookie:
             // The decoder's configuration; a new cookie makes a new decoder at the next enqueue.
             q->cookie.assign(static_cast<std::size_t>(s.x[2] ? static_cast<std::uint32_t>(s.x[3]) : 0), 0);

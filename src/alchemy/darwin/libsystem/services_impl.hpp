@@ -374,6 +374,12 @@ inline void rename_path(const std::filesystem::path& from, const std::filesystem
         std::error_code case_err;
         std::filesystem::rename(existing_to, norm_to, case_err);
         if (case_err) throw ServiceError{host_error(case_err)};
+    } else if (target_exists) {
+        // On case-insensitive host filesystems (NTFS), replacing an existing file
+        // with different casing can preserve the old directory-entry casing; a
+        // case-only rename ensures the destination takes `norm_to`'s exact casing.
+        std::error_code case_err;
+        std::filesystem::rename(norm_to, norm_to, case_err);
     }
     invalidate_case_cache(norm_from.parent_path());
     invalidate_case_cache(norm_to.parent_path());

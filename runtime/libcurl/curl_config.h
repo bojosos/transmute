@@ -4,14 +4,13 @@
  * of the configure/CMake-generated curl_config.h, for the Darwin LP64 profile
  * that runtime/include declares.
  *
- * Profile: HTTP (1.1, with proxies, cookies and the usual authentication
+ * Profile: HTTP/HTTPS (1.1, with proxies, cookies and the usual authentication
  * schemes) and FILE, IPv4 and IPv6, Unix domain sockets, and the threaded
- * resolver over libSystem's getaddrinfo. No TLS backend: curl removed Secure
- * Transport in 8.15 and Alchemy ships no other, so https:// and the other TLS
- * schemes fail with CURLE_UNSUPPORTED_PROTOCOL. No zlib, brotli, zstd, IDN,
- * HTTP/2, HTTP/3, SSH or LDAP; SMB needs a TLS library's crypto. The other
- * protocols are disabled.
- */
+ * resolver over libSystem's getaddrinfo. TLS runs through curl's rustls vtls
+ * adapter bridged onto Darwin Security.framework SecureTransport (SChannel on
+ * Windows, OpenSSL 3 on Linux in alchemy-fx; lazily resolved via dlopen so
+ * headless alchemy binaries without Security.framework still load libcurl).
+ * No zlib, brotli, zstd, IDN, HTTP/2, HTTP/3, SSH or LDAP. */
 #ifndef ALCHEMY_CURL_CONFIG_H
 #define ALCHEMY_CURL_CONFIG_H 1
 
@@ -21,6 +20,9 @@
  * objects are compiled with -fvisibility=hidden. */
 #define CURL_HIDDEN_SYMBOLS 1
 #define CURL_EXTERN_SYMBOL __attribute__((__visibility__("default")))
+
+/* TLS via Alchemy's SecureTransport rustls-ffi adapter (runtime/libcurl/alchemy_rustls.c). */
+#define USE_RUSTLS 1
 
 /* Protocols. */
 #define CURL_DISABLE_DICT 1

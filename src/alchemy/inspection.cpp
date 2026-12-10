@@ -1,6 +1,7 @@
 #include "alchemy/inspection.hpp"
 #include "alchemy/alchemy_root.hpp"
 #include "alchemy/bundle.hpp"
+#include "alchemy/launcher_script.hpp"
 #include "alchemy/darwin_providers.hpp"
 #include "alchemy/darwin_services.hpp"
 #include "alchemy/darwin_dispatch.hpp"
@@ -390,7 +391,12 @@ private:
 
 int inspect_program(const std::filesystem::path& path, const RunOptions& options,
     bool recursive, bool scan_bundle, bool json, std::ostream& output) {
-    const auto source = discover_program(path);
+    auto source = discover_program(path);
+    RunOptions effective_options = options;
+    if (auto resolved = resolve_shebang_launcher(source, {}, {})) {
+        source = std::move(resolved->host_path);
+        for (const auto& dir : resolved->dylib_directories) effective_options.dylib_directories.push_back(dir);
+    }
     transmute::ReferenceEngine engine(transmute::ExecutionStart{0});
     DarwinRuntime runtime(engine);
     ProcessContext context(engine, runtime.output_writer());
@@ -398,8 +404,8 @@ int inspect_program(const std::filesystem::path& path, const RunOptions& options
     context.base_resolver = [&](std::string_view library, std::string_view symbol) { return runtime.resolve(library, symbol); };
     // Doctor reports the same provider exports a run binds.
     DarwinProviders providers(context);
-    ModuleLoader loader(context, source, options.load_base, options.dylib_directories, options.runtime_directories);
-    Inspector inspector(source, options, context, recursive || scan_bundle);
+    ModuleLoader loader(context, source, effective_options.load_base, effective_options.dylib_directories, effective_options.runtime_directories);
+    Inspector inspector(source, effective_options, context, recursive || scan_bundle);
     inspector.add(source);
     if (scan_bundle) for (const auto& image : bundle_macho_files(path)) inspector.add(image);
     inspector.imports();

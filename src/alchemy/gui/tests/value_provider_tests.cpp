@@ -414,13 +414,15 @@ void blocks_and_urls(Fixture& f) {
     require((f.send(url, "setResourceValue:forKey:error:", {yes, f.cf.string("NSURLIsHiddenKey"), error}) & 0xff) == 0 && f.engine.read64(error), "unsupported key");
     std::error_code ignored;
     std::filesystem::remove(file, ignored);
-    // NSUserNotificationCenter: a real default center; nothing is delivered.
+    // NSUserNotificationCenter: defaultUserNotificationCenter delivers and removes notifications.
     const auto center = f.send(f.cls("NSUserNotificationCenter"), "defaultUserNotificationCenter");
     require(center && center == f.send(f.cls("NSUserNotificationCenter"), "defaultUserNotificationCenter"), "default center");
     const auto note = f.send(f.send(f.cls("NSUserNotification"), "alloc"), "init");
     static_cast<void>(f.send(note, "setTitle:", {f.cf.string("t")}));
     static_cast<void>(f.send(center, "deliverNotification:", {note}));
-    require(f.cf.array_values(f.send(center, "deliveredNotifications")).empty(), "nothing delivered");
+    require(f.cf.array_values(f.send(center, "deliveredNotifications")).size() == 1, "delivered notification recorded");
+    static_cast<void>(f.send(center, "removeDeliveredNotification:", {note}));
+    require(f.cf.array_values(f.send(center, "deliveredNotifications")).empty(), "removed notification cleared");
 }
 
 } // namespace

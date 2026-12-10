@@ -6,10 +6,13 @@
 #include "alchemy/darwin/compression/xar.hpp"
 #include "alchemy/darwin/compression/zlib_codec.hpp"
 #include "alchemy/darwin_services.hpp"
+#include "alchemy/host/net.hpp"
 #include "alchemy/host/process.hpp"
+#include "alchemy/launcher_script.hpp"
 #include "alchemy/path.hpp"
 #include "alchemy/process.hpp"
 #include "alchemy/runtime_libraries.hpp"
+#include "alchemy/ui_server.hpp"
 
 #include <cstdio>
 #include <filesystem>
@@ -787,6 +790,105 @@ void case_insensitive_root_lookups() {
     }
 }
 
+void shebang_launcher_resolution() {
+    Scratch temp;
+    const auto root = alchemy::create_alchemy_root(temp.base / "root");
+    const auto app = root / "Applications" / "SuperTux.app";
+    const auto wrapper = app / "Contents" / "MacOS" / "SuperTux";
+    const auto real_bin = app / "Contents" / "Resources" / "bin" / "supertux2";
+    std::filesystem::create_directories(app / "Contents" / "Resources" / "MacOS");
+    write(app / "Contents" / "Info.plist",
+          "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n"
+          "<plist version=\"1.0\"><dict>"
+          "<key>CFBundleExecutable</key><string>SuperTux</string>"
+          "</dict></plist>\n");
+    write(real_bin, "fake-macho");
+    write(wrapper,
+          "#!/bin/sh\n"
+          "SUPERTUX_BUNDLE=\"$(echo \"$0\" | sed -e 's/\\/Contents\\/MacOS\\/SuperTux//')\"\n"
+          "SUPERTUX_RESOURCES=\"$SUPERTUX_BUNDLE/Contents/Resources\"\n"
+          "export \"DYLD_FALLBACK_LIBRARY_PATH=$DYLD_FALLBACK_LIBRARY_PATH:$SUPERTUX_RESOURCES/MacOS\"\n"
+          "exec \"$SUPERTUX_RESOURCES/bin/supertux2\"\n");
+
+    alchemy::configure_alchemy_root(root);
+    const auto resolved = alchemy::resolve_shebang_launcher(app, {"--renderer", "opengl"}, {"PATH=/usr/bin"});
+    alchemy::clear_alchemy_root();
+    require(resolved.has_value(), "SuperTux shebang wrapper should resolve from .app bundle directory");
+    require(generic(resolved->host_path) == generic(real_bin),
+            "shebang resolved wrong binary: " + generic(resolved->host_path));
+    require(resolved->arguments.size() == 2 && resolved->arguments[0] == "--renderer" && resolved->arguments[1] == "opengl",
+            "shebang wrapper should forward CLI arguments when $@ is omitted");
+    bool saw_dyld = false;
+    for (const auto& e : resolved->environment) {
+        if (e == "DYLD_FALLBACK_LIBRARY_PATH=:/Applications/SuperTux.app/Contents/Resources/MacOS") saw_dyld = true;
+    }
+    require(saw_dyld, "shebang wrapper did not export DYLD_FALLBACK_LIBRARY_PATH");
+    require(resolved->dylib_directories.size() == 1 &&
+                generic(resolved->dylib_directories[0]) == generic(app / "Contents" / "Resources" / "MacOS"),
+            "shebang wrapper did not surface DYLD_FALLBACK_LIBRARY_PATH as dylib_directories");
+
+    // Non-script file returns nullopt.
+    require(!alchemy::resolve_shebang_launcher(real_bin, {}, {}).has_value(), "non-shebang returns nullopt");
+}
+
+void ui_server_roundtrip() {
+    if (!alchemy::host::net::initialize()) return;
+    Scratch temp;
+    const auto root = alchemy::create_alchemy_root(temp.base / "root");
+
+    alchemy::UiOptions opts;
+    opts.root = root;
+    opts.port = 0;
+    opts.open_browser = false;
+    opts.allow_auto_runtime = false;
+    alchemy::UiServer server(opts);
+    server.start();
+    require(server.port() != 0 && !server.token().empty(), "UiServer bound ephemeral port and generated CSRF token");
+
+    auto http_call = [&](std::string_view req) -> std::string {
+        const auto s = alchemy::host::net::open_socket(alchemy::host::net::Family::ipv4, alchemy::host::net::SocketType::stream);
+        require(static_cast<bool>(s), "open client socket");
+        static_cast<void>(alchemy::host::net::set_blocking(*s, true));
+        require(static_cast<bool>(alchemy::host::net::connect(*s, alchemy::host::net::Address::ipv4({127, 0, 0, 1}, server.port()))),
+                "connect UiServer");
+        static_cast<void>(alchemy::host::net::send(
+            *s, std::as_bytes(std::span(req.data(), req.size()))));
+        std::string resp;
+        std::array<std::uint8_t, 4096> buf{};
+        for (;;) {
+            const auto n = alchemy::host::net::receive(*s, std::as_writable_bytes(std::span(buf)));
+            if (!n || *n == 0) break;
+            resp.append(reinterpret_cast<const char*>(buf.data()), *n);
+        }
+        alchemy::host::net::close_socket(*s);
+        return resp;
+    };
+
+    const auto page = http_call("GET / HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n");
+    require(page.find("200 OK") != std::string::npos && page.find(server.token()) != std::string::npos,
+            "UiServer serves HTML page with embedded session token");
+
+    const auto status = http_call("GET /api/status HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n");
+    require(status.find("200 OK") != std::string::npos && status.find("\"initialized\":true") != std::string::npos,
+            "GET /api/status reports initialized root");
+
+    const std::string env_body = "{\"action\":\"set\",\"key\":\"SDL_RENDER_DRIVER\",\"value\":\"opengl\"}";
+    const auto forbidden = http_call("POST /api/env HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: " +
+                                     std::to_string(env_body.size()) + "\r\nConnection: close\r\n\r\n" + env_body);
+    require(forbidden.find("403 Forbidden") != std::string::npos, "POST without CSRF token must return 403");
+
+    const auto saved = http_call("POST /api/env HTTP/1.1\r\nHost: 127.0.0.1\r\nX-Alchemy-Token: " + server.token() +
+                                 "\r\nContent-Length: " + std::to_string(env_body.size()) +
+                                 "\r\nConnection: close\r\n\r\n" + env_body);
+    require(saved.find("200 OK") != std::string::npos, "POST /api/env with token succeeds");
+
+    const auto env_list = http_call("GET /api/env HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n");
+    require(env_list.find("SDL_RENDER_DRIVER") != std::string::npos && env_list.find("opengl") != std::string::npos,
+            "GET /api/env returns saved override");
+
+    server.stop();
+}
+
 } // namespace
 
 int main() {
@@ -798,6 +900,8 @@ int main() {
         runtime_discovery_and_bottle_cli();
         native_zip_and_pkg_install();
         case_insensitive_root_lookups();
+        shebang_launcher_resolution();
+        ui_server_roundtrip();
         unconfigured_paths_unchanged();
         std::cout << "Alchemy install tests passed\n";
         return 0;

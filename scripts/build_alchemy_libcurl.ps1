@@ -35,15 +35,15 @@ $frameworkImports = [ordered]@{
 # Every libSystem symbol the sources may import. A different set fails the
 # build so new host requirements are reviewed against Alchemy's provider.
 $expectedImports = @('___error', '___stderrp', '___stdinp', '___stdoutp', '_accept', '_arc4random', '_bind',
-    '_bsearch', '_bzero', '_calloc', '_clock_gettime', '_close', '_connect', '_fclose', '_fcntl', '_fdopen',
-    '_feof', '_ferror', '_fflush', '_fgets', '_fileno', '_fopen', '_fputc', '_fread', '_free', '_freeaddrinfo',
-    '_fseek', '_fstat', '_fwrite', '_getaddrinfo', '_getenv', '_gethostname', '_getpeername', '_getsockname',
+    '_bsearch', '_bzero', '_calloc', '_clock_gettime', '_close', '_connect', '_dlopen', '_dlsym', '_fclose', '_fcntl', '_fdopen',
+    '_feof', '_ferror', '_fflush', '_fgets', '_fileno', '_fopen', '_fputc', '_fputs', '_fread', '_free', '_freeaddrinfo',
+    '_fseek', '_fstat', '_ftell', '_fwrite', '_getaddrinfo', '_getenv', '_gethostname', '_getpeername', '_getsockname',
     '_getsockopt', '_gettimeofday', '_gmtime', '_if_nametoindex', '_lseek', '_malloc', '_memchr', '_memcmp',
     '_memcpy', '_memmove', '_memset', '_open', '_pipe', '_poll', '_pthread_cond_destroy', '_pthread_cond_init',
     '_pthread_cond_signal', '_pthread_cond_timedwait', '_pthread_cond_wait', '_pthread_create', '_pthread_detach',
     '_pthread_equal', '_pthread_join', '_pthread_mutex_destroy', '_pthread_mutex_init', '_pthread_mutex_lock',
     '_pthread_mutex_unlock', '_pthread_self', '_qsort', '_read', '_realloc', '_recv', '_rename', '_select',
-    '_send', '_setsockopt', '_snprintf', '_socket', '_stat', '_strchr', '_strcmp', '_strcspn', '_strdup',
+    '_send', '_setsockopt', '_setvbuf', '_snprintf', '_socket', '_stat', '_strchr', '_strcmp', '_strcspn', '_strdup',
     '_strerror', '_strftime', '_strlen', '_strncmp', '_strpbrk', '_strrchr', '_strspn', '_strstr', '_time',
     '_unlink', '_write')
 
@@ -97,6 +97,10 @@ foreach ($file in $files) {
     if ($LASTEXITCODE) { throw "curl compile failed: $file" }
     $objectFiles += $object
 }
+$tlsBridgeObject = Join-Path $objects 'alchemy_rustls.o'
+& $Clang @flags -c (Join-Path $config 'alchemy_rustls.c') -o $tlsBridgeObject
+if ($LASTEXITCODE) { throw 'curl compile failed: alchemy_rustls.c' }
+$objectFiles += $tlsBridgeObject
 
 $undefined = @($objectFiles | ForEach-Object { & $nm -u $_ } | ForEach-Object { $_.Trim() } | Where-Object { $_ } | Sort-Object -Unique)
 $internal = @($objectFiles | ForEach-Object { & $nm -g --defined-only $_ } | ForEach-Object { ($_ -split '\s+')[-1] } | Sort-Object -Unique)
@@ -155,7 +159,7 @@ $provenance = [ordered]@{
     target = 'arm64-apple-macos11'
     architecture_flags = @('-mcpu=generic', '-march=armv8-a')
     optimization = '-O2'
-    configuration = 'HTTP and FILE; IPv6; Unix sockets; threaded resolver; no TLS, zlib, IDN, HTTP/2 or HTTP/3'
+    configuration = 'HTTP, HTTPS (via Security.framework SecureTransport) and FILE; IPv6; Unix sockets; threaded resolver; no zlib, IDN, HTTP/2 or HTTP/3'
     sources = @($files | ForEach-Object { [ordered]@{ name = "third_party/curl/lib/$_"; sha256 = (Get-Sha256 (Join-Path $source "lib/$_")) } })
     clang_version = ((& $Clang --version) | Out-String).Trim()
     linker_version = ((& $linker --version) | Out-String).Trim()

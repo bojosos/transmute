@@ -128,6 +128,19 @@ std::optional<std::vector<std::uint8_t>> extract_best_png(const std::vector<std:
 
 } // namespace
 
+std::optional<std::vector<std::uint8_t>> extract_bundle_icon_png(const std::filesystem::path& bundle) {
+    const auto icns_path = locate_icns(bundle);
+    if (!icns_path) return std::nullopt;
+    std::ifstream input(*icns_path, std::ios::binary | std::ios::ate);
+    if (!input) return std::nullopt;
+    const auto length = input.tellg();
+    if (length < 8 || length > 64 * 1024 * 1024) return std::nullopt;
+    std::vector<std::uint8_t> bytes(static_cast<std::size_t>(length));
+    input.seekg(0);
+    if (!input.read(reinterpret_cast<char*>(bytes.data()), length)) return std::nullopt;
+    return extract_best_png(bytes, false);
+}
+
 std::optional<std::filesystem::path> extract_bundle_icon(const std::filesystem::path& bundle,
                                                          const std::filesystem::path& root) {
     const auto icns_path = locate_icns(bundle);

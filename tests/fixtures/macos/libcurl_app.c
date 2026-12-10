@@ -2,7 +2,8 @@
  * by scripts/build_alchemy_libcurl.ps1). A guest thread serves one HTTP request on a loopback
  * socket; the main thread fetches it with the easy interface (resolving "localhost" through
  * the threaded resolver), posts a body through the multi interface, reads a file:// URL, and
- * checks that https:// fails as unsupported (this build has no TLS backend).
+ * probes https:// on a closed loopback port (confirming the TLS backend is enabled and
+ * attempts TCP connect rather than rejecting the scheme as unsupported).
  * Compiled against curl's public headers (third_party/curl) and runtime/include. */
 #include <curl/curl.h>
 #include <arpa/inet.h>
@@ -137,7 +138,7 @@ int main(void) {
     curl_easy_cleanup(reader);
     unlink("/tmp/alchemy-curl-fixture.txt");
 
-    /* No TLS backend: https fails explicitly. */
+    /* TLS backend enabled (AlchemySecureTransport): https attempts TCP connect and fails on closed port 1. */
     CURL* secure = curl_easy_init();
     curl_easy_setopt(secure, CURLOPT_URL, "https://127.0.0.1:1/");
     code = curl_easy_perform(secure);

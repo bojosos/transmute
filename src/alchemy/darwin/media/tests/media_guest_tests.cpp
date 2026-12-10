@@ -963,6 +963,34 @@ void audio_queue(Fixture& f) {
     const auto queue_out = f.block(8), buffer_out = f.block(8);
     require(f.status(at, "_AudioQueueNewOutput", {format, callback, 0, 0, 0, 0, queue_out}) == 0, "AudioQueueNewOutput");
     const auto queue = f.engine.read64(queue_out);
+    // kAudioQueueProperty_CurrentDevice ('aqcd'): bind by CoreAudio HAL device UID, reject unknown UID, clear with NULL.
+    {
+        const auto addr = f.block(12), sz = f.block(4), dev_out = f.block(4), uid_box = f.block(8), got_box = f.block(8);
+        f.engine.write32(addr, 0x644F7574 /* 'dOut' */);
+        f.engine.write32(addr + 4, 0x676C6F62 /* 'glob' */);
+        f.engine.write32(addr + 8, 0);
+        f.engine.write32(sz, 4);
+        require(f.status(ca, "_AudioObjectGetPropertyData", {1, addr, 0, 0, sz, dev_out}) == 0, "default output device id");
+        const auto dev_id = f.engine.read32(dev_out);
+        f.engine.write32(addr, 0x75696420 /* 'uid ' */);
+        f.engine.write32(sz, 8);
+        require(f.status(ca, "_AudioObjectGetPropertyData", {dev_id, addr, 0, 0, sz, uid_box}) == 0, "default output device uid");
+        const auto uid_ref = f.engine.read64(uid_box);
+        require(uid_ref != 0 && !f.cf.utf8(uid_ref).empty(), "non-empty device uid");
+        require(f.status(at, "_AudioQueueSetProperty", {queue, 0x61716364 /* 'aqcd' */, uid_box, 8}) == 0,
+                "AudioQueueSetProperty(CurrentDevice) accepts default HAL device UID");
+        f.engine.write32(sz, 8);
+        require(f.status(at, "_AudioQueueGetProperty", {queue, 0x61716364, got_box, sz}) == 0 &&
+                f.cf.utf8(f.engine.read64(got_box)) == f.cf.utf8(uid_ref),
+                "AudioQueueGetProperty(CurrentDevice) returns bound UID");
+        const auto bad_box = f.block(8);
+        f.engine.write64(bad_box, f.cf.string("nonexistent-device-uid"));
+        require(f.status(at, "_AudioQueueSetProperty", {queue, 0x61716364, bad_box, 8}) == -66680,
+                "AudioQueueSetProperty(CurrentDevice) rejects unknown UID");
+        f.engine.write64(bad_box, 0);
+        require(f.status(at, "_AudioQueueSetProperty", {queue, 0x61716364, bad_box, 8}) == 0,
+                "AudioQueueSetProperty(CurrentDevice) clears to default with NULL");
+    }
     require(f.status(at, "_AudioQueueAllocateBuffer", {queue, 512 * 8, buffer_out}) == 0, "AudioQueueAllocateBuffer");
     const auto buffer = f.engine.read64(buffer_out);
     const auto data = f.engine.read64(buffer + 8);

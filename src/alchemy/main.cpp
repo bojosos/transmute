@@ -3,6 +3,8 @@
 #include "alchemy/darwin_process.hpp"
 #include "alchemy/darwin/launchd/client.hpp"
 #include "alchemy/engine_adapter.hpp"
+#include "alchemy/launcher_script.hpp"
+#include "alchemy/ui_server.hpp"
 #include "alchemy/host/process.hpp"
 #include "alchemy/host/system.hpp"
 #include "alchemy/process.hpp"
@@ -61,6 +63,7 @@ void usage() {
                  "       alchemy run [options] <AppName> [arguments...]\n"
                  "       alchemy uninstall [--root DIRECTORY] <AppName>\n"
                  "       alchemy env [--root DIRECTORY] [--set KEY=VALUE]... [--unset KEY]... [--json]\n"
+                 "       alchemy ui [--root DIRECTORY] [--port PORT] [--runtime-dir DIRECTORY] [--no-browser]\n"
                  "       alchemy doctor [options] program\n"
                  "       alchemy launchd [--root DIRECTORY] [options]  the session launchd (started on demand)\n"
                  "Options: --jit --jit-stats --load-base ADDRESS --root DIRECTORY\n"
@@ -312,6 +315,31 @@ int install(const std::vector<std::string>& arguments, const std::vector<std::st
     return 0;
 }
 
+int ui_cmd(const std::vector<std::string>& arguments, const std::vector<std::string>& environment) {
+    alchemy::UiOptions options;
+    std::optional<std::filesystem::path> root;
+    for (std::size_t index = 2; index < arguments.size(); ++index) {
+        const auto& argument = arguments[index];
+        if (argument == "--help" || argument == "-h") { usage(); return 0; }
+        if (argument == "--no-browser") options.open_browser = false;
+        else if (argument == "--no-auto-runtime") options.allow_auto_runtime = false;
+        else if (argument == "--root" || argument == "--port" || argument == "--runtime-dir") {
+            if (++index == arguments.size()) throw std::runtime_error(argument + " requires a value");
+            if (argument == "--root") root = alchemy::utf8_path(arguments[index]);
+            else if (argument == "--runtime-dir") options.runtime_directories.push_back(alchemy::utf8_path(arguments[index]));
+            else {
+                const auto p = number(arguments[index]);
+                if (p > 65535) throw std::runtime_error("ui port must be 0..65535");
+                options.port = static_cast<std::uint16_t>(p);
+            }
+        } else {
+            throw std::runtime_error("unknown ui option: " + argument);
+        }
+    }
+    options.root = resolve_bottle_root(root, environment);
+    return alchemy::run_ui_command(options);
+}
+
 int launch(const std::vector<std::string>& arguments, const std::vector<std::string>& environment) {
     try {
         if (arguments.size() == 1) {
@@ -323,6 +351,7 @@ int launch(const std::vector<std::string>& arguments, const std::vector<std::str
         if (arguments[1] == "list") return list_apps_cmd(arguments, environment);
         if (arguments[1] == "uninstall") return uninstall_cmd(arguments, environment);
         if (arguments[1] == "env") return env_cmd(arguments, environment);
+        if (arguments[1] == "ui") return ui_cmd(arguments, environment);
         // The session launchd (src/alchemy/darwin/launchd/): started by launchctl and SMJobSubmit.
         if (arguments[1] == "launchd") {
 #ifdef ALCHEMY_WITH_GUI
@@ -480,12 +509,24 @@ int launch(const std::vector<std::string>& arguments, const std::vector<std::str
         }
         options.runtime_directories = alchemy::discover_runtime_directories(
             options.runtime_directories, root, launch_env, allow_auto_runtime);
+        std::vector<std::string> guest_arguments(arguments.begin() + static_cast<std::ptrdiff_t>(index),
+                                                 arguments.end());
+        if (!child && (!inspect || !scan_bundle)) {
+            if (auto resolved = alchemy::resolve_shebang_launcher(path, guest_arguments, launch_env)) {
+                path = std::move(resolved->host_path);
+                guest_arguments = std::move(resolved->arguments);
+                launch_env = std::move(resolved->environment);
+                for (const auto& dir : resolved->dylib_directories) options.dylib_directories.push_back(dir);
+                if (resolved->working_directory && !inspect) {
+                    std::error_code cwd_ec;
+                    std::filesystem::current_path(*resolved->working_directory, cwd_ec);
+                }
+            }
+        }
         if (inspect) {
             if (index != arguments.size()) throw std::runtime_error("doctor accepts one image path");
             return alchemy::inspect_program(path, options, recursive, scan_bundle, json, std::cout);
         }
-        const std::vector<std::string> guest_arguments(arguments.begin() + static_cast<std::ptrdiff_t>(index),
-                                                       arguments.end());
         if (child) options.child = std::make_shared<const alchemy::ChildLaunch>(std::move(*child));
         const auto result = alchemy::run_program(path, guest_arguments, options, {}, launch_env);
         alchemy::trace_exit_phase("process state released");

@@ -5,9 +5,13 @@
 
 #include "alchemy/host/gpu.hpp"
 
+#include <algorithm>
 #include <array>
+#include <cstring>
 #include <map>
 #include <mutex>
+#include <optional>
+#include <vector>
 
 namespace alchemy::metal::air {
 
@@ -243,9 +247,156 @@ const TranslatorDevice& TranslatorDevice::of(Device& device) {
 
 // ---- library -------------------------------------------------------------------------
 
+namespace {
+
+std::uint16_t read_le16(const std::uint8_t* p) noexcept {
+    return static_cast<std::uint16_t>(p[0] | (static_cast<std::uint16_t>(p[1]) << 8));
+}
+std::uint32_t read_le32(const std::uint8_t* p) noexcept {
+    return static_cast<std::uint32_t>(p[0]) | (static_cast<std::uint32_t>(p[1]) << 8) |
+           (static_cast<std::uint32_t>(p[2]) << 16) | (static_cast<std::uint32_t>(p[3]) << 24);
+}
+std::uint64_t read_le64(const std::uint8_t* p) noexcept {
+    return static_cast<std::uint64_t>(read_le32(p)) | (static_cast<std::uint64_t>(read_le32(p + 4)) << 32);
+}
+void write_le16(std::vector<std::uint8_t>& out, std::uint16_t v) {
+    out.push_back(static_cast<std::uint8_t>(v & 0xffU));
+    out.push_back(static_cast<std::uint8_t>((v >> 8) & 0xffU));
+}
+void write_le32(std::vector<std::uint8_t>& out, std::uint32_t v) {
+    for (int i = 0; i < 4; ++i) out.push_back(static_cast<std::uint8_t>((v >> (8 * i)) & 0xffU));
+}
+void write_le64(std::vector<std::uint8_t>& out, std::uint64_t v) {
+    for (int i = 0; i < 8; ++i) out.push_back(static_cast<std::uint8_t>((v >> (8 * i)) & 0xffU));
+}
+void patch_le64(std::uint8_t* dst, std::uint64_t v) noexcept {
+    for (int i = 0; i < 8; ++i) dst[i] = static_cast<std::uint8_t>((v >> (8 * i)) & 0xffU);
+}
+
+// Metal 1.x containers (e.g. SDL2's embedded MSL 1.1 library) omit the MDSZ
+// (bitcode size) tag from function entries; bitcode sizes were implicit from
+// adjacent OFFT bitcode offsets. Synthesize MDSZ before ENDT so m2v_capi can
+// parse legacy libraries cleanly.
+std::optional<std::vector<std::uint8_t>> normalize_legacy_metallib(std::span<const std::uint8_t> bytes) {
+    if (bytes.size() < 88 || std::memcmp(bytes.data(), "MTLB", 4) != 0) return std::nullopt;
+    const auto fl_off = read_le64(bytes.data() + 24);
+    const auto fl_sz = read_le64(bytes.data() + 32);
+    const auto pub_off = read_le64(bytes.data() + 40);
+    const auto priv_off = read_le64(bytes.data() + 56);
+    const auto bc_off = read_le64(bytes.data() + 72);
+    const auto bc_sz = read_le64(bytes.data() + 80);
+    if (fl_off < 88 || fl_off + 4 > bytes.size() || bc_off > bytes.size() || bc_sz > bytes.size() - bc_off)
+        return std::nullopt;
+    const auto nfuncs = read_le32(bytes.data() + fl_off);
+    if (nfuncs == 0 || nfuncs > 65536) return std::nullopt;
+
+    struct FuncEntry {
+        std::size_t tags_off{};
+        std::size_t tags_len{};
+        std::uint64_t bc_rel{};
+        bool has_mdsz{};
+    };
+    std::vector<FuncEntry> entries;
+    entries.reserve(nfuncs);
+    std::vector<std::uint64_t> offsets;
+    offsets.reserve(nfuncs + 1);
+    offsets.push_back(bc_sz);
+
+    std::size_t pos = static_cast<std::size_t>(fl_off) + 4;
+    bool any_missing_mdsz = false;
+    for (std::uint32_t fi = 0; fi < nfuncs; ++fi) {
+        if (pos + 8 > bytes.size()) return std::nullopt;
+        const auto entry_sz = read_le32(bytes.data() + pos);
+        if (entry_sz < 8 || entry_sz > bytes.size() - pos) return std::nullopt;
+        const std::size_t tags_off = pos + 4;
+        const std::size_t tags_len = entry_sz - 4;
+        if (tags_len < 4 || std::memcmp(bytes.data() + tags_off + tags_len - 4, "ENDT", 4) != 0)
+            return std::nullopt;
+
+        bool has_offt = false, has_mdsz = false;
+        std::uint64_t bc_rel = 0;
+        std::uint16_t air_major = 2;
+        std::size_t p = 0;
+        while (p + 4 <= tags_len) {
+            const auto* tag = bytes.data() + tags_off + p;
+            if (std::memcmp(tag, "ENDT", 4) == 0) break;
+            if (p + 6 > tags_len) return std::nullopt;
+            const auto tlen = read_le16(tag + 4);
+            if (p + 6 + tlen > tags_len) return std::nullopt;
+            if (std::memcmp(tag, "OFFT", 4) == 0 && tlen >= 24) {
+                bc_rel = read_le64(tag + 6 + 16);
+                has_offt = true;
+            } else if (std::memcmp(tag, "VERS", 4) == 0 && tlen >= 8) {
+                air_major = read_le16(tag + 6);
+            } else if (std::memcmp(tag, "MDSZ", 4) == 0) {
+                has_mdsz = true;
+            }
+            p += 6 + tlen;
+        }
+        // m2v_capi only translates AIR 2.0+ (LLVM bitcode v2). Let AIR 1.x
+        // (LLVM 3.x bitcode v1, e.g. SDL2's embedded MSL 1.1 library) fail
+        // cleanly at newLibraryWithData:error: so callers can fall back to
+        // OpenGL or MSL source compilation instead of failing at draw time.
+        if (air_major < 2) return std::nullopt;
+        if (!has_offt || bc_rel > bc_sz) return std::nullopt;
+        if (!has_mdsz) any_missing_mdsz = true;
+        entries.push_back({tags_off, tags_len, bc_rel, has_mdsz});
+        offsets.push_back(bc_rel);
+        pos += entry_sz;
+    }
+    if (!any_missing_mdsz) return std::nullopt;
+
+    std::sort(offsets.begin(), offsets.end());
+    offsets.erase(std::unique(offsets.begin(), offsets.end()), offsets.end());
+
+    std::vector<std::uint8_t> new_entries;
+    new_entries.reserve((pos - (static_cast<std::size_t>(fl_off) + 4)) + entries.size() * 14);
+    for (const auto& e : entries) {
+        if (e.has_mdsz) {
+            write_le32(new_entries, static_cast<std::uint32_t>(4 + e.tags_len));
+            new_entries.insert(new_entries.end(), bytes.begin() + static_cast<std::ptrdiff_t>(e.tags_off),
+                               bytes.begin() + static_cast<std::ptrdiff_t>(e.tags_off + e.tags_len));
+            continue;
+        }
+        const auto next_it = std::upper_bound(offsets.begin(), offsets.end(), e.bc_rel);
+        const std::uint64_t next_rel = next_it != offsets.end() ? *next_it : bc_sz;
+        const std::uint64_t mdsz = next_rel > e.bc_rel ? next_rel - e.bc_rel : 0;
+        write_le32(new_entries, static_cast<std::uint32_t>(4 + e.tags_len + 14));
+        new_entries.insert(new_entries.end(), bytes.begin() + static_cast<std::ptrdiff_t>(e.tags_off),
+                           bytes.begin() + static_cast<std::ptrdiff_t>(e.tags_off + e.tags_len - 4));
+        new_entries.insert(new_entries.end(), {'M', 'D', 'S', 'Z'});
+        write_le16(new_entries, 8);
+        write_le64(new_entries, mdsz);
+        new_entries.insert(new_entries.end(), {'E', 'N', 'D', 'T'});
+    }
+
+    const std::size_t old_entries_len = pos - (static_cast<std::size_t>(fl_off) + 4);
+    if (new_entries.size() < old_entries_len) return std::nullopt;
+    const std::uint64_t delta = static_cast<std::uint64_t>(new_entries.size() - old_entries_len);
+
+    std::vector<std::uint8_t> out;
+    out.reserve(bytes.size() + static_cast<std::size_t>(delta));
+    out.insert(out.end(), bytes.begin(), bytes.begin() + static_cast<std::ptrdiff_t>(fl_off + 4));
+    out.insert(out.end(), new_entries.begin(), new_entries.end());
+    out.insert(out.end(), bytes.begin() + static_cast<std::ptrdiff_t>(pos), bytes.end());
+
+    patch_le64(out.data() + 16, static_cast<std::uint64_t>(out.size()));
+    patch_le64(out.data() + 32, fl_sz + delta);
+    if (pub_off >= pos) patch_le64(out.data() + 40, pub_off + delta);
+    if (priv_off >= pos) patch_le64(out.data() + 56, priv_off + delta);
+    if (bc_off >= pos) patch_le64(out.data() + 72, bc_off + delta);
+    return out;
+}
+
+} // namespace
+
 Library::Library(std::span<const std::uint8_t> bytes) {
     const auto& a = api();
     handle_ = a.library_parse(bytes.data(), bytes.size());
+    if (!handle_) {
+        if (const auto normalized = normalize_legacy_metallib(bytes))
+            handle_ = a.library_parse(normalized->data(), normalized->size());
+    }
     if (!handle_) fail(a, "m2v_library_parse");
     try {
         functions_ = take(a, a.library_json(handle_), "m2v_library_json");

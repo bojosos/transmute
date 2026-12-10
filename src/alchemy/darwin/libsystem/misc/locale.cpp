@@ -146,6 +146,11 @@ bool is_utf8_name(std::string_view name) noexcept {
     return name == "UTF-8" || name.ends_with(".UTF-8") || name.ends_with(".utf8");
 }
 
+bool uses_comma_decimal(std::string_view numeric_locale) noexcept {
+    return numeric_locale.starts_with("fr_") || numeric_locale.starts_with("de_") ||
+           numeric_locale.starts_with("es_");
+}
+
 struct Utf8State {
     std::uint32_t cp{};
     std::uint8_t remaining{};
@@ -250,6 +255,7 @@ std::size_t utf8_encode_cp(std::uint32_t wc, std::array<std::uint8_t, 4>& out) {
 struct LocaleData {
     // 0: COLLATE, 1: CTYPE, 2: MONETARY, 3: NUMERIC, 4: TIME, 5: MESSAGES
     std::array<std::string, 6> categories{"C", "C", "C", "C", "C", "C"};
+    std::uint64_t lconv_addr{};
     bool utf8_ctype() const noexcept { return is_utf8_name(categories[1]); }
 };
 
@@ -277,6 +283,7 @@ public:
     std::map<std::uint64_t, Utf8State> internal_mbrtowc_state;
     std::map<std::string, std::uint64_t> name_strings;
     std::uint64_t locale_name{}, utf8_codeset{}, conventions{};
+    std::uint64_t empty_str{}, point_str{}, comma_str{};
     std::array<std::uint64_t, 7> environment_keys{};
     std::uint64_t language_key{};
     std::array<std::uint64_t, 58> language_info{};
@@ -329,7 +336,11 @@ public:
                 else next[category - 1] = *canonical;
             }
             std::lock_guard lock(mutex);
+            const bool numeric_changed = (category == 0 || category == 4);
             global_locale.categories = next;
+            if (numeric_changed && conventions) {
+                context.calling_engine().write64(conventions, uses_comma_decimal(next[3]) ? comma_str : point_str);
+            }
         }
         if (category != 0) return next[category - 1];
         const bool uniform = std::all_of(next.begin() + 1, next.end(), [&](const std::string& s) { return s == next[0]; });
@@ -370,6 +381,36 @@ public:
         return global_locale;
     }
 
+    std::uint64_t alloc_lconv_locked(std::string_view numeric_locale) {
+        const auto addr = context.allocate_guest(96);
+        auto& memory = context.calling_engine();
+        memory.write64(addr, uses_comma_decimal(numeric_locale) ? comma_str : point_str);
+        for (unsigned at = 1; at < 10; ++at) memory.write64(addr + at * 8, empty_str);
+        memory.fill_bytes(addr + 80, 127, 14);
+        return addr;
+    }
+
+    std::uint64_t active_lconv(std::uint64_t handle, bool localized) {
+        std::lock_guard lock(mutex);
+        auto ensure = [&](LocaleData& data) -> std::uint64_t {
+            if (!data.lconv_addr) data.lconv_addr = alloc_lconv_locked(data.categories[3]);
+            return data.lconv_addr;
+        };
+        if (localized) {
+            if (handle == UINT64_MAX) return conventions;
+            if (handle != 0) {
+                const auto it = locales.find(handle);
+                if (it == locales.end()) throw LocaleError{einval};
+                return ensure(it->second);
+            }
+        }
+        const auto id = context.current_thread()->identity;
+        if (const auto th = current_locales.find(id); th != current_locales.end() && th->second != UINT64_MAX) {
+            if (const auto it = locales.find(th->second); it != locales.end()) return ensure(it->second);
+        }
+        return conventions;
+    }
+
     bool is_utf8(std::uint64_t handle, bool localized) {
         return snapshot_locale(handle, localized).utf8_ctype();
     }
@@ -397,8 +438,9 @@ void install(ProcessContext& context, std::string symbol, Operation operation, s
 std::function<bool(std::uint64_t)> install_darwin_locale(ProcessContext& context) {
     auto state = std::make_shared<LocaleState>(context);
     auto& memory = context.calling_engine();
-    const auto empty = context.allocate_guest(1), point = context.allocate_guest(2);
-    write_string(memory, empty, ""); write_string(memory, point, ".");
+    const auto empty = context.allocate_guest(1), point = context.allocate_guest(2), comma = context.allocate_guest(2);
+    write_string(memory, empty, ""); write_string(memory, point, "."); write_string(memory, comma, ",");
+    state->empty_str = empty; state->point_str = point; state->comma_str = comma;
     state->locale_name = context.allocate_guest(2); write_string(memory, state->locale_name, "C");
     state->name_strings.emplace("C", state->locale_name);
     state->utf8_codeset = context.allocate_guest(6); write_string(memory, state->utf8_codeset, "UTF-8");
@@ -429,9 +471,10 @@ std::function<bool(std::uint64_t)> install_darwin_locale(ProcessContext& context
     state->language_info[50] = point;
     language_value(52, "^[yY]"); language_value(53, "^[nN]");
     language_value(54, "yes"); language_value(55, "no"); language_value(57, "md");
-    for (const auto localized : {false, true}) install(context, localized ? "_nl_langinfo_l" : "_nl_langinfo", [state, empty, localized](auto& s, auto&) {
+    for (const auto localized : {false, true}) install(context, localized ? "_nl_langinfo_l" : "_nl_langinfo", [state, empty, localized](auto& s, auto& m) {
         const bool utf8 = state->is_utf8(localized ? s.x[1] : 0, localized);
         if (s.x[0] == 0 && utf8) return state->utf8_codeset; // CODESET
+        if (s.x[0] == 50) return m.read64(state->active_lconv(localized ? s.x[1] : 0, localized)); // RADIXCHAR
         // POSIX specifies an empty string for an unrecognized item.
         return s.x[0] < state->language_info.size() ? state->language_info[static_cast<std::size_t>(s.x[0])] : empty;
     }, 0);
@@ -452,8 +495,8 @@ std::function<bool(std::uint64_t)> install_darwin_locale(ProcessContext& context
         std::lock_guard lock(state->mutex);
         return state->intern_name_locked(result);
     }, 0);
-    install(context, "_localeconv", [state](auto&, auto&) { return state->conventions; });
-    install(context, "_localeconv_l", [state](auto& s, auto&) { state->check_locale(s.x[0]); return state->conventions; });
+    install(context, "_localeconv", [state](auto&, auto&) { return state->active_lconv(0, false); });
+    install(context, "_localeconv_l", [state](auto& s, auto&) { return state->active_lconv(s.x[0], true); });
     install(context, "___mb_cur_max", [state](auto&, auto&) { return std::uint64_t{state->is_utf8(0, false) ? 4ULL : 1ULL}; });
     install(context, "___mb_cur_max_l", [state](auto& s, auto&) { return std::uint64_t{state->is_utf8(s.x[0], true) ? 4ULL : 1ULL}; });
     install(context, "_newlocale", [state](auto& s, auto& m) {
@@ -478,14 +521,21 @@ std::function<bool(std::uint64_t)> install_darwin_locale(ProcessContext& context
         if (s.x[2] != 0 && s.x[2] != UINT64_MAX) {
             std::lock_guard lock(state->mutex);
             if (const auto it = state->locales.find(s.x[2]); it != state->locales.end()) {
+                const auto existing_lconv = it->second.lconv_addr;
                 it->second = base_data;
+                it->second.lconv_addr = existing_lconv;
+                if (existing_lconv) {
+                    m.write64(existing_lconv, uses_comma_decimal(base_data.categories[3]) ? state->comma_str : state->point_str);
+                }
                 return s.x[2];
             }
         }
+        base_data.lconv_addr = 0;
         return state->create_locale(base_data);
     }, 0);
     install(context, "_duplocale", [state](auto& s, auto&) {
-        const auto data = state->snapshot_locale(s.x[0], true);
+        auto data = state->snapshot_locale(s.x[0], true);
+        data.lconv_addr = 0;
         return state->create_locale(data);
     }, 0);
     install(context, "_querylocale", [state](auto& s, auto&) {
@@ -499,7 +549,15 @@ std::function<bool(std::uint64_t)> install_darwin_locale(ProcessContext& context
     }, 0);
     install(context, "_freelocale", [state](auto& s, auto&) {
         if (s.x[0] == 0 || s.x[0] == UINT64_MAX) throw LocaleError{einval};
-        { std::lock_guard lock(state->mutex); if (!state->locales.erase(s.x[0])) throw LocaleError{einval}; }
+        std::uint64_t lconv_to_free = 0;
+        {
+            std::lock_guard lock(state->mutex);
+            const auto it = state->locales.find(s.x[0]);
+            if (it == state->locales.end()) throw LocaleError{einval};
+            lconv_to_free = it->second.lconv_addr;
+            state->locales.erase(it);
+        }
+        if (lconv_to_free) state->context.release_guest(lconv_to_free);
         state->context.release_guest(s.x[0]);
         return std::uint64_t{0};
     });
@@ -749,18 +807,68 @@ std::function<bool(std::uint64_t)> install_darwin_locale(ProcessContext& context
     for (const auto floating : {0, 1, 2}) for (const auto wide : {false, true}) for (const auto localized : {false, true}) {
         const auto name = std::string(wide ? "_wcs" : "_str") + (floating == 0 ? "tof" : (floating == 1 ? "tod" : "told")) + (localized ? "_l" : "");
         install(context, name, [state, floating, wide, localized](auto& s, auto& m) {
-            if (localized) state->check_locale(s.x[2]);
+            const auto lconv_addr = state->active_lconv(localized ? s.x[2] : 0, localized);
+            const auto dp_ptr = m.read64(lconv_addr);
+            std::string dp = dp_ptr ? string(m, dp_ptr) : std::string(".");
+            if (dp.empty()) dp = ".";
             std::string input;
             if (wide) { for (const auto value : wide_string(m, s.x[0])) { if (value > 127) throw LocaleError{eilseq}; input += static_cast<char>(value); } }
             else input = string(m, s.x[0]);
+
+            std::string normalized;
+            const std::string* target = &input;
+            bool dp_replaced = false;
+            std::size_t dp_norm_pos = 0;
+            if (dp != ".") {
+                std::size_t pos = 0;
+                while (pos < input.size() && (input[pos] == ' ' || (input[pos] >= '\t' && input[pos] <= '\r'))) ++pos;
+                if (pos < input.size() && (input[pos] == '+' || input[pos] == '-')) ++pos;
+                const auto is_ascii_ci = [&](std::string_view lit) {
+                    if (pos + lit.size() > input.size()) return false;
+                    for (std::size_t k = 0; k < lit.size(); ++k) {
+                        char c = input[pos + k];
+                        if (c >= 'A' && c <= 'Z') c = static_cast<char>(c - 'A' + 'a');
+                        if (c != lit[k]) return false;
+                    }
+                    return true;
+                };
+                if (!is_ascii_ci("inf") && !is_ascii_ci("nan")) {
+                    const bool hex = pos + 1 < input.size() && input[pos] == '0' &&
+                                     (input[pos + 1] == 'x' || input[pos + 1] == 'X');
+                    if (hex) pos += 2;
+                    normalized.assign(input, 0, pos);
+                    const auto is_digit = [hex](char c) {
+                        return (c >= '0' && c <= '9') ||
+                               (hex && ((c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F')));
+                    };
+                    while (pos < input.size() && is_digit(input[pos])) normalized.push_back(input[pos++]);
+                    if (pos + dp.size() <= input.size() && input.compare(pos, dp.size(), dp) == 0) {
+                        dp_replaced = true;
+                        dp_norm_pos = normalized.size();
+                        normalized.push_back('.');
+                        pos += dp.size();
+                        while (pos < input.size() && is_digit(input[pos])) normalized.push_back(input[pos++]);
+                    }
+                    if (pos < input.size() && (hex ? (input[pos] == 'p' || input[pos] == 'P')
+                                                   : (input[pos] == 'e' || input[pos] == 'E'))) {
+                        normalized.push_back(input[pos++]);
+                        if (pos < input.size() && (input[pos] == '+' || input[pos] == '-')) normalized.push_back(input[pos++]);
+                        while (pos < input.size() && input[pos] >= '0' && input[pos] <= '9') normalized.push_back(input[pos++]);
+                    }
+                    target = &normalized;
+                }
+            }
+
             char* end = nullptr;
             errno = 0;
 #ifdef _WIN32
-            const auto value = floating == 0 ? static_cast<double>(_strtof_l(input.c_str(), &end, state->host_locale)) : _strtod_l(input.c_str(), &end, state->host_locale);
+            const auto value = floating == 0 ? static_cast<double>(_strtof_l(target->c_str(), &end, state->host_locale)) : _strtod_l(target->c_str(), &end, state->host_locale);
 #else
-            const auto value = floating == 0 ? static_cast<double>(std::strtof(input.c_str(), &end)) : std::strtod(input.c_str(), &end);
+            const auto value = floating == 0 ? static_cast<double>(std::strtof(target->c_str(), &end)) : std::strtod(target->c_str(), &end);
 #endif
-            if (s.x[1]) m.write64(s.x[1], checked(s.x[0], static_cast<std::uint64_t>(end - input.c_str()) * (wide ? 4 : 1)));
+            auto consumed = static_cast<std::size_t>(end - target->c_str());
+            if (dp_replaced && consumed > dp_norm_pos) consumed += dp.size() - 1;
+            if (s.x[1]) m.write64(s.x[1], checked(s.x[0], static_cast<std::uint64_t>(consumed) * (wide ? 4 : 1)));
             if (errno == ERANGE) state->context.set_errno(erange);
             // Canonicalize quiet NaN bit patterns to match ARM64 Darwin (UCRT sets
             // sign bit / all-ones payload on "nan").

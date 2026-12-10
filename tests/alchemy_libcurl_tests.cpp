@@ -28,11 +28,11 @@
 namespace {
 
 const std::string expected =
-    "curl 8.23.0 ssl none ipv6 yes threaded yes\n"
+    "curl 8.23.0 ssl AlchemySecureTransport/1.0 ipv6 yes threaded yes\n"
     "easy get: No error status 200 body \"GET /hello?x=1 body=0\"\n"
     "multi post: No error body \"POST /submit body=22\"\n"
     "file: No error body \"from a file\"\n"
-    "https: Unsupported protocol\n";
+    "https: Could not connect to server\n";
 
 void require(bool condition, const std::string& message) {
     if (!condition) throw std::runtime_error(message);

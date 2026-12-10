@@ -325,6 +325,24 @@ std::uint32_t hal_default_output() {
     return value.bytes[0] | (value.bytes[1] << 8) | (value.bytes[2] << 16) | (static_cast<std::uint32_t>(value.bytes[3]) << 24);
 }
 
+std::optional<std::uint32_t> hal_device_by_uid(std::string_view uid, bool input) {
+    const auto state = current();
+    if (!state || uid.empty()) return std::nullopt;
+    std::lock_guard lock(state->mutex);
+    for (const auto id : state->get().devices()) {
+        if (const auto* device = state->get().device(id); device && device->input == input && device->uid == uid) return id;
+    }
+    return std::nullopt;
+}
+
+std::string hal_device_uid(std::uint32_t id) {
+    const auto state = current();
+    if (!state || !id) return {};
+    std::lock_guard lock(state->mutex);
+    const auto* device = state->get().device(id);
+    return device ? device->uid : std::string{};
+}
+
 std::shared_ptr<hal_io::InputIo> hal_input_io(std::uint32_t device) {
     const auto state = current();
     if (!state) return nullptr;
