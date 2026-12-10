@@ -145,6 +145,8 @@ private:
     void flush(ContextState& state);
     // A layer's state (made on first use; `make` false: nullptr when there is none).
     std::shared_ptr<LayerState> layer(Address object, bool make = true);
+    // An NSOpenGLView's state (kept off objc_.host_state so NSView's AppKit ViewState is preserved).
+    std::shared_ptr<ViewState> view_state(Address object, bool make = true);
 
     ProcessContext& process_;
     ObjcRuntime& objc_;
@@ -153,6 +155,7 @@ private:
     std::mutex mutex_;
     std::map<Address, Address> by_cgl_;   // CGLContextObj -> NSOpenGLContext
     std::map<Address, std::shared_ptr<LayerState>> layers_;   // CAOpenGLLayer -> its state
+    std::map<Address, std::shared_ptr<ViewState>> views_;     // NSOpenGLView -> its state
 };
 
 std::shared_ptr<LayerState> NsOpenGl::layer(Address object, bool make) {
@@ -161,6 +164,14 @@ std::shared_ptr<LayerState> NsOpenGl::layer(Address object, bool make) {
     if (found != layers_.end()) return found->second;
     if (!make) return nullptr;
     return layers_[object] = std::make_shared<LayerState>();
+}
+
+std::shared_ptr<ViewState> NsOpenGl::view_state(Address object, bool make) {
+    std::lock_guard lock(mutex_);
+    const auto found = views_.find(object);
+    if (found != views_.end()) return found->second;
+    if (!make) return nullptr;
+    return views_[object] = std::make_shared<ViewState>();
 }
 
 std::int32_t NsOpenGl::describe(Address pixel_format_cgl, std::uint32_t attribute) {
@@ -184,7 +195,7 @@ std::pair<std::int32_t, std::int32_t> NsOpenGl::pixel_size(Address view) {
     const auto bounds = objc_.send(view, "bounds");
     double width = bounds.d(2), height = bounds.d(3);
     bool best = false;
-    if (const auto state = objc_.find_host_state<ViewState>(view)) best = state->best_resolution;
+    if (const auto state = view_state(view, false)) best = state->best_resolution;
     if (best) {
         const auto window = send(view, "window");
         double scale = 1;
@@ -670,25 +681,25 @@ void NsOpenGl::install() {
         for (unsigned i = 0; i < 4; ++i) frame.v[i] = {s.v[i][0], s.v[i][1]};
         const auto format = s.x[2];
         const auto view = self->objc_.send_super(s.x[0], view_class, self->objc_.selector("initWithFrame:"), frame).x0;
-        if (view) self->objc_.host_state<ViewState>(view)->pixel_format = format ? self->send(format, "retain") : 0;
+        if (view) self->view_state(view)->pixel_format = format ? self->send(format, "retain") : 0;
         s.x[0] = view;
     }, false, "@@:{CGRect={CGPoint=dd}{CGSize=dd}}@");
     method(view_class, "pixelFormat", [self, view_class](CpuState& s, GuestMemory&) {
-        const auto state = self->objc_.host_state<ViewState>(s.x[0]);
+        const auto state = self->view_state(s.x[0]);
         if (!state->pixel_format) {
             state->pixel_format = self->send(self->send(view_class, "defaultPixelFormat"), "retain");
         }
         s.x[0] = state->pixel_format;
     });
     method(view_class, "setPixelFormat:", [self](CpuState& s, GuestMemory&) {
-        const auto state = self->objc_.host_state<ViewState>(s.x[0]);
+        const auto state = self->view_state(s.x[0]);
         if (s.x[2]) static_cast<void>(self->send(s.x[2], "retain"));
         if (state->pixel_format) static_cast<void>(self->send(state->pixel_format, "release"));
         state->pixel_format = s.x[2];
     }, false, "v@:@");
     method(view_class, "openGLContext", [self, context_class](CpuState& s, GuestMemory&) {
         const auto view = s.x[0];
-        const auto state = self->objc_.host_state<ViewState>(view);
+        const auto state = self->view_state(view);
         if (!state->context) {
             CallRegs r{};
             r.x[2] = self->send(view, "pixelFormat");
@@ -709,7 +720,7 @@ void NsOpenGl::install() {
         s.x[0] = state->context;
     });
     method(view_class, "setOpenGLContext:", [self](CpuState& s, GuestMemory&) {
-        const auto state = self->objc_.host_state<ViewState>(s.x[0]);
+        const auto state = self->view_state(s.x[0]);
         if (s.x[2]) static_cast<void>(self->send(s.x[2], "retain"));
         if (state->context) {
             static_cast<void>(self->send(state->context, "clearDrawable"));
@@ -720,8 +731,8 @@ void NsOpenGl::install() {
         if (s.x[2]) static_cast<void>(self->send1(s.x[2], "setView:", s.x[0]));
     }, false, "v@:@");
     method(view_class, "clearGLContext", [self](CpuState& s, GuestMemory&) {
-        const auto state = self->objc_.host_state<ViewState>(s.x[0]);
-        if (!state->context) return;
+        const auto state = self->view_state(s.x[0], false);
+        if (!state || !state->context) return;
         static_cast<void>(self->send(state->context, "clearDrawable"));
         static_cast<void>(self->send(state->context, "release"));
         state->context = 0;
@@ -730,16 +741,16 @@ void NsOpenGl::install() {
     method(view_class, "prepareOpenGL", [](CpuState&, GuestMemory&) {}, false, "v@:");
     method(view_class, "reshape", [](CpuState&, GuestMemory&) {}, false, "v@:");
     method(view_class, "update", [self](CpuState& s, GuestMemory&) {
-        if (const auto state = self->objc_.find_host_state<ViewState>(s.x[0]); state && state->context)
+        if (const auto state = self->view_state(s.x[0], false); state && state->context)
             static_cast<void>(self->send(state->context, "update"));
     }, false, "v@:");
     method(view_class, "isOpaque", [](CpuState& s, GuestMemory&) { s.x[0] = 1; }, false, "B@:");
     method(view_class, "wantsBestResolutionOpenGLSurface", [self](CpuState& s, GuestMemory&) {
-        const auto state = self->objc_.find_host_state<ViewState>(s.x[0]);
+        const auto state = self->view_state(s.x[0], false);
         s.x[0] = state && state->best_resolution ? 1 : 0;
     }, false, "B@:");
     method(view_class, "setWantsBestResolutionOpenGLSurface:", [self](CpuState& s, GuestMemory&) {
-        self->objc_.host_state<ViewState>(s.x[0])->best_resolution = (s.x[2] & 0xFF) != 0;
+        self->view_state(s.x[0])->best_resolution = (s.x[2] & 0xFF) != 0;
     }, false, "v@:B");
     // AppKit's display of the view: the context is current, then -drawRect: draws and flushes.
     method(view_class, "displayLayer:", [self](CpuState& s, GuestMemory&) {
@@ -754,7 +765,15 @@ void NsOpenGl::install() {
         static_cast<void>(self->objc_.send(view, "drawRect:", rect));
     }, false, "v@:@");
     method(view_class, "dealloc", [self, view_class](CpuState& s, GuestMemory&) {
-        if (const auto state = self->objc_.find_host_state<ViewState>(s.x[0])) {
+        std::shared_ptr<ViewState> state;
+        {
+            std::lock_guard lock(self->mutex_);
+            if (const auto it = self->views_.find(s.x[0]); it != self->views_.end()) {
+                state = std::move(it->second);
+                self->views_.erase(it);
+            }
+        }
+        if (state) {
             if (state->context) {
                 static_cast<void>(self->send(state->context, "clearDrawable"));
                 static_cast<void>(self->send(state->context, "release"));

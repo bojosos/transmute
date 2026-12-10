@@ -292,7 +292,7 @@ function renderInspector() {
       <select id="presetSel">
         <option value="auto">Automatic (Default Metal / Vulkan / GL)</option>
         <option value="opengl">Force SDL OpenGL (SDL_RENDER_DRIVER=opengl)</option>
-        <option value="vulkan">Prefer Vulkan (--graphics=vulkan / --rendering-driver vulkan)</option>
+        <option value="vulkan">Prefer Metal / Vulkan (--rendering-driver metal / --graphics=vulkan)</option>
       </select>
     </div>
     <div class="field">

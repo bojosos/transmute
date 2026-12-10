@@ -1506,12 +1506,26 @@ struct Extra {
         } catch (...) { release(object); throw; }
         return object;
     }
+    std::optional<std::string> provider_framework_executable(std::string_view raw_path) const {
+        const auto key = trim_slashes(std::string(raw_path));
+        constexpr std::string_view suffix = ".framework";
+        if (!key.ends_with(suffix)) return std::nullopt;
+        const auto slash = key.rfind('/');
+        if (slash == std::string::npos || slash + 1 >= key.size() - suffix.size()) return std::nullopt;
+        const auto name = key.substr(slash + 1, key.size() - slash - 1 - suffix.size());
+        for (const auto& candidate : {key + "/Versions/A/" + name, key + "/Versions/C/" + name,
+                                      key + "/Versions/B/" + name, key + "/" + name}) {
+            if (ProcessContext::is_provider_library(candidate)) return candidate;
+        }
+        return std::nullopt;
+    }
     // The process's bundle for `path` (+0), made on first use.
     Address cached_bundle(const std::string& path) {
         const auto key = trim_slashes(path);
         std::lock_guard lock(bundles_mutex);
         if (const auto found = bundles.find(key); found != bundles.end()) return found->second;
-        return bundles[key] = make_bundle(key, {});
+        const auto provider_exec = provider_framework_executable(key);
+        return bundles[key] = make_bundle(key, provider_exec ? *provider_exec : std::string{});
     }
     std::shared_ptr<BundleState> bundle_of(Address object) { return state_of<BundleState>(object); }
     std::string contents(const BundleState& bundle) { return bundle.application ? bundle.path + "/Contents" : bundle.path; }
@@ -1787,12 +1801,16 @@ struct Extra {
         method(b, "bundleWithPath:", [this](auto& state, auto&) {
             std::error_code error;
             const auto path = text(state.x[2]);
-            if (!std::filesystem::is_directory(host_path(path), error)) { state.x[0] = 0; return; }
+            if (!std::filesystem::is_directory(host_path(path), error) && !provider_framework_executable(path)) {
+                state.x[0] = 0; return;
+            }
             state.x[0] = cached_bundle(path);
         }, true);
         method(b, "initWithPath:", [this](auto& state, auto&) {
             std::error_code error; const auto path = text(state.x[2]);
-            if (!std::filesystem::is_directory(host_path(path), error)) { replace(state, 0); return; }
+            if (!std::filesystem::is_directory(host_path(path), error) && !provider_framework_executable(path)) {
+                replace(state, 0); return;
+            }
             replace(state, retain(cached_bundle(path)));
         });
         method(b, "dealloc", [this](auto& state, auto&) {

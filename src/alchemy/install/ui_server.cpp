@@ -3,6 +3,7 @@
 #include "alchemy/host/files.hpp"
 #include "alchemy/host/net.hpp"
 #include "alchemy/host/process.hpp"
+#include "alchemy/host/system.hpp"
 #include "alchemy/inspection.hpp"
 #include "alchemy/launcher_script.hpp"
 #include "alchemy/path.hpp"
@@ -242,6 +243,17 @@ std::string sanitize_filename(std::string_view name) {
     return out.empty() ? std::string("package.zip") : out;
 }
 
+void remember_ui_root(const std::filesystem::path& root) {
+    std::error_code ec;
+    if (!std::filesystem::is_regular_file(root / std::filesystem::path(alchemy_root_marker), ec)) return;
+    if (const auto data = host::system::known_directory(host::system::Directory::data); data && !data->empty()) {
+        const auto dir = utf8_path(*data);
+        std::filesystem::create_directories(dir, ec);
+        std::ofstream out(dir / "ui-last-root.txt", std::ios::binary | std::ios::trunc);
+        if (out) out << path_utf8(root) << '\n';
+    }
+}
+
 std::optional<std::string> find_in_path(std::string_view exe) {
     const auto path_env = host::process::environment("PATH");
     if (!path_env) return std::nullopt;
@@ -267,19 +279,20 @@ std::optional<std::string> find_in_path(std::string_view exe) {
 
 void open_desktop_window(const std::string& url) {
     std::error_code ec;
+    const auto profile_dir = std::filesystem::temp_directory_path(ec) / "alchemy-ui-profile";
 #ifdef _WIN32
-    const std::array<std::string, 6> candidates{
-        "C:/Program Files (x86)/Microsoft/Edge/Application/msedge.exe",
-        "C:/Program Files/Microsoft/Edge/Application/msedge.exe",
-        "C:/Program Files/Google/Chrome/Application/chrome.exe",
-        "C:/Program Files (x86)/Google/Chrome/Application/chrome.exe",
-        "C:/Program Files/BraveSoftware/Brave-Browser/Application/brave.exe",
-        ""};
+    const std::array<std::string, 5> candidates{
+        "C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe",
+        "C:\\Program Files (x86)\\Google\\Chrome\\Application\\chrome.exe",
+        "C:\\Program Files (x86)\\Microsoft\\Edge\\Application\\msedge.exe",
+        "C:\\Program Files\\Microsoft\\Edge\\Application\\msedge.exe",
+        "C:\\Program Files\\BraveSoftware\\Brave-Browser\\Application\\brave.exe"};
     for (const auto& c : candidates) {
         if (!c.empty() && std::filesystem::is_regular_file(utf8_path(c), ec)) {
             host::process::Spawn sp;
             sp.program = c;
-            sp.arguments = {"--app=" + url, "--window-size=1200,800"};
+            sp.arguments = {"--app=" + url, "--window-size=1220,820", "--no-first-run", "--no-default-browser-check"};
+            if (!ec) sp.arguments.push_back("--user-data-dir=" + path_utf8(profile_dir));
             sp.detached = true;
             if (auto child = host::process::spawn(sp)) {
                 host::close(child->thread);
@@ -303,7 +316,8 @@ void open_desktop_window(const std::string& url) {
         if (const auto bin = find_in_path(name)) {
             host::process::Spawn sp;
             sp.program = *bin;
-            sp.arguments = {"--app=" + url, "--window-size=1200,800"};
+            sp.arguments = {"--app=" + url, "--window-size=1220,820", "--no-first-run", "--no-default-browser-check"};
+            if (!ec) sp.arguments.push_back("--user-data-dir=" + path_utf8(profile_dir));
             sp.detached = true;
             if (auto child = host::process::spawn(sp)) {
                 host::close(child->thread);
@@ -509,7 +523,7 @@ struct UiServer::Impl {
     }
 
     std::vector<std::filesystem::path> effective_runtime_dirs(const std::filesystem::path& root) const {
-        const auto env = host::process::environment_block();
+        const auto env = apply_root_env(root, host::process::environment_block());
         return discover_runtime_directories(options.runtime_directories, root, env, options.allow_auto_runtime);
     }
 
@@ -688,6 +702,7 @@ struct UiServer::Impl {
                     active_root = std::filesystem::weakly_canonical(next, ec);
                     if (ec) active_root = next;
                 }
+                remember_ui_root(next);
                 return json_response("{\"ok\":true}");
             } catch (const std::exception& e) {
                 return error_response(400, "Bad Request", e.what());
@@ -789,7 +804,7 @@ struct UiServer::Impl {
             }
             try {
                 const auto app = resolve_installed_app(root, body.at("app").str);
-                const auto self_exe = host::process::image_path(0);
+                const auto self_exe = host::process::image_path(host::process::current_pid());
                 if (!self_exe) return error_response(500, "Internal Server Error", "unable to locate alchemy binary");
 
                 std::error_code ec;
@@ -814,14 +829,18 @@ struct UiServer::Impl {
                 }
                 sp.arguments.push_back(app.bundle_name);
                 for (const auto& a : extra) sp.arguments.push_back(a);
-                if (preset == "vulkan" && extra.empty()) {
+                if (extra.empty()) {
                     const auto lower = ascii_lower(app.bundle_name);
-                    if (lower.find("godot") != std::string::npos) {
-                        sp.arguments.push_back("--project-manager");
-                        sp.arguments.push_back("--rendering-driver");
-                        sp.arguments.push_back("vulkan");
-                    } else if (lower.find("ppsspp") != std::string::npos) {
-                        sp.arguments.push_back("--graphics=vulkan");
+                    if (preset == "vulkan") {
+                        if (lower.find("godot") != std::string::npos) {
+                            sp.arguments.push_back("--rendering-driver");
+                            sp.arguments.push_back("metal");
+                        } else if (lower.find("ppsspp") != std::string::npos) {
+                            sp.arguments.push_back("--graphics=vulkan");
+                        }
+                    } else if (preset == "opengl" && lower.find("supertux") != std::string::npos) {
+                        sp.arguments.push_back("--renderer");
+                        sp.arguments.push_back("opengl");
                     }
                 }
                 sp.standard_output = inh_out;
@@ -992,9 +1011,11 @@ const std::string& UiServer::token() const noexcept { return impl_->token; }
 int run_ui_command(const UiOptions& options) {
     UiServer server(options);
     server.start();
+    const auto root_used = options.root.empty() ? default_alchemy_root() : options.root;
+    remember_ui_root(root_used);
     const auto u = server.url();
     std::cout << "Alchemy Desktop UI: " << u << "\n"
-              << "Bottle root: " << path_utf8(options.root.empty() ? default_alchemy_root() : options.root) << "\n"
+              << "Bottle root: " << path_utf8(root_used) << "\n"
               << "Press Ctrl+C to stop.\n" << std::flush;
     const bool no_browser_env = host::process::environment("ALCHEMY_UI_NO_BROWSER").value_or("") == "1";
     if (options.open_browser && !no_browser_env) open_desktop_window(u);

@@ -247,12 +247,35 @@ void AppKit::install_alert() {
                 static_cast<void>(send_id(state->suppression_button, "setState:", {suppressed ? 1u : 0u}));
         };
         if (const auto accessory = state->accessory) {
-            // Only the empty spacer view is understood.
             const auto info = is_kind(accessory, view) ? view_state(accessory) : nullptr;
-            if (!info || objc.object_class(accessory) != view || !info->subviews.empty() || info->layer)
-                unsupported("NSAlert accessory views with content (only an empty NSView sizing the alert is provided)");
-            request.width = info->frame.size.width;
-            note_trace("NSAlert accessory view is an empty spacer " + std::to_string(info->frame.size.width) + " points wide");
+            const auto text_field_cls = objc.find_class("NSTextField");
+            const auto text_view_cls = objc.find_class("NSTextView");
+            const auto scroll_view_cls = objc.find_class("NSScrollView");
+            auto extract_text = [&](Address v) -> std::optional<std::string> {
+                if (!v) return std::nullopt;
+                if (text_field_cls && is_kind(v, text_field_cls)) return text(send(v, "stringValue").x0);
+                if (text_view_cls && is_kind(v, text_view_cls)) return text(send(v, "string").x0);
+                if (scroll_view_cls && is_kind(v, scroll_view_cls)) {
+                    const auto doc = send(v, "documentView").x0;
+                    if (doc && text_view_cls && is_kind(doc, text_view_cls)) return text(send(doc, "string").x0);
+                    if (doc && text_field_cls && is_kind(doc, text_field_cls)) return text(send(doc, "stringValue").x0);
+                }
+                return std::nullopt;
+            };
+            if (const auto extra = extract_text(accessory)) {
+                if (info) request.width = info->frame.size.width;
+                if (!extra->empty()) {
+                    if (!request.informative.empty()) request.informative += "\n\n";
+                    request.informative += *extra;
+                }
+                note_trace("NSAlert accessory text view extracted into informative text");
+            } else {
+                // Only an empty spacer NSView (or text/scroll accessory view above) is understood.
+                if (!info || objc.object_class(accessory) != view || !info->subviews.empty() || info->layer)
+                    unsupported("NSAlert accessory views with content (only an empty NSView sizing the alert is provided)");
+                request.width = info->frame.size.width;
+                note_trace("NSAlert accessory view is an empty spacer " + std::to_string(info->frame.size.width) + " points wide");
+            }
         }
         {
             const auto bundle = send(objc.find_class("NSBundle"), "mainBundle").x0;

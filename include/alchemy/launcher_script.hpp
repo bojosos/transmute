@@ -27,4 +27,10 @@ struct ResolvedLauncherScript {
     const std::vector<std::string>& guest_arguments,
     const std::vector<std::string>& environment);
 
+// Returns true if `path` (a Mach-O executable or .app bundle) or a bundled SDL2 dylib
+// embeds SDL2's legacy Metal 1.1 (AIR 1.x / LLVM 3.x bitcode v1) shader library, which
+// upstream m2v_capi cannot translate yet (and which SDL2's METAL_CreateRenderer does not
+// gracefully abort on). Used to default SDL_RENDER_DRIVER=opengl when unset by the user.
+[[nodiscard]] bool uses_legacy_sdl2_air1_metallib(const std::filesystem::path& path);
+
 } // namespace alchemy

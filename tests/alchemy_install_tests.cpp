@@ -15,6 +15,7 @@
 #include "alchemy/ui_server.hpp"
 
 #include <cstdio>
+#include <cstring>
 #include <filesystem>
 #include <fstream>
 #include <iostream>
@@ -829,6 +830,39 @@ void shebang_launcher_resolution() {
 
     // Non-script file returns nullopt.
     require(!alchemy::resolve_shebang_launcher(real_bin, {}, {}).has_value(), "non-shebang returns nullopt");
+
+    // Legacy SDL2 AIR 1.x metallib detection: synthetic AIR 1.8 MTLB + SDL_Solid_vertex returns true; plain binary returns false.
+    require(!alchemy::uses_legacy_sdl2_air1_metallib(real_bin), "plain binary is not SDL2 AIR 1.x");
+    {
+        std::string blob(256, '\0');
+        std::memcpy(blob.data(), "MTLB", 4);
+        const std::uint64_t fl_off = 88;
+        std::memcpy(blob.data() + 24, &fl_off, 8);
+        // Entry: size(4) + NAME(6+17) + VERS(6+8) + ENDT(4) = 45
+        const std::uint32_t esz = 45;
+        std::memcpy(blob.data() + fl_off + 4, &esz, 4);
+        std::size_t p = fl_off + 8;
+        std::memcpy(blob.data() + p, "NAME", 4);
+        const std::uint16_t nlen = 17;
+        std::memcpy(blob.data() + p + 4, &nlen, 2);
+        std::memcpy(blob.data() + p + 6, "SDL_Solid_vertex", 17);
+        p += 6 + 17;
+        std::memcpy(blob.data() + p, "VERS", 4);
+        const std::uint16_t vlen = 8;
+        std::memcpy(blob.data() + p + 4, &vlen, 2);
+        const std::uint16_t air_major = 1, air_minor = 8, msl_major = 1, msl_minor = 1;
+        std::memcpy(blob.data() + p + 6, &air_major, 2);
+        std::memcpy(blob.data() + p + 8, &air_minor, 2);
+        std::memcpy(blob.data() + p + 10, &msl_major, 2);
+        std::memcpy(blob.data() + p + 12, &msl_minor, 2);
+        p += 6 + 8;
+        std::memcpy(blob.data() + p, "ENDT", 4);
+        const auto fake_sdl = temp.base / "fake_sdl_game";
+        write(fake_sdl, blob);
+        require(alchemy::uses_legacy_sdl2_air1_metallib(fake_sdl), "detects embedded SDL2 AIR 1.x MTLB");
+    }
+    require(static_cast<bool>(alchemy::host::process::image_path(alchemy::host::process::current_pid())),
+            "host::process::image_path(current_pid) resolves self executable");
 }
 
 void ui_server_roundtrip() {

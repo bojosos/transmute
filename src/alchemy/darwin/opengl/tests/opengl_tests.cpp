@@ -233,6 +233,25 @@ void appkit_contexts(Fixture& f) {
     require(surface != 0 && f.call(iosurface, "_IOSurfaceGetWidth", {surface}) == 8 && f.call(iosurface, "_IOSurfaceGetHeight", {surface}) == 6,
             "an IOSurface of the view's size");
     const auto base = f.call(iosurface, "_IOSurfaceGetBaseAddress", {surface});
+    // NSOpenGLView initWithFrame:pixelFormat: must preserve NSView's AppKit host state (no type collision).
+    {
+        alchemy::CallRegs gl_frame{};
+        gl_frame.set_d(0, 0); gl_frame.set_d(1, 0); gl_frame.set_d(2, 16); gl_frame.set_d(3, 12);
+        gl_frame.x[2] = format;
+        const auto gl_view = f.objc.send(f.send(f.cls("NSOpenGLView"), "alloc"), "initWithFrame:pixelFormat:", gl_frame).x0;
+        require(gl_view != 0 && f.send(gl_view, "pixelFormat") == format, "NSOpenGLView initWithFrame:pixelFormat:");
+        f.send(gl_view, "setWantsBestResolutionOpenGLSurface:", {1});
+        require((f.send(gl_view, "wantsBestResolutionOpenGLSurface") & 0xff) == 1, "NSOpenGLView best resolution flag");
+        f.send(gl_view, "release");
+    }
+    // System provider framework bundle resolution via CFBundleGetBundleWithIdentifier("com.apple.opengl").
+    {
+        constexpr std::string_view cf_lib = "/System/Library/Frameworks/CoreFoundation.framework/Versions/A/CoreFoundation";
+        const auto gl_bundle = f.call(cf_lib, "_CFBundleGetBundleWithIdentifier", {f.cf.string("com.apple.opengl")});
+        require(gl_bundle != 0, "CFBundleGetBundleWithIdentifier(com.apple.opengl)");
+        const auto cgl_enable = f.call(cf_lib, "_CFBundleGetFunctionPointerForName", {gl_bundle, f.cf.string("CGLEnable")});
+        require(cgl_enable != 0, "CFBundleGetFunctionPointerForName(OpenGL, CGLEnable)");
+    }
     require(near(pixel(f, base), {0, 0, 255, 255}), "the flushed pixels (BGRA red)");
     // Framebuffer 0 rebinds the drawable.
     const auto other = framebuffer(f);

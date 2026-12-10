@@ -275,12 +275,27 @@ void install_cf_extra(Provider& p, ObjcRuntime& objc, CoreFoundation& cf) {
         process.objects().release(path);
         s.x[0] = result;
     });
-    // CFBundleRef CFBundleGetBundleWithIdentifier(CFStringRef): bundles are
-    // not registered by identifier; the main bundle is the one known bundle.
-    function(cf_library, "_CFBundleGetBundleWithIdentifier", [&cf, bundle_class, send](CpuState& s, GuestMemory&) {
+    // CFBundleRef CFBundleGetBundleWithIdentifier(CFStringRef): checks the main
+    // bundle first, then built-in Apple system provider frameworks (e.g. com.apple.opengl).
+    function(cf_library, "_CFBundleGetBundleWithIdentifier", [&process, &cf, bundle_class, send](CpuState& s, GuestMemory&) {
+        if (!s.x[0]) { s.x[0] = 0; return; }
         const auto main = send(bundle_class(), "mainBundle");
         const auto identifier = main ? send(main, "bundleIdentifier") : 0;
-        s.x[0] = identifier && s.x[0] && cf.equal(identifier, s.x[0]) ? main : 0;
+        if (identifier && cf.equal(identifier, s.x[0])) { s.x[0] = main; return; }
+        const auto id = cf.utf8(s.x[0]);
+        std::string fw_name;
+        if (id == "com.apple.opengl") fw_name = "OpenGL";
+        else if (id == "com.apple.metal" || id == "com.apple.Metal") fw_name = "Metal";
+        else if (id.starts_with("com.apple.") && id.size() > 10 && id.find('.', 10) == std::string::npos)
+            fw_name = id.substr(10);
+        if (!fw_name.empty()) {
+            const auto path = cf.string("/System/Library/Frameworks/" + fw_name + ".framework");
+            const auto found = send(bundle_class(), "bundleWithPath:", {path});
+            process.objects().release(path);
+            s.x[0] = found;
+            return;
+        }
+        s.x[0] = 0;
     });
     function(cf_library, "_CFBundleGetIdentifier", [send](CpuState& s, GuestMemory&) { s.x[0] = s.x[0] ? send(s.x[0], "bundleIdentifier") : 0; });
     function(cf_library, "_CFBundleGetInfoDictionary", [send](CpuState& s, GuestMemory&) { s.x[0] = s.x[0] ? send(s.x[0], "infoDictionary") : 0; });
@@ -452,10 +467,17 @@ void install_cf_extra(Provider& p, ObjcRuntime& objc, CoreFoundation& cf) {
         std::uint64_t handle{};
         if (bundle == send(bundle_class(), "mainBundle")) handle = call(libsystem, "_dlopen", {0, 1});
         else {
-            if (!(send(bundle, "load") & 0xff)) return 0;
             const auto path = send(bundle, "executablePath");
             if (!path) return 0;
-            const auto text = c_string(cf.utf8(path));
+            const auto exec_path = cf.utf8(path);
+            if (ProcessContext::is_provider_library(exec_path)) {
+                const auto sym = cf.utf8(name);
+                if (const auto found = process.resolve(exec_path, "_" + sym)) return found->address;
+                if (const auto found = process.resolve(exec_path, sym)) return found->address;
+                return 0;
+            }
+            if (!(send(bundle, "load") & 0xff)) return 0;
+            const auto text = c_string(exec_path);
             handle = call(libsystem, "_dlopen", {text, 1 | 0x10});   // RTLD_LAZY | RTLD_NOLOAD: the loaded image
             process.release_guest(text);
         }

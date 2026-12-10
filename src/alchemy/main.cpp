@@ -22,6 +22,7 @@
 #include <cwchar>
 #include <cstdint>
 #include <filesystem>
+#include <fstream>
 #include <iostream>
 #include <optional>
 #include <stdexcept>
@@ -336,7 +337,40 @@ int ui_cmd(const std::vector<std::string>& arguments, const std::vector<std::str
             throw std::runtime_error("unknown ui option: " + argument);
         }
     }
-    options.root = resolve_bottle_root(root, environment);
+    if (root) {
+        options.root = *root;
+    } else if (const auto env_root = environment_value(environment, "ALCHEMY_ROOT"); env_root && !env_root->empty()) {
+        options.root = alchemy::utf8_path(*env_root);
+    } else {
+        std::error_code ec;
+        auto is_init = [&](const std::filesystem::path& p) {
+            return !p.empty() && std::filesystem::is_regular_file(p / std::filesystem::path(alchemy::alchemy_root_marker), ec);
+        };
+        std::filesystem::path chosen;
+        if (const auto data = alchemy::host::system::known_directory(alchemy::host::system::Directory::data); data && !data->empty()) {
+            std::ifstream in(alchemy::utf8_path(*data) / "ui-last-root.txt");
+            std::string line;
+            if (in && std::getline(in, line)) {
+                while (!line.empty() && (line.back() == '\r' || line.back() == '\n')) line.pop_back();
+                const auto candidate = alchemy::utf8_path(line);
+                if (is_init(candidate)) chosen = candidate;
+            }
+        }
+        if (chosen.empty()) {
+            const auto def = alchemy::default_alchemy_root();
+            if (is_init(def)) chosen = def;
+        }
+        if (chosen.empty()) {
+            if (const auto exe = alchemy::host::process::image_path(alchemy::host::process::current_pid()); exe && !exe->empty()) {
+                const auto exe_dir = alchemy::utf8_path(*exe).parent_path();
+                for (const auto& cand : {exe_dir.parent_path() / "artifacts" / "game-tests" / "root",
+                                         exe_dir.parent_path().parent_path() / "artifacts" / "game-tests" / "root"}) {
+                    if (is_init(cand)) { chosen = cand; break; }
+                }
+            }
+        }
+        options.root = chosen.empty() ? alchemy::default_alchemy_root() : chosen;
+    }
     return alchemy::run_ui_command(options);
 }
 
@@ -526,6 +560,13 @@ int launch(const std::vector<std::string>& arguments, const std::vector<std::str
         if (inspect) {
             if (index != arguments.size()) throw std::runtime_error("doctor accepts one image path");
             return alchemy::inspect_program(path, options, recursive, scan_bundle, json, std::cout);
+        }
+        // SDL2 2.x embeds a legacy Metal 1.1 (AIR 1.x / LLVM 3.x bitcode v1) shader library
+        // that upstream m2v_capi cannot translate yet and SDL2 does not abort on; default to
+        // OpenGL automatically when the user has not chosen an explicit SDL_RENDER_DRIVER.
+        if (!child && !environment_value(launch_env, "SDL_RENDER_DRIVER") &&
+            alchemy::uses_legacy_sdl2_air1_metallib(path)) {
+            launch_env.push_back("SDL_RENDER_DRIVER=opengl");
         }
         if (child) options.child = std::make_shared<const alchemy::ChildLaunch>(std::move(*child));
         const auto result = alchemy::run_program(path, guest_arguments, options, {}, launch_env);

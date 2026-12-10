@@ -618,4 +618,92 @@ std::optional<ResolvedLauncherScript> resolve_shebang_launcher(
     return resolved;
 }
 
+namespace {
+
+std::uint16_t read_u16_le(const unsigned char* p) noexcept {
+    return static_cast<std::uint16_t>(p[0] | (static_cast<std::uint16_t>(p[1]) << 8));
+}
+std::uint32_t read_u32_le(const unsigned char* p) noexcept {
+    return static_cast<std::uint32_t>(p[0]) | (static_cast<std::uint32_t>(p[1]) << 8) |
+           (static_cast<std::uint32_t>(p[2]) << 16) | (static_cast<std::uint32_t>(p[3]) << 24);
+}
+std::uint64_t read_u64_le(const unsigned char* p) noexcept {
+    return static_cast<std::uint64_t>(read_u32_le(p)) | (static_cast<std::uint64_t>(read_u32_le(p + 4)) << 32);
+}
+
+bool file_embeds_sdl2_air1_metallib(const std::filesystem::path& file) {
+    std::error_code ec;
+    const auto sz = std::filesystem::file_size(file, ec);
+    if (ec || sz < 128 || sz > 256ULL * 1024 * 1024) return false;
+    std::ifstream in(file, std::ios::binary);
+    if (!in) return false;
+    std::vector<unsigned char> buf(static_cast<std::size_t>(sz));
+    if (!in.read(reinterpret_cast<char*>(buf.data()), static_cast<std::streamsize>(buf.size()))) return false;
+
+    static constexpr char needle[] = "SDL_Solid_vertex";
+    auto cursor = buf.begin();
+    while (cursor != buf.end()) {
+        const auto sdl_it = std::search(cursor, buf.end(), needle, needle + sizeof(needle) - 1);
+        if (sdl_it == buf.end()) break;
+        const std::size_t sdl_off = static_cast<std::size_t>(sdl_it - buf.begin());
+        cursor = sdl_it + 1;
+        // SDL2's embedded metallib starts right before "SDL_Solid_vertex" (typically ~100 bytes earlier).
+        const std::size_t search_begin = sdl_off > 4096 ? sdl_off - 4096 : 0;
+        for (std::size_t off = search_begin; off + 96 <= sdl_off; ++off) {
+            if (buf[off] != 'M' || buf[off + 1] != 'T' || buf[off + 2] != 'L' || buf[off + 3] != 'B') continue;
+            const auto fl_off = read_u64_le(buf.data() + off + 24);
+            if (fl_off < 88 || off + fl_off + 16 > buf.size()) continue;
+            const auto entry_sz = read_u32_le(buf.data() + off + static_cast<std::size_t>(fl_off) + 4);
+            if (entry_sz < 16 || off + fl_off + 4 + entry_sz > buf.size()) continue;
+            const std::size_t tags_off = off + static_cast<std::size_t>(fl_off) + 8;
+            const std::size_t tags_len = entry_sz - 4;
+            std::size_t p = 0;
+            while (p + 6 <= tags_len) {
+                const auto* tag = buf.data() + tags_off + p;
+                if (tag[0] == 'E' && tag[1] == 'N' && tag[2] == 'D' && tag[3] == 'T') break;
+                const auto tlen = read_u16_le(tag + 4);
+                if (p + 6 + tlen > tags_len) break;
+                if (tag[0] == 'V' && tag[1] == 'E' && tag[2] == 'R' && tag[3] == 'S' && tlen >= 8) {
+                    const auto air_major = read_u16_le(tag + 6);
+                    if (air_major < 2) return true;
+                }
+                p += 6 + tlen;
+            }
+        }
+    }
+    return false;
+}
+
+} // namespace
+
+bool uses_legacy_sdl2_air1_metallib(const std::filesystem::path& input_path) {
+    std::error_code ec;
+    std::filesystem::path exe = input_path;
+    if (std::filesystem::is_directory(exe, ec)) {
+        try { exe = discover_program(exe); } catch (const std::exception&) { return false; }
+    }
+    if (!std::filesystem::is_regular_file(exe, ec)) return false;
+    if (file_embeds_sdl2_air1_metallib(exe)) return true;
+
+    // Also inspect sibling bundled libSDL2*.dylib or SDL2.framework under Contents/Frameworks or Contents/MacOS.
+    const auto parent = exe.parent_path();
+    const auto grand = parent.parent_path();
+    for (const auto& dir : {parent, grand / "Frameworks", grand / "MacOS", grand.parent_path() / "Frameworks"}) {
+        if (!std::filesystem::is_directory(dir, ec)) continue;
+        for (const auto& entry : std::filesystem::directory_iterator(dir, ec)) {
+            const auto name = path_utf8(entry.path().filename());
+            if (entry.is_regular_file(ec) &&
+                (name.starts_with("libSDL2") || name.starts_with("SDL2")) &&
+                (name.ends_with(".dylib") || name == "SDL2")) {
+                if (file_embeds_sdl2_air1_metallib(entry.path())) return true;
+            } else if (entry.is_directory(ec) && name == "SDL2.framework") {
+                for (const auto& sub : {entry.path() / "Versions" / "A" / "SDL2", entry.path() / "SDL2"}) {
+                    if (std::filesystem::is_regular_file(sub, ec) && file_embeds_sdl2_air1_metallib(sub)) return true;
+                }
+            }
+        }
+    }
+    return false;
+}
+
 } // namespace alchemy

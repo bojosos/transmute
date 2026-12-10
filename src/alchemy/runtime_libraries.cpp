@@ -482,6 +482,14 @@ std::vector<std::filesystem::path> discover_runtime_directories(
     if (const auto data = host::system::known_directory(host::system::Directory::data); data && !data->empty()) {
         add_expanded(utf8_path(*data) / "runtimes", false);
     }
+    if (const auto exe = host::process::image_path(host::process::current_pid()); exe && !exe->empty()) {
+        const auto exe_dir = utf8_path(*exe).parent_path();
+        if (exe_dir.has_parent_path()) {
+            add_expanded(exe_dir.parent_path() / "artifacts", false);
+            if (exe_dir.parent_path().has_parent_path())
+                add_expanded(exe_dir.parent_path().parent_path() / "artifacts", false);
+        }
+    }
     return result;
 }
 
