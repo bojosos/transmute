@@ -1,6 +1,8 @@
 #include "alchemy/darwin/iokit/devices.hpp"
 
+#include "alchemy/host/input.hpp"
 #include "alchemy/host/system.hpp"
+#include "alchemy/host/time.hpp"
 
 #include "alchemy/darwin_threads.hpp"
 
@@ -9,13 +11,16 @@
 #include <atomic>
 #include <bit>
 #include <chrono>
+#include <cmath>
 #include <deque>
+#include <functional>
 #include <map>
 #include <optional>
 #include <mutex>
 #include <set>
 #include <string>
 #include <thread>
+#include <vector>
 
 // IOKit device and power gaps, ForceFeedback and DiskArbitration.
 //
@@ -61,6 +66,57 @@ void impossible(std::uint64_t object, std::string_view what) {
     if (object) throw std::runtime_error("Alchemy: " + std::string(what) + " received an object that cannot exist under Alchemy");
 }
 
+struct HidValue final : ObjectPayload {
+    std::mutex mutex;
+    Address element{};           // retained IOHIDElementRef
+    std::int64_t integer_value{};
+    std::uint64_t timestamp_ns{};
+    Address bytes_addr{};
+    std::size_t bytes_len{};
+    bool owns_bytes{};
+};
+
+struct HidElement final : ObjectPayload {
+    std::mutex mutex;
+    std::uint32_t cookie{};
+    Address device{};            // unretained IOHIDDeviceRef
+    Address parent{};            // unretained parent IOHIDElementRef
+    std::vector<Address> children; // retained child IOHIDElementRefs
+    std::uint32_t type{};        // kIOHIDElementType*
+    std::uint32_t collection_type{};
+    std::uint32_t usage_page{};
+    std::uint32_t usage{};
+    std::int64_t logical_min{};
+    std::int64_t logical_max{};
+    std::int64_t physical_min{};
+    std::int64_t physical_max{};
+    std::uint32_t report_size{};
+    std::uint32_t report_count{1};
+    std::uint32_t report_id{};
+    bool has_null_state{};
+    std::string name;
+    std::map<std::string, Address> properties; // retained
+    Address cached_value{};      // retained IOHIDValueRef
+};
+
+struct HidDevice final : ObjectPayload {
+    std::mutex mutex;
+    std::uint32_t gamepad_id{};
+    host::input::GamepadInfo info;
+    host::input::GamepadState last_state;
+    bool open{}, cancelled{}, alive{true};
+    Address root_element{};
+    std::vector<Address> all_elements;     // retained
+    std::array<Address, 22> leaf_elements{}; // unretained view into all_elements: 6 axes + hat + 15 buttons
+    std::map<std::string, Address> properties; // retained CF objects
+    std::pair<Address, Address> input_value_cb{};
+    std::pair<Address, Address> removal_cb{};
+    std::pair<Address, Address> input_report_cb{};
+    Address queue{}, cancel_handler{};
+    std::map<Address, Address> sources;    // CFRunLoopRef -> retained CFRunLoopSourceRef
+    std::deque<std::function<void()>> pending;
+};
+
 struct HidManager final : ObjectPayload {
     std::mutex mutex;
     Address matching{};              // retained
@@ -68,6 +124,9 @@ struct HidManager final : ObjectPayload {
     bool open{}, cancelled{};
     std::map<std::string, Address> properties;   // IOHIDManagerSetProperty (retained)
     Address queue{}, cancel_handler{};            // retained queue, copied block
+    std::map<Address, Address> sources;           // CFRunLoopRef -> retained CFRunLoopSourceRef
+    std::set<std::uint32_t> matched_ids;
+    std::deque<std::function<void()>> pending;
 };
 struct NotificationPort final : ObjectPayload {
     Address source{}, queue{};
@@ -124,8 +183,13 @@ bool register_host_power_sources() {
 
 class IoKit final : public Provider {
 public:
-    using Provider::Provider;
-    Address manager_class{}, port_class{};
+    IoKit(InstallContext& context, std::shared_ptr<GamepadHub> hub)
+        : Provider(context), hub_(std::move(hub)) {}
+    std::shared_ptr<GamepadHub> hub_;
+    Address manager_class{}, device_class{}, element_class{}, value_class{}, port_class{};
+    std::mutex hid_mutex;
+    std::map<std::uint32_t, Address> hid_devices; // gamepad_id -> retained IOHIDDeviceRef
+    std::set<Address> hid_managers;               // active unretained IOHIDManagerRef addresses
     std::mutex mutex;
     std::map<std::uint32_t, alchemy::host::system::PowerRequest> assertions;
     struct AssertionInfo { std::string type, name; std::uint32_t level{}, references{1}; };
@@ -284,6 +348,500 @@ public:
         if (!value) throw std::runtime_error("Alchemy: the object is not an IOHIDManager");
         return value;
     }
+    std::shared_ptr<HidDevice> hid_device(Address object, std::string_view what) {
+        const auto value = object ? objc.find_host_state<HidDevice>(object) : nullptr;
+        if (!value) impossible(object, what);
+        return value;
+    }
+    std::shared_ptr<HidElement> hid_element(Address object, std::string_view what) {
+        const auto value = object ? objc.find_host_state<HidElement>(object) : nullptr;
+        if (!value) impossible(object, what);
+        return value;
+    }
+    std::shared_ptr<HidValue> hid_value(Address object, std::string_view what) {
+        const auto value = object ? objc.find_host_state<HidValue>(object) : nullptr;
+        if (!value) impossible(object, what);
+        return value;
+    }
+    Address make_hid_value(Address elem_addr, std::int64_t val, std::uint64_t ts_ns,
+                           const std::uint8_t* bytes = nullptr, std::size_t len = 0, bool copy_bytes = true) {
+        const auto obj = objc.allocate(value_class);
+        const auto hv = objc.host_state<HidValue>(obj);
+        hv->element = elem_addr ? retain(elem_addr) : 0;
+        hv->integer_value = val;
+        hv->timestamp_ns = ts_ns ? ts_ns : host::time::monotonic_ns();
+        if (bytes && len > 0) {
+            if (copy_bytes) {
+                hv->bytes_addr = process.allocate_guest(len);
+                memory().write_bytes(hv->bytes_addr, std::span<const std::uint8_t>(bytes, len));
+                hv->owns_bytes = true;
+            } else {
+                hv->bytes_addr = reinterpret_cast<Address>(bytes);
+                hv->owns_bytes = false;
+            }
+            hv->bytes_len = len;
+        } else {
+            // Backing little-endian integer bytes for IOHIDValueGetBytePtr.
+            hv->bytes_len = 4;
+            hv->bytes_addr = process.allocate_guest(4);
+            memory().write32(hv->bytes_addr, static_cast<std::uint32_t>(val));
+            hv->owns_bytes = true;
+        }
+        return obj;
+    }
+    static std::int64_t axis_to_s16(float value, bool invert) {
+        const double v = invert ? -static_cast<double>(value) : static_cast<double>(value);
+        if (v >= 0.0) return static_cast<std::int64_t>(std::llround(std::clamp(v, 0.0, 1.0) * 32767.0));
+        return static_cast<std::int64_t>(std::llround(std::clamp(v, -1.0, 0.0) * 32768.0));
+    }
+    static std::int64_t trigger_to_u8(float value) {
+        return static_cast<std::int64_t>(std::llround(std::clamp(static_cast<double>(value), 0.0, 1.0) * 255.0));
+    }
+    static std::int64_t dpad_to_hat(std::uint32_t buttons) {
+        const bool u = (buttons & host::input::button_dpad_up) != 0;
+        const bool d = (buttons & host::input::button_dpad_down) != 0;
+        const bool l = (buttons & host::input::button_dpad_left) != 0;
+        const bool r = (buttons & host::input::button_dpad_right) != 0;
+        if (u && r) return 1;
+        if (r && d) return 3;
+        if (d && l) return 5;
+        if (l && u) return 7;
+        if (u) return 0;
+        if (r) return 2;
+        if (d) return 4;
+        if (l) return 6;
+        return 8; // null / centered
+    }
+    static std::array<std::int64_t, 22> state_to_hid_values(const host::input::GamepadState& st) {
+        const auto btn = [&](std::uint32_t bit) -> std::int64_t { return (st.buttons & bit) ? 1 : 0; };
+        return {
+            axis_to_s16(st.left_x, false),
+            axis_to_s16(st.left_y, true),    // USB HID Y+ is DOWN
+            trigger_to_u8(st.left_trigger),
+            axis_to_s16(st.right_x, false),
+            axis_to_s16(st.right_y, true),   // USB HID Ry+ is DOWN
+            trigger_to_u8(st.right_trigger),
+            dpad_to_hat(st.buttons),
+            btn(host::input::button_a),
+            btn(host::input::button_b),
+            btn(host::input::button_x),
+            btn(host::input::button_y),
+            btn(host::input::button_left_shoulder),
+            btn(host::input::button_right_shoulder),
+            btn(host::input::button_left_thumb),
+            btn(host::input::button_right_thumb),
+            btn(host::input::button_start),
+            btn(host::input::button_back),
+            btn(host::input::button_guide),
+            btn(host::input::button_dpad_up),
+            btn(host::input::button_dpad_down),
+            btn(host::input::button_dpad_left),
+            btn(host::input::button_dpad_right),
+        };
+    }
+    Address build_hid_device(const host::input::GamepadSnapshot& snap) {
+        const auto dev_addr = objc.allocate(device_class);
+        const auto dev = objc.host_state<HidDevice>(dev_addr);
+        dev->gamepad_id = snap.info.id;
+        dev->info = snap.info;
+        dev->last_state = snap.state;
+
+        // Expose standard Xbox 360 USB HID identity (0x045E:0x028E) matching our
+        // synthesized Xbox 360 element layout so SDL2/Chromium maps match cleanly.
+        constexpr std::int64_t kHidVendor = 0x045E;
+        constexpr std::int64_t kHidProduct = 0x028E;
+        dev->properties["VendorID"] = cf.integer(kHidVendor);
+        dev->properties["ProductID"] = cf.integer(kHidProduct);
+        dev->properties["VersionNumber"] = cf.integer(snap.info.version ? snap.info.version : 0x0114);
+        dev->properties["LocationID"] = cf.integer(snap.info.location_id);
+        dev->properties["PrimaryUsagePage"] = cf.integer(1); // kHIDPage_GenericDesktop
+        dev->properties["PrimaryUsage"] = cf.integer(5);     // kHIDUsage_GD_GamePad
+        {
+            const auto k_up = cf.string("DeviceUsagePage");
+            const auto k_u = cf.string("DeviceUsage");
+            const auto v_up = cf.integer(1);
+            const auto v_u = cf.integer(5);
+            const auto pair = cf.dictionary(std::vector<std::pair<Address, Address>>{{k_up, v_up}, {k_u, v_u}});
+            dev->properties["DeviceUsagePairs"] = cf.array(std::vector<Address>{pair});
+            release(pair); release(v_u); release(v_up); release(k_u); release(k_up);
+        }
+        dev->properties["Product"] = cf.string(snap.info.name.empty() ? "Game Controller" : snap.info.name);
+        dev->properties["Manufacturer"] = cf.string(snap.info.manufacturer.empty() ? "Microsoft" : snap.info.manufacturer);
+        dev->properties["SerialNumber"] = cf.string(snap.info.serial);
+        dev->properties["Transport"] = cf.string(snap.info.transport == host::input::Transport::bluetooth ? "Bluetooth" : "USB");
+        dev->properties["MaxInputReportSize"] = cf.integer(64);
+        dev->properties["ReportInterval"] = cf.integer(8000);
+
+        // Root collection element.
+        const auto root = objc.allocate(element_class);
+        const auto re = objc.host_state<HidElement>(root);
+        re->cookie = 1;
+        re->device = dev_addr;
+        re->type = 513; // kIOHIDElementTypeCollection
+        re->collection_type = 1; // kIOHIDElementCollectionTypeApplication
+        re->usage_page = 1;
+        re->usage = 5;
+        re->name = "GamePad";
+        dev->root_element = root;
+        dev->all_elements.push_back(root);
+
+        std::uint32_t next_cookie = 2;
+        auto add_leaf = [&](std::size_t slot, std::uint32_t type, std::uint32_t page, std::uint32_t usage,
+                            std::int64_t lmin, std::int64_t lmax, std::uint32_t bits, bool null_state,
+                            std::string_view label, std::int64_t init_val) {
+            const auto elem = objc.allocate(element_class);
+            const auto he = objc.host_state<HidElement>(elem);
+            he->cookie = next_cookie++;
+            he->device = dev_addr;
+            he->parent = root;
+            he->type = type;
+            he->usage_page = page;
+            he->usage = usage;
+            he->logical_min = lmin;
+            he->logical_max = lmax;
+            he->physical_min = lmin;
+            he->physical_max = lmax;
+            he->report_size = bits;
+            he->report_count = 1;
+            he->has_null_state = null_state;
+            he->name = std::string(label);
+            he->cached_value = make_hid_value(elem, init_val, snap.state.timestamp_ns);
+            re->children.push_back(retain(elem));
+            dev->all_elements.push_back(elem);
+            dev->leaf_elements[slot] = elem;
+        };
+
+        const auto init_vals = state_to_hid_values(snap.state);
+        add_leaf(0, 1, 1, 0x30, -32768, 32767, 16, false, "X", init_vals[0]);
+        add_leaf(1, 1, 1, 0x31, -32768, 32767, 16, false, "Y", init_vals[1]);
+        add_leaf(2, 1, 1, 0x32, 0, 255, 8, false, "Z", init_vals[2]);
+        add_leaf(3, 1, 1, 0x33, -32768, 32767, 16, false, "Rx", init_vals[3]);
+        add_leaf(4, 1, 1, 0x34, -32768, 32767, 16, false, "Ry", init_vals[4]);
+        add_leaf(5, 1, 1, 0x35, 0, 255, 8, false, "Rz", init_vals[5]);
+        add_leaf(6, 1, 1, 0x39, 0, 7, 4, true, "HatSwitch", init_vals[6]);
+        for (std::size_t b = 0; b < 15; ++b) {
+            add_leaf(7 + b, 2, 9, static_cast<std::uint32_t>(b + 1), 0, 1, 1, false,
+                     "Button " + std::to_string(b + 1), init_vals[7 + b]);
+        }
+        return dev_addr;
+    }
+    bool cf_value_matches(Address expected, Address actual) {
+        if (!expected || !actual) return false;
+        if (const auto n1 = cf.number_value(expected)) {
+            const auto n2 = cf.number_value(actual);
+            return n2 && std::llround(*n1) == std::llround(*n2);
+        }
+        if (cf.kind(expected) == ObjectKind::string && cf.kind(actual) == ObjectKind::string) {
+            return cf.utf8(expected) == cf.utf8(actual);
+        }
+        return cf.equal(expected, actual);
+    }
+    bool matches_dict(Address dict, HidDevice& dev) {
+        if (!dict) return true;
+        const auto entries = cf.dictionary_entries(dict);
+        for (const auto& [k, v] : entries) {
+            const std::string key = cf.utf8(k);
+            if (key == "DeviceUsagePage" || key == "PrimaryUsagePage") {
+                const auto num = cf.number_value(v);
+                if (!num || std::llround(*num) != 1) return false;
+            } else if (key == "DeviceUsage" || key == "PrimaryUsage") {
+                const auto num = cf.number_value(v);
+                if (!num || std::llround(*num) != 5) return false;
+            } else if (key == "DeviceUsagePairs") {
+                bool pair_ok = false;
+                for (const auto item : cf.array_values(v)) {
+                    if (matches_dict(item, dev)) { pair_ok = true; break; }
+                }
+                if (!pair_ok) return false;
+            } else {
+                const auto found = dev.properties.find(key);
+                if (found == dev.properties.end() || !cf_value_matches(v, found->second)) return false;
+            }
+        }
+        return true;
+    }
+    bool matches_manager(Address matching, HidDevice& dev) {
+        if (!matching) return true;
+        const auto k = cf.kind(matching);
+        if (k == ObjectKind::array) {
+            const auto items = cf.array_values(matching);
+            if (items.empty()) return false;
+            for (const auto item : items) {
+                if (matches_dict(item, dev)) return true;
+            }
+            return false;
+        }
+        if (k == ObjectKind::dictionary) return matches_dict(matching, dev);
+        return true;
+    }
+    Address make_runloop_source(Address info_addr, std::string_view perform_symbol) {
+        const auto perform = process.resolve("alchemy.internal", perform_symbol);
+        const auto ctx = process.allocate_guest(80, 16);
+        memory().fill_bytes(ctx, 0, 80);
+        memory().write64(ctx + 8, info_addr);
+        memory().write64(ctx + 72, perform->address);
+        const auto src = call(core_foundation, "_CFRunLoopSourceCreate", {0, 0, ctx});
+        process.release_guest(ctx);
+        return src;
+    }
+    void enqueue_manager_task(Address mgr_addr, const std::shared_ptr<HidManager>& mgr, std::function<void()> task) {
+        Address queue{};
+        std::vector<std::pair<Address, Address>> targets;
+        {
+            std::lock_guard lock(mgr->mutex);
+            if (mgr->cancelled) return;
+            queue = mgr->queue;
+            if (!queue) {
+                mgr->pending.push_back(std::move(task));
+                for (const auto& [loop, src] : mgr->sources) targets.emplace_back(loop, src);
+            }
+        }
+        if (queue) {
+            static_cast<void>(retain(mgr_addr));
+            bridge->dispatch_async(queue, [this, mgr_addr, task = std::move(task)] {
+                task();
+                release(mgr_addr);
+            });
+        } else {
+            for (const auto& [loop, src] : targets) {
+                static_cast<void>(call(core_foundation, "_CFRunLoopSourceSignal", {src}));
+                static_cast<void>(call(core_foundation, "_CFRunLoopWakeUp", {loop}));
+            }
+        }
+    }
+    void enqueue_device_task(Address dev_addr, const std::shared_ptr<HidDevice>& dev, std::function<void()> task) {
+        Address queue{};
+        std::vector<std::pair<Address, Address>> targets;
+        {
+            std::lock_guard lock(dev->mutex);
+            if (dev->cancelled) return;
+            queue = dev->queue;
+            if (!queue) {
+                dev->pending.push_back(std::move(task));
+                for (const auto& [loop, src] : dev->sources) targets.emplace_back(loop, src);
+            }
+        }
+        if (queue) {
+            static_cast<void>(retain(dev_addr));
+            bridge->dispatch_async(queue, [this, dev_addr, task = std::move(task)] {
+                task();
+                release(dev_addr);
+            });
+        } else {
+            for (const auto& [loop, src] : targets) {
+                static_cast<void>(call(core_foundation, "_CFRunLoopSourceSignal", {src}));
+                static_cast<void>(call(core_foundation, "_CFRunLoopWakeUp", {loop}));
+            }
+        }
+    }
+    void deliver_manager_pending(Address mgr_addr) {
+        const auto mgr = objc.find_host_state<HidManager>(mgr_addr);
+        if (!mgr) return;
+        for (;;) {
+            std::function<void()> task;
+            {
+                std::lock_guard lock(mgr->mutex);
+                if (mgr->pending.empty()) return;
+                task = std::move(mgr->pending.front());
+                mgr->pending.pop_front();
+            }
+            if (task) task();
+        }
+    }
+    void deliver_device_pending(Address dev_addr) {
+        const auto dev = objc.find_host_state<HidDevice>(dev_addr);
+        if (!dev) return;
+        for (;;) {
+            std::function<void()> task;
+            {
+                std::lock_guard lock(dev->mutex);
+                if (dev->pending.empty()) return;
+                task = std::move(dev->pending.front());
+                dev->pending.pop_front();
+            }
+            if (task) task();
+        }
+    }
+    void sync_manager_matches(Address mgr_addr, const std::shared_ptr<HidManager>& mgr) {
+        std::vector<std::pair<std::uint32_t, Address>> live;
+        {
+            std::lock_guard lock(hid_mutex);
+            for (const auto& [id, dev_addr] : hid_devices) live.emplace_back(id, retain(dev_addr));
+        }
+        Address matching{};
+        std::pair<Address, Address> match_cb{};
+        bool active = false;
+        {
+            std::lock_guard lock(mgr->mutex);
+            active = mgr->open && !mgr->cancelled && (mgr->queue != 0 || !mgr->sources.empty());
+            matching = mgr->matching;
+            match_cb = mgr->callbacks[0];
+        }
+        for (const auto& [id, dev_addr] : live) {
+            if (active && match_cb.first) {
+                const auto dev = objc.find_host_state<HidDevice>(dev_addr);
+                if (dev && matches_manager(matching, *dev)) {
+                    bool newly_matched = false;
+                    {
+                        std::lock_guard lock(mgr->mutex);
+                        newly_matched = mgr->matched_ids.insert(id).second;
+                    }
+                    if (newly_matched) {
+                        const auto retained_dev = retain(dev_addr);
+                        enqueue_manager_task(mgr_addr, mgr, [this, match_cb, mgr_addr, retained_dev] {
+                            // IOHIDDeviceCallback(void *context, IOReturn result, void *sender, IOHIDDeviceRef device)
+                            const std::array<Address, 4> args{match_cb.second, 0, mgr_addr, retained_dev};
+                            static_cast<void>(bridge->call_address(match_cb.first, args));
+                            release(retained_dev);
+                        });
+                    }
+                }
+            }
+            release(dev_addr);
+        }
+    }
+    void on_hid_snapshots(const std::vector<host::input::GamepadSnapshot>& snapshots) {
+        std::vector<Address> managers_copy;
+        std::vector<std::pair<std::uint32_t, Address>> removed_devs;
+        struct ValueChange { std::uint32_t id{}; Address dev_addr{}; Address val_addr{}; };
+        std::vector<ValueChange> changed_values;
+
+        {
+            std::lock_guard lock(hid_mutex);
+            std::set<std::uint32_t> seen;
+            for (const auto& snap : snapshots) {
+                seen.insert(snap.info.id);
+                const auto found = hid_devices.find(snap.info.id);
+                if (found == hid_devices.end()) {
+                    const auto dev_addr = build_hid_device(snap);
+                    hid_devices.emplace(snap.info.id, dev_addr);
+                } else {
+                    const auto dev_addr = found->second;
+                    const auto dev = objc.find_host_state<HidDevice>(dev_addr);
+                    if (!dev) continue;
+                    const auto old_vals = state_to_hid_values(dev->last_state);
+                    const auto new_vals = state_to_hid_values(snap.state);
+                    dev->last_state = snap.state;
+                    for (std::size_t i = 0; i < new_vals.size(); ++i) {
+                        if (new_vals[i] == old_vals[i]) continue;
+                        const auto elem_addr = dev->leaf_elements[i];
+                        const auto he = objc.find_host_state<HidElement>(elem_addr);
+                        if (!he) continue;
+                        const auto fresh_val = make_hid_value(elem_addr, new_vals[i], snap.state.timestamp_ns);
+                        Address prev_val{};
+                        {
+                            std::lock_guard elock(he->mutex);
+                            prev_val = std::exchange(he->cached_value, fresh_val);
+                        }
+                        release(prev_val);
+                        changed_values.push_back({snap.info.id, retain(dev_addr), retain(fresh_val)});
+                    }
+                }
+            }
+            for (auto it = hid_devices.begin(); it != hid_devices.end(); ) {
+                if (!seen.contains(it->first)) {
+                    removed_devs.emplace_back(it->first, it->second); // transfers ownership
+                    it = hid_devices.erase(it);
+                } else {
+                    ++it;
+                }
+            }
+            for (const auto m_addr : hid_managers) managers_copy.push_back(m_addr);
+        }
+
+        // Notify device-level input value callbacks & manager-level input value callbacks.
+        for (const auto& ch : changed_values) {
+            if (const auto dev = objc.find_host_state<HidDevice>(ch.dev_addr)) {
+                std::pair<Address, Address> dev_cb{};
+                {
+                    std::lock_guard lock(dev->mutex);
+                    if (dev->open && !dev->cancelled && (dev->queue != 0 || !dev->sources.empty())) {
+                        dev_cb = dev->input_value_cb;
+                    }
+                }
+                if (dev_cb.first) {
+                    const auto retained_val = retain(ch.val_addr);
+                    enqueue_device_task(ch.dev_addr, dev, [this, dev_cb, dev_addr = ch.dev_addr, retained_val] {
+                        // IOHIDValueCallback(void *context, IOReturn result, void *sender, IOHIDValueRef value)
+                        const std::array<Address, 4> args{dev_cb.second, 0, dev_addr, retained_val};
+                        static_cast<void>(bridge->call_address(dev_cb.first, args));
+                        release(retained_val);
+                    });
+                }
+            }
+            for (const auto mgr_addr : managers_copy) {
+                const auto mgr = objc.find_host_state<HidManager>(mgr_addr);
+                if (!mgr) continue;
+                std::pair<Address, Address> val_cb{};
+                bool matched = false;
+                {
+                    std::lock_guard lock(mgr->mutex);
+                    matched = mgr->open && !mgr->cancelled && mgr->matched_ids.contains(ch.id) &&
+                              (mgr->queue != 0 || !mgr->sources.empty());
+                    val_cb = mgr->callbacks[2];
+                }
+                if (matched && val_cb.first) {
+                    const auto retained_val = retain(ch.val_addr);
+                    enqueue_manager_task(mgr_addr, mgr, [this, val_cb, dev_addr = ch.dev_addr, retained_val] {
+                        const std::array<Address, 4> args{val_cb.second, 0, dev_addr, retained_val};
+                        static_cast<void>(bridge->call_address(val_cb.first, args));
+                        release(retained_val);
+                    });
+                }
+            }
+            release(ch.val_addr);
+            release(ch.dev_addr);
+        }
+
+        // Notify newly connected devices to open & scheduled managers.
+        for (const auto mgr_addr : managers_copy) {
+            if (const auto mgr = objc.find_host_state<HidManager>(mgr_addr)) {
+                sync_manager_matches(mgr_addr, mgr);
+            }
+        }
+
+        // Notify removals for disconnected devices.
+        for (const auto& [dead_id, dev_addr] : removed_devs) {
+            if (const auto dev = objc.find_host_state<HidDevice>(dev_addr)) {
+                std::pair<Address, Address> dev_rem{};
+                {
+                    std::lock_guard lock(dev->mutex);
+                    dev->alive = false;
+                    if (dev->queue != 0 || !dev->sources.empty()) dev_rem = dev->removal_cb;
+                }
+                if (dev_rem.first) {
+                    const auto retained_dev = retain(dev_addr);
+                    enqueue_device_task(dev_addr, dev, [this, dev_rem, retained_dev] {
+                        // IOHIDCallback(void *context, IOReturn result, void *sender)
+                        const std::array<Address, 3> args{dev_rem.second, 0, retained_dev};
+                        static_cast<void>(bridge->call_address(dev_rem.first, args));
+                        release(retained_dev);
+                    });
+                }
+            }
+            for (const auto mgr_addr : managers_copy) {
+                const auto mgr = objc.find_host_state<HidManager>(mgr_addr);
+                if (!mgr) continue;
+                std::pair<Address, Address> rem_cb{};
+                bool was_matched = false;
+                {
+                    std::lock_guard lock(mgr->mutex);
+                    was_matched = mgr->matched_ids.erase(dead_id) > 0 && mgr->open && !mgr->cancelled &&
+                                  (mgr->queue != 0 || !mgr->sources.empty());
+                    rem_cb = mgr->callbacks[1];
+                }
+                if (was_matched && rem_cb.first) {
+                    const auto retained_dev = retain(dev_addr);
+                    enqueue_manager_task(mgr_addr, mgr, [this, rem_cb, mgr_addr, retained_dev] {
+                        const std::array<Address, 4> args{rem_cb.second, 0, mgr_addr, retained_dev};
+                        static_cast<void>(bridge->call_address(rem_cb.first, args));
+                        release(retained_dev);
+                    });
+                }
+            }
+            release(dev_addr);
+        }
+    }
     // An iterator that yields nothing (a matching dictionary no entry satisfies).
     std::int32_t empty_iterator(Address out) {
         const auto name = cstring("AlchemyNoSuchClass");
@@ -299,35 +857,105 @@ public:
 
 void IoKit::install_hid() {
     manager_class = native_class("__AlchemyIOHIDManager");
+    device_class = native_class("__AlchemyIOHIDDevice");
+    element_class = native_class("__AlchemyIOHIDElement");
+    value_class = native_class("__AlchemyIOHIDValue");
     register_type(manager_class, TypeId::hid_manager);
+    register_type(device_class, TypeId::hid_device);
+    register_type(element_class, TypeId::hid_element);
+    register_type(value_class, TypeId::hid_value);
+
+    static_cast<void>(process.install_function("__alchemy_hid_manager_perform", [this](CpuState& s, GuestMemory&) {
+        deliver_manager_pending(s.x[0]);
+    }, "alchemy.internal"));
+    static_cast<void>(process.install_function("__alchemy_hid_device_perform", [this](CpuState& s, GuestMemory&) {
+        deliver_device_pending(s.x[0]);
+    }, "alchemy.internal"));
+    static_cast<void>(process.install_function("__alchemy_gamepad_poll", [this](CpuState&, GuestMemory&) {
+        static_cast<void>(hub_->poll_now());
+    }, "alchemy.internal"));
+
     if (!has(iokit, "_IOHIDManagerCreate")) {
         static_cast<void>(objc.add_native_method(manager_class, "dealloc", [self = shared_from_this(), this](CpuState& s, GuestMemory&) {
+            {
+                std::lock_guard lock(hid_mutex);
+                hid_managers.erase(s.x[0]);
+            }
             if (const auto value = objc.find_host_state<HidManager>(s.x[0])) {
                 release(std::exchange(value->matching, 0));
                 for (const auto& [key, object] : value->properties) { static_cast<void>(key); release(object); }
                 value->properties.clear();
+                for (const auto& [loop, src] : value->sources) { static_cast<void>(loop); release(src); }
+                value->sources.clear();
                 if (const auto queue = std::exchange(value->queue, 0)) static_cast<void>(call(libsystem, "_dispatch_release", {queue}));
                 if (const auto handler = std::exchange(value->cancel_handler, 0)) bridge->block_release(handler);
             }
             static_cast<void>(objc.send_super(s.x[0], manager_class, objc.selector("dealloc")));
         }, false, "v@:"));
+        static_cast<void>(objc.add_native_method(device_class, "dealloc", [self = shared_from_this(), this](CpuState& s, GuestMemory&) {
+            if (const auto dev = objc.find_host_state<HidDevice>(s.x[0])) {
+                for (const auto& [k, v] : dev->properties) { static_cast<void>(k); release(v); }
+                dev->properties.clear();
+                for (const auto& [loop, src] : dev->sources) { static_cast<void>(loop); release(src); }
+                dev->sources.clear();
+                for (const auto elem : dev->all_elements) release(elem);
+                dev->all_elements.clear();
+                if (const auto queue = std::exchange(dev->queue, 0)) static_cast<void>(call(libsystem, "_dispatch_release", {queue}));
+                if (const auto handler = std::exchange(dev->cancel_handler, 0)) bridge->block_release(handler);
+            }
+            static_cast<void>(objc.send_super(s.x[0], device_class, objc.selector("dealloc")));
+        }, false, "v@:"));
+        static_cast<void>(objc.add_native_method(element_class, "dealloc", [self = shared_from_this(), this](CpuState& s, GuestMemory&) {
+            if (const auto elem = objc.find_host_state<HidElement>(s.x[0])) {
+                for (const auto child : elem->children) release(child);
+                elem->children.clear();
+                for (const auto& [k, v] : elem->properties) { static_cast<void>(k); release(v); }
+                elem->properties.clear();
+                release(std::exchange(elem->cached_value, 0));
+            }
+            static_cast<void>(objc.send_super(s.x[0], element_class, objc.selector("dealloc")));
+        }, false, "v@:"));
+        static_cast<void>(objc.add_native_method(value_class, "dealloc", [self = shared_from_this(), this](CpuState& s, GuestMemory&) {
+            if (const auto hv = objc.find_host_state<HidValue>(s.x[0])) {
+                release(std::exchange(hv->element, 0));
+                if (hv->owns_bytes && hv->bytes_addr) {
+                    process.release_guest(std::exchange(hv->bytes_addr, 0));
+                }
+            }
+            static_cast<void>(objc.send_super(s.x[0], value_class, objc.selector("dealloc")));
+        }, false, "v@:"));
     }
+
     constant(iokit, "_IOHIDManagerGetTypeID", static_cast<Address>(TypeId::hid_manager));
+    constant(iokit, "_IOHIDDeviceGetTypeID", static_cast<Address>(TypeId::hid_device));
+    constant(iokit, "_IOHIDElementGetTypeID", static_cast<Address>(TypeId::hid_element));
+    constant(iokit, "_IOHIDValueGetTypeID", static_cast<Address>(TypeId::hid_value));
+
     raw(iokit, "_IOHIDManagerCreate", [this](CpuState& s, GuestMemory&) {
         const auto object = objc.allocate(manager_class);
         static_cast<void>(objc.host_state<HidManager>(object));
+        {
+            std::lock_guard lock(hid_mutex);
+            hid_managers.insert(object);
+        }
         s.x[0] = object;
     });
     raw(iokit, "_IOHIDManagerOpen", [this](CpuState& s, GuestMemory&) {
         const auto value = manager(s.x[0]);
-        std::lock_guard lock(value->mutex);
-        value->open = true;
+        {
+            std::lock_guard lock(value->mutex);
+            value->open = true;
+        }
+        hub_->ensure_watcher();
+        static_cast<void>(hub_->poll_now());
+        sync_manager_matches(s.x[0], value);
         s.x[0] = io_return_success;
     });
     raw(iokit, "_IOHIDManagerClose", [this](CpuState& s, GuestMemory&) {
         const auto value = manager(s.x[0]);
         std::lock_guard lock(value->mutex);
         value->open = false;
+        value->matched_ids.clear();
         s.x[0] = io_return_success;
     });
     raw(iokit, "_IOHIDManagerSetDeviceMatchingMultiple", [this](CpuState& s, GuestMemory&) {
@@ -336,75 +964,83 @@ void IoKit::install_hid() {
         Address previous{};
         { std::lock_guard lock(value->mutex); previous = std::exchange(value->matching, matching); }
         release(previous);
+        sync_manager_matches(s.x[0], value);
+    });
+    raw(iokit, "_IOHIDManagerSetDeviceMatching", [this](CpuState& s, GuestMemory&) {
+        const auto value = manager(s.x[0]);
+        Address matching{};
+        if (s.x[1]) matching = cf.array(std::vector<Address>{s.x[1]});
+        Address previous{};
+        { std::lock_guard lock(value->mutex); previous = std::exchange(value->matching, matching); }
+        release(previous);
+        sync_manager_matches(s.x[0], value);
     });
     const std::array<const char*, 3> callbacks{"_IOHIDManagerRegisterDeviceMatchingCallback", "_IOHIDManagerRegisterDeviceRemovalCallback",
                                                "_IOHIDManagerRegisterInputValueCallback"};
     for (std::size_t index = 0; index < callbacks.size(); ++index) {
         raw(iokit, callbacks[index], [this, index](CpuState& s, GuestMemory&) {
             const auto value = manager(s.x[0]);
-            std::lock_guard lock(value->mutex);
-            value->callbacks[index] = {s.x[1], s.x[2]};
+            {
+                std::lock_guard lock(value->mutex);
+                value->callbacks[index] = {s.x[1], s.x[2]};
+            }
+            if (index == 0) sync_manager_matches(s.x[0], value);
         });
     }
-    // Scheduling: no device event source exists, so nothing is added to the run loop.
-    for (const auto* name : {"_IOHIDManagerScheduleWithRunLoop", "_IOHIDManagerUnscheduleFromRunLoop"})
-        raw(iokit, name, [this](CpuState& s, GuestMemory&) { static_cast<void>(manager(s.x[0])); });
-    // Devices, elements and values cannot exist.
-    raw(iokit, "_IOHIDDeviceCreate", [](CpuState& s, GuestMemory&) { s.x[0] = 0; });
-    for (const auto* name : {"_IOHIDDeviceOpen", "_IOHIDDeviceClose", "_IOHIDDeviceGetReport", "_IOHIDDeviceSetReport"})
-        failure(iokit, name, io_return_bad_argument);
-    for (const auto* name : {"_IOHIDDeviceGetProperty", "_IOHIDDeviceCopyMatchingElements", "_IOHIDDeviceGetService", "_IOHIDElementGetDevice",
-                             "_IOHIDElementGetLogicalMax", "_IOHIDElementGetLogicalMin", "_IOHIDElementGetParent", "_IOHIDElementGetReportID",
-                             "_IOHIDElementGetReportSize", "_IOHIDElementGetType", "_IOHIDElementGetUsage", "_IOHIDElementGetUsagePage",
-                             "_IOHIDValueGetBytePtr", "_IOHIDValueGetElement", "_IOHIDValueGetIntegerValue", "_IOHIDValueGetLength"}) {
-        const std::string what(name + 1);
-        raw(iokit, name, [what](CpuState& s, GuestMemory&) { impossible(s.x[0], what); s.x[0] = 0; });
-    }
-    for (const auto* name : {"_IOHIDDeviceRegisterInputReportCallback", "_IOHIDDeviceScheduleWithRunLoop", "_IOHIDDeviceUnscheduleFromRunLoop"}) {
-        const std::string what(name + 1);
-        raw(iokit, name, [what](CpuState& s, GuestMemory&) { impossible(s.x[0], what); });
-    }
-    // IOCreatePlugInInterfaceForService(service, pluginType, interfaceType, IOCFPlugInInterface ***, SInt32 *score)
-    raw(iokit, "_IOCreatePlugInInterfaceForService", [](CpuState& s, GuestMemory& m) {
-        if (s.x[3]) m.write64(s.x[3], 0);
-        if (s.x[4]) m.write32(s.x[4], 0);
-        s.x[0] = status(s.x[0] ? io_return_unsupported : io_return_no_device);
-    });
-    // IODestroyPlugInInterface(IOCFPlugInInterface **): IOCreatePlugInInterfaceForService makes none, so only NULL
-    // can arrive (kIOReturnBadArgument; the real call would call through it).
-    raw(iokit, "_IODestroyPlugInInterface", [](CpuState& s, GuestMemory&) {
-        impossible(s.x[0], "IODestroyPlugInInterface");
-        s.x[0] = status(io_return_bad_argument);
-    });
-    // IOServiceRequestProbe(service, options): no driver here re-probes (kIOReturnUnsupported); MACH_PORT_NULL is
-    // MACH_SEND_INVALID_DEST, as the MIG call reports it.
-    raw(iokit, "_IOServiceRequestProbe", [](CpuState& s, GuestMemory&) {
-        constexpr std::int32_t send_invalid_dest = 0x10000003;
-        s.x[0] = status(s.x[0] ? io_return_unsupported : send_invalid_dest);
-    });
-    // TypeIDs of the HID object types (no device, element or value object can exist).
-    constant(iokit, "_IOHIDDeviceGetTypeID", static_cast<Address>(TypeId::hid_device));
-    constant(iokit, "_IOHIDElementGetTypeID", static_cast<Address>(TypeId::hid_element));
-    constant(iokit, "_IOHIDValueGetTypeID", static_cast<Address>(TypeId::hid_value));
-    // CFSetRef IOHIDManagerCopyDevices(manager): no device matches anything (NULL, as for an empty set).
-    raw(iokit, "_IOHIDManagerCopyDevices", [this](CpuState& s, GuestMemory&) { static_cast<void>(manager(s.x[0])); s.x[0] = 0; });
-    // IOHIDManagerSetDeviceMatching(manager, CFDictionaryRef matching): one dictionary, kept as the Multiple form.
-    raw(iokit, "_IOHIDManagerSetDeviceMatching", [this](CpuState& s, GuestMemory&) {
+    raw(iokit, "_IOHIDManagerScheduleWithRunLoop", [this](CpuState& s, GuestMemory&) {
         const auto value = manager(s.x[0]);
-        Address matching{};
-        if (s.x[1]) {
-            const auto list = cf.array(std::vector<Address>{s.x[1]});
-            matching = list;
+        const Address loop = s.x[1];
+        const Address mode = s.x[2];
+        if (!loop || !mode) return;
+        Address src{};
+        {
+            std::lock_guard lock(value->mutex);
+            auto& slot = value->sources[loop];
+            if (!slot) slot = make_runloop_source(s.x[0], "__alchemy_hid_manager_perform");
+            src = slot;
         }
-        Address previous{};
-        { std::lock_guard lock(value->mutex); previous = std::exchange(value->matching, matching); }
-        release(previous);
+        static_cast<void>(call(core_foundation, "_CFRunLoopAddSource", {loop, src, mode}));
+        hub_->ensure_watcher();
+        static_cast<void>(hub_->poll_now());
+        sync_manager_matches(s.x[0], value);
     });
-    // Input-value matching and report callbacks: there are no values or reports to filter.
+    raw(iokit, "_IOHIDManagerUnscheduleFromRunLoop", [this](CpuState& s, GuestMemory&) {
+        const auto value = manager(s.x[0]);
+        const Address loop = s.x[1];
+        const Address mode = s.x[2];
+        if (!loop || !mode) return;
+        Address src{};
+        {
+            std::lock_guard lock(value->mutex);
+            const auto it = value->sources.find(loop);
+            if (it != value->sources.end()) src = it->second;
+        }
+        if (src) static_cast<void>(call(core_foundation, "_CFRunLoopRemoveSource", {loop, src, mode}));
+    });
+    raw(iokit, "_IOHIDManagerCopyDevices", [this](CpuState& s, GuestMemory&) {
+        const auto mgr = manager(s.x[0]);
+        static_cast<void>(hub_->poll_now());
+        Address matching{};
+        { std::lock_guard lock(mgr->mutex); matching = mgr->matching; }
+        std::vector<Address> matched;
+        {
+            std::lock_guard lock(hid_mutex);
+            for (const auto& [_, dev_addr] : hid_devices) {
+                const auto dev = objc.find_host_state<HidDevice>(dev_addr);
+                if (dev && matches_manager(matching, *dev)) matched.push_back(dev_addr);
+            }
+        }
+        if (matched.empty()) { s.x[0] = 0; return; }
+        const auto buf = process.allocate_guest(matched.size() * 8);
+        for (std::size_t i = 0; i < matched.size(); ++i) memory().write64(buf + i * 8, matched[i]);
+        const auto callbacks_addr = symbol(core_foundation, "_kCFTypeSetCallBacks");
+        const auto set_ref = call(core_foundation, "_CFSetCreate", {0, buf, matched.size(), callbacks_addr});
+        process.release_guest(buf);
+        s.x[0] = set_ref;
+    });
     for (const auto* name : {"_IOHIDManagerSetInputValueMatching", "_IOHIDManagerSetInputValueMatchingMultiple",
                              "_IOHIDManagerRegisterInputReportCallback", "_IOHIDManagerRegisterInputReportWithTimeStampCallback"})
         raw(iokit, name, [this](CpuState& s, GuestMemory&) { static_cast<void>(manager(s.x[0])); });
-    // CFTypeRef IOHIDManagerGetProperty(manager, CFStringRef key) / Boolean IOHIDManagerSetProperty(manager, key, value)
     raw(iokit, "_IOHIDManagerGetProperty", [this](CpuState& s, GuestMemory&) {
         const auto value = manager(s.x[0]);
         const auto key = s.x[1] ? cf.utf8(s.x[1]) : std::string();
@@ -427,8 +1063,6 @@ void IoKit::install_hid() {
         release(previous);
         s.x[0] = 1;
     });
-    // The dispatch-queue model (IOHIDManagerSetDispatchQueue, Activate, Cancel, SetCancelHandler):
-    // cancelling runs the cancel handler once on the manager's queue.
     raw(iokit, "_IOHIDManagerSetDispatchQueue", [this](CpuState& s, GuestMemory&) {
         const auto value = manager(s.x[0]);
         if (s.x[1]) static_cast<void>(call(libsystem, "_dispatch_retain", {s.x[1]}));
@@ -445,9 +1079,14 @@ void IoKit::install_hid() {
     });
     raw(iokit, "_IOHIDManagerActivate", [this](CpuState& s, GuestMemory&) {
         const auto value = manager(s.x[0]);
-        std::lock_guard lock(value->mutex);
-        if (!value->queue) throw std::runtime_error("Alchemy: IOHIDManagerActivate before IOHIDManagerSetDispatchQueue");
-        value->open = true;
+        {
+            std::lock_guard lock(value->mutex);
+            if (!value->queue) throw std::runtime_error("Alchemy: IOHIDManagerActivate before IOHIDManagerSetDispatchQueue");
+            value->open = true;
+        }
+        hub_->ensure_watcher();
+        static_cast<void>(hub_->poll_now());
+        sync_manager_matches(s.x[0], value);
     });
     raw(iokit, "_IOHIDManagerCancel", [this](CpuState& s, GuestMemory&) {
         const auto value = manager(s.x[0]);
@@ -457,6 +1096,7 @@ void IoKit::install_hid() {
             if (value->cancelled) return;
             value->cancelled = true;
             value->open = false;
+            value->matched_ids.clear();
             queue = value->queue;
             handler = std::exchange(value->cancel_handler, 0);
         }
@@ -464,28 +1104,413 @@ void IoKit::install_hid() {
         if (!queue) { bridge->block_release(handler); return; }
         bridge->dispatch_async(queue, [this, handler] { static_cast<void>(bridge->invoke_block(handler, {})); bridge->block_release(handler); });
     });
-    // Devices, elements and values beyond the ones above: none can exist.
-    for (const auto* name : {"_IOHIDDeviceConformsTo", "_IOHIDDeviceSetProperty", "_IOHIDDeviceGetValue", "_IOHIDDeviceSetValue",
-                             "_IOHIDDeviceCopyValueMultiple", "_IOHIDDeviceSetValueMultiple", "_IOHIDDeviceGetValueWithCallback",
-                             "_IOHIDElementGetCookie", "_IOHIDElementGetName", "_IOHIDElementGetCollectionType", "_IOHIDElementGetChildren",
-                             "_IOHIDElementGetPhysicalMin", "_IOHIDElementGetPhysicalMax", "_IOHIDElementGetUnit", "_IOHIDElementGetUnitExponent",
-                             "_IOHIDElementGetReportCount", "_IOHIDElementIsArray", "_IOHIDElementIsRelative", "_IOHIDElementIsVirtual",
-                             "_IOHIDElementIsWrapping", "_IOHIDElementIsNonLinear", "_IOHIDElementHasPreferredState", "_IOHIDElementHasNullState",
-                             "_IOHIDElementGetProperty", "_IOHIDElementSetProperty", "_IOHIDValueGetTimeStamp", "_IOHIDValueGetScaledValue"}) {
-        const std::string what(name + 1);
-        raw(iokit, name, [what](CpuState& s, GuestMemory&) { impossible(s.x[0], what); s.x[0] = 0; });
+
+    // ---- IOHIDDevice ----
+    raw(iokit, "_IOHIDDeviceCreate", [](CpuState& s, GuestMemory&) { s.x[0] = 0; });
+    raw(iokit, "_IOHIDDeviceOpen", [this](CpuState& s, GuestMemory&) {
+        const auto dev = s.x[0] ? objc.find_host_state<HidDevice>(s.x[0]) : nullptr;
+        if (!dev) { s.x[0] = status(io_return_bad_argument); return; }
+        std::lock_guard lock(dev->mutex);
+        dev->open = true;
+        s.x[0] = io_return_success;
+    });
+    raw(iokit, "_IOHIDDeviceClose", [this](CpuState& s, GuestMemory&) {
+        const auto dev = s.x[0] ? objc.find_host_state<HidDevice>(s.x[0]) : nullptr;
+        if (!dev) { s.x[0] = status(io_return_bad_argument); return; }
+        std::lock_guard lock(dev->mutex);
+        dev->open = false;
+        s.x[0] = io_return_success;
+    });
+    for (const auto* name : {"_IOHIDDeviceGetReport", "_IOHIDDeviceSetReport"}) {
+        raw(iokit, name, [this](CpuState& s, GuestMemory&) {
+            const auto dev = s.x[0] ? objc.find_host_state<HidDevice>(s.x[0]) : nullptr;
+            s.x[0] = status(dev ? io_return_unsupported : io_return_bad_argument);
+        });
     }
-    for (const auto* name : {"_IOHIDDeviceRegisterInputValueCallback", "_IOHIDDeviceRegisterRemovalCallback", "_IOHIDDeviceSetInputValueMatching",
-                             "_IOHIDDeviceSetInputValueMatchingMultiple", "_IOHIDDeviceSetDispatchQueue", "_IOHIDDeviceActivate", "_IOHIDDeviceCancel",
-                             "_IOHIDDeviceSetCancelHandler"}) {
+    raw(iokit, "_IOHIDDeviceGetProperty", [this](CpuState& s, GuestMemory&) {
+        const auto dev = hid_device(s.x[0], "IOHIDDeviceGetProperty");
+        if (!dev || !s.x[1]) { s.x[0] = 0; return; }
+        const auto key = cf.utf8(s.x[1]);
+        std::lock_guard lock(dev->mutex);
+        const auto it = dev->properties.find(key);
+        s.x[0] = it == dev->properties.end() ? 0 : it->second;
+    });
+    raw(iokit, "_IOHIDDeviceSetProperty", [this](CpuState& s, GuestMemory&) {
+        const auto dev = hid_device(s.x[0], "IOHIDDeviceSetProperty");
+        if (!dev || !s.x[1]) { s.x[0] = 0; return; }
+        const auto key = cf.utf8(s.x[1]);
+        const auto kept = s.x[2] ? retain(s.x[2]) : 0;
+        Address prev{};
+        {
+            std::lock_guard lock(dev->mutex);
+            auto& slot = dev->properties[key];
+            prev = std::exchange(slot, kept);
+            if (!kept) dev->properties.erase(key);
+        }
+        release(prev);
+        s.x[0] = 1;
+    });
+    raw(iokit, "_IOHIDDeviceConformsTo", [this](CpuState& s, GuestMemory&) {
+        const auto dev = hid_device(s.x[0], "IOHIDDeviceConformsTo");
+        if (!dev) { s.x[0] = 0; return; }
+        const auto page = static_cast<std::uint32_t>(s.x[1]);
+        const auto usage = static_cast<std::uint32_t>(s.x[2]);
+        s.x[0] = ((page == 0 || page == 1) && (usage == 0 || usage == 5)) ? 1 : 0;
+    });
+    raw(iokit, "_IOHIDDeviceGetService", [this](CpuState& s, GuestMemory&) {
+        static_cast<void>(hid_device(s.x[0], "IOHIDDeviceGetService"));
+        s.x[0] = 0;
+    });
+    raw(iokit, "_IOHIDDeviceCopyMatchingElements", [this](CpuState& s, GuestMemory&) {
+        const auto dev = hid_device(s.x[0], "IOHIDDeviceCopyMatchingElements");
+        if (!dev) { s.x[0] = 0; return; }
+        const Address filter = s.x[1];
+        std::vector<Address> matched;
+        std::lock_guard lock(dev->mutex);
+        for (const auto elem_addr : dev->all_elements) {
+            const auto he = objc.find_host_state<HidElement>(elem_addr);
+            if (!he) continue;
+            bool ok = true;
+            if (filter) {
+                for (const auto& [k, v] : cf.dictionary_entries(filter)) {
+                    const auto key = cf.utf8(k);
+                    const auto num = cf.number_value(v);
+                    if (!num) continue;
+                    const auto want = static_cast<std::int64_t>(std::llround(*num));
+                    if (key == "ElementUsagePage" && static_cast<std::int64_t>(he->usage_page) != want) ok = false;
+                    else if (key == "ElementUsage" && static_cast<std::int64_t>(he->usage) != want) ok = false;
+                    else if (key == "ElementType" && static_cast<std::int64_t>(he->type) != want) ok = false;
+                    else if (key == "ElementCookie" && static_cast<std::int64_t>(he->cookie) != want) ok = false;
+                    if (!ok) break;
+                }
+            }
+            if (ok) matched.push_back(elem_addr);
+        }
+        s.x[0] = matched.empty() ? 0 : cf.array(matched);
+    });
+    raw(iokit, "_IOHIDDeviceGetValue", [this](CpuState& s, GuestMemory& m) {
+        const auto dev = hid_device(s.x[0], "IOHIDDeviceGetValue");
+        const auto he = hid_element(s.x[1], "IOHIDDeviceGetValue");
+        if (!dev || !he || !s.x[2]) { s.x[0] = status(io_return_bad_argument); return; }
+        static_cast<void>(hub_->poll_now());
+        std::lock_guard lock(he->mutex);
+        m.write64(s.x[2], he->cached_value);
+        s.x[0] = io_return_success;
+    });
+    raw(iokit, "_IOHIDDeviceSetValue", [this](CpuState& s, GuestMemory&) {
+        const auto dev = hid_device(s.x[0], "IOHIDDeviceSetValue");
+        s.x[0] = status(dev ? io_return_unsupported : io_return_bad_argument);
+    });
+    raw(iokit, "_IOHIDDeviceCopyValueMultiple", [this](CpuState& s, GuestMemory& m) {
+        const auto dev = hid_device(s.x[0], "IOHIDDeviceCopyValueMultiple");
+        if (!dev || !s.x[1] || !s.x[2]) { s.x[0] = status(io_return_bad_argument); return; }
+        static_cast<void>(hub_->poll_now());
+        std::vector<std::pair<Address, Address>> pairs;
+        for (const auto elem_addr : cf.array_values(s.x[1])) {
+            if (const auto he = objc.find_host_state<HidElement>(elem_addr)) {
+                std::lock_guard lock(he->mutex);
+                if (he->cached_value) pairs.emplace_back(elem_addr, he->cached_value);
+            }
+        }
+        m.write64(s.x[2], cf.dictionary(pairs));
+        s.x[0] = io_return_success;
+    });
+    raw(iokit, "_IOHIDDeviceSetValueMultiple", [this](CpuState& s, GuestMemory&) {
+        const auto dev = hid_device(s.x[0], "IOHIDDeviceSetValueMultiple");
+        s.x[0] = status(dev ? io_return_unsupported : io_return_bad_argument);
+    });
+    raw(iokit, "_IOHIDDeviceGetValueWithCallback", [this](CpuState& s, GuestMemory& m) {
+        const auto dev = hid_device(s.x[0], "IOHIDDeviceGetValueWithCallback");
+        const auto he = hid_element(s.x[1], "IOHIDDeviceGetValueWithCallback");
+        if (!dev || !he || !s.x[2]) { s.x[0] = status(io_return_bad_argument); return; }
+        static_cast<void>(hub_->poll_now());
+        Address val{};
+        { std::lock_guard lock(he->mutex); val = he->cached_value; }
+        m.write64(s.x[2], val);
+        if (s.x[3]) {
+            const std::array<Address, 4> args{s.x[4], 0, s.x[0], val};
+            static_cast<void>(bridge->call_address(s.x[3], args));
+        }
+        s.x[0] = io_return_success;
+    });
+    raw(iokit, "_IOHIDDeviceRegisterInputValueCallback", [this](CpuState& s, GuestMemory&) {
+        const auto dev = hid_device(s.x[0], "IOHIDDeviceRegisterInputValueCallback");
+        if (!dev) return;
+        std::lock_guard lock(dev->mutex);
+        dev->input_value_cb = {s.x[1], s.x[2]};
+    });
+    raw(iokit, "_IOHIDDeviceRegisterRemovalCallback", [this](CpuState& s, GuestMemory&) {
+        const auto dev = hid_device(s.x[0], "IOHIDDeviceRegisterRemovalCallback");
+        if (!dev) return;
+        std::lock_guard lock(dev->mutex);
+        dev->removal_cb = {s.x[1], s.x[2]};
+    });
+    for (const auto* name : {"_IOHIDDeviceRegisterInputReportCallback", "_IOHIDDeviceRegisterInputReportWithTimeStampCallback"}) {
         const std::string what(name + 1);
-        raw(iokit, name, [what](CpuState& s, GuestMemory&) { impossible(s.x[0], what); });
+        raw(iokit, name, [this, what](CpuState& s, GuestMemory&) {
+            const auto dev = hid_device(s.x[0], what);
+            if (!dev) return;
+            std::lock_guard lock(dev->mutex);
+            dev->input_report_cb = {s.x[3], s.x[4]};
+        });
     }
-    // IOHIDValueCreateWithIntegerValue / WithBytes(allocator, element, timeStamp, ...): values belong to elements.
-    for (const auto* name : {"_IOHIDValueCreateWithIntegerValue", "_IOHIDValueCreateWithBytes", "_IOHIDValueCreateWithBytesNoCopy"}) {
+    raw(iokit, "_IOHIDDeviceScheduleWithRunLoop", [this](CpuState& s, GuestMemory&) {
+        const auto dev = hid_device(s.x[0], "IOHIDDeviceScheduleWithRunLoop");
+        if (!dev || !s.x[1] || !s.x[2]) return;
+        Address src{};
+        {
+            std::lock_guard lock(dev->mutex);
+            auto& slot = dev->sources[s.x[1]];
+            if (!slot) slot = make_runloop_source(s.x[0], "__alchemy_hid_device_perform");
+            src = slot;
+        }
+        static_cast<void>(call(core_foundation, "_CFRunLoopAddSource", {s.x[1], src, s.x[2]}));
+        hub_->ensure_watcher();
+    });
+    raw(iokit, "_IOHIDDeviceUnscheduleFromRunLoop", [this](CpuState& s, GuestMemory&) {
+        const auto dev = hid_device(s.x[0], "IOHIDDeviceUnscheduleFromRunLoop");
+        if (!dev || !s.x[1] || !s.x[2]) return;
+        Address src{};
+        {
+            std::lock_guard lock(dev->mutex);
+            const auto it = dev->sources.find(s.x[1]);
+            if (it != dev->sources.end()) src = it->second;
+        }
+        if (src) static_cast<void>(call(core_foundation, "_CFRunLoopRemoveSource", {s.x[1], src, s.x[2]}));
+    });
+    for (const auto* name : {"_IOHIDDeviceSetInputValueMatching", "_IOHIDDeviceSetInputValueMatchingMultiple"}) {
         const std::string what(name + 1);
-        raw(iokit, name, [what](CpuState& s, GuestMemory&) { impossible(s.x[1], what); s.x[0] = 0; });
+        raw(iokit, name, [this, what](CpuState& s, GuestMemory&) { static_cast<void>(hid_device(s.x[0], what)); });
     }
+    raw(iokit, "_IOHIDDeviceSetDispatchQueue", [this](CpuState& s, GuestMemory&) {
+        const auto dev = hid_device(s.x[0], "IOHIDDeviceSetDispatchQueue");
+        if (!dev) return;
+        if (s.x[1]) static_cast<void>(call(libsystem, "_dispatch_retain", {s.x[1]}));
+        Address prev{};
+        { std::lock_guard lock(dev->mutex); prev = std::exchange(dev->queue, s.x[1]); }
+        if (prev) static_cast<void>(call(libsystem, "_dispatch_release", {prev}));
+    });
+    raw(iokit, "_IOHIDDeviceSetCancelHandler", [this](CpuState& s, GuestMemory&) {
+        const auto dev = hid_device(s.x[0], "IOHIDDeviceSetCancelHandler");
+        if (!dev) return;
+        const auto copied = s.x[1] ? bridge->block_copy(s.x[1]) : 0;
+        Address prev{};
+        { std::lock_guard lock(dev->mutex); prev = std::exchange(dev->cancel_handler, copied); }
+        if (prev) bridge->block_release(prev);
+    });
+    raw(iokit, "_IOHIDDeviceActivate", [this](CpuState& s, GuestMemory&) {
+        const auto dev = hid_device(s.x[0], "IOHIDDeviceActivate");
+        if (!dev) return;
+        { std::lock_guard lock(dev->mutex); dev->open = true; }
+        hub_->ensure_watcher();
+    });
+    raw(iokit, "_IOHIDDeviceCancel", [this](CpuState& s, GuestMemory&) {
+        const auto dev = hid_device(s.x[0], "IOHIDDeviceCancel");
+        if (!dev) return;
+        Address q{}, h{};
+        {
+            std::lock_guard lock(dev->mutex);
+            if (dev->cancelled) return;
+            dev->cancelled = true;
+            dev->open = false;
+            q = dev->queue;
+            h = std::exchange(dev->cancel_handler, 0);
+        }
+        if (!h) return;
+        if (!q) { bridge->block_release(h); return; }
+        bridge->dispatch_async(q, [this, h] { static_cast<void>(bridge->invoke_block(h, {})); bridge->block_release(h); });
+    });
+
+    // ---- IOHIDElement ----
+    raw(iokit, "_IOHIDElementGetDevice", [this](CpuState& s, GuestMemory&) {
+        const auto he = hid_element(s.x[0], "IOHIDElementGetDevice");
+        s.x[0] = he ? he->device : 0;
+    });
+    raw(iokit, "_IOHIDElementGetParent", [this](CpuState& s, GuestMemory&) {
+        const auto he = hid_element(s.x[0], "IOHIDElementGetParent");
+        s.x[0] = he ? he->parent : 0;
+    });
+    raw(iokit, "_IOHIDElementGetChildren", [this](CpuState& s, GuestMemory&) {
+        const auto he = hid_element(s.x[0], "IOHIDElementGetChildren");
+        if (!he || he->children.empty()) { s.x[0] = 0; return; }
+        s.x[0] = bridge->autorelease(cf.array(he->children));
+    });
+    raw(iokit, "_IOHIDElementGetCookie", [this](CpuState& s, GuestMemory&) {
+        const auto he = hid_element(s.x[0], "IOHIDElementGetCookie");
+        s.x[0] = he ? he->cookie : 0;
+    });
+    raw(iokit, "_IOHIDElementGetType", [this](CpuState& s, GuestMemory&) {
+        const auto he = hid_element(s.x[0], "IOHIDElementGetType");
+        s.x[0] = he ? he->type : 0;
+    });
+    raw(iokit, "_IOHIDElementGetCollectionType", [this](CpuState& s, GuestMemory&) {
+        const auto he = hid_element(s.x[0], "IOHIDElementGetCollectionType");
+        s.x[0] = he ? he->collection_type : 0;
+    });
+    raw(iokit, "_IOHIDElementGetUsagePage", [this](CpuState& s, GuestMemory&) {
+        const auto he = hid_element(s.x[0], "IOHIDElementGetUsagePage");
+        s.x[0] = he ? he->usage_page : 0;
+    });
+    raw(iokit, "_IOHIDElementGetUsage", [this](CpuState& s, GuestMemory&) {
+        const auto he = hid_element(s.x[0], "IOHIDElementGetUsage");
+        s.x[0] = he ? he->usage : 0;
+    });
+    raw(iokit, "_IOHIDElementGetLogicalMin", [this](CpuState& s, GuestMemory&) {
+        const auto he = hid_element(s.x[0], "IOHIDElementGetLogicalMin");
+        s.x[0] = he ? static_cast<Address>(he->logical_min) : 0;
+    });
+    raw(iokit, "_IOHIDElementGetLogicalMax", [this](CpuState& s, GuestMemory&) {
+        const auto he = hid_element(s.x[0], "IOHIDElementGetLogicalMax");
+        s.x[0] = he ? static_cast<Address>(he->logical_max) : 0;
+    });
+    raw(iokit, "_IOHIDElementGetPhysicalMin", [this](CpuState& s, GuestMemory&) {
+        const auto he = hid_element(s.x[0], "IOHIDElementGetPhysicalMin");
+        s.x[0] = he ? static_cast<Address>(he->physical_min) : 0;
+    });
+    raw(iokit, "_IOHIDElementGetPhysicalMax", [this](CpuState& s, GuestMemory&) {
+        const auto he = hid_element(s.x[0], "IOHIDElementGetPhysicalMax");
+        s.x[0] = he ? static_cast<Address>(he->physical_max) : 0;
+    });
+    raw(iokit, "_IOHIDElementGetReportID", [this](CpuState& s, GuestMemory&) {
+        const auto he = hid_element(s.x[0], "IOHIDElementGetReportID");
+        s.x[0] = he ? he->report_id : 0;
+    });
+    raw(iokit, "_IOHIDElementGetReportSize", [this](CpuState& s, GuestMemory&) {
+        const auto he = hid_element(s.x[0], "IOHIDElementGetReportSize");
+        s.x[0] = he ? he->report_size : 0;
+    });
+    raw(iokit, "_IOHIDElementGetReportCount", [this](CpuState& s, GuestMemory&) {
+        const auto he = hid_element(s.x[0], "IOHIDElementGetReportCount");
+        s.x[0] = he ? he->report_count : 0;
+    });
+    raw(iokit, "_IOHIDElementGetName", [this](CpuState& s, GuestMemory&) {
+        const auto he = hid_element(s.x[0], "IOHIDElementGetName");
+        s.x[0] = (he && !he->name.empty()) ? bridge->autorelease(cf.string(he->name)) : 0;
+    });
+    raw(iokit, "_IOHIDElementHasNullState", [this](CpuState& s, GuestMemory&) {
+        const auto he = hid_element(s.x[0], "IOHIDElementHasNullState");
+        s.x[0] = (he && he->has_null_state) ? 1 : 0;
+    });
+    for (const auto* name : {"_IOHIDElementGetUnit", "_IOHIDElementGetUnitExponent", "_IOHIDElementIsArray",
+                             "_IOHIDElementIsRelative", "_IOHIDElementIsVirtual", "_IOHIDElementIsWrapping",
+                             "_IOHIDElementIsNonLinear", "_IOHIDElementHasPreferredState"}) {
+        const std::string what(name + 1);
+        raw(iokit, name, [this, what](CpuState& s, GuestMemory&) {
+            static_cast<void>(hid_element(s.x[0], what));
+            s.x[0] = 0;
+        });
+    }
+    raw(iokit, "_IOHIDElementGetProperty", [this](CpuState& s, GuestMemory&) {
+        const auto he = hid_element(s.x[0], "IOHIDElementGetProperty");
+        if (!he || !s.x[1]) { s.x[0] = 0; return; }
+        const auto key = cf.utf8(s.x[1]);
+        std::lock_guard lock(he->mutex);
+        const auto it = he->properties.find(key);
+        s.x[0] = it == he->properties.end() ? 0 : it->second;
+    });
+    raw(iokit, "_IOHIDElementSetProperty", [this](CpuState& s, GuestMemory&) {
+        const auto he = hid_element(s.x[0], "IOHIDElementSetProperty");
+        if (!he || !s.x[1]) { s.x[0] = 0; return; }
+        const auto key = cf.utf8(s.x[1]);
+        const auto kept = s.x[2] ? retain(s.x[2]) : 0;
+        Address prev{};
+        {
+            std::lock_guard lock(he->mutex);
+            auto& slot = he->properties[key];
+            prev = std::exchange(slot, kept);
+            if (!kept) he->properties.erase(key);
+        }
+        release(prev);
+        s.x[0] = 1;
+    });
+
+    // ---- IOHIDValue ----
+    raw(iokit, "_IOHIDValueCreateWithIntegerValue", [this](CpuState& s, GuestMemory&) {
+        const auto he = hid_element(s.x[1], "IOHIDValueCreateWithIntegerValue");
+        if (!he) { s.x[0] = 0; return; }
+        s.x[0] = make_hid_value(s.x[1], static_cast<std::int64_t>(s.x[3]), s.x[2]);
+    });
+    raw(iokit, "_IOHIDValueCreateWithBytes", [this](CpuState& s, GuestMemory& m) {
+        const auto he = hid_element(s.x[1], "IOHIDValueCreateWithBytes");
+        if (!he || !s.x[3] || !s.x[4]) { s.x[0] = 0; return; }
+        const std::size_t len = static_cast<std::size_t>(s.x[4]);
+        std::vector<std::uint8_t> buf(len);
+        m.read_bytes(s.x[3], buf);
+        std::int64_t val = 0;
+        for (std::size_t i = 0; i < std::min<std::size_t>(len, 8); ++i) val |= static_cast<std::int64_t>(buf[i]) << (i * 8);
+        s.x[0] = make_hid_value(s.x[1], val, s.x[2], buf.data(), len, true);
+    });
+    raw(iokit, "_IOHIDValueCreateWithBytesNoCopy", [this](CpuState& s, GuestMemory& m) {
+        const auto he = hid_element(s.x[1], "IOHIDValueCreateWithBytesNoCopy");
+        if (!he || !s.x[3] || !s.x[4]) { s.x[0] = 0; return; }
+        const std::size_t len = static_cast<std::size_t>(s.x[4]);
+        std::int64_t val = 0;
+        for (std::size_t i = 0; i < std::min<std::size_t>(len, 8); ++i) val |= static_cast<std::int64_t>(m.read8(s.x[3] + i)) << (i * 8);
+        const auto obj = objc.allocate(value_class);
+        const auto hv = objc.host_state<HidValue>(obj);
+        hv->element = retain(s.x[1]);
+        hv->integer_value = val;
+        hv->timestamp_ns = s.x[2] ? s.x[2] : host::time::monotonic_ns();
+        hv->bytes_addr = s.x[3];
+        hv->bytes_len = len;
+        hv->owns_bytes = false;
+        s.x[0] = obj;
+    });
+    raw(iokit, "_IOHIDValueGetElement", [this](CpuState& s, GuestMemory&) {
+        const auto hv = hid_value(s.x[0], "IOHIDValueGetElement");
+        s.x[0] = hv ? hv->element : 0;
+    });
+    raw(iokit, "_IOHIDValueGetIntegerValue", [this](CpuState& s, GuestMemory&) {
+        const auto hv = hid_value(s.x[0], "IOHIDValueGetIntegerValue");
+        s.x[0] = hv ? static_cast<Address>(hv->integer_value) : 0;
+    });
+    raw(iokit, "_IOHIDValueGetLength", [this](CpuState& s, GuestMemory&) {
+        const auto hv = hid_value(s.x[0], "IOHIDValueGetLength");
+        s.x[0] = hv ? hv->bytes_len : 0;
+    });
+    raw(iokit, "_IOHIDValueGetBytePtr", [this](CpuState& s, GuestMemory&) {
+        const auto hv = hid_value(s.x[0], "IOHIDValueGetBytePtr");
+        s.x[0] = hv ? hv->bytes_addr : 0;
+    });
+    raw(iokit, "_IOHIDValueGetTimeStamp", [this](CpuState& s, GuestMemory&) {
+        const auto hv = hid_value(s.x[0], "IOHIDValueGetTimeStamp");
+        s.x[0] = hv ? hv->timestamp_ns : 0;
+    });
+    raw(iokit, "_IOHIDValueGetScaledValue", [this](CpuState& s, GuestMemory&) {
+        const auto hv = hid_value(s.x[0], "IOHIDValueGetScaledValue");
+        if (!hv) { return_real(s, 0.0); return; }
+        double scaled = static_cast<double>(hv->integer_value);
+        if (const auto he = hv->element ? objc.find_host_state<HidElement>(hv->element) : nullptr) {
+            const auto scale_type = static_cast<std::uint32_t>(s.x[1]);
+            if (scale_type == 1 /* kIOHIDValueScaleTypeCalibrated */ && he->logical_max > he->logical_min) {
+                const double span = static_cast<double>(he->logical_max - he->logical_min);
+                const double t = (static_cast<double>(hv->integer_value) - static_cast<double>(he->logical_min)) / span;
+                scaled = (he->logical_min < 0) ? (t * 2.0 - 1.0) : t;
+            }
+        }
+        return_real(s, scaled);
+    });
+
+    // IOCreatePlugInInterfaceForService(service, pluginType, interfaceType, IOCFPlugInInterface ***, SInt32 *score)
+    raw(iokit, "_IOCreatePlugInInterfaceForService", [](CpuState& s, GuestMemory& m) {
+        if (s.x[3]) m.write64(s.x[3], 0);
+        if (s.x[4]) m.write32(s.x[4], 0);
+        s.x[0] = status(s.x[0] ? io_return_unsupported : io_return_no_device);
+    });
+    raw(iokit, "_IODestroyPlugInInterface", [](CpuState& s, GuestMemory&) {
+        impossible(s.x[0], "IODestroyPlugInInterface");
+        s.x[0] = status(io_return_bad_argument);
+    });
+    raw(iokit, "_IOServiceRequestProbe", [](CpuState& s, GuestMemory&) {
+        constexpr std::int32_t send_invalid_dest = 0x10000003;
+        s.x[0] = status(s.x[0] ? io_return_unsupported : send_invalid_dest);
+    });
+
+    // Subscribe to shared GamepadHub updates.
+    auto self = std::static_pointer_cast<IoKit>(shared_from_this());
+    hub_->add_listener([self = std::move(self)](const std::vector<host::input::GamepadSnapshot>& snapshots) {
+        self->on_hid_snapshots(snapshots);
+    });
 }
 
 void IoKit::install_notifications() {
@@ -962,8 +1987,8 @@ void IoKit::install_disk_arbitration() {
 
 } // namespace
 
-void install_iokit_devices(InstallContext& context) {
-    const auto provider = std::make_shared<IoKit>(context);
+void install_iokit_devices(InstallContext& context, const std::shared_ptr<GamepadHub>& hub) {
+    const auto provider = std::make_shared<IoKit>(context, hub);
     provider->install_hid();
     provider->install_notifications();
     provider->install_power();

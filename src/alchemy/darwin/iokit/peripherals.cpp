@@ -193,14 +193,6 @@ void Peripherals::install_core_bluetooth() {
 }
 
 void Peripherals::install_misc() {
-    // GameController: no controllers.
-    const auto controller = cls(game_controller, "GCController", "NSObject");
-    method(controller, "controllers", [this](CpuState& s, GuestMemory&) { s.x[0] = bridge->autorelease(cf.array({})); }, true);
-    method(controller, "current", [](CpuState& s, GuestMemory&) { s.x[0] = 0; }, true);
-    method(controller, "startWirelessControllerDiscoveryWithCompletionHandler:", [this](CpuState& s, GuestMemory&) {
-        if (s.x[2]) static_cast<void>(bridge->invoke_block(s.x[2], {}));   // discovery ends at once: nothing to find
-    }, true, "v@:@?");
-    method(controller, "stopWirelessControllerDiscovery", [](CpuState&, GuestMemory&) {}, true, "v@:");
     // CoreWLAN: no Wi-Fi interface.
     const auto wifi = cls(core_wlan, "CWWiFiClient", "NSObject");
     method(wifi, "sharedWiFiClient", [this, wifi](CpuState& s, GuestMemory&) {

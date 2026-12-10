@@ -6,6 +6,7 @@
 #include "alchemy/host/dns_sd.hpp"
 #include "alchemy/host/files.hpp"
 #include "alchemy/host/host.hpp"
+#include "alchemy/host/input.hpp"
 #include "alchemy/host/ipc.hpp"
 #include "alchemy/host/http.hpp"
 #include "alchemy/host/icu.hpp"
@@ -563,6 +564,9 @@ void null_backend() {
     require(host::process::current_thread_id() != 0, "null thread id");
     require(host::process::thread_usage().error() == host::Error::unsupported, "null thread usage fails");
     require(host::process::memory_usage().error() == host::Error::unsupported, "null memory usage fails");
+    require(host::input::poll_gamepads().error() == host::Error::unsupported &&
+                host::input::set_rumble(1, 0.5f, 0.5f).error() == host::Error::unsupported,
+        "null input fails");
     require(host::system::cpu_times().error() == host::Error::unsupported &&
                 host::system::processor_times().error() == host::Error::unsupported &&
                 host::system::machine_uuid().error() == host::Error::unsupported &&
@@ -881,6 +885,7 @@ void certificate_area() {
 
 void power_area();
 void desktop_area();
+void input_area();
 
 void dns_sd_area() {
     namespace dns_sd = host::dns_sd;
@@ -1443,6 +1448,7 @@ void real_backend() {
     require(host::system::user_name() && !host::system::user_name()->empty(), "user name");
     run_area("power", power_area);
     run_area("desktop", desktop_area);
+    run_area("input", input_area);
 }
 
 void desktop_area() {
@@ -1482,6 +1488,90 @@ void desktop_area() {
     require(static_cast<bool>(host::desktop::remove_shortcut(*created)), "desktop: remove_shortcut");
     require(!std::filesystem::exists(created_path), "desktop: shortcut file removed");
     require(static_cast<bool>(host::desktop::remove_shortcut(*created)), "desktop: remove_shortcut is idempotent");
+}
+
+void input_area() {
+    namespace input = host::input;
+    // Real backend poll must succeed cleanly even when zero controllers are plugged in.
+    const auto live = input::poll_gamepads();
+    require(static_cast<bool>(live), "input: live poll_gamepads");
+
+    // ALCHEMY_GAMEPADS=none returns empty list and rejects rumble.
+    {
+        const auto saved = host::process::environment("ALCHEMY_GAMEPADS");
+        require(static_cast<bool>(host::process::set_environment("ALCHEMY_GAMEPADS", "none")), "input: set env");
+        struct RestoreEnv {
+            std::optional<std::string> saved;
+            ~RestoreEnv() { static_cast<void>(host::process::set_environment("ALCHEMY_GAMEPADS", saved)); }
+        } restore{saved};
+        const auto disabled = input::poll_gamepads();
+        require(disabled && disabled->empty(), "input: ALCHEMY_GAMEPADS=none yields empty list");
+        require(input::set_rumble(999, 0.5f, 0.5f).error() == host::Error::not_found, "input: rumble disabled returns not_found");
+    }
+
+    // Deterministic virtual gamepad seam: connect, state update + clamping, rumble observer, disconnect.
+    {
+        input::ScopedVirtualInput virtual_guard;
+        const auto empty = input::poll_gamepads();
+        require(empty && empty->empty(), "input: virtual starts empty");
+
+        input::GamepadInfo info;
+        info.name = "Test Gamepad";
+        info.has_rumble = true;
+        info.has_battery = true;
+        input::GamepadState init;
+        init.buttons = input::button_a;
+        init.left_x = 0.25f;
+        init.left_y = -0.5f;
+        init.battery_state = input::BatteryState::discharging;
+        init.battery_level = 0.8f;
+        const auto id1 = input::add_virtual_gamepad(info, init);
+        require(id1 != 0, "input: virtual id non-zero");
+
+        input::GamepadInfo no_rumble;
+        no_rumble.name = "No Rumble Pad";
+        no_rumble.has_rumble = false;
+        const auto id2 = input::add_virtual_gamepad(no_rumble);
+        require(id2 != 0 && id2 != id1, "input: distinct virtual ids");
+
+        const auto polled = input::poll_gamepads();
+        require(polled && polled->size() == 2, "input: polled 2 virtual gamepads");
+        require((*polled)[0].info.id == id1 && (*polled)[0].state.buttons == input::button_a &&
+                (*polled)[0].state.left_x == 0.25f && (*polled)[0].state.left_y == -0.5f,
+                "input: initial state mismatch");
+
+        input::GamepadState updated = init;
+        updated.buttons = input::button_b | input::button_dpad_up;
+        updated.left_x = 2.5f;   // clamped to 1.0
+        updated.left_y = -3.0f;  // clamped to -1.0
+        updated.right_trigger = 1.5f; // clamped to 1.0
+        updated.packet_number = 0; // auto-bump
+        require(input::update_virtual_gamepad(id1, updated), "input: update virtual gamepad");
+        const auto polled2 = input::poll_gamepads();
+        require(polled2 && (*polled2)[0].state.buttons == (input::button_b | input::button_dpad_up) &&
+                (*polled2)[0].state.left_x == 1.0f && (*polled2)[0].state.left_y == -1.0f &&
+                (*polled2)[0].state.right_trigger == 1.0f &&
+                (*polled2)[0].state.packet_number > (*polled)[0].state.packet_number,
+                "input: clamped updated state mismatch");
+
+        std::optional<input::RumbleCommand> observed;
+        input::set_virtual_rumble_observer([&](const input::RumbleCommand& cmd) { observed = cmd; });
+        require(static_cast<bool>(input::set_rumble(id1, 1.5f, -0.2f, 250)), "input: set_rumble succeeds");
+        require(observed && observed->id == id1 && observed->low_frequency == 1.0f &&
+                observed->high_frequency == 0.0f && observed->duration_ms == 250,
+                "input: rumble observer clamped values");
+        const auto last = input::last_virtual_rumble(id1);
+        require(last && last->low_frequency == 1.0f && last->high_frequency == 0.0f, "input: last_virtual_rumble");
+        require(input::set_rumble(id2, 0.5f, 0.5f).error() == host::Error::unsupported,
+                "input: non-rumble gamepad returns unsupported");
+        require(input::set_rumble(999999, 0.5f, 0.5f).error() == host::Error::not_found,
+                "input: unknown gamepad returns not_found");
+
+        require(input::remove_virtual_gamepad(id1), "input: remove virtual gamepad");
+        const auto after_remove = input::poll_gamepads();
+        require(after_remove && after_remove->size() == 1 && (*after_remove)[0].info.id == id2,
+                "input: removed gamepad absent");
+    }
 }
 
 // Power requests and the power source (a container without a session

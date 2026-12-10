@@ -5,11 +5,14 @@
 // Wi-Fi, location and LocalAuthentication report "none"/"unsupported".
 #include "alchemy/gui/tests/strict_imports_check.hpp"
 #include "alchemy/engine_adapter.hpp"
+#include "alchemy/host/input.hpp"
 #include "alchemy/host/process.hpp"
 
 #include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <cmath>
+#include <limits>
 #include <mutex>
 #include <thread>
 
@@ -424,8 +427,233 @@ void system_power(Fixture& f) {
     static_cast<void>(f.call(iokit, "_IONotificationPortDestroy", {port}));
 }
 
+// End-to-end virtual gamepad test across IOHIDManager (custom CFRunLoop mode),
+// GameController (GCController + GCExtendedGamepad + float handler callbacks),
+// and dual-engine CoreHaptics rumble mixing.
+void virtual_gamepad_hid_gc_haptics(Fixture& f) {
+    namespace input = alchemy::host::input;
+    input::ScopedVirtualInput virtual_guard;
+
+    const auto poll_fn = f.process.resolve("alchemy.internal", "__alchemy_gamepad_poll")->address;
+    const auto poll_now = [&] { static_cast<void>(f.engine.invoke_callback(poll_fn, {})); };
+    const auto pump_mode = [&](std::string_view mode_name) {
+        const auto mode = f.cf.string(mode_name);
+        alchemy::CallRegs regs{};
+        regs.x[0] = mode;
+        regs.set_d(0, 0.0);
+        regs.x[1] = 0; // returnAfterSourceHandled = false
+        static_cast<void>(alchemy::engine_call_regs(f.engine, f.symbol(cf, "_CFRunLoopRunInMode"), regs));
+        static_cast<void>(f.call(cf, "_CFRelease", {mode}));
+    };
+
+    // 1. Add a virtual gamepad and verify IOHIDManager matching & custom runloop mode ("SDLHotplug").
+    input::GamepadInfo info;
+    info.name = "Virtual Xbox Pad";
+    info.manufacturer = "Alchemy";
+    info.has_rumble = true;
+    info.has_battery = true;
+    input::GamepadState init_state;
+    init_state.buttons = input::button_a;
+    init_state.left_x = 0.5f;
+    init_state.left_y = 1.0f; // Y-up in canonical host::input -> -32768 in USB HID!
+    init_state.right_trigger = 1.0f;
+    init_state.battery_state = input::BatteryState::discharging;
+    init_state.battery_level = 0.75f;
+    const auto pad_id = input::add_virtual_gamepad(info, init_state);
+
+    // Non-gamepad manager (Keyboard usage page 1, usage 6) must match 0 devices.
+    const auto kb_mgr = f.call(iokit, "_IOHIDManagerCreate", {0, 0});
+    const auto kb_match = f.cf.dictionary(std::vector<std::pair<Address, Address>>{
+        {f.cf.string("DeviceUsagePage"), f.cf.integer(1)},
+        {f.cf.string("DeviceUsage"), f.cf.integer(6)},
+    });
+    static_cast<void>(f.call(iokit, "_IOHIDManagerSetDeviceMatching", {kb_mgr, kb_match}));
+    require(f.call(iokit, "_IOHIDManagerCopyDevices", {kb_mgr}) == 0, "keyboard manager must not match gamepad");
+
+    // Gamepad manager (page 1, usage 5) scheduled on custom SDLHotplug mode.
+    static std::atomic<int> hid_matched{0}, hid_removed{0}, hid_values{0};
+    static Address matched_dev{0};
+    hid_matched = 0; hid_removed = 0; hid_values = 0; matched_dev = 0;
+    const auto on_match = f.process.install_function("__devices_test_hid_match", [](transmute::CpuState& s, transmute::GuestMemory&) {
+        matched_dev = s.x[3];
+        ++hid_matched;
+        s.x[0] = 0;
+    }, "devices.test");
+    const auto on_remove = f.process.install_function("__devices_test_hid_remove", [](transmute::CpuState& s, transmute::GuestMemory&) {
+        ++hid_removed;
+        s.x[0] = 0;
+    }, "devices.test");
+    const auto on_val = f.process.install_function("__devices_test_hid_val", [](transmute::CpuState& s, transmute::GuestMemory&) {
+        ++hid_values;
+        s.x[0] = 0;
+    }, "devices.test");
+
+    const auto gp_mgr = f.call(iokit, "_IOHIDManagerCreate", {0, 0});
+    const auto gp_match = f.cf.dictionary(std::vector<std::pair<Address, Address>>{
+        {f.cf.string("DeviceUsagePage"), f.cf.integer(1)},
+        {f.cf.string("DeviceUsage"), f.cf.integer(5)},
+    });
+    static_cast<void>(f.call(iokit, "_IOHIDManagerSetDeviceMatching", {gp_mgr, gp_match}));
+    static_cast<void>(f.call(iokit, "_IOHIDManagerRegisterDeviceMatchingCallback", {gp_mgr, on_match, 0}));
+    static_cast<void>(f.call(iokit, "_IOHIDManagerRegisterDeviceRemovalCallback", {gp_mgr, on_remove, 0}));
+    static_cast<void>(f.call(iokit, "_IOHIDManagerRegisterInputValueCallback", {gp_mgr, on_val, 0}));
+    const auto runloop = f.call(cf, "_CFRunLoopGetCurrent", {});
+    const auto sdl_mode = f.cf.string("SDLHotplug");
+    static_cast<void>(f.call(iokit, "_IOHIDManagerScheduleWithRunLoop", {gp_mgr, runloop, sdl_mode}));
+    require(f.status(iokit, "_IOHIDManagerOpen", {gp_mgr, 0}) == 0, "IOHIDManagerOpen");
+    pump_mode("SDLHotplug");
+    require(hid_matched.load() == 1 && matched_dev != 0, "IOHIDManager matching callback fired in SDLHotplug mode");
+
+    // Verify IOHIDDevice properties, +[GCController supportsHIDDevice:], elements, and Y-axis polarity.
+    require(f.call(cf, "_CFGetTypeID", {matched_dev}) == f.call(iokit, "_IOHIDDeviceGetTypeID"), "IOHIDDevice type ID");
+    require(f.call(iokit, "_IOHIDDeviceConformsTo", {matched_dev, 1, 5}) == 1, "IOHIDDeviceConformsTo gamepad");
+    const auto vid = f.call(iokit, "_IOHIDDeviceGetProperty", {matched_dev, f.cf.string("VendorID")});
+    require(vid && f.cf.number_value(vid) && *f.cf.number_value(vid) == 0x045E, "IOHIDDevice VendorID == 0x045E");
+    require(f.send(f.cls("GCController"), "supportsHIDDevice:", {matched_dev}) == 1, "GCController supportsHIDDevice:");
+
+    const auto y_filter = f.cf.dictionary(std::vector<std::pair<Address, Address>>{
+        {f.cf.string("ElementUsagePage"), f.cf.integer(1)},
+        {f.cf.string("ElementUsage"), f.cf.integer(0x31)}, // Y axis
+    });
+    const auto y_elems = f.call(iokit, "_IOHIDDeviceCopyMatchingElements", {matched_dev, y_filter, 0});
+    require(y_elems && f.cf.length(y_elems) == 1, "found Y axis HID element");
+    const auto y_elem = f.cf.element(y_elems, 0);
+    const auto val_out = f.block(8);
+    require(f.status(iokit, "_IOHIDDeviceGetValue", {matched_dev, y_elem, val_out}) == 0, "IOHIDDeviceGetValue Y");
+    const auto y_val = f.engine.read64(val_out);
+    require(static_cast<std::int64_t>(f.call(iokit, "_IOHIDValueGetIntegerValue", {y_val})) == -32768,
+            "USB HID Y axis inverted from canonical Y-up");
+
+    // 2. GameController enumeration, input reading, and float-arg valueChangedHandler.
+    const auto controllers = f.send(f.cls("GCController"), "controllers");
+    require(f.cf.length(controllers) == 1, "GCController +controllers sees 1 virtual gamepad");
+    const auto ctrl = f.cf.element(controllers, 0);
+    require(f.send(f.cls("GCController"), "current") == ctrl, "GCController +current matches");
+    const auto ext = f.send(ctrl, "extendedGamepad");
+    require(ext != 0, "extendedGamepad present");
+    const auto btn_a = f.send(ext, "buttonA");
+    const auto btn_b = f.send(ext, "buttonB");
+    const auto lstick = f.send(ext, "leftThumbstick");
+    const auto rt = f.send(ext, "rightTrigger");
+    require(f.send(btn_a, "isPressed") == 1 && f.send(btn_b, "isPressed") == 0, "initial buttonA/B state");
+    require(f.send(ext, "objectForKeyedSubscript:", {f.cf.string("ButtonA")}) == btn_a, "GCPhysicalInputProfile subscript");
+    require(std::fabs(f.objc.send(f.send(lstick, "yAxis"), f.objc.selector("value"), {}).s(0) - 1.0f) < 1e-4f, "leftThumbstick yAxis == 1.0");
+    require(std::fabs(f.objc.send(rt, f.objc.selector("value"), {}).s(0) - 1.0f) < 1e-4f, "rightTrigger == 1.0");
+
+    // Register float-arg valueChangedHandler on buttonB and update virtual gamepad.
+    static std::atomic<int> btn_b_events{0};
+    static std::atomic<float> btn_b_seen_value{0.0f};
+    btn_b_events = 0; btn_b_seen_value = 0.0f;
+    const auto btn_cb_fn = f.process.install_function("__devices_test_gc_btn_b", [](transmute::CpuState& s, transmute::GuestMemory&) {
+        btn_b_seen_value.store(std::bit_cast<float>(static_cast<std::uint32_t>(s.v[0][0])));
+        ++btn_b_events;
+        s.x[0] = 0;
+    }, "devices.test");
+    const auto btn_block = f.block(32);
+    f.engine.write64(btn_block, f.symbol(sys_lib, "__NSConcreteGlobalBlock"));
+    f.engine.write32(btn_block + 8, 1U << 28);
+    f.engine.write64(btn_block + 16, btn_cb_fn);
+    const auto btn_desc = f.block(16);
+    f.engine.write64(btn_desc + 8, 32);
+    f.engine.write64(btn_block + 24, btn_desc);
+    const auto gc_queue = f.call(sys_lib, "_dispatch_queue_create", {f.text("alchemy.test.gc"), 0});
+    static_cast<void>(f.send(ctrl, "setHandlerQueue:", {gc_queue}));
+    static_cast<void>(f.send(btn_b, "setValueChangedHandler:", {btn_block}));
+
+    input::GamepadState next_state = init_state;
+    next_state.buttons = input::button_b;
+    next_state.left_y = -0.5f;
+    next_state.packet_number = 0;
+    require(input::update_virtual_gamepad(pad_id, next_state), "update virtual gamepad");
+    poll_now();
+    pump_mode("SDLHotplug");
+    require(hid_values.load() >= 1, "IOHIDManager input value callback fired");
+    wait_until([] { return btn_b_events.load() >= 1; }, "GCControllerButtonInput valueChangedHandler fired");
+    require(std::fabs(btn_b_seen_value.load() - 1.0f) < 1e-4f, "buttonB handler received float value 1.0 in s0");
+    require(f.send(btn_b, "isPressed") == 1 && f.send(btn_a, "isPressed") == 0, "updated buttonA/B state");
+
+    // 3. Dual-engine CoreHaptics rumble mixing (LeftHandle + RightHandle).
+    const auto haptics = f.send(ctrl, "haptics");
+    require(haptics != 0, "GCDeviceHaptics present");
+    const auto left_eng = f.send(haptics, "createEngineWithLocality:", {f.cf.string("LeftHandle")});
+    const auto right_eng = f.send(haptics, "createEngineWithLocality:", {f.cf.string("RightHandle")});
+    require(left_eng != 0 && right_eng != 0, "created LeftHandle and RightHandle CHHapticEngines");
+    const auto err_slot = f.block(8);
+    require(f.send(left_eng, "startAndReturnError:", {err_slot}) == 1 &&
+            f.send(right_eng, "startAndReturnError:", {err_slot}) == 1, "started both haptic engines");
+
+    auto make_inf_pattern = [&](float intensity) {
+        const auto param = f.send(f.cls("CHHapticEventParameter"), "alloc");
+        alchemy::CallRegs pregs{};
+        pregs.x[0] = param;
+        pregs.x[1] = f.objc.selector("initWithParameterID:value:");
+        pregs.x[2] = f.cf.string("HapticIntensity");
+        pregs.set_s(0, intensity);
+        const auto p_init = f.objc.send(param, pregs.x[1], pregs).x0;
+
+        const auto ev = f.send(f.cls("CHHapticEvent"), "alloc");
+        alchemy::CallRegs eregs{};
+        eregs.x[0] = ev;
+        eregs.x[1] = f.objc.selector("initWithEventType:parameters:relativeTime:duration:");
+        eregs.x[2] = f.cf.string("HapticContinuous");
+        eregs.x[3] = f.cf.array(std::vector<Address>{p_init});
+        eregs.set_d(0, 0.0);
+        eregs.set_d(1, std::numeric_limits<double>::infinity());
+        const auto e_init = f.objc.send(ev, eregs.x[1], eregs).x0;
+
+        const auto pat = f.send(f.cls("CHHapticPattern"), "alloc");
+        return f.send(pat, "initWithEvents:parameters:error:", {f.cf.array(std::vector<Address>{e_init}), 0, err_slot});
+    };
+
+    const auto left_player = f.send(left_eng, "createPlayerWithPattern:error:", {make_inf_pattern(0.8f), err_slot});
+    const auto right_player = f.send(right_eng, "createPlayerWithPattern:error:", {make_inf_pattern(0.4f), err_slot});
+    require(left_player != 0 && right_player != 0, "created haptic players");
+    {
+        alchemy::CallRegs sregs{};
+        sregs.set_d(0, 0.0);
+        sregs.x[2] = err_slot;
+        require(f.objc.send(left_player, f.objc.selector("startAtTime:error:"), sregs).x0 == 1, "start left player");
+        require(f.objc.send(right_player, f.objc.selector("startAtTime:error:"), sregs).x0 == 1, "start right player");
+    }
+    const auto mixed = input::last_virtual_rumble(pad_id);
+    require(mixed && std::fabs(mixed->low_frequency - 0.8f) < 1e-3f && std::fabs(mixed->high_frequency - 0.4f) < 1e-3f,
+            "dual-engine CoreHaptics mixed LeftHandle + RightHandle without clobbering");
+
+    // Modulate right motor via CHHapticDynamicParameter (HapticIntensityControl = 0.5 -> 0.4*0.5 = 0.2).
+    {
+        const auto dp = f.send(f.cls("CHHapticDynamicParameter"), "alloc");
+        alchemy::CallRegs dregs{};
+        dregs.x[2] = f.cf.string("HapticIntensityControl");
+        dregs.set_s(0, 0.5f);
+        dregs.set_d(1, 0.0);
+        const auto dp_init = f.objc.send(dp, f.objc.selector("initWithParameterID:value:relativeTime:"), dregs).x0;
+        alchemy::CallRegs send_regs{};
+        send_regs.x[2] = f.cf.array(std::vector<Address>{dp_init});
+        send_regs.set_d(0, 0.0);
+        send_regs.x[3] = err_slot;
+        require(f.objc.send(right_player, f.objc.selector("sendParameters:atTime:error:"), send_regs).x0 == 1, "sendParameters");
+    }
+    const auto modulated = input::last_virtual_rumble(pad_id);
+    require(modulated && std::fabs(modulated->low_frequency - 0.8f) < 1e-3f && std::fabs(modulated->high_frequency - 0.2f) < 1e-3f,
+            "dynamic parameter updated high_frequency while preserving low_frequency");
+
+    // Stop both engines -> rumble drops back to (0, 0).
+    static_cast<void>(f.send(left_eng, "stopWithCompletionHandler:", {0}));
+    static_cast<void>(f.send(right_eng, "stopWithCompletionHandler:", {0}));
+    const auto stopped = input::last_virtual_rumble(pad_id);
+    require(stopped && stopped->low_frequency == 0.0f && stopped->high_frequency == 0.0f, "stopping engines zeroes rumble");
+
+    // 4. Disconnect virtual gamepad -> removal callback fires and controller list empties.
+    require(input::remove_virtual_gamepad(pad_id), "remove virtual gamepad");
+    poll_now();
+    pump_mode("SDLHotplug");
+    require(hid_removed.load() == 1, "IOHIDManager removal callback fired");
+    require(f.cf.length(f.send(f.cls("GCController"), "controllers")) == 0, "GCController list emptied after disconnect");
+}
+
 int main() {
+    static_cast<void>(alchemy::host::process::set_environment("ALCHEMY_GAMEPADS", "none"));
     return run("devices", {{"imports", imports}, {"hid", hid}, {"notifications", notifications}, {"power", power}, {"system power", system_power}, {"other devices", other_devices},
                            {"registry walk", registry_walk}, {"hid manager", hid_manager}, {"power properties", power_properties},
-                           {"disk arbitration", disk_arbitration}});
+                           {"disk arbitration", disk_arbitration}, {"virtual gamepad hid gc haptics", virtual_gamepad_hid_gc_haptics}});
 }

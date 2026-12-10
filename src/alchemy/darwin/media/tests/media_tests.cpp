@@ -520,10 +520,11 @@ static void set_environment(const char* name, const char* value) {
 }
 
 int main() {
-    // The host's MIDI and audio devices stay out of these tests (deterministic lists).
+    // The host's MIDI, audio, camera, and gamepad devices stay out of these tests (deterministic lists).
     set_environment("ALCHEMY_MIDI_DEVICES", "none");
     set_environment("ALCHEMY_AUDIO_DEVICES", "none");
     set_environment("ALCHEMY_CAMERA", "none");
+    set_environment("ALCHEMY_GAMEPADS", "none");
     return run("media", {{"imports", imports}, {"core media", core_media}, {"core media timing", core_media_timing}, {"video", video}, {"audio", audio}, {"accessibility", accessibility},
                          {"bearers and taps", bearers_and_taps}, {"game controller", game_controller}});
 }

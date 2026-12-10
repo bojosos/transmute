@@ -7,6 +7,7 @@
 list(APPEND ALCHEMY_GUI_SOURCES
     src/alchemy/darwin/iokit/install.cpp
     src/alchemy/darwin/iokit/iokit.cpp
+    src/alchemy/darwin/iokit/gamecontroller.cpp
     src/alchemy/darwin/iokit/peripherals.cpp
     src/alchemy/darwin/iokit/iokit_registry.cpp)
 
