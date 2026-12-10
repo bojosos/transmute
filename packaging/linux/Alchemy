@@ -1,0 +1,20 @@
+#!/usr/bin/env bash
+# Alchemy Desktop App launcher for Linux.
+# Starts the co-located alchemy-fx Desktop UI; if given a single file/folder
+# (.dmg, .zip, .pkg, .app), opens straight to the Install Package sheet.
+set -euo pipefail
+
+SELF_PATH="$(readlink -f "${BASH_SOURCE[0]}")"
+APP_DIR="$(dirname "$SELF_PATH")"
+ENGINE="$APP_DIR/alchemy-fx"
+
+if [[ ! -x "$ENGINE" ]]; then
+    echo "Alchemy: alchemy-fx not found next to launcher at $ENGINE" >&2
+    exit 1
+fi
+
+if [[ $# -eq 1 && "$1" != -* ]]; then
+    exec "$ENGINE" ui --desktop --open "$1"
+else
+    exec "$ENGINE" ui --desktop "$@"
+fi

@@ -64,8 +64,9 @@ void usage() {
                  "       alchemy run [options] <AppName> [arguments...]\n"
                  "       alchemy uninstall [--root DIRECTORY] <AppName>\n"
                  "       alchemy env [--root DIRECTORY] [--set KEY=VALUE]... [--unset KEY]... [--json]\n"
-                 "       alchemy ui [--root DIRECTORY] [--port PORT] [--runtime-dir DIRECTORY] [--no-browser]\n"
+                 "       alchemy ui [--root DIRECTORY] [--port PORT] [--runtime-dir DIRECTORY] [--no-browser] [--desktop] [--open PATH]\n"
                  "       alchemy doctor [options] program\n"
+                 "       alchemy --version\n"
                  "       alchemy launchd [--root DIRECTORY] [options]  the session launchd (started on demand)\n"
                  "Options: --jit --jit-stats --load-base ADDRESS --root DIRECTORY\n"
                  "         --dylib-dir DIRECTORY --runtime-dir DIRECTORY --no-auto-runtime\n"
@@ -323,8 +324,12 @@ int ui_cmd(const std::vector<std::string>& arguments, const std::vector<std::str
         const auto& argument = arguments[index];
         if (argument == "--help" || argument == "-h") { usage(); return 0; }
         if (argument == "--no-browser") options.open_browser = false;
+        else if (argument == "--desktop") options.exit_on_close = true;
         else if (argument == "--no-auto-runtime") options.allow_auto_runtime = false;
-        else if (argument == "--root" || argument == "--port" || argument == "--runtime-dir") {
+        else if (argument == "--open") {
+            if (++index == arguments.size()) throw std::runtime_error("--open requires a value");
+            options.initial_install_path = arguments[index];
+        } else if (argument == "--root" || argument == "--port" || argument == "--runtime-dir") {
             if (++index == arguments.size()) throw std::runtime_error(argument + " requires a value");
             if (argument == "--root") root = alchemy::utf8_path(arguments[index]);
             else if (argument == "--runtime-dir") options.runtime_directories.push_back(alchemy::utf8_path(arguments[index]));
@@ -379,6 +384,17 @@ int launch(const std::vector<std::string>& arguments, const std::vector<std::str
         if (arguments.size() == 1) {
             usage();
             return 1;
+        }
+        if (arguments[1] == "--version" || arguments[1] == "-v") {
+#ifndef ALCHEMY_VERSION_STRING
+#define ALCHEMY_VERSION_STRING "dev"
+#endif
+#ifdef ALCHEMY_WITH_GUI
+            std::cout << "alchemy-fx " << ALCHEMY_VERSION_STRING << " (GUI/Metal/Vulkan)\n";
+#else
+            std::cout << "alchemy " << ALCHEMY_VERSION_STRING << " (headless)\n";
+#endif
+            return 0;
         }
         if (arguments[1] == "init") return init_root_cmd(arguments, environment);
         if (arguments[1] == "install") return install(arguments, environment);

@@ -1,0 +1,474 @@
+# Automated GitHub Releases for the Alchemy Desktop App & CLI (Windows x64 + Linux x64).
+#
+# Triggers:
+#   - Push any version tag matching `v*` (e.g. `git tag v0.1.0 && git push origin v0.1.0`)
+#   - Manual `workflow_dispatch` from the GitHub Actions UI with a custom tag (e.g. `v0.1.0`)
+#
+# Release assets produced:
+#   - Alchemy-<version>-windows-x64-setup.exe     (Per-user Windows installer with Alchemy.exe shortcuts)
+#   - Alchemy-<version>-windows-x64-portable.zip  (Portable Windows bundle: unzip & double-click Alchemy.exe)
+#   - Alchemy-<version>-linux-x64.tar.gz          (Linux x64 bundle with ./Alchemy launcher & ./install.sh)
+#   - SHA256SUMS.txt
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Release tag (e.g. v0.1.0)'
+        required: true
+        default: 'v0.1.0'
+        type: string
+      prerelease:
+        description: 'Mark as a pre-release'
+        required: false
+        default: false
+        type: boolean
+      draft:
+        description: 'Create as a draft release'
+        required: false
+        default: false
+        type: boolean
+      include_m2v:
+        description: 'Build and bundle m2v_capi (precompiled .metallib AIR translator)'
+        required: false
+        default: true
+        type: boolean
+      include_runtimes:
+        description: 'Build and bundle ARM64 macOS guest runtimes (libc++, libcurl, libxml2, sqlite, icu, ...)'
+        required: false
+        default: true
+        type: boolean
+
+permissions:
+  contents: write
+
+jobs:
+  meta:
+    name: Resolve release metadata
+    runs-on: ubuntu-24.04
+    outputs:
+      tag: ${{ steps.resolve.outputs.tag }}
+      version: ${{ steps.resolve.outputs.version }}
+      prerelease: ${{ steps.resolve.outputs.prerelease }}
+      draft: ${{ steps.resolve.outputs.draft }}
+      include_m2v: ${{ steps.resolve.outputs.include_m2v }}
+      include_runtimes: ${{ steps.resolve.outputs.include_runtimes }}
+    steps:
+      - id: resolve
+        run: |
+          if [[ "${{ github.event_name }}" == "workflow_dispatch" ]]; then
+            tag="${{ inputs.tag }}"
+            prerelease="${{ inputs.prerelease }}"
+            draft="${{ inputs.draft }}"
+            include_m2v="${{ inputs.include_m2v }}"
+            include_runtimes="${{ inputs.include_runtimes }}"
+          else
+            tag="${GITHUB_REF_NAME}"
+            if [[ "$tag" == *-* ]]; then prerelease="true"; else prerelease="false"; fi
+            draft="false"
+            include_m2v="true"
+            include_runtimes="true"
+          fi
+          version="${tag#v}"
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          echo "prerelease=$prerelease" >> "$GITHUB_OUTPUT"
+          echo "draft=$draft" >> "$GITHUB_OUTPUT"
+          echo "include_m2v=$include_m2v" >> "$GITHUB_OUTPUT"
+          echo "include_runtimes=$include_runtimes" >> "$GITHUB_OUTPUT"
+          echo "Release tag=$tag version=$version prerelease=$prerelease draft=$draft"
+
+  guest-runtimes:
+    name: Build ARM64 macOS guest runtimes
+    needs: meta
+    if: needs.meta.outputs.include_runtimes == 'true'
+    runs-on: windows-latest
+    timeout-minutes: 90
+    defaults:
+      run:
+        shell: powershell
+    steps:
+      - name: Preserve LF line endings for vendored runtime provenance hashes
+        run: git config --global core.autocrlf false
+
+      - uses: actions/checkout@v5
+
+      - name: Restore cached guest runtime packs
+        id: runtime-cache
+        uses: actions/cache@v4
+        with:
+          path: |
+            artifacts/alchemy-llvm-arm64
+            artifacts/alchemy-expat-arm64
+            artifacts/alchemy-libcurl-arm64
+            artifacts/alchemy-libxml2-arm64
+            artifacts/alchemy-libxslt-arm64
+            artifacts/alchemy-libffi-arm64
+            artifacts/alchemy-sqlite-arm64
+            artifacts/alchemy-icu-arm64
+          key: guest-runtimes-v1-${{ hashFiles('scripts/build_alchemy_*.ps1', 'scripts/build_alchemy_libcurl.py', 'runtime/**', 'third_party/curl/**', 'third_party/libxml2/**', 'third_party/libxslt/**', 'third_party/libffi/**', 'third_party/sqlite/**', 'third_party/icu/**') }}
+
+      - name: Build guest runtimes (if cache miss)
+        if: steps.runtime-cache.outputs.cache-hit != 'true'
+        run: |
+          . scripts/dev/build_env.ps1 -CacheDirectory "$env:RUNNER_TEMP\sccache"
+          $clangCandidates = @(
+            (Join-Path $env:VCINSTALLDIR 'Tools\Llvm\x64\bin\clang.exe'),
+            (Join-Path $env:VCINSTALLDIR 'Tools\Llvm\bin\clang.exe'),
+            (Get-Command clang.exe -ErrorAction SilentlyContinue | Select-Object -ExpandProperty Source -ErrorAction SilentlyContinue)
+          )
+          $clang = $clangCandidates | Where-Object { $_ -and (Test-Path -LiteralPath $_ -PathType Leaf) } | Select-Object -First 1
+          if (-not $clang) { throw 'Visual Studio Clang (with ld64.lld.exe and llvm-nm.exe) not found' }
+          Write-Host "Using Clang: $clang"
+
+          & scripts/build_alchemy_llvm.ps1 -Fetch -Clang $clang
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+          & scripts/build_alchemy_expat.ps1 -Fetch -Clang $clang
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+          python -I scripts/build_alchemy_libcurl.py --clang $clang --jobs 4
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+          & scripts/build_alchemy_libxml2.ps1 -Clang $clang
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+          & scripts/build_alchemy_libxslt.ps1 -Clang $clang
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+          & scripts/build_alchemy_libffi.ps1 -Clang $clang
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+          & scripts/build_alchemy_sqlite.ps1 -Clang $clang
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+          & scripts/build_alchemy_icu.ps1 -Clang $clang -Jobs 4
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Stage clean runtime pack bundle
+        run: |
+          $stage = Join-Path $env:RUNNER_TEMP 'guest-runtimes'
+          New-Item -ItemType Directory -Force -Path $stage | Out-Null
+          Get-ChildItem -LiteralPath 'artifacts' -Directory |
+            Where-Object { $_.Name -match '^alchemy-[a-z0-9]+-arm64$' -and (Test-Path -LiteralPath (Join-Path $_.FullName 'provenance.json')) } |
+            ForEach-Object {
+              $dest = Join-Path $stage $_.Name
+              New-Item -ItemType Directory -Force -Path $dest | Out-Null
+              Copy-Item -LiteralPath (Join-Path $_.FullName 'provenance.json') -Destination (Join-Path $dest 'provenance.json') -Force
+              Get-ChildItem -LiteralPath $_.FullName -File |
+                Where-Object { $_.Extension -in @('.dylib', '') -or $_.Name -in @('Combine', 'CryptoKit', 'SwiftUI', 'DeveloperToolsSupport') } |
+                ForEach-Object { Copy-Item -LiteralPath $_.FullName -Destination (Join-Path $dest $_.Name) -Force }
+              Write-Host "Prepared runtime pack: $($_.Name)"
+            }
+
+      - name: Upload guest runtimes artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: alchemy-guest-runtimes
+          retention-days: 1
+          if-no-files-found: error
+          path: ${{ runner.temp }}/guest-runtimes
+
+  release-windows:
+    name: Build & Package Windows x64
+    needs: [meta, guest-runtimes]
+    if: ${{ !cancelled() && (needs.guest-runtimes.result == 'success' || needs.guest-runtimes.result == 'skipped') }}
+    runs-on: windows-latest
+    timeout-minutes: 150
+    defaults:
+      run:
+        shell: powershell
+    steps:
+      - name: Preserve LF line endings for vendored runtime provenance hashes
+        run: git config --global core.autocrlf false
+
+      - uses: actions/checkout@v5
+
+      - name: Fetch Vulkan-Headers (for full Metal-on-Vulkan GPU support)
+        run: |
+          git clone --depth 1 https://github.com/KhronosGroup/Vulkan-Headers.git "$env:RUNNER_TEMP\Vulkan-Headers"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Download guest runtime packs
+        if: needs.meta.outputs.include_runtimes == 'true'
+        uses: actions/download-artifact@v4
+        with:
+          name: alchemy-guest-runtimes
+          path: artifacts
+
+      - name: Cache Cargo registry and m2v-capi build (Windows)
+        if: needs.meta.outputs.include_m2v == 'true'
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            artifacts/m2v-capi/target
+          key: m2v-capi-win64-${{ hashFiles('external/m2v-capi/Cargo.lock', 'external/m2v-capi/Cargo.toml', 'external/m2v-capi/src/**') }}
+          restore-keys: |
+            m2v-capi-win64-
+
+      - name: Build m2v_capi.dll (AIR-to-Vulkan translator)
+        if: needs.meta.outputs.include_m2v == 'true'
+        run: |
+          & scripts/m2v/build_capi.ps1 -Jobs 4
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Configure Windows x64 Release
+        run: |
+          . scripts/dev/build_env.ps1 -CacheDirectory "$env:RUNNER_TEMP\sccache"
+          $vkInc = (Join-Path $env:RUNNER_TEMP 'Vulkan-Headers\include') -replace '\\', '/'
+          cmake -S . -B build-release -G "Ninja Multi-Config" `
+            -DCMAKE_CONFIGURATION_TYPES=Release `
+            -DTRANSMUTE_WITH_FX=ON `
+            -DBUILD_TESTING=OFF `
+            "-DALCHEMY_VULKAN_INCLUDE=$vkInc" `
+            "-DALCHEMY_VERSION=${{ needs.meta.outputs.version }}"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Build Alchemy.exe, alchemy-fx.exe, and fx-cache-fold.exe
+        run: |
+          . scripts/dev/build_env.ps1 -CacheDirectory "$env:RUNNER_TEMP\sccache"
+          cmake --build build-release --config Release --target Alchemy alchemy-fx fx-cache-fold
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Package portable ZIP and Inno Setup installer
+        run: |
+          if (-not (Get-Command iscc.exe -ErrorAction SilentlyContinue) -and -not (Test-Path 'C:\Program Files (x86)\Inno Setup 6\ISCC.exe')) {
+            choco install innosetup -y --no-progress
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          }
+          $ver = '${{ needs.meta.outputs.version }}'
+          New-Item -ItemType Directory -Force -Path dist | Out-Null
+          & scripts/package_alchemy.ps1 `
+            -BuildDir build-release `
+            -Config Release `
+            -OutputDir "dist/Alchemy-$ver-windows-x64" `
+            -ArtifactsDir artifacts `
+            -Version $ver `
+            -Zip `
+            -ArchivePath "dist/Alchemy-$ver-windows-x64-portable.zip" `
+            -Installer
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Smoke test extracted Windows portable release
+        run: |
+          $ver = '${{ needs.meta.outputs.version }}'
+          $smoke = Join-Path $env:RUNNER_TEMP 'alchemy-smoke-win64'
+          if (Test-Path $smoke) { Remove-Item -Recurse -Force $smoke }
+          Expand-Archive -Path "dist/Alchemy-$ver-windows-x64-portable.zip" -DestinationPath $smoke
+          if (-not (Test-Path (Join-Path $smoke 'Alchemy.exe'))) { throw 'Alchemy.exe missing from portable zip' }
+          if (-not (Test-Path (Join-Path $smoke 'alchemy-fx.exe'))) { throw 'alchemy-fx.exe missing from portable zip' }
+          $verOut = & (Join-Path $smoke 'alchemy-fx.exe') --version
+          if ($LASTEXITCODE -ne 0) { throw "alchemy-fx.exe --version failed ($LASTEXITCODE)" }
+          Write-Host "Version output: $verOut"
+          $smokeRoot = Join-Path $env:RUNNER_TEMP 'alchemy-smoke-root'
+          & (Join-Path $smoke 'alchemy-fx.exe') init --root $smokeRoot
+          if ($LASTEXITCODE -ne 0) { throw "alchemy-fx.exe init failed ($LASTEXITCODE)" }
+          & (Join-Path $smoke 'alchemy-fx.exe') list --root $smokeRoot --json
+          if ($LASTEXITCODE -ne 0) { throw "alchemy-fx.exe list failed ($LASTEXITCODE)" }
+          if ('${{ needs.meta.outputs.include_runtimes }}' -eq 'true') {
+            if (-not (Test-Path (Join-Path $smoke 'runtimes\alchemy-llvm-arm64\libc++.1.dylib'))) {
+              throw 'Bundled libc++.1.dylib missing from release zip'
+            }
+          }
+          if ('${{ needs.meta.outputs.include_m2v }}' -eq 'true') {
+            if (-not (Test-Path (Join-Path $smoke 'm2v_capi.dll'))) {
+              throw 'Bundled m2v_capi.dll missing from release zip'
+            }
+          }
+
+      - name: Upload Windows release assets
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-windows-x64
+          retention-days: 1
+          if-no-files-found: error
+          path: |
+            dist/Alchemy-${{ needs.meta.outputs.version }}-windows-x64-portable.zip
+            dist/Alchemy-${{ needs.meta.outputs.version }}-windows-x64-setup.exe
+
+  release-linux:
+    name: Build & Package Linux x64
+    needs: [meta, guest-runtimes]
+    if: ${{ !cancelled() && (needs.guest-runtimes.result == 'success' || needs.guest-runtimes.result == 'skipped') }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    env:
+      CCACHE_DIR: ${{ github.workspace }}/.ccache
+      CCACHE_MAXSIZE: 2G
+    steps:
+      - name: Preserve LF line endings for vendored runtime provenance hashes
+        run: git config --global core.autocrlf false
+
+      - uses: actions/checkout@v5
+
+      - name: Install Clang 21 and Linux host dependencies
+        run: |
+          wget -q https://apt.llvm.org/llvm.sh
+          sudo bash llvm.sh 21
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends ninja-build ccache \
+            libxcb1-dev libxcb-xkb-dev libxcb-cursor-dev libxcb-icccm4-dev libxcb-randr0-dev \
+            libxcb-xfixes0-dev libxcb-render0-dev libxcb-render-util0-dev libxcb-screensaver0-dev \
+            libxkbcommon-dev libxkbcommon-x11-dev \
+            libpango1.0-dev libcairo2-dev libfreetype-dev libfontconfig-dev libharfbuzz-dev \
+            libturbojpeg0-dev libpng-dev libtiff-dev libgif-dev \
+            libcurl4-openssl-dev libssl-dev libpulse-dev libasound2-dev \
+            libgstreamer1.0-dev libgstreamer-plugins-base1.0-dev \
+            libvulkan-dev libegl1 libgl1
+
+      - name: Download guest runtime packs
+        if: needs.meta.outputs.include_runtimes == 'true'
+        uses: actions/download-artifact@v4
+        with:
+          name: alchemy-guest-runtimes
+          path: artifacts
+
+      - name: Restore ccache (Linux)
+        uses: actions/cache@v4
+        with:
+          path: .ccache
+          key: ccache-release-linux-${{ github.sha }}
+          restore-keys: ccache-release-linux-
+
+      - name: Cache Cargo registry and m2v-capi build (Linux)
+        if: needs.meta.outputs.include_m2v == 'true'
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            artifacts/m2v-capi/target
+          key: m2v-capi-linux-x64-${{ hashFiles('external/m2v-capi/Cargo.lock', 'external/m2v-capi/Cargo.toml', 'external/m2v-capi/src/**') }}
+          restore-keys: |
+            m2v-capi-linux-x64-
+
+      - name: Build libm2v_capi.so (AIR-to-Vulkan translator)
+        if: needs.meta.outputs.include_m2v == 'true'
+        run: bash scripts/m2v/build_capi.sh --jobs 4
+
+      - name: Configure & Build Linux x64 Release
+        run: |
+          llvm=/usr/lib/llvm-21/bin
+          cmake -S . -B build-release -G Ninja -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_C_COMPILER=$llvm/clang -DCMAKE_CXX_COMPILER=$llvm/clang++ -DCMAKE_LINKER_TYPE=LLD \
+            -DCMAKE_C_COMPILER_LAUNCHER=ccache -DCMAKE_CXX_COMPILER_LAUNCHER=ccache \
+            -DALCHEMY_CLANG=$llvm/clang -DALCHEMY_LD64_LLD=$llvm/ld64.lld \
+            -DTRANSMUTE_WITH_FX=ON -DALCHEMY_HOST=linux -DBUILD_TESTING=OFF \
+            "-DALCHEMY_VERSION=${{ needs.meta.outputs.version }}"
+          cmake --build build-release --target alchemy-fx fx-cache-fold
+
+      - name: Package Linux x64 tarball
+        run: |
+          ver="${{ needs.meta.outputs.version }}"
+          mkdir -p dist
+          bash scripts/package_alchemy.sh \
+            --build-dir build-release \
+            --artifacts-dir artifacts \
+            --output-dir "dist/Alchemy-${ver}-linux-x64" \
+            --version "$ver" \
+            --tar \
+            --archive-path "dist/Alchemy-${ver}-linux-x64.tar.gz"
+
+      - name: Smoke test extracted Linux release
+        run: |
+          ver="${{ needs.meta.outputs.version }}"
+          smoke="/tmp/alchemy-smoke-linux"
+          rm -rf "$smoke"
+          mkdir -p "$smoke"
+          tar -xzf "dist/Alchemy-${ver}-linux-x64.tar.gz" -C "$smoke"
+          dir="$smoke/Alchemy-${ver}-linux-x64"
+          test -x "$dir/Alchemy"
+          test -x "$dir/alchemy-fx"
+          test -x "$dir/install.sh"
+          "$dir/alchemy-fx" --version
+          "$dir/alchemy-fx" init --root /tmp/alchemy-smoke-root
+          "$dir/alchemy-fx" list --root /tmp/alchemy-smoke-root --json
+          if [[ "${{ needs.meta.outputs.include_runtimes }}" == "true" ]]; then
+            test -f "$dir/runtimes/alchemy-llvm-arm64/libc++.1.dylib"
+          fi
+          if [[ "${{ needs.meta.outputs.include_m2v }}" == "true" ]]; then
+            test -f "$dir/libm2v_capi.so"
+          fi
+
+      - name: Upload Linux release asset
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-linux-x64
+          retention-days: 1
+          if-no-files-found: error
+          path: dist/Alchemy-${{ needs.meta.outputs.version }}-linux-x64.tar.gz
+
+  publish:
+    name: Publish GitHub Release
+    needs: [meta, release-windows, release-linux]
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Preserve LF line endings for vendored runtime provenance hashes
+        run: git config --global core.autocrlf false
+
+      - uses: actions/checkout@v5
+        with:
+          fetch-depth: 0
+
+      - name: Download Windows assets
+        uses: actions/download-artifact@v4
+        with:
+          name: release-windows-x64
+          path: release-assets
+
+      - name: Download Linux assets
+        uses: actions/download-artifact@v4
+        with:
+          name: release-linux-x64
+          path: release-assets
+
+      - name: Generate SHA256SUMS.txt
+        run: |
+          cd release-assets
+          sha256sum * > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+
+      - name: Create or update GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ needs.meta.outputs.tag }}
+          VER: ${{ needs.meta.outputs.version }}
+          PRERELEASE: ${{ needs.meta.outputs.prerelease }}
+          DRAFT: ${{ needs.meta.outputs.draft }}
+        run: |
+          cat > release-notes.md <<EOF
+          ## Alchemy ${VER}
+
+          Run ARM64 macOS applications and games on x64 Windows and Linux — with a native desktop app launcher, direct GPU Metal/Vulkan & OpenGL presentation, bundled open-source ARM64 macOS guest runtimes, and `.dmg`/`.zip`/`.pkg`/`.app` installation.
+
+          ### Downloads
+          - **Windows x64 (Installer):** \`Alchemy-${VER}-windows-x64-setup.exe\` — Per-user installer (no admin required), creates Start Menu & optional Desktop shortcuts for **Alchemy**, and optionally adds \`alchemy-fx\` to \`PATH\`.
+          - **Windows x64 (Portable):** \`Alchemy-${VER}-windows-x64-portable.zip\` — Unzip anywhere and double-click **\`Alchemy.exe\`**.
+          - **Linux x64:** \`Alchemy-${VER}-linux-x64.tar.gz\` — Extract and run \`./Alchemy\` directly, or run \`./install.sh\` to add Alchemy to your desktop app menu and \`~/.local/bin\`.
+
+          ### Quick Start
+          1. Open **Alchemy** (\`Alchemy.exe\` on Windows, \`./Alchemy\` on Linux).
+          2. Click **+ Install App** (or drag any ARM64 macOS \`.dmg\`, \`.zip\`, \`.pkg\`, or \`.app\` directly onto \`Alchemy.exe\` or the dropzone).
+          3. Click **Launch**!
+
+          *(Note: extracting \`.dmg\` disk images uses 7-Zip if installed on your system; \`.zip\` and \`.app\` bundles work with zero external tools.)*
+
+          ### Checksums
+          See \`SHA256SUMS.txt\` attached below.
+          EOF
+
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" release-assets/* --clobber
+            gh release edit "$TAG" --title "Alchemy $VER" --notes-file release-notes.md
+          else
+            args=(--title "Alchemy $VER" --notes-file release-notes.md --generate-notes)
+            if [[ "$PRERELEASE" == "true" ]]; then args+=(--prerelease); fi
+            if [[ "$DRAFT" == "true" ]]; then args+=(--draft); fi
+            gh release create "$TAG" release-assets/* "${args[@]}"
+          fi

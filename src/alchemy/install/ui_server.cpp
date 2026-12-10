@@ -277,7 +277,7 @@ std::optional<std::string> find_in_path(std::string_view exe) {
     return std::nullopt;
 }
 
-void open_desktop_window(const std::string& url) {
+std::optional<host::Handle> open_desktop_window(const std::string& url, bool keep_handle) {
     std::error_code ec;
     const auto profile_dir = std::filesystem::temp_directory_path(ec) / "alchemy-ui-profile";
 #ifdef _WIN32
@@ -296,8 +296,9 @@ void open_desktop_window(const std::string& url) {
             sp.detached = true;
             if (auto child = host::process::spawn(sp)) {
                 host::close(child->thread);
+                if (keep_handle) return child->process;
                 host::close(child->process);
-                return;
+                return std::nullopt;
             }
         }
     }
@@ -321,8 +322,9 @@ void open_desktop_window(const std::string& url) {
             sp.detached = true;
             if (auto child = host::process::spawn(sp)) {
                 host::close(child->thread);
+                if (keep_handle) return child->process;
                 host::close(child->process);
-                return;
+                return std::nullopt;
             }
         }
     }
@@ -337,6 +339,7 @@ void open_desktop_window(const std::string& url) {
         }
     }
 #endif
+    return std::nullopt;
 }
 
 struct ManagedProcess {
@@ -537,9 +540,10 @@ struct UiServer::Impl {
 
         if (req.method == "GET" && (req.path == "/" || req.path == "/index.html")) {
             std::string page;
-            page.reserve(ui_detail::ui_html.size() + ui_detail::ui_html_script.size() + 64);
+            page.reserve(ui_detail::ui_html.size() + ui_detail::ui_html_script.size() + ui_detail::ui_html_script_2.size() + 64);
             page.append(ui_detail::ui_html);
             page.append(ui_detail::ui_html_script);
+            page.append(ui_detail::ui_html_script_2);
             const std::string_view marker = "__ALCHEMY_TOKEN__";
             if (const auto pos = page.find(marker); pos != std::string::npos) {
                 page.replace(pos, marker.size(), token);
@@ -567,10 +571,16 @@ struct UiServer::Impl {
 #else
             constexpr const char* host_name = "Linux x64";
 #endif
+#ifndef ALCHEMY_VERSION_STRING
+#define ALCHEMY_VERSION_STRING "dev"
+#endif
             std::ostringstream js;
             js << "{\"root\":" << json_escape(path_utf8(root))
                << ",\"initialized\":" << (init ? "true" : "false")
                << ",\"host\":" << json_escape(host_name)
+               << ",\"version\":" << json_escape(ALCHEMY_VERSION_STRING)
+               << ",\"desktop\":" << (options.exit_on_close ? "true" : "false")
+               << ",\"initial_install_path\":" << json_escape(options.initial_install_path)
                << ",\"runtime_dirs\":" << rts.size()
                << ",\"running_count\":" << running_count << "}";
             return json_response(js.str());
@@ -939,6 +949,11 @@ struct UiServer::Impl {
             return error_response(404, "Not Found", "running process not found");
         }
 
+        if (req.method == "POST" && req.path == "/api/quit") {
+            stop_requested.store(true);
+            return json_response("{\"ok\":true}");
+        }
+
         return error_response(404, "Not Found", "unknown endpoint");
     }
 
@@ -1018,8 +1033,34 @@ int run_ui_command(const UiOptions& options) {
               << "Bottle root: " << path_utf8(root_used) << "\n"
               << "Press Ctrl+C to stop.\n" << std::flush;
     const bool no_browser_env = host::process::environment("ALCHEMY_UI_NO_BROWSER").value_or("") == "1";
-    if (options.open_browser && !no_browser_env) open_desktop_window(u);
+    std::optional<host::Handle> browser_handle;
+    if (options.open_browser && !no_browser_env) {
+        browser_handle = open_desktop_window(u, options.exit_on_close);
+    }
+    std::thread watcher;
+    std::atomic<bool> watcher_stop{false};
+    if (options.exit_on_close && browser_handle && *browser_handle) {
+        const auto handle = *browser_handle;
+        const auto started = std::chrono::steady_clock::now();
+        watcher = std::thread([&server, &watcher_stop, handle, started] {
+            while (!watcher_stop.load()) {
+                if (const auto code = host::process::exit_code(handle); code || code.error() != host::Error::busy) {
+                    const auto lived = std::chrono::steady_clock::now() - started;
+                    // If the browser stayed open for >= 1.5s, closing it ends the desktop app cleanly.
+                    // (If it exited immediately, Chromium handed off to an already-open window.)
+                    if (lived >= std::chrono::milliseconds(1500)) {
+                        server.stop();
+                    }
+                    break;
+                }
+                std::this_thread::sleep_for(std::chrono::milliseconds(250));
+            }
+        });
+    }
     server.run_forever();
+    watcher_stop.store(true);
+    if (watcher.joinable()) watcher.join();
+    if (browser_handle && *browser_handle) host::close(*browser_handle);
     return 0;
 }
 

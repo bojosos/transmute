@@ -59,7 +59,7 @@ endif()
 add_executable(alchemy-fx src/alchemy/main.cpp)
 if(MSVC)
     # longPathAware: installed bundles (Chrome's helpers) exceed MAX_PATH.
-    target_sources(alchemy-fx PRIVATE src/alchemy/alchemy.manifest)
+    target_sources(alchemy-fx PRIVATE src/alchemy/alchemy.manifest packaging/windows/alchemy.rc)
 endif()
 target_link_libraries(alchemy-fx PRIVATE alchemy_core_fx)
 if(TARGET fx-cache-fold)
@@ -70,6 +70,16 @@ if(MSVC)
     # Host threads run fx dispatchers and nested guest<->host callback frames;
     # guest stacks are separate fx allocations. 8 MiB is reserve, not commit.
     target_link_options(alchemy-fx PRIVATE /DEBUG /STACK:8388608)
+
+    # Native GUI-subsystem desktop launcher (Alchemy.exe): double-click to open the
+    # Alchemy Desktop UI with zero console flash, or drag a .dmg/.zip/.pkg/.app onto it.
+    add_executable(Alchemy WIN32
+        src/alchemy/host/win32/desktop/alchemy_desktop.cpp
+        src/alchemy/alchemy.manifest
+        packaging/windows/alchemy.rc)
+    target_link_libraries(Alchemy PRIVATE user32 shell32)
+    target_compile_options(Alchemy PRIVATE /W3 /permissive-)
+    add_dependencies(Alchemy alchemy-fx)
 else()
     # The main thread's stack is the host's limit (ulimit -s, usually 8 MiB).
     target_compile_options(alchemy-fx PRIVATE -include "${alchemy_fx_prelude}")

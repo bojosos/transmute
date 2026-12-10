@@ -1,6 +1,13 @@
 cmake_minimum_required(VERSION 3.24)
 project(transmute VERSION 0.1.0 LANGUAGES CXX)
 
+set(ALCHEMY_VERSION "${PROJECT_VERSION}" CACHE STRING "Alchemy display version stamped into binaries and releases")
+set_source_files_properties(
+    src/alchemy/main.cpp
+    src/alchemy/install/ui_server.cpp
+    packaging/windows/alchemy.rc
+    PROPERTIES COMPILE_DEFINITIONS "ALCHEMY_VERSION_STRING=\"${ALCHEMY_VERSION}\"")
+
 # MSBuild only builds projects in parallel; /MP also compiles the sources of
 # one project in parallel (alchemy_core alone has well over 100).
 option(TRANSMUTE_MSVC_MP "Compile the sources of each MSVC project in parallel (/MP)" ON)

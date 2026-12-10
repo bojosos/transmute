@@ -15,6 +15,8 @@ struct UiOptions {
     std::uint16_t port{0};         // 0: pick an ephemeral loopback port
     bool open_browser{true};       // auto-open chromeless desktop app window / browser
     bool allow_auto_runtime{true};
+    bool exit_on_close{false};     // exit when the dedicated --app= desktop window closes
+    std::string initial_install_path;   // optional path pre-filled in the Install Package view
 };
 
 // Local loopback desktop manager ("alchemy ui") serving a native macOS-inspired

@@ -1,16 +1,16 @@
-<#
+﻿<#
 .SYNOPSIS
-  Stages a self-contained, zero-config Alchemy distribution directory on Windows.
+  Stages a self-contained, zero-config Alchemy desktop & CLI distribution on Windows.
 
 .DESCRIPTION
-  Copies alchemy-fx.exe, fx-cache-fold.exe (if built), transmute-fx.exe (if built),
+  Copies Alchemy.exe (GUI desktop app launcher), alchemy-fx.exe, fx-cache-fold.exe,
   m2v_capi.dll (if present), every canonical artifacts/alchemy-*-arm64 guest runtime
-  (preserving each directory's provenance.json verbatim), and THIRD_PARTY_NOTICES.md
-  into one relocatable directory. Running `<out>\alchemy-fx.exe` from that directory
-  automatically discovers `<out>\runtimes\*` and `<out>\m2v_capi.dll` with zero flags.
+  (preserving each directory's provenance.json verbatim), README.txt, and licenses
+  into one relocatable directory. Running `<out>\Alchemy.exe` opens the Alchemy Desktop
+  App with zero flags and automatically discovers `<out>\runtimes\*` and `<out>\m2v_capi.dll`.
 
 .EXAMPLE
-  scripts/package_alchemy.ps1 -BuildDir build-fx -OutputDir dist/alchemy-win64
+  scripts/package_alchemy.ps1 -BuildDir build-fx -OutputDir dist/alchemy-win64 -Version 0.1.0 -Zip -Installer
 #>
 param(
     [string]$BuildDir = 'build-fx',
@@ -18,7 +18,10 @@ param(
     [string]$OutputDir = 'dist/alchemy-win64',
     [string]$ArtifactsDir = 'artifacts',
     [string]$M2vCapi = '',
-    [switch]$Zip
+    [string]$Version = '0.1.0',
+    [string]$ArchivePath = '',
+    [switch]$Zip,
+    [switch]$Installer
 )
 $ErrorActionPreference = 'Stop'
 
@@ -47,8 +50,8 @@ $null = New-Item -ItemType Directory -Force -Path $outRoot
 $runtimesOut = Join-Path $outRoot 'runtimes'
 $null = New-Item -ItemType Directory -Force -Path $runtimesOut
 
-# 1. Core executables
-foreach ($exe in @('alchemy-fx.exe', 'alchemy.exe', 'fx-cache-fold.exe', 'transmute-fx.exe')) {
+# 1. Core executables (including Alchemy.exe native desktop app launcher)
+foreach ($exe in @('Alchemy.exe', 'alchemy-fx.exe', 'alchemy.exe', 'fx-cache-fold.exe', 'transmute-fx.exe')) {
     $src = Find-Binary $exe
     if ($src) {
         Copy-Item -LiteralPath $src -Destination (Join-Path $outRoot $exe) -Force
@@ -102,7 +105,7 @@ if (Test-Path -LiteralPath $artifactsRoot -PathType Container) {
     }
 }
 
-# 4. Licenses & notices
+# 4. Licenses, notices, and Quick Start README
 foreach ($doc in @('THIRD_PARTY_NOTICES.md', 'LICENSE')) {
     $docPath = Join-Path $repoRoot $doc
     if (Test-Path -LiteralPath $docPath -PathType Leaf) {
@@ -110,11 +113,59 @@ foreach ($doc in @('THIRD_PARTY_NOTICES.md', 'LICENSE')) {
     }
 }
 
-Write-Host "Packaged Alchemy distribution at $outRoot ($stagedRuntimes guest runtime packs)"
+$readme = @"
+Alchemy $Version — ARM64 macOS Application Runner for Windows x64
+=================================================================
+
+Quick Start (Desktop App):
+  1. Double-click Alchemy.exe to open the Alchemy Desktop App.
+  2. Click "+ Install App" (or drag any ARM64 macOS .dmg, .zip, .pkg, or .app
+     directly onto Alchemy.exe or into the Install Package dropzone).
+  3. Click Launch on any installed app!
+
+Notes:
+  - Installing .dmg disk images uses 7-Zip if installed (7z.exe on PATH,
+    C:\Program Files\7-Zip\7z.exe, or placed in tools\7z.exe next to Alchemy.exe).
+  - .zip and .app bundles install with zero external tools.
+  - Bundled guest runtimes in runtimes\ and m2v_capi.dll are discovered automatically.
+
+Command Line:
+  alchemy-fx.exe ui
+  alchemy-fx.exe install <MyApp.dmg | MyApp.zip | MyApp.app>
+  alchemy-fx.exe list
+  alchemy-fx.exe run <AppName>
+  alchemy-fx.exe doctor <MyApp.app>
+"@
+Set-Content -LiteralPath (Join-Path $outRoot 'README.txt') -Value $readme -Encoding UTF8
+
+Write-Host "Packaged Alchemy $Version distribution at $outRoot ($stagedRuntimes guest runtime packs)"
 
 if ($Zip) {
-    $zipPath = "$outRoot.zip"
+    $zipPath = if ($ArchivePath) {
+        if ([IO.Path]::IsPathRooted($ArchivePath)) { $ArchivePath } else { Join-Path $repoRoot $ArchivePath }
+    } else {
+        "$outRoot.zip"
+    }
+    $zipParent = Split-Path -Parent $zipPath
+    if ($zipParent) { $null = New-Item -ItemType Directory -Force -Path $zipParent }
     if (Test-Path -LiteralPath $zipPath) { Remove-Item -LiteralPath $zipPath -Force }
     Compress-Archive -Path "$outRoot\*" -DestinationPath $zipPath -CompressionLevel Optimal
     Write-Host "Created archive: $zipPath"
+}
+
+if ($Installer) {
+    $iss = Join-Path $repoRoot 'packaging/windows/alchemy.iss'
+    if (-not (Test-Path -LiteralPath $iss -PathType Leaf)) { throw "Inno Setup script not found: $iss" }
+    $isccCandidates = @(
+        (Get-Command iscc.exe -ErrorAction SilentlyContinue | Select-Object -ExpandProperty Source -ErrorAction SilentlyContinue),
+        'C:\Program Files (x86)\Inno Setup 6\ISCC.exe',
+        'C:\Program Files\Inno Setup 6\ISCC.exe',
+        (Join-Path $env:LOCALAPPDATA 'Programs\Inno Setup 6\ISCC.exe')
+    )
+    $iscc = $isccCandidates | Where-Object { $_ -and (Test-Path -LiteralPath $_ -PathType Leaf) } | Select-Object -First 1
+    if (-not $iscc) { throw 'Inno Setup (ISCC.exe) not found; install Inno Setup 6 or omit -Installer' }
+    $distParent = Split-Path -Parent $outRoot
+    & $iscc "/DAppVersion=$Version" "/DSourceDir=$outRoot" "/DOutputDir=$distParent" "/DOutputBaseName=Alchemy-$Version-windows-x64-setup" $iss
+    if ($LASTEXITCODE -ne 0) { throw "ISCC failed with exit code $LASTEXITCODE" }
+    Write-Host "Created Windows installer: $(Join-Path $distParent "Alchemy-$Version-windows-x64-setup.exe")"
 }

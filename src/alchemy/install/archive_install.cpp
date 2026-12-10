@@ -197,6 +197,17 @@ std::optional<std::filesystem::path> locate_seven_zip(const std::optional<std::f
         const auto p = utf8_path(*env);
         if (std::filesystem::is_regular_file(p, ec)) return p;
     }
+    if (const auto exe = host::process::image_path(host::process::current_pid()); exe && !exe->empty()) {
+        const auto exe_dir = utf8_path(*exe).parent_path();
+#ifdef _WIN32
+        for (const auto* rel : {"tools/7z.exe", "tools/7zz.exe", "7z.exe", "7zz.exe"}) {
+#else
+        for (const auto* rel : {"tools/7zz", "tools/7z", "7zz", "7z"}) {
+#endif
+            const auto p = exe_dir / utf8_path(rel);
+            if (std::filesystem::is_regular_file(p, ec)) return p;
+        }
+    }
 #ifdef _WIN32
     if (const auto found = find_executable_in_path({"7z.exe", "7zz.exe"})) return found;
     for (const auto* fixed : {"C:\\Program Files\\7-Zip\\7z.exe", "C:\\Program Files (x86)\\7-Zip\\7z.exe"}) {

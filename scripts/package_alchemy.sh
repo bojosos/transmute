@@ -1,13 +1,14 @@
 #!/usr/bin/env bash
-# Stages a self-contained, zero-config Alchemy distribution directory on Linux.
+# Stages a self-contained, zero-config Alchemy desktop & CLI distribution on Linux.
 #
-# Copies alchemy-fx (and alchemy, fx-cache-fold if built), libm2v_capi.so (if
-# present), every canonical artifacts/alchemy-*-arm64 guest runtime (preserving
-# each directory's provenance.json verbatim), and THIRD_PARTY_NOTICES.md into
-# one relocatable directory.
+# Copies alchemy-fx, fx-cache-fold (if built), libm2v_capi.so (if present),
+# Alchemy desktop launcher + install.sh/uninstall.sh + icons, every canonical
+# artifacts/alchemy-*-arm64 guest runtime (preserving provenance.json verbatim),
+# README.txt, and licenses into one relocatable directory.
 #
 # Usage:
-#   scripts/package_alchemy.sh [--build-dir build-linux] [--output-dir dist/alchemy-linux-x64] [--tar]
+#   scripts/package_alchemy.sh [--build-dir build-linux] [--output-dir dist/alchemy-linux-x64]
+#                              [--version 0.1.0] [--tar] [--archive-path path.tar.gz]
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -16,6 +17,8 @@ BUILD_DIR="$REPO_ROOT/build-linux"
 ARTIFACTS_DIR="$REPO_ROOT/artifacts"
 OUTPUT_DIR="$REPO_ROOT/dist/alchemy-linux-x64"
 M2V_CAPI="${ALCHEMY_M2V_CAPI:-}"
+VERSION="0.1.0"
+ARCHIVE_PATH=""
 MAKE_TAR=0
 
 while [[ $# -gt 0 ]]; do
@@ -24,6 +27,8 @@ while [[ $# -gt 0 ]]; do
         --artifacts-dir) ARTIFACTS_DIR="$2"; shift 2 ;;
         --output-dir) OUTPUT_DIR="$2"; shift 2 ;;
         --m2v-capi) M2V_CAPI="$2"; shift 2 ;;
+        --version) VERSION="$2"; shift 2 ;;
+        --archive-path) ARCHIVE_PATH="$2"; shift 2 ;;
         --tar) MAKE_TAR=1; shift ;;
         *) echo "unknown option: $1" >&2; exit 2 ;;
     esac
@@ -47,13 +52,27 @@ if [[ -z "$ALCHEMY_FX" ]]; then
 fi
 
 rm -rf "$OUTPUT_DIR"
-mkdir -p "$OUTPUT_DIR/runtimes"
+mkdir -p "$OUTPUT_DIR/runtimes" "$OUTPUT_DIR/icons"
 
 for exe in alchemy-fx alchemy fx-cache-fold; do
     if src="$(find_binary "$exe" || true)" && [[ -n "$src" ]]; then
         cp -f "$src" "$OUTPUT_DIR/$exe"
         chmod +x "$OUTPUT_DIR/$exe"
         echo "Staged binary: $exe"
+    fi
+done
+
+# Desktop app launcher, icons, and user installer/uninstaller
+for script in Alchemy install.sh uninstall.sh; do
+    if [[ -f "$REPO_ROOT/packaging/linux/$script" ]]; then
+        tr -d '\r' < "$REPO_ROOT/packaging/linux/$script" > "$OUTPUT_DIR/$script"
+        chmod +x "$OUTPUT_DIR/$script"
+        echo "Staged desktop helper: $script"
+    fi
+done
+for icon in alchemy.svg alchemy.png; do
+    if [[ -f "$REPO_ROOT/packaging/icons/$icon" ]]; then
+        cp -f "$REPO_ROOT/packaging/icons/$icon" "$OUTPUT_DIR/icons/$icon"
     fi
 done
 
@@ -106,9 +125,36 @@ for doc in THIRD_PARTY_NOTICES.md LICENSE; do
     fi
 done
 
-echo "Packaged Alchemy distribution at $OUTPUT_DIR ($staged_runtimes guest runtime packs)"
+cat > "$OUTPUT_DIR/README.txt" <<EOF
+Alchemy $VERSION — ARM64 macOS Application Runner for Linux x64
+===============================================================
+
+Quick Start (Desktop App):
+  1. Run ./Alchemy directly from this folder, OR run ./install.sh to add
+     Alchemy to your desktop application menu and ~/.local/bin.
+  2. Click "+ Install App" (or drag any ARM64 macOS .dmg, .zip, .pkg, or .app
+     into the Install Package dropzone).
+  3. Click Launch on any installed app!
+
+Notes:
+  - Installing .dmg disk images uses 7-Zip if installed (7zz / 7z on PATH, or
+    placed in tools/7zz next to alchemy-fx).
+  - .zip and .app bundles install with zero external tools.
+  - Bundled guest runtimes in runtimes/ and libm2v_capi.so are discovered automatically.
+
+Command Line:
+  ./alchemy-fx ui
+  ./alchemy-fx install <MyApp.dmg | MyApp.zip | MyApp.app>
+  ./alchemy-fx list
+  ./alchemy-fx run <AppName>
+  ./alchemy-fx doctor <MyApp.app>
+EOF
+
+echo "Packaged Alchemy $VERSION distribution at $OUTPUT_DIR ($staged_runtimes guest runtime packs)"
 
 if [[ "$MAKE_TAR" -eq 1 ]]; then
-    tar -C "$(dirname "$OUTPUT_DIR")" -czf "${OUTPUT_DIR}.tar.gz" "$(basename "$OUTPUT_DIR")"
-    echo "Created archive: ${OUTPUT_DIR}.tar.gz"
+    out_tar="${ARCHIVE_PATH:-${OUTPUT_DIR}.tar.gz}"
+    mkdir -p "$(dirname "$out_tar")"
+    tar -C "$(dirname "$OUTPUT_DIR")" -czf "$out_tar" "$(basename "$OUTPUT_DIR")"
+    echo "Created archive: $out_tar"
 fi

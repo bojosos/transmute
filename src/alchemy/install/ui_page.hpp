@@ -150,7 +150,7 @@ body{
 <aside class="sidebar">
   <div class="brand">
     <div class="logo">A</div>
-    <div><h1>Alchemy</h1><p id="hostTag">macOS ARM64 Runner</p></div>
+    <div><h1>Alchemy <span id="verTag" style="font-size:11px;font-weight:500;color:var(--muted)"></span></h1><p id="hostTag">macOS ARM64 Runner</p></div>
   </div>
   <nav class="nav">
     <button class="active" data-tab="library"><span>Applications</span><span class="badge" id="appCount">0</span></button>
@@ -161,7 +161,10 @@ body{
   <div class="bottle-box">
     <label>Active Bottle (Root)</label>
     <div class="bottle-path" id="rootPath">Loading...</div>
-    <button class="btn sm" id="switchRootBtn">Switch Bottle…</button>
+    <div class="row">
+      <button class="btn sm" style="flex:1" id="switchRootBtn">Switch Bottle…</button>
+      <button class="btn danger sm" id="quitBtn" title="Stop Alchemy Desktop UI">Quit</button>
+    </div>
   </div>
 </aside>
 
@@ -185,7 +188,7 @@ body{
 inline constexpr std::string_view ui_html_script = R"ALCHEMY_UI(
 <script>
 const TOKEN = "__ALCHEMY_TOKEN__";
-const state = { tab: "library", apps: [], procs: [], env: [], status: {}, selected: null, search: "", doctor: null, activeLogId: null };
+const state = { tab: "library", apps: [], procs: [], env: [], status: {}, selected: null, search: "", doctor: null, activeLogId: null, openedInitial: false, prefillPath: "" };
 
 async function api(path, opts = {}) {
   const headers = Object.assign({}, opts.headers || {});
@@ -219,10 +222,16 @@ async function refreshAll() {
   state.procs = procs.processes || [];
   state.env = env.entries || [];
   document.getElementById("rootPath").textContent = status.root || "";
+  document.getElementById("verTag").textContent = status.version ? ("v" + status.version) : "";
   document.getElementById("hostTag").textContent = (status.host || "Host") + " · " + (status.runtime_dirs || 0) + " runtimes";
   document.getElementById("appCount").textContent = state.apps.length;
   document.getElementById("runCount").textContent = state.procs.filter(p => p.running).length;
   document.getElementById("envCount").textContent = state.env.length;
+  if (!state.openedInitial && status.initial_install_path) {
+    state.openedInitial = true;
+    state.prefillPath = status.initial_install_path;
+    state.tab = "install";
+  }
   render();
 }
 
@@ -336,6 +345,11 @@ function renderInstall(area) {
     </div>`;
   const dz = document.getElementById("dropzone");
   const fp = document.getElementById("filePick");
+  const lp = document.getElementById("localPath");
+  if (lp && state.prefillPath) {
+    lp.value = state.prefillPath;
+    state.prefillPath = "";
+  }
   dz.ondragover = e => { e.preventDefault(); dz.classList.add("over"); };
   dz.ondragleave = () => dz.classList.remove("over");
   dz.ondrop = e => { e.preventDefault(); dz.classList.remove("over"); if (e.dataTransfer.files[0]) uploadPackage(e.dataTransfer.files[0]); };
@@ -373,6 +387,9 @@ function renderEnv(area) {
 }
 
 function switchTab(t) { state.tab = t; render(); }
+)ALCHEMY_UI";
+
+inline constexpr std::string_view ui_html_script_2 = R"ALCHEMY_UI(
 function selectApp(bundle) { state.selected = state.apps.find(a => a.bundle_name === bundle) || null; render(); }
 
 async function launchApp(bundle, fromInspector = false) {
@@ -482,6 +499,11 @@ document.getElementById("switchRootBtn").onclick = async () => {
     toast("Switched bottle to " + next);
     await refreshAll();
   } catch (e) { toast(e.message); }
+};
+document.getElementById("quitBtn").onclick = async () => {
+  try { await api("/api/quit", { method:"POST" }); } catch {}
+  toast("Alchemy closed");
+  setTimeout(() => window.close(), 150);
 };
 
 refreshAll();
