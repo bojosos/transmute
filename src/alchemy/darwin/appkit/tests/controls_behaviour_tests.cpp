@@ -1946,6 +1946,22 @@ void tables(Fixture& f) {
     f.show(window);
     const auto row_view = f.id(table, "rowViewAtRow:makeIfNecessary:", {2, 0});
     require(row_view && f.id(row_view, "class") == f.cls("NSTableRowView") && log_has("added:2"), "row views: " + joined());
+    const auto visible_rows = [&](double y, double height) {
+        CallRegs rect;
+        rect.set_d(0, 0);
+        rect.set_d(1, y);
+        rect.set_d(2, 20);
+        rect.set_d(3, height);
+        return f.send(table, "rowsInRect:", rect);
+    };
+    const auto partial = visible_rows(37.875, 0.25);
+    const auto clipped = visible_rows(-8, 27);
+    require(partial.x0 == 1 && partial.x1 == 2 && clipped.x0 == 0 && clipped.x1 == 1,
+            "row intersection includes fractional overlaps but excludes a touching edge");
+    require(visible_rows(10, 0).x1 == 0 && visible_rows(95, 10).x1 == 0, "empty and out-of-table rectangles");
+    CallRegs missing;
+    missing.x[2] = 5;
+    require(f.send(table, "rectOfRow:", missing).d(3) == 0, "a missing row has no height");
     const auto cell = f.id(table, "viewAtColumn:row:makeIfNecessary:", {0, 2, 0});
     require(cell && f.id(cell, "superview") == row_view && f.integer(table, "rowForView:", {cell}) == 2 && f.integer(table, "rowForView:", {row_view}) == 2,
             "cell views live in their row views");
@@ -1969,6 +1985,19 @@ void tables(Fixture& f) {
     const auto table_frame = f.send(table, "frame");
     const auto selected = f.pixel(window, 190, table_frame.d(1) + table_frame.d(3) - (4 * 19 + 9));
     require(selected[0] > 180 && selected[2] < 140, "the selected row's colour: " + bgra_text(selected));
+    const auto second = f.id(f.id(f.cls("NSTableColumn"), "alloc"), "initWithIdentifier:", {f.str("second")});
+    static_cast<void>(f.id(table, "addTableColumn:", {second}));
+    static_cast<void>(f.id(column, "setHidden:", {1}));
+    const auto sparse = f.id(table, "rowViewAtRow:makeIfNecessary:", {1, 0});
+    const auto visible_cell = f.id(table, "viewAtColumn:row:makeIfNecessary:", {1, 1, 0});
+    require(visible_cell && !f.id(sparse, "viewAtColumn:", {0}) && f.id(sparse, "viewAtColumn:", {1}) == visible_cell,
+            "a hidden first column does not shift the row view's cell indexes");
+    static_cast<void>(f.id(sparse, "retain"));
+    static_cast<void>(f.id(table, "setDelegate:", {0}));
+    static_cast<void>(f.id(table, "reloadData"));
+    require(!f.id(sparse, "viewAtColumn:", {1}) && f.integer(table, "rowForView:", {sparse}) == -1,
+            "a removed row view cannot address replacement cells");
+    static_cast<void>(f.id(sparse, "release"));
     static_cast<void>(f.id(window, "close"));
 
     // NSOutlineView: item-level updates keep the selected items.

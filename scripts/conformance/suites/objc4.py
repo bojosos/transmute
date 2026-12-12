@@ -232,9 +232,12 @@ def classify(result, ctx):
         # A run without OBJC_DEBUG_DONT_CRASH (older test lists) dies by a signal and prints no HALTED line.
         if result.exit_code is not None and result.exit_code < 0:
             patterns = [re.sub(r"\n?objc\\\[\\d\+\\\]: HALTED", "", p) for p in patterns]
-        ok = result.exit_code not in (0, None) and (not patterns or any(re.search(p, text) for p in patterns))
+        # A fatal diagnostic followed by test.h's BAD means the guest
+        # resumed and the test itself exited with a failure status.
+        ok = not bad and result.exit_code not in (0, None) and (not patterns or any(re.search(p, text) for p in patterns))
     elif patterns:
-        ok = any(re.search(p, text) for p in patterns) and not bad
+        # A marker printed before a fault is not a successful ordinary run.
+        ok = result.exit_code == 0 and not bad and any(re.search(p, text) for p in patterns)
     else:
         ok = not bad and len(lines) >= 1 and lines[-1].startswith(f"OK: {name}") and result.exit_code == 0 and \
             all(l.startswith(f"OK: {name}") for l in lines)
@@ -243,5 +246,8 @@ def classify(result, ctx):
     else:
         if result.status == "PASS":
             result.status = "FAIL"
-        result.detail = (bad[0] if bad else (lines[-1] if lines else "no output"))[:300]
+        detail = bad[0] if bad else (lines[-1] if lines else "no output")
+        if not info.get("crashes") and result.exit_code and not bad:
+            detail = f"exit {result.exit_code}: {detail}"
+        result.detail = detail[:300]
     return result

@@ -72,7 +72,8 @@ void test_guest_services(Fixture& f) {
         require(derive("password", "salt", 1, 20) == hex("0c60c80f961f0e71f3a9b524af6012062fe037a6"), "PBKDF2 c=1");
         require(derive("password", "salt", 2, 20) == hex("ea6c014dc72d6f8ccd1ed92ace1d41f0d8de8957"), "PBKDF2 c=2");
         const auto rounds = static_cast<std::uint32_t>(f.sys("_CCCalibratePBKDF", {2, 8, 16, 3, 32, 10}));
-        require(rounds >= 1 && rounds != 0xffffffffu, "CCCalibratePBKDF");
+        require(rounds >= 10000 && rounds != 0xffffffffu, "CCCalibratePBKDF");
+        require(f.sys("_CCCalibratePBKDF", {2, 8, 16, 3, 32, 0}) == 10000, "CCCalibratePBKDF minimum");
     }
     // CCCryptorCreateWithMode: NIST SP 800-38A F.5.1 (CTR), F.3.13 (CFB128), F.4.1 (OFB), F.3.7 (CFB8), AES-128.
     {

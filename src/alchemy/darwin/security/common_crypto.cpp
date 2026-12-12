@@ -14,8 +14,7 @@
 // like the originals), CCHmac* over the same digests and
 // CCRandomGenerateBytes over the host's random generator. Each symbol is installed only
 // when no other provider exports it (the export-fill provider owns
-// CC_MD4_*). Not provided: CCCrypt / CCCryptor* (no audited binary imports
-// them) and key derivation.
+// CC_MD4_*). Symmetric ciphers and key derivation live in cc_cryptor.cpp.
 namespace alchemy::gui::security {
 namespace {
 

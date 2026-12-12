@@ -44,6 +44,17 @@ module Mach [system] {
   link "System"
   export *
 }
+module CommonCrypto [system] {
+  header "CommonCrypto/CommonCrypto.h"
+  header "CommonCrypto/CommonCryptoError.h"
+  header "CommonCrypto/CommonDigest.h"
+  header "CommonCrypto/CommonHMAC.h"
+  header "CommonCrypto/CommonRandom.h"
+  header "CommonCrypto/CommonCryptor.h"
+  header "CommonCrypto/CommonKeyDerivation.h"
+  link "System"
+  export *
+}
 module Accelerate [system] {
   header "Accelerate/Accelerate.h"
   header "Accelerate/cblas.h"
@@ -175,6 +186,7 @@ module AppKit [system] {
   header "AppKit/NSTabView.h"
   header "AppKit/NSTabViewController.h"
   header "AppKit/NSTabViewItem.h"
+  header "AppKit/NSTableRowView.h"
   header "AppKit/NSToolbar.h"
   header "AppKit/NSToolbarItem.h"
   header "AppKit/NSToolbarItemGroup.h"
@@ -214,6 +226,15 @@ module ImageIO [system] {
   header "ImageIO/CGImageProperties.h"
   header "ImageIO/CGImageSource.h"
   link framework "ImageIO"
+  export *
+}
+module Security [system] {
+  header "Security/Security.h"
+  header "Security/SecBase.h"
+  header "Security/SecCertificate.h"
+  header "Security/SecPolicy.h"
+  header "Security/SecRandom.h"
+  link framework "Security"
   export *
 }
 module SystemConfiguration [system] {

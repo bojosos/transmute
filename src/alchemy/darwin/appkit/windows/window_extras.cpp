@@ -26,7 +26,7 @@
 //     concurrent drawing, clipping, the view shadow;
 //   * -[NSObject accessibilitySetOverrideValue:forAttribute:] (the nib
 //     accessibility connectors) with -accessibilityAttributeValue:;
-//   * -[NSTableRowView viewAtColumn:], -[NSEvent touchesMatchingPhase:inView:],
+//   * -[NSEvent touchesMatchingPhase:inView:],
 //     NSAnimationContext -groupingLevel;
 //   * AppKit constants and functions: NSAccessibilityOutlineRowSubrole,
 //     NSCollectionElementKindSectionHeader, NSImageNameComputer,
@@ -399,12 +399,6 @@ void install_window_extras(Support& support) {
             s.x[0] = table ? kit().send_id(table, "objectForKey:", {s.x[2]}) : 0;
         });
 
-    // ---- NSTableRowView: its cell views are its subviews in column order ----
-    if (const auto row_view = k.objc.find_class("NSTableRowView"))
-        k.method(row_view, "viewAtColumn:", [](CpuState& s, GuestMemory&) {
-            const auto& list = kit().view_state(s.x[0])->subviews;
-            s.x[0] = s.x[2] < list.size() ? list[s.x[2]] : 0;
-        }, "@@:q");
     // ---- NSEvent: Win32 pointer input carries no NSTouch objects ----
     k.method(k.event, "touchesMatchingPhase:inView:", [](CpuState& s, GuestMemory&) {
         auto& kk = kit();

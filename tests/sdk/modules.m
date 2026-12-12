@@ -8,6 +8,8 @@
 @import CoreMedia;
 @import CoreVideo;
 @import CoreServices;
+@import CommonCrypto;
+@import Security;
 #include <stdio.h>
 
 int main(void) {
@@ -30,6 +32,11 @@ int main(void) {
         RegionCode region = -1;
         if (LocaleStringToLangAndRegionCodes("bg-BG", &language, &region) || language != 44 || region != 72) return 8;
         if (LocaleStringToLangAndRegionCodes(NULL, &language, NULL) != -50 || language != 44) return 9;
+        unsigned char digest[CC_SHA256_DIGEST_LENGTH];
+        if (CC_SHA256("abc", 3, digest) != digest || digest[0] != 0xba) return 10;
+        SecPolicyRef policy = SecPolicyCreateBasicX509();
+        if (!policy || CFGetTypeID(policy) != SecPolicyGetTypeID()) return 11;
+        CFRelease(policy);
         puts("SDK modules passed");
     }
     return 0;

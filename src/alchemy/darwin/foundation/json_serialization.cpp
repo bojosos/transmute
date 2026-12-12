@@ -1,7 +1,9 @@
 #include "alchemy/darwin/kit/completion/completion_kit.hpp"
 #include "alchemy/darwin/foundation/json.hpp"
+#include "alchemy/darwin/foundation/serialization_stream.hpp"
 
 #include <algorithm>
+#include <cmath>
 #include <span>
 #include <string>
 #include <vector>
@@ -11,8 +13,8 @@
 // NSDictionary (string keys) <-> object, NSArray <-> array, NSString <->
 // string, NSNumber <-> number (integers stay exact; kCFBooleanTrue/False are
 // true/false), NSNull <-> null. Reading options: NSJSONReadingMutableContainers
-// (1), MutableLeaves (2), FragmentsAllowed (4); JSON5 (8) and streams are not
-// provided. Writing options: PrettyPrinted (1), SortedKeys (2),
+// (1), MutableLeaves (2), FragmentsAllowed (4); JSON5 (8) is not provided.
+// Writing options: PrettyPrinted (1), SortedKeys (2),
 // FragmentsAllowed (4), WithoutEscapingSlashes (8). Invalid objects fail
 // explicitly (Foundation raises NSInvalidArgumentException); malformed data
 // returns nil with an NSCocoaErrorDomain 3840 error.
@@ -38,7 +40,7 @@ struct Bridge {
     }
 
     // Foundation -> JSON; nullopt (with `why`) when the object is not JSON.
-    std::optional<json::Value> to_json(Address object, std::string& why, int depth = 0) {
+    std::optional<json::Value> to_json(Address object, std::string& why, bool validating, int depth = 0) {
         if (depth > 512) { why = "nesting is too deep"; return std::nullopt; }
         if (!object) { why = "nil"; return std::nullopt; }
         if (is_null(object)) return json::Value{json::Null{}};
@@ -50,13 +52,19 @@ struct Bridge {
         case ObjectKind::number: {
             const auto type = support.send(object, "objCType").x0;
             const char code = type ? static_cast<char>(support.memory().read8(type)) : 'q';
-            if (code == 'd' || code == 'f') return json::Value{support.cf.number_value(object).value_or(0)};
+            if (code == 'd' || code == 'f') {
+                const auto real = support.cf.number_value(object).value_or(0);
+                // The writer returns NSError for non-finite numbers. Validation
+                // must reject them without needing to serialize the whole tree.
+                if (validating && !std::isfinite(real)) return std::nullopt;
+                return json::Value{real};
+            }
             return json::Value{static_cast<std::int64_t>(support.send(object, "longLongValue").x0)};
         }
         case ObjectKind::array: {
             auto array = std::make_shared<json::Array>();
             for (const auto element : support.cf.array_values(object)) {
-                auto value = to_json(element, why, depth + 1);
+                auto value = to_json(element, why, validating, depth + 1);
                 if (!value) return std::nullopt;
                 array->push_back(std::move(*value));
             }
@@ -66,7 +74,7 @@ struct Bridge {
             auto entries = std::make_shared<json::Object>();
             for (const auto& [key, element] : support.cf.dictionary_entries(object)) {
                 if (!key || support.cf.kind(key) != ObjectKind::string) { why = "a dictionary key that is not a string"; return std::nullopt; }
-                auto value = to_json(element, why, depth + 1);
+                auto value = to_json(element, why, validating, depth + 1);
                 if (!value) return std::nullopt;
                 entries->emplace_back(units16(key), std::move(*value));
             }
@@ -143,7 +151,7 @@ void install_json_serialization(Support& support) {
         const auto kind = s.x[2] ? bridge->support.cf.kind(s.x[2]) : std::nullopt;
         // The top level must be an array or a dictionary.
         if (!kind || (*kind != ObjectKind::array && *kind != ObjectKind::dictionary)) { s.x[0] = 0; return; }
-        s.x[0] = bridge->to_json(s.x[2], why).has_value();
+        s.x[0] = bridge->to_json(s.x[2], why, true).has_value();
     }, "B@:@", true);
     support.method(js, "dataWithJSONObject:options:error:", [bridge](CpuState& s, GuestMemory& m) {
         auto& sp = bridge->support;
@@ -154,7 +162,7 @@ void install_json_serialization(Support& support) {
                 fail("NSInvalidArgumentException: +[NSJSONSerialization dataWithJSONObject:options:error:] top level is not an array or dictionary");
         }
         std::string why;
-        const auto value = bridge->to_json(s.x[2], why);
+        const auto value = bridge->to_json(s.x[2], why, false);
         if (!value) fail("NSInvalidArgumentException: invalid type in JSON write (" + why + ")");
         const auto text = json::write(*value, {(options & writing_pretty) != 0, (options & writing_sorted) != 0, (options & writing_unescaped_slashes) == 0});
         if (!text) {
@@ -174,6 +182,16 @@ void install_json_serialization(Support& support) {
         sp.process.release_guest(block);
         s.x[0] = data;
     }, "@@:@Q^@", true);
+    support.method(js, "writeJSONObject:toStream:options:error:", [bridge](CpuState& s, GuestMemory& m) {
+        auto& sp = bridge->support;
+        const auto data = sp.send_id(s.x[0], "dataWithJSONObject:options:error:", {s.x[2], s.x[4], s.x[5]});
+        s.x[0] = SerializationStream{sp.process, sp.objc, sp.cf, m, s.x[3], s.x[5]}.write_data(data);
+    }, "q@:@@Q^@", true);
+    support.method(js, "JSONObjectWithStream:options:error:", [bridge](CpuState& s, GuestMemory& m) {
+        auto& sp = bridge->support;
+        const auto data = SerializationStream{sp.process, sp.objc, sp.cf, m, s.x[2], s.x[4]}.read_data();
+        s.x[0] = data ? sp.send_id(s.x[0], "JSONObjectWithData:options:error:", {data, s.x[3], s.x[4]}) : 0;
+    }, "@@:@Q^@", true);
     support.method(js, "JSONObjectWithData:options:error:", [bridge](CpuState& s, GuestMemory& m) {
         auto& sp = bridge->support;
         if (!s.x[2]) fail("NSInvalidArgumentException: +[NSJSONSerialization JSONObjectWithData:options:error:] data parameter is nil");
@@ -192,8 +210,6 @@ void install_json_serialization(Support& support) {
         }
         s.x[0] = sp.send_id(bridge->from_json(std::get<json::Value>(parsed), s.x[3]), "autorelease");
     }, "@@:@Q^@", true);
-    for (const auto* name : {"writeJSONObject:toStream:options:error:", "JSONObjectWithStream:options:error:"})
-        support.method(js, name, [name](CpuState&, GuestMemory&) { unsupported(std::string("+[NSJSONSerialization ") + name + "] (streams)"); }, "@@:@@Q^@", true);
 }
 
 } // namespace alchemy::gui::completion_kit

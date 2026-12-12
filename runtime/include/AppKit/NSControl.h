@@ -273,12 +273,22 @@ enum { NSProgressIndicatorStyleBar = 0, NSProgressIndicatorStyleSpinning = 1 };
 @property CGFloat width;
 @property CGFloat minWidth;
 @property CGFloat maxWidth;
+@property (getter=isHidden) BOOL hidden;
 @end
 @interface NSTableCellView : NSView
 @property (strong) id objectValue;
 @property (assign) NSTextField *textField;
 @property (assign) NSImageView *imageView;
 @end
+@interface NSTableRowView : NSView
+@property (getter=isSelected) BOOL selected;
+@property (getter=isEmphasized) BOOL emphasized;
+@property (getter=isGroupRowStyle) BOOL groupRowStyle;
+@property (strong) NSColor *backgroundColor;
+@property (readonly) NSInteger numberOfColumns;
+- (NSView *)viewAtColumn:(NSInteger)column;
+@end
+APPKIT_EXTERN NSNotificationName const NSTableViewSelectionDidChangeNotification;
 @class NSTableView;
 @protocol NSTableViewDataSource <NSObject>
 @optional
@@ -287,22 +297,53 @@ enum { NSProgressIndicatorStyleBar = 0, NSProgressIndicatorStyleSpinning = 1 };
 @end
 @protocol NSTableViewDelegate <NSObject>
 @optional
+- (CGFloat)tableView:(NSTableView *)table heightOfRow:(NSInteger)row;
 - (NSView *)tableView:(NSTableView *)table viewForTableColumn:(NSTableColumn *)column row:(NSInteger)row;
+- (NSTableRowView *)tableView:(NSTableView *)table rowViewForRow:(NSInteger)row;
+- (void)tableView:(NSTableView *)table didAddRowView:(NSTableRowView *)view forRow:(NSInteger)row;
+- (void)tableView:(NSTableView *)table didRemoveRowView:(NSTableRowView *)view forRow:(NSInteger)row;
 - (void)tableViewSelectionDidChange:(NSNotification *)note;
 @end
 @interface NSTableView : NSControl
 @property (assign) id<NSTableViewDelegate> delegate;
 @property (assign) id<NSTableViewDataSource> dataSource;
 @property CGFloat rowHeight;
+@property NSSize intercellSpacing;
 @property BOOL allowsMultipleSelection;
+@property BOOL usesAlternatingRowBackgroundColors;
+@property SEL doubleAction;
+@property (readonly) NSInteger clickedRow;
+@property (readonly) NSInteger clickedColumn;
+@property (readonly) NSInteger numberOfColumns;
+@property (readonly) NSInteger numberOfSelectedRows;
 - (void)addTableColumn:(NSTableColumn *)column;
 - (void)removeTableColumn:(NSTableColumn *)column;
+- (void)moveColumn:(NSInteger)oldIndex toColumn:(NSInteger)newIndex;
 - (NSArray<NSTableColumn *> *)tableColumns;
+- (NSTableColumn *)tableColumnWithIdentifier:(NSUserInterfaceItemIdentifier)identifier;
+- (NSInteger)columnWithIdentifier:(NSUserInterfaceItemIdentifier)identifier;
 - (NSInteger)numberOfRows;
 - (NSInteger)selectedRow;
 - (NSIndexSet *)selectedRowIndexes;
 - (void)selectRowIndexes:(NSIndexSet *)indexes byExtendingSelection:(BOOL)extend;
+- (BOOL)isRowSelected:(NSInteger)row;
+- (void)deselectRow:(NSInteger)row;
+- (void)deselectAll:(id)sender;
+- (void)selectAll:(id)sender;
 - (void)scrollRowToVisible:(NSInteger)row;
+- (NSRect)rectOfRow:(NSInteger)row;
+- (NSRect)rectOfColumn:(NSInteger)column;
+- (NSRect)frameOfCellAtColumn:(NSInteger)column row:(NSInteger)row;
+- (NSInteger)rowAtPoint:(NSPoint)point;
+- (NSInteger)columnAtPoint:(NSPoint)point;
+- (NSRange)rowsInRect:(NSRect)rect;
+- (NSInteger)rowForView:(NSView *)view;
+- (NSInteger)columnForView:(NSView *)view;
+- (NSView *)viewAtColumn:(NSInteger)column row:(NSInteger)row makeIfNecessary:(BOOL)create;
+- (NSTableRowView *)rowViewAtRow:(NSInteger)row makeIfNecessary:(BOOL)create;
+#ifdef __BLOCKS__
+- (void)enumerateAvailableRowViewsUsingBlock:(void (^)(NSTableRowView *view, NSInteger row))block;
+#endif
 - (NSView *)makeViewWithIdentifier:(NSUserInterfaceItemIdentifier)identifier owner:(id)owner;
 - (void)reloadData;
 @end

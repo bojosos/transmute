@@ -185,7 +185,7 @@ struct Cryptor {
 
 // A cryptor for (op, algorithm, options, key, iv), or a CommonCrypto status.
 std::int32_t make_cryptor(std::uint32_t operation, std::uint32_t algorithm, std::uint32_t options,
-                          std::span<const std::uint8_t> key, std::span<const std::uint8_t> iv, std::unique_ptr<Cryptor>& out,
+                          std::span<const std::uint8_t> key, GuestMemory& memory, std::uint64_t iv, std::unique_ptr<Cryptor>& out,
                           std::uint32_t stream_mode = 0) {
     if (operation != op_encrypt && operation != op_decrypt) return cc_param_error;
     if (options & ~(option_pkcs7 | option_ecb)) return cc_param_error;
@@ -210,7 +210,9 @@ std::int32_t make_cryptor(std::uint32_t operation, std::uint32_t algorithm, std:
     if (!cipher) return cipher.error() == host::Error::invalid_argument ? cc_key_size_error : cc_unimplemented;
     cryptor->cipher = std::move(*cipher);
     cryptor->iv.assign(cryptor->block, 0);
-    if (!iv.empty()) std::memcpy(cryptor->iv.data(), iv.data(), cryptor->block);
+    // The guest supplies exactly one block, which may end at a page boundary.
+    // ECB ignores the IV. Only touch it after the algorithm has been validated.
+    if (iv && !(options & option_ecb)) memory.read_bytes(iv, cryptor->iv);
     cryptor->initial_iv = cryptor->iv;
     cryptor->restart_stream();
     out = std::move(cryptor);
@@ -424,11 +426,10 @@ void install_cc_cryptor(Provider& p) {
     p.libsystem("_CCCryptorCreate", [&process, registry](CpuState& s, GuestMemory& m) -> std::uint64_t {
         if (!s.x[6]) return status(cc_param_error);
         const auto key = read(m, s.x[3], s.x[4]);
-        const auto iv = s.x[5] ? read(m, s.x[5], 16) : std::vector<std::uint8_t>{};
         std::unique_ptr<Cryptor> cryptor;
         const auto result = make_cryptor(static_cast<std::uint32_t>(s.x[0]), static_cast<std::uint32_t>(s.x[1]),
                                          static_cast<std::uint32_t>(s.x[2]), key,
-                                         std::span(iv.data(), iv.size()), cryptor);
+                                         m, s.x[5], cryptor);
         if (result != cc_success) { m.write64(s.x[6], 0); return status(result); }
         const auto handle = process.allocate_guest(16, 16);
         m.fill_bytes(handle, 0, 16);
@@ -475,7 +476,7 @@ void install_cc_cryptor(Provider& p) {
         const auto cryptor = find(s.x[0]);
         if (!cryptor) return status(cc_param_error);
         cryptor->pending.clear();
-        if (s.x[1]) m.read_bytes(s.x[1], std::span(cryptor->iv.data(), cryptor->iv.size()));
+        if (s.x[1] && !(cryptor->options & option_ecb)) m.read_bytes(s.x[1], cryptor->iv);
         else std::fill(cryptor->iv.begin(), cryptor->iv.end(), 0);
         cryptor->restart_stream();
         return status(cc_success);
@@ -497,10 +498,9 @@ void install_cc_cryptor(Provider& p) {
     p.libsystem("_CCCrypt", [deliver](CpuState& s, GuestMemory& m) -> std::uint64_t {
         const auto out = m.read64(s.sp), available = m.read64(s.sp + 8), moved = m.read64(s.sp + 16);
         const auto key = read(m, s.x[3], s.x[4]);
-        const auto iv = s.x[5] ? read(m, s.x[5], 16) : std::vector<std::uint8_t>{};
         std::unique_ptr<Cryptor> cryptor;
         const auto result = make_cryptor(static_cast<std::uint32_t>(s.x[0]), static_cast<std::uint32_t>(s.x[1]),
-                                         static_cast<std::uint32_t>(s.x[2]), key, std::span(iv.data(), iv.size()), cryptor);
+                                         static_cast<std::uint32_t>(s.x[2]), key, m, s.x[5], cryptor);
         if (result != cc_success) return status(result);
         const auto input = read(m, s.x[6], s.x[7]);
         const auto needed = cryptor->operation == op_encrypt && (cryptor->options & option_pkcs7)
@@ -534,10 +534,9 @@ void install_cc_cryptor(Provider& p) {
         if (mode == mode_ctr && (static_cast<std::uint32_t>(m.read32(s.sp + 12)) & 1)) return status(cc_unimplemented);   // the little-endian counter
         if (m.read64(s.sp) != 0 || s.x[7]) return status(cc_param_error);   // tweaks are XTS's
         const auto key = read(m, s.x[5], s.x[6]);
-        const auto iv = s.x[4] ? read(m, s.x[4], s.x[2] == 0 ? 16 : 8) : std::vector<std::uint8_t>{};   // AES: 16, DES / 3DES: 8
         std::unique_ptr<Cryptor> cryptor;
         const auto result = make_cryptor(static_cast<std::uint32_t>(s.x[0]), static_cast<std::uint32_t>(s.x[2]), options, key,
-                                         std::span(iv.data(), iv.size()), cryptor, stream_mode);
+                                         m, s.x[4], cryptor, stream_mode);
         if (result != cc_success) return status(result);
         const auto handle = process.allocate_guest(16, 16);
         m.fill_bytes(handle, 0, 16);
@@ -646,7 +645,9 @@ void install_cc_cryptor(Provider& p) {
         const auto seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
         const auto wanted = static_cast<double>(static_cast<std::uint32_t>(s.x[5])) / 1000.0;
         const auto rounds = seconds > 0 ? wanted / seconds * probe : 1e9;
-        return static_cast<std::uint64_t>(std::clamp(rounds, 1.0, 4294967294.0));
+        // The API reserves UINT_MAX for errors and returns at least 10,000
+        // iterations even if the requested duration is shorter than the probe.
+        return static_cast<std::uint64_t>(std::clamp(rounds, 10000.0, 4294967294.0));
     });
 
     // int CCKeyDerivationPBKDF(CCPBKDFAlgorithm, const char* password, size_t passwordLen,

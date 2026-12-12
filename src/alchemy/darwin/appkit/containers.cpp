@@ -1495,15 +1495,21 @@ void AppKit::install_tables(Address header_cell_class) {
         static_cast<void>(send_id(header, "setTableView:", {s.x[0]}));
         table_of(s.x[0])->header_view = header;
     }, "@@:{CGRect={CGPoint=dd}{CGSize=dd}}");
-    method(tv, "dealloc", [this](CpuState& s, GuestMemory&) {
+    method(tv, "dealloc", [this, column_of](CpuState& s, GuestMemory&) {
         if (const auto state = objc.find_host_state<ViewState>(s.x[0]))
             if (const auto typed = std::dynamic_pointer_cast<TableState>(state->extension)) {
-                for (const auto column : std::exchange(typed->columns, {})) release(column);
+                for (const auto column : std::exchange(typed->columns, {})) {
+                    column_of(column)->table = 0;
+                    release(column);
+                }
                 release(std::exchange(typed->header_view, 0));
                 release(std::exchange(typed->corner_view, 0));
                 release(std::exchange(typed->grid_color, 0));
                 for (auto& [key, value] : std::exchange(typed->cell_views, {})) release(value);
-                for (auto& [row, value] : std::exchange(typed->row_views, {})) release(value);
+                for (auto& [row, value] : std::exchange(typed->row_views, {})) {
+                    if (const auto info = find_extension<RowViewState>(value)) info->table = 0;
+                    release(value);
+                }
                 for (auto& [key, list] : std::exchange(typed->reuse, {})) for (const auto value : list) release(value);
                 for (auto& [key, value] : std::exchange(typed->registered_nibs, {})) release(value);
                 release(std::exchange(typed->bound_content, 0));
@@ -1686,8 +1692,9 @@ void AppKit::install_tables(Address header_cell_class) {
             if (!column_of(state->columns[i])->hidden) x += column_of(state->columns[i])->width + state->spacing.width;
         return x;
     };
-    method(tv, "rectOfRow:", [this, row_top, row_height_of](CpuState& s, GuestMemory&) {
+    method(tv, "rectOfRow:", [this, table_of, row_top, row_height_of](CpuState& s, GuestMemory&) {
         const auto row = static_cast<std::int64_t>(s.x[2]);
+        if (row < 0 || row >= table_of(s.x[0])->rows) { return_rect(s, {}); return; }
         return_rect(s, {{0, row_top(s.x[0], row)}, {view_bounds(*view_state(s.x[0])).size.width, row_height_of(s.x[0], row)}});
     }, "{CGRect={CGPoint=dd}{CGSize=dd}}@:q");
     method(tv, "rectOfColumn:", [this, table_of, column_of, column_x](CpuState& s, GuestMemory&) {
@@ -1697,10 +1704,10 @@ void AppKit::install_tables(Address header_cell_class) {
     }, "{CGRect={CGPoint=dd}{CGSize=dd}}@:q");
     method(tv, "frameOfCellAtColumn:row:", [this, table_of, column_of, column_x, row_top, row_height_of](CpuState& s, GuestMemory&) {
         const auto state = table_of(s.x[0]);
-        if (s.x[2] >= state->columns.size()) { return_rect(s, {}); return; }
         const auto row = static_cast<std::int64_t>(s.x[3]);
+        if (s.x[2] >= state->columns.size() || row < 0 || row >= state->rows) { return_rect(s, {}); return; }
         double indent{};
-        if (is_kind(s.x[0], outline_view) && row >= 0 && row < static_cast<std::int64_t>(state->outline_rows.size()) &&
+        if (is_kind(s.x[0], outline_view) && row < static_cast<std::int64_t>(state->outline_rows.size()) &&
             state->columns[s.x[2]] == (state->outline_column ? state->outline_column : state->columns.front()))
             indent = state->indentation * static_cast<double>(state->outline_rows[static_cast<std::size_t>(row)].level + 1);
         return_rect(s, {{column_x(s.x[0], s.x[2]) + state->spacing.width / 2 + indent, row_top(s.x[0], row) + state->spacing.height / 2},
@@ -1730,16 +1737,24 @@ void AppKit::install_tables(Address header_cell_class) {
         }
         s.x[0] = static_cast<Address>(-1);
     }, "q@:{CGPoint=dd}");
-    method(tv, "rowsInRect:", [this](CpuState& s, GuestMemory&) {
+    method(tv, "rowsInRect:", [this, table_of, row_height_of](CpuState& s, GuestMemory&) {
+        const auto self = s.x[0];
         const auto rect = rect_arg(s);
-        CallRegs top, bottom;
-        put_point(top, 0, rect.origin);
-        put_point(bottom, 0, {rect.origin.x, rect.origin.y + rect.size.height - 0.5});
-        const auto first = static_cast<std::int64_t>(send(s.x[0], "rowAtPoint:", top).x0);
-        auto last = static_cast<std::int64_t>(send(s.x[0], "rowAtPoint:", bottom).x0);
-        if (last < 0) last = static_cast<std::int64_t>(send(s.x[0], "numberOfRows").x0) - 1;
-        s.x[0] = first < 0 ? 0 : static_cast<Address>(first);
-        s.x[1] = first < 0 || last < first ? 0 : static_cast<Address>(last - first + 1);
+        const auto bounds = view_bounds(*view_state(self));
+        s.x[0] = s.x[1] = 0;
+        if (rect.size.width <= 0 || rect.size.height <= 0 || rect.origin.x >= bounds.origin.x + bounds.size.width ||
+            rect.origin.x + rect.size.width <= bounds.origin.x) return;
+        // A rectangle can start above the table or cover only a fraction of
+        // a point in the final row. Intersect the actual half-open row spans.
+        const auto rows = table_of(self)->rows;
+        const auto end = rect.origin.y + rect.size.height;
+        double y{};
+        for (std::int64_t row = 0; row < rows && y < end; ++row) {
+            y += row_height_of(self, row);
+            if (y <= rect.origin.y) continue;
+            if (!s.x[1]) s.x[0] = static_cast<Address>(row);
+            ++s.x[1];
+        }
     }, "{_NSRange=QQ}@:{CGRect={CGPoint=dd}{CGSize=dd}}");
     // Layout: the table's frame covers its rows and columns; view-based
     // cells are (re)made for every row.
@@ -1760,19 +1775,22 @@ void AppKit::install_tables(Address header_cell_class) {
         CallRegs registers;
         put_size(registers, 0, size);
         static_cast<void>(send(self, "setFrameSize:", registers));
-        // View-based cells.
-        if (send_bool(self, "_alchemyViewBased")) {
+        // Clear old views even if the delegate has switched to cell-based rows.
+        if (!state->cell_views.empty() || !state->row_views.empty()) {
             for (auto& [key, value] : std::exchange(state->cell_views, {})) {
                 static_cast<void>(send(value, "removeFromSuperview"));
                 release(value);
             }
             for (auto& [row, value] : std::exchange(state->row_views, {})) {
+                if (const auto info = find_extension<RowViewState>(value)) info->table = 0;
                 static_cast<void>(send(value, "removeFromSuperview"));
                 const auto delegate = state->table_delegate;
                 if (delegate && responds(delegate, "tableView:didRemoveRowView:forRow:"))
                     static_cast<void>(send_id(delegate, "tableView:didRemoveRowView:forRow:", {self, value, static_cast<Address>(-1)}));
                 release(value);
             }
+        }
+        if (send_bool(self, "_alchemyViewBased")) {
             const auto rows = std::min<std::int64_t>(state->rows, 2000);
             for (std::int64_t row = 0; row < rows; ++row) {
                 static_cast<void>(send_id(self, "rowViewAtRow:makeIfNecessary:", {static_cast<Address>(row), 1}));
@@ -1819,6 +1837,15 @@ void AppKit::install_tables(Address header_cell_class) {
         static_cast<void>(send_id(row_view ? row_view : self, "addSubview:", {made}));
         s.x[0] = made;
     }, "@@:qqB");
+    // Row subviews omit cells for hidden columns and nil delegate results.
+    // A subview's position in that array is not its table column index.
+    method(table_row_view, "viewAtColumn:", [this, table_of](CpuState& s, GuestMemory&) {
+        const auto info = find_extension<RowViewState>(s.x[0]);
+        if (!info || !info->table) { s.x[0] = 0; return; }
+        const auto state = table_of(info->table);
+        const auto cell = state->cell_views.find({info->row, static_cast<std::size_t>(s.x[2])});
+        s.x[0] = cell == state->cell_views.end() ? 0 : cell->second;
+    }, "@@:q");
     // The row (column) of a cell or row view, or of any view inside one.
     method(tv, "rowForView:", [this, table_of](CpuState& s, GuestMemory&) {
         const auto state = table_of(s.x[0]);
@@ -2698,8 +2725,6 @@ void install_container_additions(AppKit& kit) {
         s.x[0] = table ? table_of(table)->columns.size() : 0;
         static_cast<void>(k);
     }, "q@:");
-    // -viewAtColumn: (its cell views are its subviews, in column order) is
-    // windows/window_extras.cpp's.
     kit.method(rv, "drawBackgroundInRect:", [k, row_of](CpuState& s, GuestMemory&) {
         const auto color = row_of(s.x[0])->background_color;
         if (color) k->require_canvas("NSTableRowView drawing").fill_rect(rect_arg(s), k->color_value(color));

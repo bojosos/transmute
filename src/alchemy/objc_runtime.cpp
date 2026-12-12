@@ -224,11 +224,12 @@ struct ObjcRuntime::Impl {
         // A raw IMP write changes message dispatch without notifying optimized
         // runtime entry points. A normal method replacement clears this flag.
         bool root_default{};
+        bool dynamic{};
     };
     struct Class {
         Address address{}, meta{}, super{}, name_address{}, module{};
         std::string name;
-        std::uint32_t size{16};
+        std::uint32_t size{16}, instance_start{};
         bool metaclass{};
         bool shared_meta{};     // objc_duplicateClass shares the original's metaclass
         std::atomic<bool> registered{true};
@@ -245,6 +246,7 @@ struct ObjcRuntime::Impl {
         bool custom_dealloc_initiation{};    // Inherited at final release, including by existing subclasses.
         std::atomic<Address> flags_address{};
         std::map<Address, Method> methods;
+        bool has_dynamic_methods{};
         // A category can hide a method from dispatch while its Method remains
         // visible to reflection. Keep descriptors in order of replacement.
         std::vector<Address> shadowed_methods;
@@ -287,8 +289,9 @@ struct ObjcRuntime::Impl {
     };
     struct Image {
         std::vector<Address> classes;
-        // Guest pointer cells rewritten during preparation, with their original values.
-        std::vector<std::pair<Address, Address>> slots;
+        // Guest pointers and 32-bit ivar offsets rewritten during preparation.
+        struct Patch { Address slot, original; std::uint64_t width{8}; };
+        std::vector<Patch> slots;
         std::vector<Address> protocols, protocol_aliases;
         std::vector<std::pair<Address, Address>> adopted; // Category protocols: class, protocol.
         std::vector<std::pair<Address, Address>> attached_properties; // Category properties: class, property_t.
@@ -446,6 +449,12 @@ struct ObjcRuntime::Impl {
         if (found == classes.end()) throw std::runtime_error("unknown Objective-C class address");
         return found->second;
     }
+    // Swift can publish a previously absent name after the class itself.
+    // Diagnostics on otherwise lock-free paths need a synchronized copy.
+    std::string diagnostic_name(const Class& value) {
+        std::lock_guard lock(mutex);
+        return value.name;
+    }
     // The class record of a class or metaclass address, without the runtime lock.
     Class& class_record(Address address) const {
         auto* value = class_table.find(address);
@@ -560,7 +569,7 @@ struct ObjcRuntime::Impl {
         auto& memory = process.main_engine();
         const auto previous = memory.read64(slot);
         if (previous == value) return;
-        image.slots.emplace_back(slot, previous);
+        image.slots.push_back({slot, previous});
         memory.write64(slot, value);
     }
     // object_getClass. Lock-free for classes, protocols and Blocks; one object
@@ -595,7 +604,7 @@ struct ObjcRuntime::Impl {
             if (!view) {
                 std::ostringstream detail;
                 detail << "invalid or destroyed compatibility object 0x" << std::hex << object << " (isa 0x" << isa;
-                if (const auto* value = class_table.find(isa); value && !value->protocol_marker) detail << ", class " << value->name;
+                if (const auto* value = class_table.find(isa); value && !value->protocol_marker) detail << ", class " << diagnostic_name(*value);
                 else detail << ", not a registered class" << (last_registration_failure.empty() ? "" : ": " + last_registration_failure);
                 detail << ")";
                 throw std::runtime_error(detail.str());
@@ -622,10 +631,36 @@ struct ObjcRuntime::Impl {
             std::ostringstream detail;
             detail << "Objective-C object has invalid isa: 0x" << std::hex << object << " holds isa 0x" << actual << ", its record class 0x"
                    << view->class_address;
-            if (const auto* value = class_table.find(view->class_address); value && !value->protocol_marker) detail << " (" << value->name << ")";
+            if (const auto* value = class_table.find(view->class_address); value && !value->protocol_marker) detail << " (" << diagnostic_name(*value) << ")";
             throw std::runtime_error(detail.str());
         }
         return actual;
+    }
+    // class_addMethod publishes a writable, full-size Method in guest memory.
+    // An uncached lookup must see a changed selector word. Repair the index
+    // under the runtime lock without moving the descriptor or changing its IMP.
+    auto find_method(Class& owner, Address sel) {
+        auto& table = owner.methods;
+        auto found = table.find(sel);
+        if (!owner.has_dynamic_methods || (found != table.end() && !found->second.dynamic)) return found;
+        const auto& memory = static_cast<const transmute::GuestMemory&>(process.calling_engine());
+        if (found != table.end()) {
+            const auto current = memory.read64(found->second.descriptor);
+            if (current == sel) return found;
+            if (selector_addresses.contains(current) && !table.contains(current)) {
+                auto node = table.extract(found);
+                node.key() = node.mapped().selector = current;
+                table.insert(std::move(node));
+            } else return table.end();
+        }
+        if (!selector_addresses.contains(sel)) return table.end();
+        for (auto it = table.begin(); it != table.end(); ++it) {
+            if (!it->second.dynamic || memory.read64(it->second.descriptor) != sel) continue;
+            auto node = table.extract(it);
+            node.key() = node.mapped().selector = sel;
+            return table.insert(std::move(node)).position;
+        }
+        return table.end();
     }
     std::optional<Method> method(Address start, Address sel, bool own = false) {
         std::lock_guard lock(mutex);
@@ -633,7 +668,7 @@ struct ObjcRuntime::Impl {
         for (std::uint32_t depth = 0; start; ++depth) {
             if (depth > 4096) throw std::runtime_error("cyclic Objective-C inheritance");
             const auto value = cls(start);
-            if (const auto found = value->methods.find(sel); found != value->methods.end()) return found->second;
+            if (const auto found = find_method(*value, sel); found != value->methods.end()) return found->second;
             if (own) break;
             start = value->super;
         }
@@ -1391,7 +1426,7 @@ struct ObjcRuntime::Impl {
         if (tracked && !block && !object && !or_nil) {
             std::ostringstream error;
             error << "Cannot form weak reference to instance (0x" << std::hex << original << ") of class "
-                  << class_record(cls).name << ". It is possible that this object was over-released, or is in the process of deallocation.";
+                  << diagnostic_name(class_record(cls)) << ". It is possible that this object was over-released, or is in the process of deallocation.";
             fatal_error(error.str());
         }
         // A custom reference-counting class may track weak stores itself.
@@ -1462,6 +1497,10 @@ struct ObjcRuntime::Impl {
             const auto bytes = prefix + reason + "\n" + prefix + "HALTED\n";
             static_cast<void>(process.output(2, std::span(reinterpret_cast<const std::uint8_t*>(bytes.data()), bytes.size())));
         }
+        // A recoverable boundary such as dlopen can catch the exception
+        // below and report an ordinary load failure. A fatal ObjC error
+        // must still prevent the guest from resuming after that boundary.
+        request_engine_stop(process.calling_engine(), 1);
         throw std::runtime_error(reason);
     }
     // ObjectStore calls this at destruction, before reclaiming the object.
@@ -1578,6 +1617,32 @@ struct ObjcRuntime::Impl {
         // An initializer that did not call back still wrote its layout.
         if (value.swift_pending.load(std::memory_order_acquire)) publish_swift_layout(value.address);
     }
+    // Image metadata stays read-only. Track the effective layout separately
+    // so a later objc_readClassPair can reconcile a changed superclass again.
+    // Caller holds mutex and has already reconciled the superclass.
+    void reconcile_layout(Class& value, Image& image) {
+        if (!value.super || value.swift_pending) return;
+        const auto super_size = cls(value.super)->size;
+        if (value.instance_start >= super_size) return;
+        std::uint64_t alignment = 1;
+        for (const auto& ivar : value.ivars) alignment = std::max<std::uint64_t>(alignment, ivar.alignment);
+        const auto diff = (super_size - value.instance_start + alignment - 1) & ~(alignment - 1);
+        if (value.size + diff > (1U << 26))
+            throw std::runtime_error("Objective-C instance of " + value.name + " exceeds limit after ivar sliding");
+        auto& memory = process.main_engine();
+        for (auto& ivar : value.ivars) {
+            const auto offset = static_cast<std::uint32_t>(ivar.offset + diff);
+            if (ivar.offset_address) {
+                image.slots.push_back({ivar.offset_address, memory.read32(ivar.offset_address), 4});
+                memory.write32(ivar.offset_address, offset);
+            }
+            ivar.offset = offset;
+            if (const auto it = ivar_descriptors.find({value.address, ivar.name}); it != ivar_descriptors.end())
+                ivar_records.at(it->second).offset = offset;
+        }
+        value.size = static_cast<std::uint32_t>(value.size + diff);
+        value.instance_start = static_cast<std::uint32_t>(value.instance_start + diff);
+    }
     // Slides a class's ivars past a larger superclass, as objc4's reconcileInstanceVariables does when it
     // realizes a class. The Swift runtime lays out a class with an Objective-C superclass from the class's
     // static InstanceStart and leaves this slide to the runtime; its ivar entries point at the field offset
@@ -1594,7 +1659,8 @@ struct ObjcRuntime::Impl {
         }
         const auto start = memory.read32(ro + 4), size = memory.read32(ro + 8);
         if (start >= super_size) return;
-        std::vector<Address> offsets;
+        struct Field { Address cell; std::uint32_t width, offset; };
+        std::vector<Field> offsets;
         std::uint64_t alignment = 1;
         if (const auto ivars = memory.read64(ro + 48)) {
             const auto stride = memory.read32(ivars), count = memory.read32(ivars + 4);
@@ -1606,13 +1672,23 @@ struct ObjcRuntime::Impl {
                 const auto exponent = memory.read32(entry + 24);
                 if (exponent != UINT32_MAX && exponent > 20) throw std::runtime_error("Objective-C ivar has an invalid alignment");
                 alignment = std::max<std::uint64_t>(alignment, exponent == UINT32_MAX ? 8 : 1ULL << exponent);
-                offsets.push_back(offset);
+                offsets.push_back({offset, memory.read32(entry + 28), memory.read32(offset)});
             }
         }
         const auto diff = (super_size - start + alignment - 1) & ~(alignment - 1);
         if (size + diff > (1U << 26)) throw std::runtime_error("Objective-C instance exceeds limit after ivar sliding");
+        // A runtime-created class can have a relative class extent and
+        // already absolute field offsets. Only slide fields in the original
+        // extent, and reject offsets outside both layouts before writing.
+        for (auto& field : offsets) {
+            const auto end = static_cast<std::uint64_t>(field.offset) + field.width;
+            if (!field.width || (field.offset >= start && end <= size))
+                field.offset = static_cast<std::uint32_t>(field.offset + diff);
+            else if (field.offset < start + diff || end > size + diff)
+                throw std::runtime_error("Objective-C ivar outside class instance extent");
+        }
         const auto slid = writable_ro(address, ro);
-        for (const auto offset : offsets) memory.write32(offset, static_cast<std::uint32_t>(memory.read32(offset) + diff));
+        for (const auto& field : offsets) memory.write32(field.cell, field.offset);
         memory.write32(slid + 4, static_cast<std::uint32_t>(start + diff));
         memory.write32(slid + 8, static_cast<std::uint32_t>(size + diff));
     }
@@ -1649,12 +1725,52 @@ struct ObjcRuntime::Impl {
         value->swift_pending = false;
         flush_caches();
     }
+    // Keep the first class by name, even when both definitions are usable
+    // through their distinct addresses. During a load the new images may
+    // not yet be in the process's published image list.
+    void duplicate_class(const std::string& name, Address first, Address second,
+                         std::span<const ImageRuntimeInfo> loading = {}) {
+        const auto mode = host_environment("OBJC_DEBUG_DUPLICATE_CLASSES");
+        if (mode == "NO") return;
+        const auto loaded = process.images();
+        const auto owner = [&](Address address) -> std::string {
+            for (const auto& image : loading)
+                if (address >= image.begin && address < image.end && !image.name.empty()) return image.name;
+            for (const auto& image : loaded)
+                if (address >= image.begin && address < image.end && !image.name.empty()) return image.name;
+            return "<runtime>";
+        };
+        std::ostringstream message;
+        message << "Class " << name << " is implemented in both " << owner(first) << " (0x" << std::hex << first
+                << ") and " << owner(second) << " (0x" << second << "). This may cause spurious casting failures "
+                << "and mysterious crashes. One of the duplicates must be removed or renamed.";
+        if (mode == "FATAL") fatal_error(message.str());
+        diagnostic(message.str());
+    }
     // Registers a class pair built outside any image (objc_readClassPair, or
     // _objc_realizeClassFromSwift for a class no image lists).
-    Address register_runtime_pair(Address address) {
+    Address register_runtime_pair(Address address, bool explicit_read = false) {
         auto& memory = process.main_engine();
         bool known{};
-        { std::lock_guard lock(mutex); known = classes.contains(address); }
+        {
+            std::lock_guard lock(mutex);
+            known = classes.contains(address);
+            if (known && explicit_read && cls(address)->module && !cls(address)->swift) {
+                // Image ivar cells may have been slid at load time while
+                // class_ro_t still describes the original compiler layout.
+                const auto target = cls(address);
+                if (target->metaclass) return 0;
+                duplicate_class(target->name, address, address);
+                std::vector<std::shared_ptr<Class>> hierarchy;
+                for (auto current = target; current->module && !current->swift && current->super; current = cls(current->super)) {
+                    if (hierarchy.size() >= classes.size()) throw std::runtime_error("cyclic Objective-C inheritance");
+                    hierarchy.push_back(current);
+                }
+                for (auto it = hierarchy.rbegin(); it != hierarchy.rend(); ++it)
+                    reconcile_layout(**it, images.at((*it)->module));
+                return address;
+            }
+        }
         if (!known) slide_ivars(address);
         auto info = parse_objc_runtime_class(process, memory, address, false);
         auto meta_info = parse_objc_runtime_class(process, memory, info.metaclass, true);
@@ -1679,8 +1795,15 @@ struct ObjcRuntime::Impl {
             flush_caches();
             return address;
         }
-        if (names.contains(info.name) || info.name != meta_info.name) return 0;
+        if (info.name != meta_info.name) return 0;
         if (info.superclass && (!is_class(info.superclass) || cls(info.superclass)->metaclass)) return 0;
+        const auto duplicate = names.find(info.name);
+        const bool shared_meta = classes.contains(info.metaclass);
+        if (shared_meta && (duplicate == names.end() || cls(duplicate->second)->meta != info.metaclass)) return 0;
+        if (duplicate != names.end()) {
+            if (!explicit_read) return 0;
+            duplicate_class(info.name, duplicate->second, address);
+        }
         const auto make = [&](const ObjcClassInfo& source) {
             auto value = std::make_shared<Class>();
             value->address = source.address; value->meta = source.metaclass; value->super = source.superclass;
@@ -1697,8 +1820,12 @@ struct ObjcRuntime::Impl {
             }
             return value;
         };
-        auto value = make(info), meta = make(meta_info);
-        publish_class(value); publish_class(meta); names.emplace(value->name, value->address);
+        auto value = make(info);
+        value->shared_meta = shared_meta;
+        const auto meta = shared_meta ? nullptr : make(meta_info);
+        publish_class(value);
+        if (meta) publish_class(meta);
+        names.emplace(value->name, value->address);
         return address;
     }
     // Registers the class pair at `address` when it lies in a loaded image's
@@ -1718,6 +1845,48 @@ struct ObjcRuntime::Impl {
         } catch (const std::exception& error) { last_registration_failure += "[" + std::to_string(address) + "] " + error.what() + "; "; return false; }
     }
     static inline thread_local std::string last_registration_failure;
+    // A Swift class listed in an image can precede installation of the
+    // runtime's lazyClassNamer. Resolve only on demand, outside the lock,
+    // and publish a single name shared by the class and its metaclass.
+    Address class_name_address(Address address) {
+        std::shared_ptr<Class> target;
+        {
+            std::lock_guard lock(mutex);
+            target = cls(address);
+            if (target->name_address) return target->name_address;
+            if (target->metaclass) {
+                const auto owner = std::find_if(classes.begin(), classes.end(), [address](const auto& entry) {
+                    return !entry.second->metaclass && entry.second->meta == address;
+                });
+                if (owner == classes.end()) return 0;
+                target = owner->second;
+            }
+        }
+        const auto hook = lazy_namer_hook.load(std::memory_order_acquire);
+        if (!hook || !target->swift) return 0;
+        struct Naming { const Class* target; Naming* previous; };
+        static thread_local Naming* active{};
+        for (auto* at = active; at; at = at->previous) if (at->target == target.get()) return 0;
+        Naming current{target.get(), active};
+        struct Restore { Naming* previous; ~Restore() { active = previous; } } restore{active};
+        active = &current;
+        auto& engine = process.calling_engine();
+        const auto result = engine.invoke_callback(hook, target->address);
+        if (!result) return 0;
+        const auto name = text(engine, result);
+        if (name.empty()) return 0;
+        std::lock_guard lock(mutex);
+        const auto live = classes.find(target->address);
+        if (live == classes.end() || live->second != target) return 0;
+        if (!target->name_address) {
+            const auto meta = cls(target->meta);
+            const auto storage = string(name);
+            names.emplace(name, target->address);
+            target->name = meta->name = name;
+            target->name_address = meta->name_address = storage;
+        }
+        return target->name_address;
+    }
     // objc_getClass/objc_lookUpClass fallback through the Swift runtime's
     // getClass hook (mangled Swift class names). Runs without the runtime lock.
     Address class_from_hook(Address name, std::string_view spelling) {
@@ -1757,7 +1926,7 @@ struct ObjcRuntime::Impl {
             publish_swift_layout(address);
             s.x[0] = address;
         });
-        function("_objc_readClassPair", [this](auto& s, auto&) { s.x[0] = s.x[0] ? register_runtime_pair(s.x[0]) : 0; });
+        function("_objc_readClassPair", [this](auto& s, auto&) { s.x[0] = s.x[0] ? register_runtime_pair(s.x[0], true) : 0; });
         // Each hook chain ends in a hook that finds nothing (it answers NO or NULL), as Apple's runtime's does:
         // a newly installed hook receives it as the previous hook and may call it unconditionally (the Swift
         // runtime's getClass hook does, for names it can't resolve).
@@ -2424,8 +2593,8 @@ struct ObjcRuntime::Impl {
         });
         const auto nil_name = string("nil");
         function("_object_getClassName", [this, nil_name](auto& s, auto&) { const auto address = object_class(s.x[0]);
-            std::lock_guard lock(mutex); s.x[0] = address ? cls(address)->name_address : nil_name; });
-        function("_class_getName", [this, nil_name](auto& s, auto&) { std::lock_guard lock(mutex); s.x[0] = s.x[0] ? cls(s.x[0])->name_address : nil_name; });
+            s.x[0] = address ? class_name_address(address) : nil_name; });
+        function("_class_getName", [this, nil_name](auto& s, auto&) { s.x[0] = s.x[0] ? class_name_address(s.x[0]) : nil_name; });
         function("_class_getSuperclass", [this](auto& s, auto& m) {
             std::lock_guard lock(mutex);
             // Unregistered class metadata (Swift completing a class before
@@ -2519,12 +2688,13 @@ struct ObjcRuntime::Impl {
             const auto wanted = text(m, s.x[0]);
             Address module{};
             for (const auto& image : process.images()) if (image.name == wanted) { module = image.module_id; break; }
-            std::vector<Address> names;
+            std::vector<Address> owners, names;
             if (module) {
                 std::lock_guard lock(mutex);
                 if (const auto found = images.find(module); found != images.end())
-                    for (const auto address : found->second.classes) if (const auto value = cls(address); !value->metaclass && value->registered) names.push_back(value->name_address);
+                    for (const auto address : found->second.classes) if (const auto value = cls(address); !value->metaclass && value->registered) owners.push_back(address);
             }
+            for (const auto owner : owners) if (const auto name = class_name_address(owner)) names.push_back(name);
             s.x[0] = copy_words(names, s.x[1], m); });
         // void objc_addLoadImageFunc(void (*)(const struct mach_header*)): called now for every image already
         // initialized, then for each image initialized later, after its classes are set up and before
@@ -2833,7 +3003,9 @@ struct ObjcRuntime::Impl {
                 existing->second.root_default = false;
                 return std::exchange(existing->second.implementation, imp);
             }
-            const auto value = make_method(text(m, sel), imp, types ? text(m, types) : std::string());
+            auto value = make_method(text(m, sel), imp, types ? text(m, types) : std::string());
+            value.dynamic = true;
+            target.has_dynamic_methods = true;
             target.methods.emplace(sel, value);
             method_owners[value.descriptor] = target.address;
             return 0;
@@ -3211,7 +3383,7 @@ struct ObjcRuntime::Impl {
                 if (enforce) {
                     std::ostringstream error;
                     error << "objc_setAssociatedObject called on instance (0x" << std::hex << s.x[0] << ") of class "
-                          << class_record(actual).name << " which does not allow associated objects";
+                          << diagnostic_name(class_record(actual)) << " which does not allow associated objects";
                     fatal_error(error.str());
                 }
                 s.x[0] = 1;
@@ -3796,7 +3968,8 @@ void ObjcRuntime::prepare_images(std::span<const ImageRuntimeInfo> runtime_image
                     throw std::runtime_error("duplicate Objective-C class " + info.name);
                 auto value = std::make_shared<Impl::Class>();
                 value->address = info.address; value->meta = info.metaclass; value->super = info.superclass;
-                value->name = info.name; value->name_address = impl_->string(info.name); value->size = info.instance_size;
+                value->name = info.name; value->name_address = info.name.empty() ? 0 : impl_->string(info.name); value->size = info.instance_size;
+                value->instance_start = info.instance_start;
                 value->metaclass = info.is_metaclass; value->module = image.module_id; value->ivars = info.ivars;
                 value->properties = info.properties;
                 value->swift = info.swift; value->swift_initializer = info.swift_initializer;
@@ -3806,7 +3979,10 @@ void ObjcRuntime::prepare_images(std::span<const ImageRuntimeInfo> runtime_image
                 transaction.classes.push_back(value->address);
                 impl_->publish_class(value);
                 // Duplicate class names across images keep the first registered class in `names` (as objc4 does).
-                if (!value->metaclass) impl_->names.emplace(value->name, value->address);
+                if (!value->metaclass && !value->name.empty()) {
+                    const auto [it, inserted] = impl_->names.emplace(value->name, value->address);
+                    if (!inserted) impl_->duplicate_class(value->name, it->second, value->address, runtime_images);
+                }
                 for (const auto& method : info.methods) { auto entry = impl_->make_method(method.selector, method.implementation, method.types);
                     value->methods[entry.selector] = entry; impl_->method_owners[entry.descriptor] = value->address; }
             }
@@ -3815,37 +3991,20 @@ void ObjcRuntime::prepare_images(std::span<const ImageRuntimeInfo> runtime_image
         // (ivars hidden in the superclass's @implementation, or a provider
         // class larger than the SDK's) has its ivars slid past the
         // superclass, superclasses first, as objc4's reconcileInstanceVariables.
-        std::map<Address, std::pair<const ObjcClassInfo*, Impl::Image*>> fresh_classes;
+        std::map<Address, Impl::Image*> fresh_classes;
         for (const auto& image : decoded) {
             if (!fresh(image)) continue;
             for (const auto& info : image.classes)
-                if (!info.is_metaclass && !ignored(info.address)) fresh_classes.emplace(info.address, std::pair{&info, &impl_->images.at(image.module_id)});
+                if (!info.is_metaclass && !ignored(info.address)) fresh_classes.emplace(info.address, &impl_->images.at(image.module_id));
         }
-        std::map<Address, std::uint32_t> instance_start;
+        std::set<Address> reconciled;
         std::function<void(Address)> reconcile = [&](Address address) {
             const auto found = fresh_classes.find(address);
-            if (found == fresh_classes.end() || instance_start.contains(address)) return;
-            const auto& [info, transaction] = found->second;
-            instance_start[address] = info->instance_start;
+            if (found == fresh_classes.end() || !reconciled.insert(address).second) return;
             const auto value = impl_->cls(address);
             if (!value->super || value->swift_pending) return;
             reconcile(value->super);
-            const auto super_size = impl_->cls(value->super)->size;
-            if (info->instance_start >= super_size || value->size < info->instance_start) return;
-            std::uint64_t alignment = 1;
-            for (const auto& ivar : value->ivars) alignment = std::max<std::uint64_t>(alignment, ivar.alignment ? ivar.alignment : 1);
-            const auto diff = (super_size - info->instance_start + alignment - 1) & ~(alignment - 1);
-            if (value->size + diff > (1U << 26)) throw std::runtime_error("Objective-C instance of " + value->name + " exceeds limit after ivar sliding");
-            auto& memory = impl_->process.main_engine();
-            for (auto& ivar : value->ivars) {
-                ivar.offset = static_cast<std::uint32_t>(ivar.offset + diff);
-                if (ivar.offset_address) {
-                    const auto cell = memory.read64(ivar.offset_address);
-                    impl_->patch(*transaction, ivar.offset_address, (cell & ~0xffffffffULL) | ivar.offset);
-                }
-            }
-            value->size = static_cast<std::uint32_t>(value->size + diff);
-            instance_start[address] = static_cast<std::uint32_t>(info->instance_start + diff);
+            impl_->reconcile_layout(*value, *found->second);
         };
         for (const auto& [address, entry] : fresh_classes) reconcile(address);
         for (const auto& image : decoded) {
@@ -3867,7 +4026,7 @@ void ObjcRuntime::prepare_images(std::span<const ImageRuntimeInfo> runtime_image
                                 (value->super ? impl_->cls(value->super)->name : value->name) + "'s metaclass)" : " (isa is not the root metaclass)"));
                     std::set<Address> seen; auto parent = value->address;
                     while (parent) { if (!seen.insert(parent).second) throw std::runtime_error("cyclic Objective-C superclass metadata"); parent = impl_->cls(parent)->super; }
-                    const auto start = instance_start.contains(info.address) ? instance_start.at(info.address) : info.instance_start;
+                    const auto start = value->instance_start;
                     // A root without an explicit isa and any ivar-free
                     // descendants may all have zero declared storage. Real
                     // allocations still reserve at least one word for the isa.
@@ -3881,7 +4040,7 @@ void ObjcRuntime::prepare_images(std::span<const ImageRuntimeInfo> runtime_image
                 }
             }
             for (const auto& reference : image.selectors) {
-                transaction.slots.emplace_back(reference.slot, impl_->process.main_engine().read64(reference.slot));
+                transaction.slots.push_back({reference.slot, impl_->process.main_engine().read64(reference.slot)});
                 impl_->process.main_engine().write64(reference.slot, impl_->selector(reference.name));
             }
             // Protocol objects get the Protocol class as isa; every reference names the canonical object.
@@ -3988,20 +4147,21 @@ void ObjcRuntime::rollback_images(std::span<const Address> ids) {
             impl_->protocols.erase(address);
         }
         for (auto slot_it = image.slots.rbegin(); slot_it != image.slots.rend(); ++slot_it) {
-            const auto [slot, value] = *slot_it;
+            const auto [slot, value, width] = *slot_it;
             auto& memory = impl_->process.main_engine();
             std::vector<transmute::GuestMemory::RegionInfo> changed;
             try {
                 auto cursor = slot;
-                while (cursor - slot < 8) {
+                while (cursor - slot < width) {
                     const auto region = memory.query_region(cursor);
                     if (!region || cursor < region->base || cursor - region->base >= region->size)
-                        throw std::runtime_error("Objective-C rollback selector memory is unavailable");
+                        throw std::runtime_error("Objective-C rollback metadata memory is unavailable");
                     if (!region->writable) { changed.push_back(*region); memory.set_memory_access(region->base, true, true, region->executable); }
-                    const auto count = std::min<std::uint64_t>(8 - (cursor - slot), region->size - (cursor - region->base));
+                    const auto count = std::min<std::uint64_t>(width - (cursor - slot), region->size - (cursor - region->base));
                     cursor += count;
                 }
-                memory.write64(slot, value);
+                if (width == 4) memory.write32(slot, static_cast<std::uint32_t>(value));
+                else memory.write64(slot, value);
             } catch (...) { if (!failure) failure = std::current_exception(); }
             for (const auto& region : changed) {
                 try { memory.set_memory_access(region.base, region.readable, region.writable, region.executable); }

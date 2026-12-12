@@ -83,7 +83,7 @@ public:
                 pointers(section, [&](auto address) {
                     if (!classes.insert(address).second) malformed("duplicate class-list entry");
                     auto ordinary = klass(address, false);
-                    auto meta = klass(ordinary.metaclass, true);
+                    auto meta = klass(ordinary.metaclass, true, ordinary.swift && ordinary.name.empty());
                     if (ordinary.name != meta.name) malformed("class and metaclass names differ");
                     result.classes.push_back(std::move(ordinary));
                     result.classes.push_back(std::move(meta));
@@ -132,7 +132,7 @@ public:
         for (const auto address : result.nonlazy_classes) {
             if (!classes.contains(address)) {
                 auto ordinary = klass(address, false);
-                auto meta = klass(ordinary.metaclass, true);
+                auto meta = klass(ordinary.metaclass, true, ordinary.swift && ordinary.name.empty());
                 if (ordinary.name != meta.name) malformed("class and metaclass names differ");
                 classes.insert(address);
                 result.classes.push_back(std::move(ordinary));
@@ -341,7 +341,7 @@ private:
         if (result.size >= 96) result.class_properties = properties(memory_.read64(add(address, 88)));
         return result;
     }
-    ObjcClassInfo klass(std::uint64_t address, bool meta) const {
+    ObjcClassInfo klass(std::uint64_t address, bool meta, bool lazy_meta = false) const {
         if (address % 8) malformed("unaligned class pointer");
         range(address, 40);
         const auto data = memory_.read64(add(address, 32));
@@ -378,10 +378,11 @@ private:
         result.instance_size = memory_.read32(add(ro, 8));
         if (result.instance_start > result.instance_size || result.instance_size > maximum_instance)
             malformed("invalid class instance extent");
-        // Swift generic and prespecialized classes have no static name; the
-        // Swift runtime's lazy class namer supplies it (runtime decoding only).
-        // (Their metaclasses carry no Swift data bits.)
-        if (const auto name = memory_.read64(add(ro, 24)); name || !runtime_) result.name = string(name);
+        // Swift's lazy class namer also handles pairs emitted in class lists.
+        // The metaclass has no Swift data bits, so permit its missing name
+        // only alongside an unnamed Swift class. Reject unnamed ObjC images.
+        if (const auto name = memory_.read64(add(ro, 24)); name || (!runtime_ && !swift && !lazy_meta))
+            result.name = string(name);
         result.methods = methods(memory_.read64(add(ro, 32)));
         result.protocols = protocol_list(memory_.read64(add(ro, 40)));
         result.properties = properties(memory_.read64(add(ro, 64)));

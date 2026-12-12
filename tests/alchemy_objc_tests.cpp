@@ -322,6 +322,17 @@ void test_dynamic_registration() {
         forwarded = std::string_view(error.what()).find("_objc_msgForward) of answer") != std::string_view::npos;
     }
     require(forwarded, "_objc_msgForward did not stop with the selector");
+    // A caller can edit the selector word of a dynamically added Method.
+    // Lookups after a cache miss must agree with reflection and swizzling.
+    const auto original = f.runtime.selector("dynamicOriginal"), renamed = f.runtime.selector("dynamicRenamed");
+    require(f.call("_class_addMethod", {cls, original, first, encoding}), "add method before selector edit");
+    const auto descriptor = f.call("_class_getInstanceMethod", {cls, original});
+    f.engine.write64(descriptor, renamed);
+    require(f.call("_class_getInstanceMethod", {cls, renamed}) == descriptor &&
+            !f.call("_class_getInstanceMethod", {cls, original}) &&
+            f.call("_objc_msgSend", {object, renamed}) == 27, "dispatch ignored the guest method selector");
+    require(f.call("_method_setImplementation", {descriptor, second}) == first &&
+            f.call("_objc_msgSend", {object, renamed}) == 42, "swizzling after selector edit");
     f.call("_objc_release", {object});
     // Weak references: loads retain, deallocation clears every referrer.
     const auto weak = f.process.allocate_guest(16), target = f.call("_class_createInstance", {cls, 0});
@@ -503,7 +514,8 @@ void test_ivar_sliding() {
         f.engine.write_bytes(at, {reinterpret_cast<const std::uint8_t*>(value.data()), value.size() + 1});
     };
     bytes(data + 1024, "SlideChild"); bytes(data + 1056, "value"); bytes(data + 1072, "q");
-    const Address cls = data + 64, meta = data + 128, ro = data + 256, meta_ro = data + 384, ivars = data + 512, offset = data + 600;
+    // The final uint32_t in the mapping has no readable or writable upper word.
+    const Address cls = data + 64, meta = data + 128, ro = data + 256, meta_ro = data + 384, ivars = data + 512, offset = data + 4092;
     f.engine.write64(data, cls);                                                   // __objc_classlist
     f.engine.write64(cls, meta); f.engine.write64(cls + 8, base); f.engine.write64(cls + 32, ro);
     f.engine.write64(meta, root_meta); f.engine.write64(meta + 8, base_meta); f.engine.write64(meta + 32, meta_ro);
@@ -520,8 +532,59 @@ void test_ivar_sliding() {
     require(f.call("_class_getInstanceSize", {cls}) == 72, "slid instance size mismatch");
     const auto ivar = f.call("_class_getInstanceVariable", {cls, f.string("value")});
     require(ivar && f.call("_ivar_getOffset", {ivar}) == 64, "ivar_getOffset after sliding");
+    const auto larger = f.runtime.register_native_class("SlideLarger", root, 96);
+    require(f.call("_class_setSuperclass", {cls, larger}) == base, "class_setSuperclass lost previous superclass");
+    for (unsigned attempt = 0; attempt < 2; ++attempt) {
+        require(f.call("_objc_readClassPair", {cls, 0}) == cls, "class pair reread failed");
+        require(f.engine.read32(offset) == 96 && f.call("_ivar_getOffset", {ivar}) == 96 &&
+                f.call("_class_getInstanceSize", {cls}) == 104, "class pair reread did not reconcile an existing Ivar exactly once");
+    }
     const std::array<Address, 1> ids{41}; f.runtime.rollback_images(ids);
     require(f.engine.read32(offset) == 8, "rollback did not restore the ivar offset");
+    // Runtime-supplied class metadata can describe the size contributed
+    // by the subclass while storing its final, absolute ivar offset.
+    f.engine.write64(cls + 8, base); f.engine.write64(meta + 8, base_meta);
+    f.engine.write32(ro + 4, 0); f.engine.write32(ro + 8, 8);
+    f.engine.write32(offset, 64);
+    require(f.call("_objc_readClassPair", {cls, 0}) == cls && f.engine.read32(offset) == 64 &&
+            f.call("_class_getInstanceSize", {cls}) == 72, "absolute runtime ivar offset slid twice");
+    const auto duplicate = data + 768;
+    f.engine.copy_bytes(duplicate, cls, 40);
+    require(f.call("_objc_readClassPair", {duplicate, 0}) == duplicate && f.runtime.find_class("SlideChild") == cls &&
+            f.call("_object_getClass", {duplicate}) == meta && f.call("_class_getSuperclass", {duplicate}) == base,
+            "duplicate class pair replaced its original class or metaclass");
+}
+void test_lazy_class_name() {
+    Fixture f; constexpr Address data = 0x340000000ULL;
+    f.engine.map_memory(data, 4096);
+    const auto root = f.runtime.find_class("NSObject"), root_meta = f.engine.read64(root);
+    const Address cls = data + 64, meta = data + 128, ro = data + 256, meta_ro = data + 384;
+    f.engine.write64(data, cls);
+    f.engine.write64(cls, meta); f.engine.write64(cls + 8, root); f.engine.write64(cls + 32, ro);
+    f.engine.write64(meta, root_meta); f.engine.write64(meta + 8, root_meta); f.engine.write64(meta + 32, meta_ro);
+    f.engine.write32(ro + 4, 8); f.engine.write32(ro + 8, 8);
+    f.engine.write32(meta_ro, 1); f.engine.write32(meta_ro + 4, 40); f.engine.write32(meta_ro + 8, 40);
+    alchemy::ImageRuntimeInfo image; image.module_id = 67; image.begin = data; image.end = data + 4096;
+    image.sections = {{"__DATA", "__objc_classlist", data, 8, 0}};
+    bool rejected{};
+    try { f.runtime.prepare_images(std::span(&image, 1)); }
+    catch (const std::runtime_error&) { rejected = true; }
+    require(rejected, "unnamed non-Swift class accepted");
+    f.engine.write64(cls + 32, ro | 2);
+    f.runtime.prepare_images(std::span(&image, 1));
+    require(!f.runtime.find_class("") && !f.call("_class_getName", {cls}), "unnamed Swift class published early");
+    const auto name = f.string("LazyNamed");
+    unsigned calls{};
+    const auto hook = f.engine.register_guest_call([&](auto& s, auto&) {
+        require(s.x[0] == cls && !f.call("_class_getName", {cls}), "lazy class name lookup recursed or used metaclass");
+        ++calls; s.x[0] = name;
+    });
+    f.call("_objc_setHook_lazyClassNamer", {hook, 0});
+    const auto resolved = f.call("_class_getName", {meta});
+    require(resolved && f.call("_class_getName", {cls}) == resolved && f.call("_object_getClassName", {cls}) == resolved &&
+            calls == 1 && f.runtime.find_class("LazyNamed") == cls, "lazy class name not cached across class and metaclass");
+    const std::array<Address, 1> ids{67}; f.runtime.rollback_images(ids);
+    require(!f.runtime.find_class("LazyNamed"), "unloading image leaked a lazy class name");
 }
 // Diagnostics: ALCHEMY_PROBE_MISSING=zero's message probe and the class dump.
 void test_probe_messages() {
@@ -682,7 +745,7 @@ void test_objc4_conformance_fixes() {
 }
 }
 int main() {
-    try { test_dispatch(false); test_dispatch(true); test_native_registration(); test_tagged_pointers(); test_exchange_cache(); test_ownership_and_pools(); test_concurrent_initialization(); test_dynamic_registration(); test_protected_transaction_rollback(); test_protocols(); test_ivar_sliding(); test_probe_messages(); test_objc4_conformance_fixes(); }
+    try { test_dispatch(false); test_dispatch(true); test_native_registration(); test_tagged_pointers(); test_exchange_cache(); test_ownership_and_pools(); test_concurrent_initialization(); test_dynamic_registration(); test_protected_transaction_rollback(); test_protocols(); test_ivar_sliding(); test_lazy_class_name(); test_probe_messages(); test_objc4_conformance_fixes(); }
     catch (const std::exception& error) { std::cerr << error.what() << '\n'; return 1; }
     std::cout << "Alchemy Objective-C tests passed\n";
 }

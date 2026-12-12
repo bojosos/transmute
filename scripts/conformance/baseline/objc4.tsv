@@ -71,9 +71,9 @@ objc4/debugScanWeakTables	XFAIL	fw-system	fails on real macOS too (CRASH); under
 objc4/definitions	PASS	fw-system	
 objc4/designatedinit	PASS	fw-system	
 objc4/duplicateClass	FAIL	fw-system	BAD: failed assertion 'object_getClass(clone) == object_getClass(cls)' at duplicateClass.m:67
-objc4/duplicatedClasses	FAIL	fw-system	alchemy: duplicate Objective-C class WKWebView
-objc4/duplicatedClasses2	FAIL	fw-system	BAD: couldn't open dylib
-objc4/duplicatedClasses3	FAIL	fw-system	alchemy: duplicate Objective-C class DuplicatedClass
+objc4/duplicatedClasses	PASS	fw-system
+objc4/duplicatedClasses2	PASS	fw-system
+objc4/duplicatedClasses3	PASS	fw-system
 objc4/enumClasses	XFAIL	fw-system	fails on real macOS too (FAIL); under Alchemy: BAD: failed assertion 'hasClaws != 3' (0x00000000 != 0x00000003) at enumClasses.m:250
 objc4/enumDynamicClasses	SKIP	fw-system	Swift test
 objc4/exc	FAIL	fw-system	alchemy: Mach-O: unresolved strong import __objc_flush_caches from library ordinal -2
@@ -110,7 +110,7 @@ objc4/isaValidation	BUILD	fw-system	ld64.lld: error: library not found for -lc++
 objc4/ismeta	PASS	fw-system	
 objc4/ivar	FAIL	fw-system	alchemy: Objective-C requires a nonnull string during synthetic guest call 0x7100000059c0 [guest pc 0x7100000059c0, thread 1]
 objc4/ivarSlide	PASS	fw-system	
-objc4/lazyClassName	FAIL	fw-system	alchemy: Objective-C metadata: null metadata pointer
+objc4/lazyClassName	PASS	fw-system
 objc4/lazyClassNameRace	SKIP	fw-system	Swift test
 objc4/libraryPath	PASS	fw-system	
 objc4/literals	BUILD	fw-system	C:\dev\conformance\out\objc4\test\literals.m:4:9: fatal error: 'Foundation/Foundation.h' file not found
@@ -147,8 +147,8 @@ objc4/protocol_copyMethodList	PASS	fw-system
 objc4/protocol_copyPropertyList	PASS	fw-system	
 objc4/ptrauth	SKIP	fw-system	TEST_CONFIG ARCH=arm64e
 objc4/rawisa	FAIL	fw-system	OK: rawisa.m
-objc4/readClassPair	FAIL	fw-system	alchemy: Objective-C metadata: ivar outside class instance extent during synthetic guest call 0x710000006960 [guest pc 0x710000006960, thread 1]
-objc4/readClassPairIvarFixup	FAIL	fw-system	BAD: failed assertion 'ivar_getOffset(ivars1[0]) != 5 * sizeof(id)' (0x0000000000000008 != 0x0000000000000028) at readClassPairIvarFixup.m:54
+objc4/readClassPair	PASS	fw-system
+objc4/readClassPairIvarFixup	PASS	fw-system
 objc4/realizedClassGenerationCount	FAIL	fw-system	alchemy: Mach-O: unresolved strong import _objc_debug_realized_class_generation_count from library ordinal -2
 objc4/release-race	FAIL	fw-system	timed out
 objc4/release-workaround	SKIP	fw-system	TEST_CONFIG ARCH=x86_64

@@ -1,4 +1,5 @@
 #include "alchemy/darwin/kit/fwgaps/fwgaps.hpp"
+#include "alchemy/darwin/foundation/serialization_stream.hpp"
 
 #include <mutex>
 #include <string>
@@ -76,31 +77,14 @@ public:
             return objc.send(receiver, selector, registers).x0;
         };
         // +writePropertyList:toStream:format:options:error: -> the bytes written (0 on error).
-        method(plist, "writePropertyList:toStream:format:options:error:", [this, send, autorelease_error](CpuState& s, GuestMemory& m) {
-            if (s.x[6]) m.write64(s.x[6], 0);
-            const auto data = call(core_foundation, "_CFPropertyListCreateData", {0, s.x[2], s.x[4], s.x[5], s.x[6]});
-            autorelease_error(m, s.x[6]);
-            if (!data) { s.x[0] = 0; return; }
-            const auto written = static_cast<std::int64_t>(send(s.x[3], "write:maxLength:",
-                {call(core_foundation, "_CFDataGetBytePtr", {data}), call(core_foundation, "_CFDataGetLength", {data})}));
-            release(data);
-            s.x[0] = written < 0 ? 0 : static_cast<Address>(written);
+        method(plist, "writePropertyList:toStream:format:options:error:", [this, send](CpuState& s, GuestMemory& m) {
+            const auto data = send(s.x[0], "dataWithPropertyList:format:options:error:", {s.x[2], s.x[4], s.x[5], s.x[6]});
+            s.x[0] = SerializationStream{process, objc, cf, m, s.x[3], s.x[6]}.write_data(data);
         }, true, "q@:@@QQ^@");
         // +propertyListWithStream:options:format:error: reads the open stream to its end.
-        method(plist, "propertyListWithStream:options:format:error:", [this, send, autorelease_error](CpuState& s, GuestMemory& m) {
-            const auto data = call(core_foundation, "_CFDataCreateMutable", {0, 0});
-            const auto buffer = malloc(65536);
-            for (;;) {
-                const auto count = static_cast<std::int64_t>(send(s.x[2], "read:maxLength:", {buffer, 65536}));
-                if (count <= 0) break;
-                static_cast<void>(call(core_foundation, "_CFDataAppendBytes", {data, buffer, static_cast<Address>(count)}));
-            }
-            free(buffer);
-            if (s.x[5]) m.write64(s.x[5], 0);
-            const auto result = call(core_foundation, "_CFPropertyListCreateWithData", {0, data, s.x[3], s.x[4], s.x[5]});
-            release(data);
-            autorelease_error(m, s.x[5]);
-            s.x[0] = bridge->autorelease(result);
+        method(plist, "propertyListWithStream:options:format:error:", [this, send](CpuState& s, GuestMemory& m) {
+            const auto data = SerializationStream{process, objc, cf, m, s.x[2], s.x[5]}.read_data();
+            s.x[0] = data ? send(s.x[0], "propertyListWithData:options:format:error:", {data, s.x[3], s.x[4], s.x[5]}) : 0;
         }, true, "@@:@Q^Q^@");
         // The older forms report a failure as a string (the error's description).
         const auto description_of = [this, send](GuestMemory& m, Address error_slot, Address out) {

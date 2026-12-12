@@ -604,10 +604,13 @@ enum { NSJSONReadingMutableContainers = 1, NSJSONReadingMutableLeaves = 2,
 typedef NSUInteger NSJSONWritingOptions;
 enum { NSJSONWritingPrettyPrinted = 1, NSJSONWritingSortedKeys = 2,
        NSJSONWritingFragmentsAllowed = 4, NSJSONWritingWithoutEscapingSlashes = 8 };
+@class NSInputStream, NSOutputStream;
 @interface NSJSONSerialization : NSObject
 + (BOOL)isValidJSONObject:(id)object;
 + (NSData *)dataWithJSONObject:(id)object options:(NSJSONWritingOptions)options error:(NSError **)error;
 + (id)JSONObjectWithData:(NSData *)data options:(NSJSONReadingOptions)options error:(NSError **)error;
++ (id)JSONObjectWithStream:(NSInputStream *)stream options:(NSJSONReadingOptions)options error:(NSError **)error;
++ (NSInteger)writeJSONObject:(id)object toStream:(NSOutputStream *)stream options:(NSJSONWritingOptions)options error:(NSError **)error;
 @end
 
 typedef NSString *NSURLResourceKey;

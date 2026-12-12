@@ -44,7 +44,8 @@ The builder stages project headers and derives text-based link stubs from
 the engine's registered providers. It checks each public header on its own
 and imports all Clang modules together in Objective-C and Objective-C++.
 The [module guest](../tests/sdk/modules.m) imports Cocoa, ObjectiveC, Dispatch,
-Mach, Accelerate, CoreMedia and CoreVideo and calls each module. Clang
+Mach, Accelerate, CoreMedia, CoreVideo, CoreServices, CommonCrypto and
+Security and calls each module. Clang
 autolinking supplies the framework names for this test.
 
 The [sample](../tests/fixtures/macos/sdk_customer.m) and the [guest tests](../tests/sdk)
@@ -61,8 +62,12 @@ The guest checks exercise these parts of the SDK.
   conversions, files, documents, XML and binary property lists, locks and
   operation dependencies. Calendar checks cover leap days, strict and lenient
   parsing, and seasonal offsets in Europe/Sofia.
+- Foundation JSON and property list streams, including short transfers and
+  I/O errors. The caller opens the streams. Serialization buffers a full
+  document in memory.
 - AppKit collection views, outline views, split views, grids, stacks, bitmap
-  storage and drawing, plus WebKit, MetalFX and Core ML/Vision.
+  storage and drawing, plus WebKit, MetalFX and Core ML/Vision. Table view
+  checks include fractional row bounds, selection and hidden columns.
 - Darwin child processes, pipes, memory mapping, character widths and BSD
   byte escaping. The Mach guest uses local ports and memory in its own task.
 - Darwin directory iteration, wide stream encoding, caller-supplied pthread
@@ -74,6 +79,13 @@ The guest checks exercise these parts of the SDK.
 - Accelerate matrix, vector and complex arithmetic and radix-2 FFTs.
 - Core Graphics and ImageIO bitmap and PNG callbacks, CoreMedia time
   rounding and sample buffers, CoreVideo pixel buffers and offline audio.
+- [CommonCrypto](../tests/sdk/common_crypto.c) digest contexts, HMAC, random
+  bytes, AES, PBKDF2 and block-sized IV reads at a page boundary. Contexts
+  have Darwin sizes and alignments. Treat the stored state as opaque.
+  Cipher availability depends on the host crypto backend.
+- [Security](../tests/sdk/security.c) random bytes, certificate parsing
+  errors, policy creation and property round-trips. The SDK exposes a
+  subset of Security.framework. This check does not evaluate trust chains.
 
 Use `--check-only` in place of `--out` for a disposable build. On Windows,
 CTest registers this as `alchemy_sdk_staged` when Python 3, Clang, Mach-O
