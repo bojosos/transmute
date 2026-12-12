@@ -545,6 +545,32 @@ FX_TEST(table_dispatch_label_tables) {
     }
 }
 
+FX_TEST(table_dispatch_label_table_adjacent_code_pointers) {
+    auto& r = runner();
+    auto s = make_label_switch(4521, r.program_base(), false, 8, 48);
+    const auto end = s.words.size();
+    const auto far_pc = r.program_base() + 4 * (end + 512);
+    s.words[s.table + 2 * s.entries] = static_cast<std::uint32_t>(far_pc);
+    s.words[s.table + 2 * s.entries + 1] = static_cast<std::uint32_t>(far_pc >> 32);
+    s.words.push_back(a64::b(513));
+    s.words.resize(end + 512, 0);
+    s.words.push_back(a64::movw(true, 2, 0, 123, 7));
+    FX_REQUIRE(r.run(s.words, r.context(4531), "adjacent function pointer after label table"));
+    if (cases_in_region()) {
+        const BufferCode code(r.code_base(), r.program_base() + (s.words.size() + 1) * 4);
+        core::Plan plan;
+        core::build_plan(r.program_base(), code, {}, {}, plan);
+        FX_REQUIRE(!plan.tables.empty());
+        const auto& t = plan.tables.front();
+        FX_CHECK_EQ(t.count, s.entries);
+        for (unsigned k = 0; k < t.count; ++k) FX_CHECK(plan.table_targets[t.first + k] >= 0);
+    }
+    // The distant code pointer could be a valid case. The loaded target
+    // must still win when it falls outside the dense dispatch table.
+    s.words[s.br - 2] = a64::movw(true, 2, 0, s.entries, 14);   // replace ADD x14, x14, #0
+    FX_CHECK(r.run(s.words, r.context(4532), "distant computed goto target"));
+}
+
 // A label table changed after translation (entries rotated, one pointing into
 // the middle of a case) still sends the BR where the guest's load points.
 FX_TEST(table_dispatch_label_table_changed) {

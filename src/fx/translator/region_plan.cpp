@@ -250,6 +250,7 @@ constexpr unsigned kTableFarScan = 256;    // further back for a table address s
 constexpr unsigned kMaxTableEntries = 1024;
 // by_target tables: the dense host table covers the case pcs' span (4 bytes per guest instruction).
 constexpr std::uint64_t kMaxTargetSpan = 4u * 4096u;
+constexpr std::uint64_t kInlineCaseSpan = 1024;
 
 struct TableMatch {
     std::uint8_t index_reg;
@@ -1352,8 +1353,20 @@ void build_plan(std::uint64_t guest_pc, const CodeSource& code, const TranslateO
                     const unsigned limit = m.count ? m.count : kMaxTableEntries;
                     unsigned k = 0;
                     std::uint32_t tbl_word = 0;
-                    for (std::uint64_t t = 0; k < limit; ++k)
+                    // A byte index can bound a tiny computed-goto table at
+                    // 256. Adjacent arrays of function pointers also look
+                    // like labels. Keep a compact cluster around the BR if
+                    // the next pointer is separated by a large gap. Target
+                    // dispatch still checks the loaded PC and falls back
+                    // to the normal lookup for any omitted case.
+                    std::uint64_t lo = pc, hi = pc;
+                    for (std::uint64_t t = 0; k < limit; ++k) {
                         if (!table_target(code, m, k, t) || (t & 3) != 0 || !code.read(t, tbl_word)) break;
+                        if (k >= 2 && hi - lo <= kInlineCaseSpan &&
+                            ((t > hi && t - hi > kInlineCaseSpan) || (t < lo && lo - t > kInlineCaseSpan))) break;
+                        lo = std::min(lo, t);
+                        hi = std::max(hi, t);
+                    }
                     m.count = k >= 2 ? k : 0;
                     if (trace_tables && m.count == 0)
                         std::fprintf(stderr, "table: br %llx: label table without code entries\n", static_cast<unsigned long long>(pc));
@@ -1427,7 +1440,7 @@ void build_plan(std::uint64_t guest_pc, const CodeSource& code, const TranslateO
                     // loop register-pin weights.
                     const bool deep_switch = pc > guest_pc && (pc - guest_pc) > 256;
                     if (plan.insts.size() >= 64 || deep_switch || max_case_gap > 256 ||
-                        (lo_case <= hi_case && hi_case - lo_case > 1024))
+                        (lo_case <= hi_case && hi_case - lo_case > kInlineCaseSpan))
                         break;
                     insn_limit = std::max<std::size_t>(insn_limit, std::min(kTableRegionMax, kTableRegionScale * max_insts));
                     // Pushed in reverse: the depth-first walk then lays out low cases first.
