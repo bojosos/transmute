@@ -25,6 +25,8 @@ function Get-FxLatestVersionDir([string]$Parent, [string]$Probe) {
 function Get-FxToolchain {
     param([string]$Arm64CrtDir)
 
+    # Respect the developer shell's MSVC headers and libraries, even when a
+    # newer VS installation is also present. LLVM may be installed separately.
     $vsRoot = $null
     $vswhere = Join-Path ${env:ProgramFiles(x86)} "Microsoft Visual Studio\Installer\vswhere.exe"
     if (Test-Path -LiteralPath $vswhere) {
@@ -33,9 +35,16 @@ function Get-FxToolchain {
         if (-not $vsRoot) { $vsRoot = & $vswhere -latest -products * -property installationPath 2>$null | Select-Object -First 1 }
     }
     if (-not $vsRoot) { $vsRoot = "C:\Program Files\Microsoft Visual Studio\2022\Professional" }
-    $llvm = Join-Path $vsRoot "VC\Tools\Llvm\bin"
+    $llvm = $env:TRANSMUTE_LLVM_BIN
+    if (!$llvm) {
+        $llvm = Join-Path $vsRoot "VC\Tools\Llvm\bin"
+        if (!(Test-Path -LiteralPath (Join-Path $llvm "clang-cl.exe"))) {
+            $llvm = Join-Path $vsRoot "VC\Tools\Llvm\x64\bin"
+        }
+    }
     if (-not (Test-Path -LiteralPath (Join-Path $llvm "clang-cl.exe"))) { throw "clang-cl not found under $llvm" }
 
+    if ($env:VSINSTALLDIR) { $vsRoot = $env:VSINSTALLDIR }
     $msvc = Get-FxLatestVersionDir (Join-Path $vsRoot "VC\Tools\MSVC") "lib\x64\msvcrt.lib"
     if (-not $msvc) { throw "MSVC x64 libraries not found under $vsRoot" }
 

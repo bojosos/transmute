@@ -4,6 +4,7 @@ Usage: python tools/fx_profile_hostmix.py profile.txt [number_of_regions]
 Percentages describe RIP sample locations, not removable execution time.
 """
 import collections
+import os
 import pathlib
 import re
 import subprocess
@@ -12,7 +13,8 @@ import tempfile
 
 profile = pathlib.Path(sys.argv[1])
 limit = int(sys.argv[2]) if len(sys.argv) > 2 else 24
-llvm = pathlib.Path(r"C:\Program Files\Microsoft Visual Studio\2022\Professional\VC\Tools\Llvm\bin")
+llvm = pathlib.Path(os.environ.get("TRANSMUTE_LLVM_BIN") or
+                    r"C:\Program Files\Microsoft Visual Studio\2022\Professional\VC\Tools\Llvm\bin")
 regions = []
 for line in pathlib.Path(str(profile) + ".regions.txt").read_text().splitlines():
     m = re.match(r"region (\d+) (\S+).* size (\d+) samples (\d+)", line)

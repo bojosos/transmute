@@ -21,6 +21,12 @@ Everything is in `scripts/perf/`:
 
 ### Running it
 
+For a standalone Windows LLVM installation, set `$env:TRANSMUTE_LLVM_BIN` to
+the directory containing `clang.exe`, `clang-cl.exe`, `ld64.lld.exe`, `lld-link.exe` and `llvm-objdump.exe`.
+The fixture builders, Windows corpus, pattern benchmarks and host profile
+tools use this override. Add the directory to PATH before configuring CMake.
+Run the Windows builds from the developer shell for the intended MSVC version.
+
 ```powershell
 . scripts/dev/build_env.ps1
 scripts/perf/build_fixtures.ps1                       # once: <checkout>\build-perf-fixtures

@@ -4,7 +4,7 @@ Host disassembly of a dumped hot region with per-instruction sample counts,
 with the guest address of each fault site."""
 import os, re, subprocess, sys, tempfile, bisect
 
-LLVM = r"C:\Program Files\Microsoft Visual Studio\2022\Professional\VC\Tools\Llvm\bin"
+LLVM = os.environ.get("TRANSMUTE_LLVM_BIN") or r"C:\Program Files\Microsoft Visual Studio\2022\Professional\VC\Tools\Llvm\bin"
 
 prof, want = sys.argv[1], int(sys.argv[2])
 regions = {}

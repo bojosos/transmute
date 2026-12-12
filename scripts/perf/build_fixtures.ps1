@@ -12,8 +12,11 @@ $repo = (Resolve-Path (Join-Path $here '..\..')).Path
 if (-not $Out) { $Out = Join-Path $repo 'build-perf-fixtures' }
 New-Item -ItemType Directory -Force $Out | Out-Null
 
-$vs = & "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe" -latest -property installationPath
-$llvm = Join-Path $vs 'VC\Tools\Llvm\x64\bin'
+$llvm = $env:TRANSMUTE_LLVM_BIN
+if (!$llvm) {
+    $vs = & "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe" -latest -property installationPath
+    $llvm = Join-Path $vs 'VC\Tools\Llvm\x64\bin'
+}
 $clang = Join-Path $llvm 'clang.exe'
 $lld = Join-Path $llvm 'ld64.lld.exe'
 foreach ($t in $clang, $lld) { if (-not (Test-Path $t)) { throw "missing $t" } }
