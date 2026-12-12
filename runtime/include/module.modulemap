@@ -1,0 +1,165 @@
+// Alchemy installs its public headers under usr/include and the framework
+// stubs under System/Library/Frameworks. Keep imports and autolinking together.
+module ObjectiveC [system] {
+  header "objc/objc.h"
+  header "objc/NSObject.h"
+  header "objc/message.h"
+  header "objc/runtime.h"
+  link "objc"
+  export *
+}
+module Dispatch [system] {
+  header "dispatch/dispatch.h"
+  link "System"
+  export *
+}
+module CoreFoundation [system] {
+  header "CoreFoundation/CoreFoundation.h"
+  header "CoreFoundation/CFBundle.h"
+  header "CoreFoundation/CFDate.h"
+  header "CoreFoundation/CFError.h"
+  header "CoreFoundation/CFPreferences.h"
+  header "CoreFoundation/CFPropertyList.h"
+  header "CoreFoundation/CFSet.h"
+  link framework "CoreFoundation"
+  export *
+}
+module CoreGraphics [system] {
+  header "CoreGraphics/CoreGraphics.h"
+  link framework "CoreGraphics"
+  export *
+}
+module Foundation [system] {
+  header "Foundation/Foundation.h"
+  header "Foundation/NSFileHandle.h"
+  header "Foundation/NSGeometry.h"
+  header "Foundation/NSObject.h"
+  header "Foundation/NSObjCRuntime.h"
+  header "Foundation/NSPropertyList.h"
+  header "Foundation/NSRange.h"
+  link framework "Foundation"
+  export *
+}
+module AppKit [system] {
+  header "AppKit/AppKit.h"
+  header "AppKit/NSControl.h"
+  header "AppKit/NSDocument.h"
+  header "AppKit/NSDocumentController.h"
+  header "AppKit/NSLayoutConstraint.h"
+  link framework "AppKit"
+  export *
+}
+module Cocoa [system] {
+  header "Cocoa/Cocoa.h"
+  link framework "Cocoa"
+  export *
+}
+module ApplicationServices [system] {
+  header "ApplicationServices/ApplicationServices.h"
+  link framework "ApplicationServices"
+  export *
+}
+module CoreServices [system] {
+  header "CoreServices/CoreServices.h"
+  link framework "CoreServices"
+  export *
+}
+module Carbon [system] {
+  header "Carbon/Carbon.h"
+  link framework "Carbon"
+  export *
+}
+module CoreText [system] {
+  header "CoreText/CoreText.h"
+  link framework "CoreText"
+  export *
+}
+module ImageIO [system] {
+  header "ImageIO/ImageIO.h"
+  link framework "ImageIO"
+  export *
+}
+module SystemConfiguration [system] {
+  header "SystemConfiguration/SystemConfiguration.h"
+  header "SystemConfiguration/SCDynamicStoreCopySpecific.h"
+  header "SystemConfiguration/SCNetworkReachability.h"
+  link framework "SystemConfiguration"
+  export *
+}
+module UniformTypeIdentifiers [system] {
+  header "UniformTypeIdentifiers/UniformTypeIdentifiers.h"
+  link framework "UniformTypeIdentifiers"
+  export *
+}
+module QuartzCore [system] {
+  header "QuartzCore/QuartzCore.h"
+  link framework "QuartzCore"
+  export *
+}
+module Metal [system] {
+  requires objc
+  header "Metal/Metal.h"
+  link framework "Metal"
+  export *
+}
+module MetalKit [system] {
+  requires objc
+  header "MetalKit/MetalKit.h"
+  link framework "MetalKit"
+  export *
+}
+module MetalFX [system] {
+  requires objc
+  header "MetalFX/MetalFX.h"
+  link framework "MetalFX"
+  export *
+}
+module WebKit [system] {
+  requires objc
+  header "WebKit/WebKit.h"
+  link framework "WebKit"
+  export *
+}
+module CoreML [system] {
+  requires objc
+  header "CoreML/CoreML.h"
+  link framework "CoreML"
+  export *
+}
+module Vision [system] {
+  requires objc
+  header "Vision/Vision.h"
+  link framework "Vision"
+  export *
+}
+module CoreAudioTypes [system] {
+  header "CoreAudioTypes/CoreAudioTypes.h"
+  header "CoreAudioTypes/CoreAudioBaseTypes.h"
+  export *
+}
+module CoreAudio [system] {
+  header "CoreAudio/CoreAudio.h"
+  header "CoreAudio/CoreAudioTypes.h"
+  header "CoreAudio/AudioHardware.h"
+  header "CoreAudio/HostTime.h"
+  link framework "CoreAudio"
+  export *
+}
+module AudioToolbox [system] {
+  header "AudioToolbox/AudioToolbox.h"
+  header "AudioToolbox/AudioConverter.h"
+  header "AudioToolbox/AudioFile.h"
+  header "AudioToolbox/ExtendedAudioFile.h"
+  header "AudioToolbox/AudioFormat.h"
+  header "AudioToolbox/AudioComponent.h"
+  header "AudioToolbox/AUComponent.h"
+  header "AudioToolbox/AudioOutputUnit.h"
+  header "AudioToolbox/AudioUnitProperties.h"
+  link framework "AudioToolbox"
+  export *
+}
+module AudioUnit [system] {
+  header "AudioUnit/AudioUnit.h"
+  link framework "AudioUnit"
+  export *
+}

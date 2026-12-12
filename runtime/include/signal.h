@@ -7,6 +7,9 @@ extern "C" {
 #endif
 typedef unsigned int sigset_t;
 typedef void (*sig_t)(int);
+#define SIG_DFL ((sig_t)0)
+#define SIG_IGN ((sig_t)1)
+#define SIG_ERR ((sig_t)-1)
 typedef int sig_atomic_t;
 union sigval { int sival_int; void *sival_ptr; };
 typedef struct __siginfo {
@@ -50,6 +53,8 @@ struct sigaction {
 #define SIGINFO 29
 #define SIGUSR1 30
 #define SIGUSR2 31
+#define CLD_EXITED 1
+#define CLD_KILLED 2
 #define SA_ONSTACK 0x0001
 #define SA_RESTART 0x0002
 #define SA_RESETHAND 0x0004
@@ -63,6 +68,7 @@ struct sigaction {
 sig_t signal(int, sig_t);
 int raise(int);
 int kill(pid_t, int);
+int killpg(pid_t, int);
 int sigaction(int, const struct sigaction *, struct sigaction *);
 int sigemptyset(sigset_t *);
 int sigfillset(sigset_t *);
@@ -71,6 +77,7 @@ int sigdelset(sigset_t *, int);
 int sigismember(const sigset_t *, int);
 int sigprocmask(int, const sigset_t *, sigset_t *);
 int pthread_sigmask(int, const sigset_t *, sigset_t *);
+struct _opaque_pthread_t;
 int pthread_kill(struct _opaque_pthread_t *, int);
 #ifdef __cplusplus
 }

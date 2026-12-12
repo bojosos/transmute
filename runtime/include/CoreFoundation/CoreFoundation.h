@@ -12,6 +12,11 @@ typedef unsigned long CFOptionFlags;
 typedef unsigned int CFStringEncoding;
 typedef unsigned short UniChar;
 typedef const void *CFTypeRef;
+typedef CFTypeRef CFPropertyListRef;
+typedef struct __CFError *CFErrorRef;
+typedef const struct __CFNull *CFNullRef;
+extern const CFNullRef kCFNull;
+CFTypeID CFNullGetTypeID(void);
 typedef const void *CFAllocatorRef;
 typedef const struct __CFString *CFStringRef;
 typedef struct __CFString *CFMutableStringRef;
@@ -140,4 +145,10 @@ Boolean CFURLHasDirectoryPath(CFURLRef); CFURLRef CFURLCopyAbsoluteURL(CFURLRef)
 #ifdef __cplusplus
 }
 #endif
+#include "CFDate.h"
+#include "CFError.h"
+#include "CFPropertyList.h"
+#include "CFPreferences.h"
+#include "CFSet.h"
+#include "CFBundle.h"
 #endif

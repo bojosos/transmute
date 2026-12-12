@@ -1,5 +1,8 @@
 /* No window or run loop. Exercise mixed object, scalar, selector and geometry calls. */
-#import <Cocoa/Cocoa.h>
+#import <AppKit/NSButton.h>
+#import <AppKit/NSTableColumn.h>
+#import <AppKit/NSTableView.h>
+#import <AppKit/NSTextField.h>
 #include <stdio.h>
 
 @interface Inspector : NSObject <NSTableViewDataSource> {

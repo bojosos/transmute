@@ -1,0 +1,5 @@
+#include "AudioConverter.h"
+#include "ExtendedAudioFile.h"
+#include "AudioFormat.h"
+#include "AudioUnitProperties.h"
+#include "AudioOutputUnit.h"

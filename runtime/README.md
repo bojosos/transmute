@@ -40,16 +40,37 @@ tree, point the SDK builder at a new directory. For example, on Windows use
 python -I scripts/build_alchemy_sdk.py --build build-fx --out artifacts/AlchemySDK-arm64
 ```
 
-The builder stages the project headers and derives text-based link stubs
-from the engine's registered providers. It checks every public header on
-its own, compiles the [sample](../tests/fixtures/macos/sdk_customer.m) as
-Objective-C and syntax-checks it as Objective-C++, links with Mach-O LLD,
-then executes the result at two load addresses. It also links and runs the
-four guest SDK tests below and additional WebKit, MetalFX and Core ML/Vision
-guests against the generated framework and library stubs, without dynamic
-symbol lookup. It publishes the directory
-and its SHA-256 manifest only after these checks pass. Use `--engine` and
-`--fixture` for nonstandard build layouts.
+The builder stages project headers and derives text-based link stubs from
+the engine's registered providers. It checks each public header on its own
+and imports all Clang modules together in Objective-C and Objective-C++.
+The [module guest](../tests/sdk/modules.m) uses `@import Cocoa;` with
+Clang autolinking. The linker receives no explicit frameworks for this test.
+
+The [sample](../tests/fixtures/macos/sdk_customer.m) and the [guest tests](../tests/sdk)
+link with Mach-O LLD against the staged stubs and run at two load addresses.
+They cover file and document handling, XML and binary property lists, child
+processes and pipes, memory mapping, offline audio conversion, controls,
+graphics, WebKit, MetalFX and Core ML/Vision. The builder publishes the
+directory and its SHA-256 manifest only after these checks pass. Use
+`--engine` and `--fixture` for nonstandard build layouts.
+
+Use `--check-only` in place of `--out` for a disposable build. On Windows,
+CTest registers this as `alchemy_sdk_staged` when Python 3, Clang, Mach-O
+LLD, the engine and the personality fixtures are configured.
+
+For an optional upstream source check, supply local Blender and llvm-project
+source trees. This example was tested with Blender `62c1db4208e8` and LLVM
+`llvmorg-19.1.5`.
+
+```powershell
+python -I scripts/build_alchemy_sdk.py --build build-fx --check-only --blender-source artifacts/blender-source --llvm-source artifacts/alchemy-llvm-source
+```
+
+The [driver](../tests/sdk/blender_paths.mm) links the original
+`GHOST_SystemPathsCocoa.mm` with link-time optimization and calls its user,
+system, downloads and application bundle path queries. The test leaves the
+host's recent files alone. It exercises one Blender component. The staged
+SDK contains no Blender or LLVM sources.
 
 Use the resulting directory as Clang's `-isysroot` and LLD's `-syslibroot`
 for `arm64-apple-macos11`. Each generated stub records symbols available

@@ -608,5 +608,6 @@ enum { NSAlertFirstButtonReturn = 1000, NSAlertSecondButtonReturn = 1001, NSAler
 
 #include "NSLayoutConstraint.h"
 #include "NSControl.h"
+#include "NSDocumentController.h"
 #endif /* __OBJC__ */
 #endif

@@ -8,6 +8,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import re
 import shutil
 import subprocess
 import sys
@@ -55,7 +56,7 @@ def assemble(sdk, temp, engine, fixture, env):
     (sdk / "manifest.json").write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
 
 
-def verify(sdk, temp, engine, compiler, linker, env):
+def verify(sdk, temp, engine, compiler, linker, env, blender_source, llvm_source):
     # Only use the staged headers, compiler builtins and generated interfaces.
     # Test the normal -isysroot / -framework search paths, including a space.
     obj = temp / "customer.o"
@@ -69,13 +70,27 @@ def verify(sdk, temp, engine, compiler, linker, env):
         subprocess.run([*flags, "-x", "objective-c", "-fsyntax-only", "-"], input=source, text=True,
                        check=True, env=env)
     print(f"Checked {len(headers)} standalone headers.")
+    modules = re.findall(r"^module (\w+) ", (include / "module.modulemap").read_text(encoding="utf-8"), re.M)
+    imports = "".join(f"@import {name};\n" for name in modules)
+    module_flags = ["-fmodules", f"-fmodules-cache-path={temp / 'module-cache'}", "-fblocks", "-fobjc-arc"]
+    for language in ("objective-c", "objective-c++"):
+        subprocess.run([*flags, *module_flags, "-x", language, "-fsyntax-only", "-"], input=imports,
+                       text=True, check=True, env=env)
+    print(f"Imported {len(modules)} modules in Objective-C and Objective-C++.")
     sample = ROOT / "tests/fixtures/macos/sdk_customer.m"
     subprocess.run([*flags, "-x", "objective-c++", "-fsyntax-only", sample], check=True, env=env)
     tests = ROOT / "tests/sdk"
     cocoa = ["AppKit", "Foundation"]
     cases = [
         (sample, [], cocoa, "Alchemy SDK passed"),
+        (tests / "modules.m", [*module_flags, "-fno-objc-exceptions"], [], "SDK modules passed"),
+        (tests / "posix.c", ["-std=c11"], [], "SDK POSIX passed"),
+        (tests / "plist.c", ["-std=c11"], ["CoreFoundation"], "SDK property lists passed"),
+        (tests / "audio.c", ["-std=c11"], ["AudioToolbox", "AudioUnit", "CoreAudio"], "SDK audio passed"),
         (tests / "foundation.m", ["-fno-blocks"], ["Foundation"], "SDK foundation passed"),
+        (tests / "foundation_io.m", ["-fblocks"], ["Foundation"], "SDK Foundation I/O passed"),
+        (tests / "documents.mm", ["-std=c++17", "-fblocks", "-fobjc-arc", "-fno-objc-exceptions"],
+         cocoa, "SDK documents passed"),
         (tests / "controls.m", ["-fblocks"], cocoa, "SDK controls passed"),
         (tests / "graphics.c", ["-std=c11"], ["CoreGraphics", "CoreFoundation", "CoreServices", "ImageIO"],
          "SDK graphics passed"),
@@ -87,36 +102,66 @@ def verify(sdk, temp, engine, compiler, linker, env):
         (tests / "vision.m", ["-fblocks"], ["CoreML", "Vision", "CoreGraphics", "Foundation", "CoreFoundation"],
          "SDK Vision passed"),
     ]
-    for source, options, frameworks, marker in cases:
-        subprocess.run([*flags, "-O1", "-fno-exceptions", *options, "-c", source, "-o", obj],
-                       check=True, env=env)
-        libraries = [arg for framework in frameworks for arg in ("-framework", framework)]
+
+    def link_and_run(name, objects, libraries, marker):
         subprocess.run([linker, "-arch", "arm64", "-platform_version", "macos", "11.0", "11.0",
-                        "-syslibroot", sdk, "-e", "_main", "-fixup_chains", obj, *libraries,
-                        "-lobjc", "-lSystem", "-o", app], check=True, env=env)
+                        "-syslibroot", sdk, "-e", "_main", "-fixup_chains", *objects, *libraries,
+                        "-lSystem", "-o", app], check=True, env=env)
         for args in ([], ["--load-base", "0x120000000"]):
             run = subprocess.run([engine, *args, app], env=env, text=True, stdout=subprocess.PIPE,
                                  timeout=60, check=True)
             if run.stdout != marker + "\n":
-                raise RuntimeError(f"{source.name}: unexpected SDK probe output {run.stdout!r}")
-        print(f"Linked and ran {source.name} at both load addresses.")
+                raise RuntimeError(f"{name}: unexpected SDK probe output {run.stdout!r}")
+        print(f"Linked and ran {name} at both load addresses.")
+
+    for source, options, frameworks, marker in cases:
+        subprocess.run([*flags, "-O1", "-fno-exceptions", *options, "-c", source, "-o", obj],
+                       check=True, env=env)
+        libraries = [arg for framework in frameworks for arg in ("-framework", framework)]
+        # modules.m relies on Clang's autolink entries for libobjc and all frameworks.
+        if source.suffix in (".m", ".mm") and "-fmodules" not in options:
+            libraries.append("-lobjc")
+        link_and_run(source.name, [obj], libraries, marker)
+
+    if blender_source:
+        # Build the upstream file as its own translation unit. LTO drops unused
+        # Blender allocator hooks because the driver uses a stack object.
+        ghost = blender_source / "intern/ghost"
+        paths = ghost / "intern/GHOST_SystemPathsCocoa.mm"
+        options = ["-std=c++20", "-fblocks", "-O2", "-flto", "-DNDEBUG", "-fno-exceptions",
+                   "-fno-rtti", "-fno-objc-exceptions", "-nostdinc++", "-Wno-deprecated-declarations",
+                   "-isystem", llvm_source / "libcxx/include", "-isystem", llvm_source / "libcxxabi/include",
+                   "-I", ghost, "-I", ghost / "intern", "-I", blender_source / "intern/guardedalloc",
+                   "-I", blender_source / "source/blender/blenlib"]
+        objects = []
+        for source in (paths, tests / "blender_paths.mm"):
+            objects.append(temp / (source.stem + ".o"))
+            subprocess.run([*flags, *options, "-c", source, "-o", objects[-1]], check=True, env=env)
+        link_and_run(paths.name, objects, ["-dead_strip", "-framework", "AppKit", "-framework", "Foundation",
+                                         "-lobjc"], "SDK Blender paths passed")
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--build", required=True, type=Path, help="configured CMake tree with alchemy-fx")
-    parser.add_argument("--out", required=True, type=Path, help="new SDK directory")
+    destination = parser.add_mutually_exclusive_group(required=True)
+    destination.add_argument("--out", type=Path, help="new SDK directory")
+    destination.add_argument("--check-only", action="store_true", help="discard the staged SDK after testing")
     parser.add_argument("--engine", type=Path, help="override path to alchemy-fx")
     parser.add_argument("--fixture", type=Path, help="Mach-O to inspect, defaults to macos/cf_bridge")
+    parser.add_argument("--blender-source", type=Path, help="also compile and run Blender's Cocoa path queries")
+    parser.add_argument("--llvm-source", type=Path, help="llvm-project source with libc++ headers for Blender")
     args = parser.parse_args()
+    if bool(args.blender_source) != bool(args.llvm_source):
+        parser.error("--blender-source and --llvm-source must be supplied together")
     engine = args.engine or args.build / ("Release/alchemy-fx.exe" if os.name == "nt" else "alchemy-fx")
     fixture = args.fixture or args.build / "macos/cf_bridge"
     for path in (engine, fixture):
         if not path.is_file():
             parser.error(f"missing {path}, build the engine and fixtures or pass --engine and --fixture")
-    if args.out.name.endswith(".sdk") and not args.out.name.startswith("MacOSX"):
+    if args.out and args.out.name.endswith(".sdk") and not args.out.name.startswith("MacOSX"):
         parser.error("Clang infers a platform from *.sdk. Use a directory such as AlchemySDK instead")
-    if args.out.exists():
+    if args.out and args.out.exists():
         parser.error(f"destination already exists: {args.out}")
     env = dict(os.environ, ALCHEMY_GUI_CLOAK="1", ALCHEMY_GUI_NO_ACTIVATE="1",
                ALCHEMY_GUI_NO_CRASH_DIALOG="1", ALCHEMY_NETWORK="loopback")
@@ -124,15 +169,17 @@ def main():
                 "OBJCPLUS_INCLUDE_PATH", "ALCHEMY_PROBE_MISSING",
                 "ALCHEMY_REGISTRATION_AUDIT"):
         env.pop(var, None)
-    args.out.parent.mkdir(parents=True, exist_ok=True)
-    with tempfile.TemporaryDirectory(prefix="SDK staging ", dir=args.out.parent.resolve()) as directory:
+    parent = args.build if args.check_only else args.out.parent
+    parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(prefix="SDK staging ", dir=parent.resolve()) as directory:
         temp = Path(directory)
-        sdk = temp / args.out.name
+        sdk = temp / ("AlchemySDK" if args.check_only else args.out.name)
         assemble(sdk, temp, engine.resolve(), fixture.resolve(), env)
         verify(sdk, temp, engine.resolve(), build_tool(args.build, "ALCHEMY_CLANG", "clang"),
-               build_tool(args.build, "ALCHEMY_LD64_LLD", "ld64.lld"), env)
-        sdk.rename(args.out)
-    print(f"Verified {args.out} at both load addresses.")
+               build_tool(args.build, "ALCHEMY_LD64_LLD", "ld64.lld"), env, args.blender_source, args.llvm_source)
+        if args.out:
+            sdk.rename(args.out)
+    print(f"Verified {args.out or 'the staged SDK'} at both load addresses.")
 
 
 if __name__ == "__main__":

@@ -228,6 +228,18 @@ private:
         }
         return af::decode(format, spans, frames);
     }
+    // Check every destination before consuming input or modifying any plane.
+    // A streaming fill may return fewer frames. Direct conversion needs all of them.
+    static std::int32_t output_room(GuestMemory& m, const af::Pcm& format, std::uint64_t list, std::size_t& frames) {
+        const auto buffers = format.non_interleaved ? format.channels : 1U;
+        if (m.read32(list) < buffers) return error::param;
+        for (std::uint32_t b = 0; b < buffers; ++b) {
+            const auto entry = list + 8 + 16ULL * b;
+            if (frames && !m.read64(entry + 8)) return error::invalid_output_size;
+            frames = std::min<std::size_t>(frames, m.read32(entry + 4) / format.frame_bytes());
+        }
+        return 0;
+    }
     // Encodes interleaved output-channel samples into the buffers of `list`; returns the frames written.
     std::size_t encode_list(GuestMemory& m, const af::Pcm& format, std::uint64_t list, const std::vector<double>& samples, std::size_t frames) {
         const auto wanted = format.non_interleaved ? format.channels : 1U;
@@ -422,12 +434,8 @@ std::int32_t Converters::fill(Converter& c, std::uint64_t handle, std::uint64_t 
     auto& m = support_.process.calling_engine();
     const auto wanted = static_cast<std::size_t>(m.read32(io_packets));
     if (!wanted) return 0;
-    // The output buffers' room limits the frames too.
-    const auto buffers = c.out.non_interleaved ? c.out.channels : 1U;
-    if (m.read32(list) < buffers) return error::param;
     auto room = wanted;
-    for (std::uint32_t b = 0; b < buffers; ++b)
-        room = std::min<std::size_t>(room, m.read32(list + 8 + 16ULL * b + 4) / c.out.frame_bytes());
+    if (const auto result = output_room(m, c.out, list, room)) return result;
     if (!room) return error::invalid_output_size;
     if (const auto result = ensure_decoder(c)) return result;
     std::vector<double> samples;
@@ -895,6 +903,9 @@ void Converters::install() {
         // Packets need AudioConverterFillComplexBuffer, as rate changes do.
         if (c->codec || c->encoder || c->aac || c->in.rate != c->out.rate) return status(s, error::invalid_input_size);
         const auto frames = static_cast<std::uint32_t>(s.x[1]);
+        std::size_t room = frames;
+        if (const auto result = output_room(m, c->out, s.x[3], room)) return status(s, result);
+        if (room != frames) return status(s, error::invalid_output_size);
         std::int32_t result = 0;
         const auto samples = self->decode_list(m, c->in, s.x[2], frames, result);
         if (result) return status(s, result);
@@ -914,7 +925,7 @@ void Converters::install() {
         const auto in_bytes = static_cast<std::uint32_t>(s.x[1]);
         if (in_bytes % c->in.frame_bytes()) return status(s, error::invalid_input_size);
         const auto frames = in_bytes / c->in.frame_bytes();
-        if (m.read32(s.x[3]) < frames * c->out.frame_bytes()) return status(s, error::invalid_output_size);
+        if (frames > m.read32(s.x[3]) / c->out.frame_bytes()) return status(s, error::invalid_output_size);
         std::vector<std::uint8_t> in(in_bytes);
         if (in_bytes) m.read_bytes(s.x[2], in);
         const auto samples = af::decode(c->in, {std::span<const std::uint8_t>(in)}, frames);

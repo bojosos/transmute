@@ -106,7 +106,7 @@ struct Files {
         }
         auto& cf = support.cf;
         std::vector<std::pair<Address, Address>> entries{
-            {key("NSFileType"), key(type)},
+            {key("NSFileType"), cf.string(type)},
             {key("NSFileSize"), cf.integer(st.size)},
             {key("NSFileModificationDate"), cf.date(st.modified)},
             {key("NSFileCreationDate"), cf.date(st.born)},

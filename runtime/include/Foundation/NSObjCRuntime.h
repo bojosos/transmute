@@ -17,6 +17,16 @@ typedef struct _NSOperatingSystemVersion {
 #define NSUIntegerMax (2UL * NSIntegerMax + 1UL)
 #define NSNotFound NSIntegerMax
 
+/* Preserve the argument types and evaluate expressions with side effects once. */
+#ifndef MIN
+#define MIN(a, b) __extension__ ({ __typeof__(a) __ns_min_x = (a); __typeof__(b) __ns_min_y = (b); \
+    __ns_min_x < __ns_min_y ? __ns_min_x : __ns_min_y; })
+#endif
+#ifndef MAX
+#define MAX(a, b) __extension__ ({ __typeof__(a) __ns_max_x = (a); __typeof__(b) __ns_max_y = (b); \
+    __ns_max_x > __ns_max_y ? __ns_max_x : __ns_max_y; })
+#endif
+
 #ifdef __cplusplus
 #define FOUNDATION_EXPORT extern "C"
 #define NS_OPTIONS(type, name) type name; enum : type

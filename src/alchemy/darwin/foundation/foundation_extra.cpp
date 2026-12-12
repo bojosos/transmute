@@ -1227,6 +1227,14 @@ struct Extra {
         method(u, "relativeString", [this](auto& state, auto&) { state.x[0] = cf.invoke("CFURLGetString", std::array<Address, 1>{state.x[0]}); });
         method(u, "scheme", [this](auto& state, auto&) { state.x[0] = auto_string("file"); });
         method(u, "isFileURL", [](auto& state, auto&) { state.x[0] = 1; }, false, "B@:");
+        method(u, "isEqual:", [this](auto& state, auto&) {
+            const auto other = state.x[2];
+            state.x[0] = state.x[0] == other ||
+                (kind(other) == ObjectKind::url && cf.invoke("CFEqual", std::array<Address, 2>{state.x[0], other}));
+        }, false, "B@:@");
+        method(u, "hash", [this](auto& state, auto&) {
+            state.x[0] = cf.invoke("CFHash", std::array<Address, 1>{state.x[0]});
+        }, false, "Q@:");
         method(u, "hasDirectoryPath", [this](auto& state, auto&) { state.x[0] = cf.url_is_directory(state.x[0]); }, false, "B@:");
         method(u, "fileSystemRepresentation", [this](auto& state, auto&) {
             const auto path = make_string(cf.url_path(state.x[0]));

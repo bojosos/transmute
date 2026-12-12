@@ -254,26 +254,31 @@ void install_cf_preferences(Provider& p, ObjcRuntime& objc, CoreFoundation& cf) 
     };
 
     // ---- property list data ----
+    // The CF caller owns the error. NSPropertyListSerialization autoreleases it
+    // when forwarding these calls on behalf of an Objective-C client.
+    const auto plist_failure = [&process](CpuState& s, GuestMemory& m, std::uint64_t code) {
+        const auto out = s.x[4];
+        s.x[0] = 0;
+        if (!out) return;
+        const auto create = process.resolve(core_foundation_library, "_CFErrorCreate");
+        const auto domain = process.resolve(core_foundation_library, "_kCFErrorDomainCocoa");
+        if (create && domain) {
+            const auto error = process.calling_engine().invoke_callback(create->address,
+                std::array<std::uint64_t, 4>{0, m.read64(domain->address), code, 0});
+            m.write64(out, error);
+        }
+    };
     // CFDataRef CFPropertyListCreateData(alloc, CFPropertyListRef, CFPropertyListFormat, options, CFErrorRef*)
     // XML and binary; the OpenStep format cannot be written (as on macOS).
-    function("_CFPropertyListCreateData", [&process, &cf, data_object](CpuState& s, GuestMemory& m) {
+    function("_CFPropertyListCreateData", [&process, &cf, data_object, plist_failure](CpuState& s, GuestMemory& m) {
         if (s.x[4]) m.write64(s.x[4], 0);
         if (!cf_allocators::accepted(process.objects(), s.x[0])) throw std::runtime_error("Alchemy CoreFoundation: allocators other than the default and CFAllocatorCreate's are unsupported");
-        if (!s.x[1] || (s.x[2] != plist_xml_format && s.x[2] != plist_binary_format)) { s.x[0] = 0; return; }
+        if (!s.x[1] || (s.x[2] != plist_xml_format && s.x[2] != plist_binary_format)) return plist_failure(s, m, 3851);
         // A value holding something that is not a property-list object answers NULL with an error
         // (NSCocoaErrorDomain 3851, as -[NSDictionary writeToURL:error:] reports), not a stop.
         Plist value;
         try { value = plist_from_guest(process, cf, s.x[1]); }
-        catch (const std::runtime_error&) {
-            s.x[0] = 0;
-            if (s.x[4]) {
-                const auto create = process.resolve(core_foundation_library, "_CFErrorCreate");
-                const auto domain = cf.string("NSCocoaErrorDomain");
-                if (create) m.write64(s.x[4], process.calling_engine().invoke_callback(create->address, std::array<std::uint64_t, 4>{0, domain, 3851, 0}));
-                process.objects().release(domain);
-            }
-            return;
-        }
+        catch (const std::runtime_error&) { return plist_failure(s, m, 3851); }
         if (s.x[2] == plist_xml_format) {
             const auto text = plist_to_xml(value);
             s.x[0] = data_object(std::span(reinterpret_cast<const std::uint8_t*>(text.data()), text.size()));
@@ -285,12 +290,12 @@ void install_cf_preferences(Provider& p, ObjcRuntime& objc, CoreFoundation& cf) 
         s.x[0] = data_object(std::span(reinterpret_cast<const std::uint8_t*>(text.data()), text.size()));
     });
     // CFPropertyListRef CFPropertyListCreateWithData(alloc, CFDataRef, options, CFPropertyListFormat*, CFErrorRef*)
-    function("_CFPropertyListCreateWithData", [&process, &cf, data_bytes](CpuState& s, GuestMemory& m) {
+    function("_CFPropertyListCreateWithData", [&process, &cf, data_bytes, plist_failure](CpuState& s, GuestMemory& m) {
         if (s.x[4]) m.write64(s.x[4], 0);
-        if (!s.x[1]) { s.x[0] = 0; return; }
+        if (!s.x[1]) return plist_failure(s, m, 3840);
         std::uint64_t format{};
         const auto parsed = plist_parse(data_bytes(s.x[1]), &format);
-        if (!parsed) { s.x[0] = 0; return; }
+        if (!parsed) return plist_failure(s, m, 3840);
         if (s.x[3]) m.write64(s.x[3], format);
         s.x[0] = plist_to_guest(process, cf, *parsed, s.x[2] & 3);
     });

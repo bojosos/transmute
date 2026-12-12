@@ -349,4 +349,13 @@ if(BUILD_TESTING AND ALCHEMY_CLANG)
         "-DSDK_OUTPUT=${CMAKE_CURRENT_BINARY_DIR}/sdk" ${alchemy_sdk_runtime}
         -P "${PROJECT_SOURCE_DIR}/tests/sdk/check.cmake")
     set_tests_properties(alchemy_sdk PROPERTIES TIMEOUT 480)
+    if(WIN32 AND TARGET alchemy-fx AND ALCHEMY_LD64_LLD AND TARGET alchemy_personality_fixtures)
+        find_package(Python3 QUIET COMPONENTS Interpreter)
+        if(Python3_Interpreter_FOUND)
+            add_test(NAME alchemy_sdk_staged COMMAND "${Python3_EXECUTABLE}" -I
+                "${PROJECT_SOURCE_DIR}/scripts/build_alchemy_sdk.py" --build "${CMAKE_CURRENT_BINARY_DIR}"
+                --engine "$<TARGET_FILE:alchemy-fx>" --check-only)
+            set_tests_properties(alchemy_sdk_staged PROPERTIES TIMEOUT 480)
+        endif()
+    endif()
 endif()

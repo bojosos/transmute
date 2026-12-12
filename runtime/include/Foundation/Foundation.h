@@ -54,23 +54,33 @@ typedef NSComparisonResult (^NSComparator)(id first, id second);
 @interface NSString : NSObject <NSCopying, NSMutableCopying>
 + (instancetype)string;
 + (instancetype)stringWithUTF8String:(const char *)bytes;
++ (instancetype)stringWithCString:(const char *)bytes encoding:(NSStringEncoding)encoding;
 + (instancetype)stringWithString:(NSString *)string;
 + (instancetype)stringWithCharacters:(const unichar *)characters length:(NSUInteger)length;
 + (instancetype)stringWithFormat:(NSString *)format, ... NS_FORMAT_FUNCTION(1, 2);
 + (instancetype)stringWithContentsOfFile:(NSString *)path encoding:(NSStringEncoding)encoding error:(NSError **)error;
 + (instancetype)stringWithContentsOfURL:(NSURL *)url encoding:(NSStringEncoding)encoding error:(NSError **)error;
++ (instancetype)stringWithContentsOfFile:(NSString *)path usedEncoding:(NSStringEncoding *)encoding error:(NSError **)error;
++ (instancetype)stringWithContentsOfURL:(NSURL *)url usedEncoding:(NSStringEncoding *)encoding error:(NSError **)error;
++ (NSString *)pathWithComponents:(NSArray<NSString *> *)components;
 - (instancetype)initWithUTF8String:(const char *)bytes;
+- (instancetype)initWithCString:(const char *)bytes encoding:(NSStringEncoding)encoding;
 - (instancetype)initWithString:(NSString *)string;
 - (instancetype)initWithCharacters:(const unichar *)characters length:(NSUInteger)length;
 - (instancetype)initWithFormat:(NSString *)format, ... NS_FORMAT_FUNCTION(1, 2);
 - (instancetype)initWithFormat:(NSString *)format arguments:(va_list)args NS_FORMAT_FUNCTION(1, 0);
 - (instancetype)initWithBytes:(const void *)bytes length:(NSUInteger)length encoding:(NSStringEncoding)encoding;
 - (instancetype)initWithData:(NSData *)data encoding:(NSStringEncoding)encoding;
+- (instancetype)initWithContentsOfFile:(NSString *)path encoding:(NSStringEncoding)encoding error:(NSError **)error;
+- (instancetype)initWithContentsOfURL:(NSURL *)url encoding:(NSStringEncoding)encoding error:(NSError **)error;
 - (NSUInteger)length;
 - (const char *)UTF8String;
 - (const char *)fileSystemRepresentation;
+- (BOOL)getFileSystemRepresentation:(char *)buffer maxLength:(NSUInteger)length;
+- (BOOL)getCString:(char *)buffer maxLength:(NSUInteger)length encoding:(NSStringEncoding)encoding;
 - (const char *)cStringUsingEncoding:(NSStringEncoding)encoding;
 - (NSUInteger)lengthOfBytesUsingEncoding:(NSStringEncoding)encoding;
+- (NSUInteger)maximumLengthOfBytesUsingEncoding:(NSStringEncoding)encoding;
 - (NSData *)dataUsingEncoding:(NSStringEncoding)encoding;
 - (NSData *)dataUsingEncoding:(NSStringEncoding)encoding allowLossyConversion:(BOOL)lossy;
 - (BOOL)writeToFile:(NSString *)path atomically:(BOOL)atomic encoding:(NSStringEncoding)encoding error:(NSError **)error;
@@ -103,7 +113,10 @@ typedef NSComparisonResult (^NSComparator)(id first, id second);
 - (NSString *)stringByDeletingLastPathComponent;
 - (NSString *)stringByDeletingPathExtension;
 - (NSString *)stringByExpandingTildeInPath;
+- (NSString *)stringByAbbreviatingWithTildeInPath;
+- (NSString *)stringByResolvingSymlinksInPath;
 - (NSString *)stringByStandardizingPath;
+- (NSArray<NSString *> *)stringsByAppendingPaths:(NSArray<NSString *> *)paths;
 - (NSString *)lastPathComponent;
 - (NSString *)pathExtension;
 - (NSArray<NSString *> *)pathComponents;
@@ -203,15 +216,32 @@ typedef NSComparisonResult (^NSComparator)(id first, id second);
 
 typedef NSUInteger NSDataReadingOptions;
 typedef NSUInteger NSDataWritingOptions;
-enum { NSDataWritingAtomic = 1 };
+enum { NSDataWritingAtomic = 1, NSDataWritingWithoutOverwriting = 2 };
+typedef NSUInteger NSDataBase64EncodingOptions;
+enum {
+    NSDataBase64Encoding64CharacterLineLength = 1, NSDataBase64Encoding76CharacterLineLength = 2,
+    NSDataBase64EncodingEndLineWithCarriageReturn = 16, NSDataBase64EncodingEndLineWithLineFeed = 32
+};
+typedef NSUInteger NSDataBase64DecodingOptions;
+enum { NSDataBase64DecodingIgnoreUnknownCharacters = 1 };
 @interface NSData : NSObject <NSCopying, NSMutableCopying>
 + (instancetype)data;
++ (instancetype)dataWithData:(NSData *)data;
 + (instancetype)dataWithBytes:(const void *)bytes length:(NSUInteger)length;
 + (instancetype)dataWithContentsOfFile:(NSString *)path;
 + (instancetype)dataWithContentsOfURL:(NSURL *)url;
 + (instancetype)dataWithContentsOfFile:(NSString *)path options:(NSDataReadingOptions)options error:(NSError **)error;
 + (instancetype)dataWithContentsOfURL:(NSURL *)url options:(NSDataReadingOptions)options error:(NSError **)error;
 - (instancetype)initWithBytes:(const void *)bytes length:(NSUInteger)length;
+- (instancetype)initWithData:(NSData *)data;
+- (instancetype)initWithContentsOfFile:(NSString *)path;
+- (instancetype)initWithContentsOfURL:(NSURL *)url;
+- (instancetype)initWithContentsOfFile:(NSString *)path options:(NSDataReadingOptions)options error:(NSError **)error;
+- (instancetype)initWithContentsOfURL:(NSURL *)url options:(NSDataReadingOptions)options error:(NSError **)error;
+- (instancetype)initWithBase64EncodedString:(NSString *)string options:(NSDataBase64DecodingOptions)options;
+- (instancetype)initWithBase64EncodedData:(NSData *)data options:(NSDataBase64DecodingOptions)options;
+- (NSString *)base64EncodedStringWithOptions:(NSDataBase64EncodingOptions)options;
+- (NSData *)base64EncodedDataWithOptions:(NSDataBase64EncodingOptions)options;
 - (NSUInteger)length;
 - (const void *)bytes;
 - (void)getBytes:(void *)buffer length:(NSUInteger)length;
@@ -239,6 +269,11 @@ enum { NSDataWritingAtomic = 1 };
 @end
 @interface NSArray<__covariant ObjectType> : NSObject <NSCopying, NSMutableCopying, NSFastEnumeration>
 + (instancetype)array;
++ (instancetype)arrayWithContentsOfFile:(NSString *)path;
++ (instancetype)arrayWithContentsOfURL:(NSURL *)url;
+- (instancetype)initWithContentsOfFile:(NSString *)path;
+- (instancetype)initWithContentsOfURL:(NSURL *)url;
+- (BOOL)writeToURL:(NSURL *)url error:(NSError **)error;
 + (instancetype)arrayWithArray:(NSArray<ObjectType> *)array;
 + (instancetype)arrayWithObject:(ObjectType)object;
 + (instancetype)arrayWithObjects:(ObjectType)first, ... NS_REQUIRES_NIL_TERMINATION;
@@ -283,6 +318,11 @@ enum { NSDataWritingAtomic = 1 };
 @end
 @interface NSDictionary<__covariant KeyType, __covariant ObjectType> : NSObject <NSCopying, NSMutableCopying, NSFastEnumeration>
 + (instancetype)dictionary;
++ (instancetype)dictionaryWithContentsOfFile:(NSString *)path;
++ (instancetype)dictionaryWithContentsOfURL:(NSURL *)url;
+- (instancetype)initWithContentsOfFile:(NSString *)path;
+- (instancetype)initWithContentsOfURL:(NSURL *)url;
+- (BOOL)writeToURL:(NSURL *)url error:(NSError **)error;
 + (instancetype)dictionaryWithObject:(ObjectType)object forKey:(KeyType)key;
 + (instancetype)dictionaryWithDictionary:(NSDictionary<KeyType, ObjectType> *)dictionary;
 + (instancetype)dictionaryWithObjectsAndKeys:(id)first, ... NS_REQUIRES_NIL_TERMINATION;
@@ -354,6 +394,8 @@ enum { NSDataWritingAtomic = 1 };
 - (int)processIdentifier;
 - (NSArray<NSString *> *)arguments;
 - (NSDictionary<NSString *, NSString *> *)environment;
+- (NSString *)userName;
+- (NSString *)fullUserName;
 - (NSString *)hostName;
 - (NSString *)globallyUniqueString;
 - (NSTimeInterval)systemUptime;
@@ -411,6 +453,13 @@ FOUNDATION_EXPORT NSErrorDomain const NSCocoaErrorDomain;
 FOUNDATION_EXPORT NSErrorDomain const NSPOSIXErrorDomain;
 FOUNDATION_EXPORT NSErrorUserInfoKey const NSLocalizedDescriptionKey;
 FOUNDATION_EXPORT NSErrorUserInfoKey const NSUnderlyingErrorKey;
+FOUNDATION_EXPORT NSErrorUserInfoKey const NSFilePathErrorKey;
+FOUNDATION_EXPORT NSErrorUserInfoKey const NSURLErrorKey;
+enum {
+    NSFileNoSuchFileError = 4, NSFileReadUnknownError = 256, NSFileReadNoPermissionError = 257,
+    NSFileReadNoSuchFileError = 260, NSFileWriteUnknownError = 512, NSFileWriteNoPermissionError = 513,
+    NSFileWriteFileExistsError = 516
+};
 
 typedef NSUInteger NSJSONReadingOptions;
 enum { NSJSONReadingMutableContainers = 1, NSJSONReadingMutableLeaves = 2,
@@ -424,19 +473,42 @@ enum { NSJSONWritingPrettyPrinted = 1, NSJSONWritingSortedKeys = 2,
 + (id)JSONObjectWithData:(NSData *)data options:(NSJSONReadingOptions)options error:(NSError **)error;
 @end
 
+typedef NSString *NSURLResourceKey;
+FOUNDATION_EXPORT NSURLResourceKey const NSURLNameKey, NSURLLocalizedNameKey;
+FOUNDATION_EXPORT NSURLResourceKey const NSURLIsRegularFileKey, NSURLIsDirectoryKey, NSURLIsSymbolicLinkKey;
+FOUNDATION_EXPORT NSURLResourceKey const NSURLIsHiddenKey, NSURLIsPackageKey, NSURLIsApplicationKey;
+FOUNDATION_EXPORT NSURLResourceKey const NSURLIsReadableKey, NSURLIsWritableKey, NSURLIsExecutableKey;
+FOUNDATION_EXPORT NSURLResourceKey const NSURLFileSizeKey, NSURLCreationDateKey, NSURLContentModificationDateKey;
 @interface NSURL : NSObject <NSCopying>
 + (instancetype)URLWithString:(NSString *)string;
 + (instancetype)URLWithString:(NSString *)string relativeToURL:(NSURL *)base;
 + (instancetype)fileURLWithPath:(NSString *)path;
 + (instancetype)fileURLWithPath:(NSString *)path isDirectory:(BOOL)isDirectory;
++ (instancetype)fileURLWithPath:(NSString *)path relativeToURL:(NSURL *)base;
++ (instancetype)fileURLWithPath:(NSString *)path isDirectory:(BOOL)isDirectory relativeToURL:(NSURL *)base;
++ (NSURL *)fileURLWithPathComponents:(NSArray<NSString *> *)components;
++ (instancetype)fileURLWithFileSystemRepresentation:(const char *)path isDirectory:(BOOL)isDirectory relativeToURL:(NSURL *)base;
++ (instancetype)URLWithDataRepresentation:(NSData *)data relativeToURL:(NSURL *)base;
++ (instancetype)absoluteURLWithDataRepresentation:(NSData *)data relativeToURL:(NSURL *)base;
 - (instancetype)initWithString:(NSString *)string;
+- (instancetype)initWithString:(NSString *)string relativeToURL:(NSURL *)base;
+- (instancetype)initWithDataRepresentation:(NSData *)data relativeToURL:(NSURL *)base;
 - (instancetype)initFileURLWithPath:(NSString *)path;
+- (instancetype)initFileURLWithPath:(NSString *)path isDirectory:(BOOL)isDirectory;
+- (instancetype)initFileURLWithPath:(NSString *)path relativeToURL:(NSURL *)base;
+- (instancetype)initFileURLWithPath:(NSString *)path isDirectory:(BOOL)isDirectory relativeToURL:(NSURL *)base;
+- (instancetype)initFileURLWithFileSystemRepresentation:(const char *)path isDirectory:(BOOL)isDirectory relativeToURL:(NSURL *)base;
+- (NSData *)dataRepresentation;
 - (NSString *)absoluteString;
 - (NSURL *)absoluteURL;
 - (NSURL *)baseURL;
 - (NSString *)relativeString;
+- (NSString *)relativePath;
+- (NSArray<NSString *> *)pathComponents;
 - (NSString *)scheme;
 - (NSString *)host;
+- (NSString *)user;
+- (NSString *)password;
 - (NSNumber *)port;
 - (NSString *)path;
 - (NSString *)query;
@@ -446,6 +518,7 @@ enum { NSJSONWritingPrettyPrinted = 1, NSJSONWritingSortedKeys = 2,
 - (BOOL)isFileURL;
 - (BOOL)hasDirectoryPath;
 - (const char *)fileSystemRepresentation;
+- (BOOL)getFileSystemRepresentation:(char *)buffer maxLength:(NSUInteger)length;
 - (NSURL *)URLByAppendingPathComponent:(NSString *)component;
 - (NSURL *)URLByAppendingPathComponent:(NSString *)component isDirectory:(BOOL)isDirectory;
 - (NSURL *)URLByAppendingPathExtension:(NSString *)extension;
@@ -453,16 +526,21 @@ enum { NSJSONWritingPrettyPrinted = 1, NSJSONWritingSortedKeys = 2,
 - (NSURL *)URLByDeletingPathExtension;
 - (NSURL *)URLByStandardizingPath;
 - (BOOL)checkResourceIsReachableAndReturnError:(NSError **)error;
+- (BOOL)getResourceValue:(out id *)value forKey:(NSURLResourceKey)key error:(NSError **)error;
+- (NSDictionary<NSURLResourceKey, id> *)resourceValuesForKeys:(NSArray<NSURLResourceKey> *)keys error:(NSError **)error;
 @end
+
+#include "NSFileHandle.h"
 
 typedef NSUInteger NSSearchPathDirectory;
 enum { NSApplicationDirectory = 1, NSLibraryDirectory = 5, NSDocumentDirectory = 9, NSDesktopDirectory = 12,
        NSCachesDirectory = 13, NSApplicationSupportDirectory = 14, NSDownloadsDirectory = 15,
-       NSMoviesDirectory = 17, NSMusicDirectory = 18, NSPicturesDirectory = 19 };
+       NSMoviesDirectory = 17, NSMusicDirectory = 18, NSPicturesDirectory = 19, NSItemReplacementDirectory = 99 };
 typedef NSUInteger NSSearchPathDomainMask;
 enum { NSUserDomainMask = 1, NSLocalDomainMask = 2, NSNetworkDomainMask = 4,
        NSSystemDomainMask = 8, NSAllDomainsMask = 0xffff };
 FOUNDATION_EXPORT NSString *NSHomeDirectory(void);
+FOUNDATION_EXPORT NSString *NSHomeDirectoryForUser(NSString *userName);
 FOUNDATION_EXPORT NSString *NSTemporaryDirectory(void);
 FOUNDATION_EXPORT NSString *NSUserName(void);
 FOUNDATION_EXPORT NSString *NSFullUserName(void);
@@ -472,19 +550,76 @@ typedef NSString *NSFileAttributeKey;
 FOUNDATION_EXPORT NSFileAttributeKey const NSFileSize;
 FOUNDATION_EXPORT NSFileAttributeKey const NSFileType;
 FOUNDATION_EXPORT NSFileAttributeKey const NSFileModificationDate;
+FOUNDATION_EXPORT NSFileAttributeKey const NSFileCreationDate, NSFilePosixPermissions, NSFileReferenceCount;
+FOUNDATION_EXPORT NSFileAttributeKey const NSFileOwnerAccountID, NSFileGroupOwnerAccountID;
+FOUNDATION_EXPORT NSFileAttributeKey const NSFileSystemNumber, NSFileSystemFileNumber;
+FOUNDATION_EXPORT NSFileAttributeKey const NSFileSystemSize, NSFileSystemFreeSize;
+typedef NSString *NSFileAttributeType;
+FOUNDATION_EXPORT NSFileAttributeType const NSFileTypeDirectory, NSFileTypeRegular, NSFileTypeSymbolicLink;
+FOUNDATION_EXPORT NSFileAttributeType const NSFileTypeSocket, NSFileTypeBlockSpecial, NSFileTypeCharacterSpecial, NSFileTypeUnknown;
+
+typedef NSUInteger NSDirectoryEnumerationOptions;
+enum {
+    NSDirectoryEnumerationSkipsSubdirectoryDescendants = 1, NSDirectoryEnumerationSkipsPackageDescendants = 2,
+    NSDirectoryEnumerationSkipsHiddenFiles = 4
+};
+typedef NS_ENUM(NSInteger, NSURLRelationship) {
+    NSURLRelationshipContains = 0, NSURLRelationshipSame = 1, NSURLRelationshipOther = 2
+};
+@interface NSDirectoryEnumerator<__covariant ObjectType> : NSEnumerator<ObjectType>
+- (NSUInteger)level;
+- (void)skipDescendants;
+- (NSDictionary<NSFileAttributeKey, id> *)fileAttributes;
+- (NSDictionary<NSFileAttributeKey, id> *)directoryAttributes;
+@end
+@interface NSDictionary (NSFileAttributes)
+- (unsigned long long)fileSize;
+- (NSFileAttributeType)fileType;
+- (NSDate *)fileModificationDate;
+- (NSDate *)fileCreationDate;
+- (NSUInteger)filePosixPermissions;
+@end
+
 @interface NSFileManager : NSObject
 + (NSFileManager *)defaultManager;
 - (NSString *)currentDirectoryPath;
+- (BOOL)changeCurrentDirectoryPath:(NSString *)path;
+- (NSString *)displayNameAtPath:(NSString *)path;
+- (NSArray<NSString *> *)componentsToDisplayForPath:(NSString *)path;
+- (const char *)fileSystemRepresentationWithPath:(NSString *)path;
+- (NSString *)stringWithFileSystemRepresentation:(const char *)bytes length:(NSUInteger)length;
 - (NSURL *)temporaryDirectory;
 - (NSURL *)homeDirectoryForCurrentUser;
+- (NSURL *)homeDirectoryForUser:(NSString *)userName;
 - (NSArray<NSURL *> *)URLsForDirectory:(NSSearchPathDirectory)directory inDomains:(NSSearchPathDomainMask)domains;
+- (NSURL *)URLForDirectory:(NSSearchPathDirectory)directory inDomain:(NSSearchPathDomainMask)domain
+         appropriateForURL:(NSURL *)url create:(BOOL)create error:(NSError **)error;
+- (BOOL)getRelationship:(NSURLRelationship *)relationship ofDirectoryAtURL:(NSURL *)directoryURL
+            toItemAtURL:(NSURL *)itemURL error:(NSError **)error;
+- (BOOL)getRelationship:(NSURLRelationship *)relationship ofDirectory:(NSSearchPathDirectory)directory
+               inDomain:(NSSearchPathDomainMask)domain toItemAtURL:(NSURL *)itemURL error:(NSError **)error;
 - (BOOL)fileExistsAtPath:(NSString *)path;
 - (BOOL)fileExistsAtPath:(NSString *)path isDirectory:(BOOL *)isDirectory;
 - (BOOL)isReadableFileAtPath:(NSString *)path;
 - (BOOL)isWritableFileAtPath:(NSString *)path;
+- (BOOL)isExecutableFileAtPath:(NSString *)path;
+- (BOOL)isDeletableFileAtPath:(NSString *)path;
+- (BOOL)contentsEqualAtPath:(NSString *)first andPath:(NSString *)second;
 - (NSData *)contentsAtPath:(NSString *)path;
 - (NSArray<NSString *> *)contentsOfDirectoryAtPath:(NSString *)path error:(NSError **)error;
+- (NSArray<NSURL *> *)contentsOfDirectoryAtURL:(NSURL *)url includingPropertiesForKeys:(NSArray<NSURLResourceKey> *)keys
+                                      options:(NSDirectoryEnumerationOptions)options error:(NSError **)error;
+- (NSArray<NSString *> *)subpathsOfDirectoryAtPath:(NSString *)path error:(NSError **)error;
+- (NSDirectoryEnumerator<NSString *> *)enumeratorAtPath:(NSString *)path;
+#ifdef __BLOCKS__
+- (NSDirectoryEnumerator<NSURL *> *)enumeratorAtURL:(NSURL *)url includingPropertiesForKeys:(NSArray<NSURLResourceKey> *)keys
+                                            options:(NSDirectoryEnumerationOptions)options
+                                       errorHandler:(BOOL (^)(NSURL *url, NSError *error))handler;
+#endif
 - (NSDictionary<NSFileAttributeKey, id> *)attributesOfItemAtPath:(NSString *)path error:(NSError **)error;
+- (NSDictionary<NSFileAttributeKey, id> *)attributesOfFileSystemForPath:(NSString *)path error:(NSError **)error;
+- (BOOL)setAttributes:(NSDictionary<NSFileAttributeKey, id> *)attributes ofItemAtPath:(NSString *)path error:(NSError **)error;
+- (BOOL)createFileAtPath:(NSString *)path contents:(NSData *)contents attributes:(NSDictionary<NSFileAttributeKey, id> *)attributes;
 - (BOOL)createDirectoryAtPath:(NSString *)path withIntermediateDirectories:(BOOL)intermediate
                    attributes:(NSDictionary<NSFileAttributeKey, id> *)attributes error:(NSError **)error;
 - (BOOL)createDirectoryAtURL:(NSURL *)url withIntermediateDirectories:(BOOL)intermediate
@@ -495,13 +630,25 @@ FOUNDATION_EXPORT NSFileAttributeKey const NSFileModificationDate;
 - (BOOL)copyItemAtURL:(NSURL *)source toURL:(NSURL *)destination error:(NSError **)error;
 - (BOOL)moveItemAtPath:(NSString *)source toPath:(NSString *)destination error:(NSError **)error;
 - (BOOL)moveItemAtURL:(NSURL *)source toURL:(NSURL *)destination error:(NSError **)error;
+- (BOOL)linkItemAtPath:(NSString *)source toPath:(NSString *)destination error:(NSError **)error;
+- (BOOL)linkItemAtURL:(NSURL *)source toURL:(NSURL *)destination error:(NSError **)error;
+- (BOOL)createSymbolicLinkAtPath:(NSString *)path withDestinationPath:(NSString *)destination error:(NSError **)error;
+- (BOOL)createSymbolicLinkAtURL:(NSURL *)url withDestinationURL:(NSURL *)destination error:(NSError **)error;
+- (NSString *)destinationOfSymbolicLinkAtPath:(NSString *)path error:(NSError **)error;
 @end
 
 @interface NSBundle : NSObject
 + (NSBundle *)mainBundle;
++ (NSBundle *)bundleForClass:(Class)cls;
++ (NSArray<NSBundle *> *)allBundles;
++ (NSArray<NSBundle *> *)allFrameworks;
 + (instancetype)bundleWithPath:(NSString *)path;
 + (instancetype)bundleWithURL:(NSURL *)url;
 + (NSBundle *)bundleWithIdentifier:(NSString *)identifier;
+- (instancetype)initWithPath:(NSString *)path;
+- (instancetype)initWithURL:(NSURL *)url;
+- (Class)classNamed:(NSString *)name;
+- (Class)principalClass;
 - (NSString *)bundleIdentifier;
 - (NSString *)bundlePath;
 - (NSURL *)bundleURL;
@@ -509,11 +656,41 @@ FOUNDATION_EXPORT NSFileAttributeKey const NSFileModificationDate;
 - (NSURL *)resourceURL;
 - (NSString *)executablePath;
 - (NSURL *)executableURL;
+- (NSArray<NSNumber *> *)executableArchitectures;
+- (NSString *)pathForAuxiliaryExecutable:(NSString *)name;
+- (NSURL *)URLForAuxiliaryExecutable:(NSString *)name;
+- (NSString *)privateFrameworksPath;
+- (NSURL *)privateFrameworksURL;
+- (NSString *)sharedFrameworksPath;
+- (NSURL *)sharedFrameworksURL;
+- (NSString *)sharedSupportPath;
+- (NSURL *)sharedSupportURL;
+- (NSString *)builtInPlugInsPath;
+- (NSURL *)builtInPlugInsURL;
 - (NSDictionary<NSString *, id> *)infoDictionary;
+- (NSDictionary<NSString *, id> *)localizedInfoDictionary;
 - (id)objectForInfoDictionaryKey:(NSString *)key;
++ (NSString *)pathForResource:(NSString *)name ofType:(NSString *)type inDirectory:(NSString *)bundlePath;
 - (NSString *)pathForResource:(NSString *)name ofType:(NSString *)type;
+- (NSString *)pathForResource:(NSString *)name ofType:(NSString *)type inDirectory:(NSString *)directory;
+- (NSArray<NSString *> *)pathsForResourcesOfType:(NSString *)type inDirectory:(NSString *)directory;
 - (NSURL *)URLForResource:(NSString *)name withExtension:(NSString *)extension;
+- (NSURL *)URLForResource:(NSString *)name withExtension:(NSString *)extension subdirectory:(NSString *)directory;
+- (NSURL *)URLForResource:(NSString *)name withExtension:(NSString *)extension subdirectory:(NSString *)directory
+             localization:(NSString *)localization;
+- (NSArray<NSURL *> *)URLsForResourcesWithExtension:(NSString *)extension subdirectory:(NSString *)directory;
+- (NSArray<NSString *> *)localizations;
+- (NSString *)developmentLocalization;
+- (NSArray<NSString *> *)preferredLocalizations;
++ (NSArray<NSString *> *)preferredLocalizationsFromArray:(NSArray<NSString *> *)localizations;
++ (NSArray<NSString *> *)preferredLocalizationsFromArray:(NSArray<NSString *> *)localizations
+                                         forPreferences:(NSArray<NSString *> *)preferences;
 - (NSString *)localizedStringForKey:(NSString *)key value:(NSString *)value table:(NSString *)table;
+- (BOOL)preflightAndReturnError:(NSError **)error;
+- (BOOL)loadAndReturnError:(NSError **)error;
+- (BOOL)load;
+- (BOOL)isLoaded;
+- (BOOL)unload;
 @end
 #define NSLocalizedString(key, comment) [[NSBundle mainBundle] localizedStringForKey:(key) value:@"" table:nil]
 
@@ -639,5 +816,6 @@ FOUNDATION_EXPORT NSString *NSStringFromSelector(SEL selector);
 FOUNDATION_EXPORT NSString *NSStringFromProtocol(Protocol *protocol);
 FOUNDATION_EXPORT void NSLog(NSString *format, ...) NS_FORMAT_FUNCTION(1, 2);
 FOUNDATION_EXPORT void NSLogv(NSString *format, va_list arguments) NS_FORMAT_FUNCTION(1, 0);
+#include "NSPropertyList.h"
 #endif /* __OBJC__ */
 #endif

@@ -166,12 +166,11 @@ void AppKit::install_documents() {
         release(s.x[2]);
     }, "v@:@");
     method(dc, "documentForWindow:", [this, dcs](CpuState& s, GuestMemory&) {
-        s.x[0] = 0;
-        if (!s.x[2]) return;
+        if (!s.x[2]) { s.x[0] = 0; return; }
         const auto controller = window_state(s.x[2])->window_controller;
         const auto document = controller ? send(controller, "document").x0 : 0;
         const auto& list = dcs(s.x[0])->documents;
-        if (document && std::find(list.begin(), list.end(), document) != list.end()) s.x[0] = document;
+        s.x[0] = std::find(list.begin(), list.end(), document) != list.end() ? document : 0;
     });
     // The document of the main window, else of the key window.
     method(dc, "currentDocument", [this](CpuState& s, GuestMemory&) {
@@ -185,13 +184,14 @@ void AppKit::install_documents() {
         s.x[0] = result;
     });
     method(dc, "documentForURL:", [this, dcs](CpuState& s, GuestMemory&) {
-        s.x[0] = 0;
-        if (!s.x[2]) return;
-        const auto wanted = cf.url_path(s.x[2]);
+        if (!s.x[2]) { s.x[0] = 0; return; }
+        // Keep the receiver in x0 until the lookup completes. A network
+        // NSURL need not have a CoreFoundation file-path representation.
         for (const auto document : dcs(s.x[0])->documents) {
             const auto url = send(document, "fileURL").x0;
-            if (url && cf.url_path(url) == wanted) { s.x[0] = document; return; }
+            if (url && (url == s.x[2] || send_bool(url, "isEqual:", {s.x[2]}))) { s.x[0] = document; return; }
         }
+        s.x[0] = 0;
     });
     method(dc, "hasEditedDocuments", [this, dcs](CpuState& s, GuestMemory&) {
         bool edited = false;
