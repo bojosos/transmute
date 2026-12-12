@@ -456,7 +456,7 @@ FX_TEST(host_vm_heap) {
     FX_CHECK(vm::heap_free(heap, block));
 }
 
-// guarded_length (SSE2 blocks) and guarded_compare (8-byte chunks) next to an
+// guarded_length and guarded_compare next to an
 // inaccessible page: strings of every length 0..4096 ending at the page, with
 // and without their zero, at every `maximum` that matters; compares of every
 // size whose operands end at the page, equal or unequal at every position,
@@ -470,6 +470,10 @@ FX_TEST(host_guarded_length_and_compare_at_page_edges) {
     FX_REQUIRE(vm::protect(b_base + kSpan, kPage, vm::kNoAccess));
     std::uint8_t* const a_end = a_base + kSpan;
     std::uint8_t* const b_end = b_base + kSpan;
+    for (unsigned width : {1u, 2u}) {
+        FX_CHECK_EQ(host::guarded_length(a_end, width, 0), 0);
+        FX_CHECK_EQ(host::guarded_length(a_end, width, 1), -1);
+    }
     for (std::size_t i = 0; i < kSpan; ++i) a_base[i] = static_cast<std::uint8_t>(1 + i % 251);   // no zero
     // Strings: `distance` readable bytes from the start to the inaccessible page.
     for (std::size_t distance = 1; distance <= 4096; distance += (distance < 80 ? 1 : 7)) {
