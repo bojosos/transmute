@@ -260,6 +260,37 @@ FX_TEST(invalidation_restores_unlinked_tail) {
     FX_CHECK_EQ(d.translations, 1u);
 }
 
+// A single install crosses the initial entry table's load limit. Check
+// the authoritative map directly so lookup-table hits cannot hide lost
+// entries, then invalidate and reinstall over the erased slots.
+FX_TEST(region_entries_survive_growth_and_reuse) {
+    init();
+    constexpr unsigned count = 4096;
+    GuestCode code({}, count * 4);
+    set_region_factory(code.base(), [&](std::uint64_t pc) {
+        RegionBuilder b(pc);
+        for (unsigned i = 0; i < count; ++i) {
+            b.entry(code.at(i));
+            add_x0(b, 1);
+        }
+        b.cover(code.base(), code.at(count));
+        b.return_via_x30();
+        return b.finish();
+    });
+    const std::uint64_t args[] = {0};
+    const auto probe = [](const void*, void*) {};
+    for (unsigned pass = 0; pass < 2; ++pass) {
+        FX_CHECK_EQ(call_guest(code.base(), args), count);
+        for (unsigned i = 0; i < count; ++i)
+            FX_CHECK(rt::with_map_entry(code.at(i), probe, nullptr));
+        FX_CHECK_EQ(call_guest(code.at(count - 1), args), 1u);
+        invalidate_guest_code(code.at(count / 2), 4);
+        for (unsigned i = 0; i < count; ++i)
+            FX_CHECK(!rt::with_map_entry(code.at(i), probe, nullptr));
+    }
+    set_region_factory(code.base(), nullptr);
+}
+
 FX_TEST(lookup_stub_hits_and_aliased_slots) {
     init();
     GuestCode code({});

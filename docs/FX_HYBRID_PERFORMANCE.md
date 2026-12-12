@@ -753,3 +753,76 @@ On each backend, native and translated RGB differed by one level in
 one channel at 17 of 2,073,600 pixels. Each side produced a stable
 image across rounds. These are headless tests and exclude viewport
 presentation and interactive input.
+
+### Windows cached-region startup on Zen 3
+
+Use the Windows x64 and ARM64 Blender builds above. For a populated
+cache, run the CPU cube plus the OpenGL and Vulkan EEVEE workloads
+before timing. Copy that closed cache to a separate directory for each
+build. A cache populated only by the startup test can miss the largest
+resize. Keep the default preload policy, set `TRANSMUTE_FX_CACHE_DIR`
+per build and enable `TRANSMUTE_FX_STATS=1` for the diagnostic launches.
+Compare native, the runtime at `1b56673` and the changed runtime.
+Rotate the order after one discarded round. Check the revision printed
+by the guest and wait for clean process exit. Use a fresh marker path
+on every launch. Save this as `startup.py`.
+
+```python
+import bpy, sys
+with open(sys.argv[-1], "w") as f:
+    print("STARTUP-OK", bpy.app.version_string, bpy.app.build_hash, file=f)
+```
+
+Append these arguments to the Blender command and use `-t 1` for the
+single-CPU measurement.
+
+```text
+-b --factory-startup -noaudio -t 4 --python-exit-code 9 --python startup.py -- marker.txt
+```
+
+Both translated builds reported
+44,372 regions at the median, 100% cache hits and zero JIT translations.
+The table below gives wall time from process creation through exit.
+The final column is the median of paired old/new throughput changes
+with MAD in percentage points.
+
+| Affinity and Blender threads | Rounds | Native ms | Before ms | After ms | Paired gain |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| 0x5555, 4 | 10 | 440.7 ± 8.0 | 1177.7 ± 11.7 | 790.5 ± 11.6 | 48.55 ± 4.28% |
+| 0x4000, 1 | 8 | 448.2 ± 10.6 | 1318.6 ± 8.2 | 941.7 ± 7.6 | 41.10 ± 2.28% |
+
+All 18 matched launches improved. On the first mask, process cycles
+fell from 5.02 to 3.57 billion (native 1.37), and throughput rose
+from 37.4% to 55.8% of native. Cumulative preloader time across
+workers fell from 708 to 258 ms. Peak working set stayed near 440 MB.
+
+VTune software sampling pointed to `FlatMap<MapEntry>`. In a separate
+instrumented launch, growing at 196,608 live entries spent 348.6 ms
+allocating and filling 2,097,152 slots, then 3.1 ms rehashing. MSVC
+compiled the fill from one empty slot into `rep movsq` with source and
+destination only 32 bytes apart. Constructing the slots in place
+emitted direct stores. This leaves the hash, load factor, invalidation
+and cache format unchanged. The effect depends on compiler output
+and which table sizes a workload crosses.
+
+For Windows Cycles use the factory-cube command above with `-t 8`,
+mask 0x5555, 640×360 and 192 samples. An initial 80-sample run
+(eight rounds) showed a 4% render-only loss. Extending to 12 rounds
+at 192 samples split render wins evenly, with paired throughput
+change −0.03% and MAD 7.59 percentage points. Treat this as a startup
+improvement. The decoded RGBA images matched the previous translated
+build in every round of both runs.
+
+| Phase in seconds, 192 samples | Native | Before | After |
+| --- | ---: | ---: | ---: |
+| Launch to PREPARED | 0.349 | 1.035 | 0.638 |
+| Render | 2.353 | 3.192 | 3.214 |
+| Save PNG | 0.107 | 0.212 | 0.216 |
+| After PHASES | 0.108 | 0.156 | 0.165 |
+| Whole process | 2.920 | 4.639 | 4.261 |
+
+Each phase is a separate median. All 12 preparation times improved.
+Whole-process paired throughput rose 9.61% (MAD 5.57 percentage
+points). Median process cycles through the PREPARED marker fell
+from 4.69 to 3.20 billion. Between PREPARED and Blender's Finished
+message they were 96.50 and 97.27 billion.

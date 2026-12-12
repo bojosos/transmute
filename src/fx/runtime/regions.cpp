@@ -40,6 +40,7 @@
 #include <thread>
 #include <unordered_map>
 #include <unordered_set>
+#include <utility>
 
 namespace transmute::fx::rt {
 namespace {
@@ -128,8 +129,10 @@ private:
         // Rehash into four times the live size (erased slots are dropped).
         std::size_t capacity = std::size_t{1} << 12;
         while (capacity * 3 < (live_ + 1) * 4 * 4) capacity <<= 1;
-        std::vector<Slot> old = std::move(slots_);
-        slots_.assign(capacity, Slot{});
+        // Construct empty slots in place. Filling from a single Slot{} can
+        // turn into an overlapping REP MOVSQ on MSVC, serializing a large
+        // copy while the exclusive map lock is held.
+        auto old = std::exchange(slots_, std::vector<Slot>(capacity));
         mask_ = capacity - 1;
         shift_ = 64;
         for (std::size_t c = capacity; c > 1; c >>= 1) --shift_;
