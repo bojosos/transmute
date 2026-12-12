@@ -12,7 +12,9 @@
 #                checked against the native x64 build of the same source (a mismatch fails the run)
 #   fxunit       the in-process translated-loop tests in fx_translator_tests (core_perf_*); needs build dirs
 #   blender      Blender.app headless: process CPU of -b --factory-startup + one operator (startup-dominated)
-#   cycles       Blender.app headless Cycles render of the factory cube (640x360, 64 samples, 2 threads; about 8 s of render)
+#   cycles       Blender.app headless Cycles render of the factory cube (640x360).
+#                Defaults to 64 samples, 2 threads and affinity mask 5. Use
+#                -CyclesFixedSamples to disable adaptive sampling on both sides.
 #   plugin       a Blender renderer plug-in's headless cube render, on a scratch copy of the plug-in's Alchemy root
 #                (-PluginRoot: a folder under -Artifacts; -PluginScript: the cube script's guest path)
 #   qlab         QLab 5 to its first captured window (ALCHEMY_CONTENTS_CAPTURE) on a scratch copy of alchemy-root
@@ -57,7 +59,11 @@ param(
     [string]$LockDir = $env:ALCHEMY_PERF_LOCK_DIR,              # where perf.lock lives; default %TEMP%\alchemy-perf
     [string]$PluginRoot = $env:ALCHEMY_PERF_PLUGIN_ROOT,        # 'plugin': the Alchemy root folder under -Artifacts
     [string]$PluginScript = $env:ALCHEMY_PERF_PLUGIN_SCRIPT,    # 'plugin': guest path of the headless cube script
-    [string]$PluginUser = $env:USERNAME                         # 'plugin': the root's Users\<name> with its settings
+    [string]$PluginUser = $env:USERNAME,                        # 'plugin': the root's Users\<name> with its settings
+    [ValidateRange(1, 1024)] [int]$CyclesThreads = 2,
+    [ValidateRange(1, 16777216)] [int]$CyclesSamples = 64,
+    [long]$CyclesAffinity = 5,
+    [switch]$CyclesFixedSamples
 )
 $ErrorActionPreference = 'Stop'
 Set-StrictMode -Version 2
@@ -101,7 +107,7 @@ function Freeze([string]$spec, [string]$label, [hashtable]$sideEnv) {
         $rev = if (Test-Path (Join-Path $spec '.s3-last-built-rev')) { (Get-Content (Join-Path $spec '.s3-last-built-rev') -TotalCount 1).Trim() } else { '' }
     } else {
         $exe = $spec
-        Copy-Item -Force $spec $dir
+        Copy-Item -Force -LiteralPath $spec -Destination (Join-Path $dir 'alchemy-fx.exe')
         foreach ($f in 'alchemy-fx.pdb', 'fx_translator_tests.exe') {   # next to the exe, if there
             $sibling = Join-Path (Split-Path -Parent $spec) $f
             if (Test-Path $sibling) { Copy-Item -Force $sibling $dir }
@@ -117,6 +123,9 @@ function Freeze([string]$spec, [string]$label, [hashtable]$sideEnv) {
 }
 if ($LabelA -eq $LabelB) { throw 'the labels must differ' }
 $sides = @((Freeze $A $LabelA $EnvA), (Freeze $B $LabelB $EnvB))
+if ($benches -contains 'cycles') {
+    Say "Cycles threads=$CyclesThreads samples=$CyclesSamples affinity=$CyclesAffinity fixed=$CyclesFixedSamples"
+}
 foreach ($s in $sides) {
     New-Item -ItemType Directory -Force $s.cache | Out-Null
     Say "side $($s.label): $($s.exe) sha256 $($s.sha.Substring(0, 16))... rev $($s.rev) env $(($s.env.GetEnumerator() | ForEach-Object { "$($_.Key)=$($_.Value)" }) -join ' ')"
@@ -195,9 +204,19 @@ function Invoke-Measured([string]$exe, [string]$arguments, [hashtable]$environme
     try {
         $outFile = "$logBase.out.txt"; $errFile = "$logBase.err.txt"
         $clock = [Diagnostics.Stopwatch]::StartNew()
-        $p = Start-Process -FilePath $exe -ArgumentList $arguments -NoNewWindow -PassThru -RedirectStandardOutput $outFile -RedirectStandardError $errFile
+        # Translator workers can start before Start-Process returns. Give
+        # them the requested CPU mask from the first instruction.
+        $parent = [Diagnostics.Process]::GetCurrentProcess()
+        $original = $parent.ProcessorAffinity
+        try {
+            if ($affinity) { $parent.ProcessorAffinity = [IntPtr]$affinity }
+            $p = Start-Process -FilePath $exe -ArgumentList $arguments -WindowStyle Hidden -PassThru -RedirectStandardOutput $outFile -RedirectStandardError $errFile
+        } finally {
+            if ($affinity) { $parent.ProcessorAffinity = $original }
+            $parent.Dispose()
+        }
         $null = $p.Handle
-        try { if ($affinity) { $p.ProcessorAffinity = [IntPtr]$affinity }; Set-FxBenchChildControl $p } catch { Say "  (process controls: $_)" }
+        try { Set-FxBenchChildControl $p } catch { Say "  (process controls: $_)" }
         $ended = $false; $matchedAt = $null; $killed = $false
         while (-not $ended) {
             $ended = $p.WaitForExit(500)
@@ -289,14 +308,18 @@ function Bench-Blender($side, [string]$dir) {
 function Bench-Cycles($side, [string]$dir) {
     $user = Join-Path $Out 'blender-user'; New-Item -ItemType Directory -Force $user | Out-Null
     $env = @{ TRANSMUTE_FX_CACHE_DIR = $side.cache; BLENDER_USER_RESOURCES = (Guest $user) }
-    $expr = "import bpy, time; s = bpy.context.scene; s.render.engine = 'CYCLES'; s.cycles.device = 'CPU'; s.cycles.samples = 64; " +
+    $sampling = if ($CyclesFixedSamples) { 's.cycles.use_adaptive_sampling = False; ' } else { '' }
+    $expr = "import bpy, time; s = bpy.context.scene; s.render.engine = 'CYCLES'; s.cycles.device = 'CPU'; s.cycles.samples = $CyclesSamples; " +
+            $sampling +
             "s.cycles.use_denoising = False; s.render.resolution_x = 640; s.render.resolution_y = 360; s.render.resolution_percentage = 100; " +
-            "s.render.threads_mode = 'FIXED'; s.render.threads = 2; t = time.perf_counter(); bpy.ops.render.render(); " +
+            "s.render.threads_mode = 'FIXED'; s.render.threads = $CyclesThreads; t = time.perf_counter(); bpy.ops.render.render(); " +
             "print('FXPERF render_s=%.3f' % (time.perf_counter() - t)); px = bpy.data.images['Render Result']; print('FXPERF done')"
-    $r = Invoke-Measured $side.exe (Blender-Args $expr) $env (Join-Path $dir 'cycles') 900 0x5
+    $r = Invoke-Measured $side.exe (Blender-Args $expr) $env (Join-Path $dir 'cycles') 900 $CyclesAffinity
     $m = [regex]::Match($r.text, 'FXPERF render_s=([0-9.]+)')
     if (-not $m.Success -or $r.exit -ne 0) { Say "  cycles $($side.label): exit $($r.exit), no render time"; return @(Sample 'render_s' -1 's' 'lower' 'fail') }
-    @((Sample 'render_s' ([double]$m.Groups[1].Value) 's' 'lower'), (Sample 'cpu_s' ([math]::Round($r.cpu, 3)) 's' 'lower'))
+    @((Sample 'render_s' ([double]$m.Groups[1].Value) 's' 'lower'),
+      (Sample 'wall_s' ([math]::Round($r.wall, 3)) 's' 'lower'),
+      (Sample 'cpu_s' ([math]::Round($r.cpu, 3)) 's' 'lower'))
 }
 function Copy-Root([string]$name) {
     $dst = Join-Path $Out "roots\$name"
