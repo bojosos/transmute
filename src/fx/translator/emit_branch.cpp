@@ -705,6 +705,18 @@ void RegionEmitter::e_indirect(const PlanInst& pi) {
     if (x30_ret_evicted) {
         a_.mov(64, x64::gp(static_cast<unsigned>(translator_register_convention().host[30])), Gp::rcx);
     }
+    if (pi.segment && d.kind == Kind::branch_reg) {
+        // The inlined import stub already set x30 at BL, before the
+        // potentially faulting load. Only the return prediction remains.
+        const auto& conv = translator_register_convention();
+        const bool pinned_lr = (conv.guest_mask & (1u << 30)) != 0;
+        const auto lr = pinned_lr ? x64::gp(static_cast<unsigned>(conv.host[30])) : Gp::rdx;
+        if (!pinned_lr) a_.mov(64, lr, gmem(30));
+        rsb_push(pi.link_pc, pi.continuation, lr);
+        if (plan_.inline_cache_entries) emit_inline_cache();
+        else emit_indirect_jump();
+        return;
+    }
     if (d.kind == Kind::ret) {
         if (use_hw_rsb()) {
             const auto free_mem = ctx_mem(offsetof(GuestContext, hw_rsb_free));

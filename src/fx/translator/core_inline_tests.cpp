@@ -480,6 +480,64 @@ FX_TEST(inline_local_helper_called_from_loop) {
     for (unsigned k = 0; k < 4; ++k) FX_CHECK(r.run(prog, r.context(4300 + k), "local helper " + std::to_string(k)));
 }
 
+FX_TEST(inline_import_veneer_reloads_binding) {
+    using namespace a64;
+    auto& r = runner();
+    const auto base = r.program_base();
+    auto* program = reinterpret_cast<std::uint32_t*>(static_cast<std::uintptr_t>(base));
+    const std::uint32_t prog[] = {
+        bl(3), add_imm(true, false, false, 1, 1, 1), brk(7),
+        adr(true, 1, 16), ldst_uimm(3, 1, 4, 16, 16), br(16),  // stub at +12, binding on next page
+        nop(), nop(), 0, 0,
+        movw(true, 2, 0, 17, 0), ret(),
+        movw(true, 2, 0, 29, 0), ret(),
+    };
+    std::memcpy(program, prog, sizeof prog);
+    const BufferCode code(r.code_base(), base + sizeof prog);
+    r.machine.reset();
+    auto* page = reinterpret_cast<std::uint8_t*>(program) + 4096;
+    const auto* host = r.machine.entry_for(base, code);
+    FX_REQUIRE(host != nullptr);
+    const auto& region = r.machine.regions.front();
+    if (inlining_enabled() && core::codegen_inline_max() >= 3 && core::codegen_on(core::knob_hw_rsb)) {
+        FX_CHECK(covers(region, base + 12));
+        FX_CHECK(covers(region, base + 20));
+        FX_CHECK(!has_entry_at(region, base + 12));
+        FX_CHECK(has_entry_at(region, base + 4));
+        auto ctx = r.context(4711);
+        r.machine.prepare(ctx);
+        ctx.pc = base;
+        g_fc = {};
+        g_fc.region = &region;
+        g_fc.host = reinterpret_cast<std::uintptr_t>(host) - region.entries[0].offset;
+        g_fc.resume = ctx.stub_dispatch_exit;
+        DWORD old = 0;
+        FX_REQUIRE(VirtualProtect(page, 4096, PAGE_NOACCESS, &old));
+        auto* handler = AddVectoredExceptionHandler(1, inline_fault_handler);
+        r.machine.enter(ctx, host);
+        RemoveVectoredExceptionHandler(handler);
+        FX_REQUIRE(VirtualProtect(page, 4096, old, &old));
+        FX_REQUIRE(g_fc.hit);
+        FX_CHECK_EQ(g_fc.guest_pc, base + 16);
+        FX_CHECK_EQ((g_fc.in_host & (1u << 30)) ? g_fc.values[30] : ctx.x[30], base + 4);
+        FX_CHECK_EQ((g_fc.in_host & (1u << 16)) ? g_fc.values[16] : ctx.x[16], base + 4096);
+    }
+    // Mutate the import slot without retranslating or invalidating the caller.
+    for (unsigned index : {10u, 10u, 12u, 10u, 12u}) {
+        const auto address = base + 4 * index;
+        std::memcpy(page + 32, &address, sizeof address);
+        auto ctx = r.context(4712);
+        ctx.pc = base;
+        ctx.x[1] = 0;
+        const auto res = r.machine.run(ctx, code, kReturnToHostPc);
+        FX_REQUIRE(res.ok && res.reason == ExitReason::brk && res.arg == 7);
+        FX_CHECK_EQ(ctx.x[0], index == 10 ? 17u : 29u);
+        FX_CHECK_EQ(ctx.x[1], 1u);
+        FX_CHECK_EQ(ctx.x[16], address);
+        FX_CHECK_EQ(ctx.x[30], base + 4);
+    }
+}
+
 FX_TEST(inline_leaf_with_slow_call) {
     auto& r = runner();
     using namespace a64;

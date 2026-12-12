@@ -1083,8 +1083,9 @@ void build_plan(std::uint64_t guest_pc, const CodeSource& code, const TranslateO
     // bounds, which must start at the target, else a window after it) is at
     // most overrides.inline_max instructions of straight-line code, branches
     // and loops, with no calls, SVC/BRK/HLT, interpret exits or indirect
-    // branches other than RET X30, and no other instruction reads or writes
-    // x30. x30 then holds the return address throughout the body (the BL
+    // branches other than RET X30 or the BR of a three-word import stub.
+    // No other instruction reads or writes x30. The BL's link register
+    // then holds the return address throughout the body (the BL
     // writes it), so RET X30 transfers to the BL's continuation: the copy
     // needs no RSB push or pop, and fault sites and exits inside it see the
     // exact guest state (callee pcs, x30, SP). Direct branches out of the body
@@ -1134,7 +1135,7 @@ void build_plan(std::uint64_t guest_pc, const CodeSource& code, const TranslateO
         }
         body_stack.clear();
         body_stack.push_back(target);
-        bool has_ret = false;
+        bool has_return_or_stub = false;
         bool straight = true;
         while (!body_stack.empty()) {
             const auto pc = body_stack.back();
@@ -1168,6 +1169,17 @@ void build_plan(std::uint64_t guest_pc, const CodeSource& code, const TranslateO
                 body_stack.push_back(pc + 4);
                 break;
             case Flow::indirect:
+                // Mach-O import stub. Copy all three instructions, including
+                // the faulting read of the mutable binding. The final BR
+                // dispatches with the caller's link address and inline cache.
+                if (!is_ret && bodies.size() == first + 3 && body_stack.empty() &&
+                    pi.pc == target + 8 && pi.inst.kind == Kind::branch_reg && pi.inst.rn == 16 &&
+                    (bodies[first].inst.word & 0x9f00001fu) == 0x90000010u &&       // ADRP x16
+                    (bodies[first + 1].inst.word & 0xffc003ffu) == 0xf9400210u &&   // LDR x16, [x16, #off]
+                    codegen_on(knob_hw_rsb)) {
+                    has_return_or_stub = true;
+                    break;
+                }
                 if (!is_ret) return reject();
                 // Fallthrough is visited first, so up to the first jump or
                 // return we have a contiguous, already sorted prefix.
@@ -1177,12 +1189,12 @@ void build_plan(std::uint64_t guest_pc, const CodeSource& code, const TranslateO
                 if (straight && body_stack.size() == 1 && bodies.size() - first <= 8)
                     prefix = static_cast<std::uint32_t>(bodies.size() - first);
                 straight = false;
-                has_ret = true;
+                has_return_or_stub = true;
                 break;
             default: return reject();   // calls, SVC, traps, interpret exits
             }
         }
-        if (!has_ret) return reject();
+        if (!has_return_or_stub) return reject();
         std::sort(bodies.begin() + first, bodies.end(),
                   [](const PlanInst& a, const PlanInst& b) { return a.pc < b.pc; });
         body_list.push_back({target, first, static_cast<std::uint32_t>(bodies.size() - first)});
@@ -1531,6 +1543,9 @@ void build_plan(std::uint64_t guest_pc, const CodeSource& code, const TranslateO
                     copy.link_pc = plan.insts[i].link_pc;
                     copy.reads = 0;   // emits no code
                     copy.may_fault = false;
+                } else if (copy.inst.kind == Kind::branch_reg && copy.flow == Flow::indirect) {
+                    copy.link_pc = plan.insts[i].link_pc;
+                    copy.reads |= 1u << 30;
                 }
                 sorted.push_back(copy);
             }
@@ -1618,6 +1633,8 @@ void build_plan(std::uint64_t guest_pc, const CodeSource& code, const TranslateO
                               ? i + 1 : -1;
         if (pi.inline_call) {
             pi.fall = i + 1;   // the callee copy (its first instruction is the target)
+        } else if (pi.segment && pi.inst.kind == Kind::branch_reg) {
+            pi.continuation = find_index(pi.link_pc);
         } else if (pi.inline_ret) {
             // The continuation (main region): straight-line when laid out next.
             const auto c = find_index(pi.link_pc);
