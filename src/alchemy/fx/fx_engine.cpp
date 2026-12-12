@@ -606,13 +606,24 @@ struct FxEngine::Shared {
     std::atomic<bool> explicit_flush_active{false};
 
     mutable std::shared_mutex call_lock;
-    std::vector<std::shared_ptr<const GuestCallHandler>> calls;
-    // Lock-free view of `calls` for the dispatch path (every synthetic call):
-    // a handler stays alive in `calls` or `retired_calls` until the engine
-    // ends, so a pointer read here never dangles.
+    // Addresses are never reused. Each slot is written once, then remains
+    // alive until Shared dies, including during self-unregister and reentry.
+    // Only the published pointer changes when a handler is unregistered.
     std::unique_ptr<std::atomic<const GuestCallHandler*>[]> call_table{
         new std::atomic<const GuestCallHandler*>[kMaximumGuestCalls]{}};
-    std::vector<std::shared_ptr<const GuestCallHandler>> retired_calls;
+    static constexpr std::size_t handlers_per_block = 256;
+    std::unique_ptr<GuestCallHandler[]> call_blocks[kMaximumGuestCalls / handlers_per_block];
+    static_assert(kMaximumGuestCalls % handlers_per_block == 0);
+
+    // Under call_lock, or during construction for the fault continuation.
+    void publish_call(std::uint64_t index, GuestCallHandler handler) {
+        auto& block = call_blocks[index / handlers_per_block];
+        if (!block) block = std::make_unique<GuestCallHandler[]>(handlers_per_block);
+        auto& slot = block[index % handlers_per_block];
+        slot = std::move(handler);
+        call_table[index].store(&slot, std::memory_order_release);
+    }
+
     // Slots whose handlers use no SIMD/FP register (set_guest_call_integer_only).
     std::unique_ptr<std::atomic<std::uint8_t>[]> integer_only{new std::atomic<std::uint8_t>[kMaximumGuestCalls]{}};
     // Slots with a leaf fast path (set_guest_call_leaf): a Leaf value.
@@ -693,7 +704,6 @@ struct FxEngine::Shared {
         }
         vm::protect(slots, size, vm::kReadOnly);
         fx::register_guest_code_memory(kGuestCallBase, kGuestCallEnd - kGuestCallBase);
-        calls.resize(kMaximumGuestCalls);
         alchemy::perf::set_slot_layout(kGuestCallBase, kGuestCallStride);
 
         // The two highest slots stay reserved (the second is the fault raise
@@ -701,7 +711,7 @@ struct FxEngine::Shared {
         const auto raise_index = kMaximumGuestCalls - 1;
         g_rethrow_call = kGuestCallBase + (kMaximumGuestCalls - 2) * kGuestCallStride;
         fault_raise_call = kGuestCallBase + raise_index * kGuestCallStride;
-        calls[raise_index] = std::make_shared<const GuestCallHandler>([](CpuState& state, GuestMemory& memory) {
+        publish_call(raise_index, [](CpuState& state, GuestMemory& memory) {
             if (!t_fault) throw std::runtime_error("alchemy-fx: fault continuation without a pending fault");
             const auto fault = std::move(*t_fault);
             t_fault.reset();
@@ -709,7 +719,6 @@ struct FxEngine::Shared {
             if (const auto& deliver = alchemy::fault_signal_delivery(); deliver && deliver(state, memory, fault.info)) return;
             alchemy::terminate_by_signal(fault.signal, fault.reason);
         });
-        call_table[raise_index].store(calls[raise_index].get(), std::memory_order_release);
         fx::set_guest_fault_hook(&Shared::fault_hook, this);
         fx::set_demand_commit_hook(&Shared::demand_commit_hook, this);
         take_load_range_for_test();
@@ -1632,9 +1641,9 @@ std::uint64_t FxEngine::register_guest_call(GuestCallHandler handler) {
     std::unique_lock lock(shared_->call_lock);
     if (shared_->next_call == kMaximumGuestCalls - 2)   // the top two slots belong to the fault filter
         throw std::runtime_error("synthetic guest call address space exhausted");
-    const auto index = shared_->next_call++;
-    shared_->calls[index] = std::make_shared<const GuestCallHandler>(std::move(handler));
-    shared_->call_table[index].store(shared_->calls[index].get(), std::memory_order_release);
+    const auto index = shared_->next_call;
+    shared_->publish_call(index, std::move(handler));
+    ++shared_->next_call;
     // The native entry comes with the first call (install_native_entry).
     return kGuestCallBase + index * kGuestCallStride;
 }
@@ -2362,7 +2371,8 @@ void FxEngine::install_native_entry(std::uint64_t pc) {
     std::unique_lock lock(shared_->call_lock);
     // Only registered calls: the two reserved top slots stay on the SVC path
     // (the rethrow must leave through the dispatcher).
-    if (index >= shared_->next_call || !shared_->calls[index] || shared_->native_entry[index].load(std::memory_order_relaxed))
+    if (index >= shared_->next_call || !shared_->call_table[index].load(std::memory_order_relaxed) ||
+        shared_->native_entry[index].load(std::memory_order_relaxed))
         return;
     // Leaf fast paths skip the perf frame: with ALCHEMY_PERF every call is counted by its handler.
     fx::HostLeaf leaf = nullptr;
@@ -2489,12 +2499,9 @@ FX_GENERATED_ABI void FxEngine::host_callback(fx::GuestContext& ctx, void* user)
 void FxEngine::unregister_guest_call(std::uint64_t address) {
     std::unique_lock lock(shared_->call_lock);
     const auto index = (address - kGuestCallBase) / kGuestCallStride;
-    if (address < kGuestCallBase || address >= kGuestCallEnd || !shared_->calls[index])
+    if (address < kGuestCallBase || address >= kGuestCallEnd || !shared_->call_table[index].load(std::memory_order_relaxed))
         throw std::runtime_error("unknown synthetic guest call address");
     shared_->call_table[index].store(nullptr, std::memory_order_release);
-    // A call may still be running the handler on another thread.
-    shared_->retired_calls.push_back(std::move(shared_->calls[index]));
-    shared_->calls[index].reset();
     if (shared_->native_entry[index].exchange(0, std::memory_order_acq_rel)) fx::unregister_host_entry(address);
 }
 

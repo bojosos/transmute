@@ -20,7 +20,7 @@
 //   asl_search matches them against queries (equal/not equal/ordering/true,
 //   with casefold, prefix, suffix, substring and numeric modifiers; regular
 //   expressions fail explicitly). Messages of other processes are not visible.
-//   cfmakeraw, cfsetspeed (Darwin termios layout), mach_wait_until,
+//   mach_wait_until,
 //   memset_pattern4, arc4random_uniform (rejection sampling over
 //   arc4random), matrix_identity_float4x4.
 //   CFAllocatorAllocate/Deallocate (the default, system and malloc allocators;
@@ -350,30 +350,6 @@ void install_system_functions(Support& support) {
     support.function(libsystem, "_asl_free", [release_asl](CpuState& s, GuestMemory&) { if (s.x[0]) release_asl(s.x[0]); });
     support.function(libsystem, "_asl_release", [release_asl](CpuState& s, GuestMemory&) { if (s.x[0]) release_asl(s.x[0]); });
     support.function(libsystem, "_asl_close", [release_asl](CpuState& s, GuestMemory&) { if (s.x[0]) release_asl(s.x[0]); });
-
-    // ---- termios ----
-    // struct termios { tcflag_t c_iflag, c_oflag, c_cflag, c_lflag (8 bytes each); cc_t c_cc[20]; speed_t c_ispeed, c_ospeed; }
-    support.function(libsystem, "_cfmakeraw", [](CpuState& s, GuestMemory& m) {
-        const auto t = s.x[0];
-        auto iflag = m.read64(t), oflag = m.read64(t + 8), cflag = m.read64(t + 16), lflag = m.read64(t + 24);
-        iflag &= ~std::uint64_t{0x2000 | 0x400 | 0x10 | 0x2 | 0x8 | 0x20 | 0x40 | 0x80 | 0x100 | 0x200 | 0x4};   // IMAXBEL IXOFF INPCK BRKINT PARMRK ISTRIP INLCR IGNCR ICRNL IXON IGNPAR
-        iflag |= 0x1;   // IGNBRK
-        oflag &= ~std::uint64_t{0x1};   // OPOST
-        lflag &= ~std::uint64_t{0x8 | 0x2 | 0x4 | 0x10 | 0x100 | 0x80 | 0x400 | 0x80000000ULL | 0x400000 | 0x20000000};   // ECHO ECHOE ECHOK ECHONL ICANON ISIG IEXTEN NOFLSH TOSTOP PENDIN
-        cflag &= ~std::uint64_t{0x300 | 0x1000};   // CSIZE PARENB
-        cflag |= 0x300 | 0x800;   // CS8 CREAD
-        m.write64(t, iflag);
-        m.write64(t + 8, oflag);
-        m.write64(t + 16, cflag);
-        m.write64(t + 24, lflag);
-        m.write8(t + 32 + 16, 1);   // c_cc[VMIN]
-        m.write8(t + 32 + 17, 0);   // c_cc[VTIME]
-    });
-    support.function(libsystem, "_cfsetspeed", [](CpuState& s, GuestMemory& m) {
-        m.write64(s.x[0] + 56, s.x[1]);
-        m.write64(s.x[0] + 64, s.x[1]);
-        s.x[0] = 0;
-    });
 
     // ---- miscellany ----
     // mach_absolute_time counts nanoseconds here (timebase 1/1).

@@ -29,17 +29,39 @@ namespace alchemy {
 namespace {
 
 constexpr std::string_view libsystem = "/usr/lib/libSystem.B.dylib";
+// The two fixed name sets on the registration and bind paths have many
+// different lengths. Index the candidates at compile time. Most names
+// (notably the long synthetic Objective-C method symbols) have no candidates.
+template<std::size_t N>
+struct RegistrationNames {
+    std::array<std::string_view, N> names;
+    std::array<std::uint64_t, 64> by_length{};
+    consteval explicit RegistrationNames(std::array<std::string_view, N> values) : names(values) {
+        static_assert(N <= 64);
+        for (std::size_t i = 0; i < N; ++i) by_length.at(names[i].size()) |= 1ULL << i;
+    }
+    bool contains(std::string_view value) const noexcept {
+        if (value.size() >= by_length.size()) return false;
+        auto candidates = by_length[value.size()];
+        while (candidates) {
+            if (names[static_cast<std::size_t>(std::countr_zero(candidates))] == value) return true;
+            candidates &= candidates - 1;
+        }
+        return false;
+    }
+};
+
 // libSystem's component libraries, and /usr/lib/libSystem.dylib (the symbolic
 // link to libSystem.B.dylib that code dlopens by its unversioned name).
-constexpr std::array system_aliases{
+constexpr RegistrationNames<11> system_aliases{{
     "/usr/lib/libSystem.dylib", "/usr/lib/system/libsystem_c.dylib", "/usr/lib/system/libsystem_m.dylib",
     "/usr/lib/system/libsystem_malloc.dylib", "/usr/lib/system/libsystem_pthread.dylib",
     "/usr/lib/system/libsystem_platform.dylib", "/usr/lib/system/libsystem_kernel.dylib",
     "/usr/lib/system/libdyld.dylib", "/usr/lib/system/libsystem_info.dylib",
-    "/usr/lib/system/libsystem_blocks.dylib", "/usr/lib/system/libdispatch.dylib"};
+    "/usr/lib/system/libsystem_blocks.dylib", "/usr/lib/system/libdispatch.dylib"}};
 
 bool system_alias(std::string_view value) {
-    return std::find(system_aliases.begin(), system_aliases.end(), value) != system_aliases.end();
+    return system_aliases.contains(value);
 }
 
 // Frameworks that re-export each other's API: AudioUnit.framework is a thin
@@ -393,8 +415,10 @@ bool ProcessContext::fast_path_allowed(std::string_view symbol) const {
 
 std::uint64_t ProcessContext::install_function(std::string symbol,
     transmute::GuestCallHandler handler, std::string library, const std::source_location& where) {
-    registration_audit::record_export(system_alias(library) ? libsystem : std::string_view(library), symbol, where,
-        system_alias(library));
+    if (registration_audit::enabled()) {
+        const bool alias = system_alias(library);
+        registration_audit::record_export(alias ? libsystem : std::string_view(library), symbol, where, alias);
+    }
     const bool traced = traced_call(symbol);
     if (traced) {
         handler = [this, inner = std::move(handler), name = symbol](transmute::CpuState& state, transmute::GuestMemory& memory) {
@@ -471,18 +495,23 @@ std::uint64_t ProcessContext::install_function(std::string symbol,
     // Installing over a placeholder (an explicit-failure stub) makes this the
     // real export: later gap-filling providers must not replace it.
     static_cast<void>(take_placeholder_export(*this, library, symbol));
-    // Every provider call is checked on a thread that runs a fork child.
-    auto guarded = [symbol, library, inner = std::move(handler)](transmute::CpuState& state, transmute::GuestMemory& memory) {
+    // The guard owns the original strings. Use the export key for registration
+    // until it moves into the table, avoiding two extra copies per callback.
+    auto key = export_key(library, symbol);
+    const auto registered_library = std::string_view(key).substr(0, library.size());
+    const auto registered_symbol = std::string_view(key).substr(library.size() + 1);
+    auto guarded = [symbol = std::move(symbol), library = std::move(library), inner = std::move(handler)]
+                   (transmute::CpuState& state, transmute::GuestMemory& memory) {
         if (auto* guard = current_fork_child_guard) guard->check_call(library, symbol);
         inner(state, memory);
     };
     const auto address = engine_.register_guest_call(std::move(guarded));
-    perf::name_address(address, symbol);
+    perf::name_address(address, registered_symbol);
     // The hottest libSystem/libobjc calls (thousands per frame) touch no
     // SIMD/FP register: their entries copy only the integer state. A callee
     // that runs guest code (objc_release -> dealloc) is fine: the vector
     // registers it leaves behind are caller-saved or restored by the callee.
-    static const std::array<std::string_view, 37> integer_only{
+    static constexpr RegistrationNames<37> integer_only{{
         "___tlv_bootstrap", "__tlv_bootstrap", "__alchemy_tlv_bootstrap_slow_path",
         "__alchemy_pthread_self_slow", "__alchemy_pthread_getspecific_slow",
         "__alchemy_os_unfair_lock_lock_slow", "__alchemy_os_unfair_lock_trylock_slow", "__alchemy_os_unfair_lock_unlock_slow",
@@ -491,19 +520,19 @@ std::uint64_t ProcessContext::install_function(std::string symbol,
         "_memcpy", "_memmove", "_memset", "_bzero", "_memcmp", "_memchr", "_strlen", "_strcmp", "_strncmp", "_strchr",
         "_strcpy", "_pthread_self", "_pthread_equal", "_pthread_mutex_lock", "_pthread_mutex_unlock",
         "_pthread_mutex_trylock", "_pthread_getspecific", "_pthread_setspecific", "___error", "_objc_retain",
-        "_objc_release", "_objc_autoreleasePoolPush"};
+        "_objc_release", "_objc_autoreleasePoolPush"}};
     // (__tlv_bootstrap's slow path is libSystem's under an internal name.)
-    if (library == libsystem || library == "/usr/lib/libobjc.A.dylib" || library == "alchemy.internal")
-        if (std::find(integer_only.begin(), integer_only.end(), symbol) != integer_only.end())
+    if (registered_library == libsystem || registered_library == "/usr/lib/libobjc.A.dylib" || registered_library == "alchemy.internal")
+        if (integer_only.contains(registered_symbol))
             mark_engine_call_integer_only(engine_, address);
     // libSystem's pure memory/string functions may skip their handler (and the
     // fork-child check, which allows them) while no byte faults; a traced call
     // keeps its trace.
-    if (library == libsystem && !traced) mark_engine_call_leaf(engine_, address, symbol);
+    if (registered_library == libsystem && !traced) mark_engine_call_leaf(engine_, address, registered_symbol);
     try {
         std::lock_guard lock(mutex_);
         callbacks_.push_back(address);
-        exports_.insert_or_assign(export_key(library, symbol), RuntimeExport{address});
+        exports_.insert_or_assign(std::move(key), RuntimeExport{address});
     } catch (...) {
         engine_.unregister_guest_call(address);
         throw;
@@ -513,8 +542,10 @@ std::uint64_t ProcessContext::install_function(std::string symbol,
 
 void ProcessContext::install_export(std::string library, std::string symbol, RuntimeExport value,
     const std::source_location& where) {
-    registration_audit::record_export(system_alias(library) ? libsystem : std::string_view(library), symbol, where,
-        system_alias(library), value.address);
+    if (registration_audit::enabled()) {
+        const bool alias = system_alias(library);
+        registration_audit::record_export(alias ? libsystem : std::string_view(library), symbol, where, alias, value.address);
+    }
     static_cast<void>(take_placeholder_export(*this, library, symbol));
     std::lock_guard lock(mutex_);
     exports_.insert_or_assign(export_key(library, symbol), value);
@@ -578,7 +609,13 @@ struct ProviderOverrideRule {
     ProcessContext::ProviderOverrideMatcher matcher;
     std::string canonical;
 };
-std::vector<ProviderOverrideRule>& provider_override_rules() { static std::vector<ProviderOverrideRule> value; return value; }
+using ProviderRules = std::vector<ProviderOverrideRule>;
+// Updates are rare. Readers keep the current rules alive while invoking
+// matchers outside the registry lock (a matcher may itself register a rule).
+std::shared_ptr<const ProviderRules>& provider_override_rules() {
+    static std::shared_ptr<const ProviderRules> value;
+    return value;
+}
 } // namespace
 
 void ProcessContext::add_provider_library(std::string library) {
@@ -588,24 +625,31 @@ void ProcessContext::add_provider_library(std::string library) {
 
 void ProcessContext::add_provider_override(ProviderOverrideMatcher matcher, std::string canonical_library) {
     std::lock_guard lock(added_provider_mutex());
-    auto& rules = provider_override_rules();
-    for (auto& rule : rules) {
+    auto& published = provider_override_rules();
+    auto rules = published ? std::make_shared<ProviderRules>(*published) : std::make_shared<ProviderRules>();
+    for (auto& rule : *rules) {
         if (rule.canonical == canonical_library) {
             rule.matcher = std::move(matcher);
+            published = std::move(rules);
             return;
         }
     }
-    rules.push_back(ProviderOverrideRule{std::move(matcher), std::move(canonical_library)});
+    rules->push_back(ProviderOverrideRule{std::move(matcher), std::move(canonical_library)});
+    published = std::move(rules);
 }
 
 std::string ProcessContext::provider_override(std::string_view library) {
-    std::vector<ProviderOverrideRule> rules;
+    std::shared_ptr<const ProviderRules> rules;
     {
         std::lock_guard lock(added_provider_mutex());
         rules = provider_override_rules();
     }
-    for (const auto& rule : rules) {
-        if (rule.matcher && rule.matcher(library)) return rule.canonical;
+    if (!rules) return {};
+    for (const auto& rule : *rules) {
+        // Preserve the per-call state of mutable matchers without allocating
+        // a new vector and a copy of every canonical library on each lookup.
+        const auto matcher = rule.matcher;
+        if (matcher && matcher(library)) return rule.canonical;
     }
     return {};
 }

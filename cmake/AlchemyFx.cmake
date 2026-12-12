@@ -70,6 +70,14 @@ if(MSVC)
     # Host threads run fx dispatchers and nested guest<->host callback frames;
     # guest stacks are separate fx allocations. 8 MiB is reserve, not commit.
     target_link_options(alchemy-fx PRIVATE /DEBUG /STACK:8388608)
+    if(ALCHEMY_GUI_SOURCES)
+        # A command-line process may never call the host multimedia stack.
+        # Keep these Windows function imports off the initial load path.
+        target_link_libraries(alchemy-fx PRIVATE delayimp)
+        foreach(dll MF MFPlat MFReadWrite MMDevAPI AVRT WindowsCodecs OPENGL32)
+            target_link_options(alchemy-fx PRIVATE "/DELAYLOAD:${dll}.dll")
+        endforeach()
+    endif()
 
     # Keep both the target and output distinct from the alchemy CLI on
     # case-insensitive filesystems. Packaging names the launcher Alchemy.exe.
@@ -83,6 +91,13 @@ if(MSVC)
 else()
     # The main thread's stack is the host's limit (ulimit -s, usually 8 MiB).
     target_compile_options(alchemy-fx PRIVATE -include "${alchemy_fx_prelude}")
+endif()
+
+if(BUILD_TESTING AND COMMAND alchemy_gui_add_unit_test)
+    alchemy_gui_add_unit_test(alchemy_fx_callback_lifetime tests/alchemy_fx_callback_lifetime_tests.cpp)
+    set_tests_properties(alchemy_fx_callback_lifetime PROPERTIES ENVIRONMENT "ALCHEMY_PERF=0;ALCHEMY_FX_SVC_CALLS=0")
+    add_test(NAME alchemy_fx_callback_lifetime_svc COMMAND alchemy_fx_callback_lifetime --svc)
+    set_tests_properties(alchemy_fx_callback_lifetime_svc PROPERTIES TIMEOUT 60 ENVIRONMENT "ALCHEMY_FX_SVC_CALLS=1")
 endif()
 
 # Engine tests: Mach-O fixtures run in separate alchemy-fx processes.

@@ -1,6 +1,7 @@
 #include <pthread.h>
 #include <pthread/introspection.h>
 #include <pthread/qos.h>
+#include <dlfcn.h>
 #include <errno.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -40,6 +41,10 @@ static void *run(void *arg) {
         pthread_getspecific(key) != &token || pthread_setname_np("sdk.worker") || pthread_getname_np(self, name, sizeof(name)) ||
         strcmp(name, "sdk.worker") || pthread_get_qos_class_np(self, &qos, &relative) ||
         qos != QOS_CLASS_UTILITY || relative != -3) return NULL;
+    // The first framework lookup happens on a worker. Its provider table
+    // must already include classes installed late in AppKit registration.
+    void *kit = dlopen("/System/Library/Frameworks/AppKit.framework/AppKit", RTLD_NOW | RTLD_LOCAL);
+    if (!kit || !dlsym(kit, "OBJC_CLASS_$_NSLevelIndicator") || dlclose(kit)) return NULL;
     return arg;
 }
 

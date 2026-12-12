@@ -1,6 +1,7 @@
 #include "alchemy/module_loader.hpp"
 #include "alchemy/alchemy_root.hpp"
 #include "alchemy/darwin_frameworks.hpp"
+#include "alchemy/deferred_frameworks.hpp"
 #include "alchemy/engine_adapter.hpp"
 #include "alchemy/host/files.hpp"
 #include "alchemy/path.hpp"
@@ -272,6 +273,9 @@ struct ModuleLoader::Implementation {
         } else {
             selected->image = MachOImage::load(source);
         }
+#ifdef ALCHEMY_WITH_GUI
+        if (!root) DeferredFrameworks::check_image(context, selected->image);
+#endif
         for (std::size_t index = 0; index < selected->image.exports().size(); ++index) {
             selected->export_index.emplace(selected->image.exports()[index].name, index);
         }
@@ -723,7 +727,18 @@ struct ModuleLoader::Implementation {
         for (std::size_t index = first; index < modules.size(); ++index) {
             auto& module = *modules[index];
             module.image.bind(context.main_engine(), module.base,
-                [&](std::int32_t ordinal, std::string_view symbol_name, bool) { return binding(module, ordinal, symbol_name); });
+                [&](std::int32_t ordinal, std::string_view symbol_name, bool) {
+                    auto address = binding(module, ordinal, symbol_name);
+#ifdef ALCHEMY_WITH_GUI
+                    // A C symbol may be supplied by a later provider even
+                    // under a libSystem identity. Retry weak imports too.
+                    if (!address && DeferredFrameworks::complete(context, "providers: unresolved binding")) {
+                        if (perf::enabled()) perf::phase("providers: requested " + std::string(symbol_name));
+                        address = binding(module, ordinal, symbol_name);
+                    }
+#endif
+                    return address;
+                });
             if (perf::enabled() && utf8(module.image.source()).find("cpython-") != std::string::npos)
                 perf::phase("first Python extension module (dlopen)");
         }
@@ -1037,6 +1052,9 @@ std::uint64_t ModuleLoader::open(std::string_view path, unsigned flags, std::uin
         throw std::runtime_error("unsupported or conflicting dlopen flags");
     }
     auto& loader = *implementation_;
+#ifdef ALCHEMY_WITH_GUI
+    DeferredFrameworks::complete(loader.context, "providers: dlopen");
+#endif
     Implementation::Module* selected = nullptr;
     std::vector<Implementation::Module*> added;
     std::string provider;
@@ -1095,6 +1113,9 @@ std::uint64_t ModuleLoader::open(std::string_view path, unsigned flags, std::uin
 std::optional<RuntimeExport> ModuleLoader::symbol(std::uint64_t handle, std::string_view name,
                                                  std::uint64_t caller) {
     auto& loader = *implementation_;
+#ifdef ALCHEMY_WITH_GUI
+    DeferredFrameworks::complete(loader.context, "providers: dlsym");
+#endif
     std::unique_lock lock(loader.mutex);
     const std::string mangled = "_" + std::string(name);
     std::optional<RuntimeExport> result;

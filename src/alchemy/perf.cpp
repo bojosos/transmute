@@ -4,6 +4,7 @@
 #include "alchemy/host/time.hpp"
 
 #include <algorithm>
+#include <cstddef>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -52,16 +53,16 @@ struct Reporter {
     // Names of synthetic call addresses.
     std::unordered_map<std::uint64_t, std::string> names;
     // Periodic report: the previous snapshot.
-    std::vector<std::uint64_t> last_counters = std::vector<std::uint64_t>(counter_count);
-    std::vector<std::uint64_t> last_calls_main = std::vector<std::uint64_t>(slot_count);
-    std::vector<std::uint64_t> last_ticks_main = std::vector<std::uint64_t>(slot_count);
-    std::vector<std::uint64_t> last_calls = std::vector<std::uint64_t>(slot_count);
+    std::uint64_t last_counters[counter_count]{};
+    // The first presented frame supplies these baselines. CLI runs never need them.
+    std::vector<std::uint64_t> last_calls_main, last_ticks_main, last_calls;
     Clock::time_point last_report{};
     std::uint64_t first_frame_counters[counter_count]{};
     bool first_frame_seen{};
     Clock::time_point first_frame_time{};
     std::vector<std::uint64_t> first_calls_main, first_ticks_main, first_calls;
     bool exit_reported{};
+    double report_flushed_ms{};
     std::function<std::uint64_t()> sources[counter_count];
     // Keyed counts: category -> key -> count (current and at the last report).
     std::mutex keys_mutex;
@@ -222,8 +223,7 @@ Keys copy_keys() {
     return r.keys;
 }
 
-void snapshot(std::uint64_t* counters, std::vector<std::uint64_t>& calls_main, std::vector<std::uint64_t>& ticks_main,
-              std::vector<std::uint64_t>& calls) {
+void snapshot_counters(std::uint64_t* counters) {
     auto& r = reporter();
     for (unsigned c = 0; c < counter_count; ++c) {
         counters[c] = g_state.counters[c].load(std::memory_order_relaxed);
@@ -231,6 +231,11 @@ void snapshot(std::uint64_t* counters, std::vector<std::uint64_t>& calls_main, s
             try { counters[c] += r.sources[c](); } catch (...) {}
         }
     }
+}
+
+void snapshot(std::uint64_t* counters, std::vector<std::uint64_t>& calls_main, std::vector<std::uint64_t>& ticks_main,
+              std::vector<std::uint64_t>& calls) {
+    snapshot_counters(counters);
     calls_main.resize(slot_count);
     ticks_main.resize(slot_count);
     calls.resize(slot_count);
@@ -280,7 +285,16 @@ void start() {
     if (!period.empty()) r.period = std::max(0.25, std::atof(period.c_str()));
     r.last_report = Clock::now();
     phase("alchemy main");
-    std::atexit(report_exit);
+    std::atexit([] {
+        // Fx normally reports from its destructor. Distinguish the report itself
+        // from later exit hooks and the final OS teardown measured by the parent.
+        report_exit();
+        auto& state = reporter();
+        std::lock_guard lock(state.mutex);
+        std::fprintf(state.out, "[alchemy perf] shutdown: report flushed %.3f ms, atexit %.3f ms since process creation\n",
+                     state.report_flushed_ms, now_ms_since_creation());
+        std::fflush(state.out);
+    });
 }
 
 void phase(std::string_view name) {
@@ -443,9 +457,9 @@ void report_exit() {
     r.phases.emplace_back("exit report", now_ms_since_creation());
     write_phases(r.out, "exit");
     std::uint64_t counters[counter_count];
-    std::vector<std::uint64_t> calls_main, ticks_main, calls;
-    snapshot(counters, calls_main, ticks_main, calls);
     if (r.first_frame_seen) {
+        std::vector<std::uint64_t> calls_main, ticks_main, calls;
+        snapshot(counters, calls_main, ticks_main, calls);
         std::uint64_t delta[counter_count];
         for (unsigned c = 0; c < counter_count; ++c) delta[c] = counters[c] - r.first_frame_counters[c];
         for (std::size_t i = 0; i < slot_count; ++i) {
@@ -460,20 +474,30 @@ void report_exit() {
         write_latency(r.out, "run, from arrival", r.run_latency_arrival);
         write_latency(r.out, "run, from posting", r.run_latency_posted);
     } else {
+        snapshot_counters(counters);
+        // No frame deltas or timings here. Snapshot just active slots so the
+        // sort uses stable values even if a late worker is still counting.
+        struct CallCount { std::size_t index; std::uint64_t total, main; };
+        std::vector<CallCount> calls;
+        for (std::size_t i = 0; i < slot_count; ++i) {
+            const auto total = g_state.slot_calls[i].load(std::memory_order_relaxed);
+            if (total) calls.push_back({i, total, std::min(total, g_state.slot_calls_main[i].load(std::memory_order_relaxed))});
+        }
         std::fprintf(r.out, "[alchemy perf] no frame was presented; totals:\n");
         for (unsigned c = 0; c < counter_count; ++c)
             if (counters[c]) std::fprintf(r.out, "[alchemy perf]   %s=%llu\n", counter_name(c), static_cast<unsigned long long>(counters[c]));
         // Headless runs (renders, tests): the busiest synthetic calls of the whole run.
-        std::vector<std::size_t> order;
-        for (std::size_t i = 0; i < calls.size(); ++i)
-            if (calls[i]) order.push_back(i);
-        std::sort(order.begin(), order.end(), [&](std::size_t a, std::size_t b) { return calls[a] > calls[b]; });
+        const auto limit = calls.begin() + static_cast<std::ptrdiff_t>(std::min<std::size_t>(40, calls.size()));
+        std::partial_sort(calls.begin(), limit, calls.end(), [](const CallCount& a, const CallCount& b) {
+            return a.total == b.total ? a.index < b.index : a.total > b.total;
+        });
         std::fprintf(r.out, "[alchemy perf]   host calls by count, all threads (calls, main-thread calls):\n");
-        for (std::size_t k = 0; k < order.size() && k < 40; ++k)
-            std::fprintf(r.out, "[alchemy perf]     %12llu %12llu  %s\n", static_cast<unsigned long long>(calls[order[k]]),
-                         static_cast<unsigned long long>(calls_main[order[k]]), slot_name(order[k]).c_str());
+        for (auto it = calls.begin(); it != limit; ++it)
+            std::fprintf(r.out, "[alchemy perf]     %12llu %12llu  %s\n", static_cast<unsigned long long>(it->total),
+                         static_cast<unsigned long long>(it->main), slot_name(it->index).c_str());
     }
     std::fflush(r.out);
+    r.report_flushed_ms = now_ms_since_creation();
 }
 
 } // namespace alchemy::perf

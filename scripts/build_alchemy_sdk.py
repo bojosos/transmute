@@ -90,6 +90,7 @@ def verify(sdk, temp, engine, compiler, linker, env, blender_source, llvm_source
         (tests / "objc_runtime.m", ["-fno-objc-exceptions"], [], "SDK Objective-C runtime passed"),
         (tests / "objc_lifetime.m", ["-fno-objc-exceptions"], ["Foundation"], "SDK Objective-C lifetime passed"),
         (tests / "posix.c", ["-std=c11"], [], "SDK POSIX passed"),
+        (tests / "dynamic_frameworks.c", ["-std=c11"], [], "SDK dynamic frameworks passed"),
         (tests / "text.c", ["-std=c11"], [], "SDK text passed"),
         (tests / "wide_stdio.c", ["-std=c11"], [], "SDK wide stdio passed"),
         (tests / "directory.c", ["-std=c11"], [], "SDK directory passed"),

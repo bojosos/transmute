@@ -57,6 +57,29 @@ engine: fx (src/fx/...), with its own host seams (src/fx/host/)
   `src/alchemy/gui/install.cpp`. Each row is one framework installer, and
   the registration audit reports owners by row name.
 
+## Command-line startup
+
+`run_program` always constructs libSystem, libobjc, CoreFoundation, the
+Foundation bridge and the headless providers. In GUI builds a two-level
+Mach-O with a known set of C or C++ dependencies can defer the remaining
+frameworks. The decision uses the image metadata and imports. It applies
+equally to renamed executables. Objective-C, Swift and unknown dependencies
+take the full path.
+
+The `command_line` rows in `src/alchemy/gui/install.cpp` have no setup
+dependency on an omitted row. Their original relative order is preserved.
+The loader checks transitive images too. A missing binding, including a weak
+one, triggers the remaining rows before retrying resolution. The loader
+also completes installation before `dlopen` and `dlsym`. Both guest worker
+creation paths do the same before starting another thread. This keeps
+registration on the launching thread and out of concurrent guest execution.
+
+Use `ALCHEMY_EAGER_FRAMEWORKS=1` to compare with the full table.
+`ALCHEMY_PERF=1` identifies the command-line path, the reason for any
+subsequent full installation, and the number of registered callbacks.
+Doctor, registration audits, missing-symbol probes and SDK export generation
+use the complete table from the start.
+
 ## One owner per name
 
 * **Every export** (function or data), **every Objective-C class** and

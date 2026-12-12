@@ -24,7 +24,8 @@ UNWIND = ["__Unwind_Resume", "__Unwind_RaiseException", "__Unwind_DeleteExceptio
           "___deregister_frame", "__Unwind_GetIPInfo", "__Unwind_ForcedUnwind", "__Unwind_GetDataRelBase",
           "__Unwind_GetTextRelBase", "__Unwind_GetGR"]
 # dyld's image API is served by the loader core, outside the registration audit.
-DYLD = ["__dyld_image_count", "__dyld_get_image_header", "__dyld_get_image_name", "__dyld_get_image_vmaddr_slide",
+DYLD = ["_dlopen", "_dlsym", "_dlclose", "_dlerror", "_dladdr",
+        "__dyld_image_count", "__dyld_get_image_header", "__dyld_get_image_name", "__dyld_get_image_vmaddr_slide",
         "__dyld_register_func_for_add_image", "__dyld_register_func_for_remove_image", "__NSGetExecutablePath",
         "__NSGetArgc", "__NSGetArgv", "__NSGetEnviron", "__NSGetProgname", "__NSGetMachExecuteHeader"]
 LIBSYSTEM_ALIASES = ["libc", "libm", "libpthread", "libdl", "libdyld"]

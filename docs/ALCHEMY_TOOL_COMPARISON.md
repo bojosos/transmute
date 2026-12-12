@@ -1,7 +1,7 @@
-# Running the same macOS tools under Alchemy and Darling
+# Comparing macOS tools under Alchemy, Darling and native macOS
 
 [`compare_macos_tools.py`](../scripts/apps-wave/compare_macos_tools.py) runs four
-unmodified universal macOS executables with the same SDK header tree. It checks
+macOS executables with the same SDK header tree. It checks
 the results outside the guest. The SDK headers provide a reproducible workload
 and contain no Apple binaries.
 
@@ -16,7 +16,7 @@ Ninja plans commands and CTest discovers tests. Neither executes the generated
 test commands. CPack must recreate the archive on each run. Its ZIP timestamps,
 compression ratio and directory entries can differ. The checks compare payloads.
 
-## Reproduce
+## Compare the same ARM64 guest
 
 Use the universal macOS Ninja executable and an intact macOS CMake.app bundle.
 Copy the **same bytes** to each host, including the packaged SDK's `usr/include`
@@ -24,31 +24,151 @@ tree. Run from a writable scratch directory with host Python. If using a
 Darling prefix, expose that directory and the tools under `/Volumes/SystemRoot`.
 The runner constructs those guest paths from the absolute Linux paths.
 
+Use `--arch arm64` on Windows with Alchemy FX. For both Alchemy and Darling,
+an explicit architecture selects a private copy of that Mach-O slice, preserving
+its exact bytes. The harness verifies the thin executable header and rejects
+missing, duplicate or malformed slices. The temporary tools retain CMake's
+adjacent `share` directory and the `cmake` sibling needed by CTest and CPack.
+The original bundle remains untouched.
+
 ```powershell
 python.exe -I C:/dev/transmute/scripts/apps-wave/compare_macos_tools.py run `
   --alchemy C:/dev/transmute/build-fx/Release/alchemy-fx.exe `
   --runtime C:/dev/transmute/artifacts/alchemy-llvm-arm64 `
   --ninja C:/bench/ninja --cmake-bin C:/bench/CMake.app/Contents/bin `
-  --headers C:/bench/include --runs 3 --out alchemy.json
+  --headers C:/bench/include --arch arm64 --runs 3 --out alchemy-arm64.json
 ```
+
+On Apple Silicon, use native arm64 Python and the same original signed
+executables. The timed launch is `/usr/bin/arch -arm64 <original> ...`.
+The runner does not re-sign the bundle or bypass macOS execution policy.
+It rejects Intel macOS, a translated x86_64 Python and other host operating
+systems for `--native`. Copy both reports to one machine to compare.
+
+```sh
+python3 -I /bench/compare_macos_tools.py run \
+  --native --ninja /bench/ninja --cmake-bin /bench/CMake.app/Contents/bin \
+  --headers /bench/include --runs 3 --out native-arm64.json
+python3 -I /bench/compare_macos_tools.py compare alchemy-arm64.json native-arm64.json
+```
+
+## Test another engine or architecture
+
+Request the same architecture from Darling where supported. The launcher
+must actually run the selected executable. If the guest ISA is unavailable,
+the runner reports the launch failure and cannot produce a speed comparison
+for that case. An explicit `--arch x86_64` also works as a capability check.
+Selecting an Intel slice cannot add Intel execution support to Alchemy FX.
 
 ```sh
 python3 -I /bench/compare_macos_tools.py run \
   --darling /usr/bin/darling --ninja /bench/ninja \
   --cmake-bin /bench/CMake.app/Contents/bin --headers /bench/include \
-  --runs 3 --out darling.json
-python3 -I /bench/compare_macos_tools.py compare alchemy.json darling.json
+  --arch arm64 --runs 3 --out darling-arm64.json
+python3 -I /bench/compare_macos_tools.py compare alchemy-arm64.json darling-arm64.json
 ```
+
+Omit `--arch` with Alchemy or Darling to leave universal selection to the
+launcher. These reports record `launcher-default` because the runner cannot
+confirm which slice ran. To compare different architectures, launcher defaults
+or older reports without slice information, explicitly request an application-level
+comparison. This still checks the original executable hashes and workload.
+
+```sh
+python3 -I /bench/compare_macos_tools.py compare --allow-cross-isa alchemy-arm64.json darling-x86_64.json
+```
+
+## Compare two builds of one engine
+
+Run the same workload twice on the same host with the same runtime directory.
+Use `--arch arm64 --label before --out before.json` with the first Alchemy
+executable and `--arch arm64 --label after --out after.json` with the second.
+Then run the comparison in baseline-first order.
+
+```sh
+python3 -I /bench/compare_macos_tools.py compare before.json after.json
+```
+
+Each run hashes the launcher executable before timing. A comparison of two
+builds requires distinct launcher SHA-256 hashes, the same explicitly selected
+guest architecture and matching inputs and slices. The `--allow-cross-isa`
+flag applies only to different engines. Labels are optional and the table
+uses abbreviated hashes when the labels are missing or identical. The hashes
+identify the launcher file only. Keep its dependencies and host conditions
+consistent for a before-and-after measurement.
+
+## Timing and validation
+
+For a quick check, add `--cases ninja cmake --max-headers 32 --runs 1` on both
+hosts. The header limit takes a deterministic prefix sorted by relative path.
+Any subset of the four cases works. A Ninja-only run needs no `--cmake-bin`
+and CMake-only runs need no `--ninja`. Increase the header count to see how
+elapsed time changes as the workload grows.
 
 Each tool gets one verified warmup and three measured launches by default.
 Timing starts before spawning the launcher and stops when it exits. Verification
-and fixture preparation are outside the timer. Reports include executable
-hashes, a digest of inputs and arguments, warmup and individual times, and a
-diagnostic for failures. Copy both JSON reports to one machine for comparison.
-Mismatched inputs or executables invalidate the comparison. A failed case has
-no median and returns a nonzero exit code from both `run` and `compare`.
+and fixture preparation are outside the timer. Reports include host OS and
+architecture, guest selection, original and selected executable SHA-256 hashes,
+a digest of header names, contents, generated fixtures and arguments, warmup
+and individual times, and a diagnostic for failures. A blocking process wait
+records completion without periodic timeout polling.
 
-## Measured on 2026-12-12
+The default comparison requires matching inputs, case sets, original executables,
+guest architecture and selected slice hashes. A failed case has no median and
+returns a nonzero exit code from both `run` and `compare`. An invalid input,
+such as a missing slice, stops setup before timing. Run the lightweight harness
+tests with `python3 -I -B tests/test_compare_macos_tools.py`.
+
+## Alchemy FX startup measurements on 2026-12-12
+
+Both Windows Release builds ran the same ARM64 slices of Ninja 1.13.2 and
+CMake 4.4.5 (including CTest and CPack), the same Alchemy LLVM runtime and
+the same 313 headers. The workload digest was
+`20c8ba90c68c0bb024c79f6a218fe6ff0cd37a2861a2226ee6e27e5bd50e29b9`.
+The local launchers had SHA-256 prefixes `4bed33092f7d` before and
+`9c3926015172` after. These measurements cover the combined startup changes.
+
+On an Intel Core i7-1355U running Windows 11, each batch ran from a fresh
+PowerShell process with its affinity set before starting the runner. For
+this laptop the masks were 4 (logical CPU 2, P-core) and 64 (logical CPU 6,
+E-core). Check the topology before reusing those masks on another machine.
+
+```powershell
+# In a disposable shell, set one mask and then run both builds with that mask.
+[System.Diagnostics.Process]::GetCurrentProcess().ProcessorAffinity = [IntPtr]4
+```
+
+For each core we ran one batch per build, then repeated in reverse order.
+Each tool had one verified warmup per batch. These are medians of all timed
+launches per build, ten on the P-core (`--runs 5`) and six on the E-core
+(`--runs 3`). Profiling was disabled. Every output passed validation.
+
+| End-to-end median, ms | P-core before | P-core after | E-core before | E-core after |
+|---|---:|---:|---:|---:|
+| Ninja command plan | 512.0 | 264.6 | 675.1 | 355.5 |
+| CMake SHA-256 | 654.8 | 406.4 | 947.2 | 634.7 |
+| CTest discovery | 942.1 | 661.2 | 1,273.9 | 1,101.0 |
+| CPack ZIP | 2,763.2 | 2,730.5 | 4,622.9 | 4,626.9 |
+
+Ninja and CMake got faster in both orders on both core types. CTest improved
+on the P-core. Its E-core results were less consistent, with one batch slightly
+slower. CPack was effectively unchanged on both cores. Individual E-core
+ZIP runs varied from 3.6 to 10.3 seconds.
+
+A separate `ALCHEMY_PERF=1` check of Ninja `--version` registered 4,066
+synthetic calls by default and 24,759 with `ALCHEMY_EAGER_FRAMEWORKS=1` on
+the same optimized build. See [command-line startup](ALCHEMY_PROVIDERS.md#command-line-startup)
+for eligibility and fallback rules.
+
+In a separate profiled CPack ZIP run, the guest reached `main` at 214 ms,
+called `dlsym` at 296 ms and finished installing the deferred frameworks
+at 469 ms. The exit report began at 2,714 ms. Most elapsed time remained
+after framework setup. The run included 5,180 `stat` and 2,550 `lstat`
+calls. Call counts alone cannot attribute that time to filesystem work.
+These launch times do not measure native Apple Silicon throughput or the
+isolated cost of instruction translation.
+
+## Historical application-level measurements on 2026-12-12
 
 The host was an Intel Core i7-1355U laptop. Alchemy FX ran the ARM64 slice
 on Windows with the Alchemy LLVM runtime. [Darling v0.1.20260608](https://github.com/darlinghq/darling/releases/tag/v0.1.20260608)
@@ -80,6 +200,8 @@ sandbox. It does not establish a general Darling defect.
 This measures elapsed launch plus work, including the launcher, guest runtime
 and filesystem. The same universal file can select different CPU slices.
 Host OS, filesystem, virtualization and persistent services all influence the
-results. A native macOS run on the same hardware would be needed for a
-percentage of native speed. These four workloads cannot establish general
+results. Matching ARM64 slices on an Intel laptop and an Apple Silicon Mac
+still compares two physical CPUs. A percentage of native speed or an estimate
+of translation overhead requires a suitable baseline on the same hardware.
+These four workloads cannot establish general
 application compatibility or GUI performance.

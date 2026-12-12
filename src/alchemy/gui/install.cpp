@@ -1,5 +1,9 @@
 #include "alchemy/gui/install.hpp"
 
+#include "alchemy/deferred_frameworks.hpp"
+#include "alchemy/host/process.hpp"
+#include "alchemy/macho.hpp"
+#include "alchemy/process_context.hpp"
 #include "alchemy/gui/fill_provider.hpp"
 #include "alchemy/gui/value_provider.hpp"
 #include "alchemy/perf.hpp"
@@ -41,6 +45,9 @@
 #include "alchemy/darwin/libsystem/install.hpp"
 #include "alchemy/darwin/security/install.hpp"
 
+#include <stdexcept>
+#include <string_view>
+
 // GUI provider registration for alchemy-fx (ALCHEMY_WITH_GUI). The order is
 // part of the contract; see include/alchemy/gui/install.hpp.
 namespace alchemy {
@@ -49,6 +56,7 @@ namespace {
 struct Installer {
     const char* name; // the owner the registration audit reports
     void (*install)(gui::InstallContext&);
+    bool command_line = false;
 };
 
 // One row per installer, in installation order.
@@ -60,42 +68,42 @@ constexpr Installer installers[] = {
     {"install_metal_gui", gui::install_metal_gui},
     {"install_opengl", opengl::install_opengl},      // OpenGL.framework over host::gl (darwin/opengl/)
     {"install_openal_gui", openal::install_openal_gui}, // OpenAL over the default output device (darwin/openal/)
-    {"install_system_configuration", gui::install_system_configuration},
+    {"install_system_configuration", gui::install_system_configuration, true},
     {"install_quartz2d", gui::install_quartz2d},
-    {"install_security", gui::install_security},           // Security, then GSS (darwin/security/install.cpp)
+    {"install_security", gui::install_security, true},     // also owns libSystem CommonCrypto
     {"install_network", gui::install_network},
     // The former gap-fill group, row by row in its order. Every
     // row fills gaps only (export_fill::Provider never replaces an export).
     // (install_gss is part of install_security now.)
-    {"install_zlib", compression::install_zlib},
-    {"install_libsystem_gaps", libsystem::install_libsystem_gaps},
-    {"install_security_common_cryptor", gui::install_security_common_cryptor},
+    {"install_zlib", compression::install_zlib, true},
+    {"install_libsystem_gaps", libsystem::install_libsystem_gaps, true},
+    {"install_security_common_cryptor", gui::install_security_common_cryptor, true},
     // The former install_framework_gaps (a renderer plug-in's non-drawing framework
     // symbols), one row per framework in its order:
     {"install_applicationservices", applicationservices::install_applicationservices},
     {"install_diskarbitration", diskarbitration::install_diskarbitration},
-    {"install_coreservices_carbon_core", gui::install_coreservices_carbon_core},
-    {"install_corefoundation_time_zones_and_uuids", gui::install_corefoundation_time_zones_and_uuids},
+    {"install_coreservices_carbon_core", gui::install_coreservices_carbon_core, true},
+    {"install_corefoundation_time_zones_and_uuids", gui::install_corefoundation_time_zones_and_uuids, true},
     {"install_foundation_file_attribute_keys", gui::install_foundation_file_attribute_keys},
     {"install_accelerate_bnns", accelerate::install_accelerate_bnns},
     {"install_iokit_registry", iokit::install_iokit_registry},   // owner: r3
-    {"install_corefoundation_additions", gui::install_corefoundation_additions},
+    {"install_corefoundation_additions", gui::install_corefoundation_additions, true},
     {"install_foundation_value_classes", gui::install_foundation_value_classes},
-    {"install_coreservices_collation_and_types", gui::install_coreservices_collation_and_types},
+    {"install_coreservices_collation_and_types", gui::install_coreservices_collation_and_types, true},
     {"install_libsystem_services", libsystem::install_libsystem_services},
     {"install_dispatch_data", dispatch::install_dispatch_data},
     {"install_support_kit", gui::install_support_kit},     // its gap fillers never shadow another provider
     {"install_completion_kit", gui::install_completion_kit}, // completes classes the providers above declare (NSThread, ...)
-    {"install_mach", libsystem::install_mach}, // Mach IPC and notify(3) (the former install_chrome_support)
+    {"install_mach", libsystem::install_mach, true}, // Mach IPC and notify(3)
     // Strict-mode frameworks (fill-only, so they run after every provider above):
     // the identities and exports Qt WebEngine links, so a renderer plug-in's images bind
     // without ALCHEMY_PROBE_MISSING.
-    {"fill::install_machsys", gui::fill::install_machsys},
+    {"fill::install_machsys", gui::fill::install_machsys, true},
     {"fill::install_fwgaps", gui::fill::install_fwgaps},
     {"fill::install_media", gui::fill::install_media},
     {"fill::install_devices", gui::fill::install_devices},
     {"fill::install_printing", gui::fill::install_printing},
-    {"fill::install_libsystem_leftovers", gui::fill::install_libsystem_leftovers},
+    {"fill::install_libsystem_leftovers", gui::fill::install_libsystem_leftovers, true},
     // Frameworks with no host service, each answering the documented
     // "unavailable" way (their READMEs; fill-only, through values::Provider):
     {"install_avfaudio", avfaudio::install_avfaudio},
@@ -125,15 +133,88 @@ constexpr Installer installers[] = {
     {"install_values_kit", gui::values::install_values_kit}, // value-class frameworks (after the fill-only set)
 };
 
-} // namespace
+// Only C/C++ images with known system dependencies can start with the
+// reduced table. Check every mapped dependency too, including runtime packs.
+// In particular no class or category may be realized before its providers.
+bool simple_image(const MachOImage& image) {
+    if (image.flat_namespace()) return false;
+    for (const auto& dependency : image.dependencies()) {
+        const std::string_view path = dependency.install_name;
+        if (path == "/usr/lib/libSystem.B.dylib" || path == "/usr/lib/libc++.1.dylib" ||
+            path == "/usr/lib/libc++abi.dylib" || path == "/usr/lib/libunwind.dylib" ||
+            path == "@rpath/libclang_rt.alchemy.dylib" ||
+            path == "/usr/lib/libcurl.4.dylib" || path == "/usr/lib/libiconv.2.dylib" ||
+            path == "/usr/lib/libcharset.1.dylib" || path == "/usr/lib/libz.1.dylib" ||
+            path == "/System/Library/Frameworks/CoreFoundation.framework/Versions/A/CoreFoundation" ||
+            path == "/System/Library/Frameworks/CoreServices.framework/Versions/A/CoreServices" ||
+            path == "/System/Library/Frameworks/SystemConfiguration.framework/Versions/A/SystemConfiguration") continue;
+        return false;
+    }
+    for (const auto& segment : image.segments())
+        for (const auto& section : segment.sections)
+            if (section.name.starts_with("__objc_") || section.name.starts_with("__swift")) return false;
+    for (const auto& imported : image.imports())
+        if (imported.symbol.starts_with("_objc_") || imported.symbol.starts_with("__objc_") ||
+            imported.symbol.starts_with("_OBJC_")) return false;
+    return true;
+}
 
-void install_darwin_gui(ProcessContext& context, ObjcRuntime& objc, CoreFoundation& cf) {
-    gui::InstallContext install{context, objc, cf};
+enum class InstallSet { all, command_line, remaining };
+
+void install_set(gui::InstallContext install, InstallSet set) {
     for (const auto& installer : installers) {
+        if (set != InstallSet::all && installer.command_line != (set == InstallSet::command_line)) continue;
         registration_audit::Scope scope(installer.name);
         installer.install(install);
         if (perf::enabled()) perf::phase(std::string("providers: ") + installer.name);
     }
+}
+
+} // namespace
+
+thread_local DeferredFrameworks* DeferredFrameworks::current_{};
+
+DeferredFrameworks::DeferredFrameworks(ProcessContext& context, const MachOImage& main)
+    : previous_(current_), context_(context) {
+    current_ = !registration_audit::enabled() && ProcessContext::probe_mode() == ProcessContext::ProbeMode::off &&
+               host::process::environment("ALCHEMY_EAGER_FRAMEWORKS") != "1" && simple_image(main) ? this : nullptr;
+}
+
+DeferredFrameworks::~DeferredFrameworks() { current_ = previous_; }
+
+bool DeferredFrameworks::begin(ProcessContext& context, ObjcRuntime& objc, CoreFoundation& cf) {
+    if (!current_ || &current_->context_ != &context) return false;
+    current_->objc_ = &objc;
+    current_->cf_ = &cf;
+    perf::phase("providers: command line");
+    return true;
+}
+
+void DeferredFrameworks::check_image(ProcessContext& context, const MachOImage& image) {
+    if (current_ && &current_->context_ == &context && !simple_image(image))
+        complete(context, "providers: image requires frameworks");
+}
+
+bool DeferredFrameworks::complete(ProcessContext& context, const char* reason) {
+    auto* pending = current_;
+    if (!pending || &pending->context_ != &context) return false;
+    if (pending->failed_) throw std::runtime_error("framework installation previously failed");
+    current_ = nullptr;
+    perf::phase(reason);
+    try {
+        install_set({context, *pending->objc_, *pending->cf_}, InstallSet::remaining);
+    } catch (...) {
+        pending->failed_ = true;
+        current_ = pending;
+        throw;
+    }
+    perf::phase("providers: deferred frameworks ready");
+    return true;
+}
+
+void install_darwin_gui(ProcessContext& context, ObjcRuntime& objc, CoreFoundation& cf) {
+    install_set({context, objc, cf}, DeferredFrameworks::begin(context, objc, cf)
+        ? InstallSet::command_line : InstallSet::all);
 }
 
 } // namespace alchemy

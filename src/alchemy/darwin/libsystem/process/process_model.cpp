@@ -3,6 +3,7 @@
 // (docs/ALCHEMY_PROCESS.md). Part of DarwinServices::Impl (services_impl.hpp,
 // one of its translation units); the host machinery is launch.cpp.
 #include "alchemy/darwin/libsystem/services_impl.hpp"
+#include "alchemy/deferred_frameworks.hpp"
 
 namespace alchemy {
 
@@ -785,6 +786,9 @@ void DarwinServices::Impl::install_process_services() {
         child->sid = fork_child ? fork_child->sid : own_sid;
         { std::lock_guard lock(children_mutex); child->pseudo_pid = next_pseudo_pid; next_pseudo_pid += 2; }
 
+#ifdef ALCHEMY_WITH_GUI
+        DeferredFrameworks::complete(context, "providers: fork");
+#endif
         auto worker = EngineAdapter(parent_engine).create_worker(s.x[30], 0, 256 * 1024);
         worker->set_instruction_limit(context.instruction_limit);
         for (unsigned index = 1; index < 31; ++index) worker->set_initial_register(index, s.x[index]);

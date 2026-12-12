@@ -220,6 +220,47 @@ FX_TEST(cache_round_trip_relocated_module) {
     cache_detail::testing_reset(false);
 }
 
+FX_TEST(cache_module_prefix_discovery_and_bulk_fallback) {
+    TempDir producer(L"prefix-source"), dir(L"prefix");
+    FakeModule a(1u << 20, 91);
+    const auto plugin = a.info(kImageHash, L"Tool.Plugin");
+    const auto region = make_region(a.base(), 0x1000, 8, 1);
+    start_session(producer);
+    cache_module_loaded(plugin);
+    cache_store(region);
+    cache_flush();
+    const auto bytes = read_file(cache_file_path(plugin));
+    FX_REQUIRE(!bytes.empty());
+
+    start_session(dir);
+    const auto path = cache_file_path(plugin);
+    // Both "tool.*" and "tool.plugin.*" match this malformed journal.
+    // It must be inspected just once per load of the actual plugin.
+    write_file(path.substr(0, path.size() - 4) + L".broken.fxj", std::vector<std::uint8_t>(sizeof(fmt::FileHeader)));
+    TranslatedRegion got;
+    cache_module_loaded(a.info(kImageHash, L"Tool"));
+    FX_CHECK(!cache_lookup(region.guest_start, got));
+    FX_CHECK_EQ(cache_stats().files_rejected, std::uint64_t{0});
+    // Another process publishes the plugin's main file after the first
+    // module's lookup but before we have asked for the plugin.
+    write_file(path, bytes);
+    cache_module_loaded(plugin);
+    FX_REQUIRE(cache_lookup(region.guest_start, got));
+    FX_CHECK(regions_equal(got, region));
+    FX_CHECK_EQ(cache_stats().files_rejected, std::uint64_t{1});
+
+    for (const auto* name : {L"tool.a", L"tool.b", L"tool.c", L"tool.d", L"tool.e", L"tool.f", L"tool.g", L"tool.h"}) {
+        cache_module_loaded(a.info(kImageHash, name));
+        FX_CHECK(!cache_lookup(region.guest_start, got));
+    }
+    // The full listing replaces the earlier partial results.
+    cache_module_loaded(plugin);
+    FX_REQUIRE(cache_lookup(region.guest_start, got));
+    FX_CHECK(regions_equal(got, region));
+    FX_CHECK_EQ(cache_stats().files_rejected, std::uint64_t{2});
+    cache_detail::testing_reset(false);
+}
+
 // Main files are shared read-only file views, not private copies: every
 // process using a module shares the file's pages. A merge renames a new main
 // file over a mapped one; the open view keeps the old records.

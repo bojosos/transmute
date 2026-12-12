@@ -8,6 +8,7 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <bit>
 #include <cctype>
 #include <charconv>
 #include <chrono>
@@ -161,12 +162,15 @@ public:
     void insert(Address key, T* value) {
         if (!key || !value) throw std::logic_error("invalid Objective-C runtime map entry");
         auto* table = current_.load(std::memory_order_relaxed);
-        if (auto* slot = locate(*table, key); slot->key.load(std::memory_order_relaxed) == key) {
+        auto* slot = locate(*table, key);
+        if (slot->key.load(std::memory_order_relaxed) == key) {
             slot->value.store(value, std::memory_order_release);
             return;
         }
-        if ((used_ + 1) * 2 > table->mask + 1) table = rebuild((table->mask + 1) * 2);
-        auto* slot = locate(*table, key);
+        if ((used_ + 1) * 2 > table->mask + 1) {
+            table = rebuild((table->mask + 1) * 2);
+            slot = locate(*table, key);
+        }
         slot->value.store(value, std::memory_order_relaxed);
         slot->key.store(key, std::memory_order_release);
         ++used_;
@@ -313,13 +317,13 @@ struct ObjcRuntime::Impl {
     // missing weak-linked class, as objc4's missingWeakSuperclass: they are
     // never realized and every class reference to them reads nil.
     std::set<Address> ignored_classes;
-    std::unordered_set<Address> selector_addresses;
+    hash_set<Address, address_hash> selector_addresses;
     std::map<Address, std::shared_ptr<Class>> classes;
     std::map<Address, Image> images;
     // A +load method may dlopen another image. Its C constructors run as
     // usual, but the nested +load methods wait for the caller to return.
     std::map<std::thread::id, std::vector<Address>> load_queues;
-    std::map<Address, std::uint64_t> method_owners;
+    hash_map<Address, Address, address_hash> method_owners;
     std::map<Address, ObjcIvarInfo> ivar_records;
     // objc_duplicateClass shares property_t records with its source. Retiring
     // either class must leave the other class's descriptors usable.
@@ -422,19 +426,18 @@ struct ObjcRuntime::Impl {
         arena.cursor = cursor + size;
         return cursor;
     }
-    Address string(std::string_view value) {
+    Address string(const std::string& value) {
         const auto result = arena_allocate(value.size() + 1);
-        std::vector<std::uint8_t> bytes(value.begin(), value.end());
-        bytes.push_back(0);
-        process.main_engine().write_bytes(result, bytes);
+        process.main_engine().write_bytes(result, {reinterpret_cast<const std::uint8_t*>(value.c_str()), value.size() + 1});
         return result;
     }
     Address selector(std::string_view name) {
         if (name.empty() || name.size() > 65535) throw std::runtime_error("invalid Objective-C selector");
         std::lock_guard lock(mutex);
         if (const auto found = selectors.find(name); found != selectors.end()) return found->second;
-        const auto result = string(name);
-        selectors.emplace(std::string(name), result);
+        std::string owned(name);
+        const auto result = string(owned);
+        selectors.emplace(std::move(owned), result);
         selector_addresses.insert(result);
         return result;
     }
@@ -805,13 +808,20 @@ struct ObjcRuntime::Impl {
         perf::add(perf::objc_send_guest);
         return engine.invoke_callback(imp, std::span(args.begin(), args.size()));
     }
-    Method make_method(std::string_view name, Address implementation, std::string_view types = "@@:") {
+    // Caller holds the runtime mutex. Encodings are immutable C strings, like
+    // those returned by protocol reflection. Only the Method itself is mutable.
+    Method make_method(std::string_view name, Address implementation, const std::string& types) {
         if (!implementation) throw std::runtime_error("Objective-C method has null implementation");
-        Method result{arena_allocate(24), selector(name), implementation, string(types)};
+        Method result{arena_allocate(24), selector(name), implementation, type_string(types)};
         auto& memory = process.main_engine();
-        memory.write64(result.descriptor, result.selector);
-        memory.write64(result.descriptor + 8, result.types);
-        memory.write64(result.descriptor + 16, implementation);
+        if constexpr (std::endian::native == std::endian::little) {
+            const std::array<Address, 3> words{result.selector, result.types, implementation};
+            memory.write_bytes(result.descriptor, {reinterpret_cast<const std::uint8_t*>(words.data()), sizeof(words)});
+        } else {
+            memory.write64(result.descriptor, result.selector);
+            memory.write64(result.descriptor + 8, result.types);
+            memory.write64(result.descriptor + 16, implementation);
+        }
         return result;
     }
     // `storage` (at least 40 bytes) holds the class record when another
@@ -865,10 +875,14 @@ struct ObjcRuntime::Impl {
     Address add_native(Address address, std::string name, transmute::GuestCallHandler handler, bool class_method, std::string types = "@@:") {
         if (!handler) throw std::runtime_error("Objective-C native method has no handler");
         auto shared = std::make_shared<const transmute::GuestCallHandler>(std::move(handler));
-        const auto imp = process.install_function("___alchemy_objc_method_" + std::to_string(address) + "_" + name,
+        constexpr std::string_view prefix = "___alchemy_objc_method_";
+        std::string symbol;
+        symbol.reserve(prefix.size() + 21 + name.size()); // decimal uint64 + '_'
+        symbol.append(prefix).append(std::to_string(address)).append(1, '_').append(name);
+        const auto imp = process.install_function(std::move(symbol),
             [shared](transmute::CpuState& state, transmute::GuestMemory& memory) { (*shared)(state, memory); }, objc_library);
-        auto record = make_method(name, imp, types);
         std::lock_guard lock(mutex);
+        const auto record = make_method(name, imp, types);
         if (perf::enabled()) perf::name_address(imp, std::string(class_method ? "+[" : "-[") + cls(address)->name + " " + name + "]");
         handlers.push_back(shared);
         handler_table.insert(imp, shared.get());

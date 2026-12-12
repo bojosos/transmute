@@ -55,6 +55,34 @@ void test_dispatch(bool jit) {
     f.call("_objc_release", {object});
     if (jit) require(f.engine.jit_stats().native_guest_instructions != 0, "Objective-C dispatcher did not execute translated code");
 }
+void test_native_registration() {
+    Fixture f;
+    const auto cls = f.runtime.register_native_class("Registration", f.runtime.find_class("NSObject"));
+    // Cross the initial native-handler table's growth boundary. Methods with
+    // common signatures still have independently replaceable implementations.
+    for (unsigned i = 0; i < 140; ++i) {
+        static_cast<void>(f.runtime.add_native_method(cls, "registeredMethod" + std::to_string(i),
+            [i](auto& s, auto&) { s.x[0] = i + 1; }, false, "Q16@0:8"));
+    }
+    constexpr std::string_view sliced = "registeredMethod0.trailing";
+    const auto first = f.runtime.selector(sliced.substr(0, sliced.find('.')));
+    const auto last = f.runtime.selector("registeredMethod139");
+    const auto a = f.call("_class_getInstanceMethod", {cls, first});
+    const auto b = f.call("_class_getInstanceMethod", {cls, last});
+    require(a && b && a != b && f.call("_method_getName", {a}) == first &&
+            f.call("_method_getName", {b}) == last, "native Method identity lost across growth");
+    const auto types = f.call("_method_getTypeEncoding", {a});
+    require(types && f.call("_method_getTypeEncoding", {b}) == types, "method encodings were not interned");
+    const auto bytes = f.engine.read_string(types, 1, 16);
+    require(std::string(bytes.begin(), bytes.end()) == "Q16@0:8", "incorrect native Method encoding");
+    const auto object = f.runtime.allocate(cls);
+    require(f.call("_objc_msgSend", {object, first}) == 1 && f.call("_objc_msgSend", {object, last}) == 140,
+            "native registration lost a handler");
+    f.call("_method_exchangeImplementations", {a, b});
+    require(f.call("_objc_msgSend", {object, first}) == 140 && f.call("_objc_msgSend", {object, last}) == 1,
+            "interned types changed Method exchange");
+    f.call("_objc_release", {object});
+}
 void test_tagged_pointers() {
     Fixture f;
     const auto symbol = [&f](const char* name) {
@@ -654,7 +682,7 @@ void test_objc4_conformance_fixes() {
 }
 }
 int main() {
-    try { test_dispatch(false); test_dispatch(true); test_tagged_pointers(); test_exchange_cache(); test_ownership_and_pools(); test_concurrent_initialization(); test_dynamic_registration(); test_protected_transaction_rollback(); test_protocols(); test_ivar_sliding(); test_probe_messages(); test_objc4_conformance_fixes(); }
+    try { test_dispatch(false); test_dispatch(true); test_native_registration(); test_tagged_pointers(); test_exchange_cache(); test_ownership_and_pools(); test_concurrent_initialization(); test_dynamic_registration(); test_protected_transaction_rollback(); test_protocols(); test_ivar_sliding(); test_probe_messages(); test_objc4_conformance_fixes(); }
     catch (const std::exception& error) { std::cerr << error.what() << '\n'; return 1; }
     std::cout << "Alchemy Objective-C tests passed\n";
 }

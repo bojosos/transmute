@@ -49,6 +49,7 @@
 #include <cstring>
 #include <cwctype>
 #include <memory>
+#include <string_view>
 #include <unordered_map>
 #include <unordered_set>
 #include <vector>
@@ -270,10 +271,13 @@ struct Global {
     bool wake{};
     std::atomic<bool> writer_started{false};
 
-    // Directory listing taken once per process (listing_lock).
+    // Directory index (listing_lock). Small processes list just the modules
+    // they use. A bulk listing supersedes all of those partial listings.
     host::RwLock listing_lock;
     bool listing_valid{};
+    bool listing_complete{};
     std::wstring listing_directory;
+    std::vector<std::wstring> listing_prefixes;
     std::unordered_set<std::wstring> listing_mains;
     std::unordered_set<std::wstring> listing_colds;
     std::unordered_map<std::wstring, std::vector<JournalFile>> listing_journals;
@@ -401,28 +405,53 @@ bool module_identity(const GuestModule& module, std::uint64_t& image_hash, std::
     return image_hash != 0;
 }
 
-void ensure_listing(Global& g, const std::wstring& directory) {
+void ensure_listing(Global& g, const std::wstring& directory, const std::wstring& stem) {
     Exclusive lock(g.listing_lock);
-    if (g.listing_valid && g.listing_directory == directory) return;
+    const bool reset = !g.listing_valid || g.listing_directory != directory;
+    if (!reset && g.listing_complete) return;
+    // A one-image tool shouldn't enumerate thousands of unrelated files.
+    // Include all digests of the sanitized module name: recorded_starts
+    // consults earlier builds too. Bound the number of wildcard queries for
+    // applications loading many libraries, then index the directory once.
+    // Win32 can seek to the name prefix. Many CLI tools load five or six
+    // images including their C++ runtime. The Linux backend instead walks
+    // the whole directory for each pattern, skipping stat on nonmatches.
+    constexpr std::size_t kPrefixLimit = std::string_view(host::kBackend) == "win32" ? 8 : 1;
+    auto prefix = cache_detail::file_name_of(stem);
+    const auto separator = prefix.rfind(L'.');
+    prefix.resize(separator == std::wstring::npos ? 0 : separator + 1);
+    if (!reset && std::find(g.listing_prefixes.begin(), g.listing_prefixes.end(), prefix) != g.listing_prefixes.end()) return;
+    const bool full = prefix.empty() || (!reset && g.listing_prefixes.size() >= kPrefixLimit);
+    if (reset || full) {
+        g.listing_mains.clear();
+        g.listing_colds.clear();
+        g.listing_journals.clear();
+        g.listing_prefixes.clear();
+    }
     g.listing_valid = true;
     g.listing_directory = directory;
-    g.listing_mains.clear();
-    g.listing_colds.clear();
-    g.listing_journals.clear();
-    for (const file::Entry& entry : file::list(directory + L"\\*", /*large=*/true)) {
+    g.listing_complete = full;
+    if (!full) g.listing_prefixes.push_back(prefix);
+    const auto root = directory + L"\\";
+    for (const file::Entry& entry : file::list(root + (full ? L"*" : prefix + L"*"), /*large=*/full)) {
         if (entry.directory) continue;
         const std::wstring name = lower(entry.name);
-        if (ends_with(name, L".fxc")) {
-            g.listing_mains.insert(directory + L"\\" + name.substr(0, name.size() - 4));
-        } else if (ends_with(name, L".fxa")) {
-            g.listing_colds.insert(directory + L"\\" + name.substr(0, name.size() - 4));
-        } else if (ends_with(name, L".fxj")) {
-            const std::wstring base = name.substr(0, name.size() - 4);
+        const bool journal = ends_with(name, L".fxj"), main = ends_with(name, L".fxc");
+        if (!journal && !main && !ends_with(name, L".fxa")) continue;
+        auto base = std::wstring_view(name).substr(0, name.size() - 4);
+        if (journal) {
             const std::size_t dot = base.rfind(L'.');
             if (dot == std::wstring::npos) continue;
-            g.listing_journals[directory + L"\\" + base.substr(0, dot)].push_back(
-                {directory + L"\\" + name, entry.write_time, entry.size});
+            base = base.substr(0, dot);
         }
+        // "tool.*" also matches "tool.plugin.*". Index each journal once,
+        // under the exact module name preceding its digest.
+        if (!full && (!base.starts_with(prefix) || base.rfind(L'.') != prefix.size() - 1)) continue;
+        auto path = root;
+        path.append(base);
+        if (journal) g.listing_journals[std::move(path)].push_back({root + name, entry.write_time, entry.size});
+        else if (main) g.listing_mains.insert(std::move(path));
+        else g.listing_colds.insert(std::move(path));
     }
 }
 
@@ -463,7 +492,7 @@ ModuleFiles* build_files(Global& g, const OpenTask& task) {
     f->stem = cache_detail::stem_path(task.directory, module_name(task.module), f->key);
     f->writer = writer_for(g, f->stem, f->key);
 
-    ensure_listing(g, task.directory);
+    ensure_listing(g, task.directory, f->stem);
     bool main_listed = false, cold_listed = false;
     std::vector<JournalFile> journals;
     {
@@ -1013,7 +1042,7 @@ std::vector<std::vector<std::uint32_t>> recorded_starts(const std::wstring& stem
         return true;
     };
     Global& g = G();
-    ensure_listing(g, stem.substr(0, slash));
+    ensure_listing(g, stem.substr(0, slash), stem);
     struct Candidate {
         std::wstring stem;
         std::uint64_t time = 0;

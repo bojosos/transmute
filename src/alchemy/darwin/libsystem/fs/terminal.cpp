@@ -693,6 +693,30 @@ void DarwinServices::Impl::install_terminals() {
         std::lock_guard lock(mutex);
         console_attributes = bytes;
     };
+    // ---- termios ----
+    // struct termios { tcflag_t c_iflag, c_oflag, c_cflag, c_lflag (8 bytes each); cc_t c_cc[20]; speed_t c_ispeed, c_ospeed; }
+    install("_cfmakeraw", [](auto& s, auto& m) {
+        const auto t = s.x[0];
+        auto iflag = m.read64(t), oflag = m.read64(t + 8), cflag = m.read64(t + 16), lflag = m.read64(t + 24);
+        iflag &= ~std::uint64_t{0x2000 | 0x400 | 0x10 | 0x2 | 0x8 | 0x20 | 0x40 | 0x80 | 0x100 | 0x200 | 0x4};   // IMAXBEL IXOFF INPCK BRKINT PARMRK ISTRIP INLCR IGNCR ICRNL IXON IGNPAR
+        iflag |= 0x1;   // IGNBRK
+        oflag &= ~std::uint64_t{0x1};   // OPOST
+        lflag &= ~std::uint64_t{0x8 | 0x2 | 0x4 | 0x10 | 0x100 | 0x80 | 0x400 | 0x80000000ULL | 0x400000 | 0x20000000};   // ECHO ECHOE ECHOK ECHONL ICANON ISIG IEXTEN NOFLSH TOSTOP PENDIN
+        cflag &= ~std::uint64_t{0x300 | 0x1000};   // CSIZE PARENB
+        cflag |= 0x300 | 0x800;   // CS8 CREAD
+        m.write64(t, iflag);
+        m.write64(t + 8, oflag);
+        m.write64(t + 16, cflag);
+        m.write64(t + 24, lflag);
+        m.write8(t + 32 + 16, 1);   // c_cc[VMIN]
+        m.write8(t + 32 + 17, 0);   // c_cc[VTIME]
+        return std::uint64_t{0};
+    });
+    install("_cfsetspeed", [](auto& s, auto& m) {
+        m.write64(s.x[0] + 56, s.x[1]);
+        m.write64(s.x[0] + 64, s.x[1]);
+        return std::uint64_t{0};
+    });
     install("_tcgetattr", [this, console_get](auto& s, auto& m) {
         if (s.x[0] > INT32_MAX) throw ServiceError{ebadf};
         const auto socket = terminal_socket(static_cast<int>(s.x[0]));

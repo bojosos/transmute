@@ -1,4 +1,5 @@
 #include "alchemy/darwin_threads.hpp"
+#include "alchemy/deferred_frameworks.hpp"
 #include "alchemy/engine_adapter.hpp"
 #include "alchemy/shared_wait.hpp"
 #include "transmute/jit.hpp"
@@ -616,6 +617,9 @@ struct DarwinThreads::Impl : std::enable_shared_from_this<Impl> {
         if (worker->stack_size > EngineAdapter::maximum_stack_size) { state.x[0] = eagain; return; }
         worker->start_routine = state.x[2];
         const auto entry = introspection_hook.load() ? start_trampoline : state.x[2];
+#ifdef ALCHEMY_WITH_GUI
+        DeferredFrameworks::complete(process, "providers: first worker");
+#endif
         worker->engine = EngineAdapter(process.calling_engine()).create_worker(entry, state.x[3], worker->stack_size,
                                                                                attribute.stack_top);
         worker->engine->set_instruction_limit(process.instruction_limit);

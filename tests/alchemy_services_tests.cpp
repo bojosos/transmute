@@ -51,6 +51,48 @@ struct Fixture {
     void slot(unsigned index, std::uint64_t value) { engine.write64(((engine.state().sp - 256) & ~15ULL) + index * 8, value); }
 };
 
+void provider_registration() {
+    using Context = alchemy::ProcessContext;
+    transmute::ReferenceEngine engine{transmute::ExecutionStart{0}};
+    Context context{engine, [](auto, auto bytes) { return alchemy::OutputResult{bytes.size(), 0}; }};
+    const std::string symbol = "_provider_test_long_callback_name";
+    const auto address = context.install_function(symbol, [](auto& state, auto&) { state.x[0] += 7; });
+    for (const auto* alias : {"/usr/lib/libSystem.dylib", "/usr/lib/system/libsystem_c.dylib",
+                              "/usr/lib/system/libsystem_m.dylib", "/usr/lib/system/libdispatch.dylib"}) {
+        const auto bound = context.resolve(alias, symbol);
+        require(bound && bound->address == address, "libSystem alias did not bind the installed callback");
+    }
+    require(!context.resolve("/usr/lib/system/libsystem_x.dylib", symbol), "same-length library mistaken for an alias");
+    require(context.export_name(address) == symbol + " (" + std::string(system_library) + ")", "export key lost original names");
+    struct Guard final : alchemy::ForkChildGuard {
+        std::string library, name;
+        void check_call(std::string_view lib, std::string_view sym) override { library = lib; name = sym; }
+    } guard;
+    // The guard must still own its names after the original export is replaced.
+    context.install_export(std::string(system_library), symbol, {123, alchemy::ExportKind::data});
+    {
+        struct Restore {
+            alchemy::ForkChildGuard* previous = Context::fork_child_guard();
+            ~Restore() { Context::fork_child_guard() = previous; }
+        } restore;
+        Context::fork_child_guard() = &guard;
+        require(engine.invoke_callback(address, 5) == 12 && guard.library == system_library && guard.name == symbol,
+                "callback no longer supplies its original fork guard identity");
+    }
+    // A reentrant replacement takes effect on the next lookup. This lookup
+    // must finish with its own immutable rule snapshot.
+    Context::add_provider_override([](std::string_view library) {
+        if (library != "@rpath/test-old.dylib") return false;
+        Context::add_provider_override([](std::string_view request) { return request == "@rpath/test-new.dylib"; },
+                                       "/usr/lib/test-override.dylib");
+        return true;
+    }, "/usr/lib/test-override.dylib");
+    require(Context::provider_override("@rpath/test-old.dylib") == "/usr/lib/test-override.dylib" &&
+            Context::provider_override("@rpath/test-old.dylib").empty() &&
+            Context::provider_override("@rpath/test-new.dylib") == "/usr/lib/test-override.dylib",
+            "provider matcher replacement changed an active lookup or lost a later lookup");
+}
+
 void memory_and_format() {
     Fixture f;
     const auto memory = f.call("_calloc", {8, 8});
@@ -872,6 +914,7 @@ int main(int argc, char** argv) {
         jumps_and_contexts(); blocks_runtime(); mach_and_identity(); patterns_and_directories(); libc_leftovers();
         runtime_link_renames(); volumes_lookups(); freed_large_blocks(); libc_conformance_fixes();
         if (argc == 2) compiled_fixture(argv[1]);
+        provider_registration();
         std::cout << "Alchemy Darwin services tests passed\n";
         return 0;
     } catch (const std::exception& error) { std::cerr << error.what() << '\n'; return 1; }

@@ -22,6 +22,7 @@
 
 #include "alchemy/engine_adapter.hpp"
 #ifdef ALCHEMY_WITH_GUI
+#include "alchemy/deferred_frameworks.hpp"
 #include "alchemy/gui/install.hpp"
 #endif
 
@@ -389,6 +390,9 @@ ProcessResult run_program(const std::filesystem::path& executable,
     context.base_resolver = [&](std::string_view library, std::string_view symbol) {
         return runtime.resolve(library, symbol);
     };
+#ifdef ALCHEMY_WITH_GUI
+    DeferredFrameworks deferred(context, image);
+#endif
     DarwinProviders providers(context);
     HangDump hang_dump(context, engine);   // ALCHEMY_HANG_DUMP (destroyed before the providers)
     auto& services = providers.services;
