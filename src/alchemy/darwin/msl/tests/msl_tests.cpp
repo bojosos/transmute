@@ -1501,6 +1501,20 @@ void test_cache() {
     require(alchemy::msl::detail::cache_statistics().misses == stats3.misses + 1, "options are part of the key");
     require(alchemy::msl::detail::cache_key(source, options) != alchemy::msl::detail::cache_key(source + " ", options),
             "source is part of the key");
+    // Multiple library requests can reach the same cold key on worker threads.
+    const auto concurrent = source + "\n// concurrent requests\n";
+    const auto before = alchemy::msl::detail::cache_statistics();
+    std::vector<std::future<msl::CompileResult>> requests;
+    for (unsigned i = 0; i < 6; ++i)
+        requests.push_back(std::async(std::launch::async, [&] { return msl::compile(concurrent, options); }));
+    auto shared = requests.front().get();
+    require(shared.success(), "concurrent compile");
+    const auto expected = alchemy::msl::detail::serialize(shared);
+    for (std::size_t i = 1; i < requests.size(); ++i)
+        require(alchemy::msl::detail::serialize(requests[i].get()) == expected, "concurrent results agree");
+    const auto after = alchemy::msl::detail::cache_statistics();
+    require(after.misses == before.misses + 1 && after.memory_hits == before.memory_hits + requests.size() - 1,
+            "one miss per concurrent cold key");
     // Failed compiles are not written to disk.
     const auto broken = msl::compile("kernel void k( {", options);
     require(!broken.success(), "broken source fails");

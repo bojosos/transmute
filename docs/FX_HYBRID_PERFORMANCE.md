@@ -1047,3 +1047,34 @@ The 640×360 factory cube at 96 samples on eight physical cores took
 ± 1.37 pp and −0.13% ± 1.83 pp. The guarded sequence was present
 in the slab benchmark and absent from the cached Blender and Embree
 code inspected here. These runs establish a kernel improvement only.
+
+### Concurrent Metal library requests
+
+Blender can request the same uncached Metal library on several worker
+threads. Serialize the cache lookup and compile for that key. Workers
+on other keys can keep compiling, and a waiter rechecks its own full
+or outline requirements when the first worker finishes.
+
+Repeat the macOS EEVEE procedure above at 160×90, four samples and
+four render threads on mask `0x5555`. Start each process with an
+empty MSL directory, the same seeded Vulkan pipeline cache and a
+warm FX cache. Use `ALCHEMY_PERF=1` to count compiles and cache hits.
+Against `bb0d94d`, two sets of eight alternating pairs after warmup
+showed 79–81 compiles before and exactly 78 after, out of 86 library
+requests. All 78 on-disk results were byte-identical across builds,
+as were the decoded images. In the second set, Windows job accounting
+showed a median of 303 vs 291 processes including descendants, fewer
+in every pair. Total process-tree CPU time varied by more than the
+paired change. The cold wall-time gains of 0.66% and 0.62% were
+within their respective 1.63 and 1.19 point MAD. Eight warm-cache
+pairs gave 2.633 vs 2.632 s.
+
+To isolate contention, place four copies of the same captured library
+and its matching options under distinct stems in an otherwise empty
+`ALCHEMY_MSL_CORPUS`. Set `ALCHEMY_MSL_CORPUS_THREADS=4` and
+`ALCHEMY_MSL_TIMING=1`, then run `alchemy_msl_tests corpus` in a fresh
+process per trial. For the 6,642-byte Blender source with dump suffix
+`417ff23045ba6897`, the worker interval dropped from 514.4 to 481.9 ms
+over ten alternating pairs (paired +9.00% ± 3.74 pp, nine wins).
+All four outputs passed SPIR-V validation, with one compile instead
+of four. The benefit is specific to concurrent cache misses.

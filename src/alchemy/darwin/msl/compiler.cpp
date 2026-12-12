@@ -12,6 +12,7 @@
 #include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <condition_variable>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
@@ -90,6 +91,33 @@ private:
 };
 
 enum class Mode { full, outline, library };
+
+// Two Metal worker threads can request the same library before either
+// has populated the cache. Let one through per key. A waiter repeats the
+// ordinary lookup, including the full vs outline decision for its mode.
+// No mutex is held across disk access, compiler invocation or lowering.
+class PendingCompile {
+    static inline std::mutex mutex;
+    static inline std::condition_variable finished;
+    static inline std::set<std::string> active;
+    std::set<std::string>::iterator entry;
+
+public:
+    explicit PendingCompile(const std::string& key) {
+        std::unique_lock lock(mutex);
+        finished.wait(lock, [&] { return !active.contains(key); });
+        entry = active.insert(key).first;
+    }
+    ~PendingCompile() {
+        {
+            std::lock_guard lock(mutex);
+            active.erase(entry);
+        }
+        finished.notify_all();
+    }
+    PendingCompile(const PendingCompile&) = delete;
+    PendingCompile& operator=(const PendingCompile&) = delete;
+};
 
 CompileResult compile_uncached(std::string_view source, const CompileOptions& options, Mode mode) {
     CompileResult result;
@@ -279,11 +307,13 @@ static CompileResult compile_cached(std::string_view source, const CompileOption
     (void)dump_source(source, options);
     perf::phase("first MSL compile requested");
     std::string key;
+    std::optional<PendingCompile> pending;
     std::optional<CompileResult> cached;
     {
         perf::Scope timed(perf::msl_lookup_ticks);
         key = detail::cache_key(source, options);
         if (mode == Mode::outline) key += outline_suffix;
+        pending.emplace(key);
         cached = detail::cache_lookup(key);
         // Eager libraries share compile()'s key, including offline seeds.
         // A large library may have both a full result and an outline.
