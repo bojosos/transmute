@@ -52,8 +52,8 @@ They cover Objective-C method and protocol metadata, class duplication,
 sorted collections, mutable strings, Unicode and URL conversions, file and
 document handling, XML and binary property lists, child processes and pipes,
 memory mapping, offline audio conversion, controls, graphics, WebKit, MetalFX
-and Core ML/Vision. The builder publishes the
-directory and its SHA-256 manifest only after these checks pass. Use
+and Core ML/Vision. The builder publishes the directory and its SHA-256
+manifest only after these checks pass. Use
 `--engine` and `--fixture` for nonstandard build layouts.
 
 Use `--check-only` in place of `--out` for a disposable build. On Windows,
@@ -73,6 +73,14 @@ The [driver](../tests/sdk/blender_paths.mm) links the original
 system, downloads and application bundle path queries. The test leaves the
 host's recent files alone. It exercises one Blender component. The staged
 SDK contains no Blender or LLVM sources.
+
+The [Objective-C lifetime guest](../tests/sdk/objc_lifetime.m) checks image
+paths, nested class lookups, changes to an object's class, custom weak
+reference methods and cleanup of associated values. Weak loads pin live
+objects while guest methods run. The ordinary weak store and initialization
+calls stop the guest if a tracked object refuses a weak reference. Their
+`OrNil` variants store nil in that case. These checks cover objects managed
+by Alchemy and leave Swift's separate memory management outside their scope.
 
 The [collections guest](../tests/sdk/foundation_collections.m) bounds the
 number of comparator calls when searching for the last of 240 equal values.

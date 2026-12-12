@@ -85,6 +85,7 @@ def verify(sdk, temp, engine, compiler, linker, env, blender_source, llvm_source
         (sample, [], cocoa, "Alchemy SDK passed"),
         (tests / "modules.m", [*module_flags, "-fno-objc-exceptions"], [], "SDK modules passed"),
         (tests / "objc_runtime.m", ["-fno-objc-exceptions"], [], "SDK Objective-C runtime passed"),
+        (tests / "objc_lifetime.m", ["-fno-objc-exceptions"], ["Foundation"], "SDK Objective-C lifetime passed"),
         (tests / "posix.c", ["-std=c11"], [], "SDK POSIX passed"),
         (tests / "plist.c", ["-std=c11"], ["CoreFoundation"], "SDK property lists passed"),
         (tests / "cf_urls.c", ["-std=c11"], ["CoreFoundation"], "SDK CF URLs passed"),

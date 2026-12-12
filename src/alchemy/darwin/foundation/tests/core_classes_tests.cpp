@@ -3,9 +3,11 @@
 // NSPropertyListSerialization stream forms and NSUserDefaults' volatile domains
 // and URLs. NSRange results come back in x0/x1; this engine shows x0 only.
 #include "alchemy/gui/tests/fill_fixture.hpp"
+#include "alchemy/object_store.hpp"
 
 #include <chrono>
 #include <filesystem>
+#include <memory>
 #include <vector>
 
 namespace {
@@ -13,6 +15,7 @@ using namespace fill_test;
 
 constexpr std::string_view cf = "/System/Library/Frameworks/CoreFoundation.framework/Versions/A/CoreFoundation";
 constexpr std::string_view foundation = "/System/Library/Frameworks/Foundation.framework/Versions/C/Foundation";
+constexpr std::string_view objc = "/usr/lib/libobjc.A.dylib";
 constexpr Address not_found = 0x7fffffffffffffffULL;
 bool yes(Address value) { return (value & 0xff) != 0; }
 
@@ -29,6 +32,67 @@ std::filesystem::path scratch_directory() {
         ("alchemy-core-classes-" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
     std::filesystem::create_directories(directory);
     return directory;
+}
+
+void associations(Fixture& f) {
+    const auto cls = f.objc.register_native_class("AssociationOwner", f.cls("NSObject"));
+    const auto key = f.block(2);
+    const auto notes = std::make_shared<unsigned>(0);
+    static_cast<void>(f.objc.add_native_method(cls, "_noteAssociatedObjects",
+        [&f, key, notes](transmute::CpuState& s, transmute::GuestMemory&) {
+            ++*notes;
+            // Both operations must be safe while the setter is notifying the owner.
+            const auto value = f.call(objc, "_objc_getAssociatedObject", {s.x[0], key});
+            require(value != 0, "hook sees the published association");
+            static_cast<void>(f.call(objc, "_objc_setAssociatedObject", {s.x[0], key + 1, value, 0}));
+        }, false, "v@:"));
+
+    const auto owner = f.send(cls, "new");
+    const auto value = f.send(f.cls("NSObject"), "new");
+    static_cast<void>(f.call(objc, "_objc_setAssociatedObject", {owner, key, 0, 1}));
+    require(!*notes, "removing an absent association does not notify");
+    static_cast<void>(f.call(objc, "_objc_setAssociatedObject", {owner, key, value, 1}));
+    static_cast<void>(f.call(objc, "_objc_release", {value}));
+    require(*notes == 1 && f.call(objc, "_objc_getAssociatedObject", {owner, key + 1}) == value,
+            "first association notifies once even with a nested assignment");
+    require(f.process.objects().find(value) != nullptr, "retained association keeps the value alive");
+    static_cast<void>(f.call(objc, "_objc_release", {owner}));
+    require(!f.process.objects().find(value), "owner deallocation releases its retained value");
+    require(!f.call(objc, "_objc_getAssociatedObject", {owner, key + 1}), "assign association cleared on deallocation");
+
+    // Guest-owned storage can be destructed and reused without an ObjectStore record.
+    const auto raw_class = f.objc.register_native_class("GuestAssociationOwner", f.cls("NSObject"));
+    static_cast<void>(f.objc.add_native_method(raw_class, "release", [](auto&, auto&) {}, false, "v@:"));
+    const auto raw = f.block(16);
+    f.engine.write64(raw, raw_class);
+    const auto other = f.send(f.cls("NSObject"), "new");
+    static_cast<void>(f.call(objc, "_objc_setAssociatedObject", {raw, key, other, 1}));
+    static_cast<void>(f.call(objc, "_objc_removeAssociatedObjects", {raw}));
+    static_cast<void>(f.call(objc, "_objc_setAssociatedObject", {raw, key, other, 1}));
+    static_cast<void>(f.call(objc, "_objc_release", {other}));
+    static_cast<void>(f.call(objc, "_objc_destructInstance", {raw}));
+    require(!f.process.objects().find(other) && !f.call(objc, "_objc_getAssociatedObject", {raw, key}),
+            "explicit removal and raw owner destruction each release their association once");
+
+    // Give the system object the lower key so map ordering alone cannot pass.
+    constexpr Address system_object = 1ULL << 16;
+    const auto host = f.send(f.cls("NSObject"), "new");
+    const auto released = std::make_shared<std::vector<Address>>();
+    const auto attach = [&](Address slot, Address policy) {
+        const auto item = f.process.objects().create(16, f.cls("NSObject"), alchemy::ObjectKind::instance, {},
+            [released](Address address) { released->push_back(address); });
+        static_cast<void>(f.call(objc, "_objc_setAssociatedObject", {host, slot, item, policy}));
+        static_cast<void>(f.call(objc, "_objc_release", {item}));
+        return item;
+    };
+    const auto late = attach(key, 1 | system_object);
+    const auto early = attach(key + 1, 1);
+    static_cast<void>(f.call(objc, "_objc_removeAssociatedObjects", {host}));
+    require(*released == std::vector<Address>{early} && f.call(objc, "_objc_getAssociatedObject", {host, key}) == late,
+            "explicit removal preserves system associations");
+    const auto normal = attach(key + 1, 1);
+    static_cast<void>(f.call(objc, "_objc_release", {host}));
+    require(*released == std::vector<Address>{early, normal, late}, "system associations are released last");
 }
 
 void strings(Fixture& f) {
@@ -207,5 +271,5 @@ void user_defaults(Fixture& f) {
 
 int main() {
     return run("foundation core classes", {{"strings", strings}, {"collections", collections}, {"foundation more", foundation_more},
-        {"user defaults", user_defaults}});
+        {"user defaults", user_defaults}, {"associations", associations}});
 }

@@ -207,6 +207,15 @@ void test_dynamic_registration() {
     require(f.engine.read64(weak) == 0 && f.engine.read64(weak + 8) == 0 && f.call("_objc_loadWeakRetained", {weak}) == 0,
         "deallocation did not clear weak references");
     f.call("_objc_destroyWeak", {weak}); f.call("_objc_destroyWeak", {weak + 8});
+    const auto prior_target = f.runtime.allocate(cls), new_target = f.runtime.allocate(cls);
+    f.call("_objc_initWeak", {weak, prior_target});
+    f.engine.write64(weak, new_target);
+    f.call("_objc_release", {prior_target});
+    require(f.engine.read64(weak) == new_target, "dealloc clobbered an overwritten weak slot");
+    f.call("_objc_initWeak", {weak, new_target});
+    f.call("_objc_destroyWeak", {weak});
+    f.call("_objc_release", {new_target});
+    require(f.engine.read64(weak) == new_target, "destroying a weak registration wrote to its storage");
     bool unsupported{}; try { f.call("_objc_exception_throw", {0}); } catch (const std::runtime_error& error) {
         unsupported = std::string_view(error.what()).find("Objective-C exceptions need libc++abi") != std::string_view::npos;
     }

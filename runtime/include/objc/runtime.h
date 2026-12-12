@@ -6,6 +6,8 @@
 typedef struct objc_method *Method;
 typedef struct objc_ivar *Ivar;
 typedef struct objc_property *objc_property_t;
+typedef BOOL (*objc_hook_getClass)(const char *name, Class *outClass);
+typedef BOOL (*objc_hook_getImageName)(Class cls, const char **outImageName);
 typedef struct {
     const char *name;
     const char *value;
@@ -42,6 +44,9 @@ int objc_getClassList(Class *buffer, int count);
 Class *objc_copyClassList(unsigned int *count);
 const char **objc_copyImageNames(unsigned int *count);
 const char **objc_copyClassNamesForImage(const char *image, unsigned int *count);
+Class *objc_copyClassesForImage(const char *image, unsigned int *count);
+void objc_setHook_getClass(objc_hook_getClass hook, objc_hook_getClass *previous);
+void objc_setHook_getImageName(objc_hook_getImageName hook, objc_hook_getImageName *previous);
 Class objc_allocateClassPair(Class parent, const char *name, size_t extraBytes);
 void objc_registerClassPair(Class cls);
 void objc_disposeClassPair(Class cls);
@@ -121,6 +126,15 @@ void objc_setEnumerationMutationHandler(void (*handler)(id));
 void objc_setAssociatedObject(id object, const void *key, id value, objc_AssociationPolicy policy);
 id objc_getAssociatedObject(id object, const void *key);
 void objc_removeAssociatedObjects(id object);
+id objc_initWeak(id *location, id object);
+id objc_storeWeak(id *location, id object);
+id objc_initWeakOrNil(id *location, id object);
+id objc_storeWeakOrNil(id *location, id object);
+id objc_loadWeak(id *location);
+id objc_loadWeakRetained(id *location);
+void objc_copyWeak(id *destination, id *source);
+void objc_moveWeak(id *destination, id *source);
+void objc_destroyWeak(id *location);
 #ifdef __cplusplus
 }
 #endif

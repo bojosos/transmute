@@ -206,6 +206,7 @@ struct ObjcRuntime::Impl {
         Address swift_initializer{};
         std::atomic<bool> swift_pending{false};
         bool forbids_associated_objects{};   // RO_FORBIDS_ASSOCIATED_OBJECTS (subclasses inherit it)
+        std::atomic<Address> flags_address{};
         std::map<Address, Method> methods;
         // A category can hide a method from dispatch while its Method remains
         // visible to reflection. Keep descriptors in order of replacement.
@@ -296,6 +297,7 @@ struct ObjcRuntime::Impl {
     Address protocol_class{}, mutation_handler{};
     Address send{}, send_super{}, send_super2{}, nil{}, cleanup{};
     Address root_retain{}, root_release{}, root_autorelease{};
+    Address root_allows_weak{}, root_retain_weak{}, root_is_deallocating{}, root_try_retain{};
     Address next_pool{1};
     // Lock-free views for the dispatch path: classes (and protocol objects,
     // through protocol_marker) and the host handlers of native IMPs.
@@ -320,7 +322,8 @@ struct ObjcRuntime::Impl {
     std::mutex will_initialize_mutex;
     std::vector<std::pair<Address, Address>> will_initialize;
     Address sel_retain{}, sel_release{}, sel_autorelease{}, sel_dealloc{}, sel_initialize{}, sel_alloc{}, sel_init{},
-        sel_construct{}, sel_destruct{}, sel_resolve_instance{}, sel_resolve_class{}, sel_forwarding_target{};
+        sel_construct{}, sel_destruct{}, sel_resolve_instance{}, sel_resolve_class{}, sel_forwarding_target{},
+        sel_set_weakly_referenced{}, sel_allows_weak{}, sel_retain_weak{}, sel_is_deallocating{}, sel_try_retain{};
     Address forward_handler{};   // objc_setForwardHandler
     Address message_forward{};   // _objc_msgForward: the dispatcher's slow path in mode 3
     std::mutex payload_mutex; // host_state creation
@@ -1081,8 +1084,9 @@ struct ObjcRuntime::Impl {
         if (extra > (1ULL << 30)) throw std::runtime_error("Objective-C extra instance bytes exceed limit");
         initialize(address);
         const auto aligned_size = std::max<std::uint64_t>((static_cast<std::uint64_t>(value.size) + 7ULL) & ~7ULL, 8ULL);
-        const auto object = process.objects().create(aligned_size + extra, address, ObjectKind::instance, {}, [this, address](Address self) {
-            if (const auto imp = class_imp(address, sel_dealloc)) static_cast<void>(invoke_imp(imp, {self, sel_dealloc}));
+        const auto object = process.objects().create(aligned_size + extra, address, ObjectKind::instance, {}, [this](Address self) {
+            // object_setClass may have changed the deallocator since allocation.
+            if (const auto imp = class_imp(object_class(self), sel_dealloc)) static_cast<void>(invoke_imp(imp, {self, sel_dealloc}));
         });
         try {
             for (const auto imp : hooks(value, true))
@@ -1170,20 +1174,40 @@ struct ObjcRuntime::Impl {
         weak_referrers[object].push_back(location);
     }
     bool is_block(Address object) { return object && !immortal(object) && class_record(object_class(object)).block; }
-    // objc_storeWeak / objc_initWeak: a deallocating object is stored as nil. Heap blocks count their
-    // references in their flag word, not in the object store: the Blocks runtime marks them, and their
-    // last _Block_release clears the references (objc_destructInstance).
-    Address store_weak(Address location, Address object, bool initializing) {
+    // Blocks keep their references in their flag word. For other objects the
+    // store implements NSObject's default checks, unless the guest overrides
+    // either the weak method or the lower-level method that it delegates to.
+    Address store_weak(Address location, Address object, bool initializing, bool or_nil = false) {
         if (!location) throw std::runtime_error("Objective-C weak reference has a null location");
-        const bool block = is_block(object);
-        std::lock_guard lock(weak_mutex);
-        if (!initializing) weak_unregister(location);
-        else weak_targets.erase(location);
         const bool tracked = object && !immortal(object);
-        if (block) { if (!blocks_call("___alchemy_block_weak", object)) object = 0; }
-        else if (tracked && !process.objects().mark_weakly_referenced(object)) object = 0;
-        process.calling_engine().write64(location, object);
-        if (tracked && object) weak_register(location, object);
+        const auto cls = tracked ? object_class(object) : 0;
+        const bool block = cls && class_record(cls).block;
+        const auto original = object;
+        Address notify{};
+        if (cls && !block) {
+            const auto allows = class_imp(cls, sel_allows_weak);
+            if (allows && (allows != root_allows_weak || class_imp(cls, sel_is_deallocating) != root_is_deallocating)
+                && !(invoke_imp(allows, {object, sel_allows_weak}) & 0xff)) object = 0;
+            if (object && !default_rr(class_record(cls))) notify = class_imp(cls, sel_set_weakly_referenced);
+        }
+        {
+            std::lock_guard lock(weak_mutex);
+            if (!initializing) weak_unregister(location);
+            else weak_targets.erase(location);
+            if (block) { if (!blocks_call("___alchemy_block_weak", object)) object = 0; }
+            else if (tracked && object && !process.objects().mark_weakly_referenced(object)) object = 0;
+            process.calling_engine().write64(location, object);
+            if (tracked && object) weak_register(location, object);
+        }
+        if (tracked && !block && !object && !or_nil) {
+            std::ostringstream error;
+            error << "Cannot form weak reference to instance (0x" << std::hex << original << ") of class "
+                  << class_record(cls).name << ". It is possible that this object was over-released, or is in the process of deallocation.";
+            fatal_error(error.str());
+        }
+        // A custom reference-counting class may track weak stores itself.
+        // Notify it only after publishing the slot and dropping the weak lock.
+        if (notify && object) static_cast<void>(invoke_imp(notify, {object, sel_set_weakly_referenced}));
         return object;
     }
     Address load_weak_retained(Address location) {
@@ -1198,10 +1222,17 @@ struct ObjcRuntime::Impl {
             // A store reference pins the object until a custom retain has run.
             if (!process.objects().try_retain(object)) return 0;
         }
-        const auto address = object_class(object);
-        if (default_rr(class_record(address))) return object;
         Address result{};
-        try { result = invoke_imp(class_imp(address, sel_retain), {object, sel_retain}); }
+        try {
+            const auto address = object_class(object);
+            const auto retain_weak = class_imp(address, sel_retain_weak);
+            // The pin is already the requested retain for the default path.
+            if (retain_weak == root_retain_weak && class_imp(address, sel_try_retain) == root_try_retain) return object;
+            if (retain_weak) {
+                if (invoke_imp(retain_weak, {object, sel_retain_weak}) & 0xff) result = object;
+            } else if (default_rr(class_record(address))) return object;
+            else result = invoke_imp(class_imp(address, sel_retain), {object, sel_retain});
+        }
         catch (...) { process.objects().release(object); throw; }
         process.objects().release(object);
         return result;
@@ -1209,8 +1240,8 @@ struct ObjcRuntime::Impl {
     void destroy_weak(Address location) {
         if (!location) return;
         std::lock_guard lock(weak_mutex);
+        // Destruction unregisters the address without changing its storage.
         weak_unregister(location);
-        process.calling_engine().write64(location, 0);
     }
     void move_weak(Address destination, Address source) {
         std::lock_guard lock(weak_mutex);
@@ -1224,18 +1255,53 @@ struct ObjcRuntime::Impl {
         if (tracked && object) weak_register(destination, object);
         memory.write64(source, 0);
     }
-    // ObjectStore calls this once when a weakly referenced object's record goes away.
+    std::string diagnostic_prefix() {
+        Address pid{};
+        if (const auto getpid = process.resolve(system_library, "_getpid"))
+            pid = process.calling_engine().invoke_callback(getpid->address, std::span<const Address>{});
+        return "objc[" + std::to_string(pid) + "]: ";
+    }
+    [[noreturn]] void fatal_error(const std::string& reason) {
+        // Darwin's debugging mode reports a fatal runtime error before
+        // stopping the guest. Never raise a signal in the host process.
+        if (host_environment("OBJC_DEBUG_DONT_CRASH") == "YES") {
+            const auto prefix = diagnostic_prefix();
+            const auto bytes = prefix + reason + "\n" + prefix + "HALTED\n";
+            static_cast<void>(process.output(2, std::span(reinterpret_cast<const std::uint8_t*>(bytes.data()), bytes.size())));
+        }
+        throw std::runtime_error(reason);
+    }
+    // ObjectStore calls this at destruction, before reclaiming the object.
     void clear_weak(Address object) {
-        std::lock_guard lock(weak_mutex);
+        std::unique_lock lock(weak_mutex);
         const auto found = weak_referrers.find(object);
         if (found == weak_referrers.end()) return;
+        Address mismatch{}, actual{};
         for (const auto location : found->second) {
             const auto target = weak_targets.find(location);
             if (target == weak_targets.end() || target->second != object) continue;
-            try { process.main_engine().write64(location, 0); } catch (const std::exception&) {}
+            try {
+                auto& memory = process.main_engine();
+                const auto stored = memory.read64(location);
+                if (stored == object) memory.write64(location, 0);
+                else if (stored && !mismatch) { mismatch = location; actual = stored; }
+            } catch (const std::exception&) {}
             weak_targets.erase(target);
         }
         weak_referrers.erase(found);
+        lock.unlock();
+        if (mismatch && host_environment("OBJC_DEBUG_WEAK_ERRORS") == "fatal") {
+            std::ostringstream error;
+            error << "__weak variable at 0x" << std::hex << mismatch << " holds 0x" << actual << " instead of 0x"
+                  << object << ". This is probably incorrect use of objc_storeWeak() and objc_loadWeak().";
+            fatal_error(error.str());
+        }
+    }
+    bool forbids_associations(const Class& value, const transmute::GuestMemory& memory) const {
+        // The guest may publish this restriction after mapping an image.
+        // Consult only the address validated by the metadata decoder.
+        const auto flags = value.flags_address.load(std::memory_order_acquire);
+        return value.forbids_associated_objects || (flags && (memory.read32(flags) & 0x400U));
     }
     // ---- @synchronized ------------------------------------------------------------
     static constexpr Address sync_success = 0, sync_not_owning = static_cast<Address>(-1);
@@ -1383,6 +1449,7 @@ struct ObjcRuntime::Impl {
         std::lock_guard lock(mutex);
         const auto value = cls(address);
         value->ivars = info.ivars;
+        value->flags_address = info.flags_address;
         value->size = std::max<std::uint32_t>(info.instance_size, 8);
         if (value->super && value->size < cls(value->super)->size)
             throw std::runtime_error("Swift class " + value->name + " is smaller than its superclass");
@@ -1411,6 +1478,8 @@ struct ObjcRuntime::Impl {
         if (classes.contains(address)) {
             // Realized earlier (first use): adopt the completed superclass links.
             const auto value = cls(address), meta = cls(value->meta);
+            value->flags_address = info.flags_address;
+            meta->flags_address = meta_info.flags_address;
             if (info.superclass && is_class(info.superclass)) value->super = info.superclass;
             if (meta_info.superclass && is_class(meta_info.superclass)) meta->super = meta_info.superclass;
             if (!info.swift_initializer) { value->ivars = info.ivars; value->size = std::max<std::uint32_t>(info.instance_size, 8); }
@@ -1428,6 +1497,7 @@ struct ObjcRuntime::Impl {
             value->swift = source.swift; value->swift_initializer = source.swift_initializer;
             value->swift_pending = source.swift_initializer != 0;
             value->forbids_associated_objects = source.forbids_associated_objects;
+            value->flags_address = source.flags_address;
             for (const auto& method : source.methods) {
                 auto entry = make_method(method.selector, method.implementation, method.types);
                 value->methods[entry.selector] = entry; method_owners[entry.descriptor] = value->address;
@@ -1457,9 +1527,22 @@ struct ObjcRuntime::Impl {
     static inline thread_local std::string last_registration_failure;
     // objc_getClass/objc_lookUpClass fallback through the Swift runtime's
     // getClass hook (mangled Swift class names). Runs without the runtime lock.
-    Address class_from_hook(Address name) {
+    Address class_from_hook(Address name, std::string_view spelling) {
         const auto hook = get_class_hook.load(std::memory_order_acquire);
         if (!hook || !name) return 0;
+        // Hooks can look up dependencies. Suppress only cycles on this
+        // thread, comparing names even when the guest made another copy.
+        struct Lookup {
+            Impl* runtime;
+            std::string_view name;
+            Lookup* previous;
+        };
+        static thread_local Lookup* active{};
+        for (auto* it = active; it; it = it->previous)
+            if (it->runtime == this && it->name == spelling) return 0;
+        Lookup current{this, spelling, active};
+        struct Restore { Lookup* previous; ~Restore() { active = previous; } } restore{active};
+        active = &current;
         const auto out = arena_allocate(8);
         auto& engine = process.calling_engine();
         engine.write64(out, 0);
@@ -1892,6 +1975,9 @@ struct ObjcRuntime::Impl {
         sel_init = selector("init"); sel_construct = selector(".cxx_construct"); sel_destruct = selector(".cxx_destruct");
         sel_resolve_instance = selector("resolveInstanceMethod:"); sel_resolve_class = selector("resolveClassMethod:");
         sel_forwarding_target = selector("forwardingTargetForSelector:");
+        sel_set_weakly_referenced = selector("_setWeaklyReferenced");
+        sel_allows_weak = selector("allowsWeakReference"); sel_retain_weak = selector("retainWeakReference");
+        sel_is_deallocating = selector("_isDeallocating"); sel_try_retain = selector("_tryRetain");
         protocol_marker->protocol_marker = true;
         nil = process.allocate_guest(32);
         for (std::size_t i = 0; i < nil_code.size(); ++i) process.main_engine().write32(nil + 4 * i, nil_code[i]);
@@ -1995,7 +2081,7 @@ struct ObjcRuntime::Impl {
                 const auto it = names.find(name);
                 if (it != names.end()) { s.x[0] = cls(it->second)->registered ? it->second : 0; return; }
             }
-            s.x[0] = class_from_hook(name_address);
+            s.x[0] = class_from_hook(name_address, name);
         };
         function("_objc_getClass", find); function("_objc_lookUpClass", find);
         function("_objc_getRequiredClass", [find](auto& s, auto& m) { find(s, m);
@@ -2555,6 +2641,7 @@ struct ObjcRuntime::Impl {
             target->name_address = string(name);
             target->size = original->size;
             target->native = original->native;
+            target->forbids_associated_objects = forbids_associations(*original, m);
             target->registered = true;
             target->ivars = original->ivars;
             // Ivars describe a shared layout. The existing descriptors must
@@ -2591,7 +2678,7 @@ struct ObjcRuntime::Impl {
         });
         function("_objc_disposeClassPair", [this](auto& s, auto&) {
             if (!s.x[0]) return;
-            std::lock_guard lock(mutex);
+            std::unique_lock lock(mutex);
             const auto value = cls(s.x[0]);
             if (value->metaclass) return;
             flush_caches();
@@ -2606,6 +2693,10 @@ struct ObjcRuntime::Impl {
                 retire_class(value->meta);
             }
             retire_class(value->address);
+            // Releasing associated values can enter the guest runtime again.
+            lock.unlock();
+            process.objects().clear_untracked_references(value->address);
+            if (!value->shared_meta && value->meta) process.objects().clear_untracked_references(value->meta);
         });
         function("_class_createInstance", [this](auto& s, auto&) { s.x[0] = s.x[0] ? allocate(s.x[0], s.x[1]) : 0; });
         function("_objc_alloc", [optimized](auto& s, auto& m) { optimized(s, m, "alloc"); });
@@ -2671,10 +2762,7 @@ struct ObjcRuntime::Impl {
         // the guest's stderr (a debugging aid; the layout is Alchemy's).
         function("_objc_autoreleasePoolPrint", [this](auto&, auto&) {
             const auto& thread = *process.current_thread();
-            Address pid{};
-            if (const auto getpid = process.resolve("/usr/lib/libSystem.B.dylib", "_getpid"))
-                pid = process.calling_engine().invoke_callback(getpid->address, std::span<const Address>{});
-            const auto prefix = "objc[" + std::to_string(pid) + "]: ";
+            const auto prefix = diagnostic_prefix();
             std::size_t pending = thread.unpooled_autoreleases.size();
             for (const auto& pool : thread.autorelease_pools) pending += pool.objects.size();
             std::ostringstream text;
@@ -2701,7 +2789,7 @@ struct ObjcRuntime::Impl {
         function("_objc_destructInstance", [this](auto& s, auto&) {
             if (!s.x[0]) return;
             // A heap block's last _Block_release: its weak references (it has no object record).
-            if (is_block(s.x[0])) { clear_weak(s.x[0]); return; }
+            if (is_block(s.x[0])) { process.objects().clear_untracked_references(s.x[0]); return; }
             destruct(s.x[0]); process.objects().note_destructed(s.x[0]); });
         function("_object_dispose", [this](auto& s, auto&) {
             if (s.x[0]) {
@@ -2713,9 +2801,8 @@ struct ObjcRuntime::Impl {
         cleanup = function("___alchemy_objc_cleanup", [this](auto&, auto&) { cleanup_thread(*process.current_thread()); });
         function("_objc_initWeak", [this](auto& s, auto&) { s.x[0] = store_weak(s.x[0], s.x[1], true); });
         function("_objc_storeWeak", [this](auto& s, auto&) { s.x[0] = store_weak(s.x[0], s.x[1], false); });
-        // The *OrNil forms store nil for an object that is being deallocated, which store_weak does already.
-        function("_objc_initWeakOrNil", [this](auto& s, auto&) { s.x[0] = store_weak(s.x[0], s.x[1], true); });
-        function("_objc_storeWeakOrNil", [this](auto& s, auto&) { s.x[0] = store_weak(s.x[0], s.x[1], false); });
+        function("_objc_initWeakOrNil", [this](auto& s, auto&) { s.x[0] = store_weak(s.x[0], s.x[1], true, true); });
+        function("_objc_storeWeakOrNil", [this](auto& s, auto&) { s.x[0] = store_weak(s.x[0], s.x[1], false, true); });
         function("_objc_loadWeakRetained", [this](auto& s, auto&) { s.x[0] = load_weak_retained(s.x[0]); });
         function("_objc_loadWeak", [this](auto& s, auto&) { s.x[0] = autorelease(load_weak_retained(s.x[0])); });
         function("_objc_destroyWeak", [this](auto& s, auto&) { destroy_weak(s.x[0]); });
@@ -2784,14 +2871,23 @@ struct ObjcRuntime::Impl {
         function("_objc_retainBlock", [this](auto& s, auto&) { if (s.x[0]) s.x[0] = blocks_call("__Block_copy", s.x[0]); });
         function("_objc_sync_enter", [this](auto& s, auto&) { s.x[0] = sync_enter(s.x[0]); });
         function("_objc_sync_exit", [this](auto& s, auto&) { s.x[0] = sync_exit(s.x[0]); });
-        // BOOL ___alchemy_objc_forbids_associated_objects(id): whether the object's class or a superclass has
-        // RO_FORBIDS_ASSOCIATED_OBJECTS, for objc_setAssociatedObject (darwin/foundation/objc_assoc.cpp).
-        function("___alchemy_objc_forbids_associated_objects", [this](auto& s, auto&) {
-            bool forbids = false;
-            for (auto address = object_class(s.x[0]); address && !forbids; address = class_record(address).super)
-                forbids = class_record(address).forbids_associated_objects;
-            s.x[0] = forbids ? 1 : 0;
-        });
+        const auto check_association = [this](auto& s, auto& m, bool enforce) {
+            const auto actual = object_class(s.x[0]);
+            for (auto address = actual; address; address = class_record(address).super) {
+                if (!forbids_associations(class_record(address), m)) continue;
+                if (enforce) {
+                    std::ostringstream error;
+                    error << "objc_setAssociatedObject called on instance (0x" << std::hex << s.x[0] << ") of class "
+                          << class_record(actual).name << " which does not allow associated objects";
+                    fatal_error(error.str());
+                }
+                s.x[0] = 1;
+                return;
+            }
+            s.x[0] = 0;
+        };
+        function("___alchemy_objc_forbids_associated_objects", [check_association](auto& s, auto& m) { check_association(s, m, false); });
+        function("___alchemy_objc_check_association", [check_association](auto& s, auto& m) { check_association(s, m, true); });
         // BOOL objc_sync_try_enter(id): YES when it took the object's @synchronized monitor without waiting.
         function("_objc_sync_try_enter", [this](auto& s, auto&) { s.x[0] = sync_try_enter(s.x[0]) ? 1 : 0; });
         function("_objc_setEnumerationMutationHandler", [this](auto& s, auto&) { std::lock_guard lock(mutex); mutation_handler = s.x[0]; });
@@ -3042,21 +3138,22 @@ struct ObjcRuntime::Impl {
                 s.x[0] = class_responds(object_class(s.x[0]), desc) ? send_message(s.x[0], 0, desc, {}).x0 : 0;
             }, class_method);
         }
-        add_native(root, "_isDeallocating", [this](auto& s, auto&) {
+        root_is_deallocating = add_native(root, "_isDeallocating", [this](auto& s, auto&) {
             const auto view = s.x[0] && !immortal(s.x[0]) ? process.objects().peek(s.x[0]) : std::nullopt;
             s.x[0] = view && view->destroying ? 1 : 0;
         }, false, "B@:");
         add_native(root, "_isDeallocating", [](auto& s, auto&) { s.x[0] = 0; }, true, "B@:");
-        add_native(root, "_tryRetain", [this](auto& s, auto&) {
+        root_try_retain = add_native(root, "_tryRetain", [this](auto& s, auto&) {
             s.x[0] = s.x[0] && (immortal(s.x[0]) || process.objects().try_retain(s.x[0])) ? 1 : 0;
         }, false, "B@:");
         add_native(root, "_tryRetain", [](auto& s, auto&) { s.x[0] = 1; }, true, "B@:");
-        add_native(root, "allowsWeakReference", [this](auto& s, auto&) {
-            const auto view = s.x[0] && !immortal(s.x[0]) ? process.objects().peek(s.x[0]) : std::nullopt;
-            s.x[0] = (view && view->destroying) ? 0 : 1;
+        root_allows_weak = add_native(root, "allowsWeakReference", [this](auto& s, auto&) {
+            const auto imp = class_imp(object_class(s.x[0]), sel_is_deallocating);
+            s.x[0] = (invoke_imp(imp, {s.x[0], sel_is_deallocating}) & 0xff) ? 0 : 1;
         }, false, "B@:");
-        add_native(root, "retainWeakReference", [this](auto& s, auto&) {
-            s.x[0] = s.x[0] && (immortal(s.x[0]) || process.objects().try_retain(s.x[0])) ? 1 : 0;
+        root_retain_weak = add_native(root, "retainWeakReference", [this](auto& s, auto&) {
+            const auto imp = class_imp(object_class(s.x[0]), sel_try_retain);
+            s.x[0] = invoke_imp(imp, {s.x[0], sel_try_retain}) & 0xff;
         }, false, "B@:");
         protocol_class = native_class("Protocol", root, 8);
         protocol_marker->meta = protocol_class;
@@ -3304,6 +3401,7 @@ void ObjcRuntime::prepare_images(std::span<const ImageRuntimeInfo> runtime_image
                 value->swift = info.swift; value->swift_initializer = info.swift_initializer;
                 value->swift_pending = info.swift_initializer != 0;
                 value->forbids_associated_objects = info.forbids_associated_objects;
+                value->flags_address = info.flags_address;
                 transaction.classes.push_back(value->address);
                 impl_->publish_class(value);
                 // Duplicate class names across images keep the first registered class in `names` (as objc4 does).

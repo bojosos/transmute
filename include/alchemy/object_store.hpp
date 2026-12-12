@@ -27,6 +27,7 @@ struct ObjectRecord {
     bool heap_memory{}; // owned memory came from the engine heap (engine_heap_allocate)
     std::atomic<bool> destroying{false};
     std::atomic<bool> weakly_referenced{false}; // an Objective-C weak reference names this object
+    std::atomic<bool> has_associations{false};
     // The dealloc destructed the object (objc_destructInstance) and nothing disposed it
     // (object_dispose, or the root -[NSObject dealloc], which disposes): the guest keeps the
     // memory (Chrome's Objective-C zombies), so it is not freed then. A kept record stays
@@ -91,12 +92,16 @@ public:
     void set_class(ObjectKind kind, std::uint64_t class_address);
     [[nodiscard]] std::size_t live_count(bool include_immortal = false) const;
     // Objective-C weak references (objc_storeWeak): marks a live object, false
-    // when it is unknown or being destroyed. When a marked object's record is
-    // removed, the clearer runs once with its address (outside the store
+    // when it is unknown or being destroyed. When a marked object is
+    // destructed, the clearer runs once with its address (outside the store
     // locks, before the memory is released). Set by the Objective-C runtime
     // while no guest thread runs; an empty function removes it.
     [[nodiscard]] bool mark_weakly_referenced(std::uint64_t address);
     void set_weak_clearer(std::function<void(std::uint64_t)> clearer);
+    // The Foundation provider installs this during startup. Heap blocks may
+    // have associations even when the Blocks runtime owns all their storage.
+    void set_association_clearer(std::function<void(std::uint64_t)> clearer);
+    void clear_untracked_references(std::uint64_t address);
 private:
     struct Shard {
         mutable std::mutex mutex;
@@ -107,9 +112,11 @@ private:
     static constexpr std::size_t shard_count = 64;
     [[nodiscard]] Shard& shard(std::uint64_t address) const noexcept;
     void finish(const std::shared_ptr<ObjectRecord>& record);
+    void clear_references(ObjectRecord& record);
     void release_memory(std::uint64_t address, bool heap);
     ProcessContext& process_;
     mutable std::array<Shard, shard_count> shards_;
     std::function<void(std::uint64_t)> weak_clearer_;
+    std::function<void(std::uint64_t)> association_clearer_;
 };
 } // namespace alchemy

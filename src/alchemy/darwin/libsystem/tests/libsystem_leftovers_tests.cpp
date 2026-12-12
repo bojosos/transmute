@@ -123,6 +123,19 @@ void system_zone(Fixture& f) {
     require(block && f.call(sys, "_malloc_size", {block}) == 40, "malloc_size");
     require(f.call(sys, "_malloc_zone_from_ptr", {block}) == system, "malloc_zone_from_ptr(host block)");
     require(f.call(sys, "_malloc_zone_from_ptr", {f.block(16)}) == 0, "malloc_zone_from_ptr(not malloc memory)");
+    // Objective-C owns these allocations outside the malloc zone registry.
+    const auto cls = f.objc.register_native_class("MallocSizeProbe", f.objc.find_class("NSObject"), 32);
+    const auto object = f.call(alchemy::objc_library, "_class_createInstance", {cls, 32});
+    const auto copy = f.call(alchemy::objc_library, "_object_copy", {object, 0});
+    require(f.call(sys, "_malloc_size", {object}) == 64 && f.call(sys, "_malloc_size", {copy}) == 32,
+            "malloc_size must include the indexed bytes of each allocation");
+    require(!f.call(sys, "_malloc_size", {object + 8}), "interior object pointer is not an allocation");
+    f.call(alchemy::objc_library, "_object_dispose", {copy});
+    f.call(alchemy::objc_library, "_object_dispose", {object});
+    require(!f.call(sys, "_malloc_size", {object}), "disposed object still reported as allocated");
+    const auto borrowed = f.block(32);
+    f.process.objects().adopt(borrowed, 32, cls, alchemy::ObjectKind::instance, {});
+    require(!f.call(sys, "_malloc_size", {borrowed}), "adopted guest storage is not a heap allocation");
     const auto grown = f.call(sys, "_realloc", {block, 4000});
     require(grown && f.call(sys, "_malloc_size", {grown}) == 4000, "realloc");
     f.call(sys, "_free", {grown});

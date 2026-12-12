@@ -373,6 +373,7 @@ private:
         }
         result.root = (flags & 2U) != 0;
         result.forbids_associated_objects = (flags & 0x400U) != 0;
+        result.flags_address = ro;
         result.instance_start = memory_.read32(add(ro, 4));
         result.instance_size = memory_.read32(add(ro, 8));
         if (result.instance_start > result.instance_size || result.instance_size > maximum_instance)

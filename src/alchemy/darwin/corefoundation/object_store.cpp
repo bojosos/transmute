@@ -148,6 +148,18 @@ bool ObjectStore::try_retain(std::uint64_t address) {
     return true;
 }
 
+void ObjectStore::clear_references(ObjectRecord& record) {
+    if (record.has_associations && association_clearer_ && record.has_associations.exchange(false))
+        association_clearer_(record.address);
+    if (record.weakly_referenced && weak_clearer_ && record.weakly_referenced.exchange(false))
+        weak_clearer_(record.address);
+}
+
+void ObjectStore::clear_untracked_references(std::uint64_t address) {
+    if (association_clearer_) association_clearer_(address);
+    if (weak_clearer_) weak_clearer_(address);
+}
+
 void ObjectStore::finish(const std::shared_ptr<ObjectRecord>& record) {
     bool removed = false;
     {
@@ -164,7 +176,7 @@ void ObjectStore::finish(const std::shared_ptr<ObjectRecord>& record) {
     // A forwarding record's destroy frees only its side storage (the object's
     // memory is the other runtime's); it runs once, by whoever removed the record.
     if (record->forward_release && record->destroy) record->destroy(record->address);
-    if (record->weakly_referenced && weak_clearer_) weak_clearer_(record->address);
+    clear_references(*record);
     if (!record->owned_memory) return;
     // A message to the freed object misses the dispatch cache (isa 0) and
     // fails explicitly in the slow path instead of running a stale method.
@@ -215,19 +227,22 @@ bool ObjectStore::destructed(std::uint64_t address) const {
 
 void ObjectStore::note_destructed(std::uint64_t address) {
     if (address == 0) return;
-    std::shared_ptr<ObjectRecord> forwarded;
+    std::shared_ptr<ObjectRecord> record;
     {
         auto& part = shard(address);
         std::lock_guard lock(part.mutex);
         const auto found = part.objects.find(address);
-        if (found == part.objects.end()) return;
-        if (found->second->destroying) found->second->destructed = true;
-        else if (found->second->forward_release) forwarded = found->second;
+        if (found != part.objects.end()) {
+            record = found->second;
+            if (record->destroying) record->destructed = true;
+        }
     }
+    if (!record) { clear_untracked_references(address); return; }
+    clear_references(*record);
     // The runtime that keeps a forwarding record's object is freeing it (Swift's
     // swift_deallocClassInstance destructs before it frees, and never calls
     // object_dispose): the record goes with the object.
-    if (forwarded) finish(forwarded);
+    if (!record->destroying && record->forward_release) finish(record);
 }
 
 void ObjectStore::retire_forwarding(const std::shared_ptr<ObjectRecord>& record) {
@@ -237,6 +252,7 @@ void ObjectStore::retire_forwarding(const std::shared_ptr<ObjectRecord>& record)
 void ObjectStore::dispose(std::uint64_t address) {
     if (address == 0) return;
     std::shared_ptr<ObjectRecord> record;
+    bool inside_dealloc{};
     {
         auto& part = shard(address);
         std::lock_guard lock(part.mutex);
@@ -244,10 +260,16 @@ void ObjectStore::dispose(std::uint64_t address) {
         if (found == part.objects.end()) throw std::runtime_error("dispose of an invalid compatibility object");
         record = found->second;
         if (record->immortal) return;
-        if (record->destroying) { record->disposed = true; return; }   // inside its dealloc: freed after it
-        record->references = 0;
-        record->destroying = true;
+        inside_dealloc = record->destroying;
+        if (inside_dealloc) record->disposed = true;
+        else {
+            record->references = 0;
+            record->destroying = true;
+        }
     }
+    // [super dealloc] clears weak slots before returning to the subclass.
+    // Leave the memory to the outer release until its dealloc returns.
+    if (inside_dealloc) { clear_references(*record); return; }
     finish(record);
 }
 
@@ -275,6 +297,7 @@ bool ObjectStore::mark_weakly_referenced(std::uint64_t address) {
 }
 
 void ObjectStore::set_weak_clearer(std::function<void(std::uint64_t)> clearer) { weak_clearer_ = std::move(clearer); }
+void ObjectStore::set_association_clearer(std::function<void(std::uint64_t)> clearer) { association_clearer_ = std::move(clearer); }
 
 std::size_t ObjectStore::live_count(bool include_immortal) const {
     std::size_t count = 0;

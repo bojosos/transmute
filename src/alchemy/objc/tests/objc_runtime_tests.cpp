@@ -796,6 +796,17 @@ void test_runtime_class_ivar_sliding() {
             f.call("_class_getInstanceSize", {sealed}) == 24, "a class with a read-only class_ro_t was not slid");
     require(f.engine.read64(sealed + 32) != sealed_ro && f.engine.read32(sealed_ro + 4) == 0,
             "a read-only class_ro_t was not copied before sliding");
+    // A runtime can publish the actor restriction after the class is mapped.
+    // Duplicates retain this restriction independently of the original class.
+    f.engine.write32(f.engine.read64(sealed + 32), 0x400);
+    const auto copy = f.call("_objc_duplicateClass", {sealed, f.string("RestrictedCopy"), 0});
+    const auto subclass = f.call("_objc_allocateClassPair", {sealed, f.string("RestrictedChild"), 0});
+    f.call("_objc_registerClassPair", {subclass});
+    for (const auto cls : {sealed, copy, subclass}) {
+        const auto object = f.call("_class_createInstance", {cls, 0});
+        require(f.call("___alchemy_objc_forbids_associated_objects", {object}) == 1, "association restriction lost");
+        f.call("_objc_release", {object});
+    }
 }
 
 int main(int argc, char** argv) {

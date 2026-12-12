@@ -208,6 +208,7 @@ void forbids_associated_objects() {
     f.engine.write32(base + 160, 2 | 0x400);
     const auto parsed = f.parse();
     require(parsed.at(0).classes.at(0).forbids_associated_objects, "RO_FORBIDS_ASSOCIATED_OBJECTS recorded");
+    require(parsed.at(0).classes.at(0).flags_address == base + 160, "class flags address");
     f.engine.write32(base + 160, 2 | 0x800);
     rejects([&] { static_cast<void>(f.parse()); }, "unsupported class flags");
 }

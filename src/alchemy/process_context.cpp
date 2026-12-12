@@ -4,6 +4,7 @@
 #include "alchemy/host/process.hpp"
 #include "alchemy/darwin_frameworks.hpp"
 #include "alchemy/object_store.hpp"
+#include "alchemy/path.hpp"
 #include "alchemy/released_ranges.hpp"
 #include "alchemy/perf.hpp"
 #include "alchemy/placeholder_exports.hpp"
@@ -638,6 +639,9 @@ void ProcessContext::publish_image(ImageRuntimeInfo image) {
         if (text_begin >= text_end) text_begin = text_end = 0;
         register_engine_image(engine_, image.header, image.begin, image.end, text_begin, text_end, image.name);
     }
+    // The engine needs the host path for its file cache. Guest image APIs
+    // expose the same path spelling as argv[0] and _dyld_get_image_name.
+    image.name = guest_path_string(utf8_path(image.name));
     std::lock_guard lock(mutex_);
     const auto found = std::find_if(images_.begin(), images_.end(), [&](const auto& item) {
         return item.module_id == image.module_id;

@@ -40,6 +40,7 @@ struct ObjcClassInfo {
     // RO_FORBIDS_ASSOCIATED_OBJECTS (0x400; Swift sets it on actor classes): objc_setAssociatedObject on an
     // instance of the class, or of a subclass, is a fatal error.
     bool forbids_associated_objects{};
+    std::uint64_t flags_address{}; // validated class_ro_t flags, which may change before first use
     std::vector<ObjcMethodInfo> methods;
     std::vector<ObjcIvarInfo> ivars;
     std::vector<ObjcProtocolReference> protocols;

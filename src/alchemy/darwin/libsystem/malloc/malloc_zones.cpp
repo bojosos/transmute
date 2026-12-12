@@ -1,5 +1,6 @@
 #include "alchemy/darwin/libsystem/malloc/malloc_zones.hpp"
 #include "alchemy/host/process.hpp"
+#include "alchemy/object_store.hpp"
 
 #include <algorithm>
 #include <array>
@@ -200,8 +201,14 @@ public:
         return zone_realloc(zone, address, size);
     }
     std::uint64_t size_of(std::uint64_t address) {
+        if (!address) return 0;
         std::uint64_t size{};
-        return owner(address, &size) ? size : 0;
+        if (owner(address, &size)) return size;
+        // ObjC and CF allocations also have an exact extent, including any
+        // indexed bytes. Their lifetime belongs to ObjectStore, so do not
+        // route free/realloc through a malloc zone or claim adopted literals.
+        const auto record = context_.objects().find(address);
+        return record && record->owned_memory ? record->size : 0;
     }
 
     // malloc_get_all_zones: a guest array libmalloc owns (rewritten here on every call).
