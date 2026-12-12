@@ -362,10 +362,14 @@ prints each entry point's lowering time.
 clang `-fsyntax-only`) and lists its entry points without compiling one;
 `compile()` with `CompileOptions::entries` compiles only those (the rewriter
 checks every entry point but emits wrappers for the selected ones; the
-entries are part of the cache key). Metal (A5) outlines sources over 256 KB and
-makes those with more than `lazy_entry_threshold` (16) entry points lazy
-libraries whose functions compile on first use; a function the lowering
-refuses then fails alone, at newFunctionWithName:.
+entries are part of the cache key). Both Metal library creation paths call
+`compile_library()`. For sources over 256 KiB the rewriter counts entry
+points after preprocessing. Above `lazy_entry_threshold` (16) the compiler
+checks the whole library and returns an outline. Functions then compile
+on first use, so a lowering failure affects only the requested function.
+At or below the threshold the IR compile does the semantic checks in
+the same pass. Eager libraries share the normal compiler cache, including
+offline seeds. An outline has a separate cache key.
 
 ## Tests
 

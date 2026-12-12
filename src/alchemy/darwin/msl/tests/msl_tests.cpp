@@ -929,6 +929,44 @@ void test_reflection() {
         require(!broken.success(), "outline reports the library's clang errors");
     }
     {
+        // Make the source large enough to consider lazy compilation. Only
+        // the entries left by preprocessing count toward the threshold.
+        std::string source(256 * 1024, ' ');
+        for (std::size_t i = 0; i < msl::lazy_entry_threshold; ++i)
+            source += "kernel void test" + std::to_string(i) + "() {}\n";
+        source += "#ifdef EXTRA\nkernel void extra() {}\n#endif\n";
+        bool lazy = true;
+        const auto eager = msl::compile_library(source, {}, lazy);
+        require(eager.success() && !lazy && eager.functions.size() == msl::lazy_entry_threshold,
+                "library at the lazy threshold must compile eagerly");
+        require(!function(eager, "test0").spirv.empty(), "eager library needs executable functions");
+        const auto hits = msl::detail::cache_statistics().memory_hits;
+        require(msl::compile(source, {}).success() && msl::detail::cache_statistics().memory_hits == hits + 1,
+                "eager Metal libraries share the normal compiler cache");
+        const auto seed = source + "\n";
+        require(msl::compile(seed, {}).success(), "seed large library with the normal compiler");
+        const auto seeded = msl::detail::cache_statistics().memory_hits;
+        require(msl::compile_library(seed, {}, lazy).success() && !lazy &&
+                    msl::detail::cache_statistics().memory_hits == seeded + 1,
+                "Metal uses seeded eager results");
+        msl::CompileOptions options;
+        options.macros = {{"EXTRA", "1"}};
+        for (int pass = 0; pass < 2; ++pass) {
+            const auto outline = msl::compile_library(source, options, lazy);
+            require(outline.success() && lazy && outline.functions.size() == msl::lazy_entry_threshold + 1,
+                    "large library uses its preprocessed entry count, including on a cache hit");
+            require(function(outline, "extra").spirv.empty(), "lazy functions compile on first use");
+        }
+        const auto full = msl::compile(source, options);
+        require(full.success() && !function(full, "extra").spirv.empty(), "lazy cache entry cannot satisfy compile");
+        require(function(msl::compile_library(source, options, lazy), "extra").spirv.empty() && lazy,
+                "cached full compilation cannot change lazy library policy");
+        source += "kernel void bad() { invalid_name = 0; }\n";
+        require(!msl::compile_library(source, options, lazy).success(), "lazy library must diagnose syntax errors");
+        const std::string single = std::string(256 * 1024, ' ') + "kernel void bad() { invalid_name = 0; }\n";
+        require(!msl::compile_library(single, {}, lazy).success(), "eager library must diagnose syntax errors");
+    }
+    {
         // Compiler breadth (M3): implicit indices, enumerators as function
         // constant indices, program-scope builtins.
         const auto r = compile_fixture("kernel_breadth.metal");

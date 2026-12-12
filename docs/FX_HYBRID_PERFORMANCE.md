@@ -931,3 +931,22 @@ gave 221.0 vs 221.9 ms to render and 2.669 vs 2.671 s end to end
 422 ms. The cause remains open. All decoded images matched the
 original translated reference exactly. The improvement is in cold
 shader compilation, with no demonstrated warm render gain.
+
+### Avoiding a second Clang pass on large Metal sources
+
+The same EEVEE scene submitted seven large sources with few entry points.
+Each first ran through preprocessing, rewriting and Clang syntax checking,
+then repeated the front end for full compilation. With the eager or lazy
+decision made after rewriting, a separate `-fsyntax-only` pass remains
+necessary only for lazy libraries. A diagnostic pair with
+`ALCHEMY_MSL_TIMING=1` showed seven such passes before and zero after.
+
+Against `6ca31e5`, using the cold shader procedure above and a new series
+of eight alternating pairs after warmup, median render time dropped from
+10.162 to 8.959 s (+13.78 ± 1.82% paired throughput). Total process time
+fell from 12.794 to 11.559 s (+10.18 ± 0.83%). Both intervals improved in
+all eight pairs. Process cycles excluding Clang children fell from 39.56
+to 38.00 billion. Preparation was 1.723 vs 1.714 s, PNG output 439 vs
+420 ms, and shutdown 448 vs 474 ms. All decoded pixels matched the
+original translated reference. These are separate comparisons with
+different baselines. Do not add the percentages.

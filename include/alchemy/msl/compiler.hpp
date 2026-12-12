@@ -510,6 +510,9 @@ struct CompileResult {
 [[nodiscard]] CompileResult outline(std::string_view source, const CompileOptions& options);
 // Libraries with more entry points than this compile lazily (A5).
 inline constexpr std::size_t lazy_entry_threshold = 16;
+// Metal library creation. Large sources with many entries return an outline
+// and set lazy. All others compile eagerly, including explicit entry requests.
+[[nodiscard]] CompileResult compile_library(std::string_view source, const CompileOptions& options, bool& lazy);
 // Makes a vertex and a fragment function of one render pipeline agree on
 // varying locations: returns copies whose SPIR-V Location decorations match
 // by varying name. Fragment inputs the vertex stage does not write are an

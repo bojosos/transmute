@@ -3536,19 +3536,10 @@ void install_device() {
             code = 1;
             return 0;
         }
-        static_cast<void>(msl::dump_source(text, settings));
-        // A large source is outlined first (its errors still surface here);
-        // with many entry points it becomes a lazy library whose functions
-        // compile on first use (msl::outline).
-        constexpr std::size_t lazy_source_size = 256 * 1024;
         msl::CompileResult result;
         bool lazy = false;
         try {
-            if (text.size() > lazy_source_size) {
-                result = msl::outline(text, settings);
-                lazy = result.success() && result.functions.size() > msl::lazy_entry_threshold;
-            }
-            if (!lazy && result.success()) result = msl::compile(text, settings);
+            result = msl::compile_library(text, settings, lazy);
         } catch (const std::exception& failure) {
             error = std::string("Alchemy MSL compiler: ") + failure.what();
             return 0;
@@ -3601,16 +3592,10 @@ void install_device() {
                 st->code = 1;
                 return;
             }
-            static_cast<void>(msl::dump_source(st->text, st->settings));
-            constexpr std::size_t lazy_source_size = 256 * 1024;
             msl::CompileResult compiled;
             bool lazy = false;
             try {
-                if (st->text.size() > lazy_source_size) {
-                    compiled = msl::outline(st->text, st->settings);
-                    lazy = compiled.success() && compiled.functions.size() > msl::lazy_entry_threshold;
-                }
-                if (!lazy && compiled.success()) compiled = msl::compile(st->text, st->settings);
+                compiled = msl::compile_library(st->text, st->settings, lazy);
             } catch (const std::exception& failure) {
                 st->error = std::string("Alchemy MSL compiler: ") + failure.what();
                 return;

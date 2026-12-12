@@ -89,7 +89,9 @@ private:
     std::vector<std::pair<const char*, double>> phases_;
 };
 
-CompileResult compile_uncached(std::string_view source, const CompileOptions& options) {
+enum class Mode { full, outline, library };
+
+CompileResult compile_uncached(std::string_view source, const CompileOptions& options, Mode mode) {
     CompileResult result;
     PhaseTimer timer(options);
     const auto preprocessed = detail::preprocess(source, options);
@@ -110,6 +112,25 @@ CompileResult compile_uncached(std::string_view source, const CompileOptions& op
     keep(source, options, ".rewritten.cpp", rewritten.source);
     append(result.diagnostics, std::move(rewritten.diagnostics));
     if (has_error(result.diagnostics)) return result;
+    // The rewriter already knows the exact entry count after preprocessing.
+    // An eager library gets semantic checks in the IR compile itself.
+    if (mode == Mode::outline || (mode == Mode::library && rewritten.entries.size() > lazy_entry_threshold)) {
+        const auto checked = detail::compile_to_ir(rewritten.source, options, {}, true);
+        timer.mark("clang -fsyntax-only");
+        append(result.diagnostics, checked.diagnostics);
+        if (!checked.ok) {
+            if (!has_error(result.diagnostics)) result.diagnostics.push_back(error("compilation failed"));
+            return result;
+        }
+        for (const auto& entry : rewritten.entries) {
+            Function function;
+            function.name = entry.name;
+            function.stage = entry.stage;
+            function.reflection.stage = entry.stage;
+            result.functions.push_back(std::move(function));
+        }
+        return result;
+    }
     const auto ir_text = detail::compile_rewritten(rewritten, options);
     timer.mark("clang");
     append(result.diagnostics, ir_text.diagnostics);
@@ -253,7 +274,8 @@ std::string compiler_version() {
     return value;
 }
 
-CompileResult compile(std::string_view source, const CompileOptions& options) {
+static CompileResult compile_cached(std::string_view source, const CompileOptions& options, Mode mode) {
+    constexpr auto outline_suffix = "\x1foutline";
     (void)dump_source(source, options);
     perf::phase("first MSL compile requested");
     std::string key;
@@ -261,7 +283,14 @@ CompileResult compile(std::string_view source, const CompileOptions& options) {
     {
         perf::Scope timed(perf::msl_lookup_ticks);
         key = detail::cache_key(source, options);
+        if (mode == Mode::outline) key += outline_suffix;
         cached = detail::cache_lookup(key);
+        // Eager libraries share compile()'s key, including offline seeds.
+        // A large library may have both a full result and an outline.
+        if (mode == Mode::library && (!cached || !cached->success() || cached->functions.size() > lazy_entry_threshold)) {
+            cached = detail::cache_lookup(key + outline_suffix);
+            if (cached && cached->functions.size() <= lazy_entry_threshold) cached.reset();
+        }
     }
     if (cached) {
         perf::add(perf::msl_cache_hits);
@@ -269,48 +298,27 @@ CompileResult compile(std::string_view source, const CompileOptions& options) {
     }
     if (!toolchain().available) throw std::runtime_error("MSL compiler toolchain unavailable: " + toolchain().error);
     perf::Scope timed(perf::msl_compile_ticks, perf::msl_compiles);
-    auto result = compile_uncached(source, options);
-    detail::cache_store(key, result);
+    auto result = compile_uncached(source, options, mode);
+    if (mode == Mode::library && result.functions.size() > lazy_entry_threshold) key += outline_suffix;
+    if (mode == Mode::full || result.success()) detail::cache_store(key, result);
     return result;
 }
 
+CompileResult compile(std::string_view source, const CompileOptions& options) {
+    return compile_cached(source, options, Mode::full);
+}
+
 CompileResult outline(std::string_view source, const CompileOptions& options) {
-    CompileOptions outline_options = options;
-    outline_options.entries = {"\x1foutline"};   // its own cache entry
-    const auto key = detail::cache_key(source, outline_options);
-    if (auto cached = detail::cache_lookup(key)) return std::move(*cached);
-    (void)dump_source(source, options);
-    if (!toolchain().available) throw std::runtime_error("MSL compiler toolchain unavailable: " + toolchain().error);
-    CompileResult result;
-    PhaseTimer timer(options);
-    const auto preprocessed = detail::preprocess(source, options);
-    timer.mark("preprocess");
-    append(result.diagnostics, preprocessed.diagnostics);
-    if (!preprocessed.ok) {
-        if (!has_error(result.diagnostics)) result.diagnostics.push_back(error("preprocessing failed"));
-        return result;
-    }
-    auto rewritten = detail::rewrite(preprocessed.output);
-    timer.mark("rewrite");
-    append(result.diagnostics, std::move(rewritten.diagnostics));
-    if (has_error(result.diagnostics)) return result;
-    // Semantic analysis only: the whole library's errors, without optimizing
-    // or lowering any entry point.
-    const auto checked = detail::compile_to_ir(rewritten.source, options, {}, true);
-    timer.mark("clang -fsyntax-only");
-    append(result.diagnostics, checked.diagnostics);
-    if (!checked.ok) {
-        if (!has_error(result.diagnostics)) result.diagnostics.push_back(error("compilation failed"));
-        return result;
-    }
-    for (const auto& entry : rewritten.entries) {
-        Function function;
-        function.name = entry.name;
-        function.stage = entry.stage;
-        function.reflection.stage = entry.stage;
-        result.functions.push_back(std::move(function));
-    }
-    detail::cache_store(key, result);
+    CompileOptions all = options;
+    all.entries.clear();
+    return compile_cached(source, all, Mode::outline);
+}
+
+CompileResult compile_library(std::string_view source, const CompileOptions& options, bool& lazy) {
+    lazy = false;
+    if (source.size() <= 256 * 1024 || !options.entries.empty()) return compile(source, options);
+    auto result = compile_cached(source, options, Mode::library);
+    lazy = result.success() && result.functions.size() > lazy_entry_threshold;
     return result;
 }
 
