@@ -60,16 +60,40 @@ jobs:
     steps:
       - uses: actions/checkout@v5
 
+      # Use the same Ninja launcher and pinned sccache as local Windows builds.
+      # Keep the executable outside the cache of compiler outputs.
+      - name: Set up sccache
+        run: |
+          $archive = "$env:RUNNER_TEMP\sccache.zip"
+          curl.exe -fsSL --retry 3 -o $archive https://github.com/mozilla/sccache/releases/download/v0.18.0/sccache-v0.18.0-x86_64-pc-windows-msvc.zip
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          if ((Get-FileHash -Algorithm SHA256 $archive).Hash -ne '8965c74d5e8a225244f741e18ad2f3f504f48228dc1bac948fc22761a348363d') {
+            throw 'Unexpected sccache archive digest'
+          }
+          Expand-Archive -LiteralPath $archive -DestinationPath "$env:RUNNER_TEMP\sccache-tool"
+          $tool = Get-ChildItem "$env:RUNNER_TEMP\sccache-tool" -Recurse -File -Filter sccache.exe
+          if (@($tool).Count -ne 1) { throw 'Expected one sccache executable' }
+          $tool.DirectoryName | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+
+      - name: Restore the compiler cache
+        uses: actions/cache@v4
+        with:
+          path: ${{ runner.temp }}/sccache
+          key: sccache-windows-v1-${{ matrix.name }}-${{ github.sha }}
+          restore-keys: sccache-windows-v1-${{ matrix.name }}-
+
       - name: Configure
         run: |
-          . scripts/dev/build_env.ps1 -CacheDirectory "$env:RUNNER_TEMP\sccache"
-          cmake -S . -B build -G "Ninja Multi-Config" -DCMAKE_CONFIGURATION_TYPES=Release ${{ matrix.cmake_options }}
+          . scripts/dev/build_env.ps1 -CacheDirectory "$env:RUNNER_TEMP\sccache" -CacheSize 1G
+          cmake -S . -B build -G "Ninja Multi-Config" -DCMAKE_CONFIGURATION_TYPES=Release -DTRANSMUTE_COMPILER_CACHE=ON ${{ matrix.cmake_options }}
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
       - name: Build
         run: |
-          . scripts/dev/build_env.ps1 -CacheDirectory "$env:RUNNER_TEMP\sccache"
+          . scripts/dev/build_env.ps1 -CacheDirectory "$env:RUNNER_TEMP\sccache" -CacheSize 1G
           cmake --build build --config Release
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          sccache --stop-server
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
       # The conformance job runs its suites under this alchemy-fx (one self-contained executable).
