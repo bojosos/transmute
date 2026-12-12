@@ -610,6 +610,21 @@ FX_TEST(table_dispatch_label_table_changed) {
         got.pc = stop;
         testing::compare_contexts(expect, got, "label table changed " + std::to_string(trial));
     }
+    // An unaligned address inside the case span must not round to a
+    // valid slot. Stop at the lookup exit before fetching the next word.
+    const auto* host = r.machine.entry_for(base, code);
+    FX_REQUIRE(host);
+    for (unsigned delta : {1u, 2u, 3u}) {
+        const auto target = entries[0] + delta;
+        for (unsigned k = 0; k < s.entries; ++k) table[k] = target;
+        auto start = r.context(4620 + delta);
+        r.machine.prepare(start);
+        start.pc = base;
+        r.machine.enter(start, host);
+        FX_CHECK(static_cast<ExitReason>(start.exit_reason) == ExitReason::lookup_miss);
+        FX_CHECK_EQ(start.pc, target);
+        FX_CHECK_EQ(start.x[9], target);
+    }
 }
 
 // A BR through a dispatch table in memory takes the table shadow: the program

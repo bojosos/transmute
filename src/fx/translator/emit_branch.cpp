@@ -496,12 +496,13 @@ void RegionEmitter::e_table_branch(const PlanInst& pi) {
         if (lo <= hi) {   // the plan bounds hi - lo (kMaxTargetSpan)
             fixup_imm64(Gp::rax, hi);
             a_.sub(64, Gp::rax, target_pinned ? pin(pi.inst.rn) : Gp::rcx);
-            a_.cmp(64, Gp::rax, static_cast<std::int32_t>(hi - lo));
+            // Move misalignment into the high bits so one unsigned check
+            // rejects both out-of-range and non-instruction targets.
+            a_.ror(64, Gp::rax, 2);
+            a_.cmp(64, Gp::rax, static_cast<std::int32_t>((hi - lo) / 4));
             a_.jcc(Cond::a, generic);
-            a_.test(8, Gp::rax, 3);
-            a_.jcc(Cond::ne, generic);
             a_.lea(64, Gp::r8, x64::rip(ht.label));
-            a_.movsx(64, Gp::r9, ptr(Gp::r8, Gp::rax, 1), 32);
+            a_.movsx(64, Gp::r9, ptr(Gp::r8, Gp::rax, 4), 32);
             a_.add(64, Gp::r9, Gp::r8);
             a_.jmp(Gp::r9);
             ht.entries.assign(static_cast<std::size_t>((hi - lo) / 4 + 1), generic);
