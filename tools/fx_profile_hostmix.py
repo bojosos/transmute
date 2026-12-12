@@ -17,7 +17,7 @@ llvm = pathlib.Path(os.environ.get("TRANSMUTE_LLVM_BIN") or
                     r"C:\Program Files\Microsoft Visual Studio\2022\Professional\VC\Tools\Llvm\bin")
 regions = []
 for line in pathlib.Path(str(profile) + ".regions.txt").read_text().splitlines():
-    m = re.match(r"region (\d+) (\S+).* size (\d+) samples (\d+)", line)
+    m = re.match(r"region (\d+) (.+?) guest .* size (\d+) samples (\d+)", line)
     if m:
         region = dict(n=int(m[1]), module=m[2], size=int(m[3]), samples=int(m[4]), offsets={})
         if region["n"] <= limit:

@@ -10,7 +10,7 @@ prof, want = sys.argv[1], int(sys.argv[2])
 regions = {}
 cur = None
 for line in open(prof + ".regions.txt"):
-    m = re.match(r"region (\d+) (\S+) guest 0x([0-9a-f]+) module_base 0x([0-9a-f]+) host 0x([0-9a-f]+) size (\d+) samples (\d+)", line)
+    m = re.match(r"region (\d+) (.+?) guest 0x([0-9a-f]+) module_base 0x([0-9a-f]+) host 0x([0-9a-f]+) size (\d+) samples (\d+)", line)
     if m:
         cur = dict(n=int(m[1]), module=m[2], guest=int(m[3], 16), base=int(m[4], 16), size=int(m[6]),
                    samples=int(m[7]), offs={}, faults=[])

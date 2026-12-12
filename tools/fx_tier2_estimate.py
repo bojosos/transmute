@@ -35,7 +35,7 @@ def read_regions(profile):
     text = pathlib.Path(str(profile) + ".regions.txt").read_text(errors="replace")
     regions, cur = [], None
     for line in text.splitlines():
-        m = re.match(r"region (\d+) (\S+) guest 0x([0-9a-f]+) module_base 0x([0-9a-f]+) host 0x[0-9a-f]+ size (\d+) samples (\d+)", line)
+        m = re.match(r"region (\d+) (.+?) guest 0x([0-9a-f]+) module_base 0x([0-9a-f]+) host 0x[0-9a-f]+ size (\d+) samples (\d+)", line)
         if m:
             cur = {"n": int(m[1]), "module": m[2], "rva": int(m[3], 16) - int(m[4], 16), "size": int(m[5]),
                    "samples": collections.Counter()}
