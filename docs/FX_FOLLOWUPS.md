@@ -17,14 +17,58 @@ and skip links, code-arena reclamation, and section-backed `alias_guest_memory`
   GetSystemInfo/GetNativeSystemInfo, IsWow64Process2 and
   GetMachineTypeAttributes. The registry (`CentralProcessor\0`), WMI and
   `NtQuerySystemInformation(SystemProcessorInformation)` still describe the
-  x64 host. x64 children started through CreateProcessW/A get the host's
-  `PROCESSOR_*` values back. Children started by host code, such as the UCRT's
-  `system()`/`_spawn*` or ShellExecute, or through CreateProcessAsUser, inherit
-  `PROCESSOR_ARCHITECTURE=ARM64`.
-- Full `FEAT_FP16` (`PF_ARM_V82_FP16_INSTRUCTIONS_AVAILABLE` /
-  `hw.optional.arm.FEAT_FP16`) remains unreported pending complete host F16C
-  and interpreter fallback coverage (`JSCVT`, `FHM`, `I8MM`, `SHA3`, and
-  `SHA512` are implemented and reported).
+  x64 host. Native children started through `CreateProcessW/A`, the CRT
+  `_spawn*` and `_wspawn*` families, `system` and `_wsystem` get the host's
+  `PROCESSOR_*` values back. Calls through `ShellExecute`,
+  `CreateProcessAsUser` and launches internal to native libraries can still
+  inherit `PROCESSOR_ARCHITECTURE=ARM64`. A native shell also resolves its
+  own commands, so it cannot launch ARM64 programs through fx automatically.
+- Both Windows and Darwin leave full `FEAT_FP16` unadvertised. The JIT
+  implements many half-precision operations with F16C. The interpreter still
+  rejects scalar and vector half-precision fixed-point conversions, and the
+  JIT does not model FPCR.FZ16 or FPCR.AHP. Run
+  `fx_emit_fp_tests.exe --filter fp_half` to check the implemented operations.
+  The tests count declined operations separately when simulating an older
+  host. `FHM` is a separate extension and is already advertised.
+
+## Checking Win32 compatibility
+
+Run the same programs as native x64 and translated ARM64 from the repository
+root after building the Release launcher. Check that the summary includes
+both native and fx results. The script can also run with only the native
+reference when it cannot find the launcher.
+
+~~~powershell
+powershell -ExecutionPolicy Bypass -File scripts\fx_corpus.ps1 -FxExe build-fx\Release\transmute-fx.exe
+~~~
+
+Use the following cases to reproduce process and loader behavior.
+
+- Add `-Filter args_env,dynload` to the command for a quick comparison.
+  `args_env` checks CPU level and revision against the process environment
+  and exercises both accepted and rejected handles. It starts itself with
+  `CreateProcessA` and `CreateProcessW`, checks a suspended child through
+  the original and reopened handles, then waits for the child's loader to
+  initialize before checking the module name. The child checks its quoted
+  alias, whitespace and empty argument before returning a distinct exit code.
+  It also checks a detached CRT child with an explicit environment, an
+  asynchronous variadic launch through `PATH`, synchronous exit codes,
+  missing programs and the processor environment in the native shell.
+  `dynload` checks the current executable's Win32 and device paths.
+  It loads and unloads a DLL
+  between search policy changes so a cached handle cannot mask a lookup error.
+- Run `ctest --test-dir build-fx -C Release -R "^fx_(abi|loader)_tests$" --output-on-failure`
+  for isolated checks, including the distinction between an empty DLL
+  directory and a null pointer for code and resource loads.
+
+The parent tracks its own translated children by PID and creation time
+when `CreateProcess` or asynchronous CRT spawn returns a process handle.
+It reports the guest image through `QueryFullProcessImageName`,
+`GetProcessImageFileName` and main-module queries with a null module handle,
+and reports ARM64 through `IsWow64Process2`. This information stays local to
+the parent. Independently launched guests, siblings and grandchildren still
+go through Windows' process APIs. Cross-process module enumeration can also
+show the launcher and its host DLLs.
 
 ## Performance
 

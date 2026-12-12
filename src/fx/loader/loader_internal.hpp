@@ -12,6 +12,7 @@
 #include <cstdint>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <unordered_map>
@@ -74,6 +75,10 @@ struct ModuleTable {
     std::vector<Entry> entries;       // sorted by base
 };
 
+constexpr DWORD kDefaultSearchMask = LOAD_LIBRARY_SEARCH_APPLICATION_DIR | LOAD_LIBRARY_SEARCH_USER_DIRS |
+                                     LOAD_LIBRARY_SEARCH_SYSTEM32 | LOAD_LIBRARY_SEARCH_DEFAULT_DIRS;
+constexpr DWORD kSearchMask = kDefaultSearchMask | LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR;
+
 struct SearchContext {
     std::uint32_t flags = 0;          // LoadLibraryExW flags
     std::wstring dll_load_dir;        // directory of the DLL being loaded by path
@@ -127,7 +132,8 @@ struct State {
     std::vector<std::wstring> dll_dirs;
     std::vector<std::pair<std::uint64_t, std::wstring>> user_dirs;   // AddDllDirectory
     std::uint64_t next_cookie = 1;
-    std::wstring set_dll_directory;
+    std::optional<std::wstring> set_dll_directory;  // nullopt includes CWD, empty excludes it
+    DWORD default_search_flags = 0;
     std::unordered_map<std::wstring, std::wstring> sxs;               // lower file name -> path
     bool sxs_loaded = false;
     HANDLE host_actctx = INVALID_HANDLE_VALUE;                       // shared assemblies (comctl32 v6)

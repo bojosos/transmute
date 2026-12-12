@@ -73,7 +73,9 @@ bool guest_disable_thread_library_calls(std::uint64_t module);
 // search path. The returned cookie is nonzero on success.
 std::uint64_t guest_add_dll_directory(std::wstring_view directory);
 bool guest_remove_dll_directory(std::uint64_t cookie);
-bool guest_set_dll_directory(std::wstring_view directory);   // empty = clear
+bool guest_set_dll_directory(const wchar_t* directory);   // nullptr restores the default
+std::wstring guest_get_dll_directory();
+bool guest_set_default_dll_directories(std::uint32_t flags);
 
 // GetModuleFileNameW for guest modules (module 0 = guest EXE) and host
 // modules. Empty if unknown.
@@ -82,6 +84,9 @@ std::wstring guest_module_file_name(std::uint64_t module);
 // Base of the guest module containing `address` (GetModuleHandleExW with
 // GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS), 0 if none.
 std::uint64_t guest_module_from_address(std::uint64_t address) noexcept;
+
+// GetModuleHandleExW. Lookup and retention must happen under the same loader lock.
+std::uint64_t guest_get_module_handle_ex(std::uint32_t flags, const wchar_t* name_or_address);
 
 // ResolveDelayLoadedAPI for guest images: loads the DLL named by the
 // IMAGE_DELAYLOAD_DESCRIPTOR at `descriptor` (in `parent_module`), resolves

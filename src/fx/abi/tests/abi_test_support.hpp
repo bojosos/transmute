@@ -50,6 +50,7 @@ struct Records {
     std::vector<GuestThreadStart> threads;
     std::vector<std::string> seh_calls;
     std::vector<std::string> loader_calls;            // loader.hpp entry points, with arguments
+    std::wstring dll_directory;
     std::vector<std::uint64_t> delay_load_args;       // last guest_resolve_delay_loaded_api call
     std::uint64_t host_entries{};
     int guest_stacks_allocated{};

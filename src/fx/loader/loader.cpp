@@ -7,6 +7,7 @@
 
 #include <algorithm>
 #include <chrono>
+#include <filesystem>
 #include <stdexcept>
 #include <intrin.h>
 #include <cstdio>
@@ -87,10 +88,19 @@ std::string host_export_name(HMODULE h, std::uint32_t ordinal) {
     return ordinal_display(ordinal);
 }
 
-HMODULE load_host_dll(const std::wstring& name) {
+// A bare-name retry in the host's legacy search order would put the current
+// directory back after SetDllDirectory excluded it. Keep the guest policy
+// local to this load, including data files and imported dependencies.
+DWORD host_search_flags(const SearchContext& search) {
+    if (search.flags & kSearchMask) return search.flags & kDefaultSearchMask;
+    return state().set_dll_directory ? LOAD_LIBRARY_SEARCH_DEFAULT_DIRS : 0;
+}
+
+HMODULE load_host_dll(const std::wstring& name, const SearchContext& search) {
     HostActivation activation;
+    if (const DWORD flags = host_search_flags(search)) return LoadLibraryExW(name.c_str(), nullptr, flags);
     HMODULE h = LoadLibraryExW(name.c_str(), nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
-    if (!h) h = LoadLibraryExW(name.c_str(), nullptr, 0);
+    if (!h && !(search.flags & kSearchMask)) h = LoadLibraryExW(name.c_str(), nullptr, 0);
     return h;
 }
 
@@ -137,7 +147,7 @@ Dependency resolve_dependency(std::string_view dll, const SearchContext& search,
             add_diagnostic(std::move(d));
         }
     }
-    dep.host = load_host_dll(normalized);
+    dep.host = load_host_dll(normalized, search);
     if (dep.host) {
         dep.host_name = narrow(normalized);
         s.host_names.emplace(dep.host, dep.host_name);
@@ -586,6 +596,7 @@ std::uint64_t guest_load_internal(std::wstring_view name, std::uint32_t flags, b
                                              LOAD_LIBRARY_AS_DATAFILE_EXCLUSIVE |
                                              LOAD_LIBRARY_AS_IMAGE_RESOURCE;
     SearchContext search;
+    if (!(flags & (kSearchMask | LOAD_WITH_ALTERED_SEARCH_PATH))) flags |= s.default_search_flags;
     search.flags = flags;
     if (has_path_separator(name)) search.dll_load_dir = directory_of(full_path(normalize_dll_name(name)));
     if (flags & kResourceFlags) {
@@ -596,7 +607,10 @@ std::uint64_t guest_load_internal(std::wstring_view name, std::uint32_t flags, b
             }
         }
         std::wstring path = find_any_file(name, search);
-        if (path.empty()) path = std::wstring(name);
+        if (path.empty()) {
+            path = std::wstring(name);
+            if (!has_path_separator(name)) flags |= host_search_flags(search);
+        }
         HostActivation activation;
         HMODULE h = LoadLibraryExW(path.c_str(), nullptr, flags & (kResourceFlags | 0xff00u));
         return reinterpret_cast<std::uint64_t>(h);
@@ -644,6 +658,7 @@ std::uint64_t guest_load_internal(std::wstring_view name, std::uint32_t flags, b
         }
     }
     HostActivation activation;
+    if (!by_path && !(flags & LOAD_WITH_ALTERED_SEARCH_PATH)) flags |= host_search_flags(search);
     HMODULE h = by_path ? LoadLibraryExW(full_path(normalized).c_str(), nullptr, flags)
                         : LoadLibraryExW(normalized.c_str(), nullptr, flags);
     if (!h) {
@@ -661,6 +676,7 @@ std::uint64_t load_exe(const std::wstring& path, std::string& error, bool& init_
     LoadTransaction tx;
     tx.static_load = true;
     SearchContext search;
+    search.flags = s.default_search_flags;
     Module* exe = load_module_tx(path, search, tx, error, true);
     if (!exe) {
         rollback(tx, nullptr);
@@ -816,6 +832,24 @@ std::uint64_t guest_get_module_handle(std::wstring_view name) {
     return reinterpret_cast<std::uint64_t>(GetModuleHandleW(copy.c_str()));
 }
 
+std::uint64_t guest_get_module_handle_ex(std::uint32_t flags, const wchar_t* name_or_address) {
+    auto& s = state();
+    std::lock_guard lock(s.lock);
+    Module* m = (flags & GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS)
+        ? module_by_base(guest_module_from_address(reinterpret_cast<std::uint64_t>(name_or_address)))
+        : (name_or_address ? find_loaded(name_or_address) : s.exe);
+    if (m) {
+        if (flags & GET_MODULE_HANDLE_EX_FLAG_PIN) m->pinned = true;
+        else if (!(flags & GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT)) ++m->refcount;
+        return m->info.base;
+    }
+    HostActivation activation;
+    HMODULE h = nullptr;
+    if (!GetModuleHandleExW(flags, name_or_address, &h)) return 0;
+    if (!(flags & GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT)) ++s.host_guest_refs[h];
+    return reinterpret_cast<std::uint64_t>(h);
+}
+
 std::uint64_t guest_get_proc_address(std::uint64_t module, const char* name) {
     auto& s = state();
     std::lock_guard lock(s.lock);
@@ -833,6 +867,7 @@ std::uint64_t guest_get_proc_address(std::uint64_t module, const char* name) {
         }
         LoadTransaction tx;
         SearchContext search;
+        search.flags = s.default_search_flags;
         const std::uint64_t address =
             resolve_guest_export(*m, by_ordinal ? nullptr : name, ordinal, 0xffffffffu, tx, search, 0);
         if (!finish_transaction(tx)) return 0;
@@ -929,7 +964,7 @@ LoaderStats loader_stats() {
 bool guest_disable_thread_library_calls(std::uint64_t module) {
     auto& s = state();
     std::lock_guard lock(s.lock);
-    if (Module* m = module_by_base(module)) {
+    if (Module* m = module_by_base(module); m && m->info.is_dll && !m->has_tls) {
         m->thread_calls = false;
         return true;
     }
@@ -941,9 +976,12 @@ std::uint64_t guest_add_dll_directory(std::wstring_view directory) {
     auto& s = state();
     std::lock_guard lock(s.lock);
     const std::wstring dir(directory);
+    if (!std::filesystem::path(dir).is_absolute()) {
+        SetLastError(ERROR_INVALID_PARAMETER);
+        return 0;
+    }
     const DWORD attributes = GetFileAttributesW(dir.c_str());
-    if (dir.empty() || !has_path_separator(dir) || attributes == INVALID_FILE_ATTRIBUTES ||
-        !(attributes & FILE_ATTRIBUTE_DIRECTORY)) {
+    if (attributes == INVALID_FILE_ATTRIBUTES || !(attributes & FILE_ATTRIBUTE_DIRECTORY)) {
         SetLastError(ERROR_INVALID_PARAMETER);
         return 0;
     }
@@ -965,10 +1003,28 @@ bool guest_remove_dll_directory(std::uint64_t cookie) {
     return false;
 }
 
-bool guest_set_dll_directory(std::wstring_view directory) {
+bool guest_set_dll_directory(const wchar_t* directory) {
     auto& s = state();
     std::lock_guard lock(s.lock);
-    s.set_dll_directory = directory.empty() ? std::wstring{} : full_path(directory);
+    if (directory) s.set_dll_directory = directory;
+    else s.set_dll_directory.reset();
+    return true;
+}
+
+std::wstring guest_get_dll_directory() {
+    auto& s = state();
+    std::lock_guard lock(s.lock);
+    return s.set_dll_directory.value_or(L"");
+}
+
+bool guest_set_default_dll_directories(std::uint32_t flags) {
+    if (!flags || (flags & ~kDefaultSearchMask)) {
+        SetLastError(ERROR_INVALID_PARAMETER);
+        return false;
+    }
+    auto& s = state();
+    std::lock_guard lock(s.lock);
+    s.default_search_flags = flags;
     return true;
 }
 
@@ -1056,7 +1112,8 @@ void loader_reset_for_testing() {
     s.app_dir.clear();
     s.dll_dirs.clear();
     s.user_dirs.clear();
-    s.set_dll_directory.clear();
+    s.set_dll_directory.reset();
+    s.default_search_flags = 0;
     s.sxs.clear();
     s.sxs_loaded = false;
     release_host_activation_context();

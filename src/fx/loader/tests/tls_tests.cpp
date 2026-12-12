@@ -190,17 +190,19 @@ FX_TEST(thread_attach_and_detach_build_private_tls) {
     const auto events = tls_events(h);
     const std::vector<unsigned long> expected = {0x101, 0x201, 0x102, 0x202, 0x103, 0x203};
     FX_CHECK(events == expected);
-    // DisableThreadLibraryCalls suppresses DllMain but not TLS callbacks.
-    FX_CHECK(guest_disable_thread_library_calls(h));
+    // This DLL has active static TLS, so it must keep both notifications.
+    FX_CHECK(!guest_disable_thread_library_calls(h));
     std::thread second([&] {
         ensure_thread_context();
         end_thread_context();
     });
     second.join();
     const auto after = tls_events(h);
-    FX_REQUIRE(after.size() == 8);
+    FX_REQUIRE(after.size() == 10);
     FX_CHECK_EQ(after[6], 0x102ul);
-    FX_CHECK_EQ(after[7], 0x103ul);
+    FX_CHECK_EQ(after[7], 0x202ul);
+    FX_CHECK_EQ(after[8], 0x103ul);
+    FX_CHECK_EQ(after[9], 0x203ul);
 }
 
 // A thread that already got DLL_THREAD_DETACH can still run guest code while

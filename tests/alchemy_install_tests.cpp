@@ -202,6 +202,41 @@ void inferred_install_and_resolution() {
             "replace damaged the source");
 }
 
+void replacement_preserves_installed_bundle_on_failure() {
+    Scratch scratch;
+    std::ostringstream log;
+    const auto source = scratch.base / "source" / "Demo.app";
+    write(source / "Contents" / "Info.plist", "original");
+    alchemy::InstallOptions options{source, scratch.base / "root"};
+    const auto installed = alchemy::install_app(options, log);
+    const auto manifest = read(installed.manifest);
+    options.replace = true;
+    auto expect_failure = [&] {
+        bool failed = false;
+        try { alchemy::install_package(options, log); }
+        catch (const std::runtime_error&) { failed = true; }
+        require(read(installed.destination / "Contents" / "Info.plist") == "original",
+                "failed replacement lost the installed bundle");
+        require(read(installed.manifest) == manifest, "failed replacement lost the manifest");
+        require(failed, "unsafe replacement reported success");
+    };
+    options.source = installed.destination;
+    expect_failure();
+    options.source = installed.destination / "Nested" / "Demo.app";
+    write(options.source / "Contents" / "Info.plist", "nested");
+    expect_failure();
+    require(read(options.source / "Contents" / "Info.plist") == "nested", "replacement removed nested source");
+    options.source = source;
+    write(source / "Contents" / "Info.plist", "update");
+    options.links = scratch.base / "links.tsv";
+    // The target exists but the link's parent does not. This fails after the copy.
+    write(*options.links, "Missing/Info\t../Contents/Info.plist\n");
+    expect_failure();
+    options.links.reset();
+    alchemy::install_package(options, log);
+    require(read(installed.destination / "Contents" / "Info.plist") == "update", "retry after rollback failed");
+}
+
 void link_list_install() {
     Scratch scratch;
     const auto app = make_extracted_app(scratch.base, "Listed.app");
@@ -932,6 +967,15 @@ void ui_server_roundtrip() {
           "</dict></plist>\n");
     write(fake_app / "Contents" / "MacOS" / "Godot", "stub");
 
+    const auto update = make_extracted_app(temp.base, "Godot.app");
+    const auto install_body = "{\"path\":\"" + generic(update) + "\"}";
+    const auto refused = http_call("POST /api/install HTTP/1.1\r\nHost: 127.0.0.1\r\nX-Alchemy-Token: " +
+                                   server.token() + "\r\nContent-Length: " + std::to_string(install_body.size()) +
+                                   "\r\nConnection: close\r\n\r\n" + install_body);
+    require(refused.find("400 Bad Request") != std::string::npos && refused.find("--replace") != std::string::npos &&
+                read(fake_app / "Contents" / "MacOS" / "Godot") == "stub",
+            "desktop install must explicitly request replacement");
+
     const auto apps_resp = http_call("GET /api/apps HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n");
     require(apps_resp.find("200 OK") != std::string::npos &&
                 apps_resp.find("\"id\":\"godot\"") != std::string::npos &&
@@ -1031,6 +1075,7 @@ int main() {
     try {
         unconfigured_paths_unchanged();
         inferred_install_and_resolution();
+        replacement_preserves_installed_bundle_on_failure();
         link_list_install();
         runtime_links_and_system_directories(); runtime_links_shared_between_processes();
         runtime_discovery_and_bottle_cli();

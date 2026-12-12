@@ -395,7 +395,7 @@ function renderInstall(area) {
       <div class="field"><label>Install from Local Host Path (.app, .dmg, .zip, .pkg)</label>
         <input id="localPath" placeholder="C:\\path\\to\\Game.dmg or /home/user/Game.zip"></div>
       <div class="row">
-        <label class="row" style="color:var(--muted);font-size:13px"><input type="checkbox" id="optReplace" checked> Replace if installed</label>
+        <label class="row" style="color:var(--muted);font-size:13px"><input type="checkbox" id="optReplace"> Replace if installed</label>
         <label class="row" style="color:var(--muted);font-size:13px"><input type="checkbox" id="optShortcut" checked> Create desktop shortcut</label>
         <button class="btn primary" style="margin-left:auto" onclick="installLocal()">Install Now</button>
       </div>
@@ -605,7 +605,8 @@ async function uploadPackage(file) {
   const log = document.getElementById("installLog");
   log.textContent = "Uploading & installing " + file.name + " (" + (file.size / 1048576).toFixed(1) + " MB)…";
   try {
-    const res = await api("/api/upload?filename=" + encodeURIComponent(file.name) + "&replace=1", { method:"POST", body:file });
+    const replace = document.getElementById("optReplace").checked ? "1" : "0";
+    const res = await api("/api/upload?filename=" + encodeURIComponent(file.name) + "&replace=" + replace, { method:"POST", body:file });
     log.textContent = res.log || ("Installed to " + res.destination);
     toast("Installed " + file.name);
     await refreshAll();

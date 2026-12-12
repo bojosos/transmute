@@ -108,7 +108,9 @@ int wmain(int argc, wchar_t** argv) {
         const std::wstring full = host::file::full_path(cli.program);
         LaunchOptions options;
         options.image_path = !full.empty() ? full : cli.program;
-        options.command_line = loader::build_guest_command_line(options.image_path, cli.arguments);
+        options.command_line = cli.child_command_line.empty()
+            ? loader::build_guest_command_line(options.image_path, cli.arguments)
+            : cli.child_command_line;
         options.dll_directories = cli.dll_directories;
         options.runtime.enable_translation_cache = !cli.no_cache;
         options.runtime.profile = cli.profile;

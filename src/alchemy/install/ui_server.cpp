@@ -1194,7 +1194,7 @@ struct UiServer::Impl {
                 InstallOptions iopt;
                 iopt.source = utf8_path(body.at("path").str);
                 iopt.root = root;
-                iopt.replace = !body.contains("replace") || body.at("replace").boolean;
+                iopt.replace = body.contains("replace") && body.at("replace").boolean;
                 iopt.create_desktop_shortcut = body.contains("shortcut") && body.at("shortcut").boolean;
                 std::ostringstream log;
                 const auto res = install_package(iopt, log);
@@ -1230,7 +1230,7 @@ struct UiServer::Impl {
                 InstallOptions iopt;
                 iopt.source = temp_pkg;
                 iopt.root = root;
-                iopt.replace = !q.contains("replace") || q.at("replace") != "0";
+                iopt.replace = q.contains("replace") && q.at("replace") == "1";
                 std::ostringstream log;
                 const auto res = install_package(iopt, log);
                 std::filesystem::remove(temp_pkg, ec);

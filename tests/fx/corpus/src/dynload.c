@@ -2,8 +2,10 @@
 // pointers (including varargs and callbacks), a guest DLL loaded and unloaded
 // at run time, exports of the EXE itself, and the failure paths.
 #include <windows.h>
+#include <psapi.h>
 #include <stdio.h>
 #include <string.h>
+#include <wchar.h>
 
 #include "fxcorpus_dll.h"
 
@@ -26,6 +28,68 @@ static int __cdecl compare_desc(const void* a, const void* b) {
 static int twice(int value, void* context) {
     (void)context;
     return value * 2;
+}
+
+static void check_process_image(void) {
+    HANDLE process = GetCurrentProcess();
+    WCHAR exe[MAX_PATH], image[MAX_PATH], device[MAX_PATH];
+    char exe_a[MAX_PATH], image_a[MAX_PATH];
+    DWORD len = GetModuleFileNameW(NULL, exe, MAX_PATH);
+    DWORD len_a = GetModuleFileNameA(NULL, exe_a, MAX_PATH);
+    DWORD n = MAX_PATH, m = MAX_PATH;
+    int wide = QueryFullProcessImageNameW(process, 0, image, &n) && n == len && !wcscmp(image, exe);
+    int ansi = QueryFullProcessImageNameA(process, 0, image_a, &m) && m == len_a && !strcmp(image_a, exe_a);
+    n = MAX_PATH;
+    int native = QueryFullProcessImageNameW(process, PROCESS_NAME_NATIVE, image, &n) &&
+                 n > 0 && image[0] == L'\\' && wcsrchr(image, L'\\') &&
+                 !wcscmp(wcsrchr(image, L'\\'), wcsrchr(exe, L'\\')) &&
+                 GetProcessImageFileNameW(process, device, MAX_PATH) == n && !wcscmp(device, image);
+    n = len;
+    SetLastError(0);
+    int small = !QueryFullProcessImageNameW(process, 0, image, &n) && GetLastError() == ERROR_INSUFFICIENT_BUFFER;
+    printf("process image wide=%d ansi=%d native=%d short=%d\n", wide, ansi, native, small);
+}
+
+static int load_guest(DWORD flags) {
+    HMODULE dll = LoadLibraryExW(L"fxcorpus_dll.dll", NULL, flags);
+    if (!dll) return 0;
+    FreeLibrary(dll);
+    return 1;
+}
+
+static void check_search_path(void) {
+    WCHAR dir[MAX_PATH], result[MAX_PATH];
+    char ansi[MAX_PATH];
+    GetModuleFileNameW(NULL, dir, MAX_PATH);
+    *wcsrchr(dir, L'\\') = 0;
+    DWORD len = (DWORD)wcslen(dir);
+    int wide = SetDllDirectoryW(dir) && GetDllDirectoryW(0, NULL) == len + 1 &&
+               GetDllDirectoryW(len, result) == len + 1 &&
+               GetDllDirectoryW(MAX_PATH, result) == len && !wcscmp(dir, result);
+    int narrow = GetDllDirectoryA(MAX_PATH, ansi) && SetDllDirectoryA(ansi) &&
+                 GetDllDirectoryW(MAX_PATH, result) == len && !wcscmp(dir, result);
+    int found = load_guest(LOAD_LIBRARY_SEARCH_USER_DIRS);
+    int reset = SetDllDirectoryW(NULL) && !GetDllDirectoryW(MAX_PATH, result) &&
+                !load_guest(LOAD_LIBRARY_SEARCH_USER_DIRS);
+    printf("dll directory wide=%d ansi=%d load=%d reset=%d\n", wide, narrow, found, reset);
+
+    int relative = SetDllDirectoryW(L".\\plugins") && GetDllDirectoryW(MAX_PATH, result) &&
+                   !wcscmp(result, L".\\plugins");
+    SetDllDirectoryW(NULL);
+    DLL_DIRECTORY_COOKIE relative_cookie = AddDllDirectory(L".\\");
+    int rejected = !relative_cookie && GetLastError() == ERROR_INVALID_PARAMETER;
+    if (relative_cookie) RemoveDllDirectory(relative_cookie);
+    int invalid = !SetDefaultDllDirectories(0) && GetLastError() == ERROR_INVALID_PARAMETER &&
+                  !SetDefaultDllDirectories(LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR) &&
+                  GetLastError() == ERROR_INVALID_PARAMETER;
+    printf("dll directory relative=%d add rejected=%d invalid flags=%d\n", relative, rejected, invalid);
+
+    int restricted = SetDefaultDllDirectories(LOAD_LIBRARY_SEARCH_USER_DIRS) && !load_guest(0);
+    DLL_DIRECTORY_COOKIE cookie = AddDllDirectory(dir);
+    int added = cookie && load_guest(0);
+    int removed = RemoveDllDirectory(cookie) && !load_guest(0);
+    int app = load_guest(LOAD_LIBRARY_SEARCH_APPLICATION_DIR);
+    printf("dll defaults restricted=%d added=%d removed=%d explicit=%d\n", restricted, added, removed, app);
 }
 
 int main(void) {
@@ -110,6 +174,8 @@ int main(void) {
     GetModuleHandleExA(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
                        (LPCSTR)(void*)main, &from_address);
     printf("module from address is exe=%d\n", from_address == self);
+    check_process_image();
+    check_search_path();
     fflush(stdout);
     return 0;
 }

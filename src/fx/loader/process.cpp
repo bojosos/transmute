@@ -32,6 +32,19 @@ double process_age_ms() {
     return static_cast<double>(value(now) - value(created)) / 1e4;
 }
 
+// A launcher may supply an environment without the hidden "=C:" entries.
+// The UCRT expects at least one when packing an explicit _spawn environment.
+// Seed the current drive as _wchdir would, without changing the working directory.
+void initialize_drive_directory() {
+    const DWORD size = GetCurrentDirectoryW(0, nullptr);
+    if (!size) return;
+    std::wstring dir(size, L'\0');
+    const DWORD n = GetCurrentDirectoryW(size, dir.data());
+    if (n < 2 || n >= size || dir[1] != L':') return;
+    const wchar_t drive[] = {L'=', dir[0], L':', 0};
+    if (!GetEnvironmentVariableW(drive, nullptr, 0)) SetEnvironmentVariableW(drive, dir.c_str());
+}
+
 // The guest is an ARM64 process: give it the processor variables an ARM64
 // process sees on ARM64 Windows (Python's platform.machine() reads
 // PROCESSOR_ARCHITEW6432, then PROCESSOR_ARCHITECTURE; platform.processor()
@@ -340,6 +353,7 @@ int launch_guest_process(const LaunchOptions& options) {
 
     s.profile = options.runtime.profile;
     const double runtime_start_ms = process_age_ms();
+    loader::initialize_drive_directory();
     loader::set_guest_processor_environment();
     runtime_initialize(options.runtime);
     GuestContext& ctx = ensure_thread_context();

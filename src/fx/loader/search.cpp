@@ -147,11 +147,6 @@ namespace {
 std::vector<std::wstring> search_directories(const SearchContext& search) {
     auto& s = state();
     std::vector<std::wstring> dirs;
-    constexpr std::uint32_t kSearchMask = LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR |
-                                          LOAD_LIBRARY_SEARCH_APPLICATION_DIR |
-                                          LOAD_LIBRARY_SEARCH_USER_DIRS |
-                                          LOAD_LIBRARY_SEARCH_SYSTEM32 |
-                                          LOAD_LIBRARY_SEARCH_DEFAULT_DIRS;
     const std::uint32_t flags = search.flags;
     if (flags & kSearchMask) {
         if ((flags & LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR) && !search.dll_load_dir.empty()) {
@@ -163,6 +158,7 @@ std::vector<std::wstring> search_directories(const SearchContext& search) {
         }
         if (flags & (LOAD_LIBRARY_SEARCH_USER_DIRS | LOAD_LIBRARY_SEARCH_DEFAULT_DIRS)) {
             for (const auto& d : s.user_dirs) dirs.push_back(d.second);
+            if (s.set_dll_directory && !s.set_dll_directory->empty()) dirs.push_back(*s.set_dll_directory);
         }
         return dirs;   // LOAD_LIBRARY_SEARCH_SYSTEM32 only reaches host DLLs
     }
@@ -172,8 +168,8 @@ std::vector<std::wstring> search_directories(const SearchContext& search) {
         dirs.push_back(s.app_dir);
     }
     for (const auto& d : s.dll_dirs) dirs.push_back(d);
-    if (!s.set_dll_directory.empty()) {
-        dirs.push_back(s.set_dll_directory);
+    if (s.set_dll_directory) {
+        if (!s.set_dll_directory->empty()) dirs.push_back(*s.set_dll_directory);
     } else {
         wchar_t cwd[MAX_PATH * 2];
         const DWORD n = GetCurrentDirectoryW(static_cast<DWORD>(std::size(cwd)), cwd);

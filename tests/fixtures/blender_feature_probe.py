@@ -326,7 +326,39 @@ def add(name, fn, wait=0.0):
     steps.append((name, fn, wait))
 
 
+def cycles_viewport(expected_backend):
+    # Keep Cycles active during quit to exercise driver worker teardown.
+    import gpu
+    _, area, _ = view3d()
+    draws = []
+
+    def on_draw():
+        if (bpy.context.area == area and bpy.context.scene.render.engine == 'CYCLES'
+                and bpy.context.space_data.shading.type == 'RENDERED' and not draws):
+            draws.append((gpu.platform.backend_type_get(), gpu.platform.renderer_get()))
+
+    def start():
+        bpy.context.scene.render.engine = 'CYCLES'
+        bpy.context.scene.cycles.device = 'CPU'
+        set_shading('RENDERED')
+        area.tag_redraw()
+
+    def verify():
+        bpy.types.SpaceView3D.draw_handler_remove(handler, 'WINDOW')
+        need(draws, "no rendered Cycles viewport draw")
+        backend, renderer = draws[0]
+        need(backend.lower() == expected_backend.lower(), f"expected {expected_backend}, got {backend}")
+        return f"{backend} on {renderer}"
+
+    handler = bpy.types.SpaceView3D.draw_handler_add(on_draw, (), 'WINDOW', 'POST_PIXEL')
+    add("viewport_cycles_rendered_start", start, 15.0)
+    add("viewport_cycles_draw", verify)
+
+
 def build():
+    if len(argv) >= 4 and argv[2] == "--cycles-viewport":
+        cycles_viewport(argv[3])
+        return
     devs = audio_devices()
     results["audio_devices"] = devs
     results["engines"] = engines()

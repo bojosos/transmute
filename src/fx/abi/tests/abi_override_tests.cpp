@@ -76,10 +76,13 @@ FX_TEST(override_threadpool_environment_retains_guest_module_and_bridges_callbac
         FX_CHECK_EQ(g.x[1], u64(&calls));
         calls.fetch_add(1);
     });
-    const auto finalizer = make_guest_function([&](GuestContext& g) {
+    const HANDLE finalized = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+    FX_REQUIRE(finalized);
+    const auto finalizer = make_guest_function([&, finalized](GuestContext& g) {
         FX_CHECK(g.x[0] != 0);
         FX_CHECK_EQ(g.x[1], u64(&calls));
         calls.fetch_add(10);
+        SetEvent(finalized);
     });
     TP_CALLBACK_ENVIRON environment;
     InitializeThreadpoolEnvironment(&environment);
@@ -96,8 +99,11 @@ FX_TEST(override_threadpool_environment_retains_guest_module_and_bridges_callbac
         SubmitThreadpoolWork(work);
         WaitForThreadpoolWorkCallbacks(work, FALSE);
         CloseThreadpoolWork(work);
+        // Finalization can be deferred until the work object is released.
+        FX_CHECK_EQ(WaitForSingleObject(finalized, 10000), WAIT_OBJECT_0);
         FX_CHECK_EQ(calls.load(), 11u);
     }
+    CloseHandle(finalized);
     FX_CHECK_EQ(u64(environment.RaceDll), guest_base);
     FX_CHECK_EQ(u64(reinterpret_cast<const void*>(environment.FinalizationCallback)), finalizer);
     DestroyThreadpoolEnvironment(&environment);
@@ -182,6 +188,20 @@ FX_TEST(override_module_queries) {
     c.x[2] = MAX_PATH;
     run_guest_call(c, api("kernel32.dll", "GetModuleFileNameA"));
     FX_CHECK_EQ(std::string(narrow), std::string("C:\\guest dir\\app.exe"));
+    // A real process handle should agree with GetCurrentProcess().
+    HANDLE process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, GetCurrentProcessId());
+    FX_REQUIRE(process != nullptr);
+    DWORD length = MAX_PATH;
+    path[0] = 0;
+    c.x[0] = u64(process);
+    c.x[1] = 0;
+    c.x[2] = u64(path);
+    c.x[3] = u64(&length);
+    run_guest_call(c, api("kernel32.dll", "QueryFullProcessImageNameW"));
+    CloseHandle(process);
+    FX_CHECK_EQ(c.x[0], 1u);
+    FX_CHECK_EQ(length, exe.path.size());
+    FX_CHECK(std::wstring(path) == exe.path);
     // Host modules still go to the host.
     c.x[0] = u64(GetModuleHandleW(L"kernel32.dll"));
     c.x[1] = u64(path);
@@ -197,6 +217,12 @@ FX_TEST(override_module_queries) {
     run_guest_call(c, api("kernel32.dll", "GetModuleHandleExW"));
     FX_CHECK_EQ(c.x[0], 1u);
     FX_CHECK_EQ(u64(out), u64(image.data()));
+    c.x[0] = GET_MODULE_HANDLE_EX_FLAG_PIN | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT;
+    c.x[1] = u64("app.exe");
+    c.x[2] = u64(&out);
+    run_guest_call(c, api("kernel32.dll", "GetModuleHandleExA"));
+    FX_CHECK_EQ(c.x[0], 0u);
+    FX_CHECK(out == nullptr);
     // GetProcAddress goes through the loader, which binds host exports to thunks.
     c.x[0] = u64(GetModuleHandleW(L"kernel32.dll"));
     c.x[1] = u64("GetTickCount");
@@ -219,8 +245,16 @@ FX_TEST(override_loader_search_path_and_delay_load) {
     c.x[0] = u64("C:\\ansi dir");
     run_guest_call(c, api("kernel32.dll", "SetDllDirectoryA"));
     FX_CHECK_EQ(c.x[0], 1u);
+    wchar_t result[MAX_PATH] = {};
+    c.x[0] = MAX_PATH;
+    c.x[1] = u64(result);
+    run_guest_call(c, api("kernel32.dll", "GetDllDirectoryW"));
+    FX_CHECK(std::wstring(result) == L"C:\\ansi dir");
     c.x[0] = 0;   // NULL restores the default search order
     run_guest_call(c, api("kernel32.dll", "SetDllDirectoryW"));
+    c.x[0] = LOAD_LIBRARY_SEARCH_USER_DIRS;
+    run_guest_call(c, api("kernel32.dll", "SetDefaultDllDirectories"));
+    FX_CHECK_EQ(c.x[0], 1u);
     // ResolveDelayLoadedAPI(parent, descriptor, dll_hook, system_hook, thunk, flags)
     for (unsigned n = 0; n < 6; ++n) c.x[n] = 0x100 + n;
     run_guest_call(c, api("kernelbase.dll", "ResolveDelayLoadedAPI"));
@@ -241,6 +275,7 @@ FX_TEST(override_loader_search_path_and_delay_load) {
     set_test_modules({});
     const std::vector<std::string> expected = {"AddDllDirectory C:\\guest dir\\plugins", "RemoveDllDirectory",
                                                "SetDllDirectory C:\\ansi dir", "SetDllDirectory ",
+                                               "SetDefaultDllDirectories " + std::to_string(LOAD_LIBRARY_SEARCH_USER_DIRS),
                                                "ResolveDelayLoadedAPI", "DisableThreadLibraryCalls"};
     FX_CHECK(records().loader_calls == expected);
 }
@@ -607,6 +642,52 @@ FX_TEST(override_memory_protection) {
     FX_CHECK_EQ(records().registered_code.size(), 1u);
 }
 
+FX_TEST(override_mixed_page_protections) {
+    auto& c = ctx();
+    const auto alloc = api("kernel32.dll", "VirtualAlloc");
+    const auto protect = api("kernel32.dll", "VirtualProtect");
+    const auto query = api("kernel32.dll", "VirtualQuery");
+    for (const DWORD initial : {PAGE_READWRITE, PAGE_EXECUTE_READWRITE}) {
+        c.x[0] = 0;
+        c.x[1] = 0x3000;
+        c.x[2] = MEM_COMMIT | MEM_RESERVE;
+        c.x[3] = initial;
+        run_guest_call(c, alloc);
+        const auto block = c.x[0];
+        FX_REQUIRE(block);
+        auto change = [&](std::uint64_t address, std::uint64_t size, DWORD protection) {
+            DWORD old = 0;
+            c.x[0] = address;
+            c.x[1] = size;
+            c.x[2] = protection;
+            c.x[3] = u64(&old);
+            run_guest_call(c, protect);
+            FX_CHECK_EQ(c.x[0], 1u);
+            return old;
+        };
+        // All three pages are RW on the host. Only the middle guest page differs.
+        const DWORD middle = initial == PAGE_READWRITE ? PAGE_EXECUTE_READWRITE : PAGE_READWRITE;
+        FX_CHECK_EQ(change(block + 0x1000, 0x1000, middle), initial);
+        for (unsigned i = 0; i < 3; ++i) {
+            MEMORY_BASIC_INFORMATION view{};
+            c.x[0] = block + i * 0x1000;
+            c.x[1] = u64(&view);
+            c.x[2] = sizeof(view);
+            run_guest_call(c, query);
+            FX_CHECK_EQ(c.x[0], sizeof(view));
+            FX_CHECK_EQ(view.Protect, i == 1 ? middle : initial);
+            FX_CHECK_EQ(view.RegionSize, 0x1000u);
+            FX_CHECK_EQ(view.AllocationProtect, initial);
+        }
+        FX_CHECK_EQ(change(block, 0x3000, PAGE_READWRITE), initial);
+        c.x[0] = block;
+        c.x[1] = 0;
+        c.x[2] = MEM_RELEASE;
+        run_guest_call(c, api("kernel32.dll", "VirtualFree"));
+        FX_CHECK_EQ(c.x[0], 1u);
+    }
+}
+
 FX_TEST(override_mapped_executable_views) {
     auto& c = ctx();
     reset_records();
@@ -665,6 +746,8 @@ FX_TEST(override_processor_identity) {
     c.x[0] = u64(&info);
     run_guest_call(c, api("kernel32.dll", "GetSystemInfo"));
     FX_CHECK_EQ(info.wProcessorArchitecture, static_cast<WORD>(PROCESSOR_ARCHITECTURE_ARM64));
+    FX_CHECK_EQ(info.wProcessorLevel, 1u);
+    FX_CHECK_EQ(info.wProcessorRevision, 0u);
     USHORT process_machine = 0xffff, native_machine = 0;
     c.x[0] = static_cast<std::uint64_t>(-1);
     c.x[1] = u64(&process_machine);
@@ -854,11 +937,22 @@ void WINAPI fake_clear_bufferfi(unsigned buffer, int drawbuffer, float depth, in
     g_gl = {buffer, 0, drawbuffer, stencil, depth};
 }
 void WINAPI fake_vertex_attrib4f(unsigned index, float x, float y, float z, float w) { g_gl = {index, 0, 0, 0, x, y, z, w}; }
+double g_attrib[4];
+void WINAPI fake_vertex_attrib4d(unsigned index, double x, double y, double z, double w) {
+    g_gl.a = index;
+    g_attrib[0] = x; g_attrib[1] = y; g_attrib[2] = z; g_attrib[3] = w;
+}
+using GlDebugCallback = void (WINAPI*)(unsigned, unsigned, unsigned, unsigned, int, const char*, const void*);
+void WINAPI fake_debug_callback(GlDebugCallback fn, const void* user) {
+    if (fn) fn(1, 2, 3, 4, 5, "debug", user);
+}
 void WINAPI fake_unlisted() {}
 void* WINAPI fake_wgl_get_proc_address(const char* name) {
     if (!std::strcmp(name, "glSamplerParameterf")) return reinterpret_cast<void*>(&fake_sampler_parameterf);
     if (!std::strcmp(name, "glClearBufferfi")) return reinterpret_cast<void*>(&fake_clear_bufferfi);
     if (!std::strcmp(name, "glVertexAttrib4f")) return reinterpret_cast<void*>(&fake_vertex_attrib4f);
+    if (!std::strcmp(name, "glVertexAttrib4d")) return reinterpret_cast<void*>(&fake_vertex_attrib4d);
+    if (!std::strcmp(name, "glDebugMessageCallbackARB")) return reinterpret_cast<void*>(&fake_debug_callback);
     if (!std::strcmp(name, "glFakeVendorThingEXT")) return reinterpret_cast<void*>(&fake_unlisted);
     if (!std::strcmp(name, "glSentinel")) return reinterpret_cast<void*>(std::uintptr_t{2});
     return nullptr;
@@ -919,6 +1013,31 @@ FX_TEST(override_wgl_get_proc_address_types_gl_entry_points) {
     FX_CHECK_EQ(g_gl.h, 0.75f);
     FX_CHECK_EQ(g_gl.k, 1.0f);
 
+    const auto attrib_d = resolve("glVertexAttrib4d");
+    const auto debug = resolve("glDebugMessageCallbackARB");
+    FX_CHECK(is_abi_thunk(attrib_d));
+    FX_CHECK(is_abi_thunk(debug));
+    if (is_abi_thunk(attrib_d)) {
+        c.x[0] = 5;
+        const double values[] = {0.125, -0.25, 0.5000000001, 1.0};
+        for (unsigned i = 0; i < 4; ++i) std::memcpy(&c.v[i][0], &values[i], sizeof(double));
+        run_guest_call(c, attrib_d);
+        FX_CHECK_EQ(g_gl.a, 5u);
+        for (unsigned i = 0; i < 4; ++i) FX_CHECK_EQ(g_attrib[i], values[i]);
+    }
+    if (is_abi_thunk(debug)) {
+        const auto callback = make_guest_function([](GuestContext& g) {
+            FX_CHECK_EQ(g.x[2], 3u);
+            FX_CHECK_EQ(g.x[4], 5u);
+            FX_CHECK_EQ(std::string(reinterpret_cast<const char*>(g.x[5])), std::string("debug"));
+            FX_CHECK_EQ(g.x[6], 0x1234u);
+        });
+        c.x[0] = callback;
+        c.x[1] = 0x1234;
+        run_guest_call(c, debug);
+        FX_CHECK_EQ(guest_call_count(callback), 1u);
+    }
+
     // Unknown names, failures and ICD sentinels pass through unchanged.
     FX_CHECK_EQ(resolve("glFakeVendorThingEXT"), u64(reinterpret_cast<void*>(&fake_unlisted)));
     FX_CHECK_EQ(resolve("glNotThere"), 0u);
@@ -943,13 +1062,15 @@ std::wstring process_command_line(HANDLE process) {
 FX_TEST(override_create_process_runs_arm64_images_under_the_runtime) {
     auto& c = ctx();
     const auto create = api("kernel32.dll", "CreateProcessW");
-    const auto run = [&](const wchar_t* app, wchar_t* cmd, DWORD flags, STARTUPINFOW& si, PROCESS_INFORMATION& pi) {
+    const auto run = [&](const wchar_t* app, wchar_t* cmd, DWORD flags, STARTUPINFOW& si, PROCESS_INFORMATION& pi,
+                         const wchar_t* child_dir = nullptr) {
         c.x[0] = u64(app);
         c.x[1] = u64(cmd);
         c.x[2] = c.x[3] = 0;
         c.x[4] = FALSE;
         c.x[5] = flags;
-        c.x[6] = c.x[7] = 0;
+        c.x[6] = 0;
+        c.x[7] = u64(child_dir);
         const auto sp = c.x[31];
         c.x[31] = (sp - 16) & ~std::uint64_t{15};
         auto* stack = reinterpret_cast<std::uint64_t*>(c.x[31]);
@@ -999,12 +1120,83 @@ FX_TEST(override_create_process_runs_arm64_images_under_the_runtime) {
         DWORD length = MAX_PATH * 2;
         QueryFullProcessImageNameW(pi.hProcess, 0, started, &length);
         const std::wstring line = process_command_line(pi.hProcess);
+        wchar_t device[MAX_PATH * 2]{};
+        c.x[0] = u64(pi.hProcess);
+        c.x[1] = u64(device);
+        c.x[2] = std::size(device);
+        run_guest_call(c, api("kernel32.dll", "K32GetProcessImageFileNameW"));
+        FX_CHECK(c.x[0] && std::wstring_view(device).ends_with(std::wcsrchr(image, L'\\')));
+        // A synchronization-only handle cannot be used to query image names.
+        HANDLE wait_only = OpenProcess(SYNCHRONIZE, FALSE, pi.dwProcessId);
+        FX_CHECK(wait_only != nullptr);
+        if (wait_only) {
+            length = std::size(device);
+            c.x[0] = u64(wait_only);
+            c.x[1] = 0;
+            c.x[2] = u64(device);
+            c.x[3] = u64(&length);
+            run_guest_call(c, api("kernel32.dll", "QueryFullProcessImageNameW"));
+            FX_CHECK_EQ(c.x[0], 0u);
+            CloseHandle(wait_only);
+        }
         TerminateProcess(pi.hProcess, 0);
         CloseHandle(pi.hThread);
         CloseHandle(pi.hProcess);
         FX_CHECK(_wcsicmp(started, self) == 0);
-        FX_CHECK(line == L"\"" + std::wstring(self) + L"\" -- \"" + image + L"\" a \"b c\"");
+        FX_CHECK(line == L"\"" + std::wstring(self) + L"\" --child-command-line \"\\\"" + image +
+                         L"\\\" a \\\"b c\\\"\" -- \"" + image + L"\"");
     }
+    auto launches = [&](const wchar_t* app, std::wstring cmd, const wchar_t* child_dir) {
+        pi = {};
+        if (!run(app, cmd.data(), CREATE_SUSPENDED | CREATE_NO_WINDOW, si, pi, child_dir)) return false;
+        const auto line = process_command_line(pi.hProcess);
+        TerminateProcess(pi.hProcess, 0);
+        CloseHandle(pi.hThread);
+        CloseHandle(pi.hProcess);
+        return line.find(L" -- ") != std::wstring::npos;
+    };
+    wchar_t parent[MAX_PATH]{};
+    const auto length = GetCurrentDirectoryW(MAX_PATH, parent);
+    FX_REQUIRE(length && length < MAX_PATH);
+    const std::wstring relative = std::wstring(L".\\") + (std::wcsrchr(image, L'\\') + 1);
+    FX_REQUIRE(SetCurrentDirectoryW(dir));
+    FX_CHECK(launches(relative.c_str(), relative, parent));
+    FX_CHECK(launches(nullptr, relative, parent));
+    FX_CHECK(launches(nullptr, relative.substr(2), parent));
+    FX_REQUIRE(SetCurrentDirectoryW(parent));
+    // An explicit application name is exact, even if a matching .exe exists.
+    const auto stem = std::wstring(image) + L"-explicit";
+    const auto executable = stem + L".exe";
+    FX_REQUIRE(CopyFileW(image, executable.c_str(), TRUE));
+    FX_CHECK(!launches(stem.c_str(), L"alias", dir));
+    DeleteFileW(executable.c_str());
+    // A native helper next to the guest must be found even when it isn't
+    // beside the launcher, in the working directory or on PATH.
+    FX_REQUIRE(CopyFileW(self, executable.c_str(), TRUE));
+    GuestModule parent_image{};
+    parent_image.path = image;
+    parent_image.is_dll = false;
+    set_test_modules({parent_image});
+    std::wstring helper = executable.substr(executable.find_last_of(L'\\') + 1);
+    pi = {};
+    const auto created = run(nullptr, helper.data(), CREATE_SUSPENDED | CREATE_NO_WINDOW, si, pi);
+    set_test_modules({});
+    FX_CHECK_EQ(created, 1u);
+    if (created) {
+        wchar_t actual[MAX_PATH * 2]{};
+        DWORD size = static_cast<DWORD>(std::size(actual));
+        c.x[0] = u64(pi.hProcess);
+        c.x[1] = 0;
+        c.x[2] = u64(actual);
+        c.x[3] = u64(&size);
+        run_guest_call(c, api("kernel32.dll", "QueryFullProcessImageNameW"));
+        TerminateProcess(pi.hProcess, 0);
+        WaitForSingleObject(pi.hProcess, 5000);
+        CloseHandle(pi.hThread);
+        CloseHandle(pi.hProcess);
+        FX_CHECK(_wcsicmp(actual, executable.c_str()) == 0);
+    }
+    DeleteFileW(executable.c_str());
     DeleteFileW(image);
 }
 
@@ -1061,8 +1253,9 @@ FX_TEST(override_create_process_gives_host_children_the_host_processor) {
 FX_TEST(override_child_launch_flags_forwarded) {
     abi_set_child_launch_flags({L"--dll-dir", L"C:\\Program Files\\Arm64 Dlls", L"--no-cache",
                                 L"--cache-dir", L"C:\\fx cache\\dir"});
-    const std::wstring line = abi_format_arm64_launch_line(L"C:\\bin\\transmute-fx.exe", L"C:\\app\\child.exe", L" --foo bar");
+    const std::wstring line = abi_format_arm64_launch_line(L"C:\\bin\\transmute-fx.exe", L"C:\\app\\child.exe",
+                                                           L"alias --foo bar");
     abi_set_child_launch_flags({});
     FX_CHECK(line == L"\"C:\\bin\\transmute-fx.exe\" --dll-dir \"C:\\Program Files\\Arm64 Dlls\" --no-cache "
-                     L"--cache-dir \"C:\\fx cache\\dir\" -- \"C:\\app\\child.exe\" --foo bar");
+                     L"--cache-dir \"C:\\fx cache\\dir\" --child-command-line \"alias --foo bar\" -- \"C:\\app\\child.exe\"");
 }

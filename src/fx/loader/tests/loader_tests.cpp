@@ -718,6 +718,36 @@ FX_TEST(datafile_loads_use_the_host_resource_loader) {
     FX_CHECK(guest_free_library(r));
 }
 
+FX_TEST(module_handle_ex_retains_until_release_and_supports_pinning) {
+    FXL_SKIP_UNLESS(fixture(L"fxl_exports.dll"));
+    fresh_loader();
+    stubs().execute = false;
+    const auto path = fixture(L"fxl_exports.dll");
+    const auto h = guest_load_library(path, LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR);
+    FX_REQUIRE(h);
+    FX_CHECK(guest_disable_thread_library_calls(h));
+    const auto addr = reinterpret_cast<const wchar_t*>(h + 0x1000);
+    FX_CHECK_EQ(guest_get_module_handle_ex(GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT, path.c_str()), h);
+    FX_CHECK_EQ(guest_get_module_handle_ex(0, L"FXL_EXPORTS"), h);
+    FX_CHECK_EQ(guest_get_module_handle_ex(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS, addr), h);
+    FX_CHECK(guest_free_library(h));
+    FX_CHECK(guest_free_library(h));
+    FX_CHECK(find_guest_module(h) != nullptr);
+    FX_CHECK(guest_free_library(h));
+    FX_CHECK(find_guest_module(h) == nullptr);
+
+    const auto pinned = guest_load_library(path, LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR);
+    FX_REQUIRE(pinned);
+    FX_CHECK_EQ(guest_get_module_handle_ex(GET_MODULE_HANDLE_EX_FLAG_PIN, path.c_str()), pinned);
+    FX_CHECK(guest_free_library(pinned));
+    FX_CHECK(guest_free_library(pinned));
+    FX_CHECK(find_guest_module(pinned) != nullptr);
+
+    const auto host = guest_get_module_handle_ex(0, L"kernel32.dll");
+    FX_REQUIRE(host);
+    FX_CHECK(guest_free_library(host));
+}
+
 FX_TEST(pin_guest_library_retains_queued_callback_code) {
     FXL_SKIP_UNLESS(fixture(L"fxl_exports.dll"));
     fresh_loader();
@@ -807,6 +837,24 @@ FX_TEST(search_path_directories) {
     loader_configure(config);
     FX_CHECK(guest_set_dll_directory(L"" FXL_LEGACY_FIXTURE_DIR));
     FX_CHECK(guest_load_library(L"guest_leaf.dll", 0) != 0);
+
+    // An empty string excludes the current directory, NULL restores it.
+    fresh_loader();
+    loader_configure(config);
+    const auto previous = std::filesystem::current_path();
+    std::filesystem::current_path(L"" FXL_LEGACY_FIXTURE_DIR);
+    guest_set_dll_directory(L"");
+    const auto excluded = guest_load_library(L"guest_leaf.dll", 0);
+    const auto error = GetLastError();
+    const auto resource = guest_load_library(L"guest_leaf.dll", LOAD_LIBRARY_AS_DATAFILE);
+    if (resource) guest_free_library(resource);
+    guest_set_dll_directory(nullptr);
+    const auto restored = guest_load_library(L"guest_leaf.dll", 0);
+    std::filesystem::current_path(previous);
+    FX_CHECK_EQ(excluded, 0u);
+    FX_CHECK_EQ(error, static_cast<DWORD>(ERROR_MOD_NOT_FOUND));
+    FX_CHECK_EQ(resource, 0u);
+    FX_CHECK(restored != 0);
 }
 
 FX_TEST(side_by_side_private_assemblies) {
@@ -886,6 +934,10 @@ FX_TEST(cli_option_parsing) {
     FX_CHECK(cli.program == L"prog.exe");
     FX_REQUIRE(cli.arguments.size() == 2);
     FX_CHECK(cli.arguments[0] == L"--dll-dir");   // options after the program belong to the guest
+    const wchar_t* child[] = {L"transmute-fx", L"--child-command-line", L"alias  \"\" --help", L"--", L"prog.exe"};
+    FX_REQUIRE(parse_cli(5, child, cli, error));
+    FX_CHECK(cli.program == L"prog.exe" && cli.child_command_line == child[2] && !cli.help);
+    FX_CHECK(!parse_cli(2, child, cli, error));
     const wchar_t* b[] = {L"transmute-fx", L"--aot", L"blender.exe"};
     FX_REQUIRE(parse_cli(3, b, cli, error));
     FX_CHECK(cli.program.empty());

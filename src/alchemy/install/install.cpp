@@ -145,8 +145,18 @@ void infer_framework_links(const std::filesystem::path& source, LinkMap& links, 
     }
 }
 
-void write_manifest(const std::filesystem::path& file, const std::string& prefix, const std::vector<InstalledLink>& links) {
-    const auto temporary = std::filesystem::path(file).concat(".tmp");
+// Check directory identity, including case aliases and junctions. The leaf
+// may not exist yet (e.g. a new root inside the source).
+bool contains_path(const std::filesystem::path& directory, std::filesystem::path path) {
+    for (;;) {
+        if (std::filesystem::exists(path) && std::filesystem::equivalent(directory, path)) return true;
+        if (path == path.root_path()) return false;
+        path = path.parent_path();
+    }
+}
+
+void write_manifest(const std::filesystem::path& file, const std::filesystem::path& temporary,
+                    const std::string& prefix, const std::vector<InstalledLink>& links) {
     {
         std::ofstream output(temporary, std::ios::binary | std::ios::trunc);
         output << "alchemy-links\t1\n";
@@ -154,6 +164,7 @@ void write_manifest(const std::filesystem::path& file, const std::string& prefix
             output << "link\t" << (link.directory ? "dir" : "file") << '\t' << link.representation << '\t'
                    << prefix << link.path << '\t' << link.target << '\n';
         }
+        output.close();
         if (!output) fail("cannot write link manifest " + generic_text(temporary));
     }
     std::filesystem::rename(temporary, file);
@@ -210,23 +221,32 @@ InstallResult install_app(const InstallOptions& options, std::ostream& log) {
     }
 
     // 3. Destination.
+    if (contains_path(source, std::filesystem::weakly_canonical(std::filesystem::absolute(options.root))))
+        fail("installation root lies inside the source bundle");
     const auto root = create_alchemy_root(options.root);
     const auto destination = root / "Applications" / source.filename();
     const auto manifest = root / ".alchemy" / "links" / std::filesystem::path(source.filename()).concat(".tsv");
-    if (std::filesystem::exists(std::filesystem::symlink_status(destination, error))) {
+    const bool replacing = std::filesystem::exists(std::filesystem::symlink_status(destination));
+    if (contains_path(source, std::filesystem::weakly_canonical(destination)) ||
+        (replacing && contains_path(destination, source)))
+        fail("source and installed bundle overlap");
+    if (replacing) {
         if (!options.replace) fail(generic_text(destination) + " is already installed; pass --replace");
-        log << "Removing previous installation " << generic_text(destination) << '\n';
-        remove_tree(destination);
-        std::filesystem::remove(manifest, error);
-        install_detail::remove_desktop_records(root, name, log);
     }
     result.destination = destination;
     result.manifest = manifest;
 
+    // Reserve one workspace per destination. Never reuse a previous backup.
+    const auto workspace = std::filesystem::path(destination).concat(".installing");
+    const auto staged = workspace / "new";
+    const auto backup = workspace / "previous";
+    if (!std::filesystem::create_directory(workspace))
+        fail("installation already in progress or pending recovery: " + generic_text(workspace));
+    bool saved = false, published = false;
     try {
         // 4. Copy everything except the links.
-        std::filesystem::create_directory(destination);
-        struct Context { const std::filesystem::path* source; const std::filesystem::path* destination; InstallResult* result; } context{&source, &destination, &result};
+        std::filesystem::create_directory(staged);
+        struct Context { const std::filesystem::path* destination; InstallResult* result; } context{&staged, &result};
         Walk walk{source, links, [](void* raw, const std::string& path, const std::filesystem::directory_entry& entry, bool link) {
             auto& self = *static_cast<Context*>(raw);
             if (link) return;
@@ -241,6 +261,15 @@ InstallResult install_app(const InstallOptions& options, std::ostream& log) {
             } else fail("unsupported file type in the source bundle: " + path);
         }, &context};
         walk.run(source, {});
+
+        // Junctions store absolute targets. Build them at the final path
+        // with the old bundle recoverable until the manifest is committed.
+        if (replacing) {
+            std::filesystem::rename(destination, backup);
+            saved = true;
+        }
+        std::filesystem::rename(staged, destination);
+        published = true;
 
         // 5. Links: native symlink when allowed, else junction / hard link / copy.
         bool symlinks = options.allow_native_symlinks;
@@ -274,11 +303,16 @@ InstallResult install_app(const InstallOptions& options, std::ostream& log) {
                 fail("link verification failed: " + link.path + " -> " + link.target);
         }
         std::sort(result.links.begin(), result.links.end(), [](const auto& left, const auto& right) { return left.path < right.path; });
-        write_manifest(manifest, "Applications/" + name + "/", result.links);
+        write_manifest(manifest, workspace / "links.tsv", "Applications/" + name + "/", result.links);
     } catch (...) {
-        try { remove_tree(destination); } catch (...) {}
+        // If a rename fails, leave the workspace (including any backup) intact.
+        if (published) std::filesystem::rename(destination, staged);
+        if (saved) std::filesystem::rename(backup, destination);
+        remove_tree(workspace);
         throw;
     }
+    remove_tree(workspace);
+    if (replacing) install_detail::remove_desktop_records(root, name, log);
 
     log << "Installed " << name << " -> " << generic_text(destination) << '\n'
         << "  " << result.files << " files, " << result.directories << " directories, " << result.bytes << " bytes\n"

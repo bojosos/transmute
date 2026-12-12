@@ -512,7 +512,7 @@ bool abi_code_frame(std::uint64_t address, AbiCodeFrame& frame) noexcept;
 // forwarded automatically when a guest spawns an ARM64 child via CreateProcess*.
 void abi_set_child_launch_flags(std::vector<std::wstring> flags);
 std::wstring abi_format_arm64_launch_line(const std::wstring& self_exe, const std::wstring& image,
-                                          const std::wstring& arguments);
+                                          const std::wstring& command_line);
 
 // ============================================================================
 // SEH (owner: seh)  -- src/fx/seh

@@ -51,6 +51,15 @@ and panel, handlers, Text Editor Run Script, and native and ARM64 child
 processes. On 1 October 2026 all 27 checks passed under fx with both OpenGL and
 Vulkan. The launcher defaults to Vulkan.
 
+Use `-CyclesViewportOnly -Backend opengl` or `-CyclesViewportOnly -Backend vulkan`
+with the feature probe to isolate viewport rendering and shutdown. This mode
+checks the actual backend in a draw callback and quits with Cycles still
+active after 15 seconds. It skips audio and screenshots. Blender can bring its
+window to the foreground even when the launcher requests a hidden window.
+Run the probe on a separate desktop when another application needs focus.
+The script returns a failure for a missing draw, incomplete results, timeout,
+failed check or nonzero process exit, including a crash after the last check.
+
 Fixes behind these results:
 
 - Borrowed host threads, including thread-pool workers used by OpenAL and
@@ -58,8 +67,10 @@ Fixes behind these results:
   each outermost guest entry. A context left active fail-fasts the thread pool
   with `STATUS_SXS_INVALID_DEACTIVATION` (`src/fx/runtime/dispatcher.cpp`,
   `rt::invoke`).
-- `CreateProcessW/A` starts an ARM64 image as
-  `transmute-fx.exe -- <image> <arguments>`. It keeps the caller's flags,
+- `CreateProcessW/A` starts an ARM64 image through `transmute-fx.exe`.
+  The launcher receives the original child command line separately from
+  the resolved executable path so it can preserve a custom `argv[0]`.
+  It keeps the caller's flags,
   inherited handles, environment, directory and `STARTUPINFOEX`. An x64 host
   otherwise returns `ERROR_EXE_MACHINE_TYPE_MISMATCH`, for example for Python
   `subprocess` with Blender's ARM64 `python.exe`.
@@ -69,10 +80,10 @@ Known issues:
 - OpenGL with viewport Cycles crashed with an access violation in about one
   of seven fx runs. The fault reads address `0x20` inside `igxelpicd64.dll` on
   the Intel driver's own worker thread. It occurred once while rendering and
-  otherwise during quit. Native Blender passed 10 of 10 runs, so the crash is
-  specific to fx. No Vulkan run reproduced it.
-- A child process reads `platform.machine()` as `AMD64` because it inherits
-  `PROCESSOR_ARCHITECTURE`.
+  otherwise during quit. Native Blender passed 10 of 10 runs. No Vulkan run
+  reproduced it. In a later check on the same driver, eight focused fx OpenGL
+  runs reached the end of the 15-second interval and quit normally. The
+  intermittent fault remains unexplained.
 - With a cold translation cache, the first EEVEE render on OpenGL took 161 s.
   The first native render took 43 s.
 

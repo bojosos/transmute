@@ -9,10 +9,12 @@
 
 #include <windows.h>
 #include <psapi.h>
+#include <process.h>
 #include <xmmintrin.h>
 
 #include <algorithm>
 #include <atomic>
+#include <cerrno>
 #include <cstring>
 #include <iterator>
 #include <map>
@@ -150,35 +152,30 @@ R o_GetModuleHandleW(GuestContext& ctx, const OverrideBinding&) {
     return kReturn;
 }
 
-R module_handle_ex(GuestContext& ctx, const OverrideBinding& b, bool wide) {
+R module_handle_ex(GuestContext& ctx, bool wide) {
     const auto flags = static_cast<DWORD>(ctx.x[0]);
     auto* out = reinterpret_cast<HMODULE*>(ctx.x[2]);
-    if (out == nullptr) {
+    constexpr DWORD lifetime = GET_MODULE_HANDLE_EX_FLAG_PIN | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT;
+    if (!out || (flags & ~(lifetime | GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS)) ||
+        (flags & lifetime) == lifetime || ((flags & GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS) && !ctx.x[1])) {
+        if (out) *out = nullptr;
         SetLastError(ERROR_INVALID_PARAMETER);
         ctx.x[0] = FALSE;
         return kReturn;
     }
-    std::uint64_t handle = 0;
-    if (flags & GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS) {
-        if (const auto base = guest_module_from_address(ctx.x[1])) {
-            handle = base;
-        } else if (b.native) {
-            ctx.x[0] = native_fn<NativeFn4>(b)(ctx.x[0], ctx.x[1], ctx.x[2], 0) & 0xffffffffULL;
-            return kReturn;
-        }
-    } else if (ctx.x[1] == 0) {
-        handle = module_handle(nullptr);
-    } else {
-        const auto name = wide ? guest_wide(ctx.x[1]) : guest_ansi_to_wide(ctx.x[1]);
-        handle = module_handle(&name);
+    std::wstring name;
+    auto* arg = reinterpret_cast<const wchar_t*>(ctx.x[1]);
+    if (!wide && arg && !(flags & GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS)) {
+        name = guest_ansi_to_wide(ctx.x[1]);
+        arg = name.c_str();
     }
+    const auto handle = guest_get_module_handle_ex(flags, arg);
     *out = reinterpret_cast<HMODULE>(handle);
-    if (handle == 0) SetLastError(ERROR_MOD_NOT_FOUND);
     ctx.x[0] = handle != 0;
     return kReturn;
 }
-R o_GetModuleHandleExA(GuestContext& ctx, const OverrideBinding& b) { return module_handle_ex(ctx, b, false); }
-R o_GetModuleHandleExW(GuestContext& ctx, const OverrideBinding& b) { return module_handle_ex(ctx, b, true); }
+R o_GetModuleHandleExA(GuestContext& ctx, const OverrideBinding&) { return module_handle_ex(ctx, false); }
+R o_GetModuleHandleExW(GuestContext& ctx, const OverrideBinding&) { return module_handle_ex(ctx, true); }
 
 R o_GetProcAddress(GuestContext& ctx, const OverrideBinding&) {
     ctx.x[0] = guest_get_proc_address(ctx.x[0], reinterpret_cast<const char*>(ctx.x[1]));
@@ -203,9 +200,8 @@ R o_DisableThreadLibraryCalls(GuestContext& ctx, const OverrideBinding& b) {
 
 // CreateProcess{W,A}(app, cmd, pa, ta, inherit, flags, env, dir, si, pi): an
 // x64 host cannot start an ARM64 image (ERROR_EXE_MACHINE_TYPE_MISMATCH), so
-// an ARM64 target starts as "transmute-fx.exe -- <image> <arguments>" with
-// the same flags, handles, environment and directory. Other targets go to
-// the native API unchanged.
+// an ARM64 target starts under transmute-fx with the original command line,
+// the same flags, handles, environment and directory.
 bool is_arm64_image(const std::wstring& path) {
     HANDLE file = CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
                               nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
@@ -224,48 +220,112 @@ bool is_arm64_image(const std::wstring& path) {
     return arm64;
 }
 
-// Splits off the program token the way CreateProcess reads lpCommandLine
-// (quoted, or up to the first blank); `rest` keeps everything after it.
-std::wstring command_line_program(const std::wstring& cmd, std::wstring& rest) {
+// Only inspect the first token to resolve the image. The complete original
+// command line, including argv[0], belongs to the guest.
+std::wstring command_line_program(const std::wstring& cmd) {
     std::size_t i = 0;
     while (i < cmd.size() && (cmd[i] == L' ' || cmd[i] == L'\t')) ++i;
     std::wstring program;
     if (i < cmd.size() && cmd[i] == L'"') {
         const std::size_t close = cmd.find(L'"', i + 1);
         program = cmd.substr(i + 1, close == std::wstring::npos ? std::wstring::npos : close - i - 1);
-        i = close == std::wstring::npos ? cmd.size() : close + 1;
     } else {
         const std::size_t end = cmd.find_first_of(L" \t", i);
         program = cmd.substr(i, end == std::wstring::npos ? std::wstring::npos : end - i);
-        i = end == std::wstring::npos ? cmd.size() : end;
     }
-    rest = cmd.substr(i);
     return program;
 }
 
-std::wstring resolve_program(const std::wstring& program, const wchar_t* directory) {
+// lpCurrentDirectory belongs to the child. Resolution always happens in
+// the parent, and only a bare command-line token gets an executable search.
+std::wstring resolve_program(const std::wstring& program, bool explicit_app) {
     if (program.empty()) return {};
-    wchar_t found[MAX_PATH * 2] = {};
-    const bool has_path = program.find_first_of(L"\\/:") != std::wstring::npos;
-    if (has_path) {
-        std::wstring candidate = program;
-        if (directory && candidate.size() > 1 && candidate[1] != L':' && candidate[0] != L'\\' && candidate[0] != L'/')
-            candidate = std::wstring(directory) + L"\\" + candidate;
-        for (const std::wstring& name : {candidate, candidate + L".exe"}) {
-            if (GetFileAttributesW(name.c_str()) != INVALID_FILE_ATTRIBUTES &&
-                GetFullPathNameW(name.c_str(), static_cast<DWORD>(std::size(found)), found, nullptr))
-                return found;
+    const bool search = !explicit_app && program.find_first_of(L"\\/:") == std::wstring::npos;
+    std::wstring directories;
+    if (search) {
+        const auto& guest = guest_image_path();
+        const auto slash = guest.find_last_of(L"\\/");
+        if (slash != std::wstring::npos) directories = guest.substr(0, slash + 1) + L";";
+        directories += L".";
+        wchar_t dir[MAX_PATH];
+        const auto system = GetSystemDirectoryW(dir, MAX_PATH);
+        if (system && system < MAX_PATH) directories.append(L";").append(dir);
+        const auto windows = GetWindowsDirectoryW(dir, MAX_PATH);
+        if (windows && windows < MAX_PATH)
+            directories.append(L";").append(dir).append(L"\\System;").append(dir);
+        const DWORD size = GetEnvironmentVariableW(L"PATH", nullptr, 0);
+        if (size) {
+            std::wstring path(size, L'\0');
+            const DWORD n = GetEnvironmentVariableW(L"PATH", path.data(), size);
+            if (n && n < size) directories.append(L";").append(path, 0, n);
         }
-        return {};
     }
-    if (SearchPathW(directory, program.c_str(), L".exe", static_cast<DWORD>(std::size(found)), found, nullptr) ||
-        SearchPathW(nullptr, program.c_str(), L".exe", static_cast<DWORD>(std::size(found)), found, nullptr))
-        return found;
-    return {};
+    std::wstring found(MAX_PATH, L'\0');
+    for (;;) {
+        const auto size = static_cast<DWORD>(found.size());
+        const DWORD n = search ? SearchPathW(directories.c_str(), program.c_str(), L".exe", size, found.data(), nullptr)
+                               : GetFullPathNameW(program.c_str(), size, found.data(), nullptr);
+        if (n < size) {
+            found.resize(n);
+            return found;
+        }
+        found.resize(n + 1);
+    }
 }
 
 std::mutex g_child_launch_flags_lock;
 std::vector<std::wstring> g_child_launch_flags;
+
+// A caller can duplicate or reopen a process handle. Track only children we
+// launched, and check the creation time so a recycled PID cannot match.
+struct GuestChild {
+    FILETIME created;
+    std::wstring image;
+};
+std::mutex g_children_lock;
+std::map<DWORD, GuestChild> g_children;
+
+bool process_created(HANDLE process, FILETIME& created) {
+    FILETIME exited, kernel, user;
+    return GetProcessTimes(process, &created, &exited, &kernel, &user) != FALSE;
+}
+
+void remember_guest_child(HANDLE process, const std::wstring& image) {
+    const DWORD saved = GetLastError();
+    FILETIME created;
+    if (process_created(process, created)) {
+        std::lock_guard lock(g_children_lock);
+        // Never retain a handle that would keep an exited process alive.
+        // Amortize cleanup for parents running many short-lived helpers.
+        static std::size_t next_cleanup = 32;
+        if (g_children.size() >= next_cleanup) {
+            std::erase_if(g_children, [](const auto& entry) {
+                HANDLE h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, entry.first);
+                if (!h) return GetLastError() == ERROR_INVALID_PARAMETER;
+                FILETIME time;
+                const bool stale = process_created(h, time) && CompareFileTime(&time, &entry.second.created) != 0;
+                CloseHandle(h);
+                return stale;
+            });
+            next_cleanup = std::max<std::size_t>(32, g_children.size() * 2);
+        }
+        g_children.insert_or_assign(GetProcessId(process), GuestChild{created, image});
+    }
+    SetLastError(saved);
+}
+
+bool guest_child(std::uint64_t handle, std::wstring* image = nullptr) {
+    const auto process = reinterpret_cast<HANDLE>(handle);
+    const DWORD pid = GetProcessId(process);
+    if (!pid) return false;
+    std::lock_guard lock(g_children_lock);
+    const auto it = g_children.find(pid);
+    FILETIME created;
+    if (it == g_children.end() || !process_created(process, created) ||
+        CompareFileTime(&created, &it->second.created) != 0) return false;
+    if (image) *image = it->second.image;
+    return true;
+}
 
 std::wstring quote_win32_arg(std::wstring_view arg) {
     if (!arg.empty() && arg.find_first_of(L" \t\n\v\"") == std::wstring_view::npos) return std::wstring(arg);
@@ -292,24 +352,19 @@ std::wstring quote_win32_arg(std::wstring_view arg) {
     return out;
 }
 
-std::wstring arm64_launch_line(const std::wstring& image, const std::wstring& arguments) {
-    wchar_t self[MAX_PATH * 2] = {};
-    GetModuleFileNameW(nullptr, self, static_cast<DWORD>(std::size(self)));
-    return abi_format_arm64_launch_line(self, image, arguments);
-}
+struct ChildTarget {
+    std::wstring image;
+    bool translated = false;
+};
 
-// Returns the image when the call targets an ARM64 executable, else empty.
-std::wstring arm64_target(const wchar_t* app, const wchar_t* cmd, const wchar_t* directory, std::wstring& arguments) {
-    std::wstring program;
-    arguments.clear();
-    if (app) {
-        program = app;
-        if (cmd) command_line_program(cmd, arguments);
-    } else if (cmd) {
-        program = command_line_program(cmd, arguments);
-    }
-    const std::wstring image = resolve_program(program, directory);
-    return !image.empty() && is_arm64_image(image) ? image : std::wstring();
+ChildTarget child_target(const wchar_t* app, const wchar_t* cmd) {
+    const std::wstring program = app ? app : command_line_program(cmd ? cmd : L"");
+    const std::wstring image = resolve_program(program, app != nullptr);
+    if (!image.empty() && is_arm64_image(image)) return {image, true};
+    // Keep the result of a guest search for a native helper too. Otherwise
+    // Windows would repeat the search beside the launcher instead of the guest.
+    if (!app && program.find_first_of(L"\\/:") == std::wstring::npos) return {image, false};
+    return {};
 }
 
 // The guest environment reports an ARM64 processor (the loader sets
@@ -387,41 +442,40 @@ using CreateProcessWFn = BOOL(WINAPI*)(LPCWSTR, LPWSTR, LPSECURITY_ATTRIBUTES, L
 using CreateProcessAFn = BOOL(WINAPI*)(LPCSTR, LPSTR, LPSECURITY_ATTRIBUTES, LPSECURITY_ATTRIBUTES, BOOL, DWORD, LPVOID,
                                        LPCSTR, LPSTARTUPINFOA, LPPROCESS_INFORMATION);
 
-R o_CreateProcessW(GuestContext& ctx, const OverrideBinding& b) {
-    const auto* app = reinterpret_cast<const wchar_t*>(ctx.x[0]);
-    auto* cmd = reinterpret_cast<wchar_t*>(ctx.x[1]);
-    const auto* dir = reinterpret_cast<const wchar_t*>(ctx.x[7]);
-    auto* si = reinterpret_cast<LPSTARTUPINFOW>(guest_stack_arg(ctx, 0));
-    auto* pi = reinterpret_cast<LPPROCESS_INFORMATION>(guest_stack_arg(ctx, 1));
-    const auto native = native_fn<CreateProcessWFn>(b);
-    std::wstring arguments;
-    const std::wstring image = arm64_target(app, cmd, dir, arguments);
+R launch_child(GuestContext& ctx, CreateProcessWFn native, const ChildTarget& target, LPCWSTR app,
+               LPWSTR cmd, LPCWSTR dir, LPSTARTUPINFOW si, LPPROCESS_INFORMATION pi) {
     BOOL ok;
-    if (image.empty()) {
+    if (!target.translated) {
         // A host (x64) child: host processor variables.
+        if (!target.image.empty()) app = target.image.c_str();
         std::wstring environment = host_child_environment(reinterpret_cast<const void*>(ctx.x[6]),
                                                           (ctx.x[5] & CREATE_UNICODE_ENVIRONMENT) != 0);
         ok = native(app, cmd, reinterpret_cast<LPSECURITY_ATTRIBUTES>(ctx.x[2]),
                     reinterpret_cast<LPSECURITY_ATTRIBUTES>(ctx.x[3]), static_cast<BOOL>(ctx.x[4]),
                     static_cast<DWORD>(ctx.x[5]) | CREATE_UNICODE_ENVIRONMENT, environment.data(), dir, si, pi);
     } else {
-        std::wstring line = arm64_launch_line(image, arguments);
         wchar_t self[MAX_PATH * 2] = {};
         GetModuleFileNameW(nullptr, self, static_cast<DWORD>(std::size(self)));
+        std::wstring line = abi_format_arm64_launch_line(self, target.image, cmd ? cmd : L"");
         ok = native(self, line.data(), reinterpret_cast<LPSECURITY_ATTRIBUTES>(ctx.x[2]),
                     reinterpret_cast<LPSECURITY_ATTRIBUTES>(ctx.x[3]), static_cast<BOOL>(ctx.x[4]),
                     static_cast<DWORD>(ctx.x[5]), reinterpret_cast<LPVOID>(ctx.x[6]), dir, si, pi);
+        if (ok) remember_guest_child(pi->hProcess, target.image);
     }
     ctx.x[0] = ok ? TRUE : FALSE;
     return kReturn;
 }
 
+R o_CreateProcessW(GuestContext& ctx, const OverrideBinding& b) {
+    const auto* app = reinterpret_cast<LPCWSTR>(ctx.x[0]);
+    auto* cmd = reinterpret_cast<LPWSTR>(ctx.x[1]);
+    return launch_child(ctx, native_fn<CreateProcessWFn>(b), child_target(app, cmd), app, cmd,
+                        reinterpret_cast<LPCWSTR>(ctx.x[7]), reinterpret_cast<LPSTARTUPINFOW>(guest_stack_arg(ctx, 0)),
+                        reinterpret_cast<LPPROCESS_INFORMATION>(guest_stack_arg(ctx, 1)));
+}
+
 std::wstring ansi_to_wide(const char* text) {
-    if (!text) return {};
-    const int n = MultiByteToWideChar(CP_ACP, 0, text, -1, nullptr, 0);
-    std::wstring out(n > 0 ? n - 1 : 0, L'\0');
-    if (n > 1) MultiByteToWideChar(CP_ACP, 0, text, -1, out.data(), n);
-    return out;
+    return guest_ansi_to_wide(reinterpret_cast<std::uint64_t>(text));
 }
 
 R o_CreateProcessA(GuestContext& ctx, const OverrideBinding& b) {
@@ -430,12 +484,11 @@ R o_CreateProcessA(GuestContext& ctx, const OverrideBinding& b) {
     const auto* dir = reinterpret_cast<const char*>(ctx.x[7]);
     auto* si = reinterpret_cast<LPSTARTUPINFOA>(guest_stack_arg(ctx, 0));
     auto* pi = reinterpret_cast<LPPROCESS_INFORMATION>(guest_stack_arg(ctx, 1));
-    const std::wstring wapp = ansi_to_wide(app), wcmd = ansi_to_wide(cmd), wdir = ansi_to_wide(dir);
-    std::wstring arguments;
-    const std::wstring image = arm64_target(app ? wapp.c_str() : nullptr, cmd ? wcmd.c_str() : nullptr,
-                                            dir ? wdir.c_str() : nullptr, arguments);
+    const std::wstring wapp = ansi_to_wide(app), wdir = ansi_to_wide(dir);
+    std::wstring wcmd = ansi_to_wide(cmd);
+    const auto target = child_target(app ? wapp.c_str() : nullptr, wcmd.c_str());
     BOOL ok;
-    if (image.empty()) {
+    if (target.image.empty()) {
         std::wstring environment = host_child_environment(reinterpret_cast<const void*>(ctx.x[6]),
                                                           (ctx.x[5] & CREATE_UNICODE_ENVIRONMENT) != 0);
         ok = native_fn<CreateProcessAFn>(b)(app, cmd, reinterpret_cast<LPSECURITY_ATTRIBUTES>(ctx.x[2]),
@@ -459,15 +512,160 @@ R o_CreateProcessA(GuestContext& ctx, const OverrideBinding& b) {
             wsi.StartupInfo.lpTitle = si->lpTitle ? title.data() : nullptr;
             wsi.StartupInfo.lpReserved = nullptr;
         }
-        std::wstring line = arm64_launch_line(image, arguments);
-        wchar_t self[MAX_PATH * 2] = {};
-        GetModuleFileNameW(nullptr, self, static_cast<DWORD>(std::size(self)));
-        ok = CreateProcessW(self, line.data(), reinterpret_cast<LPSECURITY_ATTRIBUTES>(ctx.x[2]),
-                            reinterpret_cast<LPSECURITY_ATTRIBUTES>(ctx.x[3]), static_cast<BOOL>(ctx.x[4]),
-                            static_cast<DWORD>(ctx.x[5]), reinterpret_cast<LPVOID>(ctx.x[6]), dir ? wdir.c_str() : nullptr,
-                            si ? &wsi.StartupInfo : nullptr, pi);
+        return launch_child(ctx, CreateProcessW, target, app ? wapp.c_str() : nullptr, cmd ? wcmd.data() : nullptr,
+                            dir ? wdir.c_str() : nullptr, si ? &wsi.StartupInfo : nullptr, pi);
     }
     ctx.x[0] = ok ? TRUE : FALSE;
+    return kReturn;
+}
+
+// The CRT probes the current directory first, then PATH for the 'p'
+// variants. It tries the extensions in order within each directory.
+std::wstring spawn_image(const std::wstring& file, bool search_path) {
+    if (file.empty()) return {};
+    const auto slash = file.find_last_of(L"\\/:");
+    const bool extension = file.find(L'.', slash == std::wstring::npos ? 0 : slash + 1) != std::wstring::npos;
+    const auto probe = [&](const std::wstring& candidate) -> std::wstring {
+        if (extension) return GetFileAttributesW(candidate.c_str()) != INVALID_FILE_ATTRIBUTES ? candidate : L"";
+        for (const auto* suffix : {L".com", L".exe", L".bat", L".cmd"}) {
+            const auto path = candidate + suffix;
+            if (GetFileAttributesW(path.c_str()) != INVALID_FILE_ATTRIBUTES) return path;
+        }
+        return {};
+    };
+    auto path = probe(resolve_program(file, true));
+    if (!path.empty() || !search_path || slash != std::wstring::npos) return path;
+    const DWORD size = GetEnvironmentVariableW(L"PATH", nullptr, 0);
+    if (!size) return {};
+    std::wstring dirs(size, L'\0');
+    const DWORD n = GetEnvironmentVariableW(L"PATH", dirs.data(), size);
+    if (!n || n >= size) return {};
+    dirs.resize(n);
+    std::size_t start = 0;
+    while (start < dirs.size()) {
+        const auto end = dirs.find(L';', start);
+        auto dir = dirs.substr(start, end - start);
+        if (dir.size() >= 2 && dir.front() == L'"' && dir.back() == L'"') dir = dir.substr(1, dir.size() - 2);
+        if (!dir.empty()) {
+            path = probe(resolve_program(dir + L"\\" + file, true));
+            if (!path.empty()) return path;
+        }
+        if (end == std::wstring::npos) break;
+        start = end + 1;
+    }
+    return {};
+}
+
+HMODULE calling_crt(const OverrideBinding& b) {
+    HMODULE crt = nullptr;
+    GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                       reinterpret_cast<LPCWSTR>(b.native), &crt);
+    return crt;
+}
+
+// Keep the originating CRT responsible for file descriptor inheritance,
+// mode handling, errno, and the lifetime of asynchronous process handles.
+intptr_t spawn_child(HMODULE crt, int mode, const std::wstring& file, bool search,
+                     std::vector<std::wstring> args, std::wstring environment = {}) {
+    const auto image = spawn_image(file, search);
+    const bool translated = !image.empty() && is_arm64_image(image);
+    using Spawn = intptr_t(__cdecl*)(int, const wchar_t*, const wchar_t* const*, const wchar_t* const*);
+    auto spawn = crt ? reinterpret_cast<Spawn>(GetProcAddress(crt, search && !translated ? "_wspawnvpe" : "_wspawnve"))
+                     : nullptr;
+    if (!spawn) return -1;
+
+    std::wstring executable = file;
+    if (translated && !args.empty() && !args.front().empty()) {
+        // Unlike a shell, _spawn joins the supplied strings with one space.
+        // Quotes and empty arguments are the caller's responsibility.
+        std::wstring command = args.front();
+        for (std::size_t i = 1; i < args.size(); ++i) command.append(L" ").append(args[i]);
+        wchar_t self[MAX_PATH * 2]{};
+        GetModuleFileNameW(nullptr, self, static_cast<DWORD>(std::size(self)));
+        executable = self;
+        args = {abi_format_arm64_launch_line(executable, image, command)};
+    } else if (!translated) {
+        environment = host_child_environment(environment.empty() ? nullptr : environment.c_str(), true);
+    }
+    std::vector<const wchar_t*> argv, envp;
+    for (const auto& arg : args) argv.push_back(arg.c_str());
+    argv.push_back(nullptr);
+    for (const auto* p = environment.c_str(); *p; p += std::wcslen(p) + 1) {
+        if (*p != L'=') envp.push_back(p);  // the CRT adds drive entries itself
+    }
+    envp.push_back(nullptr);
+    const auto result = spawn(mode, executable.c_str(), argv.data(), environment.empty() ? nullptr : envp.data());
+    if (translated && result != -1 && (mode == _P_NOWAIT || mode == _P_NOWAITO))
+        remember_guest_child(reinterpret_cast<HANDLE>(result), image);
+    return result;
+}
+
+R o_spawn(GuestContext& ctx, const OverrideBinding& b) {
+    const bool wide = b.name.starts_with("_w");
+    const auto suffix = std::string_view(b.name).substr(wide ? 7 : 6);
+    const bool search = suffix.find('p') != std::string_view::npos;
+    const bool explicit_env = suffix.back() == 'e';
+    const auto text = [wide](std::uint64_t p) { return wide ? guest_wide(p) : guest_ansi_to_wide(p); };
+    std::vector<std::wstring> args;
+    const std::uint64_t* env = nullptr;
+    if (suffix.front() == 'v') {
+        auto* arg = reinterpret_cast<const std::uint64_t*>(ctx.x[2]);
+        if (arg) for (; *arg; ++arg) args.push_back(text(*arg));
+        if (explicit_env) env = reinterpret_cast<const std::uint64_t*>(ctx.x[3]);
+    } else {
+        // Windows ARM64 passes variadic pointers in x2..x7, then on the stack.
+        auto argument = [&](unsigned i) { return i < 8 ? ctx.x[i] : guest_stack_arg(ctx, i - 8); };
+        unsigned i = 2;
+        while (const auto p = argument(i++)) args.push_back(text(p));
+        if (explicit_env) env = reinterpret_cast<const std::uint64_t*>(argument(i));
+    }
+    std::wstring environment;
+    if (env) {
+        for (; *env; ++env) {
+            environment += text(*env);
+            environment.push_back(L'\0');
+        }
+        environment.push_back(L'\0');
+    }
+    ctx.x[0] = spawn_child(calling_crt(b), static_cast<int>(ctx.x[0]), text(ctx.x[1]), search,
+                           std::move(args), std::move(environment));
+    return kReturn;
+}
+
+R o_system(GuestContext& ctx, const OverrideBinding& b) {
+    if (!ctx.x[0]) {  // system(NULL) only tests whether a shell is available.
+        ctx.x[0] = call_native4(b, ctx) & 0xffffffffULL;
+        return kReturn;
+    }
+    const auto crt = calling_crt(b);
+    using Errno = int*(__cdecl*)();
+    const auto get_errno = crt ? reinterpret_cast<Errno>(GetProcAddress(crt, "_errno")) : nullptr;
+    if (!get_errno) {
+        ctx.x[0] = call_native4(b, ctx) & 0xffffffffULL;
+        return kReturn;
+    }
+    const auto command = b.name == "_wsystem" ? guest_wide(ctx.x[0]) : guest_ansi_to_wide(ctx.x[0]);
+    const auto run = [&](const std::wstring& shell, bool search) {
+        return spawn_child(crt, _P_WAIT, shell, search, {shell, L"/c", command});
+    };
+    // Match UCRT's COMSPEC preference and fallback on a missing or inaccessible shell.
+    const DWORD size = GetEnvironmentVariableW(L"COMSPEC", nullptr, 0);
+    std::wstring shell(size, L'\0');
+    const DWORD n = size ? GetEnvironmentVariableW(L"COMSPEC", shell.data(), size) : 0;
+    if (n && n < size) {
+        shell.resize(n);
+        int& error = *get_errno();
+        const int saved = error;
+        error = 0;
+        const auto result = run(shell, false);
+        const bool retry = result == -1 && (error == ENOENT || error == EACCES);
+        if (result != -1 || retry) error = saved;
+        if (!retry) {
+            ctx.x[0] = static_cast<DWORD>(result);
+            return kReturn;
+        }
+    }
+    ctx.x[0] = static_cast<DWORD>(run(L"cmd.exe", true));
     return kReturn;
 }
 
@@ -483,11 +681,31 @@ R o_RemoveDllDirectory(GuestContext& ctx, const OverrideBinding&) {
     return kReturn;
 }
 R o_SetDllDirectoryW(GuestContext& ctx, const OverrideBinding&) {
-    ctx.x[0] = guest_set_dll_directory(guest_wide(ctx.x[0])) ? TRUE : FALSE;
+    ctx.x[0] = guest_set_dll_directory(reinterpret_cast<const wchar_t*>(ctx.x[0])) ? TRUE : FALSE;
     return kReturn;
 }
 R o_SetDllDirectoryA(GuestContext& ctx, const OverrideBinding&) {
-    ctx.x[0] = guest_set_dll_directory(guest_ansi_to_wide(ctx.x[0])) ? TRUE : FALSE;
+    const auto path = guest_ansi_to_wide(ctx.x[0]);
+    ctx.x[0] = guest_set_dll_directory(ctx.x[0] ? path.c_str() : nullptr) ? TRUE : FALSE;
+    return kReturn;
+}
+R o_GetDllDirectory(GuestContext& ctx, const OverrideBinding& b) {
+    const auto path = guest_get_dll_directory();
+    const auto copy = [&](const auto& text) {
+        const auto capacity = static_cast<DWORD>(ctx.x[0]);
+        if (!ctx.x[1] || text.size() >= capacity) {
+            ctx.x[0] = text.empty() ? 0 : text.size() + 1;
+            return;
+        }
+        std::memcpy(reinterpret_cast<void*>(ctx.x[1]), text.c_str(), (text.size() + 1) * sizeof(text[0]));
+        ctx.x[0] = text.size();
+    };
+    if (b.name.back() == 'W') copy(path);
+    else copy(wide_to_ansi(path));
+    return kReturn;
+}
+R o_SetDefaultDllDirectories(GuestContext& ctx, const OverrideBinding&) {
+    ctx.x[0] = guest_set_default_dll_directories(static_cast<DWORD>(ctx.x[0])) ? TRUE : FALSE;
     return kReturn;
 }
 // ResolveDelayLoadedAPI(parent, descriptor, failure_dll_hook, failure_system_hook, thunk, flags)
@@ -525,7 +743,8 @@ R o_GetModuleFileNameA(GuestContext& ctx, const OverrideBinding& b) {
 // (K32)GetModuleFileNameEx{A,W}(process, module, buffer, size)
 R module_file_name_ex(GuestContext& ctx, const OverrideBinding& b, bool wide) {
     std::wstring path;
-    if (is_current_process(ctx.x[0]) && guest_module_path(ctx.x[1], path)) {
+    if (is_current_process(ctx.x[0]) ? guest_module_path(ctx.x[1], path)
+                                     : ctx.x[1] == 0 && guest_child(ctx.x[0], &path)) {
         ctx.x[0] = wide ? copy_module_name(path, ctx.x[2], ctx.x[3])
                         : copy_module_name(wide_to_ansi(path), ctx.x[2], ctx.x[3]);
         return kReturn;
@@ -536,11 +755,83 @@ R module_file_name_ex(GuestContext& ctx, const OverrideBinding& b, bool wide) {
 R o_GetModuleFileNameExW(GuestContext& ctx, const OverrideBinding& b) { return module_file_name_ex(ctx, b, true); }
 R o_GetModuleFileNameExA(GuestContext& ctx, const OverrideBinding& b) { return module_file_name_ex(ctx, b, false); }
 
+// Prefer the mapped image's device name. The loader can also copy the
+// image into private memory, in which case there is no mapped filename.
+bool device_image_path(std::wstring& path, bool local) {
+    std::wstring name(32768, L'\0');
+    const auto base = local ? reinterpret_cast<void*>(main_guest_module_base()) : nullptr;
+    DWORD length = base ? GetMappedFileNameW(GetCurrentProcess(), base, name.data(),
+                                             static_cast<DWORD>(name.size())) : 0;
+    if (!length) {
+        HANDLE file = CreateFileW(path.c_str(), FILE_READ_ATTRIBUTES,
+                                  FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                                  nullptr, OPEN_EXISTING, 0, nullptr);
+        if (file == INVALID_HANDLE_VALUE) return false;
+        length = GetFinalPathNameByHandleW(file, name.data(), static_cast<DWORD>(name.size()), VOLUME_NAME_NT);
+        const DWORD error = GetLastError();
+        CloseHandle(file);
+        if (!length) { SetLastError(error); return false; }
+    }
+    if (length >= name.size()) { SetLastError(ERROR_INSUFFICIENT_BUFFER); return false; }
+    name.resize(length);
+    path.swap(name);
+    return true;
+}
+
+// QueryFullProcessImageName takes an in/out character count, whereas
+// (K32)GetProcessImageFileName always returns the device path and its length.
+R o_ProcessImageName(GuestContext& ctx, const OverrideBinding& b) {
+    std::wstring path;
+    const bool local = is_current_process(ctx.x[0]);
+    if (!(local ? guest_module_path(0, path) : guest_child(ctx.x[0], &path))) {
+        ctx.x[0] = call_native4(b, ctx) & 0xffffffffULL;
+        return kReturn;
+    }
+    const bool query = b.name.front() == 'Q';
+    const DWORD flags = query ? static_cast<DWORD>(ctx.x[1]) : PROCESS_NAME_NATIVE;
+    auto* count = query ? reinterpret_cast<DWORD*>(ctx.x[3]) : nullptr;
+    void* buffer = reinterpret_cast<void*>(ctx.x[query ? 2 : 1]);
+    ctx.x[0] = 0;
+    if ((flags & ~PROCESS_NAME_NATIVE) || (query && !count) || !buffer) {
+        SetLastError(ERROR_INVALID_PARAMETER);
+        return kReturn;
+    }
+    if (flags == PROCESS_NAME_NATIVE && !device_image_path(path, local)) return kReturn;
+    const DWORD capacity = query ? *count : static_cast<DWORD>(ctx.x[2]);
+    const auto copy = [&](const auto& text) {
+        if (text.size() >= capacity) {
+            SetLastError(ERROR_INSUFFICIENT_BUFFER);
+            return;
+        }
+        std::memcpy(buffer, text.c_str(), (text.size() + 1) * sizeof(text[0]));
+        if (query) *count = static_cast<DWORD>(text.size());
+        ctx.x[0] = query ? TRUE : text.size();
+    };
+    if (b.name.back() == 'W') copy(path);
+    else copy(wide_to_ansi(path));
+    return kReturn;
+}
+
 R module_base_name(GuestContext& ctx, const OverrideBinding& b, bool wide) {
     if (is_current_process(ctx.x[0])) {
         if (const auto* module = guest_module_by_handle(ctx.x[1])) {
             ctx.x[0] = wide ? copy_module_name(module->name, ctx.x[2], ctx.x[3])
                             : copy_module_name(wide_to_ansi(module->name), ctx.x[2], ctx.x[3]);
+            return kReturn;
+        }
+    } else if (ctx.x[1] == 0) {
+        std::wstring path;
+        if (guest_child(ctx.x[0], &path)) {
+            // Preserve Windows' access checks and failure before the child's
+            // module list is initialized. Never write the launcher to the guest.
+            wchar_t name[MAX_PATH];
+            if (!GetModuleBaseNameW(reinterpret_cast<HANDLE>(ctx.x[0]), nullptr, name, MAX_PATH)) {
+                ctx.x[0] = 0;
+                return kReturn;
+            }
+            const auto base = path.substr(path.find_last_of(L"\\/") + 1);
+            ctx.x[0] = wide ? copy_module_name(base, ctx.x[2], ctx.x[3])
+                            : copy_module_name(wide_to_ansi(base), ctx.x[2], ctx.x[3]);
             return kReturn;
         }
     }
@@ -909,6 +1200,8 @@ std::uint64_t page_up(std::uint64_t v) { return (v + kPage - 1) & ~(kPage - 1); 
 struct CodeRanges {
     std::mutex mutex;
     std::map<std::uint64_t, std::uint64_t> ranges;   // begin -> end
+    // VirtualProtect changes Protect, never AllocationProtect.
+    std::map<std::uint64_t, DWORD> initial_exec;
     std::atomic<bool> any{false};
 };
 CodeRanges& code_ranges() {
@@ -940,7 +1233,22 @@ void track_remove(std::uint64_t begin, std::uint64_t end) {
         it = r.ranges.erase(it);
     }
     r.ranges.insert(keep.begin(), keep.end());
-    r.any = !r.ranges.empty();
+    r.any = !r.ranges.empty() || !r.initial_exec.empty();
+}
+
+void remember_exec_allocation(std::uint64_t base, DWORD protect) {
+    auto& r = code_ranges();
+    std::lock_guard lock(r.mutex);
+    r.initial_exec[base] = protect;
+    r.any = true;
+}
+
+void forget_exec_allocation(std::uint64_t base) {
+    auto& r = code_ranges();
+    if (!r.any || !base) return;
+    std::lock_guard lock(r.mutex);
+    r.initial_exec.erase(base);
+    r.any = !r.ranges.empty() || !r.initial_exec.empty();
 }
 
 bool track_intersects(std::uint64_t begin, std::uint64_t end) {
@@ -998,6 +1306,7 @@ R o_VirtualAlloc(GuestContext& ctx, const OverrideBinding& b) {
     const auto result = reinterpret_cast<std::uint64_t>(native_fn<Fn>(b)(
         reinterpret_cast<LPVOID>(ctx.x[0]), ctx.x[1], static_cast<DWORD>(ctx.x[2]), non_exec(protect)));
     if (result && is_exec(protect)) {
+        if (!ctx.x[0] || (ctx.x[2] & MEM_RESERVE)) remember_exec_allocation(result, protect);
         const auto start = ctx.x[0] ? ctx.x[0] : result;
         became_code(page_down(result), page_up(start + ctx.x[1]));
     }
@@ -1013,6 +1322,7 @@ R o_VirtualAllocEx(GuestContext& ctx, const OverrideBinding& b) {
         reinterpret_cast<HANDLE>(ctx.x[0]), reinterpret_cast<LPVOID>(ctx.x[1]), ctx.x[2],
         static_cast<DWORD>(ctx.x[3]), local ? non_exec(protect) : protect));
     if (result && local && is_exec(protect)) {
+        if (!ctx.x[1] || (ctx.x[3] & MEM_RESERVE)) remember_exec_allocation(result, protect);
         const auto start = ctx.x[1] ? ctx.x[1] : result;
         became_code(page_down(result), page_up(start + ctx.x[2]));
     }
@@ -1029,6 +1339,7 @@ R o_VirtualAlloc2(GuestContext& ctx, const OverrideBinding& b) {
         local ? non_exec(protect) : protect, reinterpret_cast<MEM_EXTENDED_PARAMETER*>(ctx.x[5]),
         static_cast<ULONG>(ctx.x[6])));
     if (result && local && is_exec(protect)) {
+        if (!ctx.x[1] || (ctx.x[3] & MEM_RESERVE)) remember_exec_allocation(result, protect);
         const auto start = ctx.x[1] ? ctx.x[1] : result;
         became_code(page_down(result), page_up(start + ctx.x[2]));
     }
@@ -1042,8 +1353,9 @@ void protect_common(GuestContext& ctx, std::uint64_t address, std::uint64_t size
     const auto end = page_up(address + std::max<std::uint64_t>(size, 1));
     (void)ctx;
     if (!ok) return;
-    const bool was_code = is_guest_code(address) || track_intersects(begin, end);
-    if (old_out && was_code) {
+    const bool first_code = is_guest_code(address);
+    const bool was_code = first_code || track_intersects(begin, end);
+    if (old_out && first_code) {
         auto* old = reinterpret_cast<DWORD*>(old_out);
         *old = exec_equivalent(*old);
     }
@@ -1079,11 +1391,25 @@ R o_VirtualProtectEx(GuestContext& ctx, const OverrideBinding& b) {
 void report_exec(std::uint64_t info, std::uint64_t written) {
     if (written < sizeof(MEMORY_BASIC_INFORMATION) || info == 0) return;
     auto* mbi = reinterpret_cast<MEMORY_BASIC_INFORMATION*>(info);
-    if (mbi->State != MEM_COMMIT) return;
+    if (mbi->State == MEM_FREE) return;
     const auto base = reinterpret_cast<std::uint64_t>(mbi->BaseAddress);
-    if (!is_guest_code(base) && !track_intersects(base, base + mbi->RegionSize)) return;
-    mbi->Protect = exec_equivalent(mbi->Protect);
-    mbi->AllocationProtect = exec_equivalent(mbi->AllocationProtect);
+    auto& r = code_ranges();
+    if (r.any) {
+        std::lock_guard lock(r.mutex);
+        const auto initial = r.initial_exec.find(reinterpret_cast<std::uint64_t>(mbi->AllocationBase));
+        if (initial != r.initial_exec.end()) mbi->AllocationProtect = initial->second;
+        // Host RW and guest RWX can share one host region. Stop at the
+        // first transition in guest execute permission in either direction.
+        const auto next = r.ranges.upper_bound(base);
+        if (next != r.ranges.begin() && std::prev(next)->second > base)
+            mbi->RegionSize = std::min<SIZE_T>(mbi->RegionSize, std::prev(next)->second - base);
+        else if (next != r.ranges.end())
+            mbi->RegionSize = std::min<SIZE_T>(mbi->RegionSize, next->first - base);
+    }
+    if (mbi->State == MEM_COMMIT && is_guest_code(base)) {
+        mbi->Protect = exec_equivalent(mbi->Protect);
+        if (find_guest_module(base)) mbi->AllocationProtect = exec_equivalent(mbi->AllocationProtect);
+    }
 }
 R o_VirtualQuery(GuestContext& ctx, const OverrideBinding& b) {
     const auto written = call_native4(b, ctx);
@@ -1101,7 +1427,8 @@ R o_VirtualQueryEx(GuestContext& ctx, const OverrideBinding& b) {
 // VirtualFree(address, size, type)
 R free_common(GuestContext& ctx, std::uint64_t address, std::uint64_t size, DWORD type, BOOL ok_value,
               const std::pair<std::uint64_t, std::uint64_t>& extent, bool tracked) {
-    (void)address; (void)size; (void)type;
+    (void)address; (void)size;
+    if (ok_value && (type & MEM_RELEASE)) forget_exec_allocation(extent.first);
     if (ok_value && tracked) stopped_being_code(extent.first, extent.second, true);
     ctx.x[0] = static_cast<std::uint32_t>(ok_value);
     return kReturn;
@@ -1139,6 +1466,9 @@ constexpr DWORD kFileMapExecute = FILE_MAP_EXECUTE;
 void mapped_view(std::uint64_t view, bool exec) {
     if (view == 0 || !exec) return;
     const auto extent = allocation_extent(view);
+    MEMORY_BASIC_INFORMATION mbi{};
+    if (VirtualQuery(reinterpret_cast<void*>(view), &mbi, sizeof(mbi)))
+        remember_exec_allocation(extent.first, exec_equivalent(mbi.AllocationProtect));
     became_code(extent.first, extent.second);
 }
 // MapViewOfFile(mapping, access, offset_high, offset_low, size)
@@ -1185,6 +1515,7 @@ R unmap_common(GuestContext& ctx, const OverrideBinding& b, std::uint64_t view, 
         tracked = track_intersects(extent.first, extent.second);
     }
     const auto ok = call_native4(b, ctx) & 0xffffffffULL;
+    if (ok && local) forget_exec_allocation(extent.first);
     if (ok && tracked) stopped_being_code(extent.first, extent.second, true);
     ctx.x[0] = ok;
     return kReturn;
@@ -1220,6 +1551,9 @@ void patch_system_info(std::uint64_t address) {
     auto* info = reinterpret_cast<SYSTEM_INFO*>(address);
     info->wProcessorArchitecture = PROCESSOR_ARCHITECTURE_ARM64;
     info->dwProcessorType = 0;
+    // Match PROCESSOR_LEVEL and PROCESSOR_REVISION in set_guest_processor_environment.
+    info->wProcessorLevel = 1;
+    info->wProcessorRevision = 0;
 }
 R o_GetSystemInfo(GuestContext& ctx, const OverrideBinding& b) {
     call_native4(b, ctx);
@@ -1228,7 +1562,13 @@ R o_GetSystemInfo(GuestContext& ctx, const OverrideBinding& b) {
 }
 
 // IsWow64Process2(process, process_machine*, native_machine*)
-R o_IsWow64Process2(GuestContext& ctx, const OverrideBinding&) {
+R o_IsWow64Process2(GuestContext& ctx, const OverrideBinding& b) {
+    // Windows accepts NULL for the current process. Let it validate other
+    // handles and report the architecture of processes outside this guest.
+    if (ctx.x[0] && !is_current_process(ctx.x[0]) && !guest_child(ctx.x[0])) {
+        ctx.x[0] = call_native4(b, ctx) & 0xffffffffULL;
+        return kReturn;
+    }
     if (ctx.x[1]) *reinterpret_cast<USHORT*>(ctx.x[1]) = IMAGE_FILE_MACHINE_UNKNOWN;
     if (ctx.x[2]) *reinterpret_cast<USHORT*>(ctx.x[2]) = IMAGE_FILE_MACHINE_ARM64;
     ctx.x[0] = TRUE;
@@ -1409,6 +1749,8 @@ constexpr OverrideEntry kOverrides[] = {
     {"GetCommandLineA", o_GetCommandLineA},
     {"GetCommandLineW", o_GetCommandLineW},
     {"GetCurrentThreadStackLimits", o_GetCurrentThreadStackLimits},
+    {"GetDllDirectoryA", o_GetDllDirectory},
+    {"GetDllDirectoryW", o_GetDllDirectory},
     {"GetMachineTypeAttributes", o_GetMachineTypeAttributes},
     {"GetModuleBaseNameA", o_GetModuleBaseNameA},
     {"GetModuleBaseNameW", o_GetModuleBaseNameW},
@@ -1423,6 +1765,8 @@ constexpr OverrideEntry kOverrides[] = {
     {"GetModuleInformation", o_GetModuleInformation},
     {"GetNativeSystemInfo", o_GetSystemInfo},
     {"GetProcAddress", o_GetProcAddress},
+    {"GetProcessImageFileNameA", o_ProcessImageName},
+    {"GetProcessImageFileNameW", o_ProcessImageName},
     {"GetSystemInfo", o_GetSystemInfo},
     {"GetWindowLongPtrA", o_GetWindowLongPtr},
     {"GetWindowLongPtrW", o_GetWindowLongPtr},
@@ -1435,6 +1779,8 @@ constexpr OverrideEntry kOverrides[] = {
     {"K32GetModuleFileNameExA", o_GetModuleFileNameExA},
     {"K32GetModuleFileNameExW", o_GetModuleFileNameExW},
     {"K32GetModuleInformation", o_GetModuleInformation},
+    {"K32GetProcessImageFileNameA", o_ProcessImageName},
+    {"K32GetProcessImageFileNameW", o_ProcessImageName},
     {"LoadLibraryA", o_LoadLibraryA},
     {"LoadLibraryExA", o_LoadLibraryExA},
     {"LoadLibraryExW", o_LoadLibraryExW},
@@ -1442,6 +1788,8 @@ constexpr OverrideEntry kOverrides[] = {
     {"MapViewOfFile", o_MapViewOfFile},
     {"MapViewOfFile3", o_MapViewOfFile3},
     {"MapViewOfFileEx", o_MapViewOfFileEx},
+    {"QueryFullProcessImageNameA", o_ProcessImageName},
+    {"QueryFullProcessImageNameW", o_ProcessImageName},
     {"QueueUserAPC", o_QueueUserAPC},
     {"QueueUserWorkItem", o_QueueUserWorkItem},
     {"RaiseException", o_RaiseException},
@@ -1474,6 +1822,7 @@ constexpr OverrideEntry kOverrides[] = {
     {"RtlVirtualUnwind", o_RtlVirtualUnwind},
     {"SetClassLongPtrA", o_SetClassLongPtr},
     {"SetClassLongPtrW", o_SetClassLongPtr},
+    {"SetDefaultDllDirectories", o_SetDefaultDllDirectories},
     {"SetDllDirectoryA", o_SetDllDirectoryA},
     {"SetDllDirectoryW", o_SetDllDirectoryW},
     {"SetThreadStackGuarantee", o_SetThreadStackGuarantee},
@@ -1494,7 +1843,25 @@ constexpr OverrideEntry kOverrides[] = {
     {"VirtualQuery", o_VirtualQuery},
     {"VirtualQueryEx", o_VirtualQueryEx},
     {"_resetstkoflw", o__resetstkoflw},
+    {"_spawnl", o_spawn},
+    {"_spawnle", o_spawn},
+    {"_spawnlp", o_spawn},
+    {"_spawnlpe", o_spawn},
+    {"_spawnv", o_spawn},
+    {"_spawnve", o_spawn},
+    {"_spawnvp", o_spawn},
+    {"_spawnvpe", o_spawn},
+    {"_wspawnl", o_spawn},
+    {"_wspawnle", o_spawn},
+    {"_wspawnlp", o_spawn},
+    {"_wspawnlpe", o_spawn},
+    {"_wspawnv", o_spawn},
+    {"_wspawnve", o_spawn},
+    {"_wspawnvp", o_spawn},
+    {"_wspawnvpe", o_spawn},
+    {"_wsystem", o_system},
     {"longjmp", o_longjmp},
+    {"system", o_system},
     {"wglGetProcAddress", o_wglGetProcAddress},
 };
 
@@ -1586,7 +1953,7 @@ void abi_set_child_launch_flags(std::vector<std::wstring> flags) {
 }
 
 std::wstring abi_format_arm64_launch_line(const std::wstring& self_exe, const std::wstring& image,
-                                          const std::wstring& arguments) {
+                                          const std::wstring& command_line) {
     std::vector<std::wstring> flags;
     {
         std::lock_guard lock(abi::g_child_launch_flags_lock);
@@ -1597,7 +1964,8 @@ std::wstring abi_format_arm64_launch_line(const std::wstring& self_exe, const st
         line.push_back(L' ');
         line += abi::quote_win32_arg(flag);
     }
-    line += L" -- \"" + image + L"\"" + arguments;
+    if (!command_line.empty()) line += L" --child-command-line " + abi::quote_win32_arg(command_line);
+    line += L" -- \"" + image + L"\"";
     return line;
 }
 

@@ -311,9 +311,16 @@ void unregister_guest_code_memory(std::uint64_t base, std::uint64_t size) {
     std::lock_guard lock(g_mutex);
     records().unregistered_code.emplace_back(base, size);
     auto& ranges = registered_ranges();
-    ranges.erase(std::remove_if(ranges.begin(), ranges.end(),
-                                [&](const auto& r) { return r.first >= base && r.second <= base + size; }),
-                 ranges.end());
+    // A partial VirtualProtect can unregister just the middle of a range.
+    auto previous = std::move(ranges);
+    ranges.clear();
+    for (const auto& [begin, end] : previous) {
+        if (end <= base || begin >= base + size) ranges.emplace_back(begin, end);
+        else {
+            if (begin < base) ranges.emplace_back(begin, base);
+            if (end > base + size) ranges.emplace_back(base + size, end);
+        }
+    }
 }
 
 // ---- runtime.hpp: guest stacks and FP mapping ------------------------------------
@@ -401,6 +408,16 @@ std::uint64_t guest_get_module_handle(std::wstring_view name) {
     return reinterpret_cast<std::uint64_t>(GetModuleHandleW(std::wstring(name).c_str()));
 }
 
+std::uint64_t guest_get_module_handle_ex(std::uint32_t flags, const wchar_t* arg) {
+    if (flags & GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS)
+        return guest_module_from_address(reinterpret_cast<std::uint64_t>(arg));
+    if (!arg) {
+        for (const auto& m : test_modules()) if (!m.is_dll) return m.base;
+        return 0;
+    }
+    return guest_get_module_handle(arg);
+}
+
 std::uint64_t guest_get_proc_address(std::uint64_t module, const char* name) {
     auto* p = GetProcAddress(reinterpret_cast<HMODULE>(module), name);
     if (!p) return 0;
@@ -421,6 +438,8 @@ const std::wstring& guest_command_line() {
 }
 
 const std::wstring& guest_image_path() {
+    for (const auto& module : test_modules())
+        if (!module.is_dll && !module.path.empty()) return module.path;
     static const std::wstring path = L"C:\\guest dir\\app.exe";
     return path;
 }
@@ -456,8 +475,20 @@ bool guest_remove_dll_directory(std::uint64_t cookie) {
     return cookie == 0xc00c1e;
 }
 
-bool guest_set_dll_directory(std::wstring_view directory) {
-    loader_record("SetDllDirectory " + narrow(directory));
+bool guest_set_dll_directory(const wchar_t* directory) {
+    std::lock_guard lock(g_mutex);
+    records().dll_directory = directory ? directory : L"";
+    records().loader_calls.push_back("SetDllDirectory " + narrow(records().dll_directory));
+    return true;
+}
+
+std::wstring guest_get_dll_directory() {
+    std::lock_guard lock(g_mutex);
+    return records().dll_directory;
+}
+
+bool guest_set_default_dll_directories(std::uint32_t flags) {
+    loader_record("SetDefaultDllDirectories " + std::to_string(flags));
     return true;
 }
 

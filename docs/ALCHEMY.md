@@ -39,6 +39,13 @@ original target is recorded in a manifest, and the loader and guest file
 services resolve links through it. Guest `/Applications` and `/Library`
 map into the root. See the [QLab audit](ALCHEMY_QLAB_AUDIT.md#installing-with-alchemy-install).
 
+To update an app, use a separate source bundle or package and pass
+`--replace` or select **Replace if installed** in the desktop installer.
+Alchemy stages the copy before moving the old bundle aside. If link creation,
+verification or manifest publication fails, it attempts to restore the old
+bundle. An interrupted update can leave an `Applications/Name.app.installing`
+directory. Check its `previous` folder for the original bundle before retrying.
+
 `alchemy-fx` runs guest code through the fx engine ([FX_ENGINE.md](FX_ENGINE.md))
 and includes the full GUI framework provider set (AppKit, Quartz 2D, CoreText,
 ImageIO, QuartzCore, Metal-on-Vulkan, OpenGL, media, Security, CFNetwork).

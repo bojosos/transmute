@@ -8,7 +8,8 @@ param(
     [string] $OutDir = "$PSScriptRoot\..\artifacts\fx-features",
     [string] $Native = 'C:\Program Files\Blender Foundation\Blender 4.5\blender.exe',
     [string] $Arm = "$PSScriptRoot\..\artifacts\arm64-stage\Blender Foundation\Blender 4.5\blender.exe",
-    [int] $TimeoutSeconds = 1200
+    [int] $TimeoutSeconds = 1200,
+    [switch] $CyclesViewportOnly
 )
 $ErrorActionPreference = 'Stop'
 Add-Type -AssemblyName System.Drawing
@@ -45,37 +46,57 @@ function Shot-Process([int]$ProcessId, [string]$Path) {
 }
 New-Item -ItemType Directory -Force $OutDir | Out-Null
 $py = (Resolve-Path (Join-Path $PSScriptRoot '..\tests\fixtures\blender_feature_probe.py')).Path
-$stamp = Get-Date -Format 'yyyyMMdd-HHmmss'
+$OutDir = (Resolve-Path -LiteralPath $OutDir).Path
+$stamp = Get-Date -Format 'yyyyMMdd-HHmmss-fff'
 if ($Modes -contains 'fx') { $runtime = Join-Path $OutDir "transmute-fx-$stamp.exe"; Copy-Item -LiteralPath $Fx -Destination $runtime }
 $all = @{}
+$failed = $false
 foreach ($mode in $Modes) {
     $tag = "$mode-$Backend-$stamp"
     $json = Join-Path $OutDir "$tag.json"; $work = Join-Path $OutDir "$tag-work"
     $outLog = Join-Path $OutDir "$tag.out.log"; $errLog = Join-Path $OutDir "$tag.err.log"
-    $bargs = @('--factory-startup', '--gpu-backend', $Backend, '--window-geometry', '80', '80', '1280', '800',
+    $bargs = @('--factory-startup', '--disable-autoexec', '--gpu-backend', $Backend, '--window-geometry', '80', '80', '1280', '800',
+               '--python-exit-code', '9',
                '--python', "`"$py`"", '--', "`"$json`"", "`"$work`"")
+    if ($CyclesViewportOnly) { $bargs = @('-noaudio') + $bargs + @('--cycles-viewport', $Backend) }
     if ($mode -eq 'fx') { $exe = $runtime; $bargs = @("`"$Arm`"") + $bargs; $wd = Split-Path $Arm } else { $exe = $Native; $wd = Split-Path $Native }
     $sw = [Diagnostics.Stopwatch]::StartNew()
-    $p = Start-Process -FilePath $exe -ArgumentList $bargs -WorkingDirectory $wd -PassThru -RedirectStandardOutput $outLog -RedirectStandardError $errLog
+    $p = Start-Process -FilePath $exe -ArgumentList $bargs -WorkingDirectory $wd -WindowStyle Hidden -PassThru -RedirectStandardOutput $outLog -RedirectStandardError $errLog
     $null = $p.Handle   # keeps the exit code readable after exit
     $shot = @{}
     while (-not $p.HasExited -and $sw.Elapsed.TotalSeconds -lt $TimeoutSeconds) {
         Start-Sleep -Milliseconds 500
+        if ($CyclesViewportOnly) { continue }
         $cur = (Select-String -Path $outLog -Pattern '^\[probe\] step (viewport_\S+)' -ErrorAction SilentlyContinue | Select-Object -Last 1)
         if ($cur) { $name = $cur.Matches[0].Groups[1].Value
             if (-not $shot.ContainsKey($name)) { $shot[$name] = $sw.Elapsed.TotalSeconds }
             elseif ($shot[$name] -gt 0 -and $sw.Elapsed.TotalSeconds - $shot[$name] -gt 6) { Shot-Process $p.Id (Join-Path $OutDir "$tag-$name.png"); $shot[$name] = -1 } }
     }
-    if (-not $p.HasExited) { "$mode timed out; current step: $((Get-Content $json -Raw | ConvertFrom-Json).current)"; Stop-Process -Id $p.Id -Force }
-    '{0}: wall {1:N1} s, exit {2}' -f $mode, $sw.Elapsed.TotalSeconds, $(if ($p.HasExited) { '0x{0:x8}' -f $p.ExitCode } else { 'killed' })
+    if (-not $p.HasExited) {
+        $failed = $true
+        Write-Warning "$mode timed out. See $outLog"
+        $p.Kill()
+    }
+    $p.WaitForExit()
+    '{0}: wall {1:N1} s, exit 0x{2:x8}' -f $mode, $sw.Elapsed.TotalSeconds, $p.ExitCode
+    # Driver workers can fault during teardown after the last check succeeded.
+    if ($p.ExitCode -ne 0) { $failed = $true; Write-Warning "$mode failed. See $errLog" }
     if (Test-Path $json) {
         $r = Get-Content $json -Raw | ConvertFrom-Json
-        "  audio devices: $($r.audio_devices -join ', ')  engines: $($r.engines -join ', ')"
+        if (-not $r.done -or -not $r.checks) { $failed = $true; Write-Warning "$mode incomplete. See $json" }
+        if (-not $CyclesViewportOnly) {
+            "  audio devices: $($r.audio_devices -join ', ')  engines: $($r.engines -join ', ')"
+        }
         foreach ($c in $r.checks) {
+            if ($c.ok -and $c.name -eq 'viewport_cycles_draw') { "  $($c.detail)" }
             if (-not $all.ContainsKey($c.name)) { $all[$c.name] = [ordered]@{ check = $c.name } }
             $all[$c.name][$mode] = '{0} {1:N1}s' -f $(if ($c.ok) { 'ok' } else { 'FAIL' }), $c.seconds
-            if (-not $c.ok) { "  FAIL $($c.name): $($c.detail)" }
+            if (-not $c.ok) { $failed = $true; "  FAIL $($c.name): $($c.detail)" }
         }
+    } else {
+        $failed = $true
+        Write-Warning "$mode produced no results. See $outLog"
     }
 }
 $all.Values | ForEach-Object { [pscustomobject]$_ } | Format-Table -AutoSize | Out-String -Width 200
+if ($failed) { exit 1 }

@@ -17,3 +17,7 @@ unloaded=1
 reloaded counter reset=1
 exe export=16 same=1
 module from address is exe=1
+process image wide=1 ansi=1 native=1 short=1
+dll directory wide=1 ansi=1 load=1 reset=1
+dll directory relative=1 add rejected=1 invalid flags=1
+dll defaults restricted=1 added=1 removed=1 explicit=1

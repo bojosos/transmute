@@ -21,3 +21,14 @@ after _putenv_s getenv=set-by-guest
 after _putenv_s GetEnvironmentVariableA=set-by-guest
 SetEnvironmentVariableA then Get=os-level
 ExpandEnvironmentStringsA=[value-123]
+processor level=1 revision=1
+IsWow64Process2 null ok=1 error=0
+IsWow64Process2 event ok=0 error=6
+child W image=1 reopened=1 module=1 device=1 arch=1 base=1 exit=37
+child A image=1 reopened=1 module=1 device=1 arch=1 base=1 exit=37
+spawn detached=1 args and environment=1
+spawn list image=1 exit=19
+spawn wait exit=21
+spawn native exit=23
+shell exit=24 wide=25
+spawn missing=1

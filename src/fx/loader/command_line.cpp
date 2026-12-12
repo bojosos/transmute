@@ -113,6 +113,8 @@ bool parse_cli(int argc, const wchar_t* const* argv, CliOptions& out, std::wstri
             std::wstring dir;
             if (!value(L"--dll-dir", dir)) return false;
             out.dll_directories.push_back(dir);
+        } else if (arg == L"--child-command-line") {
+            if (!value(L"--child-command-line", out.child_command_line)) return false;
         } else if (arg == L"--aot") {
             std::wstring image;
             if (!value(L"--aot", image)) return false;

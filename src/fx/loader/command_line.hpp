@@ -35,6 +35,7 @@ struct CliOptions {
     bool verbose = false;
     bool help = false;
     std::wstring program;
+    std::wstring child_command_line;       // original CreateProcess command line, independent of the image
     std::vector<std::wstring> arguments;
 };
 
