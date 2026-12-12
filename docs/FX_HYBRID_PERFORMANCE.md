@@ -272,6 +272,16 @@ DeltaBlue improved by about 5% on the P-cores and 4% on the E-cores.
 P-core Richards and compile churn had small regressions. Time the
 application separately from the isolated byte loops.
 
+The six-round repeat through the recursive x0 change produced the
+following medians in ms. All four checksums matched in each round.
+
+| Workload | P original | P updated | P native | P throughput | E original | E updated | E native | E throughput |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Richards | 290.7 | 284.3 | 123.0 | 43% | 434.2 | 423.7 | 190.5 | 45% |
+| DeltaBlue | 1943.9 | 1875.7 | 1009.9 | 54% | 3675.6 | 3534.1 | 1915.3 | 54% |
+| Navier | 1077.0 | 1063.8 | 1044.8 | 98% | 2614.4 | 2618.1 | 2570.8 | 98% |
+| Compile churn | 59.9 | 57.7 | 37.1 | 64% | 88.3 | 89.0 | 47.4 | 53% |
+
 ## macOS single-thread suite
 
 The original runner and the build through the narrow join change
@@ -352,6 +362,63 @@ Near a page boundary either loop can fall back to one byte. The native
 compiler and translator chose different implementations, so the faster
 translated result is specific to these loops. Use `TRANSMUTE_FX_CORE=nofold`
 as a diagnostic to disable these and other instruction folds.
+
+Two more isolated six-pair runs measured the following changes in
+ns per iteration, with the same CPU masks and five repetitions.
+
+| Kernel | Scale | P before | P after | P native | E before | E after | E native |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| libc_calls | 440 | 20.88 | 20.07 | 9.21 | 36.00 | 34.77 | 19.07 |
+| call_ret | 2340 | 10420 | 8565 | 5907 | 17667 | 14853 | 8982 |
+
+The Windows memory helper now loads up to 96 bytes into six volatile
+XMM registers before any store, including when source and destination
+overlap. The recursion test keeps x0 in a register across a direct
+self-call and the matching return. It still checks for interrupts
+and verifies the full return address. The updated results correspond
+to 46% and 55% of native for library calls and 69% and 60% for recursion.
+
+## Standalone Windows CPython
+
+Use the Python 3.11 executables bundled with the matching Windows ARM64
+and x64 Blender 4.5.14 packages. Run each with `-B -I tests/fx/bench/pybench.py`.
+Start the ARM64 executable through `transmute-fx.exe`. Use masks 15 and
+240 in separate batches. Each of six rounds rotates through an early
+translator build, the build through the recursive x0 change, and native
+x64. Discard one warmup round. Each value is the median of six process
+results in ms, using the fastest of three timed iterations per process.
+All twelve result fields matched across runs and architectures.
+
+| Workload | P updated | P native | P throughput | E updated | E native | E throughput |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| loops | 767.38 | 369.81 | 48% | 1470.00 | 581.37 | 40% |
+| fib | 37.15 | 25.64 | 69% | 65.05 | 39.01 | 60% |
+| dicts | 419.26 | 197.27 | 47% | 992.49 | 299.80 | 30% |
+| strings | 219.47 | 107.40 | 49% | 551.26 | 149.11 | 27% |
+| json | 69.64 | 36.68 | 53% | 113.20 | 54.94 | 49% |
+| regex | 52.61 | 34.35 | 65% | 86.02 | 49.04 | 57% |
+| zlib | 57.14 | 49.27 | 86% | 89.58 | 76.65 | 86% |
+| sort | 45.41 | 35.16 | 77% | 76.54 | 50.59 | 66% |
+| sha256 | 29.23 | 28.31 | 97% | 48.34 | 45.40 | 94% |
+| md5 | 8.26 | 8.43 | 102% | 11.77 | 12.51 | 106% |
+| bigint | 6.44 | 5.20 | 81% | 10.29 | 8.83 | 86% |
+| struct | 28.64 | 13.40 | 47% | 70.33 | 17.61 | 25% |
+
+The early Windows build already included the initial bit-test, flag,
+call-site cache and index-walk changes. Relative to that build, the
+sum of the twelve timings fell by a paired median of 3.3% on P-cores
+and 0.9% on E-cores. The P-core sum improved in all six pairs and the
+E-core sum in four. P-core MD5 took longer in every pair despite its
+near-native throughput. This comparison excludes Blender startup.
+
+For sampling, append `--pybench-profile struct 90` to the standalone
+command to run only the struct workload with one warmup and 90 timed
+repetitions. For dicts and strings use `dicts 6` and `strings 12`.
+The shared setup still runs. Keep profiling separate from timing.
+On the E-core mask, 92–94% of samples in these runs fell in translated
+code. String samples clustered after a signed division in PyUnicode_New.
+The dictionary profile showed probes comparing keys and cached hashes.
+The struct profile showed frequent transfers between interpreter regions.
 
 ## Windows host calls
 

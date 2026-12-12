@@ -4,10 +4,24 @@
 # x64 Blender vs ARM64 Blender under transmute-fx). Prints seconds per test.
 import time, json, re, zlib, hashlib, random, struct, math, sys
 
+# Isolate a kernel in standalone CPython or after Blender's "--" separator.
+profile_case = None
+reps = 3
+if "--pybench-profile" in sys.argv:
+    args = sys.argv[sys.argv.index("--pybench-profile") + 1:]
+    if len(args) != 2 or not args[1].isdecimal() or int(args[1]) < 1:
+        raise ValueError("expected --pybench-profile CASE POSITIVE_REPETITIONS")
+    profile_case, reps = args[0], int(args[1])
+ran_case = False
+
 def t(name, fn, *a):
+    global ran_case
+    if profile_case is not None and name != profile_case:
+        return
+    ran_case = True
     expected = fn(*a)           # warm (JIT/translation, caches)
     best = 1e9
-    for _ in range(3):
+    for _ in range(reps):
         s = time.perf_counter()
         result = fn(*a)
         best = min(best, time.perf_counter() - s)
@@ -69,3 +83,5 @@ finally:
     if 0 < limit < 20066:
         sys.set_int_max_str_digits(limit)
 t("struct", structs)
+if not ran_case:
+    raise ValueError(f"unknown pybench case {profile_case!r}")
