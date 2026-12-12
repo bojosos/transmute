@@ -116,6 +116,17 @@ std::string generic_utf8(const std::filesystem::path& p) {
     return out;
 }
 
+std::string directory_key(const std::filesystem::path& dir) {
+    auto key = generic_utf8(dir.lexically_normal());
+#ifdef _WIN32
+    // Guest mutations can use a different spelling of the same NTFS parent.
+    // Invalidate its cached entries even when the directory mtime hasn't advanced.
+    return fold_component(key);
+#else
+    return key;
+#endif
+}
+
 bool entry_exists_no_follow(const std::filesystem::path& p) {
     std::error_code ec;
     const auto st = std::filesystem::symlink_status(p, ec);
@@ -134,7 +145,7 @@ public:
         std::error_code ec;
         const auto mtime = std::filesystem::last_write_time(dir, ec);
         if (ec) return std::nullopt;
-        const std::string dir_key = generic_utf8(dir);
+        const std::string dir_key = directory_key(dir);
         const std::string folded = fold_component(wanted);
 
         // Fast path: shared lock cache hit with matching mtime.
@@ -194,7 +205,7 @@ public:
         if (dir.empty()) {
             dirs_.clear();
         } else {
-            dirs_.erase(generic_utf8(dir.lexically_normal()));
+            dirs_.erase(directory_key(dir));
         }
     }
 

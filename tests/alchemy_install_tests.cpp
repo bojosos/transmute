@@ -807,10 +807,14 @@ void case_insensitive_root_lookups() {
         require(excl_ren == UINT64_MAX && current_errno() == 17, "_renamex_np(RENAME_EXCL) did not fail with EEXIST");
 
         // Case-colliding rename replaces destination with requested casing.
+        // Simulate two updates within one filesystem timestamp tick. The guest
+        // uses a different spelling of the parent than the cached directory.
+        const auto cached_time = std::filesystem::last_write_time(case_dir);
         const auto collide_rc = call("_rename", {guest_str("/users/alchemy/casedir/other.txt"), guest_str("/users/alchemy/casedir/RENAMED.TXT")});
         const auto collide_err = current_errno();
         require(collide_rc == 0,
                 "case-colliding _rename failed (rc=" + std::to_string(collide_rc) + ", errno=" + std::to_string(collide_err) + ")");
+        std::filesystem::last_write_time(case_dir, cached_time);
         const auto after_collide = alchemy::resolve_case_insensitive_relative(
             root, "users/alchemy/casedir/renamed.txt", alchemy::CaseResolveMode::full, true);
         require(generic(after_collide) == generic(case_dir / "RENAMED.TXT"),
