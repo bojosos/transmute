@@ -411,7 +411,8 @@ void RegionEmitter::e_table_branch(const PlanInst& pi) {
     }
     flags_ = FlagsState::ctx;
     const bool direct_bounded = t.proven_bounded && !t.by_target;
-    if (!direct_bounded) load(64, Gp::rcx, val(pi.inst.rn));          // target
+    const bool target_pinned = t.by_target && pi.inst.rn < 31 && pinned(pi.inst.rn);
+    if (!direct_bounded && !target_pinned) load(64, Gp::rcx, val(pi.inst.rn));   // target
     if (!t.by_target) load(direct_bounded && t.guard_index64 ? 64 : 32, Gp::rdx, val(t.index_reg));   // index
     reset_cache(gc_);                            // clean (stored): the context holds every value
     reset_cache(vc_);
@@ -477,9 +478,12 @@ void RegionEmitter::e_table_branch(const PlanInst& pi) {
         core_counters().tables.fetch_add(1, std::memory_order_relaxed);
         return;
     }
-    const auto generic = cold ? add_stub(Stub::K::indirect_exit, FlagsState::ctx, dirty, 0, -1) : a_.new_label();
+    const auto generic = cold ? add_stub(Stub::K::indirect_exit, FlagsState::ctx, dirty, 0,
+                                         target_pinned ? static_cast<int>(pi.inst.rn) : -1)
+                              : a_.new_label();
     if (t.by_target) {
-        // Target dispatch (LLVM tables): d = xN - lo selects host table slot
+        // Descending case PCs let us subtract the target directly from the
+        // relocated immediate, without copying it. d = hi - xN selects slot
         // d / 4 when d <= hi - lo and d is aligned; slots of case pcs hold
         // their label, every other slot the fallback. The host table is dense
         // (guest_rel empty: emit_host_tables), one int32 offset per slot.
@@ -490,9 +494,8 @@ void RegionEmitter::e_table_branch(const PlanInst& pi) {
                 hi = std::max(hi, pc);
             }
         if (lo <= hi) {   // the plan bounds hi - lo (kMaxTargetSpan)
-            a_.mov(64, Gp::rax, Gp::rcx);
-            fixup_imm64(Gp::rdx, lo);
-            a_.sub(64, Gp::rax, Gp::rdx);
+            fixup_imm64(Gp::rax, hi);
+            a_.sub(64, Gp::rax, target_pinned ? pin(pi.inst.rn) : Gp::rcx);
             a_.cmp(64, Gp::rax, static_cast<std::int32_t>(hi - lo));
             a_.jcc(Cond::a, generic);
             a_.test(8, Gp::rax, 3);
@@ -504,8 +507,9 @@ void RegionEmitter::e_table_branch(const PlanInst& pi) {
             ht.entries.assign(static_cast<std::size_t>((hi - lo) / 4 + 1), generic);
             for (std::uint32_t k = 0; k < t.count; ++k) {
                 const auto pc = plan_.table_pcs[t.first + k];
-                auto& slot = ht.entries[static_cast<std::size_t>((pc - lo) / 4)];
-                if ((pc & 3) == 0 && slot.id == generic.id) slot = case_label(k);
+                if (pc & 3) continue;
+                auto& slot = ht.entries[static_cast<std::size_t>((hi - pc) / 4)];
+                if (slot.id == generic.id) slot = case_label(k);
             }
         } else {
             a_.jmp(generic);
@@ -513,6 +517,7 @@ void RegionEmitter::e_table_branch(const PlanInst& pi) {
         }
         if (!cold) {
             a_.bind(generic);
+            if (target_pinned) a_.mov(64, Gp::rcx, pin(pi.inst.rn));
             exit_pins(dirty);
             emit_indirect_jump();   // rcx = target
         }
