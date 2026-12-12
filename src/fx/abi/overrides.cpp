@@ -198,7 +198,7 @@ R o_DisableThreadLibraryCalls(GuestContext& ctx, const OverrideBinding& b) {
     return kReturn;
 }
 
-// CreateProcess{W,A}(app, cmd, pa, ta, inherit, flags, env, dir, si, pi): an
+// CreateProcess[AsUser]{W,A}([token,] app, cmd, pa, ta, inherit, flags, env, dir, si, pi): an
 // x64 host cannot start an ARM64 image (ERROR_EXE_MACHINE_TYPE_MISMATCH), so
 // an ARM64 target starts under transmute-fx with the original command line,
 // the same flags, handles, environment and directory.
@@ -437,83 +437,76 @@ std::wstring host_child_environment(const void* environment, bool unicode) {
     return block;
 }
 
-using CreateProcessWFn = BOOL(WINAPI*)(LPCWSTR, LPWSTR, LPSECURITY_ATTRIBUTES, LPSECURITY_ATTRIBUTES, BOOL, DWORD, LPVOID,
-                                       LPCWSTR, LPSTARTUPINFOW, LPPROCESS_INFORMATION);
-using CreateProcessAFn = BOOL(WINAPI*)(LPCSTR, LPSTR, LPSECURITY_ATTRIBUTES, LPSECURITY_ATTRIBUTES, BOOL, DWORD, LPVOID,
-                                       LPCSTR, LPSTARTUPINFOA, LPPROCESS_INFORMATION);
+R o_CreateProcess(GuestContext& ctx, const OverrideBinding& b) {
+    // AsUser inserts a token in x0, moving the directory from x7 to the stack.
+    // Select the API by import even for a null or invalid token. Never retry
+    // a failed token launch in the caller's security context.
+    const bool as_user = b.name.starts_with("CreateProcessAsUser");
+    const bool ansi = b.name.ends_with('A');
+    const unsigned first = as_user ? 1 : 0;
+    const auto token = as_user ? reinterpret_cast<HANDLE>(ctx.x[0]) : nullptr;
+    const auto pa = reinterpret_cast<LPSECURITY_ATTRIBUTES>(ctx.x[first + 2]);
+    const auto ta = reinterpret_cast<LPSECURITY_ATTRIBUTES>(ctx.x[first + 3]);
+    const auto inherit = static_cast<BOOL>(ctx.x[first + 4]);
+    auto flags = static_cast<DWORD>(ctx.x[first + 5]);
+    auto env = reinterpret_cast<LPVOID>(ctx.x[first + 6]);
+    const auto directory = as_user ? guest_stack_arg(ctx, 0) : ctx.x[7];
+    const auto startup = guest_stack_arg(ctx, first);
+    auto* pi = reinterpret_cast<LPPROCESS_INFORMATION>(guest_stack_arg(ctx, first + 1));
 
-R launch_child(GuestContext& ctx, CreateProcessWFn native, const ChildTarget& target, LPCWSTR app,
-               LPWSTR cmd, LPCWSTR dir, LPSTARTUPINFOW si, LPPROCESS_INFORMATION pi) {
-    BOOL ok;
-    if (!target.translated) {
-        // A host (x64) child: host processor variables.
-        if (!target.image.empty()) app = target.image.c_str();
-        std::wstring environment = host_child_environment(reinterpret_cast<const void*>(ctx.x[6]),
-                                                          (ctx.x[5] & CREATE_UNICODE_ENVIRONMENT) != 0);
-        ok = native(app, cmd, reinterpret_cast<LPSECURITY_ATTRIBUTES>(ctx.x[2]),
-                    reinterpret_cast<LPSECURITY_ATTRIBUTES>(ctx.x[3]), static_cast<BOOL>(ctx.x[4]),
-                    static_cast<DWORD>(ctx.x[5]) | CREATE_UNICODE_ENVIRONMENT, environment.data(), dir, si, pi);
-    } else {
-        wchar_t self[MAX_PATH * 2] = {};
-        GetModuleFileNameW(nullptr, self, static_cast<DWORD>(std::size(self)));
-        std::wstring line = abi_format_arm64_launch_line(self, target.image, cmd ? cmd : L"");
-        ok = native(self, line.data(), reinterpret_cast<LPSECURITY_ATTRIBUTES>(ctx.x[2]),
-                    reinterpret_cast<LPSECURITY_ATTRIBUTES>(ctx.x[3]), static_cast<BOOL>(ctx.x[4]),
-                    static_cast<DWORD>(ctx.x[5]), reinterpret_cast<LPVOID>(ctx.x[6]), dir, si, pi);
-        if (ok) remember_guest_child(pi->hProcess, target.image);
+    std::wstring wapp, wcmd, wdir;
+    if (ansi) {
+        wapp = guest_ansi_to_wide(ctx.x[first]);
+        wcmd = guest_ansi_to_wide(ctx.x[first + 1]);
+        wdir = guest_ansi_to_wide(directory);
     }
-    ctx.x[0] = ok ? TRUE : FALSE;
-    return kReturn;
-}
-
-R o_CreateProcessW(GuestContext& ctx, const OverrideBinding& b) {
-    const auto* app = reinterpret_cast<LPCWSTR>(ctx.x[0]);
-    auto* cmd = reinterpret_cast<LPWSTR>(ctx.x[1]);
-    return launch_child(ctx, native_fn<CreateProcessWFn>(b), child_target(app, cmd), app, cmd,
-                        reinterpret_cast<LPCWSTR>(ctx.x[7]), reinterpret_cast<LPSTARTUPINFOW>(guest_stack_arg(ctx, 0)),
-                        reinterpret_cast<LPPROCESS_INFORMATION>(guest_stack_arg(ctx, 1)));
-}
-
-std::wstring ansi_to_wide(const char* text) {
-    return guest_ansi_to_wide(reinterpret_cast<std::uint64_t>(text));
-}
-
-R o_CreateProcessA(GuestContext& ctx, const OverrideBinding& b) {
-    const auto* app = reinterpret_cast<const char*>(ctx.x[0]);
-    auto* cmd = reinterpret_cast<char*>(ctx.x[1]);
-    const auto* dir = reinterpret_cast<const char*>(ctx.x[7]);
-    auto* si = reinterpret_cast<LPSTARTUPINFOA>(guest_stack_arg(ctx, 0));
-    auto* pi = reinterpret_cast<LPPROCESS_INFORMATION>(guest_stack_arg(ctx, 1));
-    const std::wstring wapp = ansi_to_wide(app), wdir = ansi_to_wide(dir);
-    std::wstring wcmd = ansi_to_wide(cmd);
-    const auto target = child_target(app ? wapp.c_str() : nullptr, wcmd.c_str());
-    BOOL ok;
-    if (target.image.empty()) {
-        std::wstring environment = host_child_environment(reinterpret_cast<const void*>(ctx.x[6]),
-                                                          (ctx.x[5] & CREATE_UNICODE_ENVIRONMENT) != 0);
-        ok = native_fn<CreateProcessAFn>(b)(app, cmd, reinterpret_cast<LPSECURITY_ATTRIBUTES>(ctx.x[2]),
-                                            reinterpret_cast<LPSECURITY_ATTRIBUTES>(ctx.x[3]), static_cast<BOOL>(ctx.x[4]),
-                                            static_cast<DWORD>(ctx.x[5]) | CREATE_UNICODE_ENVIRONMENT,
-                                            environment.data(), dir, si, pi);
+    LPCWSTR app = ansi && ctx.x[first] ? wapp.c_str() : reinterpret_cast<LPCWSTR>(ctx.x[first]);
+    LPWSTR cmd = ansi && ctx.x[first + 1] ? wcmd.data() : reinterpret_cast<LPWSTR>(ctx.x[first + 1]);
+    LPCWSTR dir = ansi && directory ? wdir.c_str() : reinterpret_cast<LPCWSTR>(directory);
+    const auto target = child_target(app, cmd);
+    std::wstring environment, line;
+    wchar_t self[MAX_PATH * 2] = {};
+    if (target.translated) {
+        GetModuleFileNameW(nullptr, self, static_cast<DWORD>(std::size(self)));
+        line = abi_format_arm64_launch_line(self, target.image, cmd ? cmd : L"");
+        app = self;
+        cmd = line.data();
     } else {
-        // Same request through CreateProcessW. Without CREATE_UNICODE_ENVIRONMENT
-        // the environment block stays ANSI, which CreateProcessW accepts.
-        // STARTUPINFOEX (EXTENDED_STARTUPINFO_PRESENT) carries an attribute list.
+        if (!target.image.empty()) app = target.image.c_str();
+        environment = host_child_environment(env, (flags & CREATE_UNICODE_ENVIRONMENT) != 0);
+        env = environment.data();
+        flags |= CREATE_UNICODE_ENVIRONMENT;
+    }
+
+    BOOL ok;
+    if (ansi && target.image.empty()) {
+        auto* a = reinterpret_cast<LPCSTR>(ctx.x[first]);
+        auto* c = reinterpret_cast<LPSTR>(ctx.x[first + 1]);
+        auto* d = reinterpret_cast<LPCSTR>(directory);
+        auto* si = reinterpret_cast<LPSTARTUPINFOA>(startup);
+        ok = as_user ? CreateProcessAsUserA(token, a, c, pa, ta, inherit, flags, env, d, si, pi)
+                     : CreateProcessA(a, c, pa, ta, inherit, flags, env, d, si, pi);
+    } else {
+        // A resolved ANSI launch needs a wide image path. Keep the original
+        // environment encoding and any STARTUPINFOEX attribute list.
+        auto* si = reinterpret_cast<LPSTARTUPINFOW>(startup);
         STARTUPINFOEXW wsi{};
         std::wstring desktop, title;
-        if (si) {
-            const bool extended = (ctx.x[5] & EXTENDED_STARTUPINFO_PRESENT) != 0;
-            const std::size_t size = extended ? sizeof(STARTUPINFOEXW) : sizeof(STARTUPINFOW);
-            std::memcpy(&wsi, si, std::min<std::size_t>(size, si->cb));
+        if (ansi && startup) {
+            const auto* source = reinterpret_cast<STARTUPINFOA*>(startup);
+            const auto size = (flags & EXTENDED_STARTUPINFO_PRESENT) ? sizeof(wsi) : sizeof(wsi.StartupInfo);
+            std::memcpy(&wsi, source, std::min<std::size_t>(size, source->cb));
             wsi.StartupInfo.cb = static_cast<DWORD>(size);
-            desktop = ansi_to_wide(si->lpDesktop);
-            title = ansi_to_wide(si->lpTitle);
-            wsi.StartupInfo.lpDesktop = si->lpDesktop ? desktop.data() : nullptr;
-            wsi.StartupInfo.lpTitle = si->lpTitle ? title.data() : nullptr;
+            desktop = guest_ansi_to_wide(reinterpret_cast<std::uint64_t>(source->lpDesktop));
+            title = guest_ansi_to_wide(reinterpret_cast<std::uint64_t>(source->lpTitle));
+            wsi.StartupInfo.lpDesktop = source->lpDesktop ? desktop.data() : nullptr;
+            wsi.StartupInfo.lpTitle = source->lpTitle ? title.data() : nullptr;
             wsi.StartupInfo.lpReserved = nullptr;
+            si = &wsi.StartupInfo;
         }
-        return launch_child(ctx, CreateProcessW, target, app ? wapp.c_str() : nullptr, cmd ? wcmd.data() : nullptr,
-                            dir ? wdir.c_str() : nullptr, si ? &wsi.StartupInfo : nullptr, pi);
+        ok = as_user ? CreateProcessAsUserW(token, app, cmd, pa, ta, inherit, flags, env, dir, si, pi)
+                     : CreateProcessW(app, cmd, pa, ta, inherit, flags, env, dir, si, pi);
+        if (ok && target.translated) remember_guest_child(pi->hProcess, target.image);
     }
     ctx.x[0] = ok ? TRUE : FALSE;
     return kReturn;
@@ -1729,8 +1722,10 @@ constexpr OverrideEntry kOverrides[] = {
     {"AddDllDirectory", o_AddDllDirectory},
     {"AddVectoredContinueHandler", o_AddVectoredContinueHandler},
     {"AddVectoredExceptionHandler", o_AddVectoredExceptionHandler},
-    {"CreateProcessA", o_CreateProcessA},
-    {"CreateProcessW", o_CreateProcessW},
+    {"CreateProcessA", o_CreateProcess},
+    {"CreateProcessAsUserA", o_CreateProcess},
+    {"CreateProcessAsUserW", o_CreateProcess},
+    {"CreateProcessW", o_CreateProcess},
     {"CreateRemoteThread", o_CreateRemoteThread},
     {"CreateRemoteThreadEx", o_CreateRemoteThreadEx},
     {"CreateThread", o_CreateThread},

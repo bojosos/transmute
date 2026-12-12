@@ -103,6 +103,8 @@ wall time even when startup fails, and saves the console output under `artifacts
 
 ## Related documents
 
+* [Child process security audit](TRANSMUTE_CHILD_POLICY.md) covers Windows plugin
+  isolation, restricted launches and a reproducible native comparison.
 * [Blender target](BLENDER_TARGET.md): the first full installer and render workload.
 * [Benchmark status](BENCHMARK_STATUS.md): the native x64 result and the ARM64
   scene-loading boundary.

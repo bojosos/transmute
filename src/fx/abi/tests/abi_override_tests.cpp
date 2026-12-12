@@ -1055,6 +1055,55 @@ std::wstring process_command_line(HANDLE process) {
     const auto* text = reinterpret_cast<const UNICODE_STRING*>(buffer.data());
     return std::wstring(text->Buffer, text->Length / sizeof(wchar_t));
 }
+
+void check_as_user_launch(const wchar_t* image) {
+    HANDLE token = nullptr, restricted = nullptr;
+    FX_REQUIRE(OpenProcessToken(GetCurrentProcess(), TOKEN_DUPLICATE | TOKEN_QUERY | TOKEN_ASSIGN_PRIMARY, &token));
+    const BOOL created = CreateRestrictedToken(token, DISABLE_MAX_PRIVILEGE, 0, nullptr, 0, nullptr, 0, nullptr, &restricted);
+    CloseHandle(token);
+    FX_REQUIRE(created);
+    auto& c = ctx();
+    for (const bool ansi : {false, true}) {
+        const auto create = api("advapi32.dll", ansi ? "CreateProcessAsUserA" : "CreateProcessAsUserW");
+        const auto narrow = abi::wide_to_ansi(image);
+        for (const bool valid : {true, false}) {
+            STARTUPINFOW si{sizeof(si)};
+            PROCESS_INFORMATION pi{};
+            wchar_t command[] = L"alias --plugin";
+            char command_a[] = "alias --plugin";
+            c.x[0] = u64(valid ? restricted : INVALID_HANDLE_VALUE);
+            c.x[1] = ansi ? u64(narrow.c_str()) : u64(image);
+            c.x[2] = ansi ? u64(command_a) : u64(command);
+            c.x[3] = c.x[4] = c.x[5] = 0;
+            c.x[6] = CREATE_SUSPENDED | CREATE_NO_WINDOW;
+            c.x[7] = 0;
+            const auto sp = c.x[31];
+            c.x[31] = (sp - 24) & ~std::uint64_t{15};
+            auto* stack = reinterpret_cast<std::uint64_t*>(c.x[31]);
+            stack[0] = ansi ? u64(".") : u64(L".");
+            stack[1] = u64(&si);
+            stack[2] = u64(&pi);
+            run_guest_call(c, create);
+            c.x[31] = sp;
+            FX_CHECK_EQ(c.x[0], valid ? 1u : 0u);
+            if (!pi.hProcess) continue;
+            FX_CHECK(valid);
+            FX_CHECK(process_command_line(pi.hProcess).find(L" --child-command-line \"alias --plugin\"") != std::wstring::npos);
+            HANDLE child_token = nullptr;
+            FX_CHECK(OpenProcessToken(pi.hProcess, TOKEN_QUERY, &child_token));
+            if (child_token) {
+                DWORD value = 0, bytes = 0;
+                FX_CHECK(GetTokenInformation(child_token, TokenHasRestrictions, &value, sizeof(value), &bytes));
+                FX_CHECK(value != 0);
+                CloseHandle(child_token);
+            }
+            TerminateProcess(pi.hProcess, 0);
+            CloseHandle(pi.hThread);
+            CloseHandle(pi.hProcess);
+        }
+    }
+    CloseHandle(restricted);
+}
 } // namespace
 
 // An x64 host cannot start an ARM64 image; the override starts this runtime
@@ -1109,6 +1158,7 @@ FX_TEST(override_create_process_runs_arm64_images_under_the_runtime) {
     DWORD written = 0;
     WriteFile(file, headers, sizeof(headers), &written, nullptr);
     CloseHandle(file);
+    check_as_user_launch(image);
     wchar_t self[MAX_PATH * 2] = {};
     GetModuleFileNameW(nullptr, self, MAX_PATH * 2);
 
