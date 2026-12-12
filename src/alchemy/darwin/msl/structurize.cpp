@@ -407,7 +407,12 @@ private:
         while (true) {
             analyse();
             auto loops = find_loops();
-            std::sort(loops.begin(), loops.end(), [](const Loop& a, const Loop& b) { return a.body.size() < b.body.size(); });
+            // Equal-sized loops can share an exit and a preheader. Their
+            // processing order determines the order of incoming phi edges.
+            std::sort(loops.begin(), loops.end(), [&](const Loop& a, const Loop& b) {
+                if (a.body.size() != b.body.size()) return a.body.size() < b.body.size();
+                return index_.at(a.header) < index_.at(b.header);
+            });
             const Loop* pick = nullptr;
             for (const auto& loop : loops) if (!done.count(loop.header)) { pick = &loop; break; }
             if (!pick) return;
@@ -612,18 +617,21 @@ private:
         // header, and blocks after the loop that the other side also
         // reaches) or into the rejoin goes through the funnel.
         std::vector<std::pair<BasicBlock*, BasicBlock*>> edges;
-        std::vector<BasicBlock*> targets = {header};
         for (auto* p : entries)
             if (!other_side.count(p)) edges.push_back({p, header});
         for (auto* u : other_side) {
             for (auto* s : u->successors) {
                 if (s != rejoin && !loop_side.count(s)) continue;
                 edges.push_back({u, s});
-                if (std::find(targets.begin(), targets.end(), s) == targets.end()) targets.push_back(s);
             }
         }
         std::sort(edges.begin(), edges.end(), [&](auto& a, auto& b) {
             return std::pair(index_[a.first], index_[a.second]) < std::pair(index_[b.first], index_[b.second]); });
+        // The target order determines the selector constants and the order
+        // of the funnel's phis. Use sorted edges, not pointer order in other_side.
+        std::vector<BasicBlock*> targets = {header};
+        for (auto& [from, to] : edges)
+            if (std::find(targets.begin(), targets.end(), to) == targets.end()) targets.push_back(to);
         funnel(edges, targets, "funnel");
         return true;
     }

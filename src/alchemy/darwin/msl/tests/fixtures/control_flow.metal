@@ -97,3 +97,28 @@ fragment half4 mesh_frag(VOut in [[stage_in]],
     radiance = transpose(m) * radiance * exposure + float3(float(sample_id & 1u) * 0.001);
     return half4(half3(radiance), half(in.uv.x));
 }
+
+// Sibling selections can share the same graph analysis. Nested branches
+// that converge at the same store need a new join before the next sibling.
+kernel void selection_joins(device uint* data [[buffer(0)]], uint id [[thread_position_in_grid]]) {
+    device uint* row = data + id * 4;
+    uint mask = row[0];
+    if (mask & 1u) row[1] += 1u;
+    if (mask & 2u) row[2] ^= mask;
+    if (mask & 4u) {
+        row[1] += row[2];
+        if (mask & 8u) row[2] += row[1];
+    }
+    if (mask & 16u) row[3] = row[2];
+    for (uint i = 0; i < (mask >> 24); ++i) {
+        if (row[1] & 1u) row[3] ^= i;
+        if (row[2] & 1u) row[1] += i;
+        if (row[3] == mask) break;
+    }
+    if (mask & 32u) row[1] = row[3];
+    // Equal-sized loops with a shared join between them.
+    uint x = row[1];
+    for (uint i = 0; i < (row[2] & 255u); ++i) x = (x ^ i) * 17u;
+    for (uint i = 0; i < (row[3] & 255u); ++i) x = (x ^ i) * 19u;
+    row[1] = x;
+}

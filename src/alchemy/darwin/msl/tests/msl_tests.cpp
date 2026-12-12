@@ -286,6 +286,7 @@ void test_rewriter() {
 // ---- fixtures ---------------------------------------------------------------------------
 void test_fixtures() {
     const auto files = fixture_files();
+    std::vector<std::uint32_t> selection_joins;
     require(files.size() >= 6, "fixture directory " + fixtures_directory().string() + " has too few .metal files");
     std::size_t functions = 0;
     double total = 0;
@@ -301,6 +302,7 @@ void test_fixtures() {
         std::cout << file.filename().string() << ": " << result.functions.size() << " function(s), " << ms << " ms\n";
         for (const auto& f : result.functions) {
             validate_spirv(f.spirv, options.label + "." + f.name);
+            if (f.name == "selection_joins") selection_joins = f.spirv;
             std::cout << "  " << f.name << ": " << f.spirv.size() * 4 << " bytes SPIR-V, valid\n";
             ++functions;
         }
@@ -317,7 +319,13 @@ void test_fixtures() {
             return msl::compile(read_file(file), options);
         }));
     }
-    for (auto& job : jobs) require(job.get().success(), "parallel compile failed");
+    require(!selection_joins.empty(), "missing selection_joins kernel");
+    for (std::size_t i = 0; i < jobs.size(); ++i) {
+        const auto result = jobs[i].get();
+        require(result.success(), "parallel compile failed");
+        if (files[i].filename() == "control_flow.metal")
+            require(function(result, "selection_joins").spirv == selection_joins, "unstable selection and loop phis");
+    }
     const auto ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count();
     std::cout << ", " << ms << " ms parallel (" << files.size() << " threads)\n";
 }
