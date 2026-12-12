@@ -62,7 +62,7 @@ PlacementMemory::PlacementMemory(std::shared_ptr<Device> owner, VkDeviceSize siz
     auto& d = *device;
     if (options.storage == StorageMode::memoryless)
         throw VulkanError("Alchemy Metal: MTLStorageModeMemoryless placement heaps are invalid");
-    // A memory type both buffers and optimal images accept (images of other
+    // A memory type both buffers and placed images accept (images of other
     // formats are checked when placed).
     VkDeviceBufferMemoryRequirements buffer_query{VK_STRUCTURE_TYPE_DEVICE_BUFFER_MEMORY_REQUIREMENTS};
     const auto buffer = buffer_info(d, 4);
@@ -362,11 +362,58 @@ VkImageUsageFlags view_usage_for(VkFormatFeatureFlags features) {
     return usage;
 }
 
+void configure_linear_image(Texture& texture, VkImageCreateInfo& image) {
+    auto& d = *texture.device;
+    const auto& desc = texture.descriptor;
+    const auto* info = texture.info;
+    if (desc.type != TextureType::type2d || image.mipLevels != 1 || image.arrayLayers != 1 ||
+        image.samples != VK_SAMPLE_COUNT_1_BIT || info->compressed() || info->has_depth() || info->has_stencil())
+        throw VulkanError("Alchemy Metal: linear textures require a single uncompressed 2D color image");
+
+    // The staging paths require both transfers, even for shader-read-only images.
+    const auto linear = d.format_features(image.format, false);
+    constexpr auto transfers = VK_FORMAT_FEATURE_TRANSFER_SRC_BIT | VK_FORMAT_FEATURE_TRANSFER_DST_BIT;
+    image.tiling = VK_IMAGE_TILING_LINEAR;
+    image.initialLayout = VK_IMAGE_LAYOUT_PREINITIALIZED;
+    image.flags &= VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT;
+    image.usage = view_usage_for(linear) & ~VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT;
+    if ((linear & transfers) != transfers ||
+        ((desc.usage & texture_usage::shader_read) && !(image.usage & VK_IMAGE_USAGE_SAMPLED_BIT)) ||
+        ((desc.usage & texture_usage::shader_write) && !(image.usage & VK_IMAGE_USAGE_STORAGE_BIT)) ||
+        ((desc.usage & texture_usage::render_target) && !(image.usage & VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT)))
+        throw VulkanError("Alchemy Metal: this Vulkan device cannot use the linear texture as requested");
+    VkImageFormatProperties limits{};
+    if (d.vk.vkGetPhysicalDeviceImageFormatProperties(d.physical, image.format, image.imageType, image.tiling, image.usage,
+                                                      image.flags, &limits) != VK_SUCCESS ||
+        limits.maxExtent.width < desc.width || limits.maxExtent.height < desc.height)
+        throw VulkanError("Alchemy Metal: this Vulkan device has no linear image of that size and usage");
+    texture.tiling = image.tiling;
+    texture.image_usage = image.usage;
+    texture.image_flags = image.flags;
+}
+
+// Use the same tiling for heapTextureSizeAndAlign and the eventual binding.
+// On some discrete GPUs only linear color images can share a mapped buffer
+// allocation. A separate device-local image would break placement aliasing.
+VkMemoryRequirements placement_requirements(Texture& texture, VkImageCreateInfo& image) {
+    auto& d = *texture.device;
+    VkDeviceImageMemoryRequirements query{VK_STRUCTURE_TYPE_DEVICE_IMAGE_MEMORY_REQUIREMENTS};
+    query.pCreateInfo = &image;
+    VkMemoryRequirements2 requirements{VK_STRUCTURE_TYPE_MEMORY_REQUIREMENTS_2};
+    d.vk.vkGetDeviceImageMemoryRequirements(d.device, &query, &requirements);
+    const auto kind = buffer_memory(texture.descriptor.options);
+    if (kind != MemoryKind::device_local && !d.memory_type(requirements.memoryRequirements.memoryTypeBits, kind)) {
+        configure_linear_image(texture, image);
+        d.vk.vkGetDeviceImageMemoryRequirements(d.device, &query, &requirements);
+    }
+    return requirements.memoryRequirements;
+}
+
 } // namespace
 
 void Texture::create_shader_views(VkImageViewType type, VkFormat view_format, std::uint32_t levels, std::uint32_t layers,
                                   const VkComponentMapping& components) {
-    const auto features = device->format_features(view_format);
+    const auto features = device->format_features(view_format, tiling == VK_IMAGE_TILING_OPTIMAL);
     // Wrapped images whose owner did not report its usage: the view inherits
     // the image's usage unrestricted (the owner created it for these uses).
     const VkImageUsageFlags image = image_usage ? image_usage
@@ -497,14 +544,9 @@ std::shared_ptr<Texture> Texture::prepare(std::shared_ptr<Device> owner, const T
 
 VkMemoryRequirements Texture::placed_requirements(const std::shared_ptr<Device>& owner, const TextureDescriptor& descriptor) {
     VkImageCreateInfo image{};
-    static_cast<void>(prepare(owner, descriptor, image));
-    auto& d = *owner;
-    VkDeviceImageMemoryRequirements query{VK_STRUCTURE_TYPE_DEVICE_IMAGE_MEMORY_REQUIREMENTS};
-    query.pCreateInfo = &image;
-    VkMemoryRequirements2 requirements{VK_STRUCTURE_TYPE_MEMORY_REQUIREMENTS_2};
-    d.vk.vkGetDeviceImageMemoryRequirements(d.device, &query, &requirements);
-    auto result = requirements.memoryRequirements;
-    result.alignment = std::max(result.alignment, buffer_image_granularity(d));
+    const auto texture = prepare(owner, descriptor, image);
+    auto result = placement_requirements(*texture, image);
+    result.alignment = std::max(result.alignment, buffer_image_granularity(*owner));
     return result;
 }
 
@@ -548,6 +590,8 @@ std::shared_ptr<Texture> Texture::create(std::shared_ptr<Device> owner, const Te
     auto& d = *result->device;
     const auto& desc = result->descriptor;
     const auto* info = result->info;
+    if (placement && buffer_memory(desc.options) != MemoryKind::device_local)
+        placement_requirements(*result, image);
     check(d.vk.vkCreateImage(d.device, &image, nullptr, &result->image), "vkCreateImage");
     VkMemoryRequirements requirements{};
     d.vk.vkGetImageMemoryRequirements(d.device, result->image, &requirements);
@@ -579,7 +623,7 @@ std::shared_ptr<Texture> Texture::create(std::shared_ptr<Device> owner, const Te
         result->create_shader_views(view_type(desc.type), result->format, desc.mipmap_levels, result->layer_count(),
                                     component_mapping(desc.swizzle, info->swizzle));
     *result->state->layout = VK_IMAGE_LAYOUT_GENERAL;
-    d.queue_initial_layout(result->image, info->aspects());
+    d.queue_initial_layout(result->image, info->aspects(), image.initialLayout == VK_IMAGE_LAYOUT_PREINITIALIZED);
     return result;
 }
 
@@ -611,6 +655,7 @@ std::shared_ptr<Texture> Texture::create_view(const std::shared_ptr<Texture>& pa
     result->format = parent->device->texture_format(pixel_format);
     result->image = root->image;
     result->image_usage = root->image_usage;
+    result->tiling = root->tiling;
     result->image_flags = root->image_flags;
     result->state = root->state;
     // Another format needs a MUTABLE_FORMAT image (MTLTextureUsagePixelFormatView,
@@ -665,33 +710,8 @@ std::shared_ptr<Texture> Texture::create_buffer_texture(const std::shared_ptr<Bu
             result->image = VK_NULL_HANDLE;
             throw VulkanError("Alchemy Metal: a linear MTLPixelFormat" + std::string(info->name) + " texture over a buffer: " + why);
         };
-        if (info->compressed() || info->has_depth() || info->has_stencil()) return refuse("only uncompressed color formats");
-        // Linear tiling supports fewer usages: the ones the format allows, and
-        // the ones the descriptor asks for must be among them.
-        VkFormatProperties properties{};
-        d.vk.vkGetPhysicalDeviceFormatProperties(d.physical, image.format, &properties);
-        const auto linear = properties.linearTilingFeatures;
-        image.tiling = VK_IMAGE_TILING_LINEAR;
-        image.initialLayout = VK_IMAGE_LAYOUT_PREINITIALIZED;
-        image.flags &= VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT;
-        image.usage = 0;
-        if (linear & VK_FORMAT_FEATURE_TRANSFER_SRC_BIT) image.usage |= VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
-        if (linear & VK_FORMAT_FEATURE_TRANSFER_DST_BIT) image.usage |= VK_IMAGE_USAGE_TRANSFER_DST_BIT;
-        if (linear & VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT) image.usage |= VK_IMAGE_USAGE_SAMPLED_BIT;
-        if (linear & VK_FORMAT_FEATURE_STORAGE_IMAGE_BIT) image.usage |= VK_IMAGE_USAGE_STORAGE_BIT;
-        if (linear & VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BIT) image.usage |= VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT;
-        if (((desc.usage & texture_usage::shader_read) && !(image.usage & VK_IMAGE_USAGE_SAMPLED_BIT)) ||
-            ((desc.usage & texture_usage::shader_write) && !(image.usage & VK_IMAGE_USAGE_STORAGE_BIT)) ||
-            ((desc.usage & texture_usage::render_target) && !(image.usage & VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT)))
-            return refuse("this Vulkan device cannot use the format linearly as the texture's usage asks");
-        VkImageFormatProperties limits{};
-        if (d.vk.vkGetPhysicalDeviceImageFormatProperties(d.physical, image.format, image.imageType, image.tiling, image.usage,
-                                                          image.flags, &limits) != VK_SUCCESS ||
-            limits.maxExtent.width < desc.width || limits.maxExtent.height < desc.height)
-            return refuse("this Vulkan device has no linear image of that size and usage");
+        configure_linear_image(*result, image);
         check(d.vk.vkCreateImage(d.device, &image, nullptr, &result->image), "vkCreateImage");
-        result->image_usage = image.usage;
-        result->image_flags = image.flags;
         VkImageSubresource subresource{VK_IMAGE_ASPECT_COLOR_BIT, 0, 0};
         VkSubresourceLayout layout{};
         d.vk.vkGetImageSubresourceLayout(d.device, result->image, &subresource, &layout);
@@ -807,7 +827,7 @@ VkImageView Texture::attachment_view(std::uint32_t level, std::uint32_t layer, s
         throw VulkanError("Alchemy Metal: MTLPixelFormat" + std::string(info->name) + " texture" +
                           (label.empty() ? std::string() : " '" + label + "'") +
                           " is a render pass attachment but its format cannot be one on " + device->profile().name);
-    if (image_usage && !(view_usage_for(device->format_features(format)) & needed))
+    if (image_usage && !(view_usage_for(device->format_features(format, tiling == VK_IMAGE_TILING_OPTIMAL)) & needed))
         throw VulkanError("Alchemy Metal: MTLPixelFormat" + std::string(info->name) +
                           " view cannot be a render pass attachment on " + device->profile().name);
     // The view carries only the attachment usage (the image's storage or

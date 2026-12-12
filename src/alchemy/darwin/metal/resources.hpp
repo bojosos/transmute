@@ -11,8 +11,8 @@
 // the guest uses the pointer directly) and didModifyRange: needs no flush.
 // Private buffers are device-local; contents is null.
 //
-// Textures: VkImage with optimal tiling regardless of the Metal storage mode
-// (macOS Metal has no shared-storage textures either); replaceRegion: /
+// Textures: VkImage with optimal tiling except for buffer-backed images and
+// mapped placement heaps that require linear tiling. replaceRegion: /
 // getBytes: stage through host memory synchronously, as Metal's CPU access
 // is synchronous. Layouts: every texture the Metal layer creates lives in
 // VK_IMAGE_LAYOUT_GENERAL from its first submission on (Device queues the
@@ -60,7 +60,7 @@ struct ResourceOptions {
 // The memory of an MTLHeapTypePlacement heap: one allocation (aligned and
 // sized to whole bufferImageGranularity pages, so images placed in it never
 // share a page with resources outside) of a memory type both buffers and
-// optimal images accept. Resources placed in it keep it alive.
+// placed images accept. Resources placed in it keep it alive.
 struct PlacementMemory {
     PlacementMemory(std::shared_ptr<Device> owner, VkDeviceSize size, ResourceOptions options);
     ~PlacementMemory();
@@ -255,6 +255,7 @@ public:
     // The VkImage's usage when this provider created it (views copy the
     // root's); for wrapped images the owner's when it told, else 0.
     VkImageUsageFlags image_usage{};
+    VkImageTiling tiling{VK_IMAGE_TILING_OPTIMAL};
     // The VkImage's create flags (MUTABLE_FORMAT decides which view formats
     // are possible); views copy the root's.
     VkImageCreateFlags image_flags{};

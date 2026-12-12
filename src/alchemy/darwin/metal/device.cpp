@@ -723,7 +723,7 @@ VkFormat Device::texture_format(std::uint32_t metal) const {
 
 // ---- memory ---------------------------------------------------------------------
 
-std::uint32_t Device::memory_type(std::uint32_t bits, MemoryKind kind) const {
+std::optional<std::uint32_t> Device::memory_type(std::uint32_t bits, MemoryKind kind) const {
     const auto pick = [&](VkMemoryPropertyFlags required, VkMemoryPropertyFlags preferred, bool large_heap) {
         for (std::uint32_t index = 0; index < memory_properties.memoryTypeCount; ++index) {
             if (!(bits & (1U << index))) continue;
@@ -751,12 +751,14 @@ std::uint32_t Device::memory_type(std::uint32_t bits, MemoryKind kind) const {
         if (found == UINT32_MAX) found = pick(host, 0, false);
         break;
     }
-    if (found == UINT32_MAX) throw VulkanError("Alchemy Metal: no Vulkan memory type for the requested storage mode");
+    if (found == UINT32_MAX) return std::nullopt;
     return found;
 }
 
 Allocation Device::allocate(const VkMemoryRequirements& requirements, MemoryKind kind, bool image) {
-    const auto type = memory_type(requirements.memoryTypeBits, kind);
+    const auto selected = memory_type(requirements.memoryTypeBits, kind);
+    if (!selected) throw VulkanError("Alchemy Metal: no Vulkan memory type for the requested storage mode");
+    const auto type = *selected;
     const bool host = (memory_properties.memoryTypes[type].propertyFlags & VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT) != 0;
     const auto allocate_memory = [&](VkDeviceSize size, VkDeviceMemory& memory, std::uint8_t*& mapped) {
         VkMemoryAllocateFlagsInfo flags{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_FLAGS_INFO};

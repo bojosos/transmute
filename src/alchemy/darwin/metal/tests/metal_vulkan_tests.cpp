@@ -1511,6 +1511,12 @@ void test_placement_heap(const std::shared_ptr<metal::Device>& device) {
     const auto texture_offset = (512 * 1024 + texture_requirements.alignment - 1) / texture_requirements.alignment *
                                 texture_requirements.alignment;
     const auto texture = metal::Texture::create(device, image, heap.placement, texture_offset);
+    const auto& allocation = heap.placement->allocation;
+    expect(allocation.mapped && (texture_requirements.memoryTypeBits & (1U << allocation.type)),
+           "the placed image accepts the shared heap's mapped memory type");
+    expect(texture->memory.memory == allocation.memory && texture->memory.offset == allocation.offset + texture_offset &&
+               texture->memory.size == texture_requirements.size && texture->view,
+           "a sampled placement image uses the queried size and the heap's actual memory and offset");
     std::cout << "  placement heap: buffer alignment " << buffer_alignment << ", texture size " << texture_requirements.size
               << " alignment " << texture_requirements.alignment << "\n";
     auto source = shared_buffer(device, 1024);
@@ -1533,6 +1539,26 @@ void test_placement_heap(const std::shared_ptr<metal::Device>& device) {
     try { static_cast<void>(metal::Buffer::create_placed(heap.placement, buffer_alignment + 4, 16, {metal::StorageMode::shared})); }
     catch (const std::exception&) { refused = true; }
     expect(refused, "a misaligned placement offset stops explicitly");
+    refused = false;
+    try { static_cast<void>(metal::Texture::create(device, image, heap.placement, texture_offset + 1)); }
+    catch (const std::exception&) { refused = true; }
+    expect(refused, "a misaligned placement texture is refused");
+
+    // Use the returned size to place a second image right after the first.
+    // Linear and optimal layouts need not have the same size or alignment.
+    image.options.storage = metal::StorageMode::managed;
+    image.width = 129;
+    image.height = 37;
+    const auto managed = metal::Texture::placed_requirements(device, image);
+    const auto stride = (managed.size + managed.alignment - 1) / managed.alignment * managed.alignment;
+    metal::Heap managed_heap(device, stride * 2, image.options, 1);
+    const auto first = metal::Texture::create(device, image, managed_heap.placement, 0);
+    const auto second = metal::Texture::create(device, image, managed_heap.placement, stride);
+    expect(first->memory.memory == second->memory.memory && first->memory.size == managed.size &&
+               second->memory.offset == first->memory.offset + stride,
+           "adjacent managed images use the reported placement footprint");
+    expect(metal::Texture::create(device, image)->tiling == VK_IMAGE_TILING_OPTIMAL,
+           "standalone managed images keep optimal tiling");
 }
 
 // newTextureWithDescriptor:offset:bytesPerRow: with MTLTextureType2D: a

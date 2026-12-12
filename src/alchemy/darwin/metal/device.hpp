@@ -163,6 +163,7 @@ public:
     [[nodiscard]] VkFormat texture_format(std::uint32_t metal) const;
 
     // ---- memory ----------------------------------------------------------------
+    [[nodiscard]] std::optional<std::uint32_t> memory_type(std::uint32_t bits, MemoryKind kind) const;
     [[nodiscard]] Allocation allocate(const VkMemoryRequirements& requirements, MemoryKind kind, bool image);
     void free(Allocation& allocation);
     [[nodiscard]] std::uint64_t allocated_bytes() const noexcept { return allocated_.load(); }
@@ -281,7 +282,6 @@ private:
     explicit Device(VulkanFunctions table);
     void initialize(const DeviceOptions& options);
     void build_profile();
-    [[nodiscard]] std::uint32_t memory_type(std::uint32_t bits, MemoryKind kind) const;
 
     DeviceProfile profile_;
     VkDebugUtilsMessengerEXT messenger_{};
