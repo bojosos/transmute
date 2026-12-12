@@ -136,6 +136,18 @@ void parser_tests() {
     });
     expect(engine.read64(preferred + 0x1000) == preferred + 0x500, "classic rebasing failed");
     expect(engine.read64(preferred + 0x1008) == 0x500000000ULL, "classic signed binding addend failed");
+    // Two ascending rebases followed by a backward step into the gap.
+    // Repeats must still be rejected in both parts of the stream.
+    for (const auto last : std::array<std::uint8_t, 4>{0, 8, 16, 24}) {
+        auto scattered = image();
+        for (unsigned offset = 0; offset < 32; offset += 8)
+            put64(scattered, 0x1000 + offset, preferred + 0x500);
+        classic(scattered, {{{0x11, 0x21, 0, 0x51, 0x21, 16, 0x51, 0x21, 8, 0x51, 0x21, last, 0x51, 0}, {}, {}, {}}});
+        if (last == 24)
+            expect(alchemy::MachOImage::parse(scattered).fixup_count() == 4, "out-of-order rebases");
+        else
+            fails([&] { (void)alchemy::MachOImage::parse(scattered); }, "repeated classic rebase");
+    }
     // A classic rebase may point one past a segment's end (Go's runtime.end); one byte further, or anywhere below
     // the image base (the __PAGEZERO range), is still refused.
     const auto rebased_to = [&](std::uint64_t target) { auto copy = bytes; put64(copy, 0x1000, target); return copy; };

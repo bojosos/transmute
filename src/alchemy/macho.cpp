@@ -917,7 +917,24 @@ MachOImage MachOImage::parse_omitting(std::span<const std::uint8_t> bytes,
 
     if (has_fixups && image.classic_fixups_) invalid("mixed chained and classic fixups unsupported");
     if (classic_data && image.classic_fixups_) {
-        std::map<std::uint64_t, std::size_t> written_locations;
+        // Most rebase streams advance in address order. The fixup array
+        // itself indexes that sorted prefix. Keep a separate index only
+        // for the unsorted tail (backward steps and later bind streams).
+        std::size_t sorted = 0;
+        std::map<std::uint64_t, std::size_t> tail;
+        const auto record_location = [&](std::uint64_t location) -> std::size_t {
+            const auto& fixups = image.fixups_;
+            if (sorted == fixups.size() && (!sorted || location > fixups.back().offset))
+                return sorted++;
+            if (sorted && location <= fixups[sorted - 1].offset) {
+                const auto end = fixups.begin() + static_cast<std::ptrdiff_t>(sorted);
+                const auto it = std::lower_bound(fixups.begin(), end, location,
+                    [](const Fixup& f, std::uint64_t at) { return f.offset < at; });
+                if (it != end && it->offset == location)
+                    return static_cast<std::size_t>(it - fixups.begin());
+            }
+            return tail.emplace(location, fixups.size()).first->second;
+        };
         const auto destination = [&](std::uint32_t segment_index, std::uint64_t offset) {
             if (segment_index >= image.segments_.size()) invalid("invalid classic fixup segment index");
             const auto& segment = image.segments_[segment_index];
@@ -946,7 +963,7 @@ MachOImage MachOImage::parse_omitting(std::span<const std::uint8_t> bytes,
             const auto emit = [&] {
                 if (type_value != 1) invalid("unsupported classic rebase type; ARM64 pointers required");
                 const auto location = destination(segment_index, offset);
-                if (!written_locations.emplace(location, image.fixups_.size()).second) invalid("repeated classic rebase destination");
+                if (record_location(location) != image.fixups_.size()) invalid("repeated classic rebase destination");
                 const auto& segment = image.segments_[segment_index];
                 const auto raw = file.u64(add(segment.file_offset, offset));
                 const auto target = raw & 0x00ffffffffffffffULL;
@@ -1021,10 +1038,11 @@ MachOImage MachOImage::parse_omitting(std::span<const std::uint8_t> bytes,
                     invalid("invalid classic bind library ordinal");
                 }
                 const auto location = destination(segment_index, offset);
-                const auto [previous_location, inserted] = written_locations.emplace(location, image.fixups_.size());
+                const auto previous_location = record_location(location);
+                const bool inserted = previous_location == image.fixups_.size();
                 bool keep_previous = false;
                 if (!inserted) {
-                    const auto& previous_fixup = image.fixups_[previous_location->second];
+                    const auto& previous_fixup = image.fixups_[previous_location];
                     // Lazy slots initially point to rebased stub helpers. Eager
                     // binding replaces those rebases; weak binding may coalesce
                     // an existing ordinary binding.
@@ -1049,7 +1067,7 @@ MachOImage MachOImage::parse_omitting(std::span<const std::uint8_t> bytes,
                 fixup.offset = location;
                 fixup.import = index;
                 if (inserted) image.fixups_.push_back(fixup);
-                else if (!keep_previous) image.fixups_[previous_location->second] = fixup;
+                else if (!keep_previous) image.fixups_[previous_location] = fixup;
             };
             while (pos < stream.size() && !done) {
                 const auto instruction = stream.u8(pos++);
