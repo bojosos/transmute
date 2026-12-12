@@ -27,16 +27,21 @@ const void* runtime_arena_base() noexcept;
 
 // ---- per-thread L1 indirect lookup cache (GuestContext::fast_lookup) -------
 // Direct-mapped 2^kFastLookupBits interleaved 16-byte {guest_pc, host_entry}
-// slots (64 KiB, 16 pages). Empty/scrubbed slots hold kFastLookupEmpty (1,
-// impossible aligned A64 PC). Inline lookups reject misaligned targets first,
-// then compare all 64 bits of guest_pc and jump straight to host_entry.
+// slots (64 KiB, 16 pages). Published entries have aligned PCs. Empty
+// keys are unaligned and hash to a different slot, so a single full PC
+// comparison rejects both empty slots and misaligned branch targets.
 inline constexpr unsigned kFastLookupBits = 12;
 inline constexpr std::size_t kFastLookupSlots = std::size_t{1} << kFastLookupBits;
 inline constexpr std::uint32_t kFastLookupMask4 = static_cast<std::uint32_t>((kFastLookupSlots - 1) << 2);
-inline constexpr std::uint64_t kFastLookupEmpty = 1;
-inline std::size_t fast_lookup_index(std::uint64_t pc) noexcept {
+inline constexpr std::size_t fast_lookup_index(std::uint64_t pc) noexcept {
     const auto x = static_cast<std::uint32_t>(pc);
     return ((x ^ (x >> kFastLookupBits)) >> 2) & (kFastLookupSlots - 1);
+}
+// For a scaled slot index the high part of the hash contributes only
+// to the discarded low two bits. Flip the first index bit and set bit 0.
+inline constexpr std::int32_t kEmptyKeyXor = 5;
+inline constexpr std::uint64_t fast_lookup_empty(std::size_t slot) noexcept {
+    return (slot << 2) ^ kEmptyKeyXor;
 }
 
 // ---- table shadows (GuestContext::table_shadow) ---------------------------------

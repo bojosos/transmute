@@ -187,7 +187,7 @@ struct alignas(64) GuestContext {
     // Per-thread direct-mapped 2^kFastLookupBits table of 16-byte {guest_pc,
     // host_entry} slots (64 KiB, 16 pages: L1d & L1 dTLB resident). Written
     // only by this thread in stub_indirect on main lookup_table hits and
-    // scrubbed to kFastLookupEmpty (1) by lookup_remove.
+    // scrubbed to a slot-specific empty key by lookup_remove.
     std::uint64_t* fast_lookup;
 };
 

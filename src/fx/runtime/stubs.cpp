@@ -221,13 +221,15 @@ void generate_stubs() {
         a.xor_(32, Gp::rcx, Gp::r8);
         a.and_(32, Gp::rcx, static_cast<std::int32_t>(kFastLookupMask4));
         a.lea(64, Gp::r9, ptr(Gp::r9, Gp::rcx, 4));
-        a.mov(64, ptr(Gp::r9), static_cast<std::int32_t>(kFastLookupEmpty));
+        a.mov(32, Gp::rdx, Gp::rcx);
+        a.xor_(32, Gp::rdx, kEmptyKeyXor);                                 // fast_lookup_empty(slot)
+        a.mov(64, ptr(Gp::r9), Gp::rdx);
         a.mov(64, ptr(Gp::r9, 8), Gp::rax);
         a.mov(64, Gp::rcx, Gp::r8);
         a.xchg(64, ptr(Gp::r9), Gp::rcx);                                 // seq_cst publish guest_pc
         a.cmp(64, Gp::r11, ptr(Gp::r10));                                 // re-verify g_table slot unchanged
         a.jcc_short(Cond::e, done_fill);
-        a.mov(64, ptr(Gp::r9), static_cast<std::int32_t>(kFastLookupEmpty));
+        a.mov(64, ptr(Gp::r9), Gp::rdx);
         a.bind(done_fill);
     }
     load_globals(a);   // rax is not a convention host

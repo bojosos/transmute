@@ -550,10 +550,6 @@ FX_TEST(core_inline_indirect_lookup) {
     r.machine.inline_lookup = true;
 }
 
-// Inline lookups store ctx->pc only on their miss path. A target below 4 MiB
-// has tag 0, so an empty slot (0) "hits" and enters the miss stub at arena
-// offset 0, which stores the target itself; misaligned targets take the miss
-// path. Either way the exit names the target.
 // A direct exit with host-form flags (a CMP at the end of a one-instruction
 // region) stores them between two patchable jmps (RegionExit::
 // skip_rel32_offset). Linked to an entry that writes NZCV first, it skips the
@@ -804,12 +800,14 @@ FX_TEST(core_adjacent_inline_caches) {
     }
 }
 
+// Even targets equal to another slot's empty key must miss and report
+// the original target PC.
 FX_TEST(core_inline_lookup_miss_pc) {
     auto& r = runner();
     using namespace a64;
     // Misaligned targets next to an installed entry (the program's own) miss too.
     const std::uint64_t program = r.program_base();
-    for (const std::uint64_t target : {0x1000ull, 0x3ffffcull, 0x1002ull, 0x7fff00001234ull, 0x7fff00001233ull,
+    for (const std::uint64_t target : {1ull, 5ull, 0x1000ull, 0x3ffffcull, 0x1002ull, 0x7fff00001234ull, 0x7fff00001233ull,
                                        program + 2, program + 1, program + 3}) {
         for (const bool inline_lookup : {true, false}) {
             r.machine.inline_lookup = inline_lookup;

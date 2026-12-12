@@ -68,7 +68,7 @@ TestMachine::TestMachine(TranslateOptions opts, std::size_t arena_bytes) : optio
     if (!lookup_) throw std::runtime_error("TestMachine: cannot allocate the lookup table");
     fast_lookup_ = static_cast<std::uint64_t*>(VirtualAlloc(nullptr, kFastLookupBytes, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE));
     if (!fast_lookup_) throw std::runtime_error("TestMachine: cannot allocate the fast lookup table");
-    for (std::size_t i = 0; i < kFastLookupSlots; ++i) fast_lookup_[2 * i] = kFastLookupEmpty;
+    for (std::size_t i = 0; i < kFastLookupSlots; ++i) fast_lookup_[2 * i] = fast_lookup_empty(i);
     helpers_[helper_interpret_one] = reinterpret_cast<const void*>(&helper_interpret);
 
     x64::Assembler a;
@@ -176,7 +176,8 @@ TestMachine::~TestMachine() {
 void TestMachine::reset() {
     for (const auto& e : entries_) {
         lookup_[lookup_slot(e.first)] = 0;   // every installed slot has its entry
-        fast_lookup_[2 * fast_lookup_index(e.first)] = kFastLookupEmpty;
+        const auto slot = fast_lookup_index(e.first);
+        fast_lookup_[2 * slot] = fast_lookup_empty(slot);
     }
     entries_.clear();
     flags_dead_.clear();
@@ -208,7 +209,7 @@ void TestMachine::prepare(GuestContext& ctx) const {
     static auto* const never_fast = []() {
         auto* p = static_cast<std::uint64_t*>(
             VirtualAlloc(nullptr, kFastLookupBytes, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE));
-        for (std::size_t i = 0; i < kFastLookupSlots; ++i) p[2 * i] = kFastLookupEmpty;
+        for (std::size_t i = 0; i < kFastLookupSlots; ++i) p[2 * i] = fast_lookup_empty(i);
         DWORD old = 0;
         VirtualProtect(p, kFastLookupBytes, PAGE_READONLY, &old);
         return p;

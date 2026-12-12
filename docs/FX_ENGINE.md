@@ -210,11 +210,12 @@ aliased, duplicated or cut: its written pages exist only in it.
     rel8 in reach; vector context moves use movups. src/fx/translator/
     NOTES_CORE.md has the details, docs/FX_CLASSROOM_PROFILE.md the
     measurements.
-  - Indirect: the stub_indirect lookup inlined on the target in rcx
-    (`src/fx/runtime/runtime.hpp` encoding, `host = ctx->arena_base + (u32)entry`,
-    one predicted `jmp` per site); misses and misaligned targets store
-    `ctx->pc` and take `jmp [r15+stub_indirect_live]` (an empty slot "hits"
-    the miss stub at arena offset 0, which stores rcx as `ctx->pc`).
+  - Each indirect site compares the target in rcx with the full guest PC
+    in the thread's fast lookup table and jumps to the adjacent host
+    pointer on a match. Published PCs are aligned. Empty keys are unaligned
+    and hash to a different slot, so even a misaligned target misses.
+    A miss stores `ctx->pc` and takes `jmp [r15+stub_indirect_live]` to
+    check the shared table.
   - Switch dispatch: a BR through a recognised MSVC jump table (`adr;
     ldr{sw,sb,sh,b,h} [xT, wI, uxtw]; [adr]; add; br`, bound from `cmp; b.hi`,
     `uxtb`/`and`, or the table contents) stays in the region: `wI < n` and

@@ -83,9 +83,15 @@ FX_TEST(fast_lookup_populate_and_scrub) {
     init();
     GuestContext& ctx = ensure_thread_context();
     FX_REQUIRE(ctx.fast_lookup != nullptr);
+    // No target, including an unaligned address, can select an empty
+    // slot and match its key. The host pointer can be stale after scrub.
+    for (std::size_t i = 0; i < kFastLookupSlots; ++i) {
+        const auto key = ctx.fast_lookup[2 * i];
+        if (key & 3u) FX_REQUIRE(fast_lookup_index(key) != i);
+    }
     const std::uint64_t pc = 0x0000'0123'4567'8900ULL;
     const std::size_t fi = fast_lookup_index(pc);
-    FX_CHECK_EQ(ctx.fast_lookup[2 * fi], kFastLookupEmpty);
+    FX_CHECK_EQ(ctx.fast_lookup[2 * fi], fast_lookup_empty(fi));
     rt::lookup_install(pc, rt::g_stubs.return_to_host);
     ctx.pc = pc;
     ctx.exit_reason = 0;
@@ -97,7 +103,8 @@ FX_TEST(fast_lookup_populate_and_scrub) {
     // lookup_remove clears both the main table and every live thread's fast_lookup slot.
     rt::lookup_remove(pc, rt::g_stubs.return_to_host);
     FX_CHECK(rt::lookup_probe(pc) == nullptr);
-    FX_CHECK_EQ(ctx.fast_lookup[2 * fi], kFastLookupEmpty);
+    FX_CHECK_EQ(ctx.fast_lookup[2 * fi], fast_lookup_empty(fi));
+    FX_CHECK(fast_lookup_index(ctx.fast_lookup[2 * fi]) != fi);
     // Null and misaligned targets always miss cleanly without polluting fast_lookup.
     for (const std::uint64_t bad : {0ULL, 1ULL, pc + 2}) {
         ctx.pc = bad;

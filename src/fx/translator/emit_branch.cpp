@@ -17,15 +17,12 @@ using x64::ptr;
 // Indirect branch to the guest address in rcx with the state flushed: the
 // runtime's stub_indirect lookup inlined (fx/runtime/runtime.hpp), so every
 // BR/BLR/RET-miss site has its own predicted `jmp`. Misses and misaligned
-// targets store ctx->pc and take stub_indirect_live. A hit on an empty slot
-// (a target below 4 MiB) lands in the miss stub at arena offset 0, which
-// stores rcx as ctx->pc itself. The table has the runtime's fixed size
+// targets store ctx->pc and take stub_indirect_live. Empty slots cannot
+// match even an unaligned target. The table has the runtime's fixed size
 // (ctx->lookup_mask is not read). Clobbers rax, rdx, r9 and EFLAGS.
 void RegionEmitter::emit_indirect_jump() {
     const auto stub = a_.new_label();
     a_.mov(64, Gp::r9, ctx_mem(offsetof(GuestContext, fast_lookup)));
-    a_.test(8, Gp::rcx, 3);
-    a_.jcc_short(Cond::ne, stub);
     a_.mov(32, Gp::rax, Gp::rcx);
     a_.shr(32, Gp::rax, static_cast<std::uint8_t>(kFastLookupBits));
     a_.xor_(32, Gp::rax, Gp::rcx);

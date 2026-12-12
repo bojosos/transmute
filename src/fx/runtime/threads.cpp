@@ -156,7 +156,7 @@ ThreadState* create_state(std::uint64_t stack_size, bool borrowed) {
     }
     const auto miss_addr = reinterpret_cast<std::uint64_t>(arena_base());
     for (std::size_t i = 0; i < kFastLookupSlots; ++i) {
-        fl[2 * i] = kFastLookupEmpty;
+        fl[2 * i] = fast_lookup_empty(i);
         fl[2 * i + 1] = miss_addr;
     }
     ctx->fast_lookup = fl;
@@ -266,13 +266,13 @@ void for_each_context(const std::function<void(GuestContext&)>& fn) {
 }
 
 void fast_lookup_scrub(std::uint64_t pc) noexcept {
-    const std::size_t slot_off = 2 * fast_lookup_index(pc);
+    const auto slot = fast_lookup_index(pc);
     SharedLock lock(g_registry);
     for (ThreadState* ts : g_threads) {
         if (std::uint64_t* fl = ts->ctx->fast_lookup) {
-            std::atomic_ref<std::uint64_t> key(fl[slot_off]);
+            std::atomic_ref<std::uint64_t> key(fl[2 * slot]);
             std::uint64_t expected = pc;
-            key.compare_exchange_strong(expected, kFastLookupEmpty, std::memory_order_seq_cst,
+            key.compare_exchange_strong(expected, fast_lookup_empty(slot), std::memory_order_seq_cst,
                                         std::memory_order_relaxed);
         }
     }
@@ -286,9 +286,10 @@ void fast_lookup_scrub_batch(const std::uint64_t* pcs, std::size_t count) noexce
         if (!fl) continue;
         for (std::size_t i = 0; i < count; ++i) {
             const std::uint64_t pc = pcs[i];
-            std::atomic_ref<std::uint64_t> key(fl[2 * fast_lookup_index(pc)]);
+            const auto slot = fast_lookup_index(pc);
+            std::atomic_ref<std::uint64_t> key(fl[2 * slot]);
             std::uint64_t expected = pc;
-            key.compare_exchange_strong(expected, kFastLookupEmpty, std::memory_order_seq_cst,
+            key.compare_exchange_strong(expected, fast_lookup_empty(slot), std::memory_order_seq_cst,
                                         std::memory_order_relaxed);
         }
     }
