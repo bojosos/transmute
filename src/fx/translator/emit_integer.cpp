@@ -88,6 +88,10 @@ bool known_constant_at(const Plan& plan, std::int32_t index, unsigned g, std::ui
         value = static_cast<std::uint64_t>(d.imm) & mask;
         return true;
     }
+    if (d.kind == Kind::logic_shift && d.op == 1 && d.rn == 31 && d.rm == 31 && !d.invert) {
+        value = 0;   // MOV Wd, WZR or MOV Xd, XZR
+        return true;
+    }
     return false;
 }
 
@@ -2335,22 +2339,30 @@ bool RegionEmitter::try_clz_index_walk(const PlanInst& pi) {
     const Gp mask = read_gpr(m, false), delta = read_gpr(d, false), index = read_gpr(i, false);
     const Gp base = read_gpr(b, false), address = read_gpr(t, false), sum = read_gpr(s, false);
     const Gp remaining = alloc(), start = zero_start ? Gp::none : alloc();
+    const Gp shifted = zero_start && free_gpr_ ? alloc() : Gp::none;
     // Include all loop-carried writes in the fault map even on the first
     // iteration. Registers not yet modified still hold their input values.
     for (unsigned g : {m, d, i, t, s})
         if (!pinned(g)) gc_.dirty |= 1u << gc_.host[g];
     reverse_gfni(32, remaining, mask);
     if (!zero_start) a_.mov(32, start, index);
+    // At origin zero TZCNT is an absolute position. Pre-shift the
+    // original word by one so even position 31 yields zero without
+    // wrapping a 32-bit shift count. A zero input also stays zero.
+    if (shifted != Gp::none) a_.lea(32, shifted, ptr(mask, mask, 1));
     const auto loop = a_.bound_label();
     a_.mov(32, delta, index);
+    a_.neg(32, delta);
     a_.tzcnt(32, index, remaining);    // zero input: one iteration with CLZ = 32
     if (!zero_start) a_.add(32, index, start);
-    a_.sub(32, delta, index);
-    a_.neg(32, delta);
+    a_.add(32, delta, index);
     const auto advance = [&] {
+        if (shifted != Gp::none) a_.shlx(32, mask, shifted, index);
+        else {
+            a_.shlx(32, mask, mask, delta);
+            a_.shl(32, mask, 1);
+        }
         a_.lea(32, index, ptr(index, 1));
-        a_.shlx(32, mask, mask, delta);
-        a_.shl(32, mask, 1);
     };
     if (early) {
         a_.lea(64, address, ptr(base, index, 4));

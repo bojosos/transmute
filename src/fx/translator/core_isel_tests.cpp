@@ -528,6 +528,21 @@ FX_TEST(core_abi_flags_not_materialized_at_calls_and_returns) {
     core::set_p2_knobs_for_testing(~0u);
 }
 
+FX_TEST(core_constant_zero_register_move) {
+    core::Plan plan;
+    plan.insts.resize(2);
+    auto& p = plan.insts[0];
+    p.writes = 1u << 17;
+    for (bool wide : {false, true}) {
+        std::uint64_t value = ~0ull;
+        FX_REQUIRE(core::decode(a64::logic_shift(wide, 1, 0, false, 31, 0, 31, 17), 0, p.inst));
+        FX_REQUIRE(core::known_constant(plan, 1, 17, value));
+        FX_CHECK_EQ(value, 0ull);
+        FX_REQUIRE(core::decode(a64::logic_shift(wide, 1, 0, false, 10, 0, 31, 17), 0, p.inst));
+        FX_CHECK(!core::known_constant(plan, 1, 17, value));
+    }
+}
+
 FX_TEST(core_clz_index_walk) {
     using namespace a64;
     auto& r = runner();
@@ -574,6 +589,19 @@ FX_TEST(core_clz_index_walk) {
         loop[8], nop(),
     };
     check_fold_fault(early_shift, 7, "clz scheduled second load", false, 4092 - 128, 4096, 1);
+    // Bits at indices 0, 3, 4 and 15. The last access crosses the page.
+    auto scheduled = early_shift;
+    for (auto* words : {&fault, &scheduled}) {
+        (*words)[1] = movw(false, 2, 1, 0x9801, 19);
+        const bool late = words == &fault;
+        check_fold_fault(*words, late ? 4 : 7, "clz sparse fourth load", late, 4096 - 128 - 15 * 4, 4096, 3);
+        for (auto bits : {0u, 1u, 0x8021u, 0xffffu}) {
+            (*words)[1] = movw(false, 2, 0, bits, 19);
+            auto ctx = r.context(77014);
+            ctx.x[9] = r.data_base();
+            FX_REQUIRE(r.run(*words, ctx, "clz walk through bit zero"));
+        }
+    }
     r.machine.options = saved;
 }
 
