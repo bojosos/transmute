@@ -252,5 +252,9 @@ void guest_entry(void) {
     run("mask_reduce", mask_reduce, 300000);
     run("branch_live", branch_live, 300000);
     run("index_walk", index_walk, 30000);
+    // Same minmax code with one equal lane on every other MAX. A fast
+    // path for unequal operands must also cope with ordinary finite ties.
+    for (unsigned i = 0; i < N; ++i) input[i][0] = (i & 1) ? 0.98f : 1.0f;
+    run("minmax_ties", minmax, 300000);
     ExitProcess(0);
 }
