@@ -1371,6 +1371,19 @@ void RegionEmitter::e_add_sub_shift(const Inst& d) {
             add_value(bits, dst(d.rd), n, val(d.rm), d.amount);
             return;
         }
+        // A self-add shifted beyond LEA's scale (e.g. x * 33) needs
+        // neither a shift temporary nor a second read of the source.
+        if (d.shift == 0 && d.amount > 3 && d.rn == d.rm && d.rn < 31 && d.rd < 31 &&
+            isel_on(isel_no_fold) && !keep_flags()) {
+            const auto scale = 1ull << d.amount;
+            const auto factor = (sub ? 1 - scale : 1 + scale) & ones(bits);
+            if (fits_imm32(factor, bits)) {
+                prepare_clobber();
+                const auto src = in_reg(n);
+                a_.imul(bits, dst(d.rd), src, static_cast<std::int32_t>(factor));
+                return;
+            }
+        }
         if (sub && d.amount == 0 && d.rd < 31 && d.rn != d.rm && d.rd != d.rn && !n.is_zero()) {
             prepare_clobber();
             if (const auto dd = handoff_dead_src(d.rd, d.rn); dd != Gp::none) {

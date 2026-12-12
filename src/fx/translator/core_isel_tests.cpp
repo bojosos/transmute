@@ -1831,6 +1831,32 @@ FX_TEST(core_wave_q2_ccmp_defer_and_cset_bool_fusion) {
     r.machine.options.optimize = saved_opt;
 }
 
+FX_TEST(core_shifted_self_arithmetic) {
+    using namespace a64;
+    auto& r = runner();
+    for (bool wide : {false, true}) {
+        for (bool sub : {false, true}) {
+            for (unsigned shift : {3u, 4u, 5u, 7u, 30u, 31u, 32u, 63u}) {
+                if (!wide && shift >= 32) continue;
+                for (unsigned rd : {9u, 10u}) {
+                    const auto word = add_shift(wide, sub, false, 0, 9, shift, 9, rd);
+                    auto ctx = r.context(9510 + shift);
+                    ctx.x[9] |= 1;
+                    FX_REQUIRE(r.run({word}, ctx, "shifted self add/sub"));
+                    FX_REQUIRE(r.run({add_imm(true, true, true, 31, 0, 1), word,
+                                      adc(true, false, false, 7, 8, 11)}, ctx, "shifted arithmetic keeps flags"));
+                }
+            }
+        }
+    }
+    if (core::isel_on(core::isel_no_fold) && !core::codegen_knob_bits()) {
+        const auto size = [](unsigned rm) {
+            return translate_words({add_shift(false, false, false, 0, rm, 5, 9, 10)}, false).stats.hot_bytes;
+        };
+        FX_CHECK(size(9) < size(8));
+    }
+}
+
 FX_TEST(core_bitfield_insert_masked_destination) {
     using namespace a64;
     auto& r = runner();
