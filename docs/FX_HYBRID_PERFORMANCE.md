@@ -420,6 +420,48 @@ code. String samples clustered after a signed division in PyUnicode_New.
 The dictionary profile showed probes comparing keys and cached hashes.
 The struct profile showed frequent transfers between interpreter regions.
 
+### Large interpreter switches
+
+The ARM64 interpreter reaches the same bytecode dispatch from many
+regions. Replicating a 256-entry host table and an exit for each distinct
+handler in each region was expensive. For indexed switches with more than
+64 distinct targets spanning over 1 KiB of guest code, FX now uses the
+ordinary branch lookup on the computed guest address. The threshold is a
+heuristic. Compact switches and computed goto retain their table paths.
+Use `TRANSMUTE_FX_CORE=tableexits` to force the per-handler exits for
+diagnosis.
+
+The isolated `--pybench-profile struct 9` comparison used one warmup
+round and six alternating pairs. Median time fell from 76.69 to 39.89 ms
+on E-cores and 25.57 to 25.16 ms on P-cores. The native reference took
+18.01 and 14.43 ms respectively. In separate E-core profiles of 55
+repetitions, seven matching interpreter regions shrank from 101,708 to
+19,793 bytes combined. This includes exit stubs and tables.
+
+The following four alternating pairs used warm translation caches and
+the default twelve workloads. Values are median times in ms. The sum
+uses the twelve timings from each process and excludes startup.
+
+| Workload | P before | P after | E before | E after |
+| --- | ---: | ---: | ---: | ---: |
+| loops | 799.21 | 780.24 | 1617.62 | 1364.66 |
+| dicts | 442.13 | 433.97 | 1077.30 | 874.57 |
+| strings | 222.34 | 215.98 | 570.08 | 508.02 |
+| struct | 27.60 | 25.57 | 77.86 | 42.05 |
+| fib | 37.85 | 38.46 | 68.98 | 73.43 |
+| regex | 52.63 | 53.23 | 96.70 | 95.14 |
+| Sum of all twelve | 1808.78 | 1765.46 | 3856.76 | 3335.30 |
+
+All results matched. The sum improved in all four pairs on both core
+types. Median paired reductions were 1.9% on P-cores and 13.3% on
+E-cores. E-core Fibonacci took longer in three pairs, and P-core regex
+took about 1% longer in all four.
+
+Neither slowdown repeated in isolation. Across six alternating pairs,
+E-core `--pybench-profile fib 8` fell from 69.28 to 66.63 ms and P-core
+`--pybench-profile regex 6` from 53.44 to 52.79 ms. The full suite and
+isolated runs exercise different sets of translated code in one process.
+
 ## Windows host calls
 
 The Windows ARM64 benchmark calls through the usual import bindings.
