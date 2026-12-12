@@ -518,8 +518,30 @@ FX_TEST(host_guarded_length_and_compare_at_page_edges) {
             y[at] = keep;
         }
     }
+    for (std::size_t n = 16; n <= 64; ++n) {
+        FX_CHECK(host::guarded_move(b_end - n, a_end - n, n));
+        FX_CHECK(!host::guarded_move(b_end - n, a_end - n + 1, n));
+        FX_CHECK(!host::guarded_move(b_end - n + 1, a_end - n, n));
+        FX_CHECK(host::guarded_fill(b_end - n, 42, n));
+        FX_CHECK(!host::guarded_fill(b_end - n + 1, 42, n));
+    }
     vm::release(a_base);
     vm::release(b_base);
+}
+
+FX_TEST(host_guarded_short_moves_and_fills) {
+    std::uint8_t actual[192], expected[192];
+    for (std::size_t size = 0; size <= 80; ++size) {
+        for (int delta : {-32, -15, -1, 0, 1, 15, 32}) {
+            for (std::size_t i = 0; i < sizeof actual; ++i) actual[i] = expected[i] = static_cast<std::uint8_t>(i);
+            std::memmove(expected + 65 + delta, expected + 65, size);
+            FX_REQUIRE(host::guarded_move(actual + 65 + delta, actual + 65, size));
+            FX_CHECK(std::memcmp(actual, expected, sizeof actual) == 0);
+            std::memset(expected + 65 + delta, 0x1af, size);
+            FX_REQUIRE(host::guarded_fill(actual + 65 + delta, 0x1af, size));
+            FX_CHECK(std::memcmp(actual, expected, sizeof actual) == 0);
+        }
+    }
 }
 
 FX_TEST(host_guarded_access) {

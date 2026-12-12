@@ -6,6 +6,7 @@
 #include <windows.h>
 
 #include <cstring>
+#include <emmintrin.h>
 
 namespace transmute::fx::host {
 
@@ -58,6 +59,23 @@ bool try_copy(void* destination, const void* source, std::size_t size) noexcept 
 
 bool guarded_move(void* destination, const void* source, std::size_t size) noexcept {
     __try {
+        if (size >= 16 && size <= 64) {
+            // Read the entire source before storing, including overlapping
+            // moves. The two end blocks may overlap for nonmultiples of 16.
+            const auto* src = static_cast<const std::uint8_t*>(source);
+            auto* dst = static_cast<std::uint8_t*>(destination);
+            const auto first = _mm_loadu_si128(reinterpret_cast<const __m128i*>(src));
+            const auto last = _mm_loadu_si128(reinterpret_cast<const __m128i*>(src + size - 16));
+            if (size > 32) {
+                const auto a = _mm_loadu_si128(reinterpret_cast<const __m128i*>(src + 16));
+                const auto b = _mm_loadu_si128(reinterpret_cast<const __m128i*>(src + size - 32));
+                _mm_storeu_si128(reinterpret_cast<__m128i*>(dst + 16), a);
+                _mm_storeu_si128(reinterpret_cast<__m128i*>(dst + size - 32), b);
+            }
+            _mm_storeu_si128(reinterpret_cast<__m128i*>(dst), first);
+            _mm_storeu_si128(reinterpret_cast<__m128i*>(dst + size - 16), last);
+            return true;
+        }
         std::memmove(destination, source, size);
         return true;
     } __except (win32_guard::memory_filter(GetExceptionCode())) {
@@ -67,6 +85,13 @@ bool guarded_move(void* destination, const void* source, std::size_t size) noexc
 
 bool guarded_fill(void* destination, int value, std::size_t size) noexcept {
     __try {
+        if (size >= 16 && size <= 32) {
+            auto* dst = static_cast<std::uint8_t*>(destination);
+            const auto bytes = _mm_set1_epi8(static_cast<char>(value));
+            _mm_storeu_si128(reinterpret_cast<__m128i*>(dst), bytes);
+            _mm_storeu_si128(reinterpret_cast<__m128i*>(dst + size - 16), bytes);
+            return true;
+        }
         std::memset(destination, value, size);
         return true;
     } __except (win32_guard::memory_filter(GetExceptionCode())) {
