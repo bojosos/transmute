@@ -398,8 +398,9 @@ unsigned RegionEmitter::emit_core(const PlanInst& pi) {
                 }
             }
         }
-        if (d.kind == Kind::add_sub_imm) e_add_sub_imm(d);
-        else if (d.kind == Kind::add_sub_shift) e_add_sub_shift(d);
+        if (d.kind == Kind::add_sub_imm) {
+            if (!delay_compare(d)) e_add_sub_imm(d);
+        } else if (d.kind == Kind::add_sub_shift) e_add_sub_shift(d);
         else e_add_sub_ext(d);
         return 1;
     case Kind::logic_imm: e_logic_imm(d); return 1;
@@ -433,7 +434,7 @@ unsigned RegionEmitter::emit_core(const PlanInst& pi) {
     case Kind::branch: e_branch(pi); return 1;
     case Kind::branch_link:
     case Kind::branch_link_reg: e_call(pi); return 1;
-    case Kind::branch_cond: e_branch_cond(pi); return 1;
+    case Kind::branch_cond: finish_compare(); e_branch_cond(pi); return 1;
     case Kind::compare_branch: e_compare_branch(pi); return 1;
     case Kind::test_branch: e_test_branch(pi); return 1;
     case Kind::branch_reg:
@@ -744,6 +745,33 @@ void RegionEmitter::field_insert_zero(unsigned bits, Gp d, Gp n, unsigned pos, u
 }
 
 // ---- data processing (immediate) ----------------------------------------------
+
+// Emit a pinned CMP immediately before its branch. The intervening work
+// may use EFLAGS freely and the host can fuse the compare with the Jcc.
+bool RegionEmitter::delay_compare(const Inst& d) {
+    if (!d.s || !d.op || d.rd != 31 || !plan_.optimize || !pinned(d.rn) ||
+        bool_reader_ >= 0 || flags_saved_ || !isel_on(isel_no_fold)) return false;
+    const auto n = static_cast<std::int32_t>(plan_.insts.size());
+    for (auto i = index_ + 1; i < n && i <= index_ + 10; ++i) {
+        const auto& p = plan_.insts[i];
+        if (p.leader || p.entry || p.pc != pc_ + 4ull * (i - index_) || p.conservative_writes ||
+            lent_at(i) != lent_) break;
+        if (p.inst.kind == Kind::branch_cond && p.flow == Flow::cond && i > index_ + 1) {
+            delayed_cmp_ = &d;
+            flags_ = FlagsState::ctx; // previous NZCV is dead
+            return true;
+        }
+        if (p.flow != Flow::normal || p.may_fault || p.writes_flags || p.reads_flags ||
+            p.inline_call || (p.writes & (1u << d.rn))) break;
+    }
+    return false;
+}
+
+void RegionEmitter::finish_compare() {
+    if (!delayed_cmp_) return;
+    e_add_sub_imm(*delayed_cmp_);
+    delayed_cmp_ = nullptr;
+}
 
 void RegionEmitter::e_add_sub_imm(const Inst& d) {
     const unsigned bits = d.sf ? 64 : 32;

@@ -106,6 +106,7 @@ public:
     void set_nzcv(x64::Gp value) override;
     x64::Gp get_nzcv() override;
     x64::Cond condition(unsigned arm_condition) override;
+    x64::Gp sign_mask(unsigned condition, unsigned bits, bool& inverted) const override;
     void mark_may_fault() override;
     x64::Gp call_helper(unsigned id, std::initializer_list<HelperArg> args, HelperEffects effects) override;
     x64::Gp guest_address(std::uint64_t address) override;
@@ -502,6 +503,9 @@ private:
 
     // ---- core emitters (emit_integer.cpp) --------------------------------------
     void e_add_sub_imm(const Inst& d);
+    bool delay_compare(const Inst& d);
+    void finish_compare();
+    const Inst* delayed_cmp_{};
     void e_logic_imm(const Inst& d);
     unsigned e_move_wide(const PlanInst& pi);
     unsigned e_adr(const PlanInst& pi);

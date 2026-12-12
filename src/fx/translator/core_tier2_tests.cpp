@@ -519,6 +519,37 @@ FX_TEST(core_tier2_loop_tier_up) {
     r.machine.options = TranslateOptions{};
 }
 
+FX_TEST(core_tier2_compare_after_work) {
+    register_families();
+    DiffRunner r;
+    r.machine.options.optimize = 1;
+    using namespace a64;
+    for (unsigned variant = 0; variant < 4; ++variant) {
+        std::vector<std::uint32_t> words{
+            add_imm(true, false, false, 12, 12, 1),
+            add_imm(true, true, true, 31, 12, 293), // cmp x12,#293
+            add4s(3, 3, 2),
+            logic_imm(true, 0, 1, 0, 7, 4, 4),    // and x4,x4,#255
+            bcond(1, -4)};
+        if (variant == 1) words[3] = add_imm(true, false, false, 12, 12, 1);
+        if (variant == 2) words[3] = 0xf9400204u;  // ldr x4,[x16]
+        if (variant == 3) words[3] = 0x9a9f17e4u;  // cset x4,eq
+        auto ctx = r.context(2420 + variant);
+        ctx.x[12] = 280;
+        FX_REQUIRE(r.run(words, ctx, "compare across loop work " + std::to_string(variant)));
+        if (!variant && !core::codegen_knob_bits()) {
+            const auto& code = r.machine.regions.front().code;
+            bool fused = false;
+            for (std::size_t k = 0; k + 7 < code.size(); ++k) {
+                if (code[k] == 0x81 && (code[k + 1] & 0xf8) == 0xf8 && code[k + 2] == 0x25 &&
+                    code[k + 3] == 1 && !code[k + 4] && !code[k + 5])
+                    fused |= code[k + 6] == 0x75 || (code[k + 6] == 0x0f && code[k + 7] == 0x85);
+            }
+            FX_CHECK(fused);
+        }
+    }
+}
+
 // Embree's traversal shape: a loop header that falls into another loop's
 // header keeps no interrupt check of its own in tier 2 (every cycle through
 // it passes the other one), and an interrupt requested before any iteration

@@ -100,6 +100,9 @@ public:
     // holds, valid for the next x64 jcc/setcc/cmovcc emitted. May emit code
     // and clobber EFLAGS; call it right before that consumer.
     virtual x64::Cond condition(unsigned arm_condition) = 0;
+    // A pinned integer whose sign bit already selects the scalar FCSEL
+    // result. When inverted, the bit selects the false operand.
+    virtual x64::Gp sign_mask(unsigned, unsigned, bool&) const { return x64::Gp::none; }
 
     // ---- faults ----------------------------------------------------------------
     virtual void mark_may_fault() = 0;

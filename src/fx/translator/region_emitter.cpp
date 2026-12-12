@@ -1229,6 +1229,7 @@ bool RegionEmitter::needs_edge_materialize(std::int32_t target) const {
 // ---- faults ---------------------------------------------------------------------------
 
 void RegionEmitter::mark_may_fault() {
+    if (delayed_cmp_) throw RetryTranslation{pc_, false};
     if (slot_alias_count_ != 0)   // tier 2: materialized before instructions that may fault
         throw RetryTranslation{pc_, false, RetryTranslation::Resource::aliases};
     fault_close();
@@ -1430,6 +1431,7 @@ void RegionEmitter::emit_exit_with_reason(std::uint64_t pc, ExitReason reason, s
 
 void RegionEmitter::emit_interpret_exit(std::int32_t index) {
     (void)index;
+    finish_compare();
     alias_resolve();     // tier 2
     forget_vec_zero();   // fp/neon
     flush_dirty();
@@ -2575,6 +2577,7 @@ void RegionEmitter::run() {
     fpconst_done_ = false;   // p3: vec_fp_const, computed at its first query
     cache_on_ = plan_.reg_cache;
     bool_reader_ = -1;       // e_ccmp fusion
+    delayed_cmp_ = nullptr;
     bool_in_slot_ = false;
     flags_saved_ = false;    // save_flags_around
     write_back_ = cache_on_ && plan_.write_back;
@@ -3702,6 +3705,31 @@ Gp RegionEmitter::get_nzcv() {
     return t;
 }
 
+Gp RegionEmitter::sign_mask(unsigned cond, unsigned bits, bool& inverted) const {
+    if (!plan_.optimize || bool_reader_ >= 0 || (cond > 1 && cond != 4 && cond != 5)) return Gp::none;
+    std::uint32_t changed = 0;
+    for (auto i = index_; i > 0 && index_ - i < 16; --i) {
+        if (plan_.insts[i].leader) break;
+        const auto& p = plan_.insts[i - 1];
+        if (p.flow != Flow::normal || p.conservative_writes || p.inline_call || lent_at(i - 1) != lent_) break;
+        changed |= p.writes;
+        if (!p.writes_flags) continue;
+        const auto& d = p.inst;
+        if (d.sf != (bits == 64) || d.rn >= 31 || (changed & (1u << d.rn)) || !pinned(d.rn)) break;
+        if (d.kind == Kind::logic_imm && d.op == 3 && d.rd == 31 &&
+            static_cast<std::uint64_t>(d.imm) == (1ull << (bits - 1))) {
+            inverted = cond == 0 || cond == 5; // TST sign bit: EQ and PL mean clear
+            return pin(d.rn);
+        }
+        if (cond >= 4 && d.kind == Kind::add_sub_imm && d.s && d.rd == 31 && !d.imm) {
+            inverted = cond == 5; // CMP #0: PL means clear
+            return pin(d.rn);
+        }
+        break;
+    }
+    return Gp::none;
+}
+
 Cond RegionEmitter::condition(unsigned arm_condition) {
     if (arm_condition >= 14) throw std::logic_error("condition(): AL/NV must be handled by the emitter");
     if (bool_reader_ >= 0 && bool_reader_ == index_) {
@@ -3769,6 +3797,7 @@ Gp RegionEmitter::call_helper(unsigned id, std::initializer_list<HelperArg> args
     if (effects == HelperEffects::pure) {
         prepare_clobber();
     } else {
+        finish_compare();
         materialize();
     }
     unsigned slot = kHelperArgSlot;

@@ -2679,6 +2679,39 @@ FX_TEST(neon_wave_i_fcsel_and_fp_prologue_dead_flags) {
     }
 }
 
+FX_TEST(neon_fcsel_integer_sign_mask) {
+    ensure_registered();
+    DiffRunner r;
+    r.machine.options.optimize = 1;
+    for (unsigned variant = 0; variant < 12; ++variant) {
+        const bool dbl = (variant & 1) != 0;
+        const bool overwrite = (variant & 2) != 0;
+        const bool other_bits = (variant & 4) != 0;
+        const bool compare = (variant & 8) != 0;
+        const auto flags = compare ? (dbl ? 0xf100015fu : 0x7100015fu) // cmp x10/w10,#0
+                                   : (dbl ? 0xf241015fu : 0x7201015fu) | (other_bits ? 1u << 10 : 0);
+        const auto sel = (dbl ? 0x1e610c02u : 0x1e210c02u) | (compare ? 4u << 12 : 0);
+        for (unsigned k = 0; k < 8; ++k) {
+            auto ctx = r.context(5128 + k);
+            ctx.x[10] = (std::uint64_t{k & 1u} << (dbl ? 63 : 31)) | ((k >> 1) & 1u);
+            ctx.x[6] = 4;
+            FX_REQUIRE(r.run({
+                dbl ? 0x1e612800u : 0x1e212800u,  // fadd s0/d0, s0/d0, s1/d1
+                flags,                             // compare with zero or test sign (optionally also bit 0)
+                overwrite ? 0xd280000au : 0xd280000bu,
+                sel, sel | (1u << 12) | 1u,       // FCSEL EQ/NE or MI/PL
+                0xf10004c6u, 0x54ffff41u,         // subs x6,x6,#1; b.ne loop
+            }, ctx, "FCSEL sign mask " + std::to_string(variant)));
+            if (!k && !overwrite && !other_bits && cpu_features().avx && !core::codegen_knob_bits()) {
+                const auto& code = r.machine.regions.front().code;
+                for (std::size_t i = 0; i + 2 < code.size(); ++i)
+                    FX_CHECK(!(code[i] == 0x0f && (code[i + 1] & 0xfe) == (compare ? 0x48 : 0x44) &&
+                               (code[i + 2] & 0xc7) == 5)); // no CMOVcc from the mask literal
+            }
+        }
+    }
+}
+
 // Wave N3 + O5a:
 // 1. emit_minmax_chain sz_dead single-op vminps/vmaxps lowering when feeding
 //    FCMGE/FCMEQ/FCMGT and result is overwritten, while preserving exact signed

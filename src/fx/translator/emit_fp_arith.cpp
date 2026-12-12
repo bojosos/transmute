@@ -2577,14 +2577,18 @@ bool emit_select(FpEmit& e, const Inst& in) {
             }
             const bool n_zero = n.is_mem || e.zero_above(in.rn, w);
             const bool m_zero = m.is_mem || e.zero_above(in.rm, w);
-            const bool swap = (!m_zero && n_zero) || (m_zero == n_zero && m.is_mem && !n.is_mem);
+            bool inverted = false;
+            Gp g = e.ctx.sign_mask(in.cond, bits, inverted);
+            const bool swap = g != Gp::none ? inverted : (!m_zero && n_zero) || (m_zero == n_zero && m.is_mem && !n.is_mem);
             const Opnd& a_op = swap ? n : m;
             const Opnd& b_op = swap ? m : n;
             const bool need_zero = !(swap ? n_zero : m_zero);
-            const Cond cc = swap ? x64::invert(e.ctx.condition(in.cond)) : e.ctx.condition(in.cond);
-            const Gp g = e.gtmp();
-            a.mov_imm(g, 0);
-            a.cmov(cc, bits, g, e.kconst(~0ULL, ~0ULL));
+            if (g == Gp::none) {
+                const Cond cc = swap ? x64::invert(e.ctx.condition(in.cond)) : e.ctx.condition(in.cond);
+                g = e.gtmp();
+                a.mov_imm(g, 0);
+                a.cmov(cc, bits, g, e.kconst(~0ULL, ~0ULL));
+            }
             const Xmm mask = e.tmp();
             if (dbl) e.movq(mask, g);
             else e.movd(mask, g);
