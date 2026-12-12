@@ -2122,6 +2122,11 @@ void build_plan(std::uint64_t guest_pc, const CodeSource& code, const TranslateO
                 }
             }
             vexposed |= eff_vreads & ~vwseen;
+            // A fault can observe the previous iteration's result even when
+            // the first explicit access in the block overwrites it. Pin such
+            // values so the back edge need not flush them to guest memory.
+            if (plan.optimize && level > 0 && pi.may_fault)
+                vexposed |= pi.vdirty_in & ~vwseen;
             vused |= eff_vreads | pi.vwrites;
             if (!overrides.old_pins) {
                 const auto first = (pi.reads & ~seen) | (pi.writes & ~wseen);

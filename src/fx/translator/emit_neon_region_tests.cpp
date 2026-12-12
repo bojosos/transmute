@@ -133,6 +133,43 @@ FX_TEST(neon_region_guarded_movemask_flags_and_extract) {
     }
 }
 
+static bool has_guard_pair(const std::vector<std::uint8_t>& code) {
+    for (std::size_t i = 0; i + 7 < code.size(); ++i) {
+        std::int32_t disp;
+        std::memcpy(&disp, code.data() + i + 3, 4);
+        if (code[i] != 0x41 || disp != spill_disp(0) || (i && code[i - 1] == 0x66)) continue;
+        if (code[i + 1] == 0x8b && code[i + 2] == 0x8f && code[i + 7] == 0xe3) return true; // mov ecx; jrcxz
+        if (code[i + 1] == 0x83 && code[i + 2] == 0xbf && code[i + 7] == 0) return true;    // cmp dword, 0
+    }
+    return false;
+}
+
+FX_TEST(neon_loop_invariant_movemask) {
+    ensure_registered();
+    DiffRunner r;
+    r.machine.options.optimize = 1;
+    for (unsigned seed = 0; seed < 24; ++seed) {
+        auto ctx = r.context(5420 + seed);
+        ctx.x[0] = 9;
+        if (seed & 1) ctx.v[0][0] = ctx.v[0][1] = 0x0000000100000001ull;
+        if (seed & 2) {
+            ctx.v[1][0] = 0x0000000100000000ull;
+            ctx.v[1][1] = 0x0000000300000002ull;
+        }
+        FX_REQUIRE(r.run({
+            0xf1000400u, // subs x0,x0,#1
+            0x6ea2e462u, // fcmgt v2.4s,v3.4s,v2.4s
+            0x4e201c42u, 0x6ea14442u, 0x4eb1b842u, 0x1e26004du,
+            0x8b0d0084u, // add x4,x4,x13
+            0x54ffff21u, // b.ne -7
+        }, ctx, "loop invariant mask and shift guards"));
+        if (!seed && neon::features().avx2 && !core::codegen_knob_bits() && neon::neon_on(neon::neon_mask_no_rcx)) {
+            // Read two adjacent 16-bit guards with one flag-preserving load.
+            FX_CHECK(has_guard_pair(r.machine.regions.front().code));
+        }
+    }
+}
+
 FX_TEST(neon_region_guarded_movemask_internal_entries) {
     ensure_registered();
     DiffRunner runner;
@@ -605,6 +642,7 @@ FX_TEST(neon_region_folded_access_faults_are_exact) {
     check_fault({add_ext(8, 9, 11, 6, 2), ldst_uimm(2, true, 0x10, 8, 3), movz(8, 2)}, 0, "add sxtw + ldr s");
     check_fault({add_imm(8, 9, 8), ldst_lane_s(false, 2, 8, 3), movz(8, 3)}, 0, "add imm + st1 lane");
     check_fault({add_imm(8, 9, 0x40), ldst_reg(4, true, 10, 3, true, 8, 5), movz(8, 4)}, 0, "add imm + ldr q reg lsl 4");
+    check_fault({add_imm(8, 9, 0x40), ldst_reg(4, false, 11, 6, true, 8, 5), movz(8, 4)}, 0, "add imm + str q sxtw 4");
     check_fault({add_imm(8, 9, 0x40), ldst_reg(3, false, 11, 6, true, 8, 5), movz(8, 4)}, 0, "add imm + str d sxtw");
     check_fault({add_imm(8, 8, 1), add_imm(8, 8, 1), add_imm(8, 8, 1), add_imm(8, 8, 1), add4s(23, 21, 22),
                  add_imm(8, 9, 0x30), ld1r(true, 2, 8, 5), add4s(24, 23, 5), add_imm(8, 3, 1), add_imm(8, 8, 1)},
@@ -781,6 +819,7 @@ FX_TEST(neon_region_mask_facts_differential) {
     struct RestoreKnobs { ~RestoreKnobs() { neon::neon_set_knobs_for_testing(-1); } } restore;
     neon::neon_set_knobs_for_testing(0);
     DiffRunner runner;
+    runner.machine.options.optimize = 1;
     auto* pool = reinterpret_cast<std::uint8_t*>(static_cast<std::uintptr_t>(runner.code_base() + kPool));
     const auto pool_off = static_cast<std::int32_t>(kPool) - static_cast<std::int32_t>(DiffRunner::kProgramOffset);
     struct Counts { std::uint32_t l[4]; } const counts[] = {
@@ -823,18 +862,21 @@ FX_TEST(neon_region_mask_facts_differential) {
                     // (shapes 2 and 4 AND with other masks).
                     if (compare == 0 && !special && cv == 0 && shape != 2 && shape != 4) FX_CHECK_EQ(runner.actual.x[0], 0x0123456789abcdefull);
                     if (!neon::features().avx2) continue;
-                    bool flag = false, inline_guard = false;
+                    bool flag = false, pair = false, inline_guard = false;
                     for (const auto& r : runner.machine.regions) {
+                        pair |= has_guard_pair(r.code);
                         flag |= contains(r.code, {0x41, 0x0f, 0xb7, 0x8f}) ||   // movzx ecx, word [r15 + disp32]
                                 contains(r.code, {0x66, 0x41, 0x83, 0xbf});     // cmp word [r15 + disp32], 0
                         inline_guard |= contains(r.code, {0x48, 0x8d, 0x49, 0xf1, 0xe3}) ||   // lea rcx, [rcx - 15]; jrcxz
                                         contains(r.code, {0x0f, 0x0f, 0x85});                 // cmp r32, 15; jne rel32
                     }
-                    // Loaded counts with an exact mask (MOVI #1 or USHR) use the checked flag.
-                    const bool want_flag = v.counts == Src::load && (v.ushr || v.mask == Src::movi1);
+                    // Counts are checked at their load or on entry. Only the
+                    // exact mask (MOVI #1 or USHR) needs no second flag.
+                    const bool want_flag = v.ushr || v.mask == Src::movi1;
                     FX_CHECK_EQ(flag, want_flag);
-                    FX_CHECK_EQ(inline_guard, !want_flag);
-                    flag_paths += flag;
+                    FX_CHECK_EQ(pair, !want_flag);
+                    FX_CHECK(!inline_guard);
+                    flag_paths += flag || pair;
                 }
             }
     std::printf("    %u runs, %u through checked flags\n", runs, flag_paths);
@@ -1673,6 +1715,21 @@ FX_TEST(neon_region_dead_vector_pin_loads_skipped) {
     runner.machine.options.optimize = -1;
     std::printf("    vector context loads: %u, loading every pin %u\n", loads[0], loads[1]);
     FX_CHECK(loads[0] < loads[1]);
+}
+
+FX_TEST(neon_region_loop_load_pin) {
+    ensure_registered();
+    DiffRunner r;
+    r.machine.options.optimize = 1;
+    auto ctx = r.context(78141);
+    ctx.x[0] = 17;
+    FX_REQUIRE(r.run({vf::ldst_uimm(4, true, 0, 16, 3), ta::add4s(2, 2, 3),
+                      subs_x_imm(0, 0, 1), b_cond(kNe, -3)}, ctx, "loop load pin"));
+    // The next load can fault before v3 has been overwritten.
+    bool pinned = false;
+    for (const auto& pin : r.machine.regions.front().pins)
+        pinned |= pin.vector && pin.guest == 3;
+    if (!core::codegen_knob_bits()) FX_CHECK(pinned);
 }
 
 FX_TEST(neon_region_dead_vector_pin_loads_fault_state) {

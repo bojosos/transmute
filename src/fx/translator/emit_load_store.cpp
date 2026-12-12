@@ -96,11 +96,10 @@ Mem RegionEmitter::index_address(Gp base, unsigned rm, unsigned option, unsigned
         }
     }
     if (shift <= 3) return ptr(base, index, 1u << shift, disp);
-    // shift 4 (Q): index * 16 via two lea (no EFLAGS change).
+    // Q scales by 16. Double once and let the access scale by eight.
     const Gp t = alloc();
-    a_.lea(64, t, x64::ptr_index(index, 8));
-    a_.lea(64, t, ptr(base, t, 2));
-    return ptr(t, disp);
+    a_.lea(64, t, ptr(index, index, 1));
+    return ptr(base, t, 8, disp);
 }
 
 // Xd = Xn + (ext(Xm) << amount) + imm of the active fold, in a fresh temp.

@@ -327,11 +327,10 @@ public:
             else a.movsx(64, effective, index, 32);
         }
         if (g.shift <= 3) return x64::ptr(base, effective, 1u << g.shift, g.disp);
-        // shift 4 (Q): index * 16 via two lea.
+        // Q scales by 16. Double once and let the access scale by eight.
         const x64::Gp t = temp_gpr();
-        a.lea(64, t, x64::ptr_index(effective, 8));
-        a.lea(64, t, x64::ptr(base, t, 2));
-        return x64::ptr(t, g.disp);
+        a.lea(64, t, x64::ptr(effective, effective, 1));
+        return x64::ptr(base, t, 8, g.disp);
     }
 
     // ---- vector value facts (added by neon fusion; additive) ------------------

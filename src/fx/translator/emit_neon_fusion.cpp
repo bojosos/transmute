@@ -340,14 +340,21 @@ unsigned emit_mask_reduce(EmitContext& ctx, std::span<const std::uint32_t> words
     const auto mask_fact = m.ushr ? EmitContext::VecFact{K::exact, {}} : ctx.vec_fact(m.rm, kOnes32);
     // AND 1 keeps bit 0; MOVMSKPS reads bit 31. Equal for lane masks.
     const bool sign_is_bit0 = m.ushr || ctx.vec_lane_masks(m.rn);
-    // The guard: none (both exact), one checked flag, or inline comparisons.
+    // Two adjacent mismatch flags can be checked together: both must be zero.
     const bool exact = counts_fact.k == K::exact && mask_fact.k == K::exact;
     const EmitContext::VecFact* flag = nullptr;
+    bool pair = false;
     bool inline_counts = false, inline_mask = false;
     if (!exact) {
         if (counts_fact.k == K::flag && mask_fact.k == K::exact) flag = &counts_fact;
         else if (mask_fact.k == K::flag && counts_fact.k == K::exact) flag = &mask_fact;
-        else {
+        else if (counts_fact.k == K::flag && mask_fact.k == K::flag &&
+                 counts_fact.flag.base == Gp::r15 && mask_fact.flag.base == Gp::r15 &&
+                 counts_fact.flag.index == Gp::none && mask_fact.flag.index == Gp::none &&
+                 mask_fact.flag.disp == counts_fact.flag.disp + 2) {
+            flag = &counts_fact;
+            pair = true;
+        } else {
             inline_counts = counts_fact.k != K::exact;
             inline_mask = mask_fact.k != K::exact;
         }
@@ -411,8 +418,9 @@ unsigned emit_mask_reduce(EmitContext& ctx, std::span<const std::uint32_t> words
 
     if (!exact) {
         if (flag) {
-            if (counter != Gp::none) a.movzx(32, counter, flag->flag, 16);
-            else a.cmp(16, flag->flag, 0);
+            if (counter == Gp::none) a.cmp(pair ? 32 : 16, flag->flag, 0);
+            else if (pair) a.mov(32, counter, flag->flag);
+            else a.movzx(32, counter, flag->flag, 16);
         } else {
             if (inline_counts) lanes_equal(v, t0, counts, kLaneIndex);
             if (inline_mask) {

@@ -2670,9 +2670,10 @@ void RegionEmitter::run() {
     set_lent(lent_at(start_index));   // tier 2: the start block may lie in a loop that lends pins
     normalize_entry_flags(start_index);
     entry_pins(start_index);
+    prepare_facts();
+    emit_fact_checks(-1, 1);   // invariant inputs, before the loop header
     jump_edge(start_index, -1, start_index == 0);   // from the empty cache (may load a loop's registers)
 
-    prepare_facts();
     for (std::int32_t i = 0; i < n; ++i) {
         if (i < skip_until_) continue;
         try {
@@ -4066,6 +4067,17 @@ void RegionEmitter::prepare_facts() {
     const auto n = static_cast<std::int32_t>(plan_.insts.size());
     bool preds_built = false;
     bool lmasks_built = false;
+    std::uint32_t invariant = 0;
+    if (plan_.optimize && plan_.entries.size() == 1 && checker) {
+        invariant = ~0u;
+        for (const auto& inst : plan_.insts) {
+            if (inst.conservative_writes || inst.flow == Flow::interpret) {
+                invariant = 0;
+                break;
+            }
+            invariant &= ~inst.vwrites;
+        }
+    }
     struct SameDepthDerived {
         std::int32_t use_idx;
         std::int32_t def_idx;
@@ -4181,13 +4193,17 @@ void RegionEmitter::prepare_facts() {
                     use.kind = 2;
                 } else if (all_match) {
                     use.kind = 0;
-                } else if (flaggable) {
+                } else if (flaggable || ((invariant & (1u << w.vec)) && s_.loop_of[i] >= 0)) {
                     std::size_t fl = 0;
                     while (fl < s_.fact_flags.size() && !(s_.fact_flags[fl].vec == w.vec && s_.fact_flags[fl].value == w.value))
                         ++fl;
                     if (fl == s_.fact_flags.size()) {
                         if (fl >= kMaxFactFlags) continue;
                         s_.fact_flags.push_back({w.vec, false, w.value});
+                        // A read-only live-in has no reaching definition in
+                        // the region. Check it once on the sole entry path.
+                        if (!flaggable)
+                            s_.fact_checks.push_back({-1, static_cast<std::uint16_t>(fl), 0, false, checker});
                     }
                     for (unsigned d = 0; d < n_defs; ++d) {
                         const std::uint8_t ck = kind[d] == FamilyFactDef::load128 ? 0 : value[d] == w.value ? 1 : 2;
