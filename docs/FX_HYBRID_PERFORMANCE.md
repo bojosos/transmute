@@ -44,25 +44,29 @@ kernel cannot establish application throughput.
 
 ## Release kernel results
 
-Five runs per logical CPU, with one warmup, through the guarded call
-and shifted arithmetic changes. The ARM64 and x64 programs use the same
+Six runs per logical CPU, with one warmup, through the narrow join
+change. The ARM64 and x64 programs use the same
 inputs. All result checks passed. Percentages are throughput relative
 to the native x64 build on the same logical CPU.
 
 | Kernel | P-core | E-core |
 | --- | ---: | ---: |
-| minmax | 83.8% | 93.5% |
-| minmax_ties | 74.0% | 72.6% |
-| compare_select | 93.6% | 95.2% |
-| scalar_inline | 99.7% | 103.5% |
-| scalar_calls | 100.8% | 103.1% |
-| guarded_calls | 108.3% | 124.8% |
-| texture_gather | 83.5% | 70.1% |
-| texture_large | 89.7% | 84.8% |
-| noise_lerp | 99.0% | 116.6% |
-| mask_reduce | 63.6% | 52.2% |
-| branch_live | 97.1% | 60.5% |
-| index_walk | 137.2% | 104.1% |
+| minmax | 85.2% | 93.4% |
+| minmax_ties | 73.0% | 72.3% |
+| compare_select | 93.7% | 95.0% |
+| scalar_inline | 99.3% | 103.8% |
+| scalar_calls | 100.1% | 103.2% |
+| guarded_calls | 116.1% | 125.0% |
+| texture_gather | 84.1% | 70.1% |
+| texture_large | 90.0% | 85.4% |
+| noise_lerp | 97.9% | 116.4% |
+| mask_reduce | 62.4% | 56.0% |
+| branch_live | 96.5% | 60.5% |
+| index_walk | 136.0% | 103.4% |
+
+Ten of twelve cleared 80% on CPU 0 and eight on CPU 4. A separate
+six-pair test of 32-byte hot loop alignment moved mask reduction
+by less than 1% in cycles on each core.
 
 The guarded helper dispatches one key in 256 through a callback. In an
 isolated five-pair run, copying only the common return path reduced its
@@ -267,6 +271,46 @@ milliseconds. Every run printed the same four results.
 DeltaBlue improved by about 5% on the P-cores and 4% on the E-cores.
 P-core Richards and compile churn had small regressions. Time the
 application separately from the isolated byte loops.
+
+## macOS single-thread suite
+
+The original runner and the build through the narrow join change
+ran one warmup and six alternating pairs on CPU 0 and CPU 6.
+Use `-MicroScale 180 -MicroReps 5` with the fifteen kernels below.
+The benchmark verifies checksums. Times are median ns per iteration.
+Throughput uses the native x64 reference from the same batch.
+
+| Kernel | P original | P updated | P throughput | E original | E updated | E throughput |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| atomics | 19.65 | 19.86 | 98% | 23.64 | 23.65 | 94% |
+| branchy | 1313 | 1307 | 276% | 3360 | 3358 | 157% |
+| call_ret | 13211 | 9146 | 64% | 20497 | 17588 | 51% |
+| fp_float | 5.33 | 5.46 | 92% | 8.63 | 8.64 | 78% |
+| fp_scalar | 119.0 | 120.4 | 107% | 312.0 | 312.1 | 101% |
+| indirect_calls | 12.16 | 11.98 | 61% | 17.89 | 16.90 | 71% |
+| int_hash | 210.3 | 209.4 | 181% | 322.7 | 323.4 | 201% |
+| int_mix | 6.10 | 6.04 | 90% | 9.29 | 9.30 | 89% |
+| interp_goto | 19.26 | 9.98 | 91% | 34.29 | 15.85 | 78% |
+| interp_switch | 11.45 | 10.92 | 103% | 22.64 | 23.34 | 73% |
+| libc_calls | 30.25 | 21.28 | 43% | 52.19 | 35.63 | 53% |
+| mem_own | 260.7 | 84.9 | 212% | 593.8 | 169.5 | 247% |
+| neon_intrin | 302.9 | 300.9 | 319% | 498.7 | 490.0 | 292% |
+| ptr_chase | 204.5 | 213.5 | 96% | 424.1 | 392.0 | 99% |
+| vec_portable | 336.7 | 284.3 | 78% | 626.0 | 524.5 | 75% |
+
+Eleven of fifteen cleared 80% on CPU 0 and eight on CPU 6. The extra
+LL/SC atomic variant lacks a separate native reference and is excluded
+from both counts. Across all sixteen timings the geometric mean speedup
+over the original translator was 1.183× and 1.196× respectively.
+The largest gains came from scalar byte loops and computed goto.
+The E-core switch and P-core pointer chase took longer in this batch,
+with both bootstrap intervals spanning equal performance.
+
+Computed goto benefited from keeping dispatch within the translated
+region. A table scan can pick up an unrelated array of function
+pointers after the labels. Limiting the retained targets to the nearby
+cluster leaves the range check and ordinary lookup in place for any
+outlier, including a target written after translation.
 
 ## macOS calls and byte loops
 
