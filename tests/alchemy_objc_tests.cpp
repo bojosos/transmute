@@ -214,6 +214,7 @@ void test_dynamic_registration() {
 }
 void test_protected_transaction_rollback() {
     Fixture f; constexpr Address data = 0x300000000ULL;
+    static_cast<void>(f.process.install_function("_malloc", [&f](auto& s, auto&) { s.x[0] = f.process.allocate_guest(s.x[0]); }));
     f.engine.map_memory(data, 4096);
     const auto cls = f.runtime.register_native_class("CategoryTarget", f.runtime.find_class("NSObject"));
     static_cast<void>(f.runtime.add_native_method(cls, "answer", [](auto& s, auto&) { s.x[0] = 27; }));
@@ -234,11 +235,29 @@ void test_protected_transaction_rollback() {
     f.engine.set_memory_access(data, true, false, true);
     const auto object = f.runtime.allocate(cls), category_method = f.call("_class_getInstanceMethod", {cls, sel});
     require(f.call("_objc_msgSend", {object, sel}) == 42, "category method was not registered");
+    const auto count = f.process.allocate_guest(4);
+    const auto methods = f.call("_class_copyMethodList", {cls, count});
+    require(f.engine.read32(count) == 2 && f.engine.read64(methods) == category_method &&
+            f.call("_method_invoke", {object, f.engine.read64(methods + 8)}) == 27,
+            "reflection must keep the original method behind its category replacement");
+    const auto clone = f.call("_objc_duplicateClass", {cls, f.string("CategoryTargetCopy"), 0});
+    const auto copy = f.call("_class_copyMethodList", {clone, count});
+    require(f.engine.read32(count) == 2 && f.engine.read64(copy) != category_method &&
+            f.engine.read64(copy + 8) != f.engine.read64(methods + 8) &&
+            f.call("_method_invoke", {object, f.engine.read64(copy + 8)}) == 27,
+            "a class copy must have independent descriptors for both category and base methods");
+    f.call("_objc_disposeClassPair", {clone});
     const std::array<Address, 1> ids{17}; f.runtime.rollback_images(ids);
+    const auto restored = f.call("_class_copyMethodList", {cls, count});
+    require(f.engine.read32(count) == 1 && f.engine.read64(restored) == f.engine.read64(methods + 8),
+            "category method remained visible after rollback");
     require(f.engine.read64(data + 8) == data + 288 && !f.engine.query_region(data)->writable, "rollback failed to restore protected selector and permissions");
     require(f.call("_objc_msgSend", {object, sel}) == 27, "rollback failed to restore category target method");
     bool invalid{}; try { f.call("_method_getImplementation", {category_method}); } catch (const std::runtime_error&) { invalid = true; }
     require(invalid, "rolled-back category method remained registered");
+    invalid = false;
+    try { f.call("_method_getImplementation", {f.engine.read64(copy + 8)}); } catch (const std::runtime_error&) { invalid = true; }
+    require(invalid, "disposed class left its hidden method registered");
     f.call("_objc_release", {object});
 }
 void test_protocols() {
@@ -417,6 +436,8 @@ void test_objc4_conformance_fixes() {
     // 4. Word-aligned class_getInstanceSize, shared metaclass on objc_duplicateClass, and disposing registered pairs.
     const auto gen_export = f.process.resolve(alchemy::objc_library, "__objc_debug_realized_class_generation_count");
     require(gen_export.has_value(), "_objc_debug_realized_class_generation_count missing");
+    const auto debugger_count = f.process.resolve(alchemy::objc_library, "_objc_debug_realized_class_generation_count");
+    require(debugger_count && debugger_count->address == gen_export->address, "debugger class generation symbol");
     const auto gen_before = f.engine.read64(gen_export->address);
     const auto pair = f.call("_objc_allocateClassPair", {root, f.string("AlignedPair"), 0});
     require(pair && f.call("_class_addIvar", {pair, f.string("flag"), 1, 0, f.string("c")}) == 1, "add 1-byte ivar");

@@ -2,6 +2,7 @@
 // stubs under System/Library/Frameworks. Keep imports and autolinking together.
 module ObjectiveC [system] {
   header "objc/objc.h"
+  header "objc/objc-sync.h"
   header "objc/NSObject.h"
   header "objc/message.h"
   header "objc/runtime.h"
@@ -18,9 +19,12 @@ module CoreFoundation [system] {
   header "CoreFoundation/CFBundle.h"
   header "CoreFoundation/CFDate.h"
   header "CoreFoundation/CFError.h"
+  header "CoreFoundation/CFLocale.h"
   header "CoreFoundation/CFPreferences.h"
   header "CoreFoundation/CFPropertyList.h"
   header "CoreFoundation/CFSet.h"
+  header "CoreFoundation/CFString.h"
+  header "CoreFoundation/CFURL.h"
   link framework "CoreFoundation"
   export *
 }
@@ -35,8 +39,10 @@ module Foundation [system] {
   header "Foundation/NSGeometry.h"
   header "Foundation/NSObject.h"
   header "Foundation/NSObjCRuntime.h"
+  header "Foundation/NSOrderedSet.h"
   header "Foundation/NSPropertyList.h"
   header "Foundation/NSRange.h"
+  header "Foundation/NSSortDescriptor.h"
   link framework "Foundation"
   export *
 }

@@ -398,11 +398,40 @@ void test_runtime_api() {
     const auto method = f.call("_class_getInstanceMethod", {cls, f.runtime.selector("sum:with:")});
     require(f.call("_method_getNumberOfArguments", {method}) == 4, "method_getNumberOfArguments");
     const auto read = [&f](Address address) { const auto bytes = f.engine.read_string(address, 1, 64); return std::string(bytes.begin(), bytes.end()); };
+    const auto fresh_name = f.string("lookupOnly:");
+    require(read(f.call("_sel_getName", {0})) == "<null selector>" &&
+            !f.call("_sel_lookUpByName", {0}) && !f.call("_sel_lookUpByName", {fresh_name}), "null and unregistered selectors");
+    const auto fresh_sel = f.call("_sel_registerName", {fresh_name});
+    require(fresh_sel && f.call("_sel_lookUpByName", {fresh_name}) == fresh_sel, "lookup finds a registered selector");
+    const auto bare_root = f.runtime.register_native_class("BareRoot", 0, 8);
+    const auto forward = f.export_address("__objc_msgForward");
+    require(f.call("_class_getMethodImplementation", {bare_root, fresh_sel}) == forward,
+            "missing method on a root class without a resolver");
+    const auto child = f.runtime.register_native_class("ApiChild", cls, 8);
+    const auto inherited = f.runtime.selector("sum:with:");
+    require(f.call("_class_addMethod", {child, inherited, 0, 0}) &&
+            f.call("_class_getMethodImplementation", {child, inherited}) == forward, "nil IMP masks an inherited method");
+    const auto selectors = f.process.allocate_guest(24), implementations = f.process.allocate_guest(24);
+    const auto failures = f.process.allocate_guest(4), imp = f.code(return_27);
+    f.engine.write64(selectors, inherited);
+    f.engine.write64(selectors + 8, fresh_sel);
+    f.engine.write64(selectors + 16, inherited);
+    for (unsigned i = 0; i < 3; ++i) f.engine.write64(implementations + 8 * i, imp);
+    const auto rejected = f.call("_class_addMethodsBulk", {child, selectors, implementations, 0, 3, failures});
+    require(rejected && f.engine.read32(failures) == 2 && f.engine.read64(rejected) == inherited &&
+            f.engine.read64(rejected + 8) == inherited && !f.engine.read64(rejected + 16) &&
+            f.call("_class_getMethodImplementation", {child, fresh_sel}) == imp &&
+            f.call("_class_getMethodImplementation", {child, inherited}) == forward, "bulk addition reports only conflicts");
+    static_cast<void>(f.call("_class_replaceMethodsBulk", {child, selectors, implementations, 0, 1}));
+    require(f.call("_class_getMethodImplementation", {child, inherited}) == imp, "bulk replacement overrides forwarding");
     require(read(f.call("_method_copyReturnType", {method})) == "q" && read(f.call("_method_copyArgumentType", {method, 1})) == ":" &&
             f.call("_method_copyArgumentType", {method, 4}) == 0, "method_copyReturnType/ArgumentType");
     const auto buffer = f.process.allocate_guest(16);
     static_cast<void>(f.call("_method_getArgumentType", {method, 0, buffer, 16}));
     require(read(buffer) == "@", "method_getArgumentType");
+    static_cast<void>(f.call("_method_getArgumentType", {method, UINT32_MAX, buffer, 16}));
+    require(!f.call("_method_copyArgumentType", {method, UINT32_MAX}) && !f.engine.read64(buffer),
+            "an out-of-range unsigned argument index must not wrap to the return type");
     require(f.add_guest_method(cls, "frame:", f.code(return_42), "{CGRect={CGPoint=dd}{CGSize=dd}}40@0:8^{CGRect={CGPoint=dd}{CGSize=dd}}16@\"NSString\"24@?32"),
             "struct method");
     const auto struct_method = f.call("_class_getInstanceMethod", {cls, f.runtime.selector("frame:")});
@@ -434,10 +463,23 @@ void test_runtime_api() {
     require(read(f.call("_property_copyAttributeValue", {property, f.string("T")})) == "@\"NSString\"" &&
             f.call("_property_copyAttributeValue", {property, f.string("R")}) == 0, "property_copyAttributeValue");
     const auto count = f.process.allocate_guest(4);
+    f.engine.write32(count, 7);
+    require(!f.call("_property_copyAttributeList", {0, count}) && !f.engine.read32(count), "null property");
     const auto list = f.call("_property_copyAttributeList", {property, count});
     require(list && f.engine.read32(count) == 2 && read(f.engine.read64(list)) == "T" && read(f.engine.read64(list + 24)) == "", "property_copyAttributeList");
     require(f.call("_class_replaceProperty", {cls, f.string("title"), attributes, 1}) == 1 &&
             read(f.call("_property_getAttributes", {f.call("_class_getProperty", {cls, f.string("title")})})) == "T@\"NSString\"", "class_replaceProperty");
+    const auto external_property = f.process.allocate_guest(16);
+    f.engine.write64(external_property, f.string("custom"));
+    f.engine.write64(external_property + 8, f.string("Sfoo\",\"longName\"bar,,N"));
+    require(read(f.call("_property_copyAttributeValue", {external_property, f.string("longName")})) == "bar" &&
+            !f.call("_property_copyAttributeValue", {external_property, 0}), "caller-owned property and quoted attribute name");
+    const auto custom_attributes = f.process.allocate_guest(32);
+    f.engine.write64(custom_attributes, f.string("skip")); f.engine.write64(custom_attributes + 8, 0);
+    f.engine.write64(custom_attributes + 16, f.string("longName")); f.engine.write64(custom_attributes + 24, f.string(""));
+    require(f.call("_class_addProperty", {cls, f.string("custom"), custom_attributes, 2}) &&
+            read(f.call("_property_getAttributes", {f.call("_class_getProperty", {cls, f.string("custom")})})) == "\"longName\"",
+            "skip a null value and preserve an empty value");
     // +allocWithZone: ignores the zone (any zone, as Apple's runtime).
     const auto zoned = f.call("_objc_msgSend", {root, f.runtime.selector("allocWithZone:"), 0x1234});
     require(zoned != 0 && f.call("_object_getClass", {zoned}) == root, "allocWithZone: with a zone");
@@ -481,8 +523,14 @@ void test_runtime_api() {
     // objc_duplicateClass: same superclass and methods, each its own Method; Nil for a taken name.
     const auto original = f.call("_objc_allocateClassPair", {root, f.string("AlchemyDupOriginal"), 0});
     require(f.add_guest_method(original, "answer", f.code(return_27)), "a method to duplicate");
+    const auto ivar_name = f.string("_number");
+    require(f.call("_class_addIvar", {original, ivar_name, 8, 3, f.string("q")}), "an ivar to duplicate");
+    static_cast<void>(f.call("_class_setVersion", {original, 19}));
     static_cast<void>(f.call("_objc_registerClassPair", {original}));
     const auto duplicate = f.call("_objc_duplicateClass", {original, f.string("AlchemyDupCopy"), 0});
+    const auto original_ivar = f.call("_class_getInstanceVariable", {original, ivar_name});
+    require(original_ivar && f.call("_class_getInstanceVariable", {duplicate, ivar_name}) == original_ivar &&
+            f.call("_class_getVersion", {duplicate}) == 19, "duplicate preserves ivar identity and class version");
     const auto answer = f.runtime.selector("answer");
     require(duplicate != 0 && duplicate != original && f.call("_class_getSuperclass", {duplicate}) == root &&
             f.call("_objc_getClass", {f.string("AlchemyDupCopy")}) == duplicate, "objc_duplicateClass registers the copy");
@@ -587,6 +635,24 @@ void test_runtime_api() {
 }
 
 } // namespace
+
+void test_host_state_probes() {
+    struct State final : alchemy::ObjectPayload {};
+    Fixture f;
+    const auto foreign = f.process.allocate_guest(32);
+    require(!f.runtime.find_host_state<State>(0) && !f.runtime.find_host_state<State>(foreign) &&
+            !f.process.objects().peek(foreign), "a guest pointer probe must not require or adopt an object");
+    bool rejected = false;
+    try { static_cast<void>(f.runtime.host_state<State>(foreign)); }
+    catch (const std::runtime_error&) { rejected = true; }
+    require(rejected, "creating state still requires an object store record");
+    const auto object = f.runtime.allocate(f.runtime.find_class("NSObject"));
+    require(!f.runtime.find_host_state<State>(object), "probe of a fresh object must not create state");
+    const auto state = f.runtime.host_state<State>(object);
+    require(f.runtime.find_host_state<State>(object) == state, "probe must return the attached state");
+    static_cast<void>(f.call("_objc_release", {object}));
+    require(!f.runtime.find_host_state<State>(object), "a released object has no attached state");
+}
 
 // A dealloc that destructs the object and keeps its memory, as Chrome's Objective-C zombies do
 // (objc_destructInstance, then object_dispose much later): until object_dispose no new object
@@ -747,6 +813,7 @@ int main(int argc, char** argv) {
         }
         if (!bench_only) test_runtime_api();
         if (!bench_only) test_concurrent_flush();
+        if (!bench_only) test_host_state_probes();
         if (!bench_only) test_destructed_memory_kept();
         if (!bench_only) test_hook_chains();
         if (!bench_only) test_retain_during_dealloc();

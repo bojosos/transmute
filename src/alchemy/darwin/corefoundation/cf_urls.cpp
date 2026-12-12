@@ -95,7 +95,7 @@ Ranges byte_ranges(std::string_view text) {
     const auto query = text.substr(0, end).find('?', at);
     const auto path_end = query == std::string_view::npos ? end : query;
     const auto last_slash = text.substr(0, path_end).rfind('/');
-    const auto parameter = text.substr(0, path_end).find(';', last_slash == std::string_view::npos ? at : last_slash);
+    const auto parameter = text.substr(0, path_end).find(';', std::max(at, last_slash + 1));
     const auto path_stop = parameter == std::string_view::npos ? path_end : parameter;
     set(component_path, at, path_stop - at, at, path_stop - at);
     if (parameter != std::string_view::npos) set(component_parameter_string, parameter + 1, path_end - parameter - 1, parameter, path_end - parameter);
@@ -124,6 +124,15 @@ public:
     Address retained(Address object) { return object ? retain(object) : 0; }
     // The URL string as created (relative, without its base).
     std::string url_string(Address url) { return text_of(send(url, "relativeString")); }
+    Address file_url(std::string path, bool directory, Address base) {
+        if (base && !path.starts_with('/')) {
+            auto parent = text_of(send(base, "path"));
+            if (!send(base, "hasDirectoryPath")) parent.resize(parent.rfind('/') + 1);
+            if (!parent.empty() && !parent.ends_with('/')) parent += '/';
+            path = parent + path;
+        }
+        return cf.file_url(path, directory);
+    }
     void write_error(Address out, Address error) { if (out) memory().write64(out, error ? retain(error) : 0); }
 
     // Percent escapes.
@@ -176,9 +185,8 @@ public:
             if (units[at] != '%' || at + 2 >= units.size() || !hex(units[at + 1]) || !hex(units[at + 2])) { out.push_back(units[at++]); continue; }
             // A run of escapes decodes together (a multi-byte character).
             std::vector<std::uint8_t> run;
-            std::vector<std::size_t> starts;
+            const auto start = at;
             while (at + 2 < units.size() && units[at] == '%' && hex(units[at + 1]) && hex(units[at + 2])) {
-                starts.push_back(at);
                 run.push_back(static_cast<std::uint8_t>(hex_value(units[at + 1]) * 16 + hex_value(units[at + 2])));
                 at += 3;
             }
@@ -189,14 +197,27 @@ public:
             if (!decoded) return std::nullopt;
             const auto text = cf.units(decoded);
             process.objects().release(decoded);
-            // Characters to leave escaped keep their escape (ASCII ones: one byte each).
-            if (text.size() == run.size()) {
-                for (std::size_t k = 0; k < text.size(); ++k) {
-                    if (std::find(leave_units.begin(), leave_units.end(), text[k]) != leave_units.end())
-                        out.insert(out.end(), units.begin() + static_cast<std::ptrdiff_t>(starts[k]), units.begin() + static_cast<std::ptrdiff_t>(starts[k] + 3));
-                    else out.push_back(text[k]);
-                }
-            } else out.insert(out.end(), text.begin(), text.end());
+            // A run like %2f%C3%A9 has three bytes but only two characters. Keep
+            // the original spelling of each escape the caller wants preserved.
+            const bool utf8 = encoding == 0x08000100;
+            if (leave_units.empty() || (!utf8 && text.size() != run.size())) {
+                out.insert(out.end(), text.begin(), text.end());
+                continue;
+            }
+            auto source = start;
+            for (std::size_t k = 0; k < text.size();) {
+                const auto c = text[k];
+                const auto count = c >= 0xd800 && c < 0xdc00 && k + 1 < text.size() ? 2U : 1U;
+                const auto bytes = !utf8 || c < 0x80 ? 1U : c < 0x800 ? 2U : count == 2 ? 4U : 3U;
+                const auto end = source + bytes * 3;
+                if (end > at) return std::nullopt;
+                const auto first = text.begin() + static_cast<std::ptrdiff_t>(k);
+                if (std::search(leave_units.begin(), leave_units.end(), first, first + count) != leave_units.end())
+                    out.insert(out.end(), units.begin() + static_cast<std::ptrdiff_t>(source), units.begin() + static_cast<std::ptrdiff_t>(end));
+                else out.insert(out.end(), first, first + count);
+                source = end;
+                k += count;
+            }
         }
         return cf.string_utf16(out);
     }
@@ -235,7 +256,7 @@ void Urls::install() {
     // CFStringRef CFURLCopyStrictPath(url, Boolean* isAbsolute): the escaped path without its leading "/".
     raw(core_foundation, "_CFURLCopyStrictPath", [this](CpuState& s, GuestMemory& m) {
         const auto text = url_string(s.x[0]);
-        const auto& path = byte_ranges(text).parts[component_path];
+        const auto path = byte_ranges(text).parts[component_path];
         std::string value = path.location >= 0 ? text.substr(static_cast<std::size_t>(path.location), static_cast<std::size_t>(path.length)) : std::string();
         const bool absolute = value.starts_with('/');
         if (absolute) value.erase(0, 1);
@@ -245,7 +266,7 @@ void Urls::install() {
     // CFStringRef CFURLCopyParameterString(url, charactersToLeaveEscaped)
     raw(core_foundation, "_CFURLCopyParameterString", [this](CpuState& s, GuestMemory&) {
         const auto text = url_string(s.x[0]);
-        const auto& part = byte_ranges(text).parts[component_parameter_string];
+        const auto part = byte_ranges(text).parts[component_parameter_string];
         if (part.location < 0) { s.x[0] = 0; return; }
         const auto raw_value = string_of(text.substr(static_cast<std::size_t>(part.location), static_cast<std::size_t>(part.length)));
         const auto value = replace_escapes(raw_value, s.x[1], 0x08000100);
@@ -256,18 +277,15 @@ void Urls::install() {
     raw(core_foundation, "_CFURLCreateWithFileSystemPathRelativeToBase", [this](CpuState& s, GuestMemory&) {
         default_allocator(s.x[0]);
         if (s.x[2] != 0) fail("CFURLCreateWithFileSystemPathRelativeToBase: only kCFURLPOSIXPathStyle");
-        auto path = text_of(s.x[1]);
-        if (!path.starts_with('/') && s.x[4]) path = text_of(send(s.x[4], "path")) + "/" + path;
-        s.x[0] = retained(send(url_class, "fileURLWithPath:isDirectory:", {string_of(path), s.x[3] & 0xff}));
+        s.x[0] = file_url(text_of(s.x[1]), (s.x[3] & 0xff) != 0, s.x[4]);
     });
     // CFURLCreateFromFileSystemRepresentationRelativeToBase(alloc, buffer, bufLen, isDirectory, baseURL)
     raw(core_foundation, "_CFURLCreateFromFileSystemRepresentationRelativeToBase", [this](CpuState& s, GuestMemory& m) {
         default_allocator(s.x[0]);
-        std::vector<std::uint8_t> bytes(static_cast<std::size_t>(std::min<Address>(s.x[2], 1u << 20)));
+        if (s.x[2] > (1u << 20)) { s.x[0] = 0; return; }
+        std::vector<std::uint8_t> bytes(static_cast<std::size_t>(s.x[2]));
         if (!bytes.empty()) m.read_bytes(s.x[1], bytes);
-        std::string path(bytes.begin(), bytes.end());
-        if (!path.starts_with('/') && s.x[4]) path = text_of(send(s.x[4], "path")) + "/" + path;
-        s.x[0] = retained(send(url_class, "fileURLWithPath:isDirectory:", {string_of(path), s.x[3] & 0xff}));
+        s.x[0] = file_url(std::string(bytes.begin(), bytes.end()), (s.x[3] & 0xff) != 0, s.x[4]);
     });
     // CFURLRef CFURLCreateAbsoluteURLWithBytes(alloc, bytes, length, encoding, baseURL, useCompatibilityMode)
     raw(core_foundation, "_CFURLCreateAbsoluteURLWithBytes", [this](CpuState& s, GuestMemory&) {
@@ -282,7 +300,7 @@ void Urls::install() {
     raw(core_foundation, "_CFURLGetBytes", [this](CpuState& s, GuestMemory& m) {
         const auto text = url_string(s.x[0]);
         if (!s.x[1]) { s.x[0] = text.size(); return; }
-        if (text.size() > s.x[2]) { s.x[0] = static_cast<Address>(-1); return; }
+        if (s.x[2] > INT64_MAX || text.size() > s.x[2]) { s.x[0] = static_cast<Address>(-1); return; }
         if (!text.empty()) m.write_bytes(s.x[1], std::span(reinterpret_cast<const std::uint8_t*>(text.data()), text.size()));
         s.x[0] = text.size();
     });

@@ -4,13 +4,6 @@
 #include <CoreFoundation/CoreFoundation.h>
 #include <stdio.h>
 
-typedef CFOptionFlags CFStringCompareFlags;
-CFRange CFStringFind(CFStringRef string, CFStringRef find, CFStringCompareFlags options);
-CFRange CFStringGetRangeOfComposedCharactersAtIndex(CFStringRef string, CFIndex index);
-double CFStringGetDoubleValue(CFStringRef string);
-CFMutableStringRef CFStringCreateMutable(CFAllocatorRef allocator, CFIndex maximum);
-void CFStringAppendFormat(CFMutableStringRef string, CFDictionaryRef options, CFStringRef format, ...);
-
 static int failures;
 static void check(int passed, const char *what) {
     if (!passed) {

@@ -90,33 +90,7 @@ void install_mutable_string(Support& support) {
         require_mutable(*s, c.x[0], "setString:", c.x[30]);
         s->cf.replace_string_units(c.x[0], units_of(*s, c.x[2]));
     }, "v@:@");
-    // replaceOccurrencesOfString:withString:options:range: (literal search;
-    // NSCaseInsensitiveSearch = 1 and NSBackwardsSearch = 4 are not provided).
-    add(string_class, "replaceOccurrencesOfString:withString:options:range:", [s](CpuState& c, GuestMemory&) {
-        if (c.x[4] & ~std::uint64_t{2 /* NSLiteralSearch */})
-            unsupported("-[NSMutableString replaceOccurrencesOfString:withString:options:range:] options other than NSLiteralSearch");
-        auto units = units_of(*s, c.x[0]);
-        const auto target = units_of(*s, c.x[2]), with = units_of(*s, c.x[3]);
-        const auto location = c.x[5], length = c.x[6];
-        check_range(units, location, length, "replaceOccurrencesOfString:withString:options:range:");
-        if (target.empty()) fail("-[NSMutableString replaceOccurrencesOfString:...]: empty search string");
-        Units out(units.begin(), units.begin() + static_cast<std::ptrdiff_t>(location));
-        std::uint64_t count = 0;
-        std::size_t at = location;
-        const auto end = location + length;
-        while (at < end) {
-            if (at + target.size() <= end && std::equal(target.begin(), target.end(), units.begin() + static_cast<std::ptrdiff_t>(at))) {
-                out.insert(out.end(), with.begin(), with.end());
-                at += target.size();
-                ++count;
-            } else {
-                out.push_back(units[at++]);
-            }
-        }
-        out.insert(out.end(), units.begin() + static_cast<std::ptrdiff_t>(end), units.end());
-        if (count) s->cf.replace_string_units(c.x[0], std::move(out));
-        c.x[0] = count;
-    }, "Q@:@@Q{_NSRange=QQ}");
+    // Both occurrence-replacement selectors share the search engine in strings.cpp.
 
     // -[NSString mutableCopy] is Foundation's (foundation_extra.cpp): a mutable copy.
 

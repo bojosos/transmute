@@ -207,6 +207,9 @@ struct ObjcRuntime::Impl {
         std::atomic<bool> swift_pending{false};
         bool forbids_associated_objects{};   // RO_FORBIDS_ASSOCIATED_OBJECTS (subclasses inherit it)
         std::map<Address, Method> methods;
+        // A category can hide a method from dispatch while its Method remains
+        // visible to reflection. Keep descriptors in order of replacement.
+        std::vector<Address> shadowed_methods;
         std::vector<ObjcIvarInfo> ivars;
         // Declared properties (a metaclass's are the class properties):
         // category properties first, then baseProperties, as objc4's attachLists.
@@ -281,7 +284,9 @@ struct ObjcRuntime::Impl {
     std::map<Address, Image> images;
     std::map<Address, std::uint64_t> method_owners;
     std::map<Address, ObjcIvarInfo> ivar_records;
-    std::unordered_set<Address> property_records; // property_t entries of registered classes (objc_property_t)
+    // objc_duplicateClass shares property_t records with its source. Retiring
+    // either class must leave the other class's descriptors usable.
+    std::unordered_map<Address, std::size_t> property_records;
     std::map<Address, std::shared_ptr<Protocol>> protocols;
     std::map<std::string, Address, std::less<>> protocol_names;
     std::set<Address> constructing_protocols;   // objc_allocateProtocol'd, not yet registered
@@ -387,9 +392,13 @@ struct ObjcRuntime::Impl {
         const auto* value = class_table.find(address);
         return value && !value->protocol_marker;
     }
+    void forget_property(Address address) {
+        const auto it = property_records.find(address);
+        if (it != property_records.end() && --it->second == 0) property_records.erase(it);
+    }
     void publish_class(const std::shared_ptr<Class>& value) {
         if (value->metaclass) value->initialized = true;
-        for (const auto& property : value->properties) property_records.insert(property.address);
+        for (const auto& property : value->properties) ++property_records[property.address];
         classes.emplace(value->address, value);
         class_table.insert(value->address, value.get());
         if (!value->metaclass && realized_class_generation_slot) {
@@ -401,7 +410,7 @@ struct ObjcRuntime::Impl {
         const auto found = classes.find(address);
         if (found == classes.end()) return;
         class_table.erase(address);
-        for (const auto& property : found->second->properties) property_records.erase(property.address);
+        for (const auto& property : found->second->properties) forget_property(property.address);
         retired_classes.push_back(found->second);
         classes.erase(found);
     }
@@ -852,13 +861,18 @@ struct ObjcRuntime::Impl {
         if (depth > 32) throw std::runtime_error("Objective-C message forwarding does not end: " + message_name(receiver, actual, sel, memory));
         const bool class_receiver = [&] { const auto* value = class_table.find(receiver); return value && !value->protocol_marker; }();
         const auto resolver = class_receiver ? sel_resolve_class : sel_resolve_instance;
-        if (!skip_resolve && sel != sel_resolve_class && sel != sel_resolve_instance && sel != sel_forwarding_target) {
+        const auto resolver_receiver = class_receiver ? receiver : actual;
+        // A custom root class need not implement NSObject's optional resolution
+        // or fast-forwarding hooks. Never forward a missing hook to itself.
+        if (!skip_resolve && sel != sel_resolve_class && sel != sel_resolve_instance && sel != sel_forwarding_target &&
+            class_responds(object_class(resolver_receiver), resolver)) {
             CallRegs query{};
             query.x[2] = sel;
-            if (send_message(class_receiver ? receiver : actual, 0, resolver, query).x0 & 0xff)
-                if (const auto entry = method(start ? start : actual, sel)) return entry->implementation;
+            static_cast<void>(send_message(resolver_receiver, 0, resolver, query));
+            if (const auto entry = method(start ? start : actual, sel)) return entry->implementation;
         }
-        if (forwarded && !start && sel != sel_forwarding_target && sel != sel_resolve_class && sel != sel_resolve_instance) {
+        if (forwarded && !start && sel != sel_forwarding_target && sel != sel_resolve_class && sel != sel_resolve_instance &&
+            class_responds(actual, sel_forwarding_target)) {
             CallRegs query{};
             query.x[2] = sel;
             const auto target = send_message(receiver, 0, sel_forwarding_target, query).x0;
@@ -887,11 +901,11 @@ struct ObjcRuntime::Impl {
         { std::lock_guard lock(mutex); meta = cls(cls_address)->metaclass; }
         // A metaclass's instances are classes: +resolveClassMethod: goes to the class itself,
         // which a metaclass record does not name here, so only instance methods resolve.
-        if (!meta) {
+        if (!meta && class_responds(object_class(cls_address), sel_resolve_instance)) {
             CallRegs query{};
             query.x[2] = sel;
-            if (send_message(cls_address, 0, sel_resolve_instance, query).x0 & 0xff)
-                if (const auto entry = method(cls_address, sel)) return entry->implementation;
+            static_cast<void>(send_message(cls_address, 0, sel_resolve_instance, query));
+            if (const auto entry = method(cls_address, sel)) return entry->implementation;
         }
         return message_forward;
     }
@@ -1555,7 +1569,13 @@ struct ObjcRuntime::Impl {
         // The class's own methods (not its superclasses'), as Method descriptors.
         function("_class_copyMethodList", [this](auto& s, auto& m) {
             std::vector<Address> values;
-            { std::lock_guard lock(mutex); if (s.x[0]) for (const auto& [sel, entry] : cls(s.x[0])->methods) values.push_back(entry.descriptor); }
+            if (s.x[0]) {
+                std::lock_guard lock(mutex);
+                const auto owner = cls(s.x[0]);
+                values.reserve(owner->methods.size() + owner->shadowed_methods.size());
+                for (const auto& [sel, entry] : owner->methods) values.push_back(entry.descriptor);
+                values.insert(values.end(), owner->shadowed_methods.rbegin(), owner->shadowed_methods.rend());
+            }
             s.x[0] = copy_words(values, s.x[1], m);
         });
         // _objc_msgForward: an IMP that forwards the message it is called with (forward()).
@@ -1683,16 +1703,43 @@ struct ObjcRuntime::Impl {
         }
         return result;
     }
-    // A property attribute string into {name, value} pairs: the first character of each
-    // comma-separated attribute is its name (T, &, N, V, ...); a quoted class name keeps its commas.
+    // Attribute names are one byte or quoted. A quote in the value (e.g.
+    // a getter or setter name) is data, not the start of another name.
     static std::vector<std::pair<std::string, std::string>> split_attributes(const std::string& value) {
         std::vector<std::pair<std::string, std::string>> result;
         std::size_t at = 0;
         while (at < value.size()) {
-            std::size_t end = at;
-            for (bool quoted = false; end < value.size() && (quoted || value[end] != ','); ++end) if (value[end] == '"') quoted = !quoted;
-            if (end > at) result.emplace_back(value.substr(at, 1), value.substr(at + 1, end - at - 1));
+            if (value[at] == ',') { ++at; continue; }
+            auto name = value.substr(at++, 1);
+            if (name == "\"") {
+                const auto close = value.find('"', at);
+                if (close == std::string::npos) break;
+                name = value.substr(at, close - at);
+                at = close + 1;
+            }
+            auto search = at;
+            if (name == "T" && value.compare(at, 2, "@\"") == 0) {
+                const auto close = value.find('"', at + 2);
+                if (close != std::string::npos) search = close + 1;
+            }
+            const auto end = std::min(value.find(',', search), value.size());
+            if (!name.empty()) result.emplace_back(std::move(name), value.substr(at, end - at));
             at = end + 1;
+        }
+        return result;
+    }
+    static std::string encode_attributes(transmute::GuestMemory& memory, Address entries, std::uint32_t count) {
+        std::string result;
+        for (std::uint32_t i = 0; i < count; ++i) {
+            const auto entry = entries + 16ULL * i;
+            const auto value = memory.read64(entry + 8);
+            if (!value) continue;  // A null value omits the attribute. An empty string encodes a flag.
+            const auto name = text(memory, memory.read64(entry));
+            if (name.empty()) continue;
+            if (!result.empty()) result += ',';
+            if (name.size() == 1) result += name;
+            else result += '"' + name + '"';
+            result += text(memory, value);
         }
         return result;
     }
@@ -1901,6 +1948,8 @@ struct ObjcRuntime::Impl {
         process.install_export(objc_library, "__objc_empty_cache", {empty_cache, ExportKind::data});
         realized_class_generation_slot = arena_allocate(8, 8);
         process.main_engine().write64(realized_class_generation_slot, 0);
+        process.install_export(objc_library, "_objc_debug_realized_class_generation_count",
+            {realized_class_generation_slot, ExportKind::data});
         process.install_export(objc_library, "__objc_debug_realized_class_generation_count",
             {realized_class_generation_slot, ExportKind::data});
         process.objects().set_weak_clearer([this](Address object) { clear_weak(object); });
@@ -1925,8 +1974,17 @@ struct ObjcRuntime::Impl {
         function("_objc_opt_isKindOfClass", [optimized](auto& s, auto& m) { optimized(s, m, "isKindOfClass:", true); });
         function("_sel_registerName", [this](auto& s, auto& m) { s.x[0] = s.x[0] ? selector(text(m, s.x[0])) : 0; });
         function("_sel_getUid", [this](auto& s, auto& m) { s.x[0] = s.x[0] ? selector(text(m, s.x[0])) : 0; });
-        function("_sel_getName", [this](auto& s, auto&) { std::lock_guard lock(mutex);
-            if (s.x[0] && !selector_addresses.contains(s.x[0])) throw std::runtime_error("invalid Objective-C selector"); });
+        function("_sel_lookUpByName", [this](auto& s, auto& m) {
+            if (!s.x[0]) return;
+            const auto name = text(m, s.x[0]);
+            std::lock_guard lock(mutex);
+            const auto it = selectors.find(name);
+            s.x[0] = it == selectors.end() ? 0 : it->second;
+        });
+        function("_sel_getName", [this, null_name = string("<null selector>")](auto& s, auto&) {
+            if (!s.x[0]) { s.x[0] = null_name; return; }
+            std::lock_guard lock(mutex);
+            if (!selector_addresses.contains(s.x[0])) throw std::runtime_error("invalid Objective-C selector"); });
         function("_sel_isEqual", [](auto& s, auto&) { s.x[0] = s.x[0] == s.x[1]; });
         const auto find = [this](auto& s, auto& m) {
             const auto name_address = s.x[0];
@@ -2163,7 +2221,7 @@ struct ObjcRuntime::Impl {
             if (!s.x[0]) return;
             const auto parts = method_types(m, s.x[0]); s.x[0] = malloc_text(m, parts.empty() ? std::string("?") : parts[0]); });
         function("_method_copyArgumentType", [this, method_types](auto& s, auto& m) {
-            const auto parts = method_types(m, s.x[0]); const auto index = static_cast<std::uint32_t>(s.x[1]);
+            const auto parts = method_types(m, s.x[0]); const std::size_t index = static_cast<std::uint32_t>(s.x[1]);
             s.x[0] = index + 1 < parts.size() ? malloc_text(m, parts[index + 1]) : 0; });
         // void method_getReturnType(Method, char* dst, size_t) / method_getArgumentType(Method, index, dst, size):
         // strncpy semantics, an empty string when the argument does not exist.
@@ -2176,7 +2234,7 @@ struct ObjcRuntime::Impl {
         function("_method_getReturnType", [method_types, copy_type](auto& s, auto& m) {
             const auto parts = method_types(m, s.x[0]); copy_type(m, s.x[1], s.x[2], parts.empty() ? std::string() : parts[0]); });
         function("_method_getArgumentType", [method_types, copy_type](auto& s, auto& m) {
-            const auto parts = method_types(m, s.x[0]); const auto index = static_cast<std::uint32_t>(s.x[1]);
+            const auto parts = method_types(m, s.x[0]); const std::size_t index = static_cast<std::uint32_t>(s.x[1]);
             copy_type(m, s.x[2], s.x[3], index + 1 < parts.size() ? parts[index + 1] : std::string()); });
         // struct objc_method_description* method_getDescription(Method): the Method's {SEL, types} words.
         function("_method_getDescription", [this](auto& s, auto&) {
@@ -2265,13 +2323,7 @@ struct ObjcRuntime::Impl {
             function(replace ? "_class_replaceProperty" : "_class_addProperty", [this, replace](auto& s, auto& m) {
                 if (!s.x[0] || !s.x[1]) { s.x[0] = 0; return; }
                 const auto name = text(m, s.x[1]);
-                std::string attributes;
-                for (std::uint32_t index = 0; index < static_cast<std::uint32_t>(s.x[3]); ++index) {
-                    const auto entry = s.x[2] + 16ULL * index;
-                    if (index) attributes += ',';
-                    attributes += text(m, m.read64(entry));
-                    if (const auto value = m.read64(entry + 8)) attributes += text(m, value);
-                }
+                const auto attributes = encode_attributes(m, s.x[2], static_cast<std::uint32_t>(s.x[3]));
                 std::lock_guard lock(mutex);
                 auto& list = cls(s.x[0])->properties;
                 const auto existing = std::find_if(list.begin(), list.end(), [&](const ObjcPropertyInfo& entry) { return entry.name == name; });
@@ -2279,16 +2331,18 @@ struct ObjcRuntime::Impl {
                 const auto record = arena_allocate(16, 8);
                 auto& memory = process.main_engine();
                 memory.write64(record, string(name)); memory.write64(record + 8, string(attributes));
-                property_records.insert(record);
-                if (existing != list.end()) *existing = ObjcPropertyInfo{name, attributes, record};
-                else list.push_back(ObjcPropertyInfo{name, attributes, record});
+                ++property_records[record];
+                if (existing != list.end()) {
+                    forget_property(existing->address);
+                    *existing = ObjcPropertyInfo{name, attributes, record};
+                } else list.push_back(ObjcPropertyInfo{name, attributes, record});
                 s.x[0] = 1; });
         // objc_property_attribute_t* property_copyAttributeList(objc_property_t, unsigned* count):
         // one malloc'd block, the {name, value} pairs followed by their strings.
         function("_property_copyAttributeList", [this](auto& s, auto& m) {
-            Address attributes{};
-            { std::lock_guard lock(mutex); if (!property_records.contains(s.x[0])) throw std::runtime_error("invalid Objective-C property"); }
-            attributes = m.read64(s.x[0] + 8);
+            // These utilities also accept caller-owned {name, attributes}
+            // records. GuestMemory validates both the record and its string.
+            const auto attributes = s.x[0] ? m.read64(s.x[0] + 8) : 0;
             const auto parts = split_attributes(attributes ? text(m, attributes) : std::string());
             if (s.x[1]) m.write32(s.x[1], static_cast<std::uint32_t>(parts.size()));
             if (parts.empty()) { s.x[0] = 0; return; }
@@ -2308,9 +2362,8 @@ struct ObjcRuntime::Impl {
             s.x[0] = block; });
         // char* property_copyAttributeValue(objc_property_t, const char* name): malloc'd, or NULL.
         function("_property_copyAttributeValue", [this](auto& s, auto& m) {
-            Address attributes{};
-            { std::lock_guard lock(mutex); if (!property_records.contains(s.x[0])) throw std::runtime_error("invalid Objective-C property"); }
-            attributes = m.read64(s.x[0] + 8);
+            if (!s.x[0] || !s.x[1]) { s.x[0] = 0; return; }
+            const auto attributes = m.read64(s.x[0] + 8);
             const auto wanted = text(m, s.x[1]);
             s.x[0] = 0;
             for (const auto& [key, value] : split_attributes(attributes ? text(m, attributes) : std::string()))
@@ -2364,24 +2417,56 @@ struct ObjcRuntime::Impl {
         function("_method_getTypeEncoding", [this](auto& s, auto& m) { if (!s.x[0]) return; std::lock_guard lock(mutex);
             if (!method_owners.contains(s.x[0])) throw std::runtime_error("invalid Objective-C Method");
             s.x[0] = m.read64(s.x[0] + 8); });
-        function("_class_addMethod", [this](auto& s, auto& m) {
-            if (!s.x[0] || !s.x[1] || !s.x[2]) { s.x[0] = 0; return; }
-            auto value = make_method(text(m, s.x[1]), s.x[2], s.x[3] ? text(m, s.x[3]) : std::string());
-            std::lock_guard lock(mutex); auto target = cls(s.x[0]); const auto [it, added] = target->methods.emplace(value.selector, value);
-            static_cast<void>(it); if (added) { method_owners[value.descriptor] = target->address; flush_caches(); } s.x[0] = added; });
+        // Caller holds the runtime lock. Only methods declared on the target
+        // prevent an addition. A nil IMP masks an inherited method by forwarding.
+        const auto change_method = [this](transmute::GuestMemory& m, Class& target, Address name, Address imp,
+                                          Address types, bool replace, bool& changed) -> Address {
+            const auto sel = selector_addresses.contains(name) ? name : selector(text(m, name));
+            const auto existing = target.methods.find(sel);
+            if (existing != target.methods.end() && !replace) return existing->second.implementation;
+            // Invalidate once per operation, before publishing any changes.
+            if (!changed) { flush_caches(); changed = true; }
+            if (!imp) imp = message_forward;
+            if (existing != target.methods.end()) {
+                // Preserve both the Method identity and its original type encoding.
+                m.write64(existing->second.descriptor + 16, imp);
+                return std::exchange(existing->second.implementation, imp);
+            }
+            const auto value = make_method(text(m, sel), imp, types ? text(m, types) : std::string());
+            target.methods.emplace(sel, value);
+            method_owners[value.descriptor] = target.address;
+            return 0;
+        };
+        for (const bool replace : {false, true}) {
+            function(replace ? "_class_replaceMethod" : "_class_addMethod", [this, replace, change_method](auto& s, auto& m) {
+                if (!s.x[0] || !s.x[1]) { s.x[0] = 0; return; }
+                std::lock_guard lock(mutex);
+                bool changed = false;
+                const auto old = change_method(m, *cls(s.x[0]), s.x[1], s.x[2], s.x[3], replace, changed);
+                s.x[0] = replace ? old : changed;
+            });
+            function(replace ? "_class_replaceMethodsBulk" : "_class_addMethodsBulk", [this, replace, change_method](auto& s, auto& m) {
+                if (replace && !s.x[0]) return;
+                std::vector<Address> failed;
+                {
+                    std::lock_guard lock(mutex);
+                    const auto target = s.x[0] ? cls(s.x[0]) : nullptr;
+                    bool changed = false;
+                    for (std::uint32_t i = 0; i < static_cast<std::uint32_t>(s.x[4]); ++i) {
+                        const auto offset = 8ULL * i;
+                        const auto name = m.read64(s.x[1] + offset);
+                        if (!target || !name) { if (!replace) failed.push_back(name); continue; }
+                        const auto old = change_method(m, *target, name, m.read64(s.x[2] + offset),
+                            s.x[3] ? m.read64(s.x[3] + offset) : 0, replace, changed);
+                        if (old && !replace) failed.push_back(name);
+                    }
+                }
+                if (!replace) s.x[0] = copy_words(failed, s.x[5], m);
+            });
+        }
         // objc4 SPI the conformance suite links:
         // _objc_flush_caches(Class): every method cache goes (any class's; a NULL class too).
         function("__objc_flush_caches", [this](auto&, auto&) { std::lock_guard lock(mutex); flush_caches(); });
-        // class_replaceMethodsBulk(cls, const SEL* names, const IMP* imps, const char** types, uint32_t count):
-        // class_replaceMethod for each.
-        function("_class_replaceMethodsBulk", [this](auto& s, auto& m) {
-            if (!s.x[0] || !s.x[4]) return;
-            const auto replace = process.resolve(objc_library, "_class_replaceMethod");
-            if (!replace) throw std::runtime_error("class_replaceMethodsBulk: class_replaceMethod is not provided");
-            for (std::uint32_t index = 0; index < static_cast<std::uint32_t>(s.x[4]); ++index)
-                static_cast<void>(invoke_imp(replace->address, {s.x[0], m.read64(s.x[1] + index * 8ULL), m.read64(s.x[2] + index * 8ULL),
-                                                                s.x[3] ? m.read64(s.x[3] + index * 8ULL) : 0}));
-        });
         // Class objc_loadClassref(Class* ref): classes are realized when their image loads.
         function("_objc_loadClassref", [](auto& s, auto& m) { s.x[0] = s.x[0] ? m.read64(s.x[0]) : 0; });
         // Class gdb_class_getClass(Class): the debugger's view of a realized class is the class.
@@ -2427,21 +2512,6 @@ struct ObjcRuntime::Impl {
         function("__objc_load_image", [known_image](auto& s, auto&) {
             if (!known_image(s.x[1])) throw std::runtime_error("_objc_load_image: an image the loader did not map");
         });
-        function("_class_replaceMethod", [this](auto& s, auto& m) {
-            if (!s.x[0] || !s.x[1]) { s.x[0] = 0; return; }
-            const auto name = text(m, s.x[1]); const auto sel = selector(name);
-            if (!s.x[2]) throw std::runtime_error("Objective-C method has null implementation");
-            std::lock_guard lock(mutex); const auto target = cls(s.x[0]);
-            if (const auto previous = target->methods.find(sel); previous != target->methods.end()) {
-                const auto old = previous->second.implementation;
-                m.write64(previous->second.descriptor + 16, s.x[2]); previous->second.implementation = s.x[2]; s.x[0] = old;
-                flush_caches();
-                return; // Existing Method identity and type encoding are preserved.
-            }
-            auto value = make_method(name, s.x[2], s.x[3] ? text(m, s.x[3]) : std::string());
-            target->methods[sel] = value; method_owners[value.descriptor] = target->address; s.x[0] = 0;
-            flush_caches();
-        });
         // IMP method_setImplementation(Method, IMP): nil, changing nothing, for a NULL Method or IMP (objc4's
         // _method_setImplementation; Qt's swizzling passes method_getImplementation of a method that may be missing).
         // A Method this runtime does not hold stays an error: its dispatch would not change.
@@ -2455,11 +2525,6 @@ struct ObjcRuntime::Impl {
             const auto previous = m.read64(s.x[0] + 16); m.write64(s.x[0] + 16, s.x[1]);
             auto& value = cls(owner->second)->methods.at(m.read64(s.x[0]));
             if (value.descriptor == s.x[0]) value.implementation = s.x[1];
-            for (auto& [id, image] : images) { static_cast<void>(id);
-                for (auto& [address, sel, replaced] : image.replaced) { static_cast<void>(address); static_cast<void>(sel);
-                    if (replaced && replaced->descriptor == s.x[0]) replaced->implementation = s.x[1];
-                }
-            }
             flush_caches();
             s.x[0] = previous; });
         // objc_allocateClassPair(superclass, name, extraBytes): NULL for a name in use, as Apple's runtime.
@@ -2492,17 +2557,31 @@ struct ObjcRuntime::Impl {
             target->native = original->native;
             target->registered = true;
             target->ivars = original->ivars;
+            // Ivars describe a shared layout. The existing descriptors must
+            // compare equal even if neither class has been queried yet.
+            for (const auto& ivar : original->ivars)
+                ivar_descriptors[{target->address, ivar.name}] = ivar_descriptor(original->address, ivar);
+            if (const auto version = class_versions.find(original->address); version != class_versions.end())
+                class_versions[target->address] = version->second;
+            for (const bool weak : {false, true}) {
+                if (const auto it = ivar_layouts.find({original->address, weak}); it != ivar_layouts.end())
+                    ivar_layouts[{target->address, weak}] = it->second;
+            }
             target->properties = original->properties;
             target->protocols = original->protocols;
             target->native_protocols = original->native_protocols;
-            for (const auto& [sel, meth] : original->methods) {
-                Method duplicate{arena_allocate(24), meth.selector, meth.implementation, meth.types};
-                memory.write64(duplicate.descriptor, duplicate.selector);
-                memory.write64(duplicate.descriptor + 8, duplicate.types);
-                memory.write64(duplicate.descriptor + 16, duplicate.implementation);
-                target->methods[sel] = duplicate;
-                method_owners[duplicate.descriptor] = target->address;
-            }
+            const auto copy_descriptor = [&](Address descriptor) {
+                const auto copy = arena_allocate(24);
+                memory.write64(copy, memory.read64(descriptor));
+                memory.write64(copy + 8, memory.read64(descriptor + 8));
+                memory.write64(copy + 16, memory.read64(descriptor + 16));
+                method_owners[copy] = target->address;
+                return copy;
+            };
+            for (const auto& [sel, meth] : original->methods)
+                target->methods[sel] = Method{copy_descriptor(meth.descriptor), sel, meth.implementation, meth.types};
+            for (const auto descriptor : original->shadowed_methods)
+                target->shadowed_methods.push_back(copy_descriptor(descriptor));
             memory.write64(target->address, target->meta);
             memory.write64(target->address + 8, target->super);
             publish_class(target);
@@ -2519,6 +2598,7 @@ struct ObjcRuntime::Impl {
             if (const auto found = names.find(value->name); found != names.end() && found->second == value->address)
                 names.erase(found);
             for (const auto& [sel, entry] : value->methods) { static_cast<void>(sel); method_owners.erase(entry.descriptor); }
+            for (const auto descriptor : value->shadowed_methods) method_owners.erase(descriptor);
             if (!value->shared_meta && value->meta) {
                 if (const auto meta_it = classes.find(value->meta); meta_it != classes.end()) {
                     for (const auto& [sel, entry] : meta_it->second->methods) { static_cast<void>(sel); method_owners.erase(entry.descriptor); }
@@ -2838,13 +2918,7 @@ struct ObjcRuntime::Impl {
         function("_protocol_addProperty", [this, constructing](auto& s, auto& m) {
             if (!s.x[1] || !(s.x[4] & 0xff)) return;
             const auto name = text(m, s.x[1]);
-            std::string attributes;
-            for (std::uint32_t index = 0; index < static_cast<std::uint32_t>(s.x[3]); ++index) {
-                const auto entry = s.x[2] + 16ULL * index;
-                if (index) attributes += ',';
-                attributes += text(m, m.read64(entry));
-                if (const auto value = m.read64(entry + 8)) attributes += text(m, value);
-            }
+            const auto attributes = encode_attributes(m, s.x[2], static_cast<std::uint32_t>(s.x[3]));
             std::lock_guard lock(mutex);
             auto* value = constructing(s.x[0]);
             if (!value) return;
@@ -2853,7 +2927,7 @@ struct ObjcRuntime::Impl {
             const auto record = arena_allocate(16, 8);
             auto& memory = process.main_engine();
             memory.write64(record, string(name)); memory.write64(record + 8, string(attributes));
-            property_records.insert(record);
+            ++property_records[record];
             list.push_back(ObjcPropertyInfo{name, attributes, record}); });
         // objc_property_t* protocol_copyPropertyList(Protocol*, unsigned*) and
         // protocol_copyPropertyList2(..., BOOL required, BOOL instance): the protocol's own
@@ -3127,7 +3201,11 @@ void ObjcRuntime::add_native_protocol(Address cls, std::string_view protocol) {
 }
 std::shared_ptr<ObjectPayload> ObjcRuntime::host_payload(Address object,
     const std::function<std::shared_ptr<ObjectPayload>()>& make) const {
-    const auto record = impl_->process.objects().require(object);
+    // Providers can probe guest literals before CoreFoundation adopts them.
+    // Only creation requires an existing compatibility object.
+    const auto& objects = impl_->process.objects();
+    const auto record = make ? objects.require(object) : objects.find(object);
+    if (!record) return {};
     std::lock_guard lock(impl_->payload_mutex);
     if (!record->payload && make) {
         record->payload = make();
@@ -3174,7 +3252,7 @@ void ObjcRuntime::prepare_images(std::span<const ImageRuntimeInfo> runtime_image
                             value->extended_types[list].push_back(info.extended_types[next++]);
                 }
                 value->properties = {info.properties, info.class_properties};
-                for (const auto& list : value->properties) for (const auto& property : list) impl_->property_records.insert(property.address);
+                for (const auto& list : value->properties) for (const auto& property : list) ++impl_->property_records[property.address];
                 impl_->protocols.emplace(info.address, value); impl_->protocol_names.emplace(info.name, info.address);
                 impl_->add_protocol_alias(info.address, info.address);
                 transaction.protocols.push_back(info.address); defined.emplace_back(&info, info.address);
@@ -3329,6 +3407,7 @@ void ObjcRuntime::prepare_images(std::span<const ImageRuntimeInfo> runtime_image
                     for (const auto& info : methods) { auto value = impl_->make_method(info.selector, info.implementation, info.types);
                         const auto previous = impl_->method(owner, value.selector, true);
                         transaction.replaced.emplace_back(owner, value.selector, previous);
+                        if (previous) impl_->cls(owner)->shadowed_methods.push_back(previous->descriptor);
                         impl_->cls(owner)->methods[value.selector] = value; impl_->method_owners[value.descriptor] = owner;
                     }
                 };
@@ -3337,7 +3416,7 @@ void ObjcRuntime::prepare_images(std::span<const ImageRuntimeInfo> runtime_image
                     auto& properties = impl_->cls(owner)->properties;
                     properties.insert(properties.begin(), list.begin(), list.end());
                     for (const auto& info : list) {
-                        impl_->property_records.insert(info.address); transaction.attached_properties.emplace_back(owner, info.address);
+                        ++impl_->property_records[info.address]; transaction.attached_properties.emplace_back(owner, info.address);
                     }
                 };
                 attach(target->address, category.properties); attach(target->meta, category.class_properties);
@@ -3373,9 +3452,16 @@ void ObjcRuntime::rollback_images(std::span<const Address> ids) {
         auto& image = found->second;
         for (auto it = image.replaced.rbegin(); it != image.replaced.rend(); ++it) {
             const auto& [owner, sel, previous] = *it;
-            const auto current = impl_->cls(owner)->methods.find(sel);
-            if (current != impl_->cls(owner)->methods.end()) impl_->method_owners.erase(current->second.descriptor);
-            if (previous) impl_->cls(owner)->methods[sel] = *previous; else impl_->cls(owner)->methods.erase(sel);
+            const auto target = impl_->cls(owner);
+            const auto current = target->methods.find(sel);
+            if (current != target->methods.end()) impl_->method_owners.erase(current->second.descriptor);
+            if (previous) {
+                std::erase(target->shadowed_methods, previous->descriptor);
+                // A caller may have changed the hidden IMP through its Method.
+                auto restored = *previous;
+                restored.implementation = impl_->process.main_engine().read64(restored.descriptor + 16);
+                target->methods[sel] = restored;
+            } else target->methods.erase(sel);
         }
         for (auto it = image.adopted.rbegin(); it != image.adopted.rend(); ++it) {
             const auto owner = impl_->classes.find(it->first); if (owner == impl_->classes.end()) continue;
@@ -3384,7 +3470,7 @@ void ObjcRuntime::rollback_images(std::span<const Address> ids) {
                 list.erase(std::next(position).base());
         }
         for (auto it = image.attached_properties.rbegin(); it != image.attached_properties.rend(); ++it) {
-            impl_->property_records.erase(it->second);
+            impl_->forget_property(it->second);
             const auto owner = impl_->classes.find(it->first); if (owner == impl_->classes.end()) continue;
             auto& list = owner->second->properties;
             std::erase_if(list, [&](const ObjcPropertyInfo& property) { return property.address == it->second; });
@@ -3392,6 +3478,8 @@ void ObjcRuntime::rollback_images(std::span<const Address> ids) {
         for (const auto address : image.ignored) impl_->ignored_classes.erase(address);
         for (const auto address : image.protocol_aliases) impl_->remove_protocol_alias(address);
         for (const auto address : image.protocols) {
+            for (const auto& list : impl_->protocols.at(address)->properties)
+                for (const auto& property : list) impl_->forget_property(property.address);
             impl_->protocol_names.erase(impl_->protocols.at(address)->name); impl_->protocols.erase(address);
         }
         for (auto slot_it = image.slots.rbegin(); slot_it != image.slots.rend(); ++slot_it) {

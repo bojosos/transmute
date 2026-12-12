@@ -8,6 +8,13 @@
 #ifdef __OBJC__
 @class NSArray<ObjectType>, NSDictionary<KeyType, ObjectType>, NSEnumerator<ObjectType>, NSSet<ObjectType>;
 @class NSData, NSDate, NSError, NSString, NSCharacterSet, NSURL, NSIndexSet, NSNumber, NSLocale;
+@class NSSortDescriptor;
+typedef NSUInteger NSEnumerationOptions;
+enum { NSEnumerationConcurrent = 1, NSEnumerationReverse = 2 };
+typedef NSUInteger NSSortOptions;
+enum { NSSortConcurrent = 1, NSSortStable = 16 };
+typedef NSUInteger NSBinarySearchingOptions;
+enum { NSBinarySearchingFirstEqual = 256, NSBinarySearchingLastEqual = 512, NSBinarySearchingInsertionIndex = 1024 };
 typedef NSString *NSRunLoopMode;
 typedef NSString *NSNotificationName;
 typedef NSString *NSErrorDomain;
@@ -22,7 +29,15 @@ enum {
 typedef NSUInteger NSStringCompareOptions;
 enum {
     NSCaseInsensitiveSearch = 1, NSLiteralSearch = 2, NSBackwardsSearch = 4, NSAnchoredSearch = 8,
-    NSNumericSearch = 64, NSDiacriticInsensitiveSearch = 128, NSWidthInsensitiveSearch = 256
+    NSNumericSearch = 64, NSDiacriticInsensitiveSearch = 128, NSWidthInsensitiveSearch = 256,
+    NSForcedOrderingSearch = 512, NSRegularExpressionSearch = 1024
+};
+typedef NSUInteger NSStringEnumerationOptions;
+enum {
+    NSStringEnumerationByLines = 0, NSStringEnumerationByParagraphs = 1,
+    NSStringEnumerationByComposedCharacterSequences = 2, NSStringEnumerationByWords = 3,
+    NSStringEnumerationBySentences = 4, NSStringEnumerationReverse = 256,
+    NSStringEnumerationSubstringNotRequired = 512
 };
 @protocol NSCopying
 - (id)copyWithZone:(NSZone *)zone;
@@ -89,6 +104,13 @@ typedef NSComparisonResult (^NSComparator)(id first, id second);
 - (void)getCharacters:(unichar *)buffer range:(NSRange)range;
 - (NSComparisonResult)compare:(NSString *)other;
 - (NSComparisonResult)compare:(NSString *)other options:(NSStringCompareOptions)options;
+- (NSComparisonResult)compare:(NSString *)other options:(NSStringCompareOptions)options range:(NSRange)range;
+- (NSComparisonResult)localizedCompare:(NSString *)other;
+- (NSComparisonResult)localizedCaseInsensitiveCompare:(NSString *)other;
+- (NSComparisonResult)localizedStandardCompare:(NSString *)other;
+- (BOOL)localizedCaseInsensitiveContainsString:(NSString *)text;
+- (BOOL)localizedStandardContainsString:(NSString *)text;
+- (NSRange)localizedStandardRangeOfString:(NSString *)text;
 - (NSComparisonResult)caseInsensitiveCompare:(NSString *)other;
 - (BOOL)isEqualToString:(NSString *)other;
 - (BOOL)hasPrefix:(NSString *)prefix;
@@ -103,6 +125,14 @@ typedef NSComparisonResult (^NSComparator)(id first, id second);
 - (NSString *)stringByAppendingString:(NSString *)other;
 - (NSString *)stringByAppendingFormat:(NSString *)format, ... NS_FORMAT_FUNCTION(1, 2);
 - (NSString *)stringByReplacingOccurrencesOfString:(NSString *)target withString:(NSString *)replacement;
+- (NSString *)stringByReplacingOccurrencesOfString:(NSString *)target withString:(NSString *)replacement
+                                           options:(NSStringCompareOptions)options range:(NSRange)range;
+- (NSString *)stringByReplacingCharactersInRange:(NSRange)range withString:(NSString *)replacement;
+- (NSArray<NSString *> *)componentsSeparatedByCharactersInSet:(NSCharacterSet *)set;
+#ifdef __BLOCKS__
+- (void)enumerateSubstringsInRange:(NSRange)range options:(NSStringEnumerationOptions)options
+                       usingBlock:(void (^)(NSString *substring, NSRange substringRange, NSRange enclosingRange, BOOL *stop))block;
+#endif
 - (NSString *)stringByTrimmingCharactersInSet:(NSCharacterSet *)characters;
 - (NSArray<NSString *> *)componentsSeparatedByString:(NSString *)separator;
 - (NSString *)lowercaseString;
@@ -138,6 +168,8 @@ typedef NSComparisonResult (^NSComparator)(id first, id second);
 - (void)insertString:(NSString *)text atIndex:(NSUInteger)index;
 - (void)deleteCharactersInRange:(NSRange)range;
 - (void)replaceCharactersInRange:(NSRange)range withString:(NSString *)text;
+- (NSUInteger)replaceOccurrencesOfString:(NSString *)target withString:(NSString *)replacement
+                                options:(NSStringCompareOptions)options range:(NSRange)range;
 @end
 
 @interface NSCharacterSet : NSObject <NSCopying>
@@ -279,6 +311,8 @@ enum { NSDataBase64DecodingIgnoreUnknownCharacters = 1 };
 + (instancetype)arrayWithObjects:(ObjectType)first, ... NS_REQUIRES_NIL_TERMINATION;
 + (instancetype)arrayWithObjects:(const ObjectType [])objects count:(NSUInteger)count;
 - (instancetype)initWithArray:(NSArray<ObjectType> *)array;
+- (instancetype)initWithArray:(NSArray<ObjectType> *)array copyItems:(BOOL)copy;
+- (instancetype)initWithObjects:(ObjectType)first, ... NS_REQUIRES_NIL_TERMINATION;
 - (instancetype)initWithObjects:(const ObjectType [])objects count:(NSUInteger)count;
 - (NSUInteger)count;
 - (ObjectType)objectAtIndex:(NSUInteger)index;
@@ -287,6 +321,9 @@ enum { NSDataBase64DecodingIgnoreUnknownCharacters = 1 };
 - (ObjectType)lastObject;
 - (BOOL)containsObject:(ObjectType)object;
 - (NSUInteger)indexOfObject:(ObjectType)object;
+- (NSUInteger)indexOfObject:(ObjectType)object inRange:(NSRange)range;
+- (NSArray<ObjectType> *)objectsAtIndexes:(NSIndexSet *)indexes;
+- (ObjectType)firstObjectCommonWithArray:(NSArray<ObjectType> *)other;
 - (NSUInteger)indexOfObjectIdenticalTo:(ObjectType)object;
 - (BOOL)isEqualToArray:(NSArray<ObjectType> *)array;
 - (NSArray<ObjectType> *)arrayByAddingObject:(ObjectType)object;
@@ -295,9 +332,24 @@ enum { NSDataBase64DecodingIgnoreUnknownCharacters = 1 };
 - (NSString *)componentsJoinedByString:(NSString *)separator;
 - (NSEnumerator<ObjectType> *)objectEnumerator;
 - (NSEnumerator<ObjectType> *)reverseObjectEnumerator;
+- (NSArray<ObjectType> *)sortedArrayUsingSelector:(SEL)selector;
+- (NSArray<ObjectType> *)sortedArrayUsingDescriptors:(NSArray<NSSortDescriptor *> *)descriptors;
 #ifdef __BLOCKS__
 - (void)enumerateObjectsUsingBlock:(void (^)(ObjectType object, NSUInteger index, BOOL *stop))block;
+- (void)enumerateObjectsWithOptions:(NSEnumerationOptions)options
+                         usingBlock:(void (^)(ObjectType object, NSUInteger index, BOOL *stop))block;
+- (void)enumerateObjectsAtIndexes:(NSIndexSet *)indexes options:(NSEnumerationOptions)options
+                       usingBlock:(void (^)(ObjectType object, NSUInteger index, BOOL *stop))block;
+- (NSUInteger)indexOfObjectPassingTest:(BOOL (^)(ObjectType object, NSUInteger index, BOOL *stop))test;
+- (NSUInteger)indexOfObjectWithOptions:(NSEnumerationOptions)options
+                           passingTest:(BOOL (^)(ObjectType object, NSUInteger index, BOOL *stop))test;
+- (NSIndexSet *)indexesOfObjectsPassingTest:(BOOL (^)(ObjectType object, NSUInteger index, BOOL *stop))test;
+- (NSIndexSet *)indexesOfObjectsWithOptions:(NSEnumerationOptions)options
+                               passingTest:(BOOL (^)(ObjectType object, NSUInteger index, BOOL *stop))test;
+- (NSUInteger)indexOfObject:(ObjectType)object inSortedRange:(NSRange)range
+                    options:(NSBinarySearchingOptions)options usingComparator:(NSComparator)comparator;
 - (NSArray<ObjectType> *)sortedArrayUsingComparator:(NSComparator)comparator;
+- (NSArray<ObjectType> *)sortedArrayWithOptions:(NSSortOptions)options usingComparator:(NSComparator)comparator;
 #endif
 @end
 @interface NSMutableArray<ObjectType> : NSArray<ObjectType>
@@ -306,14 +358,28 @@ enum { NSDataBase64DecodingIgnoreUnknownCharacters = 1 };
 - (void)addObject:(ObjectType)object;
 - (void)addObjectsFromArray:(NSArray<ObjectType> *)array;
 - (void)insertObject:(ObjectType)object atIndex:(NSUInteger)index;
+- (void)insertObjects:(NSArray<ObjectType> *)objects atIndexes:(NSIndexSet *)indexes;
+- (void)setArray:(NSArray<ObjectType> *)array;
+- (void)exchangeObjectAtIndex:(NSUInteger)first withObjectAtIndex:(NSUInteger)second;
+- (void)replaceObjectsAtIndexes:(NSIndexSet *)indexes withObjects:(NSArray<ObjectType> *)objects;
+- (void)replaceObjectsInRange:(NSRange)range withObjectsFromArray:(NSArray<ObjectType> *)other;
+- (void)replaceObjectsInRange:(NSRange)range withObjectsFromArray:(NSArray<ObjectType> *)other range:(NSRange)sourceRange;
 - (void)replaceObjectAtIndex:(NSUInteger)index withObject:(ObjectType)object;
 - (void)setObject:(ObjectType)object atIndexedSubscript:(NSUInteger)index;
 - (void)removeObject:(ObjectType)object;
 - (void)removeObjectAtIndex:(NSUInteger)index;
+- (void)removeObjectsAtIndexes:(NSIndexSet *)indexes;
+- (void)removeObjectsInRange:(NSRange)range;
+- (void)removeObjectsInArray:(NSArray<ObjectType> *)array;
+- (void)removeObject:(ObjectType)object inRange:(NSRange)range;
+- (void)removeObjectIdenticalTo:(ObjectType)object;
 - (void)removeLastObject;
 - (void)removeAllObjects;
+- (void)sortUsingDescriptors:(NSArray<NSSortDescriptor *> *)descriptors;
+- (void)sortUsingSelector:(SEL)selector;
 #ifdef __BLOCKS__
 - (void)sortUsingComparator:(NSComparator)comparator;
+- (void)sortWithOptions:(NSSortOptions)options usingComparator:(NSComparator)comparator;
 #endif
 @end
 @interface NSDictionary<__covariant KeyType, __covariant ObjectType> : NSObject <NSCopying, NSMutableCopying, NSFastEnumeration>
@@ -325,6 +391,10 @@ enum { NSDataBase64DecodingIgnoreUnknownCharacters = 1 };
 - (BOOL)writeToURL:(NSURL *)url error:(NSError **)error;
 + (instancetype)dictionaryWithObject:(ObjectType)object forKey:(KeyType)key;
 + (instancetype)dictionaryWithDictionary:(NSDictionary<KeyType, ObjectType> *)dictionary;
++ (instancetype)dictionaryWithObjects:(NSArray<ObjectType> *)objects forKeys:(NSArray<KeyType> *)keys;
+- (instancetype)initWithDictionary:(NSDictionary<KeyType, ObjectType> *)dictionary;
+- (instancetype)initWithDictionary:(NSDictionary<KeyType, ObjectType> *)dictionary copyItems:(BOOL)copy;
+- (instancetype)initWithObjects:(NSArray<ObjectType> *)objects forKeys:(NSArray<KeyType> *)keys;
 + (instancetype)dictionaryWithObjectsAndKeys:(id)first, ... NS_REQUIRES_NIL_TERMINATION;
 + (instancetype)dictionaryWithObjects:(const ObjectType [])objects forKeys:(const KeyType [])keys count:(NSUInteger)count;
 - (instancetype)initWithObjects:(const ObjectType [])objects forKeys:(const KeyType [])keys count:(NSUInteger)count;
@@ -332,12 +402,20 @@ enum { NSDataBase64DecodingIgnoreUnknownCharacters = 1 };
 - (ObjectType)objectForKey:(KeyType)key;
 - (ObjectType)objectForKeyedSubscript:(KeyType)key;
 - (NSArray<KeyType> *)allKeys;
+- (NSArray<KeyType> *)allKeysForObject:(ObjectType)object;
+- (NSArray *)objectsForKeys:(NSArray<KeyType> *)keys notFoundMarker:(id)marker;
 - (NSArray<ObjectType> *)allValues;
 - (NSEnumerator<KeyType> *)keyEnumerator;
 - (NSEnumerator<ObjectType> *)objectEnumerator;
 - (BOOL)isEqualToDictionary:(NSDictionary<KeyType, ObjectType> *)dictionary;
 #ifdef __BLOCKS__
 - (void)enumerateKeysAndObjectsUsingBlock:(void (^)(KeyType key, ObjectType value, BOOL *stop))block;
+- (void)enumerateKeysAndObjectsWithOptions:(NSEnumerationOptions)options
+                               usingBlock:(void (^)(KeyType key, ObjectType value, BOOL *stop))block;
+- (NSSet<KeyType> *)keysOfEntriesPassingTest:(BOOL (^)(KeyType key, ObjectType value, BOOL *stop))test;
+- (NSSet<KeyType> *)keysOfEntriesWithOptions:(NSEnumerationOptions)options
+                                 passingTest:(BOOL (^)(KeyType key, ObjectType value, BOOL *stop))test;
+- (NSArray<KeyType> *)keysSortedByValueUsingComparator:(NSComparator)comparator;
 #endif
 @end
 @interface NSMutableDictionary<KeyType, ObjectType> : NSDictionary<KeyType, ObjectType>
@@ -346,6 +424,8 @@ enum { NSDataBase64DecodingIgnoreUnknownCharacters = 1 };
 - (void)setObject:(ObjectType)object forKey:(KeyType)key;
 - (void)setObject:(ObjectType)object forKeyedSubscript:(KeyType)key;
 - (void)addEntriesFromDictionary:(NSDictionary<KeyType, ObjectType> *)dictionary;
+- (void)setDictionary:(NSDictionary<KeyType, ObjectType> *)dictionary;
+- (void)removeObjectsForKeys:(NSArray<KeyType> *)keys;
 - (void)removeObjectForKey:(KeyType)key;
 - (void)removeAllObjects;
 @end
@@ -353,15 +433,37 @@ enum { NSDataBase64DecodingIgnoreUnknownCharacters = 1 };
 + (instancetype)set;
 + (instancetype)setWithObject:(ObjectType)object;
 + (instancetype)setWithArray:(NSArray<ObjectType> *)array;
++ (instancetype)setWithSet:(NSSet<ObjectType> *)set;
++ (instancetype)setWithObjects:(const ObjectType [])objects count:(NSUInteger)count;
 + (instancetype)setWithObjects:(ObjectType)first, ... NS_REQUIRES_NIL_TERMINATION;
+- (instancetype)initWithArray:(NSArray<ObjectType> *)array;
+- (instancetype)initWithSet:(NSSet<ObjectType> *)set;
+- (instancetype)initWithSet:(NSSet<ObjectType> *)set copyItems:(BOOL)copy;
+- (instancetype)initWithObjects:(const ObjectType [])objects count:(NSUInteger)count;
 - (NSUInteger)count;
 - (BOOL)containsObject:(ObjectType)object;
 - (ObjectType)anyObject;
+- (ObjectType)member:(ObjectType)object;
+- (NSEnumerator<ObjectType> *)objectEnumerator;
 - (NSArray<ObjectType> *)allObjects;
 - (BOOL)isEqualToSet:(NSSet<ObjectType> *)other;
+- (BOOL)intersectsSet:(NSSet<ObjectType> *)other;
+- (BOOL)isSubsetOfSet:(NSSet<ObjectType> *)other;
+- (NSSet<ObjectType> *)setByAddingObject:(ObjectType)object;
+- (NSSet<ObjectType> *)setByAddingObjectsFromArray:(NSArray<ObjectType> *)objects;
+- (NSSet<ObjectType> *)setByAddingObjectsFromSet:(NSSet<ObjectType> *)set;
+- (NSArray<ObjectType> *)sortedArrayUsingDescriptors:(NSArray<NSSortDescriptor *> *)descriptors;
+#ifdef __BLOCKS__
+- (void)enumerateObjectsUsingBlock:(void (^)(ObjectType object, BOOL *stop))block;
+- (NSSet<ObjectType> *)objectsPassingTest:(BOOL (^)(ObjectType object, BOOL *stop))test;
+- (NSSet<ObjectType> *)objectsWithOptions:(NSEnumerationOptions)options passingTest:(BOOL (^)(ObjectType object, BOOL *stop))test;
+#endif
 @end
 @interface NSMutableSet<ObjectType> : NSSet<ObjectType>
 + (instancetype)setWithCapacity:(NSUInteger)capacity;
+- (instancetype)initWithCapacity:(NSUInteger)capacity;
+- (void)setSet:(NSSet<ObjectType> *)set;
+- (void)addObjectsFromArray:(NSArray<ObjectType> *)objects;
 - (void)addObject:(ObjectType)object;
 - (void)removeObject:(ObjectType)object;
 - (void)removeAllObjects;
@@ -369,22 +471,49 @@ enum { NSDataBase64DecodingIgnoreUnknownCharacters = 1 };
 - (void)intersectSet:(NSSet<ObjectType> *)other;
 - (void)minusSet:(NSSet<ObjectType> *)other;
 @end
+@interface NSCountedSet<ObjectType> : NSMutableSet<ObjectType>
+- (NSUInteger)countForObject:(ObjectType)object;
+@end
 @interface NSIndexSet : NSObject <NSCopying, NSMutableCopying>
 + (instancetype)indexSet;
 + (instancetype)indexSetWithIndex:(NSUInteger)index;
 + (instancetype)indexSetWithIndexesInRange:(NSRange)range;
+- (instancetype)initWithIndex:(NSUInteger)index;
+- (instancetype)initWithIndexesInRange:(NSRange)range;
+- (instancetype)initWithIndexSet:(NSIndexSet *)other;
 - (NSUInteger)count;
 - (NSUInteger)firstIndex;
 - (NSUInteger)lastIndex;
 - (BOOL)containsIndex:(NSUInteger)index;
+- (BOOL)isEqualToIndexSet:(NSIndexSet *)other;
+- (BOOL)containsIndexes:(NSIndexSet *)other;
+- (BOOL)containsIndexesInRange:(NSRange)range;
+- (BOOL)intersectsIndexesInRange:(NSRange)range;
+- (NSUInteger)countOfIndexesInRange:(NSRange)range;
 - (NSUInteger)indexGreaterThanIndex:(NSUInteger)index;
+- (NSUInteger)indexGreaterThanOrEqualToIndex:(NSUInteger)index;
+- (NSUInteger)indexLessThanIndex:(NSUInteger)index;
+- (NSUInteger)indexLessThanOrEqualToIndex:(NSUInteger)index;
+#ifdef __BLOCKS__
+- (void)enumerateIndexesUsingBlock:(void (^)(NSUInteger index, BOOL *stop))block;
+- (void)enumerateIndexesWithOptions:(NSEnumerationOptions)options usingBlock:(void (^)(NSUInteger index, BOOL *stop))block;
+- (void)enumerateRangesUsingBlock:(void (^)(NSRange range, BOOL *stop))block;
+- (NSUInteger)indexPassingTest:(BOOL (^)(NSUInteger index, BOOL *stop))test;
+- (NSIndexSet *)indexesPassingTest:(BOOL (^)(NSUInteger index, BOOL *stop))test;
+- (NSIndexSet *)indexesWithOptions:(NSEnumerationOptions)options passingTest:(BOOL (^)(NSUInteger index, BOOL *stop))test;
+#endif
 @end
 @interface NSMutableIndexSet : NSIndexSet
 - (void)addIndex:(NSUInteger)index;
 - (void)addIndexesInRange:(NSRange)range;
+- (void)addIndexes:(NSIndexSet *)indexes;
 - (void)removeIndex:(NSUInteger)index;
+- (void)removeIndexes:(NSIndexSet *)indexes;
+- (void)removeIndexesInRange:(NSRange)range;
 - (void)removeAllIndexes;
 @end
+#include "NSSortDescriptor.h"
+#include "NSOrderedSet.h"
 @interface NSAutoreleasePool : NSObject
 - (void)drain;
 @end

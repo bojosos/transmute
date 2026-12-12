@@ -15,7 +15,7 @@
 //                  -writeToFile/URL:atomically: (XML property lists), -descriptionWithLocale:,
 //                  -pathsMatchingExtensions:
 //   NSMutableArray -removeObject:inRange:, -removeObjectsInArray:, -replaceObjectsAtIndexes:withObjects:,
-//                  -replaceObjectsInRange:withObjectsFromArray:, -exchangeObjectAtIndex:withObjectAtIndex:
+//                  -replaceObjectsInRange:withObjectsFromArray:[range:], -exchangeObjectAtIndex:withObjectAtIndex:
 //   NSDictionary   +dictionaryWithContentsOfURL:error:, -initWithContentsOfURL:error:,
 //                  +sharedKeySetForKeys: (the keys; a shared key set only speeds Foundation up),
 //                  -objectsForKeys:notFoundMarker:, -enumerateKeysAndObjectsWithOptions:usingBlock:
@@ -112,25 +112,25 @@ void Collections::install_arrays() {
     }, "Q@:@{_NSRange=QQ}");
     // -indexOfObject:inSortedRange:options:usingComparator: block(obj1, obj2) -> NSComparisonResult
     fill_method(s, array, "indexOfObject:inSortedRange:options:usingComparator:", [this](CpuState& state, GuestMemory&) {
-        const auto values = g.elements(state.x[0]);
+        const auto receiver = state.x[0], count = s.send_id(receiver, "count");
         const auto location = state.x[3], length = state.x[4], options = state.x[5], comparator = state.x[6];
-        if (location > values.size() || length > values.size() - location) fail("NSRangeException: -indexOfObject:inSortedRange: beyond the array");
-        const auto order = [&](std::size_t at) {
-            return static_cast<std::int64_t>(g.invoke_block(comparator, {values[at], state.x[2]}));
-        };
-        std::size_t low = static_cast<std::size_t>(location), high = static_cast<std::size_t>(location + length);
-        // The first index whose element does not order before the object.
-        auto first = low, last = high;
-        while (first < last) { const auto mid = first + (last - first) / 2; if (order(mid) < 0) first = mid + 1; else last = mid; }
-        const bool found = first < high && order(first) == 0;
-        if (options & search_insertion_index) {
-            if (options & search_last_equal) { while (first < high && order(first) == 0) ++first; }
-            state.x[0] = first;
-            return;
+        if (location > count || length > count - location) fail("NSRangeException: -indexOfObject:inSortedRange: beyond the array");
+        const bool upper = (options & search_last_equal) != 0;
+        if (upper && (options & search_first_equal)) fail("NSInvalidArgumentException: cannot search for first and last equal together");
+        // Search the chosen boundary directly, even for long runs of equal values.
+        // Reading only the probed elements also avoids copying the whole array.
+        bool found = false;
+        auto low = location, high = location + length;
+        while (low < high) {
+            const auto mid = low + (high - low) / 2;
+            const auto value = s.send_id(receiver, "objectAtIndex:", {mid});
+            const auto order = static_cast<std::int64_t>(g.invoke_block(comparator, {value, state.x[2]}));
+            if (order == 0) found = true;
+            if (order < 0 || (upper && order == 0)) low = mid + 1;
+            else high = mid;
         }
-        if (!found) { state.x[0] = not_found; return; }
-        if (options & search_last_equal) { auto at = first; while (at + 1 < high && order(at + 1) == 0) ++at; state.x[0] = at; return; }
-        state.x[0] = first;   // NSBinarySearchingFirstEqual, or any equal one
+        if (options & search_insertion_index) state.x[0] = low;
+        else state.x[0] = found ? (upper ? low - 1 : low) : not_found;
     }, "Q@:@{_NSRange=QQ}Q@?");
     fill_method(s, array, "firstObjectCommonWithArray:", [this](CpuState& state, GuestMemory&) {
         const auto other = state.x[2] ? g.elements(state.x[2]) : std::vector<Address>{};
@@ -174,6 +174,7 @@ void Collections::install_arrays() {
             if (equal(values[static_cast<std::size_t>(index)], state.x[2])) static_cast<void>(s.send_id(state.x[0], "removeObjectAtIndex:", {index}));
     }, "v@:@{_NSRange=QQ}");
     fill_method(s, mutable_array, "removeObjectsInArray:", [this](CpuState& state, GuestMemory&) {
+        if (state.x[0] == state.x[2]) { s.send_id(state.x[0], "removeAllObjects"); return; }
         for (const auto value : state.x[2] ? g.elements(state.x[2]) : std::vector<Address>{})
             static_cast<void>(s.send_id(state.x[0], "removeObject:", {value}));
     }, "v@:@");
@@ -184,12 +185,28 @@ void Collections::install_arrays() {
         for (std::size_t at = 0; at < indexes.size(); ++at)
             static_cast<void>(s.send_id(state.x[0], "replaceObjectAtIndex:withObject:", {indexes[at], values[at]}));
     }, "v@:@@");
-    fill_method(s, mutable_array, "replaceObjectsInRange:withObjectsFromArray:", [this](CpuState& state, GuestMemory&) {
-        const auto values = state.x[4] ? g.elements(state.x[4]) : std::vector<Address>{};
-        for (Address index = 0; index < state.x[3]; ++index) static_cast<void>(s.send_id(state.x[0], "removeObjectAtIndex:", {state.x[2]}));
-        for (std::size_t at = 0; at < values.size(); ++at)
-            static_cast<void>(s.send_id(state.x[0], "insertObject:atIndex:", {values[at], state.x[2] + at}));
+    const auto replace_range = [this](CpuState& state, bool slice) {
+        const auto receiver = state.x[0], source = state.x[4];
+        const auto values = g.elements(source);
+        const auto start = slice ? state.x[5] : 0;
+        const auto length = slice ? state.x[6] : values.size();
+        if (start > values.size() || length > values.size() - start)
+            fail("NSRangeException: -replaceObjectsInRange: source range beyond the array");
+        // The receiver may be the sole owner of elements in the source range.
+        const auto hold = source == receiver ? g.array(values) : g.retain(source);
+        try {
+            s.send_id(receiver, "removeObjectsInRange:", {state.x[2], state.x[3]});
+            for (std::size_t at = 0; at < length; ++at)
+                s.send_id(receiver, "insertObject:atIndex:", {values[start + at], state.x[2] + at});
+        } catch (...) { g.release(hold); throw; }
+        g.release(hold);
+    };
+    fill_method(s, mutable_array, "replaceObjectsInRange:withObjectsFromArray:", [replace_range](CpuState& state, GuestMemory&) {
+        replace_range(state, false);
     }, "v@:{_NSRange=QQ}@");
+    fill_method(s, mutable_array, "replaceObjectsInRange:withObjectsFromArray:range:", [replace_range](CpuState& state, GuestMemory&) {
+        replace_range(state, true);
+    }, "v@:{_NSRange=QQ}@{_NSRange=QQ}");
     fill_method(s, mutable_array, "exchangeObjectAtIndex:withObjectAtIndex:", [this](CpuState& state, GuestMemory&) {
         if (state.x[2] == state.x[3]) return;
         const auto a = g.retain(s.send_id(state.x[0], "objectAtIndex:", {state.x[2]}));
@@ -257,10 +274,13 @@ void Collections::install_dictionaries() {
         state.x[0] = g.auto_string(std::string_view(text));
     }, "@@:");
     fill_method(s, mutable_dictionary, "setDictionary:", [this](CpuState& state, GuestMemory&) {
-        const auto copy = state.x[2] ? g.retain(s.send_id(state.x[2], "copy")) : 0;
-        static_cast<void>(s.send_id(state.x[0], "removeAllObjects"));
-        if (copy) static_cast<void>(s.send_id(state.x[0], "addEntriesFromDictionary:", {copy}));
-        g.release(copy);
+        if (state.x[0] == state.x[2]) return;
+        const auto source = g.retain(state.x[2]);
+        try {
+            s.send_id(state.x[0], "removeAllObjects");
+            if (source) s.send_id(state.x[0], "addEntriesFromDictionary:", {source});
+        } catch (...) { g.release(source); throw; }
+        g.release(source);
     }, "v@:@");
 }
 

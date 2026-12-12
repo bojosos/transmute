@@ -48,9 +48,11 @@ Clang autolinking. The linker receives no explicit frameworks for this test.
 
 The [sample](../tests/fixtures/macos/sdk_customer.m) and the [guest tests](../tests/sdk)
 link with Mach-O LLD against the staged stubs and run at two load addresses.
-They cover file and document handling, XML and binary property lists, child
-processes and pipes, memory mapping, offline audio conversion, controls,
-graphics, WebKit, MetalFX and Core ML/Vision. The builder publishes the
+They cover Objective-C method and protocol metadata, class duplication,
+sorted collections, mutable strings, Unicode and URL conversions, file and
+document handling, XML and binary property lists, child processes and pipes,
+memory mapping, offline audio conversion, controls, graphics, WebKit, MetalFX
+and Core ML/Vision. The builder publishes the
 directory and its SHA-256 manifest only after these checks pass. Use
 `--engine` and `--fixture` for nonstandard build layouts.
 
@@ -71,6 +73,14 @@ The [driver](../tests/sdk/blender_paths.mm) links the original
 system, downloads and application bundle path queries. The test leaves the
 host's recent files alone. It exercises one Blender component. The staged
 SDK contains no Blender or LLVM sources.
+
+The [collections guest](../tests/sdk/foundation_collections.m) bounds the
+number of comparator calls when searching for the last of 240 equal values.
+Sorting is serial. Mutable and immutable strings use the same supported
+regular expression subset. [CoreFoundation URL tests](../tests/sdk/cf_urls.c)
+exercise UTF-8 percent escapes and POSIX file paths. Alchemy resolves a
+relative URL against its base eagerly, so the original relative spelling
+and base are not preserved separately.
 
 Use the resulting directory as Clang's `-isysroot` and LLD's `-syslibroot`
 for `arm64-apple-macos11`. Each generated stub records symbols available

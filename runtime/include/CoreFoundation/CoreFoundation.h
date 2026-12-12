@@ -30,6 +30,7 @@ typedef struct __CFArray *CFMutableArrayRef;
 typedef const struct __CFDictionary *CFDictionaryRef;
 typedef struct __CFDictionary *CFMutableDictionaryRef;
 typedef const struct __CFURL *CFURLRef;
+typedef const struct __CFLocale *CFLocaleRef;
 typedef double CFTimeInterval;
 typedef CFTimeInterval CFAbsoluteTime;
 typedef struct __CFRunLoop *CFRunLoopRef;
@@ -52,14 +53,16 @@ void CFRunLoopPerformBlock(CFRunLoopRef loop, CFTypeRef mode, void (^block)(void
 #endif
 typedef struct { CFIndex location, length; } CFRange;
 static inline CFRange CFRangeMake(CFIndex location, CFIndex length) { CFRange r = {location, length}; return r; }
-typedef enum { kCFCompareLessThan = -1, kCFCompareEqualTo = 0, kCFCompareGreaterThan = 1 } CFComparisonResult;
+typedef CFIndex CFComparisonResult;
+enum { kCFCompareLessThan = -1, kCFCompareEqualTo = 0, kCFCompareGreaterThan = 1, kCFNotFound = -1 };
 typedef enum {
  kCFNumberSInt8Type=1, kCFNumberSInt16Type, kCFNumberSInt32Type, kCFNumberSInt64Type,
  kCFNumberFloat32Type, kCFNumberFloat64Type, kCFNumberCharType, kCFNumberShortType,
  kCFNumberIntType, kCFNumberLongType, kCFNumberLongLongType, kCFNumberFloatType,
  kCFNumberDoubleType, kCFNumberCFIndexType, kCFNumberNSIntegerType, kCFNumberCGFloatType
 } CFNumberType;
-typedef enum { kCFURLPOSIXPathStyle=0, kCFURLHFSPathStyle=1, kCFURLWindowsPathStyle=2 } CFURLPathStyle;
+typedef CFIndex CFURLPathStyle;
+enum { kCFURLPOSIXPathStyle=0, kCFURLHFSPathStyle=1, kCFURLWindowsPathStyle=2 };
 enum { kCFStringEncodingASCII=0x0600, kCFStringEncodingUTF8=0x08000100,
  kCFStringEncodingUTF16=0x0100, kCFStringEncodingUTF16BE=0x10000100, kCFStringEncodingUTF16LE=0x14000100 };
 typedef const void *(*CFArrayRetainCallBack)(CFAllocatorRef, const void *);
@@ -73,6 +76,7 @@ typedef struct { CFIndex version; CFArrayRetainCallBack retain; CFArrayReleaseCa
 typedef CFArrayCallBacks CFDictionaryValueCallBacks;
 extern const CFAllocatorRef kCFAllocatorDefault;
 extern const CFAllocatorRef kCFAllocatorSystemDefault;
+extern const CFAllocatorRef kCFAllocatorNull;
 extern const CFBooleanRef kCFBooleanTrue, kCFBooleanFalse;
 extern const CFNumberRef kCFNumberNaN, kCFNumberPositiveInfinity, kCFNumberNegativeInfinity;
 extern const CFArrayCallBacks kCFTypeArrayCallBacks;
@@ -151,4 +155,7 @@ Boolean CFURLHasDirectoryPath(CFURLRef); CFURLRef CFURLCopyAbsoluteURL(CFURLRef)
 #include "CFPreferences.h"
 #include "CFSet.h"
 #include "CFBundle.h"
+#include "CFLocale.h"
+#include "CFString.h"
+#include "CFURL.h"
 #endif

@@ -263,22 +263,29 @@ void install_strings(Support& support) {
         value.replace(static_cast<std::size_t>(lo), static_cast<std::size_t>(n), st->g.text(s.x[4]));
         s.x[0] = st->g.auto_string(value);
     }, "@@:{_NSRange=QQ}@");
-    fill_method(support, ns, "stringByReplacingOccurrencesOfString:withString:options:range:", [st](CpuState& s, GuestMemory&) {
-        auto value = st->g.text(s.x[0]);
+    // Capture the original text, target and replacement before editing. A
+    // mutable string may also be one of its own arguments.
+    const auto replace_occurrences = [st](CpuState& s, bool mutate) {
+        if (mutate && !st->s.cf.is_mutable(s.x[0])) fail("NSInvalidArgumentException: cannot edit an immutable string");
+        if (!s.x[2] || !s.x[3]) fail("NSInvalidArgumentException: nil string replacement argument");
+        const auto value = st->g.text(s.x[0]);
         const auto target = st->g.text(s.x[2]), replacement = st->g.text(s.x[3]);
         const auto options = s.x[4];
-        const auto [lo, n] = st->range_in(value, s.x[5], s.x[6], "stringByReplacingOccurrencesOfString:withString:options:range:");
+        const auto [lo, n] = st->range_in(value, s.x[5], s.x[6], mutate ? "replaceOccurrencesOfString:withString:options:range:"
+                                                                       : "stringByReplacingOccurrencesOfString:withString:options:range:");
         std::u16string out;
+        std::size_t count = 0;
         if (options & regular_expression_search) {
             regex::Status status;
             std::string message;
             const auto pattern = regex::Pattern::compile(target, (options & text::case_insensitive_search) ? regex::case_insensitive : 0, status, message);
             if (!pattern) {
                 if (status == regex::Status::unsupported) unsupported("NSRegularExpressionSearch pattern: " + message);
-                s.x[0] = s.x[0];
+                if (mutate) s.x[0] = 0;
                 return;
             }
             const auto matches = pattern->all(value, {lo, n}, (options & text::anchored_search) ? regex::anchored : 0);
+            count = matches.size();
             std::int64_t at = 0;
             for (const auto& m : matches) {
                 out += value.substr(static_cast<std::size_t>(at), static_cast<std::size_t>(m.groups[0].location - at));
@@ -287,7 +294,6 @@ void install_strings(Support& support) {
             }
             out += value.substr(static_cast<std::size_t>(at));
         } else {
-            if (target.empty()) { s.x[0] = st->g.autorelease(st->g.string(value)); return; }
             std::vector<text::Found> found;
             if (options & text::backwards_search) {
                 auto hi = lo + n;
@@ -309,6 +315,7 @@ void install_strings(Support& support) {
                     at = f.location + f.length;
                 }
             }
+            count = found.size();
             std::int64_t at = 0;
             for (const auto& f : found) {
                 out += value.substr(static_cast<std::size_t>(at), static_cast<std::size_t>(f.location - at));
@@ -317,8 +324,17 @@ void install_strings(Support& support) {
             }
             out += value.substr(static_cast<std::size_t>(at));
         }
-        s.x[0] = st->g.auto_string(out);
+        if (mutate) {
+            if (count) st->s.cf.replace_string_units(s.x[0], std::vector<std::uint16_t>(out.begin(), out.end()));
+            s.x[0] = count;
+        } else s.x[0] = st->g.auto_string(out);
+    };
+    fill_method(support, ns, "stringByReplacingOccurrencesOfString:withString:options:range:", [replace_occurrences](CpuState& s, GuestMemory&) {
+        replace_occurrences(s, false);
     }, "@@:@@Q{_NSRange=QQ}");
+    fill_method(support, ns, "replaceOccurrencesOfString:withString:options:range:", [replace_occurrences](CpuState& s, GuestMemory&) {
+        replace_occurrences(s, true);
+    }, "Q@:@@Q{_NSRange=QQ}");
     fill_method(support, ns, "componentsSeparatedByCharactersInSet:", [st](CpuState& s, GuestMemory&) {
         const auto points = text::code_points(st->g.text(s.x[0]));
         std::vector<Address> parts;

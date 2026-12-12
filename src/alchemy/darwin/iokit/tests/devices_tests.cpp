@@ -543,9 +543,13 @@ void virtual_gamepad_hid_gc_haptics(Fixture& f) {
     // Register float-arg valueChangedHandler on buttonB and update virtual gamepad.
     static std::atomic<int> btn_b_events{0};
     static std::atomic<float> btn_b_seen_value{0.0f};
-    btn_b_events = 0; btn_b_seen_value = 0.0f;
+    static std::atomic<bool> in_order{true};
+    btn_b_events = 0; btn_b_seen_value = 0.0f; in_order = true;
     const auto btn_cb_fn = f.process.install_function("__devices_test_gc_btn_b", [](transmute::CpuState& s, transmute::GuestMemory&) {
-        btn_b_seen_value.store(std::bit_cast<float>(static_cast<std::uint32_t>(s.v[0][0])));
+        const auto value = std::bit_cast<float>(static_cast<std::uint32_t>(s.v[0][0]));
+        const bool pressed = btn_b_events.load() % 2 == 0;
+        if (value != (pressed ? 1.0f : 0.0f) || (s.x[2] != 0) != pressed) in_order = false;
+        btn_b_seen_value.store(value);
         ++btn_b_events;
         s.x[0] = 0;
     }, "devices.test");
@@ -571,6 +575,22 @@ void virtual_gamepad_hid_gc_haptics(Fixture& f) {
     wait_until([] { return btn_b_events.load() >= 1; }, "GCControllerButtonInput valueChangedHandler fired");
     require(std::fabs(btn_b_seen_value.load() - 1.0f) < 1e-4f, "buttonB handler received float value 1.0 in s0");
     require(f.send(btn_b, "isPressed") == 1 && f.send(btn_a, "isPressed") == 0, "updated buttonA/B state");
+
+    // Interleave explicit polling with the hub's watcher. Re-reading an
+    // unchanged packet must not generate a second event or revert a button.
+    constexpr int transitions = 32;
+    for (int i = 0; i < transitions; ++i) {
+        next_state.buttons = i % 2 ? input::button_b : input::button_a;
+        require(input::update_virtual_gamepad(pad_id, next_state), "toggle virtual gamepad");
+        poll_now();
+        poll_now();
+    }
+    const auto drain = f.process.install_function("__devices_test_gc_drain",
+        [](transmute::CpuState& s, transmute::GuestMemory&) { s.x[0] = 0; }, "devices.test");
+    static_cast<void>(f.call(sys_lib, "_dispatch_sync_f", {gc_queue, 0, drain}));
+    require(in_order.load() && btn_b_events.load() == transitions + 1,
+            "buttonB transitions delivered once, in order, with matching float and pressed arguments");
+    pump_mode("SDLHotplug");
 
     // 3. Dual-engine CoreHaptics rumble mixing (LeftHandle + RightHandle).
     const auto haptics = f.send(ctrl, "haptics");

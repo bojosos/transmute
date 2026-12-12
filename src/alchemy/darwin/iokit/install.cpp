@@ -25,6 +25,11 @@ public:
     }
 
     std::vector<host::input::GamepadSnapshot> poll_now() override {
+        // The watcher and synchronous HID/GC queries can race. Keep sampling
+        // and publishing in the same order, including enqueueing callbacks:
+        // a delayed old snapshot would otherwise undo a newer button press.
+        // Listeners enqueue guest callbacks on their queues or run loops.
+        std::lock_guard poll_lock(poll_mutex_);
         const auto polled = host::input::poll_gamepads();
         const std::vector<host::input::GamepadSnapshot> snapshots = polled ? *polled : std::vector<host::input::GamepadSnapshot>{};
 
@@ -71,6 +76,7 @@ private:
     ProcessContext& process_;
     ObjcRuntime& objc_;
     std::shared_ptr<security::Bridge> bridge_;
+    std::mutex poll_mutex_;
     std::mutex mutex_;
     std::set<std::uint32_t> known_ids_;
     std::vector<Listener> listeners_;

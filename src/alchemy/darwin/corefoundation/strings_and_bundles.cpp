@@ -40,6 +40,14 @@ public:
     void default_allocator(Address allocator) {
         if (!cf_allocators::accepted(context.objects(), allocator)) throw std::runtime_error("Alchemy CoreFoundation: allocators other than the default and CFAllocatorCreate's are unsupported");
     }
+    Address create_url(Address text, Address base) {
+        if (!text) return 0;
+        const auto cls = class_named("NSURL");
+        if (!base) return retained(send(cls, "URLWithString:", {text}));
+        // The URL provider resolves references, including dot segments, against the base.
+        if (!objc.lookup_imp(cls, objc.selector("URLWithString:relativeToURL:"))) return 0;
+        return retained(send(cls, "URLWithString:relativeToURL:", {text, base}));
+    }
     void install() {
         // A US-English macOS reports Mac Roman as the legacy system encoding.
         function(core_foundation_library, "_CFStringGetSystemEncoding", [](CpuState& s, GuestMemory&) {
@@ -128,25 +136,22 @@ public:
         function(core_foundation_library, "_CFBundleGetValueForInfoDictionaryKey", [this](CpuState& s, GuestMemory&) {
             s.x[0] = s.x[0] && s.x[1] ? send(s.x[0], "objectForInfoDictionaryKey:", {s.x[1]}) : 0;
         });
-        // CFURL over the provider's NSURL (file URLs; other schemes are NULL,
-        // as from -[NSURL URLWithString:] in that provider).
+        // CFURL shares NSURL's scheme handlers.
         function(core_foundation_library, "_CFURLCreateWithString", [this](CpuState& s, GuestMemory&) {
             default_allocator(s.x[0]);
-            if (s.x[2]) throw std::runtime_error("Alchemy CoreFoundation: CFURLCreateWithString with a base URL is unsupported");
-            s.x[0] = s.x[1] ? retained(send(class_named("NSURL"), "URLWithString:", {s.x[1]})) : 0;
+            s.x[0] = create_url(s.x[1], s.x[2]);
         });
         function(core_foundation_library, "_CFURLCreateWithBytes", [this](CpuState& s, GuestMemory&) {
             default_allocator(s.x[0]);
-            if (s.x[4]) throw std::runtime_error("Alchemy CoreFoundation: CFURLCreateWithBytes with a base URL is unsupported");
             const auto text = cf.invoke("CFStringCreateWithBytes", std::array<Address, 5>{0, s.x[1], s.x[2], s.x[3], 0});
             if (!text) { s.x[0] = 0; return; }
-            const auto url = send(class_named("NSURL"), "URLWithString:", {text});
+            s.x[0] = create_url(text, s.x[4]);
             context.objects().release(text);
-            s.x[0] = retained(url);
         });
         function(core_foundation_library, "_CFURLCreateData", [this](CpuState& s, GuestMemory& m) {
             default_allocator(s.x[0]);
-            const auto text = cf.invoke("CFURLGetString", std::array<Address, 1>{s.x[1]});
+            // Go through the registered export so network URL extensions also participate.
+            const auto text = guest_call(core_foundation_library, "_CFURLGetString", {s.x[1]});
             const auto length = cf.length(text);
             const auto size = cf.invoke("CFStringGetMaximumSizeForEncoding", std::array<Address, 2>{length, s.x[2]});
             const auto buffer = context.allocate_guest(std::max<Address>(size, 1));
