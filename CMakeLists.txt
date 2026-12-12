@@ -164,9 +164,14 @@ if(BUILD_TESTING)
             DEPENDS tests/fixtures/relocated_pointer.c
             VERBATIM
         )
-        find_file(ARM64_KERNEL32_LIB kernel32.lib
-            PATHS "$ENV{SystemDrive}/Program Files (x86)/Windows Kits/10/Lib/${CMAKE_VS_WINDOWS_TARGET_PLATFORM_VERSION}/um/arm64"
-            NO_DEFAULT_PATH)
+        # Ninja uses the SDK selected by the developer shell and leaves
+        # CMAKE_VS_WINDOWS_TARGET_PLATFORM_VERSION unset.
+        set(ARM64_SDK_LIB_DIR "$ENV{SystemDrive}/Program Files (x86)/Windows Kits/10/Lib/${CMAKE_VS_WINDOWS_TARGET_PLATFORM_VERSION}/um/arm64")
+        if(NOT CMAKE_VS_WINDOWS_TARGET_PLATFORM_VERSION AND
+           DEFINED ENV{WindowsSdkDir} AND DEFINED ENV{WindowsSDKLibVersion})
+            file(TO_CMAKE_PATH "$ENV{WindowsSdkDir}/Lib/$ENV{WindowsSDKLibVersion}/um/arm64" ARM64_SDK_LIB_DIR)
+        endif()
+        find_file(ARM64_KERNEL32_LIB kernel32.lib PATHS "${ARM64_SDK_LIB_DIR}" NO_DEFAULT_PATH)
         if(ARM64_KERNEL32_LIB)
             set(ARM64_IMPORT_FIXTURE "${CMAKE_CURRENT_BINARY_DIR}/win32_import_arm64.exe")
             set(ARM64_IMPORT_OBJECT "${CMAKE_CURRENT_BINARY_DIR}/win32_import_arm64.obj")
