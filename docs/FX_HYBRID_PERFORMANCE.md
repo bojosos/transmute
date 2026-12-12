@@ -1,0 +1,247 @@
+# Measuring FX on a hybrid CPU
+
+The target is over 80% of native throughput on each workload. For equal
+work, divide native elapsed time by translated elapsed time. The kernel
+suite takes the median of paired ratios. The application results use
+the ratio of medians.
+80% throughput allows 1.25 times the native elapsed time. Report cold
+process time and steady-state work separately.
+
+## Setup
+
+The December 2026 measurements used a plugged-in Core i7-1355U on Windows.
+GetSystemCpuSetInformation reported two P-cores with SMT on logical CPUs
+0–3 and eight E-cores on 4–11. Check the topology on each machine before
+reusing these decimal affinity masks. Set affinity before spawning the
+child so compiler workers inherit the same mask. Run one case at a time
+with no builds in progress. Alternate the order of paired runs and rotate
+the first configuration when comparing three builds.
+
+| Mask | CPUs | Use |
+| ---: | --- | --- |
+| 1 | 0 | Single P-core kernel |
+| 16 | 4 | Single E-core kernel |
+| 15 | 0–3 | P-core application runs |
+| 240 | 4–7 | E-core application runs |
+| 4095 | 0–11 | Mixed application runs |
+
+Build Release versions of both runners. Save the baseline executable
+before rebuilding. Keep separate output directories and translation
+caches for each build. For example, from a developer PowerShell session
+with `$baseline` pointing to the saved Windows runner, run
+
+```powershell
+foreach ($mask in 1,16) {
+    .\scripts\fx_pattern_bench.ps1 -Fx .\build-fx\Release\transmute-fx.exe -BaselineFx $baseline -Affinity $mask -Runs 5 -OutDir ".\build-fx\patterns-$mask"
+}
+```
+
+Use `-Kernel mask_reduce` to investigate one pattern. Check the result
+hashes before comparing time or cycles. Ratios above 100% can reflect
+different compiler choices in the ARM64 and x64 binaries. A single
+kernel cannot establish application throughput.
+
+## Release kernel results
+
+Five runs per logical CPU, with one warmup, after the vector and
+Windows return-path changes. The ARM64 and x64 programs use the same
+inputs. All result checks passed. Percentages are throughput relative
+to the native x64 build on the same logical CPU.
+
+| Kernel | P-core | E-core |
+| --- | ---: | ---: |
+| minmax | 83.2% | 94.3% |
+| minmax_ties | 74.2% | 72.5% |
+| compare_select | 93.3% | 95.2% |
+| scalar_inline | 100.0% | 103.8% |
+| scalar_calls | 100.7% | 103.1% |
+| texture_gather | 76.0% | 65.0% |
+| texture_large | 85.8% | 82.7% |
+| noise_lerp | 98.6% | 116.5% |
+| mask_reduce | 62.0% | 52.1% |
+| branch_live | 94.4% | 59.6% |
+| index_walk | 124.4% | 95.9% |
+
+The tie case uses the same min/max loop with one equal lane on every
+other maximum. Treating every tie like a NaN cost 43% more cycles on
+the P-core and 71% more on the E-core. Checking for actual NaNs before
+reconstructing payloads brought this case below its original cycle
+count by 5% and 12%, respectively. Keep the tie case in future runs.
+
+The compare-select shortcut requires a strict comparison on unchanged
+operands. It keeps the original comparison for its visible mask and
+exception flags. With guest flush-to-zero enabled, the original bit
+select preserves a selected subnormal. This optimization does not apply
+to arbitrary selections.
+
+## Cold starts
+
+Each cold trial uses an empty private `TRANSMUTE_FX_CACHE_DIR`. The OS
+file cache stays warm. Measure launch through exit, including writing
+the translation cache. Use `ALCHEMY_FX_STATS=1` to record background work.
+Set `TRANSMUTE_FX_EXTERNAL_AOT` explicitly to 0, 1 or 3. Each row gives
+median wall milliseconds over three rotations.
+
+| Workload | Mask | No workers | One worker | Three workers |
+| --- | ---: | ---: | ---: | ---: |
+| Electron, four V8 workloads | 15 | 5469 | 5708 | 5850 |
+| Electron, four V8 workloads | 4095 | 5321 | 5324 | 5370 |
+| Cycles, 16 samples, 1 thread | 15 | 6429 | 6414 | 7063 |
+| Cycles, 16 samples, 1 thread | 4095 | 6582 | 7374 | 6688 |
+| Cycles, 16 samples, 12 threads | 4095 | 5047 | 5196 | 5256 |
+
+The V8 sweep preceded the worker bookkeeping changes. The Cycles sweep
+included them. Compare worker counts within a row. Reducing the default
+from three workers to one on the four-CPU mask saves work while keeping
+background translation available. Explicit overrides still take priority.
+The single-thread mixed-core trials were noisy. All 27 cold renders had
+identical decoded pixel hashes.
+
+## Loader and launcher measurements
+
+Run `--version` with `ALCHEMY_PERF=1` on mask 15. Use
+`ELECTRON_RUN_AS_NODE=1` for Electron only. These are warm process
+launches through exit, in milliseconds, with one warmup followed by
+six alternating pairs. Each build has its own translation cache.
+
+| Guest | Before loader changes | After loader and logical flag changes | Time saved |
+| --- | ---: | ---: | ---: |
+| Blender 4.5.14 | 1618 | 1226 | 24% |
+| Electron in VS Code, Node 24.21.0 | 556 | 519 | 7% |
+
+Both programs started faster in all six pairs. The phase log helps
+separate effects that depend on the executable format.
+
+- Reading Blender's 176 MB executable to check for legacy SDL shaders
+  took the pre-load phase from about 5 ms with a driver override to
+  245 ms with automatic detection. Scanning mapped pages brought
+  automatic detection down to 95 ms in four pairs.
+- Electron Framework uses chained fixups. Checking for duplicates
+  only on pages with multiple chain starts cut the median time from
+  parsing the main image to mapping all libraries from 270 to 195 ms.
+- Blender's main executable uses classic fixups. Indexing the sorted
+  prefix directly, reading bounded fields and reusing the export trie
+  path cut main image parsing from about 230 to 102 ms.
+
+These are launch measurements. They do not measure V8 or Cycles
+throughput after initialization.
+
+## Cycles with warm translation caches
+
+Use the same Blender 4.5.14 revision (62c1db4208e8) on both sides,
+macOS ARM64 under Alchemy FX and native Windows x64. Start a new
+process with `-b --factory-startup -t N` for each render. Render the
+default cube on the CPU at 640 by 360, with denoising and adaptive
+sampling disabled. Save a PNG. After one warmup, rotate the original
+build, optimized build and native executable for six rounds. Leave
+ten seconds between runs.
+
+The table gives median seconds for the build through the independent
+min/max optimization. Sampling spans the first and last sample messages.
+Render covers the whole Blender render call including the PNG write.
+Process includes startup and shutdown. The three percentages use
+the corresponding native medians.
+
+| Mask | Threads | Samples | Sampling | Render | Process |
+| ---: | ---: | ---: | ---: | ---: | ---: |
+| 15 | 1 | 96 | 9.750 (71%) | 10.383 (67%) | 13.117 (57%) |
+| 240 | 1 | 64 | 13.285 (66%) | 14.233 (63%) | 18.377 (53%) |
+| 4095 | 12 | 512 | 12.425 (55%) | 13.555 (51%) | 16.361 (46%) |
+
+Original sampling medians were 9.975, 13.400 and 12.415 seconds.
+The multithreaded case showed no material improvement. All 42
+translated renders including warmups had the same decoded pixel hash
+as the original build at the same sample count. Native and translated
+images have different hashes. Use native for timing and the original
+translated build for bitwise regression checks.
+
+For a translation-only A/B check without image saving, the repository
+runner accepts the same masks and sample counts. For example, with
+two saved Alchemy executables in `$before` and `$after`, run
+
+```powershell
+.\scripts\perf\fx_ab.ps1 -A $before -B $after -Out .\build-fx\ab-e -Bench cycles -Rounds 6 -CyclesAffinity 240 -CyclesThreads 1 -CyclesSamples 64 -CyclesFixedSamples
+```
+
+Use a fresh output directory per configuration. The runner records
+the render call, wall time and process CPU time. Its scheduling
+controls, fixed thread setting and omission of the PNG write differ
+from the application comparison above.
+
+### Worker utilization
+
+For a separate diagnostic pass, sample process and worker CPU times
+every 250 ms. Divide CPU time by elapsed time over a middle section
+of each render, excluding startup and completion. One pair per row
+is enough to check for gross underutilization. The sample counts
+differ, so compare native and translated within a row only.
+
+| Threads | Mask | Samples | Native CPUs busy | Translated CPUs busy | Native sampling (s) | Translated sampling (s) |
+| ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 2 | 5 | 256 | 1.98 | 1.85 | 9.67 | 14.79 |
+| 8 | 4080 | 768 | 7.90 | 7.85 | 14.56 | 27.07 |
+| 10 | 4085 | 1024 | 9.88 | 9.64 | 15.05 | 23.95 |
+| 12 | 4095 | 1024 | 11.36 | 11.04 | 14.15 | 23.16 |
+
+At eight threads on E-cores both builds kept almost every CPU busy.
+Idle time alone cannot explain the difference. CPU time includes
+spinning and runtime work, so use a separate sampling profile to
+locate the hot code.
+
+## Electron and V8
+
+The ARM64 macOS and native Windows builds in VS Code 1.142.0 and
+1.147.0 both report V8 `15.0.245.31-electron.0`. Set
+`ELECTRON_RUN_AS_NODE=1` for both. Run the same JavaScript from a
+fresh process, with a warm translation cache. Rotate three cases
+over six rounds with a five-second pause between processes. The
+two translated builds differ in their indirect lookup check.
+Each workload has its own in-process warmup.
+
+These are median steady-state milliseconds. Each pair of counts
+gives warmup and timed iterations. Percentages compare the new build
+with native. All four printed results agreed across runs. Navier
+prints 0.0, so that comparison alone is a weak correctness check.
+
+| Workload | Iterations | P native | P before | P after | E native | E before | E after |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Richards | 500 / 100000 | 118.3 | 343.9 | 284.7 (42%) | 190.9 | 475.1 | 419.0 (46%) |
+| DeltaBlue | 200 / 6000 | 1024.7 | 1933.2 | 1921.6 (53%) | 1939.6 | 3554.9 | 3475.6 (56%) |
+| Navier | 40 / 2000 | 1031.4 | 1067.6 | 1061.4 (97%) | 2570.5 | 2621.6 | 2613.2 (98%) |
+| Compile churn | 100 / 8000 | 35.1 | 57.5 | 60.3 (58%) | 46.5 | 89.9 | 89.4 (52%) |
+
+Use masks 15 and 240 for P and E respectively. The immediately
+preceding build was unusually slow on Richards. Earlier P-core
+builds also reached about 280 ms. Avoid attributing the whole
+difference between these two builds to the lookup change.
+
+## Windows host calls
+
+The Windows ARM64 benchmark calls through the usual import bindings.
+Each build received one untimed warmup, then six alternating pairs per
+CPU. These are medians in ns per operation. The only change between the
+two builds was the return-stack index load in the ABI thunk. The caller
+writes one byte. Loading that byte avoids a wider, overlapping read.
+
+| Operation | CPU 0 before | CPU 0 after | CPU 6 before | CPU 6 after |
+| --- | ---: | ---: | ---: | ---: |
+| GetCurrentThreadId | 6.05 | 3.43 | 7.96 | 6.11 |
+| TlsGetValue | 6.13 | 4.07 | 8.02 | 6.60 |
+| SetLastError + GetLastError | 11.11 | 7.65 | 17.90 | 12.40 |
+| Critical section enter + leave | 17.18 | 16.93 | 26.33 | 26.50 |
+| SRW lock acquire + release | 15.13 | 14.40 | 22.65 | 23.86 |
+
+CPU 6 was a repeat with above-normal process priority after CPU 4 showed
+large timing swings. Both E-core trials showed faster thread ID and TLS
+calls. The lock results varied. In a separate three-run screen, heap
+allocation and free reached 82–84% of native on CPU 0 but missed the
+existing absolute 50 ns gate. Native medians were also just above 50 ns.
+
+## Profiling short runs
+
+Earlier builds waited up to two seconds at startup even when the sampling
+window was already enabled. This could leave a short run with no samples.
+With the fix, the indirect-call workload produced 1,040 samples at a
+requested interval of 250 microseconds. Profile separately from timed
+runs and allow the sampler a second logical CPU. Check the sample count
+and per-thread breakdown before interpreting a profile.
