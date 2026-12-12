@@ -82,7 +82,9 @@ static int same(id value, const char *text) { return value && strcmp([value UTF8
 @end
 
 int main(void) {
-    id listener = [NSClassFromString(@"NSXPCListener") serviceListener];
+    /* Resolve setDelegate: through NSObject (NsxpcFixture). With an id
+     * receiver Clang can pick NSCache's unrelated delegate protocol. */
+    NSObject *listener = [NSClassFromString(@"NSXPCListener") serviceListener];
     [listener setDelegate:[Delegate new]];
     [listener resume];   /* serves until the process ends */
     return 1;
