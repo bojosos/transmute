@@ -36,7 +36,8 @@ namespace transmute::fx::core {
 // The zero variants retain the same EFLAGS representation for readers and
 // faults, but the result is known on this edge so a spill is a single store.
 enum class FlagsState : std::uint8_t {
-    ctx, host_sub, host_add, host_logic, host_fcmp, host_fcmp_swapped, host_sub_zero, host_logic_zero
+    ctx, host_sub, host_add, host_logic, host_fcmp, host_fcmp_swapped, host_sub_zero, host_logic_zero,
+    host_sub_borrow
 };
 constexpr bool known_zero_result(FlagsState s) noexcept {
     return s == FlagsState::host_sub_zero || s == FlagsState::host_logic_zero;

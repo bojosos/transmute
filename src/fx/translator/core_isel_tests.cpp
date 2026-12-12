@@ -605,6 +605,29 @@ FX_TEST(core_clz_index_walk) {
     r.machine.options = saved;
 }
 
+FX_TEST(core_unsigned_lower_edge_flags) {
+    using namespace a64;
+    auto& r = runner();
+    for (bool wide : {false, true}) {
+        for (unsigned cond : {2u, 3u}) {   // B.HS / B.LO
+            const auto cmp = add_imm(wide, true, true, 31, 1, 2);
+            const std::vector<std::uint32_t> prog = {
+                cmp, bcond(cond, 3), adc(true, false, false, 4, 3, 9), b(2),
+                csel(true, false, 6, 6, 0, 5, 7),
+            };
+            for (auto v : {0ull, 1ull, 2ull, 3ull, 1ull << 31, 1ull << 63, ~0ull}) {
+                auto ctx = r.context(9210 + cond);
+                ctx.x[1] = v;
+                FX_CHECK(r.run(prog, ctx, "CMP immediate borrow"));
+            }
+            if (core::codegen_on(core::knob_no_raw_flags)) {
+                const auto edge = translate_words({cmp, bcond(cond, 3), ret(), nop(), ret()}, false);
+                FX_CHECK(contains(edge, with_disp32({0x66, 0x41, 0xc7, 0x87}, kNzcv, {0, 0x82})));
+            }
+        }
+    }
+}
+
 FX_TEST(core_equal_edge_flags) {
     using namespace a64;
     auto& r = runner();
