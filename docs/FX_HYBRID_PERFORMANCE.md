@@ -165,6 +165,23 @@ as the original build at the same sample count. Native and translated
 images have different hashes. Use native for timing and the original
 translated build for bitwise regression checks.
 
+Repeating the same six rounds through the return-cache and unsigned
+comparison changes gave these medians in seconds. Use the
+original and native timings from this batch for comparison because the
+laptop's sustained clock varies between batches.
+
+| Mask | Original render | Updated render | Native render | Updated throughput | Original process | Updated process |
+| ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 15 | 10.404 | 10.043 | 6.924 | 69% | 13.144 | 12.380 |
+| 240 | 14.399 | 14.116 | 8.962 | 63% | 18.494 | 17.488 |
+| 4095 | 13.200 | 13.303 | 7.272 | 55% | 15.982 | 15.725 |
+
+Render time fell in all six pairs on each single-thread mask. With
+12 threads the original build won four of six pairs. Updated sampling
+took 9.675, 13.100 and 12.310 seconds respectively, or 70%, 67% and
+58% of native sampling throughput. All 42 translated images, including
+warmups, matched the reference pixels at the same sample count.
+
 For a translation-only A/B check without image saving, the repository
 runner accepts the same masks and sample counts. For example, with
 two saved Alchemy executables in `$before` and `$after`, run
