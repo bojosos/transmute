@@ -294,11 +294,20 @@ FX_TEST(cache_crash_torn_tail_and_live_journal) {
     // Process 2 stores; the background writer appends; then it "crashes".
     start_session(dir, false);
     cache_module_loaded(a.info(kImageHash));
-    store_all(a, second, 2);
-    for (int i = 0; i < 400 && cache_stats().journal_bytes == 0; ++i) Sleep(5);
-    FX_CHECK(cache_stats().journal_bytes > 0);
-    for (int i = 0; i < 400 && cache_stats().journal_bytes < 50 * 72; ++i) Sleep(5);
+    // The writer may split this batch. A record header's size is only a
+    // lower bound, so wait for all encoded bytes before simulating a crash.
+    std::uint64_t expected_bytes = 0;
+    for (const auto& p : second) {
+        const auto region = make_region(a.base(), p.rva, p.instructions, 2);
+        std::vector<std::uint8_t> bytes;
+        encode_with_hash(a, region, bytes);
+        FX_REQUIRE(!bytes.empty());
+        expected_bytes += bytes.size();
+        cache_store(region);
+    }
+    for (int i = 0; i < 400 && cache_stats().journal_bytes < expected_bytes; ++i) Sleep(5);
     const std::uint64_t written = cache_stats().journal_bytes;
+    FX_REQUIRE(written == expected_bytes);
     cache_detail::testing_reset(false);  // crash: handles closed by the "OS", pending dropped
     auto journals = dir.files(L"*.fxj");
     FX_REQUIRE(journals.size() == 1);
