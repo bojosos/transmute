@@ -43,24 +43,34 @@ kernel cannot establish application throughput.
 
 ## Release kernel results
 
-Five runs per logical CPU, with one warmup, after the vector and
-Windows return-path changes. The ARM64 and x64 programs use the same
+Five runs per logical CPU, with one warmup, through the guarded call
+and shifted arithmetic changes. The ARM64 and x64 programs use the same
 inputs. All result checks passed. Percentages are throughput relative
 to the native x64 build on the same logical CPU.
 
 | Kernel | P-core | E-core |
 | --- | ---: | ---: |
-| minmax | 83.2% | 94.3% |
-| minmax_ties | 74.2% | 72.5% |
-| compare_select | 93.3% | 95.2% |
-| scalar_inline | 100.0% | 103.8% |
-| scalar_calls | 100.7% | 103.1% |
-| texture_gather | 76.0% | 65.0% |
-| texture_large | 85.8% | 82.7% |
-| noise_lerp | 98.6% | 116.5% |
-| mask_reduce | 62.0% | 52.1% |
-| branch_live | 94.4% | 59.6% |
-| index_walk | 124.4% | 95.9% |
+| minmax | 83.8% | 93.5% |
+| minmax_ties | 74.0% | 72.6% |
+| compare_select | 93.6% | 95.2% |
+| scalar_inline | 99.7% | 103.5% |
+| scalar_calls | 100.8% | 103.1% |
+| guarded_calls | 108.3% | 124.8% |
+| texture_gather | 83.5% | 70.1% |
+| texture_large | 89.7% | 84.8% |
+| noise_lerp | 99.0% | 116.6% |
+| mask_reduce | 63.6% | 52.2% |
+| branch_live | 97.1% | 60.5% |
+| index_walk | 137.2% | 104.1% |
+
+The guarded helper dispatches one key in 256 through a callback. In an
+isolated five-pair run, copying only the common return path reduced its
+cycle count by 73% on CPU 0 and 70% on CPU 4. Folding the shifted add
+into an immediate multiply then saved another 22% and 13% in nine pairs.
+This only models a short helper with a rare side exit. The earlier,
+less restrictive inlining experiment slowed P-core Richards and
+DeltaBlue by about 3%. The retained rule limits partial copies to eight
+instructions and one conditional branch.
 
 The tie case uses the same min/max loop with one equal lane on every
 other maximum. Treating every tie like a NaN cost 43% more cycles on
@@ -214,6 +224,14 @@ Use masks 15 and 240 for P and E respectively. The immediately
 preceding build was unusually slow on Richards. Earlier P-core
 builds also reached about 280 ms. Avoid attributing the whole
 difference between these two builds to the lookup change.
+
+With 1,600,000 timed Richards iterations in six rotated rounds, the
+original and updated builds took 3,796 and 3,865 ms on P-cores and
+5,992 and 5,952 ms on E-cores. The shorter run overstated the gain.
+Raising the tier threshold from 4,096 to 65,536 reduced short P-core
+compile churn from 61 to 48 ms. At 600,000 iterations the difference
+was under 2% in opposite directions on P-cores and E-cores. Keep the
+default when comparing sustained workloads.
 
 ## Windows host calls
 
