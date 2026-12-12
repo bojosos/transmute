@@ -11,13 +11,13 @@ param(
     [int] $ExitGraceSeconds = 30,
     [string] $OutDir = "$PSScriptRoot\..\artifacts\fx-classroom",
     [long] $Affinity = 0,   # processor mask (0 = unrestricted); e.g. 1 = first logical processor
-    [switch] $ControlledScheduling
+    [switch] $ControlledScheduling,
+    [string] $NativeBlender = "C:\Program Files\Blender Foundation\Blender 4.5\blender.exe",
+    [string] $ArmBlender = "$PSScriptRoot\..\artifacts\arm64-stage\Blender Foundation\Blender 4.5\blender.exe"
 )
 $ErrorActionPreference = 'Stop'
 if ($ControlledScheduling) { . "$PSScriptRoot/fx_bench_control.ps1" }
 $repo = (Resolve-Path "$PSScriptRoot\..").Path
-$arm = Join-Path $repo "artifacts\arm64-stage\Blender Foundation\Blender 4.5\blender.exe"
-$native = "C:\Program Files\Blender Foundation\Blender 4.5\blender.exe"
 $scene = Join-Path $repo "artifacts\scene\classroom\classroom.blend"
 $outdir = $OutDir
 New-Item -ItemType Directory -Force $outdir | Out-Null
@@ -32,19 +32,28 @@ foreach ($mode in $Modes) {
         Remove-Item -Force -ErrorAction SilentlyContinue $png, $log
         $bargs = @('--factory-startup', '-b', $scene, '-E', 'CYCLES', '-t', "$Threads", '-o', $prefix, '-F', 'PNG',
                    '--python-expr', $expr, '-f', '1', '--', '--cycles-device', 'CPU')
-        if ($mode -eq 'fx') { $exe = $Fx; $argv = @($arm) + $bargs } else { $exe = $native; $argv = $bargs }
+        if ($mode -eq 'fx') { $exe = $Fx; $argv = @($ArmBlender) + $bargs } else { $exe = $NativeBlender; $argv = $bargs }
         $quoted = ($argv | ForEach-Object { if ($_ -match '[\s"]') { '"' + ($_ -replace '"', '\"') + '"' } else { $_ } }) -join ' '
         $psi = New-Object System.Diagnostics.ProcessStartInfo
         $psi.FileName = $exe
         $psi.Arguments = $quoted
         $psi.UseShellExecute = $false
+        $psi.CreateNoWindow = $true
         $psi.RedirectStandardOutput = $true
         $psi.RedirectStandardError = $true
         $psi.WorkingDirectory = $outdir
-        $sw = [System.Diagnostics.Stopwatch]::StartNew()
-        $p = [System.Diagnostics.Process]::Start($psi)
+        # Workers can be created during startup. Inherit the mask from the
+        # parent so even the earliest topology queries see the intended CPUs.
+        $self = [Diagnostics.Process]::GetCurrentProcess()
+        $savedAffinity = $self.ProcessorAffinity
+        try {
+            if ($Affinity -ne 0) { $self.ProcessorAffinity = [IntPtr]$Affinity }
+            $sw = [System.Diagnostics.Stopwatch]::StartNew()
+            $p = [System.Diagnostics.Process]::Start($psi)
+        } finally {
+            if ($Affinity -ne 0) { $self.ProcessorAffinity = $savedAffinity }
+        }
         if ($ControlledScheduling) { Set-FxBenchChildControl $p }
-        if ($Affinity -ne 0) { $p.ProcessorAffinity = [IntPtr]$Affinity }
         $outTask = $p.StandardOutput.ReadToEndAsync()
         $errTask = $p.StandardError.ReadToEndAsync()
         $savedAt = $null
