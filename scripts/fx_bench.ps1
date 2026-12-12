@@ -16,12 +16,16 @@ logical CPU per core). P/E cores come from GetSystemCpuSetInformation
 (EfficiencyClass). Slow engines run with scale=<n> (fewer iterations); all
 results are per operation.
 
+Select simd explicitly on an AVX2/FMA host to compare the NEON and x64
+kernels. It is excluded from wildcard runs so older CPUs can run the suite.
+
 Results: a table on stdout and artifacts/fx-bench/fx-bench-<time>.json
 (plus latest.json).
 
 .EXAMPLE
 powershell -ExecutionPolicy Bypass -File scripts\fx_bench.ps1
 powershell -ExecutionPolicy Bypass -File scripts\fx_bench.ps1 -Groups compute,calls -NoOld -Runs 3
+powershell -ExecutionPolicy Bypass -File scripts\fx_bench.ps1 -Groups simd -NoOld -Runs 6
 #>
 [CmdletBinding()]
 param(
@@ -145,11 +149,17 @@ $groupTable = @(
     @{ Name = "recursion";   X64 = "bench_recursion"; Arm = "bench_recursion";   Threads = $false; OldScale = 10 },
     @{ Name = "memcpy";      X64 = "bench_memcpy";    Arm = "bench_memcpy";      Threads = $false; OldScale = 10 },
     @{ Name = "interp";      X64 = "bench_interp";    Arm = "bench_interp";      Threads = $false; OldScale = 10 },
+    @{ Name = "simd";        X64 = "bench_simd";      Arm = "bench_simd";        Threads = $false; OldScale = 10 },
     @{ Name = "threads";     X64 = "bench_threads";   Arm = "bench_threads";     Threads = $true;  OldScale = 100 },
     @{ Name = "threads_lse"; X64 = "bench_threads";   Arm = "bench_threads_lse"; Threads = $true;  OldScale = 100 }
 )
 function Test-GroupSelected([string]$Name) {
-    foreach ($g in $Groups) { foreach ($p in ($g -split ',')) { if ($Name -like $p.Trim()) { return $true } } }
+    foreach ($g in $Groups) {
+        foreach ($p in ($g -split ',')) {
+            if ($Name -eq "simd" -and $p.Trim() -ne "simd") { continue }
+            if ($Name -like $p.Trim()) { return $true }
+        }
+    }
     return $false
 }
 
@@ -170,7 +180,7 @@ $gates = @{
 }
 $scalingGate = 1.2
 # Benchmarks whose check value is deterministic and arch-independent.
-$checkComparable = '^(compute|mem|indirect_call|virtual_call|recursion_.*|memcpy_.*|interpreter)$'
+$checkComparable = '^(compute|mem|indirect_call|virtual_call|recursion_.*|memcpy_.*|interpreter|simd_.*)$'
 
 function Invoke-Pinned([string]$Exe, [string[]]$Arguments, [int64]$Mask) {
     $self = [System.Diagnostics.Process]::GetCurrentProcess()
@@ -202,6 +212,9 @@ function Invoke-BenchRuns([string]$Engine, [string]$Exe, [string[]]$Prefix, [int
             } elseif ($line -match '^BENCH (\S+) ops=(\d+) ns=(\d+) check=([0-9a-f]+)(?: bytes=(\d+))?') {
                 $name = $Matches[1]
                 if (-not $results.Contains($name)) { $results[$name] = @{ NsPerOp = @(); Check = $Matches[4]; Bytes = 0 } }
+                if ($name -like 'simd_*' -and $results[$name].Check -ne $Matches[4]) {
+                    throw "$Engine run $run produced a different checksum for $name"
+                }
                 $results[$name].NsPerOp += [double]$Matches[3] / [double]$Matches[2]
                 if ($Matches[5]) { $results[$name].Bytes = [int64]$Matches[5] }
             }
@@ -258,6 +271,10 @@ foreach ($g in $groupTable) {
             $row.FxSamples = $f.NsPerOp
             if ($row.NativeNs) { $row.FxRatio = $row.FxNs / $row.NativeNs }
             if ($name -match $checkComparable -and $FxScale -eq 1) { $row.CheckMatch = $f.Check -eq $n.Check }
+            if ($g.Name -eq 'simd') {
+                $row.NativeCheck = $n.Check
+                $row.FxCheck = $f.Check
+            }
         }
         if ($oldResult -and $oldResult.Results.Contains($name)) {
             $o = $oldResult.Results[$name]
@@ -362,4 +379,11 @@ $jsonPath = Join-Path $OutDir "fx-bench-$stamp.json"
 Write-Host "wrote $jsonPath"
 $gateFailures = @($rows | Where-Object { $_.GatePass -eq $false }).Count + @($scaling | Where-Object { $_.GatePass -eq $false }).Count
 if ($fx) { Write-Host "fx gate failures: $gateFailures" }
+if (Test-GroupSelected 'simd') {
+    $matched = @($rows | Where-Object {
+        $_.Group -eq 'simd' -and $_.NativeSamples.Count -eq $Runs -and
+        ($NoFx -or ($_.FxSamples.Count -eq $Runs -and ($FxScale -ne 1 -or $_.CheckMatch)))
+    })
+    if ($matched.Count -ne 5) { throw "Incomplete SIMD results or a checksum mismatch. See $jsonPath" }
+}
 exit 0

@@ -122,22 +122,30 @@ __declspec(noinline) static u64 slab(u64 reps) {
 #define VECS 512
 static float va[VECS][4], vb[VECS][4], vout[VECS][4];
 
+#if defined(_M_ARM64)
+static float32x4_t yzxw(float32x4_t v) {
+    // Two nested EXT rotations would give [y,z,x,y] and count y twice
+    // in the squared length. Match _MM_SHUFFLE(3, 0, 2, 1) lane for lane.
+    const uint8x16_t index = {4, 5, 6, 7, 8, 9, 10, 11, 0, 1, 2, 3, 12, 13, 14, 15};
+    return vreinterpretq_f32_u8(vqtbl1q_u8(vreinterpretq_u8_f32(v), index));
+}
+#endif
+
 __declspec(noinline) static u64 vec3(u64 reps) {
     for (u64 r = 0; r < reps; r++)
         for (int i = 0; i < VECS; i++) {
 #if defined(_M_ARM64)
             float32x4_t a = vld1q_f32(va[i]), b = vld1q_f32(vb[i]);
             // cross(a, b) = a.yzx * b.zxy - a.zxy * b.yzx (w lane: 0)
-            float32x4_t a_yzx = vextq_f32(vextq_f32(a, a, 3), a, 2), b_yzx = vextq_f32(vextq_f32(b, b, 3), b, 2);
-            float32x4_t c = vsubq_f32(vmulq_f32(a, b_yzx), vmulq_f32(a_yzx, b));
-            c = vextq_f32(vextq_f32(c, c, 3), c, 2);
+            // Round the first product and fuse the second on both targets.
+            float32x4_t c = yzxw(vfmsq_f32(vmulq_f32(a, yzxw(b)), yzxw(a), b));
             float d = vaddvq_f32(vmulq_f32(c, c)) + vaddvq_f32(vmulq_f32(a, b));
             float32x4_t s = vdivq_f32(vdupq_n_f32(1.0f), vsqrtq_f32(vdupq_n_f32(d + 1.0f)));
             vst1q_f32(vout[i], vmulq_f32(c, s));
 #else
             __m128 a = _mm_loadu_ps(va[i]), b = _mm_loadu_ps(vb[i]);
             __m128 a_yzx = _mm_shuffle_ps(a, a, _MM_SHUFFLE(3, 0, 2, 1)), b_yzx = _mm_shuffle_ps(b, b, _MM_SHUFFLE(3, 0, 2, 1));
-            __m128 c = _mm_sub_ps(_mm_mul_ps(a, b_yzx), _mm_mul_ps(a_yzx, b));
+            __m128 c = _mm_fnmadd_ps(a_yzx, b, _mm_mul_ps(a, b_yzx));
             c = _mm_shuffle_ps(c, c, _MM_SHUFFLE(3, 0, 2, 1));
             __m128 cc = _mm_mul_ps(c, c), ab = _mm_mul_ps(a, b);
             cc = _mm_hadd_ps(cc, cc); cc = _mm_hadd_ps(cc, cc);
