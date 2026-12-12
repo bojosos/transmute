@@ -153,6 +153,7 @@ public:
     // ---- vector value facts (neon fusion; additive): EmitContext::vec_fact ----
     VecFact vec_fact(unsigned index, const VecValue& value) override;
     bool vec_lane_masks(unsigned index) override;
+    unsigned vec_compare_select(unsigned mask, unsigned yes, unsigned no, bool& max) const override;
     bool vec_derived(unsigned index, unsigned kind, x64::Mem& slot) override;   // tier 2
     bool vec_fp_const(unsigned index, unsigned es, unsigned width, std::uint64_t& bits) override;   // p3
     bool vec_fp_quiet(unsigned index, unsigned es) override;                                       // p3

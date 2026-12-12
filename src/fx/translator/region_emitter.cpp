@@ -4298,6 +4298,31 @@ bool RegionEmitter::vec_derived(unsigned index, unsigned kind, x64::Mem& slot) {
     return false;
 }
 
+unsigned RegionEmitter::vec_compare_select(unsigned mask, unsigned yes, unsigned no, bool& max) const {
+    if (!plan_.optimize || yes == no) return 0;
+    const auto inputs = (1u << yes) | (1u << no);
+    for (auto i = index_; i > 0 && index_ - i < 8; --i) {
+        if (plan_.insts[i].leader || plan_.insts[i].entry) break;
+        const auto& p = plan_.insts[i - 1];
+        if (p.flow != Flow::normal || p.conservative_writes || (p.vwrites & inputs)) break;
+        const auto w = plan_.words[i - 1];
+        const auto n = (w >> 5) & 31u, m = (w >> 16) & 31u;
+        const bool compare = (w & 0xffa0fc00u) == 0x6ea0e400u;  // FCMGT 4S/2D
+        // Only cross other compares and vector logic. In particular FPCR
+        // and FPSR cannot have changed between the compare and the select.
+        if (!compare && (w & 0xdf20fc00u) != 0x4e201c00u) break;
+        if ((w & 31u) != mask) continue;
+        if (compare) {
+            if (!((n == yes && m == no) || (n == no && m == yes))) break;
+            max = n == yes;
+            return (w & (1u << 22)) ? 64 : 32;
+        }
+        if ((w & 0xffe0fc00u) != 0x4ea01c00u || n != m) break;
+        mask = n;  // MOV Vd.16B,Vn.16B
+    }
+    return 0;
+}
+
 bool RegionEmitter::vec_lane_masks(unsigned index) {
     if (!facts_on_ || !cur_ || index >= 32) return false;
     if (static_cast<std::size_t>(index_) < s_.lmask_at.size())

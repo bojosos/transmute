@@ -2369,6 +2369,51 @@ FX_TEST(neon_region_bsl_lane_mask_vblend) {
     runner.machine.options.optimize = -1;
 }
 
+FX_TEST(neon_compare_select_minmax) {
+    ensure_registered();
+    DiffRunner r;
+    r.machine.options.optimize = 1;
+    constexpr std::uint32_t edge[] = {0, 0x80000000, 1, 0x80000001, 0x7f800000,
+                                      0xff800000, 0x7fc00123, 0xff800042, 0x3f800000};
+    for (unsigned k = 0; k < std::size(edge); ++k) {
+        for (unsigned fz : {0u, 1u << 24}) {
+            auto ctx = r.context(4710 + k);
+            ctx.fpcr = fz;
+            for (unsigned n = 4; n <= 7; ++n)
+                for (unsigned h = 0; h < 2; ++h) {
+                    const auto i = k + (n & 1) + 2 * h;
+                    ctx.v[n][h] = edge[i % std::size(edge)] |
+                                  (std::uint64_t{edge[(i + 4) % std::size(edge)]} << 32);
+                }
+            FX_REQUIRE(r.run({
+                0x6ea6e4f1u,   // fcmgt v17.4s,v7.4s,v6.4s
+                0x6ea5e490u,   // fcmgt v16.4s,v4.4s,v5.4s
+                0x6ef01c85u,   // bif v5.16b,v4.16b,v16.16b
+                0x4eb11e24u,   // mov v4.16b,v17.16b
+                0x6e661ce4u,   // bsl v4.16b,v7.16b,v6.16b
+            }, ctx, "strict compare and select"));
+            if (!k && !fz && cpu_features().avx && !core::codegen_knob_bits()) {
+                const auto& code = r.machine.regions.front().code;
+                unsigned found = 0;
+                for (std::size_t i = 0; i + 4 < code.size(); ++i) {
+                    const auto op = i + (code[i] == 0xc5 ? 2 : 3);
+                    if ((code[i] == 0xc5 || (code[i] == 0xc4 && (code[i + 1] & 31) == 1)) &&
+                        (code[op - 1] & 3) == 0 && (code[op] == 0x5d || code[op] == 0x5f))
+                        found |= code[op] == 0x5d ? 1u : 2u;
+                }
+                FX_CHECK_EQ(found, 3u);
+            }
+            FX_REQUIRE(r.run({
+                0x6ee6e4f1u,   // fcmgt v17.2d,v7.2d,v6.2d
+                0x6eb11ce6u,   // bit v6.16b,v7.16b,v17.16b
+                0x6ea5e490u,   // fcmgt v16.4s,v4.4s,v5.4s
+                0x4ea71ce4u,   // mov v4.16b,v7.16b (comparison input changed)
+                0x6ef01c85u,   // bif v5.16b,v4.16b,v16.16b
+            }, ctx, "compare select with replaced source"));
+        }
+    }
+}
+
 // Wave D: batched NaN checks across consecutive 128-bit FMAX/FMIN/FMAXNM/FMINNM
 // chains (4S and 2D, with RAW/WAW/in-place dependencies, ±0.0, sNaN, qNaN).
 FX_TEST(fp_region_minmax_chain_exact) {

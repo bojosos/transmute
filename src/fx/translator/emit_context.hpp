@@ -370,6 +370,9 @@ public:
         (void)index;
         return false;
     }
+    // Element width when mask is the strict FP comparison of these two
+    // unchanged operands. max is true if the true arm is the larger one.
+    virtual unsigned vec_compare_select(unsigned, unsigned, unsigned, bool&) const { return 0; }
     // ---- derived vector values (tier 2; additive) -----------------------------
     // A value computed from a guest vector register by a pure transform of
     // the family's (FamilyFacts::derive, `kind`), e.g. TBL's adjusted

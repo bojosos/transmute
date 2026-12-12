@@ -1011,6 +1011,35 @@ unsigned emit_three_same(EmitContext& ctx, std::uint32_t w) {
             // Proven 32-bit all-ones/all-zeros lane mask (FCMxx/CMxx/SSHR #31):
             // 1 instruction (vblendvps), 0 scratch XMMs, memory second source supported.
             const unsigned mask_reg = size == 1 ? rd : rm;
+            if (q && v.avx && ctx.can_defer_cold()) {
+                const auto& yes = size == 3 ? ds : ns;
+                const auto& no = size == 1 ? ms : size == 2 ? ds : ns;
+                bool max = false;
+                if (const auto width = ctx.vec_compare_select(mask_reg, yes.guest, no.guest, max)) {
+                    // x86 MIN/MAX return the second operand on ties and unordered
+                    // inputs, exactly the false arm of FCMGT. Keep the comparison
+                    // for its mask and IOC. With FZ, DAZ would destroy a selected
+                    // subnormal's bits, so use the original bitwise select there.
+                    ctx.clobber_host_flags();
+                    const Xmm t = in_reg(ctx, yes), f = in_reg(ctx, no);
+                    const Xmm mask = in_reg(ctx, size == 1 ? ds : ms);
+                    const Xmm d = ctx.write_vec(rd);
+                    auto* as = &v.a;
+                    const auto slow = as->new_label(), done = as->new_label();
+                    as->test(8, x64::ptr(Gp::r15, ctx_disp(offsetof(GuestContext, fpcr)) + 3), 1);
+                    as->jcc(x64::Cond::ne, slow);
+                    const auto op = width == 32 ? (max ? x64::sse::maxps : x64::sse::minps)
+                                                : (max ? x64::sse::maxpd : x64::sse::minpd);
+                    v.op(op, d, t, f);
+                    as->bind(done);
+                    ctx.defer_cold([=]() {
+                        as->bind(slow);
+                        as->vex_is4(vop::vblendvps, d, f, t, mask);
+                        as->jmp(done);
+                    });
+                    return 1;
+                }
+            }
             if (v.avx && ctx.vec_lane_masks(mask_reg)) {
                 Xmm d;
                 if (size == 1) {   // BSL: mask=ds ? ns : ms
