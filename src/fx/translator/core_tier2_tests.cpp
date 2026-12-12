@@ -519,6 +519,37 @@ FX_TEST(core_tier2_loop_tier_up) {
     r.machine.options = TranslateOptions{};
 }
 
+FX_TEST(core_tier2_logic_after_work) {
+    register_families();
+    DiffRunner r;
+    r.machine.options.optimize = 1;
+    using namespace a64;
+    for (unsigned variant = 0; variant < 5; ++variant) {
+        std::vector<std::uint32_t> words{
+            add_imm(true, false, false, 12, 12, 1),
+            logic_imm(true, 3, 1, 0, 7, 12, 12),   // ands x12,x12,#255
+            logic_imm(true, 2, 1, 0, 7, 4, 4),     // eor x4,x4,#255
+            bcond(1, -3)};
+        if (variant == 1) words[1] = 0x6a0b018cu;  // ands w12,w12,w11
+        if (variant == 2) words[2] = add_imm(true, false, false, 12, 12, 1);
+        if (variant == 3) words[2] = 0xf9400204u;  // ldr x4,[x16]
+        if (variant == 4) words[2] = 0x9a9f17e4u;  // cset x4,eq
+        auto ctx = r.context(2460 + variant);
+        ctx.x[11] = 255;
+        ctx.x[12] = variant == 2 ? 249 : 248;
+        FX_REQUIRE(r.run(words, ctx, "logic across loop work " + std::to_string(variant)));
+        if (variant < 2 && !core::codegen_knob_bits()) {
+            const auto& code = r.machine.regions.front().code;
+            bool fused = false;
+            for (std::size_t k = 0; k + 3 < code.size(); ++k) {
+                if (code[k] == 0x85 && code[k + 1] >= 0xc0)
+                    fused |= code[k + 2] == 0x75 || (code[k + 2] == 0x0f && code[k + 3] == 0x85);
+            }
+            FX_CHECK(fused);
+        }
+    }
+}
+
 FX_TEST(core_tier2_compare_after_work) {
     register_families();
     DiffRunner r;

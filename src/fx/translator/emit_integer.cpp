@@ -403,7 +403,22 @@ unsigned RegionEmitter::emit_core(const PlanInst& pi) {
         } else if (d.kind == Kind::add_sub_shift) e_add_sub_shift(d);
         else e_add_sub_ext(d);
         return 1;
-    case Kind::logic_imm: e_logic_imm(d); return 1;
+    case Kind::logic_imm:
+    case Kind::logic_shift: {
+        const auto emit = [&](const Inst& op) {
+            if (op.kind == Kind::logic_imm) e_logic_imm(op);
+            else e_logic_shift(op);
+        };
+        if (d.s && delay_compare(d)) {
+            auto plain = d;
+            plain.s = false;
+            plain.op = 0;    // AND/BIC, including masks that fold to a move
+            emit(plain);
+        } else {
+            emit(d);
+        }
+        return 1;
+    }
     case Kind::move_wide: return e_move_wide(pi);
     case Kind::adr: return e_adr(pi);
     case Kind::bitfield:
@@ -422,7 +437,6 @@ unsigned RegionEmitter::emit_core(const PlanInst& pi) {
         return 1;
     case Kind::extr: e_extr(d); return 1;
     case Kind::adc: e_adc(d); return 1;
-    case Kind::logic_shift: e_logic_shift(d); return 1;
     case Kind::ccmp: e_ccmp(d); return 1;
     case Kind::csel: return e_csel(d);
     case Kind::dp1: return e_dp1(pi);
@@ -746,13 +760,18 @@ void RegionEmitter::field_insert_zero(unsigned bits, Gp d, Gp n, unsigned pos, u
 
 // ---- data processing (immediate) ----------------------------------------------
 
-// Emit a pinned CMP immediately before its branch. The intervening work
-// may use EFLAGS freely and the host can fuse the compare with the Jcc.
+// Emit a pinned CMP immediately before its branch. ANDS/BICS still write
+// their result in place, but TEST can reproduce all four flags from it.
+// Intervening work may use EFLAGS freely, including non-flag-setting MUL.
 bool RegionEmitter::delay_compare(const Inst& d) {
-    if (!d.s || !d.op || d.rd != 31 || !plan_.optimize || !pinned(d.rn) ||
-        bool_reader_ >= 0 || flags_saved_ || !isel_on(isel_no_fold)) return false;
+    if (!d.s || !plan_.optimize || bool_reader_ >= 0 || flags_saved_ || !isel_on(isel_no_fold))
+        return false;
+    const bool cmp = d.kind == Kind::add_sub_imm;
+    if (cmp ? (!d.op || d.rd != 31) : d.rd == 31) return false;
+    const auto source = cmp ? d.rn : d.rd;
+    if (!pinned(source)) return false;
     const auto n = static_cast<std::int32_t>(plan_.insts.size());
-    for (auto i = index_ + 1; i < n && i <= index_ + 10; ++i) {
+    for (auto i = index_ + 1; i < n && i <= index_ + 16; ++i) {
         const auto& p = plan_.insts[i];
         if (p.leader || p.entry || p.pc != pc_ + 4ull * (i - index_) || p.conservative_writes ||
             lent_at(i) != lent_) break;
@@ -762,14 +781,20 @@ bool RegionEmitter::delay_compare(const Inst& d) {
             return true;
         }
         if (p.flow != Flow::normal || p.may_fault || p.writes_flags || p.reads_flags ||
-            p.inline_call || (p.writes & (1u << d.rn))) break;
+            p.inline_call || (p.writes & (1u << source))) break;
     }
     return false;
 }
 
 void RegionEmitter::finish_compare() {
     if (!delayed_cmp_) return;
-    e_add_sub_imm(*delayed_cmp_);
+    if (delayed_cmp_->kind == Kind::add_sub_imm) {
+        e_add_sub_imm(*delayed_cmp_);
+    } else {
+        const auto result = pin(delayed_cmp_->rd);
+        a_.test(delayed_cmp_->sf ? 64 : 32, result, result);
+        set_flags(FlagsProducer::logic);
+    }
     delayed_cmp_ = nullptr;
 }
 
