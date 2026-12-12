@@ -649,6 +649,51 @@ FX_TEST(core_tier2_interrupt_checks) {
     r.machine.options.optimize = -1;
 }
 
+// Compare the planner's loop boundaries with direct reachability. Layout
+// back edges include side paths, self-edges and several returns to one
+// header. Only a source reachable from its target can close a cycle.
+FX_TEST(core_loop_header_reachability) {
+    register_families();
+    DiffRunner r;
+    using namespace a64;
+    Rng rng(0x518a9);
+    for (unsigned trial = 0; trial < 96; ++trial) {
+        std::vector<std::uint32_t> words;
+        const auto count = static_cast<std::int32_t>(4 + rng.below(96));
+        for (std::int32_t i = 0; i < count; ++i) {
+            const auto target = static_cast<std::int32_t>(rng.below(count));
+            words.push_back(rng.chance(25) ? b(target - i) : cbz(true, true, target - i, rng.below(16)));
+        }
+        words.push_back(ret());
+        std::memcpy(reinterpret_cast<void*>(r.program_base()), words.data(), words.size() * 4);
+        const BufferCode code(r.code_base(), r.program_base() + words.size() * 4);
+        TranslateOptions options;
+        options.optimize = static_cast<std::int8_t>(trial % 2);
+        core::Plan plan;
+        core::build_plan(r.program_base(), code, options, {}, plan);
+        const auto n = static_cast<std::int32_t>(plan.insts.size());
+        for (std::int32_t h = 0; h < n; ++h) {
+            std::vector<bool> seen(n);
+            std::vector<std::int32_t> work{h};
+            seen[h] = true;
+            std::int32_t last = -1;
+            while (!work.empty()) {
+                const auto u = work.back();
+                work.pop_back();
+                plan.for_each_successor(u, [&](std::int32_t v) {
+                    if (v == h && u >= h && u > last) last = u;
+                    if (!seen[v]) {
+                        seen[v] = true;
+                        work.push_back(v);
+                    }
+                });
+            }
+            FX_CHECK_EQ(plan.insts[h].loop_end, last);
+            FX_CHECK_EQ(plan.insts[h].loop_header, last >= 0);
+        }
+    }
+}
+
 // An interpreter's shape (fxbench interp_switch): a case falls into the
 // shared tail, which falls into the dispatch, and each of the three is a
 // loop header of its own. Every cycle passes the dispatch, so tier 2 keeps

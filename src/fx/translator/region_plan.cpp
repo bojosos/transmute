@@ -906,6 +906,56 @@ bool target_flags_dead(const CodeSource& code, std::uint64_t target_pc, Plan& pl
     return true;
 }
 
+// A backward layout edge u -> h closes a cycle iff h can reach u, i.e.
+// the endpoints belong to the same strongly connected component. Find
+// components once instead of searching the whole graph from every h.
+// Start only at backward targets, including those in disconnected entries.
+using BackEdge = std::pair<std::int32_t, std::int32_t>;
+static void mark_loop_headers(Plan& plan, const std::vector<BackEdge>& edges) {
+    // Path-based SCC search. Positive marks are DFS numbers on the active
+    // stack. Negative marks are final component IDs. An edge to an active
+    // vertex joins all tentative roots visited after it to its component.
+    thread_local std::vector<std::int32_t> mark, active, roots, work;
+    mark.assign(plan.insts.size(), 0);
+    active.clear();
+    roots.clear();
+    work.clear();
+    std::int32_t next = 0;
+    for (const auto& edge : edges) {
+        if (mark[edge.second]) continue;
+        work.push_back(edge.second);
+        while (!work.empty()) {
+            const auto v = work.back();
+            work.pop_back();
+            if (v < 0) {   // finish this vertex after all of its successors
+                const auto root = ~v;
+                if (roots.back() != root) continue;
+                roots.pop_back();
+                for (;;) {
+                    const auto u = active.back();
+                    active.pop_back();
+                    mark[u] = v;
+                    if (u == root) break;
+                }
+            } else if (mark[v] == 0) {
+                mark[v] = ++next;
+                active.push_back(v);
+                roots.push_back(v);
+                work.push_back(~v);
+                plan.for_each_successor(v, [&](std::int32_t s) { work.push_back(s); });
+            } else if (mark[v] > 0) {
+                while (mark[roots.back()] > mark[v]) roots.pop_back();
+            }
+        }
+    }
+    for (const auto& [from, to] : edges) {
+        if (mark[from] != mark[to]) continue;
+        auto& header = plan.insts[to];
+        header.loop_header = true;
+        header.loop_end = std::max(header.loop_end, from);
+    }
+}
+
 void build_plan(std::uint64_t guest_pc, const CodeSource& code, const TranslateOptions& options,
                 const PlanOverrides& overrides, Plan& plan) {
     thread_local PcSet visited;
@@ -1644,12 +1694,13 @@ void build_plan(std::uint64_t guest_pc, const CodeSource& code, const TranslateO
         pi.shadow_sub_stride = fs.sub_stride;
     }
 
-    bool back_edges = false;   // dataflow below needs iteration only with back edges
+    thread_local std::vector<BackEdge> backward;
+    backward.clear();
     const auto add_edge = [&](std::int32_t from, std::int32_t to) {
         auto& t = plan.insts[to];
         if (t.first_pred < 0) { t.first_pred = from; t.preds = 1; }
         else if (t.first_pred != from && t.preds < 2) t.preds = 2;
-        if (from >= to) back_edges = true;
+        if (from >= to) backward.emplace_back(from, to);
     };
     for (std::int32_t i = 0; i < n; ++i) {
         auto& pi = plan.insts[i];
@@ -1706,45 +1757,8 @@ void build_plan(std::uint64_t guest_pc, const CodeSource& code, const TranslateO
         if (i > 0 && plan.insts[i - 1].fall != i) plan.insts[i].leader = true;
     }
     if (n > 0) plan.insts[0].leader = true;
-    // True CFG cycle detection for loop headers: a layout back-edge from >= to
-    // only forms a loop if `to` can actually reach `from` in the region CFG
-    // (cold out-of-line slow paths jumping back to a hot rejoin are not loops).
-    if (back_edges) {
-        std::vector<std::int32_t> cand_max(static_cast<std::size_t>(n), -1);
-        for (std::int32_t i = 0; i < n; ++i)
-            plan.for_each_successor(i, [&](std::int32_t s) {
-                if (s <= i) cand_max[static_cast<std::size_t>(s)] = std::max(cand_max[static_cast<std::size_t>(s)], i);
-            });
-        std::vector<std::uint32_t> seen(static_cast<std::size_t>(n), 0);
-        std::vector<std::int32_t> dfs_stack;
-        std::uint32_t stamp = 0;
-        for (std::int32_t h = 0; h < n; ++h) {
-            if (cand_max[static_cast<std::size_t>(h)] < 0) continue;
-            ++stamp;
-            dfs_stack.clear();
-            dfs_stack.push_back(h);
-            seen[static_cast<std::size_t>(h)] = stamp;
-            std::int32_t max_back = -1;
-            while (!dfs_stack.empty()) {
-                const auto u = dfs_stack.back();
-                dfs_stack.pop_back();
-                plan.for_each_successor(u, [&](std::int32_t s) {
-                    if (s == h && u >= h) {
-                        max_back = std::max(max_back, u);
-                        return;
-                    }
-                    if (seen[static_cast<std::size_t>(s)] != stamp) {
-                        seen[static_cast<std::size_t>(s)] = stamp;
-                        dfs_stack.push_back(s);
-                    }
-                });
-            }
-            if (max_back >= 0) {
-                plan.insts[static_cast<std::size_t>(h)].loop_header = true;
-                plan.insts[static_cast<std::size_t>(h)].loop_end = max_back;
-            }
-        }
-    }
+    const bool back_edges = !backward.empty();   // dataflow needs iteration only with back edges
+    if (back_edges) mark_loop_headers(plan, backward);
     for (std::int32_t i = 0; i < n; ++i) {
         auto& pi = plan.insts[i];
         // A block whose only predecessor precedes it in layout inherits the

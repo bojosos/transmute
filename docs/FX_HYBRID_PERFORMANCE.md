@@ -950,3 +950,49 @@ to 38.00 billion. Preparation was 1.723 vs 1.714 s, PNG output 439 vs
 420 ms, and shutdown 448 vs 474 ms. All decoded pixels matched the
 original translated reference. These are separate comparisons with
 different baselines. Do not add the percentages.
+
+### Cold translation and loop detection on Zen 3
+
+The planner used to search the control-flow graph from every candidate
+loop header. A diagnostic cold DeltaBlue run visited 30.1 million nodes
+in graphs with 2.70 million instructions and 127,672 candidate headers.
+An edge from a later instruction to an earlier one closes a cycle exactly
+when the two instructions belong to the same strongly connected component.
+The planner now computes those components once and still records the
+furthest source of a cycle for each header, including self-loops.
+An instrumented build ran the former search on the same graphs as the
+new pass during Blender, CPython and Electron runs. The boundaries
+agreed on over 32,000 graphs with backward edges.
+
+Compare Release builds with the FX source at `8ddf588` on CPU 14. Use the
+Blender 4.5.14 startup marker above and the matched Electron archives with
+`v8bench.js deltablue 18000`. Set `TRANSMUTE_FX_CACHE_DIR` to a new empty
+directory for **every** invocation. For translated Blender enable
+`TRANSMUTE_FX_STATS=1`, `ALCHEMY_FX_STATS=1` and `ALCHEMY_PERF=1`.
+Discard one rotation, then rotate native x64, candidate and prior FX
+over eight rounds. These medians cover process creation through exit.
+The paired column gives the median of before/after throughput changes
+and its MAD in percentage points.
+
+| Cold process | Native | Before | After | Paired change | Wins |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Windows ARM64 Blender | 457 ms | 2,356 ms | 2,264 ms | +4.62 ± 1.44% | 7/8 |
+| macOS ARM64 Blender | 461 ms | 4,988 ms | 4,900 ms | +1.98 ± 0.70% | 8/8 |
+| macOS ARM64 Electron, DeltaBlue | 904 ms | 5,068 ms | 4,835 ms | +5.33 ± 3.21% | 6/8 |
+
+On Windows, FX translated a median 2,103,378 guest instructions on both
+builds. JIT time fell from 1,008 to 928 ms (479 to 441 ns/instruction),
+winning all eight pairs. Installation took 92 vs 91 ms and cache flush
+202 vs 205 ms. Median process cycles in billions fell from 8.34 to 7.95
+on Windows, 18.34 to 18.00 on macOS Blender and 18.08 to 17.18 on
+Electron. macOS background translation can change how much work runs
+on the main thread. DeltaBlue returned 208 throughout, but its timed
+JavaScript interval had 12.1 points of paired dispersion with a cold
+cache. These results establish a cold-start benefit only.
+
+With warm translation caches and 36,000 iterations per process, median
+DeltaBlue time was 2,796 vs 2,790 ms over 12 alternating pairs and
+Richards was 3,761 vs 3,782 ms over eight. Both paired changes were
+smaller than their MAD. Six warm Windows Cycles cube pairs at eight
+threads and 80 samples produced identical decoded pixels between FX
+builds (1.303 vs 1.297 s median render time).
