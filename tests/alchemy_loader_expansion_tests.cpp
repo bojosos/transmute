@@ -329,6 +329,31 @@ void persistent_loader_tests() {
     expect(again != 0 && context.images().size() == before + 1, "resident module reopen duplicated image");
     expect(loader.symbol(UINT64_MAX - 1, "answer").has_value(), "RTLD_GLOBAL promotion failed");
     fails([&] { static_cast<void>(loader.open(source.string(), 0x80000000)); }, "flags");
+
+    // Global coalescing has to probe past a weak definition, then switch
+    // names on the re-export edge. A lookup before the second dlopen
+    // must not make the earlier result permanent.
+    constexpr auto global = UINT64_MAX - 1;
+    constexpr auto shared_name = "long_export_shared_between_multiple_images";
+    auto weak = image(8);
+    exports(weak, "_" + std::string(shared_name), 4, 0x500);
+    const auto weak_handle = loader.open(write("weak.bundle", weak).string(), 2 | 8);
+    const auto first = loader.symbol(weak_handle, shared_name);
+    const auto initial = loader.symbol(global, shared_name);
+    expect(first && initial && initial->address == first->address, "weak definition missing from global scope");
+    auto leaf = image(6, false, "@loader_path/leaf.dylib");
+    exports(leaf, "_implementation", 0, 0x500);
+    write("leaf.dylib", leaf);
+    auto umbrella = image(8);
+    dependency(umbrella, "@loader_path/leaf.dylib", true);
+    exports(umbrella, "_" + std::string(shared_name), 8, 1, "_implementation");
+    const auto umbrella_handle = loader.open(write("umbrella.bundle", umbrella).string(), 2 | 8);
+    const auto resolved = loader.symbol(global, shared_name);
+    const auto implementation = loader.symbol(umbrella_handle, "implementation");
+    expect(resolved && implementation && resolved->address == implementation->address &&
+           resolved->address != first->address, "strong renamed re-export did not override the weak definition");
+    expect(!loader.symbol(global, "long_export_shared_between_multiple_imageS"), "near miss matched an export");
+
     const auto tls_storage = context.allocate_guest(16);
     static_cast<void>(context.install_function("__tlv_bootstrap", [tls_storage](auto& state, auto&) { state.x[0] = tls_storage; }));
     auto tls_image = image(8, true); put64(tls_image, 0x1000, 42); exports(tls_image, "_tls", 1, 0x1010);

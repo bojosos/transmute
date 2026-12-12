@@ -408,9 +408,17 @@ struct ModuleLoader::Implementation {
     }
 
     std::optional<Found> exported(Module& module, std::string_view name) {
+        return exported(module, name, string_hash{}(name));
+    }
+
+    std::optional<Found> exported(Module& module, std::string_view name, [[maybe_unused]] std::size_t hash) {
         // Fast path (most lookups during binding): a direct export, or no
         // export and no re-exported dependency to search; no allocation.
+#if defined(ALCHEMY_ROBIN_MAP) && ALCHEMY_ROBIN_MAP
+        const auto indexed = module.export_index.find(name, hash);
+#else
         const auto indexed = module.export_index.find(name);
+#endif
         if (indexed != module.export_index.end()) {
             const auto* found = &module.image.exports()[indexed->second];
             if (!found->reexport_ordinal) return Found{export_value(module, *found), found->weak_definition};
@@ -493,10 +501,14 @@ struct ModuleLoader::Implementation {
 
     std::optional<RuntimeExport> global_symbol(std::string_view name, bool all = false,
                                                std::size_t start = 0) {
+        // A weak definition may require probing every image. Hash the
+        // original name once. Renamed re-exports still resolve recursively
+        // with their own name and the usual cycle check.
+        const auto hash = string_hash{}(name);
         std::optional<RuntimeExport> weak;
         for (std::size_t index = start; index < modules.size(); ++index) {
             if (!all && !modules[index]->global) continue;
-            if (auto found = exported(*modules[index], name)) {
+            if (auto found = exported(*modules[index], name, hash)) {
                 if (!found->weak) return found->value;
                 if (!weak) weak = found->value;
             }

@@ -669,3 +669,39 @@ has the baseline translator fingerprint. All results checked equal.
 | DeltaBlue | 7,500 | 340 | 656 | 644 | +0.06% |
 | Navier-Stokes | 3,000 | 8,005 | 10,014 | 10,284 | -2.38% |
 | CPython loops | 4 | 413 | 1,034 | 1,033 | -1.23% |
+
+### Mach-O export lookup during startup
+
+VTune software sampling on a warm Alchemy launch put about 127 ms
+of effective CPU time in the image export index's `find`. A global
+weak-symbol lookup can search every loaded image for a strong
+definition. With `ALCHEMY_ROBIN_MAP=ON`, reuse the hash for those
+probes. Keep normal name comparisons and resolve a renamed re-export
+with its own name. The set of visible definitions can change on dlopen.
+
+Use the builds and CPU 14 above. Run Blender in a new process for each
+observation with `-b --factory-startup -noaudio -t 1 --python-exit-code 9`
+and a small `--python` script that writes `bpy.app.build_hash` to a
+fresh file. Check for `62c1db4208e8` and exit code zero. Stop timing
+after process exit. Use separate warm translation caches per build.
+The comparator was built from the source at `44c9e56`, with translator
+fingerprint `f691335d5f3227ec`. The two intervening commits through
+`4f82c31` changed profiling tools, fixtures and documentation only.
+
+* With `ALCHEMY_PERF=1`, subtract the timestamp at
+  `loader: images mapped, binding starts` from `loader: bound`.
+  Two discarded warmups and eight alternating pairs gave 197.45 ±
+  2.15 ms before and 105.55 ± 1.95 ms after (median ± MAD). Binding
+  took less time in every pair. This interval excludes mapping and
+  Metal device creation.
+* With instrumentation off and one discarded warmup, nine rotations
+  gave median wall times of 0.486 s native, 2.262 s before and 2.153 s
+  after. The initial paired gain of 2.46% had a MAD of 5.46 percentage
+  points. A further twelve alternating pairs gave 2.193 vs 2.113 s,
+  7.898 vs 7.553 billion process cycles, and a paired throughput gain
+  of 4.42% (MAD 3.14 points).
+* Across all 21 pairs, 17 wins and a median paired throughput gain of
+  3.85%. Two launches reported that the executable had to slide because
+  host memory occupied the preferred range, one per build. Both are
+  included. The measurement covers startup through shutdown without a
+  render.
