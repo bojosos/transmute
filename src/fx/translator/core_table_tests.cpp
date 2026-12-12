@@ -773,6 +773,26 @@ FX_TEST(table_dispatch_llvm_changed_table) {
     }
 }
 
+// A bytecode loop can have a 256-entry table with many different handlers
+// spread over several KiB. Avoid replicating an exit per handler in each
+// region that reaches the dispatch. Repeated entries alone are cheap.
+FX_TEST(table_dispatch_wide_interpreter) {
+    auto& r = runner();
+    for (const unsigned cases : {8u, 160u}) {
+        const auto s = make_switch(514, Form::ldrsw_base, Bound::uxtb, cases, 80);
+        FX_CHECK(r.run(s.words, r.context(518), "wide switch " + std::to_string(cases)));
+        const auto base = r.program_base();
+        const BufferCode code(r.code_base(), base + s.words.size() * 4);
+        core::Plan plan;
+        core::PlanOverrides opts{};
+        core::build_plan(base, code, {}, opts, plan);
+        FX_CHECK_EQ(plan.tables.size(), cases == 8 ? 1u : 0u);
+        opts.table_exits = true;
+        core::build_plan(base, code, {}, opts, plan);
+        FX_CHECK_EQ(plan.tables.size(), 1u);
+    }
+}
+
 // Cases outside the region (formation limit): table entries become direct
 // exits; the program still runs like the reference.
 FX_TEST(table_dispatch_cases_outside_region) {

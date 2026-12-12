@@ -251,6 +251,7 @@ constexpr unsigned kMaxTableEntries = 1024;
 // by_target tables: the dense host table covers the case pcs' span (4 bytes per guest instruction).
 constexpr std::uint64_t kMaxTargetSpan = 4u * 4096u;
 constexpr std::uint64_t kInlineCaseSpan = 1024;
+constexpr unsigned kMaxWideCaseExits = 64;
 
 struct TableMatch {
     std::uint8_t index_reg;
@@ -1431,6 +1432,18 @@ void build_plan(std::uint64_t guest_pc, const CodeSource& code, const TranslateO
                     }
                     std::sort(uniq_cases.begin(), uniq_cases.end());
                     uniq_cases.erase(std::unique(uniq_cases.begin(), uniq_cases.end()), uniq_cases.end());
+                    // Large interpreter switches can recur in many regions.
+                    // A table plus one linkable exit per distinct handler
+                    // costs several KiB each time. For a wide indexed switch
+                    // use the ordinary BR lookup on the computed guest PC.
+                    // Small target sets and compact in-region loops still
+                    // benefit from the table, even with many repeated entries.
+                    const bool wide = lo_case <= hi_case && hi_case - lo_case > kInlineCaseSpan;
+                    if (!m.by_target && wide && uniq_cases.size() > kMaxWideCaseExits) {
+                        found_tables.pop_back();
+                        found_pcs.resize(first);
+                        break;
+                    }
                     std::uint64_t max_case_gap = 0;
                     for (std::size_t k = 1; k < uniq_cases.size(); ++k)
                         max_case_gap = std::max(max_case_gap, uniq_cases[k] - uniq_cases[k - 1]);
@@ -1439,8 +1452,7 @@ void build_plan(std::uint64_t guest_pc, const CodeSource& code, const TranslateO
                     // as linkable direct exits so cold arms do not bloat L1i or dilute
                     // loop register-pin weights.
                     const bool deep_switch = pc > guest_pc && (pc - guest_pc) > 256;
-                    if (plan.insts.size() >= 64 || deep_switch || max_case_gap > 256 ||
-                        (lo_case <= hi_case && hi_case - lo_case > kInlineCaseSpan))
+                    if (plan.insts.size() >= 64 || deep_switch || max_case_gap > 256 || wide)
                         break;
                     insn_limit = std::max<std::size_t>(insn_limit, std::min(kTableRegionMax, kTableRegionScale * max_insts));
                     // Pushed in reverse: the depth-first walk then lays out low cases first.
