@@ -251,6 +251,23 @@ compile churn from 61 to 48 ms. At 600,000 iterations the difference
 was under 2% in opposite directions on P-cores and E-cores. Keep the
 default when comparing sustained workloads.
 
+### Follow-up through the byte loop changes
+
+The same six-round rotation compared the original runner with the
+combined changes through the page-local string scan. Times are median
+milliseconds. Every run printed the same four results.
+
+| Workload | P original | P updated | P native | P throughput | E original | E updated | E native | E throughput |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Richards | 282.1 | 285.5 | 113.2 | 40% | 431.3 | 414.3 | 190.5 | 46% |
+| DeltaBlue | 1894.4 | 1804.7 | 972.5 | 54% | 3652.8 | 3523.7 | 1925.5 | 55% |
+| Navier | 1054.0 | 1054.1 | 1019.3 | 97% | 2604.5 | 2588.8 | 2565.0 | 99% |
+| Compile churn | 57.5 | 58.1 | 35.0 | 60% | 88.8 | 86.3 | 47.7 | 55% |
+
+DeltaBlue improved by about 5% on the P-cores and 4% on the E-cores.
+P-core Richards and compile churn had small regressions. Time the
+application separately from the isolated byte loops.
+
 ## macOS calls and byte loops
 
 Use the ARM64 Mach-O and native Windows x64 builds of the same fxbench
