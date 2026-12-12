@@ -21809,30 +21809,52 @@ void test_guest_raw_input_queries() {
         call("GetRawInputDeviceList");
         expect(state.x[0] != UINT32_MAX && state.x[0] <= device_count,
                "guest raw-input device list did not fill guest records");
-        if (state.x[0] != 0) {
-            const auto first_device = memory.read64(list);
+        const auto listed = state.x[0];
+        bool checked_name = false;
+        for (std::uint64_t index = 0; index < listed; ++index) {
+            // Some enumerated devices answer the size query but Windows
+            // refuses the actual name read. Check the bridge against the
+            // same handle on the host and require a successful copy too.
+            const auto device = memory.read64(list + index * sizeof(RAWINPUTDEVICELIST));
+            const auto handle = reinterpret_cast<HANDLE>(device);
+            UINT host_size = 0;
+            const auto query = ::GetRawInputDeviceInfoA(handle, RIDI_DEVICENAME, nullptr, &host_size);
             memory.write32(count_address, 0);
-            state.x[0] = first_device;
+            state.x[0] = device;
             state.x[1] = RIDI_DEVICENAME;
             state.x[2] = 0;
             state.x[3] = count_address;
             call("GetRawInputDeviceInfoA");
             const auto name_size = memory.read32(count_address);
+            expect(state.x[0] == query && name_size == host_size,
+                   "raw-input device-name size differs from the host");
+            if (query == UINT32_MAX) continue;
             expect(state.x[0] == 0 && name_size > 0 && name_size <= 1024,
                    "raw-input device-name query returned an invalid size");
+            std::vector<char> host_name(host_size);
+            const auto copied = ::GetRawInputDeviceInfoA(handle, RIDI_DEVICENAME, host_name.data(), &host_size);
             memory.write32(count_address, name_size);
-            state.x[0] = first_device;
+            state.x[0] = device;
             state.x[1] = RIDI_DEVICENAME;
             state.x[2] = detail;
             state.x[3] = count_address;
             call("GetRawInputDeviceInfoA");
+            expect(state.x[0] == copied && memory.read32(count_address) == host_size,
+                   "raw-input device-name read differs from the host");
+            if (copied == UINT32_MAX) continue;
             expect(state.x[0] != UINT32_MAX && memory.read8(detail) != 0,
                    "raw-input device-name query did not copy its guest buffer");
+            expect(copied <= name_size, "raw-input device name exceeded the supplied buffer");
+            for (UINT n = 0; n < copied; ++n) {
+                expect(memory.read8(detail + n) == static_cast<std::uint8_t>(host_name[n]),
+                       "raw-input device name differs from the host");
+            }
+            checked_name = true;
             memory.write32(detail,
                 static_cast<std::uint32_t>(sizeof(RID_DEVICE_INFO)));
             memory.write32(count_address,
                 static_cast<std::uint32_t>(sizeof(RID_DEVICE_INFO)));
-            state.x[0] = first_device;
+            state.x[0] = device;
             state.x[1] = RIDI_DEVICEINFO;
             state.x[2] = detail;
             state.x[3] = count_address;
@@ -21840,7 +21862,9 @@ void test_guest_raw_input_queries() {
             expect(state.x[0] == sizeof(RID_DEVICE_INFO) &&
                        memory.read32(detail) == sizeof(RID_DEVICE_INFO),
                    "raw-input device-info query lost its structure size");
+            break;
         }
+        expect(listed == 0 || checked_name, "no listed raw-input device returned a name");
     }
     state.x[0] = 0;
     state.x[1] = count_address;
