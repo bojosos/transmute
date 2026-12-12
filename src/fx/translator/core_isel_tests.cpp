@@ -1803,6 +1803,40 @@ FX_TEST(core_wave_q2_ccmp_defer_and_cset_bool_fusion) {
     r.machine.options.optimize = saved_opt;
 }
 
+FX_TEST(core_bitfield_insert_masked_destination) {
+    using namespace a64;
+    auto& r = runner();
+    auto dirty = r.context(0x4821);
+    dirty.x[17] = ~0ull;
+    FX_REQUIRE(r.run({logic_imm(true, 0, true, 58, 46, 17, 2),
+                      bitfield(false, 1, 16, 21, 31, 2)}, dirty, "W BFXIL zero must clear high half"));
+    for (bool wide : {false, true}) {
+        for (bool copy : {false, true}) {
+            const auto code = [&](bool clear) {
+                const unsigned width = wide ? 64 : 32;
+                std::vector<std::uint32_t> words{
+                    // The second mask overlaps the field by one bit.
+                    logic_imm(wide, 0, wide, width - (clear ? 6 : 5), 5, 17, 2)};
+                if (copy) {
+                    words.push_back(logic_shift(wide, 1, 0, false, 2, 0, 31, 3));
+                    words.push_back(add_imm(wide, false, false, 2, 2, 1));
+                }
+                words.push_back(bitfield(wide, 1, 16, 21, 10, copy ? 3 : 2));
+                return words;
+            };
+            for (unsigned i = 0; i < 12; ++i) {
+                auto ctx = r.context(0x4820 + i);
+                if (!i) { ctx.x[17] = ~0ull; ctx.x[10] = 0; }
+                for (bool clear : {false, true})
+                    FX_REQUIRE(r.run(code(clear), ctx, "BFXIL after masked address"));
+            }
+            if (!core::codegen_knob_bits())
+                FX_CHECK(translate_words(code(true), false).stats.hot_bytes <
+                         translate_words(code(false), false).stats.hot_bytes);
+        }
+    }
+}
+
 FX_TEST(core_low_bit_tests_preserve_flags) {
     using namespace a64;
     auto& r = runner();

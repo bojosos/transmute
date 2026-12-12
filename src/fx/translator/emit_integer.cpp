@@ -1159,6 +1159,23 @@ unsigned RegionEmitter::e_adr(const PlanInst& pi) {
     return consumed;
 }
 
+// A masked row offset often feeds multiple texture addresses. Follow
+// one register copy back to its source at the time of the copy.
+static bool field_already_clear(const Plan& plan, std::int32_t index, unsigned g, std::uint64_t field) {
+    auto j = last_writer(plan, index, g);
+    if (j < 0) return false;
+    const auto& d = plan.insts[j].inst;
+    if (d.kind == Kind::logic_shift && d.op == 1 && d.rn == 31 && !d.invert && d.amount == 0) {
+        if (d.rm == 31) return true;
+        if (!d.sf) field &= 0xffffffffu;
+        j = last_writer(plan, j, d.rm);
+        if (j < 0) return false;
+    }
+    const auto& mask = plan.insts[j].inst;
+    return mask.kind == Kind::logic_imm && (mask.op == 0 || mask.op == 3) &&
+           (static_cast<std::uint64_t>(mask.imm) & field) == 0;
+}
+
 void RegionEmitter::e_bitfield(const Inst& d) {
     const unsigned bits = d.sf ? 64 : 32;
     const unsigned r = d.amount, s = d.imms;
@@ -1184,8 +1201,11 @@ void RegionEmitter::e_bitfield(const Inst& d) {
             else field_insert_zero(bits, t, nr, pos, len, false);
         }
         const auto inv = ~(ones(len) << pos) & ones(bits);
-        const bool skip_mask =
-            bits == 64 && inv == 0xffffffffULL && isel_on(isel_no_zext) && (ext_facts(plan_, index_, d.rd) & ext_zero32);
+        // A W-form insert must still clear the high half. With a nonzero
+        // source register the OR below performs that write even for zero data.
+        const bool skip_mask = isel_on(isel_no_zext) &&
+            ((bits == 64 && inv == 0xffffffffULL && (ext_facts(plan_, index_, d.rd) & ext_zero32)) ||
+             ((bits == 64 || t != Gp::none) && field_already_clear(plan_, index_, d.rd, ones(len) << pos)));
         if (!skip_mask) alu_imm(Alu::and_, bits, dd, inv);
         if (t != Gp::none) a_.or_(bits, dd, t);
         return;
