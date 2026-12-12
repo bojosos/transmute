@@ -584,7 +584,10 @@ std::uint32_t sampler_main(void*) {
             {
                 std::lock_guard lock(g_profile_lock);
                 const std::uint64_t now = host::monotonic_ms();
-                if (p.start_at)
+                // The first iteration has no previous sampling state. An
+                // already enabled window must not wait for a wake event.
+                if (p.enabled) wait = 0;
+                else if (p.start_at)
                     wait = static_cast<unsigned long>(std::min<std::uint64_t>(wait, p.start_at > now ? p.start_at - now : 0));
             }
             g_profile_wake->wait_for(wait);

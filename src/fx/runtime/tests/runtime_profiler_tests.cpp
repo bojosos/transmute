@@ -113,15 +113,21 @@ FX_TEST(profiler_report_replacement_is_atomic) {
     RemoveDirectoryW(dir.c_str());
 }
 
-// Starts the process's one profiler (paused, main thread at 200 us), opens a
-// window, resets it, samples a second window and checks the final report.
+// The process has one profiler. Exercise an immediate short window before
+// using the pause, resume and reset API on the same sampler.
 FX_TEST(profiler_window_reset_and_enable) {
     rt::ensure_initialized();
     const std::wstring dir = temp_directory(L"window");
     const std::wstring report = dir + L"\\profile.txt";
-    SetEnvironmentVariableW(L"TRANSMUTE_FX_SAMPLE", (report + L",200,main,paused").c_str());
+    SetEnvironmentVariableW(L"TRANSMUTE_FX_SAMPLE", (report + L",200,main,duration=0.4").c_str());
     rt::profiler_start_if_requested();
     SetEnvironmentVariableW(L"TRANSMUTE_FX_SAMPLE", nullptr);
+    // Let the first window close by itself, without sending a wake event.
+    for (unsigned i = 0; i < 300 && GetFileAttributesW(report.c_str()) == INVALID_FILE_ATTRIBUTES; ++i)
+        Sleep(10);
+    unsigned long long initial = 0;
+    FX_CHECK(std::sscanf(read_text(report).c_str(), "fx sampling profile: %llu samples", &initial) == 1);
+    FX_CHECK(initial > 0);
     spin_ms(100);                       // paused: nothing sampled
     profiler_set_enabled(true);
     spin_ms(300);
