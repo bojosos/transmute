@@ -592,6 +592,37 @@ FX_TEST(core_clz_index_walk) {
     auto from_offset = early_shift;
     from_offset[0] = movw(false, 2, 0, 7, 20);
     check_fold_fault(from_offset, 7, "clz scheduled nonzero origin", false, 4092 - 128 - 7 * 4, 4096, 1);
+    // The address temporary can hold the current bit position while the
+    // running index already points at the following bit.
+    const auto position = add_shift(false, false, false, 0, 17, 0, 20, 0);
+    const auto increment = add_imm(false, false, false, 20, 0, 1);
+    const auto address = add_ext(true, false, false, 0, 2, 2, 9, 0);
+    for (unsigned order = 0; order < 3; ++order) {
+        std::vector<std::uint32_t> split = {fault[0], fault[1], loop[0], position};
+        if (order == 0) split.insert(split.end(), {increment, address, loop[3], loop[4], loop[6], loop[7]});
+        if (order == 1) split.insert(split.end(), {loop[6], increment, address, loop[7], loop[3], loop[4]});
+        if (order == 2) split.insert(split.end(), {increment, address, loop[6], loop[7], loop[3], loop[4]});
+        split.insert(split.end(), {loop[8], nop()});
+        for (auto bits : {0u, 1u, 0x8021u, 0xffffu}) {
+            split[1] = movw(false, 2, 0, bits, 19);
+            auto ctx = r.context(77017);
+            ctx.x[9] = r.data_base();
+            FX_REQUIRE(r.run(split, ctx, "clz split position"));
+        }
+        if (cpu.avx && cpu.gfni && cpu.bmi1 && cpu.bmi2 && !core::codegen_knob_bits() && core::isel_on(core::isel_no_fold))
+            FX_CHECK(contains(r.machine.regions.front(), {1, 2, 4, 8, 16, 32, 64, 128}));
+        split[1] = movw(false, 2, 1, 0x9801, 19);
+        check_fold_fault(split, order == 0 ? 5 : 7, "clz split fourth load", order == 0, 4096 - 128 - 15 * 4, 4096, 3);
+        split[0] = from_offset[0];
+        check_fold_fault(split, order == 0 ? 5 : 7, "clz split from offset", order == 0, 4096 - 128 - 22 * 4, 4096, 3);
+        // The position stays live here, distinct from the address.
+        split[3] = add_shift(false, false, false, 0, 17, 0, 20, 1);
+        split[order == 1 ? 5 : 4] = add_imm(false, false, false, 20, 1, 1);
+        split[order == 1 ? 6 : 5] = add_ext(true, false, false, 1, 2, 2, 9, 0);
+        auto ctx = r.context(77018);
+        ctx.x[9] = r.data_base();
+        FX_REQUIRE(r.run(split, ctx, "clz distinct position and address"));
+    }
     // Bits at indices 0, 3, 4 and 15. The last access crosses the page.
     auto scheduled = early_shift;
     for (auto* words : {&fault, &scheduled}) {

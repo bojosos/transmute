@@ -2341,26 +2341,35 @@ bool RegionEmitter::try_clz_index_walk(const PlanInst& pi) {
             p[j - 1].fall != index_ + j || lent_at(index_ + j) != lent_) return false;
     const auto& clz = pi.inst;
     const auto& add = p[1].inst;
-    // Two schedules: either load through the address register and advance
-    // afterwards, or advance first and reuse the delta for the loaded word.
-    const bool early = p[2].inst.kind == Kind::dp2;
-    const auto& addr = p[early ? 3 : 2].inst;
-    const auto& load = p[early ? 6 : 3].inst;
-    const auto& mix = p[early ? 7 : 4].inst;
-    const auto& inc = p[early ? 4 : 5].inst;
-    const auto& shift = p[early ? 2 : 6].inst;
-    const auto& step = p[early ? 5 : 7].inst;
+    // A split index puts the position in the address temporary and
+    // increments the running index before forming the address. Both
+    // shifts can precede the load (early) or follow the XOR.
+    const bool split = add.rd != add.rn && add.rd != add.rm;
+    const bool early = p[6].inst.kind == Kind::load_store;
+    struct Schedule { int addr, load, inc, shift, step; };
+    Schedule at;
+    if (!split) at = early ? Schedule{3, 6, 4, 2, 5} : Schedule{2, 3, 5, 6, 7};
+    else if (!early) at = {3, 4, 2, 6, 7};
+    else if (p[2].inst.kind == Kind::dp2) at = {4, 6, 3, 2, 5};
+    else at = {3, 6, 2, 4, 5};
+    const auto& addr = p[at.addr].inst;
+    const auto& load = p[at.load].inst;
+    const auto& mix = p[at.load + 1].inst;
+    const auto& inc = p[at.inc].inst;
+    const auto& shift = p[at.shift].inst;
+    const auto& step = p[at.step].inst;
     const auto& back = p[8].inst;
-    const unsigned m = clz.rn, d = clz.rd, i = add.rd, b = addr.rn, t = addr.rd, s = mix.rd;
+    const unsigned m = clz.rn, d = clz.rd, i = inc.rd, b = addr.rn, t = addr.rd, s = mix.rd;
     const auto pair = [](const Inst& op, unsigned x, unsigned y) {
         return (op.rn == x && op.rm == y) || (op.rn == y && op.rm == x);
     };
     if (clz.sf || add.kind != Kind::add_sub_shift || add.sf || add.s || add.op || add.amount || !pair(add, i, d) ||
-        addr.kind != Kind::add_sub_ext || !addr.sf || addr.s || addr.op || addr.shift != 2 || addr.amount != 2 || addr.rm != i ||
+        add.rd != (split ? t : i) || addr.kind != Kind::add_sub_ext || !addr.sf || addr.s || addr.op ||
+        addr.shift != 2 || addr.amount != 2 || addr.rm != add.rd ||
         load.kind != Kind::load_store || load.mem != MemOp::load || load.size != 2 || load.mode != AddrMode::offset ||
-        load.rd != (early ? d : t) || load.rn != t ||
+        load.rd != (early && !split ? d : t) || load.rn != t ||
         mix.kind != Kind::logic_shift || mix.op != 2 || mix.invert || mix.amount || !pair(mix, s, load.rd) ||
-        inc.kind != Kind::add_sub_imm || inc.sf || inc.s || inc.op || inc.rn != i || inc.rd != i || inc.imm != 1 ||
+        inc.kind != Kind::add_sub_imm || inc.sf || inc.s || inc.op || inc.rn != add.rd || inc.imm != 1 ||
         shift.kind != Kind::dp2 || shift.sf || shift.op != dp2_lslv || shift.rn != m || shift.rm != d || shift.rd != m ||
         step.kind != Kind::bitfield || step.sf || step.op != 2 || step.amount != 31 || step.imms != 30 ||
         step.rn != m || step.rd != m || back.kind != Kind::compare_branch || back.sf || !back.op ||
@@ -2401,44 +2410,48 @@ bool RegionEmitter::try_clz_index_walk(const PlanInst& pi) {
     // wrapping a 32-bit shift count. A zero input also stays zero.
     if (shifted != Gp::none) a_.lea(32, shifted, ptr(mask, mask, 1));
     const auto loop = a_.bound_label();
-    // In the early schedule the address is overwritten before the load.
+    // In the early and split schedules the address is overwritten before the load.
     // Use it for the absolute position so the old index can feed SUB
     // directly and the increment can run in parallel with both shifts.
-    const Gp position = early ? address : index;
-    if (!early) {
+    const Gp position = early || split ? address : index;
+    if (position == index) {
         a_.mov(32, delta, index);
         a_.neg(32, delta);
     }
     a_.tzcnt(32, position, remaining);    // zero input: one iteration with CLZ = 32
     if (!zero_start) a_.add(32, position, start);
-    if (early) {
+    if (position == address) {
         a_.mov(32, delta, position);
         a_.sub(32, delta, index);
+        a_.lea(32, index, ptr(position, 1));
     } else a_.add(32, delta, position);
-    const auto advance = [&] {
-        if (shifted != Gp::none) a_.shlx(32, mask, shifted, position);
-        else {
+    const auto advance_mask = [&] {
+        if (shifted != Gp::none) {
+            // A late split load has replaced the position with the word.
+            if (split && !early) a_.lea(32, mask, ptr(index, -1));
+            a_.shlx(32, mask, shifted, split && !early ? mask : position);
+        } else {
             a_.shlx(32, mask, mask, delta);
             a_.shl(32, mask, 1);
         }
-        a_.lea(32, index, ptr(position, 1));
     };
     if (early) {
-        advance();
+        advance_mask();
         a_.lea(64, address, ptr(base, position, 4));
     }
     // A folded load faults at the ADD with the old address destination.
     // The scheduled version faults at LDR with the new address and index.
-    cur_ = p + (early ? 6 : 2);
+    cur_ = p + (early ? at.load : at.addr);
     fault_pc_ = cur_->pc;
     mark_may_fault();
     const auto disp = static_cast<std::int32_t>(load.imm);
-    const Gp word = early ? delta : address;
-    a_.mov(32, word, early ? ptr(address, disp) : ptr(base, index, 4, disp));
+    const Gp word = load.rd == d ? delta : address;
+    a_.mov(32, word, early ? ptr(address, disp) : ptr(base, position, 4, disp));
     fault_close();
     cur_ = &pi;
     a_.xor_(mix.sf ? 64 : 32, sum, word);
-    if (!early) advance();
+    if (!early) advance_mask();
+    if (position == index) a_.lea(32, index, ptr(index, 1));
     a_.blsr(32, remaining, remaining);
     a_.jcc_short(Cond::ne, loop);
     return true;   // BLSR's ZF implements the final CBNZ as well

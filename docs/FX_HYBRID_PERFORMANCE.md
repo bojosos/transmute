@@ -89,6 +89,32 @@ exception flags. With guest flush-to-zero enabled, the original bit
 select preserves a selected subnormal. This optimization does not apply
 to arbitrary selections.
 
+### Direction table walks
+
+The `index_walk` kernel visits the set bits of a word in descending
+order. In the default ARM64 build, Clang advances the index before
+loading the direction number. Computing the distance from the old
+index with one subtraction saved 7.3% of cycles on CPU 0 and 1.0% on
+CPU 4 over eight alternating pairs.
+
+Other schedules keep the bit position and running index in different
+registers. Rebuild only the ARM64 executable with the extra clang-cl
+arguments below, then use `-NoBuild -Kernel index_walk` to compare
+the two runners on that same executable. The table gives median paired
+cycle reductions from recognizing these schedules, relative to the build
+with the subtraction change. Each row used six pairs after warmup.
+
+| Extra ARM64 compiler arguments | CPU 0 | CPU 4 |
+| --- | ---: | ---: |
+| `/clang:-mcpu=apple-m2` | 36.4% | 10.3% |
+| `/clang:-mllvm /clang:-enable-misched=false` | 31.2% | 10.7% |
+| `/clang:-mcpu=cortex-a55` | 14.6% | 9.2% |
+
+All checksums matched. One Cortex-A55 pair on CPU 4 took 11.6% more
+cycles. These are compiler targets for a Windows ARM64 guest on the
+same x64 laptop. The main sampling loop in the profiled macOS Blender
+binary uses an earlier supported schedule.
+
 ## Cold starts
 
 Each cold trial uses an empty private `TRANSMUTE_FX_CACHE_DIR`. The OS
