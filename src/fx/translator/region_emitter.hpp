@@ -594,6 +594,7 @@ private:
     void field_insert_zero(unsigned bits, Gp d, Gp n, unsigned pos, unsigned len, bool sign);
 
     // ---- loads/stores (emit_load_store.cpp) -------------------------------------
+    bool try_byte_compare_loop(const Inst& d);
     unsigned e_load_store(const Inst& d, unsigned index_mask_bits = 0, std::int32_t load_index = -1);
     unsigned try_fuse_load_alu(const Inst& d, const Mem& m, std::int32_t load_index);
     void e_load_store_pair(const Inst& d);

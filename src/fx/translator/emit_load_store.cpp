@@ -1,6 +1,7 @@
 // Integer load/store lowering (owner: translator core). Guest VA == host VA:
 // every access is one plain x64 mov covered by a FaultSite.
 #include "fx/translator/region_emitter.hpp"
+#include "fx/common/cpu_features.hpp"
 
 #include <stdexcept>
 
@@ -337,8 +338,98 @@ unsigned RegionEmitter::try_fuse_load_alu(const Inst& d, const Mem& m, std::int3
     return 1;
 }
 
+// LDRB [a],#1; LDRB [b],#1; CMP; B.NE; SUBS n,n,#1; B.NE header.
+// Only skip iterations proved equal. The original CMP and SUBS produce
+// the exact exit flags and the back edge still polls for interrupts.
+bool RegionEmitter::try_byte_compare_loop(const Inst& d) {
+    if (!plan_.optimize || !isel_on(isel_no_fold) || !cpu_features().sse41 || !fault_maps_ ||
+        !fault_flush_ || flags_ != FlagsState::ctx || flags_saved_ || bool_reader_ >= 0 ||
+        !free_gpr_ || std::popcount(free_xmm_) < 2 || index_ + 5 >= static_cast<int>(plan_.insts.size()))
+        return false;
+    const auto* p = &plan_.insts[index_];
+    for (int j = 1; j <= 5; ++j)
+        if (p[j].pc != p->pc + 4 * j || p[j - 1].fall != index_ + j || lent_at(index_ + j) != lent_ ||
+            (j != 4 && (p[j].leader || p[j].entry))) return false;
+    const auto& e = p[1].inst;
+    const auto& cmp = p[2].inst;
+    const auto& dec = p[4].inst;
+    const auto byte = [](const Inst& i) {
+        return i.kind == Kind::load_store && i.mem == MemOp::load && i.size == 0 &&
+               i.mode == AddrMode::post && i.imm == 1;
+    };
+    const auto ne = [](const Inst& i) { return i.kind == Kind::branch_cond && i.cond == 1; };
+    if (!byte(d) || !byte(e) || cmp.kind != Kind::add_sub_shift || cmp.sf || !cmp.op || !cmp.s ||
+        cmp.rd != 31 || cmp.amount || !((cmp.rn == d.rd && cmp.rm == e.rd) || (cmp.rm == d.rd && cmp.rn == e.rd)) ||
+        !ne(p[3].inst) || dec.kind != Kind::add_sub_imm || !dec.sf || !dec.op || !dec.s || dec.imm != 1 ||
+        dec.rn != dec.rd || !ne(p[5].inst) || p[5].taken != index_) return false;
+    std::uint32_t used = 0;
+    for (auto g : {d.rn, d.rd, e.rn, e.rd, dec.rd}) {
+        if (g == 31 || !pinned(g) || (used & (1u << g))) return false;
+        used |= 1u << g;
+    }
+
+    const auto a = dst(d.rn), b = dst(e.rn), x = dst(d.rd), y = dst(e.rd), n = pin(dec.rd);
+    const auto tmp = alloc();
+    const auto lhs = alloc_vec(), rhs = alloc_vec();
+    const auto scalar = a_.new_label(), mismatch = a_.new_label(), done = a_.new_label();
+    a_.cmp(64, n, 16);
+    a_.jcc(Cond::b, scalar);
+    // When b is just ahead of a, reading a whole block first would
+    // reverse two reads of the same address. Keep their guest order.
+    a_.mov(64, tmp, b);
+    a_.sub(64, tmp, a);
+    a_.cmp(64, tmp, 16);
+    a_.jcc(Cond::b, scalar);
+    // Conservative joint page check. Neither load can fault on a byte
+    // beyond the first difference, even when the next page is guarded.
+    a_.mov(32, tmp, a);
+    a_.or_(32, tmp, b);
+    a_.and_(32, tmp, 4095);
+    a_.cmp(32, tmp, 4080);
+    a_.jcc(Cond::a, scalar);
+    const auto load_pair = [&](bool wide) {
+        mark_may_fault();
+        if (wide) vmove(lhs, ptr(a));
+        else a_.movzx(32, x, ptr(a), 8);
+        fault_close();
+        // Commit precisely one byte before the second potentially faulting
+        // access. Its fault map must see the first LDRB's dirty pins.
+        if (wide) a_.pextr(8, x, lhs, 0);
+        a_.lea(64, a, ptr(a, 1));
+        cur_ = p + 1;
+        fault_pc_ = cur_->pc;
+        mark_may_fault();
+        if (wide) vmove(rhs, ptr(b));
+        else a_.movzx(32, y, ptr(b), 8);
+        fault_close();
+        cur_ = p;
+        fault_pc_ = p->pc;
+    };
+    load_pair(true);
+    a_.sse(x64::sse::pcmpeqb, lhs, rhs);
+    a_.pmovmskb(tmp, lhs);
+    a_.cmp(32, tmp, 0xffff);
+    a_.jcc_short(Cond::ne, mismatch);
+    a_.pextr(8, x, rhs, 15);
+    a_.mov(32, y, x);
+    a_.lea(64, a, ptr(a, 15));
+    a_.lea(64, b, ptr(b, 16));
+    a_.lea(64, n, ptr(n, -15));
+    a_.jmp_short(done);
+    a_.bind(mismatch);
+    a_.pextr(8, y, rhs, 0);
+    a_.lea(64, b, ptr(b, 1));
+    a_.jmp_short(done);
+    a_.bind(scalar);
+    load_pair(false);
+    a_.lea(64, b, ptr(b, 1));
+    a_.bind(done);
+    return true;
+}
+
 unsigned RegionEmitter::e_load_store(const Inst& d, unsigned index_mask_bits, std::int32_t load_index) {
     if (load_index < 0) load_index = index_;
+    if (cur_->loop_header && load_index == index_ && d.size == 0 && try_byte_compare_loop(d)) return 1;
     const unsigned size = 1u << d.size;
     const bool writeback = d.mode == AddrMode::pre || d.mode == AddrMode::post;
     // Pinned, cached or loaded (read-only); writeback forms keep the register.

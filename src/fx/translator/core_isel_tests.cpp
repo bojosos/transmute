@@ -605,6 +605,49 @@ FX_TEST(core_clz_index_walk) {
     r.machine.options = saved;
 }
 
+FX_TEST(core_byte_compare_loop) {
+    using namespace a64;
+    auto& r = runner();
+    const auto saved = r.machine.options;
+    r.machine.options.optimize = 1;
+    const std::vector<std::uint32_t> loop = {
+        ldst_imm9(0, 1, 1, 1, 9, 8), ldst_imm9(0, 1, 1, 1, 10, 7),
+        add_shift(false, true, true, 0, 7, 0, 8, 31), bcond(1, 3),
+        add_imm(true, true, true, 2, 2, 1), bcond(1, -5), nop(),
+    };
+    for (unsigned n : {1u, 15u, 16u, 17u, 32u, 39u}) {
+        auto ctx = r.context(77015);
+        ctx.x[9] = ctx.x[10] = r.data_base() + 3;
+        ctx.x[2] = n;
+        FX_REQUIRE(r.run(loop, ctx, "equal byte buffers"));
+        ctx.x[10] += 1;
+        FX_REQUIRE(r.run(loop, ctx, "overlapping byte buffers"));
+    }
+    if (cpu_features().sse41 && !core::codegen_knob_bits() && core::isel_on(core::isel_no_fold))
+        FX_CHECK(contains(r.machine.regions.front(), {0x0f, 0x74}));   // PCMPEQB
+    for (unsigned at = 0; at <= 40; ++at) {
+        auto ctx = r.context(77016);
+        ctx.x[9] = r.data_base() + 3;
+        ctx.x[10] = r.data_base() + 4113;
+        ctx.x[2] = 40;
+        ctx.x[12] = 0xab;
+        std::vector<std::uint32_t> words;
+        for (unsigned i = 0; i < 5; ++i)
+            for (unsigned base : {9u, 10u}) words.push_back(ldst_uimm(3, 0, i, base, 31));
+        words.push_back(ldst_uimm(0, 0, at, 10, 12));
+        words.insert(words.end(), loop.begin(), loop.end());
+        FX_REQUIRE(r.run(words, ctx, "first unequal byte"));
+    }
+    for (bool second : {false, true}) {
+        auto fault = loop;
+        if (second) std::swap(fault[0], fault[1]);
+        fault.insert(fault.begin(), {add_imm(true, true, false, 10, 9, 256), movw(true, 2, 0, 48, 2)});
+        for (unsigned before : {0u, 3u, 16u, 31u})
+            check_fold_fault(fault, 1 + second, "byte comparison page fault", false, 4096 - before, 4096, before);
+    }
+    r.machine.options = saved;
+}
+
 FX_TEST(core_unsigned_lower_edge_flags) {
     using namespace a64;
     auto& r = runner();
