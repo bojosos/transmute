@@ -213,6 +213,25 @@ took 9.675, 13.100 and 12.310 seconds respectively, or 70%, 67% and
 58% of native sampling throughput. All 42 translated images, including
 warmups, matched the reference pixels at the same sample count.
 
+After the interpreter dispatch and direction table changes, a fresh
+six-round comparison against the same original build gave the following
+median seconds. The changes between these builds also include loader,
+memory and code generation work. This comparison measures their combined
+effect.
+
+| Mask | Original render | Updated render | Native render | Updated throughput | Original process | Updated process |
+| ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 15 | 10.412 | 9.939 | 7.031 | 71% | 12.436 | 11.592 |
+| 240 | 14.382 | 13.542 | 8.983 | 66% | 17.747 | 16.200 |
+| 4095 | 14.558 | 13.952 | 7.795 | 56% | 16.662 | 15.668 |
+
+Render time fell in all six pairs on each single-thread mask and five
+of six pairs with 12 threads. The sampling phase took 9.545, 12.720
+and 13.415 seconds, or 72.5%, 69.3% and 56.9% of native throughput.
+All 42 translated images matched the original pixels. The 12-thread
+result varied most between batches, with only a small change in
+throughput relative to native.
+
 For a translation-only A/B check without image saving, the repository
 runner accepts the same masks and sample counts. For example, with
 two saved Alchemy executables in `$before` and `$after`, run
