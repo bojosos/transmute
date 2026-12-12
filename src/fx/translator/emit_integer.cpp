@@ -2184,8 +2184,125 @@ std::int32_t RegionEmitter::rbit_clz_target(const Inst& d, bool& elide_rbit) con
     return -1;
 }
 
+// Reverse each byte with GF2P8AFFINEQB, then the byte order with BSWAP.
+void RegionEmitter::reverse_gfni(unsigned bits, Gp dd, Gp src) {
+    if (!rbit_const_label_.valid()) rbit_const_label_ = a_.new_label();
+    const auto x = alloc_vec();
+    const bool w = bits == 64;
+    if (src == Gp::none) a_.vex_rr({1, 1, 0xef, false}, false, x64::id(x), x64::id(x), x64::id(x));
+    else a_.vex_rr({1, 1, 0x6e, w}, false, x64::id(x), 0, x64::id(src));
+    rbit_sites_.push_back(static_cast<std::uint32_t>(a_.size()));
+    a_.vex_rm({1, 3, 0xce, true}, false, x64::id(x), x64::id(x), x64::rip(rbit_const_label_), 1);
+    a_.db(0);
+    a_.vex_rr({1, 1, 0x7e, w}, false, x64::id(x), 0, x64::id(dd));
+    a_.bswap(bits, dd);
+}
+
+// Walk the set bits of a word in descending order, XORing indexed table
+// entries (e.g. Sobol sampling). A parallel reversed mask lets BLSR advance
+// independently of the CLZ -> LSLV -> LSL chain on the architectural mask.
+bool RegionEmitter::try_clz_index_walk(const PlanInst& pi) {
+    const auto& cpu = cpu_features();
+    if (!pi.loop_header || !plan_.optimize || !plan_.rbit_fusion || !isel_on(isel_no_fold) ||
+        !cpu.gfni || !cpu.avx || !cpu.bmi1 || !cpu.bmi2 || !free_xmm_ || !fault_maps_ || !fault_flush_ ||
+        flags_ != FlagsState::ctx || !may_cache() || alias_count_ || galias_count_ ||
+        (options_.interrupt_checks && !s_.no_check[index_]) || index_ + 8 >= static_cast<int>(plan_.insts.size()))
+        return false;
+    const auto* p = &plan_.insts[index_];
+    for (int j = 1; j <= 8; ++j)
+        if (p[j].leader || p[j].entry || p[j].pc != pi.pc + 4 * j || p[j - 1].flow != Flow::normal ||
+            p[j - 1].fall != index_ + j || lent_at(index_ + j) != lent_) return false;
+    const auto& clz = pi.inst;
+    const auto& add = p[1].inst;
+    // Two schedules: either load through the address register and advance
+    // afterwards, or advance first and reuse the delta for the loaded word.
+    const bool early = p[2].inst.kind == Kind::dp2;
+    const auto& addr = p[early ? 3 : 2].inst;
+    const auto& load = p[early ? 6 : 3].inst;
+    const auto& mix = p[early ? 7 : 4].inst;
+    const auto& inc = p[early ? 4 : 5].inst;
+    const auto& shift = p[early ? 2 : 6].inst;
+    const auto& step = p[early ? 5 : 7].inst;
+    const auto& back = p[8].inst;
+    const unsigned m = clz.rn, d = clz.rd, i = add.rd, b = addr.rn, t = addr.rd, s = mix.rd;
+    const auto pair = [](const Inst& op, unsigned x, unsigned y) {
+        return (op.rn == x && op.rm == y) || (op.rn == y && op.rm == x);
+    };
+    if (clz.sf || add.kind != Kind::add_sub_shift || add.sf || add.s || add.op || add.amount || !pair(add, i, d) ||
+        addr.kind != Kind::add_sub_ext || !addr.sf || addr.s || addr.op || addr.shift != 2 || addr.amount != 2 || addr.rm != i ||
+        load.kind != Kind::load_store || load.mem != MemOp::load || load.size != 2 || load.mode != AddrMode::offset ||
+        load.rd != (early ? d : t) || load.rn != t ||
+        mix.kind != Kind::logic_shift || mix.op != 2 || mix.invert || mix.amount || !pair(mix, s, load.rd) ||
+        inc.kind != Kind::add_sub_imm || inc.sf || inc.s || inc.op || inc.rn != i || inc.rd != i || inc.imm != 1 ||
+        shift.kind != Kind::dp2 || shift.sf || shift.op != dp2_lslv || shift.rn != m || shift.rm != d || shift.rd != m ||
+        step.kind != Kind::bitfield || step.sf || step.op != 2 || step.amount != 31 || step.imms != 30 ||
+        step.rn != m || step.rd != m || back.kind != Kind::compare_branch || back.sf || !back.op ||
+        back.rd != m || p[8].taken != index_ || p[8].fall != index_ + 9) return false;
+
+    std::uint32_t operands = 0;
+    unsigned needed = 1;
+    for (unsigned g : {m, d, i, b, t, s}) {
+        if (g == 31 || (operands & (1u << g))) return false;
+        operands |= 1u << g;
+        if (!pinned(g)) ++needed;
+    }
+    // The local loop handles the back edge itself. A zero index from the
+    // preheader is valid only if no other edge can enter at the CLZ.
+    std::uint64_t initial = 0;
+    bool zero_start = !pi.entry && index_ > 0 && p[-1].flow == Flow::normal && p[-1].fall == index_ &&
+                      !p[-1].conservative_writes && !(p[-1].writes & (1u << i)) &&
+                      known_constant(plan_, index_ - 1, i, initial) && initial == 0;
+    if (zero_start) {
+        for (int j = 0; j < static_cast<int>(plan_.insts.size()) && zero_start; ++j) {
+            if (j == index_ - 1 || j == index_ + 8) continue;
+            plan_.for_each_successor(j, [&](int target) { if (target == index_) zero_start = false; });
+        }
+    }
+    if (needed + !zero_start > static_cast<unsigned>(std::popcount(free_gpr_))) return false;
+    const Gp mask = read_gpr(m, false), delta = read_gpr(d, false), index = read_gpr(i, false);
+    const Gp base = read_gpr(b, false), address = read_gpr(t, false), sum = read_gpr(s, false);
+    const Gp remaining = alloc(), start = zero_start ? Gp::none : alloc();
+    // Include all loop-carried writes in the fault map even on the first
+    // iteration. Registers not yet modified still hold their input values.
+    for (unsigned g : {m, d, i, t, s})
+        if (!pinned(g)) gc_.dirty |= 1u << gc_.host[g];
+    reverse_gfni(32, remaining, mask);
+    if (!zero_start) a_.mov(32, start, index);
+    const auto loop = a_.bound_label();
+    a_.mov(32, delta, index);
+    a_.tzcnt(32, index, remaining);    // zero input: one iteration with CLZ = 32
+    if (!zero_start) a_.add(32, index, start);
+    a_.sub(32, delta, index);
+    a_.neg(32, delta);
+    const auto advance = [&] {
+        a_.lea(32, index, ptr(index, 1));
+        a_.shlx(32, mask, mask, delta);
+        a_.shl(32, mask, 1);
+    };
+    if (early) {
+        a_.lea(64, address, ptr(base, index, 4));
+        advance();
+    }
+    // A folded load faults at the ADD with the old address destination.
+    // The scheduled version faults at LDR with the new address and index.
+    cur_ = p + (early ? 6 : 2);
+    fault_pc_ = cur_->pc;
+    mark_may_fault();
+    const auto disp = static_cast<std::int32_t>(load.imm);
+    const Gp word = early ? delta : address;
+    a_.mov(32, word, early ? ptr(address, disp) : ptr(base, index, 4, disp));
+    fault_close();
+    cur_ = &pi;
+    a_.xor_(mix.sf ? 64 : 32, sum, word);
+    if (!early) advance();
+    a_.blsr(32, remaining, remaining);
+    a_.jcc_short(Cond::ne, loop);
+    return true;   // BLSR's ZF implements the final CBNZ as well
+}
+
 unsigned RegionEmitter::e_dp1(const PlanInst& pi) {
     const auto& d = pi.inst;
+    if (d.op == dp1_clz && try_clz_index_walk(pi)) return 9;
     const unsigned bits = d.sf ? 64 : 32;
     unsigned consumed = 1;
     Gp in_place_nr = Gp::none;
@@ -2293,21 +2410,7 @@ unsigned RegionEmitter::e_dp1(const PlanInst& pi) {
     }
     default: {   // RBIT
         if (cpu.gfni && cpu.avx && std::popcount(free_xmm_) >= 1) {
-            // Reverse the bits of every byte with GF2P8AFFINEQB using a
-            // per-region RIP-relative matrix (0x8040201008040201), then the
-            // byte order with BSWAP. Flag-free, 1 XMM temp, 0 GPR temps.
-            if (!rbit_const_label_.valid()) rbit_const_label_ = a_.new_label();
-            const auto x = alloc_vec();
-            const bool w = bits == 64;
-            if (in_place_nr != Gp::none)
-                a_.vex_rr({1, 1, 0x6e, w}, false, x64::id(x), 0, x64::id(in_place_nr));
-            else if (nv.is_zero()) a_.vex_rr({1, 1, 0xef, false}, false, x64::id(x), x64::id(x), x64::id(x));   // vpxor
-            else a_.vex_rr({1, 1, 0x6e, w}, false, x64::id(x), 0, x64::id(in_reg(nv)));                   // vmovq/d x, n
-            rbit_sites_.push_back(static_cast<std::uint32_t>(a_.size()));
-            a_.vex_rm({1, 3, 0xce, true}, false, x64::id(x), x64::id(x), x64::rip(rbit_const_label_), 1); // vgf2p8affineqb
-            a_.db(0);
-            a_.vex_rr({1, 1, 0x7e, w}, false, x64::id(x), 0, x64::id(dd));                                // vmovq/d dd, x
-            a_.bswap(bits, dd);
+            reverse_gfni(bits, dd, in_place_nr != Gp::none ? in_place_nr : nv.is_zero() ? Gp::none : in_reg(nv));
             return consumed;
         }
         prepare_clobber();

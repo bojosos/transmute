@@ -2,6 +2,7 @@
 // (ADD/SUB + LDR/STR/LDP/STP), zero/sign-extension facts, MOVK constants and
 // cached three-operand sources (core_isel.hpp), differential against the
 // reference interpreter, plus exact guest state at faults of folded accesses.
+#include "fx/common/cpu_features.hpp"
 #include "fx/testing/harness.hpp"
 #include "fx/testing/test.hpp"
 #include "fx/translator/core_isel.hpp"
@@ -309,7 +310,7 @@ LONG CALLBACK fold_fault_handler(EXCEPTION_POINTERS* info) {
 // that pc with the page made readable, finishes exactly like the reference
 // interpreter run from the start.
 void check_fold_fault(const std::vector<std::uint32_t>& prog, unsigned fault_word, const char* label,
-                      bool folded = true, unsigned x9_offset = 0, unsigned protect_from = 0) {
+                      bool folded = true, unsigned x9_offset = 0, unsigned protect_from = 0, unsigned prior_visits = 0) {
     auto& r = runner();
     auto* page = static_cast<std::uint8_t*>(VirtualAlloc(nullptr, 8192, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE));
     FX_REQUIRE(page);
@@ -354,7 +355,8 @@ void check_fold_fault(const std::vector<std::uint32_t>& prog, unsigned fault_wor
     // reference state before the faulting guest instruction.
     auto before = initial;
     before.pc = r.program_base();
-    while (before.pc != g_ff.guest_pc) {
+    while (before.pc != g_ff.guest_pc || prior_visits != 0) {
+        if (before.pc == g_ff.guest_pc) --prior_visits;
         const auto word = *reinterpret_cast<const std::uint32_t*>(static_cast<std::uintptr_t>(before.pc));
         FX_REQUIRE(testing::oracle_step(before, word));
     }
@@ -524,6 +526,55 @@ FX_TEST(core_abi_flags_not_materialized_at_calls_and_returns) {
         if (materializes_flags(translate_words(c.words, false)) != c.live_with_abi)
             testing::report_failure(__FILE__, __LINE__, std::string(c.label) + ": abiflags knob");
     core::set_p2_knobs_for_testing(~0u);
+}
+
+FX_TEST(core_clz_index_walk) {
+    using namespace a64;
+    auto& r = runner();
+    const auto saved = r.machine.options;
+    r.machine.options.optimize = 1;
+    const std::vector<std::uint32_t> loop = {
+        dp1(false, 4, 19, 17),                          // clz w17, w19
+        add_shift(false, false, false, 0, 20, 0, 17, 20),
+        add_ext(true, false, false, 20, 2, 2, 9, 0),
+        ldst_uimm(2, 1, 32, 0, 0),                     // ldr w0, [x0, #128]
+        logic_shift(false, 2, 0, false, 0, 0, 21, 21),
+        add_imm(false, false, false, 20, 20, 1),
+        dp2(false, 8, 17, 19, 19),                     // lsl w19, w19, w17
+        bitfield(false, 2, 31, 30, 19, 19),             // lsl w19, w19, #1
+        cbz(false, true, -8, 19), nop(),
+    };
+    auto from_zero = loop;
+    from_zero.insert(from_zero.begin(), {movw(false, 2, 0, 0, 20), nop()});
+    auto alternate_entry = from_zero;
+    alternate_entry.insert(alternate_entry.begin(), cbz(false, true, 3, 19));
+    for (auto mask : {0ull, 1ull, 0x80000000ull, 0xfeed1234ull, 0x55555555ull, ~0ull}) {
+        auto ctx = r.context(77013);
+        ctx.x[9] = r.data_base();
+        ctx.x[19] = mask;
+        ctx.x[20] = 0xabcdef0100000007ull;
+        FX_CHECK(r.run(from_zero, ctx, "clz walk from zero"));
+        FX_CHECK(r.run(alternate_entry, ctx, "clz walk bypassing zero initializer"));
+        FX_CHECK(r.run(loop, ctx, "clz index walk"));
+    }
+    const auto& cpu = cpu_features();
+    if (cpu.avx && cpu.gfni && cpu.bmi1 && cpu.bmi2 && !core::codegen_knob_bits() && core::isel_on(core::isel_no_fold))
+        FX_CHECK(contains(r.machine.regions.front(), {1, 2, 4, 8, 16, 32, 64, 128}));
+
+    auto fault = loop;
+    fault.insert(fault.begin(), {movw(false, 2, 0, 0, 20), movw(false, 2, 1, 0xc000, 19)});
+    check_fold_fault(fault, 4, "clz first load");
+    check_fold_fault(fault, 4, "clz second load", true, 4092 - 128, 4096, 1);
+    // The Windows compiler schedules the shifts and increment before LDR,
+    // then reuses the CLZ destination for the word. The address stays live.
+    const std::vector<std::uint32_t> early_shift = {
+        movw(false, 2, 0, 0, 20), movw(false, 2, 1, 0xc000, 19),
+        loop[0], loop[1], loop[6], loop[2], loop[5], loop[7],
+        ldst_uimm(2, 1, 32, 0, 17), logic_shift(true, 2, 0, false, 21, 0, 17, 21),
+        loop[8], nop(),
+    };
+    check_fold_fault(early_shift, 7, "clz scheduled second load", false, 4092 - 128, 4096, 1);
+    r.machine.options = saved;
 }
 
 FX_TEST(core_equal_edge_flags) {

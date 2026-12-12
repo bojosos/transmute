@@ -56,6 +56,7 @@ try {
                 if ($TierThreshold) { $psi.EnvironmentVariables['TRANSMUTE_FX_TIER_THRESHOLD'] = $TierThreshold }
             }
             $psi.UseShellExecute = $false
+            $psi.CreateNoWindow = $true
             $psi.RedirectStandardOutput = $true
             $psi.RedirectStandardError = $true
             $process = [Diagnostics.Process]::Start($psi)
@@ -73,7 +74,7 @@ try {
                     ++$found
                 }
             }
-            if ($found -ne 9) { throw "Expected 9 kernels, got $found" }
+            if ($found -ne 10) { throw "Expected 10 kernels, got $found" }
         }
     }
 } finally { $self.ProcessorAffinity = $oldAffinity; Exit-FxBenchControl $scheduling }

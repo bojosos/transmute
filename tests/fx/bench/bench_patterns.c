@@ -44,6 +44,7 @@ typedef unsigned int U32;
 #define N 256
 static float input[N][4], output[N][4], texture[4096];
 static float large_texture[2048 * 2048];
+static U32 directions[32];
 static LARGE_INTEGER frequency;
 static volatile U64 sink;
 
@@ -178,6 +179,26 @@ __declspec(noinline) static U64 mask_reduce(U64 reps) {
     return hits;
 }
 
+// XOR a direction number per set bit, as in a Sobol sampler. Walk the
+// set bits from most significant to least significant, including bit 0.
+__declspec(noinline) static U64 index_walk(U64 reps) {
+    U32 state = 12345;
+    U64 check = 0;
+    for (U64 r = 0; r < reps; ++r)
+        for (unsigned i = 0; i < N; ++i) {
+            state = state * 1664525u + 1013904223u;
+            U32 bits = state, index = 0, value = 0;
+            while (bits) {
+                unsigned delta = __builtin_clz(bits);
+                index += delta;
+                value ^= directions[index++];
+                bits = (bits << delta) << 1;
+            }
+            check += value;
+        }
+    return check;
+}
+
 // Dirty scalar values survive data-dependent branch joins and a loop back edge.
 __declspec(noinline) static U64 branch_live(U64 reps) {
     U32 state = 12345;
@@ -209,6 +230,7 @@ static void run(const char *name, U64 (*fn)(U64), U64 reps) {
 }
 void guest_entry(void) {
     QueryPerformanceFrequency(&frequency);
+    for (unsigned i = 0; i < 32; ++i) directions[i] = (i + 1) * 0x9e3779b9u;
     for (unsigned i = 0; i < N; ++i)
         for (unsigned j = 0; j < 4; ++j) input[i][j] = .01f + (float)((i * 17 + j * 13) % 97) / 100.0f;
     for (unsigned i = 0; i < 4096; ++i) texture[i] = (float)((i * 37) % 251) / 256.0f;
@@ -222,5 +244,6 @@ void guest_entry(void) {
     run("noise_lerp", noise_lerp, 30000);
     run("mask_reduce", mask_reduce, 300000);
     run("branch_live", branch_live, 300000);
+    run("index_walk", index_walk, 30000);
     ExitProcess(0);
 }

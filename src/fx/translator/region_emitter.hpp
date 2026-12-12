@@ -520,6 +520,8 @@ private:
     x64::Label ccmp_cold_label_{};
     unsigned ccmp_cold_nzcv_{0};
     unsigned e_dp1(const PlanInst& pi);
+    bool try_clz_index_walk(const PlanInst& pi);
+    void reverse_gfni(unsigned bits, x64::Gp dst, x64::Gp src);
     // RBIT Xd, Xn feeding CLZ ?, Xd (count trailing zeros): index of the CLZ,
     // which then emits TZCNT of Xn, or -1. `elide_rbit` is true when Xd is
     // dead before any read/fault so RBIT itself is skipped; otherwise RBIT
