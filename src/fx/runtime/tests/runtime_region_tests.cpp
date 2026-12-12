@@ -104,6 +104,52 @@ FX_TEST(direct_branch_links_on_first_exit) {
     FX_CHECK_EQ(d2.exits[kReturn], 1u);
 }
 
+FX_TEST(adjacent_inline_caches_link_independently) {
+    init();
+    LinkedPair p;
+    std::uint32_t fields[4]{};
+    set_region_factory(p.pa, [&](std::uint64_t pc) {
+        RegionBuilder b(pc);
+        b.entry(pc);
+        auto& a = b.as();
+        const auto lookup = a.new_label(), miss = a.new_label();
+        for (unsigned i = 0; i < 4; ++i) {
+            a.align_rel32_after(2);
+            fields[i] = static_cast<std::uint32_t>(a.jcc(x64::Cond::e, lookup));
+            if (i % 2) {
+                a.nop(3);
+                a.jmp(miss);
+            }
+        }
+        a.bind(miss);
+        a.nop();
+        a.bind(lookup);
+        b.return_via_x30();
+        a.align(16);
+        const auto slots = static_cast<std::uint32_t>(a.size());
+        for (unsigned i = 0; i < 4; ++i) a.dq(kInlineCacheEmpty);
+        auto t = b.finish();
+        for (unsigned i = 0; i < 4; ++i) t.exits.push_back({fields[i], 0, 0, slots + i * kInlineCacheStride});
+        return t;
+    });
+    const auto* a = rt::translate_and_install(p.pa);
+    const auto* b = rt::translate_and_install(p.pb);
+    FX_REQUIRE(a && b);
+    const auto fill = [&](unsigned i, std::uint64_t pc, const void* target) {
+        rt::link_exit(reinterpret_cast<std::uintptr_t>(a) + fields[i], pc, target);
+    };
+    const auto* lookup = rel32_target(a, fields[1]);
+    fill(0, p.pa, a);
+    fill(1, p.pa, a); // same site, duplicate target
+    FX_CHECK(rel32_target(a, fields[1]) == lookup);
+    FX_CHECK(rel32_target(a, fields[1] + 8) != lookup);
+    fill(1, p.pb, b);
+    FX_CHECK(rel32_target(a, fields[1]) == b);
+    FX_CHECK(rel32_target(a, fields[1] + 8) == lookup);
+    fill(2, p.pb, b); // adjacent site, same target
+    FX_CHECK(rel32_target(a, fields[2]) == b);
+}
+
 FX_TEST(existing_targets_link_at_install) {
     init();
     LinkedPair p;

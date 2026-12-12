@@ -66,6 +66,9 @@ void RegionEmitter::emit_inline_cache() {
         out_.exits.push_back({field_offset, 0, 0, 0});   // ic_offset: set_inline_cache_offsets
     }
     if (cold) {
+        // The last je ends on a dword boundary. Align the trailing jmp's
+        // rel32 too so link_exit can redirect it after the last fill.
+        a_.nop(3);
         a_.jmp(s.label);
         stubs_.push_back(s);
         no_fall_at_ = a_.size();
@@ -99,7 +102,7 @@ void RegionEmitter::emit_inline_cache_miss(const Stub& s) {
 
 void RegionEmitter::emit_inline_cache_slots() {
     for (const auto& site : ic_slots_) {
-        a_.align(8);
+        a_.align(2 * kInlineCacheStride);
         a_.bind(site.label);
         for (unsigned entry = 0; entry < site.entries; ++entry) a_.dq(kInlineCacheEmpty);
     }

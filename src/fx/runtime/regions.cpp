@@ -2161,8 +2161,7 @@ static bool inline_cache_sibling_holds(const Region& r, std::uint32_t index, std
     for (const std::uint32_t other : {index - 1, index + 1}) {
         if (other >= r.exits.size()) continue;
         const auto& o = r.exits[other];
-        if (o.ic_offset && (o.ic_offset + kInlineCacheStride == e.ic_offset || e.ic_offset + kInlineCacheStride == o.ic_offset) &&
-            o.target_pc == target_pc)
+        if (inline_cache_siblings(o.ic_offset, e.ic_offset) && o.target_pc == target_pc)
             return true;
     }
     return false;
@@ -2194,21 +2193,15 @@ void link_exit(std::uint64_t field, std::uint64_t target_pc, const void* host) {
     // polymorphic misses skip the redundant empty-slot check forever.
     if (fill) {
         const bool has_next_slot =
-            index + 1 < r->exits.size() && r->exits[index + 1].ic_offset == e->ic_offset + kInlineCacheStride;
-        const std::uint32_t jmp_off = e->rel32_offset + 4;
-        if (!has_next_slot && jmp_off + 5 <= r->size && r->code[jmp_off] == 0xE9) {
-            const auto field_addr = reinterpret_cast<std::uintptr_t>(r->code + jmp_off + 1);
-            if ((field_addr & 63u) <= 60u) {
-                const auto lookup_target =
-                    reinterpret_cast<std::intptr_t>(r->code + e->rel32_offset + 4) + e->original;
-                const auto jmp_next = reinterpret_cast<std::intptr_t>(r->code + jmp_off + 5);
-                const auto rel = lookup_target - jmp_next;
-                if (rel >= INT32_MIN && rel <= INT32_MAX) {
-                    const auto rel32 = static_cast<std::int32_t>(rel);
-                    std::atomic_ref<std::int32_t>(*reinterpret_cast<std::int32_t*>(r->code + jmp_off + 1))
-                        .store(rel32, std::memory_order_release);
-                }
-            }
+            index + 1 < r->exits.size() && inline_cache_siblings(r->exits[index + 1].ic_offset, e->ic_offset);
+        // emit_inline_cache emits a three-byte NOP and jmp rel32 only in
+        // the cold layout. Both rel32 fields are naturally aligned.
+        constexpr std::uint8_t jump[] = {0x0f, 0x1f, 0x00, 0xe9};
+        const auto after_je = e->rel32_offset + 4;
+        if (!has_next_slot && after_je + 8 <= r->size && !std::memcmp(r->code + after_je, jump, sizeof jump)) {
+            const auto lookup = static_cast<std::int64_t>(after_je) + e->original;
+            if (lookup >= 0 && lookup < r->size)
+                x64::Assembler::patch_rel32(r->code + after_je + 4, r->code + lookup);
         }
     }
 }

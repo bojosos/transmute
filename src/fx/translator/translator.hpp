@@ -97,11 +97,13 @@ struct RegionEntry {
 // runtime then writes the target into the slot, once, and from there on the
 // entry is an ordinary exit to that target (target_pc is 0 until then),
 // linked and unlinked like the others. Other targets take the lookup.
-// A site has up to two entries, each its own exit: the second's slot is
-// kInlineCacheStride bytes after the first's, and the runtime fills the
-// first, then the second, never both with one target (link_exit).
+// A site has up to two entries in a single 16-byte aligned pair. Consecutive
+// slots can belong to different sites. Only siblings share a fill decision.
 inline constexpr std::uint64_t kInlineCacheEmpty = 1;
 inline constexpr std::uint32_t kInlineCacheStride = 8;
+constexpr bool inline_cache_siblings(std::uint32_t a, std::uint32_t b) {
+    return a && b && (a ^ b) == kInlineCacheStride;
+}
 struct RegionExit {
     std::uint32_t rel32_offset;
     std::uint64_t target_pc;

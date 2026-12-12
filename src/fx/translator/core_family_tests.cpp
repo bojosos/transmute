@@ -773,6 +773,37 @@ FX_TEST(core_blr_inline_cache) {
     r.machine.options = saved;
 }
 
+FX_TEST(core_adjacent_inline_caches) {
+    auto& r = runner();
+    using namespace a64;
+    // The last slot of the first call and first slot of the second call
+    // both need to cache g. Neither should prevent the other's fill.
+    for (unsigned entries : {1u, 2u}) {
+        const std::vector<std::uint32_t> prog = {
+            blr(9), blr(10),
+            logic_shift(true, 1, 0, false, 10, 0, 31, 9),
+            logic_shift(true, 1, 0, false, 11, 0, 31, 10),
+            add_imm(true, true, true, 12, 12, 1), bcond(1, -5), b(5),
+            add_imm(true, false, false, 0, 0, 1), ret(), // f
+            add_imm(true, false, false, 0, 0, 2), ret(), // g
+            nop(),
+        };
+        auto ctx = r.context(8600 + entries);
+        ctx.x[11] = r.program_base() + 7 * 4;
+        ctx.x[10] = r.program_base() + 9 * 4;
+        ctx.x[9] = entries == 1 ? ctx.x[10] : ctx.x[11];
+        ctx.x[12] = 2;
+        auto o = core::default_plan_overrides();
+        o.no_inline_cache = false;
+        o.inline_cache_one = entries == 1;
+        core::set_overrides_for_testing(&o);
+        const bool ok = r.run(prog, ctx, "adjacent inline caches");
+        core::set_overrides_for_testing(nullptr);
+        FX_CHECK(ok);
+        FX_CHECK_EQ(r.last.ic_fills, 2 * entries);
+    }
+}
+
 FX_TEST(core_inline_lookup_miss_pc) {
     auto& r = runner();
     using namespace a64;
