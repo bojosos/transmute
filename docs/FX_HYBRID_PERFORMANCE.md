@@ -550,3 +550,122 @@ With the fix, the indirect-call workload produced 1,040 samples at a
 requested interval of 250 microseconds. Profile separately from timed
 runs and allow the sampler a second logical CPU. Check the sample count
 and per-thread breakdown before interpreting a profile.
+
+## Ryzen 7 5800X on Windows 11
+
+The December 2026 desktop baseline used public main `357e51ed2ddf`,
+MSVC 14.44.35207, SDK 10.0.26100.0, Ninja Multi-Config Release
+(`/O2 /Ob2 /DNDEBUG`), FX and sccache enabled. The translator
+fingerprint was `f691335d5f3227ec`. The host had 64 GiB DDR4-2400,
+AVX2, FMA, F16C, BMI1/2 and LZCNT. CPUID reported no GFNI.
+
+`GetSystemCpuSetInformation` returned a single efficiency class and eight
+adjacent pairs from 0/1 to 14/15. On this host use 0x4000 for CPU 14,
+0x5555 for the first logical processor of each physical core, and 0xffff
+for all 16. Inherit affinity at process creation, use AboveNormal on
+both sides and check the child mask. No benchmark worker ran on CPU 15
+for the single-core tests. Ordinary background activity on that sibling
+was about 1–3% at the median. Other desktop processes remained active.
+
+### Factory cube and thread scaling
+
+Use the official Blender 4.5.14 builds at `62c1db4208e8`. Compare native
+Windows x64 and macOS ARM64 under Alchemy. Pass the following arguments
+after the executable or app path, replacing the thread count, script
+and output paths as needed. Use guest-visible paths under Alchemy.
+
+```text
+-b --factory-startup -noaudio -t 1 --python-exit-code 9 --python tests/fx/bench/render_phases.py -- cube.png 640 48 CYCLES
+```
+
+The script selects CPU, 640×360, seed 0, fixed samples, no denoising
+or adaptive sampling. Time the render separately from the PNG save.
+Use one discarded warmup per build and six alternating measured pairs,
+each in a fresh process with its own build's warm translation cache.
+The times below are medians, with median absolute deviation (MAD).
+Throughput is the ratio of medians. The last column summarizes the
+six individual native/translated ratios in percent.
+
+| Threads | Native render (s) | Translated render (s) | Throughput | Paired median ± MAD |
+| ---: | ---: | ---: | ---: | ---: |
+| 1 | 4.378 ± 0.047 | 6.140 ± 0.041 | 71.3% | 71.3 ± 0.9 |
+| 8 | 0.643 ± 0.003 | 0.943 ± 0.040 | 68.2% | 70.8 ± 6.8 |
+| 16 | 0.463 ± 0.010 | 0.767 ± 0.007 | 60.3% | 60.3 ± 1.6 |
+
+At one thread native/translated medians were 0.363/1.971 s to
+`PREPARED`, 0.114/0.394 s to save, 0.112/0.328 s from `PHASES` to exit
+and 4.970/8.855 s for the process. QueryProcessCycleTime gave
+18.42/33.07 billion process cycles. The independently timed phases
+need not add to the median total. Across all thread counts the decoded
+RGBA SHA-256 prefixes were `a139dc06fc7f` native and `2b4044c2db81`
+translated. Compare each candidate to the prior translated image.
+
+The eight-thread run had appreciable noise. As a separate diagnostic,
+sample worker CPU times every 250 ms during a 256-sample render, omitting
+startup and the ends of the render. Native/translated used 7.95/7.98
+logical CPUs with eight workers and 14.70/14.68 with sixteen. One pair
+at each count rules out gross underutilization in those samples. This
+measure includes busy waits and cannot isolate execution-unit contention.
+
+For a cache diagnostic set `TRANSMUTE_FX_CACHE_DIR` to an empty directory
+and then reuse it. With stats enabled and 16 samples on one core, the
+cold/warm runs translated 20,558/252 regions, with 1.571/0.003 s of JIT
+work. Time to `PREPARED` was 4.761/2.125 s. These are individual runs
+with instrumentation overhead. The OS file cache was left intact.
+
+### Interpreter workloads
+
+For Richards, check out `chromium/octane` at
+`570ad1ccfe86e3eecba0636c8f932ac08edec517` in `artifacts/octane`.
+Use `ELECTRON_RUN_AS_NODE=1` with both VS Code 1.142.0 archives
+(`6d62b1d5`). Run `tests/fx/bench/v8bench.js richards 36000` and check
+the reported architectures, Node 24.21.0, Electron 43.7.7 and V8
+`15.0.245.31-electron.0`. The script times the 500 warmup iterations
+separately. For CPython use the matching Windows x64 and ARM64
+interpreters from Blender, `PYTHONHASHSEED=0`, and
+`tests/fx/bench/pybench.py --pybench-profile loops 4`. The Python
+fixture reports its best of four after its own warmup. Use the same
+process rotation and CPU 14 as above.
+
+| Workload | Native (ms) | Translated (ms) | Throughput | Paired median ± MAD |
+| --- | ---: | ---: | ---: | ---: |
+| Octane Richards | 2102.2 ± 11.5 | 3776.3 ± 10.1 | 55.7% | 55.8 ± 0.5 |
+| CPython loops | 414.4 ± 2.3 | 1010.8 ± 7.3 | 41.0% | 40.8 ± 0.3 |
+
+The Richards workload here uses the upstream Octane scheduler and its
+queue and hold checks. The earlier laptop numbers used a different
+harness. Compare timings only within the same workload.
+
+### Rejected non-GFNI direction-table walk
+
+In the sampled macOS cube, 366 of 1,498 samples in Blender at
+`+0x2e48e0c` fell in the CLZ/shift loop. Reversing the mask once with
+BSWAP and three scalar mask/shift stages allowed TZCNT/BLSR traversal
+on this host. It grew that region from 4,096 to 4,192 bytes.
+Ten rounds of `fx_pattern_bench.ps1 -Kernel index_walk` cost 18.0% more
+cycles per operation (range +15.7% to +20.5%, check `3a96cb13752af5`).
+Six rotated cube rounds gave 6.160 s before and 6.189 s after, with
+one paired win and identical translated pixels. Keep the existing
+LZCNT/SHLX code on this CPU. The GFNI implementation was not exercised.
+
+### Indirect lookup on Zen 3
+
+The BMI2 experiment replaced `mov eax, ecx` and `shr eax, 12` with
+`rorx eax, ecx, 12` before XOR and masking. An initial six-round
+`call_ret` result changed sign when repeated with longer runs.
+At `-only call_ret -scale 3500 -reps 7`, rotate the native,
+unchanged and experimental binaries on CPU 14 for twelve rounds
+after a discarded warmup. Medians were 5,927, 8,674 and 9,846 ns,
+respectively. The rotate lost all twelve pairs, with a median
+throughput change of -11.8% (MAD 0.9 percentage points).
+
+Six-round application checks also favored keeping the shift.
+The comparator includes the graphics fixes through `44c9e56` and
+has the baseline translator fingerprint. All results checked equal.
+
+| Workload | Iterations | Native (ms) | Shift (ms) | Rotate (ms) | Paired throughput change |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Richards | 36,000 | 2,112 | 3,817 | 3,953 | -3.76% |
+| DeltaBlue | 7,500 | 340 | 656 | 644 | +0.06% |
+| Navier-Stokes | 3,000 | 8,005 | 10,014 | 10,284 | -2.38% |
+| CPython loops | 4 | 413 | 1,034 | 1,033 | -1.23% |
