@@ -514,6 +514,7 @@ private:
     bool delay_compare(const Inst& d);
     void finish_compare();
     const Inst* delayed_cmp_{};
+    bool already_narrow(unsigned g, unsigned bits) const;
     void e_logic_imm(const Inst& d);
     unsigned e_move_wide(const PlanInst& pi);
     unsigned e_adr(const PlanInst& pi);

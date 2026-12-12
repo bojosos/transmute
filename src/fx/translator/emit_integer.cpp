@@ -854,6 +854,41 @@ void RegionEmitter::e_add_sub_imm(const Inst& d) {
     set_flags(sub ? FlagsProducer::sub : FlagsProducer::add);
 }
 
+// A common interpreter dispatch joins an initial opcode constant and a
+// byte load from the loop. A narrowing mask there can be redundant even
+// when the defining load isn't in this block.
+bool RegionEmitter::already_narrow(unsigned g, unsigned bits) const {
+    if (g >= 31 || !plan_.optimize || !isel_on(isel_no_zext)) return false;
+    const auto scan = [&](int j, int* join) {
+        for (int n = 0; j >= 0 && n < kScanBack; --j, ++n) {
+            const auto& p = plan_.insts[j];
+            if (p.conservative_writes || (p.flow != Flow::normal && p.flow != Flow::jump && p.flow != Flow::cond))
+                return false;
+            if ((p.writes >> g) & 1u) {
+                const auto& i = p.inst;
+                if (i.rd != g) return false;
+                if (i.kind == Kind::move_wide && i.op == 2)
+                    return ((static_cast<std::uint64_t>(i.imm) & 0xffffu) << i.amount) <= ones(bits);
+                return i.kind == Kind::load_store && i.mem == MemOp::load && (8u << i.size) <= bits &&
+                       (i.rn != g || (i.mode != AddrMode::post && i.mode != AddrMode::pre));
+            }
+            if (p.leader) {
+                if (join) *join = j;   // no local definition
+                break;
+            }
+        }
+        return false;
+    };
+    int start = cur_->leader ? index_ : -1;
+    if (start < 0 && scan(index_ - 1, &start)) return true;
+    // Reuse the full predecessor list prepared for upper-lane facts.
+    // External entries can arrive with any value, even at a loop header.
+    if (start < 0 || !plan_.vzero_join || s_.vz_entry[start] || s_.vz_pred_head[start] < 0) return false;
+    for (auto e = s_.vz_pred_head[start]; e >= 0; e = s_.vz_pred_next[e])
+        if (!scan(s_.vz_pred_from[e], nullptr)) return false;
+    return true;
+}
+
 void RegionEmitter::e_logic_imm(const Inst& d) {
     const unsigned bits = d.sf ? 64 : 32;
     const auto imm = static_cast<std::uint64_t>(d.imm) & ones(bits);
@@ -896,8 +931,9 @@ void RegionEmitter::e_logic_imm(const Inst& d) {
     }
     if (d.op == 0) {
         if (imm == 0xff || imm == 0xffff) {
-            const auto t = dst(d.rd, true);
             const unsigned width = imm == 0xff ? 8 : 16;
+            if (d.rd == d.rn && already_narrow(d.rn, width)) return;
+            const auto t = dst(d.rd, true);
             const Gp h = n.is_reg() ? n.r : cached_gpr(n.g);
             if (h != Gp::none) a_.movzx(32, t, h, width);
             else a_.movzx(32, t, gmem(n.g), width);

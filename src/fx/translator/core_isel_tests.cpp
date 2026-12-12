@@ -676,6 +676,34 @@ FX_TEST(core_byte_scan_loop) {
     r.machine.options = saved;
 }
 
+FX_TEST(core_byte_mask_after_join) {
+    using namespace a64;
+    auto& r = runner();
+    const auto saved = r.machine.options;
+    r.machine.options.optimize = 1;
+    for (unsigned first : {0u, 255u, 256u}) {
+        std::vector<std::uint32_t> prog = {
+            cbz(true, true, 3, 0), movw(false, 2, 0, first, 14), b(2),
+            movw(true, 2, 0, 31, 14), add_imm(true, false, false, 9, 9, 8),
+            logic_imm(false, 0, 0, 0, 7, 14, 14),
+        };
+        for (auto path : {0u, 1u}) {
+            auto ctx = r.context(77018);
+            ctx.x[0] = path;
+            ctx.x[9] = r.data_base();
+            FX_REQUIRE(r.run(prog, ctx, "byte mask at join"));
+            if (!core::codegen_knob_bits() && !(core::codegen_layout_bits() & 16u) && core::isel_on(core::isel_no_zext))
+                FX_CHECK_EQ(contains(r.machine.regions.front(), {0x0f, 0xb6}), first > 255);
+            auto from_load = prog;
+            from_load[3] = ldst_uimm(0, 1, 0, 9, 14);
+            FX_REQUIRE(r.run(from_load, ctx, "byte load at join"));
+            from_load[3] = ldst_uimm(1, 1, 0, 9, 14);
+            FX_REQUIRE(r.run(from_load, ctx, "halfword load at byte mask"));
+        }
+    }
+    r.machine.options = saved;
+}
+
 FX_TEST(core_unsigned_lower_edge_flags) {
     using namespace a64;
     auto& r = runner();
