@@ -672,11 +672,20 @@ private:
 
     std::map<BasicBlock*, std::set<BasicBlock*>> loop_bodies() {
         std::map<BasicBlock*, std::set<BasicBlock*>> bodies;
+        std::vector<std::uint8_t> inside;
         for (auto& [header, merge] : merges_) {
             if (merge.kind != Merge::Kind::loop) continue;
-            std::set<BasicBlock*> body;
-            for (auto* b : rpo_) if (dominates(header, b) && !dominates(merge.merge, b) && b != merge.merge) body.insert(b);
-            bodies[header] = std::move(body);
+            auto& body = bodies[header];
+            if (dominates(merge.merge, header)) continue;
+            // Each immediate dominator precedes its children in reverse
+            // postorder. Propagate membership from the header and stop at
+            // the merge instead of climbing to the root for every block.
+            inside.resize(rpo_.size());
+            for (std::size_t i = 0; i < rpo_.size(); ++i) {
+                auto* b = rpo_[i];
+                inside[i] = b == header || (i != 0 && b != merge.merge && inside[idom_[i]]);
+                if (inside[i]) body.insert(b);
+            }
         }
         return bodies;
     }
@@ -832,12 +841,20 @@ private:
     void structure_selections() {
         analyse();
         const auto order = rpo_;
+        auto bodies = loop_bodies();
+        auto analysed = generation_;
         for (auto* block : order) {
             if (merges_.count(block)) continue;
             auto* t = terminator(block);
             if (t->op != Opcode::br || t->targets.size() != 2) continue;
-            analyse();
-            const auto bodies = loop_bodies();
+            // Recording a selection changes neither the CFG nor the loop
+            // bodies. Keep the region post-dominators until a join or
+            // unreachable merge actually changes the graph.
+            if (analysed != generation_) {
+                analyse();
+                bodies = loop_bodies();
+                analysed = generation_;
+            }
             auto* loop = innermost_loop(block, bodies);
             auto special = [&](BasicBlock* target) {
                 if (!loop) return false;

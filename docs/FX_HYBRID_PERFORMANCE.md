@@ -874,3 +874,60 @@ The macOS guest factory cube (640×360, 48 samples) changed by
 their translated references exactly. Eight-thread Classroom varied
 by 14 pixels in an unchanged reference pair and seven in an unchanged
 candidate pair. Use the single-thread scene for exact comparisons.
+
+### macOS Blender EEVEE shader compilation on Zen 3
+
+The factory cube exercises shader startup even at 160×90. On a
+Ryzen 7 5800X with an RTX 5080, Blender 4.5.14 selected the NVIDIA
+Metal device. In a separate diagnostic run the guest process's
+Windows GPU counters advanced on the RTX adapter (3D and copy).
+The run created 95 Vulkan pipelines. There is no native macOS Metal
+reference on this host.
+
+To reproduce, use the macOS ARM64 build under `alchemy-fx` with
+`-b --factory-startup -noaudio -t 4 --python-exit-code 9` and
+`--python` pointing to `tests/fx/bench/render_phases.py` in the
+guest filesystem. Pass `-- <output.png> 160 4 BLENDER_EEVEE_NEXT`.
+Use a fresh process, one logical processor per core (here `0x5555`),
+above-normal priority, `ALCHEMY_PERF=1`, `ALCHEMY_METAL_DEVICE=RTX 5080`
+and an independent warm FX cache per build. For each cold shader
+observation, set `ALCHEMY_MSL_CACHE` to an empty directory and
+`ALCHEMY_METAL_PIPELINE_CACHE` to a separate copy of the same
+warmed Vulkan cache. Leave the driver's own caches alone.
+
+A VTune software profile of the largest captured fragment shader
+put `Structurizer::dominates` first. Propagating loop membership in
+reverse postorder avoids walking the dominator chain for every
+block of every loop. Recording a selection retains the analysis
+until a new join or unreachable merge changes the graph.
+Use `ALCHEMY_MSL_DUMP` to capture sources in a separate run and
+`ALCHEMY_MSL_TIMING=1` with `alchemy_msl_tests compile <file.metal> <dir>`
+to isolate lowering. Keep the matching `.options` beside each source.
+
+On CPU 14, one warmup and six alternating pairs per change, the
+largest shader's median lowering time fell from 922 to 461 ms with
+analysis reuse, then from 458 to 228 ms in the loop comparison.
+Both changes together produced byte-identical SPIR-V to the
+deterministic compiler at `2cdae8a` for all 77 functions in 76
+captured libraries. Both sets passed `spirv-val --target-env vulkan1.3`.
+
+Compared with `3ef410a`, after one discarded pair, eight alternating
+pairs with fresh shader caches gave the following medians. Paired
+throughput changes are medians with MAD in percentage points.
+
+| Interval | Before | After | Paired change |
+| --- | ---: | ---: | ---: |
+| Preparation | 1.738 s | 1.703 s | +1.85 ± 1.79% |
+| Render including shader compilation | 11.455 s | 9.873 s | +16.86 ± 1.38% |
+| Save PNG | 404 ms | 432 ms | −7.40 ± 4.06% |
+| Shutdown | 452 ms | 463 ms | −3.76 ± 4.71% |
+| Full process | 14.088 s | 12.474 s | +13.09 ± 1.29% |
+
+All eight render and full-process pairs improved. Median process cycles
+fell from 49.32 to 38.85 billion, excluding child Clang processes.
+Six additional pairs with warm caches and source dumping enabled
+gave 221.0 vs 221.9 ms to render and 2.669 vs 2.671 s end to end
+(+0.15 ± 1.73% paired). PNG saving was also slower here, 382 vs
+422 ms. The cause remains open. All decoded images matched the
+original translated reference exactly. The improvement is in cold
+shader compilation, with no demonstrated warm render gain.
