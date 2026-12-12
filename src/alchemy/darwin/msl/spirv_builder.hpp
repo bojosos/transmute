@@ -13,6 +13,20 @@
 
 namespace alchemy::msl::spv {
 
+// Patch locations have a tighter limit than control-point locations. Pack
+// patch outputs first, reserving 0 for the IDs. Include unused declarations
+// so the evaluation stage and its reflected control stage always agree.
+template<class Attribute>
+std::uint32_t patch_attribute_location(const std::vector<Attribute>& attributes, const Attribute& target) {
+    std::uint32_t location = 1;
+    for (const auto& attribute : attributes) {
+        if (attribute.per_patch != target.per_patch) {
+            if (attribute.per_patch) ++location;
+        } else if (&attribute < &target) ++location;
+    }
+    return location;
+}
+
 // The opcodes, enumerants and GLSL.std.450 numbers the lowering uses.
 namespace op {
 enum : std::uint32_t {

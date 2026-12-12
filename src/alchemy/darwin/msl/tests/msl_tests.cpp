@@ -870,6 +870,23 @@ void test_reflection() {
         require(stages.error.empty(), "tessellation stages: " + stages.error);
         validate_spirv(stages.vertex, "tessellation.vertex");
         validate_spirv(stages.control, "tessellation.control");
+        const auto& evaluation = function(r, "quad_patch").spirv;
+        require(interface_signedness(stages.control, 3, 0) == 0 && interface_signedness(evaluation, 1, 0) == 0,
+                "patch and instance IDs use the first patch location in both stages");
+        require(interface_signedness(stages.control, 3, 1) == -1 && interface_signedness(evaluation, 1, 1) == -1,
+                "the per-patch color precedes the control-point arrays");
+        auto triangle_setup = setup;
+        triangle_setup.kind = msl::Patch::Kind::triangle;
+        triangle_setup.control_points = 3;
+        const auto no_ids = msl::tessellation_stages(triangle, triangle_setup);
+        require(no_ids.error.empty() && interface_signedness(no_ids.control, 3, 0) == -2 &&
+                    interface_signedness(no_ids.control, 3, 31) == -2,
+                "a post-tessellation function without IDs needs no patch info output");
+        validate_spirv(no_ids.control, "tessellation.no_ids.control");
+        auto limited = setup;
+        limited.max_patch_components = 7;   // location 1 has room for only three components
+        require(msl::tessellation_stages(quad, limited).error.find("per-patch output limit") != std::string::npos,
+                "the last component of each patch output must fit");
         setup.attributes.pop_back();
         require(msl::tessellation_stages(quad, setup).error.find("no attribute 2") != std::string::npos,
                 "a used attribute missing from the vertex descriptor is an error");

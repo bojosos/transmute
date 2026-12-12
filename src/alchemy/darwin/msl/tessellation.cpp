@@ -182,9 +182,14 @@ TessellationStages tessellation_stages(const Reflection& post, const Tessellatio
     const auto inner = b.variable(spv::storage::Output, m.type_array(f32, b.cu(2)));
     m.decorate(inner, spv::decoration::BuiltIn, {spv::builtin::TessLevelInner});
     m.decorate(inner, spv::decoration::Patch);
-    const auto info_out = b.variable(spv::storage::Output, u2);
-    m.decorate(info_out, spv::decoration::Location, {patch_info_location});
-    m.decorate(info_out, spv::decoration::Patch);
+    std::uint32_t info_out = 0;
+    for (const auto builtin : post.builtins) {
+        if (builtin != Builtin::patch_id && builtin != Builtin::instance_id) continue;
+        info_out = b.variable(spv::storage::Output, u2);
+        m.decorate(info_out, spv::decoration::Location, {patch_info_location});
+        m.decorate(info_out, spv::decoration::Patch);
+        break;
+    }
 
     // The outputs: one per attribute the post-tessellation function reads.
     struct Output {
@@ -226,7 +231,12 @@ TessellationStages tessellation_stages(const Reflection& post, const Tessellatio
         output.type = b.vec(element, shape->components);
         output.variable = b.variable(spv::storage::Output,
             output.per_patch ? output.type : m.type_array(output.type, b.cu(count)));
-        m.decorate(output.variable, spv::decoration::Location, {input.index});
+        const auto location = spv::patch_attribute_location(post.stage_in, input);
+        if (output.per_patch && 4 * location + shape->components > setup.max_patch_components) {
+            result.error = "attribute " + std::to_string(input.index) + " exceeds the per-patch output limit";
+            return result;
+        }
+        m.decorate(output.variable, spv::decoration::Location, {location});
         if (output.per_patch) m.decorate(output.variable, spv::decoration::Patch);
         outputs.push_back(output);
     }
@@ -320,7 +330,7 @@ TessellationStages tessellation_stages(const Reflection& post, const Tessellatio
                                              : b.element(spv::storage::Output, output.type, output.variable, i);
         m.emit(sop::Store, {target, value});
     }
-    m.emit(sop::Store, {info_out, b.op(sop::CompositeConstruct, u2, {patch, instance})});
+    if (info_out) m.emit(sop::Store, {info_out, b.op(sop::CompositeConstruct, u2, {patch, instance})});
 
     // Tessellation factors (MTLTriangle/QuadTessellationFactorsHalf).
     const bool quad = kind == Patch::Kind::quad;

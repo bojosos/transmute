@@ -335,7 +335,7 @@ struct ConstexprSampler {
 };
 
 struct VertexAttribute {
-    std::uint32_t index{};                // [[attribute(n)]] == Vulkan location
+    std::uint32_t index{};                // [[attribute(n)]], also the Vulkan location for ordinary vertex inputs
     std::string name;
     std::uint32_t type{};
     bool used{true};
@@ -349,17 +349,20 @@ struct VertexAttribute {
 // SPIR-V is a TessellationEvaluation entry point (execution mode Triangles or
 // Quads; spacing and vertex order come from the tessellation control stage
 // tessellation_stages() generates). Inputs:
-//   control-point attribute n   Input array [control_points] at Location n
-//   per-patch attribute n       Input at Location n, decorated Patch
+//   control-point attribute     Input array [control_points]
+//   per-patch attribute         Input decorated Patch
 //   [[patch_id]], [[instance_id]]  Input uint2 at patch_info_location,
 //                               decorated Patch: (patch id, instance id)
 //   [[position_in_patch]]       TessCoord (.xy for quads)
+// Locations after patch_info_location are assigned in declaration order,
+// per-patch attributes first, followed by control-point attributes. The
+// Metal attribute indices still select the vertex descriptor entries.
 // Its resources use the vertex stage's descriptor set (0).
 struct Patch {
     enum class Kind : std::uint32_t { triangle, quad } kind{Kind::triangle};
     std::uint32_t control_points{};       // [[patch(kind, N)]]: N, 0 when omitted
 };
-inline constexpr std::uint32_t patch_info_location = 31;
+inline constexpr std::uint32_t patch_info_location = 0;
 
 enum class Interpolation : std::uint32_t { perspective, no_perspective, flat, centroid_perspective,
     centroid_no_perspective, sample_perspective, sample_no_perspective };
@@ -534,8 +537,8 @@ struct LinkResult {
 //            index, or the vertex index; control point i's index is the
 //            control point index buffer's element at patch id * N + i, or
 //            that number. Fetches the vertex descriptor's attributes from
-//            memory (vertex pulling), writes them at their locations
-//            (per-patch ones as patch outputs) with the patch info at
+//            memory (vertex pulling), writes them at the locations described
+//            by Patch above with the patch info (when read) at
 //            patch_info_location, and the tessellation levels from the
 //            factor buffer (half-precision MTL*TessellationFactorsHalf),
 //            clamped to max_factor, scaled, rounded for pow2.
@@ -565,6 +568,7 @@ struct TessellationSetup {
         std::uint32_t step{4}, step_rate{1};
     };
     std::vector<Attribute> attributes;
+    std::uint32_t max_patch_components{120};   // maxTessellationControlPerPatchOutputComponents
 };
 inline constexpr std::uint32_t tessellation_vertex_buffers = 12;
 // The control stage's push constants (VK_SHADER_STAGE_TESSELLATION_CONTROL_BIT,

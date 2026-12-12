@@ -2857,11 +2857,12 @@ private:
             note_interface_shape('a', location, v->type, is_signed);
             used_attributes_.insert(location);
             const bool per_patch = control_point == 0xffffffffU;
+            if (!varying || varying->per_patch != per_patch) fail("invalid patch attribute declaration");
             const auto declared = per_patch ? var_type : m_.type_array(var_type, c_u32(entry_.patch->control_points));
             const auto var = interface_var("in." + std::to_string(location), spv::storage::Input, declared, [&](std::uint32_t id) {
-                m_.decorate(id, spv::decoration::Location, {location});
+                m_.decorate(id, spv::decoration::Location, {spv::patch_attribute_location(entry_.attributes, *varying)});
                 if (per_patch) m_.decorate(id, spv::decoration::Patch);
-                if (varying) m_.name(id, varying->name);
+                m_.name(id, varying->name);
             });
             const auto pointer = per_patch ? var
                 : value_op(sop::AccessChain, m_.type_pointer(spv::storage::Input, var_type), {var, c_u32(control_point)});

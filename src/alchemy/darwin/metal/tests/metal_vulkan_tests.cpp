@@ -1568,23 +1568,36 @@ void test_placement_heap(const std::shared_ptr<metal::Device>& device) {
 // and per-patch attributes, per-patch factors (0 culls a patch), an indirect
 // drawPatches, and drawIndexedPatches through patch and control point index
 // buffers.
-void test_tessellation(const std::shared_ptr<metal::Device>& device) {
+void test_tessellation(const std::shared_ptr<metal::Device>& device, bool read_id = false) {
+    msl::CompileOptions options;
+    if (read_id) options.macros.emplace_back("READ_PATCH_ID", "1");
     const auto compiled = msl::compile(R"(
 #include <metal_stdlib>
 using namespace metal;
 struct ControlPoint { float2 position [[attribute(0)]]; };
+#ifdef READ_PATCH_ID
+struct PatchIn { patch_control_point<ControlPoint> points; float4 color [[attribute(30)]]; };
+#else
 struct PatchIn { patch_control_point<ControlPoint> points; float4 color [[attribute(1)]]; };
+#endif
 struct Out { float4 position [[position]]; float4 color; };
 [[patch(quad, 4)]]
+#ifdef READ_PATCH_ID
+vertex Out post(PatchIn in [[stage_in]], float2 uv [[position_in_patch]], uint id [[patch_id]]) {
+#else
 vertex Out post(PatchIn in [[stage_in]], float2 uv [[position_in_patch]]) {
+#endif
     const auto p = in.points;
     Out out;
     out.position = float4(mix(mix(p[0].position, p[1].position, uv.x), mix(p[3].position, p[2].position, uv.x), uv.y), 0, 1);
     out.color = float4(in.color.r, uv.x, in.color.b, 1);
+#ifdef READ_PATCH_ID
+    out.color.a = float(id + 1) * 0.25f;
+#endif
     return out;
 }
 fragment float4 color(Out in [[stage_in]]) { return in.color; }
-)", {});
+)", options);
     expect(compiled.success(), "tessellation MSL compiles: " + msl::format_diagnostics(compiled.diagnostics));
     if (!compiled.success()) return;
     const auto find = [&](const char* name) {
@@ -1599,7 +1612,7 @@ fragment float4 color(Out in [[stage_in]]) { return in.color; }
     descriptor.colors[0].pixel_format = metal::pixel_format::rgba8_unorm;
     descriptor.attributes[0] = metal::VertexAttribute{29, 0, 1};   // Float2 control points
     descriptor.layouts[1] = metal::VertexLayout{8, 4, 1};          // PerPatchControlPoint
-    descriptor.attributes[1] = metal::VertexAttribute{31, 0, 2};   // Float4 colours
+    descriptor.attributes[read_id ? 30 : 1] = metal::VertexAttribute{31, 0, 2};   // Float4 colors
     descriptor.layouts[2] = metal::VertexLayout{16, 3, 1};         // PerPatch
     descriptor.tessellation.partition = 1;                          // Integer
     descriptor.tessellation.factor_step = 1;                        // PerPatch
@@ -1674,6 +1687,10 @@ fragment float4 color(Out in [[stage_in]]) { return in.color; }
     const auto culled = pixel(readback->contents(), 256, 48, 48), indexed_patch = pixel(readback->contents(), 256, 48, 16);
     expect(culled == std::array<std::uint8_t, 4>{0, 0, 255, 255}, "factor 0 culls patch 1: " + format_pixel(culled));
     expect(indexed_patch[0] == 255 && indexed_patch[2] == 0, "patch 2 through the index buffers: " + format_pixel(indexed_patch));
+    if (read_id) {
+        expect(left[3] == 64, "direct patch ID 0 in alpha: " + format_pixel(left));
+        expect(indexed_patch[3] == 191, "indexed patch ID 2 in alpha: " + format_pixel(indexed_patch));
+    }
 }
 // Indirect command buffers (M6): CPU-encoded render and compute commands
 // with their own pipelines and buffers, reset and copy, replayed by
@@ -2257,6 +2274,7 @@ int main() {
         test_placement_heap(device);
         test_linear_texture_over_buffer(device);
         test_tessellation(device);
+        test_tessellation(device, true);
         test_indirect_command_buffers(device);
         test_lazy_library(device);
         test_barycentric_coordinates(device);

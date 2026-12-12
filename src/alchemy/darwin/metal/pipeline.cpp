@@ -479,6 +479,7 @@ msl::TessellationStages tessellation_stages(RenderPipeline& pipeline, const msl:
     setup.partition = static_cast<msl::TessellationSetup::Partition>(t.partition);
     setup.clockwise = t.winding == 0;
     setup.max_factor = static_cast<float>(std::min(t.max_factor, pipeline.device->properties.limits.maxTessellationGenerationLevel));
+    setup.max_patch_components = pipeline.device->properties.limits.maxTessellationControlPerPatchOutputComponents;
     setup.factor_scale = t.factor_scale;
     setup.factor_step = t.factor_step;
     setup.control_point_index_bytes = t.control_point_index_type == 1 ? 2 : t.control_point_index_type == 2 ? 4 : 0;
