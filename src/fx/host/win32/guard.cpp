@@ -59,7 +59,7 @@ bool try_copy(void* destination, const void* source, std::size_t size) noexcept 
 
 bool guarded_move(void* destination, const void* source, std::size_t size) noexcept {
     __try {
-        if (size >= 16 && size <= 64) {
+        if (size >= 16 && size <= 96) {
             // Read the entire source before storing, including overlapping
             // moves. The two end blocks may overlap for nonmultiples of 16.
             const auto* src = static_cast<const std::uint8_t*>(source);
@@ -69,6 +69,13 @@ bool guarded_move(void* destination, const void* source, std::size_t size) noexc
             if (size > 32) {
                 const auto a = _mm_loadu_si128(reinterpret_cast<const __m128i*>(src + 16));
                 const auto b = _mm_loadu_si128(reinterpret_cast<const __m128i*>(src + size - 32));
+                if (size > 64) {
+                    // Six blocks fit the six volatile XMM registers on Win64.
+                    const auto c = _mm_loadu_si128(reinterpret_cast<const __m128i*>(src + 32));
+                    const auto d = _mm_loadu_si128(reinterpret_cast<const __m128i*>(src + size - 48));
+                    _mm_storeu_si128(reinterpret_cast<__m128i*>(dst + 32), c);
+                    _mm_storeu_si128(reinterpret_cast<__m128i*>(dst + size - 48), d);
+                }
                 _mm_storeu_si128(reinterpret_cast<__m128i*>(dst + 16), a);
                 _mm_storeu_si128(reinterpret_cast<__m128i*>(dst + size - 32), b);
             }
