@@ -36,6 +36,8 @@ ThreadHandle create_thread(ThreadEntry entry, void* argument, std::size_t stack_
 void close_thread(ThreadHandle thread) noexcept;
 // The calling thread (a pseudo handle: never closed).
 ThreadHandle current_thread() noexcept;
+// Logical processors available to new workers under the current affinity.
+unsigned available_processors() noexcept;
 void set_thread_priority(ThreadHandle thread, ThreadPriority priority) noexcept;
 // Restricts `thread` to the logical processors in `mask` (bit n = processor n).
 void set_thread_affinity(ThreadHandle thread, std::uint64_t mask) noexcept;

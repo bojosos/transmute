@@ -42,7 +42,7 @@
 // installs hits with the same epoch/write-protection checks as other cached
 // regions.
 //
-// Knobs: TRANSMUTE_FX_EXTERNAL_AOT=0|<threads> (default hardware threads / 4,
+// Knobs: TRANSMUTE_FX_EXTERNAL_AOT=0|<threads> (default available processors / 4,
 // 1..3), TRANSMUTE_FX_EXTERNAL_AOT_DEPTH=<n> (flow-ahead levels beyond the
 // guest's own regions, default 1), TRANSMUTE_FX_EXTERNAL_AOT_STATIC=<MiB>
 // (largest text translated whole, default 2, 0 = flow-ahead only),
@@ -70,7 +70,6 @@
 #include <cstring>
 #include <deque>
 #include <memory>
-#include <thread>
 #include <unordered_map>
 #include <unordered_set>
 #include <vector>
@@ -208,7 +207,7 @@ std::uint64_t process_age_ms() {
 void configure_locked(State& s) {
     if (s.configured) return;
     s.configured = true;
-    const unsigned hardware = std::max(1u, std::thread::hardware_concurrency());
+    const unsigned hardware = host::available_processors();
     s.max_threads = std::min(env_unsigned(L"TRANSMUTE_FX_EXTERNAL_AOT", std::clamp(hardware / 4, 1u, 3u)), 8u);
     s.depth = std::min(env_unsigned(L"TRANSMUTE_FX_EXTERNAL_AOT_DEPTH", 1), 8u);
     s.static_limit = std::uint64_t{env_unsigned(L"TRANSMUTE_FX_EXTERNAL_AOT_STATIC", 2)} << 20;
@@ -443,21 +442,25 @@ bool recorded_job_locked(State& s, Job& job, bool take = true) {
 void translate_one(State& s, const Job& job) {
     XModule& m = *job.module;
     if (m.dead.load(std::memory_order_relaxed) || !m.claim(job.rva)) return;
-    {
+    // Only lookups configured to wait consult in_flight. Avoid two extra
+    // exclusive pool locks and a notification per translation otherwise.
+    if (s.wait_in_flight) {
         Exclusive lock(m.pool_lock);
         m.in_flight.insert(job.rva);
     }
     struct Done {
         XModule& m;
         std::uint32_t rva;
+        bool notify;
         ~Done() {
+            if (!notify) return;
             {
                 Exclusive lock(m.pool_lock);
                 m.in_flight.erase(rva);
             }
             m.pool_done.notify_all();
         }
-    } done{m, job.rva};
+    } done{m, job.rva, s.wait_in_flight};
     const std::uint64_t start = ticks_now();
     ModuleSource source(m, s.bounds);
     TranslatedRegion region;
@@ -506,6 +509,7 @@ void translate_one(State& s, const Job& job) {
         s.static_regions.fetch_add(1, std::memory_order_relaxed);
         return;   // static root: no flow-ahead
     }
+    if (job.depth == s.depth) return;   // no successors to queue at the depth limit
     std::vector<std::uint64_t> targets;
     targets.reserve(region.exits.size());
     for (const RegionExit& x : region.exits)
@@ -671,17 +675,23 @@ void external_aot_start(const ExternalAotRequest& request, ExternalAotTranslateF
     if (m->text_begin < m->base || m->text_end > m->base + m->size || m->text_end <= m->text_begin ||
         m->size > 0xFFFF'FFFFull)
         return;
+    {
+        Exclusive lock(s.lock);
+        configure_locked(s);
+        if (s.max_threads == 0 || s.stopping.load()) return;
+    }
     m->text_begin = (m->text_begin + 3) & ~std::uint64_t{3};
+    m->starts.reserve(request.function_starts.size());
     for (const std::uint64_t pc : request.function_starts)
         if (m->in_text(pc)) m->starts.push_back(static_cast<std::uint32_t>(pc - m->base));
-    std::sort(m->starts.begin(), m->starts.end());
+    // Mach-O's delta-encoded function starts already arrive in order.
+    if (!std::is_sorted(m->starts.begin(), m->starts.end())) std::sort(m->starts.begin(), m->starts.end());
     m->starts.erase(std::unique(m->starts.begin(), m->starts.end()), m->starts.end());
     m->claimed_words = static_cast<std::size_t>((m->text_end - m->text_begin) / 4 / 64 + 1);
     m->claimed.reset(new std::atomic<std::uint64_t>[m->claimed_words]);
     for (std::size_t i = 0; i < m->claimed_words; ++i) m->claimed[i].store(0, std::memory_order_relaxed);
     Exclusive lock(s.lock);
-    configure_locked(s);
-    if (s.max_threads == 0 || s.stopping.load()) return;
+    if (s.stopping.load()) return;
     s.translate = translate;
     // A module registered again at the same base replaces the old one (which
     // stays allocated: lookups may still hold it).

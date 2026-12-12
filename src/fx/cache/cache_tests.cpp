@@ -103,6 +103,19 @@ std::uint64_t encode_with_hash(const FakeModule& m, const TranslatedRegion& r, s
 
 } // namespace
 
+FX_TEST(cache_background_threads_follow_affinity) {
+    DWORD_PTR mask{}, system{};
+    const HANDLE process = GetCurrentProcess();
+    if (!GetProcessAffinityMask(process, &mask, &system) || !mask) return;
+    struct Restore {
+        HANDLE process;
+        DWORD_PTR mask;
+        ~Restore() { SetProcessAffinityMask(process, mask); }
+    } restore{process, mask};
+    FX_CHECK(SetProcessAffinityMask(process, mask & (~mask + 1)));
+    FX_CHECK_EQ(cache_default_background_aot_threads(), 1u);
+}
+
 FX_TEST(cache_hash64_reference) {
     // xxHash64 reference value for the empty input, seed 0.
     FX_CHECK_EQ(fmt::hash64("", 0, 0), 0xEF46DB3751D8E999ULL);

@@ -32,7 +32,6 @@
 #include <cwctype>
 #include <string>
 #include <string_view>
-#include <thread>
 #include <unordered_set>
 #include <vector>
 
@@ -219,8 +218,7 @@ int cache_fold_main(int argc, wchar_t** argv) {
 }
 
 unsigned cache_default_background_aot_threads() noexcept {
-    const unsigned hardware = std::max(1u, std::thread::hardware_concurrency());
-    return std::clamp(hardware / 4, 1u, 4u);
+    return std::clamp(host::available_processors() / 4, 1u, 4u);
 }
 
 void cache_enable_background_aot(const std::wstring& program, unsigned threads) {

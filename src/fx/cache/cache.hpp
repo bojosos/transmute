@@ -202,7 +202,7 @@ std::wstring aot_format_stats(const AotStats& stats);
 // `threads` == 0 or an empty `program` disables it; the environment variable
 // TRANSMUTE_FX_BACKGROUND_AOT=0|<n> overrides `threads`.
 void cache_enable_background_aot(const std::wstring& program, unsigned threads);
-// Default worker count for background AOT: hardware threads / 4, 1..4.
+// Default worker count for background AOT: available processors / 4, 1..4.
 unsigned cache_default_background_aot_threads() noexcept;
 // Process exit (runtime_prepare_exit): no more background AOT requests, no
 // AOT files mapped from now on.

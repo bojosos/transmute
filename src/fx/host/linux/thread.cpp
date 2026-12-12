@@ -28,6 +28,13 @@
 
 namespace transmute::fx::host {
 
+unsigned available_processors() noexcept {
+    cpu_set_t mask{};
+    if (sched_getaffinity(0, sizeof(mask), &mask) == 0)
+        return static_cast<unsigned>(std::max(1, CPU_COUNT(&mask)));
+    return std::max(1u, std::thread::hardware_concurrency());
+}
+
 namespace {
 
 // A thread this backend started.

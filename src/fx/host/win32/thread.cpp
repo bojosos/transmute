@@ -6,13 +6,22 @@
 
 #include <algorithm>
 #include <atomic>
+#include <bit>
 #include <cstring>
 #include <new>
+#include <thread>
 
 namespace transmute::fx::host {
 
 static_assert(kThreadSuspended == CREATE_SUSPENDED && kThreadStackReservation == STACK_SIZE_PARAM_IS_A_RESERVATION);
 static_assert(sizeof(DWORD) == sizeof(std::uint32_t));
+
+unsigned available_processors() noexcept {
+    DWORD_PTR mask{}, system{};
+    if (GetProcessAffinityMask(GetCurrentProcess(), &mask, &system) && mask)
+        return static_cast<unsigned>(std::popcount(mask));
+    return std::max(1u, std::thread::hardware_concurrency());
+}
 
 ThreadHandle create_thread(ThreadEntry entry, void* argument, std::size_t stack_size, std::uint32_t flags,
                            std::uint32_t* thread_id) noexcept {
