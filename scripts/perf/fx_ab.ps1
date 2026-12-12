@@ -2,13 +2,14 @@
 #
 #   scripts/perf/fx_ab.ps1 -A <build dir | alchemy-fx.exe> -B <build dir | alchemy-fx.exe> -Out <scratch dir>
 #       [-LabelA main] [-LabelB new] [-Bench micro,fxunit] [-Rounds 5] [-MaxLoad 25] [-QuietMinutes 30] [-NoQuietWait]
-#       [-MicroScale 100] [-MicroReps 5] [-JetStreamTests richards,...] [-SpeedometerIterations 1]
+#       [-MicroScale 100] [-MicroReps 5] [-MicroAffinity 5] [-MicroOnly call_ret,indirect_calls]
+#       [-JetStreamTests richards,...] [-SpeedometerIterations 1]
 #       [-EnvA @{...}] [-EnvB @{...}]
 # -EnvA/-EnvB: extra environment for every run of that side, e.g. a codegen knob A/B on one binary:
 #   -A <build> -B <build> -LabelA base -LabelB globals -EnvB @{ TRANSMUTE_FX_GLOBALS = 'sp,fp,lr,x19,x20,x21,x22,x26,x28' }
 #
 # Benchmarks (-Bench, comma-separated; "all" = every one, "quick" = micro,fxunit):
-#   micro        fxbench guest kernels (scripts/perf/fixtures), translated, pinned to two P-cores; checksums are
+#   micro        fxbench guest kernels (scripts/perf/fixtures), default affinity mask 5; checksums are
 #                checked against the native x64 build of the same source (a mismatch fails the run)
 #   fxunit       the in-process translated-loop tests in fx_translator_tests (core_perf_*); needs build dirs
 #   blender      Blender.app headless: process CPU of -b --factory-startup + one operator (startup-dominated)
@@ -63,7 +64,9 @@ param(
     [ValidateRange(1, 1024)] [int]$CyclesThreads = 2,
     [ValidateRange(1, 16777216)] [int]$CyclesSamples = 64,
     [long]$CyclesAffinity = 5,
-    [switch]$CyclesFixedSamples
+    [switch]$CyclesFixedSamples,
+    [long]$MicroAffinity = 5,
+    [string[]]$MicroOnly = @()
 )
 $ErrorActionPreference = 'Stop'
 Set-StrictMode -Version 2
@@ -246,21 +249,33 @@ function Sample([string]$metric, $value, [string]$unit, [string]$better, [string
 # The native x64 build of the fixture gives the reference checksums (once, before the rounds) and a reference time
 # per round (interleaved with the two sides, like them: a single run at the start is at the mercy of that moment).
 $native = @{}
+$microNames = @($MicroOnly -split ',' | ForEach-Object { $_.Trim() } | Where-Object { $_ } | Select-Object -Unique)
+$microFilter = if ($microNames.Count) { ' -only ' + ($microNames -join ',') } else { '' }
 function Invoke-Native([int]$round) {
-    $r = Invoke-Measured (Join-Path $Fixtures 'fxbench_native.exe') "-reps $MicroReps -scale $MicroScale" @{} (Join-Path $Out "native-micro-r$round") 900 0x5
-    $n = 0
+    $script:sideEnv = @{}   # do not inherit the previous translated side's overrides
+    $r = Invoke-Measured (Join-Path $Fixtures 'fxbench_native.exe') "-reps $MicroReps -scale $MicroScale$microFilter" @{} (Join-Path $Out "native-micro-r$round") 900 $MicroAffinity
+    if ($r.exit -ne 0 -or $r.text -notmatch 'FXBENCH done fails=0\b') { throw "incomplete native fxbench round $round (exit $($r.exit))" }
+    $seen = @{}
     foreach ($m in [regex]::Matches($r.text, 'FXBENCH kernel=(\S+) iters=\d+ reps=\d+ median_ps=(\d+) min_ps=\d+ checksum=([0-9a-f]+)')) {
-        $k = $m.Groups[1].Value; $n++
-        if (-not $native.ContainsKey($k)) { $native[$k] = @{ checksum = $m.Groups[3].Value } }
-        elseif ($native[$k].checksum -ne $m.Groups[3].Value) { Say "  native checksum of $k changed: $($m.Groups[3].Value) vs $($native[$k].checksum)" }
+        $k = $m.Groups[1].Value
+        if ($seen.ContainsKey($k)) { throw "duplicate native kernel $k" }
+        $seen[$k] = $true
+        if ($round -eq 0) { $native[$k] = @{ checksum = $m.Groups[3].Value } }
+        elseif (-not $native.ContainsKey($k) -or $native[$k].checksum -ne $m.Groups[3].Value) { throw "unexpected native result for $k in round $round" }
         if ($round -gt 0) { "$round,native,micro,$k,$([math]::Round([double]$m.Groups[2].Value / 1000, 3)),ns/iter,lower,,ok" | Add-Content $samplesCsv }
     }
-    $n
+    if ($seen.Count -ne $native.Count) { throw "missing native kernel in round $round" }
+    $seen.Count
 }
 if ($benches -contains 'micro') {
+    if ($MicroOnly.Count -and (!$microNames.Count -or ($microNames -notmatch '^[a-z0-9_]+$'))) { throw 'invalid -MicroOnly kernel list' }
+    Say "Micro affinity=$MicroAffinity scale=$MicroScale reps=$MicroReps$microFilter"
     foreach ($f in 'fxbench', 'fxbench_llsc', 'fxbench_native.exe') { if (-not (Test-Path (Join-Path $Fixtures $f))) { throw "missing fixture $f in $Fixtures (run scripts/perf/build_fixtures.ps1)" } }
     $count = Invoke-Native 0
-    if ($count -lt 10) { throw "native fxbench gave $count kernels" }
+    if ($microNames.Count) {
+        foreach ($k in $microNames) { if (!$native.ContainsKey($k)) { throw "missing native kernel $k" } }
+        if ($count -ne $microNames.Count) { throw "native fxbench ignored -MicroOnly" }
+    } elseif ($count -lt 10) { throw "native fxbench gave $count kernels" }
     Say "native reference: $count kernels"
 }
 
@@ -268,16 +283,23 @@ if ($benches -contains 'micro') {
 function Bench-Micro($side, [string]$dir) {
     $env = @{ TRANSMUTE_FX_CACHE_DIR = $side.cache }
     $results = @()
-    foreach ($v in @(@{ fixture = 'fxbench'; prefix = ''; extra = '' }, @{ fixture = 'fxbench_llsc'; prefix = 'llsc.'; extra = ' -only atomics,atomics_contended' })) {
-        $r = Invoke-Measured $side.exe "`"$(Join-Path $Fixtures $v.fixture)`" -reps $MicroReps -scale $MicroScale$($v.extra)" $env (Join-Path $dir $v.fixture) 1800 0x5
-        $n = 0
+    $variants = @(@{ fixture = 'fxbench'; prefix = ''; extra = $microFilter; names = $native.Keys })
+    $llsc = @('atomics','atomics_contended' | Where-Object { $native.ContainsKey($_) })
+    if ($llsc.Count) { $variants += @{ fixture = 'fxbench_llsc'; prefix = 'llsc.'; extra = ' -only ' + ($llsc -join ','); names = $llsc } }
+    foreach ($v in $variants) {
+        $r = Invoke-Measured $side.exe "`"$(Join-Path $Fixtures $v.fixture)`" -reps $MicroReps -scale $MicroScale$($v.extra)" $env (Join-Path $dir $v.fixture) 1800 $MicroAffinity
+        $seen = @{}
         foreach ($m in [regex]::Matches($r.text, 'FXBENCH kernel=(\S+) iters=\d+ reps=\d+ median_ps=(\d+) min_ps=\d+ checksum=([0-9a-f]+)')) {
-            $k = $m.Groups[1].Value; $n++
+            $k = $m.Groups[1].Value
+            if ($k -notin $v.names -or $seen.ContainsKey($k)) { throw "unexpected or duplicate kernel $k" }
+            $seen[$k] = $true
             $ok = $native.ContainsKey($k) -and $native[$k].checksum -eq $m.Groups[3].Value
             if (-not $ok) { Say "  CHECKSUM MISMATCH $($side.label) $($v.prefix)$k`: $($m.Groups[3].Value) vs native $($native[$k].checksum)" }
             $results += Sample "$($v.prefix)$k" ([math]::Round([double]$m.Groups[2].Value / 1000, 3)) 'ns/iter' 'lower' $(if ($ok) { 'ok' } else { 'checksum' })
         }
-        if ($r.exit -ne 0 -or $n -eq 0) { $results += Sample "$($v.fixture).exit" 1 'fail' 'lower' 'fail'; Say "  $($v.fixture) exit $($r.exit) ($n kernels)" }
+        if ($r.exit -ne 0 -or $r.text -notmatch 'FXBENCH done fails=0\b' -or $seen.Count -ne $v.names.Count) {
+            throw "$($v.fixture) exit $($r.exit), completed $($seen.Count) of $($v.names.Count) kernels"
+        }
     }
     $results
 }

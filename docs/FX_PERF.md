@@ -25,6 +25,7 @@ Everything is in `scripts/perf/`:
 . scripts/dev/build_env.ps1
 scripts/perf/build_fixtures.ps1                       # once: <checkout>\build-perf-fixtures
 scripts/perf/fx_ab.ps1 -A <main build dir> -B <your build dir> -LabelA main -LabelB mine -Out <scratch>\ab -Bench quick -Rounds 5
+scripts/perf/fx_ab.ps1 ... -Bench micro -MicroAffinity 16 -MicroOnly 'call_ret,indirect_calls,libc_calls' -Rounds 6
 scripts/perf/fx_ab.ps1 ... -Bench cycles,plugin,qlab,blender -Rounds 3          # apps
 scripts/perf/fx_ab.ps1 ... -Bench sp-jitless,js-jitless,js-jit,fps -Rounds 3   # Chrome (network: see below)
 ```
@@ -32,9 +33,15 @@ scripts/perf/fx_ab.ps1 ... -Bench sp-jitless,js-jitless,js-jit,fps -Rounds 3   #
 `-A`/`-B` take a build directory (its `Release\alchemy-fx.exe` and `fx_translator_tests.exe`) or an
 `alchemy-fx.exe` (a `fx_translator_tests.exe` next to it is used too).
 
+`-MicroAffinity` sets the same logical CPU mask before each native and translated launch.
+Check the CPU topology first. On the [hybrid test laptop](FX_HYBRID_PERFORMANCE.md),
+mask 1 selects one P-core thread and 16 selects one E-core. Use separate output
+directories. `-MicroOnly` limits both builds and the native reference to the named
+kernels, including LL/SC variants of any selected atomics.
+
 | `-Bench` | What | Metric |
 | --- | --- | --- |
-| `micro` | fxbench's kernels (below), translated, pinned to two P-cores (affinity 0x5), high priority and QoS; `fxbench_llsc` for the two atomics kernels | ns per iteration, median of `-MicroReps` in-process repetitions |
+| `micro` | fxbench kernels with high priority and QoS, default affinity mask 5, plus `fxbench_llsc` for atomics | ns per iteration, median of `-MicroReps` in-process repetitions |
 | `fxunit` | `fx_translator_tests --filter core_perf_`: hand-encoded LCG, memory and call loops in-process, and translation speed | ns per iteration; thread cycles per 12-instruction region |
 | `blender` | Blender.app `-b --factory-startup` plus one operator | process CPU and wall seconds |
 | `cycles` | Blender.app headless Cycles render of the factory cube, 640x360, 64 samples, 2 threads (about 8 s of render on main) | render seconds (`time.perf_counter` around `render()`) |
@@ -51,11 +58,11 @@ scripts/perf/fx_ab.ps1 ... -Bench sp-jitless,js-jitless,js-jit,fps -Rounds 3   #
   there; the SHA-256 is logged.
 * **Interleaving.** Every round runs every benchmark on both sides, A first on odd rounds and B first on even ones.
   Round 0 is a warm-up and is not counted.
-* **Separate fx caches.** Each side gets `TRANSMUTE_FX_CACHE_DIR=<Out>\cache-<label>`. The persistent cache key is
-  the format and ABI versions, the translate options and the family names: it does *not* change when the emitter's
-  output changes, so with one shared cache a build runs the other build's cached translations. The same holds
-  for any manual test of a codegen change: use your own `TRANSMUTE_FX_CACHE_DIR` or `ALCHEMY_FX_CACHE=0`.
-  The integration bumps `kTranslatorAbiVersion` once per landing.
+* **Separate fx caches.** Each side gets `TRANSMUTE_FX_CACHE_DIR=<Out>\cache-<label>`.
+  The cache key includes a translator source fingerprint, format and ABI versions,
+  translation options and a family fingerprint. Separate directories keep warmup
+  and cache writes independent even when two builds share a key. For manual
+  comparisons set `TRANSMUTE_FX_CACHE_DIR` per build or use `ALCHEMY_FX_CACHE=0`.
 * **Quiet machine.** Before each sample: no `cl`, `link`, `lld-link`, `ninja` or MSBuild process, and CPU load under
   `-MaxLoad` (25 %) on three samples 2 s apart, waiting up to `-QuietMinutes` (30); the load is stored with the
   sample (`busy:` when it measured anyway). While a sample runs, `<LockDir>\perf.lock` (`-LockDir` or `ALCHEMY_PERF_LOCK_DIR`) holds new builds back
