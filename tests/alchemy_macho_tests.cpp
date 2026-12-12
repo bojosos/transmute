@@ -664,6 +664,20 @@ void test_rejections() {
     reject([](auto& b) { put32(b, chain_offset + 48, 22); }, "out-of-range");
     reject([](auto& b) { b.at(0x210a) = 0; }, "cyclic export");
     {
+        // Two branches share a terminal. Walking the deeper one first
+        // must leave neither its prefix nor its ancestors on the other.
+        auto shared = fixture();
+        const std::uint8_t trie[] = {0, 2, 'a', 0, 13, 'b', 0, 8, 0, 1, 'c', 0, 13, 3, 0, 0x80, 0x0a, 0};
+        std::copy_n(trie, sizeof(trie), shared.begin() + 0x2100);
+        put32(shared, export_command + 12, sizeof(trie));
+        const auto parsed = alchemy::MachOImage::parse(shared);
+        expect(parsed.exports().size() == 2 && parsed.exports()[0].name == "bc" &&
+               parsed.exports()[1].name == "a", "shared export trie terminal");
+        shared[0x2105] = 'a';
+        shared[0x2107] = 13;
+        reject([&](auto& b) { b = shared; }, "duplicate export");
+    }
+    {
         // Older ld64 tries: "_answer" (non-terminal) --""--> terminal "_answer".
         auto empty_edge = fixture();
         const std::uint8_t node[] = {0, 1, 0, 15, 3, 0, 0x80, 0x0a, 0};

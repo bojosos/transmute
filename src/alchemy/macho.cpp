@@ -125,7 +125,7 @@ public:
         }
         return result;
     }
-    [[nodiscard]] std::string string(std::uint64_t at, std::uint64_t end) const {
+    [[nodiscard]] std::string_view string_view(std::uint64_t at, std::uint64_t end) const {
         if (end > size() || at >= end) invalid("string offset is outside data");
         // A terminator before the omitted table is valid even if the
         // caller's upper bound extends into or past that table.
@@ -135,9 +135,12 @@ public:
         const auto bytes = span(at, limit);
         const auto* start = reinterpret_cast<const char*>(bytes.data());
         if (const auto* nul = static_cast<const char*>(std::memchr(start, 0, bytes.size())))
-            return std::string(start, nul);
+            return {start, static_cast<std::size_t>(nul - start)};
         if (reaches_hole) invalid("read inside the omitted LC_SYMTAB string table");
         invalid("unterminated or excessive string");
+    }
+    [[nodiscard]] std::string string(std::uint64_t at, std::uint64_t end) const {
+        return std::string(string_view(at, end));
     }
     [[nodiscard]] std::uint64_t uleb(std::uint64_t& at, std::uint64_t end) const {
         std::uint64_t value = 0;
@@ -848,23 +851,31 @@ MachOImage MachOImage::parse_omitting(std::span<const std::uint8_t> bytes,
 
     if (export_data && export_data->second != 0) {
         const auto trie = file.slice(export_data->first, export_data->second);
-        struct Pending { std::uint64_t offset; std::string name; std::vector<std::uint64_t> ancestors; };
-        std::vector<Pending> pending{{0, {}, {}}};
+        // Depth-first order leaves the parent's path intact beneath the
+        // last visited child. Save its lengths and a view of the edge,
+        // avoiding a copy of the whole path for every sibling.
+        struct Pending { std::uint64_t offset; std::size_t depth, prefix; std::string_view edge; };
+        std::vector<Pending> pending{{0, 0, 0, {}}};
+        std::vector<std::uint64_t> ancestors;
+        std::string name;
         std::set<std::string> names;
         std::size_t node_count = 0;
         std::uint64_t name_bytes = 0;
         while (!pending.empty()) {
-            auto node = std::move(pending.back());
+            const auto node = pending.back();
             pending.pop_back();
-            name_bytes = add(name_bytes, node.name.size());
+            name.resize(node.prefix);
+            name.append(node.edge);
+            name_bytes = add(name_bytes, name.size());
             if (++node_count > 2097152 || name_bytes > 128 * 1024 * 1024 ||
-                node.ancestors.size() >= 1024 || node.name.size() > 65536) {
+                node.depth >= 1024 || name.size() > 65536) {
                 invalid("excessive export trie");
             }
-            if (std::find(node.ancestors.begin(), node.ancestors.end(), node.offset) != node.ancestors.end()) {
+            ancestors.resize(node.depth);
+            if (std::find(ancestors.begin(), ancestors.end(), node.offset) != ancestors.end()) {
                 invalid("cyclic export trie");
             }
-            node.ancestors.push_back(node.offset);
+            ancestors.push_back(node.offset);
             auto pos = node.offset;
             const auto terminal_size = trie.uleb(pos, trie.size());
             trie.require(pos, terminal_size);
@@ -874,7 +885,7 @@ MachOImage MachOImage::parse_omitting(std::span<const std::uint8_t> bytes,
                 if ((flags & 0x10U) != 0) invalid("export resolvers unsupported");
                 if ((flags & ~0xfULL) != 0 || (flags & 3U) == 3) invalid("unsupported export symbol kind/flags");
                 MachOExport exported;
-                exported.name = node.name;
+                exported.name = name;
                 exported.weak_definition = (flags & 4U) != 0;
                 exported.absolute = (flags & 3U) == 2;
                 exported.thread_local_descriptor = (flags & 3U) == 1;
@@ -888,7 +899,7 @@ MachOImage MachOImage::parse_omitting(std::span<const std::uint8_t> bytes,
                 } else {
                     exported.offset = trie.uleb(pos, terminal_end);
                 }
-                if (pos != terminal_end || node.name.empty() || !names.insert(node.name).second) {
+                if (pos != terminal_end || name.empty() || !names.insert(name).second) {
                     invalid("malformed or duplicate export terminal");
                 }
                 const auto address = exported.absolute ? exported.offset : add(image.preferred_base_, exported.offset);
@@ -913,11 +924,11 @@ MachOImage MachOImage::parse_omitting(std::span<const std::uint8_t> bytes,
                 // Older ld64 emits an empty edge from a non-terminal node to the
                 // terminal of the same name (Syphon.framework); dyld accepts it.
                 // Offsets in `ancestors` still reject self-referencing edges.
-                auto edge = trie.string(pos, trie.size());
+                const auto edge = trie.string_view(pos, trie.size());
                 pos += edge.size() + 1;
                 const auto child_offset = trie.uleb(pos, trie.size());
                 trie.require(child_offset, 1);
-                pending.push_back({child_offset, node.name + edge, node.ancestors});
+                pending.push_back({child_offset, ancestors.size(), name.size(), edge});
             }
         }
     }
