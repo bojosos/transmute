@@ -1137,6 +1137,12 @@ FX_TEST(table_dispatch_hoisted_guarded) {
         to_tail.push_back(w.size());
         w.push_back(b(0));
     }
+    // With tableexits, all four original destinations enter the lookup
+    // cache before the swap. Only table2 can reach this fifth case.
+    const auto new_case = w.size();
+    w.push_back(add_imm(true, false, false, 0, 0, 73));
+    to_tail.push_back(w.size());
+    w.push_back(b(0));
     const auto def_at = w.size();
     w.push_back(add_imm(true, false, false, 0, 0, 99));
     const auto tail = w.size();
@@ -1156,8 +1162,8 @@ FX_TEST(table_dispatch_hoisted_guarded) {
     }
     const auto tab2_at = w.size();
     for (unsigned k = 0; k < 4; ++k) {
-        // Reversed mapping in table2 so taking the wrong table immediately mismatches oracle!
-        const auto off = static_cast<std::int32_t>(4 * (static_cast<std::int64_t>(case_at[3 - k]) - static_cast<std::int64_t>(adr_base_at)));
+        const auto target = k == 0 ? new_case : case_at[3 - k];
+        const auto off = static_cast<std::int32_t>(4 * (static_cast<std::int64_t>(target) - static_cast<std::int64_t>(adr_base_at)));
         w.push_back(static_cast<std::uint32_t>(off));
     }
     const auto end = w.size();
