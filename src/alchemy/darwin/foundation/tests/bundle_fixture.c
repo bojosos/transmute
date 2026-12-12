@@ -10,17 +10,6 @@
 #include <CoreFoundation/CoreFoundation.h>
 #include <stdio.h>
 
-typedef const struct __CFBundle *CFBundleRef;
-typedef struct __CFError *CFErrorRef;
-CFBundleRef CFBundleCreate(CFAllocatorRef allocator, CFURLRef url);
-CFStringRef CFBundleGetIdentifier(CFBundleRef bundle);
-Boolean CFBundlePreflightExecutable(CFBundleRef bundle, CFErrorRef *error);
-Boolean CFBundleIsExecutableLoaded(CFBundleRef bundle);
-Boolean CFBundleLoadExecutable(CFBundleRef bundle);
-void CFBundleUnloadExecutable(CFBundleRef bundle);
-void *CFBundleGetFunctionPointerForName(CFBundleRef bundle, CFStringRef name);
-void *CFBundleGetDataPointerForName(CFBundleRef bundle, CFStringRef name);
-CFArrayRef CFBundleCopyExecutableArchitectures(CFBundleRef bundle);
 typedef const struct __CFUUID *CFUUIDRef;
 typedef struct { unsigned char byte[16]; } CFUUIDBytes;
 typedef CFBundleRef CFPlugInRef;
@@ -30,7 +19,6 @@ CFUUIDBytes CFUUIDGetUUIDBytes(CFUUIDRef uuid);
 CFPlugInRef CFPlugInCreate(CFAllocatorRef allocator, CFURLRef url);
 CFBundleRef CFPlugInGetBundle(CFPlugInRef plugIn);
 CFPlugInRef CFBundleGetPlugIn(CFBundleRef bundle);
-CFTypeID CFBundleGetTypeID(void);
 CFTypeID CFPlugInGetTypeID(void);
 CFArrayRef CFPlugInFindFactoriesForPlugInType(CFUUIDRef type);
 void *CFPlugInInstanceCreate(CFAllocatorRef allocator, CFUUIDRef factory, CFUUIDRef type);

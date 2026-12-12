@@ -13,6 +13,8 @@ CFBundleRef CFBundleCreate(CFAllocatorRef, CFURLRef);
 CFArrayRef CFBundleCreateBundlesFromDirectory(CFAllocatorRef, CFURLRef, CFStringRef);
 CFURLRef CFBundleCopyBundleURL(CFBundleRef);
 CFURLRef CFBundleCopyExecutableURL(CFBundleRef);
+CFArrayRef CFBundleCopyExecutableArchitectures(CFBundleRef);
+CFArrayRef CFBundleCopyExecutableArchitecturesForURL(CFURLRef);
 CFURLRef CFBundleCopyAuxiliaryExecutableURL(CFBundleRef, CFStringRef);
 CFURLRef CFBundleCopyPrivateFrameworksURL(CFBundleRef);
 CFURLRef CFBundleCopySharedFrameworksURL(CFBundleRef);
