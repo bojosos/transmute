@@ -557,6 +557,28 @@ FX_TEST(core_tier2_interrupt_checks) {
     const auto b = translate_region(r.program_base(), code, opt);
     FX_CHECK_EQ(count_checks(a), 3u);   // region start, L1, L2
     FX_CHECK_EQ(count_checks(b), 2u);   // region start, L2
+    const auto optimized_checks = [&](std::vector<std::uint32_t> words) {
+        std::memcpy(program, words.data(), words.size() * 4);
+        BufferCode buf(r.code_base(), r.program_base() + words.size() * 4);
+        buf.image = true;
+        return count_checks(translate_region(r.program_base(), buf, opt));
+    };
+    // The inner shift terminates, but the outer loop may run forever.
+    // Dropping L2's check must not also drop the one at L1.
+    FX_CHECK_EQ(optimized_checks({movw(false, 2, 0, 3, 18),
+                                  add_shift(true, false, true, 0, 18, 0, 18, 18),
+                                  bcond(1, -1), cbz(true, true, -3, 4), ret()}), 2u);
+    std::vector<std::uint32_t> counted{
+        movw(false, 2, 0, 37, 12), add_imm(true, false, false, 12, 12, 1),
+        add_imm(true, true, true, 31, 12, 293), bcond(1, -2), ret()};
+    FX_CHECK_EQ(optimized_checks(counted), 1u);   // exactly 256 iterations
+    counted[0] = movw(false, 2, 0, 36, 12);
+    FX_CHECK_EQ(optimized_checks(counted), 2u);   // too long
+    counted[0] = movw(false, 2, 0, 293, 12);
+    FX_CHECK_EQ(optimized_checks(counted), 2u);   // wraps before reaching 293
+    counted[0] = movw(false, 2, 0, 37, 12);
+    counted.insert(counted.begin(), cbz(true, true, 2, 4));
+    FX_CHECK_EQ(optimized_checks(counted), 2u);   // skips initialization
     r.machine.options.optimize = 1;
     auto ctx = r.context(5);
     ctx.interrupt_pending = 1;

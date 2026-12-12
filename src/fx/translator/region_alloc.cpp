@@ -19,6 +19,39 @@ std::uint64_t pack(std::uint32_t gpr, std::uint32_t vec) { return gpr | (static_
 
 bool is_add_sub(Kind k) { return k == Kind::add_sub_imm || k == Kind::add_sub_shift || k == Kind::add_sub_ext; }
 
+// A single-block loop initialized by MOVZ, incrementing by one and ending
+// at CMP #limit / B.NE. A zero trip count would wrap the counter.
+bool bounded_counter(const Plan& plan, std::int32_t h, std::int32_t e, std::vector<std::uint8_t>& incoming) {
+    const auto& p = plan.insts;
+    if (h == 0 || p[h].entry || p[h - 1].fall != h ||
+        p[e].inst.kind != Kind::branch_cond || p[e].inst.cond != 1) return false;
+    const auto& init = p[h - 1].inst;
+    if (init.kind != Kind::move_wide || init.op != 2 || init.amount || init.rd >= 31) return false;
+    bool advanced = false, compared = false;
+    for (auto i = h; i < e; ++i) {
+        const auto& d = p[i].inst;
+        if (p[i].writes & (1u << init.rd)) {
+            if (advanced || d.kind != Kind::add_sub_imm || d.op || d.s || d.rn != init.rd ||
+                d.rd != init.rd || d.imm != 1) return false;
+            advanced = true;
+        }
+        if (p[i].writes_flags) {
+            if (!advanced || compared || d.kind != Kind::add_sub_imm || d.op != 1 || !d.s ||
+                d.rd != 31 || d.rn != init.rd || d.imm <= init.imm || d.imm - init.imm > 256) return false;
+            compared = true;
+        }
+    }
+    if (!compared) return false;
+    // preds saturates at two. Exclude every other entry, including switch
+    // targets that bypass MOVZ. Count lazily, once per region.
+    if (incoming.empty()) {
+        incoming.resize(p.size());
+        for (std::int32_t i = 0; i < static_cast<std::int32_t>(p.size()); ++i)
+            plan.for_each_successor(i, [&](std::int32_t t) { if (incoming[t] < 3) ++incoming[t]; });
+    }
+    return incoming[h] == 2;
+}
+
 } // namespace
 
 // Loop depth, interrupt checks covered by other headers, and liveness.
@@ -53,39 +86,9 @@ void RegionEmitter::compute_tier2() {
     // locked the second and kept two.
     s_.no_check.assign(static_cast<std::size_t>(n), 0);
     if (plan_.t2_checks && options_.interrupt_checks && !plan_.count_loops) {
-        std::vector<std::uint32_t> seen(static_cast<std::size_t>(n), 0);
-        std::vector<std::int32_t> stack;
-        std::uint32_t stamp = 0;
-        unsigned budget = 4u << 20;   // bounds the analysis on huge regions (successor visits)
-        for (std::int32_t h = n - 1; h >= 0 && budget != 0; --h) {
-            if (!insts[static_cast<std::size_t>(h)].loop_header) continue;
-            const auto end = s_.loop_end[static_cast<std::size_t>(h)];
-            for (std::int32_t h2 = h + 1; h2 <= end && budget != 0; ++h2) {
-                const auto& p2 = insts[static_cast<std::size_t>(h2)];
-                if (!p2.loop_header || s_.no_check[static_cast<std::size_t>(h2)]) continue;
-                // Does a path from h reach a back-edge source of h without passing h2?
-                ++stamp;
-                bool escapes = false;
-                stack.clear();
-                stack.push_back(h);
-                seen[static_cast<std::size_t>(h)] = stamp;
-                while (!stack.empty() && !escapes && budget != 0) {
-                    const auto i = stack.back();
-                    stack.pop_back();
-                    plan_.for_each_successor(i, [&](std::int32_t s) {
-                        --budget;
-                        if (s == h && i >= h) escapes = true;   // a back edge into h reached without h2
-                        if (s == h2 || seen[static_cast<std::size_t>(s)] == stamp) return;
-                        seen[static_cast<std::size_t>(s)] = stamp;
-                        stack.push_back(s);
-                    });
-                }
-                if (escapes || budget == 0) continue;
-                s_.no_check[static_cast<std::size_t>(h)] = 1;
-                break;
-            }
-        }
-        if (budget == 0) std::fill(s_.no_check.begin(), s_.no_check.end(), std::uint8_t{0});
+        // Decide bounded loops first. A removed inner check cannot cover
+        // another (possibly unbounded) cycle through the outer header.
+        std::vector<std::uint8_t> incoming;
 
         // Provably bounded shift-until-zero single-block loops (e.g. Cycles Sobol
         // `lzcnt; add; ldr; eor; lslv; adds r, r, r; b.ne` — guaranteed <= 64
@@ -98,13 +101,18 @@ void RegionEmitter::compute_tier2() {
             bool straight = true;
             for (std::int32_t i = h; i < e && straight; ++i) {
                 const auto& pi = insts[static_cast<std::size_t>(i)];
-                if (pi.flow != Flow::normal || pi.fall != i + 1 || pi.conservative_writes || pi.inst.kind == Kind::unknown)
+                if (pi.flow != Flow::normal || pi.fall != i + 1 || pi.conservative_writes ||
+                    (pi.inst.kind == Kind::unknown && pi.family < 0))
                     straight = false;
                 if (i > h && (pi.leader || pi.entry)) straight = false;
             }
             if (!straight) continue;
             const auto& pe = insts[static_cast<std::size_t>(e)];
-            if (pe.taken != h || pe.fall != e + 1) continue;
+            if (pe.taken != h || pe.fall != e + 1 || pe.leader || pe.entry) continue;
+            if (bounded_counter(plan_, h, e, incoming)) {
+                s_.no_check[static_cast<std::size_t>(h)] = 1;
+                continue;
+            }
             unsigned ind = 31;
             bool sf = false;
             int dir = 0;   // +1: monotonic logical left-shift, -1: monotonic logical right-shift
@@ -170,6 +178,41 @@ void RegionEmitter::compute_tier2() {
             }
             if (ok && dir != 0 && strict) s_.no_check[static_cast<std::size_t>(h)] = 1;
         }
+
+        std::vector<std::uint32_t> seen(static_cast<std::size_t>(n), 0);
+        std::vector<std::int32_t> stack;
+        std::uint32_t stamp = 0;
+        unsigned budget = 4u << 20;   // bounds the analysis on huge regions (successor visits)
+        for (std::int32_t h = n - 1; h >= 0 && budget != 0; --h) {
+            if (!insts[static_cast<std::size_t>(h)].loop_header || s_.no_check[static_cast<std::size_t>(h)]) continue;
+            const auto end = s_.loop_end[static_cast<std::size_t>(h)];
+            for (std::int32_t h2 = h + 1; h2 <= end && budget != 0; ++h2) {
+                const auto& p2 = insts[static_cast<std::size_t>(h2)];
+                if (!p2.loop_header || s_.no_check[static_cast<std::size_t>(h2)]) continue;
+                // Does a path from h reach a back-edge source of h without passing h2?
+                ++stamp;
+                bool escapes = false;
+                stack.clear();
+                stack.push_back(h);
+                seen[static_cast<std::size_t>(h)] = stamp;
+                while (!stack.empty() && !escapes && budget != 0) {
+                    const auto i = stack.back();
+                    stack.pop_back();
+                    plan_.for_each_successor(i, [&](std::int32_t s) {
+                        if (budget == 0) return;
+                        --budget;
+                        if (s == h && i >= h) escapes = true;   // a back edge into h reached without h2
+                        if (s == h2 || seen[static_cast<std::size_t>(s)] == stamp) return;
+                        seen[static_cast<std::size_t>(s)] = stamp;
+                        stack.push_back(s);
+                    });
+                }
+                if (escapes || budget == 0) continue;
+                s_.no_check[static_cast<std::size_t>(h)] = 1;
+                break;
+            }
+        }
+        if (budget == 0) std::fill(s_.no_check.begin(), s_.no_check.end(), std::uint8_t{0});
     }
 
     // Pin lending (see "pin lending" below): innermost loops first, ranges
