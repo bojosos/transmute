@@ -776,6 +776,7 @@ void RegionEmitter::e_add_sub_imm(const Inst& d) {
         const auto k = sub ? imm : -imm;
         const Gp h = n.is_mem() ? cached_gpr(n.g) : n.r;
         if (h == Gp::none) a_.cmp(bits, gmem(n.g), k);
+        else if (k == 0) a_.test(bits, h, h);  // same SF/ZF, both CF and OF clear
         else a_.cmp(bits, h, k);
         set_flags(FlagsProducer::sub);
         return;
@@ -805,9 +806,10 @@ void RegionEmitter::e_logic_imm(const Inst& d) {
         if (d.rd == 31) {
             if (fits_imm32(imm, bits)) {
                 const auto i32 = static_cast<std::int32_t>(static_cast<std::uint32_t>(imm));
-                // [r15 + disp8][imm32 1] would read as a module-range window: test a register.
-                if (n.is_mem() && i32 != 1 && cached_gpr(n.g) == Gp::none) a_.test(bits, gmem(n.g), i32);
-                else a_.test(bits, in_reg(n), i32);
+                // TST also produces N. A byte TEST agrees only if its sign bit is masked out.
+                const unsigned width = imm < 0x80 ? 8 : bits;
+                if (n.is_mem() && cached_gpr(n.g) == Gp::none) a_.test(width, gmem(n.g), i32);
+                else a_.test(width, in_reg(n), i32);
             } else {
                 const auto t = alloc();
                 mov_literal(t, imm);

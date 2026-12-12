@@ -206,7 +206,8 @@ void RegionEmitter::e_test_branch(const PlanInst& pi) {
         a_.test(8, ptr(Gp::r15, x_disp(v.g) + static_cast<std::int32_t>(bit / 8)), static_cast<std::int32_t>(1u << (bit % 8)));
         taken_if_set = Cond::ne;
     } else if (bit < 32) {
-        a_.test(32, r, static_cast<std::int32_t>(1u << bit));
+        // TBZ/TBNZ only consume ZF, including when bit 7 is set.
+        a_.test(bit < 8 ? 8 : 32, r, static_cast<std::int32_t>(1u << bit));
         taken_if_set = Cond::ne;
     } else {
         a_.bt(64, r, static_cast<std::uint8_t>(bit));

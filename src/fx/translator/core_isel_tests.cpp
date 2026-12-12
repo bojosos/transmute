@@ -1720,6 +1720,35 @@ FX_TEST(core_wave_q2_ccmp_defer_and_cset_bool_fusion) {
     r.machine.options.optimize = saved_opt;
 }
 
+FX_TEST(core_low_bit_tests_preserve_flags) {
+    using namespace a64;
+    auto& r = runner();
+    const auto branch = [](unsigned bit) {
+        return std::vector<std::uint32_t>{
+            add_imm(true, true, true, 31, 19, 0),  // CMP x19, #0
+            tbz(true, bit, 2, 19),
+            add_imm(true, false, false, 0, 0, 1),
+            csel(true, false, 1, 4, 0, 2, 3),      // MI observes CMP, not TBNZ
+        };
+    };
+    for (unsigned bit : {0u, 6u, 7u, 8u, 31u, 63u}) {
+        for (auto value : {0ull, 1ull << bit, ~(1ull << bit), ~0ull}) {
+            auto ctx = r.context(0x16100 + bit);
+            ctx.x[19] = value;
+            FX_CHECK(r.run(branch(bit), ctx, "TBNZ with live flags"));
+            if (bit < 31) {
+                for (bool wide : {false, true}) {
+                    // A mask including bit 7 must not get a byte TEST's sign flag.
+                    FX_CHECK(r.run({logic_imm(wide, 3, wide, 0, bit, 19, 31),
+                                    csel(true, false, 1, 4, 0, 2, 3)}, ctx, "TST mask sign"));
+                }
+            }
+        }
+    }
+    if (translator_register_convention().guest_mask & (1u << 19))
+        FX_CHECK(translate_words(branch(7), false).stats.hot_bytes < translate_words(branch(8), false).stats.hot_bytes);
+}
+
 // Wave U1:
 // 1. U1a: Dead CSET/CSETM elision before adjacent CBZ/CBNZ/TBZ#0/TBNZ#0
 //    (both unpinned and pinned destinations, plus live-destination control).
