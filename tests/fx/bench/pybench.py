@@ -2,14 +2,18 @@
 # CPython interpreter loops, dicts, strings, json, regex, zlib, sorting,
 # hashing, big integers. Run with blender -b --python <this file> (native
 # x64 Blender vs ARM64 Blender under transmute-fx). Prints seconds per test.
-import time, json, re, zlib, hashlib, random, struct, math
+import time, json, re, zlib, hashlib, random, struct, math, sys
 
 def t(name, fn, *a):
-    fn(*a)                      # warm (JIT/translation, caches)
+    expected = fn(*a)           # warm (JIT/translation, caches)
     best = 1e9
     for _ in range(3):
-        s = time.perf_counter(); fn(*a); best = min(best, time.perf_counter() - s)
-    print("PYBENCH %-14s %.4f" % (name, best), flush=True)
+        s = time.perf_counter()
+        result = fn(*a)
+        best = min(best, time.perf_counter() - s)
+        if result != expected:
+            raise RuntimeError(f"inconsistent result for {name}")
+    print("PYBENCH %-14s %.6f result=%r" % (name, best, expected), flush=True)
 
 def loops(n):
     acc = 0
@@ -55,5 +59,13 @@ t("zlib", zl)
 t("sort", sorting)
 t("sha256", sha)
 t("md5", md5)
-t("bigint", bigint)
+# 6000! has 20,066 decimal digits. Scope the higher limit to this fixed input.
+limit = sys.get_int_max_str_digits() if hasattr(sys, "get_int_max_str_digits") else 0
+if 0 < limit < 20066:
+    sys.set_int_max_str_digits(20066)
+try:
+    t("bigint", bigint)
+finally:
+    if 0 < limit < 20066:
+        sys.set_int_max_str_digits(limit)
 t("struct", structs)
