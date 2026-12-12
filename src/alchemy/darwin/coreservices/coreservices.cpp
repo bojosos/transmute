@@ -58,6 +58,38 @@ std::string lower(std::string text) {
     return text;
 }
 
+// Classic Mac language and region numbers are separate 16-bit namespaces.
+// The first entry for a language supplies its default region. Reject unknown
+// combinations rather than stamping a resource with the host's locale.
+struct MacLocale {
+    std::string_view tag;
+    std::uint16_t language, region;
+};
+
+const MacLocale* mac_locale(std::string tag) {
+    static constexpr MacLocale known[] = {
+        {"en-us", 0, 0}, {"en-gb", 0, 2}, {"en-ca", 0, 82}, {"en-au", 0, 15}, {"en-ie", 0, 108},
+        {"fr-fr", 1, 1}, {"fr-ca", 1, 11}, {"fr-be", 1, 98}, {"fr-ch", 1, 18},
+        {"de-de", 2, 3}, {"de-at", 2, 92}, {"de-ch", 2, 19}, {"it-it", 3, 4}, {"it-ch", 3, 36},
+        {"nl-nl", 4, 5}, {"nl-be", 34, 6}, {"sv-se", 5, 7}, {"es-es", 6, 8}, {"es-mx", 6, 86},
+        {"es-419", 6, 86}, {"da-dk", 7, 9}, {"pt-br", 8, 71}, {"pt-pt", 8, 10},
+        {"nb-no", 9, 12}, {"no-no", 9, 12}, {"nn-no", 151, 101}, {"he-il", 10, 13},
+        {"ja-jp", 11, 14}, {"ar", 12, 16}, {"fi-fi", 13, 17}, {"el-gr", 14, 20},
+        {"tr-tr", 17, 24}, {"hi-in", 21, 33}, {"th-th", 22, 54}, {"ko-kr", 23, 51},
+        {"pl-pl", 25, 42}, {"hu-hu", 26, 43}, {"ru-ru", 32, 49}, {"ro-ro", 37, 39},
+        {"cs-cz", 38, 56}, {"bg-bg", 44, 72}, {"uk-ua", 45, 62}, {"vi-vn", 80, 97},
+        {"zh-cn", 33, 52}, {"zh-sg", 33, 52}, {"zh-hans", 33, 52}, {"zh-hans-cn", 33, 52},
+        {"zh-tw", 19, 53}, {"zh-hk", 19, 53}, {"zh-mo", 19, 53}, {"zh-hant", 19, 53},
+        {"zh-hant-tw", 19, 53}, {"zh-hant-hk", 19, 53},
+    };
+    if (const auto suffix = tag.find_first_of(".@"); suffix != std::string::npos) tag.resize(suffix);
+    std::replace(tag.begin(), tag.end(), '_', '-');
+    for (const auto& entry : known) {
+        if (entry.tag == tag || (tag.size() == 2 && entry.tag.substr(0, 2) == tag)) return &entry;
+    }
+    return nullptr;
+}
+
 } // namespace
 
 void install_coreservices(Provider& p, ObjcRuntime& objc, CoreFoundation& cf) {
@@ -73,6 +105,19 @@ void install_coreservices(Provider& p, ObjcRuntime& objc, CoreFoundation& cf) {
         std::map<std::uint64_t, Collator> collators;
     };
     auto handles = std::make_shared<Handles>();
+    function("_LocaleStringToLangAndRegionCodes", [](CpuState& s, GuestMemory& m) -> std::uint64_t {
+        if (!s.x[0] || (!s.x[1] && !s.x[2])) return status(param_err);
+        const auto* codes = mac_locale(lower(guest_string(m, s.x[0], 256)));
+        if (!codes) return status(param_err);
+        const auto store = [&](std::uint64_t address, std::uint16_t code) {
+            if (!address) return;
+            m.write8(address, static_cast<std::uint8_t>(code));
+            m.write8(address + 1, static_cast<std::uint8_t>(code >> 8));
+        };
+        store(s.x[1], codes->language);
+        store(s.x[2], codes->region);
+        return status(no_err);
+    });
     // OSStatus LocaleRefFromLocaleString(const char* localeString, LocaleRef* locale)
     function("_LocaleRefFromLocaleString", [&process, handles](CpuState& s, GuestMemory& m) -> std::uint64_t {
         if (!s.x[0] || !s.x[1]) return status(param_err);

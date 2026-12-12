@@ -9,6 +9,18 @@ void test_guest_coreservices(Fixture& f) {
     const auto cs = "/System/Library/Frameworks/CoreServices.framework/Versions/A/CoreServices";
     // Collation.
     const auto locale_out = f.process.allocate_guest(8), collator_out = f.process.allocate_guest(8);
+    const auto codes = [&](std::string_view tag, std::uint64_t lang, std::uint64_t region) {
+        return static_cast<std::int32_t>(f.call(cs, "_LocaleStringToLangAndRegionCodes", {f.text(tag), lang, region}));
+    };
+    f.engine.write64(locale_out, UINT64_MAX);
+    require(codes("fr_CA.UTF-8", locale_out, locale_out + 2) == 0 &&
+            f.engine.read64(locale_out) == 0xffffffff000b0001ULL, "locale codes must be adjacent 16-bit outputs");
+    require(codes("zh-Hant-TW", locale_out, 0) == 0 && f.engine.read32(locale_out) == 0x000b0013,
+            "traditional Chinese language code");
+    require(codes("pt", 0, locale_out + 2) == 0 && f.engine.read32(locale_out) == 0x00470013,
+            "Portuguese default region");
+    require(codes("zz_ZZ", locale_out, locale_out + 2) == -50 && f.engine.read32(locale_out) == 0x00470013 &&
+            codes("en", 0, 0) == -50, "invalid locale conversion must leave outputs alone");
     require(f.call(cs, "_LocaleRefFromLocaleString", {f.text("en_US"), locale_out}) == 0, "LocaleRefFromLocaleString");
     require(f.call(cs, "_UCCreateCollator", {f.engine.read64(locale_out), 0, 1U << 3, collator_out}) == 0, "UCCreateCollator");
     const auto collator = f.engine.read64(collator_out);

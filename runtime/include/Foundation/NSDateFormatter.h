@@ -3,10 +3,6 @@
 #include "Foundation.h"
 #ifdef __OBJC__
 @class NSCalendar, NSTimeZone;
-@interface NSFormatter : NSObject <NSCopying>
-- (NSString *)stringForObjectValue:(id)object;
-- (BOOL)getObjectValue:(id *)object forString:(NSString *)string errorDescription:(NSString **)error;
-@end
 typedef NSUInteger NSDateFormatterStyle;
 enum { NSDateFormatterNoStyle = 0, NSDateFormatterShortStyle = 1, NSDateFormatterMediumStyle = 2,
        NSDateFormatterLongStyle = 3, NSDateFormatterFullStyle = 4 };

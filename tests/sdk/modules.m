@@ -7,6 +7,7 @@
 @import Accelerate;
 @import CoreMedia;
 @import CoreVideo;
+@import CoreServices;
 #include <stdio.h>
 
 int main(void) {
@@ -25,6 +26,10 @@ int main(void) {
         if (cblas_ddot(2, pair, 1, pair, 1) != 25) return 6;
         mach_timebase_info_data_t clock;
         if (mach_timebase_info(&clock) != KERN_SUCCESS || !clock.denom) return 7;
+        LangCode language = -1;
+        RegionCode region = -1;
+        if (LocaleStringToLangAndRegionCodes("bg-BG", &language, &region) || language != 44 || region != 72) return 8;
+        if (LocaleStringToLangAndRegionCodes(NULL, &language, NULL) != -50 || language != 44) return 9;
         puts("SDK modules passed");
     }
     return 0;

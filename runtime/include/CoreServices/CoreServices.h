@@ -5,6 +5,7 @@
 #ifdef __cplusplus
 extern "C" {
 #endif
+OSStatus LocaleStringToLangAndRegionCodes(const char *locale, LangCode *language, RegionCode *region);
 extern const CFStringRef kUTTagClassFilenameExtension, kUTTagClassMIMEType, kUTTagClassOSType;
 extern const CFStringRef kUTTypeItem, kUTTypeData, kUTTypeContent, kUTTypeDirectory, kUTTypeFolder;
 extern const CFStringRef kUTTypeBundle, kUTTypeApplication, kUTTypeApplicationBundle;

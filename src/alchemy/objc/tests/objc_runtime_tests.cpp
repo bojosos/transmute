@@ -46,6 +46,9 @@ void set_cache(bool enabled) {
 constexpr std::array<std::uint32_t, 2> return_27{0xd2800360, 0xd65f03c0};
 // mov x0, #42 ; ret
 constexpr std::array<std::uint32_t, 2> return_42{0xd2800540, 0xd65f03c0};
+// objc_msgLookup in x3, original receiver and arguments in x0..x2.
+// stp fp, lr, [sp, #-16]! ; blr x3 ; ldp fp, lr, [sp], #16 ; br x17
+constexpr std::array<std::uint32_t, 4> dispatch_lookup{0xa9bf7bfd, 0xd63f0060, 0xa8c17bfd, 0xd61f0220};
 // -(NSRect)offset:(NSRect)r by:(double)d -> {x + d, y + d, w * 2, h * 2}
 constexpr std::array<std::uint32_t, 5> offset_rect{0x1e642800, 0x1e642821, 0x1e622842, 0x1e632863, 0xd65f03c0};
 // -(long)sum:a:b:c:d:e:f:g -> x2 + ... + x7 + [sp] + [sp, #8]
@@ -170,6 +173,21 @@ void test_dispatch_and_flush(bool cached) {
     try { static_cast<void>(f.call("_objc_msgSend", {object, f.runtime.selector("missing")})); }
     catch (const std::runtime_error& error) { rejected = std::string(error.what()).find("-[CacheDerived missing]") != std::string::npos; }
     require(rejected, "missing method did not fail explicitly");
+    // The lookup ABI returns an IMP, so the call site can branch with the
+    // original argument registers. Exercise it across a cache invalidation.
+    const auto lookup = f.export_address("_objc_msgLookup"), send_lookup = f.code(dispatch_lookup);
+    const auto echo = f.runtime.selector("echoOffset:");
+    static_cast<void>(f.runtime.add_native_method(derived, "echoOffset:", [object, echo](auto& s, auto&) {
+        require(s.x[0] == object && s.x[1] == echo, "objc_msgLookup lost self or _cmd");
+        s.x[0] = s.x[2] + 1;
+    }, false, "q@:q"));
+    require(f.call_at(send_lookup, {object, echo, 40, lookup}) == 41 &&
+        f.call_at(send_lookup, {0, echo, 40, lookup}) == 0, "objc_msgLookup branch ABI");
+    const auto before = f.call("_class_getInstanceMethod", {derived, echo});
+    const auto current = f.call("_class_getInstanceMethod", {derived, sel});
+    f.call("_method_exchangeImplementations", {current, before});
+    require(f.call_at(send_lookup, {object, echo, 40, lookup}) == 99 &&
+        f.call("_objc_msgSend", {object, echo, 40}) == 99, "lookup and send disagree after method exchange");
     f.call("_objc_release", {object});
 }
 

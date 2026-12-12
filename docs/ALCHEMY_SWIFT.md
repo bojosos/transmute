@@ -624,5 +624,15 @@ Rebuild the guest runtime with `scripts/build_alchemy_swift.ps1 -Library all`
 and reconfigure CMake before running it. With the hosting overlay, the test
 checks AppKit control values, state and binding updates through actual
 clicks, nested layout and resize, scrolling/list content, images, environment
-objects and disabled controls. Older runtime directories retain the launch
-test only.
+objects and disabled controls. It also checks native view reuse across keyed
+reordering, coordinator cleanup, and model updates through `@Published`.
+Older runtime directories retain the launch test only.
+
+Source-built apps opting into `AlchemySourceApp` can use `@Environment` and
+`@StateObject` with the hosting overlay. A model survives updates while its
+view keeps the same identity. Changing identity creates a fresh model.
+`NSViewRepresentable` keeps the view and coordinator together, calls
+`updateNSView` on each render and calls `dismantleNSView` on removal. Sizing
+currently asks for an unspecified proposal and falls back to the native
+frame. The source layout opt-in does not establish ABI compatibility with
+these property wrappers in precompiled Apple SwiftUI binaries.

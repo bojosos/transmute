@@ -80,11 +80,12 @@ internal struct _HostContext {
 
     func expand<V: View>(_ view: V) -> [_HostedLayout] {
         if let primitive = view as? _HostPrimitive { return primitive.elements(self) }
-        guard V.Body.self != Never.self else { fatalError("SwiftUI: unsupported primitive \(V.self)") }
         let scope = child(ObjectIdentifier(V.self))
         for (index, field) in Mirror(reflecting: view).children.enumerated() {
             (field.value as? _HostedProperty)?.install(scope.child(index))
         }
+        if let native = view as? any NSViewRepresentable { return native.hosted(in: scope) }
+        guard V.Body.self != Never.self else { fatalError("SwiftUI: unsupported primitive \(V.self)") }
         return scope.expand(view.body)
     }
 

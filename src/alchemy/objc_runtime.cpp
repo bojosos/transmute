@@ -21,6 +21,7 @@
 #include <functional>
 #include <map>
 #include <mutex>
+#include <random>
 #include <set>
 #include <sstream>
 #include <thread>
@@ -375,6 +376,27 @@ struct ObjcRuntime::Impl {
     // _objc_debug_realized_class_generation_count (guest uint64 data symbol).
     Address realized_class_generation_slot{};
     std::atomic<std::uint64_t> realized_class_generation{0};
+    // Darwin arm64 split tags use bit 63 and the bottom three bits. A low
+    // slot of seven selects an 8-bit extended slot in bits 55..62. The
+    // debugger tables are guest-visible mirrors of the encoded slots.
+    struct TaggedPointers {
+        static constexpr Address marker = 1ULL << 63;
+        bool enabled{};
+        Address obfuscator{}, guest_slots{};
+        std::array<std::uint8_t, 8> permutation{0, 1, 2, 3, 4, 5, 6, 7};
+        std::array<std::atomic<Address>, 8 + 256> slots{};
+        static std::size_t encoded_slot(Address object) {
+            const auto low = object & 7;
+            return low < 7 ? low : 8 + ((object >> 55) & 255);
+        }
+        std::size_t slot_for_tag(std::uint32_t tag) const {
+            if (tag < 7) return permutation[tag];
+            // The upper half of the extended table carries raw pointers
+            // (including constant strings) and is never obfuscated.
+            if (tag >= 136) return tag;
+            return 8 + ((tag - 8) ^ (obfuscator >> 55));
+        }
+    } tags;
     // Diagnostics: the message probe (ALCHEMY_PROBE_MISSING=zero) and the
     // class dump (ALCHEMY_DUMP_OBJC=<file>).
     std::atomic<bool> probe_messages{ProcessContext::probe_mode() == ProcessContext::ProbeMode::zero};
@@ -448,6 +470,10 @@ struct ObjcRuntime::Impl {
     void retire_class(Address address) {
         const auto found = classes.find(address);
         if (found == classes.end()) return;
+        if (tags.enabled && !found->second->metaclass) {
+            for (std::size_t slot = 0; slot < tags.slots.size(); ++slot)
+                if (tags.slots[slot].load() == address) publish_tagged_class(slot, 0);
+        }
         class_table.erase(address);
         for (const auto& property : found->second->properties) forget_property(property.address);
         retired_classes.push_back(found->second);
@@ -461,8 +487,9 @@ struct ObjcRuntime::Impl {
         protocol_aliases.erase(address);
         class_table.erase(address);
     }
-    // Classes and protocols are immortal runtime objects outside the object store.
-    bool immortal(Address object) const { return class_table.find(object) != nullptr; }
+    bool tagged(Address object) const { return (object & TaggedPointers::marker) && tags.enabled; }
+    // Immediate values, classes and protocols never acquire heap records.
+    bool immortal(Address object) const { return tagged(object) || class_table.find(object) != nullptr; }
     Address canonical_protocol(Address value) const {
         const auto found = protocol_aliases.find(value);
         if (found == protocol_aliases.end()) throw std::runtime_error("unknown Objective-C protocol address");
@@ -537,7 +564,12 @@ struct ObjcRuntime::Impl {
     // store shard lookup for instances.
     Address object_class(Address object) {
         if (!object) return 0;
-        if (object & (1ULL << 63)) throw std::runtime_error("Objective-C tagged pointers are unsupported");
+        if (object & TaggedPointers::marker) {
+            if (!tags.enabled) throw std::runtime_error("Objective-C tagged pointers are disabled");
+            const auto address = tags.slots[TaggedPointers::encoded_slot(object)].load(std::memory_order_acquire);
+            if (!address) throw std::runtime_error("Objective-C tagged pointer has no registered class");
+            return address;
+        }
         if (const auto* known = class_table.find(object)) return known->meta; // Protocol objects: Protocol.
         auto view = process.objects().peek(object);
         if (!view) {
@@ -571,6 +603,18 @@ struct ObjcRuntime::Impl {
             return view->class_address;
         }
         const auto actual = process.calling_engine().read64(object);
+        // Guest code can replace a raw isa without calling object_setClass.
+        // Only accept a known guest class that fits the original allocation.
+        // Host classes may carry a type-specific payload in the object store.
+        if (actual != view->class_address) {
+            const auto* original = class_table.find(view->class_address);
+            const auto* replacement = class_table.find(actual);
+            if (original && !original->native && !original->swift && replacement && replacement->registered &&
+                !replacement->metaclass && !replacement->protocol_marker && !replacement->native && !replacement->swift) {
+                if (const auto record = process.objects().find(object); record && record->size >= replacement->size)
+                    return actual;
+            }
+        }
         if (actual != view->class_address || !is_class(actual)) {
             std::ostringstream detail;
             detail << "Objective-C object has invalid isa: 0x" << std::hex << object << " holds isa 0x" << actual << ", its record class 0x"
@@ -594,18 +638,24 @@ struct ObjcRuntime::Impl {
     }
     // ---- method cache ---------------------------------------------------------
     // Readers (dispatch.S and cache_probe) never lock; writers hold `mutex`.
+    static Address probe_buckets(const transmute::GuestMemory& memory, Address buckets, Address mask, Address sel) {
+        // Guest-visible cache storage can be stale or damaged. Never wait
+        // indefinitely for the empty bucket a healthy table always has.
+        if (!buckets || mask < cache_initial - 1 || mask >= cache_maximum || (mask & (mask + 1))) return 0;
+        auto index = cache_index(sel) & mask;
+        for (Address n = 0; n <= mask; ++n, index = (index + 1) & mask) {
+            const auto stored = memory.read64(buckets + index * 16);
+            if (!stored) return 0;
+            if (stored == sel) return memory.read64(buckets + index * 16 + 8);
+        }
+        return 0;
+    }
     Address cache_probe(Address address, Address sel) const {
         if (!cache_enabled) return 0;
         const transmute::GuestMemory& memory = process.calling_engine();
         if (memory.read64(address + cache_check) != address) return 0;
         const auto packed = memory.read64(address + cache_word);
-        const auto buckets = packed & cache_buckets_mask, mask = packed >> 48;
-        if (!buckets) return 0;
-        for (auto index = cache_index(sel) & mask;; index = (index + 1) & mask) {
-            const auto stored = memory.read64(buckets + index * 16);
-            if (stored == sel) return memory.read64(buckets + index * 16 + 8);
-            if (!stored) return 0;
-        }
+        return probe_buckets(memory, packed & cache_buckets_mask, packed >> 48, sel);
     }
     Address bucket_allocate(std::uint32_t entries) {
         const auto bytes = std::uint64_t{entries} * 16;
@@ -615,7 +665,8 @@ struct ObjcRuntime::Impl {
     // The IMP is stored before the SEL, so a reader that sees the SEL sees the IMP.
     bool cache_insert(Address buckets, std::uint32_t mask, Address sel, Address imp) {
         auto& memory = process.main_engine();
-        for (auto index = cache_index(sel) & mask;; index = (index + 1) & mask) {
+        auto index = cache_index(sel) & mask;
+        for (Address n = 0; n <= mask; ++n, index = (index + 1) & mask) {
             const auto entry = buckets + index * 16;
             const auto stored = memory.read64(entry);
             if (stored == sel) return false;
@@ -624,6 +675,7 @@ struct ObjcRuntime::Impl {
             memory.write64(entry, sel);
             return true;
         }
+        throw std::runtime_error("Objective-C method cache has no empty bucket");
     }
     void cache_fill(Class& value, Address sel, Address imp) {
         if (!cache_enabled || value.cache_disabled || value.protocol_marker) return;
@@ -650,20 +702,37 @@ struct ObjcRuntime::Impl {
                 value.cache_buckets = buckets; value.cache_mask = mask; value.cache_occupied = occupied;
             }
             if (cache_insert(value.cache_buckets, value.cache_mask, sel, imp)) ++value.cache_occupied;
-        } catch (const std::exception&) { value.cache_disabled = true; }
+        } catch (const std::exception&) {
+            value.cache_disabled = true;
+            if (value.cache_buckets) {
+                try { memory.write64(value.address + cache_word, 0); } catch (const std::exception&) {}
+            }
+        }
     }
     // Every method change (add_native, class_addMethod, class_replaceMethod,
     // method_setImplementation, categories, rollback, disposeClassPair).
-    void flush_caches() {
+    void flush_caches(std::initializer_list<std::pair<Address, Address>> exchanged = {}) {
         std::lock_guard lock(mutex);
         generation.fetch_add(1, std::memory_order_acq_rel);
         auto& memory = process.main_engine();
-        for (auto* value : cached_classes) {
+        std::erase_if(cached_classes, [&](Class* value) {
+            // An exchange changes only the two Method records. A subclass
+            // overriding that selector has a distinct Method, even when its
+            // old implementation happens to be the very same function.
+            if (exchanged.size()) {
+                bool affected = false;
+                for (const auto& [sel, descriptor] : exchanged) {
+                    if (!probe_buckets(memory, value->cache_buckets, value->cache_mask, sel)) continue;
+                    const auto entry = method(value->address, sel);
+                    if (entry && entry->descriptor == descriptor) { affected = true; break; }
+                }
+                if (!affected) return false;
+            }
             try { memory.write64(value->address + cache_word, 0); } catch (const std::exception&) {}
             retired_buckets.push_back(value->cache_buckets);
             value->cache_buckets = 0; value->cache_mask = 0; value->cache_occupied = 0;
-        }
-        cached_classes.clear();
+            return true;
+        });
     }
     // The IMP for instances of `address` (lookup from that class), cached
     // once the class is initialized; 0 when there is no method.
@@ -895,9 +964,9 @@ struct ObjcRuntime::Impl {
             lock.unlock();
             return forward(receiver, actual, start, sel, memory, forwarded, false);
         }
-        // The dispatcher probes the class named by the receiver's isa word.
+        // Immediates reach this lookup directly and have no isa word to read.
         if (cache_enabled && initialize_class->initialized.load(std::memory_order_acquire) &&
-            (start || memory.read64(receiver) == actual)) {
+            (start || tagged(receiver) || memory.read64(receiver) == actual)) {
             cache_fill(class_record(from), sel, entry->implementation);
             perf::add(perf::objc_slow_filled);
         }
@@ -950,7 +1019,7 @@ struct ObjcRuntime::Impl {
     }
     // class_getMethodImplementation's answer: the method's IMP after resolution, else
     // _objc_msgForward (which forwards when called).
-    Address implementation_or_forward(Address cls_address, Address sel) {
+    Address implementation_or_forward(Address cls_address, Address sel, bool dispatch = false) {
         if (!cls_address || !sel) return 0;
         // Looking up a callable IMP can run +initialize, including for a
         // metaclass lookup. Never invoke guest code under the class map lock.
@@ -962,7 +1031,9 @@ struct ObjcRuntime::Impl {
             target = found != names.end() && cls(found->second)->meta == cls_address ? found->second : 0;
         }
         if (target) initialize(target);
-        if (const auto entry = method(cls_address, sel)) return entry->implementation;
+        if (dispatch) {
+            if (const auto imp = class_imp(cls_address, sel)) return imp;
+        } else if (const auto entry = method(cls_address, sel)) return entry->implementation;
         const auto resolver = record.metaclass ? sel_resolve_class : sel_resolve_instance;
         if (target && class_responds(object_class(target), resolver)) {
             CallRegs query{};
@@ -1174,7 +1245,7 @@ struct ObjcRuntime::Impl {
             static_cast<void>(invoke_imp(imp, {object, sel_destruct}));
     }
     Class* ownership_class(Address object) {
-        if (!object) return nullptr;
+        if (!object || tagged(object)) return nullptr;
         if (auto* value = class_table.find(object)) {
             if (value->protocol_marker) return nullptr;
             // The first ownership operation on a class takes the ordinary
@@ -1208,7 +1279,7 @@ struct ObjcRuntime::Impl {
         return invoke_imp(class_imp(value->address, sel_autorelease), {object, sel_autorelease});
     }
     Address queue_autorelease(Address object) {
-        if (!object) return 0;
+        if (!object || tagged(object)) return object;
         const auto thread = process.current_thread();
         if (thread->autorelease_pools.empty()) thread->unpooled_autoreleases.push_back(object);
         else thread->autorelease_pools.back().objects.push_back(object);
@@ -1723,9 +1794,12 @@ struct ObjcRuntime::Impl {
             const auto object = s.x[0], replacement = s.x[1];
             if (!object) { s.x[0] = 0; return; }
             if (!replacement || !is_class(replacement)) throw std::runtime_error("object_setClass with an unknown class");
-            const auto previous = object_class(object);
-            if (const auto record = process.objects().find(object)) record->class_address = replacement;
+            if (tagged(object)) throw std::runtime_error("object_setClass on an immediate value");
+            const auto record = process.objects().find(object);
+            // A recycled instance may be cleared before its class is restored.
+            const auto previous = record && record->kind == ObjectKind::instance && !m.read64(object) ? 0 : object_class(object);
             m.write64(object, replacement);
+            if (record) record->class_address = replacement;
             s.x[0] = previous;
         });
         const auto set_superclass = [this](Address address, Address superclass, transmute::GuestMemory& m) {
@@ -1755,7 +1829,28 @@ struct ObjcRuntime::Impl {
                 auto& entry = cls(owner)->methods.at(m.read64(descriptor));
                 if (entry.descriptor == descriptor) { entry.implementation = imp; entry.root_default = false; }
             }
-            flush_caches();
+            flush_caches({{m.read64(s.x[0]), s.x[0]}, {m.read64(s.x[1]), s.x[1]}});
+        });
+        // A caller-owned snapshot of the occupied (selector, IMP) pairs.
+        // Release the cache lock before invoking the guest allocator.
+        function("_class_copyImpCache", [this](auto& s, auto& m) {
+            std::vector<Address> entries;
+            if (s.x[0]) {
+                std::lock_guard lock(mutex);
+                const auto owner = cls(s.x[0]);
+                if (owner->cache_buckets && !owner->cache_disabled) {
+                    entries.reserve(2 * owner->cache_occupied);
+                    for (std::uint32_t i = 0; i <= owner->cache_mask; ++i) {
+                        const auto slot = owner->cache_buckets + 16ULL * i;
+                        if (const auto sel = m.read64(slot)) {
+                            entries.push_back(sel);
+                            entries.push_back(m.read64(slot + 8));
+                        }
+                    }
+                }
+            }
+            if (s.x[1]) m.write32(s.x[1], static_cast<std::uint32_t>(entries.size() / 2));
+            s.x[0] = copy_words(entries, 0, m);
         });
         // The class's own methods (not its superclasses'), as Method descriptors.
         function("_class_copyMethodList", [this](auto& s, auto& m) {
@@ -2074,6 +2169,74 @@ struct ObjcRuntime::Impl {
         if (previous_terminate) { const std::array<Address, 0> none{}; static_cast<void>(process.calling_engine().invoke_callback(previous_terminate, none)); }
         throw std::runtime_error("the program terminated (std::terminate)");
     }
+    void publish_tagged_class(std::size_t slot, Address address) {
+        process.main_engine().write64(tags.guest_slots + 8 * slot, address);
+        tags.slots[slot].store(address, std::memory_order_release);
+    }
+    void install_tagged_pointers(Address root) {
+        tags.enabled = host_environment("OBJC_DISABLE_TAGGED_POINTERS") != "YES";
+        if (tags.enabled && host_environment("OBJC_DISABLE_TAG_OBFUSCATION") != "YES") {
+            std::random_device random;
+            // Preserve the marker, the constant pointer discriminator, and
+            // the three bits encoded separately by the slot permutation.
+            tags.obfuscator = ((static_cast<Address>(random()) << 32) | random()) & 0x3ffffffffffffff8ULL;
+            if (!tags.obfuscator) tags.obfuscator = 8;
+            std::shuffle(tags.permutation.begin(), tags.permutation.begin() + 7, random);
+        }
+        const auto data = [this](const char* name, Address address) {
+            process.install_export(objc_library, name, {address, ExportKind::data});
+        };
+        const auto scalar = [this, &data](const char* name, Address value) {
+            const auto address = arena_allocate(8);
+            process.main_engine().write64(address, tags.enabled ? value : 0);
+            data(name, address);
+        };
+        scalar("_objc_debug_taggedpointer_mask", TaggedPointers::marker);
+        scalar("_objc_debug_taggedpointer_slot_shift", 0);
+        scalar("_objc_debug_taggedpointer_slot_mask", 7);
+        scalar("_objc_debug_taggedpointer_payload_lshift", 1);
+        scalar("_objc_debug_taggedpointer_payload_rshift", 4);
+        scalar("_objc_debug_taggedpointer_ext_mask", TaggedPointers::marker | 7);
+        scalar("_objc_debug_taggedpointer_ext_slot_shift", 55);
+        scalar("_objc_debug_taggedpointer_ext_slot_mask", 255);
+        scalar("_objc_debug_taggedpointer_ext_payload_lshift", 9);
+        scalar("_objc_debug_taggedpointer_ext_payload_rshift", 12);
+        scalar("_objc_debug_taggedpointer_obfuscator", tags.obfuscator);
+        scalar("_objc_debug_constant_cfstring_tag_bits", 0xc000000000000007ULL);
+        const auto permutations = arena_allocate(tags.permutation.size());
+        process.main_engine().write_bytes(permutations, tags.permutation);
+        data("_objc_debug_tag60_permutations", permutations);
+        const auto bytes = tags.slots.size() * sizeof(Address);
+        tags.guest_slots = arena_allocate(bytes);
+        process.main_engine().fill_bytes(tags.guest_slots, 0, bytes);
+        data("_objc_debug_taggedpointer_classes", tags.guest_slots);
+        data("_objc_debug_taggedpointer_ext_classes", tags.guest_slots + 8 * sizeof(Address));
+        if (tags.enabled) publish_tagged_class(7, native_class("__NSUnrecognizedTaggedPointer", root, 8));
+        static_cast<void>(process.install_function("__objc_getClassForTag", [this](auto& s, auto&) {
+            const auto tag = static_cast<std::uint32_t>(s.x[0]);
+            s.x[0] = tag == 7 || tag >= tags.slots.size() ? 0 :
+                tags.slots[tags.slot_for_tag(tag)].load(std::memory_order_acquire);
+        }, objc_library));
+        static_cast<void>(process.install_function("__objc_registerTaggedPointerClass", [this](auto& s, auto&) {
+            if (!tags.enabled) fatal_error("tagged pointers are disabled");
+            const auto tag = static_cast<std::uint32_t>(s.x[0]);
+            if (tag == 7 || tag >= tags.slots.size()) fatal_error("tag index " + std::to_string(tag) + " is invalid");
+            const auto address = s.x[1];
+            const auto slot = tags.slot_for_tag(tag);
+            std::lock_guard lock(mutex);
+            if (address && (!is_class(address) || class_record(address).metaclass))
+                fatal_error("invalid Objective-C class for tag index " + std::to_string(tag));
+            const auto previous = tags.slots[slot].load();
+            if (address && previous && address != previous) {
+                std::ostringstream error;
+                error << "tag index " << tag << " used for two different classes (was 0x" << std::hex
+                      << previous << ' ' << class_record(previous).name << ", now 0x" << address << ' '
+                      << class_record(address).name << ')';
+                fatal_error(error.str());
+            }
+            publish_tagged_class(slot, address);
+        }, objc_library));
+    }
     void install() {
         const auto function = [this](std::string name, transmute::GuestCallHandler handler) {
             return process.install_function(std::move(name), std::move(handler), objc_library);
@@ -2138,6 +2301,11 @@ struct ObjcRuntime::Impl {
             perf::set_counter_source(perf::objc_send, [this, counter] { return process.main_engine().read64(counter); });
         }
         process.install_export(objc_library, "_objc_msgSend", {exported_send});
+        // arm64 callers tail-branch to x17. Leave the receiver, selector,
+        // integer/FP arguments and indirect result register untouched.
+        function("_objc_msgLookup", [this](auto& s, auto&) {
+            s.x[17] = s.x[0] ? implementation_or_forward(object_class(s.x[0]), s.x[1], true) : nil;
+        });
         process.install_export(objc_library, "_objc_msgSendSuper2", {exported_super2});
         process.install_export(objc_library, "_objc_msgSendSuper", {exported_super});
         const auto empty_cache = arena_allocate(32, 16);
@@ -2236,13 +2404,14 @@ struct ObjcRuntime::Impl {
             // class (objc_readClassPair), so an unknown object's isa is
             // returned as is rather than realized.
             const auto object = s.x[0];
-            if (!object || class_table.find(object) || process.objects().peek(object)) { s.x[0] = object_class(object); return; }
+            if (!object || immortal(object) || process.objects().peek(object)) { s.x[0] = object_class(object); return; }
             const auto isa = m.read64(object);
             s.x[0] = is_class(isa) ? object_class(object) : isa;
         });
-        function("_object_getClassName", [this](auto& s, auto&) { const auto address = object_class(s.x[0]);
-            std::lock_guard lock(mutex); s.x[0] = address ? cls(address)->name_address : 0; });
-        function("_class_getName", [this](auto& s, auto&) { std::lock_guard lock(mutex); s.x[0] = s.x[0] ? cls(s.x[0])->name_address : 0; });
+        const auto nil_name = string("nil");
+        function("_object_getClassName", [this, nil_name](auto& s, auto&) { const auto address = object_class(s.x[0]);
+            std::lock_guard lock(mutex); s.x[0] = address ? cls(address)->name_address : nil_name; });
+        function("_class_getName", [this, nil_name](auto& s, auto&) { std::lock_guard lock(mutex); s.x[0] = s.x[0] ? cls(s.x[0])->name_address : nil_name; });
         function("_class_getSuperclass", [this](auto& s, auto& m) {
             std::lock_guard lock(mutex);
             // Unregistered class metadata (Swift completing a class before
@@ -3403,6 +3572,7 @@ struct ObjcRuntime::Impl {
             s.x[0] = s.x[2] && protocol_conforms(canonical_protocol(s.x[0]), canonical_protocol(s.x[2])); }, false, "B@:@");
         add_native(protocol_class, "isEqual:", [this](auto& s, auto&) { std::lock_guard lock(mutex);
             s.x[0] = s.x[2] && protocol_aliases.contains(s.x[2]) && canonical_protocol(s.x[0]) == canonical_protocol(s.x[2]); }, false, "B@:@");
+        install_tagged_pointers(root);
         install_blocks(root);
         install_swift_support();
     }
@@ -3684,9 +3854,11 @@ void ObjcRuntime::prepare_images(std::span<const ImageRuntimeInfo> runtime_image
                     std::set<Address> seen; auto parent = value->address;
                     while (parent) { if (!seen.insert(parent).second) throw std::runtime_error("cyclic Objective-C superclass metadata"); parent = impl_->cls(parent)->super; }
                     const auto start = instance_start.contains(info.address) ? instance_start.at(info.address) : info.instance_start;
-                    // A zero-ivar root class (no `Class isa;` ivar) legitimately has instanceStart == 0, instanceSize == 0.
-                    const bool zero_ivar_root = !value->super && value->size == 0 && start == 0;
-                    if ((!zero_ivar_root && value->size < 8) || (value->super && (value->size < impl_->cls(value->super)->size ||
+                    // A root without an explicit isa and any ivar-free
+                    // descendants may all have zero declared storage. Real
+                    // allocations still reserve at least one word for the isa.
+                    const bool empty_layout = !start && !value->size && value->ivars.empty();
+                    if ((!empty_layout && value->size < 8) || (value->super && (value->size < impl_->cls(value->super)->size ||
                         start < impl_->cls(value->super)->size)))
                         throw std::runtime_error("Objective-C instance layout of " + value->name + " (start " +
                             std::to_string(start) + ", size " + std::to_string(value->size) +

@@ -1823,6 +1823,10 @@ void test_app_imports(Fixture& f) {
         const auto state = f.sys("_copyfile_state_alloc");
         require(state != 0, "copyfile_state_alloc");
         const auto from = f.text(alchemy::guest_path_string(root / "from.txt")), to = f.text(alchemy::guest_path_string(root / "to.txt"));
+        require(f.sys("_copyfile", {f.text(alchemy::guest_path_string(root)), 0, 0, 0x50007}) == 0 &&
+                f.sys("_copyfile", {from, to, state, 0x10007}) == 0 && !std::filesystem::exists(root / "to.txt"),
+                "COPYFILE_CHECK must inspect files and directories without creating a destination");
+        require(f.sys("_copyfile", {to, 0, 0, 0x10007}) == UINT64_MAX, "COPYFILE_CHECK on missing source");
         require(f.sys("_copyfile", {from, to, state, 1 << 3}) == 0, "copyfile COPYFILE_DATA");
         const auto value = f.process.allocate_guest(8);
         require(f.sys("_copyfile_state_get", {state, 8, value}) == 0 && f.engine.read64(value) == 12, "COPYFILE_STATE_COPIED");

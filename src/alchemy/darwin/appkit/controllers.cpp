@@ -197,7 +197,13 @@ void AppKit::install_controllers() {
         s.x[0] = send_id(s.x[0], "initWithNibName:bundle:", {nib_name, 0});
     });
     method(vc, "dealloc", [this, release_all](CpuState& s, GuestMemory&) {
-        if (const auto state = objc.find_host_state<ControllerState>(s.x[0])) release_all(*state);
+        if (const auto state = objc.find_host_state<ControllerState>(s.x[0])) {
+            // Children may outlive their parent through tab items or application references.
+            for (const auto child : state->children)
+                if (const auto link = objc.find_host_state<ControllerState>(child); link && link->parent == s.x[0])
+                    link->parent = 0;
+            release_all(*state);
+        }
         static_cast<void>(objc.send_super(s.x[0], view_controller, sel("dealloc")));
     }, "v@:");
     method(vc, "nibName", [cs](CpuState& s, GuestMemory&) { s.x[0] = cs(s.x[0])->nib_name; });

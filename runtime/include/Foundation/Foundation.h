@@ -953,11 +953,27 @@ FOUNDATION_EXPORT NSString *NSStringFromSelector(SEL selector);
 FOUNDATION_EXPORT NSString *NSStringFromProtocol(Protocol *protocol);
 FOUNDATION_EXPORT void NSLog(NSString *format, ...) NS_FORMAT_FUNCTION(1, 2);
 FOUNDATION_EXPORT void NSLogv(NSString *format, va_list arguments) NS_FORMAT_FUNCTION(1, 0);
+@interface NSFormatter : NSObject <NSCopying>
+- (NSString *)stringForObjectValue:(id)object;
+- (BOOL)getObjectValue:(id *)object forString:(NSString *)string errorDescription:(NSString **)error;
+@end
+typedef NSUInteger NSCalendarUnit;
 #include "NSPropertyList.h"
 #include "NSIndexPath.h"
 #include "NSTimeZone.h"
 #include "NSCalendar.h"
 #include "NSDateInterval.h"
 #include "NSDateFormatter.h"
+#include "NSNumberFormatter.h"
+#include "NSByteCountFormatter.h"
+#include "NSListFormatter.h"
+#include "NSDateComponentsFormatter.h"
+#include "NSRelativeDateTimeFormatter.h"
+#include "NSDateIntervalFormatter.h"
+#include "NSScanner.h"
+#include "NSRegularExpression.h"
+#include "NSPredicate.h"
+#include "NSStream.h"
+#include "NSURLComponents.h"
 #endif /* __OBJC__ */
 #endif

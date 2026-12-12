@@ -1,4 +1,5 @@
 #include <dirent.h>
+#include <copyfile.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <libgen.h>
@@ -43,6 +44,7 @@ int main(void) {
 
     char path[] = "/tmp/alchemy-dir-XXXXXX";
     if (!mkdtemp(path)) return 3;
+    if (copyfile(path, NULL, NULL, COPYFILE_CHECK | COPYFILE_METADATA | COPYFILE_NOFOLLOW_SRC) != 0) return 17;
     int result = 3, fd = open(path, O_RDONLY | O_DIRECTORY);
     if (fd >= 0) {
         int file = openat(fd, "item", O_WRONLY | O_CREAT | O_EXCL, 0600);

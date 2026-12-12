@@ -55,6 +55,101 @@ void test_dispatch(bool jit) {
     f.call("_objc_release", {object});
     if (jit) require(f.engine.jit_stats().native_guest_instructions != 0, "Objective-C dispatcher did not execute translated code");
 }
+void test_tagged_pointers() {
+    Fixture f;
+    const auto symbol = [&f](const char* name) {
+        const auto data = f.process.resolve(alchemy::objc_library, name);
+        require(data && data->kind == alchemy::ExportKind::data, "missing tagged-pointer data");
+        return data->address;
+    };
+    const auto mask = f.engine.read64(symbol("_objc_debug_taggedpointer_mask"));
+    require(mask == (1ULL << 63), "invalid split tag marker");
+    const auto key = f.engine.read64(symbol("_objc_debug_taggedpointer_obfuscator"));
+    require(!(key & 0xc000000000000007ULL), "tag obfuscator changes marker or slot bits");
+    const auto permutation = f.engine.read64(symbol("_objc_debug_tag60_permutations"));
+    const auto classes = symbol("_objc_debug_taggedpointer_classes");
+    const auto extended = symbol("_objc_debug_taggedpointer_ext_classes");
+    const auto base = f.runtime.register_native_class("TagBase", f.runtime.find_class("NSObject"));
+    const auto derived = f.runtime.register_native_class("TagDerived", base);
+    static_cast<void>(f.runtime.add_native_method(base, "echoTag", [](auto&, auto&) {}));
+    const auto echo = f.runtime.selector("echoTag"), weak = f.process.allocate_guest(8);
+    const auto superclass = f.process.allocate_guest(16);
+    f.engine.write64(superclass + 8, derived);
+    const auto pool = f.call("_objc_autoreleasePoolPush", {});
+    for (Address tag : {0, 1, 6, 8, 135, 136, 263}) {
+        const auto cls = tag < 7 ? base : derived;
+        f.call("__objc_registerTaggedPointerClass", {tag, cls});
+        require(f.call("__objc_getClassForTag", {tag}) == cls, "logical tag class lookup");
+        const Address payload = 0x7abcd0123456ULL << 3;
+        const Address encoded = tag < 7 ? mask | (payload ^ key) | ((permutation >> (8 * tag)) & 255) :
+            (mask | ((tag - 8) << 55) | payload | 7) ^ (tag < 136 ? key : 0);
+        const auto slot = tag < 7 ? classes + 8 * (encoded & 7) : extended + 8 * ((encoded >> 55) & 255);
+        require(f.engine.read64(slot) == cls && f.call("_object_getClass", {encoded}) == cls, "encoded tag class lookup");
+        require(!f.call("_object_isClass", {encoded}) && f.call("_objc_msgSend", {encoded, echo}) == encoded, "tagged message");
+        if (cls == derived) {
+            f.engine.write64(superclass, encoded);
+            require(f.call("_objc_msgSendSuper2", {superclass, echo}) == encoded, "tagged super dispatch");
+        }
+        require(f.call("_objc_storeWeak", {weak, encoded}) == encoded &&
+            f.call("_objc_loadWeakRetained", {weak}) == encoded, "tagged weak reference");
+        require(f.call("_objc_retainAutorelease", {encoded}) == encoded, "tagged ownership");
+        f.call("_objc_release", {encoded});
+        require(f.call("__objc_rootRetainCount", {encoded}) == UINT64_MAX, "tagged retain count");
+        f.call("__objc_registerTaggedPointerClass", {tag, 0});
+        require(!f.engine.read64(slot) && !f.call("__objc_getClassForTag", {tag}), "tag registration removal");
+    }
+    f.call("_objc_destroyWeak", {weak});
+    f.call("_objc_autoreleasePoolPop", {pool});
+    require(f.process.objects().live_count() == 0, "tagged pointers created heap records");
+}
+void test_exchange_cache() {
+    Fixture f;
+    static_cast<void>(f.process.install_function("_malloc", [&f](auto& s, auto&) { s.x[0] = f.process.allocate_guest(s.x[0]); }));
+    const auto count = f.process.allocate_guest(4);
+    const auto cached = [&](Address cls, Address selector) -> Address {
+        const auto entries = f.call("_class_copyImpCache", {cls, count});
+        Address imp{};
+        for (auto i = 0u; i < f.engine.read32(count); ++i) {
+            const auto entry = entries + 16 * i;
+            if (f.engine.read64(entry) == selector) imp = f.engine.read64(entry + 8);
+        }
+        if (entries) f.process.release_guest(entries);
+        return imp;
+    };
+    const auto base = f.runtime.register_native_class("ExchangeBase", f.runtime.find_class("NSObject"));
+    const auto child = f.runtime.register_native_class("ExchangeChild", base);
+    const auto independent = f.runtime.register_native_class("ExchangeOverride", base);
+    const auto first = f.runtime.selector("first"), second = f.runtime.selector("second");
+    const auto one = f.engine.register_guest_call([](auto& s, auto&) { s.x[0] = 1; });
+    const auto two = f.engine.register_guest_call([](auto& s, auto&) { s.x[0] = 2; });
+    const auto types = f.string("Q@:");
+    require(f.call("_class_addMethod", {base, first, one, types}) &&
+        f.call("_class_addMethod", {base, second, two, types}) &&
+        f.call("_class_addMethod", {independent, first, one, types}), "cache fixture methods");
+    const auto a = f.runtime.allocate(base), b = f.runtime.allocate(child), c = f.runtime.allocate(independent);
+    for (const auto obj : {a, b, c}) require(f.call("_objc_msgSend", {obj, first}) == 1, "cache fixture dispatch");
+    const auto expected = f.engine.read64(base + 16) ? one : 0;
+    require(cached(base, first) == expected && cached(child, first) == expected && cached(independent, first) == expected,
+        "cache copy omitted inherited or overridden methods");
+    const auto first_method = f.call("_class_getInstanceMethod", {base, first});
+    const auto second_method = f.call("_class_getInstanceMethod", {base, second});
+    // The guest-facing cache word can be cleared independently. The runtime
+    // still owns this table and must invalidate the inherited old IMP.
+    f.engine.write64(child + 16, 0);
+    f.call("_method_exchangeImplementations", {first_method, second_method});
+    require(!cached(base, first) && !cached(child, first) && cached(independent, first) == expected,
+        "exchange must keep an unrelated override even if it originally shared the same IMP");
+    require(f.call("_objc_msgSend", {b, first}) == 2 && f.call("_objc_msgSend", {a, second}) == 1 &&
+        f.call("_objc_msgSend", {c, first}) == 1, "cache refill after exchanging implementations");
+    if (expected) {
+        const auto packed = f.engine.read64(independent + 16);
+        const auto buckets = packed & ((1ULL << 48) - 1);
+        for (Address i = 0; i <= (packed >> 48); ++i) f.engine.write64(buckets + i * 16, first);
+        require(f.runtime.send(c, second).x0 == 1 && !f.engine.read64(independent + 16),
+            "a full guest table must fall back to method lookup and stop publishing the corrupt cache");
+    }
+    for (const auto obj : {a, b, c}) f.call("_objc_release", {obj});
+}
 void test_ownership_and_pools() {
     Fixture f; unsigned destroyed{};
     const auto cls = f.runtime.register_native_class("Ownership", f.runtime.find_class("NSObject"));
@@ -514,15 +609,30 @@ void test_objc4_conformance_fixes() {
     f.engine.write64(zmeta, zmeta); f.engine.write64(zmeta + 8, zcls); f.engine.write64(zmeta + 32, zmro);
     f.engine.write32(zro, 2); f.engine.write32(zro + 4, 0); f.engine.write32(zro + 8, 0); f.engine.write64(zro + 24, data + 1024);
     f.engine.write32(zmro, 3); f.engine.write32(zmro + 4, 40); f.engine.write32(zmro + 8, 40); f.engine.write64(zmro + 24, data + 1024);
-    f.engine.write64(data + 8, zcat);
+    const Address sub = data + 512, sub_meta = data + 576, sub_ro = data + 640, sub_meta_ro = data + 736;
+    write_str(data + 1088, "ZeroChild");
+    f.engine.write64(data + 8, sub);
+    f.engine.write64(sub, sub_meta); f.engine.write64(sub + 8, zcls); f.engine.write64(sub + 32, sub_ro);
+    f.engine.write64(sub_meta, zmeta); f.engine.write64(sub_meta + 8, zmeta); f.engine.write64(sub_meta + 32, sub_meta_ro);
+    f.engine.write64(sub_ro + 24, data + 1088);
+    f.engine.write32(sub_meta_ro, 1); f.engine.write32(sub_meta_ro + 4, 40); f.engine.write32(sub_meta_ro + 8, 40);
+    f.engine.write64(sub_meta_ro + 24, data + 1088);
+    f.engine.write64(data + 16, zcat);
     f.engine.write64(zcat, data + 1056); f.engine.write64(zcat + 8, 0);
     alchemy::ImageRuntimeInfo img1; img1.module_id = 91; img1.begin = data; img1.end = data + 4096;
-    img1.sections = {{"__DATA", "__objc_classlist", data, 8, 0}, {"__DATA", "__objc_catlist", data + 8, 8, 0}};
+    img1.sections = {{"__DATA", "__objc_classlist", data, 16, 0}, {"__DATA", "__objc_catlist", data + 16, 8, 0}};
     f.runtime.prepare_images(std::span(&img1, 1));
     require(f.call("_objc_getClass", {f.string("ZeroRoot")}) == zcls && f.call("_class_getInstanceSize", {zcls}) == 0,
             "zero-ivar root class failed to realize");
     const auto zobj = f.runtime.allocate(zcls);
     require(zobj != 0, "zero-ivar root class allocation failed");
+    require(f.call("_class_getSuperclass", {sub}) == zcls && !f.call("_class_getInstanceSize", {sub}),
+            "zero-ivar descendant gained phantom storage");
+    f.engine.write64(zobj, sub);
+    require(f.call("_object_getClass", {zobj}) == sub && f.call("_object_setClass", {zobj, zcls}) == sub,
+            "raw isa replacement did not preserve the previous class");
+    f.engine.write64(zobj, 0);
+    require(!f.call("_object_setClass", {zobj, zcls}) && f.engine.read64(zobj) == zcls, "cleared isa restoration");
     f.process.objects().dispose(zobj);
 
     // Second image defining duplicate class name "ZeroRoot" keeps first in objc_getClass.
@@ -544,7 +654,7 @@ void test_objc4_conformance_fixes() {
 }
 }
 int main() {
-    try { test_dispatch(false); test_dispatch(true); test_ownership_and_pools(); test_concurrent_initialization(); test_dynamic_registration(); test_protected_transaction_rollback(); test_protocols(); test_ivar_sliding(); test_probe_messages(); test_objc4_conformance_fixes(); }
+    try { test_dispatch(false); test_dispatch(true); test_tagged_pointers(); test_exchange_cache(); test_ownership_and_pools(); test_concurrent_initialization(); test_dynamic_registration(); test_protected_transaction_rollback(); test_protocols(); test_ivar_sliding(); test_probe_messages(); test_objc4_conformance_fixes(); }
     catch (const std::exception& error) { std::cerr << error.what() << '\n'; return 1; }
     std::cout << "Alchemy Objective-C tests passed\n";
 }

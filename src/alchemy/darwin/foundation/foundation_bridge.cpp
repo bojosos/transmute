@@ -42,6 +42,10 @@ struct FoundationBridge::Impl {
         const auto dictionaries = make_class("NSDictionary", root, ObjectKind::dictionary);
         for (const auto& [name, cls] : {std::pair{"NSArray", arrays}, std::pair{"NSDictionary", dictionaries}})
             objc.publish_class(name, cls, core_foundation_library);
+        // Clang can lower empty literals to these singletons even in a
+        // Foundation-only translation unit. Keep one identity across frameworks.
+        for (const auto* symbol : {"___NSArray0__", "___NSArray0__struct", "___NSDictionary0__", "___NSDictionary0__struct"})
+            process.install_export(foundation_library, symbol, {export_address(symbol), ExportKind::data});
         process.install_export(foundation_library, "___CFConstantStringClassReference",
             {strings, ExportKind::data});
 

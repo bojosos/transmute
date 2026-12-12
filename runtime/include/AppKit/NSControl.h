@@ -307,5 +307,7 @@ enum { NSProgressIndicatorStyleBar = 0, NSProgressIndicatorStyleSpinning = 1 };
 - (void)reloadData;
 @end
 #include "NSOutlineView.h"
+#include "NSDatePicker.h"
+#include "NSLevelIndicator.h"
 #endif
 #endif

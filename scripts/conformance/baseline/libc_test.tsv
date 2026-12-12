@@ -15,7 +15,7 @@ functional/fnmatch	XFAIL	fw-system	fails on real macOS too (FAIL); under Alchemy
 functional/fscanf	XFAIL	fw-system	fails on real macOS too (FAIL); under Alchemy: C:\dev\conformance\out\libc-test\src\functional\fscanf.c:78: ftell(f) failed (13 != 12)
 functional/fwscanf	XFAIL	fw-system	fails on real macOS too (FAIL); under Alchemy: C:\dev\conformance\out\libc-test\src\functional\fwscanf.c:61: ftell(f) failed (13 != 12)
 functional/iconv_open	BUILD	fw-system	C:\dev\conformance\out\libc-test\src\functional\iconv_open.c:3:10: fatal error: 'iconv.h' file not found
-functional/inet_pton	PASS	fw-system	
+functional/inet_pton	XFAIL	fw-system	fails on real macOS too (FAIL). Darwin accepts padded decimal IPv4 octets and padded IPv6 fields. See libc_apple/inet_pton/inet_pton_strip_leading_zeros.
 functional/ipc_msg	FAIL	fw-system	alchemy: Mach-O: unresolved strong import _msgctl from library ordinal -2
 functional/ipc_sem	FAIL	fw-system	C:\dev\conformance\out\libc-test\src\functional\ipc_sem.c:115: fork failed: Function not implemented
 functional/ipc_shm	FAIL	fw-system	C:\dev\conformance\out\libc-test\src\functional\ipc_shm.c:39: shmid = shmget(k, 100, IPC_CREAT|0666) failed: Function not implemented

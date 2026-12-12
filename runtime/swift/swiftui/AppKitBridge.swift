@@ -57,6 +57,39 @@ public struct NSViewRepresentableContext<Representable: NSViewRepresentable> {
     public var environment: EnvironmentValues { _environment }
 }
 
+// Keep the native view and coordinator together at the representable's
+// structural identity. The value describing them can change on each render.
+private final class _NativeView<R: NSViewRepresentable> {
+    let coordinator: R.Coordinator
+    let view: R.NSViewType
+
+    init(_ value: R, environment: EnvironmentValues) {
+        coordinator = value.makeCoordinator()
+        view = value.makeNSView(context: R.Context(_coordinator: coordinator, _environment: environment))
+    }
+
+    deinit { R.dismantleNSView(view, coordinator: coordinator) }
+}
+
+extension NSViewRepresentable {
+    internal func hosted(in scope: _HostContext) -> [_HostedLayout] {
+        let graph = scope.graph
+        let native: _NativeView<Self>
+        if let existing = graph.state[scope.path] as? _NativeView<Self> {
+            native = existing
+        } else {
+            native = _NativeView(self, environment: scope.environment)
+            graph.state[scope.path] = native
+        }
+        graph.used.insert(scope.path)
+        let context = Context(_coordinator: native.coordinator, _environment: scope.environment)
+        let view = native.view
+        updateNSView(view, context: context)
+        let size = sizeThatFits(.unspecified, nsView: view, context: context) ?? view.frame.size
+        return [_HostedLayout(size, views: [view]) { view.frame = $0 }]
+    }
+}
+
 // MARK: - Hosting
 
 public struct NSHostingSizingOptions: OptionSet {
@@ -88,10 +121,16 @@ open class NSHostingView<Content: View>: NSView {
     }
     private func rebuild() {
         let layout = graph.render(rootView)
-        for child in mounted?.views ?? [] { child.removeFromSuperview() }
+        // addSubview appends. Keep the longest prefix already present in
+        // order so updating a native control need not detach it from its window.
+        var pending = layout.views[...]
+        for child in mounted?.views ?? [] {
+            if child === pending.first { pending = pending.dropFirst() }
+            else { child.removeFromSuperview() }
+        }
         mounted = layout
         layout.aligned(in: bounds)
-        for child in layout.views { addSubview(child) }
+        for child in pending { addSubview(child) }
         setNeedsDisplay(true)
     }
 }

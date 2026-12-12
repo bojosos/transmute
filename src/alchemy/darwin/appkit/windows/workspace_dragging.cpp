@@ -517,7 +517,7 @@ void install_workspace_and_dragging(Support& support) {
     k.method(tvc, "setTabViewItems:", [](CpuState& s, GuestMemory&) {
         auto& kk = kit();
         const auto tab = kk.send(s.x[0], "view").x0;
-        for (const auto item : kk.items(kk.send(tab, "tabViewItems").x0)) static_cast<void>(kk.send_id(tab, "removeTabViewItem:", {item}));
+        for (const auto item : kk.items(kk.send(tab, "tabViewItems").x0)) static_cast<void>(kk.send_id(s.x[0], "removeTabViewItem:", {item}));
         for (const auto item : kk.items(s.x[2])) static_cast<void>(kk.send_id(s.x[0], "addTabViewItem:", {item}));
     }, "v@:@");
     k.method(tvc, "addTabViewItem:", [](CpuState& s, GuestMemory&) {
@@ -528,7 +528,16 @@ void install_workspace_and_dragging(Support& support) {
                 static_cast<void>(kk.send_id(s.x[0], "addChildViewController:", {child}));
     }, "v@:@");
     k.method(tvc, "removeTabViewItem:", [](CpuState& s, GuestMemory&) {
-        static_cast<void>(kit().send_id(kit().send(s.x[0], "view").x0, "removeTabViewItem:", {s.x[2]}));
+        auto& kk = kit();
+        const auto tab = kk.send(s.x[0], "view").x0;
+        if (!s.x[2] || kk.send(s.x[2], "tabView").x0 != tab) return;
+        // Removing the item may release the last reference or invoke a selection delegate.
+        const auto child = kk.autorelease(kk.retain(kk.send(s.x[2], "viewController").x0));
+        static_cast<void>(kk.send_id(tab, "removeTabViewItem:", {s.x[2]}));
+        if (!child || kk.send(child, "parentViewController").x0 != s.x[0]) return;
+        for (const auto other : kk.items(kk.send(tab, "tabViewItems").x0))
+            if (kk.send(other, "viewController").x0 == child) return;
+        static_cast<void>(kk.send(child, "removeFromParentViewController"));
     }, "v@:@");
     k.method(tvc, "selectedTabViewItemIndex", [](CpuState& s, GuestMemory&) {
         auto& kk = kit();

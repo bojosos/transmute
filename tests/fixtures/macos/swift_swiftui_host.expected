@@ -10,6 +10,14 @@ positioned true true
 resized true
 rows 3 30.0
 overlay 2
+native true 2 true
+fitting 72.0 98.0 98.0
+removed [2] 1 true
+dismantled [2, 1] 0
+retained 0 42.0
+owned true 1
+new identity true 2
 model true 10 false
 observed true
+owned observed true 2
 done

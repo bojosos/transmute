@@ -44,6 +44,9 @@ def assemble(sdk, temp, engine, fixture, env):
     frameworks.mkdir(parents=True)
     (usr / "lib").mkdir(parents=True)
     shutil.copytree(ROOT / "runtime/include", usr / "include")
+    # Swift's overlay has its own Foundation, AppKit and ObjectiveC modules.
+    # Enable automatic discovery of the SDK map only inside the staged SDK.
+    (usr / "include/Alchemy.modulemap").rename(usr / "include/module.modulemap")
     (usr / "objc").mkdir()
     shutil.copyfile(ROOT / "runtime/objc/AlchemyObjC.h", usr / "objc/AlchemyObjC.h")
     shutil.copyfile(ROOT / "LICENSE", sdk / "LICENSE")
@@ -97,6 +100,10 @@ def verify(sdk, temp, engine, compiler, linker, env, blender_source, llvm_source
         (tests / "layout.m", ["-fno-objc-exceptions"], ["AppKit", "Foundation"], "SDK AppKit layout passed"),
         (tests / "pointers.m", ["-fno-objc-exceptions", "-fno-blocks"], ["Foundation"], "SDK pointers passed"),
         (tests / "calendar.m", ["-fno-objc-exceptions"], ["Foundation"], "SDK calendar passed"),
+        (tests / "text_pipeline.m", ["-fblocks", "-fno-objc-exceptions"], ["Foundation"], "SDK text pipeline passed"),
+        (tests / "controllers.m", ["-fblocks", "-fno-objc-exceptions"], cocoa, "SDK controllers passed"),
+        (tests / "toolbar_controls.m", ["-fblocks", "-fno-objc-exceptions"], cocoa, "SDK toolbar controls passed"),
+        (tests / "formatters.m", ["-fblocks", "-fno-objc-exceptions"], ["Foundation"], "SDK formatters passed"),
         (tests / "dispatch.c", ["-std=c11", "-fblocks"], [], "SDK dispatch passed"),
         (tests / "events.c", ["-std=c11"], [], "SDK events passed"),
         (tests / "mach.c", ["-std=c11"], [], "SDK Mach passed"),

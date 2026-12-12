@@ -168,7 +168,7 @@ libc_apple/getenv/setenv_getenv	PASS	fw-system
 libc_apple/getenv/setenv_getenv_copy_np	PASS	fw-system	
 libc_apple/getenv/setenv_overwrite	PASS	fw-system	
 libc_apple/getenv/setenv_overwrite_getenv_copy_np	PASS	fw-system	
-libc_apple/inet_pton/inet_pton_strip_leading_zeros	FAIL	fw-system	[FAIL] C:\dev\conformance\out\libc_apple\src\inet_pton.c:27: address_octal_pton == int_address_decimal: Address is interpreted the same as the address without leading zeros
+libc_apple/inet_pton/inet_pton_strip_leading_zeros	PASS	fw-system
 libc_apple/locale/locale_PR_23679075	SKIP	fw-system	excluded upstream
 libc_apple/locale/locale_PR_24165555	SKIP	fw-system	excluded upstream
 libc_apple/locale/locale_PR_28774201	SKIP	fw-system	excluded upstream

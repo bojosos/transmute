@@ -205,26 +205,23 @@ std::vector<NetworkInterface> network_interfaces() {
         if ((*interfaces)[position].index) result.push_back({(*interfaces)[position].index, names[position]});
     return result;
 }
-// Darwin inet_pton treats zero-padded components of a dotted quad as
-// decimal, including a quad at the end of an IPv6 literal. Keep the host
-// parser strict for all other callers, including network policy checks.
+// Darwin accepts zero padding in both hexadecimal groups and decimal
+// octets, including an IPv4 tail. Preserve every separator (especially
+// empty groups) and leave syntax, width and range checks to the strict
+// host parser. Network policy callers never receive this normalization.
 std::optional<net::Address> darwin_pton(std::string_view input) {
     if (input.find_first_of("[]%") != std::string_view::npos) return std::nullopt;
-    if (input.find('.') == std::string_view::npos) return net::parse_numeric(input);
-    const auto colon = input.rfind(':');
+    if (const auto parsed = net::parse_numeric(input)) return parsed;
+    if (input.find('0') == std::string_view::npos) return std::nullopt;
     std::string normalized;
-    if (colon != std::string_view::npos) {
-        normalized.assign(input.substr(0, colon + 1));
-        input.remove_prefix(colon + 1);
-    }
-    for (unsigned part = 0; part < 4; ++part) {
-        const auto dot = input.find('.');
-        if ((dot == std::string_view::npos) != (part == 3)) return std::nullopt;
-        auto component = input.substr(0, dot);
+    for (;;) {
+        const auto separator = input.find_first_of(":.");
+        auto component = input.substr(0, separator);
         while (component.size() > 1 && component.front() == '0') component.remove_prefix(1);
-        if (part) normalized += '.';
         normalized += component;
-        if (part != 3) input.remove_prefix(dot + 1);
+        if (separator == std::string_view::npos) break;
+        normalized += input[separator];
+        input.remove_prefix(separator + 1);
     }
     return net::parse_numeric(normalized);
 }

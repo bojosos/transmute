@@ -8,7 +8,6 @@ FOUNDATION_EXPORT NSCalendarIdentifier const NSCalendarIdentifierGregorian;
 FOUNDATION_EXPORT NSCalendarIdentifier const NSCalendarIdentifierISO8601;
 FOUNDATION_EXPORT NSCalendarIdentifier const NSGregorianCalendar;
 
-typedef NSUInteger NSCalendarUnit;
 enum {
     NSCalendarUnitEra = 1 << 1, NSCalendarUnitYear = 1 << 2, NSCalendarUnitMonth = 1 << 3,
     NSCalendarUnitDay = 1 << 4, NSCalendarUnitHour = 1 << 5, NSCalendarUnitMinute = 1 << 6,

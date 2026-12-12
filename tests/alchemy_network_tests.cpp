@@ -207,12 +207,26 @@ void pairs_legacy_lookups_and_interfaces() {
     require(f.call("_if_indextoname", {UINT32_MAX, copy}) == 0 && f.error() == 6, "missing interface index error incorrect");
     require(f.call("_inet_ntop", {2, 1, copy, 16}) == 0 && f.error() == 14, "inet source pointer unchecked");
     require(f.call("_inet_pton", {2, f.string("not-an-ip"), output}) == 0, "inet invalid string convention incorrect");
+    require(f.call("_inet_pton", {2, f.string("1.2.03.4"), output}) == 1 &&
+            f.engine.read32(output) == 0x04030201, "Darwin accepts a single padded decimal octet");
+    require(f.call("_inet_addr", {f.string("010.020.030.040")}) == 0x20181008,
+            "legacy inet_addr must retain octal parsing");
     require(f.call("_inet_pton", {2, f.string("010.020.030.040"), output}) == 1 &&
             f.engine.read32(output) == 0x281e140a, "inet_pton must parse zero-padded octets as decimal");
     require(f.call("_inet_pton", {2, f.string("0256.0.0.1"), output}) == 0 &&
             f.engine.read32(output) == 0x281e140a, "inet_pton must leave the destination untouched on overflow");
     require(f.call("_inet_pton", {30, f.string("::ffff:010.020.030.040"), copy}) == 1 &&
             f.engine.read32(copy + 12) == 0x281e140a, "inet_pton embedded IPv4 decimal parsing");
+    require(f.call("_inet_pton", {30, f.string("::012.34.56.78"), copy}) == 1 &&
+            f.engine.read32(copy + 12) == 0x4e38220c, "inet_pton compatible IPv4 decimal parsing");
+    require(f.call("_inet_pton", {30, f.string("a:0b:00c:000d:0000e:f::"), copy}) == 1 &&
+            f.engine.read64(copy) == 0x0d000c000b000a00ULL && f.engine.read64(copy + 8) == 0x0f000e00,
+            "Darwin accepts padded IPv6 fields that fit in 16 bits");
+    for (const auto* invalid : {"::010000", "0::0::1", "::ffff:0.1.0256.3", "::ffff:010..2.3",
+                                "::ffff:00.1.2.", "::ffff:0x10.1.2.3", "[::00001]", "fe80::00001%7"})
+        require(f.call("_inet_pton", {30, f.string(invalid), copy}) == 0 &&
+                f.engine.read64(copy) == 0x0d000c000b000a00ULL && f.engine.read64(copy + 8) == 0x0f000e00,
+                "inet_pton must reject malformed IPv6 without partial writes");
 }
 }
 int main() {

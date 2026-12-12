@@ -271,14 +271,25 @@ extension EnvironmentValues {
 
 @frozen @propertyWrapper
 public struct Environment<Value>: DynamicProperty {
-    @usableFromInline @frozen
-    internal enum Content {
-        case keyPath(KeyPath<EnvironmentValues, Value>)
-        case value(Value)
+    internal let keyPath: KeyPath<EnvironmentValues, Value>
+    internal let current: _StateBox<Value?>
+    public init(_ keyPath: KeyPath<EnvironmentValues, Value>) {
+        AlchemySwiftUI.requireLocalLayout("Environment")
+        self.keyPath = keyPath
+        current = _StateBox(nil)
     }
-    @usableFromInline internal var content: Content
-    @inlinable public init(_ keyPath: KeyPath<EnvironmentValues, Value>) { _alchemyLayoutUnestablished("Environment") }
-    @inlinable public var wrappedValue: Value { _alchemyLayoutUnestablished("Environment") }
+    public var wrappedValue: Value {
+        AlchemySwiftUI.requireLocalLayout("Environment")
+        return current.value ?? EnvironmentValues()[keyPath: keyPath]
+    }
+}
+
+extension Environment: _HostedProperty {
+    func install(_ context: _HostContext) {
+        AlchemySwiftUI.requireLocalLayout("Environment")
+        // A nil optional is itself a valid environment value.
+        current.value = .some(context.environment[keyPath: keyPath])
+    }
 }
 
 @usableFromInline

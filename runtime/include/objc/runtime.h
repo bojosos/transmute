@@ -26,6 +26,7 @@ enum {
 extern "C" {
 #endif
 Class object_getClass(id object);
+const char *object_getClassName(id object);
 Class object_setClass(id object, Class cls);
 BOOL object_isClass(id object);
 id object_copy(id object, size_t extraBytes);

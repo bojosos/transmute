@@ -657,13 +657,35 @@ public struct EquatableView<Content: Equatable & View>: View {
     public var body: Never { _alchemyLayoutUnestablished("EquatableView") }
 }
 
-// @frozen as Apple documents it; the stored field is a placeholder until the layout survey establishes the layout.
+// As with State, this storage is for clients built against this module.
 @frozen @propertyWrapper
 public struct StateObject<ObjectType: ObservableObject>: DynamicProperty {
-    internal var _placeholder: ObjectType?
-    public init(wrappedValue thunk: @autoclosure @escaping () -> ObjectType) { _alchemyLayoutUnestablished("StateObject") }
-    public var wrappedValue: ObjectType { _alchemyLayoutUnestablished("StateObject") }
-    public var projectedValue: ObservedObject<ObjectType>.Wrapper { _alchemyLayoutUnestablished("StateObject") }
+    internal let make: () -> ObjectType
+    internal let installed: _StateBox<ObjectType?>
+    public init(wrappedValue thunk: @autoclosure @escaping () -> ObjectType) {
+        AlchemySwiftUI.requireLocalLayout("StateObject")
+        make = thunk
+        installed = _StateBox(nil)
+    }
+    public var wrappedValue: ObjectType {
+        AlchemySwiftUI.requireLocalLayout("StateObject")
+        return installed.value ?? make()
+    }
+    public var projectedValue: ObservedObject<ObjectType>.Wrapper {
+        ObservedObject(wrappedValue: wrappedValue).projectedValue
+    }
+}
+
+extension StateObject: _HostedProperty {
+    func install(_ context: _HostContext) {
+        AlchemySwiftUI.requireLocalLayout("StateObject")
+        let graph = context.graph
+        let object = graph.state[context.path] as? ObjectType ?? make()
+        graph.state[context.path] = object
+        graph.used.insert(context.path)
+        installed.value = object
+        graph.observe(object)
+    }
 }
 
 extension EnvironmentObject {

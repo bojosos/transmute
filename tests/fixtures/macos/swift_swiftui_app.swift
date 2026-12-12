@@ -41,6 +41,34 @@ final class FixtureDelegate: NSObject, NSApplicationDelegate {
             Text("Item")
         })
         print("overlay", controller.view.subviews.count)
+        let events = LabelEvents()
+        let labels = NSHostingView(rootView: NativeLabels(ids: [1, 2], events: events))
+        let native = labels.subviews.object(at: 0) as! NSTextField
+        let initialSize = native.frame.size
+        labels.rootView = NativeLabels(ids: [2, 1], events: events, disabled: true)
+        let moved = labels.subviews.object(at: 1) as! NSTextField
+        print("native", moved === native, events.made, moved.stringValue.isEqual(to: "1:2:false"._bridgeToObjectiveC()))
+        print("fitting", initialSize.width, moved.frame.size.width, labels.intrinsicContentSize.width)
+        labels.rootView = NativeLabels(ids: [1], events: events)
+        print("removed", events.removed, labels.subviews.count, moved === labels.subviews.object(at: 0) as! NSTextField)
+        labels.rootView = NativeLabels(ids: [], events: events)
+        print("dismantled", events.removed, labels.subviews.count)
+        let plain = NSHostingView(rootView: PlainView())
+        let child = plain.subviews.object(at: 0) as! CountedView
+        plain.rootView = PlainView()
+        print("retained", child.removals, plain.intrinsicContentSize.width)
+        let factory = ModelFactory()
+        let owned = NSHostingView(rootView: OwnedRow(id: 1, factory: factory))
+        func checkOwned(_ value: String) -> Bool {
+            let label = owned.subviews.object(at: 0) as! NSTextField
+            return label.stringValue.isEqual(to: value._bridgeToObjectiveC())
+        }
+        (owned.subviews.object(at: 1) as! NSButton).performClick(nil)
+        owned.rootView = OwnedRow(id: 1, factory: factory, disabled: true)
+        print("owned", checkOwned("1:false"), factory.created)
+        owned.rootView = OwnedRow(id: 2, factory: factory)
+        print("new identity", checkOwned("0:true"), factory.created)
+        factory.model?.count = 79
         let model = CounterModel()
         let active = NSHostingView(rootView: Form(model: model))
         (active.subviews.object(at: 1) as! NSButton).performClick(nil)
@@ -54,6 +82,7 @@ final class FixtureDelegate: NSObject, NSApplicationDelegate {
         Task { @MainActor in
             let label = active.subviews.object(at: 0) as! NSTextField
             print("observed", label.stringValue.isEqual(to: "Count 25"._bridgeToObjectiveC()))
+            print("owned observed", checkOwned("79:true"), factory.created)
             print("done")
             exit(0)
         }
@@ -65,8 +94,98 @@ final class FixtureDelegate: NSObject, NSApplicationDelegate {
 }
 
 #if ALCHEMY_SWIFTUI_HOSTING
+final class CountedView: NSView {
+    var removals = 0
+    override func removeFromSuperview() {
+        removals += 1
+        super.removeFromSuperview()
+    }
+}
+
+struct PlainView: NSViewRepresentable {
+    func makeNSView(context: Context) -> CountedView {
+        CountedView(frame: CGRect(origin: CGPoint(), size: CGSize(width: 42, height: 24)))
+    }
+    func updateNSView(_ view: CountedView, context: Context) {}
+}
+
+final class LabelEvents {
+    var made = 0
+    var removed: [Int] = []
+}
+
+struct NativeLabel: NSViewRepresentable {
+    final class Coordinator {
+        let label: NativeLabel
+        var updates = 0
+        init(_ label: NativeLabel) { self.label = label }
+    }
+
+    let id: Int
+    let events: LabelEvents
+
+    func makeCoordinator() -> Coordinator { Coordinator(self) }
+    func makeNSView(context: Context) -> NSTextField {
+        events.made += 1
+        return NSTextField.label(with: ""._bridgeToObjectiveC())
+    }
+    func updateNSView(_ view: NSTextField, context: Context) {
+        context.coordinator.updates += 1
+        view.stringValue = "\(id):\(context.coordinator.updates):\(context.environment.isEnabled)"._bridgeToObjectiveC()
+    }
+    func sizeThatFits(_ proposal: ProposedViewSize, nsView: NSTextField, context: Context) -> CGSize? {
+        CGSize(width: context.environment.isEnabled ? 72 : 98, height: 24)
+    }
+    static func dismantleNSView(_ view: NSTextField, coordinator: Coordinator) {
+        coordinator.label.events.removed.append(coordinator.label.id)
+    }
+}
+
+struct NativeLabels: View {
+    let ids: [Int]
+    let events: LabelEvents
+    var disabled = false
+    var body: some View {
+        VStack {
+            ForEach(ids, id: \.self) { id in NativeLabel(id: id, events: events).disabled(disabled) }
+        }
+    }
+}
+
 final class CounterModel: ObservableObject {
     @Published var count = 0
+}
+
+final class ModelFactory {
+    var created = 0
+    weak var model: CounterModel?
+    func make() -> CounterModel {
+        let value = CounterModel()
+        created += 1
+        model = value
+        return value
+    }
+}
+
+struct OwnedRow: View {
+    let id: Int
+    let factory: ModelFactory
+    var disabled = false
+    var body: some View {
+        ForEach([id], id: \.self) { _ in OwnedCounter(factory: factory).disabled(disabled) }
+    }
+}
+
+struct OwnedCounter: View {
+    @StateObject private var model: CounterModel
+    @Environment(\.isEnabled) private var enabled
+    init(factory: ModelFactory) { _model = StateObject(wrappedValue: factory.make()) }
+    var body: some View {
+        VStack {
+            Text("\(model.count):\(enabled)")
+            Button("Increment") { $model.count.wrappedValue += 1 }
+        }
+    }
 }
 
 struct ModelLabel: View {

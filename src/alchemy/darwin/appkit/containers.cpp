@@ -50,7 +50,7 @@ struct TabState final : ObjectPayload {
     bool draws_background{true};
 };
 struct TabItemState final : ObjectPayload {
-    Address label{}, view{}, identifier{}, tab_view{};    // label/view/identifier +1
+    Address label{}, view{}, identifier{}, view_controller{}, tab_view{};    // tab_view is non-owning
     Address color{};
 };
 struct SplitState final : ObjectPayload {
@@ -803,15 +803,16 @@ void AppKit::install_tabs_and_splits() {
         item_of(s.x[0])->view = send(send(view, "alloc").x0, "initWithFrame:", registers).x0;
     });
     method(ti, "init", [this](CpuState& s, GuestMemory&) { s.x[0] = send_id(s.x[0], "initWithIdentifier:", {0}); });
-    class_method(ti, "tabViewItemWithViewController:", [this](CpuState& s, GuestMemory&) {
+    class_method(ti, "tabViewItemWithViewController:", [this, item_of](CpuState& s, GuestMemory&) {
         const auto made = send_id(send(s.x[0], "alloc").x0, "initWithIdentifier:", {0});
+        assign(item_of(made)->view_controller, s.x[2]);
         static_cast<void>(send_id(made, "setView:", {send(s.x[2], "view").x0}));
         if (responds(s.x[2], "title")) static_cast<void>(send_id(made, "setLabel:", {send(s.x[2], "title").x0}));
         s.x[0] = autorelease(made);
     });
     method(ti, "dealloc", [this](CpuState& s, GuestMemory&) {
         if (const auto state = objc.find_host_state<TabItemState>(s.x[0]))
-            for (auto* slot : {&state->label, &state->view, &state->identifier}) release(std::exchange(*slot, 0));
+            for (auto* slot : {&state->label, &state->view, &state->identifier, &state->view_controller}) release(std::exchange(*slot, 0));
         static_cast<void>(objc.send_super(s.x[0], tab_view_item, sel("dealloc")));
     }, "v@:");
     method(ti, "label", [this, item_of](CpuState& s, GuestMemory&) { const auto l = item_of(s.x[0])->label; s.x[0] = l ? l : auto_string(""); });
@@ -822,6 +823,7 @@ void AppKit::install_tabs_and_splits() {
     }, "v@:@");
     method(ti, "identifier", [item_of](CpuState& s, GuestMemory&) { s.x[0] = item_of(s.x[0])->identifier; });
     method(ti, "setIdentifier:", [this, item_of](CpuState& s, GuestMemory&) { assign(item_of(s.x[0])->identifier, s.x[2]); }, "v@:@");
+    method(ti, "viewController", [item_of](CpuState& s, GuestMemory&) { s.x[0] = item_of(s.x[0])->view_controller; });
     method(ti, "view", [item_of](CpuState& s, GuestMemory&) { s.x[0] = item_of(s.x[0])->view; });
     method(ti, "setView:", [this, item_of, tab_of](CpuState& s, GuestMemory&) {
         const auto state = item_of(s.x[0]);

@@ -55,6 +55,23 @@ static long increment(id self, SEL command, long value) {
     return self && sel_isEqual(command, sel_registerName("increment:")) ? value + 1 : -1;
 }
 
+static int inspect_class_identity(void) {
+    Class owner = [FirstMessage class], replacement = [RawObject class];
+    id instance = class_createInstance(owner, 0);
+    if (!instance || class_getInstanceSize(owner) != class_getInstanceSize(replacement)) return 34;
+    // Guest runtimes may write a compatible isa word before asking libobjc
+    // for the previous class, or clear a recycled instance before restoring it.
+    memcpy((void *)instance, &replacement, sizeof replacement);
+    if (object_getClass(instance) != replacement || strcmp(object_getClassName(instance), "RawObject")) return 35;
+    if (object_setClass(instance, owner) != replacement || object_getClass(instance) != owner) return 36;
+    memset((void *)instance, 0, sizeof(Class));
+    if (object_setClass(instance, owner) != Nil || object_getClass(instance) != owner) return 37;
+    [instance release];
+    const char *noObject = object_getClassName(nil), *noClass = class_getName(Nil);
+    if (!noObject || !noClass || strcmp(noObject, "nil") || strcmp(noClass, "nil")) return 38;
+    return 0;
+}
+
 @protocol TypedFactory
 - (FirstMessage *)makeFirst;
 - (RawObject *)makeRaw;
@@ -117,6 +134,8 @@ int main(void) {
     @autoreleasepool {
         int first = inspect_initialization();
         if (first) return first;
+        int identity = inspect_class_identity();
+        if (identity) return identity;
         int encodings = inspect_encodings();
         if (encodings) return encodings;
         int names = inspect_names();

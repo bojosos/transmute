@@ -1315,7 +1315,14 @@ struct Extra {
         method(t, "timeIntervalSinceDate:", [this](auto& state, auto&) { return_double(state, cf.date_time(state.x[0]) - cf.date_time(state.x[2])); }, false, "d@:@");
         method(t, "dateByAddingTimeInterval:", [this, when](auto& state, auto&) { state.x[0] = autorelease(cf.date(cf.date_time(state.x[0]) + when(state))); }, false, "@@:d");
         method(t, "compare:", [this](auto& state, auto&) { state.x[0] = cf.invoke("CFDateCompare", std::array<Address, 3>{state.x[0], state.x[2], 0}); }, false, "q@:@");
-        method(t, "isEqualToDate:", [this](auto& state, auto&) { state.x[0] = state.x[2] && cf.date_time(state.x[0]) == cf.date_time(state.x[2]); }, false, "B@:@");
+        for (const auto* selector : {"isEqual:", "isEqualToDate:"}) method(t, selector, [this](auto& state, auto&) {
+            const auto other = state.x[2];
+            state.x[0] = state.x[0] == other ||
+                (kind(other) == ObjectKind::date && cf.date_time(state.x[0]) == cf.date_time(other));
+        }, false, "B@:@");
+        method(t, "hash", [this](auto& state, auto&) {
+            state.x[0] = cf.invoke("CFHash", std::array<Address, 1>{state.x[0]});
+        }, false, "Q@:");
         for (const auto later : {false, true}) method(t, later ? "laterDate:" : "earlierDate:", [this, later](auto& state, auto&) {
             const auto a = cf.date_time(state.x[0]), b = cf.date_time(state.x[2]);
             if (later ? b > a : b < a) state.x[0] = state.x[2];

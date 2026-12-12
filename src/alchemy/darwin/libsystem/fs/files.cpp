@@ -1353,8 +1353,26 @@ void DarwinServices::Impl::install_libsystem_files() {
             clone_force = 1 << 25, check = 1 << 16;
         const auto flags = s.x[3];
         if (s.x[2]) { std::lock_guard lock(mutex); if (!copy_states.contains(s.x[2])) throw ServiceError{einval}; }
-        if (!s.x[0] || !s.x[1]) throw ServiceError{einval}; // descriptor-only forms use fcopyfile
-        const auto from = filesystem_path(m, s.x[0], false), to = filesystem_path(m, s.x[1]);
+        if (!s.x[0]) throw ServiceError{einval};
+        const auto from = filesystem_path(m, s.x[0], false);
+        if (flags & check) {
+            // Metadata discovery is read-only. libarchive asks about the
+            // source with a null destination, including for directories.
+            constexpr std::uint64_t xattr = 1 << 2, nofollow_source = 1 << 18;
+            std::error_code error;
+            const auto source = flags & nofollow_source ? std::filesystem::symlink_status(from, error)
+                                                        : std::filesystem::status(from, error);
+            if (error) throw ServiceError{host_error(error)};
+            if (!std::filesystem::exists(source)) throw ServiceError{enoent};
+            // The guest ACL provider exposes no extended ACLs. Symbolic links
+            // have no attributes of their own in Alchemy's filesystem.
+            if (!(flags & xattr) || std::filesystem::is_symlink(source)) return std::uint64_t{0};
+            const auto names = host::files::list_attributes(path_text(from));
+            if (!names) throw ServiceError{file_failure(names.error())};
+            return names->empty() ? std::uint64_t{0} : xattr;
+        }
+        if (!s.x[1]) throw ServiceError{einval};
+        const auto to = filesystem_path(m, s.x[1]);
         if (s.x[2]) {
             // The state names the paths and counts the bytes copied (copyfile_state_get).
             const auto source = text(m, s.x[0]), destination = text(m, s.x[1]);
@@ -1375,7 +1393,7 @@ void DarwinServices::Impl::install_libsystem_files() {
             std::lock_guard lock(mutex);
             if (const auto found = copy_states.find(s.x[2]); found != copy_states.end() && !size_error) found->second.copied = static_cast<std::int64_t>(size);
         };
-        if (flags & check) throw ServiceError{45};
+        if (flags & ((1U << 22) | (1U << 23))) throw ServiceError{45}; // AppleDouble pack/unpack
         if (flags & clone_force) throw ServiceError{45};   // no copy-on-write clones on the host
         std::error_code error;
         const auto source = std::filesystem::status(from, error);

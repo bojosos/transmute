@@ -1250,6 +1250,9 @@ void extended_attributes(Fixture& f) {
     const auto set_status = f.call(sys, "_setxattr", {path, name, value, 1, 0, 0});
     require(set_status == 0, "setxattr (" + std::to_string(result(set_status)) + ", errno " + std::to_string(guest_errno(f)) + ")");
     require(f.call(sys, "_getxattr", {path, name, 0, 0, 0, 0}) == 1, "getxattr size");
+    require(f.call(sys, "_copyfile", {path, 0, 0, 0x10007}) == 4 &&
+            f.call(sys, "_copyfile", {path, 0, 0, 0x10001}) == 0,
+            "COPYFILE_CHECK reports only requested metadata, without a destination");
     const auto buffer = f.block(64);
     require(f.call(sys, "_fgetxattr", {descriptor, name, buffer, 64, 0, 0}) == 1 && f.memory().read8(buffer) == '1', "fgetxattr value");
     require(result(f.call(sys, "_setxattr", {path, name, value, 1, 0, 2})) == -1 && guest_errno(f) == 17, "XATTR_CREATE on an existing attribute");

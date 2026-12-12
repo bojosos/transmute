@@ -36,8 +36,8 @@ objc4/badPoolCompat-watchos	SKIP	fw-system	TEST_CONFIG OS=watchos
 objc4/badPoolCompat-watchos-simulator	SKIP	fw-system	TEST_CONFIG OS=watchsimulator
 objc4/badSuperclass	FAIL	fw-system	alchemy: Mach-O: unresolved strong import __objc_flush_caches from library ordinal -2
 objc4/badSuperclass2	FAIL	fw-system	alchemy: Mach-O: unresolved strong import __objc_flush_caches from library ordinal -2
-objc4/badTagClass	FAIL	fw-system	alchemy: Mach-O: unresolved strong import __objc_registerTaggedPointerClass from library ordinal -2
-objc4/badTagIndex	FAIL	fw-system	alchemy: Mach-O: unresolved strong import __objc_registerTaggedPointerClass from library ordinal -2
+objc4/badTagClass	PASS	fw-system
+objc4/badTagIndex	PASS	fw-system
 objc4/bigrc	FAIL	fw-system	timed out
 objc4/blocksAsImps	BUILD	fw-system	C:\dev\conformance\out\objc4\test\blocksAsImps.m:6:9: fatal error: 'Foundation/Foundation.h' file not found
 objc4/bool	PASS	fw-system	
@@ -47,7 +47,7 @@ objc4/cacheflush-constant	BUILD	fw-system	C:\dev\conformance\out\objc4\test\cach
 objc4/category	FAIL	fw-system	alchemy: Objective-C metadata: unsupported Swift stub categories (__objc_catlist2)
 objc4/cdtors	BUILD	fw-system	ld64.lld: error: library not found for -lc++
 objc4/classgetclass	FAIL	fw-system	alchemy: Mach-O: unresolved strong import _gdb_class_getClass from library ordinal -2
-objc4/classname	FAIL	fw-system	alchemy: Objective-C object has invalid isa during synthetic guest call 0x710000005960 [guest pc 0x710000005960, thread 1]
+objc4/classname	PASS	fw-system
 objc4/classpair	BUILD	fw-system	ld64.lld: error: library not found for -lc++
 objc4/classpair-stress	PASS	fw-system	
 objc4/classpairAddMethod	FAIL	fw-system	alchemy: disposing registered Objective-C classes is unsupported during synthetic guest call 0x7100000060f0 [guest pc 0x7100000060f0, thread 1]
@@ -77,7 +77,7 @@ objc4/duplicatedClasses3	FAIL	fw-system	alchemy: duplicate Objective-C class Dup
 objc4/enumClasses	XFAIL	fw-system	fails on real macOS too (FAIL); under Alchemy: BAD: failed assertion 'hasClaws != 3' (0x00000000 != 0x00000003) at enumClasses.m:250
 objc4/enumDynamicClasses	SKIP	fw-system	Swift test
 objc4/exc	FAIL	fw-system	alchemy: Mach-O: unresolved strong import __objc_flush_caches from library ordinal -2
-objc4/exchangeImp	FAIL	fw-system	alchemy: Mach-O: unresolved strong import _class_copyImpCache from library ordinal -2
+objc4/exchangeImp	PASS	fw-system
 objc4/fakeRealizedClass	FAIL	fw-system	alchemy: Objective-C metadata: nonlazy class absent from class list
 objc4/fakeRealizedClass2	FAIL	fw-system	alchemy: Objective-C metadata: nonlazy class absent from class list
 objc4/faultLeaks	XFAIL	fw-system	fails on real macOS too (FAIL); under Alchemy: posix_spawn: Undefined error: 0
@@ -183,10 +183,10 @@ objc4/synchronized	PASS	fw-system
 objc4/synchronized-counter	BUILD	fw-system	C:\dev\conformance\out\objc4\test\synchronized-counter.m:11:10: fatal error: 'System/pthread_machdep.h' file not found
 objc4/synchronized-grid	PASS	fw-system	
 objc4/taggedNSPointers	BUILD	fw-system	C:\dev\conformance\out\objc4\test\taggedNSPointers.m:6:9: fatal error: 'Foundation/Foundation.h' file not found
-objc4/taggedPointers	FAIL	fw-system	alchemy: Mach-O: unresolved strong import _objc_debug_taggedpointer_obfuscator from library ordinal -2
-objc4/taggedPointersAllClasses	FAIL	fw-system	alchemy: Mach-O: unresolved strong import _objc_debug_tag60_permutations from library ordinal -2
-objc4/taggedPointersDisabled	FAIL	fw-system	alchemy: Mach-O: unresolved strong import _objc_debug_taggedpointer_mask from library ordinal -2
-objc4/taggedPointersTagObfuscationDisabled	FAIL	fw-system	alchemy: Mach-O: unresolved strong import _objc_debug_tag60_permutations from library ordinal -2
+objc4/taggedPointers	PASS	fw-system
+objc4/taggedPointersAllClasses	PASS	fw-system
+objc4/taggedPointersDisabled	PASS	fw-system
+objc4/taggedPointersTagObfuscationDisabled	PASS	fw-system
 objc4/tbi	SKIP	fw-system	TEST_CONFIG OS=iphoneos
 objc4/unexpectedBuildOutput	BUILD	fw-system	C:\dev\conformance\out\objc4\test\unexpectedBuildOutput.mm:5:10: fatal error: 'Foundation/Foundation.h' file not found
 objc4/uniquelyref	BUILD	fw-system	C:\dev\conformance\out\objc4\test\uniquelyref.m:7:10: fatal error: 'Foundation/Foundation.h' file not found

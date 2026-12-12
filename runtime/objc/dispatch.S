@@ -18,7 +18,7 @@
 // The host lookup helper accepts (receiver, selector, super-mode), returning
 // IMP. On a miss x0-x8, q0-q7, the original SP and LR survive the lookup;
 // x15 carries the super mode across it. Nil receivers return zero in x0, x1
-// and v0-v3; tagged pointers take the slow path, which rejects them.
+// and v0-v3; tagged pointers take the slow path for registered slot lookup.
 .text
 .p2align 2
 .global alchemy_objc_dispatch

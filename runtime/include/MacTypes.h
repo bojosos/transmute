@@ -11,6 +11,8 @@ typedef int32_t SInt32;
 typedef uint64_t UInt64;
 typedef int64_t SInt64;
 typedef SInt16 OSErr;
+typedef SInt16 LangCode;
+typedef SInt16 RegionCode;
 typedef SInt32 OSStatus;
 typedef UInt32 FourCharCode;
 typedef FourCharCode OSType;

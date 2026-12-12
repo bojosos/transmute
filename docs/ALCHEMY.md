@@ -255,6 +255,9 @@ rules, and branding; Apple's software licenses can be reviewed at its
 
 ## Milestones and ongoing work
 
+For runnable command-line comparisons, see [Ninja, CMake, CTest and CPack under
+Alchemy and Darling](ALCHEMY_TOOL_COMPARISON.md).
+
 The initial CLI, bundled Python ([ALCHEMY_PYTHON.md](ALCHEMY_PYTHON.md)),
 AppKit/Quartz2D/Metal GUI, multi-process Chrome ([ALCHEMY_CHROME_AUDIT.md](ALCHEMY_CHROME_AUDIT.md)),
 VS Code ([ALCHEMY_VSCODE.md](ALCHEMY_VSCODE.md)), QLab ([ALCHEMY_QLAB_AUDIT.md](ALCHEMY_QLAB_AUDIT.md)),

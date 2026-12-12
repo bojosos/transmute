@@ -653,5 +653,9 @@ enum { NSAlertFirstButtonReturn = 1000, NSAlertSecondButtonReturn = 1001, NSAler
 #include "NSCollectionView.h"
 #include "NSSplitView.h"
 #include "NSDocumentController.h"
+#include "NSController.h"
+#include "NSTabView.h"
+#include "NSSplitViewController.h"
+#include "NSToolbar.h"
 #endif /* __OBJC__ */
 #endif
