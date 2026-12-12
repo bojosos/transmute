@@ -2234,14 +2234,19 @@ const void* host_entry_adapter(const void* host) {
     a.mov(32, x64::ptr(x64::Gp::r15, ctx_disp(offsetof(GuestContext, hw_rsb_free))),
           static_cast<std::int32_t>(kHwRsbEntries));
     store_globals(a);
-    const x64::Label data = a.new_label();
-    a.jmp(x64::rip(data));
-    a.align(8);
-    a.bind(data);
-    a.dq(address);
+    // Both the adapter and the thunk (or trampoline for an external
+    // entry) live in this arena. Resolve the jump before publication.
+    static_assert(kArenaReserve <= INT32_MAX);
+    assert(in_arena(address));
+    a.db(0xe9);
+    const auto displacement = a.size();
+    a.dd(0);
     a.finalize();
-    void* code = arena_allocate(a.size(), 16);
+    auto* code = static_cast<std::uint8_t*>(arena_allocate(a.size(), 16));
     std::memcpy(code, a.data(), a.size());
+    const auto rel = static_cast<std::int32_t>(reinterpret_cast<std::intptr_t>(host) -
+                                              reinterpret_cast<std::intptr_t>(code + a.size()));
+    std::memcpy(code + displacement, &rel, sizeof(rel));
     g_adapters.emplace(host, code);
     g_adapter_code.insert(code);
     return code;
@@ -2509,16 +2514,15 @@ const void* host_callback_code(HostCallback callback, void* user) {
     a.mov(64, Gp::rbx, ptr(Gp::r15, x_disp(30)));
     a.cmp(32, field(offsetof(GuestContext, interrupt_pending)), 0);
     a.jcc(x64::Cond::ne, interrupt);
-    a.mov(32, Gp::rax, field(offsetof(GuestContext, rsb_top)));
-    a.sub(32, Gp::rax, 1);
-    a.and_(32, Gp::rax, static_cast<std::int32_t>(kRsbEntries - 1));
-    a.mov(32, Gp::rdx, Gp::rax);
-    a.shl(32, Gp::rdx, 4);
-    a.cmp(64, Gp::rbx, ptr(Gp::r15, Gp::rdx, 1, rsb));
+    static_assert(kRsbEntries == 256);
+    a.movzx(32, Gp::rax, field(offsetof(GuestContext, rsb_top)), 8);
+    a.alu(x64::Alu::sub, 8, Gp::rax, 1);
+    a.lea(32, Gp::rdx, ptr(Gp::rax, Gp::rax, 1));
+    a.cmp(64, Gp::rbx, ptr(Gp::r15, Gp::rdx, 8, rsb));
     a.jcc(x64::Cond::ne, miss);
     a.mov(32, field(offsetof(GuestContext, rsb_top)), Gp::rax);
     rt::load_globals(a);   // the RSB entry expects the convention registers live (rdx is not one)
-    a.jmp(ptr(Gp::r15, Gp::rdx, 1, rsb + 8));
+    a.jmp(ptr(Gp::r15, Gp::rdx, 8, rsb + 8));
     a.bind(miss);
     a.mov(64, field(offsetof(GuestContext, pc)), Gp::rbx);
     a.bind(redirect);
