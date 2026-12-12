@@ -822,6 +822,17 @@ void RegionEmitter::compute_pin_need() {
     pin_unloaded_any_ = unloaded_any;
 }
 
+// A local self-call and a verified return already carry x0 in its pin.
+// External entries load it first. Both paths still execute all entry
+// checks, and exit_pins still commits x0 for faults and interrupts.
+void RegionEmitter::bind_entry(std::size_t slot) {
+    a_.bind(entry_labels_[slot]);
+    if (!recursive_start_.valid()) return;
+    a_.mov(64, pin(0), gmem(0));
+    if (slot == 0) a_.bind(recursive_start_);
+    if (plan_.entries[slot].index == recursive_continuation_) a_.bind(recursive_return_);
+}
+
 void RegionEmitter::entry_pins(std::int32_t index) {
     const auto& conv = translator_register_convention();
     // Tier 2: convention registers lent at this entry go to the context like evicted ones.
@@ -839,7 +850,7 @@ void RegionEmitter::entry_pins(std::int32_t index) {
         dead = pins_dead_at_entry(index);
         vdead = vpins_dead_at_entry(index);
     }
-    for (unsigned g = 0; g < 32; ++g)
+    for (unsigned g = recursive_start_.valid() ? 1u : 0u; g < 32; ++g)
         if (pinned(g) && !global(g) && !((dead >> g) & 1u)) a_.mov(64, pin(g), gmem(g));
     for (unsigned v = 0; v < 32; ++v)
         if (vpinned(v) && !((vdead >> v) & 1u)) vmove(vpin(v), ptr(Gp::r15, v_disp(v)));
@@ -2180,7 +2191,7 @@ void RegionEmitter::start_block(std::int32_t index) {
             reset_cache(vc_);
             decide_entry(index, false);
         }
-        a_.bind(entry_labels_[static_cast<std::size_t>(pi.entry_slot)]);
+        bind_entry(static_cast<std::size_t>(pi.entry_slot));
         normalize_entry_flags(index);
         entry_pins(index);
         load_entry_state(index);
@@ -2580,7 +2591,7 @@ void RegionEmitter::emit_stubs() {
     for (std::size_t k = 1; k < plan_.entries.size(); ++k) {
         if (s_.entry_inline[k]) continue;   // laid out in the body (start_block)
         a_.align(16);
-        a_.bind(entry_labels_[k]);
+        bind_entry(k);
         normalize_entry_flags(plan_.entries[k].index);
         set_lent(lent_at(plan_.entries[k].index));
         entry_pins(plan_.entries[k].index);
@@ -2703,7 +2714,12 @@ void RegionEmitter::run() {
     if (auto* map = instruction_map_sink()) map->clear();   // diagnostics: this attempt only
 
     // Region start entry (offset 0).
-    a_.bind(entry_labels_[0]);
+    if (recursive_continuation_ >= 0 && !plan_.evicted && !plan_.t2_lend &&
+        (plan_.pinned & ~plan_.globals & 1u) && plan_.insts[recursive_continuation_].entry_slot > 0) {
+        recursive_start_ = a_.new_label();
+        recursive_return_ = a_.new_label();
+    }
+    bind_entry(0);
     if (options_.interrupt_checks) {
         a_.cmp(32, ctx_mem(offsetof(GuestContext, interrupt_pending)), 0);
         a_.jcc(Cond::ne, add_stub(Stub::K::interrupt, FlagsState::ctx, 0, plan_.start, -1, -1, true));

@@ -583,6 +583,57 @@ FX_TEST(core_flag_store_skipped_for_flags_dead_targets) {
     r.machine.options = saved;
 }
 
+// The recursive call consumes a 32-bit argument, returns a 64-bit result
+// in the same register, and loops back for the other half of the sum.
+FX_TEST(core_recursive_argument_and_result) {
+    auto& r = runner();
+    using namespace a64;
+    const std::vector<std::uint32_t> prog = {
+        bl(2),                                      // 0  bl f
+        b(20),                                      // 1  b end
+        ldst_pair(2, 3, false, -4, 19, 31, 20),    // 2  f: stp x20, x19, [sp, #-32]!
+        ldst_pair(2, 2, false, 2, 30, 31, 29),     // 3  stp x29, x30, [sp, #16]
+        add_imm(true, false, false, 29, 31, 16),   // 4  add x29, sp, #16
+        logic_shift(true, 1, 0, false, 0, 0, 31, 19), // 5  mov x19, x0
+        add_imm(false, true, true, 31, 0, 2),      // 6  cmp w0, #2
+        bcond(2, 3),                               // 7  b.hs recurse
+        movw(true, 2, 0, 0, 20),                   // 8  mov x20, #0
+        b(8),                                      // 9  b finish
+        movw(true, 2, 0, 0, 20),                   // 10 recurse: mov x20, #0
+        add_imm(false, true, false, 0, 19, 1),     // 11 loop: sub w0, w19, #1
+        bl(-10),                                   // 12 bl f
+        add_imm(false, true, false, 19, 19, 2),    // 13 sub w19, w19, #2
+        add_shift(true, false, false, 0, 20, 0, 0, 20), // 14 add x20, x0, x20
+        add_imm(false, true, true, 31, 19, 2),     // 15 cmp w19, #2
+        bcond(2, -5),                              // 16 b.hs loop
+        add_ext(true, false, false, 19, 2, 0, 20, 0), // 17 finish: add x0, x20, w19, uxtw
+        ldst_pair(2, 2, true, 2, 30, 31, 29),      // 18 ldp x29, x30, [sp, #16]
+        ldst_pair(2, 1, true, 4, 19, 31, 20),      // 19 ldp x20, x19, [sp], #32
+        ret(),                                     // 20 ret
+    };
+    for (unsigned n : {0u, 1u, 2u, 11u, 16u}) {
+        auto ctx = r.context(7700 + n);
+        ctx.x[0] = 0xabcdef0000000000ull | n;
+        FX_CHECK(r.run(prog, ctx, "recursive x0 " + std::to_string(n), 100000));
+    }
+    // Signal between the entry poll and the self-call. The recursive
+    // entry must still poll, and redispatch must see the new argument.
+    r.machine.reset();
+    auto* program = reinterpret_cast<std::uint32_t*>(r.program_base());
+    std::memcpy(program, prog.data(), prog.size() * 4);
+    program[4] = ldst_uimm(2, 0, 0, 1, 0);   // str w0, [x1]
+    const auto end = r.program_base() + prog.size() * 4;
+    const BufferCode code(r.code_base(), end);
+    auto ctx = r.context(7770);
+    ctx.pc = r.program_base();
+    ctx.x[0] = 2;
+    ctx.x[1] = reinterpret_cast<std::uint64_t>(&ctx.interrupt_pending);
+    const auto result = r.machine.run(ctx, code, end);
+    FX_CHECK(result.ok);
+    FX_CHECK(result.interrupts >= 1);
+    FX_CHECK_EQ(ctx.x[0], 1u);
+}
+
 // Recursion deeper than the 256-entry RSB. The direct continuation can
 // serve every recursive return, and stack-based modes can wrap and miss.
 FX_TEST(core_rsb_wraps_in_deep_recursion) {

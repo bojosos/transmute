@@ -376,7 +376,12 @@ void RegionEmitter::e_call(const PlanInst& pi) {
         }
         return;
     }
-    // Calls always leave the region: the callee is translated as its own region.
+    if (recursive_start_.valid() && !keep_flags && pi.continuation == recursive_continuation_ &&
+        static_cast<std::uint64_t>(d.imm) == plan_.start) {
+        a_.jmp(recursive_start_);
+        return;
+    }
+    // Other calls leave the region.
     const auto exit_flags = flags_;
     flags_ = FlagsState::ctx;
     emit_direct_exit(static_cast<std::uint64_t>(d.imm), 0, exit_flags, false);
@@ -769,7 +774,7 @@ void RegionEmitter::e_indirect(const PlanInst& pi) {
             const auto& next = plan_.insts[recursive_continuation_];
             fixup_imm64(Gp::rax, next.pc);
             a_.cmp(64, target, Gp::rax);
-            jcc_label(Cond::e, entry_labels_[next.entry_slot]);
+            jcc_label(Cond::e, recursive_return_.valid() ? recursive_return_ : entry_labels_[next.entry_slot]);
         }
         // A zero-initialized RSB entry has a null host pointer.
         a_.test(64, target, target);

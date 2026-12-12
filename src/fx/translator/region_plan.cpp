@@ -2113,6 +2113,7 @@ void build_plan(std::uint64_t guest_pc, const CodeSource& code, const TranslateO
                 }
             }
         }
+        bool recursive = false;
         for (std::int32_t i = 0; i < n; ++i) {
             level += depth[i];
             const auto& pi = plan.insts[i];
@@ -2136,6 +2137,9 @@ void build_plan(std::uint64_t guest_pc, const CodeSource& code, const TranslateO
                 exit_class = normal_class;
                 break;
             case Flow::call:
+                if (pi.inst.kind == Kind::branch_link && static_cast<std::uint64_t>(pi.inst.imm) == plan.start &&
+                    pi.continuation >= 0)
+                    recursive = true;
                 if (level == 0 && is_cold_deopt_call(i)) break;
                 exit_class = normal_class;
                 break;
@@ -2202,6 +2206,9 @@ void build_plan(std::uint64_t guest_pc, const CodeSource& code, const TranslateO
         }
         std::int32_t weight[32];
         for (unsigned r = 0; r < 32; ++r) weight[r] = benefit[r];
+        // A self-call can reuse the argument/result pin on both edges.
+        // Allow a positive score below the usual one-instruction threshold.
+        if (recursive && weight[0] > 0) weight[0] = std::max(weight[0], kPinScale);
         unsigned rank[32];
         for (unsigned r = 0; r < 32; ++r) {   // insertion sort by weight (stable, no allocation)
             unsigned j = r;

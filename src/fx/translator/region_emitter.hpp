@@ -469,6 +469,8 @@ private:
         return plan_.cold_layout && plan_.rsb_push == Plan::RsbPush::inline_flag_free && !use_hw_rsb();
     }
     std::int32_t recursive_continuation_{-1};   // direct self-call with a local continuation entry
+    x64::Label recursive_start_{}, recursive_return_{};
+    void bind_entry(std::size_t slot);
     void emit_exit_with_reason(std::uint64_t pc, ExitReason reason, std::uint64_t arg, bool has_arg);
     void emit_interpret_exit(std::int32_t index);
     // Pins to the context (evicted convention registers back), then an exit
