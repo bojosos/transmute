@@ -170,6 +170,54 @@ FX_TEST(neon_loop_invariant_movemask) {
     }
 }
 
+FX_TEST(neon_weighted_mask_reduction) {
+    ensure_registered();
+    DiffRunner r;
+    r.machine.options.optimize = 1;
+    for (unsigned seed = 0; seed < 48; ++seed) {
+        auto ctx = r.context(54201 + seed);
+        ctx.x[0] = seed < 16 ? 1 : 5;
+        if (seed < 16 || (seed & 1)) {
+            ctx.v[0][0] = 0x0000000200000001ull;
+            ctx.v[0][1] = 0x0000000800000004ull;
+        }
+        if (seed < 16) {
+            // Compare each of the 16 combinations of 0.0f and 1.0f with zero.
+            ctx.v[2][0] = ctx.v[2][1] = ctx.v[3][0] = ctx.v[3][1] = 0;
+            for (unsigned i = 0; i < 4; ++i)
+                if (seed & (1u << i)) ctx.v[3][i / 2] |= 0x3f800000ull << (32 * (i % 2));
+        }
+        FX_REQUIRE(r.run({
+            subs_x_imm(0, 0, 1),
+            0x6ea2e462u,    // fcmgt v2.4s, v3.4s, v2.4s
+            0x4e201c42u,    // and v2.16b, v2.16b, v0.16b
+            0x4eb1b842u,    // addv s2, v2.4s
+            0x1e26004du,    // fmov w13, s2
+            0x8b0d0084u,    // add x4, x4, x13
+            b_cond(kNe, -6),
+        }, ctx, "weighted lane masks, live flags and arbitrary weights"));
+        FX_CHECK_EQ(r.last.interprets, 0u);
+        if (!seed && neon::features().avx2 && !core::codegen_knob_bits() && neon::neon_on(neon::neon_no_mask_fusion)) {
+            const auto& code = r.machine.regions.front().code;
+            bool movemask = false;
+            for (std::size_t i = 0; i + 2 < code.size(); ++i)
+                movemask |= code[i] == 0x0f && code[i + 1] == 0x50 && code[i + 2] >= 0xc0;
+            FX_CHECK(movemask);
+        }
+        FX_REQUIRE(r.run({
+            subs_x_imm(0, 0, 1),
+            0x4e201c42u, 0x4eb1b842u, 0x1e26004du, 0x8b0d0084u,
+            b_cond(kNe, -5),
+        }, ctx, "weighted reduction of arbitrary bits"));
+        FX_REQUIRE(r.run({
+            subs_x_imm(0, 0, 1),
+            0x6ea2e462u, 0x4e201c42u, 0x4eb1b842u, 0x1e26004du,
+            0x6e211c22u,    // eor v2.16b, v1.16b, v1.16b, killing the vector result
+            0x8b0d0084u, b_cond(kNe, -7),
+        }, ctx, "weighted reduction with only the scalar result live"));
+    }
+}
+
 FX_TEST(neon_region_guarded_movemask_internal_entries) {
     ensure_registered();
     DiffRunner runner;

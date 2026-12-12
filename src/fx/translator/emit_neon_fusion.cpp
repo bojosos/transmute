@@ -22,9 +22,12 @@
 // shifts right, magnitudes >= 32 give zero) and the wrapping ADDV exactly.
 // If Vn holds lane masks (its only reaching definition is a vector compare),
 // AND 1 keeps each lane's sign bit and MOVMSKPS reads Vn directly.
+// The shorter AND {1,2,4,8}, ADDV form needs no USHL. Only use it when
+// Vn is proven to contain lane masks and the weights are proven or guarded.
 //
 // TRANSMUTE_FX_NEON=nomaskfusion keeps the instructions separate;
-// TRANSMUTE_FX_CORE=nofacts makes every span use the inline comparison.
+// TRANSMUTE_FX_CORE=nofacts disables the weighted form and compares
+// the shifted form's operands inline.
 #include "fx/translator/emit_neon_internal.hpp"
 
 #include <cstdlib>
@@ -37,8 +40,10 @@ namespace {
 using Value = EmitContext::VecValue;
 constexpr Value kLaneIndex{0x0000000100000000ull, 0x0000000300000002ull};
 constexpr Value kOnes32{0x0000000100000001ull, 0x0000000100000001ull};
+constexpr Value kWeights{0x0000000200000001ull, 0x0000000800000004ull};
 
 struct MaskIdiom {
+    bool weighted{};             // AND with {1,2,4,8}, no USHL
     bool ushr{};                 // USHR #31 form (else AND)
     unsigned rd{}, rn{}, rm{}, shifts{};
     bool extract{};              // FMOV Wt, Sd follows
@@ -58,6 +63,12 @@ bool match_mask_idiom(std::span<const std::uint32_t> words, MaskIdiom& m) {
     }
     m.rd = w0 & 31u;
     m.rn = (w0 >> 5) & 31u;
+    if (!m.ushr && (w1 & 0xfffffc00u) == 0x4eb1b800u && (w1 & 31u) == m.rd && ((w1 >> 5) & 31u) == m.rd &&
+        (w2 & 0xfffffc00u) == 0x1e260000u && ((w2 >> 5) & 31u) == m.rd) {
+        m.weighted = m.extract = true;
+        m.wt = w2 & 31u;
+        return true;
+    }
     if ((w1 & 0xffe0fc00u) != 0x6ea04400u ||        // USHL Vd.4S, Vd.4S, Vs.4S
         (w2 & 0xfffffc00u) != 0x4eb1b800u)          // ADDV Sd, Vd.4S
         return false;
@@ -273,9 +284,9 @@ unsigned mask_fact_want(std::span<const std::uint32_t> words, FamilyFactWant* ou
     MaskIdiom m;
     if (!neon_on(neon_no_mask_fusion) || !match_mask_idiom(words, m)) return 0;
     unsigned n = 0;
-    out[n++] = {FamilyFactWant::K::value, static_cast<std::uint8_t>(m.shifts), kLaneIndex};
+    if (!m.weighted) out[n++] = {FamilyFactWant::K::value, static_cast<std::uint8_t>(m.shifts), kLaneIndex};
     if (!m.ushr) {
-        out[n++] = {FamilyFactWant::K::value, static_cast<std::uint8_t>(m.rm), kOnes32};
+        out[n++] = {FamilyFactWant::K::value, static_cast<std::uint8_t>(m.rm), m.weighted ? kWeights : kOnes32};
         out[n++] = {FamilyFactWant::K::lane_masks, static_cast<std::uint8_t>(m.rn), {}};
     }
     return n;
@@ -336,10 +347,11 @@ unsigned emit_mask_reduce(EmitContext& ctx, std::span<const std::uint32_t> words
     MaskIdiom m;
     if (!neon_on(neon_no_mask_fusion) || !match_mask_idiom(words, m)) return 0;
     using K = EmitContext::VecFact::K;
-    const auto counts_fact = ctx.vec_fact(m.shifts, kLaneIndex);
-    const auto mask_fact = m.ushr ? EmitContext::VecFact{K::exact, {}} : ctx.vec_fact(m.rm, kOnes32);
+    const auto counts_fact = m.weighted ? EmitContext::VecFact{K::exact, {}} : ctx.vec_fact(m.shifts, kLaneIndex);
+    const auto mask_fact = m.ushr ? EmitContext::VecFact{K::exact, {}} : ctx.vec_fact(m.rm, m.weighted ? kWeights : kOnes32);
     // AND 1 keeps bit 0; MOVMSKPS reads bit 31. Equal for lane masks.
     const bool sign_is_bit0 = m.ushr || ctx.vec_lane_masks(m.rn);
+    if (m.weighted && !sign_is_bit0) return 0;
     // Two adjacent mismatch flags can be checked together: both must be zero.
     const bool exact = counts_fact.k == K::exact && mask_fact.k == K::exact;
     const EmitContext::VecFact* flag = nullptr;
@@ -362,6 +374,7 @@ unsigned emit_mask_reduce(EmitContext& ctx, std::span<const std::uint32_t> words
     if (!exact && !features().avx2) return 0;   // the general path uses vpsllvd/vpsrlvd
 
     const bool defer = !exact && ctx.can_defer_cold();
+    if (m.weighted && !exact && (!flag || !defer)) return 0;
     const bool flags_live = ctx.host_flags_live();
     // A preceding compare often still feeds a later B.cond: a guard with RCX
     // (JRCXZ) keeps the host flags; when host flags are dead, a direct flag
@@ -392,7 +405,7 @@ unsigned emit_mask_reduce(EmitContext& ctx, std::span<const std::uint32_t> words
     };
     Src counts{}, mask{};
     if (!exact) {
-        counts = inline_counts ? source(ctx, m.shifts) : lazy(m.shifts);
+        if (!m.weighted) counts = inline_counts ? source(ctx, m.shifts) : lazy(m.shifts);
         if (!m.ushr) mask = inline_mask ? source(ctx, m.rm) : lazy(m.rm);
     }
     const bool need_inline_cmp = inline_counts || inline_mask;
@@ -411,7 +424,7 @@ unsigned emit_mask_reduce(EmitContext& ctx, std::span<const std::uint32_t> words
     // or its unchanged slot still holds the old value until then). When the
     // fused FMOV extracts the result to Wt and Vd is dead immediately after,
     // skip writing Vd (saves MOVD and frees an XMM register).
-    const unsigned consumed = m.extract ? 4u : 3u;
+    const unsigned consumed = m.extract && !m.weighted ? 4u : 3u;
     const bool drop_vd = m.extract && ctx.vec_dead_after(consumed, m.rd);
     const Xmm dst = drop_vd ? Xmm{} : ctx.write_vec(m.rd);
     const auto fast = a.new_label(), done = a.new_label();
@@ -454,10 +467,10 @@ unsigned emit_mask_reduce(EmitContext& ctx, std::span<const std::uint32_t> words
                 ctx.note_vec_zero_above(m.rd, 32);
             }
 
-            const Mem neg1 = v.k(splat32(0xffffffffu));
+            const Mem neg1 = m.weighted ? Mem{} : v.k(splat32(0xffffffffu));
             std::uint32_t used = 1u << x64::id(n);
             if (!drop_vd) used |= 1u << x64::id(dst);
-            if (!counts.is_mem) used |= 1u << x64::id(counts.reg);
+            if (!m.weighted && !counts.is_mem) used |= 1u << x64::id(counts.reg);
             if (!m.ushr && !mask.is_mem) used |= 1u << x64::id(mask.reg);
             const auto pick_free = [&]() {
                 for (unsigned r = 0; r < 16; ++r) {
@@ -468,18 +481,24 @@ unsigned emit_mask_reduce(EmitContext& ctx, std::span<const std::uint32_t> words
                 }
                 throw std::logic_error("neon: no free xmm for cold mask_reduce stub");
             };
-            const Xmm ct0 = pick_free(), ct1 = pick_free(), ct2 = pick_free();
+            // In the weighted form VPAND consumes both sources before
+            // writing its result. The shift form still needs its counts.
+            const bool use_dst = m.weighted && !drop_vd;
+            const Xmm ct0 = pick_free(), ct1 = pick_free(), ct2 = use_dst ? dst : pick_free();
             auto* const as = &a;
             const bool ushr = m.ushr;
+            const bool weighted = m.weighted;
 
             ctx.defer_cold([=]() {
                 const auto vspill = [](unsigned slot) {
                     return x64::ptr(Gp::r15, ctx_disp(offsetof(GuestContext, vspill) + 16u * slot));
                 };
                 as->bind(cold);
-                as->movups(vspill(28), ct0);
-                as->movups(vspill(29), ct1);
-                as->movups(vspill(30), ct2);
+                if (!weighted) {
+                    as->movups(vspill(28), ct0);
+                    as->movups(vspill(29), ct1);
+                }
+                if (!use_dst) as->movups(vspill(30), ct2);
 
                 if (ushr) {
                     as->vex_rr({1, 1, 0x72, false}, false, 2, x64::id(ct2), x64::id(n));   // vpsrld ct2, n, 31
@@ -489,27 +508,31 @@ unsigned emit_mask_reduce(EmitContext& ctx, std::span<const std::uint32_t> words
                 } else {
                     as->vex_rr({1, 1, 0xdb, false}, false, x64::id(ct2), x64::id(n), x64::id(mask.reg));
                 }
-                Xmm c = ct1;
-                if (counts.is_mem) as->movdqu(c, counts.mem);
-                else c = counts.reg;
-                as->vex_rr({1, 1, 0x72, false}, false, 6, x64::id(ct1), x64::id(c));     // vpslld ct1, c, 24
-                as->db(24);
-                as->vex_rr({1, 1, 0x72, false}, false, 4, x64::id(ct1), x64::id(ct1));   // vpsrad ct1, ct1, 24
-                as->db(24);
-                as->vex_rr(vop::vpsllvd, false, x64::id(ct0), x64::id(ct2), x64::id(ct1));
-                as->vex_rm({1, 2, 0x0a, false}, false, x64::id(ct1), x64::id(ct1), neg1);   // vpsignd
-                as->vex_rr(vop::vpsrlvd, false, x64::id(ct2), x64::id(ct2), x64::id(ct1));
-                as->vex_rr({1, 1, 0xeb, false}, false, x64::id(ct2), x64::id(ct2), x64::id(ct0));   // vpor
+                if (!weighted) {
+                    Xmm c = ct1;
+                    if (counts.is_mem) as->movdqu(c, counts.mem);
+                    else c = counts.reg;
+                    as->vex_rr({1, 1, 0x72, false}, false, 6, x64::id(ct1), x64::id(c));     // vpslld ct1, c, 24
+                    as->db(24);
+                    as->vex_rr({1, 1, 0x72, false}, false, 4, x64::id(ct1), x64::id(ct1));   // vpsrad ct1, ct1, 24
+                    as->db(24);
+                    as->vex_rr(vop::vpsllvd, false, x64::id(ct0), x64::id(ct2), x64::id(ct1));
+                    as->vex_rm({1, 2, 0x0a, false}, false, x64::id(ct1), x64::id(ct1), neg1);   // vpsignd
+                    as->vex_rr(vop::vpsrlvd, false, x64::id(ct2), x64::id(ct2), x64::id(ct1));
+                    as->vex_rr({1, 1, 0xeb, false}, false, x64::id(ct2), x64::id(ct2), x64::id(ct0));   // vpor
+                }
                 as->vex_rr({1, 2, 0x02, false}, false, x64::id(ct2), x64::id(ct2), x64::id(ct2));   // vphaddd
                 as->vex_rr({1, 2, 0x02, false}, false, x64::id(ct2), x64::id(ct2), x64::id(ct2));   // vphaddd
                 as->movd(out, ct2);
 
-                as->movups(ct2, vspill(30));
-                as->movups(ct1, vspill(29));
-                as->movups(ct0, vspill(28));
+                if (!use_dst) as->movups(ct2, vspill(30));
+                if (!weighted) {
+                    as->movups(ct1, vspill(29));
+                    as->movups(ct0, vspill(28));
+                }
                 as->jmp(done);
             });
-            return m.extract ? 4u : 3u;
+            return consumed;
         }
         if (counter != Gp::none) a.jrcxz_short(fast);
         else a.jcc_short(x64::Cond::e, fast);

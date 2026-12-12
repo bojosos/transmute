@@ -996,3 +996,54 @@ Richards was 3,761 vs 3,782 ms over eight. Both paired changes were
 smaller than their MAD. Six warm Windows Cycles cube pairs at eight
 threads and 80 samples produced identical decoded pixels between FX
 builds (1.303 vs 1.297 s median render time).
+
+### Reducing four weighted lane masks
+
+The same BVH4 slab loop also computes the four-bit hit mask with
+`AND Vd.16B, Vn.16B, Vm.16B`, `ADDV Sd, Vd.4S`, `FMOV Wt, Sd`.
+When every lane of Vn is all ones or all zeros and Vm contains
+`{1, 2, 4, 8}`, bit i of the sum is the sign bit of lane i.
+FX can use `MOVMSKPS` and write the scalar back with `MOVD` if Vd
+is live. An invariant weight vector can be checked once outside
+the loop. On mismatch the cold code performs the actual AND and
+wrapping horizontal sum. The sampled slab region grew from 3,264
+to 3,328 bytes (981 to 991 hot), including the check and fallback.
+
+Use the Windows SIMD procedure above with warm caches. The reference
+FX build was `a29579f`, the candidate was based on `356ba84`. The
+intervening commit changed the macOS runtime. All runs used CPU 14
+and one discarded round. There were twelve rotated rounds with
+native x64, reference, an intermediate build and the final build.
+
+| Metric | Native | Reference | Final | Paired throughput gain ± MAD |
+|---|---:|---:|---:|---:|
+| Slab, ns per four boxes | 2.061 | 4.286 | 3.848 | 11.13% ± 1.28 pp |
+| All five kernels, process ms | 446.5 | 611.0 | 589.3 | 3.42% ± 1.37 pp |
+| All five kernels, process Gcycles | 1.588 | 2.207 | 2.127 | 3.84% ± 1.17 pp |
+
+For a longer check, run only the slab call in `bench_simd.c` with
+`scaled(2000000)` repetitions. Eight rotated rounds of 512 million
+groups gave 2.066, 4.279 and 3.808 ns per group respectively, or
+54.3% of native throughput. FX improved in all eight pairs, by
+13.26% median with 0.43 points MAD. Median process cycles fell
+from 8.789 to 7.827 billion. The checksum was `1b2e0200` on all
+three builds.
+
+Code placement matters here. An intermediate fallback left one XMM
+spill and slowed the following saturation filter by 18% despite
+byte-identical filter code. The final fallback can overwrite a live
+destination after reading both operands. Only two slab records in
+the five-kernel cache changed, each by 64 bytes. The following filter
+took 0.781 vs 0.775 ns per operation (paired +1.06% ± 3.37 pp).
+In isolation all five cache records were byte-identical. An initial
+−0.45% across eight pairs shrank to −0.22% ± 0.61 pp across another
+20 alternating pairs (0.7328 vs 0.7326 ns per operation).
+
+Eight rotated Windows Cycles rounds preserved every decoded pixel
+between FX builds. Classroom at 320×180, 16 samples on one thread
+took 6.871, 10.420 and 10.178 s for native, reference and final.
+The 640×360 factory cube at 96 samples on eight physical cores took
+1.165, 1.554 and 1.547 s. The paired render changes were +1.56%
+± 1.37 pp and −0.13% ± 1.83 pp. The guarded sequence was present
+in the slab benchmark and absent from the cached Blender and Embree
+code inspected here. These runs establish a kernel improvement only.
