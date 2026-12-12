@@ -65,10 +65,16 @@ inline constexpr std::int32_t word_none_limit = 100, word_number_limit = 200, wo
     word_kana_limit = 400, word_ideo_limit = 500;
 // uchar.h u_strFoldCase options
 inline constexpr std::uint32_t fold_case_default = 0, fold_case_exclude_special_i = 1;
+// uchar.h UProperty, UEastAsianWidth and UCharCategory.
+inline constexpr std::int32_t east_asian_width = 0x1004, general_category = 0x1005;
+inline constexpr std::int32_t ea_fullwidth = 3, ea_wide = 5;
+inline constexpr std::int32_t unassigned = 0, non_spacing_mark = 6, enclosing_mark = 7,
+    line_separator = 13, paragraph_separator = 14, control_char = 15, format_char = 16, surrogate = 18;
 
 #define ALCHEMY_HOST_ICU_FUNCTIONS(X)                                                                                  \
     X(u_errorName, const char*, (UErrorCode code))                                                                     \
     X(u_getVersion, void, (std::uint8_t version[4]))                                                                   \
+    X(u_getIntPropertyValue, std::int32_t, (UChar32 c, std::int32_t property))                                         \
     /* ustring.h */                                                                                                    \
     X(u_strToUpper, std::int32_t, (UChar * dest, std::int32_t capacity, const UChar* source, std::int32_t length,      \
                                    const char* locale, UErrorCode* error))                                             \

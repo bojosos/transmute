@@ -265,7 +265,7 @@ private:
             auto type_string = string(types);
             // Block parameters ("@?") are object pointers at the call ABI;
             // the Blocks runtime (_Block_copy/_Block_release) handles them.
-            result.push_back({std::move(selector), std::move(type_string), imp});
+            result.push_back({std::move(selector), std::move(type_string), imp, description && !small ? entry : 0});
         }
         return result;
     }

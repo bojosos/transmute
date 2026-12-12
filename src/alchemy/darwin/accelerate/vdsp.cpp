@@ -354,7 +354,7 @@ void Accelerate::install() {
                     }
                 // BLAS: when beta is zero, C need not be set on input (NaNs there are not propagated).
                 const double previous = beta == 0 ? 0.0 : beta * load(at(c, ldc, i, j));
-                result[static_cast<std::size_t>(i * columns + j)] = alpha * sum + previous;
+                result[static_cast<std::size_t>(i * columns + j)] = inner == 0 ? previous : alpha * sum + previous;
             }
         for (std::int64_t i = 0; i < rows; ++i)
             for (std::int64_t j = 0; j < columns; ++j)

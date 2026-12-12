@@ -3,6 +3,10 @@
 @import Cocoa;
 @import ObjectiveC;
 @import Dispatch;
+@import Mach;
+@import Accelerate;
+@import CoreMedia;
+@import CoreVideo;
 #include <stdio.h>
 
 int main(void) {
@@ -16,6 +20,11 @@ int main(void) {
         if (objc_getClass("NSButton") != button.class) return 2;
         if (CFDictionaryGetCount((__bridge CFDictionaryRef)@{}) != 0) return 3;
         if (!CGRectEqualToRect(NSMakeRect(1,2,3,4), CGRectMake(1,2,3,4))) return 4;
+        if (CMTimeCompare(CMTimeMake(1, 2), CMTimeMake(2, 4)) || !CVPixelBufferGetTypeID()) return 5;
+        const double pair[] = {3, 4};
+        if (cblas_ddot(2, pair, 1, pair, 1) != 25) return 6;
+        mach_timebase_info_data_t clock;
+        if (mach_timebase_info(&clock) != KERN_SUCCESS || !clock.denom) return 7;
         puts("SDK modules passed");
     }
     return 0;

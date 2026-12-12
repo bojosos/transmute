@@ -268,8 +268,8 @@ struct ConsumerInfo final : ObjectPayload {
     Address info{}, put{}, release{};     // CGDataConsumerCallbacks
 };
 struct Quartz;
-// Appends bytes to a CGDataConsumer.
-void consumer_write(Quartz& q, Address consumer, std::span<const std::uint8_t> bytes);
+// True only if the consumer accepted the entire buffer.
+bool consumer_write(Quartz& q, Address consumer, std::span<const std::uint8_t> bytes);
 
 struct ImageInfo final : ObjectPayload {
     ImageDesc desc;

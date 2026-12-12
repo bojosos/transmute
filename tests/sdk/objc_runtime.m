@@ -9,8 +9,96 @@
 _Static_assert(sizeof(struct objc_method_description) == 16, "selector and type encoding");
 _Static_assert(sizeof(objc_property_attribute_t) == 16, "attribute name and value");
 
+extern id objc_retainAutoreleaseReturnValue(id);
+extern id objc_autoreleaseReturnValue(id);
+extern const char *_protocol_getMethodTypeEncoding(Protocol *, SEL, BOOL, BOOL);
+static int released, initialized;
+
+@interface LoadTemporary : NSObject @end
+@implementation LoadTemporary
++ (void)load { [[self new] autorelease]; }
+- (void)dealloc {
+    if (++released == 1) [[LoadTemporary new] autorelease];
+    [super dealloc];
+}
+@end
+
+@interface FirstMessage : NSObject @end
+@implementation FirstMessage
++ (void)initialize {
+    ++initialized;
+    [[LoadTemporary new] autorelease];
+}
+@end
+@interface RawObject : FirstMessage @end
+@implementation RawObject @end
+@interface LookupObject : FirstMessage @end
+@implementation LookupObject @end
+
+static int inspect_initialization(void) {
+    if (released != 2 || initialized) return 16;
+    Class owner = objc_getClass("FirstMessage");
+    if (!class_getInstanceSize(owner) || initialized) return 17;
+    if (objc_retainAutoreleaseReturnValue(owner) != owner || initialized != 1 || released != 3) return 18;
+    @autoreleasepool {
+        id raw = class_createInstance(objc_getClass("RawObject"), 0);
+        if (!raw || initialized != 1 || objc_autoreleaseReturnValue(raw) != raw || initialized != 2) return 19;
+        if (released != 4) return 20;
+    }
+    Class meta = object_getClass(objc_getClass("LookupObject"));
+    if (initialized != 2 || !class_getMethodImplementation(meta, @selector(class)) || initialized != 3) return 21;
+    if (!class_getMethodImplementation(meta, @selector(class)) || initialized != 3 || released != 5) return 22;
+    return 0;
+}
+
 static long increment(id self, SEL command, long value) {
     return self && sel_isEqual(command, sel_registerName("increment:")) ? value + 1 : -1;
+}
+
+@protocol TypedFactory
+- (FirstMessage *)makeFirst;
+- (RawObject *)makeRaw;
+@optional
++ (LookupObject *)lookup;
+@end
+
+__attribute__((objc_runtime_name("_TtP7Alchemy6Reader_")))
+@protocol ImportedReader
+@end
+
+static int inspect_names(void) {
+    Protocol *reader = @protocol(ImportedReader);
+    if (!reader || objc_getProtocol("Alchemy.Reader") != reader || objc_getProtocol("_TtP7Alchemy6Reader_") != reader ||
+        strcmp(protocol_getName(reader), "Alchemy.Reader") || objc_allocateProtocol("Alchemy.Reader")) return 26;
+    unsigned count = 0, matches = 0;
+    Protocol **all = objc_copyProtocolList(&count);
+    if (!all) return 27;
+    for (unsigned i = 0; i < count; ++i) matches += all[i] == reader;
+    free(all);
+    if (matches != 1) return 28;
+
+    Protocol *pending = objc_allocateProtocol("_TtP4Data5Store_");
+    if (!pending || objc_allocateProtocol("Data.Store") || objc_getProtocol("Data.Store")) return 29;
+    objc_registerProtocol(pending);
+    if (objc_getProtocol("Data.Store") != pending || strcmp(protocol_getName(pending), "Data.Store")) return 30;
+    const char *malformed = "_TtP999999999999999999999Data5Store_";
+    Protocol *literal = objc_allocateProtocol(malformed);
+    if (!literal || strcmp(protocol_getName(literal), malformed)) return 31;
+    objc_registerProtocol(literal);
+    return 0;
+}
+
+static int inspect_encodings(void) {
+    // Reference the methods in a different order than their declarations.
+    Protocol *proto = @protocol(TypedFactory);
+    const char *lookup = _protocol_getMethodTypeEncoding(proto, @selector(lookup), NO, NO);
+    const char *raw = _protocol_getMethodTypeEncoding(proto, @selector(makeRaw), YES, YES);
+    const char *first = _protocol_getMethodTypeEncoding(proto, @selector(makeFirst), YES, YES);
+    if (!lookup || !strstr(lookup, "LookupObject") || !raw || !strstr(raw, "RawObject") ||
+        !first || !strstr(first, "FirstMessage")) return 24;
+    struct objc_method_description plain = protocol_getMethodDescription(proto, @selector(makeRaw), YES, YES);
+    if (!plain.types || plain.types[0] != '@' || strstr(plain.types, "RawObject")) return 25;
+    return 0;
 }
 
 static int inspect_protocol(Protocol *protocol, SEL selector) {
@@ -27,9 +115,19 @@ static int inspect_protocol(Protocol *protocol, SEL selector) {
 
 int main(void) {
     @autoreleasepool {
+        int first = inspect_initialization();
+        if (first) return first;
+        int encodings = inspect_encodings();
+        if (encodings) return encodings;
+        int names = inspect_names();
+        if (names) return names;
         SEL selector = sel_registerName("increment:");
+        Protocol *pending = objc_allocateProtocol("AlchemySDKPending");
         Protocol *protocol = objc_allocateProtocol("AlchemySDKCounter");
-        if (!protocol || !sel_isMapped(selector)) return 4;
+        if (!pending || !protocol || !sel_isMapped(selector)) return 4;
+        objc_registerProtocol(pending);
+        protocol_addProtocol(protocol, pending);
+        if (!protocol_conformsToProtocol(protocol, pending)) return 23;
         protocol_addMethodDescription(protocol, selector, "q@:q", YES, YES);
         objc_registerProtocol(protocol);
         if (!protocol_isEqual(protocol, objc_getProtocol("AlchemySDKCounter"))) return 5;

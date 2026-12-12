@@ -378,6 +378,60 @@ void test_forwarding(bool cached) {
     for (const auto object : {target, proxy, resolver_object}) f.call("_objc_release", {object});
 }
 
+void test_protocol_selector_binding() {
+    Fixture f;
+    static_cast<void>(f.process.install_function("_malloc", [&f](auto& s, auto&) { s.x[0] = f.process.allocate_guest(s.x[0]); },
+        "/usr/lib/libSystem.B.dylib"));
+    // Two 72-byte protocol records. The derived protocol adopts the one
+    // with an absolute required instance-method description.
+    const auto data = f.process.allocate_guest(384);
+    f.engine.fill_bytes(data, 0, 384);
+    const auto base = data + 16, child = data + 88, parents = data + 160, methods = data + 176;
+    const auto put = [&f](Address at, std::string_view value) {
+        f.engine.write_bytes(at, {reinterpret_cast<const std::uint8_t*>(value.data()), value.size()});
+        return at;
+    };
+    f.engine.write64(data, base);
+    f.engine.write64(data + 8, child);
+    f.engine.write64(base + 8, put(data + 224, "BindingBase"));
+    f.engine.write64(base + 24, methods);
+    f.engine.write32(base + 64, 72);
+    f.engine.write64(child + 8, put(data + 248, "BindingChild"));
+    f.engine.write64(child + 16, parents);
+    f.engine.write32(child + 64, 72);
+    f.engine.write64(parents, 1);
+    f.engine.write64(parents + 8, base);
+    f.engine.write32(methods, 24);
+    f.engine.write32(methods + 4, 1);
+    f.engine.write64(methods + 8, put(data + 272, "initialName"));
+    f.engine.write64(methods + 16, put(data + 304, "q@:"));
+    alchemy::ImageRuntimeInfo image{};
+    image.module_id = 81;
+    image.begin = data;
+    image.end = data + 384;
+    image.sections = {{"__DATA", "__objc_protolist", data, 16, 0}};
+    f.runtime.prepare_images(std::span(&image, 1));
+
+    const auto initial = f.runtime.selector("initialName"), bound = f.runtime.selector("boundName");
+    require(f.call("_protocol_getMethodDescription", {child, initial, 1, 1}) == initial, "initial protocol description");
+    f.engine.write64(methods + 8, bound);
+    require(f.call("_protocol_getMethodDescription", {child, bound, 1, 1}) == bound &&
+            !f.call("_protocol_getMethodDescription", {base, initial, 1, 1}) &&
+            !f.call("_protocol_getMethodDescription", {base, bound, 0, 1}), "inherited late-bound protocol selector");
+    const auto types = f.call("__protocol_getMethodTypeEncoding", {child, bound, 1, 1});
+    require(types && f.engine.read32(types) == ('q' | '@' << 8 | ':' << 16) &&
+            !f.call("__protocol_getMethodTypeEncoding", {child, initial, 1, 1}),
+            "protocol encoding did not follow the updated selector");
+    const auto count = f.process.allocate_guest(4);
+    const auto list = f.call("_protocol_copyMethodDescriptionList", {base, 1, 1, count});
+    require(list && f.engine.read32(count) == 1 && f.engine.read64(list) == bound &&
+            f.engine.read64(list + 8) == types && !f.engine.read64(list + 16) && !f.engine.read64(list + 24),
+            "protocol description copy did not match lookup");
+    f.engine.write64(methods + 8, UINT64_MAX);
+    require(f.call("_protocol_getMethodDescription", {base, initial, 1, 1}) == initial &&
+            !f.call("_protocol_getMethodDescription", {base, bound, 1, 1}), "only registered selectors can override image names");
+}
+
 // The runtime API beyond dispatch: versions, method type queries, ivars by Ivar and by name,
 // indexed ivars, object_copy, run-time properties, sel_isMapped, outlined ARC calls.
 void test_runtime_api() {
@@ -823,6 +877,7 @@ int main(int argc, char** argv) {
             test_forwarding(cached);
         }
         if (!bench_only) test_runtime_api();
+        if (!bench_only) test_protocol_selector_binding();
         if (!bench_only) test_concurrent_flush();
         if (!bench_only) test_host_state_probes();
         if (!bench_only) test_destructed_memory_kept();

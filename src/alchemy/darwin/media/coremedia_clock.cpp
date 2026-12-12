@@ -263,7 +263,8 @@ void Clocks::install() {
     raw(core_media, "_CMTimebaseGetTime", [this](CpuState& s, GuestMemory& m) { write_time(m, s.x[8], now(s.x[0])); });
     // CMTime CMTimebaseGetTimeWithTimeScale(timebase, CMTimeScale, CMTimeRoundingMethod)
     raw(core_media, "_CMTimebaseGetTimeWithTimeScale", [this](CpuState& s, GuestMemory& m) {
-        write_time(m, s.x[8], cm::convert_scale(now(s.x[0]), static_cast<std::int32_t>(s.x[1])));
+        write_time(m, s.x[8], cm::convert_scale(now(s.x[0]), static_cast<std::int32_t>(s.x[1]),
+                                               static_cast<cm::TimeRounding>(s.x[2])));
     });
     // OSStatus CMTimebaseGetTimeAndRate(timebase, CMTime *timeOut, Float64 *rateOut)
     raw(core_media, "_CMTimebaseGetTimeAndRate", [this, timebase](CpuState& s, GuestMemory& m) {

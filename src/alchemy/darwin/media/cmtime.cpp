@@ -20,9 +20,9 @@ struct Scaled {
     bool rounded{};
 };
 
-// round(value * multiplier / divisor), half away from zero; nullopt when the
-// result does not fit in int64. multiplier and divisor are positive.
-std::optional<Scaled> scale(std::int64_t value, std::uint64_t multiplier, std::uint64_t divisor) {
+// Round the exact ratio, using unsigned magnitudes so INT64_MIN is representable.
+std::optional<Scaled> scale(std::int64_t value, std::uint64_t multiplier, std::uint64_t divisor,
+                            TimeRounding method = TimeRounding::half_away_from_zero) {
     const bool negative = value < 0;
     const std::uint64_t magnitude = negative ? 0 - static_cast<std::uint64_t>(value) : static_cast<std::uint64_t>(value);
     std::uint64_t high{}, low{}, quotient{}, remainder{};
@@ -38,7 +38,20 @@ std::optional<Scaled> scale(std::int64_t value, std::uint64_t multiplier, std::u
     remainder = static_cast<std::uint64_t>(product % divisor);
     static_cast<void>(low);
 #endif
-    if (remainder >= divisor - remainder) {
+    bool increment{};
+    switch (method) {
+    case TimeRounding::toward_zero: break;
+    case TimeRounding::away_from_zero: increment = true; break;
+    case TimeRounding::positive_infinity: increment = !negative; break;
+    case TimeRounding::negative_infinity: increment = negative; break;
+    case TimeRounding::quicktime:
+        // Upscaling rounds out. Downscaling truncates, but a negative
+        // timestamp must stay negative even when smaller than one tick.
+        increment = multiplier > divisor || (negative && !quotient);
+        break;
+    default: increment = remainder >= divisor - remainder; break;
+    }
+    if (remainder && increment) {
         if (quotient == std::numeric_limits<std::uint64_t>::max()) return std::nullopt;
         ++quotient;
     }
@@ -172,11 +185,12 @@ CMTime multiply_by_float64(const CMTime& time, double multiplier) {
     return infinity(product < 0);
 }
 
-CMTime convert_scale(const CMTime& time, std::int32_t timescale) {
-    if (!is_valid(time) || timescale <= 0) return time_invalid;
+CMTime convert_scale(const CMTime& time, std::int32_t timescale, TimeRounding method) {
+    if (!is_valid(time) || timescale <= 0 || method > TimeRounding::negative_infinity) return time_invalid;
     if (!is_numeric(time)) return time;
+    if (time.timescale <= 0) return time_invalid;
     if (time.timescale == timescale) return time;
-    const auto value = scale(time.value, static_cast<std::uint64_t>(timescale), static_cast<std::uint64_t>(time.timescale));
+    const auto value = scale(time.value, static_cast<std::uint64_t>(timescale), static_cast<std::uint64_t>(time.timescale), method);
     if (!value) return infinity(time.value < 0);
     return {value->value, timescale, valid | ((value->rounded || (time.flags & rounded)) ? rounded : 0U), time.epoch};
 }

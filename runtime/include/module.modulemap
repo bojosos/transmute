@@ -14,6 +14,57 @@ module Dispatch [system] {
   link "System"
   export *
 }
+module Mach [system] {
+  header "mach/mach.h"
+  header "mach/boolean.h"
+  header "mach/kern_return.h"
+  header "mach/mach_init.h"
+  header "mach/mach_port.h"
+  header "mach/mach_time.h"
+  header "mach/mach_types.h"
+  header "mach/mach_vm.h"
+  header "mach/message.h"
+  header "mach/port.h"
+  header "mach/vm_inherit.h"
+  header "mach/vm_map.h"
+  header "mach/vm_page_size.h"
+  header "mach/vm_prot.h"
+  header "mach/vm_statistics.h"
+  header "mach/vm_types.h"
+  link "System"
+  export *
+}
+module Accelerate [system] {
+  header "Accelerate/Accelerate.h"
+  header "Accelerate/cblas.h"
+  header "Accelerate/vDSP.h"
+  header "Accelerate/vForce.h"
+  link framework "Accelerate"
+  export *
+}
+module CoreMedia [system] {
+  header "CoreMedia/CoreMedia.h"
+  header "CoreMedia/CMBase.h"
+  header "CoreMedia/CMBlockBuffer.h"
+  header "CoreMedia/CMFormatDescription.h"
+  header "CoreMedia/CMSampleBuffer.h"
+  header "CoreMedia/CMSync.h"
+  header "CoreMedia/CMTime.h"
+  header "CoreMedia/CMTimeRange.h"
+  link framework "CoreMedia"
+  export *
+}
+module CoreVideo [system] {
+  header "CoreVideo/CoreVideo.h"
+  header "CoreVideo/CVBase.h"
+  header "CoreVideo/CVBuffer.h"
+  header "CoreVideo/CVImageBuffer.h"
+  header "CoreVideo/CVPixelBuffer.h"
+  header "CoreVideo/CVPixelBufferPool.h"
+  header "CoreVideo/CVReturn.h"
+  link framework "CoreVideo"
+  export *
+}
 module CoreFoundation [system] {
   header "CoreFoundation/CoreFoundation.h"
   header "CoreFoundation/CFBundle.h"
@@ -30,6 +81,12 @@ module CoreFoundation [system] {
 }
 module CoreGraphics [system] {
   header "CoreGraphics/CoreGraphics.h"
+  header "CoreGraphics/CGBitmapContext.h"
+  header "CoreGraphics/CGColorSpace.h"
+  header "CoreGraphics/CGContext.h"
+  header "CoreGraphics/CGDataConsumer.h"
+  header "CoreGraphics/CGDataProvider.h"
+  header "CoreGraphics/CGImage.h"
   link framework "CoreGraphics"
   export *
 }
@@ -82,6 +139,9 @@ module CoreText [system] {
 }
 module ImageIO [system] {
   header "ImageIO/ImageIO.h"
+  header "ImageIO/CGImageDestination.h"
+  header "ImageIO/CGImageProperties.h"
+  header "ImageIO/CGImageSource.h"
   link framework "ImageIO"
   export *
 }

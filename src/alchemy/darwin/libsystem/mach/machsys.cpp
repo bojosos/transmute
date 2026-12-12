@@ -293,13 +293,21 @@ void Machsys::install_mach() {
         if (!s.x[3] || !s.x[4] || size > 0xffffffffULL) { s.x[0] = kern_invalid_argument; return; }
         std::vector<std::uint8_t> bytes(static_cast<std::size_t>(size));
         try { if (size) m.read_bytes(source, bytes); } catch (const std::exception&) { s.x[0] = kern_invalid_address; return; }
-        const auto slot = process.allocate_guest(8);
-        const auto result = call(libsystem, "_vm_allocate", {task_self(), slot, size ? size : 1, 1});
+        // VM_FLAGS_ANYWHERE makes the address cell output-only. Let vm_allocate
+        // validate and populate the caller's cell instead of leaking a guest
+        // scratch allocation on every read.
+        const auto result = call(libsystem, "_vm_allocate", {task_self(), s.x[3], size, 1});
         if (result != 0) { s.x[0] = result; return; }
-        const auto copy = m.read64(slot);
-        if (size) m.write_bytes(copy, bytes);
-        m.write64(s.x[3], copy);
-        m.write32(s.x[4], static_cast<std::uint32_t>(size));
+        const auto copy = m.read64(s.x[3]);
+        try {
+            if (size) m.write_bytes(copy, bytes);
+            m.write32(s.x[4], static_cast<std::uint32_t>(size));
+        } catch (const std::exception&) {
+            if (copy) static_cast<void>(call(libsystem, "_vm_deallocate", {task_self(), copy, size}));
+            m.write64(s.x[3], 0);
+            s.x[0] = kern_invalid_address;
+            return;
+        }
         s.x[0] = kern_success;
     });
     // (mach_)vm_read_overwrite(task, address, size, data, *outsize): a copy into the caller's

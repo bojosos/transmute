@@ -98,6 +98,19 @@ void cmtime_tests() {
     require(cm::description(cm::make(3, 2)) == "{3/2 = 1.500}", "description: " + cm::description(cm::make(3, 2)));
     require(cm::description(cm::time_invalid) == "{INVALID}" && cm::description(cm::time_positive_infinity) == "{+INFINITY}", "special descriptions");
     require(same(cm::convert_scale(cm::make(1, 3), 10), 3, 10, valid | rounded), "convert scale rounds");
+    using Rounding = cm::TimeRounding;
+    const auto third = cm::make(-1, 3);
+    require(same(cm::convert_scale(third, 2, Rounding::toward_zero), 0, 2, valid | rounded), "truncate toward zero");
+    require(same(cm::convert_scale(third, 1, Rounding::away_from_zero), -1, 1, valid | rounded), "away from zero");
+    require(cm::convert_scale(third, 1, Rounding::quicktime).value == -1 &&
+            cm::convert_scale(a, 1, Rounding::quicktime).value == 0 &&
+            cm::convert_scale(a, 4, Rounding::quicktime).value == 2, "QuickTime downscale and upscale");
+    require(cm::convert_scale(third, 1, Rounding::negative_infinity).value == -1 &&
+            cm::convert_scale(third, 1, Rounding::positive_infinity).value == 0 &&
+            cm::convert_scale(a, 1, Rounding::positive_infinity).value == 1, "directed rounding");
+    require(same(cm::convert_scale(third, 6, Rounding::away_from_zero), -2, 6, valid), "exact values stay exact");
+    const auto precise = cm::convert_scale({INT64_MAX, 2, valid, 17}, 1, Rounding::toward_zero);
+    require(same(precise, INT64_MAX / 2, 1, valid | rounded) && precise.epoch == 17, "64-bit precision and epoch");
 }
 
 // ---- MIDI -------------------------------------------------------------------------------

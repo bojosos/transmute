@@ -10,7 +10,7 @@
 //   timescale with rounding (kCMTimeFlags_HasBeenRounded);
 // - a value that overflows in the result timescale halves the timescale
 //   until it fits (rounding), as CMTimeMultiply documents;
-// - rounding is kCMTimeRoundingMethod_RoundHalfAwayFromZero (the default).
+// - arithmetic rounds half away from zero. Scale conversions accept all six rounding modes.
 
 #include <cstdint>
 #include <string>
@@ -50,7 +50,11 @@ CMTime add(const CMTime& lhs, const CMTime& rhs);
 CMTime subtract(const CMTime& lhs, const CMTime& rhs);
 CMTime multiply(const CMTime& time, std::int32_t multiplier);
 CMTime multiply_by_float64(const CMTime& time, double multiplier);
-CMTime convert_scale(const CMTime& time, std::int32_t timescale);   // CMTimeConvertScale, default rounding
+enum class TimeRounding : std::uint32_t {
+    half_away_from_zero = 1, toward_zero = 2, away_from_zero = 3,
+    quicktime = 4, positive_infinity = 5, negative_infinity = 6
+};
+CMTime convert_scale(const CMTime& time, std::int32_t timescale, TimeRounding method = TimeRounding::half_away_from_zero);
 std::int32_t compare(const CMTime& lhs, const CMTime& rhs);        // -1, 0, 1
 CMTimeRange range_make(const CMTime& start, const CMTime& duration);
 CMTime range_end(const CMTimeRange& range);                         // start + duration (invalid range: invalid)

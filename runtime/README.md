@@ -43,18 +43,30 @@ python -I scripts/build_alchemy_sdk.py --build build-fx --out artifacts/AlchemyS
 The builder stages project headers and derives text-based link stubs from
 the engine's registered providers. It checks each public header on its own
 and imports all Clang modules together in Objective-C and Objective-C++.
-The [module guest](../tests/sdk/modules.m) uses `@import Cocoa;` with
-Clang autolinking. The linker receives no explicit frameworks for this test.
+The [module guest](../tests/sdk/modules.m) imports Cocoa, ObjectiveC, Dispatch,
+Mach, Accelerate, CoreMedia and CoreVideo and calls each module. Clang
+autolinking supplies the framework names for this test.
 
 The [sample](../tests/fixtures/macos/sdk_customer.m) and the [guest tests](../tests/sdk)
 link with Mach-O LLD against the staged stubs and run at two load addresses.
-They cover Objective-C method and protocol metadata, class duplication,
-sorted collections, mutable strings, Unicode and URL conversions, file and
-document handling, XML and binary property lists, child processes and pipes,
-memory mapping, offline audio conversion, controls, graphics, WebKit, MetalFX
-and Core ML/Vision. The builder publishes the directory and its SHA-256
-manifest only after these checks pass. Use
+The builder publishes the directory and its SHA-256 manifest only after
+these checks pass. Use
 `--engine` and `--fixture` for nonstandard build layouts.
+
+The guest checks exercise these parts of the SDK.
+
+- Objective-C class initialization, autorelease pools, weak references,
+  protocol metadata, class duplication and dynamic method dispatch.
+- Foundation collections, Unicode and URL conversions, files, documents,
+  XML and binary property lists, controls, WebKit, MetalFX and Core ML/Vision.
+- Darwin child processes, pipes, memory mapping, character widths and BSD
+  byte escaping. The Mach guest uses local ports and memory in its own task.
+- Dispatch queues, groups and synchronization, plus kqueue timers, pipe
+  readiness and user events. Dispatch QoS is a scheduling hint. User events
+  share the existing millisecond polling loop.
+- Accelerate matrix, vector and complex arithmetic and radix-2 FFTs.
+- Core Graphics and ImageIO bitmap and PNG callbacks, CoreMedia time
+  rounding and sample buffers, CoreVideo pixel buffers and offline audio.
 
 Use `--check-only` in place of `--out` for a disposable build. On Windows,
 CTest registers this as `alchemy_sdk_staged` when Python 3, Clang, Mach-O

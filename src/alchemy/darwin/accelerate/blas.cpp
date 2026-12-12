@@ -261,19 +261,40 @@ template <class T> Work<T> scalar(Args& a, GuestMemory& m) {
 
 template <class T> void gemm(GuestMemory& m, bool by_rows, std::int64_t ta, std::int64_t tb, std::int64_t rows, std::int64_t cols, std::int64_t k,
                              Work<T> alpha, Address a, std::int64_t lda, Address b, std::int64_t ldb, Work<T> beta, Address c, std::int64_t ldc) {
-    if (rows <= 0 || cols <= 0) return;
+    if (rows <= 0 || cols <= 0 || k < 0) return;
+    check(rows * cols);
+    const Mat<T> out{c, ldc, by_rows};
+    // With no product BLAS only scales the destination. Never read uninitialized
+    // operands, including the previous destination when beta is zero.
+    if (k == 0 || alpha == Work<T>{}) {
+        if (beta == Work<T>{1}) return;
+        for (std::int64_t i = 0; i < rows; ++i)
+            for (std::int64_t j = 0; j < cols; ++j) {
+                const auto at = out.at(i, j);
+                store<T>(m, at, beta == Work<T>{} ? Work<T>{} : beta * load<T>(m, at));
+            }
+        return;
+    }
     const auto stored_a = dense(m, Mat<T>{a, lda, by_rows}, ta == no_trans ? rows : k, ta == no_trans ? k : rows);
     const auto stored_b = dense(m, Mat<T>{b, ldb, by_rows}, tb == no_trans ? k : cols, tb == no_trans ? cols : k);
-    const auto p = k > 0 && alpha != Work<T>{} ? product(op(stored_a, ta), op(stored_b, tb))
-                                                : Dense<Work<T>>{rows, cols, std::vector<Work<T>>(static_cast<std::size_t>(rows * cols))};
-    update<T>(m, Mat<T>{c, ldc, by_rows}, p, alpha, beta);
+    update<T>(m, out, product(op(stored_a, ta), op(stored_b, tb)), alpha, beta);
 }
 
 template <class T> void gemv(GuestMemory& m, bool by_rows, std::int64_t trans, std::int64_t rows, std::int64_t cols, Work<T> alpha, Address a,
                              std::int64_t lda, Address x, std::int64_t incx, Work<T> beta, Address y, std::int64_t incy) {
     if (rows <= 0 || cols <= 0) return;
+    const Vec<T> vy{y, trans == no_trans ? rows : cols, incy};
+    if (alpha == Work<T>{}) {
+        if (beta == Work<T>{1}) return;
+        check(vy.n);
+        for (std::int64_t i = 0; i < vy.n; ++i) {
+            const auto at = vy.at(i);
+            store<T>(m, at, beta == Work<T>{} ? Work<T>{} : beta * load<T>(m, at));
+        }
+        return;
+    }
     const auto stored = op(dense(m, Mat<T>{a, lda, by_rows}, rows, cols), trans);
-    const Vec<T> vx{x, stored.cols, incx}, vy{y, stored.rows, incy};
+    const Vec<T> vx{x, stored.cols, incx};
     const auto xs = vx.read(m);
     auto ys = beta == Work<T>{} ? std::vector<Work<T>>(static_cast<std::size_t>(stored.rows)) : vy.read(m);
     for (std::int64_t i = 0; i < stored.rows; ++i) {
@@ -338,7 +359,7 @@ void Blas::install_type(char p) {
         const auto alpha = scalar<T>(a, m);
         const Vec<T> x{a.pointer(), n, a.integer()};
         const Vec<T> y{a.pointer(), n, a.integer()};
-        if (n <= 0) return;
+        if (n <= 0 || alpha == W{}) return;
         const auto xs = x.read(m);
         auto ys = y.read(m);
         for (std::size_t i = 0; i < ys.size(); ++i) ys[i] += alpha * xs[i];

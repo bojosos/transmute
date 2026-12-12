@@ -1,5 +1,8 @@
+#ifndef _CRT_SECURE_NO_WARNINGS
 #define _CRT_SECURE_NO_WARNINGS
+#endif
 #include "alchemy/darwin_locale.hpp"
+#include "alchemy/host/icu.hpp"
 #include "alchemy/host/locale.hpp"
 
 #include <algorithm>
@@ -47,6 +50,26 @@ std::vector<std::uint32_t> wide_string(const transmute::GuestMemory& memory, std
     }
     throw std::runtime_error("Darwin wide string exceeds limit");
 }
+// Darwin's wcwidth and the inlined version using __maskrune must agree.
+// Width is per scalar, not per extended grapheme cluster.
+int column_width(std::uint32_t value, bool utf8) {
+    if (!value) return 0;
+    if (value < 128) return value >= 32 && value != 127 ? 1 : -1;
+    if (!utf8 || value <= 0x9f || value > 0x10ffff || (value >= 0xd800 && value <= 0xdfff) ||
+        (value & 0xffffU) >= 0xfffe || (value >= 0xfdd0 && value <= 0xfdef)) return -1;
+    namespace icu = host::icu;
+    const auto* api = icu::api();
+    if (!api) return 1;
+    const auto cp = static_cast<icu::UChar32>(value);
+    switch (api->u_getIntPropertyValue(cp, icu::general_category)) {
+    case icu::unassigned: case icu::control_char: case icu::surrogate:
+    case icu::line_separator: case icu::paragraph_separator: return -1;
+    case icu::non_spacing_mark: case icu::enclosing_mark: case icu::format_char: return 0;
+    }
+    const auto width = api->u_getIntPropertyValue(cp, icu::east_asian_width);
+    return width == icu::ea_fullwidth || width == icu::ea_wide ? 2 : 1;
+}
+
 std::uint32_t character_flags(std::uint32_t value, bool utf8 = false) {
     if (value <= 127) {
         std::uint32_t flags = 0;
@@ -60,20 +83,25 @@ std::uint32_t character_flags(std::uint32_t value, bool utf8 = false) {
         if (print && value != 32 && !upper && !lower && !digit) flags |= 0x2000;
         if (value == 32 || (value >= 9 && value <= 13)) flags |= 0x4000;
         if (upper) flags |= 0x8000;
-        if (digit || (value >= 'a' && value <= 'f') || (value >= 'A' && value <= 'F')) flags |= 0x10000;
+        // Darwin's inline digittoint reads the low nibble of the rune type.
+        if (digit) flags |= 0x10000 | (value - '0');
+        else if ((value | 32U) >= 'a' && (value | 32U) <= 'f') flags |= 0x10000 | ((value | 32U) - 'a' + 10);
         if (value == 32 || value == 9) flags |= 0x20000;
         if (print) flags |= 0x40000;
         return flags;
     }
     if (!utf8 || value > 0x10FFFF || (value >= 0xD800 && value <= 0xDFFF)) return 0;
     if (value <= 0x9F) return 0x200; // C1 control characters
+    const int width = column_width(value, true);
+    if (width < 0) return value == 0x2028 || value == 0x2029 ? 0x4000 : 0;
+    const auto columns = width == 0 ? 0x20000000U : width == 2 ? 0x80000000U : 0U;
     // Unicode whitespace (including NBSP, Ogham space, En/Em spaces, Ideographic space).
     if (value == 0x00A0 || value == 0x1680 || (value >= 0x2000 && value <= 0x200A) ||
-        value == 0x2028 || value == 0x2029 || value == 0x202F || value == 0x205F || value == 0x3000) {
-        return 0x4000 | 0x40000 | (value != 0x2028 && value != 0x2029 ? 0x20000U : 0U);
+        value == 0x202F || value == 0x205F || value == 0x3000) {
+        return columns | 0x4000 | 0x40000 | 0x20000;
     }
     // Latin-1 Supplement letters, Greek, Cyrillic, and general case-mapped letters.
-    std::uint32_t flags = 0x40000 | 0x800; // print | graph
+    std::uint32_t flags = columns | 0x40000 | 0x800; // print | graph
     const bool latin1_upper = (value >= 0x00C0 && value <= 0x00D6) || (value >= 0x00D8 && value <= 0x00DE);
     const bool latin1_lower = (value >= 0x00DF && value <= 0x00F6) || (value >= 0x00F8 && value <= 0x00FF);
     if (latin1_upper) { flags |= 0x100 | 0x8000; return flags; }
@@ -597,6 +625,23 @@ std::function<bool(std::uint64_t)> install_darwin_locale(ProcessContext& context
         return static_cast<std::uint64_t>((character_flags(static_cast<std::uint32_t>(s.x[0]), utf8) & s.x[1]) != 0);
     });
     install(context, "_isascii", [](auto& s, auto&) { return static_cast<std::uint64_t>(s.x[0] <= 127); });
+    install(context, "_wcwidth", [state](auto& s, auto&) {
+        const auto c = static_cast<std::uint32_t>(s.x[0]);
+        return static_cast<std::uint64_t>(column_width(c, c >= 128 && state->is_utf8(0, false)));
+    });
+    install(context, "_wcswidth", [state](auto& s, auto& m) -> std::uint64_t {
+        const bool utf8 = state->is_utf8(0, false);
+        std::uint64_t total = 0;
+        for (std::uint64_t at = 0; at < s.x[1]; ++at) {
+            const auto c = m.read32(checked(s.x[0], at * 4));
+            if (!c) break;
+            const auto width = column_width(c, utf8);
+            if (width < 0) return UINT64_MAX;
+            total += static_cast<unsigned>(width);
+            if (total > INT_MAX) throw LocaleError{84}; // EOVERFLOW
+        }
+        return total;
+    });
     install(context, "___maskrune", [state](auto& s, auto&) {
         const bool utf8 = state->is_utf8(0, false);
         return static_cast<std::uint64_t>(character_flags(static_cast<std::uint32_t>(s.x[0]), utf8)) & s.x[1];

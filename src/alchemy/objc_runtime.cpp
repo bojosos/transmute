@@ -9,6 +9,7 @@
 #include <array>
 #include <atomic>
 #include <cctype>
+#include <charconv>
 #include <chrono>
 #include <condition_variable>
 #include <cstdlib>
@@ -29,6 +30,31 @@
 namespace alchemy {
 namespace {
 using Address = std::uint64_t;
+// Legacy Swift Objective-C protocol names contain two byte-counted
+// identifiers, or the Swift standard library substitution for the module.
+// Leave unsupported and malformed names available under their original spelling.
+std::string swift_protocol_name(std::string_view name) {
+    if (!name.starts_with("_TtP") || !name.ends_with('_')) return {};
+    name.remove_prefix(4);
+    name.remove_suffix(1);
+    const auto identifier = [&name]() -> std::string_view {
+        if (name.empty() || name.front() == '0') return {};
+        std::size_t length{};
+        const auto end = name.data() + name.size();
+        const auto [start, error] = std::from_chars(name.data(), end, length);
+        if (error != std::errc{} || !length || length > static_cast<std::size_t>(end - start)) return {};
+        name.remove_prefix(static_cast<std::size_t>(start - name.data()) + length);
+        return {start, length};
+    };
+    std::string_view module;
+    if (name.starts_with('s')) {
+        module = "Swift";
+        name.remove_prefix(1);
+    } else module = identifier();
+    const auto type = identifier();
+    if (module.empty() || type.empty() || !name.empty()) return {};
+    return std::string(module) + "." + std::string(type);
+}
 std::string text(const transmute::GuestMemory& memory, Address address) {
     if (!address) throw std::runtime_error("Objective-C requires a nonnull string");
     bool terminated{};
@@ -236,15 +262,16 @@ struct ObjcRuntime::Impl {
         std::uint64_t hooks_generation{};
     };
     // Canonical protocol_t: first definition by name across images wins.
+    struct ProtocolMethod {
+        Address selector{}, selector_slot{};
+        std::string types, extended_types;
+    };
     struct Protocol {
         Address address{}, name_address{}, module{};
-        std::string name;
+        std::string name, display_name;
         std::vector<Address> protocols;
         // Required instance, required class, optional instance, optional class.
-        std::array<std::vector<ObjcMethodInfo>, 4> methods;
-        // The extended type encodings (protocol_t's extendedMethodTypes), parallel to
-        // `methods`; empty when the protocol records none.
-        std::array<std::vector<std::string>, 4> extended_types;
+        std::array<std::vector<ProtocolMethod>, 4> methods;
         // Declared (required) properties: instance, class.
         std::array<std::vector<ObjcPropertyInfo>, 2> properties;
     };
@@ -283,6 +310,9 @@ struct ObjcRuntime::Impl {
     std::unordered_set<Address> selector_addresses;
     std::map<Address, std::shared_ptr<Class>> classes;
     std::map<Address, Image> images;
+    // A +load method may dlopen another image. Its C constructors run as
+    // usual, but the nested +load methods wait for the caller to return.
+    std::map<std::thread::id, std::vector<Address>> load_queues;
     std::map<Address, std::uint64_t> method_owners;
     std::map<Address, ObjcIvarInfo> ivar_records;
     // objc_duplicateClass shares property_t records with its source. Retiring
@@ -433,6 +463,10 @@ struct ObjcRuntime::Impl {
         return found->second;
     }
     std::shared_ptr<Protocol> protocol(Address value) const { return protocols.at(canonical_protocol(value)); }
+    void publish_protocol_name(const Protocol& value) {
+        protocol_names.emplace(value.name, value.address);
+        if (!value.display_name.empty()) protocol_names.emplace(value.display_name, value.address);
+    }
     bool protocol_conforms(Address self, Address other) const {
         if (self == other) return true;
         // Metadata validation rejects cyclic inheritance; the bound guards runtime additions.
@@ -759,6 +793,21 @@ struct ObjcRuntime::Impl {
         flush_caches();
         return imp;
     }
+    template<class Callback>
+    void with_autorelease_pool(Callback callback) {
+        Address token{};
+        { std::lock_guard lock(mutex); token = next_pool++; }
+        auto thread = process.current_thread();
+        thread->autorelease_pools.push_back({token, {}});
+        try {
+            callback();
+        } catch (...) {
+            // Preserve the original guest exception, even if a deallocator fails.
+            try { drain(*thread, token); } catch (...) {}
+            throw;
+        }
+        drain(*thread, token);
+    }
     void initialize(Address address) {
         auto& value = class_record(address);
         if (value.metaclass || value.initialized.load(std::memory_order_acquire)) return;
@@ -777,21 +826,9 @@ struct ObjcRuntime::Impl {
             { std::lock_guard lock(will_initialize_mutex); observers = will_initialize; }
             for (const auto& [function, context] : observers) static_cast<void>(invoke_imp(function, {context, address}));
             if (const auto entry = method(value.meta, sel_initialize)) {
-                // objc4 wraps +initialize in an autorelease pool so temporary
-                // objects created during class initialization are drained immediately.
-                Address pool_token{};
-                { std::lock_guard lock(mutex); pool_token = next_pool++; }
-                auto thread = process.current_thread();
-                thread->autorelease_pools.push_back({pool_token, {}});
-                struct PoolGuard {
-                    Impl& self;
-                    std::shared_ptr<ThreadContext> thread;
-                    Address token;
-                    ~PoolGuard() {
-                        try { self.drain(*thread, token); } catch (const std::exception&) {}
-                    }
-                } guard{*this, std::move(thread), pool_token};
-                static_cast<void>(invoke_imp(entry->implementation, {address, sel_initialize}));
+                with_autorelease_pool([&] {
+                    static_cast<void>(invoke_imp(entry->implementation, {address, sel_initialize}));
+                });
             }
             { std::lock_guard lock(value.initialize_mutex); value.state = Class::State::complete; }
             value.initialized.store(true, std::memory_order_release);
@@ -899,15 +936,22 @@ struct ObjcRuntime::Impl {
     // _objc_msgForward (which forwards when called).
     Address implementation_or_forward(Address cls_address, Address sel) {
         if (!cls_address || !sel) return 0;
+        // Looking up a callable IMP can run +initialize, including for a
+        // metaclass lookup. Never invoke guest code under the class map lock.
+        const auto& record = class_record(cls_address);
+        Address target = cls_address;
+        if (record.metaclass) {
+            std::lock_guard lock(mutex);
+            const auto found = names.find(record.name);
+            target = found != names.end() && cls(found->second)->meta == cls_address ? found->second : 0;
+        }
+        if (target) initialize(target);
         if (const auto entry = method(cls_address, sel)) return entry->implementation;
-        bool meta{};
-        { std::lock_guard lock(mutex); meta = cls(cls_address)->metaclass; }
-        // A metaclass's instances are classes: +resolveClassMethod: goes to the class itself,
-        // which a metaclass record does not name here, so only instance methods resolve.
-        if (!meta && class_responds(object_class(cls_address), sel_resolve_instance)) {
+        const auto resolver = record.metaclass ? sel_resolve_class : sel_resolve_instance;
+        if (target && class_responds(object_class(target), resolver)) {
             CallRegs query{};
             query.x[2] = sel;
-            static_cast<void>(send_message(cls_address, 0, sel_resolve_instance, query));
+            static_cast<void>(send_message(target, 0, resolver, query));
             if (const auto entry = method(cls_address, sel)) return entry->implementation;
         }
         return message_forward;
@@ -1078,11 +1122,13 @@ struct ObjcRuntime::Impl {
     }
     // `extra`: class_createInstance's indexed bytes after the instance
     // (the Swift runtime tail-allocates boxed values and errors there).
-    Address allocate(Address address, std::uint64_t extra = 0) {
+    // class_createInstance is a raw allocation. The first message to the
+    // instance, including an optimized ownership operation, initializes it.
+    Address allocate(Address address, std::uint64_t extra = 0, bool send_initialize = true) {
         auto& value = class_record(address);
         if (value.metaclass || !value.registered) throw std::runtime_error("cannot allocate an unregistered class or metaclass");
         if (extra > (1ULL << 30)) throw std::runtime_error("Objective-C extra instance bytes exceed limit");
-        initialize(address);
+        if (send_initialize) initialize(address);
         const auto aligned_size = std::max<std::uint64_t>((static_cast<std::uint64_t>(value.size) + 7ULL) & ~7ULL, 8ULL);
         const auto object = process.objects().create(aligned_size + extra, address, ObjectKind::instance, {}, [this](Address self) {
             // object_setClass may have changed the deallocator since allocation.
@@ -1098,23 +1144,33 @@ struct ObjcRuntime::Impl {
         for (const auto imp : hooks(class_record(object_class(object)), false))
             static_cast<void>(invoke_imp(imp, {object, sel_destruct}));
     }
+    Class* ownership_class(Address object) {
+        if (!object) return nullptr;
+        if (auto* value = class_table.find(object)) {
+            if (!value->protocol_marker && !value->initialized.load(std::memory_order_acquire)) initialize(object);
+            return nullptr;
+        }
+        auto& value = class_record(object_class(object));
+        if (!value.initialized.load(std::memory_order_acquire)) initialize(value.address);
+        return &value;
+    }
     Address retain(Address object) {
-        if (!object || immortal(object)) return object;
-        const auto address = object_class(object);
-        if (default_rr(class_record(address))) return process.objects().retain(object);
-        return invoke_imp(class_imp(address, sel_retain), {object, sel_retain});
+        auto* value = ownership_class(object);
+        if (!value) return object;
+        if (default_rr(*value)) return process.objects().retain(object);
+        return invoke_imp(class_imp(value->address, sel_retain), {object, sel_retain});
     }
     void release(Address object) {
-        if (!object || immortal(object)) return;
-        const auto address = object_class(object);
-        if (default_rr(class_record(address))) { process.objects().release(object); return; }
-        static_cast<void>(invoke_imp(class_imp(address, sel_release), {object, sel_release}));
+        auto* value = ownership_class(object);
+        if (!value) return;
+        if (default_rr(*value)) { process.objects().release(object); return; }
+        static_cast<void>(invoke_imp(class_imp(value->address, sel_release), {object, sel_release}));
     }
     Address autorelease(Address object) {
-        if (!object || immortal(object)) return object;
-        const auto address = object_class(object);
-        if (default_rr(class_record(address))) return queue_autorelease(object);
-        return invoke_imp(class_imp(address, sel_autorelease), {object, sel_autorelease});
+        auto* value = ownership_class(object);
+        if (!value) return object;
+        if (default_rr(*value)) return queue_autorelease(object);
+        return invoke_imp(class_imp(value->address, sel_autorelease), {object, sel_autorelease});
     }
     Address queue_autorelease(Address object) {
         if (!object) return 0;
@@ -1126,17 +1182,30 @@ struct ObjcRuntime::Impl {
     void drain(ThreadContext& thread, Address token, std::uint64_t* cleanup_count = nullptr) {
         const auto found = std::find_if(thread.autorelease_pools.begin(), thread.autorelease_pools.end(),
             [token](const auto& pool) { return pool.token == token; });
-        if (found == thread.autorelease_pools.end()) throw std::runtime_error("invalid Objective-C autorelease pool token");
+        if (found == thread.autorelease_pools.end()) {
+            std::ostringstream message;
+            message << "Invalid or prematurely-freed autorelease pool 0x" << std::hex << token
+                    << ". Set a breakpoint on objc_autoreleasePoolInvalid to debug.";
+            diagnostic(message.str());
+            fatal_error("Invalid autorelease pools are a fatal error");
+        }
         const auto index = static_cast<std::size_t>(found - thread.autorelease_pools.begin());
         std::uint64_t local_count{};
         auto& count = cleanup_count ? *cleanup_count : local_count;
         while (thread.autorelease_pools.size() > index) {
-            if (thread.autorelease_pools.back().objects.size() > 65536 - count)
+            // A deallocator can autorelease more objects or push a nested
+            // pool. Keep this pool active and reacquire it after each call.
+            auto& objects = thread.autorelease_pools.back().objects;
+            if (objects.empty()) {
+                thread.autorelease_pools.pop_back();
+                continue;
+            }
+            if (count >= 65536)
                 throw std::runtime_error("Objective-C autorelease cleanup exceeds 65536 releases");
-            count += thread.autorelease_pools.back().objects.size();
-            auto values = std::move(thread.autorelease_pools.back().objects);
-            thread.autorelease_pools.pop_back();
-            for (auto it = values.rbegin(); it != values.rend(); ++it) release(*it);
+            ++count;
+            const auto object = objects.back();
+            objects.pop_back();
+            release(object);
         }
     }
     void cleanup_thread(ThreadContext& thread) {
@@ -1260,6 +1329,10 @@ struct ObjcRuntime::Impl {
         if (const auto getpid = process.resolve(system_library, "_getpid"))
             pid = process.calling_engine().invoke_callback(getpid->address, std::span<const Address>{});
         return "objc[" + std::to_string(pid) + "]: ";
+    }
+    void diagnostic(const std::string& message) {
+        const auto bytes = diagnostic_prefix() + message + "\n";
+        static_cast<void>(process.output(2, std::span(reinterpret_cast<const std::uint8_t*>(bytes.data()), bytes.size())));
     }
     [[noreturn]] void fatal_error(const std::string& reason) {
         // Darwin's debugging mode reports a fatal runtime error before
@@ -2289,7 +2362,7 @@ struct ObjcRuntime::Impl {
         function("_class_createInstances", [this](auto& s, auto& m) {
             const auto count = static_cast<std::uint32_t>(s.x[3]);
             std::uint32_t made = 0;
-            if (s.x[0] && s.x[2]) for (; made < count; ++made) m.write64(s.x[2] + 8ULL * made, allocate(s.x[0], s.x[1]));
+            if (s.x[0] && s.x[2]) for (; made < count; ++made) m.write64(s.x[2] + 8ULL * made, allocate(s.x[0], s.x[1], false));
             s.x[0] = made; });
         // Method signatures: the type encoding's return type and arguments (self and _cmd included).
         // A NULL Method has no types (objc4: no arguments, a NULL copy, an empty string).
@@ -2698,7 +2771,7 @@ struct ObjcRuntime::Impl {
             process.objects().clear_untracked_references(value->address);
             if (!value->shared_meta && value->meta) process.objects().clear_untracked_references(value->meta);
         });
-        function("_class_createInstance", [this](auto& s, auto&) { s.x[0] = s.x[0] ? allocate(s.x[0], s.x[1]) : 0; });
+        function("_class_createInstance", [this](auto& s, auto&) { s.x[0] = s.x[0] ? allocate(s.x[0], s.x[1], false) : 0; });
         function("_objc_alloc", [optimized](auto& s, auto& m) { optimized(s, m, "alloc"); });
         function("_objc_allocWithZone", [optimized](auto& s, auto& m) { s.x[1] = 0; optimized(s, m, "allocWithZone:", true); });
         function("_objc_retain", [this](auto& s, auto&) { s.x[0] = retain(s.x[0]); });
@@ -2870,7 +2943,18 @@ struct ObjcRuntime::Impl {
         // ARC's block retain is _Block_copy.
         function("_objc_retainBlock", [this](auto& s, auto&) { if (s.x[0]) s.x[0] = blocks_call("__Block_copy", s.x[0]); });
         function("_objc_sync_enter", [this](auto& s, auto&) { s.x[0] = sync_enter(s.x[0]); });
-        function("_objc_sync_exit", [this](auto& s, auto&) { s.x[0] = sync_exit(s.x[0]); });
+        function("_objc_sync_exit", [this](auto& s, auto&) {
+            const auto object = s.x[0];
+            s.x[0] = sync_exit(object);
+            if (s.x[0] == sync_not_owning) {
+                const auto debug = host_environment("OBJC_DEBUG_SYNC_ERRORS");
+                if (debug == "1" || debug == "YES") {
+                    std::ostringstream message;
+                    message << "objc_sync_exit(0x" << std::hex << object << ") returned error -1";
+                    diagnostic(message.str());
+                }
+            }
+        });
         const auto check_association = [this](auto& s, auto& m, bool enforce) {
             const auto actual = object_class(s.x[0]);
             for (auto address = actual; address; address = class_record(address).super) {
@@ -2919,50 +3003,60 @@ struct ObjcRuntime::Impl {
             { std::lock_guard lock(mutex); if (s.x[0]) values = protocol(s.x[0])->protocols; }
             s.x[0] = copy_words(values, s.x[1], m); });
         function("_objc_copyProtocolList", [this](auto& s, auto& m) { std::vector<Address> values;
-            { std::lock_guard lock(mutex); for (const auto& [name, address] : protocol_names) { static_cast<void>(name); values.push_back(address); } }
+            { std::lock_guard lock(mutex); for (const auto& [name, address] : protocol_names)
+                if (protocols.at(address)->name == name) values.push_back(address); }
             s.x[0] = copy_words(values, s.x[0], m); });
-        // struct objc_method_description { SEL name; char *types; } returns in x0/x1.
-        function("_protocol_getMethodDescription", [this](auto& s, auto& m) {
-            const auto name = s.x[1] ? text(m, s.x[1]) : std::string{};
+        // A guest may bind a protocol's absolute method-name field to a SEL
+        // after image preparation. Trust only an interned selector address:
+        // never follow a replacement pointer as a guest string. The original
+        // interned SEL remains the fallback for an unresolved field.
+        const auto protocol_selector = [this](const ProtocolMethod& entry, const transmute::GuestMemory& memory) {
+            if (entry.selector_slot) {
+                const auto bound = memory.read64(entry.selector_slot);
+                if (selector_addresses.contains(bound)) return bound;
+            }
+            return entry.selector;
+        };
+        // Both reflection APIs search incorporated protocols in the same
+        // order. Compare SEL identity without reading the guest name per call.
+        const auto description = [this, protocol_selector](auto& s, auto& m, bool extended) -> std::pair<Address, Address> {
+            if (!s.x[0] || !s.x[1]) return {};
             const auto list = (s.x[2] & 0xff ? 0U : 2U) + (s.x[3] & 0xff ? 0U : 1U);
-            std::lock_guard lock(mutex); s.x[1] = 0;
-            if (!s.x[0] || name.empty()) { s.x[0] = 0; return; }
+            std::lock_guard lock(mutex);
+            Address sel = s.x[1];
+            if (!selector_addresses.contains(sel)) {
+                const auto found = selectors.find(text(m, sel));
+                if (found == selectors.end()) return {};
+                sel = found->second;
+            }
             std::vector<Address> pending{canonical_protocol(s.x[0])}; std::set<Address> visited;
-            while (!pending.empty()) {
-                const auto current = protocols.at(pending.front()); pending.erase(pending.begin());
+            for (std::size_t i = 0; i < pending.size(); ++i) {
+                const auto& current = protocols.at(pending[i]);
                 if (!visited.insert(current->address).second) continue;
-                for (const auto& entry : current->methods[list]) if (entry.selector == name) {
-                    s.x[0] = selector(name); s.x[1] = type_string(entry.types); return;
+                for (const auto& entry : current->methods[list]) if (protocol_selector(entry, m) == sel) {
+                    return {sel, type_string(extended && !entry.extended_types.empty() ? entry.extended_types : entry.types)};
                 }
                 pending.insert(pending.end(), current->protocols.begin(), current->protocols.end());
             }
-            s.x[0] = 0; });
+            return {};
+        };
+        // struct objc_method_description { SEL name; char *types; } returns in x0/x1.
+        function("_protocol_getMethodDescription", [description](auto& s, auto& m) {
+            const auto [sel, types] = description(s, m, false);
+            s.x[0] = sel; s.x[1] = types;
+        });
         // const char* _protocol_getMethodTypeEncoding(Protocol*, SEL, BOOL required, BOOL instance):
         // the method's extended type encoding (with block signatures, such as @?<v@?@"NSError">),
         // or its plain types when the protocol records no extended ones; incorporated protocols
         // are searched; NULL when none has the method. NSXPCInterface reads reply block types here.
-        function("__protocol_getMethodTypeEncoding", [this](auto& s, auto& m) {
-            const auto name = s.x[1] ? text(m, s.x[1]) : std::string{};
-            const auto list = (s.x[2] & 0xff ? 0U : 2U) + (s.x[3] & 0xff ? 0U : 1U);
-            std::lock_guard lock(mutex);
-            if (!s.x[0] || name.empty()) { s.x[0] = 0; return; }
-            std::vector<Address> pending{canonical_protocol(s.x[0])}; std::set<Address> visited;
-            while (!pending.empty()) {
-                const auto current = protocols.at(pending.front()); pending.erase(pending.begin());
-                if (!visited.insert(current->address).second) continue;
-                const auto& entries = current->methods[list];
-                for (std::size_t index = 0; index < entries.size(); ++index) if (entries[index].selector == name) {
-                    const auto& extended = current->extended_types[list];
-                    s.x[0] = type_string(index < extended.size() ? extended[index] : entries[index].types); return;
-                }
-                pending.insert(pending.end(), current->protocols.begin(), current->protocols.end());
-            }
-            s.x[0] = 0; });
-        function("_protocol_copyMethodDescriptionList", [this](auto& s, auto& m) {
+        function("__protocol_getMethodTypeEncoding", [description](auto& s, auto& m) {
+            s.x[0] = description(s, m, true).second;
+        });
+        function("_protocol_copyMethodDescriptionList", [this, protocol_selector](auto& s, auto& m) {
             const auto list = (s.x[1] & 0xff ? 0U : 2U) + (s.x[2] & 0xff ? 0U : 1U);
             std::vector<Address> values;
             { std::lock_guard lock(mutex); if (s.x[0]) for (const auto& entry : protocol(s.x[0])->methods[list]) {
-                values.push_back(selector(entry.selector)); values.push_back(type_string(entry.types)); } }
+                values.push_back(protocol_selector(entry, m)); values.push_back(type_string(entry.types)); } }
             const auto count = values.size() / 2, out = s.x[3];
             if (count) values.push_back(0); // Two-word {NULL, NULL} terminator with copy_words' final word.
             s.x[0] = copy_words(values, 0, m);
@@ -2972,25 +3066,43 @@ struct ObjcRuntime::Impl {
         // objc_registerProtocol, after which it is immutable and objc_getProtocol finds it.
         function("_objc_allocateProtocol", [this](auto& s, auto& m) {
             const auto name = text(m, s.x[0]);
+            const auto display = swift_protocol_name(name);
             std::lock_guard lock(mutex);
-            if (protocol_names.contains(name)) { s.x[0] = 0; return; }
-            for (const auto address : constructing_protocols) if (protocols.at(address)->name == name) { s.x[0] = 0; return; }
+            if (protocol_names.contains(name) || (!display.empty() && protocol_names.contains(display))) {
+                s.x[0] = 0; return;
+            }
+            for (const auto address : constructing_protocols) {
+                const auto& pending = *protocols.at(address);
+                if (pending.name == name || pending.display_name == name ||
+                    (!display.empty() && (pending.name == display || pending.display_name == display))) {
+                    s.x[0] = 0; return;
+                }
+            }
             const auto address = arena_allocate(104, 8);   // protocol_t
             auto& memory = process.main_engine();
             memory.fill_bytes(address, 0, 104);
             auto value = std::make_shared<Protocol>();
-            value->address = address; value->name = name; value->name_address = string(name);
+            value->address = address; value->name = name;
+            value->display_name = display;
+            value->name_address = string(value->display_name.empty() ? name : value->display_name);
             memory.write64(address, protocol_class);
-            memory.write64(address + 8, value->name_address);
+            memory.write64(address + 8, value->display_name.empty() ? value->name_address : string(name));
             memory.write32(address + 64, 104);
             protocols.emplace(address, value);
             add_protocol_alias(address, address);
             constructing_protocols.insert(address);
             s.x[0] = address; });
         function("_objc_registerProtocol", [this](auto& s, auto&) {
-            std::lock_guard lock(mutex);
-            if (!s.x[0] || !constructing_protocols.erase(s.x[0])) return;   // registered already (objc4 only logs)
-            protocol_names.emplace(protocols.at(s.x[0])->name, s.x[0]); });
+            if (!s.x[0]) return;
+            std::unique_lock lock(mutex);
+            const auto value = protocol(s.x[0]);
+            if (constructing_protocols.erase(s.x[0])) {
+                publish_protocol_name(*value);
+                return;
+            }
+            lock.unlock();
+            diagnostic("objc_registerProtocol: protocol '" + value->name + "' was already registered!");
+        });
         // The protocol under construction, or 0 (the additions are ignored otherwise, as objc4's).
         const auto constructing = [this](Address value) -> Protocol* {
             if (!value || !constructing_protocols.contains(value)) return nullptr;
@@ -2998,16 +3110,34 @@ struct ObjcRuntime::Impl {
         };
         // void protocol_addMethodDescription(Protocol*, SEL, const char* types, BOOL required, BOOL instance)
         function("_protocol_addMethodDescription", [this, constructing](auto& s, auto& m) {
-            if (!s.x[1]) return;
+            if (!s.x[0] || !s.x[1]) return;
             const auto name = text(m, s.x[1]), types = s.x[2] ? text(m, s.x[2]) : std::string();
-            std::lock_guard lock(mutex);
-            if (auto* value = constructing(s.x[0]))
-                value->methods[(s.x[3] & 0xff ? 0U : 2U) + (s.x[4] & 0xff ? 0U : 1U)].push_back(ObjcMethodInfo{name, types, 0}); });
+            std::unique_lock lock(mutex);
+            if (auto* value = constructing(s.x[0])) {
+                value->methods[(s.x[3] & 0xff ? 0U : 2U) + (s.x[4] & 0xff ? 0U : 1U)].push_back({selector(name), 0, types, {}});
+                return;
+            }
+            const auto owner = protocol(s.x[0]);
+            lock.unlock();
+            diagnostic("protocol_addMethodDescription: protocol '" + owner->name + "' is not under construction!");
+        });
         function("_protocol_addProtocol", [this, constructing](auto& s, auto&) {
-            std::lock_guard lock(mutex);
+            if (!s.x[0] || !s.x[1]) return;
+            std::unique_lock lock(mutex);
             auto* value = constructing(s.x[0]);
-            if (!value || !s.x[1]) return;
+            if (!value) {
+                const auto owner = protocol(s.x[0]);
+                lock.unlock();
+                diagnostic("protocol_addProtocol: modified protocol '" + owner->name + "' is not under construction!");
+                return;
+            }
             const auto addition = canonical_protocol(s.x[1]);
+            if (constructing_protocols.contains(addition)) {
+                const auto other = protocol(addition);
+                lock.unlock();
+                diagnostic("protocol_addProtocol: added protocol '" + other->name + "' is still under construction!");
+                return;
+            }
             if (std::find(value->protocols.begin(), value->protocols.end(), addition) == value->protocols.end()) value->protocols.push_back(addition); });
         // void protocol_addProperty(Protocol*, const char* name, const objc_property_attribute_t*, unsigned count,
         // BOOL required, BOOL instance): required properties only (optional ones are not kept, as objc4).
@@ -3171,19 +3301,22 @@ struct ObjcRuntime::Impl {
             proto->address = proto_addr;
             proto->name = "NSObject";
             proto->name_address = proto_name;
-            proto->methods[0] = {
-                {"isEqual:", "B24@0:8@16", 0}, {"hash", "Q16@0:8", 0}, {"superclass", "#16@0:8", 0},
-                {"class", "#16@0:8", 0}, {"self", "@16@0:8", 0}, {"performSelector:", "@24@0:8:16", 0},
-                {"performSelector:withObject:", "@32@0:8:16@24", 0},
-                {"performSelector:withObject:withObject:", "@40@0:8:16@24@32", 0},
-                {"isProxy", "B16@0:8", 0}, {"isKindOfClass:", "B24@0:8#16", 0},
-                {"isMemberOfClass:", "B24@0:8#16", 0}, {"conformsToProtocol:", "B24@0:8@16", 0},
-                {"respondsToSelector:", "B24@0:8:16", 0}, {"retain", "@16@0:8", 0},
-                {"release", "Vv16@0:8", 0}, {"autorelease", "@16@0:8", 0},
-                {"retainCount", "Q16@0:8", 0}, {"zone", "^{_NSZone=}16@0:8", 0},
-                {"description", "@16@0:8", 0},
+            const auto signature = [this](const char* name, const char* types) {
+                return ProtocolMethod{selector(name), 0, types, {}};
             };
-            proto->methods[2] = {{"debugDescription", "@16@0:8", 0}};
+            proto->methods[0] = {
+                signature("isEqual:", "B24@0:8@16"), signature("hash", "Q16@0:8"), signature("superclass", "#16@0:8"),
+                signature("class", "#16@0:8"), signature("self", "@16@0:8"), signature("performSelector:", "@24@0:8:16"),
+                signature("performSelector:withObject:", "@32@0:8:16@24"),
+                signature("performSelector:withObject:withObject:", "@40@0:8:16@24@32"),
+                signature("isProxy", "B16@0:8"), signature("isKindOfClass:", "B24@0:8#16"),
+                signature("isMemberOfClass:", "B24@0:8#16"), signature("conformsToProtocol:", "B24@0:8@16"),
+                signature("respondsToSelector:", "B24@0:8:16"), signature("retain", "@16@0:8"),
+                signature("release", "Vv16@0:8"), signature("autorelease", "@16@0:8"),
+                signature("retainCount", "Q16@0:8"), signature("zone", "^{_NSZone=}16@0:8"),
+                signature("description", "@16@0:8"),
+            };
+            proto->methods[2] = {signature("debugDescription", "@16@0:8")};
             protocols.emplace(proto_addr, proto);
             protocol_names.emplace("NSObject", proto_addr);
             add_protocol_alias(proto_addr, proto_addr);
@@ -3339,18 +3472,26 @@ void ObjcRuntime::prepare_images(std::span<const ImageRuntimeInfo> runtime_image
                 }
                 auto value = std::make_shared<Impl::Protocol>();
                 value->address = info.address; value->name = info.name; value->module = image.module_id;
-                value->name_address = impl_->string(info.demangled_name.empty() ? info.name : info.demangled_name);
-                value->methods = {info.instance_methods, info.class_methods, info.optional_instance_methods, info.optional_class_methods};
-                // extendedMethodTypes covers the four lists in order, one entry per method.
-                if (!info.extended_types.empty()) {
-                    std::size_t next = 0;
-                    for (std::size_t list = 0; list < value->methods.size(); ++list)
-                        for (std::size_t index = 0; index < value->methods[list].size() && next < info.extended_types.size(); ++index)
-                            value->extended_types[list].push_back(info.extended_types[next++]);
+                value->display_name = info.demangled_name.empty() ? swift_protocol_name(info.name) : info.demangled_name;
+                value->name_address = impl_->string(value->display_name.empty() ? info.name : value->display_name);
+                // Bind selectors in image declaration order, before fixing up
+                // call sites. Each extended encoding travels with its method.
+                const std::array lists{&info.instance_methods, &info.class_methods,
+                                       &info.optional_instance_methods, &info.optional_class_methods};
+                std::size_t next = 0;
+                for (std::size_t list = 0; list < lists.size(); ++list) {
+                    auto& target = value->methods[list];
+                    target.reserve(lists[list]->size());
+                    for (const auto& entry : *lists[list]) {
+                        target.push_back({impl_->selector(entry.selector), entry.selector_slot, entry.types,
+                                          next < info.extended_types.size() ? info.extended_types[next] : std::string{}});
+                        ++next;
+                    }
                 }
                 value->properties = {info.properties, info.class_properties};
                 for (const auto& list : value->properties) for (const auto& property : list) ++impl_->property_records[property.address];
-                impl_->protocols.emplace(info.address, value); impl_->protocol_names.emplace(info.name, info.address);
+                impl_->protocols.emplace(info.address, value);
+                impl_->publish_protocol_name(*value);
                 impl_->add_protocol_alias(info.address, info.address);
                 transaction.protocols.push_back(info.address); defined.emplace_back(&info, info.address);
             }
@@ -3578,7 +3719,11 @@ void ObjcRuntime::rollback_images(std::span<const Address> ids) {
         for (const auto address : image.protocols) {
             for (const auto& list : impl_->protocols.at(address)->properties)
                 for (const auto& property : list) impl_->forget_property(property.address);
-            impl_->protocol_names.erase(impl_->protocols.at(address)->name); impl_->protocols.erase(address);
+            const auto& value = *impl_->protocols.at(address);
+            impl_->protocol_names.erase(value.name);
+            const auto alias = impl_->protocol_names.find(value.display_name);
+            if (alias != impl_->protocol_names.end() && alias->second == address) impl_->protocol_names.erase(alias);
+            impl_->protocols.erase(address);
         }
         for (auto slot_it = image.slots.rbegin(); slot_it != image.slots.rend(); ++slot_it) {
             const auto [slot, value] = *slot_it;
@@ -3613,18 +3758,47 @@ void ObjcRuntime::rollback_images(std::span<const Address> ids) {
         }
         impl_->images.erase(found);
     }
+    impl_->image_changed.notify_all();
     if (failure) std::rethrow_exception(failure);
 }
 void ObjcRuntime::initialize_image(Address id) {
-    std::vector<std::pair<Address, Address>> loads;
+    const auto owner = std::this_thread::get_id();
     std::vector<Address> load_image_functions;
-    { std::unique_lock lock(impl_->mutex); const auto found = impl_->images.find(id); if (found == impl_->images.end()) return;
+    bool has_loads{};
+    {
+        std::unique_lock lock(impl_->mutex);
+        impl_->image_changed.wait(lock, [&] {
+            const auto found = impl_->images.find(id);
+            return found == impl_->images.end() || !found->second.initializing || found->second.owner == owner;
+        });
+        const auto found = impl_->images.find(id);
+        if (found == impl_->images.end()) return;
         auto& image = found->second;
-        while (image.initializing && image.owner != std::this_thread::get_id()) impl_->image_changed.wait(lock);
         if (image.error) std::rethrow_exception(image.error);
         if (image.initialized || image.initializing) return;
-        image.initializing = true; image.owner = std::this_thread::get_id(); loads = image.loads;
-        load_image_functions = impl_->load_image_functions; }
+        load_image_functions = impl_->load_image_functions;
+        has_loads = !image.loads.empty();
+        image.initializing = true;
+        image.owner = owner;
+    }
+    bool driving_queue{};
+    const auto finish = [&](std::exception_ptr failure) {
+        std::lock_guard lock(impl_->mutex);
+        const auto complete = [&](Address module) {
+            const auto found = impl_->images.find(module);
+            if (found == impl_->images.end()) return; // A nested load rolled back.
+            auto& image = found->second;
+            image.error = failure;
+            image.initialized = !failure;
+            image.initializing = false;
+        };
+        complete(id);
+        if (driving_queue) {
+            for (const auto module : impl_->load_queues.at(owner)) complete(module);
+            impl_->load_queues.erase(owner);
+        }
+        impl_->image_changed.notify_all();
+    };
     try {
         // objc_addLoadImageFunc's functions see the image before its +load methods run.
         if (!load_image_functions.empty())
@@ -3635,12 +3809,41 @@ void ObjcRuntime::initialize_image(Address id) {
                         static_cast<void>(impl_->process.calling_engine().invoke_callback(function, argument));
                     break;
                 }
-        const auto load = selector("load");
-        for (const auto& [receiver, imp] : loads) { const std::array<Address, 2> args{receiver, load};
-            static_cast<void>(impl_->process.calling_engine().invoke_callback(imp, args)); }
-        std::lock_guard lock(impl_->mutex); auto& image = impl_->images.at(id); image.initialized = true; image.initializing = false;
-        impl_->image_changed.notify_all();
-    } catch (...) { std::lock_guard lock(impl_->mutex); auto& image = impl_->images.at(id);
-        image.error = std::current_exception(); image.initializing = false; impl_->image_changed.notify_all(); throw; }
+        if (has_loads) {
+            {
+                std::lock_guard lock(impl_->mutex);
+                driving_queue = impl_->load_queues.try_emplace(owner).second;
+                if (!driving_queue) {
+                    impl_->load_queues.at(owner).push_back(id);
+                    return;
+                }
+            }
+            const auto load = selector("load");
+            auto module = id;
+            std::size_t next{};
+            for (;;) {
+                std::vector<std::pair<Address, Address>> loads;
+                {
+                    std::lock_guard lock(impl_->mutex);
+                    const auto found = impl_->images.find(module);
+                    if (found != impl_->images.end()) loads = found->second.loads;
+                }
+                if (!loads.empty()) impl_->with_autorelease_pool([&] {
+                    for (const auto& [receiver, imp] : loads) {
+                        const std::array<Address, 2> args{receiver, load};
+                        static_cast<void>(impl_->process.calling_engine().invoke_callback(imp, args));
+                    }
+                });
+                std::lock_guard lock(impl_->mutex);
+                const auto& pending = impl_->load_queues.at(owner);
+                if (next == pending.size()) break;
+                module = pending[next++];
+            }
+        }
+        finish(nullptr);
+    } catch (...) {
+        finish(std::current_exception());
+        throw;
+    }
 }
 } // namespace alchemy

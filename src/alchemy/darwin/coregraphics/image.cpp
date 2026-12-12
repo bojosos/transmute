@@ -14,19 +14,20 @@ std::shared_ptr<const std::vector<std::uint8_t>> DataProviderInfo::snapshot(Gues
     return copy;
 }
 
-void consumer_write(Quartz& q, Address consumer, std::span<const std::uint8_t> bytes) {
+bool consumer_write(Quartz& q, Address consumer, std::span<const std::uint8_t> bytes) {
     const auto info = q.require<ConsumerInfo>(consumer, "CGDataConsumer");
-    if (info->data) { q.append_data(info->data, bytes); return; }
-    if (!info->path.empty()) { info->file_bytes.insert(info->file_bytes.end(), bytes.begin(), bytes.end()); return; }
-    if (!info->put) return;
+    if (info->data) { q.append_data(info->data, bytes); return true; }
+    if (!info->path.empty()) { info->file_bytes.insert(info->file_bytes.end(), bytes.begin(), bytes.end()); return true; }
+    if (!info->put) return false;
     Quartz::Scratch buffer(q, 65536);
     for (std::size_t offset = 0; offset < bytes.size();) {
         const auto count = std::min<std::size_t>(65536, bytes.size() - offset);
         q.write(buffer.address(), bytes.subspan(offset, count));
         const auto written = q.call_guest(info->put, {info->info, buffer.address(), count});
-        if (written == 0) return;
-        offset += static_cast<std::size_t>(std::min<Address>(written, count));
+        if (written == 0 || written > count) return false;
+        offset += static_cast<std::size_t>(written);
     }
+    return true;
 }
 
 Address Quartz::make_provider(std::shared_ptr<const std::vector<std::uint8_t>> bytes) {
@@ -159,9 +160,10 @@ void Quartz::install_images() {
         const auto get_pointer = m.read64(callbacks + 8), release_pointer = m.read64(callbacks + 16);
         const auto get_at = m.read64(callbacks + 24), release_info = m.read64(callbacks + 32);
         auto bytes = std::make_shared<std::vector<std::uint8_t>>();
-        if (get_pointer) {
-            const auto pointer = call_guest(get_pointer, {info_pointer});
-            if (pointer) *bytes = read(pointer, static_cast<std::size_t>(size));
+        // A provider can decline a contiguous view and supply positional reads instead.
+        const auto pointer = get_pointer ? call_guest(get_pointer, {info_pointer}) : 0;
+        if (pointer) {
+            *bytes = read(pointer, static_cast<std::size_t>(size));
             if (release_pointer) static_cast<void>(call_guest(release_pointer, {info_pointer, pointer}));
         } else if (get_at) {
             Scratch buffer(*this, 65536);
@@ -176,6 +178,7 @@ void Quartz::install_images() {
         }
         auto info = std::make_shared<DataProviderInfo>();
         info->bytes = bytes;
+        info->release_info = info_pointer;
         s.x[0] = create(provider_class, info, [this, info_pointer, release_info](Address) {
             if (release_info) static_cast<void>(call_guest(release_info, {info_pointer}));
         });
@@ -342,6 +345,7 @@ void Quartz::install_images() {
             const auto copied = find<ImageInfo>(result);
             copied->desc.decode = info->desc.decode;
             copied->should_interpolate = info->should_interpolate;
+            copied->intent = info->intent;
             s.x[0] = result;
             return;
         }
@@ -355,9 +359,13 @@ void Quartz::install_images() {
         bgra.height = h;
         bgra.bytes_per_row = static_cast<std::uint64_t>(w) * 4;
         bgra.bitmap_info = alpha_info::premultiplied_first | bitmap_info::order_32_little;
-        s.x[0] = make_image(bgra, info->space ? info->space : device_rgb(), cropped);
+        s.x[0] = make_image(bgra, info->space ? info->space : device_rgb(), cropped, info->type_identifier);
+        const auto copied = find<ImageInfo>(s.x[0]);
+        copied->should_interpolate = info->should_interpolate;
+        copied->intent = info->intent;
     });
-    const auto from_file = [this](Address provider_object, std::string_view expected) -> Address {
+    const auto from_file = [this](const CpuState& s, std::string_view expected) -> Address {
+        const auto provider_object = s.x[0];
         if (!provider_object) return 0;
         const auto bytes = require<DataProviderInfo>(provider_object, "CGDataProvider")->snapshot(memory());
         const auto type = codec::sniff(*bytes);
@@ -370,10 +378,14 @@ void Quartz::install_images() {
         layout.bytes_per_row = static_cast<std::uint64_t>(frame->width) * 4;
         layout.bitmap_info = frame->has_alpha ? alpha_info::last : alpha_info::none_skip_last;
         layout.straight_alpha = true;
-        return make_image(layout, srgb(), std::make_shared<const std::vector<std::uint8_t>>(frame->rgba), std::string(expected));
+        const auto result = make_image(layout, srgb(), std::make_shared<const std::vector<std::uint8_t>>(frame->rgba), std::string(expected));
+        const auto decoded = find<ImageInfo>(result);
+        decoded->should_interpolate = bool_arg(s, 2);
+        decoded->intent = static_cast<std::int32_t>(s.x[3]);
+        return result;
     };
-    function(cg, "_CGImageCreateWithPNGDataProvider", [from_file](CpuState& s, GuestMemory&) { s.x[0] = from_file(s.x[0], codec::png); });
-    function(cg, "_CGImageCreateWithJPEGDataProvider", [from_file](CpuState& s, GuestMemory&) { s.x[0] = from_file(s.x[0], codec::jpeg); });
+    function(cg, "_CGImageCreateWithPNGDataProvider", [from_file](CpuState& s, GuestMemory&) { s.x[0] = from_file(s, codec::png); });
+    function(cg, "_CGImageCreateWithJPEGDataProvider", [from_file](CpuState& s, GuestMemory&) { s.x[0] = from_file(s, codec::jpeg); });
     function(cg, "_CGImageGetWidth", [image](CpuState& s, GuestMemory&) { s.x[0] = s.x[0] ? image(s.x[0])->desc.layout.width : 0; });
     function(cg, "_CGImageGetHeight", [image](CpuState& s, GuestMemory&) { s.x[0] = s.x[0] ? image(s.x[0])->desc.layout.height : 0; });
     function(cg, "_CGImageGetBitsPerComponent", [image](CpuState& s, GuestMemory&) { s.x[0] = s.x[0] ? image(s.x[0])->desc.layout.bits_per_component : 0; });

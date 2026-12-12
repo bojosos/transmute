@@ -380,7 +380,7 @@ void Quartz::install_imageio() {
         if (!bytes) { return_bool(s, false); return; }
         if (info->data) append_data(info->data, *bytes);
         else if (!info->path.empty()) { if (!write_file(info->path, *bytes)) { return_bool(s, false); return; } }
-        else if (info->consumer) consumer_write(*this, info->consumer, *bytes);
+        else if (info->consumer) { return_bool(s, consumer_write(*this, info->consumer, *bytes)); return; }
         return_bool(s, true);
     });
     function(io, "_CGImageDestinationCopyTypeIdentifiers", [type_array](CpuState& s, GuestMemory&) { s.x[0] = type_array(codec::writable_types()); });

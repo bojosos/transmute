@@ -210,6 +210,25 @@ void test_queues() {
     // DISPATCH_QUEUE_COOPERATIVE (0x4, the Swift concurrency runtime's flag): the same global queues.
     require(f.call("_dispatch_get_global_queue", {0x19, 4}) == f.call("_dispatch_get_global_queue", {0x19, 0}) &&
             f.call("_dispatch_get_global_queue", {0x19, 4}) != 0, "the cooperative global queues");
+    const auto overcommit = f.call("_dispatch_get_global_queue", {2, 2});
+    require(overcommit && overcommit == f.call("_dispatch_get_global_queue", {0x19, 2}) &&
+            overcommit != f.call("_dispatch_get_global_queue", {2, 0}) &&
+            f.call("_dispatch_queue_get_qos_class", {overcommit, 0}) == 0x19, "high priority overcommit queue");
+    require(!f.call("_dispatch_get_global_queue", {0, 6}), "overcommit and cooperative flags conflict");
+    const auto interactive = f.call("_dispatch_get_global_queue", {0x21, 0});
+    require(interactive && f.call("_dispatch_queue_get_qos_class", {interactive, 0}) == 0x21, "interactive queue QoS");
+    const auto minimum = f.call("_dispatch_queue_attr_make_with_qos_class", {0, 0x11, 0xfffffff1u});
+    require(minimum && minimum != f.call("_dispatch_queue_attr_make_with_qos_class", {0, 0x11, 0}),
+            "queue attribute identity includes the signed relative priority");
+    require(!f.call("_dispatch_queue_attr_make_with_qos_class", {0, 0x11, 0xfffffff0u}) &&
+            !f.call("_dispatch_queue_attr_make_with_qos_class", {0, 0x11, 1}) &&
+            !f.call("_dispatch_queue_attr_make_with_qos_class", {0, 0x22, 0}), "invalid queue QoS attributes");
+    const auto utility = f.call("_dispatch_queue_create", {0, minimum});
+    const auto priority = f.process.allocate_guest(4);
+    require(f.call("_dispatch_queue_get_qos_class", {utility, priority}) == 0x11 &&
+            f.engine.read32(priority) == 0xfffffff1u, "queue QoS relative priority round trip");
+    f.process.release_guest(priority);
+    static_cast<void>(f.call("_dispatch_release", {utility}));
     // dispatch_queue_set_width: a concurrent queue limited to one item at a time.
     {
         static std::atomic<int> running{0}, most{0}, done{0};

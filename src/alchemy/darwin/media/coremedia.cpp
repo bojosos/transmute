@@ -379,11 +379,8 @@ void CoreMedia::install_time() {
         write_cmtime(m, s.x[8], cm::multiply_by_float64(read_cmtime(m, s.x[0]), real(s, 0)));
     });
     raw(core_media, "_CMTimeConvertScale", [](CpuState& s, GuestMemory& m) {
-        // (time, int32_t newTimescale, CMTimeRoundingMethod): only the default rounding is provided.
-        const auto method = static_cast<std::uint32_t>(s.x[2]);
-        if (method != 0 && method != 1)
-            throw std::runtime_error("Alchemy: CMTimeConvertScale rounding method " + std::to_string(method) + " is unsupported");
-        write_cmtime(m, s.x[8], cm::convert_scale(read_cmtime(m, s.x[0]), static_cast<std::int32_t>(s.x[1])));
+        write_cmtime(m, s.x[8], cm::convert_scale(read_cmtime(m, s.x[0]), static_cast<std::int32_t>(s.x[1]),
+                                                 static_cast<cm::TimeRounding>(s.x[2])));
     });
     // CFStringRef CMTimeCopyDescription(CFAllocatorRef, CMTime): +1.
     raw(core_media, "_CMTimeCopyDescription", [this](CpuState& s, GuestMemory& m) {

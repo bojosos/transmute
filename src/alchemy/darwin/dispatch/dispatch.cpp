@@ -146,10 +146,18 @@ struct Dispatch : std::enable_shared_from_this<Dispatch> {
         std::uint64_t target{};
         bool inactive{};          // created from an initially-inactive attribute until dispatch_activate
         std::uint32_t qos{};      // the attribute's QoS class (QOS_CLASS_UNSPECIFIED 0)
+        std::int32_t relative_priority{};
         unsigned width{};         // concurrent: dispatch_queue_set_width's limit (0: concurrency())
     };
     // dispatch_queue_attr_t: the two shared attributes and the variants made from them.
-    struct Attribute { Kind kind{Kind::serial}; bool inactive{}; std::uint32_t qos{}; std::uint64_t frequency{}; };
+    struct Attribute {
+        Kind kind{Kind::serial};
+        bool inactive{};
+        std::uint32_t qos{};
+        std::uint64_t frequency{};
+        std::int32_t relative_priority{};
+        bool operator==(const Attribute&) const = default;
+    };
     struct Group {
         std::uint64_t address{}, count{}, references{1}, context{};
         std::vector<std::pair<std::uint64_t, Work>> notifications;   // target queue (retained), work
@@ -214,7 +222,7 @@ struct Dispatch : std::enable_shared_from_this<Dispatch> {
     };
     std::map<std::uint64_t, std::shared_ptr<BlockState>> dispatch_blocks;
     std::uint64_t block_invoke{}, block_dispose{}, block_descriptor{};
-    std::array<std::uint64_t, 4> global{};
+    std::array<std::uint64_t, 5> global{}, overcommit{};
     std::uint64_t main_queue{}, concurrent_attribute{}, serial_attribute{};
     std::uint64_t worker_entry{}, timer_entry{};
     // Worker pool: idle guest workers take host tasks (queue drains, apply
@@ -530,11 +538,7 @@ struct Dispatch : std::enable_shared_from_this<Dispatch> {
         tasks.erase(found);
         return true;
     }
-    int queue_priority_locked(std::uint64_t address, const Queue& value) const {
-        if (address == global[0]) return 3;
-        if (address == global[1]) return 2;
-        if (address == global[2]) return 1;
-        if (address == global[3]) return 0;
+    int queue_priority_locked(const Queue& value) const {
         if (value.qos >= 0x19) return 3;
         if (value.qos == 0x11) return 1;
         if (value.qos == 0x09) return 0;
@@ -638,6 +642,7 @@ struct Dispatch : std::enable_shared_from_this<Dispatch> {
         auto queue = std::make_shared<Queue>();
         queue->kind = kind; queue->immortal = immortal;
         queue->qos = attribute.qos;
+        queue->relative_priority = attribute.relative_priority;
         // An initially-inactive queue holds its work until dispatch_activate.
         if (attribute.inactive) { queue->inactive = true; queue->suspended = 1; }
         const auto address = marked_object(queue_marker, queue_class(*queue), 128);
@@ -742,7 +747,7 @@ struct Dispatch : std::enable_shared_from_this<Dispatch> {
             std::lock_guard lock(metadata);
             if (const auto found = queues.find(address); found != queues.end()) {
                 target = found->second->target;
-                priority = queue_priority_locked(address, *found->second);
+                priority = queue_priority_locked(*found->second);
             }
         }
         if (target) {
@@ -1069,7 +1074,8 @@ struct Dispatch : std::enable_shared_from_this<Dispatch> {
     }
     void set_target(std::uint64_t address, std::uint64_t target) {
         std::lock_guard lock(metadata);
-        const auto global_target = target == 0 || std::find(global.begin(), global.end(), target) != global.end();
+        const auto target_queue = queues.find(target);
+        const bool global_target = !target || (target_queue != queues.end() && target_queue->second->immortal && target != main_queue);
         if (const auto found = sources.find(address); found != sources.end()) {
             const auto selected = queues.find(target ? target : global[1]);
             if (selected == queues.end() || selected->second->released) throw std::runtime_error("invalid dispatch target queue");
@@ -1094,7 +1100,6 @@ struct Dispatch : std::enable_shared_from_this<Dispatch> {
             // queue's work runs as work items of it.
             std::uint64_t selected{};
             if (!global_target) {
-                const auto target_queue = queues.find(target);
                 if (target_queue == queues.end() || target_queue->second->released) throw std::runtime_error("invalid dispatch target queue");
                 for (auto current = target; current;) {
                     if (current == address) throw std::runtime_error("dispatch_set_target_queue would make a cycle of queues");
@@ -1104,10 +1109,8 @@ struct Dispatch : std::enable_shared_from_this<Dispatch> {
                 selected = target;
                 if (!target_queue->second->immortal) ++target_queue->second->references;
             } else {
-                if (target == global[0]) value.qos = 0x19;
-                else if (target == global[2]) value.qos = 0x11;
-                else if (target == global[3]) value.qos = 0x09;
-                else value.qos = 0x15;
+                value.qos = target ? target_queue->second->qos : 0x15;
+                value.relative_priority = 0;
             }
             const auto previous = std::exchange(value.target, selected);
             if (previous) pending_target_releases.push_back(previous);
@@ -1727,15 +1730,17 @@ struct Dispatch : std::enable_shared_from_this<Dispatch> {
         source_ready(value);
     }
 
-    // The global queue of a QoS class or legacy priority. Flags: 0, or DISPATCH_QUEUE_COOPERATIVE (0x4, the
-    // Swift concurrency runtime's): the same queues, which never run more items at once than concurrency().
+    // Cooperative work (Swift concurrency) uses the CPU-limited queues. Overcommit
+    // gets separate workers so blocking tasks cannot starve the ordinary queue.
     std::uint64_t global_queue(std::int64_t identifier, std::uint64_t flags) const {
-        if (flags & ~std::uint64_t{0x4}) return 0;
+        if (flags != 0 && flags != 0x2 && flags != 0x4) return 0;
+        const auto& roots = flags == 0x2 ? overcommit : global;
         switch (identifier) {
-        case 2: case 0x21: case 0x19: return global[0];
-        case 0: case 0x15: return global[1];
-        case -2: case 0x11: return global[2];
-        case INT16_MIN: case 0x09: return global[3];
+        case 2: case 0x19: return roots[0];
+        case 0: case 0x15: return roots[1];
+        case -2: case 0x11: return roots[2];
+        case INT16_MIN: case 0x09: return roots[3];
+        case 0x21: return roots[4];
         default: return 0;
         }
     }
@@ -1754,8 +1759,7 @@ struct Dispatch : std::enable_shared_from_this<Dispatch> {
             return value.kind == Kind::concurrent ? concurrent_attribute : serial_attribute;
         std::lock_guard lock(metadata);
         for (const auto& [address, existing] : attributes)
-            if (existing.kind == value.kind && existing.inactive == value.inactive && existing.qos == value.qos && existing.frequency == value.frequency)
-                return address;
+            if (existing == value) return address;
         const auto address = process.allocate_guest(64);
         process.calling_engine().fill_bytes(address, 0, 64);
         process.calling_engine().write64(address, isa(ObjectClass::attribute, 0));
@@ -1890,11 +1894,18 @@ struct Dispatch : std::enable_shared_from_this<Dispatch> {
 };
 
 void Dispatch::install_queues() {
-    main_queue = new_queue(Kind::main, "com.apple.main-thread", true);
-    const std::array<const char*, 4> names{
+    main_queue = new_queue(Kind::main, "com.apple.main-thread", true, Attribute{Kind::main, false, 0x21});
+    const std::array<const char*, 5> names{
         "com.apple.root.user-initiated-qos", "com.apple.root.default-qos",
-        "com.apple.root.utility-qos", "com.apple.root.background-qos"};
-    for (std::size_t index = 0; index < global.size(); ++index) global[index] = new_queue(Kind::concurrent, names[index], true);
+        "com.apple.root.utility-qos", "com.apple.root.background-qos", "com.apple.root.user-interactive-qos"};
+    constexpr std::array<std::uint32_t, 5> qos_classes{0x19, 0x15, 0x11, 0x09, 0x21};
+    for (std::size_t index = 0; index < global.size(); ++index) {
+        const Attribute attribute{Kind::concurrent, false, qos_classes[index]};
+        global[index] = new_queue(Kind::concurrent, names[index], true, attribute);
+        overcommit[index] = new_queue(Kind::concurrent, std::string(names[index]) + ".overcommit", true, attribute);
+        // Allow more blocked work than logical CPUs, within the private queue width limit.
+        queue(overcommit[index])->width = 64;
+    }
     concurrent_attribute = process.allocate_guest(64);
     serial_attribute = process.allocate_guest(64);
     for (const auto attribute : {concurrent_attribute, serial_attribute}) {
@@ -1938,6 +1949,12 @@ void Dispatch::install_queues() {
     install("_dispatch_queue_attr_make_with_qos_class", [](auto& self, auto& s, auto&) {
         auto attribute = self.attribute_of(s.x[0]);
         attribute.qos = static_cast<std::uint32_t>(s.x[1]);
+        attribute.relative_priority = std::bit_cast<std::int32_t>(static_cast<std::uint32_t>(s.x[2]));
+        if (attribute.relative_priority < -15 || attribute.relative_priority > 0) return std::uint64_t{0};
+        switch (attribute.qos) {
+        case 0x09: case 0x11: case 0x15: case 0x19: case 0x21: break;
+        default: return std::uint64_t{0};
+        }
         return self.attribute_for(attribute);
     });
     install("_dispatch_queue_attr_make_initially_inactive", [](auto& self, auto& s, auto&) {
@@ -1959,15 +1976,10 @@ void Dispatch::install_queues() {
     });
     // dispatch_qos_class_t dispatch_queue_get_qos_class(queue, int* relative_priority)
     install("_dispatch_queue_get_qos_class", [](auto& self, auto& s, auto& m) {
-        std::uint64_t qos{};
-        if (s.x[0] == self.main_queue) qos = 0x21;
-        else if (s.x[0] == self.global[0]) qos = 0x19;
-        else if (s.x[0] == self.global[1]) qos = 0x15;
-        else if (s.x[0] == self.global[2]) qos = 0x11;
-        else if (s.x[0] == self.global[3]) qos = 0x09;
-        else { const auto value = self.queue(s.x[0]); std::lock_guard lock(self.metadata); qos = value->qos; }
-        if (s.x[1]) m.write32(s.x[1], 0);
-        return qos;
+        const auto value = self.queue(s.x[0]);
+        std::lock_guard lock(self.metadata);
+        if (s.x[1]) m.write32(s.x[1], static_cast<std::uint32_t>(value->relative_priority));
+        return value->qos;
     });
     // QoS floors and overrides are scheduling hints: accepted for queues and sources.
     for (const auto name : {"_dispatch_set_qos_class_floor", "_dispatch_set_qos_class", "_dispatch_set_qos_class_fallback"})

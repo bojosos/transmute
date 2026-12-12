@@ -999,6 +999,12 @@ void DarwinServices::Impl::install_network_services() {
             deadline = network_deadline(std::chrono::microseconds(seconds * 1000000 + (nanos + 999) / 1000));
         }
         const auto mach = mach_port_events(context);
+        // EVFILT_USER stores 24 application bits and a separate pending trigger.
+        // Share the second Mach-only slot for its payload. The payload is
+        // returned in data, never in the kevent64 extension words.
+        constexpr std::int16_t user_filter = -10;
+        constexpr std::uint32_t user_bits = 0x00ffffff, trigger = 0x01000000;
+        const auto user_data = [](auto& watch) -> auto& { return watch.ext1; };
         // mach_absolute_time's clock (misc/support.cpp: unbiased interrupt time).
         const auto mach_now = []() -> std::uint64_t { return host::time::monotonic_ns(); };
         std::uint64_t produced = 0;
@@ -1018,10 +1024,13 @@ void DarwinServices::Impl::install_network_services() {
             change.flags = static_cast<std::uint16_t>(m.read8(at + 10) | (m.read8(at + 11) << 8));
             const bool machport = change.filter == -8, timer = change.filter == -7, vnode = change.filter == -4, proc = change.filter == -5;
             if (machport) { change.fflags = m.read32(at + 12); if (wide) { change.ext0 = m.read64(at + 32); change.ext1 = m.read64(at + 40); } }
-            if (timer || vnode || proc) change.fflags = m.read32(at + 12);
+            const bool user = change.filter == user_filter;
+            if (timer || vnode || proc || user) change.fflags = m.read32(at + 12);
+            if (user) user_data(change) = m.read64(at + 16);
             std::uint32_t error = 0;
-            if (change.filter != -1 && change.filter != -2 && !timer && !vnode && !proc && !(machport && mach)) error = 45;
-            else if ((change.flags & ~0xffU) || (!machport && !timer && !vnode && !proc && m.read32(at + 12)) || (!timer && m.read64(at + 16)) || ((change.flags & 4) && (change.flags & 8))) error = 45;
+            if (change.filter != -1 && change.filter != -2 && !timer && !vnode && !proc && !user && !(machport && mach)) error = 45;
+            else if ((change.flags & ~0xffU) || (!machport && !timer && !vnode && !proc && !user && m.read32(at + 12)) ||
+                     (!timer && !user && m.read64(at + 16)) || ((change.flags & 4) && (change.flags & 8))) error = 45;
             // EVFILT_PROC: NOTE_EXIT (with NOTE_EXITSTATUS) of this process's
             // own children only; fork, exec and signal notes are not tracked.
             else if (proc && (change.fflags & ~(0x80000000U | 0x04000000U))) error = 45;
@@ -1031,7 +1040,7 @@ void DarwinServices::Impl::install_network_services() {
             // unsigned, a far deadline or ERANGE (design); refused here.
             else if (timer && (change.fflags & 0x8) && std::bit_cast<std::int64_t>(m.read64(at + 16)) < 0) error = einval;
             else if (vnode && (change.fflags & ~0x1ffU)) error = einval;   // NOTE_DELETE ... NOTE_FUNLOCK
-            else if (!timer && change.ident > (machport ? UINT32_MAX : INT32_MAX)) error = machport ? enoent : ebadf;
+            else if (!timer && !user && change.ident > (machport ? UINT32_MAX : INT32_MAX)) error = machport ? enoent : ebadf;
             if (!error && (change.flags & 1) && timer) {
                 const auto value = m.read64(at + 16);
                 const auto unit = (change.fflags & 0x1) ? 1000000000ULL : (change.fflags & 0x2) ? 1000ULL : (change.fflags & (0x4 | 0x100 | 0x80)) ? 1ULL : 1000000ULL;
@@ -1055,7 +1064,7 @@ void DarwinServices::Impl::install_network_services() {
                 }
             }
             else if (!error && (change.flags & 1) && machport) error = mach->attach(static_cast<std::uint32_t>(change.ident));
-            else if (!error && proc) {}
+            else if (!error && (proc || user)) {}
             else if (!error && (change.flags & 1)) {
                 try {
                     change.record = descriptor_file(static_cast<int>(change.ident));
@@ -1076,7 +1085,24 @@ void DarwinServices::Impl::install_network_services() {
                 std::lock_guard lock(queue->gate); if (queue_record->closed) throw ServiceError{ebadf};
                 const auto key = std::pair(change.ident, change.filter); auto found = queue->watches.find(key);
                 if (change.flags & 2) { if (found == queue->watches.end()) error = enoent; else queue->watches.erase(found); }
+                else if (user && found != queue->watches.end()) {
+                    auto& current = found->second;
+                    const auto bits = change.fflags & user_bits;
+                    switch (change.fflags & 0xc0000000U) {
+                    case 0x40000000U: current.fflags &= bits | trigger; break; // NOTE_FFAND
+                    case 0x80000000U: current.fflags |= bits; break;           // NOTE_FFOR
+                    case 0xc0000000U: current.fflags = (current.fflags & trigger) | bits; break; // NOTE_FFCOPY
+                    default: break; // NOTE_FFNOP
+                    }
+                    current.fflags |= change.fflags & trigger;
+                    current.udata = change.udata;
+                    user_data(current) = user_data(change);
+                    if (change.flags & 4) current.enabled = true;
+                    if (change.flags & 8) current.enabled = false;
+                    current.serial = ++queue->serial;
+                }
                 else if (change.flags & 1) {
+                    if (user) change.fflags &= user_bits | trigger;
                     change.enabled = !(change.flags & 8); change.serial = ++queue->serial;
                     queue->watches.insert_or_assign(key, change);
                 } else if (found == queue->watches.end()) error = enoent;
@@ -1096,6 +1122,24 @@ void DarwinServices::Impl::install_network_services() {
             { std::lock_guard lock(queue->gate); for (const auto& [key, watch] : queue->watches) { static_cast<void>(key); if (watch.enabled) watches.push_back(watch); } }
             bool watching_ports = false;
             for (const auto& watch : watches) {
+                if (watch.filter == user_filter) {
+                    if (!(watch.fflags & trigger)) continue;
+                    {
+                        std::lock_guard lock(queue->gate);
+                        const auto found = queue->watches.find({watch.ident, watch.filter});
+                        if (found == queue->watches.end() || found->second.serial != watch.serial ||
+                            !found->second.enabled || !(found->second.fflags & trigger)) continue;
+                        if (watch.flags & 0x10) queue->watches.erase(found);
+                        else {
+                            if (watch.flags & 0x20) found->second.fflags &= ~trigger;
+                            if (watch.flags & 0x80) found->second.enabled = false;
+                        }
+                    }
+                    emit(watch, static_cast<std::uint16_t>(watch.flags & (0x10 | 0x20 | 0x80)),
+                         user_data(watch), watch.fflags & user_bits);
+                    if (produced == static_cast<std::uint64_t>(capacity)) break;
+                    continue;
+                }
                 if (watch.filter == -8) {
                     watching_ports = true;
                     if (!mach) continue;

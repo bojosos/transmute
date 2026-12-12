@@ -281,20 +281,6 @@ void install_wide(const std::shared_ptr<State>& state) {
             }
             return std::uint64_t{0};
         });
-    // wcwidth / wcswidth in the C locale: printable ASCII is one column, NUL none, the rest -1.
-    const auto width = [](std::uint32_t c) -> std::int64_t { return c == 0 ? 0 : (c >= 0x20 && c < 0x7f) ? 1 : -1; };
-    install(state, "_wcwidth", [width](auto& s, auto&) { return static_cast<std::uint64_t>(width(static_cast<std::uint32_t>(s.x[0]))); });
-    install(state, "_wcswidth", [width](auto& s, auto& m) {
-        std::int64_t total = 0;
-        for (std::uint64_t at = 0; at < s.x[1]; ++at) {
-            const auto c = m.read32(add(s.x[0], at * 4));
-            if (!c) break;
-            const auto one = width(c);
-            if (one < 0) return UINT64_MAX;
-            total += one;
-        }
-        return static_cast<std::uint64_t>(total);
-    });
     // wcslcpy / wcslcat: the length the full result would have.
     install(state, "_wcslcpy", [](auto& s, auto& m) {
         const auto source = wide(m, s.x[1]);

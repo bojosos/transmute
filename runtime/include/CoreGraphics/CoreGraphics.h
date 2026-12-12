@@ -6,6 +6,7 @@
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
+#include <sys/types.h>
 #include "../CoreFoundation/CoreFoundation.h"
 #ifdef __cplusplus
 extern "C" {
@@ -106,6 +107,43 @@ CGFloat CGColorGetAlpha(CGColorRef color);
 extern const CFStringRef kCGColorWhite;
 extern const CFStringRef kCGColorBlack;
 extern const CFStringRef kCGColorClear;
+
+typedef struct CGDataProvider *CGDataProviderRef;
+typedef void (*CGDataProviderReleaseDataCallback)(void *info, const void *data, size_t size);
+typedef const void *(*CGDataProviderGetBytePointerCallback)(void *info);
+typedef void (*CGDataProviderReleaseBytePointerCallback)(void *info, const void *pointer);
+typedef size_t (*CGDataProviderGetBytesAtPositionCallback)(void *info, void *buffer, off_t position, size_t count);
+typedef void (*CGDataProviderReleaseInfoCallback)(void *info);
+typedef struct CGDataProviderDirectCallbacks {
+    unsigned int version;
+    CGDataProviderGetBytePointerCallback getBytePointer;
+    CGDataProviderReleaseBytePointerCallback releaseBytePointer;
+    CGDataProviderGetBytesAtPositionCallback getBytesAtPosition;
+    CGDataProviderReleaseInfoCallback releaseInfo;
+} CGDataProviderDirectCallbacks;
+CGDataProviderRef CGDataProviderCreateDirect(void *info, off_t size, const CGDataProviderDirectCallbacks *callbacks);
+CGDataProviderRef CGDataProviderCreateWithData(void *info, const void *data, size_t size,
+                                              CGDataProviderReleaseDataCallback releaseData);
+CGDataProviderRef CGDataProviderCreateWithCFData(CFDataRef data);
+CGDataProviderRef CGDataProviderCreateWithURL(CFURLRef url);
+CGDataProviderRef CGDataProviderCreateWithFilename(const char *filename);
+CFDataRef CGDataProviderCopyData(CGDataProviderRef provider);
+void *CGDataProviderGetInfo(CGDataProviderRef provider);
+CGDataProviderRef CGDataProviderRetain(CGDataProviderRef provider);
+void CGDataProviderRelease(CGDataProviderRef provider);
+
+typedef struct CGDataConsumer *CGDataConsumerRef;
+typedef size_t (*CGDataConsumerPutBytesCallback)(void *info, const void *buffer, size_t count);
+typedef void (*CGDataConsumerReleaseInfoCallback)(void *info);
+typedef struct CGDataConsumerCallbacks {
+    CGDataConsumerPutBytesCallback putBytes;
+    CGDataConsumerReleaseInfoCallback releaseConsumer;
+} CGDataConsumerCallbacks;
+CGDataConsumerRef CGDataConsumerCreate(void *info, const CGDataConsumerCallbacks *callbacks);
+CGDataConsumerRef CGDataConsumerCreateWithCFData(CFMutableDataRef data);
+CGDataConsumerRef CGDataConsumerCreateWithURL(CFURLRef url);
+CGDataConsumerRef CGDataConsumerRetain(CGDataConsumerRef consumer);
+void CGDataConsumerRelease(CGDataConsumerRef consumer);
 /* Contexts and paths (Core Foundation types), as the Swift CoreGraphics overlay uses them. */
 typedef struct CGContext *CGContextRef;
 typedef const struct CGPath *CGPathRef;
@@ -128,15 +166,52 @@ enum {
     kCGImageAlphaLast = 3, kCGImageAlphaFirst = 4, kCGImageAlphaNoneSkipLast = 5,
     kCGImageAlphaNoneSkipFirst = 6, kCGImageAlphaOnly = 7,
     kCGBitmapAlphaInfoMask = 0x1f, kCGBitmapFloatComponents = 0x100,
-    kCGBitmapByteOrderDefault = 0, kCGBitmapByteOrder16Little = 0x1000, kCGBitmapByteOrder32Little = 0x2000,
+    kCGBitmapByteOrderMask = 0x7000, kCGBitmapByteOrderDefault = 0,
+    kCGBitmapByteOrder16Little = 0x1000, kCGBitmapByteOrder32Little = 0x2000,
     kCGBitmapByteOrder16Big = 0x3000, kCGBitmapByteOrder32Big = 0x4000
 };
+typedef enum CGColorRenderingIntent {
+    kCGRenderingIntentDefault = 0, kCGRenderingIntentAbsoluteColorimetric = 1,
+    kCGRenderingIntentRelativeColorimetric = 2, kCGRenderingIntentPerceptual = 3,
+    kCGRenderingIntentSaturation = 4
+} CGColorRenderingIntent;
+CGImageRef CGImageCreate(size_t width, size_t height, size_t bitsPerComponent, size_t bitsPerPixel,
+                         size_t bytesPerRow, CGColorSpaceRef space, CGBitmapInfo bitmapInfo,
+                         CGDataProviderRef provider, const CGFloat *decode, bool shouldInterpolate,
+                         CGColorRenderingIntent intent);
+CGImageRef CGImageCreateCopy(CGImageRef image);
+CGImageRef CGImageCreateCopyWithColorSpace(CGImageRef image, CGColorSpaceRef space);
+CGImageRef CGImageCreateWithImageInRect(CGImageRef image, CGRect rect);
+CGImageRef CGImageCreateWithPNGDataProvider(CGDataProviderRef provider, const CGFloat *decode,
+                                            bool shouldInterpolate, CGColorRenderingIntent intent);
+CGImageRef CGImageCreateWithJPEGDataProvider(CGDataProviderRef provider, const CGFloat *decode,
+                                             bool shouldInterpolate, CGColorRenderingIntent intent);
+size_t CGImageGetBitsPerComponent(CGImageRef image);
+size_t CGImageGetBitsPerPixel(CGImageRef image);
+CGColorSpaceRef CGImageGetColorSpace(CGImageRef image);
+CGImageAlphaInfo CGImageGetAlphaInfo(CGImageRef image);
+CGBitmapInfo CGImageGetBitmapInfo(CGImageRef image);
+CGDataProviderRef CGImageGetDataProvider(CGImageRef image);
+bool CGImageGetShouldInterpolate(CGImageRef image);
+CGColorRenderingIntent CGImageGetRenderingIntent(CGImageRef image);
+CFStringRef CGImageGetUTType(CGImageRef image);
+bool CGImageIsMask(CGImageRef image);
+
+typedef void (*CGBitmapContextReleaseDataCallback)(void *releaseInfo, void *data);
+CGContextRef CGBitmapContextCreateWithData(void *data, size_t width, size_t height, size_t bitsPerComponent,
+                                          size_t bytesPerRow, CGColorSpaceRef space, CGBitmapInfo bitmapInfo,
+                                          CGBitmapContextReleaseDataCallback releaseCallback, void *releaseInfo);
 CGContextRef CGBitmapContextCreate(void *data, size_t width, size_t height, size_t bitsPerComponent,
                                     size_t bytesPerRow, CGColorSpaceRef space, uint32_t bitmapInfo);
 void *CGBitmapContextGetData(CGContextRef context);
 size_t CGBitmapContextGetWidth(CGContextRef context);
 size_t CGBitmapContextGetHeight(CGContextRef context);
+size_t CGBitmapContextGetBitsPerComponent(CGContextRef context);
+size_t CGBitmapContextGetBitsPerPixel(CGContextRef context);
 size_t CGBitmapContextGetBytesPerRow(CGContextRef context);
+CGColorSpaceRef CGBitmapContextGetColorSpace(CGContextRef context);
+CGImageAlphaInfo CGBitmapContextGetAlphaInfo(CGContextRef context);
+CGBitmapInfo CGBitmapContextGetBitmapInfo(CGContextRef context);
 CGImageRef CGBitmapContextCreateImage(CGContextRef context);
 CGContextRef CGContextRetain(CGContextRef context);
 void CGContextRelease(CGContextRef context);
@@ -168,6 +243,12 @@ void CGContextStrokePath(CGContextRef context);
 void CGContextFillPath(CGContextRef context);
 void CGContextDrawImage(CGContextRef c, CGRect rect, CGImageRef image);
 void CGContextDrawTiledImage(CGContextRef c, CGRect rect, CGImageRef image);
+typedef enum CGInterpolationQuality {
+    kCGInterpolationDefault = 0, kCGInterpolationNone = 1, kCGInterpolationLow = 2,
+    kCGInterpolationHigh = 3, kCGInterpolationMedium = 4
+} CGInterpolationQuality;
+void CGContextSetInterpolationQuality(CGContextRef context, CGInterpolationQuality quality);
+CGInterpolationQuality CGContextGetInterpolationQuality(CGContextRef context);
 bool CGRectMakeWithDictionaryRepresentation(CFDictionaryRef dict, CGRect *rect);
 /* Line caps and joins, with the published values. */
 typedef enum __attribute__((enum_extensibility(open))) CGLineCap : int32_t {

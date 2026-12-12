@@ -6,7 +6,11 @@
 #include <vector>
 
 namespace alchemy {
-struct ObjcMethodInfo { std::string selector, types; std::uint64_t implementation{}; };
+struct ObjcMethodInfo {
+    std::string selector, types;
+    std::uint64_t implementation{};
+    std::uint64_t selector_slot{}; // Validated absolute SEL field in an image's protocol method list.
+};
 // One protocol_ref_t slot: a protocol-list entry or an __objc_protorefs cell.
 struct ObjcProtocolReference { std::uint64_t slot{}, protocol{}; };
 // One property_t entry ({name, attributes} C-string pointers); `address`

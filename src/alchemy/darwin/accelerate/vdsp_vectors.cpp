@@ -361,6 +361,9 @@ void Vectors::install_type() {
     // mmul (A, IA, B, IB, C, IC, M, N, P (on the stack)): C[M x N] = A[M x P] B[P x N], row-major.
     kernel(named<T>("_vDSP_mmul"), [](CpuState& s, GuestMemory& m) {
         const auto rows = s.x[6], columns = s.x[7], inner = m.read64(s.sp);
+        if (!rows || !columns) return;
+        // Check the LP64 operands before multiplying so a wrapped count cannot bypass the limit.
+        check_length(rows); check_length(columns); check_length(inner);
         check_length(rows * inner); check_length(inner * columns); check_length(rows * columns);
         const auto a = load<T>(m, s.x[0], stride_of(s.x[1]), rows * inner), b = load<T>(m, s.x[2], stride_of(s.x[3]), inner * columns);
         V c(static_cast<std::size_t>(rows * columns));
@@ -375,6 +378,8 @@ void Vectors::install_type() {
     // mtrans (A, IA, C, IC, M, N): C[M x N] = transpose of A[N x M].
     kernel(named<T>("_vDSP_mtrans"), [](CpuState& s, GuestMemory& m) {
         const auto rows = s.x[4], columns = s.x[5];
+        if (!rows || !columns) return;
+        check_length(rows); check_length(columns);
         check_length(rows * columns);
         const auto a = load<T>(m, s.x[0], stride_of(s.x[1]), rows * columns);
         V c(a.size());

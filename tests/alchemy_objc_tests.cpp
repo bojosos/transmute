@@ -271,6 +271,15 @@ void test_protected_transaction_rollback() {
 }
 void test_protocols() {
     Fixture f; constexpr Address first = 0x300000000ULL, second = first + 4096;
+    const auto building = f.call("_objc_allocateProtocol", {f.string("UnderConstruction")});
+    const auto parent = f.call("_objc_allocateProtocol", {f.string("PendingParent")});
+    require(building && parent, "dynamic protocol allocation failed");
+    f.call("_protocol_addProtocol", {building, parent});
+    f.call("_objc_registerProtocol", {parent});
+    require(!f.call("_protocol_conformsToProtocol", {building, parent}), "adopted an unfinished protocol");
+    f.call("_protocol_addProtocol", {building, parent});
+    f.call("_objc_registerProtocol", {building});
+    require(f.call("_protocol_conformsToProtocol", {building, parent}), "registered parent was not adopted");
     f.engine.map_memory(first, 8192);
     const auto root = f.runtime.find_class("NSObject");
     const auto adopter = f.runtime.register_native_class("Adopter", root), child = f.runtime.register_native_class("AdopterChild", adopter);

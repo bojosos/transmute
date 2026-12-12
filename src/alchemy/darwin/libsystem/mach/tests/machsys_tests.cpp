@@ -127,6 +127,9 @@ void vm(Fixture& f) {
     const auto source = f.text("alchemy"), copy = f.block(8), copy_size = f.block(4);
     require(f.status(sys, "_mach_vm_read", {self, source, 8, copy, copy_size}) == 0 && f.read_text(f.engine.read64(copy)) == "alchemy", "mach_vm_read");
     require(f.status(sys, "_vm_deallocate", {self, f.engine.read64(copy), f.engine.read32(copy_size)}) == 0, "the copy is VM memory");
+    require(f.status(sys, "_mach_vm_read", {self, source, 8, 1, copy_size}) == 1, "invalid VM read output address");
+    require(f.status(sys, "_mach_vm_read", {self, source, 8, copy, 1}) == 1 && !f.engine.read64(copy),
+            "a failed copy count write must not leave the caller a live mapping");
 }
 
 void bsm(Fixture& f) {

@@ -1,0 +1,10 @@
+#ifndef ALCHEMY_MACH_VM_PROT_H
+#define ALCHEMY_MACH_VM_PROT_H
+typedef int vm_prot_t;
+#define VM_PROT_NONE 0
+#define VM_PROT_READ 1
+#define VM_PROT_WRITE 2
+#define VM_PROT_EXECUTE 4
+#define VM_PROT_DEFAULT (VM_PROT_READ | VM_PROT_WRITE)
+#define VM_PROT_ALL (VM_PROT_DEFAULT | VM_PROT_EXECUTE)
+#endif
