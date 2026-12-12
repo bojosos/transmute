@@ -198,7 +198,7 @@ Run process(const std::vector<std::string>& command) {
 
 void fx(const Test& test) {
     for (const bool rebased : {false, true}) {
-        std::vector<std::string> command{test.alchemy_fx};
+        std::vector<std::string> command{test.alchemy_fx, "--no-auto-runtime"};
         for (const auto& runtime : test.runtimes) { command.push_back("--runtime-dir"); command.push_back(runtime.string()); }
         if (rebased) { command.push_back("--load-base"); command.push_back("0x120000000"); }
         command.push_back(test.program.string());
@@ -208,7 +208,9 @@ void fx(const Test& test) {
                 "alchemy-fx " + mode + " mismatch: status " + std::to_string(result.status) + " output " + result.out + result.err);
         std::cout << "  ok   alchemy-fx " << mode << '\n';
     }
-    std::vector<std::string> command{test.alchemy_fx};
+    // Omit just the library under test. Auto-discovery would add it back
+    // from artifacts/ even when all other dependencies are explicit.
+    std::vector<std::string> command{test.alchemy_fx, "--no-auto-runtime"};
     for (std::size_t index = 1; index < test.runtimes.size(); ++index) {
         command.push_back("--runtime-dir");
         command.push_back(test.runtimes[index].string());

@@ -220,7 +220,7 @@ Run process(const std::vector<std::string>& command) {
 
 void fx(const std::string& alchemy_fx, const std::filesystem::path& program, const std::filesystem::path& runtime) {
     for (const bool rebased : {false, true}) {
-        std::vector<std::string> command{alchemy_fx, "--runtime-dir", runtime.string()};
+        std::vector<std::string> command{alchemy_fx, "--no-auto-runtime", "--runtime-dir", runtime.string()};
         if (rebased) { command.push_back("--load-base"); command.push_back("0x120000000"); }
         command.push_back(program.string());
         const auto result = process(command);
@@ -229,7 +229,8 @@ void fx(const std::string& alchemy_fx, const std::filesystem::path& program, con
                 "alchemy-fx " + mode + " mismatch: status " + std::to_string(result.status) + " output " + result.out + result.err);
         std::cout << "  ok   alchemy-fx " << mode << '\n';
     }
-    const auto refused = process({alchemy_fx, program.string()});
+    // The test runtime itself lives in the launcher's artifacts search path.
+    const auto refused = process({alchemy_fx, "--no-auto-runtime", program.string()});
     require(refused.status != 0 && refused.out.empty() &&
             refused.err.find("missing guest dylib: /usr/lib/libexpat.1.dylib") != std::string::npos,
             "alchemy-fx without a runtime directory: status " + std::to_string(refused.status) + " " + refused.out + refused.err);
