@@ -16,6 +16,13 @@
 namespace {
 
 constexpr std::uint64_t preferred = 0x100000000ULL;
+// This suite links the reference engine. Its optional x64 JIT is
+// Windows-only. Exercise the loader through the interpreter everywhere.
+#if defined(_WIN32) && (defined(_M_X64) || defined(__x86_64__))
+constexpr bool reference_jit = true;
+#else
+constexpr bool reference_jit = false;
+#endif
 
 void expect(bool value, const char* message) {
     if (!value) throw std::runtime_error(message);
@@ -309,9 +316,12 @@ void persistent_loader_tests() {
     const auto handle = loader.open(source.string(), 2 | 4);
     const auto answer = loader.symbol(handle, "answer");
     expect(answer && answer->kind == alchemy::ExportKind::function, "plugin function resolution failed");
-    engine.set_jit_enabled(true); engine.set_jit_profiling(true);
+    if (reference_jit) {
+        engine.set_jit_enabled(true);
+        engine.set_jit_profiling(true);
+    }
     expect(engine.invoke_callback(answer->address, std::span<const std::uint64_t>{}) == 7, "mapped plugin code did not execute");
-    expect(engine.jit_stats().native_guest_instructions > 0, "plugin's translated blocks did not execute");
+    if (reference_jit) expect(engine.jit_stats().native_guest_instructions > 0, "plugin's translated blocks did not execute");
     expect(!loader.symbol(UINT64_MAX - 1, "answer"), "RTLD_LOCAL symbol leaked globally");
     expect(loader.close(handle) && !loader.close(handle), "dynamic handle references incorrect");
     fails([&] { static_cast<void>(loader.symbol(handle, "answer")); }, "closed");
@@ -390,7 +400,7 @@ void libsystem_unwinder_reexport_tests() {
     alchemy::ProcessContext context(engine, [](unsigned, std::span<const std::uint8_t> bytes) { return alchemy::OutputResult{bytes.size(), 0}; });
     context.working_directory = directory;
     constexpr std::uint64_t fallback = 0xdead0000ULL;
-    context.base_resolver = [](std::string_view library, std::string_view symbol) -> std::optional<std::uint64_t> {
+    context.base_resolver = [fallback](std::string_view library, std::string_view symbol) -> std::optional<std::uint64_t> {
         if (library == "/usr/lib/libSystem.B.dylib" && symbol == "__Unwind_NotExported") return fallback;
         if (library == "/usr/lib/libSystem.B.dylib" && symbol == "__Unwind_Resume") return fallback;
         return std::nullopt;
@@ -467,7 +477,7 @@ void provider_companion_tests() {
     constexpr std::uint64_t provided = 0xf00d0000ULL;
     const auto setup = [&](transmute::ReferenceEngine& engine, alchemy::ProcessContext& context) {
         context.working_directory = directory;
-        context.base_resolver = [](std::string_view library, std::string_view symbol) -> std::optional<std::uint64_t> {
+        context.base_resolver = [provided](std::string_view library, std::string_view symbol) -> std::optional<std::uint64_t> {
             if (library == "/System/Library/Frameworks/Foundation.framework/Versions/C/Foundation" && symbol == "_provided") return provided;
             return std::nullopt;
         };
@@ -524,7 +534,8 @@ void provider_companion_tests() {
 }
 
 void fixture_tests(const std::filesystem::path& main, const std::string& plugin) {
-    for (const bool jit : {false, true}) for (const auto base : {preferred, 0x180000000ULL}) {
+    for (const bool jit : {false, true}) for (const auto base : std::array<std::uint64_t, 2>{preferred, 0x180000000ULL}) {
+        if (jit && !reference_jit) continue;
         alchemy::RunOptions options; options.jit = jit; options.jit_stats = jit; options.load_base = base;
         std::string output;
         const std::array<std::string, 1> arguments{plugin};
