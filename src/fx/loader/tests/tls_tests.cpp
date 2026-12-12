@@ -14,6 +14,7 @@
 #include <algorithm>
 #include <atomic>
 #include <cstring>
+#include <latch>
 #include <mutex>
 #include <thread>
 
@@ -353,24 +354,33 @@ FX_TEST(child_entry) {
         config.application_path = fixture(L"fxl_importer.exe");
         loader_configure(config);
         if (!guest_load_library(L"fxl_exitwait.dll", 0)) ExitProcess(101);
-        static std::atomic<int> started{0};
-        auto spawn = [](DWORD linger) {
-            std::thread t([linger] {
+        std::latch started(4), release(1);
+        auto spawn = [&](std::latch* gate) {
+            std::thread t([&started, gate] {
                 ensure_thread_context();   // a guest thread (attached)
-                started.fetch_add(1);
-                Sleep(linger);             // INFINITE: still blocked at exit; 30: exits during exit
+                started.count_down();
+                if (gate) gate->wait();
             });
             HANDLE h = nullptr;
             DuplicateHandle(GetCurrentProcess(), t.native_handle(), GetCurrentProcess(), &h, SYNCHRONIZE, FALSE, 0);
             workers.push_back(h);
             t.detach();
         };
-        spawn(30);
-        spawn(INFINITE);
-        spawn(INFINITE);
-        spawn(0);
-        while (started.load() < 4) Sleep(1);
-        Sleep(10);
+        // One worker exits before shutdown and one during runtime_prepare_exit.
+        // Finish their host TLS teardown before ExitProcess so it cannot cut
+        // through a concurrent thread detach. Two workers stay blocked until
+        // Windows terminates them, before the guest DllMain waits for all four.
+        std::latch blocked(1);
+        spawn(nullptr);
+        spawn(&release);
+        spawn(&blocked);
+        spawn(&blocked);
+        started.wait();
+        if (WaitForSingleObject(workers[0], 5000) != WAIT_OBJECT_0) ExitProcess(102);
+        stubs().prepare_exit = [&release] {
+            release.count_down();
+            if (WaitForSingleObject(workers[1], 5000) != WAIT_OBJECT_0) ExitProcess(103);
+        };
         loader_process_exit(9);
     }
     if (mode == L"missing") {
@@ -396,13 +406,14 @@ FX_TEST(process_exit_runs_detach_and_flushes_cache) {
 // first and detach runs from the host process-detach hook with lpReserved = 1.
 FX_TEST(process_exit_terminates_threads_before_guest_detach) {
     FXL_SKIP_UNLESS(fixture(L"fxl_exitwait.dll"));
-    for (int run = 0; run < 3; ++run) {   // the exiting worker races the exit
+    for (int run = 0; run < 3; ++run) {
         std::string output;
         const DWORD code = run_child("child_entry", L"exitwait", output);
         FX_CHECK_EQ(code, 9ul);
         FX_CHECK(output.find("detach waited=0 reserved=1") != std::string::npos);
         FX_CHECK(output.find("process_detach_done") != std::string::npos);
-        if (code != 9) std::printf("  child output: %s\n", output.c_str());
+        if (code != 9 || output.find("process_detach_done") == std::string::npos)
+            std::printf("  child output: %s\n", output.c_str());
     }
 }
 

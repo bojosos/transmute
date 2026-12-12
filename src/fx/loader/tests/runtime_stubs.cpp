@@ -138,6 +138,7 @@ void reset_stubs() {
     s.cache_unloaded.clear();
     s.invalidated.clear();
     s.guest_calls.clear();
+    s.prepare_exit = {};
     s.execute = true;
     s.result = 1;
     s.steps = 0;
@@ -287,7 +288,9 @@ std::uint64_t call_guest(std::uint64_t entry, std::span<const std::uint64_t> arg
 
 RuntimeStats runtime_stats() { return {}; }
 void runtime_profile_flush() {}
-void runtime_prepare_exit() {}
+void runtime_prepare_exit() {
+    if (stubs().prepare_exit) stubs().prepare_exit();
+}
 bool runtime_exit_safe() noexcept { return true; }
 CacheStats cache_stats() noexcept { return {}; }
 

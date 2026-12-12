@@ -43,6 +43,7 @@ struct Stubs {
     std::vector<std::wstring> cache_unloaded;
     std::vector<std::pair<std::uint64_t, std::uint64_t>> invalidated;
     std::vector<GuestCall> guest_calls;
+    std::function<void()> prepare_exit;
     int runtime_initialized = 0;
     int cache_flushes = 0;
     bool execute = true;               // run guest code (else call_guest returns `result`)
