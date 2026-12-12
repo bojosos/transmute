@@ -526,6 +526,38 @@ FX_TEST(core_abi_flags_not_materialized_at_calls_and_returns) {
     core::set_p2_knobs_for_testing(~0u);
 }
 
+FX_TEST(core_equal_edge_flags) {
+    using namespace a64;
+    auto& r = runner();
+    const auto cmp = add_shift(true, true, true, 0, 2, 0, 1, 31);
+    const auto tst = logic_imm(true, 3, 1, 0, 3, 1, 31);
+    const auto adds = add_shift(true, false, true, 0, 2, 0, 1, 31);
+    const auto clobber = logic_shift(true, 2, 0, false, 5, 0, 4, 3);
+    for (unsigned cond : {0u, 1u}) {
+        for (auto producer : {cmp, tst, adds}) {
+            // Both paths clobber EFLAGS. At the join, consume V and C as
+            // well as checking all four flags against the interpreter.
+            const std::vector<std::uint32_t> prog = {
+                producer, bcond(cond, 3), clobber, b(2), clobber,
+                csel(true, false, 6, 6, 0, 5, 7), adc(true, false, false, 4, 3, 9),
+            };
+            for (auto v : {0ull, 1ull, 16ull, 1ull << 63, ~0ull}) {
+                auto ctx = r.context(9100 + cond);
+                ctx.x[1] = v;
+                ctx.x[2] = v;
+                FX_CHECK(r.run(prog, ctx, "equal edge flags"));
+                ctx.x[2] = v + 1;
+                FX_CHECK(r.run(prog, ctx, "unequal edge flags"));
+            }
+            const auto code = translate_words(prog, false);
+            const auto store = with_disp32({0x49, 0xc7, 0x87}, kNzcv, {0, 0, 0, 0x60});
+            FX_CHECK_EQ(contains(code, store), producer == cmp);
+            const auto logic_store = with_disp32({0x49, 0xc7, 0x87}, kNzcv, {0, 0, 0, 0x40});
+            FX_CHECK_EQ(contains(code, logic_store), producer == tst);
+        }
+    }
+}
+
 // ---- raw flags at region exits ------------------------------------------------------
 
 // A direct exit with NZCV live stores the raw lahf/seto form (no conversion;

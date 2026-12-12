@@ -33,7 +33,14 @@ namespace transmute::fx::core {
 
 // host_fcmp: EFLAGS (ZF PF CF) of (u)comis(Rn, Rm) left by a fused FCMP;
 // host_fcmp_swapped: of (u)comis(Rm, Rn).
-enum class FlagsState : std::uint8_t { ctx, host_sub, host_add, host_logic, host_fcmp, host_fcmp_swapped };
+// The zero variants retain the same EFLAGS representation for readers and
+// faults, but the result is known on this edge so a spill is a single store.
+enum class FlagsState : std::uint8_t {
+    ctx, host_sub, host_add, host_logic, host_fcmp, host_fcmp_swapped, host_sub_zero, host_logic_zero
+};
+constexpr bool known_zero_result(FlagsState s) noexcept {
+    return s == FlagsState::host_sub_zero || s == FlagsState::host_logic_zero;
+}
 constexpr bool is_host(FlagsState s) noexcept { return s != FlagsState::ctx; }
 constexpr bool is_fcmp(FlagsState s) noexcept {
     return s == FlagsState::host_fcmp || s == FlagsState::host_fcmp_swapped;

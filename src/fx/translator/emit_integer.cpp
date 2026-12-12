@@ -1412,10 +1412,12 @@ void RegionEmitter::e_adc(const Inst& d) {
     }
     bool want_c = !sbc;   // ADC wants CF = C, SBC wants CF = !C
     switch (flags_) {
+    case FlagsState::host_sub_zero:
     case FlagsState::host_sub:
         if (want_c) a_.cmc();
         break;
     case FlagsState::host_add:
+    case FlagsState::host_logic_zero:
     case FlagsState::host_logic:
         if (!want_c) a_.cmc();
         break;

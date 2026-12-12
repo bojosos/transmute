@@ -1032,7 +1032,7 @@ void RegionEmitter::materialize(bool raw) {
         free_gpr_ |= 1u << x64::id(Gp::rax);
     }
     const bool save = !is_free(Gp::rax);
-    if (!save) evict_gpr(x64::id(Gp::rax));   // rax is clobbered
+    if (!save && !known_zero_result(flags_)) evict_gpr(x64::id(Gp::rax));
     materialize_state(flags_, save, raw);
     flags_ = FlagsState::ctx;
 }
@@ -1051,6 +1051,10 @@ void RegionEmitter::materialize(bool raw) {
 // (nzcv_normalize). Most targets write the flags before they read any.
 void RegionEmitter::materialize_state(FlagsState state, bool save_rax, bool raw) {
     if (!is_host(state)) return;
+    if (known_zero_result(state)) {
+        a_.mov(64, ptr(Gp::r15, kNzcvDisp), state == FlagsState::host_sub_zero ? 0x60000000 : 0x40000000);
+        return;
+    }
     if (!save_rax) kill_lit_base(0);
     if (is_fcmp(state)) {
         materialize_fcmp(state == FlagsState::host_fcmp_swapped, save_rax);
@@ -1144,8 +1148,10 @@ RegionEmitter::FcmpCond RegionEmitter::fcmp_cond(unsigned cond) const {
 
 FlagsLocation RegionEmitter::fault_flags() const {
     switch (flags_) {
+    case FlagsState::host_sub_zero:
     case FlagsState::host_sub: return FlagsLocation::host_sub;
     case FlagsState::host_add: return FlagsLocation::host_add;
+    case FlagsState::host_logic_zero:
     case FlagsState::host_logic: return FlagsLocation::host_logic;
     case FlagsState::host_fcmp: return FlagsLocation::host_fcmp;
     case FlagsState::host_fcmp_swapped: return FlagsLocation::host_fcmp_swapped;
@@ -1155,7 +1161,9 @@ FlagsLocation RegionEmitter::fault_flags() const {
 
 Cond RegionEmitter::host_condition(unsigned cond) {
     switch (flags_) {
+    case FlagsState::host_sub_zero:
     case FlagsState::host_sub: return kSubCond[cond];
+    case FlagsState::host_logic_zero:
     case FlagsState::host_logic:
         if (cond == 8) return Cond::b;    // HI: C=0 -> false (CF = 0)
         if (cond == 9) return Cond::ae;   // LS: true
@@ -1541,7 +1549,21 @@ Label RegionEmitter::taken_label(std::int32_t taken, FlagsState state) {
 
 void RegionEmitter::cond_branch(Cond c, std::int32_t taken, std::uint64_t taken_pc, std::int32_t fall,
                                 std::uint64_t fall_pc) {
-    const auto state = flags_;
+    // On the Z=1 edge of an ordinary SUBS (including CMP) the operands
+    // were equal, so C=1 and V=0. ANDS always clears C and V. Check the
+    // producer: SBC, CCMP and an ADD after CMC can also use host_sub.
+    auto equal = flags_;
+    if (cur_ && cur_->inst.kind == Kind::branch_cond && cur_->inst.cond <= 1 &&
+        !cur_->leader && index_ > 0 && taken_pc != fall_pc) {
+        const auto& d = plan_.insts[index_ - 1].inst;
+        if (flags_ == FlagsState::host_sub && d.s && d.op &&
+            (d.kind == Kind::add_sub_imm || d.kind == Kind::add_sub_shift || d.kind == Kind::add_sub_ext))
+            equal = FlagsState::host_sub_zero;
+        if (flags_ == FlagsState::host_logic && d.op == 3 &&
+            (d.kind == Kind::logic_imm || d.kind == Kind::logic_shift))
+            equal = FlagsState::host_logic_zero;
+    }
+    const auto state = c == Cond::e ? equal : flags_;
     const auto dst = taken >= 0 ? taken_label(taken, state)
                                 : add_stub(Stub::K::direct_exit, state, current_dirty(), taken_pc, -1, dirty_snap());
     if (cset_cold_inst_ == index_ && cset_cold_fix_count_ > 0) {
@@ -1626,6 +1648,7 @@ void RegionEmitter::cond_branch(Cond c, std::int32_t taken, std::uint64_t taken_
             a_.jmp(dst);
         });
     }
+    if (c == Cond::ne) flags_ = equal;
     if (fall >= 0) {
         // Tier 2: loop-carried dirty values leave the loop stored.
         if (alloc_pass_ == 2 && !plan_.insts[static_cast<std::size_t>(fall)].leader && leaves_loop(index_, fall))
