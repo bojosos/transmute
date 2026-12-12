@@ -10,19 +10,28 @@
 @end
 @implementation NSApplication
 @end
+/* Keep these identities free of synthesized ivars and property helper imports. */
 @implementation NSView
+@dynamic hidden;
 @end
 @implementation NSControl
+@dynamic target, action, enabled, continuous, stringValue, attributedStringValue, objectValue;
+@dynamic intValue, integerValue, floatValue, doubleValue, font, alignment, controlSize, usesSingleLineMode;
 @end
 @implementation NSSlider
+@dynamic minValue, maxValue, altIncrementValue, numberOfTickMarks, allowsTickMarkValuesOnly, vertical;
 @end
 @implementation NSStepper
+@dynamic minValue, maxValue, increment, valueWraps, autorepeat;
 @end
 @implementation NSTextField
+@dynamic delegate, placeholderString, textColor, backgroundColor, editable, selectable, bordered, bezeled;
+@dynamic drawsBackground, preferredMaxLayoutWidth, maximumNumberOfLines;
 @end
 @implementation NSComboBox
 @end
 @implementation NSPrintInfo
+@dynamic paperSize, orientation;
 @end
 @implementation NSPasteboardItem
 @end

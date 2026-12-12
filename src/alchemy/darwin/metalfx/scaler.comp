@@ -1,0 +1,120 @@
+#version 460
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_samplerless_texture_functions : require
+
+// Alchemy's spatial reconstruction and temporal resolve. Use the same
+// argument table and image bindings as a kernel written in guest MSL.
+layout(local_size_x = 8, local_size_y = 8) in;
+layout(buffer_reference, std430, buffer_reference_align = 8) readonly buffer Params {
+    ivec2 content;
+    vec2 jitter;
+    vec2 motionScale;
+    float preExposure;
+    uint flags;
+#if TEMPORAL
+    ivec2 colorOrigin;
+    ivec2 depthOrigin;
+    ivec2 motionOrigin;
+    ivec2 maskOrigin;
+#endif
+};
+layout(binding = 0, std140) uniform ArgumentTable { Params p; };
+layout(push_constant) uniform Grid { uvec3 size; uint nonuniformGrid; } grid;
+layout(binding = 16) uniform texture2D source;
+layout(binding = 17) writeonly uniform image2D destination;
+#if TEMPORAL
+layout(binding = 18) uniform texture2D depth;
+layout(binding = 19) uniform texture2D motion;
+layout(binding = 20) uniform texture2D previous;
+layout(binding = 21, rgba16f) writeonly uniform image2D nextFrame;
+layout(binding = 22) uniform texture2D reactive;
+layout(binding = 23) uniform texture2D exposure;
+#endif
+
+vec4 cubicWeights(float t) {
+    // Cardinal cubic interpolation, interpolating the two central samples.
+    float u = 1.0 - t;
+    return vec4(-0.5 * t * u * u, 1.0 - 2.5 * t * t + 1.5 * t * t * t,
+                1.0 - 2.5 * u * u + 1.5 * u * u * u, -0.5 * u * t * t);
+}
+
+vec4 fetchColor(ivec2 pos) {
+    pos = clamp(pos, ivec2(0), p.content - 1);
+#if TEMPORAL
+    vec4 c = texelFetch(source, p.colorOrigin + pos, 0);
+    c.rgb /= p.preExposure;
+#else
+    vec4 c = texelFetch(source, pos, 0);
+    // Linear SDR and HDR inputs are filtered in a perceptual domain.
+    if ((p.flags & 3u) == 1u) c.rgb = sqrt(max(c.rgb, vec3(0)));
+    if ((p.flags & 3u) == 2u) c.rgb /= 1.0 + abs(c.rgb);
+#endif
+    return c;
+}
+
+void main() {
+    if (any(greaterThanEqual(gl_GlobalInvocationID.xy, grid.size.xy))) return;
+    ivec2 dst = ivec2(gl_GlobalInvocationID.xy);
+    vec2 ratio = vec2(p.content) / vec2(grid.size.xy);
+    vec2 pixel = (vec2(dst) + 0.5) * ratio - 0.5 - p.jitter;
+    ivec2 base = ivec2(floor(pixel));
+    vec4 wx = cubicWeights(fract(pixel.x)), wy = cubicWeights(fract(pixel.y));
+    vec4 color = vec4(0), lo = vec4(3.4e38), hi = -lo;
+    for (int j = 0; j < 4; ++j) {
+        vec4 row = vec4(0);
+        for (int i = 0; i < 4; ++i) {
+            vec4 value = fetchColor(base + ivec2(i - 1, j - 1));
+            row += value * wx[i];
+            if (i >= 1 && i <= 2 && j >= 1 && j <= 2) {
+                lo = min(lo, value);
+                hi = max(hi, value);
+            }
+        }
+        color += row * wy[j];
+    }
+    color = clamp(color, lo, hi);
+#if TEMPORAL
+    ivec2 at = clamp(ivec2(floor(pixel + 0.5)), ivec2(0), p.content - 1);
+    float z = texelFetch(depth, p.depthOrigin + at, 0).r;
+    if ((p.flags & 2u) != 0u) z = 1.0 - z;
+    vec2 oldPos = vec2(dst) + texelFetch(motion, p.motionOrigin + at, 0).rg * p.motionScale / ratio;
+    if ((p.flags & 1u) != 0u && all(greaterThanEqual(oldPos, vec2(0))) &&
+        all(lessThanEqual(oldPos, vec2(grid.size.xy) - 1.0))) {
+        // History RGB is scene referred. Reject disoccluded taps separately
+        // before interpolating, including along moving depth boundaries.
+        vec3 sum = vec3(0);
+        float weight = 0.0;
+        for (int j = 0; j <= 1; ++j) for (int i = 0; i <= 1; ++i) {
+            ivec2 tap = ivec2(oldPos) + ivec2(i, j);
+            vec2 w = 1.0 - abs(vec2(tap) - oldPos);
+            vec4 prior = texelFetch(previous, min(tap, ivec2(grid.size.xy) - 1), 0);
+            if (abs(prior.a - z) <= 0.001 + 0.01 * z) {
+                sum += prior.rgb * w.x * w.y;
+                weight += w.x * w.y;
+            }
+        }
+        if (weight > 0.0) {
+            float gain = 1.0;
+            if ((p.flags & 4u) != 0u) gain = max(texelFetch(exposure, ivec2(0), 0).r, 0.0001);
+            if ((p.flags & 8u) != 0u) gain = 0.18 / max(dot(color.rgb, vec3(0.2126, 0.7152, 0.0722)), 0.01);
+            vec3 margin = 0.05 * (hi.rgb - lo.rgb) + vec3(0.01 / gain);
+            vec3 prior = clamp(sum / weight, lo.rgb - margin, hi.rgb + margin);
+            float mask = (p.flags & 16u) != 0u ? clamp(texelFetch(reactive, p.maskOrigin + at, 0).r, 0.0, 1.0) : 0.0;
+            color.rgb = mix(color.rgb, prior, 0.8 * weight * (1.0 - mask));
+        }
+    }
+    imageStore(nextFrame, dst, vec4(color.rgb, z));
+    color.rgb *= p.preExposure;
+#else
+    if ((p.flags & 3u) == 1u) color.rgb *= color.rgb;
+    if ((p.flags & 3u) == 2u) color.rgb /= max(1.0 - abs(color.rgb), vec3(1e-7));
+#endif
+    // sRGB inputs are automatically decoded by the sampled image view.
+    // Storage image writes never encode sRGB, so write encoded UNORM bytes
+    // before copying them into the actual destination.
+    if ((p.flags & 32u) != 0u) {
+        vec3 encoded = 1.055 * pow(max(color.rgb, vec3(0)), vec3(1.0 / 2.4)) - 0.055;
+        color.rgb = mix(12.92 * color.rgb, encoded, greaterThan(color.rgb, vec3(0.0031308)));
+    }
+    imageStore(destination, dst, color);
+}

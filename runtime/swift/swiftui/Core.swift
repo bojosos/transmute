@@ -12,10 +12,19 @@ internal func _alchemyUnimplemented(_ api: StaticString, file: StaticString = #f
     fatalError("SwiftUI: \(api) is not implemented in Alchemy yet", file: file, line: line)
 }
 
-/// The stop at the entry of every member of a type Apple declares @frozen whose stored layout Alchemy has not
-/// established yet. Code compiled against Apple's SwiftUI builds, passes and returns these types by their layout, so
-/// none of their members may run on a guessed one; each stop is removed once the layout survey establishes that
-/// type's layout from an app's own Swift metadata.
+/// Precompiled apps may use different layouts for frozen types. Only a client
+/// compiled from source against this exact module can opt in to our layouts.
+/// Do this on the main thread before constructing views. Never use it in a
+/// process loading views compiled against another SwiftUI implementation.
+public enum AlchemySwiftUI {
+    private static var localLayouts = false
+    public static func enableSourceLayouts() { localLayouts = true }
+    @usableFromInline internal static func requireLocalLayout(_ type: StaticString) {
+        guard localLayouts else { _alchemyLayoutUnestablished(type) }
+    }
+}
+
+/// Keep unsupported frozen layouts closed for stock binaries.
 @usableFromInline
 internal func _alchemyLayoutUnestablished(_ type: StaticString, file: StaticString = #fileID, line: UInt = #line) -> Never {
     fatalError("SwiftUI: \(type)'s stored layout is not established yet", file: file, line: line)
@@ -94,7 +103,11 @@ public struct _ViewModifier_Content<Modifier: ViewModifier>: View {
 public struct ModifiedContent<Content, Modifier> {
     public var content: Content
     public var modifier: Modifier
-    @inlinable public init(content: Content, modifier: Modifier) { _alchemyLayoutUnestablished("ModifiedContent") }
+    @inlinable public init(content: Content, modifier: Modifier) {
+        AlchemySwiftUI.requireLocalLayout("ModifiedContent")
+        self.content = content
+        self.modifier = modifier
+    }
 }
 
 extension ModifiedContent: View where Content: View, Modifier: ViewModifier {
@@ -113,14 +126,17 @@ extension View {
 
 @frozen
 public struct EmptyView: View {
-    @inlinable public init() { _alchemyLayoutUnestablished("EmptyView") }
+    @inlinable public init() { AlchemySwiftUI.requireLocalLayout("EmptyView") }
     public var body: Never { _alchemyLayoutUnestablished("EmptyView") }
 }
 
 @frozen
 public struct TupleView<T>: View {
     public var value: T
-    @inlinable public init(_ value: T) { _alchemyLayoutUnestablished("TupleView") }
+    @inlinable public init(_ value: T) {
+        AlchemySwiftUI.requireLocalLayout("TupleView")
+        self.value = value
+    }
     public var body: Never { _alchemyLayoutUnestablished("TupleView") }
 }
 
@@ -141,7 +157,10 @@ extension _ConditionalContent: View where TrueContent: View, FalseContent: View 
 @frozen
 public struct AnyView: View {
     @usableFromInline internal var storage: AnyViewStorageBase
-    public init<V: View>(_ view: V) { _alchemyLayoutUnestablished("AnyView") }
+    public init<V: View>(_ view: V) {
+        AlchemySwiftUI.requireLocalLayout("AnyView")
+        storage = _AnyViewBox(view)
+    }
     public var body: Never { _alchemyLayoutUnestablished("AnyView") }
 }
 

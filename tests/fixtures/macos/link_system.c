@@ -5,6 +5,18 @@ int alchemy_missing_export(void) { return -777; }
 
 /* Link identities only. These bodies are never mapped by Alchemy. */
 #define LINK_ONLY(name) int name(void) { return -777; }
+#ifdef __x86_64__
+LINK_ONLY(strlen)
+LINK_ONLY(strnlen)
+LINK_ONLY(strchr)
+LINK_ONLY(strcmp)
+LINK_ONLY(strncmp)
+LINK_ONLY(memcpy)
+LINK_ONLY(memmove)
+LINK_ONLY(memset)
+LINK_ONLY(memcmp)
+LINK_ONLY(exit)
+#endif
 LINK_ONLY(pthread_create)
 LINK_ONLY(pthread_join)
 LINK_ONLY(pthread_detach)

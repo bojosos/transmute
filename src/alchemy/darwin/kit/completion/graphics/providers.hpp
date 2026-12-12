@@ -9,7 +9,7 @@ namespace alchemy::gui::completion_kit::graphics {
 
 void install_metalkit(Support& support);   // metalkit.cpp: the MetalKit identity, MTKTextureLoader
 void install_glkit(Support& support);      // glkit.cpp: the GLKit identity, GLKMath values and slerp
-void install_webkit(Support& support);     // webkit.cpp: the WebKit identity, configurations and views (no web engine)
+void install_webkit(Support& support);     // webkit.cpp: configurations, views and host browser sessions
 void install_animation(Support& support);  // animation.cpp: CAAnimation and subclasses, kCA* names
 void install_transform3d(Support& support);   // transform3d.cpp: the CATransform3D functions
 void install_core_image(Support& support);   // core_image.cpp: CIImage, CIFilter, CIContext, CIVector, CIColor, CIKernel (ci_engine.cpp)

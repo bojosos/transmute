@@ -16,6 +16,7 @@ public struct LocalizedStringKey: Equatable, ExpressibleByStringInterpolation {
         public init(literalCapacity: Int, interpolationCount: Int) {}
         public mutating func appendLiteral(_ literal: String) { key += literal }
         public mutating func appendInterpolation(_ string: String) { key += string }
+        public mutating func appendInterpolation<T: CustomStringConvertible>(_ value: T) { key += value.description }
     }
 }
 
@@ -43,15 +44,27 @@ public struct Text: Equatable {
     @usableFromInline internal var storage: Storage
     @usableFromInline internal var modifiers: [Modifier] = []
 
-    @inlinable public init(verbatim content: String) { _alchemyLayoutUnestablished("Text") }
-    public init<S: StringProtocol>(_ content: S) { _alchemyLayoutUnestablished("Text") }
-    public init(_ key: LocalizedStringKey, tableName: String? = nil, bundle: NSBundle? = nil, comment: StaticString? = nil) { _alchemyLayoutUnestablished("Text") }
+    @inlinable public init(verbatim content: String) {
+        AlchemySwiftUI.requireLocalLayout("Text")
+        storage = .verbatim(content)
+    }
+    public init<S: StringProtocol>(_ content: S) { self.init(verbatim: String(content)) }
+    public init(_ key: LocalizedStringKey, tableName: String? = nil, bundle: NSBundle? = nil, comment: StaticString? = nil) {
+        guard tableName == nil, bundle == nil else { _alchemyUnimplemented("Text localization tables") }
+        self.init(verbatim: key.key)
+    }
     public init(_ image: Image) { _alchemyLayoutUnestablished("Text") }
 
     public enum Case: Hashable { case uppercase, lowercase }
     public enum TruncationMode: Hashable { case head, tail, middle }
 
-    public static func + (lhs: Text, rhs: Text) -> Text { _alchemyLayoutUnestablished("Text") }
+    public static func + (lhs: Text, rhs: Text) -> Text { Text(verbatim: lhs._plain + rhs._plain) }
+    public static func == (lhs: Text, rhs: Text) -> Bool { lhs._plain == rhs._plain }
+    internal var _plain: String {
+        AlchemySwiftUI.requireLocalLayout("Text")
+        guard case let .verbatim(value) = storage, modifiers.isEmpty else { _alchemyUnimplemented("styled text") }
+        return value
+    }
     public func font(_ font: Font?) -> Text { _alchemyLayoutUnestablished("Text") }
     public func fontWeight(_ weight: Font.Weight?) -> Text { _alchemyLayoutUnestablished("Text") }
     public func tracking(_ tracking: CGFloat) -> Text { _alchemyLayoutUnestablished("Text") }
@@ -265,7 +278,10 @@ public struct Glass: Equatable {
 @frozen
 public struct Image: Equatable, View {
     @usableFromInline internal var provider: AnyImageProviderBox
-    @usableFromInline internal init(provider: AnyImageProviderBox) { _alchemyLayoutUnestablished("Image") }
+    @usableFromInline internal init(provider: AnyImageProviderBox) {
+        AlchemySwiftUI.requireLocalLayout("Image")
+        self.provider = provider
+    }
 
     public enum Interpolation: Hashable { case none, low, medium, high }
     public enum ResizingMode: Hashable { case tile, stretch }
@@ -275,18 +291,22 @@ public struct Image: Equatable, View {
 
     public init(_ name: String, bundle: NSBundle? = nil) { _alchemyLayoutUnestablished("Image") }
     public init(systemName: String) { _alchemyLayoutUnestablished("Image") }
-    public init(nsImage: NSImage) { _alchemyLayoutUnestablished("Image") }
+    public init(nsImage: NSImage) { self.init(provider: AnyImageProviderBox(nsImage)) }
     public init(decorative cgImage: CGImage, scale: CGFloat, orientation: Orientation = .up) { _alchemyLayoutUnestablished("Image") }
     public func resizable(capInsets: EdgeInsets = EdgeInsets(), resizingMode: ResizingMode = .stretch) -> Image { _alchemyLayoutUnestablished("Image") }
     public func interpolation(_ interpolation: Interpolation) -> Image { _alchemyLayoutUnestablished("Image") }
     public func antialiased(_ isAntialiased: Bool) -> Image { _alchemyLayoutUnestablished("Image") }
-    public static func == (lhs: Image, rhs: Image) -> Bool { _alchemyLayoutUnestablished("Image") }
+    public static func == (lhs: Image, rhs: Image) -> Bool {
+        AlchemySwiftUI.requireLocalLayout("Image")
+        return lhs.provider.image === rhs.provider.image
+    }
     public var body: Never { _alchemyLayoutUnestablished("Image") }
 }
 
 @usableFromInline
 internal class AnyImageProviderBox {
-    init() {}
+    let image: NSImage
+    init(_ image: NSImage) { self.image = image }
 }
 
 public final class ImageRenderer<Content: View> {

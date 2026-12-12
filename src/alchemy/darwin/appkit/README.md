@@ -25,8 +25,12 @@ shell32, ole32, windowscodecs, comctl32 (TaskDialogIndirect), the Windows
 Spell Checking API. On linux: Wayland / X11-XCB, GSettings/GTK,
 `xdg-desktop-portal`, `xdg-open`/`FileManager1`, and Hunspell.
 
-**Unsupported (explicit failures):** for example horizontal
-NSCollectionViewFlowLayout scrolling, planar
+**Collection views:** NSCollectionViewFlowLayout supports vertical rows and
+horizontal columns with one item size per section. Both directions use
+section insets, line and item spacing, headers and footers.
+
+**Unsupported (explicit failures):** for example pinned
+NSCollectionViewFlowLayout headers and footers, planar
 NSBitmapImageRep data, and NSWindow frame autosave without NSUserDefaults.
 Also -[NSSavePanel ok:] / -cancel: while the Windows file dialog is open,
 -[NSImageRep CGImageForProposedRect:context:hints:] of a representation that
@@ -437,6 +441,48 @@ licensed), and anything else is refused rather than guessed.
   * Rectangle's own LogViewer and Main storyboards, with stand-ins for its
     Swift classes, when the app is installed under C:\dev\apps-wave\storyboard
     (else skipped).
+
+## WKWebView
+
+Set `ALCHEMY_WEBKIT=1` in the host environment to allow a native browser for
+trusted guest apps. This is opt-in. Restricted network mode and a nonempty
+`ALCHEMY_NETWORK_DENY` disable it because browser subprocesses handle their
+own redirects and subresources outside the guest network layer. Disabled or
+unavailable engines report a provisional navigation error.
+
+* **Windows** uses the installed Edge WebView2 runtime. Extract a local
+  Microsoft.Web.WebView2 NuGet package to `artifacts/tools/webview2` before
+  configuring CMake, or pass its root as `-DALCHEMY_WEBVIEW2_SDK=...`.
+  Set `ALCHEMY_WEBVIEW2_LOADER` to the absolute path of the package's
+  `build/native/x64/WebView2Loader.dll`. The loader and headers stay outside
+  Alchemy packages. Each session has a hidden parent, an InPrivate WebView2
+  controller and its own STA thread.
+* **Linux** loads the optional WebKitGTK 4.1 runtime (GTK3) dynamically.
+  Install the system package including its helper executables. An offscreen
+  GTK window requires a working GTK display. Xvfb works for headless tests.
+
+The main run loop delivers navigation callbacks, script replies and PNG
+snapshots to AppKit. UTF-8 HTML, plain HTTP(S) GET requests, standalone
+guest HTML files, reload, cancellation, JavaScript with JSON-compatible
+results, DOM clicks and scrolling are supported. A click makes the view the
+window's first responder. AppKit interprets key events and sends committed
+text, Backspace and forward Delete to the focused text input or textarea
+via JavaScript. The edit respects UTF-16 selections, read-only fields and
+cancellable DOM beforeinput events. Browser keyboard shortcuts, marked
+text, rich editors and full native keyboard event delivery are incomplete.
+
+Guest files are read through Foundation. Native engines receive the document
+bytes only, with no access to sibling files. Snapshots refresh on navigation,
+script completion, input and resize. This leaves animation, arbitrary
+asynchronous page mutations, persistent history, custom schemes, script
+message handlers, legacy WebView and most configuration settings incomplete.
+
+The `alchemy_gui_webkit_provider` test always checks policy refusal. With
+the above environment and an engine installed it also checks cancellation,
+delegate identity, a JavaScript result, an AppKit pixel before and after
+a DOM click, and typing and deleting text through the fake window server.
+`alchemy_gui_webkit_engine` exercises the backend directly on
+a self-contained page and skips unless opted in.
 
 ## Moved from darwin/identities/
 

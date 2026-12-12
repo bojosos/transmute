@@ -14,6 +14,10 @@
 
 namespace alchemy {
 
+// Selection is explicit so that an ARM64 engine never receives Intel code
+// (including a dependency in an otherwise ARM64 process).
+enum class MachOArchitecture { arm64, x86_64 };
+
 struct MachOSection {
     std::string name;
     std::string segment;
@@ -64,9 +68,10 @@ struct MachOImport {
 using SymbolResolver = std::function<std::optional<std::uint64_t>(
     std::int32_t library_ordinal, std::string_view symbol, bool weak)>;
 
-// LC_UUID of a Mach-O file (thin, or the ARM64 slice of a universal file) as
+// LC_UUID of the requested architecture (thin or universal) as
 // 32 lowercase hex digits; reads only the headers. nullopt without one.
-[[nodiscard]] std::optional<std::string> macho_uuid(const std::filesystem::path& path);
+[[nodiscard]] std::optional<std::string> macho_uuid(const std::filesystem::path& path,
+    MachOArchitecture architecture = MachOArchitecture::arm64);
 
 class MachOImage {
 public:
@@ -79,12 +84,15 @@ public:
                                           std::uint64_t offset, std::uint64_t file_bytes)>;
     // load() views the file read-only when the host can (its pages stay the
     // file's, shared and not copied) and reads it otherwise, then only what
-    // parsing and mapping need. An ARM64 slice whose LC_SYMTAB string table is
+    // parsing and mapping need. A slice whose LC_SYMTAB string table is
     // very large (an installer payload, for example) is read without that
     // table; the table's pages are reserved, not mapped.
-    [[nodiscard]] static MachOImage load(const std::filesystem::path& path);
+    [[nodiscard]] static MachOImage load(const std::filesystem::path& path,
+                                        MachOArchitecture architecture = MachOArchitecture::arm64);
     [[nodiscard]] static MachOImage parse(std::span<const std::uint8_t> bytes,
-                                         std::filesystem::path source = {});
+                                         std::filesystem::path source = {},
+                                         MachOArchitecture architecture = MachOArchitecture::arm64);
+    [[nodiscard]] MachOArchitecture architecture() const noexcept { return architecture_; }
     // Bytes of the selected slice omitted from memory by load() (0 if none).
     [[nodiscard]] std::uint64_t omitted_bytes() const noexcept { return omitted_size_; }
     [[nodiscard]] const std::filesystem::path& source() const noexcept { return source_; }
@@ -147,13 +155,15 @@ private:
     struct MappedFile;
     [[nodiscard]] static MachOImage parse_omitting(std::span<const std::uint8_t> physical,
         std::uint64_t hole_offset, std::uint64_t hole_size, std::filesystem::path source,
-        std::vector<std::uint8_t>* owned, const std::shared_ptr<const MappedFile>& file_view = {});
+        MachOArchitecture architecture, std::vector<std::uint8_t>* owned,
+        const std::shared_ptr<const MappedFile>& file_view = {});
     void map_copied(transmute::GuestMemory& memory, std::uint64_t load_base) const;
     // False, with nothing mapped, when a segment is not page aligned in the
     // file or the engine has no file mappings.
     [[nodiscard]] bool map_from_file(transmute::GuestMemory& memory, std::uint64_t load_base,
                                      const FileMapper& map_file) const;
     std::filesystem::path source_;
+    MachOArchitecture architecture_{MachOArchitecture::arm64};
     // The image's bytes (the selected slice): in file_'s view, or owned_.
     std::span<const std::uint8_t> bytes_;
     std::shared_ptr<const std::vector<std::uint8_t>> owned_;

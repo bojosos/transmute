@@ -1,17 +1,22 @@
 // The built-in POSIX shell subset of Alchemy children (/bin/sh, system(),
 // popen()) and the env tool. Project-authored; it never runs a host shell.
 // Unsupported syntax fails explicitly with status 2 (docs/ALCHEMY_PROCESS.md).
+#ifndef _CRT_SECURE_NO_WARNINGS
 #define _CRT_SECURE_NO_WARNINGS
+#endif
 #include "alchemy/darwin_process.hpp"
+#include "alchemy/darwin/libsystem/fs/shell_terminal.hpp"
 #include "alchemy/darwin/launchd/launchctl.hpp"
 #include "alchemy/host/files.hpp"
 #include "alchemy/host/net.hpp"
 #include "alchemy/host/process.hpp"
 #include "alchemy/host/sync.hpp"
 #include "alchemy/path.hpp"
+#include "alchemy/process_tree.hpp"
 
 #include <algorithm>
 #include <array>
+#include <charconv>
 #include <cstring>
 #include <fstream>
 #include <map>
@@ -301,6 +306,7 @@ struct Slot {
     // A socket descriptor (a Node parent's stdio is a socket pair): how it
     // was handed over; `handle` is the socket imported here.
     std::shared_ptr<const ChildFd> socket;
+    std::shared_ptr<ShellTerminal> terminal{};
 };
 using FdTable = std::map<int, Slot>;
 
@@ -324,7 +330,8 @@ std::optional<Slot> launch_slot(const ChildFd& fd) {
     const auto owner = std::shared_ptr<void>(reinterpret_cast<void*>(imported->value), [](void* value) {
         host::net::close_socket(host::Handle{reinterpret_cast<std::uintptr_t>(value)});
     });
-    return Slot{*imported, 2, owner, std::move(described)};
+    auto tty = fd.terminal && !fd.terminal_master ? std::make_shared<ShellTerminal>(fd.terminal - 1) : nullptr;
+    return Slot{*imported, 2, owner, std::move(described), std::move(tty)};
 }
 
 // Host sockets are non-blocking: wait for room or data instead of failing.
@@ -334,6 +341,16 @@ bool socket_ready(host::Handle socket, std::uint16_t events) {
 }
 
 void write_all(const Slot& slot, std::string_view text) {
+    // Built-in tools use the transported socket directly, outside the
+    // guest's write(2) path. Apply normal slave output mapping here.
+    std::string mapped;
+    if (slot.terminal && slot.terminal->map_newlines() && text.find('\n') != text.npos) {
+        for (const char c : text) {
+            if (c == '\n') mapped += '\r';
+            mapped += c;
+        }
+        text = mapped;
+    }
     while (!text.empty()) {
         const auto chunk = std::as_bytes(std::span(text.data(), std::min<std::size_t>(text.size(), 1U << 20)));
         const auto written = slot.socket ? host::net::send(slot.handle, chunk) : host::files::write(slot.handle, chunk);
@@ -346,8 +363,8 @@ void write_all(const Slot& slot, std::string_view text) {
     }
 }
 
-std::string read_all(const Slot& slot) {
-    std::string result;
+template<class Consumer>
+void read_chunks(const Slot& slot, Consumer consume) {
     std::array<std::byte, 65536> buffer{};
     for (;;) {
         const auto count = slot.socket ? host::net::receive(slot.handle, buffer) : host::files::read(slot.handle, buffer);
@@ -356,9 +373,8 @@ std::string read_all(const Slot& slot) {
             continue;
         }
         if (!count || !*count) break;
-        result.append(reinterpret_cast<const char*>(buffer.data()), *count);
+        consume(std::string_view(reinterpret_cast<const char*>(buffer.data()), *count));
     }
-    return result;
 }
 
 class Shell {
@@ -374,10 +390,87 @@ public:
         exec_environment.main_executable = launch.host_program;
         exec_environment.host_environment = host::process::environment_block();
         exec_environment.map_path = [this](std::string_view value) { return map(value); };
+        if (launch.tool == "sh") {
+            process_tree::Record record;
+            record.pid = pid; record.ppid = ppid; record.pgid = pgid;
+            record.path = launch.guest_program;
+            record.cwd = guest_path_string(cwd);
+            set_variable("PWD", record.cwd);
+            static_cast<void>(process_tree::publish(std::move(record)));
+        }
     }
 
     std::vector<std::string> positional;   // $0, $1, ...
     bool errexit{};
+
+    std::shared_ptr<ShellTerminal> terminal_input() const {
+        const auto input = fds.find(0);
+        return input == fds.end() ? nullptr : input->second.terminal;
+    }
+
+    int interactive() {
+        const auto tty = terminal_input();
+        std::string line;
+        const auto prompt = [&] {
+            if (tty) tty->begin_edit();
+            output(2, variable("PS1").value_or("$ "));
+        };
+        prompt();
+        for (;;) {
+            const auto input = fds.find(0);
+            if (input == fds.end()) return status;
+            // Read only the current command. A child may need the bytes
+            // following its newline on this very same descriptor.
+            const auto& slot = input->second;
+            std::byte byte{};
+            const std::span buffer(&byte, 1);
+            const auto count = slot.socket ? host::net::receive(slot.handle, buffer) : host::files::read(slot.handle, buffer);
+            if (slot.socket && !count && count.error() == host::Error::would_block) {
+                if (!socket_ready(slot.handle, host::net::ready_readable)) return status;
+                continue;
+            }
+            if (!count || !*count) {
+                if (tty) tty->end_edit();
+                return line.empty() ? status : run_script(line);
+            }
+            const char c = static_cast<char>(byte);
+            if (c == '\003') {
+                line.clear(); status = 130;
+                if (tty) output(2, "^C\n");
+                prompt();
+                continue;
+            }
+            if (c == '\004' && line.empty()) return status;
+            if (c == '\b' || c == '\x7f' || c == '\025') {
+                while (!line.empty()) {
+                    // Erase one UTF-8 character, or the whole line on ^U.
+                    auto start = line.size() - 1;
+                    while (start && (static_cast<unsigned char>(line[start]) & 0xc0) == 0x80) --start;
+                    line.resize(start);
+                    if (tty) output(2, "\b \b");
+                    if (c != '\025') break;
+                }
+                continue;
+            }
+            if (c != '\r' && c != '\n' && c != '\004') {
+                if (!c) continue;
+                if (line.size() == 1024 * 1024) { diagnose("command line too long"); return 2; }
+                line += c;
+                if (tty) output(2, std::string_view(&c, 1));
+                continue;
+            }
+            if (tty) {
+                output(2, "\n");
+                tty->end_edit(); // child programs see the original terminal settings
+            }
+            try { status = execute(parse(line)); }
+            catch (const ExitRequest& request) { return request.status; }
+            catch (const SyntaxError& error) { diagnose(error.message); status = 2; }
+            catch (const ProcessError& error) { diagnose(error.what()); status = 1; }
+            line.clear();
+            prompt();
+        }
+    }
 
     int run_script(std::string_view text) {
         Script script;
@@ -389,7 +482,11 @@ public:
     }
     // The tools' own output and the script read from standard input.
     void output(int fd, std::string_view text) { write_to(fds, fd, text); }
-    std::string standard_input() { const auto found = fds.find(0); return found == fds.end() ? std::string() : read_all(found->second); }
+    template<class Consumer>
+    void standard_input(Consumer consume) {
+        const auto found = fds.find(0);
+        if (found != fds.end()) read_chunks(found->second, consume);
+    }
     void diagnose(std::string_view message) {
         const auto found = fds.find(2);
         if (found != fds.end()) write_all(found->second, "sh: " + std::string(message) + "\n");
@@ -597,13 +694,27 @@ private:
             write_to(table, 1, text);
             return 0;
         }
+        if (name == "pwd") {
+            write_to(table, 1, logical_cwd() + "\n");
+            return 0;
+        }
         if (name == "cd") {
             const auto target = argv.size() > 1 ? argv[1] : variable("HOME").value_or("/");
-            const auto host = map(target);
+            if (target.empty() || target.find('\\') != target.npos || utf8_path(target).has_root_name()) {
+                write_to(table, 2, "sh: cd: " + target + ": invalid guest path\n");
+                return 1;
+            }
+            const auto path = (utf8_path(logical_cwd()) / utf8_path(target)).lexically_normal();
+            const auto guest = text_of(path);
+            const auto host = map(guest);
             std::error_code error;
             if (!std::filesystem::is_directory(host, error)) { write_to(table, 2, "sh: cd: " + target + ": No such directory\n"); return 1; }
+            if (in_pipeline) return 0;
+            set_variable("OLDPWD", logical_cwd());
             cwd = host;
-            set_variable("PWD", guest_path_string(host));
+            pwd = guest;
+            set_variable("PWD", guest);
+            process_tree::set_cwd(guest);
             return 0;
         }
         if (name == "export" || name == "unset") {
@@ -617,7 +728,7 @@ private:
         if (name == "command") {
             // command -v NAME: built-ins print their name, programs their path.
             if (argv.size() != 3 || argv[1] != "-v") { write_to(table, 2, "sh: command: only 'command -v NAME' is supported\n"); return 2; }
-            static const std::array<std::string_view, 12> builtins{":", "true", "false", "exit", "echo", "cd", "export",
+            static const std::array<std::string_view, 13> builtins{":", "true", "false", "exit", "echo", "cd", "pwd", "export",
                 "unset", "exec", "command", "getconf", "ps"};
             if (std::find(builtins.begin(), builtins.end(), argv[2]) != builtins.end()) {
                 write_to(table, 1, argv[2] + "\n"); return 0;
@@ -693,15 +804,97 @@ private:
         values.push_back(entry);
     }
     void set_variable(std::string_view name, std::string_view value) { set_in(env, name, value); }
+    std::string logical_cwd() const { return pwd.empty() ? guest_path_string(cwd) : pwd; }
 
     std::vector<std::string> launch_options;
     ExecEnvironment exec_environment;
     std::vector<std::string> env;
     std::filesystem::path cwd;
+    std::string pwd;
     FdTable fds;
     int status{};
     std::uint32_t pid{}, ppid{}, pgid{}, sid{}, umask{022}, ignored{};
 };
+
+// Only report the working directory of a live Alchemy process. The macOS
+// VS Code pty host filters the default lsof table with "grep cwd".
+int lsof_cwd(Shell& shell, const std::vector<std::string>& argv) {
+    std::uint32_t pid = 0;
+    std::string_view descriptor, fields;
+    const auto usage = [&] {
+        shell.output(2, "lsof: supported query: -p PID [-d cwd] [-Fn]\n");
+        return 2;
+    };
+    for (std::size_t i = 1; i < argv.size(); ++i) {
+        std::string_view options = argv[i];
+        if (options.size() < 2 || options.front() != '-') return usage();
+        options.remove_prefix(1);
+        while (!options.empty()) {
+            const char option = options.front();
+            options.remove_prefix(1);
+            if (std::string_view("anPlOw").find(option) != std::string_view::npos) continue;
+            if (option != 'p' && option != 'd' && option != 'F') return usage();
+            if (options.empty()) {
+                if (++i == argv.size()) return usage();
+                options = argv[i];
+            }
+            if (option == 'p') {
+                const auto end = options.data() + options.size();
+                const auto parsed = std::from_chars(options.data(), end, pid);
+                if (parsed.ec != std::errc{} || parsed.ptr != end || !pid) return usage();
+            } else if (option == 'd') descriptor = options;
+            else fields = options;
+            break;
+        }
+    }
+    if (!pid || (!descriptor.empty() && descriptor != "cwd") || fields.find_first_not_of("pcfn") != fields.npos)
+        return usage();
+    const auto record = process_tree::lookup(pid);
+    if (!record || record->cwd.empty()) return 1;
+    if (fields.empty()) {
+        shell.output(1, "COMMAND PID USER FD TYPE NAME\n" + record->name + " " + std::to_string(pid) +
+            " " + std::to_string(record->uid) + " cwd DIR " + record->cwd + "\n");
+        return 0;
+    }
+    std::string response = "p" + std::to_string(pid) + "\n";
+    if (fields.find('c') != fields.npos) response += "c" + record->name + "\n";
+    response += "fcwd\n";
+    if (fields.find('n') != fields.npos) response += "n" + record->cwd + "\n";
+    shell.output(1, response);
+    return 0;
+}
+
+// Literal stdin filters only. Reject regex syntax instead of silently
+// interpreting it as fixed text and returning misleading matches.
+int grep_stdin(Shell& shell, const std::vector<std::string>& argv) {
+    const bool fixed = argv.size() == 3 && argv[1] == "-F";
+    if (!fixed && (argv.size() != 2 || argv[1].starts_with('-') ||
+                   argv[1].find_first_of(".*[^$\\") != std::string::npos)) {
+        shell.output(2, "grep: supported syntax: grep [-F] literal (standard input only)\n");
+        return 2;
+    }
+    std::string line;
+    int status = 1;
+    const auto flush = [&] {
+        if (line.find(argv.back()) != line.npos) {
+            shell.output(1, line);
+            shell.output(1, "\n");
+            status = 0;
+        }
+        line.clear();
+    };
+    shell.standard_input([&](std::string_view chunk) {
+        while (!chunk.empty()) {
+            const auto end = chunk.find('\n');
+            line += chunk.substr(0, end);
+            if (end == chunk.npos) break;
+            flush();
+            chunk.remove_prefix(end + 1);
+        }
+    });
+    if (!line.empty()) flush();
+    return status;
+}
 
 } // namespace
 
@@ -712,6 +905,8 @@ std::optional<std::string> shell_syntax_error(std::string_view script) {
 
 int run_child_tool(const ChildLaunch& launch, const std::vector<std::string>& launch_options) {
     Shell shell(launch, launch_options);
+    if (launch.tool == "lsof") return lsof_cwd(shell, launch.argv);
+    if (launch.tool == "grep") return grep_stdin(shell, launch.argv);
     if (launch.tool == "env") {
         std::string text;
         for (const auto& entry : launch.envp) text += entry + "\n";
@@ -742,6 +937,7 @@ int run_child_tool(const ChildLaunch& launch, const std::vector<std::string>& la
     const auto& argv = launch.argv;
     std::size_t index = 1;
     std::optional<std::string> command;
+    bool interactive = false;
     for (; index < argv.size(); ++index) {
         const auto& argument = argv[index];
         if (argument == "--") { ++index; break; }
@@ -751,10 +947,8 @@ int run_child_tool(const ChildLaunch& launch, const std::vector<std::string>& la
             case 'c': command = std::string(); break;
             case 'e': shell.errexit = true; break;
             case 'u': case 'x': case 'f': case 'h': break;   // accepted, no effect in this subset
-            // Login and interactive shells read startup files and prompt; the
-            // subset has neither, so with -c they run the command as any shell
-            // (VS Code resolves the user's environment with `$SHELL -i -l -c`).
-            case 'i': case 'l': break;
+            case 'i': interactive = true; break;
+            case 'l': break;
             default: shell.diagnose(std::string("unsupported option -") + argument[i]); return 2;
             }
         }
@@ -773,8 +967,9 @@ int run_child_tool(const ChildLaunch& launch, const std::vector<std::string>& la
         if (script.starts_with("#!")) { const auto end = script.find('\n'); script = end == std::string::npos ? std::string() : script.substr(end + 1); }
         shell.positional.push_back(file);
     } else {
-        script = shell.standard_input();
         shell.positional.push_back(argv.empty() ? std::string("sh") : argv[0]);
+        if (interactive || shell.terminal_input()) return shell.interactive();
+        shell.standard_input([&](std::string_view chunk) { script += chunk; });
     }
     for (; index < argv.size(); ++index) shell.positional.push_back(argv[index]);
     return shell.run_script(script);

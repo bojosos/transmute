@@ -1,4 +1,7 @@
 if(BUILD_TESTING AND ALCHEMY_CLANG AND ALCHEMY_LD64_LLD)
+    file(GLOB alchemy_foundation_headers
+        "${PROJECT_SOURCE_DIR}/runtime/include/objc/*.h" "${PROJECT_SOURCE_DIR}/runtime/include/Foundation/*.h"
+        "${PROJECT_SOURCE_DIR}/runtime/include/CoreGraphics/*.h" "${PROJECT_SOURCE_DIR}/runtime/include/CoreFoundation/*.h")
     execute_process(COMMAND "${ALCHEMY_CLANG}" -print-resource-dir
         OUTPUT_VARIABLE personality_resource_dir OUTPUT_STRIP_TRAILING_WHITESPACE)
     function(alchemy_personality_object name source)
@@ -19,7 +22,7 @@ if(BUILD_TESTING AND ALCHEMY_CLANG AND ALCHEMY_LD64_LLD)
                 tests/fixtures/macos/objc_leaf.h
                 tests/fixtures/macos/objc_runtime_shared.h
                 runtime/objc/AlchemyObjC.h
-                runtime/include/CoreFoundation/CoreFoundation.h
+                ${alchemy_foundation_headers}
                 runtime/include/stdio.h runtime/include/string.h VERBATIM)
     endfunction()
     foreach(name IN ITEMS link_objc link_foundation objc_basic objc_leaf objc_bridge_main

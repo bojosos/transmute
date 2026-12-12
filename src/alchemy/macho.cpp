@@ -76,7 +76,6 @@ public:
         if (hole_size_ != 0 && hole_offset_ > data_.size()) invalid("omitted range lies outside data");
     }
     [[nodiscard]] std::uint64_t size() const { return data_.size() + hole_size_; }
-    [[nodiscard]] std::span<const std::uint8_t> physical() const { return data_; }
     [[nodiscard]] std::uint64_t hole_offset() const { return hole_offset_; }
     [[nodiscard]] std::uint64_t hole_size() const { return hole_size_; }
     [[nodiscard]] bool overlaps_hole(std::uint64_t offset, std::uint64_t length) const {
@@ -192,14 +191,91 @@ std::uint64_t align_up(std::uint64_t value, std::uint64_t alignment) {
     return add(value, alignment - 1) & ~(alignment - 1);
 }
 
+using ReadAt = std::function<bool(std::uint64_t, std::uint64_t, std::uint8_t*)>;
+
+bool matches_cpu(MachOArchitecture architecture, std::uint32_t cpu, std::uint32_t subtype) {
+    if (architecture == MachOArchitecture::arm64) return cpu == 0x0100000c && subtype == 0;
+    // CPU_SUBTYPE_X86_64_ALL, with or without CPU_SUBTYPE_LIB64. In
+    // particular, ld64.lld sets LIB64 in the thin executable's header.
+    return cpu == 0x01000007 && (subtype & 0x7fffffffU) == 3;
+}
+
+void check_header(const Bytes& file, MachOArchitecture architecture) {
+    file.require(0, 32);
+    if (file.u32(0) != 0xfeedfacf) invalid("expected a thin little-endian 64-bit image");
+    if (matches_cpu(architecture, file.u32(4), file.u32(8))) return;
+    if (architecture == MachOArchitecture::arm64) {
+        if (file.u32(4) == 0x0100000c) invalid("only plain ARM64 is supported; ARM64e is unsupported");
+        if (matches_cpu(MachOArchitecture::x86_64, file.u32(4), file.u32(8)))
+            invalid("expected an ARM64 image; use alchemy-x64 for generic x86_64 executables");
+        invalid("expected an ARM64 image for the ARM64 engine");
+    }
+    if (file.u32(4) == 0x01000007) invalid("unsupported x86_64 CPU subtype (including x86_64h)");
+    invalid("expected an x86_64 image for the Intel engine");
+}
+
+// Use the same selection and layout checks for in-memory parsing, file
+// mapping, sparse reads and UUID lookup. The thin header is checked again
+// against the request, never trusted based on a fat table entry alone.
+struct Slice { std::uint64_t offset, size; };
+
+Slice select_slice(const ReadAt& read_at, std::uint64_t file_size, MachOArchitecture architecture) {
+    std::array<std::uint8_t, 8> head{};
+    if (file_size < 8 || !read_at(0, 8, head.data())) invalid("truncated Mach-O header");
+    const auto magic = Bytes(head).u32(0);
+    if (magic != 0xbebafecaU && magic != 0xbfbafecaU &&
+        magic != 0xcafebabeU && magic != 0xcafebabfU) return {0, file_size};
+    const bool big_endian = magic == 0xbebafecaU || magic == 0xbfbafecaU;
+    const bool wide = magic == 0xbfbafecaU || magic == 0xcafebabfU;
+    const auto number32 = [big_endian](std::uint32_t value) {
+        return big_endian ? ((value & 0xffU) << 24) | ((value & 0xff00U) << 8) |
+            ((value >> 8) & 0xff00U) | (value >> 24) : value;
+    };
+    const auto count = number32(Bytes(head).u32(4));
+    const auto stride = wide ? 32U : 20U;
+    if (count == 0 || count > 128) invalid("invalid universal architecture count");
+    std::vector<std::uint8_t> table(count * stride);
+    if (!fits(8, table.size(), file_size) || !read_at(8, table.size(), table.data()))
+        invalid("truncated universal architecture table");
+    const Bytes entries(table);
+    const auto field = [&](std::uint64_t at) { return number32(entries.u32(at)); };
+    const auto extent = [&](std::uint64_t at) -> std::uint64_t {
+        if (!wide) return field(at);
+        return big_endian ? (static_cast<std::uint64_t>(field(at)) << 32) | field(at + 4)
+                          : entries.u64(at);
+    };
+    std::optional<Slice> selected;
+    std::vector<Slice> slices;
+    const char* name = architecture == MachOArchitecture::arm64 ? "plain ARM64" : "generic x86_64";
+    for (std::uint32_t index = 0; index < count; ++index) {
+        const auto pos = index * stride;
+        const auto offset = extent(pos + 8);
+        const auto size = extent(pos + (wide ? 16 : 12));
+        const auto alignment = field(pos + (wide ? 24 : 16));
+        if (alignment > 31 || size < 32 || offset < 8 + table.size() ||
+            (offset & ((1ULL << alignment) - 1)) != 0) invalid("invalid universal slice layout");
+        if (!fits(offset, size, file_size)) invalid("out-of-range universal slice");
+        for (const auto& [prior, length] : slices) {
+            if (offset < prior + length && prior < offset + size) invalid("overlapping universal slices");
+        }
+        slices.push_back({offset, size});
+        if (wide && field(pos + 28) != 0) invalid("reserved universal slice bits set");
+        if (matches_cpu(architecture, field(pos), field(pos + 4))) {
+            if (selected) invalid(std::string("duplicate ") + name + " universal slice");
+            selected = Slice{offset, size};
+        }
+    }
+    if (!selected) invalid(std::string("universal image contains no ") + name + " slice");
+    return *selected;
+}
+
 // Locates an LC_SYMTAB string table that load() may leave on disk: one at least
-// omit_string_table_threshold bytes inside the selected ARM64 slice's
+// omit_string_table_threshold bytes inside the selected slice's
 // __LINKEDIT. The omitted range starts at a 16 KiB boundary of __LINKEDIT, so
 // the mapped head keeps every byte before it. Malformed inputs omit nothing;
 // parse() then reports them with full validation.
 std::pair<std::uint64_t, std::uint64_t> omittable_string_table(
-    const std::function<bool(std::uint64_t, std::uint64_t, std::uint8_t*)>& read_at,
-    std::uint64_t file_size) {
+    const ReadAt& read_at, Slice selected) {
     const auto le32 = [](const std::uint8_t* p) {
         return static_cast<std::uint32_t>(p[0]) | (static_cast<std::uint32_t>(p[1]) << 8) |
                (static_cast<std::uint32_t>(p[2]) << 16) | (static_cast<std::uint32_t>(p[3]) << 24);
@@ -207,38 +283,13 @@ std::pair<std::uint64_t, std::uint64_t> omittable_string_table(
     const auto le64 = [&](const std::uint8_t* p) {
         return static_cast<std::uint64_t>(le32(p)) | (static_cast<std::uint64_t>(le32(p + 4)) << 32);
     };
-    const auto be32 = [](const std::uint8_t* p) {
-        return (static_cast<std::uint32_t>(p[0]) << 24) | (static_cast<std::uint32_t>(p[1]) << 16) |
-               (static_cast<std::uint32_t>(p[2]) << 8) | static_cast<std::uint32_t>(p[3]);
-    };
     const std::pair<std::uint64_t, std::uint64_t> none{0, 0};
-    std::array<std::uint8_t, 8> head{};
-    if (file_size < 32 || !read_at(0, 8, head.data())) return none;
-    std::uint64_t slice = 0, slice_size = file_size;
-    const auto magic = be32(head.data());
-    if (magic == 0xcafebabeU || magic == 0xcafebabfU) {
-        const bool wide = magic == 0xcafebabfU;
-        const auto count = be32(head.data() + 4);
-        const auto stride = wide ? 32U : 20U;
-        if (count == 0 || count > 128) return none;
-        std::vector<std::uint8_t> table(static_cast<std::size_t>(count) * stride);
-        if (!fits(8, table.size(), file_size) || !read_at(8, table.size(), table.data())) return none;
-        bool found = false;
-        for (std::uint32_t index = 0; index < count; ++index) {
-            const auto* entry = table.data() + static_cast<std::size_t>(index) * stride;
-            if (be32(entry) != 0x0100000cU || be32(entry + 4) != 0) continue;
-            slice = wide ? (static_cast<std::uint64_t>(be32(entry + 8)) << 32) | be32(entry + 12) : be32(entry + 8);
-            slice_size = wide ? (static_cast<std::uint64_t>(be32(entry + 16)) << 32) | be32(entry + 20) : be32(entry + 12);
-            found = true;
-            break;
-        }
-        if (!found || !fits(slice, slice_size, file_size)) return none;
-    }
+    const auto [slice, slice_size] = selected;
     std::array<std::uint8_t, 32> header{};
     if (slice_size < 32 || !read_at(slice, 32, header.data()) || le32(header.data()) != 0xfeedfacfU) return none;
     const auto command_count = le32(header.data() + 16);
     const auto command_size = le32(header.data() + 20);
-    if (command_count > 4096 || !fits(32, command_size, slice_size)) return none;
+    if (command_count > 4096 || command_size > (16U << 20) || !fits(32, command_size, slice_size)) return none;
     std::vector<std::uint8_t> commands(command_size);
     if (command_size != 0 && !read_at(slice + 32, command_size, commands.data())) return none;
     std::optional<std::pair<std::uint64_t, std::uint64_t>> linkedit, strings, symbols;
@@ -288,7 +339,7 @@ std::pair<std::uint64_t, std::uint64_t> omittable_string_table(
     const auto start = segment_offset + align_up(string_offset + used - segment_offset, omitted_page);
     const auto end = string_offset + string_size;
     if (start >= end) return none;
-    return {slice + start, end - start};
+    return {start, end - start};
 }
 
 bool pagezero(const MachOSegment& segment) { return segment.name == "__PAGEZERO"; }
@@ -313,40 +364,34 @@ void valid_load_base(std::uint64_t base, std::uint64_t size) {
 
 } // namespace
 
-std::optional<std::string> macho_uuid(const std::filesystem::path& path) {
-    std::ifstream input(path, std::ios::binary);
+std::optional<std::string> macho_uuid(const std::filesystem::path& path, MachOArchitecture architecture) {
+    std::ifstream input(path, std::ios::binary | std::ios::ate);
     if (!input) return std::nullopt;
-    const auto read = [&](std::uint64_t offset, std::size_t size) {
-        std::vector<std::uint8_t> bytes(size);
+    const auto end = input.tellg();
+    if (end < 0) return std::nullopt;
+    const auto read_at = [&](std::uint64_t offset, std::uint64_t size, std::uint8_t* out) {
         input.clear();
         input.seekg(static_cast<std::streamoff>(offset));
-        if (!input.read(reinterpret_cast<char*>(bytes.data()), static_cast<std::streamsize>(size))) bytes.clear();
-        return bytes;
+        return static_cast<bool>(input.read(reinterpret_cast<char*>(out), static_cast<std::streamsize>(size)));
     };
-    const auto u32 = [](const std::vector<std::uint8_t>& b, std::size_t at, bool big = false) {
-        const std::uint32_t v = b[at] | (b[at + 1] << 8) | (b[at + 2] << 16) | (static_cast<std::uint32_t>(b[at + 3]) << 24);
-        return big ? ((v & 0xffU) << 24) | ((v & 0xff00U) << 8) | ((v >> 8) & 0xff00U) | (v >> 24) : v;
-    };
-    std::uint64_t base = 0;
-    auto header = read(0, 32);
-    if (header.size() < 32) return std::nullopt;
-    if (u32(header, 0) == 0xbebafecaU) {   // universal, 32-bit entries (big endian)
-        const auto count = u32(header, 4, true);
-        const auto entries = read(8, 20ULL * std::min<std::uint32_t>(count, 128));
-        for (std::uint32_t i = 0; i < std::min<std::uint32_t>(count, 128) && entries.size() >= 20ULL * (i + 1); ++i)
-            if (u32(entries, i * 20, true) == 0x0100000c) { base = u32(entries, i * 20 + 8, true); break; }
-        if (!base) return std::nullopt;
-        header = read(base, 32);
-        if (header.size() < 32) return std::nullopt;
+    Slice slice{};
+    std::array<std::uint8_t, 32> header{};
+    try {
+        slice = select_slice(read_at, static_cast<std::uint64_t>(end), architecture);
+        if (slice.size < 32 || !read_at(slice.offset, 32, header.data())) return std::nullopt;
+        check_header(Bytes(header), architecture);
+    } catch (const std::runtime_error&) {
+        return std::nullopt;
     }
-    if (u32(header, 0) != 0xfeedfacfU) return std::nullopt;
-    const auto count = u32(header, 16), size = u32(header, 20);
-    if (size > (16U << 20)) return std::nullopt;
-    const auto commands = read(base + 32, size);
+    const auto count = Bytes(header).u32(16), size = Bytes(header).u32(20);
+    if (size == 0 || size > (16U << 20) || !fits(32, size, slice.size)) return std::nullopt;
+    std::vector<std::uint8_t> commands(size);
+    if (!read_at(slice.offset + 32, size, commands.data())) return std::nullopt;
+    const Bytes data(commands);
     for (std::size_t at = 0, index = 0; index < count && at + 8 <= commands.size(); ++index) {
-        const auto kind = u32(commands, at), length = u32(commands, at + 4);
-        if (length < 8) break;
-        if (kind == 0x1b && length >= 24 && at + 24 <= commands.size()) {
+        const auto kind = data.u32(at), length = data.u32(at + 4);
+        if (length < 8 || !fits(at, length, size)) break;
+        if (kind == 0x1b && length == 24) {
             static constexpr char digits[] = "0123456789abcdef";
             std::string text;
             for (std::size_t i = 0; i < 16; ++i) {
@@ -373,7 +418,7 @@ struct MachOImage::MappedFile {
     }
 };
 
-MachOImage MachOImage::load(const std::filesystem::path& path) {
+MachOImage MachOImage::load(const std::filesystem::path& path, MachOArchitecture architecture) {
     // Positional reads straight into the final buffer (an ifstream reads a
     // 175 MB image in small chunks through its own buffer).
     const auto opened = host::files::open(path_utf8(path), host::files::Access::read, host::files::Create::open_existing,
@@ -395,14 +440,15 @@ MachOImage MachOImage::load(const std::filesystem::path& path) {
         }
         return true;
     };
-    const auto [hole_offset, hole_size] = omittable_string_table(read_at, file_size);
-    const auto loaded = file_size - hole_size;
+    const auto slice = select_slice(read_at, file_size, architecture);
+    const auto [hole_offset, hole_size] = omittable_string_table(read_at, slice);
+    const auto loaded = slice.size - hole_size;
     if (loaded > maximum_loaded_bytes) {
         invalid("invalid or excessive file size (" + std::to_string(file_size) + " bytes, " +
                 std::to_string(loaded) + " needed in memory; limit " +
                 std::to_string(maximum_loaded_bytes) + ")");
     }
-    if (hole_size == 0 && file_size != 0) {
+    if (hole_size == 0 && file_size <= maximum_loaded_bytes) {
         // A read-only view: the file's own pages, shared with every process
         // viewing the file, instead of a private copy.
         if (const auto section = host::sections::create_file_section(file.get(), false)) {
@@ -412,86 +458,38 @@ MachOImage MachOImage::load(const std::filesystem::path& path) {
                 mapped->view = *view;
                 const std::span<const std::uint8_t> bytes(reinterpret_cast<const std::uint8_t*>(*view),
                                                           static_cast<std::size_t>(file_size));
-                return parse_omitting(bytes, 0, 0, path, nullptr, mapped);
+                return parse_omitting(bytes.subspan(slice.offset, slice.size), 0, 0, path, architecture, nullptr, mapped);
             }
         }
     }
     std::vector<std::uint8_t> bytes(static_cast<std::size_t>(loaded));
-    const auto head = hole_size != 0 ? hole_offset : file_size;
-    if ((head != 0 && !read_at(0, head, bytes.data())) ||
+    const auto head = hole_size != 0 ? hole_offset : slice.size;
+    if ((head != 0 && !read_at(slice.offset, head, bytes.data())) ||
         (hole_size != 0 && loaded != head &&
-         !read_at(hole_offset + hole_size, loaded - head, bytes.data() + head))) {
-        invalid("cannot read entire file");
+         !read_at(slice.offset + hole_offset + hole_size, loaded - head, bytes.data() + head))) {
+        invalid("cannot read entire slice");
     }
     const std::span<const std::uint8_t> view(bytes);
-    return parse_omitting(view, hole_offset, hole_size, path, &bytes);
+    return parse_omitting(view, hole_offset, hole_size, path, architecture, &bytes);
 }
 
 MachOImage MachOImage::parse(std::span<const std::uint8_t> bytes,
-                            std::filesystem::path source) {
-    return parse_omitting(bytes, 0, 0, std::move(source), nullptr);
+                            std::filesystem::path source, MachOArchitecture architecture) {
+    const auto slice = select_slice([&](std::uint64_t offset, std::uint64_t size, std::uint8_t* out) {
+        if (!fits(offset, size, bytes.size())) return false;
+        std::memcpy(out, bytes.data() + offset, size);
+        return true;
+    }, bytes.size(), architecture);
+    return parse_omitting(bytes.subspan(slice.offset, slice.size), 0, 0, std::move(source), architecture, nullptr);
 }
 
 MachOImage MachOImage::parse_omitting(std::span<const std::uint8_t> bytes,
                                       std::uint64_t hole_offset, std::uint64_t hole_size,
-                                      std::filesystem::path source, std::vector<std::uint8_t>* owned,
+                                      std::filesystem::path source, MachOArchitecture architecture,
+                                      std::vector<std::uint8_t>* owned,
                                       const std::shared_ptr<const MappedFile>& file_view) {
     const Bytes file(bytes, hole_offset, hole_size);
-    file.require(0, 8);
-    const auto magic = file.u32(0);
-    if (magic == 0xbebafecaU || magic == 0xbfbafecaU ||
-        magic == 0xcafebabeU || magic == 0xcafebabfU) {
-        const bool big_endian = magic == 0xbebafecaU || magic == 0xbfbafecaU;
-        const bool wide = magic == 0xbfbafecaU || magic == 0xcafebabfU;
-        const auto number32 = [&](std::uint64_t offset) {
-            const auto value = file.u32(offset);
-            return big_endian ? ((value & 0xffU) << 24) | ((value & 0xff00U) << 8) |
-                ((value >> 8) & 0xff00U) | (value >> 24) : value;
-        };
-        const auto number64 = [&](std::uint64_t offset) {
-            return big_endian ? (static_cast<std::uint64_t>(number32(offset)) << 32) |
-                number32(offset + 4) : file.u64(offset);
-        };
-        const auto count = number32(4);
-        const auto stride = wide ? 32ULL : 20ULL;
-        if (count == 0 || count > 128) invalid("invalid universal architecture count");
-        file.require(8, stride * count);
-        std::optional<std::pair<std::uint64_t, std::uint64_t>> selected;
-        std::vector<std::pair<std::uint64_t, std::uint64_t>> slices;
-        for (std::uint32_t index = 0; index < count; ++index) {
-            const auto pos = 8 + stride * index;
-            const auto offset = wide ? number64(pos + 8) : number32(pos + 8);
-            const auto size = wide ? number64(pos + 16) : number32(pos + 12);
-            const auto alignment = number32(pos + (wide ? 24U : 16U));
-            if (alignment > 31 || size < 32 || offset < 8 + stride * count ||
-                (offset & ((1ULL << alignment) - 1)) != 0) invalid("invalid universal slice layout");
-            file.require(offset, size);
-            for (const auto& [prior, length] : slices) {
-                if (offset < prior + length && prior < offset + size) invalid("overlapping universal slices");
-            }
-            slices.emplace_back(offset, size);
-            if (wide && number32(pos + 28) != 0) invalid("reserved universal slice bits set");
-            if (number32(pos) == 0x0100000c && number32(pos + 4) == 0) {
-                if (selected) invalid("duplicate plain ARM64 universal slice");
-                selected = {offset, size};
-            }
-        }
-        if (!selected) invalid("universal image contains no plain ARM64 slice");
-        if (file.u32(selected->first) != 0xfeedfacfU) invalid("universal ARM64 slice is not thin Mach-O");
-        // Only the selected slice may contain an omitted range.
-        if (file.overlaps_hole(0, selected->first) ||
-            file.overlaps_hole(selected->first + selected->second,
-                               file.size() - selected->first - selected->second)) {
-            invalid("omitted range lies outside the ARM64 slice");
-        }
-        const auto slice = file.slice(selected->first, selected->second);
-        return parse_omitting(slice.physical(), slice.hole_offset(), slice.hole_size(), std::move(source), owned,
-                              file_view);
-    }
-    file.require(0, 32);
-    if (file.u32(0) != 0xfeedfacf) invalid("expected a thin little-endian 64-bit image");
-    if (file.u32(4) != 0x0100000c) invalid("only ARM64 images are supported");
-    if (file.u32(8) != 0) invalid("only plain ARM64 is supported; ARM64e is unsupported");
+    check_header(file, architecture);
     const auto type = file.u32(12);
     if (type != 2 && type != 6 && type != 8) invalid("expected executable, dylib, or bundle file type");
     const auto command_count = file.u32(16);
@@ -506,6 +504,7 @@ MachOImage MachOImage::parse_omitting(std::span<const std::uint8_t> bytes,
     if ((file.u32(24) & unsupported_flags) != 0) invalid("unsupported image header flags");
 
     MachOImage image;
+    image.architecture_ = architecture;
     image.source_ = std::move(source);
     if (file_view) {
         image.file_ = file_view;
@@ -836,15 +835,18 @@ MachOImage MachOImage::parse_omitting(std::span<const std::uint8_t> bytes,
     if (!image.dylib_ && !image.bundle_ && !entry_offset) invalid("executable has no LC_MAIN entry");
     if (image.dylib_ && !has_identity) invalid("dylib has no LC_ID_DYLIB identity");
     if (entry_offset) {
+        if (architecture == MachOArchitecture::x86_64 && *entry_offset < commands_end)
+            invalid("LC_MAIN entry overlaps the Mach-O header or load commands");
+        const auto alignment = architecture == MachOArchitecture::arm64 ? 4U : 1U;
         for (const auto& segment : image.segments_) {
             if (!pagezero(segment) && (segment.initial_permissions & 4U) != 0 &&
                 *entry_offset >= segment.file_offset &&
-                fits(*entry_offset - segment.file_offset, 4, segment.file_size)) {
+                fits(*entry_offset - segment.file_offset, alignment, segment.file_size)) {
                 image.entry_address_ = add(segment.address, *entry_offset - segment.file_offset);
                 break;
             }
         }
-        if (!image.entry_address_ || (*image.entry_address_ & 3U) != 0) {
+        if (!image.entry_address_ || *image.entry_address_ % alignment != 0) {
             invalid("LC_MAIN entry is not aligned executable file-backed code");
         }
     }
@@ -979,7 +981,7 @@ MachOImage MachOImage::parse_omitting(std::span<const std::uint8_t> bytes,
             unsigned type_value = 0;
             bool done = false;
             const auto emit = [&] {
-                if (type_value != 1) invalid("unsupported classic rebase type; ARM64 pointers required");
+                if (type_value != 1) invalid("unsupported classic rebase type; 64-bit pointers required");
                 const auto location = destination(segment_index, offset);
                 if (record_location(location) != image.fixups_.size()) invalid("repeated classic rebase destination");
                 const auto& segment = image.segments_[segment_index];
@@ -1050,7 +1052,7 @@ MachOImage MachOImage::parse_omitting(std::span<const std::uint8_t> bytes,
             bool done = false;
             bool lazy_entry_open = false;
             const auto emit = [&] {
-                if (type_value != 1) invalid("unsupported classic bind type; ARM64 pointers required");
+                if (type_value != 1) invalid("unsupported classic bind type; 64-bit pointers required");
                 if (symbol.empty()) invalid("classic bind has no symbol");
                 if (ordinal < -3 || (ordinal > 0 && static_cast<std::size_t>(ordinal) > image.dependencies_.size())) {
                     invalid("invalid classic bind library ordinal");
@@ -1466,6 +1468,7 @@ std::vector<std::uint64_t> MachOImage::initializers(
     const transmute::GuestMemory& memory, std::uint64_t load_base) const {
     valid_load_base(load_base, image_size_);
     std::vector<std::uint64_t> result;
+    const auto alignment = architecture_ == MachOArchitecture::arm64 ? 4U : 1U;
     for (const auto& segment : segments_) {
         for (const auto& section : segment.sections) {
             const bool offsets = (section.flags & 0xffU) == 0x16;
@@ -1479,9 +1482,9 @@ std::vector<std::uint64_t> MachOImage::initializers(
                     [&](const auto& candidate) {
                         if (pagezero(candidate) || (candidate.initial_permissions & 4U) == 0) return false;
                         const auto base = relocated(candidate, preferred_base_, load_base);
-                        return address >= base && fits(address - base, 4, candidate.size);
+                        return address >= base && fits(address - base, alignment, candidate.size);
                     });
-                if (!executable || (address & 3U) != 0) invalid("initializer does not point to image executable code");
+                if (!executable || address % alignment != 0) invalid("initializer does not point to image executable code");
                 result.push_back(address);
             }
         }

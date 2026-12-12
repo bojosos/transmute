@@ -4,14 +4,10 @@
 #include <cctype>
 #include <string>
 
-// MetalFX: the scaler and frame interpolator descriptors, answering that no
-// device supports them. MetalFX's spatial and temporal upscalers are Apple's
-// own algorithms; Alchemy's Metal on Vulkan does not provide them, so
-// +supportsDevice: is NO for every device and the factories return nil, the
-// documented answers for an unsupported device. Clients (Godot 4.7's Metal
-// renderer) check supportsDevice: and use their own upscaling instead.
-// Godot first linked the framework (it did not load without it).
 namespace alchemy::metalfx {
+#ifdef ALCHEMY_METALFX_SCALERS
+void install_scaler(gui::values::Provider& provider, std::uint64_t descriptor, std::string_view factory, bool temporal);
+#endif
 namespace {
 
 namespace fill = gui::fill;
@@ -29,8 +25,7 @@ public:
 private:
     // A descriptor class: its integer (MTLPixelFormat, NSUInteger, enum, BOOL)
     // properties with `is<Name>` getters for the BOOL ones, single-precision
-    // float properties, +supportsDevice: NO and the factory `factory` (and its
-    // macOS 26 `...WithDevice:compiler:` form) returning nil.
+    // float properties, support queries and factory methods.
     Address descriptor(std::string_view name, std::initializer_list<std::string_view> integers,
                        std::initializer_list<std::string_view> booleans, std::initializer_list<std::string_view> floats,
                        std::string_view factory);
@@ -51,6 +46,18 @@ Address Provider::descriptor(std::string_view name, std::initializer_list<std::s
     }
     if (floats.size()) real_properties(target, floats, true);
     cleanup_on_dealloc(target);
+    method(target, "supportsMetal4FX:", [](CpuState& s, GuestMemory&) { s.x[0] = 0; }, true, "B@:@");
+    const bool temporal = name == "MTLFXTemporalScalerDescriptor";
+#ifdef ALCHEMY_METALFX_SCALERS
+    if (temporal || name == "MTLFXSpatialScalerDescriptor") {
+        install_scaler(*this, target, factory, temporal);
+        return target;
+    }
+#endif
+    if (temporal) {
+        for (const auto selector : {"supportedInputContentMinScaleForDevice:", "supportedInputContentMaxScaleForDevice:"})
+            method(target, selector, [](CpuState& s, GuestMemory&) { fill::return_real32(s, 1.0F); }, true, "f@:@");
+    }
     method(target, "supportsDevice:", [](CpuState& s, GuestMemory&) { s.x[0] = 0; }, true, "B@:@");
     const auto nil = [](CpuState& s, GuestMemory&) { s.x[0] = 0; };
     method(target, std::string(factory) + ":", nil, false, "@@:@");
@@ -64,16 +71,12 @@ void Provider::install() {
                {"colorTextureFormat", "outputTextureFormat", "inputWidth", "inputHeight", "outputWidth", "outputHeight",
                 "colorProcessingMode"},
                {}, {}, "newSpatialScalerWithDevice");
-    const auto temporal = descriptor("MTLFXTemporalScalerDescriptor",
+    descriptor("MTLFXTemporalScalerDescriptor",
         {"colorTextureFormat", "depthTextureFormat", "motionTextureFormat", "outputTextureFormat", "reactiveMaskTextureFormat",
          "inputWidth", "inputHeight", "outputWidth", "outputHeight"},
         {"autoExposureEnabled", "requiresSynchronousInitialization", "inputContentPropertiesEnabled",
          "reactiveMaskTextureEnabled"},
         {"inputContentMinScale", "inputContentMaxScale"}, "newTemporalScalerWithDevice");
-    // The supported input scale range of a device MetalFX does not support:
-    // 1.0 (no scaling) both ways.
-    for (const auto selector : {"supportedInputContentMinScaleForDevice:", "supportedInputContentMaxScaleForDevice:"})
-        method(temporal, selector, [](CpuState& s, GuestMemory&) { fill::return_real32(s, 1.0F); }, true, "f@:@");
     descriptor("MTLFXTemporalDenoisedScalerDescriptor",
                {"colorTextureFormat", "depthTextureFormat", "motionTextureFormat", "outputTextureFormat", "inputWidth",
                 "inputHeight", "outputWidth", "outputHeight"},

@@ -17,6 +17,10 @@ void workspace(Fixture& f) {
     require(center && center == f.send(workspace, "notificationCenter"), "notificationCenter is one object");
     require(f.send(center, "isKindOfClass:", {f.cls("NSNotificationCenter")}) & 0xff, "notificationCenter is an NSNotificationCenter");
     require(center != f.send(f.cls("NSNotificationCenter"), "defaultCenter"), "the workspace center is not the default center");
+    const auto web = f.send(f.cls("NSURL"), "URLWithString:", {f.cf.string("https://example.invalid/drivers")});
+    require(web && !(f.send(web, "isFileURL") & 0xff), "the network provider created a non-file URL");
+    require(!(f.send(workspace, "openURL:", {web}) & 0xff), "no workspace handler for a web URL");
+    require(!(f.send(workspace, "openURL:", {0}) & 0xff), "nil URL cannot be opened");
     // Only the running application has a bundle identifier LaunchServices knows.
     const auto other = f.cf.string("com.example.alchemy-not-installed");
     require(f.send(workspace, "URLForApplicationWithBundleIdentifier:", {other}) == 0, "an unknown bundle identifier has no URL");

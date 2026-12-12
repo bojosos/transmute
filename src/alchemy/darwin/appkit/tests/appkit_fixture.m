@@ -10,22 +10,6 @@
  * arguments, stack-packed +keyEventWithType: arguments and the event queue.
  * Needs no window server. */
 
-@interface NSResponder (AlchemyFixture)
-- (NSResponder *)nextResponder;
-- (void)interpretKeyEvents:(NSArray *)events;
-@end
-@interface NSView (AlchemyFixture)
-- (NSView *)hitTest:(NSPoint)point;
-- (NSView *)superview;
-- (NSRect)convertRect:(NSRect)rect toView:(NSView *)view;
-@end
-@interface NSEvent (AlchemyFixture)
-+ (NSEvent *)keyEventWithType:(NSEventType)type location:(NSPoint)location modifierFlags:(NSEventModifierFlags)flags
-                    timestamp:(NSTimeInterval)time windowNumber:(NSInteger)number context:(id)context
-                   characters:(NSString *)characters charactersIgnoringModifiers:(NSString *)unmodified
-                    isARepeat:(BOOL)repeat keyCode:(unsigned short)code;
-@end
-
 static int failures;
 static void check(int ok, const char *what) {
     if (!ok) { printf("Alchemy AppKit fixture: FAIL %s\n", what); failures++; }

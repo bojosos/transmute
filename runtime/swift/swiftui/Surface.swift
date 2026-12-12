@@ -675,7 +675,7 @@ extension EnvironmentObject {
             return Binding(get: { root[keyPath: keyPath] }, set: { root[keyPath: keyPath] = $0 })
         }
     }
-    public var projectedValue: EnvironmentObject<ObjectType>.Wrapper { _alchemyLayoutUnestablished("EnvironmentObject") }
+    public var projectedValue: EnvironmentObject<ObjectType>.Wrapper { Wrapper(root: wrappedValue) }
 }
 
 /// The class of the locations Binding and State keep their values in, as code compiled against SwiftUI names it.
@@ -788,8 +788,7 @@ extension View {
         return never
     }
     public func offset(x: CGFloat = 0, y: CGFloat = 0) -> some View {
-        let never: Never = _alchemyUnimplemented("View.offset(x:y:)")
-        return never
+        modifier(_OffsetEffect(offset: CGSize(width: x, height: y)))
     }
     public func opacity(_ opacity: Double) -> some View {
         let never: Never = _alchemyUnimplemented("View.opacity(_:)")
@@ -820,20 +819,17 @@ extension View {
         return never
     }
     public func fixedSize() -> some View {
-        let never: Never = _alchemyUnimplemented("View.fixedSize()")
-        return never
+        fixedSize(horizontal: true, vertical: true)
     }
     public func layoutPriority(_ value: Double) -> some View {
         let never: Never = _alchemyUnimplemented("View.layoutPriority(_:)")
         return never
     }
     public func padding(_ length: CGFloat) -> some View {
-        let never: Never = _alchemyUnimplemented("View.padding(_:)")
-        return never
+        modifier(_PaddingLayout(insets: EdgeInsets(_all: length)))
     }
     public func padding(_ insets: EdgeInsets) -> some View {
-        let never: Never = _alchemyUnimplemented("View.padding(_:)")
-        return never
+        modifier(_PaddingLayout(insets: insets))
     }
     public func task(priority: TaskPriority = .userInitiated, _ action: @escaping @Sendable () async -> Void) -> some View {
         let never: Never = _alchemyUnimplemented("View.task(priority:_:)")

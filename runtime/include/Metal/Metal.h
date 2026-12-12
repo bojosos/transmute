@@ -12,6 +12,7 @@
 typedef NSUInteger MTLPixelFormat;
 enum {
     MTLPixelFormatInvalid = 0, MTLPixelFormatR8Unorm = 10, MTLPixelFormatR32Float = 55,
+    MTLPixelFormatRG16Float = 65, MTLPixelFormatRG32Float = 105,
     MTLPixelFormatRGBA8Unorm = 70, MTLPixelFormatRGBA8Unorm_sRGB = 71, MTLPixelFormatBGRA8Unorm = 80,
     MTLPixelFormatBGRA8Unorm_sRGB = 81, MTLPixelFormatRGBA16Float = 115, MTLPixelFormatRGBA32Float = 125,
     MTLPixelFormatDepth32Float = 252
@@ -198,6 +199,6 @@ typedef void (^MTLCommandBufferHandler)(id<MTLCommandBuffer> buffer);
 @interface MTLSamplerDescriptor : NSObject
 @end
 
-id<MTLDevice> MTLCreateSystemDefaultDevice(void);
-NSArray *MTLCopyAllDevices(void);
+FOUNDATION_EXPORT id<MTLDevice> MTLCreateSystemDefaultDevice(void);
+FOUNDATION_EXPORT NSArray<id<MTLDevice>> *MTLCopyAllDevices(void);
 #endif

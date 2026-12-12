@@ -262,6 +262,8 @@ void DarwinServices::Impl::publish_identity() {
     const auto ids = current_credentials();
     record.uid = ids[1]; record.gid = ids[3];
     if (!context.executable.empty()) record.path = guest_path_string(context.executable);
+    std::lock_guard cwd_lock(mutex);
+    record.cwd = guest_path_string(context.working_directory);
     if (const auto previous = process_tree::self(); previous && previous->pid == record.pid) {
         record.pidversion = previous->pidversion; record.host_pid = previous->host_pid;
         record.start_seconds = previous->start_seconds; record.start_microseconds = previous->start_microseconds;

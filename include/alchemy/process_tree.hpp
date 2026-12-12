@@ -36,7 +36,11 @@ struct Record {
     std::uint64_t start_seconds{}, start_microseconds{};   // Unix time the image started
     std::string path;             // guest path of the executable ("" when unknown)
     std::string name;             // its last component
+    std::string cwd;              // absolute guest working directory, empty if unknown
 };
+
+// Keep the published directory in sync after a successful process-wide chdir.
+void set_cwd(std::string cwd);
 
 // Publishes (or updates) this process's record. `record.pidversion`,
 // `host_pid` and the start time are filled in when zero. The record lasts

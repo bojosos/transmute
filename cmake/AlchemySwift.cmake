@@ -261,8 +261,15 @@ if(BUILD_TESTING AND ALCHEMY_LD64_LLD AND macos_dir AND TARGET alchemy-fx
                 set_tests_properties(alchemy_swift_dispatch_timer PROPERTIES TIMEOUT 120 ENVIRONMENT "ALCHEMY_GUI_NO_ACTIVATE=1")
             endif()
 
-            # SwiftUI's declarations: App.main, the delegate adaptor and NSApplication's launch.
+            # Keep the launch test usable with an older, separately built
+            # Swift runtime. Exercise hosting when its overlay was built.
             if(EXISTS "${ALCHEMY_SWIFT_RUNTIME_DIR}/SwiftUI" AND EXISTS "${ALCHEMY_SWIFT_RUNTIME_DIR}/libswiftCoreGraphics.dylib")
+                set(swiftui_flags)
+                set(swiftui_expected swift_swiftui_app.expected)
+                if(EXISTS "${ALCHEMY_SWIFT_RUNTIME_DIR}/obj/overlays/SwiftUI-Hosting.o")
+                    set(swiftui_flags -D ALCHEMY_SWIFTUI_HOSTING)
+                    set(swiftui_expected swift_swiftui_host.expected)
+                endif()
                 set(alchemy_swift_swiftui_app_libraries "${ALCHEMY_SWIFT_RUNTIME_DIR}/SwiftUI"
                     "${ALCHEMY_SWIFT_RUNTIME_DIR}/libswiftCoreGraphics.dylib" "${ALCHEMY_SWIFT_RUNTIME_DIR}/libswiftCoreFoundation.dylib"
                     "${ALCHEMY_SWIFT_RUNTIME_DIR}/libswiftFoundation.dylib" "${ALCHEMY_SWIFT_RUNTIME_DIR}/libswiftObjectiveC.dylib"
@@ -270,7 +277,7 @@ if(BUILD_TESTING AND ALCHEMY_LD64_LLD AND macos_dir AND TARGET alchemy-fx
                     "${ALCHEMY_SWIFT_RUNTIME_DIR}/Combine" ${alchemy_swift_concurrency_libraries})
                 add_custom_command(OUTPUT "${macos_dir}/swift_swiftui_app.o"
                     COMMAND "${CMAKE_COMMAND}" -E env "${alchemy_swift_env}" "${alchemy_swift_bin}/swift-frontend.exe"
-                        -frontend -c -target arm64-apple-macosx15.0 -module-name swift_swiftui_app -O -parse-as-library
+                        -frontend -c -target arm64-apple-macosx15.0 -module-name swift_swiftui_app -O -parse-as-library ${swiftui_flags}
                         -I "${ALCHEMY_SWIFT_RUNTIME_DIR}/obj/core" -I "${alchemy_swift_stdlib}" -I "${ALCHEMY_SWIFT_RUNTIME_DIR}/obj/combine"
                         -I "${ALCHEMY_SWIFT_RUNTIME_DIR}/obj/overlays"
                         -I "${ALCHEMY_SWIFT_SOURCE_DIR}/swift/stdlib/public/SwiftShims/swift/shims"
@@ -289,9 +296,9 @@ if(BUILD_TESTING AND ALCHEMY_LD64_LLD AND macos_dir AND TARGET alchemy-fx
                 add_test(NAME alchemy_swift_swiftui_app COMMAND "${CMAKE_COMMAND}"
                     "-DALCHEMY=$<TARGET_FILE:alchemy-fx>" "-DPROGRAM=${macos_dir}/swift_swiftui_app"
                     "-DRUNTIME_DIRS=${ALCHEMY_LLVM_RUNTIME_DIR};${ALCHEMY_SWIFT_RUNTIME_DIR}"
-                    "-DEXPECTED=${CMAKE_SOURCE_DIR}/tests/fixtures/macos/swift_swiftui_app.expected"
+                    "-DEXPECTED=${CMAKE_SOURCE_DIR}/tests/fixtures/macos/${swiftui_expected}"
                     -P "${CMAKE_CURRENT_SOURCE_DIR}/tests/alchemy_swift_run.cmake")
-                set_tests_properties(alchemy_swift_swiftui_app PROPERTIES TIMEOUT 120 ENVIRONMENT "ALCHEMY_GUI_NO_ACTIVATE=1")
+                set_tests_properties(alchemy_swift_swiftui_app PROPERTIES TIMEOUT 120 ENVIRONMENT "ALCHEMY_GUI_NO_ACTIVATE=1;ALCHEMY_GUI_CLOAK=1")
             endif()
         endif()
     endif()

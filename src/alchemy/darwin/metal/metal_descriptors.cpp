@@ -257,6 +257,8 @@ std::vector<ClassSpec> specifications() {
          {}, 0, {"accelerationStructurePassDescriptor"}},
         {"MTLIntersectionFunctionTableDescriptor", "NSObject", {u("functionCount")}, {}, 0,
          {"intersectionFunctionTableDescriptor"}},
+        {"MTLVisibleFunctionTableDescriptor", "NSObject", {u("functionCount")}, {}, 0,
+         {"visibleFunctionTableDescriptor"}},
         // residency.cpp: residency sets (bookkeeping) and Metal IO (refused).
         {"MTLResidencySetDescriptor", "NSObject", {object("label"), u("initialCapacity")}},
         {"MTLIOCommandQueueDescriptor", "NSObject",

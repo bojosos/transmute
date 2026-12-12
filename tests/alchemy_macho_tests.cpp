@@ -295,6 +295,95 @@ void test_mapping_and_binding() {
     expect_failure([&] { constant_memory.write64(preferred + 0x1008, 0); });
 }
 
+void test_intel_slices() {
+    constexpr auto intel = alchemy::MachOArchitecture::x86_64;
+    constexpr auto arm = alchemy::MachOArchitecture::arm64;
+    auto x64 = fixture();
+    put32(x64, 4, 0x01000007);
+    put32(x64, 8, 0x80000003); // ld64.lld's CPU_SUBTYPE_LIB64 | CPU_SUBTYPE_X86_64_ALL
+    put64(x64, main_command + 8, 0x501);
+    put64(x64, data_offset, 0x501 | (2ULL << 51));
+    x64[0x501] = 0xc3; // ret
+    const auto parse = [&](const auto& bytes) { return alchemy::MachOImage::parse(bytes, {}, intel); };
+    const auto check = [&](const alchemy::MachOImage& image) {
+        constexpr auto base = preferred + 0x20000;
+        expect(image.architecture() == intel && image.entry(base) == base + 0x501, "Intel entry slide");
+        Memory memory;
+        image.map(memory, base);
+        image.bind(memory, base, [](std::int32_t, std::string_view, bool) { return 0x600000000000ULL; });
+        image.protect(memory, base);
+        expect(memory.read8(image.entry(base)) == 0xc3 && memory.query_region(base)->executable,
+               "Intel executable mapping");
+        expect(image.initializers(memory, base) == std::vector<std::uint64_t>{base + 0x501},
+               "Intel initializer may be byte aligned");
+        expect(memory.read64(base + 0x1008) == 0x600000000000ULL, "Intel chained import");
+    };
+    check(parse(x64));
+    expect_failure([&] { (void)alchemy::MachOImage::parse(x64); }, "ARM64");
+    expect_failure([&] { (void)parse(fixture()); }, "x86_64");
+    auto bad = x64;
+    put32(bad, 8, 8);
+    expect_failure([&] { (void)parse(bad); }, "x86_64h");
+    put32(bad, 8, 3);
+    put64(bad, main_command + 8, 0xfff);
+    expect(parse(bad).entry(preferred) == preferred + 0xfff, "one-byte Intel entry at end of text");
+    put64(bad, main_command + 8, 0x1000);
+    expect_failure([&] { (void)parse(bad); }, "entry");
+    put64(bad, main_command + 8, 0x20);
+    expect_failure([&] { (void)parse(bad); }, "overlaps the Mach-O header");
+
+    auto arm64 = fixture();
+    for (auto* bytes : {&arm64, &x64}) {
+        put32(*bytes, 16, 9);
+        put32(*bytes, 20, static_cast<std::uint32_t>(export_command + 40 - 32));
+        put32(*bytes, export_command + 16, 0x1b);
+        put32(*bytes, export_command + 20, 24);
+        put32(*bytes, export_command + 24, bytes == &x64 ? 0x22 : 0x11);
+    }
+    const auto path = std::filesystem::temp_directory_path() /
+        ("alchemy_macho_arch_" + std::to_string(GetCurrentProcessId()));
+    for (const bool wide : {false, true}) {
+        std::vector<std::uint8_t> fat(0x7000);
+        const auto be32 = [&](std::size_t at, std::uint32_t value) {
+            for (unsigned i = 0; i < 4; ++i) fat.at(at + i) = static_cast<std::uint8_t>(value >> (24 - 8 * i));
+        };
+        be32(0, wide ? 0xcafebabf : 0xcafebabe);
+        be32(4, 2);
+        const auto slice = [&](std::size_t at, std::uint32_t offset, bool is_intel) {
+            const auto& bytes = is_intel ? x64 : arm64;
+            be32(at, is_intel ? 0x01000007 : 0x0100000c);
+            be32(at + 4, is_intel ? 3 : 0);
+            be32(at + (wide ? 12 : 8), offset);
+            be32(at + (wide ? 20 : 12), static_cast<std::uint32_t>(bytes.size()));
+            be32(at + (wide ? 24 : 16), 12);
+            std::copy(bytes.begin(), bytes.end(), fat.begin() + offset);
+        };
+        slice(8, 0x1000, wide);
+        slice(wide ? 40 : 28, 0x4000, !wide);
+        check(parse(fat));
+        expect(alchemy::MachOImage::parse(fat).architecture() == arm, "default remains ARM64");
+        {
+            std::ofstream out(path, std::ios::binary);
+            out.write(reinterpret_cast<const char*>(fat.data()), static_cast<std::streamsize>(fat.size()));
+            expect(static_cast<bool>(out), "universal test file write");
+        }
+        check(alchemy::MachOImage::load(path, intel));
+        expect(alchemy::macho_uuid(path, intel) == "22000000000000000000000000000000" &&
+               alchemy::macho_uuid(path) == "11000000000000000000000000000000", "UUID slice selection");
+        std::filesystem::remove(path);
+        const auto intel_entry = wide ? 8 : 28;
+        be32(intel_entry + 4, 8);
+        expect_failure([&] { (void)parse(fat); }, "no generic x86_64");
+        be32(intel_entry + 4, 3);
+        put32(fat, (wide ? 0x1000 : 0x4000) + 4, 0x0100000c);
+        expect_failure([&] { (void)parse(fat); }, "expected an x86_64");
+        const auto other = wide ? 40 : 8;
+        be32(other, 0x01000007);
+        be32(other + 4, 0x80000003);
+        expect_failure([&] { (void)parse(fat); }, "duplicate");
+    }
+}
+
 void test_import_formats() {
     for (const auto format : {1U, 2U, 3U}) {
         auto bytes = fixture();
@@ -722,6 +811,7 @@ void test_rejections() {
 int main() {
     try {
         test_mapping_and_binding();
+        test_intel_slices();
         test_import_formats();
         test_multistart_and_16k();
         test_offset_initializers();

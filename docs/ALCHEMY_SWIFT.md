@@ -416,7 +416,7 @@ Guest tests: `alchemy_swift_overlay_members`
 (`tests/fixtures/macos/swift_overlay_members.swift`) and `alchemy_swift_dispatch_timer`
 (`tests/fixtures/macos/swift_dispatch_timer.swift`).
 
-## SwiftUI as declarations
+## SwiftUI hosting and binary compatibility
 
 `/System/Library/Frameworks/SwiftUI.framework/Versions/A/SwiftUI` is built
 from `runtime/swift/swiftui`. It is our own SwiftUI declarations, written from
@@ -424,10 +424,55 @@ Apple's public documentation, and it exports every SwiftUI name Pika 2.0.2
 binds (890). Every body Alchemy doesn't implement yet stops with "SwiftUI:
 <API> is not implemented in Alchemy yet"; nothing returns a silent default.
 
-What runs: `App.main` builds the app and its scene tree, installs an
-`NSApplicationDelegateAdaptor`'s delegate, and runs `NSApplication`. An app
-whose UI comes from its AppKit delegate gets that far, as Pika's does. Scene
-bodies and views stop explicitly until a renderer exists.
+`App.main` builds the app and its scene tree, installs an
+`NSApplicationDelegateAdaptor`'s delegate, opens the first `Window` or
+`WindowGroup`, and runs `NSApplication`. A `Settings` scene starts closed.
+
+### Views compiled with this module
+
+Use `AlchemySourceApp` only when **all** SwiftUI code in the process,
+including plugins, is built against the same Alchemy module. It opts into
+local frozen layouts before the app's property wrappers initialize. An
+AppKit client can instead call `AlchemySwiftUI.enableSourceLayouts()` on
+the main thread before constructing its first view. This is a process-wide
+opt-in. Never use it to bypass the layout checks of a precompiled app.
+
+```swift
+import SwiftUI
+
+struct Counter: View {
+    @State private var count = 0
+    var body: some View {
+        HStack(spacing: 8) {
+            Text("Count \(count)")
+            Button("Add") { count += 1 }
+        }.padding(12)
+    }
+}
+
+@main struct Example: AlchemySourceApp {
+    var body: some Scene { WindowGroup("Counter") { Counter() } }
+}
+```
+
+`NSHostingView` and `NSHostingController` build AppKit subviews. The host
+uses the measured sizes of labels, buttons, checkboxes and NSImage views.
+Stacks place them in AppKit's bottom-up coordinates. Frame changes reuse
+the measured tree. State changes rebuild it, keeping state by view type,
+structural path and ForEach identity. Target/action batches a button's
+writes. Observed and environment objects subscribe to Combine's
+`objectWillChange` and schedule refresh on the main actor.
+
+Supported containers include H/V/Z stacks, groups, optional and conditional
+views, ForEach, ScrollView and eager unselected lists. Supported modifiers
+include padding, fixed and flexible frames, fixedSize, offset and disabled.
+Text is plain. Localized keys use their literal text. Controls need text
+labels. List selection, arbitrary custom layouts, styled text, animations,
+additional window management and general scene composition remain incomplete.
+The host rebuild replaces views, so scroll position and control focus can
+reset on refresh.
+
+### Precompiled applications
 
 The 27 types Apple documents as `@frozen` that Alchemy declares (State,
 Binding, Text, Color, AnyView, Transaction, Environment, ModifiedContent,
@@ -515,7 +560,7 @@ Established layouts, each from the evidence named here:
     word 1 and nothing else. `getEnumTagSinglePayload` reads that back as
     empty, and a stored payload case back as payload;
   - `Binding<String>` has room 32: 16, plus the String's 16.
-- The other 25 types still stop.
+- The other 25 types remain unverified for precompiled applications.
 
 Partial evidence, not yet enough to remove a stop:
 - EnvironmentObject: 16 bytes. Word 0 is the object's reference and word 1 is
@@ -575,3 +620,9 @@ header's `@interface` names, and CoreGraphics' `CG*`/`kCG*` names to
 CoreGraphics.framework.
 
 Guest test: `alchemy_swift_swiftui_app` (`tests/fixtures/macos/swift_swiftui_app.swift`).
+Rebuild the guest runtime with `scripts/build_alchemy_swift.ps1 -Library all`
+and reconfigure CMake before running it. With the hosting overlay, the test
+checks AppKit control values, state and binding updates through actual
+clicks, nested layout and resize, scrolling/list content, images, environment
+objects and disabled controls. Older runtime directories retain the launch
+test only.

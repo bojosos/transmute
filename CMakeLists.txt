@@ -339,3 +339,14 @@ include(cmake/AlchemyLibcurl.cmake)
 include(cmake/AlchemyOssRuntimes.cmake)
 include(cmake/AlchemySwift.cmake)
 include(cmake/AlchemyProcess.cmake)
+
+if(BUILD_TESTING AND ALCHEMY_CLANG)
+    set(alchemy_sdk_runtime)
+    if(TARGET alchemy-fx AND ALCHEMY_LD64_LLD)
+        set(alchemy_sdk_runtime "-DALCHEMY_FX=$<TARGET_FILE:alchemy-fx>" "-DALCHEMY_LD64_LLD=${ALCHEMY_LD64_LLD}")
+    endif()
+    add_test(NAME alchemy_sdk COMMAND "${CMAKE_COMMAND}" "-DALCHEMY_CLANG=${ALCHEMY_CLANG}"
+        "-DSDK_OUTPUT=${CMAKE_CURRENT_BINARY_DIR}/sdk" ${alchemy_sdk_runtime}
+        -P "${PROJECT_SOURCE_DIR}/tests/sdk/check.cmake")
+    set_tests_properties(alchemy_sdk PROPERTIES TIMEOUT 480)
+endif()

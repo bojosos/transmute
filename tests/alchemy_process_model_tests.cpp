@@ -210,7 +210,7 @@ int main(int argc, char** argv) {
     }
     if (tests.empty())
         tests = {"pipe", "spawn", "boost", "forkdup", "forktls", "wait", "kqproc", "stackguard", "pty", "popen", "cloexec", "kill", "violation", "shell", "shellsock", "installer",
-                 "superuser", "exec"};
+                 "superuser", "interactive", "exec"};
     int failures = 0;
     for (const bool rebased : {false, true}) {
         for (const auto& test : tests) {

@@ -117,6 +117,15 @@ void libraries(Fixture& f) {
 
     const auto pipeline = f.send(d, "newComputePipelineStateWithFunction:error:", {function, error});
     require(pipeline != 0, "compute pipeline");
+    const auto table = f.send(f.cls("MTLVisibleFunctionTableDescriptor"), "visibleFunctionTableDescriptor");
+    f.send(table, "setFunctionCount:", {7});
+    const auto copy = f.send(table, "copy");
+    f.send(table, "setFunctionCount:", {1});
+    require(copy != table && f.send(copy, "functionCount") == 7, "visible function table descriptor copy");
+    require(!f.send(d, "supportsFunctionPointers") && !f.send(pipeline, "functionHandleWithFunction:", {function}) &&
+                !f.send(pipeline, "newVisibleFunctionTableWithDescriptor:", {copy}),
+            "an ordinary compute pipeline has no callable functions");
+    f.send(copy, "release");
     const auto queue = f.send(d, "newCommandQueue");
     const auto commands = f.send(queue, "commandBuffer");
     const auto compute = f.send(commands, "computeCommandEncoder");
@@ -404,6 +413,14 @@ void refusals(Fixture& f) {
                                 {f.cf.string("kernel void k(device uint* p [[buffer(0)]]) { p[0] = 1; }\n"), options, error});
     require(library == 0 && f.engine.read64(error) != 0 && f.send(f.engine.read64(error), "code") == 1,
             "a dynamic library fails with MTLLibraryErrorUnsupported");
+    require(!f.send(d, "supportsDynamicLibraries"), "unsupported dynamic linking must not be advertised");
+    for (const auto* selector : {"newDynamicLibrary:error:", "newDynamicLibraryWithURL:error:"}) {
+        f.engine.write64(error, 0);
+        require(!f.send(d, selector, {0, error}), "cannot create a dynamic library");
+        const auto failure = f.engine.read64(error);
+        require(failure && f.cf.utf8(f.send(failure, "domain")) == "MTLDynamicLibraryDomain" &&
+                    f.send(failure, "code") == 5, "MTLDynamicLibraryErrorUnsupported");
+    }
     const auto descriptor = make(f, "MTLTextureDescriptor");
     static_cast<void>(f.send(descriptor, "setPixelFormat:", {204}));   // MTLPixelFormatASTC_4x4_LDR
     static_cast<void>(f.send(descriptor, "setWidth:", {16}));

@@ -23,6 +23,8 @@ extern int dup(int);
 extern int dup2(int, int);
 extern int fcntl(int, int, ...);
 extern int open(const char*, int, ...);
+extern int stat(const char*, void*);
+extern int lstat(const char*, void*);
 extern int unlink(const char*);
 extern int poll(struct pollfd*, unsigned, int);
 extern pid_t fork(void);
@@ -445,6 +447,97 @@ static void test_pty(void) {
     done(t, before);
 }
 
+/* Like node-pty, leave stdin open while waiting for each reply. A shell
+   that waits for EOF before running its script cannot pass this test. */
+static void check_shell_reply(const char* actual, const char* expected, const char* what) {
+    if (same(actual, expected)) return;
+    check(0, "interactive_shell", what, (long)length(actual));
+    out(1, "  got: ");
+    for (; *actual; ++actual) {
+        if (*actual == '\n') out(1, "\\n");
+        else if (*actual == '\r') out(1, "\\r");
+        else if (*actual == '\b') out(1, "\\b");
+        else write(1, actual, 1);
+    }
+    out(1, "\n");
+}
+static void test_interactive_shell(void) {
+    const int before = failures; const char* t = "interactive_shell";
+    // VS Code checks the selected executable before handing it to node-pty.
+    struct { unsigned dev; unsigned short mode, links; unsigned long ino, rest[16]; } info;
+    check(stat("/bin/sh", &info) == 0 && (info.mode & 0170777) == 0100555 && info.ino,
+        t, "shell is executable", errno);
+    check(lstat("/usr/sbin/lsof", &info) == 0 && (info.mode & 0170777) == 0100555,
+        t, "lsof is executable", errno);
+    check(stat("/bin/not-a-shell", &info) == -1, t, "unknown tool", errno);
+    char b[512], digits[24]; int status = -1; pid_t pid = 0;
+    const int master = posix_openpt(O_RDWR | 0x20000);
+    if (master < 0 || grantpt(master) || unlockpt(master)) { check(0, t, "pty", errno); return; }
+    const int slave = open(ptsname(master), O_RDWR | 0x20000);
+    posix_spawn_file_actions_t actions;
+    posix_spawn_file_actions_init(&actions);
+    for (int fd = 0; fd < 3; ++fd) posix_spawn_file_actions_adddup2(&actions, slave, fd);
+    posix_spawn_file_actions_addclose(&actions, slave);
+    posix_spawn_file_actions_addclose(&actions, master);
+    char* argv[] = {(char*)"-zsh", (char*)"-l", 0};
+    char* env[] = {(char*)"PS1=ready>", (char*)"PATH=/bin:/usr/bin:/usr/sbin", 0};
+    const int rc = posix_spawn(&pid, "/bin/zsh", &actions, 0, argv, env);
+    posix_spawn_file_actions_destroy(&actions);
+    close(slave);
+    check(!rc, t, "spawn", rc);
+    if (rc) { close(master); return; }
+    if (read_until(master, b, sizeof b, '>') <= 0 || !same(b, "ready>")) {
+        check(0, t, "initial prompt before EOF", 0);
+        kill(pid, 9); waitpid(pid, &status, 0); close(master); return;
+    }
+    out(master, "A=hello; false\r");
+    read_until(master, b, sizeof b, '>');
+    check_shell_reply(b, "A=hello; false\r\nready>", "single echo");
+    out(master, "echo $A $?x\177\r");
+    read_until(master, b, sizeof b, '>');
+    check_shell_reply(b, "echo $A $?x\b \b\r\nhello 1\r\nready>", "editing, state and status");
+    out(master, "cd /tmp\r");
+    read_until(master, b, sizeof b, '>');
+    check_shell_reply(b, "cd /tmp\r\nready>", "cd");
+    int p[2]; pipe(p);
+    posix_spawn_file_actions_init(&actions);
+    posix_spawn_file_actions_adddup2(&actions, p[1], 1);
+    posix_spawn_file_actions_addclose(&actions, p[0]);
+    posix_spawn_file_actions_addclose(&actions, p[1]);
+    char* query[] = {(char*)"lsof", (char*)"-a", (char*)"-p", number(digits, pid), (char*)"-d", (char*)"cwd", (char*)"-Fn", 0};
+    pid_t reporter = 0;
+    const int err = posix_spawn(&reporter, "/usr/sbin/lsof", &actions, 0, query, env);
+    posix_spawn_file_actions_destroy(&actions);
+    close(p[1]); read_all(p[0], b, sizeof b); close(p[0]);
+    check(!err && waitpid(reporter, &status, 0) == reporter && status == 0, t, "lsof child", err);
+    check(b[0] == 'p' && starts(b + 1, digits) && same(b + 1 + length(digits), "\nfcwd\nn/tmp\n"), t, "live shell cwd", 0);
+    // VS Code's macOS pty host requests the table form through a shell pipeline.
+    char command[96]; int n = 0;
+    const char* parts[] = {"lsof -OPln -p ", digits, " | grep cwd", 0};
+    for (int i = 0; parts[i]; ++i) for (const char* c = parts[i]; *c; ++c) command[n++] = *c;
+    command[n] = 0;
+    FILE* stream = popen(command, "r");
+    check(stream != 0, t, "cwd pipeline", errno);
+    if (stream) {
+        b[0] = 0;
+        const char* row = fgets(b, sizeof b, stream);
+        const char* path = b;
+        while (*path && *path != '/') ++path;
+        check(row && same(path, "/tmp\n"), t, "cwd table row", 0);
+        check(!fgets(b, sizeof b, stream), t, "grep excluded header", 0);
+        check(pclose(stream) == 0, t, "cwd pipeline status", 0);
+    }
+    out(master, "echo never\003");
+    read_until(master, b, sizeof b, '>');
+    check_shell_reply(b, "echo never^C\r\nready>", "cancel pending input");
+    out(master, "pwd\rexit 17\r");
+    read_until(master, b, sizeof b, '>');
+    check_shell_reply(b, "pwd\r\n/tmp\r\nready>", "pwd");
+    check(waitpid(pid, &status, 0) == pid && WIFEXITED(status) && WEXITSTATUS(status) == 17, t, "exit status", status);
+    close(master);
+    done(t, before);
+}
+
 static void test_wait(void) {
     const int before = failures; const char* t = "waitpid_status";
     int status = -1; pid_t pid;
@@ -724,6 +817,7 @@ int main(int argc, char** argv) {
     else if (same(test, "kqproc")) test_kqueue_proc();
     else if (same(test, "stackguard")) test_stack_guard();
     else if (same(test, "pty")) test_pty();
+    else if (same(test, "interactive")) test_interactive_shell();
     else if (same(test, "popen")) test_popen();
     else if (same(test, "cloexec")) test_cloexec();
     else if (same(test, "kill")) test_kill();

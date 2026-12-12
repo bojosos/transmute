@@ -7,8 +7,7 @@
 #include "../CoreGraphics/CoreGraphics.h"
 #include "../Metal/Metal.h"
 
-typedef double CFTimeInterval;
-CFTimeInterval CACurrentMediaTime(void);
+FOUNDATION_EXPORT CFTimeInterval CACurrentMediaTime(void);
 
 @interface CALayer : NSObject
 + (id)layer;

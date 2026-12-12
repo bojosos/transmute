@@ -10,7 +10,7 @@ using namespace fill_test;
 const Case metalfx_case("metalfx", [](Fixture& f) {
     require(alchemy::ProcessContext::is_provider_library(LIBRARY), "MetalFX identity");
     require(f.process.resolve(LIBRARY, "_OBJC_CLASS_$_MTLFXSpatialScalerDescriptor").has_value(), "spatial descriptor export");
-    const Address device = f.send(f.cls("NSObject"), "new");   // any object: no device is supported
+    const Address device = f.send(f.cls("NSObject"), "new");   // a non-Metal object is always unsupported
     for (const auto* name : {"MTLFXSpatialScalerDescriptor", "MTLFXTemporalScalerDescriptor",
                              "MTLFXTemporalDenoisedScalerDescriptor", "MTLFXFrameInterpolatorDescriptor"})
         require(f.send(f.cls(name), "supportsDevice:", {device}) == 0, std::string(name) + " supportsDevice: is NO");

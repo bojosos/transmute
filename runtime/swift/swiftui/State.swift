@@ -11,14 +11,43 @@ internal final class _StateBox<Value> {
     init(_ value: Value) { self.value = value }
 }
 
-// @frozen as Apple documents it. The stored fields are placeholders until the layout survey establishes the
-// type's layout from an app's own metadata; until then every member stops (_alchemyLayoutUnestablished).
+// Views are values. A freshly built child reconnects its location to the
+// previous state at the same structural path (or explicit ForEach identity).
+@usableFromInline
+internal final class _StateLocation<Value> {
+    var storage: _StateBox<Value>
+    weak var graph: _HostGraph?
+    init(_ initial: Value) { storage = _StateBox(initial) }
+}
+
 @frozen @propertyWrapper
 public struct State<Value>: DynamicProperty {
-    internal var box: _StateBox<Value>
-    public init(wrappedValue value: Value) { _alchemyLayoutUnestablished("State") }
-    public var wrappedValue: Value { get { _alchemyLayoutUnestablished("State") } nonmutating set { _alchemyLayoutUnestablished("State") } }
-    public var projectedValue: Binding<Value> { _alchemyLayoutUnestablished("State") }
+    internal var location: _StateLocation<Value>
+    public init(wrappedValue value: Value) {
+        AlchemySwiftUI.requireLocalLayout("State")
+        location = _StateLocation(value)
+    }
+    public init(initialValue value: Value) { self.init(wrappedValue: value) }
+    public var wrappedValue: Value {
+        get { AlchemySwiftUI.requireLocalLayout("State"); return location.storage.value }
+        nonmutating set {
+            AlchemySwiftUI.requireLocalLayout("State")
+            location.storage.value = newValue
+            location.graph?.changed()
+        }
+    }
+    public var projectedValue: Binding<Value> { Binding(get: { wrappedValue }, set: { wrappedValue = $0 }) }
+}
+
+extension State: _HostedProperty {
+    func install(_ context: _HostContext) {
+        AlchemySwiftUI.requireLocalLayout("State")
+        let graph = context.graph
+        location.graph = graph
+        if let stored = graph.state[context.path] as? _StateBox<Value> { location.storage = stored }
+        else { graph.state[context.path] = location.storage }
+        graph.used.insert(context.path)
+    }
 }
 
 /// Word 0 of every Binding Alchemy makes (one shared empty object).
@@ -122,14 +151,40 @@ public struct ObservedObject<ObjectType: ObservableObject>: DynamicProperty {
     public var projectedValue: ObservedObject<ObjectType>.Wrapper { Wrapper(root: wrappedValue) }
 }
 
-// @frozen as Apple documents it. The stored fields are placeholders until the layout survey establishes the
-// type's layout from an app's own metadata; until then every member stops (_alchemyLayoutUnestablished).
+extension ObservedObject: _HostedProperty {
+    func install(_ context: _HostContext) { context.graph.observe(wrappedValue) }
+}
+
 @frozen @propertyWrapper
 public struct EnvironmentObject<ObjectType: ObservableObject>: DynamicProperty {
-    internal var _store: ObjectType?
-    public init() { _alchemyLayoutUnestablished("EnvironmentObject") }
-    public var wrappedValue: ObjectType { _alchemyLayoutUnestablished("EnvironmentObject") }
-    @usableFromInline internal func error() -> Never { _alchemyLayoutUnestablished("EnvironmentObject") }
+    internal var _store: _StateBox<ObjectType?>
+    public init() {
+        AlchemySwiftUI.requireLocalLayout("EnvironmentObject")
+        _store = _StateBox(nil)
+    }
+    public var wrappedValue: ObjectType {
+        AlchemySwiftUI.requireLocalLayout("EnvironmentObject")
+        guard let value = _store.value else { error() }
+        return value
+    }
+    @usableFromInline internal func error() -> Never { fatalError("SwiftUI: missing environment object \(ObjectType.self)") }
+}
+
+extension EnvironmentObject: _HostedProperty {
+    func install(_ context: _HostContext) {
+        AlchemySwiftUI.requireLocalLayout("EnvironmentObject")
+        _store.value = context.environment[keyPath: ObjectType.environmentStore]
+        context.graph.observe(wrappedValue)
+    }
+}
+
+extension View {
+    public func environmentObject<Object: ObservableObject>(_ object: Object) -> some View {
+        environment(Object.environmentStore, object)
+    }
+    public func disabled(_ disabled: Bool) -> some View {
+        modifier(_EnvironmentKeyTransformModifier(keyPath: \.isEnabled) { $0 = $0 && !disabled })
+    }
 }
 
 extension ObservableObject {

@@ -6,6 +6,9 @@ executes ARM64 instructions; Alchemy loads Mach-O programs, resolves their
 dependencies, implements Darwin startup and library conventions, and translates
 supported operating-system requests through its host API (`include/alchemy/host/`).
 
+See [how Alchemy runs MetalFX](ALCHEMY_METALFX.md) for a translated ARM64
+example, host GPU captures and a comparison with a supersampled reference.
+
 ## Run and inspect
 
 Build with the CMake commands in [ALCHEMY_BUILD.md](ALCHEMY_BUILD.md).

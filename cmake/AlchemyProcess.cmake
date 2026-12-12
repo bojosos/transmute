@@ -20,7 +20,7 @@ if(BUILD_TESTING AND ALCHEMY_CLANG AND ALCHEMY_LD64_LLD AND macos_dir)
     # The reference engine runs every thread on its own stack: no fork emulation
     # (fork fails with ENOSYS, which the violation case also expects).
     add_test(NAME alchemy_process_model COMMAND alchemy_process_model_tests "$<TARGET_FILE:alchemy>" "${macos_dir}/proc_model"
-        pipe spawn wait popen cloexec kill violation shell installer exec)
+        pipe spawn wait popen cloexec kill violation shell interactive installer exec)
     set_tests_properties(alchemy_process_model PROPERTIES TIMEOUT 900)
     # Descriptors 3 and up handed to the root guest process (alchemy --fd):
     # inherited anonymous pipes, named pipes and files, modes, close and EOF.

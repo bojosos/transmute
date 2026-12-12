@@ -1,0 +1,15 @@
+launched
+geometry true false
+color [0.0, 1.0] [0.0, 0.0]
+mounted 3 188.0 79.0
+label true
+label true
+toggle 1
+label true
+positioned true true
+resized true
+rows 3 30.0
+overlay 2
+model true 10 false
+observed true
+done

@@ -1,9 +1,11 @@
-// CoreML (src/alchemy/darwin/coreml/): the identity, the documented
-// "unavailable" answers, and the data classes (MLMultiArray, MLFeatureValue,
-// MLModelConfiguration and MLOptimizationHints, MLDictionaryFeatureProvider).
+// CoreML: data classes and prediction through the guest Objective-C API.
 #include "alchemy/call_regs.hpp"
+#include "models.hpp"
 
 #include <bit>
+#include <chrono>
+#include <filesystem>
+#include <fstream>
 #include <vector>
 #include "alchemy/gui/tests/framework_case.hpp"
 
@@ -16,7 +18,9 @@ using namespace fill_test;
 const Case coreml_case("coreml", [](Fixture& f) {
     require(alchemy::ProcessContext::is_provider_library(LIBRARY), "CoreML identity");
     const auto error = f.block(8);
-    require(f.send(f.cls("MLModel"), "modelWithContentsOfURL:error:", {f.cf.string("x"), error}) == 0 && f.engine.read64(error), "MLModel fails");
+    const auto model_class = f.cls("MLModel");
+    require(f.send(model_class, "modelWithContentsOfURL:error:", {f.cf.string("x"), error}) == 0 && f.engine.read64(error),
+            "MLModel rejects a string in place of a file URL");
 
     // An NSArray of NSNumbers.
     const auto list = [&f](std::initializer_list<std::int64_t> values) {
@@ -85,6 +89,76 @@ const Case coreml_case("coreml", [](Fixture& f) {
     require(f.send(f.send(f.cls("MLDictionaryFeatureProvider"), "alloc"), "initWithDictionary:error:", {f.cf.dictionary(wrong), refused}) == 0 &&
                 f.engine.read64(refused),
             "a value no feature wraps fails with an error");
+
+    const auto path = "/tmp/alchemy-ml-test-" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()) + ".mlmodel";
+    const auto url = f.cf.file_url(path, false);
+    const auto host = f.process.map_guest_path(path);
+    const auto write_model = [&host](std::span<const std::uint8_t> bytes) {
+        std::ofstream out(host, std::ios::binary);
+        out.write(reinterpret_cast<const char*>(bytes.data()), static_cast<std::streamsize>(bytes.size()));
+        require(out.good(), "write model fixture");
+    };
+    write_model(std::span(coreml_test::dense).first(16));
+    require(!f.send(model_class, "compileModelAtURL:error:", {url, error}) && f.engine.read64(error),
+            "truncated model returns NSError");
+    write_model(coreml_test::dense);
+    const auto compiled = f.send(model_class, "compileModelAtURL:error:", {url, error});
+    require(compiled && f.cf.url_is_directory(compiled) && !f.engine.read64(error), "compile a network to a bundle URL");
+    std::filesystem::remove(host);
+    const auto model = f.send(model_class, "modelWithContentsOfURL:configuration:error:", {compiled, config, error});
+    require(model && !f.engine.read64(error) && f.send(f.send(model, "configuration"), "computeUnits") == 0, "load without source file");
+    const auto reloaded = f.send(model_class, "modelWithContentsOfURL:error:", {compiled, error});
+    require(reloaded && !f.engine.read64(error), "reload from a self-contained bundle");
+    const auto bundle = f.process.map_guest_path(f.cf.url_path(compiled));
+    std::filesystem::remove(bundle / "Alchemy.mlmodel");
+    std::filesystem::remove(bundle);
+    const auto description = f.send(model, "modelDescription");
+    const auto output_name = f.cf.string("result");
+    const auto output = f.cf.dictionary_value(f.send(description, "outputDescriptionsByName"), output_name);
+    const auto constraint = f.send(output, "multiArrayConstraint");
+    require(f.send(output, "type") == 5 && f.send(constraint, "dataType") == 65568 && f.cf.equal(f.send(constraint, "shape"), list({2, 2})),
+            "model describes the output type and shape");
+    const auto strided = [&](Address data, Address dimensions, Address steps) {
+        return f.send(f.send(f.cls("MLMultiArray"), "alloc"), "initWithDataPointer:shape:dataType:strides:deallocator:error:",
+                      {data, dimensions, 65568, steps, 0, error});
+    };
+    const auto bytes = f.block(32, 0xff);
+    require(!strided(bytes, shape, list({-1, 1})) && f.engine.read64(error), "negative stride fails");
+    require(!strided(bytes, shape, list({INT64_MAX / 2, 1})) && f.engine.read64(error), "overflowing stride fails");
+    const auto provider = [&](Address input) {
+        const std::pair<Address, Address> pair{f.cf.string("input"), input};
+        return f.send(f.send(f.cls("MLDictionaryFeatureProvider"), "alloc"), "initWithDictionary:error:", {f.cf.dictionary({&pair, 1}), 0});
+    };
+    const auto input = strided(bytes, shape, list({4, 1}));
+    const double values[]{3, 1, 2, -2, 4, 0};
+    for (Address i = 0; i < 6; ++i) f.send(input, "setObject:atIndexedSubscript:", {f.cf.real(values[i]), i});
+    const auto supplied = provider(input);
+    const auto prediction = f.send(model, "predictionFromFeatures:error:", {supplied, error});
+    const auto result = f.send(f.send(prediction, "featureValueForName:", {output_name}), "multiArrayValue");
+    require(prediction && !f.engine.read64(error) && f.cf.equal(f.send(result, "shape"), list({2, 2})) &&
+            f.cf.number_value(f.send(result, "objectAtIndexedSubscript:", {0})) == 4 &&
+            f.cf.number_value(f.send(result, "objectAtIndexedSubscript:", {3})) == 4.5, "prediction reads padded rows");
+    const auto backing = strided(f.block(24, 0xff), list({2, 2}), list({3, 1}));
+    const std::pair<Address, Address> pair{output_name, backing};
+    const auto options = f.send(f.cls("MLPredictionOptions"), "new");
+    f.send(options, "setOutputBackings:", {f.cf.dictionary({&pair, 1})});
+    const auto backed = f.send(reloaded, "predictionFromFeatures:options:error:", {supplied, options, error});
+    require(f.send(f.send(backed, "featureValueForName:", {output_name}), "multiArrayValue") == backing &&
+            f.engine.read32(f.send(backing, "dataPointer") + 8) == UINT32_MAX &&
+            f.cf.number_value(f.send(backing, "objectAtIndexedSubscript:", {3})) == 4.5, "prediction honors output strides");
+    const auto wrong_shape = strided(bytes, list({3, 2}), list({2, 1}));
+    for (const auto invalid : {provider(wrong_shape), provider(ints), provider(integer), prediction})
+        require(!f.send(model, "predictionFromFeatures:error:", {invalid, error}) && f.engine.read64(error),
+                "wrong shape, wrong type and missing feature are errors");
+
+    write_model(coreml_test::regression);
+    const auto glm = f.send(model_class, "modelWithContentsOfURL:error:", {url, error});
+    std::filesystem::remove(host);
+    const std::pair<Address, Address> scalars[]{{f.cf.string("y"), f.cf.real(1.25)}, {f.cf.string("x"), f.cf.integer(4)}};
+    const auto sample = f.send(f.send(f.cls("MLDictionaryFeatureProvider"), "alloc"), "initWithDictionary:error:", {f.cf.dictionary(scalars), 0});
+    const auto scored = f.send(glm, "predictionFromFeatures:error:", {sample, error});
+    const auto score = f.send(scored, "featureValueForName:", {f.cf.string("score")});
+    require(score && f.objc.send(score, "doubleValue").d(0) == 4.75 && !f.engine.read64(error), "named scalar inputs in model order");
 });
 
 #undef LIBRARY

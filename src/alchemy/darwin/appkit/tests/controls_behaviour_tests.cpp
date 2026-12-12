@@ -2135,6 +2135,48 @@ void diffable_sources(Fixture& f) {
             "identifiers and index paths");
     require(f.integer(f.id(source, "snapshot"), "numberOfItems") == 4, "-snapshot copies the applied one");
 
+    // Same snapshot, now in columns. Distinct insets and reference sizes
+    // expose mixing up the scrolling axis with the axis along each line.
+    CallRegs dimensions;
+    gui::appkit::put_size(dimensions, 0, {13, 23});
+    static_cast<void>(f.send(layout, "setHeaderReferenceSize:", dimensions));
+    gui::appkit::put_size(dimensions, 0, {17, 27});
+    static_cast<void>(f.send(layout, "setFooterReferenceSize:", dimensions));
+    CallRegs margins;
+    margins.set_d(0, 3); margins.set_d(1, 5); margins.set_d(2, 7); margins.set_d(3, 9);
+    static_cast<void>(f.send(layout, "setSectionInset:", margins));
+    static_cast<void>(f.id(layout, "setScrollDirection:", {1}));
+    require(f.integer(layout, "scrollDirection") == 1 && f.send(layout, "headerReferenceSize").d(0) == 13 &&
+            f.send(layout, "headerReferenceSize").d(1) == 23, "horizontal flow retains both reference dimensions");
+    gui::appkit::put_size(dimensions, 0, {200, 120});
+    static_cast<void>(f.send(view, "setFrameSize:", dimensions));
+    const auto item_frame = [&](Address i) {
+        return f.send(f.id(layout, "layoutAttributesForItemAtIndexPath:", {path(i, 0)}), "frame");
+    };
+    const auto lower = item_frame(1), next_column = item_frame(2);
+    require(lower.d(0) == 18 && lower.d(1) == 63 && lower.d(2) == 100 && lower.d(3) == 50 &&
+            next_column.d(0) == 128 && next_column.d(1) == 3, "horizontal flow wraps into a second column");
+    const auto header = f.id(layout, "layoutAttributesForSupplementaryViewOfKind:atIndexPath:",
+                             {f.str("UICollectionElementKindSectionHeader"), path(0, 1)});
+    const auto header_frame = f.send(header, "frame");
+    require(header_frame.d(0) == 254 && header_frame.d(1) == 0 && header_frame.d(2) == 13 && header_frame.d(3) == 120 &&
+            f.send(second, "frame").d(0) == 272 && f.send(view, "frame").d(2) == 398,
+            "horizontal sections and supplementary views advance along x");
+    const auto footer = f.id(layout, "layoutAttributesForSupplementaryViewOfKind:atIndexPath:",
+                             {f.str("UICollectionElementKindSectionFooter"), path(0, 0)});
+    require(f.send(footer, "frame").d(0) == 237 && f.send(footer, "frame").d(2) == 17, "horizontal footer ends its section");
+    static_cast<void>(f.id(view, "setSelectable:", {1}));
+    static_cast<void>(f.id(view, "moveDown:", {0}));
+    static_cast<void>(f.id(view, "moveRight:", {0}));
+    require(f.yes(f.id(view, "itemAtIndex:", {2}), "isSelected"), "right arrow advances one column");
+    static_cast<void>(f.id(view, "moveLeft:", {0}));
+    static_cast<void>(f.id(view, "moveDown:", {0}));
+    require(f.yes(f.id(view, "itemAtIndex:", {1}), "isSelected"), "down arrow advances within a column");
+    gui::appkit::put_size(dimensions, 0, {398, 180});
+    static_cast<void>(f.send(view, "setFrameSize:", dimensions));
+    require(item_frame(2).d(0) == 18 && item_frame(2).d(1) == 123 && f.send(view, "frame").d(2) == 288,
+            "height change reflows horizontal items and shrinks content width");
+
     // A table view over a diffable data source, then with section header rows.
     const auto table = f.with_rect(f.id(f.cls("NSTableView"), "alloc"), "initWithFrame:", {{0, 0}, {200, 120}});
     const auto column = f.id(f.id(f.cls("NSTableColumn"), "alloc"), "initWithIdentifier:", {f.str("c")});

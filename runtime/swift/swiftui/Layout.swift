@@ -28,9 +28,14 @@ public struct EdgeInsets: Equatable {
     public var leading: CGFloat
     public var bottom: CGFloat
     public var trailing: CGFloat
-    @inlinable public init(top: CGFloat, leading: CGFloat, bottom: CGFloat, trailing: CGFloat) { _alchemyLayoutUnestablished("EdgeInsets") }
-    @inlinable public init() { _alchemyLayoutUnestablished("EdgeInsets") }
-    @usableFromInline internal init(_all value: CGFloat) { _alchemyLayoutUnestablished("EdgeInsets") }
+    @inlinable public init(top: CGFloat, leading: CGFloat, bottom: CGFloat, trailing: CGFloat) {
+        AlchemySwiftUI.requireLocalLayout("EdgeInsets")
+        self.top = top; self.leading = leading; self.bottom = bottom; self.trailing = trailing
+    }
+    @inlinable public init() { self.init(_all: 0) }
+    @usableFromInline internal init(_all value: CGFloat) {
+        self.init(top: value, leading: value, bottom: value, trailing: value)
+    }
 }
 
 @frozen
@@ -296,14 +301,20 @@ extension _ZStackLayout: _VariadicView_ViewRoot {}
 @frozen
 public struct HStack<Content: View>: View {
     @usableFromInline internal var _tree: _VariadicView.Tree<_HStackLayout, Content>
-    public init(alignment: VerticalAlignment = .center, spacing: CGFloat? = nil, @ViewBuilder content: () -> Content) { _alchemyLayoutUnestablished("HStack") }
+    public init(alignment: VerticalAlignment = .center, spacing: CGFloat? = nil, @ViewBuilder content: () -> Content) {
+        AlchemySwiftUI.requireLocalLayout("HStack")
+        _tree = .init(root: _HStackLayout(alignment: alignment, spacing: spacing), content: content())
+    }
     public var body: Never { _alchemyLayoutUnestablished("HStack") }
 }
 
 @frozen
 public struct VStack<Content: View>: View {
     @usableFromInline internal var _tree: _VariadicView.Tree<_VStackLayout, Content>
-    public init(alignment: HorizontalAlignment = .center, spacing: CGFloat? = nil, @ViewBuilder content: () -> Content) { _alchemyLayoutUnestablished("VStack") }
+    public init(alignment: HorizontalAlignment = .center, spacing: CGFloat? = nil, @ViewBuilder content: () -> Content) {
+        AlchemySwiftUI.requireLocalLayout("VStack")
+        _tree = .init(root: _VStackLayout(alignment: alignment, spacing: spacing), content: content())
+    }
     public var body: Never { _alchemyLayoutUnestablished("VStack") }
 }
 
@@ -319,7 +330,10 @@ public struct ZStack<Content: View>: View {
 @frozen
 public struct Spacer: View {
     public var minLength: CGFloat?
-    @inlinable public init(minLength: CGFloat? = nil) { _alchemyLayoutUnestablished("Spacer") }
+    @inlinable public init(minLength: CGFloat? = nil) {
+        AlchemySwiftUI.requireLocalLayout("Spacer")
+        self.minLength = minLength
+    }
     public var body: Never { _alchemyLayoutUnestablished("Spacer") }
 }
 

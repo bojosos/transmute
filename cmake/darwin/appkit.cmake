@@ -39,7 +39,7 @@ list(APPEND ALCHEMY_GUI_SOURCES
 # and windows (panels, popovers, documents, workspace, drag and drop, Auto
 # Layout, stack and grid views), installed by install_completion_kit through
 # src/alchemy/darwin/kit/completion/{controls,windows}/install.cpp; its AppKit drawing
-# additions, WebKit shells and NSAnimatablePropertyContainer.
+# additions, WebKit and NSAnimatablePropertyContainer.
 list(APPEND ALCHEMY_GUI_SOURCES
     src/alchemy/darwin/appkit/controls/layout.cpp
     src/alchemy/darwin/appkit/controls/date_elements.cpp
@@ -103,6 +103,14 @@ if(WIN32)
     # NSColorSampler (GDI), NSWorkspace and
     # NSDocumentController (shell), image files (Windows Imaging Component).
     list(APPEND ALCHEMY_GUI_LINK_LIBRARIES user32 gdi32 shell32 shlwapi ole32 windowscodecs)
+    # Optional local Microsoft.Web.WebView2 NuGet package. The headers are
+    # build inputs only. No Microsoft loader or runtime is repackaged.
+    set(ALCHEMY_WEBVIEW2_SDK "${PROJECT_SOURCE_DIR}/artifacts/tools/webview2" CACHE PATH
+        "Root of an extracted Microsoft.Web.WebView2 package")
+    if(EXISTS "${ALCHEMY_WEBVIEW2_SDK}/build/native/include/WebView2.h")
+        set_source_files_properties("${PROJECT_SOURCE_DIR}/src/alchemy/host/win32/gui/webview.cpp"
+            PROPERTIES INCLUDE_DIRECTORIES "${ALCHEMY_WEBVIEW2_SDK}/build/native/include")
+    endif()
 endif()
 
 # Headless shell (src/alchemy/darwin/shells.hpp): alchemy.exe's answers for
@@ -121,6 +129,9 @@ list(APPEND ALCHEMY_GUI_SOURCES
     src/alchemy/darwin/appkit/application_services.cpp)
 
 function(alchemy_gui_appkit_tests)
+    alchemy_gui_add_unit_test(alchemy_gui_webkit_provider src/alchemy/darwin/appkit/tests/webkit_provider_tests.cpp)
+    alchemy_gui_add_unit_test(alchemy_gui_webkit_engine src/alchemy/darwin/appkit/tests/webkit_engine_tests.cpp)
+    set_tests_properties(alchemy_gui_webkit_engine PROPERTIES SKIP_RETURN_CODE 77)
     alchemy_gui_add_unit_test(alchemy_gui_appkit_smoke src/alchemy/darwin/appkit/tests/appkit_smoke_tests.cpp)
     # NSApplication / NSWindow / NSView / NSEvent / resources / Carbon over a
     # fake window server (src/alchemy/darwin/appkit/tests/fake_window_server.hpp).

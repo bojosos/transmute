@@ -362,6 +362,14 @@ try {
 
 if ($workspace -and (Test-Path (Join-Path $workspace '.alchemy-probe.json'))) {
     Copy-Item (Join-Path $workspace '.alchemy-probe.json') (Join-Path $OutDir 'probe.json') -Force
+    if (-not $failure -and -not $NoTerminal) {
+        $report = Get-Content -Raw -LiteralPath (Join-Path $OutDir 'probe.json') | ConvertFrom-Json
+        if (-not $report.PSObject.Properties['interactiveShell'] -or -not $report.interactiveShell.ok) {
+            $failure = 'interactive shell verification failed (see probe.json)'
+        }
+    }
+} elseif ($Probe -and -not $failure) {
+    $failure = 'missing extension probe report'
 }
 $stderr = Join-Path $OutDir 'stderr.txt'
 $denied = @(Select-String -Path $stderr -Pattern 'network denied' -ErrorAction SilentlyContinue | ForEach-Object { $_.Line.Trim() } | Sort-Object -Unique)

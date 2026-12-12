@@ -31,6 +31,34 @@ including 64-byte mutexes, 48-byte conditions, 200-byte rwlocks, 128-byte
 multibyte state, 32-bit `wchar_t`, and 144-byte `stat`. File streams are opaque
 guest objects. These declarations supply no Apple implementations.
 
+## Building an Alchemy SDK
+
+With `alchemy-fx` and `alchemy_personality_fixtures` built in a configured
+tree, point the SDK builder at a new directory. For example, on Windows use
+
+```powershell
+python -I scripts/build_alchemy_sdk.py --build build-fx --out artifacts/AlchemySDK-arm64
+```
+
+The builder stages the project headers and derives text-based link stubs
+from the engine's registered providers. It checks every public header on
+its own, compiles the [sample](../tests/fixtures/macos/sdk_customer.m) as
+Objective-C and syntax-checks it as Objective-C++, links with Mach-O LLD,
+then executes the result at two load addresses. It also links and runs the
+four guest SDK tests below and additional WebKit, MetalFX and Core ML/Vision
+guests against the generated framework and library stubs, without dynamic
+symbol lookup. It publishes the directory
+and its SHA-256 manifest only after these checks pass. Use `--engine` and
+`--fixture` for nonstandard build layouts.
+
+Use the resulting directory as Clang's `-isysroot` and LLD's `-syslibroot`
+for `arm64-apple-macos11`. Each generated stub records symbols available
+to the linker. Runtime behavior, supported selectors, and source header
+coverage vary by provider. Swift modules and LLVM C++ runtimes have
+separate builds. Regenerate the SDK when the providers or headers change.
+
+## LLVM ABI and notices
+
 The C++ ABI is LLVM's stable version 1 in namespace `__1`. Matching these names
 does not prove compatibility with Apple's libc++ variants. Stock applications
 still require symbol and object-layout validation against their dependencies.
@@ -44,6 +72,35 @@ additional Ryu attribution and Boost notice are preserved in that document.
 Project-authored declarations,
 adapters and fixtures retain the project's MIT license. Do not redistribute
 the externally supplied sample or Apple application binaries as fixtures.
+
+## Check the arm64 guest SDK
+
+The headers under `runtime/include` can be used directly with Clang. Use
+`-target arm64-apple-macos11 -nostdlibinc -I runtime/include` for Objective-C
+and Objective-C++ sources. The AppKit and Foundation declarations cover a
+subset of the providers. Some services require `alchemy-fx`, including AppKit
+controls, NSJSONSerialization and Quartz drawing. A declaration does not
+guarantee that every option is supported.
+
+Run the standalone checks from the repository root with Clang on PATH.
+
+```sh
+cmake -P tests/sdk/check.cmake
+cmake -DALCHEMY_FX=/path/to/alchemy-fx -P tests/sdk/check.cmake
+```
+
+The first command compiles C, Objective-C and Objective-C++ Mach-O objects
+with only the project headers and Clang's resource headers. It checks arm64
+layouts, selector result types and expected errors for invalid calls. The
+second also uses `ld64.lld` and runs all four programs without opening windows.
+The programs test collection and JSON handling, notifications, control actions
+and constraints, bitmap drawing, Objective-C runtime lookup and dispatch.
+Set `ALCHEMY_CLANG` or `ALCHEMY_LD64_LLD` with `-D` for nonstandard tool
+paths. Standalone outputs go to `artifacts/sdk` by default.
+
+With testing enabled and Clang available, `ctest -R '^alchemy_sdk$'` runs
+the same check from the build directory. It includes guest execution when
+the build has the `alchemy-fx` target and Mach-O LLD.
 
 ## Guest libexpat
 

@@ -54,6 +54,9 @@ typedef const struct __CTFont *CTFontRef;
 @property NSRect frame;
 @property (readonly) NSRect bounds;
 @property (nullable, readonly, weak) NSWindow* window;
+@property (readonly, copy) NSArray<NSView*>* subviews;
+- (void)removeFromSuperview;
+- (void)scrollPoint:(NSPoint)point;
 - (void)setNeedsDisplay:(BOOL)needsDisplay;
 - (void)drawRect:(NSRect)dirtyRect;
 - (void)addSubview:(NSView*)view;
@@ -66,6 +69,36 @@ typedef const struct __CTFont *CTFontRef;
 @end
 
 @interface NSWindow : NSResponder
+- (instancetype)initWithContentRect:(NSRect)frame styleMask:(NSUInteger)style
+                            backing:(NSUInteger)backing defer:(BOOL)defer;
+@property (nullable, strong) NSView* contentView;
+@property (copy) NSString* title;
+- (void)setReleasedWhenClosed:(BOOL)flag;
+- (void)makeKeyAndOrderFront:(nullable id)sender;
+@end
+
+@interface NSControl : NSView
+@property (getter=isEnabled) BOOL enabled;
+@property (copy) NSString* stringValue;
+- (void)sizeToFit;
+- (void)performClick:(nullable id)sender;
+@end
+
+@interface NSTextField : NSControl
++ (instancetype)labelWithString:(NSString*)string;
+@end
+
+@interface NSButton : NSControl
++ (instancetype)buttonWithTitle:(NSString*)title target:(nullable id)target action:(nullable SEL)action;
++ (instancetype)checkboxWithTitle:(NSString*)title target:(nullable id)target action:(nullable SEL)action;
+@property NSInteger state;
+@property (copy) NSString* title;
+@end
+
+@interface NSScrollView : NSView
+@property BOOL hasVerticalScroller;
+@property BOOL hasHorizontalScroller;
+@property (nullable, strong) NSView* documentView;
 @end
 
 @interface NSColor : NSObject
@@ -74,6 +107,11 @@ typedef const struct __CTFont *CTFontRef;
 
 @interface NSImage : NSObject
 - (instancetype)initWithSize:(NSSize)size;
+@property (readonly) NSSize size;
+@end
+
+@interface NSImageView : NSControl
+@property (nullable, strong) NSImage* image;
 @end
 
 NS_ASSUME_NONNULL_END

@@ -52,13 +52,15 @@ the name, with a test. VS Code and Electron run unmodified.
 development extension (`--extensionDevelopmentPath`, plus
 `--enable-proposed-api` for that extension). The workspace holds `hello.ts`,
 `README.md`, `src/data.json` and `.vscode/settings.json`. Through the public
-extension API only, and without any input events, the extension:
+extension API only, without sending input to the host desktop, the extension:
 
 * opens the file;
 * runs `workspace.findFiles` and `findTextInFiles`, both through ripgrep;
 * shows the Search view;
-* starts two integrated terminals. Their process is Electron's Node
-  (`ELECTRON_RUN_AS_NODE`), so no guest shell is needed.
+* starts two Electron Node terminals and an interactive `/bin/sh` terminal.
+  For the shell it waits for a prompt, sends a variable assignment and
+  `cd /tmp`, verifies the expanded variable and directory in the next
+  command's output, then checks that `exit 17` reaches the extension.
 
 It writes every outcome to `<workspace>/.alchemy-probe.json`, which the
 harness copies to `probe.json`. When it finishes, it sets the window title to
@@ -87,6 +89,7 @@ Windowed probe run, alchemy-fx, on a 13th Gen Intel Core i7-1355U laptop:
 | `findTextInFiles('greet')` (ripgrep) | 8 matches in 3 files, 4.4 s |
 | Search view | "18 results in 4 files" (the probe's own report is the fourth) |
 | Integrated terminal (node-pty, Electron's Node) | runs, output arrives, exit code 0 |
+| Interactive terminal (node-pty, Alchemy `/bin/sh`) | receives a prompt, keeps a variable and `/tmp` across commands, exits 17 on request |
 | `Browser.close` | Code exits 0 about 16 s later |
 
 The terminal's process reports what it sees. Through the pseudo-terminal,
@@ -196,24 +199,18 @@ the area that owns the name. Commits are on `claude/vscode-c5c8bc`.
   `application.shellEnvironmentResolutionTimeout` is set to 60 in the
   harness: starting a second Code under load can exceed the 10 s default.
 
+* **Interactive shell.** The project shell reads commands before EOF and
+  retains state across prompts. The PTY supports echo, canonical editing,
+  terminal signals and window-size notifications. While editing its own
+  input the shell handles erase, Ctrl-U, Ctrl-C and Ctrl-D. Built-in
+  programs have executable metadata for terminal launch checks. The
+  `lsof` subset reads a live guest process's working directory.
+
 ## Open items
 
-* **Line discipline.** The pseudo-terminal applies only the byte mappings
-  (`OPOST|ONLCR` on output; `ICRNL`, `INLCR` and `IGNCR` on input). It does
-  not provide:
-  * echo;
-  * canonical-mode line editing;
-  * signals from control characters (`ISIG`);
-  * `SIGWINCH` on a resize.
-
-  Programs that switch the terminal to raw mode, as shells and REPLs do, do
-  not need these.
-* **No interactive shell.** The guest has no interactive shell; Apple's shells
-  are not used. The default terminal profile (`$SHELL`) reaches Alchemy's
-  built-in non-interactive shell, which reads a script from standard input
-  until end-of-file. The probe uses Electron's Node as the terminal process.
-* **No `lsof`.** VS Code asks `lsof` for a terminal's working directory, and
-  logs that it is missing.
+* **Shell compatibility.** The built-in shell has no history, job control
+  or general shell initialization scripts. See [the supported syntax and
+  process tests](ALCHEMY_PROCESS.md#the-shell-decision).
 * **Window geometry.** A full-size-content window's AppKit content
   (1200x800) is larger than the host client area (1184x761). The top 39
   points and the right 16 are cut off. Chrome has the same gap.

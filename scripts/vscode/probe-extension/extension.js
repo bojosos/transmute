@@ -1,8 +1,8 @@
 // Alchemy probe extension (loaded with --extensionDevelopmentPath by
 // scripts/vscode/run_vscode.ps1 -Probe). Through the public extension API only,
-// no input: it opens a file of the workspace, runs a text search (ripgrep in
-// VS Code's search service) and shows it in the Search view, and starts an
-// integrated terminal (node-pty) whose process prints a line. Every step's
+// it opens a file of the workspace, runs a text search (ripgrep in
+// VS Code's search service) and shows it in the Search view, and exercises
+// Node and an interactive shell inside integrated terminals. Every step's
 // outcome goes to <workspace>/.alchemy-probe.json, and the window title gets
 // "probe done" when it is finished.
 const vscode = require('vscode');
@@ -81,6 +81,49 @@ async function activate() {
       const pid = await Promise.race([terminal.processId, delay(30000).then(() => 'no process id after 30 s')]);
       const status = await Promise.race([closed, delay(60000).then(() => 'still open after 60 s')]);
       return { pid, exitStatus: status, output: written['alchemy probe'] };
+    });
+    save();
+    await step(report, 'interactiveShell', async () => {
+      if (!writes) throw new Error('terminalDataWriteEvent unavailable');
+      if (!fs.statSync('/bin/sh').isFile()) throw new Error('shell does not have regular file metadata');
+      const name = 'alchemy shell';
+      const terminal = vscode.window.createTerminal({
+        name, shellPath: '/bin/sh', shellArgs: [], env: { PS1: 'alchemy> ' },
+      });
+      let output = '';
+      const data = vscode.window.onDidWriteTerminalData((event) => {
+        if (event.terminal === terminal) output += event.data;
+      });
+      let subscription;
+      const closed = new Promise((resolve) => {
+        subscription = vscode.window.onDidCloseTerminal((t) => {
+          if (t === terminal) resolve(t.exitStatus);
+        });
+      });
+      const waitFor = async (value) => {
+        for (let n = 0; n < 180; ++n) {
+          if (output.includes(value)) return;
+          if (terminal.exitStatus) break;
+          await delay(250);
+        }
+        throw new Error('missing ' + JSON.stringify(value) + ' in ' +
+          JSON.stringify({ output, status: terminal.exitStatus, name: terminal.name }));
+      };
+      try {
+        terminal.show(true);
+        await waitFor('alchemy> ');
+        terminal.sendText('A=verified; cd /tmp');
+        terminal.sendText('echo "shell-$A $PWD"');
+        await waitFor('shell-verified /tmp');
+        terminal.sendText('exit 17');
+        const status = await Promise.race([closed, delay(30000)]);
+        if (!status || status.code !== 17) throw new Error('expected shell exit 17, got ' + JSON.stringify(status));
+        return { exitStatus: status, output };
+      } finally {
+        subscription.dispose();
+        data.dispose();
+        terminal.dispose();
+      }
     });
     save();
     // A terminal that stays open, for the window capture.

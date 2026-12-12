@@ -18,8 +18,8 @@
 //   -collectionViewContentSize, -layoutAttributesForElementsInRect:), so a
 //   guest layout subclass's overrides place the items;
 //   NSCollectionViewFlowLayout computes its attributes with layout.cpp's
-//   flow_layout, section by section stacked vertically (vertical
-//   scrolling, one item size per section; the delegate's size / inset /
+//   flow_layout, section by section along the scrolling axis (one
+//   item size per section; the delegate's size / inset /
 //   spacing / header / footer answers per section are honoured), and
 //   NSCollectionViewGridLayout with grid_layout (row and column limits, the
 //   minimum and maximum item sizes, spacing, margins; items past the row
@@ -31,7 +31,7 @@
 //   (which archives the layout), NSCollectionViewLayout subclasses and
 //   NSCollectionViewItem (an NSViewController).
 // Items are numbered flat across sections inside (index paths convert).
-// Horizontal scrolling and drag and drop fail explicitly.
+// Drag and drop fails explicitly.
 // NSIndexPath (Foundation; the AppKit item/section additions) is
 // supplemented when Foundation lacks +indexPathForItem:inSection:.
 namespace alchemy::gui::completion_kit::controls {
@@ -67,17 +67,17 @@ std::map<Address, ItemState>& item_states() {
 }
 ItemState& item_state(Address item) { return item_states()[item]; }
 struct FlowSection {
-    double top{};                                            // where the section starts
-    layout::FlowLayout metrics;
-    layout::FlowResult result;                               // frames from the section's top
+    Rect header{}, footer{};
+    std::vector<Rect> frames;                                // final frames in collection coordinates
+    std::size_t per_line{};
     std::int64_t first{};                                    // its first item's flat number
 };
 struct LayoutState final : ObjectPayload {
     Address collection{};                                    // not retained
     layout::FlowLayout flow;
-    layout::FlowResult result;                               // the last -prepareLayout (grid; the flow's first section)
+    layout::FlowResult result;                               // the last grid -prepareLayout
     std::vector<FlowSection> flow_sections;                  // the flow layout's sections
-    Size flow_content;
+    Size flow_content{}, header_reference{}, footer_reference{};
     layout::GridLayout grid;                                 // NSCollectionViewGridLayout
     Address grid_backgrounds{};                              // +1 (kept, not drawn)
     Size estimated{};
@@ -104,6 +104,12 @@ const char* const footer_kind = "UICollectionElementKindSectionFooter";
 
 std::shared_ptr<CollectionState> collection_of(AppKit& kit, Address view) { return kit.extension<CollectionState>(view); }
 std::shared_ptr<LayoutState> layout_of(AppKit& kit, Address layout) { return kit.objc.host_state<LayoutState>(layout); }
+
+bool horizontal_flow(AppKit& kit, Address layout) {
+    if (!layout) return false;
+    const auto state = kit.objc.find_host_state<LayoutState>(layout);
+    return state && state->flow_layout && state->direction == 1;
+}
 
 Address section_path(AppKit& kit, std::int64_t section) {
     return kit.send_id(index_path_class, "indexPathForItem:inSection:", {0, static_cast<Address>(section)});
@@ -158,6 +164,9 @@ Address make_attributes(AppKit& kit, Rect frame, Address path, std::int64_t cate
 // The flow layout's metrics for `section`, with the delegate's answers.
 layout::FlowLayout flow_metrics(AppKit& kit, Address layout_object, const LayoutState& state, std::int64_t section_index) {
     auto metrics = state.flow;
+    const bool horizontal = state.direction == 1;
+    metrics.header = horizontal ? state.header_reference.width : state.header_reference.height;
+    metrics.footer = horizontal ? state.footer_reference.width : state.footer_reference.height;
     const auto collection = state.collection;
     if (!collection) return metrics;
     const auto collection_state = collection_of(kit, collection);
@@ -174,8 +183,8 @@ layout::FlowLayout flow_metrics(AppKit& kit, Address layout_object, const Layout
         metrics.section_inset = {inset->d(0), inset->d(1), inset->d(2), inset->d(3)};
     if (const auto value = ask("collectionView:layout:minimumLineSpacingForSectionAtIndex:", section)) metrics.line_spacing = value->d(0);
     if (const auto value = ask("collectionView:layout:minimumInteritemSpacingForSectionAtIndex:", section)) metrics.interitem_spacing = value->d(0);
-    if (const auto value = ask("collectionView:layout:referenceSizeForHeaderInSection:", section)) metrics.header = value->d(1);
-    if (const auto value = ask("collectionView:layout:referenceSizeForFooterInSection:", section)) metrics.footer = value->d(1);
+    if (const auto value = ask("collectionView:layout:referenceSizeForHeaderInSection:", section)) metrics.header = value->d(horizontal ? 0 : 1);
+    if (const auto value = ask("collectionView:layout:referenceSizeForFooterInSection:", section)) metrics.footer = value->d(horizontal ? 0 : 1);
     if (kit.responds(delegate, "collectionView:layout:sizeForItemAtIndexPath:")) {
         const auto count = section_index < static_cast<std::int64_t>(collection_state->sections.size())
                                ? collection_state->sections[static_cast<std::size_t>(section_index)] : 0;
@@ -204,11 +213,13 @@ void layout_items(AppKit& kit, Address self) {
         const auto content = result_size(kit.send(state->layout, "collectionViewContentSize"));
         // The view covers its content and at least its clip view.
         auto size = kit.view_state(self)->frame.size;
-        size.height = content.height;
+        const bool horizontal = horizontal_flow(kit, state->layout);
+        if (horizontal) size.width = content.width;
+        else size.height = content.height;
         if (const auto parent = kit.view_state(self)->superview; parent && kit.is_kind(parent, kit.clip_view)) {
             const auto visible = AppKit::view_bounds(*kit.view_state(parent)).size;
-            size.width = visible.width;
-            size.height = std::max(size.height, visible.height);
+            size.width = horizontal ? std::max(size.width, visible.width) : visible.width;
+            size.height = horizontal ? visible.height : std::max(size.height, visible.height);
         }
         CallRegs frame_size;
         put_size(frame_size, 0, size);
@@ -518,19 +529,23 @@ void install_collection_view(AppKit& kit) {
     }, "v@:{NSEdgeInsets=dddd}");
     for (const bool header : {true, false}) {
         kit.method(fl, header ? "headerReferenceSize" : "footerReferenceSize", [k, header](CpuState& s, GuestMemory&) {
-            const auto& flow = layout_of(*k, s.x[0])->flow;
-            return_size(s, {0, header ? flow.header : flow.footer});
+            const auto state = layout_of(*k, s.x[0]);
+            return_size(s, header ? state->header_reference : state->footer_reference);
         }, "{CGSize=dd}@:");
         kit.method(fl, header ? "setHeaderReferenceSize:" : "setFooterReferenceSize:", [k, header](CpuState& s, GuestMemory&) {
-            auto& flow = layout_of(*k, s.x[0])->flow;
-            (header ? flow.header : flow.footer) = size_arg(s).height;
+            const auto state = layout_of(*k, s.x[0]);
+            (header ? state->header_reference : state->footer_reference) = size_arg(s);
             static_cast<void>(k->send(s.x[0], "invalidateLayout"));
         }, "v@:{CGSize=dd}");
     }
     kit.method(fl, "scrollDirection", [k](CpuState& s, GuestMemory&) { s.x[0] = static_cast<Address>(layout_of(*k, s.x[0])->direction); }, "q@:");
     kit.method(fl, "setScrollDirection:", [k](CpuState& s, GuestMemory&) {
-        if (s.x[2] != 0) unsupported("NSCollectionViewFlowLayout horizontal scrolling");
-        layout_of(*k, s.x[0])->direction = 0;
+        if (s.x[2] > 1) unsupported("NSCollectionViewFlowLayout invalid scroll direction");
+        const auto state = layout_of(*k, s.x[0]);
+        const auto direction = static_cast<std::int64_t>(s.x[2]);
+        if (direction == state->direction) return;
+        state->direction = direction;
+        static_cast<void>(k->send(s.x[0], "invalidateLayout"));
     }, "v@:q");
     for (const auto& [getter, setter, member] : std::initializer_list<std::tuple<const char*, const char*, bool LayoutState::*>>{
              {"sectionHeadersPinToVisibleBounds", "setSectionHeadersPinToVisibleBounds:", &LayoutState::pin_headers},
@@ -545,33 +560,52 @@ void install_collection_view(AppKit& kit) {
     kit.method(fl, "prepareLayout", [k](CpuState& s, GuestMemory&) {
         const auto self = s.x[0];
         const auto state = layout_of(*k, self);
-        if (state->direction != 0) unsupported("NSCollectionViewFlowLayout horizontal scrolling");
         const auto collection = state->collection;
         state->flow_sections.clear();
-        if (!collection) { state->result = {}; state->flow_content = {}; return; }
+        if (!collection) { state->flow_content = {}; return; }
         const auto collection_state = collection_of(*k, collection);
-        const auto width = AppKit::view_bounds(*k->view_state(collection)).size.width;
-        // Each section below the last: its header, items and footer.
+        const bool horizontal = state->direction == 1;
+        auto bounds = AppKit::view_bounds(*k->view_state(collection)).size;
+        if (const auto parent = k->view_state(collection)->superview; parent && k->is_kind(parent, k->clip_view))
+            bounds = AppKit::view_bounds(*k->view_state(parent)).size;
+        const auto width = horizontal ? bounds.height : bounds.width;
+        // Compute in row coordinates for both directions. Convert every
+        // result once so drawing, hit tests and individual queries agree.
         double top = 0;
+        const auto place = [&](Rect frame) {
+            frame.origin.y += top;
+            if (horizontal) {
+                std::swap(frame.origin.x, frame.origin.y);
+                std::swap(frame.size.width, frame.size.height);
+            }
+            return frame;
+        };
         std::int64_t first = 0;
         const auto sections = collection_state->sections.empty() ? std::vector<std::int64_t>{collection_state->count} : collection_state->sections;
         for (std::size_t section = 0; section < sections.size(); ++section) {
             FlowSection entry;
-            entry.top = top;
             entry.first = first;
-            entry.metrics = flow_metrics(*k, self, *state, static_cast<std::int64_t>(section));
-            entry.result = layout::flow_layout(entry.metrics, static_cast<std::size_t>(sections[section]), width);
-            top += entry.result.content.height;
+            auto metrics = flow_metrics(*k, self, *state, static_cast<std::int64_t>(section));
+            if (horizontal) {
+                std::swap(metrics.item.width, metrics.item.height);
+                std::swap(metrics.section_inset.top, metrics.section_inset.left);
+                std::swap(metrics.section_inset.bottom, metrics.section_inset.right);
+            }
+            auto result = layout::flow_layout(metrics, static_cast<std::size_t>(sections[section]), width);
+            entry.per_line = result.columns;
+            entry.frames = std::move(result.frames);
+            for (auto& frame : entry.frames) frame = place(frame);
+            if (metrics.header > 0) entry.header = place({{0, 0}, {width, metrics.header}});
+            if (metrics.footer > 0) entry.footer = place({{0, result.content.height - metrics.footer}, {width, metrics.footer}});
+            top += result.content.height;
             first += sections[section];
             state->flow_sections.push_back(std::move(entry));
         }
-        state->flow_content = {width, top};
-        state->result = state->flow_sections.empty() ? layout::FlowResult{} : state->flow_sections.front().result;
+        state->flow_content = horizontal ? Size{top, width} : Size{width, top};
     }, "v@:");
     kit.method(fl, "collectionViewContentSize", [k](CpuState& s, GuestMemory&) { return_size(s, layout_of(*k, s.x[0])->flow_content); }, "{CGSize=dd}@:");
     // A flow section's element frames (in the view): its header, item `i`, its footer.
-    const auto shifted = [](Rect r, double dy) { return Rect{{r.origin.x, r.origin.y + dy}, r.size}; };
-    kit.method(fl, "layoutAttributesForElementsInRect:", [k, shifted](CpuState& s, GuestMemory&) {
+    kit.method(fl, "layoutAttributesForElementsInRect:", [k](CpuState& s, GuestMemory&) {
         const auto state = layout_of(*k, s.x[0]);
         const auto rect = rect_arg(s);
         const auto meets = [&](Rect r) {
@@ -580,34 +614,29 @@ void install_collection_view(AppKit& kit) {
         };
         std::vector<Address> list;
         const auto collection = state->collection ? collection_of(*k, state->collection) : nullptr;
-        const auto width = state->flow_content.width;
         for (std::size_t section = 0; section < state->flow_sections.size(); ++section) {
             const auto& entry = state->flow_sections[section];
-            if (entry.metrics.header > 0) {
-                const Rect header{{0, entry.top}, {width, entry.metrics.header}};
-                if (meets(header)) list.push_back(make_attributes(*k, header, section_path(*k, static_cast<std::int64_t>(section)), 1, header_kind));
-            }
-            for (std::size_t i = 0; i < entry.result.frames.size(); ++i) {
-                const auto frame = shifted(entry.result.frames[i], entry.top);
+            if (entry.header.size.width > 0 && meets(entry.header))
+                list.push_back(make_attributes(*k, entry.header, section_path(*k, static_cast<std::int64_t>(section)), 1, header_kind));
+            for (std::size_t i = 0; i < entry.frames.size(); ++i) {
+                const auto& frame = entry.frames[i];
                 if (meets(frame) && collection)
                     list.push_back(make_attributes(*k, frame, index_path(*k, *collection, entry.first + static_cast<std::int64_t>(i)), 0, {}));
             }
-            if (entry.metrics.footer > 0) {
-                const Rect footer{{0, entry.top + entry.result.content.height - entry.metrics.footer}, {width, entry.metrics.footer}};
-                if (meets(footer)) list.push_back(make_attributes(*k, footer, section_path(*k, static_cast<std::int64_t>(section)), 1, footer_kind));
-            }
+            if (entry.footer.size.width > 0 && meets(entry.footer))
+                list.push_back(make_attributes(*k, entry.footer, section_path(*k, static_cast<std::int64_t>(section)), 1, footer_kind));
         }
         s.x[0] = k->auto_array(list);
     }, "@@:{CGRect={CGPoint=dd}{CGSize=dd}}");
-    kit.method(fl, "layoutAttributesForItemAtIndexPath:", [k, shifted](CpuState& s, GuestMemory&) {
+    kit.method(fl, "layoutAttributesForItemAtIndexPath:", [k](CpuState& s, GuestMemory&) {
         const auto state = layout_of(*k, s.x[0]);
         s.x[0] = 0;
         if (!state->collection || !s.x[2]) return;
         const auto section = static_cast<std::size_t>(k->send_id(s.x[2], "section"));
         const auto item = static_cast<std::size_t>(k->send_id(s.x[2], "item"));
-        if (section >= state->flow_sections.size() || item >= state->flow_sections[section].result.frames.size()) return;
+        if (section >= state->flow_sections.size() || item >= state->flow_sections[section].frames.size()) return;
         const auto& entry = state->flow_sections[section];
-        s.x[0] = make_attributes(*k, shifted(entry.result.frames[item], entry.top), s.x[2], 0, {});
+        s.x[0] = make_attributes(*k, entry.frames[item], s.x[2], 0, {});
     });
     kit.method(fl, "layoutAttributesForSupplementaryViewOfKind:atIndexPath:", [k](CpuState& s, GuestMemory&) {
         const auto state = layout_of(*k, s.x[0]);
@@ -616,11 +645,10 @@ void install_collection_view(AppKit& kit) {
         s.x[0] = 0;
         if (section >= state->flow_sections.size()) return;
         const auto& entry = state->flow_sections[section];
-        const auto width = state->flow_content.width;
-        if (kind == header_kind && entry.metrics.header > 0)
-            s.x[0] = make_attributes(*k, {{0, entry.top}, {width, entry.metrics.header}}, s.x[3], 1, kind);
-        else if (kind == footer_kind && entry.metrics.footer > 0)
-            s.x[0] = make_attributes(*k, {{0, entry.top + entry.result.content.height - entry.metrics.footer}, {width, entry.metrics.footer}}, s.x[3], 1, kind);
+        if (kind == header_kind && entry.header.size.width > 0)
+            s.x[0] = make_attributes(*k, entry.header, s.x[3], 1, kind);
+        else if (kind == footer_kind && entry.footer.size.width > 0)
+            s.x[0] = make_attributes(*k, entry.footer, s.x[3], 1, kind);
     });
 
     // ---- NSCollectionViewGridLayout ----
@@ -1014,15 +1042,18 @@ void install_collection_view(AppKit& kit) {
         put_rect(registers, 0, target);
         static_cast<void>(k->send(s.x[0], "scrollRectToVisible:", registers));
     }, "v@:@Q");
-    // Layout follows the view's width.
+    // Flow wraps on the dimension perpendicular to scrolling.
     kit.method(cv, "setFrameSize:", [k, cv](CpuState& s, GuestMemory&) {
         const auto self = s.x[0];
-        const auto before = k->view_state(self)->frame.size.width;
+        const auto before = k->view_state(self)->frame.size;
         CallRegs registers;
         put_size(registers, 0, size_arg(s));
         static_cast<void>(k->objc.send_super(self, cv, k->sel("setFrameSize:"), registers));
         const auto state = collection_of(*k, self);
-        if (state->loaded && !state->laying_out && k->view_state(self)->frame.size.width != before) layout_items(*k, self);
+        if (!state->loaded || state->laying_out) return;
+        const auto after = k->view_state(self)->frame.size;
+        if (horizontal_flow(*k, state->layout) ? after.height != before.height : after.width != before.width)
+            layout_items(*k, self);
     }, "v@:{CGSize=dd}");
     kit.method(cv, "viewDidMoveToSuperview", [k](CpuState& s, GuestMemory&) {
         const auto state = collection_of(*k, s.x[0]);
@@ -1070,10 +1101,18 @@ void install_collection_view(AppKit& kit) {
             const auto self = s.x[0];
             const auto state = collection_of(*k, self);
             if (!state->selectable || !state->count) return;
-            std::int64_t columns = 1;
-            if (state->layout) if (const auto info = k->objc.find_host_state<LayoutState>(state->layout); info && info->flow_layout) columns = static_cast<std::int64_t>(std::max<std::size_t>(1, info->result.columns));
-            const auto move = delta == -1 ? -1 : delta == 1 ? 1 : delta == -2 ? -columns : columns;
-            const auto current = state->selection.empty() ? (move > 0 ? -1 : state->count) : (move > 0 ? *state->selection.rbegin() : *state->selection.begin());
+            const auto current = state->selection.empty() ? (delta > 0 ? -1 : state->count) : (delta > 0 ? *state->selection.rbegin() : *state->selection.begin());
+            std::int64_t move = delta < 0 ? -1 : 1;
+            if (state->layout && !state->selection.empty()) {
+                const auto info = k->objc.find_host_state<LayoutState>(state->layout);
+                if (info && info->flow_layout && ((std::abs(delta) == 1) == (info->direction == 1))) {
+                    for (const auto& section : info->flow_sections) {
+                        if (current < section.first || current - section.first >= static_cast<std::int64_t>(section.frames.size())) continue;
+                        move *= static_cast<std::int64_t>(section.per_line);
+                        break;
+                    }
+                }
+            }
             const auto next = std::clamp<std::int64_t>(current + move, 0, state->count - 1);
             change_selection(*k, self, {next}, true);
             static_cast<void>(k->send_id(self, "scrollToItemsAtIndexPaths:scrollPosition:", {path_set(*k, *state, {next}), 0}));

@@ -1,0 +1,101 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Alchemy MetalFX render comparison</title>
+<style>
+  :root { color-scheme:light dark }
+  body { margin:0 auto; max-width:960px; font:14px/1.45 var(--font-sans,system-ui,sans-serif); color:var(--foreground,CanvasText) }
+  * { box-sizing:border-box }
+  .row { display:flex; align-items:center; justify-content:space-between; gap:8px }
+  .muted { color:var(--muted-foreground,GrayText); font-size:12px }
+  select,button { color:inherit; border:1px solid var(--border,GrayText); padding:6px 9px;
+    background:var(--card,Canvas); font:inherit; border-radius:var(--radius,6px); cursor:pointer }
+  select { min-width:0; flex:1; font-weight:600 }
+  button[aria-pressed=true] { color:var(--primary-foreground,HighlightText); background:var(--primary,Highlight); border-color:transparent }
+  #scene { position:relative; margin:9px 0; aspect-ratio:16/9; overflow:hidden; border-radius:var(--radius,8px);
+    --split:52%; --scale:1; --focus:50% 50% }
+  #scene img { position:absolute; inset:0; width:100%; height:100%; transform:scale(var(--scale)); transform-origin:var(--focus) }
+  #scene.zoom img, #scene img.nearest { image-rendering:pixelated }
+  #rightLayer { position:absolute; inset:0; clip-path:inset(0 0 0 var(--split)) }
+  #divider { position:absolute; height:100%; left:var(--split); border-left:2px solid white; filter:drop-shadow(0 0 3px #0008) }
+  #divider span { position:absolute; top:50%; transform:translate(-52%,-50%); background:white; color:#1e2030;
+     padding:3px 8px; border-radius:24px; font-size:18px; font-weight:600 }
+  #split { margin:0; position:absolute; inset:0; width:100%; height:100%; opacity:0; cursor:ew-resize; touch-action:pan-y }
+  #scene:focus-within { outline:2px solid var(--ring,Highlight); outline-offset:2px }
+  #zoom { display:flex; gap:4px; white-space:nowrap; font-size:12px }
+  .metric { margin:18px 0 9px; font-weight:600; flex-wrap:wrap }
+  .bars { display:grid; grid-template-columns:max-content auto max-content; column-gap:12px; row-gap:6px;
+     align-items:center; font-variant-numeric:tabular-nums; font-size:13px }
+  .bar { border-radius:3px; height:10px; background:var(--secondary,#80808020) }
+  .bar i { display:block; height:100%; border-radius:3px }
+  .note { margin:10px 0 0 }
+  @media(max-width:500px) { .tools {flex-wrap:wrap} select {font-size:13px; padding:6px} .metric {gap:4px} }
+</style>
+</head>
+<body>
+<main>
+  <div class="row">
+    <select id="left" aria-label="Left image">
+      <option value="nearest">Input · 2× nearest</option><option value="spatial" selected>Spatial · 1 frame</option>
+      <option value="temporal">Temporal · 9 frames</option><option value="reference">Reference · 16 spp</option>
+    </select>
+    <span class="muted">vs</span>
+    <select id="right" aria-label="Right image">
+      <option value="nearest">Input · 2× nearest</option><option value="spatial">Spatial · 1 frame</option>
+      <option value="temporal" selected>Temporal · 9 frames</option><option value="reference">Reference · 16 spp</option>
+    </select>
+  </div>
+  <div id="scene">
+    <div id="leftLayer"></div><div id="rightLayer"></div>
+    <div id="divider"><span>↔</span></div>
+    <input id="split" type="range" min="0" max="100" step="0.1" value="52" aria-label="Position of comparison divider">
+  </div>
+  <div hidden id="images">
+    <img class="nearest" src="input.png" alt="480 by 270 source enlarged with nearest sampling">
+    <img class="spatial" src="spatial.png" alt="Spatial GPU result">
+    <img class="temporal" src="temporal.png" alt="Temporal GPU result">
+    <img class="reference" src="reference.png" alt="Supersampled reference">
+  </div>
+  <div class="row tools">
+    <span class="muted">Drag across the render to compare</span>
+    <div id="zoom" aria-label="Crop">
+      <button aria-pressed="true" data-at="50% 50%">Full frame</button>
+      <button aria-pressed="false" data-at="57% 19%">Sun 4×</button>
+      <button aria-pressed="false" data-at="92% 78%">Grid 4×</button>
+    </div>
+  </div>
+  <div class="row metric">
+    <span>PSNR against the reference</span>
+    <span class="muted">Higher is closer · 0–35 dB</span>
+  </div>
+  <div class="bars">
+    <span>Nearest</span><div class="bar"><i style="width:75.014%;background:var(--chart-3,#8393a8)"></i></div><b>26.255 dB</b>
+    <span>Spatial</span><div class="bar"><i style="width:78.983%;background:var(--chart-1,#6677e4)"></i></div><b>27.644 dB</b>
+    <span>Temporal</span><div class="bar"><i style="width:86.671%;background:var(--chart-2,#0eac99)"></i></div><b>30.335 dB</b>
+  </div>
+  <p class="muted note">Intel Iris Xe · ARM64 guest · 480 × 270 → 960 × 540 · Final frame of a one-pixel-per-frame pan. The reference averages 16 samples per output pixel.</p>
+</main>
+<script>
+  const byId = id => document.getElementById(id);
+  for (const side of ['left','right']) {
+    const show = () => byId(side+'Layer').replaceChildren(
+      document.querySelector('#images .'+byId(side).value).cloneNode());
+    byId(side).addEventListener('change',show);
+    show();
+  }
+  const scene = byId('scene');
+  byId('split').oninput = e => scene.style.setProperty('--split',e.target.value+'%');
+  for (const button of document.querySelectorAll('#zoom button')) {
+    button.onclick = () => {
+      for (const b of button.parentElement.children) b.setAttribute('aria-pressed',String(b===button));
+      const zoom = button !== button.parentElement.firstElementChild;
+      scene.classList.toggle('zoom',zoom);
+      scene.style.setProperty('--scale',zoom ? 4 : 1);
+      scene.style.setProperty('--focus',button.dataset.at);
+    };
+  }
+</script>
+</body>
+</html>

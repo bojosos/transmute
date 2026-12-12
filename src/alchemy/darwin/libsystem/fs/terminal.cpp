@@ -19,6 +19,7 @@
 // termios too: tcgetattr/tcsetattr map ICANON, ECHO and ISIG onto its input
 // modes (host::files::set_console_input_mode); see the comment at tcgetattr.
 #include "alchemy/darwin/libsystem/services_impl.hpp"
+#include "alchemy/darwin/libsystem/fs/shell_terminal.hpp"
 
 #include <cstddef>
 
@@ -191,22 +192,42 @@ int DarwinServices::Impl::open_master_terminal(std::uint64_t flags) {
     return descriptor;
 }
 
+static std::shared_ptr<Terminal> open_terminal_section(std::uint32_t number) {
+    auto terminal = std::make_shared<Terminal>();
+    terminal->number = number;
+    if (const auto section = host::sections::open_existing(section_name(number), true)) {
+        terminal->section = *section;
+        if (const auto view = host::sections::map(terminal->section, 0, sizeof(TerminalShared), true))
+            terminal->shared = reinterpret_cast<TerminalShared*>(*view);
+    }
+    if (!terminal->shared) {
+        // Every other end is gone: this process keeps the attributes alone.
+        terminal->local = std::make_unique<TerminalShared>();
+        initialize(*terminal->local);
+        terminal->shared = terminal->local.get();
+    }
+    return terminal;
+}
+
+ShellTerminal::ShellTerminal(std::uint32_t number) : terminal(open_terminal_section(number)) {}
+ShellTerminal::~ShellTerminal() { end_edit(); }
+bool ShellTerminal::map_newlines() const { return (terminal->shared->oflag & 3) == 3; }
+void ShellTerminal::begin_edit() {
+    if (editing) return;
+    saved_flags = terminal->shared->lflag;
+    terminal->shared->lflag &= ~(kEcho | kIcanon | kIsig | kEchoNl);
+    editing = true;
+}
+void ShellTerminal::end_edit() {
+    if (!editing) return;
+    terminal->shared->lflag = saved_flags;
+    editing = false;
+}
+
 void DarwinServices::Impl::attach_terminal(const std::shared_ptr<NetworkSocket>& socket, std::uint32_t number, bool master) {
     auto terminal = terminal_for(number);
     if (!terminal) {
-        terminal = std::make_shared<Terminal>();
-        terminal->number = number;
-        if (const auto section = host::sections::open_existing(section_name(number), true)) {
-            terminal->section = *section;
-            if (const auto view = host::sections::map(terminal->section, 0, sizeof(TerminalShared), true))
-                terminal->shared = reinterpret_cast<TerminalShared*>(*view);
-        }
-        if (!terminal->shared) {
-            // Every other end is gone: this process keeps the attributes alone.
-            terminal->local = std::make_unique<TerminalShared>();
-            initialize(*terminal->local);
-            terminal->shared = terminal->local.get();
-        }
+        terminal = open_terminal_section(number);
         std::lock_guard lock(mutex);
         terminals[number] = terminal;
     }

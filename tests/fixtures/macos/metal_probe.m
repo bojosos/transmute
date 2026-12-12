@@ -31,10 +31,6 @@
 - (uint64_t)signaledValue;
 @end
 @class Protocol;
-static inline NSRange NSMakeRange(NSUInteger location, NSUInteger length) {
-    NSRange range = {location, length};
-    return range;
-}
 @interface NSObject (AlchemyProbe)
 - (BOOL)conformsToProtocol:(Protocol *)protocol;
 - (id)localizedDescription;

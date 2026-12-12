@@ -169,6 +169,8 @@ bool is_launchctl_path(std::string_view path) { return path == "/bin/launchctl";
 // macOS system programs Alchemy answers itself (run_child_tool): their guest
 // binaries do not exist, but installers call them.
 std::string_view system_tool(std::string_view path) {
+    if (path == "/usr/sbin/lsof" || path == "/usr/bin/lsof") return "lsof";
+    if (path == "/usr/bin/grep" || path == "/bin/grep") return "grep";
     if (path == "/usr/libexec/ApplicationFirewall/socketfilterfw") return "socketfilterfw";
     return {};
 }

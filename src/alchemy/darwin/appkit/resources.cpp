@@ -1690,8 +1690,10 @@ void AppKit::install_resources() {
         return static_cast<bool>(host::ui::shell_open(host_path(guest_path), verb, parameters));
     };
     method(ws_class, "openURL:", [this, shell_open](CpuState& s, GuestMemory&) {
-        // Foundation's NSURL represents file URLs only.
-        return_bool(s, s.x[2] && shell_open(cf.url_path(s.x[2]), "open", ""));
+        // The network provider also creates NSURL objects. The workspace
+        // only has a file handler, and cf.url_path requires a file URL.
+        const auto url = s.x[2];
+        return_bool(s, url && send_bool(url, "isFileURL") && shell_open(cf.url_path(url), "open", ""));
     }, "B@:@");
     method(ws_class, "openFile:", [this, shell_open](CpuState& s, GuestMemory&) { return_bool(s, s.x[2] && shell_open(text(s.x[2]), "open", "")); }, "B@:@");
     method(ws_class, "selectFile:inFileViewerRootedAtPath:", [this](CpuState& s, GuestMemory&) {

@@ -2,13 +2,36 @@
 
 `/System/Library/Frameworks/CoreML.framework/Versions/A/CoreML` (alchemy-fx).
 
-* **Real:** MLModelConfiguration (MLComputeUnitsAll and default MLOptimizationHints until set; copies have hints of their own), MLOptimizationHints and MLPredictionOptions are value objects; MLDictionaryFeatureProvider gives feature values by name (MLFeatureValues as they are; NSNumbers, NSStrings and MLMultiArrays wrapped); MLMultiArray keeps Double, Float32, Float16 or Int32 elements in guest memory (its own, or the caller's with any strides) and converts them through NSNumber subscripts; MLFeatureValue holds Int64, Double, String, multi-array, dictionary and image-buffer values.
-* **Unavailable, as documented:** No model can be loaded or compiled: the class methods return nil with an NSError (domain `com.apple.CoreML`, code 0, MLModelErrorGeneric), and the asynchronous ones complete with it. MLComputePlan loads fail the same way, so no compute device (MLCPUComputeDevice and the others) is ever handed out. A host inference runtime (DirectML or ONNX Runtime) would make it real.
-* **Host dependencies:** none.
+* **CPU inference** reads the public [Core ML protobuf format](https://github.com/apple/coremltools/tree/main/mlmodel/format)
+  directly from a guest file URL. Compilation resolves layer connections, shapes
+  and weights into an immutable CPU program. It returns a temporary Alchemy
+  `.mlmodelc` directory containing the validated source. The next load can
+  reuse that program if the bytes match. A moved bundle or another process
+  compiles the saved source again. Both compile and load support completion
+  handlers. The guest owns cleanup of the returned directory.
+* **Regression** supports one Double output from GLMRegressor, with numeric
+  scalar or fixed multi-array inputs in declaration order. It supports the
+  identity, logit and probit transforms.
+* **Neural networks** support one fixed multi-array input and one multi-array
+  output. Sequential layers include dense inner products with Float32 weights
+  and optional bias, linear, ReLU, leaky ReLU, tanh, sigmoid and channel-wise
+  softmax. The evaluator handles legacy and exact shape mappings. Limits are
+  64 MiB per model, 4,194,304 elements per tensor and 1,024 layers.
+* **Prediction** queries the supplied MLFeatureProvider by name and checks
+  feature types, array shapes and element types. It returns an
+  MLDictionaryFeatureProvider and supports matching output backings.
+  Model descriptions expose names, types and array constraints. MLMultiArray
+  stores Double, Float32, Float16 or Int32 values in guest memory with
+  nonnegative strides. Configuration, hints and prediction options retain
+  their value semantics.
+* **Limits** include no Apple-compiled bundles, ML Programs, flexible shapes,
+  image inputs, quantized weights, compute plans or GPU execution. Unsupported
+  models and invalid inputs return nil with a `com.apple.CoreML` NSError.
+  The CPU evaluator has no external runtime dependency.
 * **Registration:** `install_coreml`, one row of the installer table after the
   fill-only set (fill-only, through `gui::values::Provider`). Chrome 155 first
   linked the framework. darktable's bundled ONNX Runtime (libonnxruntime's
   CoreML execution provider) imports MLComputePlan, MLDictionaryFeatureProvider,
   MLFeatureValue, MLModel, MLModelConfiguration, MLMultiArray, MLOptimizationHints
   and MLPredictionOptions; its CPU provider does the work when no model loads.
-* **Tests:** `tests/coreml_tests.cpp` (ctest `alchemy_gui_coreml`).
+* **Tests** run as `alchemy_gui_coreml` and `alchemy_gui_coreml_inference`.

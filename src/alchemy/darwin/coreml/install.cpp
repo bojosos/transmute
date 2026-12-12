@@ -1,28 +1,24 @@
 #include "alchemy/darwin/coreml/install.hpp"
+#include "alchemy/darwin/coreml/inference.hpp"
 #include "alchemy/gui/install.hpp"
 #include "alchemy/gui/value_provider.hpp"
+#include "alchemy/path.hpp"
 
 #include "alchemy/darwin/security/bridge.hpp"
 
 #include <algorithm>
 #include <bit>
 #include <cmath>
+#include <fstream>
 #include <memory>
 #include <optional>
+#include <random>
 #include <stdexcept>
 #include <string>
 #include <vector>
 
-// CoreML: no model can be loaded or compiled (nil plus an NSError in the
-// com.apple.CoreML domain, or the completion handler gets the error); neither
-// can a compute plan, so no compute device is ever handed out. The data
-// classes are real: MLMultiArray (Double, Float32, Float16 and Int32 elements
-// in guest memory, any strides), MLFeatureValue, MLDictionaryFeatureProvider,
-// MLPredictionOptions, MLOptimizationHints and MLModelConfiguration (by default
-// MLComputeUnitsAll, with default hints). Chrome 155 first linked the framework
-// (moved from darwin/identities/identities.cpp); darktable's bundled ONNX
-// Runtime imports eight of the classes for its CoreML execution provider, and
-// its CPU provider does the work when no model loads.
+// Core ML data classes and CPU prediction. Unsupported models must fail at
+// load time so clients with their own execution providers can fall back.
 namespace alchemy::coreml {
 namespace {
 
@@ -34,10 +30,29 @@ using transmute::GuestMemory;
 constexpr std::string_view core_ml = "/System/Library/Frameworks/CoreML.framework/Versions/A/CoreML";
 constexpr std::int64_t ml_model_error_generic = 0;
 
-// MLMultiArrayDataType: the kind in the high half, the element's bits in the low.
-constexpr std::int64_t ml_double = 0x10000 | 64, ml_float32 = 0x10000 | 32, ml_float16 = 0x10000 | 16, ml_int32 = 0x20000 | 32;
-// MLFeatureType
-enum : std::int64_t { feature_invalid, feature_int64, feature_double, feature_string, feature_image, feature_multi_array, feature_dictionary };
+struct Model final : ObjectPayload {
+    std::shared_ptr<const Program> program;
+};
+
+// Keep count, row-major strides and the last byte reachable through caller
+// strides representable before any guest allocation or address calculation.
+bool valid_layout(const std::vector<std::int64_t>& shape, std::int64_t type,
+                  const std::vector<std::int64_t>* strides = nullptr, Address base = 0) {
+    const auto size = (type & 0xffff) / 8;
+    const auto limit = INT64_MAX / size;
+    std::int64_t count = 1, span = 1;
+    for (std::size_t i = 0; i < shape.size(); ++i) {
+        const auto d = shape[i];
+        if (d < 0 || d > limit / count) return false;
+        count *= std::max<std::int64_t>(1, d);
+        if (strides) {
+            const auto stride = (*strides)[i];
+            if (stride < 0 || (d > 1 && stride > (limit - span) / (d - 1))) return false;
+            if (d > 1) span += stride * (d - 1);
+        }
+    }
+    return static_cast<Address>(span * size - 1) <= UINT64_MAX - base;
+}
 
 struct MultiArray final : ObjectPayload {
     std::vector<std::int64_t> shape, strides;   // strides in elements
@@ -53,9 +68,10 @@ struct MultiArray final : ObjectPayload {
     }
     // Elements from the first to one past the last addressable one.
     [[nodiscard]] std::int64_t span() const {
+        if (!count()) return 0;
         std::int64_t last = 0;
         for (std::size_t i = 0; i < shape.size(); ++i) last += (shape[i] - 1) * strides[i];
-        return count() ? last + 1 : 0;
+        return last + 1;
     }
     // The element at the row-major position `linear`.
     [[nodiscard]] std::int64_t offset_of_linear(std::int64_t linear) const {
@@ -97,10 +113,19 @@ public:
 
 private:
     Address multi_array_class{}, feature_class{};
+    Address model_class{}, description_class{}, feature_description_class{}, constraint_class{};
+    // Keep at most the last compilation for the usual compile-then-load pair.
+    std::mutex compile_mutex;
+    std::vector<std::uint8_t> compiled_bytes;
+    std::shared_ptr<const Program> compiled;
     std::shared_ptr<MultiArray> multi_array(Address object) { return object ? objc.find_host_state<MultiArray>(object) : nullptr; }
     void install_multi_array();
     void install_feature_value();
     void install_feature_provider();
+    void install_model();
+    Address open_model(Address url, Address configuration, bool compile);
+    Address describe(const Program& program);
+    Address predict(Address model, Address input, Address options);
     double element(GuestMemory& m, const MultiArray& a, std::int64_t offset);
     void set_element(GuestMemory& m, const MultiArray& a, std::int64_t offset, double value);
     Address numbers(const std::vector<std::int64_t>& values);
@@ -146,11 +171,11 @@ Address Provider::numbers(const std::vector<std::int64_t>& values) {
 
 // The integers of an NSArray of NSNumbers (nullopt when it is not one).
 std::optional<std::vector<std::int64_t>> Provider::integers(Address array) {
-    if (!array) return std::nullopt;
+    if (!array || cf.kind(array) != ObjectKind::array) return std::nullopt;
     std::vector<std::int64_t> values;
     for (const auto item : cf.array_values(array)) {
         const auto n = cf.number_value(item);
-        if (!n) return std::nullopt;
+        if (!n || !std::isfinite(*n) || *n < -0x1p63 || *n >= 0x1p63 || *n != std::trunc(*n)) return std::nullopt;
         values.push_back(static_cast<std::int64_t>(*n));
     }
     return values;
@@ -175,7 +200,7 @@ void Provider::install_multi_array() {
         const auto shape = integers(s.x[2]);
         const auto type = static_cast<std::int64_t>(s.x[3]);
         s.x[0] = 0;
-        if (!shape || std::any_of(shape->begin(), shape->end(), [](std::int64_t d) { return d < 0; }) || !valid_type(type)) {
+        if (!shape || !valid_type(type) || !valid_layout(*shape, type)) {
             fail(s.x[4], "MLMultiArray: the shape must be non-negative numbers and the data type Double, Float32, Float16 or Int32");
             release(self);
             return;
@@ -197,8 +222,9 @@ void Provider::install_multi_array() {
         const auto shape = integers(s.x[3]), strides = integers(s.x[5]);
         const auto type = static_cast<std::int64_t>(s.x[4]);
         s.x[0] = 0;
-        if (!s.x[2] || !shape || !strides || shape->size() != strides->size() || !valid_type(type)) {
-            fail(s.x[7], "MLMultiArray: a data pointer, a shape and strides of one length, and a supported data type are needed");
+        if (!s.x[2] || !shape || !strides || shape->size() != strides->size() || !valid_type(type) ||
+            !valid_layout(*shape, type, &*strides, s.x[2])) {
+            fail(s.x[7], "MLMultiArray: invalid pointer, shape, strides or data type");
             release(self);
             return;
         }
@@ -406,6 +432,213 @@ void Provider::install_feature_provider() {
         }, false, "@@:@");
 }
 
+Address Provider::describe(const Program& program) {
+    const auto description = bridge->autorelease(create(description_class));
+    const auto features = [this](std::span<const Feature> list) {
+        std::vector<std::pair<Address, Address>> entries;
+        for (const auto& feature : list) {
+            const auto name = bridge->autorelease(cf.string(feature.name));
+            const auto item = bridge->autorelease(create(feature_description_class));
+            store(item, "name", name);
+            store_integer(item, "type", feature.type);
+            if (feature.type == feature_multi_array) {
+                const auto constraint = bridge->autorelease(create(constraint_class));
+                store_integer(constraint, "dataType", feature.data_type);
+                store(constraint, "shape", numbers(feature.shape));
+                store(item, "multiArrayConstraint", constraint);
+            }
+            entries.emplace_back(name, item);
+        }
+        return bridge->autorelease(cf.dictionary(entries));
+    };
+    store(description, "inputDescriptionsByName", features(program.inputs()));
+    store(description, "outputDescriptionsByName", features({&program.output(), 1}));
+    if (program.output().type == feature_double)
+        store(description, "predictedFeatureName", bridge->autorelease(cf.string(program.output().name)));
+    return description;
+}
+
+Address Provider::open_model(Address url, Address configuration, bool compile) {
+    namespace fs = std::filesystem;
+    if (!url || cf.kind(url) != ObjectKind::url || cf.url_path(url).empty())
+        throw std::runtime_error("Expected a Core ML file URL");
+    const auto host = [this](const std::string& path) {
+        return process.map_guest_path ? process.map_guest_path(path) : utf8_path(path);
+    };
+    auto path = host(cf.url_path(url));
+    constexpr auto filename = "Alchemy.mlmodel";
+    if (!compile && fs::is_directory(path)) path /= filename;
+    if (!fs::is_regular_file(path)) throw std::runtime_error("Missing or unsupported Core ML model");
+    const auto size = fs::file_size(path);
+    if (!size || size > max_model_bytes) throw std::runtime_error("Empty or oversized Core ML model");
+    std::vector<std::uint8_t> bytes(static_cast<std::size_t>(size));
+    std::ifstream file(path, std::ios::binary);
+    if (!file.read(reinterpret_cast<char*>(bytes.data()), static_cast<std::streamsize>(size)) || file.peek() != EOF)
+        throw std::runtime_error("Could not read Core ML model");
+
+    // The portable bundle contains the validated, self-contained protobuf.
+    // A moved bundle or a new process can compile the same CPU plan again.
+    if (compile) {
+        auto program = std::make_shared<Program>(Program::compile(bytes));
+        std::random_device random;
+        const auto guest = "/tmp/alchemy-" + std::to_string(random()) + "-" + std::to_string(random()) + ".mlmodelc";
+        const auto directory = host(guest);
+        if (!fs::create_directory(directory)) throw std::runtime_error("Cannot create compiled model directory");
+        std::ofstream out(directory / filename, std::ios::binary);
+        out.write(reinterpret_cast<const char*>(bytes.data()), static_cast<std::streamsize>(bytes.size()));
+        out.close();
+        if (!out) {
+            std::error_code ignored;
+            fs::remove(directory / filename, ignored);
+            fs::remove(directory, ignored);
+            throw std::runtime_error("Cannot save compiled model");
+        }
+        {
+            std::lock_guard lock(compile_mutex);
+            compiled = std::move(program);
+            compiled_bytes = std::move(bytes);
+        }
+        return bridge->autorelease(cf.file_url(guest, true));
+    }
+
+    if (configuration && (stored(configuration, "functionName") || stored(configuration, "parameters")))
+        throw std::runtime_error("Named model functions and parameter overrides are unsupported");
+    std::shared_ptr<const Program> program;
+    {
+        std::lock_guard lock(compile_mutex);
+        if (compiled && compiled_bytes == bytes) {
+            program = std::move(compiled);
+            compiled_bytes = std::vector<std::uint8_t>{};
+        }
+    }
+    if (!program) program = std::make_shared<Program>(Program::compile(bytes));
+    const auto model = bridge->autorelease(create(model_class));
+    objc.host_state<Model>(model)->program = program;
+    store(model, "modelDescription", describe(*program));
+    const auto config = configuration ? objc.send(configuration, "copy").x0 : create(objc.find_class("MLModelConfiguration"));
+    store(model, "configuration", config);
+    release(config);
+    return model;
+}
+
+Address Provider::predict(Address model, Address input, Address options) {
+    const auto state = objc.find_host_state<Model>(model);
+    if (!state || !state->program) throw std::runtime_error("No loaded model");
+    const auto lookup = objc.selector("featureValueForName:");
+    if (!objc.responds(input, lookup)) throw std::runtime_error("Expected an MLFeatureProvider");
+    std::vector<double> values;
+    for (const auto& spec : state->program->inputs()) {
+        CallRegs args;
+        args.x[2] = bridge->autorelease(cf.string(spec.name));
+        const auto value = objc.send(input, lookup, args).x0;
+        if (!value || !objc.responds(value, objc.selector("isUndefined")) || objc.send(value, "isUndefined").x0 ||
+            objc.send(value, "type").x0 != static_cast<Address>(spec.type))
+            throw std::runtime_error("Missing or incompatible model input: " + spec.name);
+        if (spec.type == feature_multi_array) {
+            const auto array = multi_array(objc.send(value, "multiArrayValue").x0);
+            if (!array || array->shape != spec.shape || array->type != spec.data_type)
+                throw std::runtime_error("Incorrect input shape or data type: " + spec.name);
+            auto& m = memory();
+            for (std::size_t i = 0; i < spec.count; ++i)
+                values.push_back(element(m, *array, array->offset_of_linear(static_cast<std::int64_t>(i))));
+        } else if (spec.type == feature_int64) {
+            values.push_back(static_cast<double>(static_cast<std::int64_t>(objc.send(value, "int64Value").x0)));
+        } else values.push_back(objc.send(value, "doubleValue").d(0));
+    }
+    const auto& spec = state->program->output();
+    const auto name = bridge->autorelease(cf.string(spec.name));
+    Address array{};
+    if (const auto backings = options ? stored(options, "outputBackings") : 0) {
+        if (cf.kind(backings) != ObjectKind::dictionary) throw std::runtime_error("Expected a dictionary of output backings");
+        for (const auto& [key, backing] : cf.dictionary_entries(backings)) {
+            const auto a = multi_array(backing);
+            if (!cf.equal(key, name) || spec.type != feature_multi_array || !a || a->shape != spec.shape || a->type != spec.data_type)
+                throw std::runtime_error("Incompatible model output backing");
+            array = backing;
+        }
+    }
+    const auto result = state->program->predict(std::move(values));
+    CallRegs wrap;
+    Address feature{};
+    if (spec.type == feature_multi_array) {
+        if (!array) {
+            CallRegs init;
+            init.x[2] = numbers(spec.shape);
+            init.x[3] = static_cast<Address>(spec.data_type);
+            array = bridge->autorelease(objc.send(objc.allocate(multi_array_class), "initWithShape:dataType:error:", init).x0);
+        }
+        const auto a = multi_array(array);
+        if (!a) throw std::runtime_error("Cannot allocate model output");
+        auto& m = memory();
+        for (std::size_t i = 0; i < result.size(); ++i)
+            set_element(m, *a, a->offset_of_linear(static_cast<std::int64_t>(i)), result[i]);
+        wrap.x[2] = array;
+        feature = objc.send(feature_class, "featureValueWithMultiArray:", wrap).x0;
+    } else {
+        wrap.set_d(0, result.front());
+        feature = objc.send(feature_class, "featureValueWithDouble:", wrap).x0;
+    }
+    const std::pair<Address, Address> entry{name, feature};
+    const auto provider = bridge->autorelease(create(objc.find_class("MLDictionaryFeatureProvider")));
+    store(provider, "dictionary", bridge->autorelease(cf.dictionary({&entry, 1})));
+    return provider;
+}
+
+void Provider::install_model() {
+    model_class = cls(core_ml, "MLModel", "NSObject");
+    description_class = cls(core_ml, "MLModelDescription", "NSObject");
+    feature_description_class = cls(core_ml, "MLFeatureDescription", "NSObject");
+    constraint_class = cls(core_ml, "MLMultiArrayConstraint", "NSObject");
+    object_properties(model_class, {"modelDescription", "configuration"});
+    object_properties(description_class, {"inputDescriptionsByName", "outputDescriptionsByName", "predictedFeatureName", "predictedProbabilitiesName"});
+    object_properties(feature_description_class, {"name", "multiArrayConstraint"});
+    integer_properties(feature_description_class, {"type", "isOptional"});
+    object_properties(constraint_class, {"shape"});
+    integer_properties(constraint_class, {"dataType"});
+
+    enum class Operation { compile, load, predict };
+    const auto synchronous = [this](Operation operation, bool with_options = false) {
+        return [this, operation, with_options](CpuState& s, GuestMemory& m) {
+            const auto out = s.x[with_options ? 4 : 3];
+            const auto options = with_options ? s.x[3] : 0;
+            try {
+                if (operation == Operation::predict) s.x[0] = predict(s.x[0], s.x[2], options);
+                else s.x[0] = open_model(s.x[2], options, operation == Operation::compile);
+                if (out) m.write64(out, 0);
+            } catch (const std::runtime_error& e) {
+                fail(out, e.what());
+                s.x[0] = 0;
+            }
+        };
+    };
+    method(model_class, "compileModelAtURL:error:", synchronous(Operation::compile), true, "@@:@^@");
+    method(model_class, "modelWithContentsOfURL:error:", synchronous(Operation::load), true, "@@:@^@");
+    method(model_class, "modelWithContentsOfURL:configuration:error:", synchronous(Operation::load, true), true, "@@:@@^@");
+    method(model_class, "predictionFromFeatures:error:", synchronous(Operation::predict), false, "@@:@^@");
+    method(model_class, "predictionFromFeatures:options:error:", synchronous(Operation::predict, true), false, "@@:@@^@");
+
+    const auto asynchronous = [this](bool compile) {
+        return [this, compile](CpuState& s, GuestMemory&) {
+            const auto callback = s.x[compile ? 3 : 4];
+            if (!callback) return;
+            const auto block = bridge->block_copy(callback);
+            const auto url = retain(s.x[2]), config = compile ? 0 : retain(s.x[3]);
+            bridge->dispatch_async(bridge->main_queue(), [this, block, url, config, compile] {
+                Address result{}, error{};
+                try { result = open_model(url, config, compile); }
+                catch (const std::runtime_error& e) { error = bridge->error("com.apple.CoreML", ml_model_error_generic, e.what()); }
+                static_cast<void>(bridge->invoke_block(block, {result, error}));
+                release(error);
+                release(config);
+                release(url);
+                bridge->block_release(block);
+            });
+        };
+    };
+    method(model_class, "compileModelAtURL:completionHandler:", asynchronous(true), true, "v@:@@?");
+    method(model_class, "loadContentsOfURL:configuration:completionHandler:", asynchronous(false), true, "v@:@@@?");
+}
+
 void Provider::install() {
     ProcessContext::add_provider_library(std::string(core_ml));
     install_multi_array();
@@ -451,25 +684,13 @@ void Provider::install() {
         s.x[0] = copy;
     }, false, "@@:^{_NSZone=}");
     install_feature_provider();
-    const auto model = cls(core_ml, "MLModel", "NSObject");
-    const auto model_error = [this](Address out) {
-        bridge->store_error(out, bridge->error("com.apple.CoreML", ml_model_error_generic, "Core ML is not available"), true);
-    };
-    method(model, "modelWithContentsOfURL:error:", [model_error](CpuState& s, GuestMemory&) { model_error(s.x[3]); s.x[0] = 0; }, true);
-    method(model, "modelWithContentsOfURL:configuration:error:", [model_error](CpuState& s, GuestMemory&) { model_error(s.x[4]); s.x[0] = 0; }, true);
-    method(model, "compileModelAtURL:error:", [model_error](CpuState& s, GuestMemory&) { model_error(s.x[3]); s.x[0] = 0; }, true);
-    method(model, "loadContentsOfURL:configuration:completionHandler:", [this](CpuState& s, GuestMemory&) {
-        complete_with_error(s.x[4], "com.apple.CoreML", ml_model_error_generic, "Core ML is not available");
-    }, true, "v@:@@@?");
-    method(model, "compileModelAtURL:completionHandler:", [this](CpuState& s, GuestMemory&) {
-        complete_with_error(s.x[3], "com.apple.CoreML", ml_model_error_generic, "Core ML is not available");
-    }, true, "v@:@@?");
+    install_model();
     // +[MLComputePlan loadContentsOfURL:configuration:completionHandler:] and
     // +loadModelAsset:configuration:completionHandler:: the plan needs a model.
     const auto plan = cls(core_ml, "MLComputePlan", "NSObject");
     for (const auto* selector : {"loadContentsOfURL:configuration:completionHandler:", "loadModelAsset:configuration:completionHandler:"})
         method(plan, selector, [this](CpuState& s, GuestMemory&) {
-            complete_with_error(s.x[4], "com.apple.CoreML", ml_model_error_generic, "Core ML is not available");
+            complete_with_error(s.x[4], "com.apple.CoreML", ml_model_error_generic, "MLComputePlan is unavailable on the CPU evaluator");
         }, true, "v@:@@@?");
 }
 

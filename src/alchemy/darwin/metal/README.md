@@ -26,6 +26,11 @@ compile through `darwin/msl/`. Without Vulkan headers at build time only
 **Headless:** `metal_headless.cpp` (alchemy.exe only, no device), empty
 `metal_fx.cpp` in alchemy-fx (`darwin/shells.hpp`).
 
+**MetalFX:** the [scalers](../metalfx/README.md) use the ordinary compute command path. MetalFX availability
+does not imply full Metal 3 support. The device reports no shader dynamic linking or callable function pointers.
+The visible function table descriptor keeps its count and supports copying. Pipeline handle and table requests
+return nil, and loading a dynamic library reports `MTLDynamicLibraryErrorUnsupported` in `MTLDynamicLibraryDomain`.
+
 **Host dependencies:** `host::gpu` (the Vulkan loader and window-surface
 extension; `vulkan-1.dll` on win32, `libvulkan.so.1` with
 `VK_KHR_wayland_surface`/`VK_KHR_xcb_surface` on linux), `host::ui` (monitor

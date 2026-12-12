@@ -2,6 +2,7 @@
 // file times, copyfile, temporary files, directories, extended attributes,
 // shm_open/msync, and the stdio and wide-character calls installed with them.
 #include "alchemy/darwin/libsystem/services_impl.hpp"
+#include "alchemy/darwin/libsystem/fs/program_stat.hpp"
 
 namespace alchemy {
 
@@ -53,7 +54,12 @@ void DarwinServices::Impl::install_extra() {
             return std::uint64_t{0};
         }
         std::error_code error;
-        const auto details = host_metadata(name, true);
+        const auto metadata = host::files::metadata(path_text(name), false);
+        if (!metadata && file_failure(metadata.error()) == enoent) {
+            const auto value = text(m, s.x[0]);
+            if (is_virtual_program(value)) return program_stat(m, s.x[1], value);
+        }
+        const auto details = host_metadata(metadata);
         const auto link = details.symlink;
         if (error) throw ServiceError{host_error(error)};
         // Installed bundles record their macOS links (junction/hard-link hosts).
@@ -963,7 +969,10 @@ void DarwinServices::Impl::install_python_services() {
         if (record->closed) throw ServiceError{ebadf};
         if (!record->directory) throw ServiceError{enotdir};
         if (overlay) { overlay->cwd = record->path; return std::uint64_t{0}; }
-        std::lock_guard lock(mutex); context.working_directory = record->path; return std::uint64_t{0};
+        std::lock_guard lock(mutex);
+        context.working_directory = record->path;
+        process_tree::set_cwd(guest_path_string(context.working_directory));
+        return std::uint64_t{0};
     });
     install("_mkdirat", [this](auto& s, auto& m) {
         const auto dir = filesystem_path_at(m, s.x[0], s.x[1]);

@@ -2582,7 +2582,15 @@ void install_pipeline_states() {
         [](RenderPipelineObject& p, CpuState& s, GuestMemory&) {
             s.x[0] = p.mesh ? p.mesh->mesh_thread_execution_width : 0;
         }), false, "Q@:");
+    // A client may probe for an optional callable function even after it
+    // creates an ordinary pipeline. There are no callable handles on this
+    // backend until the compiler and encoder both implement indirect calls.
+    const auto unavailable = [](CpuState& s, GuestMemory&) { s.x[0] = 0; };
+    r.method(classes.render_pipeline, "functionHandleWithFunction:stage:", unavailable, false, "@@:@Q");
+    r.method(classes.render_pipeline, "newVisibleFunctionTableWithDescriptor:stage:", unavailable, false, "@@:@Q");
     const auto cls = classes.compute_pipeline;
+    r.method(cls, "functionHandleWithFunction:", unavailable, false, "@@:@");
+    r.method(cls, "newVisibleFunctionTableWithDescriptor:", unavailable, false, "@@:@");
     install_label(cls);
     install_device_getter(cls);
     const auto what = "MTLComputePipelineState";
@@ -3472,6 +3480,13 @@ void install_device() {
     // built-in shaders): with ALCHEMY_MSL_DUMP set its bytes go to the dump
     // directory once (msl::dump_library_data; input for evaluating
     // translators, never for git). It then fails like the file forms below.
+    // Loading an already compiled dynamic library uses a different NSError
+    // domain from compiling an MTLLibraryTypeDynamic source library.
+    for (const auto* selector : {"newDynamicLibrary:error:", "newDynamicLibraryWithURL:error:"})
+        r.method(cls, selector, [&r](CpuState& s, GuestMemory& m) {
+            r.set_error(m, s.x[3], "MTLDynamicLibraryDomain", 5, "Metal dynamic libraries require supportsDynamicLibraries");
+            s.x[0] = 0;
+        }, false, "@@:@^@");
     r.method(cls, "newLibraryWithData:error:", [&r, metallib](CpuState& s, GuestMemory& m) {
         const auto data = s.x[2], error_out = s.x[3];
         std::vector<std::uint8_t> bytes;
@@ -4395,6 +4410,17 @@ void install_objects(Runtime& r) {
 std::filesystem::path host_path_from_url(Address url) { return archive_path(url); }
 std::shared_ptr<Buffer> buffer_of_object(Address object) { return buffer_of(object); }
 std::shared_ptr<Texture> texture_of_object_ptr(Address object) { return texture_of_object(object); }
+std::shared_ptr<Device> find_device(ObjcRuntime& objc, Address object) {
+    const auto value = object ? objc.find_host_state<DeviceState>(object) : nullptr;
+    return value ? value->device : nullptr;
+}
+
+std::shared_ptr<CommandBuffer> recording_buffer(Address object) {
+    const auto value = state<CommandBufferState>(object, "MTLCommandBuffer");
+    if (value->committed || value->commands->encoder() != EncoderKind::none)
+        throw std::runtime_error("Alchemy Metal: expected an uncommitted command buffer with no active encoder");
+    return value->commands;
+}
 
 Address system_device_object() {
     std::lock_guard lock(device_mutex);

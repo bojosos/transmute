@@ -15,6 +15,7 @@ typedef const void *CFTypeRef;
 typedef const void *CFAllocatorRef;
 typedef const struct __CFString *CFStringRef;
 typedef struct __CFString *CFMutableStringRef;
+typedef const struct __CFAttributedString *CFAttributedStringRef;
 typedef const struct __CFData *CFDataRef;
 typedef struct __CFData *CFMutableDataRef;
 typedef const struct __CFNumber *CFNumberRef;
@@ -24,6 +25,26 @@ typedef struct __CFArray *CFMutableArrayRef;
 typedef const struct __CFDictionary *CFDictionaryRef;
 typedef struct __CFDictionary *CFMutableDictionaryRef;
 typedef const struct __CFURL *CFURLRef;
+typedef double CFTimeInterval;
+typedef CFTimeInterval CFAbsoluteTime;
+typedef struct __CFRunLoop *CFRunLoopRef;
+typedef CFStringRef CFRunLoopMode;
+typedef int CFRunLoopRunResult;
+enum { kCFRunLoopRunFinished = 1, kCFRunLoopRunStopped = 2,
+       kCFRunLoopRunTimedOut = 3, kCFRunLoopRunHandledSource = 4 };
+extern const CFRunLoopMode kCFRunLoopDefaultMode, kCFRunLoopCommonModes;
+CFAbsoluteTime CFAbsoluteTimeGetCurrent(void);
+CFRunLoopRef CFRunLoopGetMain(void);
+CFRunLoopRef CFRunLoopGetCurrent(void);
+CFRunLoopMode CFRunLoopCopyCurrentMode(CFRunLoopRef loop);
+void CFRunLoopRun(void);
+CFRunLoopRunResult CFRunLoopRunInMode(CFRunLoopMode mode, CFTimeInterval seconds, Boolean returnAfterSourceHandled);
+void CFRunLoopStop(CFRunLoopRef loop);
+void CFRunLoopWakeUp(CFRunLoopRef loop);
+Boolean CFRunLoopIsWaiting(CFRunLoopRef loop);
+#ifdef __BLOCKS__
+void CFRunLoopPerformBlock(CFRunLoopRef loop, CFTypeRef mode, void (^block)(void));
+#endif
 typedef struct { CFIndex location, length; } CFRange;
 static inline CFRange CFRangeMake(CFIndex location, CFIndex length) { CFRange r = {location, length}; return r; }
 typedef enum { kCFCompareLessThan = -1, kCFCompareEqualTo = 0, kCFCompareGreaterThan = 1 } CFComparisonResult;
@@ -72,6 +93,9 @@ Boolean CFStringGetCString(CFStringRef, char *, CFIndex, CFStringEncoding);
 CFIndex CFStringGetBytes(CFStringRef, CFRange, CFStringEncoding, unsigned char, Boolean, unsigned char *, CFIndex, CFIndex *);
 CFIndex CFStringGetMaximumSizeForEncoding(CFIndex, CFStringEncoding);
 CFComparisonResult CFStringCompare(CFStringRef, CFStringRef, CFOptionFlags);
+CFAttributedStringRef CFAttributedStringCreate(CFAllocatorRef allocator, CFStringRef text, CFDictionaryRef attributes);
+CFStringRef CFAttributedStringGetString(CFAttributedStringRef text);
+CFIndex CFAttributedStringGetLength(CFAttributedStringRef text);
 CFDataRef CFDataCreate(CFAllocatorRef, const unsigned char *, CFIndex);
 CFDataRef CFDataCreateCopy(CFAllocatorRef, CFDataRef);
 CFMutableDataRef CFDataCreateMutable(CFAllocatorRef, CFIndex);

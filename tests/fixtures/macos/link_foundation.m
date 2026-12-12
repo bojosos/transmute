@@ -1,6 +1,7 @@
 #include <Foundation/Foundation.h>
 /* Metadata supplies class imports to LLD; guest execution uses authored providers. */
 #pragma clang diagnostic ignored "-Wincomplete-implementation"
+#pragma clang diagnostic ignored "-Wprotocol"
 @implementation NSString
 @end
 @implementation NSNumber

@@ -3,6 +3,7 @@
 // then fs/files.cpp, process/identity.cpp, net/sockets.cpp,
 // process/process_model.cpp and the other libSystem providers).
 #include "alchemy/darwin/libsystem/services_impl.hpp"
+#include "alchemy/darwin/libsystem/fs/program_stat.hpp"
 
 namespace alchemy {
 
@@ -289,7 +290,16 @@ void DarwinServices::Impl::install_all() {
     for (const auto target : {"_read", "_write", "_open", "_close", "_lseek"})
         context.install_export(std::string(system_library), std::string(target) + "$NOCANCEL", *context.resolve(system_library, target));
     install("_fstat", [this](auto& s, auto& m) { return stat(m, s.x[0], s.x[1], true); });
-    install("_stat", [this](auto& s, auto& m) { return stat(m, s.x[0], s.x[1], false); });
+    install("_stat", [this](auto& s, auto& m) {
+        try { return stat(m, s.x[0], s.x[1], false); }
+        catch (const ServiceError& error) {
+            if (error.value != enoent) throw;
+            const auto value = text(m, s.x[0]);
+            if ((!value.starts_with("/bin/") && !value.starts_with("/usr/") && !value.starts_with("/opt/")) ||
+                !is_virtual_program(value)) throw;
+            return program_stat(m, s.x[1], value);
+        }
+    });
     for (const auto target : {"stat", "fstat"}) for (const auto suffix : {"64", "$INODE64"}) {
         const auto original = std::string("_") + target;
         context.install_export(std::string(system_library), original + suffix, *context.resolve(system_library, original));
@@ -531,7 +541,10 @@ void DarwinServices::Impl::install_all() {
     }, 0);
     install("_chdir", [this](auto& s, auto& m) { const auto value = path(m, s.x[0]); if (is_random_device(value)) throw ServiceError{enotdir}; std::error_code error; if (!std::filesystem::is_directory(value, error)) throw ServiceError{error ? host_error(error) : enotdir};
         if (overlay) { overlay->cwd = std::filesystem::absolute(value); return std::uint64_t{0}; }
-        std::lock_guard lock(mutex); context.working_directory = std::filesystem::absolute(value); return std::uint64_t{0}; });
+        std::lock_guard lock(mutex);
+        context.working_directory = std::filesystem::absolute(value);
+        process_tree::set_cwd(guest_path_string(context.working_directory));
+        return std::uint64_t{0}; });
     install("_mkdir", [this](auto& s, auto& m) {
         const auto value = filesystem_path(m, s.x[0]);
         std::error_code error;

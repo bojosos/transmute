@@ -12,8 +12,10 @@
 @implementation NSEvent
 @end
 @implementation NSView
+@dynamic hidden;
 @end
 @implementation NSWindow
+@dynamic opaque, releasedWhenClosed;
 @end
 @implementation NSScreen
 @end

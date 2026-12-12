@@ -11,6 +11,7 @@
 extern "C" {
 #endif
 typedef double CGFloat;
+typedef uint16_t CGGlyph;
 typedef struct CGPoint { CGFloat x, y; } CGPoint;
 typedef struct CGSize { CGFloat width, height; } CGSize;
 typedef struct CGRect { CGPoint origin; CGSize size; } CGRect;
@@ -19,6 +20,49 @@ static inline CGSize CGSizeMake(CGFloat width, CGFloat height) { CGSize s = {wid
 static inline CGRect CGRectMake(CGFloat x, CGFloat y, CGFloat width, CGFloat height) {
     CGRect r = {{x, y}, {width, height}}; return r;
 }
+extern const CGPoint CGPointZero;
+extern const CGSize CGSizeZero;
+extern const CGRect CGRectZero, CGRectNull, CGRectInfinite;
+bool CGPointEqualToPoint(CGPoint a, CGPoint b);
+bool CGSizeEqualToSize(CGSize a, CGSize b);
+bool CGRectEqualToRect(CGRect a, CGRect b);
+bool CGRectIsEmpty(CGRect rect);
+bool CGRectIsNull(CGRect rect);
+bool CGRectIsInfinite(CGRect rect);
+bool CGRectIntersectsRect(CGRect a, CGRect b);
+bool CGRectContainsPoint(CGRect rect, CGPoint point);
+bool CGRectContainsRect(CGRect outer, CGRect inner);
+CGFloat CGRectGetMinX(CGRect rect);
+CGFloat CGRectGetMinY(CGRect rect);
+CGFloat CGRectGetMidX(CGRect rect);
+CGFloat CGRectGetMidY(CGRect rect);
+CGFloat CGRectGetMaxX(CGRect rect);
+CGFloat CGRectGetMaxY(CGRect rect);
+CGFloat CGRectGetWidth(CGRect rect);
+CGFloat CGRectGetHeight(CGRect rect);
+CGRect CGRectStandardize(CGRect rect);
+CGRect CGRectIntegral(CGRect rect);
+CGRect CGRectInset(CGRect rect, CGFloat dx, CGFloat dy);
+CGRect CGRectOffset(CGRect rect, CGFloat dx, CGFloat dy);
+CGRect CGRectIntersection(CGRect a, CGRect b);
+CGRect CGRectUnion(CGRect a, CGRect b);
+
+typedef struct CGAffineTransform { CGFloat a, b, c, d, tx, ty; } CGAffineTransform;
+extern const CGAffineTransform CGAffineTransformIdentity;
+CGAffineTransform CGAffineTransformMake(CGFloat a, CGFloat b, CGFloat c, CGFloat d, CGFloat tx, CGFloat ty);
+CGAffineTransform CGAffineTransformMakeTranslation(CGFloat tx, CGFloat ty);
+CGAffineTransform CGAffineTransformMakeScale(CGFloat sx, CGFloat sy);
+CGAffineTransform CGAffineTransformMakeRotation(CGFloat angle);
+CGAffineTransform CGAffineTransformTranslate(CGAffineTransform t, CGFloat tx, CGFloat ty);
+CGAffineTransform CGAffineTransformScale(CGAffineTransform t, CGFloat sx, CGFloat sy);
+CGAffineTransform CGAffineTransformRotate(CGAffineTransform t, CGFloat angle);
+CGAffineTransform CGAffineTransformConcat(CGAffineTransform a, CGAffineTransform b);
+CGAffineTransform CGAffineTransformInvert(CGAffineTransform t);
+bool CGAffineTransformIsIdentity(CGAffineTransform t);
+bool CGAffineTransformEqualToTransform(CGAffineTransform a, CGAffineTransform b);
+CGPoint CGPointApplyAffineTransform(CGPoint point, CGAffineTransform t);
+CGSize CGSizeApplyAffineTransform(CGSize size, CGAffineTransform t);
+CGRect CGRectApplyAffineTransform(CGRect rect, CGAffineTransform t);
 typedef uint32_t CGDirectDisplayID;
 typedef int32_t CGError;
 enum { kCGErrorSuccess = 0, kCGErrorFailure = 1000, kCGErrorIllegalArgument = 1001, kCGErrorNoneAvailable = 1011 };
@@ -36,12 +80,23 @@ CGError CGWarpMouseCursorPosition(CGPoint newCursorPosition);
 CGError CGAssociateMouseAndMouseCursorPosition(bool connected);
 CGError CGDisplayMoveCursorToPoint(CGDirectDisplayID display, CGPoint point);
 CGColorSpaceRef CGColorSpaceCreateWithName(CFStringRef name);
+CGColorSpaceRef CGColorSpaceCreateDeviceRGB(void);
+CGColorSpaceRef CGColorSpaceCreateDeviceGray(void);
+size_t CGColorSpaceGetNumberOfComponents(CGColorSpaceRef space);
 CGColorSpaceRef CGColorSpaceRetain(CGColorSpaceRef space);
 void CGColorSpaceRelease(CGColorSpaceRef space);
 
 /* Colors and images (Core Foundation types), as the Swift CoreGraphics and SwiftUI overlays use them. */
 typedef struct CGColor *CGColorRef;
 typedef struct CGImage *CGImageRef;
+CGColorRef CGColorCreate(CGColorSpaceRef space, const CGFloat *components);
+CGColorRef CGColorRetain(CGColorRef color);
+void CGColorRelease(CGColorRef color);
+CGImageRef CGImageRetain(CGImageRef image);
+void CGImageRelease(CGImageRef image);
+size_t CGImageGetWidth(CGImageRef image);
+size_t CGImageGetHeight(CGImageRef image);
+size_t CGImageGetBytesPerRow(CGImageRef image);
 CGColorRef CGColorCreateGenericGray(CGFloat gray, CGFloat alpha);
 CGColorRef CGColorCreateGenericRGB(CGFloat red, CGFloat green, CGFloat blue, CGFloat alpha);
 CGColorRef CGColorGetConstantColor(CFStringRef colorName);
@@ -54,6 +109,63 @@ extern const CFStringRef kCGColorClear;
 /* Contexts and paths (Core Foundation types), as the Swift CoreGraphics overlay uses them. */
 typedef struct CGContext *CGContextRef;
 typedef const struct CGPath *CGPathRef;
+typedef struct CGPath *CGMutablePathRef;
+CGMutablePathRef CGPathCreateMutable(void);
+CGPathRef CGPathCreateWithRect(CGRect rect, const CGAffineTransform *transform);
+CGPathRef CGPathCreateWithEllipseInRect(CGRect rect, const CGAffineTransform *transform);
+void CGPathRelease(CGPathRef path);
+void CGPathMoveToPoint(CGMutablePathRef path, const CGAffineTransform *transform, CGFloat x, CGFloat y);
+void CGPathAddLineToPoint(CGMutablePathRef path, const CGAffineTransform *transform, CGFloat x, CGFloat y);
+void CGPathAddRect(CGMutablePathRef path, const CGAffineTransform *transform, CGRect rect);
+void CGPathCloseSubpath(CGMutablePathRef path);
+CGRect CGPathGetBoundingBox(CGPathRef path);
+bool CGPathContainsPoint(CGPathRef path, const CGAffineTransform *transform, CGPoint point, bool evenOdd);
+
+typedef uint32_t CGBitmapInfo;
+typedef uint32_t CGImageAlphaInfo;
+enum {
+    kCGImageAlphaNone = 0, kCGImageAlphaPremultipliedLast = 1, kCGImageAlphaPremultipliedFirst = 2,
+    kCGImageAlphaLast = 3, kCGImageAlphaFirst = 4, kCGImageAlphaNoneSkipLast = 5,
+    kCGImageAlphaNoneSkipFirst = 6, kCGImageAlphaOnly = 7,
+    kCGBitmapAlphaInfoMask = 0x1f, kCGBitmapFloatComponents = 0x100,
+    kCGBitmapByteOrderDefault = 0, kCGBitmapByteOrder16Little = 0x1000, kCGBitmapByteOrder32Little = 0x2000,
+    kCGBitmapByteOrder16Big = 0x3000, kCGBitmapByteOrder32Big = 0x4000
+};
+CGContextRef CGBitmapContextCreate(void *data, size_t width, size_t height, size_t bitsPerComponent,
+                                    size_t bytesPerRow, CGColorSpaceRef space, uint32_t bitmapInfo);
+void *CGBitmapContextGetData(CGContextRef context);
+size_t CGBitmapContextGetWidth(CGContextRef context);
+size_t CGBitmapContextGetHeight(CGContextRef context);
+size_t CGBitmapContextGetBytesPerRow(CGContextRef context);
+CGImageRef CGBitmapContextCreateImage(CGContextRef context);
+CGContextRef CGContextRetain(CGContextRef context);
+void CGContextRelease(CGContextRef context);
+void CGContextSaveGState(CGContextRef context);
+void CGContextRestoreGState(CGContextRef context);
+CGAffineTransform CGContextGetCTM(CGContextRef context);
+void CGContextConcatCTM(CGContextRef context, CGAffineTransform transform);
+void CGContextTranslateCTM(CGContextRef context, CGFloat tx, CGFloat ty);
+void CGContextScaleCTM(CGContextRef context, CGFloat sx, CGFloat sy);
+void CGContextRotateCTM(CGContextRef context, CGFloat angle);
+void CGContextSetAlpha(CGContextRef context, CGFloat alpha);
+void CGContextSetTextPosition(CGContextRef context, CGFloat x, CGFloat y);
+void CGContextSetRGBFillColor(CGContextRef context, CGFloat red, CGFloat green, CGFloat blue, CGFloat alpha);
+void CGContextSetRGBStrokeColor(CGContextRef context, CGFloat red, CGFloat green, CGFloat blue, CGFloat alpha);
+void CGContextSetFillColorWithColor(CGContextRef context, CGColorRef color);
+void CGContextSetStrokeColorWithColor(CGContextRef context, CGColorRef color);
+void CGContextSetLineWidth(CGContextRef context, CGFloat width);
+void CGContextFillRect(CGContextRef context, CGRect rect);
+void CGContextStrokeRect(CGContextRef context, CGRect rect);
+void CGContextClearRect(CGContextRef context, CGRect rect);
+void CGContextClipToRect(CGContextRef context, CGRect rect);
+void CGContextFillEllipseInRect(CGContextRef context, CGRect rect);
+void CGContextBeginPath(CGContextRef context);
+void CGContextAddPath(CGContextRef context, CGPathRef path);
+void CGContextMoveToPoint(CGContextRef context, CGFloat x, CGFloat y);
+void CGContextAddLineToPoint(CGContextRef context, CGFloat x, CGFloat y);
+void CGContextClosePath(CGContextRef context);
+void CGContextStrokePath(CGContextRef context);
+void CGContextFillPath(CGContextRef context);
 void CGContextDrawImage(CGContextRef c, CGRect rect, CGImageRef image);
 void CGContextDrawTiledImage(CGContextRef c, CGRect rect, CGImageRef image);
 bool CGRectMakeWithDictionaryRepresentation(CFDictionaryRef dict, CGRect *rect);
@@ -64,6 +176,8 @@ typedef enum __attribute__((enum_extensibility(open))) CGLineCap : int32_t {
 typedef enum __attribute__((enum_extensibility(open))) CGLineJoin : int32_t {
     kCGLineJoinMiter = 0, kCGLineJoinRound = 1, kCGLineJoinBevel = 2
 } CGLineJoin;
+void CGContextSetLineCap(CGContextRef context, CGLineCap cap);
+void CGContextSetLineJoin(CGContextRef context, CGLineJoin join);
 #ifdef __cplusplus
 }
 #endif

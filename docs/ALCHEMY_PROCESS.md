@@ -379,11 +379,21 @@ gives `system()` and `popen()` a real pid and the usual status.
 - Pipelines with `|` and `!`.
 - Lists with `;`, newlines, `&&` and `||`.
 - Comments.
-- The built-ins `:`, `true`, `false`, `exit`, `echo` (with `-n`), `cd`,
+- The built-ins `:`, `true`, `false`, `exit`, `echo` (with `-n`), `cd`, `pwd`,
   `export`, `unset` and `exec`, plus `command -v NAME`, `getconf ARG_MAX`
   (1048576) and `ps` (the header only: no process is visible).
-- Options `-c`, `-e`, and script files. `-u`, `-x`, `-f` and `-h` are
+- Options `-c`, `-e`, `-i`, and script files. `-u`, `-x`, `-f` and `-h` are
   accepted and have no effect.
+- On a pseudo-terminal slave, or with `-i`, the shell reads one command at
+  a time, keeping variables, status and working directory between prompts.
+  A script or `-c` still takes precedence. The shell temporarily turns off
+  kernel echo, canonical input and signal processing while editing a line,
+  then restores the previous settings before running the command.
+- The virtual `/usr/sbin/lsof` and `/usr/bin/lsof` handle working-directory
+  queries such as `lsof -a -p PID -d cwd -Fn` for live Alchemy processes.
+  VS Code uses `lsof -OPln -p PID | grep cwd`. The built-in `grep`
+  filters standard input by a literal string, with optional `-F`.
+  They cannot enumerate host processes or other open files.
 
 **Unsupported, with an explicit `sh: ...` message and exit status 2:**
 
@@ -667,6 +677,7 @@ job object that must be empty once the top-level process has exited:
 | `kill` | `kill(pid, 0)`, SIGTERM and SIGKILL to a process group, then `waitpid` |
 | `violation` | A forbidden call and a bare `_exit` on the child side make `fork()` fail with ENOSYS |
 | `shell` | Quoting, expansion, defaults, `&&`/`||`, a pipeline into a guest child, environment prefixes |
+| `interactive` | Shell and lsof metadata, a live prompt on a PTY, single echo, editing and interruption, persistent state, working directory and exit status |
 | `installer` | `command -v`, `getconf ARG_MAX`, `ps` and `socketfilterfw` through `popen` and `system` |
 | `superuser` | Under `ALCHEMY_SUPERUSER=1` (alchemy-fx only): root identity; a fork child's `setenv`, `setgid` and `setuid` reach its exec'd image and leave the parent unchanged; a child spawned with an empty environment is still root |
 | `exec` | `execve` in place keeps the pid and passes the exit status through |

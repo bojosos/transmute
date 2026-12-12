@@ -26,6 +26,7 @@ struct Shared {
     std::uint64_t start_seconds, start_microseconds;
     char path[1024];
     char name[256];
+    char cwd[1024];
 };
 
 void copy_text(char (&target)[1024], std::string_view value) { const auto n = std::min(value.size(), sizeof target - 1); std::memcpy(target, value.data(), n); target[n] = 0; }
@@ -50,7 +51,7 @@ std::mutex self_mutex;
 std::optional<Record> self_record;
 
 // The session-wide named section of a published record.
-std::string object_name(std::uint32_t pid) { return "alchemy-process-" + std::to_string(pid); }
+std::string object_name(std::uint32_t pid) { return "alchemy-process-v2-" + std::to_string(pid); }
 
 host::Handle self_object;
 Shared* self_view{};
@@ -74,13 +75,15 @@ std::optional<Record> read_shared(const Shared& shared) {
         record.pid = shared.pid; record.ppid = shared.ppid; record.pgid = shared.pgid; record.uid = shared.uid; record.gid = shared.gid;
         record.pidversion = shared.pidversion; record.host_pid = shared.host_pid;
         record.start_seconds = shared.start_seconds; record.start_microseconds = shared.start_microseconds;
-        char path[sizeof shared.path], name[sizeof shared.name];
+        char path[sizeof shared.path], name[sizeof shared.name], cwd[sizeof shared.cwd];
         std::memcpy(path, shared.path, sizeof path); std::memcpy(name, shared.name, sizeof name);
+        std::memcpy(cwd, shared.cwd, sizeof cwd);
         std::atomic_thread_fence(std::memory_order_acquire);
         if (shared.sequence.load(std::memory_order_relaxed) != before) continue;
         if (shared.magic != Shared::expected_magic || !record.pid) return std::nullopt;
         path[sizeof path - 1] = 0; name[sizeof name - 1] = 0;
-        record.path = path; record.name = name;
+        cwd[sizeof cwd - 1] = 0;
+        record.path = path; record.name = name; record.cwd = cwd;
         return record;
     }
     return std::nullopt;
@@ -121,10 +124,23 @@ Record publish(Record record) {
         shared.pidversion = record.pidversion; shared.host_pid = record.host_pid;
         shared.start_seconds = record.start_seconds; shared.start_microseconds = record.start_microseconds;
         copy_text(shared.path, record.path); copy_text(shared.name, record.name);
+        if (record.cwd.size() < sizeof shared.cwd) copy_text(shared.cwd, record.cwd);
+        else shared.cwd[0] = 0;
         shared.sequence.fetch_add(1, std::memory_order_release);
     }
     self_record = record;
     return record;
+}
+
+void set_cwd(std::string cwd) {
+    std::lock_guard lock(self_mutex);
+    if (!self_record) return;
+    self_record->cwd = std::move(cwd);
+    if (!self_view) return;
+    self_view->sequence.fetch_add(1, std::memory_order_acq_rel);
+    if (self_record->cwd.size() < sizeof self_view->cwd) copy_text(self_view->cwd, self_record->cwd);
+    else self_view->cwd[0] = 0;
+    self_view->sequence.fetch_add(1, std::memory_order_release);
 }
 
 std::optional<Record> self() {

@@ -10,6 +10,8 @@ param(
 # stages and reports the exit status, wall time, probe hits and last error of
 # each. The render stage draws the factory Cube with Cycles CPU at 16 x 16,
 # one sample, and checks the PNG.
+# Optional -Stages edit,edit-gui verifies mesh editing and a .blend round trip.
+# The GUI stage runs the edit from a timer in a cloaked 3D viewport.
 $ErrorActionPreference = 'Stop'
 $R = (Resolve-Path "$PSScriptRoot/..").Path -replace '\\', '/'
 # Artifacts live in the main checkout (absent from git worktrees).
@@ -29,7 +31,11 @@ $renderPy = "import bpy; s = bpy.context.scene; s.render.engine = 'CYCLES'; s.cy
     "s.render.resolution_percentage = 100; s.render.threads_mode = 'FIXED'; s.render.threads = $Threads; " +
     "s.render.image_settings.file_format = 'PNG'; s.render.filepath = '" + (G "$OutDir/render_0001.png") + "'; " +
     "bpy.ops.render.render(write_still=True); print('ALCHEMY RENDER DONE')"
+$editArgs = @('--factory-startup', '-noaudio', '-t', "$Threads", '--python-exit-code', '1',
+              '--python', (G "$R/scripts/blender_edit_probe.py"), '--')
 $stageArgs = @{
+    edit = @('-b') + $editArgs
+    'edit-gui' = $editArgs
     version = @('--version')
     factory = @('-b', '--factory-startup', '-noaudio')
     python  = @('-b', '--factory-startup', '-noaudio', '--python-expr',
@@ -38,12 +44,31 @@ $stageArgs = @{
 }
 
 foreach ($stage in $Stages) {
+    if (-not $stageArgs.ContainsKey($stage)) { throw "Unknown Blender stage: $stage" }
+    $editing = $stage -in @('edit', 'edit-gui')
     if ($stage -eq 'render' -and (Test-Path $png)) { Remove-Item $png }
     $all = @('--runtime-dir', $Runtime, $Blender) + $stageArgs[$stage]
+    if ($editing) {
+        $blend = "$OutDir/$stage-$([Guid]::NewGuid().ToString('N')).blend"
+        $all += (G $blend)
+    }
     $psi = New-Object System.Diagnostics.ProcessStartInfo
     $psi.FileName = (Resolve-Path $Exe).Path
     $psi.Arguments = ($all | ForEach-Object { Quote $_ }) -join ' '
     $psi.UseShellExecute = $false
+    $psi.CreateNoWindow = $true
+    if ($editing) {
+        # Keep Blender's quit.blend recovery file in the probe directory.
+        $psi.EnvironmentVariables['TEMP'] = $OutDir
+        $psi.EnvironmentVariables['TMP'] = $OutDir
+        $psi.EnvironmentVariables['TMPDIR'] = (G $OutDir)
+        $psi.EnvironmentVariables['ALCHEMY_GUI_CLOAK'] = '1'
+        $psi.EnvironmentVariables['ALCHEMY_GUI_NO_ACTIVATE'] = '1'
+        $psi.EnvironmentVariables['ALCHEMY_GUI_NO_CRASH_DIALOG'] = '1'
+        # A first launch can ask to continue with limited platform support.
+        $psi.EnvironmentVariables['ALCHEMY_GUI_AUTODISMISS_ALERTS'] = '0'
+        $psi.EnvironmentVariables['ALCHEMY_NETWORK'] = 'loopback'
+    }
     $psi.RedirectStandardOutput = $true
     $psi.RedirectStandardError = $true
     if ($Probe -ne 'off') { $psi.EnvironmentVariables['ALCHEMY_PROBE_MISSING'] = $Probe }
@@ -74,5 +99,9 @@ foreach ($stage in $Stages) {
     }
     '{0,-8} {1,-12} {2,7} ms probe_calls={3}{4}' -f $stage, $status, $sw.ElapsedMilliseconds, $calls, $extra
     if ($last) { "         last: $last" }
+    if ($editing -and ($timedOut -or $p.ExitCode -ne 0 -or $calls -or
+            -not $out.Contains('ALCHEMY EDIT verified') -or -not (Test-Path -LiteralPath $blend))) {
+        throw "Blender $stage failed, see $OutDir/$stage.out and $OutDir/$stage.err"
+    }
 }
 "logs: $OutDir"

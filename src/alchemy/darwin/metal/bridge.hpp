@@ -195,6 +195,9 @@ void install_objects(Runtime& runtime);
 [[nodiscard]] std::filesystem::path host_path_from_url(Address url);
 [[nodiscard]] std::shared_ptr<Buffer> buffer_of_object(Address object);
 [[nodiscard]] std::shared_ptr<Texture> texture_of_object_ptr(Address object);
+// MetalFX accepts only this bridge's live devices and recording command buffers.
+[[nodiscard]] std::shared_ptr<Device> find_device(ObjcRuntime& objc, Address object);
+[[nodiscard]] std::shared_ptr<CommandBuffer> recording_buffer(Address object);
 // Posts host work onto the Metal completion thread (runs synchronously if unavailable).
 void run_on_completion_thread(std::function<void()> work);
 

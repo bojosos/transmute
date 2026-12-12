@@ -166,9 +166,12 @@ endfunction()
 
 file(GLOB alchemy_gui_runtime_headers
     "${PROJECT_SOURCE_DIR}/runtime/include/AppKit/*.h" "${PROJECT_SOURCE_DIR}/runtime/include/Metal/*.h"
-    "${PROJECT_SOURCE_DIR}/runtime/include/QuartzCore/*.h" "${PROJECT_SOURCE_DIR}/runtime/include/CoreGraphics/*.h"
-    "${PROJECT_SOURCE_DIR}/runtime/include/Foundation/*.h" "${PROJECT_SOURCE_DIR}/runtime/include/CoreFoundation/*.h")
-set(ALCHEMY_GUI_RUNTIME_HEADERS ${alchemy_gui_runtime_headers} "${PROJECT_SOURCE_DIR}/runtime/objc/AlchemyObjC.h")
+    "${PROJECT_SOURCE_DIR}/runtime/include/QuartzCore/*.h" "${PROJECT_SOURCE_DIR}/runtime/include/MetalKit/*.h"
+    "${PROJECT_SOURCE_DIR}/runtime/include/Carbon/*.h" "${PROJECT_SOURCE_DIR}/runtime/include/ApplicationServices/*.h"
+    "${PROJECT_SOURCE_DIR}/runtime/include/CoreText/*.h" "${PROJECT_SOURCE_DIR}/runtime/include/ImageIO/*.h"
+    "${PROJECT_SOURCE_DIR}/runtime/include/CoreServices/*.h")
+set(ALCHEMY_GUI_RUNTIME_HEADERS ${alchemy_gui_runtime_headers} ${alchemy_foundation_headers}
+    "${PROJECT_SOURCE_DIR}/runtime/include/MacTypes.h" "${PROJECT_SOURCE_DIR}/runtime/objc/AlchemyObjC.h")
 
 function(alchemy_gui_object name source)
     set(language_flags)

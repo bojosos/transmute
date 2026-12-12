@@ -69,18 +69,42 @@ public struct NSHostingSizingOptions: OptionSet {
 }
 
 open class NSHostingView<Content: View>: NSView {
-    public var rootView: Content
+    private let graph = _HostGraph()
+    private var mounted: _HostedLayout?
+    public var rootView: Content {
+        didSet { rebuild() }
+    }
     public var sizingOptions: NSHostingSizingOptions = [.minSize, .intrinsicContentSize, .maxSize]
     public required init(rootView: Content) {
         self.rootView = rootView
         super.init(frame: CGRect())
+        graph.invalidate = { [weak self] in self?.rebuild() }
+        rebuild()
+        frame = CGRect(origin: CGPoint(), size: intrinsicContentSize)
+    }
+    public var intrinsicContentSize: CGSize { mounted?.size ?? CGSize() }
+    open override var frame: CGRect {
+        didSet { mounted?.aligned(in: bounds) }
+    }
+    private func rebuild() {
+        let layout = graph.render(rootView)
+        for child in mounted?.views ?? [] { child.removeFromSuperview() }
+        mounted = layout
+        layout.aligned(in: bounds)
+        for child in layout.views { addSubview(child) }
+        setNeedsDisplay(true)
     }
 }
 
 open class NSHostingController<Content: View>: NSViewController {
-    public var rootView: Content
+    private let host: NSHostingView<Content>
+    public var rootView: Content {
+        get { host.rootView }
+        set { host.rootView = newValue }
+    }
     public init(rootView: Content) {
-        self.rootView = rootView
+        host = NSHostingView(rootView: rootView)
         super.init(nibName: nil, bundle: nil)
+        view = host
     }
 }

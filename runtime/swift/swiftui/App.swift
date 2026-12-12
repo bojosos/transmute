@@ -6,22 +6,71 @@ public protocol App {
     init()
 }
 
+/// Opt in before even the app's stored @State properties are initialized.
+/// Only for applications built entirely against Alchemy's SwiftUI module.
+public protocol AlchemySourceApp: App {}
+
 extension App {
-    /// Builds the app and its scene tree, installs its delegate adaptor's delegate, and runs the application.
-    /// Scenes are not shown yet (each scene type stops explicitly when its body is needed); an app whose UI comes
-    /// from its AppKit delegate runs.
+    /// Settings stays closed until requested. A Window or WindowGroup opens
+    /// its first window when the application starts.
     public static func main() {
         _LayoutSurvey.runIfRequested()
+        if Self.self is any AlchemySourceApp.Type { AlchemySwiftUI.enableSourceLayouts() }
         let app = Self()
-        _ = app.body
+        let scene = app.body
         let application = NSApplication.shared
         for child in Mirror(reflecting: app).children {
             if let adaptor = child.value as? _ApplicationDelegateAdaptorProtocol {
                 application.delegate = adaptor._delegate
             }
         }
-        application.run()
+        let window = (scene as? _InitialWindow)?.openWindow()
+        withExtendedLifetime((app, scene, window)) { application.run() }
     }
+}
+
+private protocol _InitialWindow {
+    func openWindow() -> NSWindow?
+}
+
+private func _makeWindow<Content: View>(_ title: String, _ view: Content) -> NSWindow {
+    let host = NSHostingView(rootView: view)
+    var size = host.intrinsicContentSize
+    if size.width <= 0 { size.width = 480 }
+    if size.height <= 0 { size.height = 320 }
+    // Titled, closable, miniaturizable and resizable, buffered backing.
+    let rect = CGRect(origin: CGPoint(x: 80, y: 80), size: size)
+    let window = NSWindow(contentRect: rect, styleMask: 15, backing: 2, defer: false)
+    window.setReleasedWhenClosed(false)
+    window.title = title._bridgeToObjectiveC()
+    window.contentView = host
+    window.makeKeyAndOrderFront(nil)
+    return window
+}
+
+extension Window: _InitialWindow {
+    fileprivate func openWindow() -> NSWindow? { _makeWindow(title._plain, content) }
+}
+
+public struct WindowGroup<Content: View>: Scene {
+    internal var content: Content
+    internal var title: String
+    public init(@ViewBuilder content: () -> Content) {
+        self.init("", content: content)
+    }
+    public init<S: StringProtocol>(_ title: S, @ViewBuilder content: () -> Content) {
+        self.title = String(title)
+        self.content = content()
+    }
+    public var body: Never { _alchemyUnimplemented("WindowGroup.body") }
+}
+
+extension WindowGroup: _InitialWindow {
+    fileprivate func openWindow() -> NSWindow? { _makeWindow(title, content) }
+}
+
+extension _CommandsScene: _InitialWindow {
+    fileprivate func openWindow() -> NSWindow? { (scene as? _InitialWindow)?.openWindow() }
 }
 
 public protocol Scene {
