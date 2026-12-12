@@ -1,4 +1,5 @@
 #include "alchemy/darwin/foundation/date_format.hpp"
+#include "alchemy/darwin/foundation/calendar.hpp"
 
 #include <algorithm>
 #include <array>
@@ -255,7 +256,8 @@ std::u16string format(const std::u16string& pattern, double reference, std::int6
     return out;
 }
 
-std::optional<double> parse(const std::u16string& pattern, const std::u16string& text, std::int64_t offset, std::optional<double> default_reference) {
+std::optional<double> parse(const std::u16string& pattern, const std::u16string& text, std::int64_t offset,
+                            std::optional<double> default_reference, bool lenient) {
     Civil c = default_reference ? civil(*default_reference, offset) : Civil{2000, 1, 1, 0, 0, 0, 0, 0, 0};
     std::optional<bool> pm;
     std::optional<std::int64_t> parsed_offset;
@@ -306,7 +308,15 @@ std::optional<double> parse(const std::u16string& pattern, const std::u16string&
             else return std::nullopt;
             at += 2;
             break;
-        case u'h': case u'K': case u'H': case u'k': value = digits(1, 2); if (!value) return std::nullopt; c.hour = *value % (token.letter == u'k' ? 24 : 24); break;
+        case u'h': case u'K': case u'H': case u'k': {
+            value = digits(1, 2);
+            if (!value) return std::nullopt;
+            const auto cycle = token.letter == u'h' || token.letter == u'K' ? 12 : 24;
+            const bool one_based = token.letter == u'h' || token.letter == u'k';
+            if (!lenient && (one_based ? *value == 0 || *value > cycle : *value >= cycle)) return std::nullopt;
+            c.hour = one_based && *value == cycle ? 0 : *value;
+            break;
+        }
         case u'm': value = digits(1, 2); if (!value) return std::nullopt; c.minute = *value; break;
         case u's': value = digits(1, 2); if (!value) return std::nullopt; c.second = *value; break;
         case u'S': {
@@ -336,7 +346,8 @@ std::optional<double> parse(const std::u16string& pattern, const std::u16string&
     }
     if (at != text.size()) return std::nullopt;
     if (pm) { c.hour %= 12; if (*pm) c.hour += 12; }
-    if (c.day < 1 || c.day > 31 || c.hour > 23 || c.minute > 59 || c.second > 60) return std::nullopt;
+    if (!lenient && (c.day < 1 || c.day > calendar::days_in_month(c.year, c.month) ||
+                     c.hour > 23 || c.minute > 59 || c.second > 59)) return std::nullopt;
     return reference_seconds(c, parsed_offset.value_or(offset));
 }
 

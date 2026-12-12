@@ -164,8 +164,11 @@ void test_dynamic_registration() {
         static_cast<void>(f.call("_class_replaceMethodsBulk", {cls, names, imps, kinds, 1}));
         require(f.call("_objc_msgSend", {object, sel}) == 42 && f.call("_object_getMethodImplementation", {object, sel}) == second,
                 "class_replaceMethodsBulk / object_getMethodImplementation");
-        require(f.call("__method_setImplementationRawUnsafe", {method, first}) == second && f.call("_objc_msgSend", {object, sel}) == 27,
-                "_method_setImplementationRawUnsafe");
+        // objc4/cache-sel-hash exercises this SPI specifically because it
+        // changes the method descriptor without invalidating cached sends.
+        require(f.call("__method_setImplementationRawUnsafe", {method, first}) == second &&
+                f.call("_method_getImplementation", {method}) == first, "raw replacement did not update the method");
+        require(f.call("_objc_msgSend", {object, sel}) == 42, "raw replacement evicted the cached implementation");
         const auto reference = f.process.allocate_guest(8);
         f.engine.write64(reference, cls);
         require(f.call("_objc_loadClassref", {reference}) == cls && f.call("_gdb_class_getClass", {cls}) == cls, "objc_loadClassref / gdb_class_getClass");

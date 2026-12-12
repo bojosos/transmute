@@ -512,21 +512,84 @@ void DarwinServices::Impl::install_extra() {
     install("_flockfile", [this](auto& s, auto&) { stream(s.x[0]).lock->lock(); return std::uint64_t{0}; });
     install("_funlockfile", [this](auto& s, auto&) { stream(s.x[0]).lock->unlock(); return std::uint64_t{0}; });
     install("_ftrylockfile", [this](auto& s, auto&) { return stream(s.x[0]).lock->try_lock() ? std::uint64_t{0} : std::uint64_t{1}; });
-    install("_fputwc", [this](auto& s, auto& m) { if (s.x[0] > 127) throw ServiceError{92}; const char character = static_cast<char>(s.x[0]); static_cast<void>(output_stream(m, s.x[1], std::string_view(&character, 1))); return s.x[0]; }, UINT32_MAX);
-    install("_getwc", [this](auto& s, auto& m) {
-        const auto byte = context.allocate_guest(1);
-        try { const auto count = read_stream(m, s.x[0], byte, 1); const auto result = count ? static_cast<std::uint64_t>(m.read8(byte)) : UINT32_MAX; context.release_guest(byte); if (!count) { std::lock_guard lock(mutex); streams.at(s.x[0]).eof = true; } if (count && result > 127) throw ServiceError{92}; return result; }
-        catch (...) { if (m.query_region(byte)) context.release_guest(byte); throw; }
+    const auto encoding_error = [this](auto& m, std::uint64_t file) {
+        std::lock_guard lock(mutex);
+        streams.at(file).error = true;
+        m.write8(file + 16, static_cast<std::uint8_t>(m.read8(file + 16) | 0x40));
+        throw ServiceError{92}; // EILSEQ
+    };
+    const auto write_wide = [this, encoding_error](auto& m, std::uint64_t file, std::u32string_view value) {
+        const auto record = stream(file, 1);
+        std::lock_guard stream_lock(*record.lock);
+        for (const auto c : value)
+            if (!unicode_scalar(c) || (!record.utf8 && c > 255)) encoding_error(m, file);
+        std::string bytes;
+        if (record.utf8) bytes = utf32_to_utf8(value);
+        else {
+            bytes.reserve(value.size());
+            for (const auto c : value) bytes.push_back(static_cast<char>(c));
+        }
+        static_cast<void>(output_stream(m, file, bytes, 1));
+    };
+    const auto put_wide = [write_wide](auto& m, std::uint64_t file, std::uint32_t scalar) {
+        const auto c = static_cast<char32_t>(scalar);
+        write_wide(m, file, {&c, 1});
+        return scalar;
+    };
+    install("_fputwc", [put_wide](auto& s, auto& m) {
+        return put_wide(m, s.x[1], static_cast<std::uint32_t>(s.x[0]));
     }, UINT32_MAX);
-    install("_ungetwc", [this](auto& s, auto&) { if (s.x[0] > 127) return static_cast<std::uint64_t>(UINT32_MAX); const auto value = stream(s.x[1]); if (value.pushed != -1) return static_cast<std::uint64_t>(UINT32_MAX); std::lock_guard lock(mutex); streams.at(s.x[1]).pushed = static_cast<int>(s.x[0]); streams.at(s.x[1]).eof = false; return s.x[0]; }, UINT32_MAX);
+    const auto get_wide = [this, encoding_error](auto& m, std::uint64_t file) -> std::uint32_t {
+        const auto record = stream(file, 1);
+        std::lock_guard stream_lock(*record.lock);
+        {
+            std::lock_guard lock(mutex);
+            auto& current = streams.at(file);
+            if (current.pushed != -1) {
+                const auto c = current.pushed;
+                current.pushed = -1;
+                return static_cast<std::uint32_t>(c);
+            }
+        }
+        // Use the FILE's one-byte buffer. Keep the stream lock across all
+        // continuation reads, including when a pipe splits the encoding.
+        const auto byte = file + 119;
+        if (!read_stream(m, file, byte, 1)) return UINT32_MAX;
+        const auto lead = m.read8(byte);
+        if (!record.utf8 || lead < 0x80) return lead;
+        if (lead < 0xc2 || lead > 0xf4) encoding_error(m, file);
+        const unsigned extra = lead < 0xe0 ? 1 : lead < 0xf0 ? 2 : 3;
+        std::uint32_t c = lead & (0x3fU >> extra);
+        for (unsigned i = 0; i < extra; ++i) {
+            if (!read_stream(m, file, byte, 1)) encoding_error(m, file);
+            const auto part = m.read8(byte);
+            if ((part & 0xc0) != 0x80) encoding_error(m, file);
+            c = (c << 6) | (part & 0x3f);
+        }
+        if ((extra == 2 && c < 0x800) || (extra == 3 && c < 0x10000) || !unicode_scalar(c)) encoding_error(m, file);
+        return c;
+    };
+    install("_getwc", [get_wide](auto& s, auto& m) { return get_wide(m, s.x[0]); }, UINT32_MAX);
+    install("_ungetwc", [this](auto& s, auto& m) -> std::uint64_t {
+        const auto c = static_cast<std::uint32_t>(s.x[0]);
+        if (!unicode_scalar(c)) return UINT32_MAX;
+        const auto record = stream(s.x[1], 1);
+        if (!record.utf8 && c > 255) return UINT32_MAX;
+        std::lock_guard stream_lock(*record.lock);
+        std::lock_guard lock(mutex);
+        auto& current = streams.at(s.x[1]);
+        if (current.pushed != -1) return UINT32_MAX;
+        current.pushed = static_cast<int>(c);
+        current.eof = false;
+        m.write8(s.x[1] + 16, static_cast<std::uint8_t>(m.read8(s.x[1] + 16) & ~0x20U));
+        return c;
+    }, UINT32_MAX);
     context.install_export(std::string(system_library), "_fgetwc", *context.resolve(system_library, "_getwc"));
     context.install_export(std::string(system_library), "_putwc", *context.resolve(system_library, "_fputwc"));
-    install("_putwchar", [this](auto& s, auto& m) { if (s.x[0] > 127) throw ServiceError{92}; const char character = static_cast<char>(s.x[0]); static_cast<void>(output_stream(m, standard_streams[1], std::string_view(&character, 1))); return s.x[0]; }, UINT32_MAX);
-    install("_getwchar", [this](auto&, auto&) {
-        const auto getwc = context.resolve(system_library, "_getwc");
-        const std::array<std::uint64_t, 1> arguments{standard_streams[0]};
-        return EngineAdapter(context.calling_engine()).call(getwc->address, arguments) & 0xffffffffULL;
+    install("_putwchar", [this, put_wide](auto& s, auto& m) {
+        return put_wide(m, standard_streams[1], static_cast<std::uint32_t>(s.x[0]));
     }, UINT32_MAX);
+    install("_getwchar", [this, get_wide](auto&, auto& m) { return get_wide(m, standard_streams[0]); }, UINT32_MAX);
     install("_snprintf_l", [this](auto& s, auto& m) { validate_locale(s.x[2]); const auto value = format(m, s.x[3], s.sp); if (s.x[1]) put_text(m, s.x[0], std::string_view(value.data(), static_cast<std::size_t>(std::min<std::uint64_t>(value.size(), s.x[1] - 1)))); return static_cast<std::uint64_t>(value.size()); }, UINT32_MAX);
     install("_asprintf_l", [this](auto& s, auto& m) { validate_locale(s.x[1]); const auto value = format(m, s.x[2], s.sp); const auto address = allocate(value.size() + 1); put_text(m, address, value); m.write64(s.x[0], address); return static_cast<std::uint64_t>(value.size()); }, UINT32_MAX);
     // The *printf_l forms: the C locale is the only one, so they print as their plain forms.
@@ -593,13 +656,16 @@ void DarwinServices::Impl::install_extra() {
         if (written) put_text(m, s.x[0], std::string_view(buffer.data(), written));
         return static_cast<std::uint64_t>(written);
     }, 0);
-    install("_swprintf", [](auto& s, auto& m) {
-        const auto value = wide_format_text(m, s.x[2], s.sp);
-        if (s.x[1] <= value.size()) return static_cast<std::uint64_t>(UINT32_MAX);
-        for (std::size_t at = 0; at < value.size(); ++at) m.write32(add(s.x[0], at * 4), static_cast<std::uint32_t>(value[at]));
-        m.write32(add(s.x[0], value.size() * 4), 0);
-        return static_cast<std::uint64_t>(value.size());
-    }, UINT32_MAX);
+    for (const bool va : {false, true})
+        install(va ? "_vswprintf" : "_swprintf", [va](auto& s, auto& m) -> std::uint64_t {
+            const auto capacity = s.x[1];
+            if (!capacity) return UINT32_MAX;
+            const auto value = wide_format_text(m, s.x[2], va ? s.x[3] : s.sp);
+            const auto count = std::min<std::uint64_t>(capacity - 1, value.size());
+            for (std::size_t at = 0; at < count; ++at) m.write32(add(s.x[0], at * 4), static_cast<std::uint32_t>(value[at]));
+            m.write32(add(s.x[0], count * 4), 0);
+            return count == value.size() ? count : UINT32_MAX;
+        }, UINT32_MAX);
     // Wide-character printf: wide_format_text. swscanf over the narrow
     // implementation: formats and scanned input must be ASCII (C locale), and
     // wide string/character conversions (%ls, %lc, %S, %C, %l[) fail explicitly.
@@ -625,18 +691,6 @@ void DarwinServices::Impl::install_extra() {
             if (next < narrow.size() && narrow[next] == '%') at = next;
         }
     };
-    install("_vswprintf", [](auto& s, auto& m) {
-        const auto value = wide_format_text(m, s.x[2], s.x[3]);
-        if (s.x[1] <= value.size()) return static_cast<std::uint64_t>(UINT32_MAX);
-        for (std::size_t at = 0; at < value.size(); ++at) m.write32(add(s.x[0], at * 4), static_cast<std::uint32_t>(value[at]));
-        m.write32(add(s.x[0], value.size() * 4), 0);
-        return static_cast<std::uint64_t>(value.size());
-    }, UINT32_MAX);
-    install("_fwprintf", [this](auto& s, auto& m) {
-        const auto value = utf32_to_utf8(wide_format_text(m, s.x[1], s.sp));
-        static_cast<void>(output_stream(m, s.x[0], value));
-        return static_cast<std::uint64_t>(value.size());
-    }, UINT32_MAX);
     for (const auto va : {false, true})
         install(va ? "_vswscanf" : "_swscanf", [this, narrow_wide, check_wide_conversions, va](auto& s, auto& m) {
             const auto name = va ? "vswscanf" : "swscanf";
@@ -671,18 +725,17 @@ void DarwinServices::Impl::install_extra() {
     install("_vfwscanf", [wide_stream_scan](auto& s, auto& m) { return wide_stream_scan(m, s.x[0], s.x[1], s.x[2], "vfwscanf"); }, UINT32_MAX);
     install("_wscanf", [this, wide_stream_scan](auto& s, auto& m) { return wide_stream_scan(m, standard_streams[0], s.x[0], s.sp, "wscanf"); }, UINT32_MAX);
     install("_vwscanf", [this, wide_stream_scan](auto& s, auto& m) { return wide_stream_scan(m, standard_streams[0], s.x[0], s.x[1], "vwscanf"); }, UINT32_MAX);
-    // vfwprintf / wprintf / vwprintf: as fwprintf (UTF-8 on the stream); the count is in wide characters.
-    const auto wide_print = [this](auto& m, std::uint64_t file, std::uint64_t format_wide, std::uint64_t arguments) -> std::uint64_t {
+    // The result counts wide characters, independently of the stream encoding.
+    const auto wide_print = [write_wide](auto& m, std::uint64_t file, std::uint64_t format_wide, std::uint64_t arguments) -> std::uint64_t {
         const auto value = wide_format_text(m, format_wide, arguments);
-        static_cast<void>(output_stream(m, file, utf32_to_utf8(value)));
+        write_wide(m, file, value);
         return static_cast<std::uint64_t>(value.size());
     };
+    install("_fwprintf", [wide_print](auto& s, auto& m) { return wide_print(m, s.x[0], s.x[1], s.sp); }, UINT32_MAX);
     install("_vfwprintf", [wide_print](auto& s, auto& m) { return wide_print(m, s.x[0], s.x[1], s.x[2]); }, UINT32_MAX);
     install("_wprintf", [this, wide_print](auto& s, auto& m) { return wide_print(m, standard_streams[1], s.x[0], s.sp); }, UINT32_MAX);
     install("_vwprintf", [this, wide_print](auto& s, auto& m) { return wide_print(m, standard_streams[1], s.x[0], s.x[1]); }, UINT32_MAX);
-    // fputws(ws, stream): UTF-8, as fwprintf. fgetws(ws, n, stream): getwc's characters (ASCII in
-    // the C locale) up to a newline, which is kept.
-    install("_fputws", [this](auto& s, auto& m) {
+    install("_fputws", [write_wide](auto& s, auto& m) {
         std::u32string value;
         for (std::uint64_t at = 0;; ++at) {
             if (at == string_limit) throw ServiceError{einval};
@@ -690,33 +743,29 @@ void DarwinServices::Impl::install_extra() {
             if (!c) break;
             value.push_back(static_cast<char32_t>(c));
         }
-        static_cast<void>(output_stream(m, s.x[1], utf32_to_utf8(value)));
+        write_wide(m, s.x[1], value);
         return std::uint64_t{0};
     }, UINT32_MAX);
-    install("_fgetws", [this](auto& s, auto& m) {
+    install("_fgetws", [this, get_wide](auto& s, auto& m) {
         const auto count = std::bit_cast<std::int32_t>(static_cast<std::uint32_t>(s.x[1]));
         if (count <= 0) throw ServiceError{einval};
-        const auto getwc = context.resolve(system_library, "_getwc");
-        if (!getwc) throw std::runtime_error("Darwin fgetws requires getwc");
+        const auto record = stream(s.x[2], 1);
+        std::lock_guard stream_lock(*record.lock);
         std::uint64_t position = 0;
         while (position + 1 < static_cast<std::uint64_t>(count)) {
-            const std::array<std::uint64_t, 1> arguments{s.x[2]};
-            const auto c = static_cast<std::uint32_t>(EngineAdapter(context.calling_engine()).call(getwc->address, arguments));
+            const auto c = get_wide(m, s.x[2]);
             if (c == UINT32_MAX) break;
             m.write32(add(s.x[0], position++ * 4), c);
             if (c == '\n') break;
         }
-        if (!position) return std::uint64_t{0};
+        if (!position && count != 1) return std::uint64_t{0};
         m.write32(add(s.x[0], position * 4), 0);
         return s.x[0];
     }, 0);
     // fwide(stream, mode): the orientation (negative bytes, positive wide); set once by a nonzero mode.
     install("_fwide", [this](auto& s, auto&) {
-        static_cast<void>(stream(s.x[0]));
-        std::lock_guard lock(mutex);
-        auto& current = streams.at(s.x[0]);
         const auto mode = static_cast<std::int32_t>(s.x[1]);
-        if (!current.orientation && mode) current.orientation = mode < 0 ? -1 : 1;
+        const auto current = stream(s.x[0], mode < 0 ? -1 : mode > 0 ? 1 : 0);
         return static_cast<std::uint64_t>(static_cast<std::int64_t>(current.orientation)) & 0xffffffffULL;
     });
     // gets(buffer): a line from standard input, without its newline (the caller's buffer has no bound).
@@ -767,9 +816,19 @@ void DarwinServices::Impl::install_python_services() {
     install("_rewind", [this](auto& s, auto& m) {
         const auto value = stream(s.x[0]);
         std::lock_guard stream_lock(*value.lock);
-        static_cast<void>(stream_seek(m, value, 0, 0));
-        { std::lock_guard lock(mutex); auto& current = streams.at(s.x[0]); current.eof = false; current.error = false; current.pushed = -1; }
-        m.write32(s.x[0] + 8, 0); m.write8(s.x[0] + 16, static_cast<std::uint8_t>(m.read8(s.x[0] + 16) & ~0x60U));
+        // Even when seeking fails (for instance on a pipe), rewind clears
+        // the stream's error indicator. Keep errno from the failed seek.
+        const auto clear = [&] {
+            std::lock_guard lock(mutex);
+            auto& current = streams.at(s.x[0]);
+            current.eof = current.error = false;
+            m.write8(s.x[0] + 16, static_cast<std::uint8_t>(m.read8(s.x[0] + 16) & ~0x60U));
+        };
+        try { static_cast<void>(stream_seek(m, value, 0, 0)); }
+        catch (const ServiceError&) { clear(); throw; }
+        clear();
+        { std::lock_guard lock(mutex); streams.at(s.x[0]).pushed = -1; }
+        m.write32(s.x[0] + 8, 0);
         return std::uint64_t{0};
     });
     install("_dup", [this](auto& s, auto&) { return static_cast<std::uint64_t>(duplicate(static_cast<int>(s.x[0]), 0)); });
@@ -1345,22 +1404,8 @@ void DarwinServices::Impl::install_libsystem_files() {
         std::lock_guard lock(mutex);
         const auto found = directories.find(s.x[0]);
         if (found == directories.end()) return static_cast<std::uint64_t>(ebadf);
-        auto& directory = found->second;
-        if (directory.at == directory.entries.size()) { m.write64(s.x[2], 0); return std::uint64_t{0}; }
-        const auto& entry = directory.entries[directory.at++];
-        const auto name = path_text(entry.path().filename());
-        if (name.size() > 1023) return static_cast<std::uint64_t>(erange);
-        const auto address = s.x[1];
-        m.fill_bytes(address, 0, 1048);
-        m.write64(address, directory.at); m.write64(address + 8, directory.at);
-        const auto record_size = static_cast<std::uint16_t>((22 + name.size() + 3) & ~3ULL);
-        m.write8(address + 16, static_cast<std::uint8_t>(record_size)); m.write8(address + 17, static_cast<std::uint8_t>(record_size >> 8));
-        m.write8(address + 18, static_cast<std::uint8_t>(name.size())); m.write8(address + 19, static_cast<std::uint8_t>(name.size() >> 8));
-        std::error_code error;
-        const auto status = entry.symlink_status(error);
-        m.write8(address + 20, error ? 0 : (std::filesystem::is_directory(status) ? 4 : (std::filesystem::is_symlink(status) ? 10 : 8)));
-        put_text(m, address + 21, name);
-        m.write64(s.x[2], address);
+        try { m.write64(s.x[2], found->second.read(m, s.x[1])); }
+        catch (const ServiceError& error) { return static_cast<std::uint64_t>(error.value); }
         return std::uint64_t{0};
     });
     context.install_export(std::string(system_library), "_readdir_r$INODE64", *context.resolve(system_library, "_readdir_r"));

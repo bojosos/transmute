@@ -67,11 +67,13 @@ struct DarwinThreads::Impl : std::enable_shared_from_this<Impl> {
         std::thread host;
         std::mutex mutex;
         std::condition_variable changed;
-        bool detached{}, joining{}, joined{}, finished{};
+        bool detached{}, joining{}, joined{}, finished{}, terminated{}, notifying{};
         unsigned suspend_count{};
         std::uint64_t result{};
         std::uint64_t stack_size{};   // as libpthread reports it (pthread_get_stacksize_np)
         std::uint64_t start_routine{};
+        // CREATE runs in the parent, before the worker installs its own TSD.
+        std::map<std::uint64_t, std::uint64_t> initial_keys;
         std::exception_ptr error;
     };
     struct Mutex {
@@ -115,7 +117,14 @@ struct DarwinThreads::Impl : std::enable_shared_from_this<Impl> {
         std::uint64_t owner{};
         bool complete{};
     };
-    struct ThreadAttribute { std::uint64_t stack_size{}; bool detached{}; };
+    struct ThreadAttribute {
+        std::uint64_t stack_size{}, stack_top{};
+        bool detached{};
+        std::uint64_t size() const { return stack_size ? stack_size : darwin_default_stack_size; }
+    };
+    static bool valid_stack_size(std::uint64_t size) {
+        return size >= 16384 && size <= EngineAdapter::maximum_stack_size && size % 16384 == 0;
+    }
     // Darwin's default stack for a pthread_create thread (libpthread's
     // DEFAULT_STACK_SIZE); the main thread's comes from the executable.
     static constexpr std::uint64_t darwin_default_stack_size = 512 * 1024;
@@ -169,8 +178,15 @@ struct DarwinThreads::Impl : std::enable_shared_from_this<Impl> {
     // thread's own guest code: it keeps x0 (the argument) and lr, asks ___alchemy_pthread_started (which
     // calls the hook) for the start routine, and branches to it with both restored.
     std::uint64_t start_trampoline{};
-    void introspect(transmute::ReferenceEngine& engine, std::uint32_t event, std::uint64_t thread, std::uint64_t address, std::uint64_t size) {
+    struct HookContext { Impl* owner{}; Worker* worker{}; std::uint32_t event{}; };
+    static HookContext& hook_context() { thread_local HookContext current; return current; }
+    void introspect(transmute::ReferenceEngine& engine, std::uint32_t event, std::uint64_t thread,
+                    std::uint64_t address, std::uint64_t size, Worker* worker = nullptr) {
         if (const auto hook = introspection_hook.load()) {
+            // A hook can itself create a thread. Scope access to this callback,
+            // including DESTROY after the handle has left the worker registry.
+            struct Restore { HookContext previous; ~Restore() { hook_context() = previous; } };
+            const Restore restore{std::exchange(hook_context(), HookContext{this, worker, event})};
             const std::array<std::uint64_t, 4> arguments{event, thread, address, size};
             static_cast<void>(EngineAdapter(engine).call(hook, arguments));
         }
@@ -436,7 +452,7 @@ struct DarwinThreads::Impl : std::enable_shared_from_this<Impl> {
         return result == shared_wait::Result::timed_out ? etimedout : 0;
     }
 
-    void cleanup(ThreadContext& thread) {
+    void cleanup(ThreadContext& thread, Worker* worker = nullptr) {
         std::uint64_t handle = 0;
         {
             std::lock_guard lock(metadata);
@@ -497,6 +513,19 @@ struct DarwinThreads::Impl : std::enable_shared_from_this<Impl> {
             }
             const auto [stack_low, stack_high] = thread.engine->stack_bounds();
             if (ending) introspect(*thread.engine, 3, ending, stack_low, stack_high - stack_low);
+            // A detached worker may be the last one created. Deliver DESTROY
+            // while its guest context is still valid, without waiting for a
+            // future create/join call to reap its host thread.
+            if (worker && ending) {
+                bool detached;
+                {
+                    std::lock_guard lock(worker->mutex);
+                    worker->terminated = true;
+                    detached = worker->detached;
+                }
+                if (detached)
+                    introspect(*thread.engine, 4, ending, ending, thread_object_size, worker);
+            }
         }
         // A thread that ends drains its autorelease pools here; exit() drains them only after the atexit
         // handlers and static destructors (ThreadContext::exiting_process).
@@ -537,7 +566,7 @@ struct DarwinThreads::Impl : std::enable_shared_from_this<Impl> {
             for (auto entry = workers.begin(); entry != workers.end();) {
                 const auto worker = entry->second;
                 std::unique_lock worker_lock(worker->mutex, std::try_to_lock);
-                const bool gone = worker_lock && !worker->joining &&
+                const bool gone = worker_lock && !worker->joining && !worker->notifying &&
                     (worker->joined || (worker->detached && worker->finished));
                 if (!gone) { ++entry; continue; }
                 handles.erase(worker->context->identity);
@@ -549,7 +578,8 @@ struct DarwinThreads::Impl : std::enable_shared_from_this<Impl> {
         }
         for (const auto& worker : done) {
             if (worker->host.joinable()) worker->host.join();   // already past its guest code
-            introspect(process.calling_engine(), 4, worker->handle, worker->handle, thread_object_size);
+            if (!worker->detached || !worker->terminated)
+                introspect(process.calling_engine(), 4, worker->handle, worker->handle, thread_object_size, worker.get());
             process.release_guest(worker->handle);
         }
     }
@@ -575,10 +605,19 @@ struct DarwinThreads::Impl : std::enable_shared_from_this<Impl> {
         auto worker = std::make_shared<Worker>();
         worker->detached = attribute.detached;
         worker->suspend_count = start_suspended ? 1U : 0U;
-        worker->stack_size = (attribute.stack_size ? attribute.stack_size : darwin_default_stack_size) + pthread_t_offset;
+        // The extra 12 KiB belong to libpthread's own allocation. A client
+        // supplies exactly the usable range and remains responsible for it.
+        worker->stack_size = attribute.size() + (attribute.stack_top ? 0 : pthread_t_offset);
+        if (attribute.stack_top && (attribute.stack_top <= worker->stack_size ||
+            !accessible(memory, attribute.stack_top - worker->stack_size, worker->stack_size))) {
+            state.x[0] = einval;
+            return;
+        }
+        if (worker->stack_size > EngineAdapter::maximum_stack_size) { state.x[0] = eagain; return; }
         worker->start_routine = state.x[2];
         const auto entry = introspection_hook.load() ? start_trampoline : state.x[2];
-        worker->engine = EngineAdapter(process.calling_engine()).create_worker(entry, state.x[3], worker->stack_size);
+        worker->engine = EngineAdapter(process.calling_engine()).create_worker(entry, state.x[3], worker->stack_size,
+                                                                               attribute.stack_top);
         worker->engine->set_instruction_limit(process.instruction_limit);
         worker->engine->set_jit_profiling(process.jit_stats);
         worker->context = process.thread(*worker->engine);
@@ -599,7 +638,7 @@ struct DarwinThreads::Impl : std::enable_shared_from_this<Impl> {
             ++worker_generation;
         }
         memory.write64(output, worker->handle);
-        introspect(process.calling_engine(), 1, worker->handle, worker->handle, thread_object_size);
+        introspect(process.calling_engine(), 1, worker->handle, worker->handle, thread_object_size, worker.get());
         // The new thread's signal mask is its creator's, its pending set empty (process/process_model.cpp).
         if (const auto inherit = process.resolve("/usr/lib/libSystem.B.dylib", "___alchemy_signal_inherit")) {
             const std::array<std::uint64_t, 1> arguments{worker->context->identity};
@@ -618,10 +657,19 @@ struct DarwinThreads::Impl : std::enable_shared_from_this<Impl> {
                         }
                         if (owned->stopping()) throw GuestThreadStop{};
                     }
-                    static_cast<void>(owned->tsd_array(worker->context->identity, worker->handle, *worker->engine));
+                    const auto array = owned->tsd_array(worker->context->identity, worker->handle, *worker->engine);
+                    if (!worker->initial_keys.empty()) {
+                        std::lock_guard lock(owned->metadata);
+                        for (const auto& [key, value] : worker->initial_keys) {
+                            if (!owned->keys.contains(key)) continue;
+                            if (key < tsd_slots) worker->engine->write64(array + key * 8, value);
+                            else worker->context->key_values[key] = value;
+                        }
+                        worker->initial_keys.clear();
+                    }
                     instructions = worker->engine->run().instructions;
                     worker->result = worker->context->exit_value.value_or(worker->engine->state().x[0]);
-                    owned->cleanup(*worker->context);
+                    owned->cleanup(*worker->context, worker.get());
                 } catch (const GuestThreadStop&) {
                     // Stopped in a libSystem wait at process exit: no guest cleanup runs.
                 } catch (const std::exception& error) {
@@ -640,11 +688,14 @@ struct DarwinThreads::Impl : std::enable_shared_from_this<Impl> {
                 worker->changed.notify_all();
             });
         } catch (const std::system_error&) {
-            std::lock_guard lock(metadata);
-            workers.erase(worker->handle);
-            handles.erase(worker->context->identity);
-            thread_qos.erase(worker->context->identity);
-            ++worker_generation;
+            {
+                std::lock_guard lock(metadata);
+                workers.erase(worker->handle);
+                handles.erase(worker->context->identity);
+                thread_qos.erase(worker->context->identity);
+                ++worker_generation;
+            }
+            introspect(process.calling_engine(), 4, worker->handle, worker->handle, thread_object_size, worker.get());
             process.release_thread(*worker->engine);
             process.release_guest(worker->handle);
             state.x[0] = eagain;
@@ -940,6 +991,25 @@ struct DarwinThreads::Impl : std::enable_shared_from_this<Impl> {
         });
         // pthread_introspection_hook_t pthread_introspection_hook_install(hook): the previous hook.
         add("_pthread_introspection_hook_install", [](auto& self, auto& s, auto&) { s.x[0] = self.introspection_hook.exchange(s.x[0]); });
+        add("_pthread_introspection_setspecific_np", [](auto& self, auto& s, auto&) {
+            const auto context = hook_context();
+            if (context.owner != &self || context.event != 1 || !context.worker || context.worker->handle != s.x[0]) {
+                s.x[0] = einval; return;
+            }
+            std::lock_guard lock(self.metadata);
+            if (!self.keys.contains(s.x[1])) { s.x[0] = einval; return; }
+            context.worker->initial_keys[s.x[1]] = s.x[2];
+            s.x[0] = 0;
+        });
+        add("_pthread_introspection_getspecific_np", [](auto& self, auto& s, auto&) {
+            const auto context = hook_context();
+            if (context.owner != &self || context.event != 4 || !context.worker || context.worker->handle != s.x[0]) {
+                s.x[0] = 0; return;
+            }
+            const auto& initial = context.worker->initial_keys;
+            const auto found = initial.find(s.x[1]);
+            s.x[0] = found == initial.end() ? 0 : found->second;
+        });
         add("___alchemy_pthread_started", [](auto& self, auto& s, auto&) {
             const auto identity = self.process.current_thread()->identity;
             std::shared_ptr<Worker> worker;
@@ -996,14 +1066,50 @@ struct DarwinThreads::Impl : std::enable_shared_from_this<Impl> {
         });
         add("_pthread_attr_setstacksize", [](auto& self, auto& s, auto&) {
             std::lock_guard lock(self.metadata); const auto found = self.thread_attributes.find(s.x[0]);
-            if (found == self.thread_attributes.end() || s.x[1] < 16384 ||
-                s.x[1] > EngineAdapter::maximum_stack_size || s.x[1] % 16384) { s.x[0] = einval; return; }
+            if (found == self.thread_attributes.end() || !valid_stack_size(s.x[1]) ||
+                (found->second.stack_top && found->second.stack_top <= s.x[1])) { s.x[0] = einval; return; }
             found->second.stack_size = s.x[1]; s.x[0] = 0;
         });
         add("_pthread_attr_getstacksize", [](auto& self, auto& s, auto& m) {
             std::lock_guard lock(self.metadata); const auto found = self.thread_attributes.find(s.x[0]);
             if (found == self.thread_attributes.end() || !accessible(m, s.x[1], 8)) { s.x[0] = einval; return; }
-            m.write64(s.x[1], found->second.stack_size ? found->second.stack_size : darwin_default_stack_size); s.x[0] = 0;
+            m.write64(s.x[1], found->second.size()); s.x[0] = 0;
+        });
+        // POSIX setstack takes the low address, while Darwin's legacy
+        // setstackaddr takes the initial SP, even if setstacksize follows it.
+        add("_pthread_attr_setstack", [](auto& self, auto& s, auto&) {
+            std::lock_guard lock(self.metadata);
+            const auto found = self.thread_attributes.find(s.x[0]);
+            if (found == self.thread_attributes.end() || !s.x[1] || s.x[1] % 16384 ||
+                !valid_stack_size(s.x[2]) || s.x[1] > UINT64_MAX - s.x[2]) { s.x[0] = einval; return; }
+            found->second.stack_top = s.x[1] + s.x[2];
+            found->second.stack_size = s.x[2];
+            s.x[0] = 0;
+        });
+        add("_pthread_attr_setstackaddr", [](auto& self, auto& s, auto&) {
+            std::lock_guard lock(self.metadata);
+            const auto found = self.thread_attributes.find(s.x[0]);
+            if (found == self.thread_attributes.end() || s.x[1] % 16384 ||
+                (s.x[1] && s.x[1] <= found->second.size())) { s.x[0] = einval; return; }
+            found->second.stack_top = s.x[1];
+            s.x[0] = 0;
+        });
+        add("_pthread_attr_getstack", [](auto& self, auto& s, auto& m) {
+            std::lock_guard lock(self.metadata);
+            const auto found = self.thread_attributes.find(s.x[0]);
+            if (found == self.thread_attributes.end() || !accessible(m, s.x[1], 8) ||
+                !accessible(m, s.x[2], 8)) { s.x[0] = einval; return; }
+            const auto& attr = found->second;
+            m.write64(s.x[1], attr.stack_top ? attr.stack_top - attr.size() : 0);
+            m.write64(s.x[2], attr.size());
+            s.x[0] = 0;
+        });
+        add("_pthread_attr_getstackaddr", [](auto& self, auto& s, auto& m) {
+            std::lock_guard lock(self.metadata);
+            const auto found = self.thread_attributes.find(s.x[0]);
+            if (found == self.thread_attributes.end() || !accessible(m, s.x[1], 8)) { s.x[0] = einval; return; }
+            m.write64(s.x[1], found->second.stack_top);
+            s.x[0] = 0;
         });
         add("_pthread_attr_setdetachstate", [](auto& self, auto& s, auto&) {
             std::lock_guard lock(self.metadata); const auto found = self.thread_attributes.find(s.x[0]);
@@ -1203,9 +1309,19 @@ struct DarwinThreads::Impl : std::enable_shared_from_this<Impl> {
             std::shared_ptr<Worker> worker;
             { std::lock_guard lock(self.metadata); const auto found = self.workers.find(s.x[0]);
               if (found == self.workers.end()) { s.x[0] = esrch; return; } worker = found->second; }
-            std::lock_guard lock(worker->mutex);
-            if (worker->detached || worker->joining || worker->joined) { s.x[0] = einval; return; }
-            worker->detached = true; s.x[0] = 0;
+            {
+                std::lock_guard lock(worker->mutex);
+                if (worker->detached || worker->joining || worker->joined) { s.x[0] = einval; return; }
+                worker->detached = true;
+                if (!worker->terminated || !self.introspection_hook.load()) { s.x[0] = 0; return; }
+                // TERMINATE already ran. Pin the handle against concurrent
+                // reap while the detaching thread delivers DESTROY.
+                worker->notifying = true;
+            }
+            struct Unpin { Worker& value; ~Unpin() { std::lock_guard lock(value.mutex); value.notifying = false; } };
+            const Unpin unpin{*worker};
+            self.introspect(self.process.calling_engine(), 4, worker->handle, worker->handle, thread_object_size, worker.get());
+            s.x[0] = 0;
         });
         for (const auto& [name, attempt] : std::array<std::pair<const char*, bool>, 2>{{{"_pthread_mutex_lock", false}, {"_pthread_mutex_trylock", true}}}) {
             add(name, [attempt](auto& self, auto& s, auto& m) {

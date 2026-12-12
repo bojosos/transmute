@@ -337,9 +337,13 @@ public:
     [[nodiscard]] std::uint64_t register_guest_call(GuestCallHandler handler);
     void unregister_guest_call(std::uint64_t address);
     // stack_size 0 uses the process default worker stack size (the PE image's
-    // SizeOfStackReserve, or 1 MiB for format-neutral starts).
+    // SizeOfStackReserve, or 1 MiB for format-neutral starts). A nonzero
+    // borrowed_stack_top instead uses exactly stack_size bytes immediately
+    // below that SP. The caller must keep this range mapped and writable
+    // until the worker exits. The engine never frees caller-owned storage.
     [[nodiscard]] std::unique_ptr<ReferenceEngine> fork_thread(
-        std::uint64_t entry, std::uint64_t argument, std::uint64_t stack_size = 0);
+        std::uint64_t entry, std::uint64_t argument, std::uint64_t stack_size = 0,
+        std::uint64_t borrowed_stack_top = 0);
     // Replaces the main stack with one of `size` bytes. Only valid on the main
     // engine before any worker exists and before guest code runs on it.
     void resize_stack(std::uint64_t size);
@@ -465,7 +469,7 @@ private:
         std::unordered_map<std::uint64_t, GuestCallHandler> guest_calls;
         std::uint64_t next_guest_call_index{};
     };
-    ReferenceEngine(ReferenceEngine& parent, std::uint64_t stack_size);
+    ReferenceEngine(ReferenceEngine& parent, std::uint64_t stack_size, std::uint64_t borrowed_stack_top);
     [[nodiscard]] BoundImport make_import_binding(const Import& imported) const;
     [[nodiscard]] std::uint64_t reg(unsigned index, bool stack_pointer = false) const;
     [[nodiscard]] PeImage* module_at(std::uint64_t address) const;
@@ -531,7 +535,7 @@ private:
     std::unordered_map<std::uint64_t, BoundImport> staged_import_entries_;
     std::uint64_t stack_top_{};
     std::uint64_t stack_size_{};
-    bool worker_stack_{};
+    bool worker_stack_{};   // this engine owns a worker stack mapping
     mutable const MemoryRegion* read_region_hint_{};
     MemoryRegion* write_region_hint_{};
     mutable std::uint64_t read_hint_generation_{};

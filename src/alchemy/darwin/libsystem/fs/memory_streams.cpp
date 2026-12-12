@@ -236,7 +236,7 @@ void DarwinServices::Impl::install_memory_streams() {
             if (!s.x[0] || !s.x[1]) throw ServiceError{einval};
             validate(m, s.x[0], 8, true);
             validate(m, s.x[1], 8, true);
-            return new_backend_stream(std::make_shared<GrowingBuffer>(context, m, s.x[0], s.x[1], wide), false, true);
+            return new_backend_stream(std::make_shared<GrowingBuffer>(context, m, s.x[0], s.x[1], wide), false, true, wide);
         }, 0);
     // FILE* funopen(const void* cookie, readfn, writefn, seekfn, closefn)
     install("_funopen", [this](auto& s, auto&) {

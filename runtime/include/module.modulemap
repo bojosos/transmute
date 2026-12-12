@@ -14,6 +14,14 @@ module Dispatch [system] {
   link "System"
   export *
 }
+module PThread [system] {
+  header "pthread.h"
+  header "pthread/pthread.h"
+  header "pthread/qos.h"
+  header "pthread/introspection.h"
+  link "System"
+  export *
+}
 module Mach [system] {
   header "mach/mach.h"
   header "mach/boolean.h"
@@ -92,23 +100,53 @@ module CoreGraphics [system] {
 }
 module Foundation [system] {
   header "Foundation/Foundation.h"
+  header "Foundation/NSCache.h"
+  header "Foundation/NSCalendar.h"
+  header "Foundation/NSDateComponents.h"
+  header "Foundation/NSDateFormatter.h"
+  header "Foundation/NSDateInterval.h"
   header "Foundation/NSFileHandle.h"
+  header "Foundation/NSFormatter.h"
   header "Foundation/NSGeometry.h"
+  header "Foundation/NSHashTable.h"
+  header "Foundation/NSISO8601DateFormatter.h"
+  header "Foundation/NSIndexPath.h"
+  header "Foundation/NSLock.h"
+  header "Foundation/NSMapTable.h"
   header "Foundation/NSObject.h"
   header "Foundation/NSObjCRuntime.h"
+  header "Foundation/NSOperation.h"
   header "Foundation/NSOrderedSet.h"
+  header "Foundation/NSPointerArray.h"
+  header "Foundation/NSPointerFunctions.h"
   header "Foundation/NSPropertyList.h"
   header "Foundation/NSRange.h"
   header "Foundation/NSSortDescriptor.h"
+  header "Foundation/NSThread.h"
+  header "Foundation/NSTimeZone.h"
   link framework "Foundation"
   export *
 }
 module AppKit [system] {
   header "AppKit/AppKit.h"
+  header "AppKit/NSBitmapImageRep.h"
+  header "AppKit/NSBox.h"
+  header "AppKit/NSCollectionView.h"
+  header "AppKit/NSCollectionViewItem.h"
+  header "AppKit/NSCollectionViewLayout.h"
+  header "AppKit/NSCollectionViewFlowLayout.h"
+  header "AppKit/NSCollectionViewGridLayout.h"
+  header "AppKit/NSColorSpace.h"
   header "AppKit/NSControl.h"
   header "AppKit/NSDocument.h"
   header "AppKit/NSDocumentController.h"
+  header "AppKit/NSGraphics.h"
+  header "AppKit/NSGridView.h"
+  header "AppKit/NSImageRep.h"
   header "AppKit/NSLayoutConstraint.h"
+  header "AppKit/NSOutlineView.h"
+  header "AppKit/NSSplitView.h"
+  header "AppKit/NSStackView.h"
   link framework "AppKit"
   export *
 }

@@ -41,8 +41,9 @@ struct Civil {
 // Missing fields default to 2000-01-01 00:00:00 in the given offset (as
 // NSDateFormatter's default date), unless the pattern names them.
 // `default_reference` (-[NSDateFormatter defaultDate]) supplies the fields
-// the pattern does not name instead of 2000-01-01 00:00:00.
+// the pattern does not name instead of 2000-01-01 00:00:00. Lenient
+// parsing allows excess days and clock fields to carry into the next unit.
 [[nodiscard]] std::optional<double> parse(const std::u16string& pattern, const std::u16string& text, std::int64_t offset_seconds,
-                                          std::optional<double> default_reference = std::nullopt);
+                                          std::optional<double> default_reference = std::nullopt, bool lenient = false);
 
 } // namespace alchemy::gui::completion_kit::dates

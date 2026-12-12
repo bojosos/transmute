@@ -400,12 +400,13 @@ inline bool is_null_device(const std::filesystem::path& path) {
 // host counterpart to open (ENXIO, as for a process without a controlling
 // terminal). The random devices stay read-only (writes are refused).
 struct DeviceNode { std::string_view path; std::uint16_t mode; bool console; std::uint32_t rdev, inode; };
-inline constexpr std::array<DeviceNode, 5> device_nodes{{
+inline constexpr std::array<DeviceNode, 6> device_nodes{{
     {"/dev/null", 020666, false, (3U << 24) | 2U, 0x4e554c4c},
     {"/dev/random", 020444, false, (14U << 24) | 0U, 0x524e4430},
     {"/dev/urandom", 020444, false, (14U << 24) | 1U, 0x55524e44},
     {"/dev/console", 020600, true, 0U, 0x434f4e53},
     {"/dev/tty", 020666, false, 2U << 24, 0x54545920},
+    {"/dev/zero", 020666, false, (3U << 24) | 12U, 0x5a45524f},
 }};
 
 inline const DeviceNode* device_node(const std::filesystem::path& path) {
@@ -962,6 +963,11 @@ inline std::optional<std::pair<std::string, std::vector<std::size_t>>> numbered_
     return std::pair{std::move(format), std::move(order)};
 }
 
+inline bool unicode_scalar(std::uint32_t c) {
+    return c <= 0x10ffff && !(c >= 0xd800 && c <= 0xdfff);
+}
+inline std::string utf32_to_utf8(std::u32string_view text);
+
 inline std::string format_text(const transmute::GuestMemory& memory, std::string_view input, std::uint64_t& arguments,
                                transmute::GuestMemory* counts = nullptr) {
     std::string output;
@@ -1039,7 +1045,7 @@ inline std::string format_text(const transmute::GuestMemory& memory, std::string
             continue;
         }
         if ((length == "L" && std::string_view("eEfFgGaA").find(conversion) == std::string_view::npos) ||
-            ((conversion == 's' || conversion == 'c') && !length.empty()) ||
+            ((conversion == 's' || conversion == 'c') && !length.empty() && length != "l") ||
             (std::string_view("eEfFgGaA").find(conversion) != std::string_view::npos && !length.empty() && length != "l" && length != "L") ||
             std::string_view("diuoxXcspeEfFgGaA").find(conversion) == std::string_view::npos)
             throw std::runtime_error(std::string("unsupported Darwin printf conversion %") + conversion);
@@ -1062,12 +1068,32 @@ inline std::string format_text(const transmute::GuestMemory& memory, std::string
         if (conversion == 's') {
             std::string string;
             if (value == 0) string = "(null)";
+            else if (length == "l") {
+                // Darwin wchar_t is a Unicode scalar, unlike Windows wchar_t.
+                // Narrow printf precision counts bytes and cannot split a character.
+                const auto limit = string_precision.value_or(string_limit);
+                for (std::size_t i = 0; string.size() < limit; ++i) {
+                    const auto c = static_cast<char32_t>(memory.read32(add(value, i * 4)));
+                    if (!c) break;
+                    if (!unicode_scalar(c)) throw ServiceError{92};
+                    const auto encoded = utf32_to_utf8({&c, 1});
+                    if (encoded.size() > limit - string.size()) break;
+                    string += encoded;
+                }
+                if (!string_precision && string.size() == limit) throw ServiceError{84};
+            }
             else if (string_precision) {
                 const auto bytes = memory.read_string(value, 1, *string_precision);
                 string.assign(bytes.begin(), bytes.end());
             } else string = text(memory, value);
             spec += 's';
             render([&](char* out, std::size_t size) { return std::snprintf(out, size, spec.c_str(), string.c_str()); });
+        } else if (conversion == 'c' && length == "l" && static_cast<std::uint32_t>(value)) {
+            const auto c = static_cast<char32_t>(value);
+            if (!unicode_scalar(c)) throw ServiceError{92};
+            const auto encoded = utf32_to_utf8({&c, 1});
+            spec += 's';
+            render([&](char* out, std::size_t size) { return std::snprintf(out, size, spec.c_str(), encoded.c_str()); });
         } else if (conversion == 'c') {
             spec += 'c';
             render([&](char* out, std::size_t size) { return std::snprintf(out, size, spec.c_str(), static_cast<int>(value & 255)); });
@@ -1297,7 +1323,10 @@ inline bool space(char character) { return character == ' ' || (character >= '\t
 
 inline std::uint64_t scan(transmute::GuestMemory& memory, std::uint64_t input_address,
                    std::uint64_t format_address, std::uint64_t arguments) {
-    const auto input = text(memory, input_address), specification = text(memory, format_address);
+    // Keep an independent ceiling for input. A single numeric field can be
+    // much larger than the maximum format string or formatted output.
+    constexpr std::size_t scan_limit = 16 * 1024 * 1024;
+    const auto input = text(memory, input_address, scan_limit), specification = text(memory, format_address);
     std::size_t position = 0, assigned = 0;
     const auto store_integer = [&](std::uint64_t address, std::uint64_t value, std::string_view length) {
         if (length == "hh") memory.write8(address, static_cast<std::uint8_t>(value));
@@ -1324,10 +1353,10 @@ inline std::uint64_t scan(transmute::GuestMemory& memory, std::uint64_t input_ad
         if (suppress) ++at;
         const auto width_begin = at;
         while (at < specification.size() && specification[at] >= '0' && specification[at] <= '9') ++at;
-        std::size_t width = string_limit;
+        std::size_t width = scan_limit;
         if (at != width_begin) {
             const auto value = std::from_chars(specification.data() + width_begin, specification.data() + at, width);
-            if (value.ec != std::errc{} || width == 0 || width > string_limit) throw std::runtime_error("Darwin scanf field width exceeds limit");
+            if (value.ec != std::errc{} || width == 0 || width > scan_limit) throw std::runtime_error("Darwin scanf field width exceeds limit");
         }
         std::string length;
         if (at < specification.size() && std::string_view("hljztL").find(specification[at]) != std::string_view::npos) {
@@ -1386,15 +1415,22 @@ inline std::uint64_t scan(transmute::GuestMemory& memory, std::uint64_t input_ad
             position += count;
             continue;
         }
-        const auto token = input.substr(position, std::min(width, input.size() - position));
+        // strto* needs a terminator. Only copy a field if a width actually
+        // shortens it, avoiding quadratic copies for repeated conversions.
+        std::string bounded;
+        const char* token = input.c_str() + position;
+        if (width < input.size() - position) {
+            bounded.assign(token, width);
+            token = bounded.c_str();
+        }
         char* end = nullptr;
         if (std::string_view("fFeEgGaA").find(conversion) != std::string_view::npos) {
             if (!length.empty() && length != "l" && length != "L") throw std::runtime_error("unsupported Darwin scanf float length");
-            const auto number = std::strtod(token.c_str(), &end);
-            if (end == token.c_str()) break;
+            const auto number = std::strtod(token, &end);
+            if (end == token) break;
             // C99 scanf greedy input item: a trailing exponent marker without digits is a matching failure.
             if (*end != '\0') {
-                const std::string_view matched(token.c_str(), static_cast<std::size_t>(end - token.c_str()));
+                const std::string_view matched(token, static_cast<std::size_t>(end - token));
                 const std::size_t start = (!matched.empty() && (matched[0] == '+' || matched[0] == '-')) ? 1 : 0;
                 const bool is_hex = matched.size() >= start + 2 && matched[start] == '0' &&
                     (matched[start + 1] == 'x' || matched[start + 1] == 'X');
@@ -1410,21 +1446,21 @@ inline std::uint64_t scan(transmute::GuestMemory& memory, std::uint64_t input_ad
             if (!suppress) { if (length.empty()) memory.write32(destination, std::bit_cast<std::uint32_t>(static_cast<float>(number))); else memory.write64(destination, std::bit_cast<std::uint64_t>(number)); ++assigned; }
         } else if (conversion == 'p') {
             if (!length.empty()) throw std::runtime_error("unsupported Darwin scanf pointer length");
-            if (token.size() >= 5 && token.compare(0, 5, "(nil)") == 0) {
+            if (width >= 5 && input.compare(position, 5, "(nil)") == 0) {
                 if (!suppress) { memory.write64(destination, 0); ++assigned; }
                 position += 5;
                 continue;
             }
-            const auto number = std::strtoull(token.c_str(), &end, 16);
-            if (end == token.c_str()) break;
+            const auto number = std::strtoull(token, &end, 16);
+            if (end == token) break;
             if (!suppress) { memory.write64(destination, static_cast<std::uint64_t>(number)); ++assigned; }
         } else {
             const auto base = conversion == 'i' ? 0 : (conversion == 'o' ? 8 : (conversion == 'x' || conversion == 'X' ? 16 : 10));
-            const auto number = conversion == 'd' || conversion == 'i' ? static_cast<unsigned long long>(std::strtoll(token.c_str(), &end, base)) : std::strtoull(token.c_str(), &end, base);
-            if (end == token.c_str()) break;
+            const auto number = conversion == 'd' || conversion == 'i' ? static_cast<unsigned long long>(std::strtoll(token, &end, base)) : std::strtoull(token, &end, base);
+            if (end == token) break;
             if (!suppress) { store_integer(destination, number, length); ++assigned; }
         }
-        position += static_cast<std::size_t>(end - token.c_str());
+        position += static_cast<std::size_t>(end - token);
     }
     return assigned;
 }
@@ -1538,8 +1574,16 @@ public:
         int descriptor{}; bool eof{}, error{}; int pushed{-1}; std::shared_ptr<std::recursive_mutex> lock{std::make_shared<std::recursive_mutex>()};
         std::shared_ptr<StreamBackend> backend;   // set: the stream has no descriptor (fileno is EBADF)
         int orientation{};                        // fwide: < 0 bytes, > 0 wide, 0 not yet set
+        bool utf8{};                              // encoding bound when the stream becomes wide
     };
-    struct Directory { std::vector<std::filesystem::directory_entry> entries; std::size_t at{}; std::uint64_t buffer{}; std::optional<int> descriptor; };
+    struct Directory {
+        std::vector<std::filesystem::directory_entry> entries;
+        std::size_t at{};
+        std::uint64_t buffer{};
+        std::optional<int> descriptor;
+        std::size_t size() const { return entries.size() + 2; }   // include "." and ".."
+        std::uint64_t read(transmute::GuestMemory& memory, std::uint64_t address);
+    };
     // A guest mmap: a private copy, an engine reservation, or (MAP_SHARED) a
     // view of a host file section that every process mapping the file shares.
     struct Mapping {
@@ -1588,7 +1632,7 @@ public:
     std::deque<std::pair<std::uint64_t, std::uint64_t>> retired;
     std::uint64_t retired_bytes{};
     std::uint64_t environment_pool{}, environment_pool_left{};   // where the next environment string goes
-    std::function<bool(std::uint64_t)> check_locale;
+    DarwinLocaleServices locale_services;
     std::array<bool, 3> closed_standard{};
     std::array<bool, 3> standard_cloexec{};
     std::array<std::uint64_t, 3> standard_streams{};
@@ -1702,7 +1746,7 @@ public:
     void note_child_allocation(std::uint64_t address);
     bool child_owns_block(std::uint64_t address);
 
-    void validate_locale(std::uint64_t handle) { if (!check_locale(handle)) throw ServiceError{einval}; }
+    void validate_locale(std::uint64_t handle) { if (!locale_services.valid(handle)) throw ServiceError{einval}; }
 
     using Operation = std::function<std::uint64_t(transmute::CpuState&, transmute::GuestMemory&)>;
     // The result goes to x0, and x1 is 0, as a Darwin syscall stub leaves it: XNU returns the syscall's second
@@ -2202,6 +2246,15 @@ public:
         std::lock_guard lock(mutex);
         return nofile_limit_locked();
     }
+    int free_descriptor_locked(int minimum) const {
+        const int limit = nofile_limit_locked();
+        for (int fd = minimum; fd < limit; ++fd) {
+            // Unredirected standard streams have implicit entries.
+            if (fd < 3 && !closed_standard[static_cast<std::size_t>(fd)]) continue;
+            if (!files.contains(fd)) return fd;
+        }
+        throw ServiceError{emfile};
+    }
     int add_file(std::shared_ptr<File> value) {
         if (overlay) {
             const int limit = nofile_limit();
@@ -2213,10 +2266,10 @@ public:
             return descriptor;
         }
         std::lock_guard lock(mutex);
-        const int limit = nofile_limit_locked();
-        int descriptor = 3; while (descriptor < limit && files.contains(descriptor)) ++descriptor;
-        if (descriptor >= limit) throw ServiceError{emfile};
-        files.emplace(descriptor, std::move(value)); return descriptor;
+        const int descriptor = free_descriptor_locked(0);
+        files.emplace(descriptor, std::move(value));
+        if (descriptor < 3) closed_standard[static_cast<std::size_t>(descriptor)] = false;
+        return descriptor;
     }
     int duplicate(int descriptor, int minimum, std::optional<int> destination = {}, bool cloexec = false) {
         const int limit = nofile_limit();
@@ -2266,16 +2319,10 @@ public:
         }
         copy->cloexec = cloexec;
         std::shared_ptr<File> replaced;
-        int result = destination.value_or(std::max(3, minimum));
+        int result;
         {
             std::lock_guard lock(mutex);
-            const int cur_limit = nofile_limit_locked();
-            if (!destination) {
-                while (result < cur_limit && files.contains(result)) ++result;
-                if (result >= cur_limit) {
-                    throw ServiceError{emfile};
-                }
-            }
+            result = destination ? *destination : free_descriptor_locked(minimum);
             const auto old = files.find(result);
             if (old != files.end()) replaced = old->second;
             files[result] = std::move(copy);
@@ -2527,8 +2574,9 @@ public:
         }
         if (overlay) mode &= ~overlay->umask;
         else { std::lock_guard lock(mutex); mode &= ~creation_mask; }
-        if (is_null_device(name)) {
+        if (is_null_device(name) || name == std::filesystem::path("/dev/zero")) {
             if (flags & 0x100000) throw ServiceError{enotdir};
+            if ((flags & 0xa00) == 0xa00) throw ServiceError{eexist};
             const auto null = host::files::open_null(access_of(flags));
             if (!null) throw ServiceError{file_failure(null.error())};
             auto record = std::make_shared<File>();
@@ -2671,7 +2719,10 @@ public:
             std::int64_t received;
             if (record && record->standard < 0) { std::lock_guard lock(record->mutex);
                 if (record->closed) { if (total) break; throw ServiceError{ebadf}; }
-                if (record->random_device) {
+                if (record->null_device && record->path == std::filesystem::path("/dev/zero")) {
+                    std::fill_n(buffer.data(), count, std::uint8_t{0});
+                    received = static_cast<std::int64_t>(count);
+                } else if (record->random_device) {
                     try { cryptographic_random(std::span(buffer.data(), count)); }
                     catch (const ServiceError&) { if (total) break; throw; }
                     received = static_cast<std::int64_t>(count);
@@ -2776,15 +2827,25 @@ public:
             context.release_guest(temporary); return result;
         } catch (...) { context.release_guest(temporary); throw; }
     }
-    Stream stream(std::uint64_t address) {
-        std::lock_guard lock(mutex);
-        const auto found = streams.find(address);
+    Stream stream(std::uint64_t address, int orientation = 0) {
+        std::unique_lock lock(mutex);
+        auto found = streams.find(address);
         if (found == streams.end()) throw ServiceError{ebadf};
+        if (!found->second.orientation && orientation > 0) {
+            // Consult the calling thread's locale outside the descriptor lock.
+            lock.unlock();
+            const auto utf8 = locale_services.utf8_ctype();
+            lock.lock();
+            found = streams.find(address);
+            if (found == streams.end()) throw ServiceError{ebadf};
+            if (!found->second.orientation) found->second.utf8 = utf8;
+        }
+        if (!found->second.orientation) found->second.orientation = orientation;
         return found->second;
     }
     std::uint64_t read_stream(transmute::GuestMemory& memory, std::uint64_t stream_address,
                               std::uint64_t address, std::uint64_t size) {
-        const auto value = stream(stream_address);
+        const auto value = stream(stream_address, -1);
         std::lock_guard stream_lock(*value.lock);
         validate(memory, address, size, true);
         std::uint64_t prefix = 0;
@@ -2819,7 +2880,7 @@ public:
         return value.backend ? value.backend->seek(memory, std::bit_cast<std::int64_t>(offset), whence) : seek(value.descriptor, offset, whence);
     }
     // A FILE over a backend (no descriptor: _file is -1).
-    std::uint64_t new_backend_stream(std::shared_ptr<StreamBackend> backend, bool readable, bool writable) {
+    std::uint64_t new_backend_stream(std::shared_ptr<StreamBackend> backend, bool readable, bool writable, bool wide = false) {
         const auto address = context.allocate_guest(152);
         try {
             auto& memory = static_cast<transmute::GuestMemory&>(context.calling_engine());
@@ -2833,6 +2894,9 @@ public:
             Stream value;
             value.descriptor = -1;
             value.backend = std::move(backend);
+            // open_wmemstream stores wchar_t directly. Its backing buffer
+            // uses UTF-8 internally, independent of the current locale.
+            if (wide) { value.orientation = 1; value.utf8 = true; }
             std::lock_guard lock(mutex); streams.emplace(address, std::move(value));
         } catch (...) { context.release_guest(address); throw; }
         return address;
@@ -2871,8 +2935,8 @@ public:
             return total;
         } catch (...) { context.release_guest(temporary); throw; }
     }
-    std::uint64_t output_stream(transmute::GuestMemory& memory, std::uint64_t address, std::string_view value) {
-        const auto record = stream(address);
+    std::uint64_t output_stream(transmute::GuestMemory& memory, std::uint64_t address, std::string_view value, int orientation = -1) {
+        const auto record = stream(address, orientation);
         std::lock_guard stream_lock(*record.lock);
         try {
             if (!record.backend) return output_text(memory, record.descriptor, value);
@@ -2964,7 +3028,8 @@ public:
             }
             if (record && record->null_device) {
                 std::lock_guard lock(record->mutex); if (record->closed) throw ServiceError{ebadf};
-                return device_stat(memory, result, device_nodes[0], 0);
+                const auto* node = device_node(record->path);
+                return device_stat(memory, result, node ? *node : device_nodes[0], 0);
             }
         } else if (const auto name = path(memory, pathname); is_random_device(name)) return random_device_stat(memory, result, name);
         else if (const auto* node = device_node(path(memory, pathname))) return device_stat(memory, result, *node, current_credentials()[0]);
@@ -3055,6 +3120,7 @@ public:
     std::uint32_t process_id() const;
     bool fork_child_handles_exit() const noexcept;
     [[noreturn]] void fork_child_exit(std::uint32_t status);
+    [[noreturn]] void fork_child_signal(std::uint32_t signal);
     void install_all();
     void install_extra();
     void install_python_services();

@@ -378,6 +378,52 @@ void test_forwarding(bool cached) {
     for (const auto object : {target, proxy, resolver_object}) f.call("_objc_release", {object});
 }
 
+void test_ownership_dispatch() {
+    Fixture f;
+    const auto root = f.runtime.find_class("NSObject");
+    const auto base = f.runtime.register_native_class("OwnershipBase", root);
+    const auto child = f.runtime.register_native_class("OwnershipChild", base);
+    const auto retain = f.runtime.selector("retain");
+    const auto object = f.runtime.allocate(child);
+    const auto instance_method = f.call("_class_getInstanceMethod", {root, retain});
+    const auto class_method = f.call("_class_getClassMethod", {root, retain});
+    require(instance_method && class_method && class_method != instance_method, "class and instance ownership methods alias");
+    unsigned instance_calls{}, class_calls{}, initiated{}, deallocated{};
+    const auto replacement = f.process.install_function("_test_retain_instance", [&](auto&, auto&) { ++instance_calls; });
+    const auto class_replacement = f.process.install_function("_test_retain_class", [&](auto&, auto&) { ++class_calls; });
+    f.call("__method_setImplementationRawUnsafe", {instance_method, replacement});
+    f.call("__objc_flush_caches", {root});
+    f.call("_objc_msgSend", {object, retain});
+    require(instance_calls == 1, "raw method write did not affect explicit messages");
+    f.call("_objc_retain", {object});
+    f.call("_objc_release", {object});
+    require(instance_calls == 1, "raw method write changed optimized ownership");
+    const auto fresh = f.runtime.register_native_class("UninitializedOwnershipChild", base);
+    f.call("__method_setImplementationRawUnsafe", {class_method, class_replacement});
+    f.call("_objc_retain", {fresh});
+    f.call("_objc_retain", {fresh});
+    require(class_calls == 1, "the first class retain must dispatch before ownership optimizations apply");
+    class_calls = 0;
+    f.call("_method_setImplementation", {class_method, class_replacement});
+    f.call("_objc_retain", {child});
+    require(class_calls == 1 && instance_calls == 1, "optimized class retain missed the metaclass override");
+    const auto count_method = f.call("_class_getInstanceMethod", {root, f.runtime.selector("retainCount")});
+    f.call("_method_exchangeImplementations", {count_method, count_method});
+    f.call("_objc_retain", {object});
+    require(instance_calls == 2, "retainCount swizzle did not invalidate inherited ownership fast paths");
+
+    static_cast<void>(f.runtime.add_native_method(base, "dealloc", [&](auto&, auto&) { ++deallocated; }));
+    static_cast<void>(f.runtime.add_native_method(base, "_objc_initiateDealloc", [&](auto&, auto&) { ++initiated; }));
+    f.call("_objc_release", {object});
+    require(deallocated == 1 && !initiated, "dealloc initiation ran without opt-in");
+    const auto existing = f.runtime.allocate(child);
+    f.call("__class_setCustomDeallocInitiation", {base});
+    const auto newer = f.runtime.register_native_class("OwnershipNewChild", base);
+    f.call("_objc_release", {existing});
+    f.call("_objc_release", {f.runtime.allocate(newer)});
+    require(deallocated == 1 && initiated == 2, "custom dealloc initiation was not inherited");
+}
+
 void test_protocol_selector_binding() {
     Fixture f;
     static_cast<void>(f.process.install_function("_malloc", [&f](auto& s, auto&) { s.x[0] = f.process.allocate_guest(s.x[0]); },
@@ -877,6 +923,7 @@ int main(int argc, char** argv) {
             test_forwarding(cached);
         }
         if (!bench_only) test_runtime_api();
+        if (!bench_only) test_ownership_dispatch();
         if (!bench_only) test_protocol_selector_binding();
         if (!bench_only) test_concurrent_flush();
         if (!bench_only) test_host_state_probes();

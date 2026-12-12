@@ -205,6 +205,30 @@ std::vector<NetworkInterface> network_interfaces() {
         if ((*interfaces)[position].index) result.push_back({(*interfaces)[position].index, names[position]});
     return result;
 }
+// Darwin inet_pton treats zero-padded components of a dotted quad as
+// decimal, including a quad at the end of an IPv6 literal. Keep the host
+// parser strict for all other callers, including network policy checks.
+std::optional<net::Address> darwin_pton(std::string_view input) {
+    if (input.find_first_of("[]%") != std::string_view::npos) return std::nullopt;
+    if (input.find('.') == std::string_view::npos) return net::parse_numeric(input);
+    const auto colon = input.rfind(':');
+    std::string normalized;
+    if (colon != std::string_view::npos) {
+        normalized.assign(input.substr(0, colon + 1));
+        input.remove_prefix(colon + 1);
+    }
+    for (unsigned part = 0; part < 4; ++part) {
+        const auto dot = input.find('.');
+        if ((dot == std::string_view::npos) != (part == 3)) return std::nullopt;
+        auto component = input.substr(0, dot);
+        while (component.size() > 1 && component.front() == '0') component.remove_prefix(1);
+        if (part) normalized += '.';
+        normalized += component;
+        if (part != 3) input.remove_prefix(dot + 1);
+    }
+    return net::parse_numeric(normalized);
+}
+
 // The 32-bit value of an inet_aton dotted address (one to four parts, each
 // decimal, octal with a leading 0 or hex with 0x; the last part fills the
 // remaining bytes), in host order.
@@ -1347,7 +1371,7 @@ void DarwinServices::Impl::install_network_services() {
         const auto input = text(m, s.x[1]); const auto size = family == net::Family::ipv4 ? 4U : 16U;
         validate(m, s.x[2], size, true);
         // A bare literal of the family: no brackets or zone.
-        const auto parsed = input.find_first_of("[]%") == std::string::npos ? net::parse_numeric(input) : std::nullopt;
+        const auto parsed = darwin_pton(input);
         if (!parsed || parsed->family != family) return std::uint64_t{0};
         m.write_bytes(s.x[2], std::span(parsed->bytes.data(), size)); return std::uint64_t{1};
     });

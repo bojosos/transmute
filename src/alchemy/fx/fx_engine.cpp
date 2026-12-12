@@ -1462,8 +1462,21 @@ std::uint64_t FxEngine::default_worker_stack_size() const noexcept { return shar
 FxEngine* FxEngine::current() noexcept { return t_current; }
 
 std::unique_ptr<FxEngine> FxEngine::fork_thread(std::uint64_t entry, std::uint64_t argument,
-                                                std::uint64_t stack_size) {
-    return std::unique_ptr<FxEngine>(new FxEngine(shared_, entry, argument, stack_size));
+                                                std::uint64_t stack_size, std::uint64_t borrowed_stack_top) {
+    auto worker = std::unique_ptr<FxEngine>(new FxEngine(shared_, entry, argument, stack_size));
+    if (borrowed_stack_top) {
+        if (!stack_size || stack_size >= borrowed_stack_top || (borrowed_stack_top & 15))
+            throw std::invalid_argument("invalid caller-provided guest stack");
+        // This memory is already registered as a normal guest mapping. Leave
+        // allocation null so the runtime won't grow a guard or free the range.
+        auto& stack = worker->stack_->stack;
+        stack.base = borrowed_stack_top;
+        stack.size = stack_size;
+        stack.guard_end = stack.limit = borrowed_stack_top - stack_size;
+        worker->state_.sp = stack.base;
+        worker->stack_ready_ = true;
+    }
+    return worker;
 }
 
 RunResult FxEngine::run(std::uint64_t) {

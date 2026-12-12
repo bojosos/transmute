@@ -8,7 +8,7 @@
 #ifdef __OBJC__
 @class NSArray<ObjectType>, NSDictionary<KeyType, ObjectType>, NSEnumerator<ObjectType>, NSSet<ObjectType>;
 @class NSData, NSDate, NSError, NSString, NSCharacterSet, NSURL, NSIndexSet, NSNumber, NSLocale;
-@class NSSortDescriptor;
+@class NSSortDescriptor, NSOperationQueue;
 typedef NSUInteger NSEnumerationOptions;
 enum { NSEnumerationConcurrent = 1, NSEnumerationReverse = 2 };
 typedef NSUInteger NSSortOptions;
@@ -514,6 +514,11 @@ enum { NSDataBase64DecodingIgnoreUnknownCharacters = 1 };
 @end
 #include "NSSortDescriptor.h"
 #include "NSOrderedSet.h"
+#include "NSPointerFunctions.h"
+#include "NSHashTable.h"
+#include "NSMapTable.h"
+#include "NSPointerArray.h"
+#include "NSCache.h"
 @interface NSAutoreleasePool : NSObject
 - (void)drain;
 @end
@@ -537,6 +542,9 @@ enum { NSDataBase64DecodingIgnoreUnknownCharacters = 1 };
 @end
 @interface NSDate : NSObject <NSCopying>
 + (instancetype)date;
++ (NSDate *)now;
++ (instancetype)dateWithTimeInterval:(NSTimeInterval)seconds sinceDate:(NSDate *)date;
+- (instancetype)initWithTimeInterval:(NSTimeInterval)seconds sinceDate:(NSDate *)date;
 + (NSDate *)distantPast;
 + (NSDate *)distantFuture;
 + (instancetype)dateWithTimeIntervalSinceNow:(NSTimeInterval)seconds;
@@ -860,6 +868,11 @@ typedef NS_ENUM(NSInteger, NSURLRelationship) {
 + (NSThread *)currentThread;
 + (NSThread *)mainThread;
 + (BOOL)isMainThread;
++ (BOOL)isMultiThreaded;
++ (void)sleepForTimeInterval:(NSTimeInterval)seconds;
++ (void)sleepUntilDate:(NSDate *)date;
++ (NSArray<NSNumber *> *)callStackReturnAddresses;
++ (NSArray<NSString *> *)callStackSymbols;
 - (instancetype)initWithTarget:(id)target selector:(SEL)selector object:(id)object;
 #ifdef __BLOCKS__
 - (instancetype)initWithBlock:(void (^)(void))block;
@@ -873,20 +886,15 @@ typedef NS_ENUM(NSInteger, NSURLRelationship) {
 - (BOOL)isCancelled;
 - (NSString *)name;
 - (void)setName:(NSString *)name;
+@property NSUInteger stackSize;
+@property double threadPriority;
+@property NSQualityOfService qualityOfService;
 - (NSMutableDictionary *)threadDictionary;
 @end
+FOUNDATION_EXPORT NSNotificationName const NSThreadWillExitNotification;
 
-@interface NSOperationQueue : NSObject
-+ (NSOperationQueue *)mainQueue;
-@property NSInteger maxConcurrentOperationCount;
-@property (getter=isSuspended) BOOL suspended;
-- (NSUInteger)operationCount;
-#ifdef __BLOCKS__
-- (void)addOperationWithBlock:(void (^)(void))block;
-#endif
-- (void)cancelAllOperations;
-- (void)waitUntilAllOperationsAreFinished;
-@end
+#include "NSLock.h"
+#include "NSOperation.h"
 @interface NSNotification : NSObject <NSCopying>
 + (instancetype)notificationWithName:(NSNotificationName)name object:(id)object;
 + (instancetype)notificationWithName:(NSNotificationName)name object:(id)object userInfo:(NSDictionary *)info;
@@ -946,5 +954,10 @@ FOUNDATION_EXPORT NSString *NSStringFromProtocol(Protocol *protocol);
 FOUNDATION_EXPORT void NSLog(NSString *format, ...) NS_FORMAT_FUNCTION(1, 2);
 FOUNDATION_EXPORT void NSLogv(NSString *format, va_list arguments) NS_FORMAT_FUNCTION(1, 0);
 #include "NSPropertyList.h"
+#include "NSIndexPath.h"
+#include "NSTimeZone.h"
+#include "NSCalendar.h"
+#include "NSDateInterval.h"
+#include "NSDateFormatter.h"
 #endif /* __OBJC__ */
 #endif

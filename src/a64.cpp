@@ -2209,17 +2209,28 @@ ReferenceEngine::ReferenceEngine(ExecutionStart start)
     record_topology_change(stack_top_ - stack_size_, stack_size_);
 }
 
-ReferenceEngine::ReferenceEngine(ReferenceEngine& parent, std::uint64_t stack_size)
+ReferenceEngine::ReferenceEngine(ReferenceEngine& parent, std::uint64_t stack_size, std::uint64_t borrowed_stack_top)
     : image_(parent.image_), dispatcher_(parent.dispatcher_),
       supervisor_call_handler_(parent.supervisor_call_handler_),
       address_space_(parent.address_space_),
       instruction_limit_(parent.instruction_limit_) {
     AddressSpaceLock lock(*address_space_);
-    stack_size_ = normalize_stack_size(stack_size, address_space_->default_worker_stack_size);
+    initial_state_.x[18] = parent.initial_state_.x[18];
+    initial_state_.x[30] = return_sentinel;
     // Worker stacks are allocated downwards below the main stack, each with
     // an unmapped gap beneath it. Addresses are not reused.
     auto& cursor = address_space_->worker_stack_cursor;
     if (cursor == 0) cursor = stack_top - address_space_->main_stack_size - worker_stack_gap;
+    if (borrowed_stack_top) {
+        if (!stack_size || stack_size >= borrowed_stack_top || (borrowed_stack_top & 15))
+            throw std::invalid_argument("invalid caller-provided guest stack");
+        stack_size_ = stack_size;
+        stack_top_ = borrowed_stack_top;
+        initial_state_.sp = stack_top_;
+        state_ = initial_state_;
+        return;
+    }
+    stack_size_ = normalize_stack_size(stack_size, address_space_->default_worker_stack_size);
     if (cursor < worker_stack_floor + stack_size_ + worker_stack_gap) {
         throw std::runtime_error("guest thread stack address space exhausted");
     }
@@ -2237,8 +2248,6 @@ ReferenceEngine::ReferenceEngine(ReferenceEngine& parent, std::uint64_t stack_si
         advance_backing_identity()});
     record_topology_change(base, stack_size_);
     initial_state_.sp = stack_top_;
-    initial_state_.x[18] = parent.initial_state_.x[18];
-    initial_state_.x[30] = return_sentinel;
     state_ = initial_state_;
 }
 
@@ -2250,8 +2259,8 @@ ReferenceEngine::~ReferenceEngine() {
 }
 
 std::unique_ptr<ReferenceEngine> ReferenceEngine::fork_thread(
-    std::uint64_t entry, std::uint64_t argument, std::uint64_t stack_size) {
-    auto worker = std::unique_ptr<ReferenceEngine>(new ReferenceEngine(*this, stack_size));
+    std::uint64_t entry, std::uint64_t argument, std::uint64_t stack_size, std::uint64_t borrowed_stack_top) {
+    auto worker = std::unique_ptr<ReferenceEngine>(new ReferenceEngine(*this, stack_size, borrowed_stack_top));
     worker->set_jit_enabled(jit_enabled_);
     if (jit_enabled_ && jit_cache_) {
         // This caller's generated frame has returned. Quiesce every other

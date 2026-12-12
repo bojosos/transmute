@@ -17,8 +17,19 @@ extern "C" {
 DIR* opendir(const char*);
 DIR* fdopendir(int);
 struct dirent* readdir(DIR*);
+int readdir_r(DIR*, struct dirent*, struct dirent**);
+void rewinddir(DIR*);
+long telldir(DIR*);
+void seekdir(DIR*, long);
 int closedir(DIR*);
 int dirfd(DIR*);
+int alphasort(const struct dirent**, const struct dirent**);
+int scandir(const char*, struct dirent***, int (*)(const struct dirent*),
+            int (*)(const struct dirent**, const struct dirent**));
+#ifdef __BLOCKS__
+int scandir_b(const char*, struct dirent***, int (^)(const struct dirent*),
+              int (^)(const struct dirent**, const struct dirent**));
+#endif
 #ifdef __cplusplus
 }
 #endif

@@ -1,6 +1,7 @@
 #ifndef ALCHEMY_PTHREAD_H
 #define ALCHEMY_PTHREAD_H
 #include "alchemy_c.h"
+#include <sys/qos.h>
 typedef struct _opaque_pthread_mutex_t { long sig; char opaque[56]; } pthread_mutex_t;
 typedef struct _opaque_pthread_cond_t { long sig; char opaque[40]; } pthread_cond_t;
 typedef struct _opaque_pthread_rwlock_t { long sig; char opaque[192]; } pthread_rwlock_t;
@@ -28,16 +29,59 @@ typedef unsigned int mach_port_t;
 #define PTHREAD_MUTEX_NORMAL 0
 #define PTHREAD_MUTEX_ERRORCHECK 1
 #define PTHREAD_MUTEX_RECURSIVE 2
+#define PTHREAD_MUTEX_DEFAULT PTHREAD_MUTEX_NORMAL
+#define PTHREAD_CREATE_JOINABLE 1
+#define PTHREAD_CREATE_DETACHED 2
+#define PTHREAD_SCOPE_SYSTEM 1
+#define PTHREAD_SCOPE_PROCESS 2
+#define PTHREAD_PROCESS_SHARED 1
+#define PTHREAD_PROCESS_PRIVATE 2
+#define PTHREAD_STACK_MIN 16384
+#define PTHREAD_CANCEL_ENABLE 1
+#define PTHREAD_CANCEL_DISABLE 0
+#define PTHREAD_CANCEL_DEFERRED 2
+#define PTHREAD_CANCEL_ASYNCHRONOUS 0
+#define PTHREAD_CANCELED ((void *)1)
 #define PTHREAD_KEYS_MAX 512
 #define PTHREAD_DESTRUCTOR_ITERATIONS 4
 #ifdef __cplusplus
 extern "C" {
 #endif
 int pthread_create(pthread_t*, const pthread_attr_t*, void* (*)(void*), void*);
+int pthread_attr_init(pthread_attr_t*);
+int pthread_attr_destroy(pthread_attr_t*);
+int pthread_attr_getdetachstate(const pthread_attr_t*, int*);
+int pthread_attr_setdetachstate(pthread_attr_t*, int);
+int pthread_attr_getscope(const pthread_attr_t*, int*);
+int pthread_attr_setscope(pthread_attr_t*, int);
+int pthread_attr_getstack(const pthread_attr_t*, void**, size_t*);
+int pthread_attr_setstack(pthread_attr_t*, void*, size_t);
+int pthread_attr_getstackaddr(const pthread_attr_t*, void**);
+int pthread_attr_setstackaddr(pthread_attr_t*, void*);
+int pthread_attr_getstacksize(const pthread_attr_t*, size_t*);
+int pthread_attr_setstacksize(pthread_attr_t*, size_t);
+int pthread_attr_getguardsize(const pthread_attr_t*, size_t*);
+int pthread_attr_setguardsize(pthread_attr_t*, size_t);
+int pthread_attr_get_qos_class_np(const pthread_attr_t*, qos_class_t*, int*);
+int pthread_attr_set_qos_class_np(pthread_attr_t*, qos_class_t, int);
+int pthread_get_qos_class_np(pthread_t, qos_class_t*, int*);
+int pthread_set_qos_class_self_np(qos_class_t, int);
 int pthread_join(pthread_t, void**);
 int pthread_detach(pthread_t);
 pthread_t pthread_self(void);
 mach_port_t pthread_mach_thread_np(pthread_t);
+pthread_t pthread_from_mach_thread_np(mach_port_t);
+int pthread_threadid_np(pthread_t, uint64_t*);
+int pthread_getname_np(pthread_t, char*, size_t);
+int pthread_setname_np(const char*);
+int pthread_main_np(void);
+void* pthread_get_stackaddr_np(pthread_t);
+size_t pthread_get_stacksize_np(pthread_t);
+void pthread_yield_np(void);
+int pthread_cancel(pthread_t);
+int pthread_setcancelstate(int, int*);
+int pthread_setcanceltype(int, int*);
+void pthread_testcancel(void);
 int pthread_equal(pthread_t, pthread_t);
 void pthread_exit(void*) __attribute__((noreturn));
 int pthread_mutex_init(pthread_mutex_t*, const pthread_mutexattr_t*);
@@ -47,13 +91,24 @@ int pthread_mutex_trylock(pthread_mutex_t*);
 int pthread_mutex_unlock(pthread_mutex_t*);
 int pthread_mutexattr_init(pthread_mutexattr_t*);
 int pthread_mutexattr_destroy(pthread_mutexattr_t*);
+int pthread_mutexattr_gettype(const pthread_mutexattr_t*, int*);
 int pthread_mutexattr_settype(pthread_mutexattr_t*, int);
+int pthread_mutexattr_getpshared(const pthread_mutexattr_t*, int*);
+int pthread_mutexattr_setpshared(pthread_mutexattr_t*, int);
+int pthread_condattr_init(pthread_condattr_t*);
+int pthread_condattr_destroy(pthread_condattr_t*);
+int pthread_condattr_getpshared(const pthread_condattr_t*, int*);
+int pthread_condattr_setpshared(pthread_condattr_t*, int);
 int pthread_cond_init(pthread_cond_t*, const pthread_condattr_t*);
 int pthread_cond_destroy(pthread_cond_t*);
 int pthread_cond_wait(pthread_cond_t*, pthread_mutex_t*);
 int pthread_cond_timedwait(pthread_cond_t*, pthread_mutex_t*, const struct timespec*);
 int pthread_cond_signal(pthread_cond_t*);
 int pthread_cond_broadcast(pthread_cond_t*);
+int pthread_rwlockattr_init(pthread_rwlockattr_t*);
+int pthread_rwlockattr_destroy(pthread_rwlockattr_t*);
+int pthread_rwlockattr_getpshared(const pthread_rwlockattr_t*, int*);
+int pthread_rwlockattr_setpshared(pthread_rwlockattr_t*, int);
 int pthread_rwlock_init(pthread_rwlock_t*, const pthread_rwlockattr_t*);
 int pthread_rwlock_destroy(pthread_rwlock_t*);
 int pthread_rwlock_rdlock(pthread_rwlock_t*);

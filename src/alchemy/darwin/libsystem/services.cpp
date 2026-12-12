@@ -7,6 +7,32 @@
 
 namespace alchemy {
 
+std::uint64_t DarwinServices::Impl::Directory::read(transmute::GuestMemory& memory, std::uint64_t address) {
+    if (at >= size()) return 0;
+    // std::filesystem skips dot entries. They are part of Darwin's stream,
+    // including its seek positions, regardless of the host filesystem.
+    std::string name;
+    std::uint8_t type = 4;   // DT_DIR
+    if (at < 2) name = at ? ".." : ".";
+    else {
+        const auto& entry = entries[at - 2];
+        name = path_text(entry.path().filename());
+        std::error_code error;
+        const auto status = entry.symlink_status(error);
+        type = error ? 0 : (std::filesystem::is_directory(status) ? 4 : (std::filesystem::is_symlink(status) ? 10 : 8));
+    }
+    if (name.size() > 1023) throw ServiceError{erange};
+    memory.fill_bytes(address, 0, 1048);
+    memory.write64(address, at + 1);
+    memory.write64(address + 8, at + 1);
+    const auto record_size = static_cast<std::uint32_t>((22 + name.size() + 3) & ~3ULL);
+    memory.write32(address + 16, record_size | (static_cast<std::uint32_t>(name.size()) << 16));
+    memory.write8(address + 20, type);
+    put_text(memory, address + 21, name);
+    ++at;
+    return address;
+}
+
 void DarwinServices::Impl::install_all() {
     if (installed) return;
     installed = true;
@@ -41,7 +67,7 @@ void DarwinServices::Impl::install_all() {
         return found->second.process &&
                static_cast<bool>(host::process::exit_code(host::Handle{reinterpret_cast<std::uintptr_t>(found->second.process)}));
     };
-    check_locale = install_darwin_locale(context);
+    locale_services = install_darwin_locale(context);
     // Host path variables become guest paths (/Volumes/C/...). Darwin processes always
     // inherit TMPDIR; without one, the host temporary directory supplies it. A
     // Windows PATH means nothing to the guest: it becomes the Darwin default
@@ -369,7 +395,7 @@ void DarwinServices::Impl::install_all() {
     install("_fwrite", [this](auto& s, auto& m) {
         if (!s.x[1] || !s.x[2]) return std::uint64_t{0};
         if (s.x[2] > UINT64_MAX / s.x[1]) throw ServiceError{einval};
-        const auto value = stream(s.x[3]);
+        const auto value = stream(s.x[3], -1);
         std::lock_guard stream_lock(*value.lock);
         std::uint64_t total = 0;
         try {
@@ -412,7 +438,7 @@ void DarwinServices::Impl::install_all() {
     context.install_export(std::string(system_library), "_getc", *context.resolve(system_library, "_fgetc"));
     context.install_export(std::string(system_library), "_putc", *context.resolve(system_library, "_fputc"));
     install("_fgets", [this](auto& s, auto& m) {
-        const auto value = stream(s.x[2]);
+        const auto value = stream(s.x[2], -1);
         std::lock_guard stream_lock(*value.lock);
         const auto count = std::bit_cast<std::int32_t>(static_cast<std::uint32_t>(s.x[1]));
         if (count <= 0) throw ServiceError{einval};
@@ -597,30 +623,13 @@ void DarwinServices::Impl::install_all() {
         const auto found = directories.find(s.x[0]);
         if (found == directories.end()) throw ServiceError{ebadf};
         auto& directory = found->second;
-        if (directory.at == directory.entries.size()) return std::uint64_t{0};
-        const auto& entry = directory.entries[directory.at++];
-        const auto name = path_text(entry.path().filename());
-        if (name.size() > 1023) throw ServiceError{erange};
-        const auto address = directory.buffer;
-        m.fill_bytes(address, 0, 1048);
-        m.write64(address, directory.at);
-        m.write64(address + 8, directory.at);
-        const auto record_size = static_cast<std::uint16_t>((22 + name.size() + 3) & ~3ULL);
-        m.write8(address + 16, static_cast<std::uint8_t>(record_size));
-        m.write8(address + 17, static_cast<std::uint8_t>(record_size >> 8));
-        m.write8(address + 18, static_cast<std::uint8_t>(name.size()));
-        m.write8(address + 19, static_cast<std::uint8_t>(name.size() >> 8));
-        std::error_code error;
-        const auto status = entry.symlink_status(error);
-        m.write8(address + 20, error ? 0 : (std::filesystem::is_directory(status) ? 4 : (std::filesystem::is_symlink(status) ? 10 : 8)));
-        put_text(m, address + 21, name);
-        return address;
+        return directory.read(m, directory.buffer);
     }, 0);
     context.install_export(std::string(system_library), "_readdir$INODE64", *context.resolve(system_library, "_readdir"));
     install("_closedir", [this](auto& s, auto&) { std::uint64_t buffer; std::optional<int> descriptor; { std::lock_guard lock(mutex); const auto found = directories.find(s.x[0]); if (found == directories.end()) throw ServiceError{ebadf}; buffer = found->second.buffer; descriptor = found->second.descriptor; directories.erase(found); } if (descriptor) static_cast<void>(close(*descriptor)); context.release_guest(buffer); context.release_guest(s.x[0]); return std::uint64_t{0}; });
     // long telldir(DIR*) / void seekdir(DIR*, long): the position among the directory's entries.
     install("_telldir", [this](auto& s, auto&) { std::lock_guard lock(mutex); const auto found = directories.find(s.x[0]); if (found == directories.end()) throw ServiceError{ebadf}; return static_cast<std::uint64_t>(found->second.at); });
-    install("_seekdir", [this](auto& s, auto&) { std::lock_guard lock(mutex); const auto found = directories.find(s.x[0]); if (found == directories.end()) throw ServiceError{ebadf}; found->second.at = static_cast<std::size_t>(std::min<std::uint64_t>(s.x[1], found->second.entries.size())); return std::uint64_t{0}; });
+    install("_seekdir", [this](auto& s, auto&) { std::lock_guard lock(mutex); const auto found = directories.find(s.x[0]); if (found == directories.end()) throw ServiceError{ebadf}; found->second.at = static_cast<std::size_t>(std::min<std::uint64_t>(s.x[1], found->second.size())); return std::uint64_t{0}; });
     install("_rewinddir", [this](auto& s, auto&) { std::lock_guard lock(mutex); const auto found = directories.find(s.x[0]); if (found == directories.end()) throw ServiceError{ebadf}; found->second.at = 0; return std::uint64_t{0}; });
     // clock_gettime and clock_gettime_nsec_np: install_darwin_support (misc/support.cpp).
     install("_gettimeofday", [this](auto& s, auto& m) {

@@ -1,6 +1,6 @@
 #ifndef ALCHEMY_NSLAYOUTCONSTRAINT_H
 #define ALCHEMY_NSLAYOUTCONSTRAINT_H
-#include "AppKit.h"
+#include "../Foundation/Foundation.h"
 #ifdef __OBJC__
 typedef float NSLayoutPriority;
 #define NSLayoutPriorityRequired 1000.0f
@@ -18,6 +18,9 @@ typedef NSInteger NSLayoutRelation;
 enum { NSLayoutRelationLessThanOrEqual = -1, NSLayoutRelationEqual = 0, NSLayoutRelationGreaterThanOrEqual = 1 };
 typedef NSInteger NSUserInterfaceLayoutOrientation;
 enum { NSUserInterfaceLayoutOrientationHorizontal = 0, NSUserInterfaceLayoutOrientationVertical = 1 };
+
+/* NSStackView also needs the layout types when this header is imported first. */
+#include "AppKit.h"
 
 @interface NSLayoutConstraint : NSObject
 + (instancetype)constraintWithItem:(id)item attribute:(NSLayoutAttribute)attribute relatedBy:(NSLayoutRelation)relation
@@ -76,17 +79,6 @@ enum { NSUserInterfaceLayoutOrientationHorizontal = 0, NSUserInterfaceLayoutOrie
 - (NSLayoutYAxisAnchor *)centerYAnchor;
 - (NSLayoutDimension *)widthAnchor;
 - (NSLayoutDimension *)heightAnchor;
-@end
-@interface NSStackView : NSView
-+ (instancetype)stackViewWithViews:(NSArray<NSView *> *)views;
-@property NSUserInterfaceLayoutOrientation orientation;
-@property NSLayoutAttribute alignment;
-@property CGFloat spacing;
-@property NSEdgeInsets edgeInsets;
-- (NSArray<NSView *> *)arrangedSubviews;
-- (void)addArrangedSubview:(NSView *)view;
-- (void)insertArrangedSubview:(NSView *)view atIndex:(NSUInteger)index;
-- (void)removeArrangedSubview:(NSView *)view;
 @end
 #endif
 #endif

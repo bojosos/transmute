@@ -419,6 +419,7 @@ struct BitmapState final : ObjectPayload {
     std::uint64_t format{};                   // NSBitmapFormat
     bool has_alpha{true}, planar{}, owns{};
     Address data{};                           // guest pixels (owned when `owns`)
+    std::int64_t storage_rows{};              // backing capacity independent of -setPixelsHigh:
     Address color_space_name{};               // +1
     Size size;                                // points
     std::optional<bool> opaque;               // -setOpaque: (unset: opaque when there is no alpha)

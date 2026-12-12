@@ -305,7 +305,8 @@ void add_grid(Solver& solver, Ids& ids, const Box& container, const GridParams& 
                 // As small as the content allows (below any content priority).
                 add(solver, ids, Expression(b.end).plus(b.start, -1), Relation::equal, 0, 50);
             }
-            previous_end = Expression(b.end).plus(padding_after);
+            // Only a preceding visible track creates an inter-track gap.
+            if (!track.hidden) previous_end = Expression(b.end).plus(padding_after);
         }
         const Expression last = previous_end ? *previous_end : Expression(origin);
         add(solver, ids, Expression(origin).plus(extent), Relation::greater_equal, last, required);

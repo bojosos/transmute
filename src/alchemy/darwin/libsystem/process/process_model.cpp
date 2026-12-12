@@ -15,7 +15,7 @@ constexpr std::uint32_t echild = 10, eagain_error = 35, esrch_error = 3, enotsup
 bool signal_ignored_by_default(std::uint64_t signal) { return signal == 16 || signal == 19 || signal == 20 || signal == 23 || signal == 28 || signal == 29; }
 bool signal_stops_by_default(std::uint64_t signal) { return signal == 17 || signal == 18 || signal == 21 || signal == 22; }
 
-// Ends the child side of an emulated fork (after exec or _exit). Not a
+// Ends the child side of an emulated fork (exec, _exit or a fatal fault). Not a
 // std::exception: no handler between the child's call and its thread catches it.
 struct ForkChildEnd {};
 struct ForkChildViolation { std::string message; };
@@ -49,6 +49,7 @@ bool fork_child_may_call(std::string_view symbol) {
         "_fstat", "_fstat$INODE64", "_fstat64", "_stat", "_stat$INODE64", "_stat64", "_lstat", "_lstat$INODE64",
         "_access", "_faccessat", "_readlink", "_getdtablesize", "_sysconf", "_getrlimit",
         "_opendir", "_readdir", "_readdir$INODE64", "_closedir", "_dirfd", "_fdopendir",
+        "_basename_r", "_dirname_r",
         "_chdir", "_fchdir", "_getcwd", "_umask",
         "_getpid", "_getppid", "_getuid", "_geteuid", "_getgid", "_getegid", "_getpgrp", "_getpgid", "_getsid",
         "_setsid", "_setpgid", "_setpgrp", "_setgroups", "_setuid", "_seteuid", "_setreuid", "_setgid", "_setegid",
@@ -88,6 +89,7 @@ struct DarwinServices::Impl::ForkChild : ForkChildGuard {
     std::optional<SpawnedProcess> exec_process;
     std::string exec_program;                // guest path exec ran
     std::optional<std::uint32_t> exit_status;
+    std::uint32_t fault_signal{};
     // setenv/unsetenv and credential changes before exec: the child's own.
     std::optional<std::vector<std::string>> environment;
     std::optional<std::array<std::uint32_t, 4>> credentials;
@@ -95,7 +97,7 @@ struct DarwinServices::Impl::ForkChild : ForkChildGuard {
         // Internal entries that stand behind allowed libSystem calls: exit's
         // cleanup, the malloc zone and __tlv_bootstrap's slow path (the first
         // use of a thread-local on the child's thread).
-        if (library == "alchemy.internal" && (symbol == "__alchemy_exit_cleanup" || symbol.starts_with("__alchemy_zone_") ||
+        if (library == "alchemy.internal" && (symbol == "__alchemy_exit_cleanup" || symbol == "__alchemy_sigreturn" || symbol.starts_with("__alchemy_zone_") ||
                                               symbol == "__alchemy_tlv_bootstrap_slow_path" ||
                                               symbol == "__alchemy_pthread_self_slow" ||
                                               symbol == "__alchemy_pthread_getspecific_slow" ||
@@ -148,6 +150,13 @@ bool DarwinServices::Impl::fork_child_handles_exit() const noexcept { return for
 void DarwinServices::Impl::fork_child_exit(std::uint32_t status) {
     if (!fork_child) throw ServiceError{enosys};
     fork_child->exit_status = status & 0xff;
+    throw ForkChildEnd{};
+}
+
+void DarwinServices::Impl::fork_child_signal(std::uint32_t signal) {
+    // The pre-exec worker shares the parent's engine. Stop just that worker
+    // and let the parent collect the signal through waitpid.
+    fork_child->fault_signal = signal;
     throw ForkChildEnd{};
 }
 
@@ -830,11 +839,10 @@ void DarwinServices::Impl::install_process_services() {
             if (fork_child) fork_child->spawned_any = true;
             return spawned.pid;
         }
-        // _exit after a failed exec (or after starting a grandchild): a child
-        // that has already ended with that status.
+        // A fault, or _exit after a failed exec or after starting a grandchild.
         std::lock_guard lock(children_mutex);
         Child pseudo; pseudo.pid = child->pseudo_pid; pseudo.pgid = child->pgid;
-        pseudo.pseudo_status = (*child->exit_status & 0xff) << 8;
+        pseudo.pseudo_status = child->fault_signal ? child->fault_signal : (*child->exit_status & 0xff) << 8;
         children[pseudo.pid] = std::move(pseudo);
         return child->pseudo_pid;
     };

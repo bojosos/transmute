@@ -8,6 +8,13 @@ static int weakNotices, destroyed, cleared, lookups;
 static id weakSlot;
 static char key;
 static BOOL denyStore, denyLoad;
+static unsigned zoneAllocations;
+
+static id allocateInZone(Class cls, SEL selector, struct _NSZone *zone) {
+    if (selector != @selector(allocWithZone:) || zone) return nil;
+    ++zoneAllocations;
+    return class_createInstance(cls, 0);
+}
 
 @interface TrackedOwner : NSObject @end
 @implementation TrackedOwner
@@ -87,6 +94,16 @@ int main(int argc, char **argv) {
     Class cls = objc_allocateClassPair([NSObject class], "LifetimeTest", 0);
     objc_registerClassPair(cls);
     Class meta = object_getClass(cls);
+    Method classRetain = class_getClassMethod(cls, @selector(retain));
+    Method instanceRetain = class_getInstanceMethod(cls, @selector(retain));
+    if (!classRetain || !instanceRetain || classRetain == instanceRetain) return 15;
+    id plain = [cls new];
+    if (!plain || object_getClass(plain) != cls) return 16;
+    [plain release];
+    if (!class_addMethod(meta, @selector(allocWithZone:), (IMP)allocateInZone, "@@:^v")) return 17;
+    id custom = [cls new];
+    if (!custom || object_getClass(custom) != cls || zoneAllocations != 1) return 18;
+    [custom release];
     objc_setAssociatedObject(cls, &key, [NSObject class], OBJC_ASSOCIATION_ASSIGN);
     objc_setAssociatedObject(meta, &key, [NSObject class], OBJC_ASSOCIATION_ASSIGN);
     objc_disposeClassPair(cls);

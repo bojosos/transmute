@@ -8,6 +8,14 @@ typedef long NSInteger;
 typedef unsigned long NSUInteger;
 typedef unsigned short unichar;
 typedef double NSTimeInterval;
+typedef NSInteger NSQualityOfService;
+enum {
+    NSQualityOfServiceUserInteractive = 0x21,
+    NSQualityOfServiceUserInitiated = 0x19,
+    NSQualityOfServiceUtility = 0x11,
+    NSQualityOfServiceBackground = 0x09,
+    NSQualityOfServiceDefault = -1
+};
 typedef struct _NSZone NSZone;
 typedef struct _NSOperatingSystemVersion {
     NSInteger majorVersion, minorVersion, patchVersion;

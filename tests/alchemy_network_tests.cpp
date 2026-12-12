@@ -207,6 +207,12 @@ void pairs_legacy_lookups_and_interfaces() {
     require(f.call("_if_indextoname", {UINT32_MAX, copy}) == 0 && f.error() == 6, "missing interface index error incorrect");
     require(f.call("_inet_ntop", {2, 1, copy, 16}) == 0 && f.error() == 14, "inet source pointer unchecked");
     require(f.call("_inet_pton", {2, f.string("not-an-ip"), output}) == 0, "inet invalid string convention incorrect");
+    require(f.call("_inet_pton", {2, f.string("010.020.030.040"), output}) == 1 &&
+            f.engine.read32(output) == 0x281e140a, "inet_pton must parse zero-padded octets as decimal");
+    require(f.call("_inet_pton", {2, f.string("0256.0.0.1"), output}) == 0 &&
+            f.engine.read32(output) == 0x281e140a, "inet_pton must leave the destination untouched on overflow");
+    require(f.call("_inet_pton", {30, f.string("::ffff:010.020.030.040"), copy}) == 1 &&
+            f.engine.read32(copy + 12) == 0x281e140a, "inet_pton embedded IPv4 decimal parsing");
 }
 }
 int main() {

@@ -24,7 +24,7 @@
 //   without a message. crashpad_handler parses its command line this way.
 // - getprogname/setprogname (over __progname),
 //   nan/nanf/fmaf/nearbyintf, __math_errhandling (MATH_ERREXCEPT: Darwin's
-//   libm does not set errno), ___mb_cur_max/___mb_cur_max_l and
+//   libm does not set errno) and
 //   __maskrune_l (over the locale provider), tmpnam, _dirhelper (over
 //   confstr's _CS_DARWIN_USER_* names), dispatch_queue_create_with_target
 //   (create, then set the target queue), the Mach-O byte-swap helpers of
@@ -326,8 +326,6 @@ void Leftovers::install() {
     constant(libsystem, "___math_errhandling", 2);   // MATH_ERREXCEPT
 
     // ---- locale (over the locale provider) ----
-    fn(libsystem, "____mb_cur_max", [this](CpuState&, GuestMemory&) { return call(libsystem, "___mb_cur_max", {}); });
-    fn(libsystem, "____mb_cur_max_l", [this](CpuState& s, GuestMemory&) { return call(libsystem, "___mb_cur_max_l", {s.x[0]}); });
     // __maskrune_l(c, mask, locale): the locale provider has one character table.
     fn(libsystem, "___maskrune_l", [this](CpuState& s, GuestMemory&) { return call(libsystem, "___maskrune", {s.x[0], s.x[1]}); });
 

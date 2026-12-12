@@ -49,6 +49,10 @@ void DarwinServices::Impl::install_fault_signals() {
     fault_signal_delivery() = [this, sigreturn](transmute::CpuState& s, transmute::GuestMemory& m, const FaultSignal& fault) {
         const auto signal = static_cast<std::size_t>(fault.signal);
         const auto bit = 1U << (signal - 1);
+        const auto unhandled = [&] {
+            if (fork_child) fork_child_signal(static_cast<std::uint32_t>(signal));
+            return false;
+        };
         const auto identity = context.current_thread()->identity;
         std::uint64_t top = s.sp - kRedZone;
         std::uint32_t mask;
@@ -60,7 +64,7 @@ void DarwinServices::Impl::install_fault_signals() {
             action = signal_table()[signal];
             mask = signal_masks[identity];
             // Caught and not blocked; else xnu's default action (a trap is not ignorable).
-            if (action.handler <= 1 || (mask & bit)) return false;
+            if (action.handler <= 1 || (mask & bit)) return unhandled();
             if (const auto found = alternate_stacks.find(identity); found != alternate_stacks.end()) alternate = found->second;
         }
         if ((action.flags & 1) && !alternate.disabled) {   // SA_ONSTACK: nested handlers stay below sp
@@ -70,7 +74,7 @@ void DarwinServices::Impl::install_fault_signals() {
         }
         const auto frame = (top - kFrame) & ~15ULL, machine = frame + kUcontext, info = machine + kMcontext;
         try { validate(m, frame, kFrame, true); }
-        catch (const ServiceError&) { return false; }   // no room for the frame: the default action
+        catch (const ServiceError&) { return unhandled(); }   // no room for the frame: the default action
         m.fill_bytes(frame, 0, kFrame);
         m.write32(frame, on_stack ? 1 : 0); m.write32(frame + 4, mask);
         m.write64(frame + 8, alternate.base); m.write64(frame + 16, alternate.size);

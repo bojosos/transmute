@@ -1,9 +1,11 @@
 #include <ctype.h>
 #include <locale.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #include <vis.h>
 #include <wchar.h>
+#include <xlocale.h>
 
 int main(void) {
     if (!setlocale(LC_CTYPE, "C") || wcwidth(0x754c) != -1 || wcwidth(0) || wcwidth(9) != -1) return 1;
@@ -27,6 +29,15 @@ int main(void) {
         unvis(&ch, '\\', &state, 0) || unvis(&ch, '\n', &state, 0) != UNVIS_NOCHAR) return 7;
     if (strnvis(escaped, sizeof escaped, "\xc3\xa9\n", VIS_CSTYLE | VIS_NL) != 4 ||
         strcmp(escaped, "\xc3\xa9\\n")) return 8;
+    locale_t local = newlocale(LC_ALL_MASK, "C", NULL);
+    if (!local || MB_CUR_MAX_L(local) != 1 || MB_CUR_MAX != 4 || __mb_cur_max != 4) return 9;
+    locale_t previous = uselocale(local);
+    if (!previous || MB_CUR_MAX != 1 || __mb_cur_max != 4 || uselocale(previous) != local) return 10;
+    if (newlocale(LC_MESSAGES_MASK | LC_TIME_MASK, "en_US.UTF-8", local) != local ||
+        strcmp(querylocale(LC_MESSAGES_MASK, local), "en_US.UTF-8") ||
+        strcmp(querylocale(LC_TIME_MASK, local), "en_US.UTF-8") ||
+        strcmp(querylocale(LC_MONETARY_MASK, local), "C") || MB_CUR_MAX_L(local) != 1) return 11;
+    freelocale(local);
     puts("SDK text passed");
     return 0;
 }

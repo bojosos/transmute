@@ -168,7 +168,8 @@ public:
     [[nodiscard]] std::uint64_t register_guest_call(GuestCallHandler handler);
     void unregister_guest_call(std::uint64_t address);
     [[nodiscard]] std::unique_ptr<FxEngine> fork_thread(
-        std::uint64_t entry, std::uint64_t argument, std::uint64_t stack_size = 0);
+        std::uint64_t entry, std::uint64_t argument, std::uint64_t stack_size = 0,
+        std::uint64_t borrowed_stack_top = 0);
     void resize_stack(std::uint64_t size);
     void set_default_worker_stack_size(std::uint64_t size);
     [[nodiscard]] std::uint64_t default_worker_stack_size() const noexcept;

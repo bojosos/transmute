@@ -158,6 +158,18 @@ int main(void) {
         Class clone = objc_duplicateClass(cls, "AlchemySDKCounterCopy", 0);
         if (!clone || class_getProperty(clone, "count") != prop ||
             class_getInstanceVariable(clone, "_count") != class_getInstanceVariable(cls, "_count")) return 14;
+        __block unsigned matches = 0;
+        objc_enumerateClasses(OBJC_DYNAMIC_CLASSES, "AlchemySDKCounter", protocol, [NSObject class],
+                              ^(Class candidate, BOOL *stop) {
+            if (candidate == cls || candidate == clone) ++matches;
+            *stop = YES;
+        });
+        if (matches != 1) return 32;
+        objc_enumerateClasses(OBJC_DYNAMIC_CLASSES, "AlchemySDKCounter", protocol, [NSObject class],
+                              ^(Class candidate, BOOL *stop) {
+            if (!*stop && (candidate == cls || candidate == clone)) ++matches;
+        });
+        if (matches != 3) return 33;
         objc_disposeClassPair(clone);
         if (strcmp(property_getName(prop), "count")) return 15;
 
@@ -168,12 +180,13 @@ int main(void) {
         if (!result || strcmp(result, "q") || strcmp(buffer, "q") || method_copyArgumentType(method, 3)) return 11;
         free(result);
         id object = [[cls alloc] init];
-        if (objc_sync_enter(object) != OBJC_SYNC_SUCCESS || objc_sync_enter(object) != OBJC_SYNC_SUCCESS ||
+        if (objc_sync_enter(object) != OBJC_SYNC_SUCCESS || !objc_sync_try_enter(object) ||
             objc_sync_exit(object) != OBJC_SYNC_SUCCESS || objc_sync_exit(object) != OBJC_SYNC_SUCCESS ||
             objc_sync_exit(object) != OBJC_SYNC_NOT_OWNING_THREAD_ERROR) return 13;
         long value = ((long (*)(id, SEL, long))objc_msgSend)(object, selector, 41);
+        long direct = ((long (*)(id, Method, long))method_invoke)(object, method, 81);
         [object release];
-        if (value != 42) return 12;
+        if (value != 42 || direct != 82) return 12;
         objc_disposeClassPair(cls);
     }
     puts("SDK Objective-C runtime passed");

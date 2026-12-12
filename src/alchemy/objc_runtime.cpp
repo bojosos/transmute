@@ -214,7 +214,12 @@ private:
 }
 
 struct ObjcRuntime::Impl {
-    struct Method { Address descriptor{}, selector{}, implementation{}, types{}; };
+    struct Method {
+        Address descriptor{}, selector{}, implementation{}, types{};
+        // A raw IMP write changes message dispatch without notifying optimized
+        // runtime entry points. A normal method replacement clears this flag.
+        bool root_default{};
+    };
     struct Class {
         Address address{}, meta{}, super{}, name_address{}, module{};
         std::string name;
@@ -232,6 +237,7 @@ struct ObjcRuntime::Impl {
         Address swift_initializer{};
         std::atomic<bool> swift_pending{false};
         bool forbids_associated_objects{};   // RO_FORBIDS_ASSOCIATED_OBJECTS (subclasses inherit it)
+        bool custom_dealloc_initiation{};    // Inherited at final release, including by existing subclasses.
         std::atomic<Address> flags_address{};
         std::map<Address, Method> methods;
         // A category can hide a method from dispatch while its Method remains
@@ -253,9 +259,8 @@ struct ObjcRuntime::Impl {
         Address cache_buckets{};
         std::uint32_t cache_mask{}, cache_occupied{};
         bool cache_disabled{};
-        // (generation << 2) | 1 when retain/release/autorelease are the root
-        // implementations, | 2 when one is overridden.
-        std::atomic<std::uint64_t> default_rr{0};
+        // (generation << 2) | 1 for the root implementations, | 2 for overrides.
+        std::atomic<std::uint64_t> default_rr{0}, default_alloc{0};
         // .cxx_construct IMPs root first and .cxx_destruct IMPs leaf first,
         // valid while hooks_generation matches (runtime lock).
         std::vector<Address> constructors, destructors;
@@ -326,7 +331,7 @@ struct ObjcRuntime::Impl {
     std::map<Address, Address> protocol_aliases; // Every known protocol_t, canonical ones included.
     Address protocol_class{}, mutation_handler{};
     Address send{}, send_super{}, send_super2{}, nil{}, cleanup{};
-    Address root_retain{}, root_release{}, root_autorelease{};
+    std::atomic<bool> has_custom_dealloc_initiation{};
     Address root_allows_weak{}, root_retain_weak{}, root_is_deallocating{}, root_try_retain{};
     Address next_pool{1};
     // Lock-free views for the dispatch path: classes (and protocol objects,
@@ -351,7 +356,8 @@ struct ObjcRuntime::Impl {
     // before its +initialize (and, when added, for each class already initialized).
     std::mutex will_initialize_mutex;
     std::vector<std::pair<Address, Address>> will_initialize;
-    Address sel_retain{}, sel_release{}, sel_autorelease{}, sel_dealloc{}, sel_initialize{}, sel_alloc{}, sel_init{},
+    Address sel_retain{}, sel_release{}, sel_autorelease{}, sel_retain_count{}, sel_dealloc{}, sel_initiate_dealloc{},
+        sel_initialize{}, sel_alloc{}, sel_alloc_zone{}, sel_init{},
         sel_construct{}, sel_destruct{}, sel_resolve_instance{}, sel_resolve_class{}, sel_forwarding_target{},
         sel_set_weakly_referenced{}, sel_allows_weak{}, sel_retain_weak{}, sel_is_deallocating{}, sel_try_retain{};
     Address forward_handler{};   // objc_setForwardHandler
@@ -675,16 +681,26 @@ struct ObjcRuntime::Impl {
         if (cache_probe(address, sel)) return true;
         return method(address, sel).has_value();
     }
-    bool default_rr(Class& value) {
-        const auto known = value.default_rr.load(std::memory_order_acquire);
+    bool uses_root_methods(Class& value, std::atomic<std::uint64_t>& cache, std::initializer_list<Address> methods,
+                           bool allow_absent = false) {
+        const auto known = cache.load(std::memory_order_acquire);
         if ((known >> 2) == generation.load(std::memory_order_acquire)) return (known & 3) == 1;
         std::lock_guard lock(mutex);
         bool plain = true;
-        for (const auto& [sel, root] : std::array<std::pair<Address, Address>, 3>{{
-                 {sel_retain, root_retain}, {sel_release, root_release}, {sel_autorelease, root_autorelease}}})
-            if (const auto entry = method(value.address, sel); entry && entry->implementation != root) plain = false;
-        value.default_rr.store((generation.load(std::memory_order_relaxed) << 2) | (plain ? 1U : 2U), std::memory_order_release);
+        for (const auto sel : methods) {
+            const auto entry = method(value.address, sel);
+            if (entry ? !entry->root_default : !allow_absent) { plain = false; break; }
+        }
+        cache.store((generation.load(std::memory_order_relaxed) << 2) | (plain ? 1U : 2U), std::memory_order_release);
         return plain;
+    }
+    bool default_rr(Class& value) {
+        return uses_root_methods(value, value.default_rr, {sel_retain, sel_release, sel_autorelease, sel_retain_count}, true);
+    }
+    bool default_alloc(Address address) {
+        auto& value = class_record(address);
+        return value.initialized.load(std::memory_order_acquire) &&
+            uses_root_methods(class_record(value.meta), value.default_alloc, {sel_alloc, sel_alloc_zone});
     }
     // .cxx_construct (construct) or .cxx_destruct IMPs of a class.
     std::vector<Address> hooks(Class& value, bool construct) {
@@ -1132,7 +1148,20 @@ struct ObjcRuntime::Impl {
         const auto aligned_size = std::max<std::uint64_t>((static_cast<std::uint64_t>(value.size) + 7ULL) & ~7ULL, 8ULL);
         const auto object = process.objects().create(aligned_size + extra, address, ObjectKind::instance, {}, [this](Address self) {
             // object_setClass may have changed the deallocator since allocation.
-            if (const auto imp = class_imp(object_class(self), sel_dealloc)) static_cast<void>(invoke_imp(imp, {self, sel_dealloc}));
+            const auto actual = object_class(self);
+            auto sel = sel_dealloc;
+            if (has_custom_dealloc_initiation.load(std::memory_order_acquire)) {
+                std::lock_guard lock(mutex);
+                auto current = actual;
+                for (std::uint32_t depth = 0; current; ++depth) {
+                    if (depth > 4096) throw std::runtime_error("cyclic Objective-C inheritance");
+                    const auto owner = cls(current);
+                    if (owner->custom_dealloc_initiation) { sel = sel_initiate_dealloc; break; }
+                    current = owner->super;
+                }
+            }
+            if (const auto imp = class_imp(actual, sel)) static_cast<void>(invoke_imp(imp, {self, sel}));
+            else if (sel == sel_initiate_dealloc) throw std::runtime_error("missing Objective-C _objc_initiateDealloc method");
         });
         try {
             for (const auto imp : hooks(value, true))
@@ -1147,8 +1176,14 @@ struct ObjcRuntime::Impl {
     Class* ownership_class(Address object) {
         if (!object) return nullptr;
         if (auto* value = class_table.find(object)) {
-            if (!value->protocol_marker && !value->initialized.load(std::memory_order_acquire)) initialize(object);
-            return nullptr;
+            if (value->protocol_marker) return nullptr;
+            // The first ownership operation on a class takes the ordinary
+            // message path through +initialize. A raw IMP replacement can
+            // be visible here even when later optimized operations skip it.
+            const bool ready = value->initialized.load(std::memory_order_acquire);
+            if (!ready) initialize(object);
+            auto& meta = class_record(value->meta);
+            return ready && default_rr(meta) ? nullptr : &meta;
         }
         auto& value = class_record(object_class(object));
         if (!value.initialized.load(std::memory_order_acquire)) initialize(value.address);
@@ -1157,19 +1192,19 @@ struct ObjcRuntime::Impl {
     Address retain(Address object) {
         auto* value = ownership_class(object);
         if (!value) return object;
-        if (default_rr(*value)) return process.objects().retain(object);
+        if (!value->metaclass && default_rr(*value)) return process.objects().retain(object);
         return invoke_imp(class_imp(value->address, sel_retain), {object, sel_retain});
     }
     void release(Address object) {
         auto* value = ownership_class(object);
         if (!value) return;
-        if (default_rr(*value)) { process.objects().release(object); return; }
+        if (!value->metaclass && default_rr(*value)) { process.objects().release(object); return; }
         static_cast<void>(invoke_imp(class_imp(value->address, sel_release), {object, sel_release}));
     }
     Address autorelease(Address object) {
         auto* value = ownership_class(object);
         if (!value) return object;
-        if (default_rr(*value)) return queue_autorelease(object);
+        if (!value->metaclass && default_rr(*value)) return queue_autorelease(object);
         return invoke_imp(class_imp(value->address, sel_autorelease), {object, sel_autorelease});
     }
     Address queue_autorelease(Address object) {
@@ -1718,7 +1753,7 @@ struct ObjcRuntime::Impl {
             const std::array<std::tuple<Address, Address, Address>, 2> updates{{{s.x[0], first->second, b}, {s.x[1], second->second, a}}};
             for (const auto& [descriptor, owner, imp] : updates) {
                 auto& entry = cls(owner)->methods.at(m.read64(descriptor));
-                if (entry.descriptor == descriptor) entry.implementation = imp;
+                if (entry.descriptor == descriptor) { entry.implementation = imp; entry.root_default = false; }
             }
             flush_caches();
         });
@@ -2044,6 +2079,8 @@ struct ObjcRuntime::Impl {
             return process.install_function(std::move(name), std::move(handler), objc_library);
         };
         sel_retain = selector("retain"); sel_release = selector("release"); sel_autorelease = selector("autorelease");
+        sel_retain_count = selector("retainCount"); sel_initiate_dealloc = selector("_objc_initiateDealloc");
+        sel_alloc_zone = selector("allocWithZone:");
         sel_dealloc = selector("dealloc"); sel_initialize = selector("initialize"); sel_alloc = selector("alloc");
         sel_init = selector("init"); sel_construct = selector(".cxx_construct"); sel_destruct = selector(".cxx_destruct");
         sel_resolve_instance = selector("resolveInstanceMethod:"); sel_resolve_class = selector("resolveClassMethod:");
@@ -2112,10 +2149,16 @@ struct ObjcRuntime::Impl {
         process.install_export(objc_library, "__objc_debug_realized_class_generation_count",
             {realized_class_generation_slot, ExportKind::data});
         process.objects().set_weak_clearer([this](Address object) { clear_weak(object); });
-        const auto alloc_init = [this](auto& s, auto&) {
+        const auto optimized_alloc = [this](Address address, bool zone) -> Address {
+            if (!address) return 0;
+            if (default_alloc(address)) return allocate(address);
+            const auto sel = zone ? sel_alloc_zone : sel_alloc;
+            const auto imp = lookup(address, sel, 0, process.calling_engine());
+            return zone ? invoke_imp(imp, {address, sel, 0}) : invoke_imp(imp, {address, sel});
+        };
+        const auto alloc_init = [this, optimized_alloc](auto& s, auto&) {
             if (!s.x[0]) return;
-            const auto allocate_imp = lookup(s.x[0], sel_alloc, 0, process.calling_engine());
-            const auto object = invoke_imp(allocate_imp, {s.x[0], sel_alloc});
+            const auto object = optimized_alloc(s.x[0], false);
             if (!object) { s.x[0] = 0; return; }
             const auto init = class_imp(object_class(object), sel_init);
             s.x[0] = init ? invoke_imp(init, {object, sel_init}) : object;
@@ -2126,8 +2169,23 @@ struct ObjcRuntime::Impl {
             const auto sel = selector(name), imp = lookup(s.x[0], sel, 0, m);
             s.x[0] = argument ? invoke_imp(imp, {s.x[0], sel, s.x[1]}) : invoke_imp(imp, {s.x[0], sel});
         };
-        function("_objc_opt_new", [optimized](auto& s, auto& m) { optimized(s, m, "new"); });
-        function("_objc_opt_self", [optimized](auto& s, auto& m) { optimized(s, m, "self"); });
+        function("_objc_opt_new", [this, optimized, alloc_init, sel = selector("new")](auto& s, auto& m) {
+            if (!s.x[0]) return;
+            if (class_record(s.x[0]).initialized.load(std::memory_order_acquire)) {
+                if (const auto entry = method(object_class(s.x[0]), sel); entry && entry->root_default) {
+                    alloc_init(s, m); return;
+                }
+            }
+            optimized(s, m, "new");
+        });
+        function("_objc_opt_self", [this, optimized, sel = selector("self")](auto& s, auto& m) {
+            if (!s.x[0]) return;
+            const auto actual = object_class(s.x[0]);
+            if (class_record(is_class(s.x[0]) ? s.x[0] : actual).initialized.load(std::memory_order_acquire)) {
+                if (const auto entry = method(actual, sel); entry && entry->root_default) return;
+            }
+            optimized(s, m, "self");
+        });
         function("_objc_opt_class", [optimized](auto& s, auto& m) { optimized(s, m, "class"); });
         function("_objc_opt_respondsToSelector", [optimized](auto& s, auto& m) { optimized(s, m, "respondsToSelector:", true); });
         function("_objc_opt_isKindOfClass", [optimized](auto& s, auto& m) { optimized(s, m, "isKindOfClass:", true); });
@@ -2589,6 +2647,7 @@ struct ObjcRuntime::Impl {
             if (existing != target.methods.end()) {
                 // Preserve both the Method identity and its original type encoding.
                 m.write64(existing->second.descriptor + 16, imp);
+                existing->second.root_default = false;
                 return std::exchange(existing->second.implementation, imp);
             }
             const auto value = make_method(text(m, sel), imp, types ? text(m, types) : std::string());
@@ -2634,11 +2693,11 @@ struct ObjcRuntime::Impl {
         function("_object_getMethodImplementation", [this](auto& s, auto&) {
             s.x[0] = s.x[0] ? implementation_or_forward(object_class(s.x[0]), s.x[1]) : 0;
         });
-        // _method_setImplementationRawUnsafe(Method, IMP): method_setImplementation.
-        function("__method_setImplementationRawUnsafe", [this](auto& s, auto&) {
-            const auto set = process.resolve(objc_library, "_method_setImplementation");
-            if (!set) throw std::runtime_error("_method_setImplementationRawUnsafe: method_setImplementation is not provided");
-            s.x[0] = invoke_imp(set->address, {s.x[0], s.x[1]});
+        function("__class_setCustomDeallocInitiation", [this](auto& s, auto&) {
+            if (!s.x[0]) return;
+            std::lock_guard lock(mutex);
+            cls(s.x[0])->custom_dealloc_initiation = true;
+            has_custom_dealloc_initiation.store(true, std::memory_order_release);
         });
         // _objc_addWillInitializeClassFunc(func, context): func(context, cls) now for every class already
         // initialized, then before each class's +initialize.
@@ -2674,7 +2733,7 @@ struct ObjcRuntime::Impl {
         // IMP method_setImplementation(Method, IMP): nil, changing nothing, for a NULL Method or IMP (objc4's
         // _method_setImplementation; Qt's swizzling passes method_getImplementation of a method that may be missing).
         // A Method this runtime does not hold stays an error: its dispatch would not change.
-        function("_method_setImplementation", [this](auto& s, auto& m) { if (!s.x[0] || !s.x[1]) { s.x[0] = 0; return; }
+        const auto set_imp = [this](auto& s, auto& m, bool raw) { if (!s.x[0] || !s.x[1]) { s.x[0] = 0; return; }
             std::lock_guard lock(mutex); const auto owner = method_owners.find(s.x[0]);
             if (owner == method_owners.end()) {
                 std::ostringstream message;
@@ -2683,9 +2742,15 @@ struct ObjcRuntime::Impl {
             }
             const auto previous = m.read64(s.x[0] + 16); m.write64(s.x[0] + 16, s.x[1]);
             auto& value = cls(owner->second)->methods.at(m.read64(s.x[0]));
-            if (value.descriptor == s.x[0]) value.implementation = s.x[1];
-            flush_caches();
-            s.x[0] = previous; });
+            if (value.descriptor == s.x[0]) {
+                value.implementation = s.x[1];
+                if (!raw) value.root_default = false;
+            }
+            if (!raw) flush_caches();
+            s.x[0] = previous;
+        };
+        function("_method_setImplementation", [set_imp](auto& s, auto& m) { set_imp(s, m, false); });
+        function("__method_setImplementationRawUnsafe", [set_imp](auto& s, auto& m) { set_imp(s, m, true); });
         // objc_allocateClassPair(superclass, name, extraBytes): NULL for a name in use, as Apple's runtime.
         function("_objc_allocateClassPair", [this](auto& s, auto& m) {
             const auto name = s.x[1] ? text(m, s.x[1]) : std::string();
@@ -2728,6 +2793,7 @@ struct ObjcRuntime::Impl {
                     ivar_layouts[{target->address, weak}] = it->second;
             }
             target->properties = original->properties;
+            target->custom_dealloc_initiation = original->custom_dealloc_initiation;
             target->protocols = original->protocols;
             target->native_protocols = original->native_protocols;
             const auto copy_descriptor = [&](Address descriptor) {
@@ -2739,7 +2805,7 @@ struct ObjcRuntime::Impl {
                 return copy;
             };
             for (const auto& [sel, meth] : original->methods)
-                target->methods[sel] = Method{copy_descriptor(meth.descriptor), sel, meth.implementation, meth.types};
+                target->methods[sel] = Method{copy_descriptor(meth.descriptor), sel, meth.implementation, meth.types, meth.root_default};
             for (const auto descriptor : original->shadowed_methods)
                 target->shadowed_methods.push_back(copy_descriptor(descriptor));
             memory.write64(target->address, target->meta);
@@ -2772,8 +2838,8 @@ struct ObjcRuntime::Impl {
             if (!value->shared_meta && value->meta) process.objects().clear_untracked_references(value->meta);
         });
         function("_class_createInstance", [this](auto& s, auto&) { s.x[0] = s.x[0] ? allocate(s.x[0], s.x[1], false) : 0; });
-        function("_objc_alloc", [optimized](auto& s, auto& m) { optimized(s, m, "alloc"); });
-        function("_objc_allocWithZone", [optimized](auto& s, auto& m) { s.x[1] = 0; optimized(s, m, "allocWithZone:", true); });
+        function("_objc_alloc", [optimized_alloc](auto& s, auto&) { s.x[0] = optimized_alloc(s.x[0], false); });
+        function("_objc_allocWithZone", [optimized_alloc](auto& s, auto&) { s.x[0] = optimized_alloc(s.x[0], true); });
         function("_objc_retain", [this](auto& s, auto&) { s.x[0] = retain(s.x[0]); });
         function("_objc_release", [this](auto& s, auto&) { release(s.x[0]); });
         function("_objc_autorelease", [this](auto& s, auto&) { s.x[0] = autorelease(s.x[0]); });
@@ -3184,7 +3250,11 @@ struct ObjcRuntime::Impl {
             }
             s.x[0] = 0; });
         const auto root = native_class("NSObject", 0, 8);
-        add_native(root, "alloc", [this](auto& s, auto&) { s.x[0] = allocate(s.x[0]); }, true);
+        add_native(root, "alloc", [this](auto& s, auto&) {
+            if (default_alloc(s.x[0])) { s.x[0] = allocate(s.x[0]); return; }
+            const auto imp = class_imp(object_class(s.x[0]), sel_alloc_zone);
+            s.x[0] = invoke_imp(imp, {s.x[0], sel_alloc_zone, 0});
+        }, true);
         // The zone is ignored, as Apple's runtime has done since zones were retired: every object comes
         // from the default allocator (NSDefaultMallocZone, malloc_default_zone or a custom zone alike).
         add_native(root, "allocWithZone:", [this](auto& s, auto&) { s.x[0] = allocate(s.x[0]); }, true, "@@:^v");
@@ -3200,13 +3270,17 @@ struct ObjcRuntime::Impl {
         add_native(root, "class", [this](auto& s, auto&) { s.x[0] = object_class(s.x[0]); }, false, "#@:");
         add_native(root, "class", [](auto&, auto&) {}, true, "#@:");
         add_native(root, "superclass", [this](auto& s, auto&) { std::lock_guard lock(mutex); s.x[0] = cls(s.x[0])->super; }, true, "#@:");
-        root_retain = add_native(root, "retain", [this](auto& s, auto&) {
+        add_native(root, "retain", [this](auto& s, auto&) {
             if (immortal(s.x[0])) return;
             s.x[0] = process.objects().retain(s.x[0]); }, false);
-        root_release = add_native(root, "release", [this](auto& s, auto&) {
+        add_native(root, "release", [this](auto& s, auto&) {
             if (immortal(s.x[0])) return;
             process.objects().release(s.x[0]); }, false, "v@:");
-        root_autorelease = add_native(root, "autorelease", [this](auto& s, auto&) { s.x[0] = queue_autorelease(s.x[0]); }, false);
+        add_native(root, "autorelease", [this](auto& s, auto&) { s.x[0] = queue_autorelease(s.x[0]); }, false);
+        add_native(root, "retain", [](auto&, auto&) {}, true);
+        add_native(root, "release", [](auto&, auto&) {}, true, "v@:");
+        add_native(root, "autorelease", [](auto&, auto&) {}, true);
+        add_native(root, "retainCount", [](auto& s, auto&) { s.x[0] = UINT64_MAX; }, true, "Q@:");
         add_native(root, "retainCount", [this](auto& s, auto&) {
             if (immortal(s.x[0])) { s.x[0] = UINT64_MAX; return; }
             const auto record = process.objects().require(s.x[0]); s.x[0] = record->immortal ? UINT64_MAX : record->references.load(); }, false, "Q@:");
@@ -3285,6 +3359,8 @@ struct ObjcRuntime::Impl {
             const auto imp = class_imp(object_class(s.x[0]), sel_try_retain);
             s.x[0] = invoke_imp(imp, {s.x[0], sel_try_retain}) & 0xff;
         }, false, "B@:");
+        for (const auto address : {root, cls(root)->meta})
+            for (auto& pair : cls(address)->methods) pair.second.root_default = true;
         protocol_class = native_class("Protocol", root, 8);
         protocol_marker->meta = protocol_class;
         {

@@ -280,6 +280,10 @@ std::size_t utf8_encode_cp(std::uint32_t wc, std::array<std::uint8_t, 4>& out) {
     return 4;
 }
 
+// Darwin's xlocale mask places MESSAGES before MONETARY. setlocale and
+// the categories array instead place it last.
+constexpr std::array<unsigned, 6> category_for_bit{0, 1, 5, 2, 3, 4};
+
 struct LocaleData {
     // 0: COLLATE, 1: CTYPE, 2: MONETARY, 3: NUMERIC, 4: TIME, 5: MESSAGES
     std::array<std::string, 6> categories{"C", "C", "C", "C", "C", "C"};
@@ -310,7 +314,7 @@ public:
     std::map<std::uint64_t, std::uint64_t> current_locales;
     std::map<std::uint64_t, Utf8State> internal_mbrtowc_state;
     std::map<std::string, std::uint64_t> name_strings;
-    std::uint64_t locale_name{}, utf8_codeset{}, conventions{};
+    std::uint64_t locale_name{}, utf8_codeset{}, conventions{}, mb_cur_max{};
     std::uint64_t empty_str{}, point_str{}, comma_str{};
     std::array<std::uint64_t, 7> environment_keys{};
     std::uint64_t language_key{};
@@ -366,6 +370,8 @@ public:
             std::lock_guard lock(mutex);
             const bool numeric_changed = (category == 0 || category == 4);
             global_locale.categories = next;
+            if (category == 0 || category == 2)
+                context.calling_engine().write32(mb_cur_max, global_locale.utf8_ctype() ? 4U : 1U);
             if (numeric_changed && conventions) {
                 context.calling_engine().write64(conventions, uses_comma_decimal(next[3]) ? comma_str : point_str);
             }
@@ -463,7 +469,7 @@ void install(ProcessContext& context, std::string symbol, Operation operation, s
 
 } // namespace
 
-std::function<bool(std::uint64_t)> install_darwin_locale(ProcessContext& context) {
+DarwinLocaleServices install_darwin_locale(ProcessContext& context) {
     auto state = std::make_shared<LocaleState>(context);
     auto& memory = context.calling_engine();
     const auto empty = context.allocate_guest(1), point = context.allocate_guest(2), comma = context.allocate_guest(2);
@@ -515,6 +521,11 @@ std::function<bool(std::uint64_t)> install_darwin_locale(ProcessContext& context
         memory.write32(rune + 2108 + value * 4, value >= 'a' && value <= 'z' ? value - 32 : value);
     }
     context.install_export(std::string(library), "__DefaultRuneLocale", {rune, ExportKind::data});
+    // Non-module C clients import __mb_cur_max as data. The extended
+    // locale API has one additional underscore and follows uselocale().
+    state->mb_cur_max = context.allocate_guest(4);
+    memory.write32(state->mb_cur_max, 1);
+    context.install_export(std::string(library), "___mb_cur_max", {state->mb_cur_max, ExportKind::data});
     install(context, "_setlocale", [state](auto& s, auto& m) {
         if (s.x[0] > 6) throw LocaleError{einval};
         std::optional<std::string> requested;
@@ -525,8 +536,9 @@ std::function<bool(std::uint64_t)> install_darwin_locale(ProcessContext& context
     }, 0);
     install(context, "_localeconv", [state](auto&, auto&) { return state->active_lconv(0, false); });
     install(context, "_localeconv_l", [state](auto& s, auto&) { return state->active_lconv(s.x[0], true); });
-    install(context, "___mb_cur_max", [state](auto&, auto&) { return std::uint64_t{state->is_utf8(0, false) ? 4ULL : 1ULL}; });
+    install(context, "____mb_cur_max", [state](auto&, auto&) { return std::uint64_t{state->is_utf8(0, false) ? 4ULL : 1ULL}; });
     install(context, "___mb_cur_max_l", [state](auto& s, auto&) { return std::uint64_t{state->is_utf8(s.x[0], true) ? 4ULL : 1ULL}; });
+    context.install_export(std::string(library), "____mb_cur_max_l", *context.resolve(library, "___mb_cur_max_l"));
     install(context, "_newlocale", [state](auto& s, auto& m) {
         // Darwin masks use one bit per category, starting at COLLATE bit zero.
         if (s.x[0] & ~63ULL) throw LocaleError{einval};
@@ -537,13 +549,14 @@ std::function<bool(std::uint64_t)> install_darwin_locale(ProcessContext& context
         if (s.x[2] != 0) base_data = state->snapshot_locale(s.x[2], true);
         if (raw_name.empty()) {
             for (unsigned bit = 0; bit < 6; ++bit) {
-                if (mask & (1U << bit)) base_data.categories[bit] = state->resolve_env_category(bit + 1);
+                const auto category = category_for_bit[bit];
+                if (mask & (1U << bit)) base_data.categories[category] = state->resolve_env_category(category + 1);
             }
         } else {
             const auto canonical = canonical_locale_name(raw_name);
             if (!canonical) throw LocaleError{enoent};
             for (unsigned bit = 0; bit < 6; ++bit) {
-                if (mask & (1U << bit)) base_data.categories[bit] = *canonical;
+                if (mask & (1U << bit)) base_data.categories[category_for_bit[bit]] = *canonical;
             }
         }
         if (s.x[2] != 0 && s.x[2] != UINT64_MAX) {
@@ -573,7 +586,7 @@ std::function<bool(std::uint64_t)> install_darwin_locale(ProcessContext& context
         unsigned bit = 0;
         while (bit < 6 && !(mask & (1U << bit))) ++bit;
         std::lock_guard lock(state->mutex);
-        return state->intern_name_locked(data.categories[bit]);
+        return state->intern_name_locked(data.categories[category_for_bit[bit]]);
     }, 0);
     install(context, "_freelocale", [state](auto& s, auto&) {
         if (s.x[0] == 0 || s.x[0] == UINT64_MAX) throw LocaleError{einval};
@@ -966,10 +979,10 @@ std::function<bool(std::uint64_t)> install_darwin_locale(ProcessContext& context
     install(context, "_catopen", [](auto&, auto&) -> std::uint64_t { throw LocaleError{enoent}; });
     install(context, "_catgets", [&context](auto& s, auto&) { context.set_errno(9); return s.x[3]; });
     install(context, "_catclose", [](auto&, auto&) -> std::uint64_t { throw LocaleError{9}; });
-    return [state](std::uint64_t handle) {
+    return {[state](std::uint64_t handle) {
         try { state->check_locale(handle); return true; }
         catch (const LocaleError&) { return false; }
-    };
+    }, [state] { return state->is_utf8(0, false); }};
 }
 
 } // namespace alchemy

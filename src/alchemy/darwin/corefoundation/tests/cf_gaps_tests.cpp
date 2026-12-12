@@ -103,7 +103,11 @@ void strings(Fixture& f) {
     const auto copy = f.call(cf, "_CFStringCreateWithBytesNoCopy", {0, bytes, 5, 0x08000100, 0, f.engine.read64(f.symbol(cf, "_kCFAllocatorNull"))});
     require(f.cf.utf8(copy) == "bytes", "CFStringCreateWithBytesNoCopy");
     require(f.call(cf, "_CFStringIsHyphenationAvailableForLocale", {0}) == 0, "no hyphenation");
-    require(f.string_constant(cf, "_NSCalendarIdentifierGregorian") == "gregorian", "NSCalendarIdentifierGregorian");
+    constexpr std::string_view ns = "/System/Library/Frameworks/Foundation.framework/Versions/C/Foundation";
+    for (const auto library : {cf, ns}) {
+        require(f.string_constant(library, "_NSCalendarIdentifierGregorian") == "gregorian", "NSCalendarIdentifierGregorian");
+        require(f.string_constant(library, "_NSCalendarIdentifierISO8601") == "iso8601", "NSCalendarIdentifierISO8601");
+    }
 }
 
 void arrays_and_uuids(Fixture& f) {

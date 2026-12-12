@@ -1643,9 +1643,14 @@ void test_threads_extra(Fixture& f) {
     require(f.sys("_qos_class_main") == 0x21, "qos_class_main is USER_INTERACTIVE");
     const auto attr = f.process.allocate_guest(64), out = f.process.allocate_guest(16);
     require(f.sys("_pthread_attr_init", {attr}) == 0, "pthread_attr_init");
-    require(f.sys("_pthread_attr_setstack", {attr, out, 0x10000}) == 45, "caller-provided stacks are ENOTSUP");
+    require(f.sys("_pthread_attr_setstack", {attr, out, 1024}) == 22, "invalid stack size rejected");
     require(f.sys("_pthread_attr_getstack", {attr, out, out + 8}) == 0 && f.engine.read64(out) == 0 && f.engine.read64(out + 8) != 0,
             "pthread_attr_getstack: no address, the default size");
+    const auto stack = f.process.allocate_guest(65536, 16384);
+    require(f.sys("_pthread_attr_setstack", {attr, stack, 65536}) == 0 &&
+            f.sys("_pthread_attr_getstackaddr", {attr, out}) == 0 && f.engine.read64(out) == stack + 65536 &&
+            f.sys("_pthread_attr_getstack", {attr, out, out + 8}) == 0 && f.engine.read64(out) == stack &&
+            f.engine.read64(out + 8) == 65536, "stack base, initial SP and size");
     require(f.sys("_pthread_setconcurrency", {4}) == 0 && f.sys("_pthread_getconcurrency") == 4, "the concurrency level is kept");
     const auto mutexattr = f.process.allocate_guest(16);
     require(f.sys("_pthread_mutexattr_setprioceiling", {mutexattr, 30}) == 0 && f.sys("_pthread_mutexattr_getprioceiling", {mutexattr, out}) == 0 &&

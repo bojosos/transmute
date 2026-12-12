@@ -3,13 +3,15 @@
 #include "locale.h"
 #include "ctype.h"
 #include "wctype.h"
-#define MB_CUR_MAX_L(locale) ((size_t)__mb_cur_max_l(locale))
-#define MB_CUR_MAX ((size_t)__mb_cur_max())
+#define MB_CUR_MAX_L(locale) (___mb_cur_max_l(locale))
+#undef MB_CUR_MAX
+#define MB_CUR_MAX (___mb_cur_max())
 #ifdef __cplusplus
 extern "C" {
 #endif
-int __mb_cur_max_l(locale_t);
-int __mb_cur_max(void);
+int ___mb_cur_max_l(locale_t);
+int ___mb_cur_max(void);
+const char *querylocale(int, locale_t);
 #define ALCHEMY_CTYPE_LOCALE(name) int name##_l(int, locale_t);
 ALCHEMY_CTYPE_LOCALE(isalnum) ALCHEMY_CTYPE_LOCALE(isalpha) ALCHEMY_CTYPE_LOCALE(isblank)
 ALCHEMY_CTYPE_LOCALE(iscntrl) ALCHEMY_CTYPE_LOCALE(isdigit) ALCHEMY_CTYPE_LOCALE(isgraph)

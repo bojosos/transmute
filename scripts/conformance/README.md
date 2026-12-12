@@ -152,3 +152,30 @@ a note. XFAIL marks a failure that is not an Alchemy bug:
 - a feature Alchemy honestly refuses by policy (sandbox, launchd/XPC services today);
 - an interface Darwin does not have (Linux or musl behaviour, POSIX options macOS lacks);
 - a test that needs root, entitlements or kernel features.
+
+## Comparing SDK headers
+
+`compare_sdk_headers.py` measures source-facing coverage separately from guest
+execution. It compares unique Objective-C `NS` class declarations in public
+headers. It recognizes GNUstep's generic class macro and the NSObject and NSProxy
+roots, and excludes categories, protocols and forward declarations. It reads
+conditional declarations without evaluating availability guards. The AppKit
+intersection is a useful starting list for missing APIs shared by two other
+projects. It is not a percentage of Apple's SDK or of applications that run.
+
+Use the following pinned GitHub source archives to reproduce the comparison.
+Store the downloads outside the source tree or under an ignored build directory.
+
+| File | Source |
+|---|---|
+| `libs-base.tgz` | [GNUstep Base](https://codeload.github.com/gnustep/libs-base/tar.gz/8a5bc77d893f0465c8af3cef1418a14d9e57de26) |
+| `libs-gui.tgz` | [GNUstep GUI](https://codeload.github.com/gnustep/libs-gui/tar.gz/11c1e86bd809474aea494bd1ae94972fc70de62c) |
+| `darling-cocotron.tgz` | [Darling's Cocotron](https://codeload.github.com/darlinghq/darling-cocotron/tar.gz/f4b7c1609e714a7abf969d6c7cfbd53654f4fa75) |
+
+```sh
+python -I scripts/conformance/compare_sdk_headers.py path/to/archives --missing
+```
+
+By default the comparison uses `runtime/include`. Pass `--include path/to/sdk/usr/include`
+to check a staged SDK. The script reads the archives in memory. It does not
+install their headers or link their libraries.

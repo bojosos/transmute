@@ -75,9 +75,18 @@ void test_introspection_hook() {
     Fixture f;
     std::vector<std::pair<std::uint64_t, std::uint64_t>> events;
     std::mutex events_mutex;
+    std::uint64_t destroyed{};
+    const auto destructor = f.engine.register_guest_call([&](auto& state, auto&) { destroyed = state.x[0]; });
+    require(f.call("_pthread_key_create", {data + 64, destructor}) == 0, "introspection key creation");
+    const auto key = f.engine.read64(data + 64);
+    require(f.call("_pthread_setspecific", {key, 17}) == 0, "creator's key");
     const auto hook = f.engine.register_guest_call([&](auto& state, auto&) {
         std::lock_guard lock(events_mutex);
         events.emplace_back(state.x[0], state.x[1]);
+        if (state.x[0] == 1)
+            require(f.call("_pthread_introspection_setspecific_np", {state.x[1], key, 29}) == 0, "set worker key in CREATE");
+        if (state.x[0] == 4)
+            require(f.call("_pthread_introspection_getspecific_np", {state.x[1], key}) == 0, "DESTROY sees no remaining key");
     });
     require(f.call("_pthread_introspection_hook_install", {hook}) == 0, "the first hook has no previous one");
     f.engine.write32(code, 0xd2824680); // mov x0, #0x1234
@@ -87,6 +96,8 @@ void test_introspection_hook() {
     const auto handle = f.engine.read64(data);
     require(f.call("_pthread_join", {handle, data + 8}) == 0 && f.engine.read64(data + 8) == 0x1234, "worker result wrong");
     require(f.call("_pthread_introspection_hook_install", {0}) == hook, "the previous hook was not answered");
+    require(destroyed == 29 && f.call("_pthread_getspecific", {key}) == 17, "worker TSD destructor and creator isolation");
+    require(f.call("_pthread_key_delete", {key}) == 0, "introspection key deletion");
     std::lock_guard lock(events_mutex);
     const std::vector<std::pair<std::uint64_t, std::uint64_t>> expected{{1, handle}, {2, handle}, {3, handle}, {4, handle}};
     require(events == expected, "introspection events: " + std::to_string(events.size()));
@@ -110,8 +121,28 @@ void test_workers(bool jit) {
     f.threads.join_workers();
     if (jit) require(f.process.worker_execution().native_guest_instructions != 0, "JIT worker code did not execute");
 }
+void test_detached_introspection() {
+    Fixture f;
+    std::promise<std::uint64_t> destroyed;
+    auto delivered = destroyed.get_future();
+    const auto hook = f.engine.register_guest_call([&](auto& state, auto&) {
+        if (state.x[0] == 4) destroyed.set_value(state.x[1]);
+    });
+    f.engine.write32(code, 0xd65f03c0); // ret
+    f.engine.set_memory_access(code, true, false, true);
+    require(f.call("_pthread_introspection_hook_install", {hook}) == 0 &&
+            f.call("_pthread_attr_init", {data + 128}) == 0 &&
+            f.call("_pthread_attr_setdetachstate", {data + 128, 2}) == 0 &&
+            f.call("_pthread_create", {data, data + 128, code, 0}) == 0, "detached worker creation");
+    const auto status = delivered.wait_for(std::chrono::seconds(5));
+    f.threads.join_workers();
+    require(status == std::future_status::ready && delivered.get() == f.engine.read64(data),
+            "detached worker did not notify DESTROY before another create or join");
+}
+
 void test_configurable_stacks(bool jit) {
     constexpr std::uint64_t large_stack = 16ULL * 1024 * 1024;
+    constexpr std::uint64_t custom = data + 0x200000, custom_size = 32768;
     Fixture f(large_stack);
     f.engine.set_jit_enabled(jit);
     f.process.jit_stats = jit;
@@ -130,6 +161,12 @@ void test_configurable_stacks(bool jit) {
         auto* const current = transmute::ReferenceEngine::current();
         require(current && current != &f.engine, "stack callback ran on main engine");
         const auto [begin, end] = current->stack_bounds();
+        if (begin == custom) {
+            require(end == custom + custom_size && state.sp == end, "custom stack initial SP and bounds");
+            memory.write64(begin, 73);
+            state.x[0] = state.sp;
+            return;
+        }
         // arm64 libpthread adds PTHREAD_T_OFFSET (12 KiB) to the stack it allocates.
         require(end - begin >= large_stack + 12 * 1024, "worker did not receive its requested stack");
         memory.write64(begin + 64, 27);
@@ -146,6 +183,18 @@ void test_configurable_stacks(bool jit) {
             "pthread_get_stacksize_np is not the attribute's size plus PTHREAD_T_OFFSET");
     require(f.call("_pthread_join", {handle, data + 8}) == 0 && f.engine.read64(data + 8) >= large_stack + 12 * 1024,
             "large-stack worker result lost");
+    f.engine.map_memory(custom, custom_size);
+    require(f.call("_pthread_attr_setstack", {data + 128, custom, custom_size}) == 0 &&
+            f.call("_pthread_attr_setstack", {data + 128, custom + 1, custom_size}) == 22,
+            "misaligned stack changed the valid attribute");
+    require(f.call("_pthread_create", {data, data + 128, code, 0}) == 0, "custom stack worker creation");
+    const auto borrowed = f.engine.read64(data);
+    require(f.call("_pthread_get_stacksize_np", {borrowed}) == custom_size &&
+            f.call("_pthread_get_stackaddr_np", {borrowed}) == custom + custom_size, "custom stack reporting");
+    require(f.call("_pthread_join", {borrowed, data + 8}) == 0 && f.engine.read64(data + 8) == custom + custom_size &&
+            f.engine.read64(custom) == 73, "worker used and preserved caller-owned storage");
+    f.engine.set_memory_access(custom, true, false, false);
+    require(f.call("_pthread_create", {data, data + 128, code, 0}) == 22, "read-only stack accepted");
     // The main thread reports the size LC_MAIN asked for, not the engine's rounded allocation.
     f.process.main_stack_size = large_stack - 48 * 1024;
     require(f.call("_pthread_get_stacksize_np", {f.call("_pthread_self", {})}) == large_stack - 48 * 1024,
@@ -531,6 +580,7 @@ int main() {
         stage("test_normal_mutex_and_suspended_create()"); test_normal_mutex_and_suspended_create();
         stage("test_condition_wakeup_order()"); test_condition_wakeup_order();
         stage("test_introspection_hook()"); test_introspection_hook();
+        stage("test_detached_introspection()"); test_detached_introspection();
         stage("test_thread_reaping()"); test_thread_reaping();
         stage("test_workers(false)"); test_workers(false);
         stage("test_workers(true)"); test_workers(true);

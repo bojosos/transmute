@@ -251,8 +251,6 @@ enum { NSProgressIndicatorStyleBar = 0, NSProgressIndicatorStyleSpinning = 1 };
 - (void)insertText:(id)text replacementRange:(NSRange)range;
 @end
 
-typedef NSUInteger NSBorderType;
-enum { NSNoBorder = 0, NSLineBorder = 1, NSBezelBorder = 2, NSGrooveBorder = 3 };
 @interface NSClipView : NSView
 @property (strong) NSView *documentView;
 - (void)scrollToPoint:(NSPoint)point;
@@ -308,5 +306,6 @@ enum { NSNoBorder = 0, NSLineBorder = 1, NSBezelBorder = 2, NSGrooveBorder = 3 }
 - (NSView *)makeViewWithIdentifier:(NSUserInterfaceItemIdentifier)identifier owner:(id)owner;
 - (void)reloadData;
 @end
+#include "NSOutlineView.h"
 #endif
 #endif

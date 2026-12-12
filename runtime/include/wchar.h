@@ -7,8 +7,12 @@
 // match the macOS ABI that guest binaries import.
 typedef int wint_t;
 #define WEOF ((wint_t)-1)
+#ifndef WCHAR_MIN
 #define WCHAR_MIN (-2147483647 - 1)
+#endif
+#ifndef WCHAR_MAX
 #define WCHAR_MAX 2147483647
+#endif
 #ifdef __cplusplus
 extern "C" {
 #endif

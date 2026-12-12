@@ -1,0 +1,75 @@
+#include <pthread.h>
+#include <pthread/introspection.h>
+#include <pthread/qos.h>
+#include <errno.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+_Static_assert(sizeof(pthread_attr_t) == 64 && sizeof(pthread_t) == 8, "Darwin arm64 pthread ABI");
+
+enum { capacity = 4 * PTHREAD_STACK_MIN };
+static pthread_key_t key;
+static unsigned char *storage;
+static int token, parent, destroyed, initialised, cleared;
+
+static void cleanup(void *value) {
+    if (value == &token) ++destroyed;
+}
+
+static void observe(unsigned event, pthread_t worker, void *address, size_t size) {
+    (void)address;
+    (void)size;
+    if (event == PTHREAD_INTROSPECTION_THREAD_CREATE &&
+        !pthread_introspection_setspecific_np(worker, key, &token)) ++initialised;
+    if (event == PTHREAD_INTROSPECTION_THREAD_DESTROY &&
+        !pthread_introspection_getspecific_np(worker, key)) ++cleared;
+}
+
+static void *run(void *arg) {
+    volatile unsigned char local = 42;
+    const uintptr_t frame = (uintptr_t)&local;
+    pthread_t self = pthread_self();
+    if (frame < (uintptr_t)storage || frame >= (uintptr_t)storage + capacity ||
+        pthread_get_stackaddr_np(self) != storage + capacity || pthread_get_stacksize_np(self) != capacity) return NULL;
+    uint64_t id;
+    char name[16];
+    qos_class_t qos;
+    int relative;
+    if (pthread_main_np() || pthread_threadid_np(NULL, &id) || !id ||
+        pthread_getspecific(key) != &token || pthread_setname_np("sdk.worker") || pthread_getname_np(self, name, sizeof(name)) ||
+        strcmp(name, "sdk.worker") || pthread_get_qos_class_np(self, &qos, &relative) ||
+        qos != QOS_CLASS_UTILITY || relative != -3) return NULL;
+    return arg;
+}
+
+int main(void) {
+    void *allocation;
+    if (posix_memalign(&allocation, 16384, capacity)) return 1;
+    storage = allocation;
+    storage[0] = 77;
+    if (pthread_key_create(&key, cleanup) || pthread_setspecific(key, &parent)) return 2;
+    pthread_introspection_hook_t previous = pthread_introspection_hook_install(observe);
+    for (int legacy = 0; legacy < 2; ++legacy) {
+        pthread_attr_t attr;
+        if (pthread_attr_init(&attr) || pthread_attr_set_qos_class_np(&attr, QOS_CLASS_UTILITY, -3)) return 3;
+        if (legacy) {
+            if (pthread_attr_setstackaddr(&attr, storage + capacity) || pthread_attr_setstacksize(&attr, capacity)) return 4;
+        } else if (pthread_attr_setstack(&attr, storage, capacity)) return 5;
+        void *base, *top;
+        size_t size;
+        if (pthread_attr_setstack(&attr, storage, PTHREAD_STACK_MIN - 1) != EINVAL ||
+            pthread_attr_getstack(&attr, &base, &size) || base != storage || size != capacity ||
+            pthread_attr_getstackaddr(&attr, &top) || top != storage + capacity) return 6;
+        pthread_t worker;
+        void *result;
+        if (pthread_create(&worker, &attr, run, &token) || pthread_attr_destroy(&attr)) return 7;
+        if (pthread_join(worker, &result) || result != &token || storage[0] != 77) return 8;
+    }
+    if (pthread_introspection_hook_install(previous) != observe ||
+        initialised != 2 || destroyed != 2 || cleared != 2 || pthread_getspecific(key) != &parent) return 9;
+    if (pthread_key_delete(key)) return 10;
+    free(storage);
+    puts("SDK threads passed");
+    return 0;
+}

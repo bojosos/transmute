@@ -12,6 +12,7 @@
 #include <fstream>
 #include <functional>
 #include <iterator>
+#include <limits>
 
 #include "alchemy/host/ui.hpp"
 
@@ -26,6 +27,13 @@ namespace alchemy::gui::appkit {
 namespace {
 // NSBitmapFormat
 constexpr std::uint64_t alpha_first = 1, alpha_nonpremultiplied = 2, floating_point = 4;
+
+// Zero means the row cannot be represented by the signed NSInteger getters.
+std::int64_t bitmap_row_bytes(std::int64_t width, std::int64_t bits_per_pixel) {
+    if (width <= 0 || bits_per_pixel <= 0 || bits_per_pixel > (std::numeric_limits<std::int64_t>::max() - 7) / width)
+        return 0;
+    return (width * bits_per_pixel + 7) / 8;
+}
 
 constexpr std::string_view general_name = "Apple CFPasteboard general", drag_name = "Apple CFPasteboard drag";
 bool string_type(std::string_view type) {
@@ -229,6 +237,8 @@ void AppKit::setup_bitmap(Address rep, std::int64_t width, std::int64_t height) 
     const auto state = objc.host_state<BitmapState>(rep);
     if (state->data) fail("NSBitmapImageRep initialized twice");
     state->width = width; state->height = height;
+    state->storage_rows = height;
+    state->bits_per_sample = 8;
     state->bytes_per_row = width * 4;
     state->format = alpha_nonpremultiplied;
     state->size = {static_cast<double>(width), static_cast<double>(height)};
@@ -1291,9 +1301,29 @@ void AppKit::install_resources() {
     }, "B@:");
     method(ir, "setOpaque:", [rep_of](CpuState& s, GuestMemory&) { rep_of(s.x[0])->opaque = bool_arg(s, 2); }, "v@:B");
     method(ir, "setAlpha:", [rep_of](CpuState& s, GuestMemory&) { rep_of(s.x[0])->has_alpha = bool_arg(s, 2); }, "v@:B");
-    method(ir, "setPixelsWide:", [rep_of](CpuState& s, GuestMemory&) { rep_of(s.x[0])->width = static_cast<std::int64_t>(s.x[2]); }, "v@:q");
-    method(ir, "setPixelsHigh:", [rep_of](CpuState& s, GuestMemory&) { rep_of(s.x[0])->height = static_cast<std::int64_t>(s.x[2]); }, "v@:q");
-    method(ir, "setBitsPerSample:", [rep_of](CpuState& s, GuestMemory&) { rep_of(s.x[0])->bits_per_sample = static_cast<std::int64_t>(s.x[2]); }, "v@:q");
+    // NSImageRep metadata is writable. For an existing bitmap these setters
+    // cannot resize caller-owned memory or change the allocated pixel stride.
+    method(ir, "setPixelsWide:", [rep_of](CpuState& s, GuestMemory&) {
+        const auto state = rep_of(s.x[0]);
+        const auto width = static_cast<std::int64_t>(s.x[2]);
+        if (state->data) {
+            const auto row = bitmap_row_bytes(width, state->bits_per_pixel);
+            if (!row || width > 32768 || row > state->bytes_per_row) return;
+        }
+        state->width = width;
+    }, "v@:q");
+    method(ir, "setPixelsHigh:", [rep_of](CpuState& s, GuestMemory&) {
+        const auto state = rep_of(s.x[0]);
+        const auto height = static_cast<std::int64_t>(s.x[2]);
+        if (state->data && (height <= 0 || height > state->storage_rows)) return;
+        state->height = height;
+    }, "v@:q");
+    method(ir, "setBitsPerSample:", [rep_of](CpuState& s, GuestMemory&) {
+        const auto state = rep_of(s.x[0]);
+        const auto bits = static_cast<std::int64_t>(s.x[2]);
+        if (state->data && (bits <= 0 || bits > state->bits_per_pixel / state->samples_per_pixel)) return;
+        state->bits_per_sample = bits;
+    }, "v@:q");
     // A bitmap representation is its own CGImage.
     method(ir, "CGImageForProposedRect:context:hints:", [this](CpuState& s, GuestMemory&) {
         if (!responds(s.x[0], "CGImage"))
@@ -1317,13 +1347,26 @@ void AppKit::install_resources() {
         if (with_format) { state->format = m.read64(s.sp + offset); offset += 8; }
         state->bytes_per_row = static_cast<std::int64_t>(m.read64(s.sp + offset)); offset += 8;
         state->bits_per_pixel = static_cast<std::int64_t>(m.read64(s.sp + offset));
+        constexpr auto max_size = std::numeric_limits<std::int64_t>::max();
         if (state->width <= 0 || state->height <= 0 || state->width > 32768 || state->height > 32768 ||
-            state->samples_per_pixel <= 0 || state->samples_per_pixel > 5 || state->bits_per_sample <= 0) {
+            state->samples_per_pixel <= 0 || state->samples_per_pixel > 5 || state->bits_per_sample <= 0 ||
+            state->bits_per_sample > max_size / state->samples_per_pixel) {
             release(s.x[0]); s.x[0] = 0; return;
         }
         if (state->planar && state->samples_per_pixel > 1) unsupported("planar NSBitmapImageRep data");
-        if (!state->bits_per_pixel) state->bits_per_pixel = state->bits_per_sample * state->samples_per_pixel;
-        if (!state->bytes_per_row) state->bytes_per_row = (state->width * state->bits_per_pixel + 7) / 8;
+        // Zero selects packed storage. Explicit strides may add padding, but
+        // must fit every sample and the signed NSInteger byte-count getters.
+        const auto sample_bits = state->bits_per_sample * state->samples_per_pixel;
+        if (!state->bits_per_pixel) state->bits_per_pixel = sample_bits;
+        const auto min_row = bitmap_row_bytes(state->width, state->bits_per_pixel);
+        if (state->bits_per_pixel < sample_bits || !min_row) {
+            release(s.x[0]); s.x[0] = 0; return;
+        }
+        if (!state->bytes_per_row) state->bytes_per_row = min_row;
+        if (state->bytes_per_row < min_row || state->bytes_per_row > max_size / state->height) {
+            release(s.x[0]); s.x[0] = 0; return;
+        }
+        state->storage_rows = state->height;
         state->size = {static_cast<double>(state->width), static_cast<double>(state->height)};
         state->color_space_name = space ? cf.copy(space) : string("NSDeviceRGBColorSpace");
         const auto first_plane = planes ? m.read64(planes) : 0;
@@ -1416,6 +1459,7 @@ void AppKit::install_resources() {
         to->owns = false;
         if (from->data) {
             const auto bytes = static_cast<std::size_t>(from->bytes_per_row * from->height);
+            to->storage_rows = from->height;
             std::vector<std::uint8_t> pixels(bytes);
             m.read_bytes(from->data, pixels);
             to->data = process.allocate_guest(bytes);

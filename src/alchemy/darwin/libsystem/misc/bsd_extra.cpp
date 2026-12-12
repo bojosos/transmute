@@ -1226,7 +1226,7 @@ void install_libsystem_bsd_extra(Provider& p) {
             for (std::size_t i = 0; i < src.size(); ++i) {
                 const unsigned char c = static_cast<unsigned char>(src[i]);
                 if (c >= 0x80 && !(flag & (kVisNoLocale | kVisHttp1808 | kVisMimeStyle | kVisAll))) {
-                    if (!utf8.has_value()) utf8 = p.call(libsystem_library, "___mb_cur_max", {}) > 1;
+                    if (!utf8.has_value()) utf8 = p.call(libsystem_library, "____mb_cur_max", {}) > 1;
                     if (*utf8) {
                         const auto remaining = std::string_view(src).substr(i);
                         const auto n = vis_utf8_length(remaining);

@@ -4,12 +4,13 @@
  * fixtures). Selectors, layouts and numeric values follow the public
  * interface; no Apple header text is used. Extend as fixtures need. */
 #include "../Foundation/Foundation.h"
+#include "NSGraphics.h"
+#include "NSColorSpace.h"
+#include "NSImageRep.h"
+#include "NSBitmapImageRep.h"
 #define APPKIT_EXTERN FOUNDATION_EXPORT
 APPKIT_EXTERN int NSApplicationMain(int argc, const char *argv[]);
 APPKIT_EXTERN void NSBeep(void);
-APPKIT_EXTERN void NSRectFill(NSRect rect);
-APPKIT_EXTERN void NSFrameRect(NSRect rect);
-APPKIT_EXTERN void NSFrameRectWithWidth(NSRect rect, CGFloat width);
 APPKIT_EXTERN double NSAppKitVersionNumber;
 
 #ifdef __OBJC__
@@ -42,6 +43,8 @@ enum {
 };
 typedef NSUInteger NSBackingStoreType;
 enum { NSBackingStoreBuffered = 2 };
+typedef NSUInteger NSBorderType;
+enum { NSNoBorder = 0, NSLineBorder = 1, NSBezelBorder = 2, NSGrooveBorder = 3 };
 typedef NSUInteger NSEventType;
 enum {
     NSEventTypeLeftMouseDown = 1, NSEventTypeLeftMouseUp = 2, NSEventTypeRightMouseDown = 3,
@@ -426,6 +429,8 @@ APPKIT_EXTERN NSNotificationName const NSViewFrameDidChangeNotification;
 @end
 
 @interface NSColor : NSObject
++ (NSColor *)colorWithCGColor:(CGColorRef)color;
++ (NSColor *)colorWithColorSpace:(NSColorSpace *)space components:(const CGFloat *)components count:(NSInteger)count;
 + (NSColor *)colorWithRed:(CGFloat)red green:(CGFloat)green blue:(CGFloat)blue alpha:(CGFloat)alpha;
 + (NSColor *)colorWithSRGBRed:(CGFloat)red green:(CGFloat)green blue:(CGFloat)blue alpha:(CGFloat)alpha;
 + (NSColor *)colorWithCalibratedRed:(CGFloat)red green:(CGFloat)green blue:(CGFloat)blue alpha:(CGFloat)alpha;
@@ -450,6 +455,13 @@ APPKIT_EXTERN NSNotificationName const NSViewFrameDidChangeNotification;
 + (NSColor *)labelColor;
 + (NSColor *)secondaryLabelColor;
 - (NSColor *)colorWithAlphaComponent:(CGFloat)alpha;
+- (NSColor *)colorUsingColorSpace:(NSColorSpace *)space;
+- (NSColor *)colorUsingColorSpaceName:(NSColorSpaceName)name;
+- (NSColorSpace *)colorSpace;
+- (NSColorSpaceName)colorSpaceName;
+- (NSInteger)numberOfComponents;
+- (void)getRed:(CGFloat *)red green:(CGFloat *)green blue:(CGFloat *)blue alpha:(CGFloat *)alpha;
+- (CGFloat)whiteComponent;
 - (CGFloat)redComponent;
 - (CGFloat)greenComponent;
 - (CGFloat)blueComponent;
@@ -458,6 +470,7 @@ APPKIT_EXTERN NSNotificationName const NSViewFrameDidChangeNotification;
 - (void)set;
 - (void)setFill;
 - (void)setStroke;
+- (void)drawSwatchInRect:(NSRect)rect;
 @end
 @interface NSFont : NSObject
 + (NSFont *)fontWithName:(NSString *)name size:(CGFloat)size;
@@ -480,16 +493,32 @@ APPKIT_EXTERN NSAttributedStringKey const NSBackgroundColorAttributeName;
 @end
 @interface NSImage : NSObject
 + (NSImage *)imageNamed:(NSString *)name;
+#if __has_feature(blocks)
++ (NSImage *)imageWithSize:(NSSize)size flipped:(BOOL)flipped drawingHandler:(BOOL (^)(NSRect dst))handler;
+#endif
 - (instancetype)initWithSize:(NSSize)size;
 - (instancetype)initWithData:(NSData *)data;
+- (instancetype)initWithCGImage:(CGImageRef)image size:(NSSize)size;
 - (instancetype)initWithContentsOfFile:(NSString *)path;
 - (instancetype)initWithContentsOfURL:(NSURL *)url;
 @property NSSize size;
+@property (readonly) NSArray<NSImageRep *> *representations;
+- (void)addRepresentation:(NSImageRep *)rep;
+- (void)removeRepresentation:(NSImageRep *)rep;
+- (CGImageRef)CGImageForProposedRect:(NSRect *)rect context:(NSGraphicsContext *)context
+                                hints:(NSDictionary<NSImageHintKey, id> *)hints;
+- (void)lockFocus;
+- (void)lockFocusFlipped:(BOOL)flipped;
+- (void)unlockFocus;
 - (BOOL)isTemplate;
 - (void)setTemplate:(BOOL)flag;
 - (BOOL)isValid;
 - (NSData *)TIFFRepresentation;
 - (void)drawInRect:(NSRect)rect;
+- (void)drawInRect:(NSRect)dst fromRect:(NSRect)src operation:(NSCompositingOperation)operation fraction:(CGFloat)fraction;
+- (void)drawInRect:(NSRect)dst fromRect:(NSRect)src operation:(NSCompositingOperation)operation
+          fraction:(CGFloat)fraction respectFlipped:(BOOL)flipped hints:(NSDictionary<NSImageHintKey, id> *)hints;
+- (void)drawAtPoint:(NSPoint)point fromRect:(NSRect)src operation:(NSCompositingOperation)operation fraction:(CGFloat)fraction;
 @end
 @interface NSCursor : NSObject
 + (NSCursor *)arrowCursor;
@@ -506,9 +535,19 @@ APPKIT_EXTERN NSAttributedStringKey const NSBackgroundColorAttributeName;
 + (NSGraphicsContext *)currentContext;
 + (void)setCurrentContext:(NSGraphicsContext *)context;
 + (NSGraphicsContext *)graphicsContextWithCGContext:(CGContextRef)context flipped:(BOOL)flipped;
++ (NSGraphicsContext *)graphicsContextWithBitmapImageRep:(NSBitmapImageRep *)rep;
 + (void)saveGraphicsState;
 + (void)restoreGraphicsState;
 - (CGContextRef)CGContext;
+- (BOOL)isFlipped;
+- (BOOL)isDrawingToScreen;
+- (void)saveGraphicsState;
+- (void)restoreGraphicsState;
+- (void)flushGraphics;
+@property BOOL shouldAntialias;
+@property NSImageInterpolation imageInterpolation;
+@property NSCompositingOperation compositingOperation;
+@property NSPoint patternPhase;
 @end
 @interface NSBezierPath : NSObject
 + (instancetype)bezierPath;
@@ -607,7 +646,12 @@ enum { NSAlertFirstButtonReturn = 1000, NSAlertSecondButtonReturn = 1001, NSAler
 @end
 
 #include "NSLayoutConstraint.h"
+#include "NSStackView.h"
+#include "NSGridView.h"
+#include "NSBox.h"
 #include "NSControl.h"
+#include "NSCollectionView.h"
+#include "NSSplitView.h"
 #include "NSDocumentController.h"
 #endif /* __OBJC__ */
 #endif

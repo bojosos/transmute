@@ -8,13 +8,12 @@
 #include <memory>
 #include <mutex>
 
-// pthread names beyond threads.cpp's core: QoS queries, stack attributes, concurrency levels,
+// pthread names beyond threads.cpp's core: QoS queries, concurrency levels,
 // priority ceilings, JIT write callbacks, and the unnamed-semaphore calls Darwin itself does
 // not implement. Fill-only (install_libsystem_gaps).
 namespace alchemy::export_fill {
 namespace {
 
-constexpr std::uint64_t pthread_attr_magic = 0x5448524441545452ULL;   // darwin_threads' initialized attribute
 constexpr std::uint64_t qos_user_interactive = 0x21, qos_default = 0x15;
 
 struct Dependency {
@@ -40,25 +39,6 @@ void install_libsystem_threads_extra(Provider& p) {
     p.libsystem("_qos_class_main", [](CpuState&, GuestMemory&) -> std::uint64_t { return qos_user_interactive; });
     p.libsystem("_qos_class_self", [p](CpuState&, GuestMemory&) -> std::uint64_t {
         return p.call(libsystem_library, "_pthread_main_np", {}) ? qos_user_interactive : qos_default;
-    });
-    // Caller-provided thread stacks are not supported (Alchemy's engine allocates guest stacks):
-    // pthread_attr_setstack and _setstackaddr fail with ENOTSUP; the getters report the size
-    // threads get and no address.
-    for (const auto* name : {"_pthread_attr_setstack", "_pthread_attr_setstackaddr"})
-        p.libsystem(name, [](CpuState& s, GuestMemory& m) -> std::uint64_t {
-            if (!s.x[0] || m.read64(s.x[0]) != pthread_attr_magic) return einval;
-            return enotsup;
-        });
-    p.libsystem("_pthread_attr_getstack", [p](CpuState& s, GuestMemory& m) -> std::uint64_t {
-        if (!s.x[0] || !s.x[1] || !s.x[2] || m.read64(s.x[0]) != pthread_attr_magic) return einval;
-        if (const auto result = p.call(libsystem_library, "_pthread_attr_getstacksize", {s.x[0], s.x[2]})) return result;
-        m.write64(s.x[1], 0);
-        return 0;
-    });
-    p.libsystem("_pthread_attr_getstackaddr", [](CpuState& s, GuestMemory& m) -> std::uint64_t {
-        if (!s.x[0] || !s.x[1] || m.read64(s.x[0]) != pthread_attr_magic) return einval;
-        m.write64(s.x[1], 0);
-        return 0;
     });
     // int pthread_setschedprio(pthread_t, int): pthread_setschedparam with SCHED_OTHER.
     p.libsystem("_pthread_setschedprio", [p](CpuState& s, GuestMemory&) -> std::uint64_t {

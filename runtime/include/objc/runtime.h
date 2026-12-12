@@ -42,6 +42,11 @@ Class objc_getMetaClass(const char *name);
 Class objc_lookUpClass(const char *name);
 int objc_getClassList(Class *buffer, int count);
 Class *objc_copyClassList(unsigned int *count);
+#ifdef __BLOCKS__
+#define OBJC_DYNAMIC_CLASSES ((const void *)-1)
+void objc_enumerateClasses(const void *image, const char *namePrefix, Protocol *conformingTo,
+                           Class subclassing, void (^block)(Class cls, BOOL *stop));
+#endif
 const char **objc_copyImageNames(unsigned int *count);
 const char **objc_copyClassNamesForImage(const char *image, unsigned int *count);
 Class *objc_copyClassesForImage(const char *image, unsigned int *count);

@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <unordered_set>
 
 // NSStackView (with NSStackViewContainer, the gravity areas of archived
 // stack views) and NSGridView / NSGridRow / NSGridColumn / NSGridCell (QLab
@@ -173,6 +174,12 @@ Address new_cell(Address row, Address column) {
     return made;
 }
 
+// A caller may retain a cell or a track after its owning grid lets it go.
+void unlink_cell(Address object) {
+    const auto state = cell(object);
+    state->row = state->column = state->merge_head = 0;
+}
+
 void set_cell_content(Address grid_view, Address cell_object, Address content) {
     auto& k = kit();
     const auto state = cell(cell_object);
@@ -237,7 +244,21 @@ void remove_track(Address grid_view, bool row, std::size_t index) {
     std::vector<Address> removed;
     if (row) { removed = g->cells[index]; g->cells.erase(g->cells.begin() + static_cast<std::ptrdiff_t>(index)); }
     else for (auto& line : g->cells) { removed.push_back(line[index]); line.erase(line.begin() + static_cast<std::ptrdiff_t>(index)); }
-    for (const auto c : removed) { set_cell_content(grid_view, c, 0); k.release(c); }
+    // Cells covered by a removed merge head must participate in layout again.
+    std::unordered_set<Address> removed_heads;
+    for (const auto c : removed) if (cell(c)->merge_head == c) removed_heads.insert(c);
+    if (!removed_heads.empty()) {
+        for (const auto& line : g->cells)
+            for (const auto item : line) {
+                const auto state = cell(item);
+                if (removed_heads.contains(state->merge_head)) state->merge_head = 0;
+            }
+    }
+    for (const auto c : removed) {
+        set_cell_content(grid_view, c, 0);
+        unlink_cell(c);
+        k.release(c);
+    }
     track(list[index])->grid = 0;
     k.release(list[index]);
     list.erase(list.begin() + static_cast<std::ptrdiff_t>(index));
@@ -576,6 +597,8 @@ void install_stack_and_grid(Support& support) {
     const auto g = grid_class;
     k.class_method(g, "gridViewWithNumberOfColumns:rows:", [](CpuState& c, GuestMemory&) {
         auto& kk = kit();
+        if (static_cast<std::int64_t>(c.x[2]) < 0 || static_cast<std::int64_t>(c.x[3]) < 0)
+            completion_kit::fail("NSGridView: negative grid dimension");
         const auto made = kk.autorelease(kk.alloc_init(c.x[0]));
         for (Address i = 0; i < c.x[2]; ++i) static_cast<void>(insert_track(made, false, grid(made)->columns.size(), {}));
         for (Address i = 0; i < c.x[3]; ++i) static_cast<void>(insert_track(made, true, grid(made)->rows.size(), {}));
@@ -653,7 +676,8 @@ void install_stack_and_grid(Support& support) {
     k.method(g, "mergeCellsInHorizontalRange:verticalRange:", [changed](CpuState& c, GuestMemory&) {
         const auto state = grid(c.x[0]);
         const auto column = c.x[2], columns = c.x[3], row = c.x[4], rows = c.x[5];
-        if (!columns || !rows || row + rows > state->rows.size() || column + columns > state->columns.size())
+        if (!columns || !rows || row >= state->rows.size() || rows > state->rows.size() - row ||
+            column >= state->columns.size() || columns > state->columns.size() - column)
             completion_kit::fail("NSGridView: merge range outside the grid");
         const auto head = state->cells[row][column];
         for (auto i = row; i < row + rows; ++i)
@@ -664,9 +688,13 @@ void install_stack_and_grid(Support& support) {
         auto& kk = kit();
         if (const auto state = kk.find_extension<GridState>(c.x[0])) {
             for (auto& line : std::exchange(state->cells, {}))
-                for (const auto item : line) { kk.release(std::exchange(cell(item)->content, 0)); kk.release(item); }
-            for (const auto t : std::exchange(state->rows, {})) kk.release(t);
-            for (const auto t : std::exchange(state->columns, {})) kk.release(t);
+                for (const auto item : line) {
+                    unlink_cell(item);
+                    kk.release(std::exchange(cell(item)->content, 0));
+                    kk.release(item);
+                }
+            for (const auto t : std::exchange(state->rows, {})) { track(t)->grid = 0; kk.release(t); }
+            for (const auto t : std::exchange(state->columns, {})) { track(t)->grid = 0; kk.release(t); }
         }
         static_cast<void>(kk.objc.send_super(c.x[0], grid_class, kk.sel("dealloc")));
     }, "v@:");

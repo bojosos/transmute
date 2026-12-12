@@ -631,9 +631,10 @@ void patterns_and_directories() {
 
     const auto list = f.context.allocate_guest(8);
     const auto count = f.call("_scandir", {f.string(guest), list, 0, symbol(f, "_alphasort")});
-    require(count == 5, "scandir entry count");
+    require(count == 7, "scandir includes both dot entries and the five files and directories");
     const auto array = f.engine.read64(list);
-    require(get(f.engine, f.engine.read64(array) + 21) == ".hidden.txt" && get(f.engine, f.engine.read64(array + 32) + 21) == "sub", "scandir alphasort order");
+    require(get(f.engine, f.engine.read64(array) + 21) == "." && get(f.engine, f.engine.read64(array + 8) + 21) == ".." &&
+        get(f.engine, f.engine.read64(array + 16) + 21) == ".hidden.txt" && get(f.engine, f.engine.read64(array + 48) + 21) == "sub", "scandir alphasort order");
     for (std::uint64_t index = 0; index < count; ++index) static_cast<void>(f.call("_free", {f.engine.read64(array + index * 8)}));
     static_cast<void>(f.call("_free", {array}));
 
@@ -663,8 +664,13 @@ void patterns_and_directories() {
     const auto directory_stream = f.call("_opendir", {f.string(guest)});
     const auto entry = f.context.allocate_guest(1048), result = f.context.allocate_guest(8);
     unsigned entries{};
-    while (f.call("_readdir_r", {directory_stream, entry, result}) == 0 && f.engine.read64(result)) ++entries;
-    require(entries == 6 && f.call("_closedir", {directory_stream}) == 0, "readdir_r");
+    while (f.call("_readdir_r", {directory_stream, entry, result}) == 0 && f.engine.read64(result)) {
+        if (entries < 2) require(get(f.engine, entry + 21) == (entries ? ".." : ".") &&
+                                 static_cast<transmute::GuestMemory&>(f.engine).read8(entry + 20) == 4,
+            "readdir_r returns dot entries as directories");
+        ++entries;
+    }
+    require(entries == 8 && f.call("_closedir", {directory_stream}) == 0, "readdir_r");
 }
 
 void libc_leftovers() {

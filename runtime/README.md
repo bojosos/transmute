@@ -57,10 +57,17 @@ The guest checks exercise these parts of the SDK.
 
 - Objective-C class initialization, autorelease pools, weak references,
   protocol metadata, class duplication and dynamic method dispatch.
-- Foundation collections, Unicode and URL conversions, files, documents,
-  XML and binary property lists, controls, WebKit, MetalFX and Core ML/Vision.
+- Foundation collections, pointer identity and weak keys, Unicode and URL
+  conversions, files, documents, XML and binary property lists, locks and
+  operation dependencies. Calendar checks cover leap days, strict and lenient
+  parsing, and seasonal offsets in Europe/Sofia.
+- AppKit collection views, outline views, split views, grids, stacks, bitmap
+  storage and drawing, plus WebKit, MetalFX and Core ML/Vision.
 - Darwin child processes, pipes, memory mapping, character widths and BSD
   byte escaping. The Mach guest uses local ports and memory in its own task.
+- Darwin directory iteration, wide stream encoding, caller-supplied pthread
+  stacks and introspection hooks. Callers must keep stack memory mapped until
+  the thread exits.
 - Dispatch queues, groups and synchronization, plus kqueue timers, pipe
   readiness and user events. Dispatch QoS is a scheduling hint. User events
   share the existing millisecond polling loop.

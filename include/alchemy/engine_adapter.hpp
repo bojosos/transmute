@@ -502,8 +502,9 @@ public:
     static constexpr std::uint64_t maximum_stack_size = 1024ULL * 1024 * 1024;
     explicit EngineAdapter(transmute::ReferenceEngine& engine) : engine_(engine) {}
     [[nodiscard]] std::unique_ptr<transmute::ReferenceEngine> create_worker(
-        std::uint64_t entry, std::uint64_t argument, std::uint64_t stack_size = 0) {
-        return engine_.fork_thread(entry, argument, stack_size);
+        std::uint64_t entry, std::uint64_t argument, std::uint64_t stack_size = 0,
+        std::uint64_t borrowed_stack_top = 0) {
+        return engine_.fork_thread(entry, argument, stack_size, borrowed_stack_top);
     }
     [[nodiscard]] std::uint64_t default_worker_stack_size() const noexcept {
         return engine_.default_worker_stack_size();

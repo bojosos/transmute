@@ -1,1 +1,21 @@
 #include "alchemy_c.h"
+#ifndef ALCHEMY_STDLIB_H
+#define ALCHEMY_STDLIB_H
+#if __has_feature(modules)
+#define MB_CUR_MAX (___mb_cur_max())
+#elif !defined(MB_CUR_MAX)
+#define MB_CUR_MAX __mb_cur_max
+#endif
+#ifdef __cplusplus
+extern "C" {
+#endif
+extern int __mb_cur_max;
+int ___mb_cur_max(void);
+char *mkdtemp(char *);
+char *mkdtemps(char *, int);
+int mkstemp(char *);
+int mkstemps(char *, int);
+#ifdef __cplusplus
+}
+#endif
+#endif

@@ -1,4 +1,5 @@
 #include "alchemy/darwin_support.hpp"
+#include "alchemy/engine_adapter.hpp"
 
 #include <algorithm>
 #include <array>
@@ -868,8 +869,24 @@ void install_io_and_paths(const std::shared_ptr<State>& state) {
         install(state, directory ? "_dirname_r" : "_basename_r", [split, directory](auto& s, auto& m) -> std::uint64_t {
             const auto result = split(s.x[0] ? text(m, s.x[0]) : std::string(), directory);
             if (result.size() >= 1024) throw LibcError{63};   // ENAMETOOLONG
-            if (!s.x[1]) throw LibcError{einval};
-            put(m, s.x[1], result);
+            // These libc functions write the caller's buffer directly. A bad
+            // destination faults just as a translated store would, including
+            // when only the terminating NUL lands outside the writable range.
+            try { put(m, s.x[1], result); }
+            catch (const std::runtime_error&) {
+                for (std::size_t i = 0; i <= result.size(); ++i) {
+                    const auto address = add(s.x[1], i);
+                    const auto region = m.query_region(address);
+                    if (region && region->writable) continue;
+                    // __PAGEZERO is a reservation without backing. Only a
+                    // mapped, protected page raises SIGBUS instead of SIGSEGV.
+                    const bool mapped = region && region->mapped;
+                    const FaultSignal fault{mapped ? 10 : 11, 1, address, mapped ? 0x9200004fu : 0x92000047u, 1};
+                    if (const auto& deliver = fault_signal_delivery(); deliver && deliver(s, m, fault)) return s.x[0];
+                    terminate_by_signal(fault.signal, "EXC_BAD_ACCESS: invalid path result buffer");
+                }
+                throw;
+            }
             return s.x[1];
         }, 0);
     // int mkpath_np(const char* path, mode_t mode): mkdir -p; EEXIST when the path already is a directory.

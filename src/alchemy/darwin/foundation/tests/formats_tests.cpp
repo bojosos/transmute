@@ -145,6 +145,13 @@ void date_formats() {
     require(dates::parse(u"MMM d, y h:mm a", u"Oct 13, 2026 2:05 PM", 0) == std::floor(reference) - 9, "parse names and PM");
     require(dates::parse(u"yyyy-MM-dd'T'HH:mm:ssZZZZZ", u"2026-10-13T16:05:09+02:00", 0) == std::floor(reference), "parse an offset");
     require(!dates::parse(u"yyyy-MM-dd", u"2026-13-01", 0), "a bad month does not parse");
+    require(!dates::parse(u"yyyy-MM-dd", u"1900-02-29", 0) && dates::parse(u"yyyy-MM-dd", u"2000-02-29", 0) &&
+            !dates::parse(u"yyyy-MM-dd", u"2000-04-31", 0), "strict parsing observes Gregorian month lengths");
+    require(dates::parse(u"yyyy-MM-dd", u"1900-02-29", 0, std::nullopt, true) ==
+            dates::parse(u"yyyy-MM-dd", u"1900-03-01", 0), "lenient parsing rolls excess days forward");
+    require(!dates::parse(u"HH:mm", u"24:00", 0) && !dates::parse(u"hh:mm a", u"00:15 PM", 0) &&
+            !dates::parse(u"KK:mm", u"12:30", 0) && dates::parse(u"kk:mm", u"24:00", 0) ==
+            dates::parse(u"HH:mm", u"00:00", 0), "TR35 zero- and one-based hour ranges");
     require(!dates::parse(u"yyyy-MM-dd", u"2026-10-13x", 0), "trailing text does not parse");
 }
 

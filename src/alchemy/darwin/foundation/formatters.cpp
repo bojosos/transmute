@@ -56,7 +56,7 @@ namespace {
 struct DateFormatterState final : ObjectPayload {
     std::int64_t date_style{}, time_style{};
     std::u16string pattern;                  // explicit -dateFormat ("" = from the styles)
-    Address time_zone{}, locale{};           // +1
+    Address time_zone{}, locale{}, calendar{};   // +1
     Address default_date{};                  // +1, -defaultDate (parsing fills unnamed fields from it)
     bool lenient{}, relative{};
 };
@@ -125,11 +125,17 @@ static void install_date_formatter(Support& support) {
             slot = retained;
         }, "v@:@");
     }
-    support.method(df, "calendar", [](CpuState& s, GuestMemory&) { s.x[0] = 0; }, "@@:");
-    support.method(df, "setCalendar:", [sp](CpuState& s, GuestMemory&) {
-        if (!s.x[2]) return;
-        const auto identifier = sp->send_id(s.x[2], "calendarIdentifier");
-        if (!identifier || sp->cf.utf8(identifier) != "gregorian") unsupported("NSDateFormatter with a non-Gregorian calendar");
+    support.method(df, "calendar", [sp, state_of](CpuState& s, GuestMemory&) {
+        const auto state = state_of(s.x[0]);
+        s.x[0] = state->calendar ? state->calendar : sp->send_id(sp->objc.find_class("NSCalendar"), "currentCalendar");
+    }, "@@:");
+    support.method(df, "setCalendar:", [sp, state_of](CpuState& s, GuestMemory&) {
+        if (s.x[2]) {
+            const auto identifier = sp->send_id(s.x[2], "calendarIdentifier");
+            if (!identifier || sp->cf.utf8(identifier) != "gregorian") unsupported("NSDateFormatter with a non-Gregorian calendar");
+        }
+        const auto copy = s.x[2] ? sp->send_id(s.x[2], "copy") : 0;
+        if (const auto old = std::exchange(state_of(s.x[0])->calendar, copy)) sp->send_id(old, "release");
     }, "v@:@");
     for (const auto& [getter, setter, field] : {std::tuple{"isLenient", "setLenient:", &DateFormatterState::lenient},
              std::tuple{"doesRelativeDateFormatting", "setDoesRelativeDateFormatting:", &DateFormatterState::relative}}) {
@@ -190,13 +196,26 @@ static void install_date_formatter(Support& support) {
     const auto date_for = [sp, state_of, zone_of, pattern_of](Address self, Address text) -> Address {
         if (!text) return 0;
         const auto state = state_of(self);
-        // The zone's current offset (DST transitions inside the text are not resolved).
+        // Start with the current offset, then resolve the date's own offset
+        // (e.g. a summer date parsed in winter). Explicit numeric offsets in
+        // the input still take precedence in dates::parse.
+        const auto zone = zone_of(*state);
+        const auto offset_at = [&](Address date) {
+            return static_cast<std::int64_t>(sp->send_id(zone, "secondsFromGMTForDate:", {date}));
+        };
         const auto now = sp->send_id(sp->cf.date(sp->cf.absolute_time_now()), "autorelease");
-        const auto offset = static_cast<std::int64_t>(sp->send_id(zone_of(*state), "secondsFromGMTForDate:", {now}));
+        const auto offset = offset_at(now);
         std::optional<double> fallback;
         if (state->default_date) fallback = sp->cf.date_time(state->default_date);
-        const auto parsed = dates::parse(pattern_of(*state), units16(*sp, text), offset, fallback);
-        return parsed ? sp->send_id(sp->cf.date(*parsed), "autorelease") : 0;
+        const auto pattern = pattern_of(*state), input = units16(*sp, text);
+        const auto parse_at = [&](std::int64_t seconds) -> Address {
+            const auto parsed = dates::parse(pattern, input, seconds, fallback, state->lenient);
+            return parsed ? sp->send_id(sp->cf.date(*parsed), "autorelease") : 0;
+        };
+        const auto date = parse_at(offset);
+        if (!date) return 0;
+        const auto actual = offset_at(date);
+        return actual == offset ? date : parse_at(actual);
     };
     support.method(df, "defaultDate", [state_of](CpuState& s, GuestMemory&) { s.x[0] = state_of(s.x[0])->default_date; }, "@@:");
     support.method(df, "setDefaultDate:", [sp, state_of](CpuState& s, GuestMemory&) {
@@ -232,12 +251,13 @@ static void install_date_formatter(Support& support) {
         to->lenient = from->lenient; to->relative = from->relative;
         to->time_zone = from->time_zone ? sp->send_id(from->time_zone, "retain") : 0;
         to->locale = from->locale ? sp->send_id(from->locale, "retain") : 0;
+        to->calendar = from->calendar ? sp->send_id(from->calendar, "copy") : 0;
         to->default_date = from->default_date ? sp->send_id(from->default_date, "retain") : 0;
         s.x[0] = copy;
     }, "@@:^v");
     support.method(df, "dealloc", [sp, df](CpuState& s, GuestMemory&) {
         if (const auto state = sp->objc.find_host_state<DateFormatterState>(s.x[0]))
-            for (auto* slot : {&state->time_zone, &state->locale, &state->default_date}) if (*slot) sp->send_id(std::exchange(*slot, 0), "release");
+            for (auto* slot : {&state->time_zone, &state->locale, &state->calendar, &state->default_date}) if (*slot) sp->send_id(std::exchange(*slot, 0), "release");
         static_cast<void>(sp->objc.send_super(s.x[0], df, sp->objc.selector("dealloc")));
     }, "v@:");
 }
