@@ -1162,16 +1162,28 @@ unsigned emit_minmax_chain(FpEmit& e, std::span<const std::uint32_t> words) {
     const Mem abs_mem = need_abs ? e.ksplat(es, abs_bits(es)) : Mem{};
     const auto cold = e.as.new_label(), done = e.as.new_label();
 
+    // Two independent pairs need two comparisons already. Pair the actual
+    // operands and test equal-or-unordered so the fast path also rules out
+    // opposite signed zeros, including subnormals treated as zero by DAZ.
+    const bool strict_pair = len == 2 && n_nan == 4 && !mem_cand && !sz_dead[0] && !sz_dead[1];
+    if (strict_pair) {
+        nan_list[0] = steps[0].a;
+        nan_list[1] = steps[0].b;
+        nan_list[2] = steps[1].a;
+        nan_list[3] = steps[1].b;
+    }
+
     // Batched NaN check over all unique minmax initial inputs BEFORE any write.
     if (n_nan > 0) {
+        const auto pred = strict_pair ? pred_eq_uq : pred_unord;
         const auto emit_unord_pair = [&](Xmm dst, const Opnd& x, const Opnd& y) {
             if (!x.is_mem) {
-                e.op_i(cmp, dst, x.reg, y, pred_unord);
+                e.op_i(cmp, dst, x.reg, y, pred);
             } else if (!y.is_mem) {
-                e.op_i(cmp, dst, y.reg, x, pred_unord);
+                e.op_i(cmp, dst, y.reg, x, pred);
             } else {
                 e.un(op::movups, dst, x);
-                e.op_i(cmp, dst, dst, y, pred_unord);
+                e.op_i(cmp, dst, dst, y, pred);
             }
         };
         emit_unord_pair(t0, nan_list[0], n_nan > 1 ? nan_list[1] : nan_list[0]);
@@ -1216,7 +1228,7 @@ unsigned emit_minmax_chain(FpEmit& e, std::span<const std::uint32_t> words) {
         }
         const bool is_max = st.kind == K::fmax || st.kind == K::fmaxnm;
         const SseOp mm = is_max ? max_op : min_op;
-        if (sz_dead[i]) {
+        if (strict_pair || sz_dead[i]) {
             if (!st.a.is_mem) {
                 e.op(mm, st.d, st.a.reg, st.b);
             } else if (!st.b.is_mem) {
@@ -1288,6 +1300,28 @@ unsigned emit_minmax_chain(FpEmit& e, std::span<const std::uint32_t> words) {
         };
 
         as->bind(cold);
+        // A finite tie only needs the signed-zero correction. Keep it
+        // out of the full NaN reconstruction path, even for equal vectors.
+        if (strict_pair) {
+            const auto nan = as->new_label();
+            const auto& x = cold_steps[0];
+            const auto& y = cold_steps[1];
+            vop_rri(cmp, t0, x.a.reg, x.b.reg, pred_unord);
+            vop_rri(cmp, t1, y.a.reg, y.b.reg, pred_unord);
+            vop_rr(or_, t0, t0, t1);
+            as->vex_rr(vex_of(op::ptest), false, x64::id(t0), 0, x64::id(t0));
+            as->jcc(x64::Cond::ne, nan);
+            for (unsigned i = 0; i < 2; ++i) {
+                const auto& st = cold_steps[i];
+                const bool max = st.kind == K::fmax || st.kind == K::fmaxnm;
+                const auto mm = max ? max_op : min_op;
+                vop_rr(mm, t0, st.b.reg, st.a.reg);
+                vop_rr(mm, st.d, st.a.reg, st.b.reg);
+                vop_rr(max ? and_ : or_, st.d, st.d, t0);
+            }
+            as->jmp(done);
+            as->bind(nan);
+        }
         for (unsigned i = 0; i < len; ++i) {
             const auto& st = cold_steps[i];
             if (st.kind == K::fneg) {

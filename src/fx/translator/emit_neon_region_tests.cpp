@@ -2369,6 +2369,44 @@ FX_TEST(neon_region_bsl_lane_mask_vblend) {
     runner.machine.options.optimize = -1;
 }
 
+FX_TEST(neon_independent_minmax_pairs) {
+    ensure_registered();
+    DiffRunner r;
+    r.machine.options.optimize = 1;
+    constexpr std::uint32_t edge[] = {0, 0x80000000, 1, 0x80000001, 0x7f800000,
+                                      0xff800000, 0x7fc00123, 0xff800042, 0x3f800000};
+    for (unsigned k = 0; k < std::size(edge); ++k) {
+        for (unsigned fz : {0u, 1u << 24}) {
+            auto ctx = r.context(4715 + k);
+            ctx.fpcr = fz;
+            const auto pair = [&](unsigned a, unsigned b) {
+                return edge[a % std::size(edge)] | (std::uint64_t{edge[b % std::size(edge)]} << 32);
+            };
+            for (unsigned n = 4; n <= 7; ++n) {
+                ctx.v[n][0] = pair(k + (n & 1), k + (n == 4));
+                ctx.v[n][1] = pair(k + 3 + (n == 6), k + 5);
+            }
+            FX_REQUIRE(r.run({0x4ea4f4a5u, 0x4e26f4e4u}, ctx, "independent FMIN and FMAX"));
+            if (!k && !fz && cpu_features().avx && !core::codegen_knob_bits()) {
+                const auto& code = r.machine.regions.front().code;
+                unsigned guards = 0;
+                for (std::size_t i = 0; i + 2 < code.size(); ++i)
+                    if (code[i] == 0xc2 && code[i + 1] >= 0xc0 && code[i + 2] == 8) ++guards;
+                FX_CHECK_EQ(guards, 2u);
+            }
+            // Fresh destinations let the guard borrow an output as scratch.
+            constexpr std::uint64_t wide[] = {0, 0x8000000000000000ull, 1, 0x8000000000000001ull,
+                0x7ff0000000000000ull, 0xfff0000000000000ull, 0x7ff8000000000123ull,
+                0xfff0000000000042ull, 0x3ff0000000000000ull};
+            for (unsigned n = 4; n <= 7; ++n) {
+                ctx.v[n][0] = wide[(k + (n & 1)) % std::size(wide)];
+                ctx.v[n][1] = wide[(k + (n < 6 ? 4 : 0)) % std::size(wide)];
+            }
+            FX_REQUIRE(r.run({0x4ee4c4a0u, 0x4e66c4e1u}, ctx, "independent double FMINNM and FMAXNM"));
+        }
+    }
+}
+
 FX_TEST(neon_compare_select_minmax) {
     ensure_registered();
     DiffRunner r;

@@ -117,10 +117,10 @@ inline constexpr VexOp vpbroadcastd{1, 2, 0x58, false}, vpbroadcastq{1, 2, 0x59,
 inline constexpr VexOp vbroadcastss{1, 2, 0x18, false};   // AVX: m32 source; AVX2: xmm source
 } // namespace vop
 
-// cmpps predicates (0..7 legacy; 13/14 VEX only).
+// cmpps predicates (0..7 legacy, higher predicates VEX only).
 enum Pred : std::uint8_t {
     pred_eq = 0, pred_lt = 1, pred_le = 2, pred_unord = 3, pred_neq = 4, pred_nlt = 5, pred_nle = 6,
-    pred_ord = 7, pred_ge_os = 13, pred_gt_os = 14,
+    pred_ord = 7, pred_eq_uq = 8, pred_ge_os = 13, pred_gt_os = 14,
 };
 
 // FMA3 forms (VEX.66.0F38, W1 for pd/sd).
