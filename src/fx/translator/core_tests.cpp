@@ -80,6 +80,31 @@ FX_TEST(core_ccmp) { differential("ccmp", 1000, 4, [](InstGen& g) { return g.ccm
 FX_TEST(core_csel) { differential("csel", 1000, 4, [](InstGen& g) { return g.csel(); }, 12); }
 FX_TEST(core_dp1) { differential("dp1", 600, 3, [](InstGen& g) { return g.dp1(); }, 13); }
 FX_TEST(core_dp2) { differential("dp2", 800, 4, [](InstGen& g) { return g.dp2(); }, 14); }
+
+FX_TEST(core_division_boundaries) {
+    auto& r = runner();
+    using namespace a64;
+    for (bool sf : {false, true}) {
+        const auto sign = sf ? 1ull << 63 : 1ull << 31;
+        // High bits of W operands are ignored, including when testing the divisor.
+        for (auto den : {0ull, 1ull, 2ull, 3ull, ~0ull, ~1ull, sign, 0x100000001ull, 0xffffffffull}) {
+            for (auto num : {0ull, 17ull, ~16ull, sign, sign - 1}) {
+                auto ctx = r.context(7703);
+                ctx.x[1] = num;
+                ctx.x[2] = den;
+                const std::vector<std::uint32_t> prog = {
+                    add_shift(sf, true, true, 0, 2, 0, 1, 31),  // cmp
+                    dp2(sf, 3, 2, 1, 3),                       // sdiv
+                    dp2(sf, 2, 2, 1, 4),                       // udiv
+                    dp2(sf, 3, 2, 1, 2),                       // overwrite divisor
+                    dp2(sf, 3, 2, 1, 1),                       // overwrite dividend
+                    csel(true, false, 4, 11, 0, 3, 5),          // consume original flags
+                };
+                FX_CHECK(r.run(prog, ctx, "division boundaries"));
+            }
+        }
+    }
+}
 FX_TEST(core_dp3) { differential("dp3", 800, 3, [](InstGen& g) { return g.dp3(); }, 15); }
 FX_TEST(core_load_store) { differential("ldst", 2000, 2, [](InstGen& g) { return g.load_store(); }, 16); }
 FX_TEST(core_load_store_pair) { differential("ldstp", 1500, 2, [](InstGen& g) { return g.load_store_pair(); }, 17); }
