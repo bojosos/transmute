@@ -8,6 +8,7 @@
 #include <array>
 #include <bit>
 #include <bitset>
+#include <cstring>
 #include <fstream>
 #include <functional>
 #include <limits>
@@ -100,20 +101,22 @@ public:
         }
         return data_[static_cast<std::size_t>(at)];
     }
-    [[nodiscard]] std::uint16_t u16(std::uint64_t at) const {
-        require(at, 2);
-        return static_cast<std::uint16_t>(u8(at) | (u8(at + 1) << 8));
+    // Validate the full field once. Mach-O pointer fixups need not be
+    // naturally aligned, so copy the value instead of casting the address.
+    template<class T>
+    [[nodiscard]] T little_endian(std::uint64_t at) const {
+        const auto bytes = span(at, sizeof(T));
+        T value;
+        std::memcpy(&value, bytes.data(), sizeof(T));
+        if constexpr (std::endian::native != std::endian::little) {
+            auto* p = reinterpret_cast<unsigned char*>(&value);
+            std::reverse(p, p + sizeof(T));
+        }
+        return value;
     }
-    [[nodiscard]] std::uint32_t u32(std::uint64_t at) const {
-        require(at, 4);
-        return static_cast<std::uint32_t>(u16(at)) |
-               (static_cast<std::uint32_t>(u16(at + 2)) << 16);
-    }
-    [[nodiscard]] std::uint64_t u64(std::uint64_t at) const {
-        require(at, 8);
-        return static_cast<std::uint64_t>(u32(at)) |
-               (static_cast<std::uint64_t>(u32(at + 4)) << 32);
-    }
+    [[nodiscard]] std::uint16_t u16(std::uint64_t at) const { return little_endian<std::uint16_t>(at); }
+    [[nodiscard]] std::uint32_t u32(std::uint64_t at) const { return little_endian<std::uint32_t>(at); }
+    [[nodiscard]] std::uint64_t u64(std::uint64_t at) const { return little_endian<std::uint64_t>(at); }
     [[nodiscard]] std::string fixed_string(std::uint64_t at, std::uint64_t length) const {
         require(at, length);
         std::string result;
@@ -124,12 +127,16 @@ public:
     }
     [[nodiscard]] std::string string(std::uint64_t at, std::uint64_t end) const {
         if (end > size() || at >= end) invalid("string offset is outside data");
-        std::string result;
-        while (at < end && result.size() <= 65536) {
-            const auto c = u8(at++);
-            if (c == 0) return result;
-            result.push_back(static_cast<char>(c));
-        }
+        // A terminator before the omitted table is valid even if the
+        // caller's upper bound extends into or past that table.
+        auto limit = std::min<std::uint64_t>(end - at, 65537);
+        const bool reaches_hole = at < hole_offset_ && hole_offset_ - at < limit;
+        if (reaches_hole) limit = hole_offset_ - at;
+        const auto bytes = span(at, limit);
+        const auto* start = reinterpret_cast<const char*>(bytes.data());
+        if (const auto* nul = static_cast<const char*>(std::memchr(start, 0, bytes.size())))
+            return std::string(start, nul);
+        if (reaches_hole) invalid("read inside the omitted LC_SYMTAB string table");
         invalid("unterminated or excessive string");
     }
     [[nodiscard]] std::uint64_t uleb(std::uint64_t& at, std::uint64_t end) const {
