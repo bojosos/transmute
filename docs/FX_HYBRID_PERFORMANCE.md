@@ -21,6 +21,7 @@ the first configuration when comparing three builds.
 | ---: | --- | --- |
 | 1 | 0 | Single P-core kernel |
 | 16 | 4 | Single E-core kernel |
+| 64 | 6 | Single E-core library and memory measurements |
 | 15 | 0–3 | P-core application runs |
 | 240 | 4–7 | E-core application runs |
 | 4095 | 0–11 | Mixed application runs |
@@ -249,6 +250,47 @@ Raising the tier threshold from 4,096 to 65,536 reduced short P-core
 compile churn from 61 to 48 ms. At 600,000 iterations the difference
 was under 2% in opposite directions on P-cores and E-cores. Keep the
 default when comparing sustained workloads.
+
+## macOS calls and byte loops
+
+Use the ARM64 Mach-O and native Windows x64 builds of the same fxbench
+source. Compare the original runner with the build through the short
+guarded moves. These are medians in ns per iteration after a warmup
+and six alternating pairs. Each native and guest checksum matched.
+
+```powershell
+foreach ($mask in 1,64) {
+    .\scripts\perf\fx_ab.ps1 -A $before -B $after -Out ".\build-fx\ab-calls-$mask" -Bench micro -MicroAffinity $mask -MicroOnly 'libc_calls,indirect_calls,call_ret,mem_own' -MicroScale 250 -MicroReps 5 -Rounds 6 -NoQuietWait
+}
+```
+
+| Kernel | P original | P updated | P native | E original | E updated | E native |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| call_ret | 12804 | 8950 | 5922 | 21650 | 17579 | 8965 |
+| indirect_calls | 12.12 | 12.08 | 7.36 | 18.22 | 16.86 | 17.68 |
+| libc_calls | 30.01 | 20.52 | 9.18 | 51.13 | 35.59 | 19.07 |
+| mem_own | 262.4 | 261.6 | 181.1 | 609.6 | 591.1 | 419.0 |
+
+P-core indirect calls were unchanged. E-core recursive calls varied
+widely on the original build. Even after the return and import changes,
+library calls delivered 45% of native throughput on CPU 0 and 54% on
+CPU 6. The cost includes crossing the guest/host boundary.
+
+Two subsequent experiments targeted the compiler's scalar byte loops
+in `mem_own`. Use the same command with just that kernel. Each row
+compares adjacent builds within one batch, with times in ns per iteration.
+
+| Change | Scale | P before | P after | P native | E before | E after | E native |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Compare matching blocks | 470 | 262.9 | 110.7 | 181.2 | 596.0 | 217.4 | 419.4 |
+| Scan for the first zero | 810 | 113.5 | 82.2 | 181.2 | 216.9 | 170.1 | 418.4 |
+
+Both translations process up to 16 bytes at a time within a page.
+The comparison only skips equal blocks inside the requested length.
+Near a page boundary either loop can fall back to one byte. The native
+compiler and translator chose different implementations, so the faster
+translated result is specific to these loops. Use `TRANSMUTE_FX_CORE=nofold`
+as a diagnostic to disable these and other instruction folds.
 
 ## Windows host calls
 
