@@ -82,7 +82,7 @@ try {
                     ++$found
                 }
             }
-            $expected = if ($Kernel) { 1 } else { 11 }
+            $expected = if ($Kernel) { 1 } else { 12 }
             if ($found -ne $expected) { throw "Expected $expected kernels in $mode output, got $found" }
         }
     }
