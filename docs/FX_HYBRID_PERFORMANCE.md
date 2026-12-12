@@ -237,6 +237,19 @@ calls. The lock results varied. In a separate three-run screen, heap
 allocation and free reached 82–84% of native on CPU 0 but missed the
 existing absolute 50 ns gate. Native medians were also just above 50 ns.
 
+## Headless Metal startup
+
+Blender 4.5.14 probed Metal during initialization even for a CPU render.
+With a warm translation cache, compare `ALCHEMY_METAL_PREFETCH=0` and
+`ALCHEMY_METAL_PREFETCH=1` on mask 4095, one render thread and eight
+samples. After one warmup per setting, all six alternating pairs produced
+identical pixels. Median process time outside the render fell from
+2.352 s to 2.167 s, improving in every pair. Median whole-process time
+fell from 4.039 s to 3.700 s, but two pairs favored the default. The
+delay before the first scene synchronization varied from 10 to 530 ms.
+Use this option for launch latency experiments and report it separately
+from CPU rendering throughput. Command-line prefetch remains opt-in.
+
 ## Profiling short runs
 
 Earlier builds waited up to two seconds at startup even when the sampling

@@ -99,7 +99,8 @@ void install_support_kit(InstallContext& context);
 // the system Vulkan device (instance, device, pipeline cache) on a background
 // thread, so the 0.5-1.5 s of driver initialization overlaps the loader and
 // MTLCreateSystemDefaultDevice finds the device ready (it waits for a creation
-// in progress). ALCHEMY_METAL_PREFETCH=0 disables it. The returned handle
+// in progress). ALCHEMY_METAL_PREFETCH=0 disables it. Set it to 1 to
+// include command-line runs that link Metal. The returned handle
 // joins the background threads when released: run_program keeps it until it
 // returns, so they never outlive the process's static state.
 [[nodiscard]] std::shared_ptr<void> prefetch_metal_device();

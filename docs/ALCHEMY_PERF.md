@@ -220,8 +220,11 @@ so the compiler runs about 5 compiles in parallel. fx translates 29,441 regions
     - Once the main image is mapped, two background tasks start: creating the
       Vulkan device and loading the `VkPipelineCache`, and preloading the MSL
       result cache. `MTLCreateSystemDefaultDevice` then finds the device ready.
-      This does not happen for `-b`, `--version` or `--help`.
-      `ALCHEMY_METAL_PREFETCH=0` turns it off.
+      The default skips command-line runs such as `-b`, `--version` and
+      `--help`. For headless renders that probe Metal during startup, set
+      `ALCHEMY_METAL_PREFETCH=1` to include those runs when the executable
+      links Metal. This can initialize a GPU even if the guest never uses
+      it. Set `ALCHEMY_METAL_PREFETCH=0` to disable prefetch everywhere.
     - Guest mappings and dylib placement retry if another host thread takes
       their range first.
     - `stat(path)` opens one handle instead of calling `_wstat64` and

@@ -325,9 +325,8 @@ ProcessResult run_program(const std::filesystem::path& executable,
     auto image = MachOImage::load(source);
     perf::phase("main executable read and parsed");
 #ifdef ALCHEMY_WITH_GUI
-    // Vulkan device creation overlaps loading (gui/install.hpp). Not for
-    // background/command-line runs (Blender -b, --version), which may never
-    // ask for a device.
+    // Command-line runs may never ask for a device. A headless render
+    // that probes Metal can still opt into overlapping creation with load.
     const bool background = std::any_of(arguments.begin(), arguments.end(), [](const std::string& argument) {
         return argument == "-b" || argument == "--background" || argument == "-v" || argument == "--version" ||
                argument == "-h" || argument == "--help";
@@ -476,7 +475,7 @@ ProcessResult run_program(const std::filesystem::path& executable,
 #ifdef ALCHEMY_WITH_GUI
     // The driver allocates host memory: only once the main image holds its
     // fixed range (dependencies take any free range and retry on a race).
-    if (!background && links_metal)
+    if (links_metal && (!background || host::process::environment("ALCHEMY_METAL_PREFETCH") == "1"))
         context.main_image_mapped = [&metal_prefetch] { metal_prefetch = gui::prefetch_metal_device(); };
 #endif
     perf::phase("load main image and dependencies: start");
