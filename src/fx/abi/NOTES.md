@@ -72,9 +72,10 @@ and entered like a translated region: state flushed, r15 = ctx + 128, rsp
 4. copies TEB.LastErrorValue (gs:[0x68]) to `ctx->shadow_teb + 0x68`;
 5. writes x30 back to `ctx->x[30]` (nested callbacks clobber it and the
    runtime's scrubbed RSB entries, `rsb_redispatch`, re-read it), then
-   returns: if `rsb[(rsb_top - 1) & 31].guest_return == x30` it pops the
-   entry (`rsb_top = (rsb_top - 1) & 31`) and jumps to its `host_entry`;
-   otherwise `ctx->pc = x30; jmp [r15 + stub_indirect]`.
+   returns through the top entry when its `guest_return` equals x30.
+   The low byte of `rsb_top - 1` selects the slot in the 256-entry ring.
+   A hit pops the entry and jumps to its `host_entry`.
+   A miss takes `ctx->pc = x30; jmp [r15 + stub_indirect]`.
 
 `abi_code_frame()` (process.hpp) describes each piece of abi code for the
 runtime's arena unwinder: thunks are entered by jmp at rsp == host_rsp and

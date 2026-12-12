@@ -134,6 +134,16 @@ FX_TEST(thunk_returns_through_rsb_hit) {
     push_rsb_hit(c, kTestReturnPc + 4);
     FX_CHECK(!run_guest_call(c, thunk));
     FX_CHECK_EQ(c.rsb_top, 6u);
+    // Translated pushes wrap the low byte, including when a dispatcher
+    // push has left nonzero high bits in the counter.
+    c.rsb_top = kRsbEntries - 1;
+    push_rsb_hit(c, kTestReturnPc);
+    FX_CHECK_EQ(c.rsb_top, 0u);
+    c.rsb_top = kRsbEntries;
+    FX_CHECK(run_guest_call(c, thunk));
+    FX_CHECK_EQ(c.rsb_top, kRsbEntries - 1);
+    FX_CHECK(!run_guest_call(c, thunk, kTestReturnPc + 8));
+    FX_CHECK_EQ(c.rsb_top, kRsbEntries - 1);
     c.rsb_top = 0;
 }
 

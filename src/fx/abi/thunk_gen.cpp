@@ -67,9 +67,11 @@ void emit_mirror_last_error(Assembler& a) {
 void emit_return_to_guest(Assembler& a) {
     const auto rsb = ctx_disp(offsetof(GuestContext, rsb));
     a.mov(64, xreg(30), kReturn);
-    a.mov(32, Gp::rax, field(offsetof(GuestContext, rsb_top)));
-    a.sub(32, Gp::rax, 1);
-    a.and_(32, Gp::rax, static_cast<std::int32_t>(kRsbEntries - 1));
+    // Translated BL/BLR stores only the low byte. A wider load here
+    // prevents store forwarding on short host calls.
+    static_assert(kRsbEntries == 256);
+    a.movzx(32, Gp::rax, field(offsetof(GuestContext, rsb_top)), 8);
+    a.alu(x64::Alu::sub, 8, Gp::rax, 1);
     a.mov(32, Gp::rdx, Gp::rax);
     a.shl(32, Gp::rdx, 4);
     a.cmp(64, kReturn, ptr(kCtx, Gp::rdx, 1, rsb));
