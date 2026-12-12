@@ -71,15 +71,15 @@ if(MSVC)
     # guest stacks are separate fx allocations. 8 MiB is reserve, not commit.
     target_link_options(alchemy-fx PRIVATE /DEBUG /STACK:8388608)
 
-    # Native GUI-subsystem desktop launcher (Alchemy.exe): double-click to open the
-    # Alchemy Desktop UI with zero console flash, or drag a .dmg/.zip/.pkg/.app onto it.
-    add_executable(Alchemy WIN32
+    # Keep both the target and output distinct from the alchemy CLI on
+    # case-insensitive filesystems. Packaging names the launcher Alchemy.exe.
+    add_executable(Alchemy-Desktop WIN32
         src/alchemy/host/win32/desktop/alchemy_desktop.cpp
         src/alchemy/alchemy.manifest
         packaging/windows/alchemy.rc)
-    target_link_libraries(Alchemy PRIVATE user32 shell32)
-    target_compile_options(Alchemy PRIVATE /W3 /permissive-)
-    add_dependencies(Alchemy alchemy-fx)
+    target_link_libraries(Alchemy-Desktop PRIVATE user32 shell32)
+    target_compile_options(Alchemy-Desktop PRIVATE /W3 /permissive-)
+    add_dependencies(Alchemy-Desktop alchemy-fx)
 else()
     # The main thread's stack is the host's limit (ulimit -s, usually 8 MiB).
     target_compile_options(alchemy-fx PRIVATE -include "${alchemy_fx_prelude}")

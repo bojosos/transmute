@@ -574,10 +574,14 @@ void audio_area() {
 }
 
 void camera_area() {
-    // Listed (none is opened); an unknown one is refused.
+    // Privacy settings can prevent format probing even for listed devices.
     const auto cameras = host::camera::cameras();
     require(static_cast<bool>(cameras), "cameras list");
-    for (const auto& camera : *cameras) require(!camera.id.empty() && !camera.formats.empty(), "cameras have ids and formats");
+    const bool denied = host::camera::camera_access() == host::camera::Access::denied;
+    for (const auto& camera : *cameras) {
+        require(!camera.id.empty(), "cameras have ids");
+        if (!denied) require(!camera.formats.empty(), "accessible cameras have formats");
+    }
     const auto unknown = host::camera::open("no such camera 4711", 0, 0, 0, [](const host::camera::Picture&) {});
     require(!unknown && (unknown.error() == host::Error::not_found || unknown.error() == host::Error::unsupported), "an unknown camera is refused");
 }

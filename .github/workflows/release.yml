@@ -287,7 +287,7 @@ jobs:
       - name: Build Alchemy.exe, alchemy-fx.exe, and fx-cache-fold.exe
         run: |
           . scripts/dev/build_env.ps1 -CacheDirectory "$env:RUNNER_TEMP\sccache"
-          cmake --build build-release --config Release --target Alchemy alchemy-fx fx-cache-fold
+          cmake --build build-release --config Release --target Alchemy-Desktop alchemy-fx fx-cache-fold
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
       - name: Package portable ZIP and Inno Setup installer

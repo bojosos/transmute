@@ -220,13 +220,16 @@ private:
 
     Error setup(const std::string& id, std::uint32_t width, std::uint32_t height, double rate) {
         if (!started()) return Error::unsupported;
-        if (camera_access() == Access::denied) return Error::access_denied;
         IMFActivate* chosen{};
         for (auto* activate : sources()) {
             if (!chosen && (id.empty() || string_of(activate, MF_DEVSOURCE_ATTRIBUTE_SOURCE_TYPE_VIDCAP_SYMBOLIC_LINK) == id)) chosen = activate;
             else activate->Release();
         }
         if (!chosen) return Error::not_found;
+        if (camera_access() == Access::denied) {
+            chosen->Release();
+            return Error::access_denied;
+        }
         const HRESULT activated = chosen->ActivateObject(IID_PPV_ARGS(&source_));
         chosen->Release();
         if (FAILED(activated)) return activation_error(activated);

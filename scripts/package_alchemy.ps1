@@ -43,6 +43,8 @@ function Find-Binary([string]$Name) {
 
 $alchemyFx = Find-Binary 'alchemy-fx.exe'
 if (-not $alchemyFx) { throw "alchemy-fx.exe not found under $buildRoot (config $Config)" }
+$desktop = Find-Binary 'Alchemy-Desktop.exe'
+if (-not $desktop) { throw "Alchemy-Desktop.exe not found under $buildRoot (config $Config)" }
 
 if (Test-Path -LiteralPath $outRoot) {
     Remove-Item -LiteralPath $outRoot -Recurse -Force
@@ -52,7 +54,8 @@ $runtimesOut = Join-Path $outRoot 'runtimes'
 $null = New-Item -ItemType Directory -Force -Path $runtimesOut
 
 # 1. Core executables (including Alchemy.exe native desktop app launcher)
-foreach ($exe in @('Alchemy.exe', 'alchemy-fx.exe', 'alchemy.exe', 'fx-cache-fold.exe', 'transmute-fx.exe')) {
+Copy-Item -LiteralPath $desktop -Destination (Join-Path $outRoot 'Alchemy.exe')
+foreach ($exe in @('alchemy-fx.exe', 'fx-cache-fold.exe', 'transmute-fx.exe')) {
     $src = Find-Binary $exe
     if ($src) {
         Copy-Item -LiteralPath $src -Destination (Join-Path $outRoot $exe) -Force
