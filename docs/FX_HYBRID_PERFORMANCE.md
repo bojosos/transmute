@@ -826,3 +826,51 @@ Whole-process paired throughput rose 9.61% (MAD 5.57 percentage
 points). Median process cycles through the PREPARED marker fell
 from 4.69 to 3.20 billion. Between PREPARED and Blender's Finished
 message they were 96.50 and 97.27 billion.
+
+### Vector min/max with live branch flags
+
+The Windows ARM64 BVH4 slab kernel places `SUBS` before twelve
+min/max instructions and uses its flags for the loop backedge.
+When RCX is available, a single `MOVMSKPS` and `JRCXZ` can guard the
+entire group without overwriting those flags. The cold path must
+also preserve flags, including for equal operands and NaNs. In the
+sampled region at `bench_simd.exe+0x18c0` the guard count fell from
+12 to 1, total code from 3,376 to 3,264 bytes and hot code from
+1,107 to 981 bytes.
+
+On an AVX2/FMA host run `scripts/fx_bench.ps1 -Groups simd -NoOld
+-Cpu 14 -Runs 10` with the CPU adjusted for the host. This checks five
+kernel results, including the corrected four-lane cross product.
+For matched rounds, first build with `tests/fx/bench/build.ps1`.
+Launch `build-fx-corpus/fx/bench/x64/bench_simd.exe scale=1` directly
+and the ARM64 sibling through each `transmute-fx.exe`, rotating
+the three launches. Use a separate cache per build. For cold runs
+use a fresh directory per process. Each kernel also warms up in
+process before reporting its timed interval.
+
+One discarded round and ten measured rounds per cache setting on
+the runtime at `2e9fd05`. The table gives ns per group of four boxes
+and paired throughput gain with MAD in percentage points.
+
+| FX cache | Native | Before | After | Paired gain |
+| --- | ---: | ---: | ---: | ---: |
+| Warm | 2.056 | 5.231 | 4.291 | 21.33 ± 0.94% |
+| Fresh | 2.058 | 5.124 | 4.291 | 20.05 ± 1.35% |
+
+Each run checked 51,200,000 slab operations with checksum `2b7cd00`.
+Throughput rose from 39.3% to 47.9% of native in the warm case.
+Across the whole five-kernel process, median cycles fell from 2.389
+to 2.203 billion. The later table-shuffle kernel lost 3.4% in this
+order. Its sampled 864-byte region was byte-identical across builds,
+at different addresses. Running just that kernel in a separate
+process on `ee42e76` split twelve pairs evenly (0.0 ± 0.42%).
+The isolated slab still gained 18.85 ± 0.54% across ten pairs.
+
+The application results do not establish a Cycles render speedup.
+On `ee42e76`, CPU 14, one thread, the Windows Classroom render
+(320×180, 16 samples) changed by −0.18 ± 3.00% across ten rounds.
+The macOS guest factory cube (640×360, 48 samples) changed by
++1.00 ± 1.07% across eight. All single-thread guest images matched
+their translated references exactly. Eight-thread Classroom varied
+by 14 pixels in an unchanged reference pair and seven in an unchanged
+candidate pair. Use the single-thread scene for exact comparisons.

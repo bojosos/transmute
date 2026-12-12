@@ -870,8 +870,8 @@ void emit_minmax_exact(FpEmit& e, const Inst& in, Shape s, unsigned w) {
     if (!zero) e.zero_upper(d, w);
 }
 
-// Batched NaN check for 2..8 consecutive 128-bit FMAX/FMIN/FMAXNM/FMINNM ops
-// of the same element size (AVX, cold deferral, dead host flags), optionally
+// Batched NaN check for 2..16 consecutive 128-bit FMAX/FMIN/FMAXNM/FMINNM ops
+// of the same element size (AVX, cold deferral), optionally
 // bridged by pure 128-bit FNEG/FABS/FCMEQ/FCMGE/FCMGT ops whose destinations
 // do not feed a later minmax step (e.g. min3 -> fneg/fcmge -> max3 on the same
 // 3 inputs). Read-only context-slot inputs stay in memory when scratch XMMs
@@ -879,8 +879,7 @@ void emit_minmax_exact(FpEmit& e, const Inst& in, Shape s, unsigned w) {
 // splitting. If any minmax input is NaN, the cold stub replays every step in
 // exact program order with bit-exact FPProcessNaNs on the intact inputs.
 unsigned emit_minmax_chain(FpEmit& e, std::span<const std::uint32_t> words) {
-    if (words.size() < 2 || !e.avx() || fp_tiny_before_on() || !fp_on(fp_old_minmax) || !e.ctx.can_defer_cold() ||
-        e.ctx.host_flags_live())
+    if (words.size() < 2 || !e.avx() || fp_tiny_before_on() || !fp_on(fp_old_minmax) || !e.ctx.can_defer_cold())
         return 0;
     const auto is_vec128_mm = [](const Inst& in) {
         return (in.k == K::fmax || in.k == K::fmin || in.k == K::fmaxnm || in.k == K::fminnm) && !in.sh.scalar &&
@@ -1109,7 +1108,10 @@ unsigned emit_minmax_chain(FpEmit& e, std::span<const std::uint32_t> words) {
     }
     const bool need_t1 = has_two_mem(len, mem_cand) || (n_nan_total > 2 && pure_dests == 0);
 
-    if (n_nan_total > 0) e.ctx.clobber_host_flags();
+    // A loop's SUBS can precede the entire chain. As for a single min/max,
+    // use MOVMSKPS/JRCXZ when RCX is free so the backedge still sees SUBS.
+    const bool preserve_flags = n_nan_total && e.ctx.host_flags_live() && e.ctx.temp_gpr_prefer(Gp::rcx) == Gp::rcx;
+    if (n_nan_total && !preserve_flags) e.ctx.clobber_host_flags();
 
     // Allocate in order: read_vec -> write_vec -> t0/t1 -> mem slots.
     // Reading inputs before allocating temps avoids evicting an input that
@@ -1165,7 +1167,8 @@ unsigned emit_minmax_chain(FpEmit& e, std::span<const std::uint32_t> words) {
     // Two independent pairs need two comparisons already. Pair the actual
     // operands and test equal-or-unordered so the fast path also rules out
     // opposite signed zeros, including subnormals treated as zero by DAZ.
-    const bool strict_pair = len == 2 && n_nan == 4 && !mem_cand && !sz_dead[0] && !sz_dead[1];
+    // The pair shortcut's cold equality path uses VPTEST, which writes flags.
+    const bool strict_pair = !preserve_flags && len == 2 && n_nan == 4 && !mem_cand && !sz_dead[0] && !sz_dead[1];
     if (strict_pair) {
         nan_list[0] = steps[0].a;
         nan_list[1] = steps[0].b;
@@ -1191,8 +1194,16 @@ unsigned emit_minmax_chain(FpEmit& e, std::span<const std::uint32_t> words) {
             emit_unord_pair(t1, nan_list[p], p + 1 < n_nan ? nan_list[p + 1] : nan_list[p]);
             e.op(or_, t0, t0, t1);
         }
-        e.as.vex_rr(vex_of(op::ptest), false, x64::id(t0), 0, x64::id(t0));
-        e.as.jcc(x64::Cond::ne, cold);
+        if (preserve_flags) {
+            const auto fast = e.as.new_label();
+            e.as.movmskps(Gp::rcx, t0);
+            e.as.jrcxz_short(fast);
+            e.as.jmp(cold);
+            e.as.bind(fast);
+        } else {
+            e.as.vex_rr(vex_of(op::ptest), false, x64::id(t0), 0, x64::id(t0));
+            e.as.jcc(x64::Cond::ne, cold);
+        }
     }
 
     // Numeric fast path (zero NaNs guaranteed across every minmax step).

@@ -2452,6 +2452,58 @@ FX_TEST(neon_compare_select_minmax) {
     }
 }
 
+// CMP feeds a branch across a pair of independent min/max operations.
+// Check the normal path, signed zero ties and cold NaN replay, with and
+// without a third step that reads both results and overwrites one.
+FX_TEST(fp_region_minmax_chain_live_flags) {
+    ensure_registered();
+    DiffRunner runner;
+    runner.machine.options.optimize = 1;
+    for (const bool dbl : {false, true}) {
+        const auto shape = dbl ? 1u << 22 : 0u;
+        const auto neg_zero = dbl ? 0x8000000000000000ull : 0x80000000ull;
+        const auto qnan = dbl ? 0x7ff8000000000001ull : 0x7fc00001ull;
+        const auto snan = dbl ? 0x7ff0000000000001ull : 0x7fa00001ull;
+        const auto one = dbl ? 0x3ff0000000000000ull : 0x3f800000ull;
+        for (const bool dependent : {false, true}) {
+            std::vector<std::uint32_t> words{
+                0xd51b443fu, subs_x_imm(31, 9, 1),   // msr fpsr, xzr; cmp x9, #1
+                0x4ea1f404u | shape,                   // fmin v4, v0, v1
+                0x4e23f445u | shape,                   // fmax v5, v2, v3
+            };
+            if (dependent) words.push_back(0x4ea5c484u | shape);   // fminnm v4, v4, v5
+            words.insert(words.end(), {b_cond(kNe, 2), movz_x(8, 1), 0xd53b4420u});   // mrs x0, fpsr
+            for (const auto lane : {one, neg_zero, qnan, snan}) {
+                for (const auto value : {0ull, 1ull, 2ull, 0x8000000000000000ull}) {
+                    auto ctx = runner.context(99241);
+                    ctx.fpcr = 0;
+                    ctx.x[8] = 0;
+                    ctx.x[9] = value;
+                    for (unsigned r = 0; r < 4; ++r) {
+                        ctx.v[r][0] = r & 1 ? 0 : neg_zero;
+                        ctx.v[r][1] = r == 3 ? lane : 0;
+                    }
+                    FX_CHECK(runner.run(words, ctx, "live flags through minmax chain"));
+                    FX_CHECK_EQ(runner.actual.x[8], value == 1 ? 1u : 0u);
+                    FX_CHECK_EQ(runner.actual.x[0] & 1u, lane == snan ? 1u : 0u);
+                    if (value == 1 && lane == one && cpu_features().avx && !core::codegen_knob_bits()) {
+                        // MOVMSKPS ECX, xmm; JRCXZ over the jump to cold replay.
+                        unsigned guards = 0;
+                        for (const auto& region : runner.machine.regions) {
+                            const auto& c = region.code;
+                            for (std::size_t i = 0; i + 5 < c.size(); ++i)
+                                if (c[i] == 0x0f && c[i + 1] == 0x50 && (c[i + 2] & 0xf8) == 0xc8 &&
+                                    c[i + 3] == 0xe3 && c[i + 4] == 5 && c[i + 5] == 0xe9)
+                                    ++guards;
+                        }
+                        FX_CHECK_EQ(guards, 1u);
+                    }
+                }
+            }
+        }
+    }
+}
+
 // Wave D: batched NaN checks across consecutive 128-bit FMAX/FMIN/FMAXNM/FMINNM
 // chains (4S and 2D, with RAW/WAW/in-place dependencies, ±0.0, sNaN, qNaN).
 FX_TEST(fp_region_minmax_chain_exact) {
