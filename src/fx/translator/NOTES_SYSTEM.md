@@ -176,12 +176,12 @@ mismatched base/size, 128-bit exchange (register budget). These run through
 the unfused LDXR/STXR path, which is correct but about 2-4x slower under
 contention.
 
-The DMB that MSVC places at the `b.ne` target of `_InterlockedCompareExchange`
-is a branch target, so it is not in the fused span and costs a second locked
-op. Dropping it is safe only if no other branch in the region reaches it; the
-core knows that, the family does not. Proposed core-side follow-up: let a
-family report "emission ends with a full barrier" and let the core skip a DMB
-reached only by fallthrough from it.
+MSVC puts a DMB at the `b.ne` target of `_InterlockedCompareExchange`, outside
+the fused span. When both outcomes execute `lock cmpxchg`, the core checks
+that every incoming edge to the adjacent DMB comes from that span. In that
+case the locked operation already ordered all guest memory accesses, so the
+DMB only clears the pending release byte. Alternate entries, narrow compares
+that can take a plain-load path, and DSB keep the original barrier handling.
 
 ## Register budget and the EmitContext hooks
 

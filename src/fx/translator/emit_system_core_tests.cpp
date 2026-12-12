@@ -4,6 +4,7 @@
 // counts, no interpreter fallbacks, and ns/op against native x64 atomics.
 #include "fx/translator/core_test_machine.hpp"
 #include "fx/translator/emit_system.hpp"
+#include "fx/translator/emit_system_internal.hpp"
 #include "fx/translator/emit_system_test_util.hpp"
 #include "fx/translator/translator.hpp"
 
@@ -132,6 +133,37 @@ void check_results(const std::vector<coretest::RunResult>& results, const char* 
 }
 
 } // namespace
+
+FX_TEST(real_core_cas_join_barrier) {
+    if (system_detail::legacy_ordering()) return;
+    for (unsigned variant = 0; variant < 5; ++variant) {
+        const bool narrow = variant == 2, bypass = variant == 3;
+        const unsigned bytes = narrow ? 1 : 8;
+        std::vector<std::uint32_t> words{
+            // Use a relaxed narrow load so its own acquire fence cannot
+            // hide a missing DMB when 298 is outside the byte range.
+            a64::ldxr(bytes, 8, 0, !narrow), a64::cmp_reg(true, 8, 1), a64::bcond(a64::NE, 3),
+            a64::stxr(bytes, 9, 2, 0, true), a64::cbnz(false, 9, -4),
+            variant == 4 ? 0xd5033b9fu : a64::kDmbIsh,  // DSB must stay
+        };
+        if (bypass) words.insert(words.begin(), a64::cbnz(true, 3, 6));
+        CoreProgram program(words);
+        auto ctx = coretest::test_context(6171 + variant);
+        std::uint64_t value = 42;
+        ctx.x[0] = reinterpret_cast<std::uintptr_t>(&value);
+        ctx.x[1] = narrow ? 298 : variant == 1 ? 41 : 42;
+        ctx.x[2] = 77;
+        ctx.x[3] = 1;
+        ctx.release_pending = 1;
+        FX_REQUIRE(program.run(ctx).ok);
+        FX_CHECK_EQ(value, variant == 0 || variant == 4 ? 77ull : 42ull);
+        FX_CHECK_EQ(ctx.release_pending, 0u);
+        const auto& code = program.machine().regions.front().code;
+        const std::uint8_t fence[] = {0xf0, 0x41, 0x80, 0xa7};   // lock and byte [r15+disp32],0
+        const bool present = std::search(code.begin(), code.end(), std::begin(fence), std::end(fence)) != code.end();
+        FX_CHECK_EQ(present, variant >= 2);
+    }
+}
 
 FX_TEST(real_core_counters_exact) {
     Buffer shared(64 * 1024);

@@ -107,6 +107,12 @@ public:
     // ---- faults ----------------------------------------------------------------
     virtual void mark_may_fault() = 0;
 
+    // Ordering across a fused instruction's internal branch target. Only
+    // report a locked operation executed on every path through the fusion,
+    // with no subsequent guest memory accesses.
+    virtual void note_locked_access(unsigned /*consumed*/) {}
+    virtual bool follows_locked_access() const { return false; }
+
     // ---- helpers ---------------------------------------------------------------
     // Calls helpers[id] (Win64 ABI) with rcx = GuestContext* and `args` in
     // rdx, r8, r9. Returns a scratch register holding rax.

@@ -71,6 +71,8 @@ unsigned emit_hint(EmitContext& ctx, std::uint32_t w) {
     return 1;
 }
 
+Mem release_pending_mem();
+
 unsigned emit_barrier(EmitContext& ctx, std::span<const std::uint32_t> words) {
     const auto w = words[0];
     const unsigned op2 = (w >> 5) & 7u, crm = (w >> 8) & 15u;
@@ -95,6 +97,11 @@ unsigned emit_barrier(EmitContext& ctx, std::span<const std::uint32_t> words) {
         // orders (R->R, R->W, W->W). SY/ISH/OSH/NSH (xx11) and the reserved
         // xx00 encodings (which behave as SY) need store->load ordering.
         if ((crm & 3u) != 3u && (crm & 3u) != 0u) return 1;
+        if (!legacy_ordering() && ctx.follows_locked_access()) {
+            // The locked operation already drained guest stores.
+            ctx.as().mov(8, release_pending_mem(), 0);
+            return 1;
+        }
         // A full DMB followed in straight-line code by only stores and
         // register-only instructions up to another full barrier or locked
         // instruction is subsumed by it (NOTES_SYSTEM.md, "Ordering").

@@ -108,6 +108,8 @@ public:
     x64::Cond condition(unsigned arm_condition) override;
     x64::Gp sign_mask(unsigned condition, unsigned bits, bool& inverted) const override;
     void mark_may_fault() override;
+    void note_locked_access(unsigned consumed) override;
+    bool follows_locked_access() const override;
     x64::Gp call_helper(unsigned id, std::initializer_list<HelperArg> args, HelperEffects effects) override;
     x64::Gp guest_address(std::uint64_t address) override;
     x64::Gp temp_gpr_prefer(x64::Gp preferred) override;
@@ -938,6 +940,7 @@ private:
     std::uint64_t pin_unloaded_any_{};   // pins skipped by >=1 entry (kFaultMapContext while clean)
     bool in_instruction_{};
     std::int32_t after_last_{};   // last word of the instruction just emitted (olive_out between instructions)
+    std::int32_t locked_begin_{-1}, locked_end_{-1};
     static Scratch& scratch();
     Scratch& s_;
     std::vector<FlagsState>& inherited_;

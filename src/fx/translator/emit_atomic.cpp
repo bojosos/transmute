@@ -897,6 +897,9 @@ unsigned fuse_cas(EmitContext& ctx, const Excl& ld, const CmpDecode* cmp, const 
     }
     ctx.store_gpr(ld.rt, old);
     ctx.store_gpr(st.rs, status);
+    // LOCK CMPXCHG orders both outcomes. A width check can instead
+    // take the plain-load path without executing the locked operation.
+    if (!range_check && !impossible) ctx.note_locked_access(consumed);
     return consumed;
 }
 

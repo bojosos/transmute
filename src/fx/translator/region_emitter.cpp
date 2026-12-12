@@ -1226,7 +1226,28 @@ bool RegionEmitter::needs_edge_materialize(std::int32_t target) const {
     return is_host(flags_) && t.flags_live_in && !t.inherit_flags;
 }
 
-// ---- faults ---------------------------------------------------------------------------
+// ---- ordering and faults --------------------------------------------------------------
+
+void RegionEmitter::note_locked_access(unsigned consumed) {
+    locked_begin_ = index_;
+    locked_end_ = index_ + static_cast<std::int32_t>(consumed);
+}
+
+bool RegionEmitter::follows_locked_access() const {
+    if (index_ != locked_end_ || cur_->entry || cur_->loop_header) return false;
+    const auto& first = plan_.insts[locked_begin_];
+    if (first.segment != cur_->segment || first.pc + 4ull * (index_ - locked_begin_) != cur_->pc) return false;
+    // A CAS mismatch branches to the DMB, making it a leader. Its
+    // predecessor count saturates at two, so check for other ways in,
+    // including switch targets and branches around the entire loop.
+    for (std::int32_t i = 0; i < static_cast<std::int32_t>(plan_.insts.size()); ++i) {
+        if (i >= locked_begin_ && i < locked_end_) continue;
+        bool enters = false;
+        plan_.for_each_successor(i, [&](std::int32_t target) { if (target == index_) enters = true; });
+        if (enters) return false;
+    }
+    return true;
+}
 
 void RegionEmitter::mark_may_fault() {
     if (delayed_cmp_) throw RetryTranslation{pc_, false};
@@ -2600,6 +2621,7 @@ void RegionEmitter::run() {
     dead_on_ = plan_.t2_dead && write_back_ && plan_.fault_maps && plan_.wb_fault_flush;
     in_instruction_ = false;
     after_last_ = 0;
+    locked_begin_ = locked_end_ = -1;
     s_.edge_recs.clear();
     set_lent(0);
     if (plan_.optimize) {
