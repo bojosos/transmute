@@ -648,6 +648,34 @@ FX_TEST(core_byte_compare_loop) {
     r.machine.options = saved;
 }
 
+FX_TEST(core_byte_scan_loop) {
+    using namespace a64;
+    auto& r = runner();
+    const auto saved = r.machine.options;
+    r.machine.options.optimize = 1;
+    const std::vector<std::uint32_t> loop = {
+        ldst_reg(0, 1, 8, 3, false, 9, 7), add_imm(true, false, false, 8, 8, 1), cbz(false, true, -2, 7), nop(),
+    };
+    for (unsigned at = 0; at <= 48; ++at) {
+        auto ctx = r.context(77017);
+        ctx.x[9] = r.data_base() + 3;
+        ctx.x[8] = 5;
+        ctx.x[12] = 0xffffffffffffffffull;
+        std::vector<std::uint32_t> words;
+        for (unsigned i = 0; i < 7; ++i) words.push_back(ldst_uimm(3, 0, i, 9, 12));
+        words.push_back(ldst_uimm(0, 0, 5 + at, 9, 31));
+        words.insert(words.end(), loop.begin(), loop.end());
+        FX_REQUIRE(r.run(words, ctx, "scan through first zero byte"));
+    }
+    if (cpu_features().sse41 && cpu_features().bmi1 && !core::codegen_knob_bits() && core::isel_on(core::isel_no_fold))
+        FX_CHECK(contains(r.machine.regions.front(), {0x0f, 0x74}));
+    auto fault = loop;
+    fault.insert(fault.begin(), movw(true, 2, 0, 0, 8));
+    for (unsigned before : {0u, 3u, 16u, 31u})
+        check_fold_fault(fault, 0, "byte scan page fault", false, 4096 - before, 4096, before);
+    r.machine.options = saved;
+}
+
 FX_TEST(core_unsigned_lower_edge_flags) {
     using namespace a64;
     auto& r = runner();

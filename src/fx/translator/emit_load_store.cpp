@@ -342,10 +342,7 @@ unsigned RegionEmitter::try_fuse_load_alu(const Inst& d, const Mem& m, std::int3
 // Only skip iterations proved equal. The original CMP and SUBS produce
 // the exact exit flags and the back edge still polls for interrupts.
 bool RegionEmitter::try_byte_compare_loop(const Inst& d) {
-    if (!plan_.optimize || !isel_on(isel_no_fold) || !cpu_features().sse41 || !fault_maps_ ||
-        !fault_flush_ || flags_ != FlagsState::ctx || flags_saved_ || bool_reader_ >= 0 ||
-        !free_gpr_ || std::popcount(free_xmm_) < 2 || index_ + 5 >= static_cast<int>(plan_.insts.size()))
-        return false;
+    if (index_ + 5 >= static_cast<int>(plan_.insts.size())) return false;
     const auto* p = &plan_.insts[index_];
     for (int j = 1; j <= 5; ++j)
         if (p[j].pc != p->pc + 4 * j || p[j - 1].fall != index_ + j || lent_at(index_ + j) != lent_ ||
@@ -427,9 +424,63 @@ bool RegionEmitter::try_byte_compare_loop(const Inst& d) {
     return true;
 }
 
+// LDRB wT,[xB,xI]; ADD xI,xI,#1; CBNZ wT,header. Keep the final byte
+// and the post-incremented index observable at every back edge.
+bool RegionEmitter::try_byte_scan_loop(const Inst& d) {
+    if (!cpu_features().bmi1 || d.shift != 3 || d.amount || d.imm || d.rn == 31 || d.rm == 31 || d.rd == 31 ||
+        d.rn == d.rm || d.rd == d.rn || d.rd == d.rm || !pinned(d.rn) || !pinned(d.rm) || !pinned(d.rd) ||
+        index_ + 2 >= static_cast<int>(plan_.insts.size())) return false;
+    const auto* p = &plan_.insts[index_];
+    for (int j = 1; j <= 2; ++j)
+        if (p[j].leader || p[j].entry || p[j].pc != p->pc + 4 * j || p[j - 1].fall != index_ + j ||
+            lent_at(index_ + j) != lent_) return false;
+    const auto& inc = p[1].inst;
+    const auto& back = p[2].inst;
+    if (inc.kind != Kind::add_sub_imm || !inc.sf || inc.op || inc.s || inc.rd != d.rm || inc.rn != d.rm ||
+        inc.imm != 1 || back.kind != Kind::compare_branch || back.sf || !back.op || back.rd != d.rd ||
+        p[2].taken != index_) return false;
+
+    const auto i = dst(d.rm), byte = dst(d.rd), mask = alloc();
+    const auto m = ptr(pin(d.rn), i, 1);
+    const auto data = alloc_vec(), zeros = alloc_vec();
+    const auto scalar = a_.new_label(), found = a_.new_label(), done = a_.new_label();
+    a_.lea(32, mask, m);
+    a_.and_(32, mask, 4095);
+    a_.cmp(32, mask, 4080);
+    a_.jcc_short(Cond::a, scalar);
+    mark_may_fault();
+    vmove(data, m);
+    fault_close();
+    a_.pxor(zeros, zeros);
+    a_.sse(x64::sse::pcmpeqb, zeros, data);
+    a_.pmovmskb(mask, zeros);
+    a_.test(32, mask, mask);
+    a_.jcc_short(Cond::ne, found);
+    a_.pextr(8, byte, data, 15);
+    a_.lea(64, i, ptr(i, 16));
+    a_.jmp_short(done);
+    a_.bind(found);
+    a_.tzcnt(32, mask, mask);
+    a_.lea(64, i, ptr(i, mask, 1, 1));
+    a_.xor_(32, byte, byte);
+    a_.jmp_short(done);
+    a_.bind(scalar);
+    mark_may_fault();
+    a_.movzx(32, byte, m, 8);
+    fault_close();
+    a_.lea(64, i, ptr(i, 1));
+    a_.bind(done);
+    return true;
+}
+
 unsigned RegionEmitter::e_load_store(const Inst& d, unsigned index_mask_bits, std::int32_t load_index) {
     if (load_index < 0) load_index = index_;
-    if (cur_->loop_header && load_index == index_ && d.size == 0 && try_byte_compare_loop(d)) return 1;
+    if (cur_->loop_header && load_index == index_ && !index_mask_bits && d.size == 0 && d.mem == MemOp::load &&
+        plan_.optimize && isel_on(isel_no_fold) && cpu_features().sse41 && fault_maps_ && fault_flush_ &&
+        flags_ == FlagsState::ctx && !flags_saved_ && bool_reader_ < 0 && free_gpr_ && std::popcount(free_xmm_) >= 2) {
+        if (d.mode == AddrMode::post && try_byte_compare_loop(d)) return 1;
+        if (d.mode == AddrMode::reg && try_byte_scan_loop(d)) return 1;
+    }
     const unsigned size = 1u << d.size;
     const bool writeback = d.mode == AddrMode::pre || d.mode == AddrMode::post;
     // Pinned, cached or loaded (read-only); writeback forms keep the register.
