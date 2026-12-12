@@ -1108,10 +1108,14 @@ void build_plan(std::uint64_t guest_pc, const CodeSource& code, const TranslateO
         for (std::size_t k = 0; k < body_list.size(); ++k)
             if (body_list[k].target == target) return body_list[k].count ? static_cast<std::int32_t>(k) : -1;
         const auto first = static_cast<std::uint32_t>(bodies.size());
+        std::uint32_t prefix = 0;
         const auto reject = [&] {
-            bodies.resize(first);
-            body_list.push_back({target, first, 0});
-            return std::int32_t{-1};
+            // A leaf fast path may branch to a slow call or trap. Retain
+            // the complete fallthrough path when the rest cannot be copied.
+            // Branches beyond the copy become direct exits with x30 set by BL.
+            bodies.resize(first + prefix);
+            body_list.push_back({target, first, prefix});
+            return prefix ? static_cast<std::int32_t>(body_list.size() - 1) : std::int32_t{-1};
         };
         // Optimized translations (hot code): larger leaves, and local subroutines
         // inside a function (PlanOverrides::kOptimizedInlineMax).
@@ -1131,6 +1135,7 @@ void build_plan(std::uint64_t guest_pc, const CodeSource& code, const TranslateO
         body_stack.clear();
         body_stack.push_back(target);
         bool has_ret = false;
+        bool straight = true;
         while (!body_stack.empty()) {
             const auto pc = body_stack.back();
             body_stack.pop_back();
@@ -1154,6 +1159,7 @@ void build_plan(std::uint64_t guest_pc, const CodeSource& code, const TranslateO
                 body_stack.push_back(pc + 4);
                 break;
             case Flow::jump:
+                straight = false;
                 if (inside(t)) body_stack.push_back(t);   // else a tail call: a direct exit
                 break;
             case Flow::cond:
@@ -1163,6 +1169,14 @@ void build_plan(std::uint64_t guest_pc, const CodeSource& code, const TranslateO
                 break;
             case Flow::indirect:
                 if (!is_ret) return reject();
+                // Fallthrough is visited first, so up to the first jump or
+                // return we have a contiguous, already sorted prefix.
+                // Keep one side exit and a short fast path. Out-of-line
+                // returns use the lookup path, so avoid duplicating a
+                // branch tree or a large body at every call site.
+                if (straight && body_stack.size() == 1 && bodies.size() - first <= 8)
+                    prefix = static_cast<std::uint32_t>(bodies.size() - first);
+                straight = false;
                 has_ret = true;
                 break;
             default: return reject();   // calls, SVC, traps, interpret exits

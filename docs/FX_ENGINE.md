@@ -462,7 +462,13 @@ aliased, duplicated or cut: its written pages exist only in it.
   leaf as on hardware. Direct branches out of the body (tail calls such as
   `__security_check_cookie`'s jump to `__report_gsfailure`) are ordinary
   direct exits; the later RET misses the RSB and looks the return address
-  up. `TranslatedRegion::guest_ranges` covers the callee (sorted, merged), so
+  up. If the full body is ineligible but its initial fallthrough reaches
+  RET X30 in at most eight instructions with a single conditional branch
+  and no jumps, the translator can copy just that prefix. The
+  same leaf checks apply to every copied instruction. Conditional branches
+  beyond the prefix exit to the original code with the caller's return
+  address in x30. This handles helpers with a slow callback or trap.
+  `TranslatedRegion::guest_ranges` covers the copied instructions (sorted, merged), so
   SMC invalidation, cache hashes and AOT see it. `TRANSMUTE_FX_CORE=noinline`
   disables it, `inlinehot` defers it to tier 1 (a region that would inline
   starts as a counted tier-0 region); both and `TRANSMUTE_FX_INLINE` are

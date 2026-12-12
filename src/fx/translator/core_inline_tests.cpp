@@ -480,6 +480,35 @@ FX_TEST(inline_local_helper_called_from_loop) {
     for (unsigned k = 0; k < 4; ++k) FX_CHECK(r.run(prog, r.context(4300 + k), "local helper " + std::to_string(k)));
 }
 
+FX_TEST(inline_leaf_with_slow_call) {
+    auto& r = runner();
+    using namespace a64;
+    const std::vector<std::uint32_t> prog = {
+        bl(3), add_imm(true, false, false, 1, 1, 1), b(11),
+        cbz(true, true, 3, 0),  // nonzero takes the out-of-line call path
+        add_imm(true, false, true, 2, 2, 7), ret(),
+        logic_shift(true, 1, 0, false, 30, 0, 31, 12),  // save caller LR
+        bl(4),
+        logic_shift(true, 1, 0, false, 12, 0, 31, 30),
+        ret(), nop(),
+        add_imm(true, true, true, 2, 2, 11), ret(),
+    };
+    const auto base = r.program_base();
+    std::memcpy(reinterpret_cast<void*>(static_cast<std::uintptr_t>(base)), prog.data(), prog.size() * 4);
+    const BufferCode code(r.code_base(), base + prog.size() * 4);
+    for (const auto& options : {TranslateOptions{}, lazy_options()}) {
+        const auto region = translate_region(base, code, options);
+        FX_CHECK_EQ(covers(region, base + 12), inlining_enabled());
+        FX_CHECK(!has_entry_at(region, base + 12));
+        FX_CHECK(!covers(region, base + 24));
+    }
+    for (unsigned k = 0; k < 8; ++k) {
+        auto ctx = r.context(4710 + k);
+        ctx.x[0] = k & 1;
+        FX_REQUIRE(r.run(prog, ctx, "inline fast return or leave for slow call"));
+    }
+}
+
 FX_TEST(inline_calls_differential) { inline_fuzz(1, 2500, 0); }
 FX_TEST(inline_calls_differential_unlinked) { inline_fuzz(50000, 500, 1); }
 FX_TEST(inline_calls_differential_small_regions) { inline_fuzz(60000, 500, 2); }
@@ -565,6 +594,9 @@ FX_TEST(inline_fault_after_early_return_path) {
         ret(),                                           // 11 ret
     };
     check_inline_fault(prog, 8, 6, 1, "fault after early return path", 7300);
+    auto guarded = prog;
+    guarded[10] = br(30);   // only the fallthrough path can be inlined
+    check_inline_fault(guarded, 8, 6, 1, "fault in guarded leaf prefix", 7301);
 }
 
 // The copy follows the callee's code: changing the callee and translating

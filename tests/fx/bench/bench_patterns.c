@@ -112,6 +112,24 @@ __declspec(noinline) static U64 name(U64 reps) { \
 POLY_KERNEL(scalar_inline, polynomial)
 POLY_KERNEL(scalar_calls, polynomial_call)
 
+// Most keys fit the cheap path. An occasional sentinel delegates to a
+// callback, which keeps the whole helper from being a leaf.
+__declspec(noinline) static U32 slow_key(U32 key) {
+    return key ^ 0x9e3779b9u;
+}
+static U32 (*volatile key_callback)(U32) = slow_key;
+__declspec(noinline) static U32 lookup_key(U32 key) {
+    if (__builtin_expect((key & 255) == 0, 0)) return key_callback(key);
+    return key * 33u + 17u;
+}
+__declspec(noinline) static U64 guarded_calls(U64 reps) {
+    U64 sum = 0;
+    for (U64 r = 0; r < reps; ++r)
+        for (unsigned i = 0; i < N; ++i)
+            sum += lookup_key((U32)(r * N + i));
+    return sum;
+}
+
 __declspec(noinline) static U64 texture_gather(U64 reps) {
     U32 state = 12345;
     for (U64 r = 0; r < reps; ++r)
@@ -246,6 +264,7 @@ void guest_entry(void) {
     run("compare_select", compare_select, 300000);
     run("scalar_inline", scalar_inline, 300000);
     run("scalar_calls", scalar_calls, 300000);
+    run("guarded_calls", guarded_calls, 300000);
     run("texture_gather", texture_gather, 300000);
     run("texture_large", texture_large, 300000);
     run("noise_lerp", noise_lerp, 30000);
