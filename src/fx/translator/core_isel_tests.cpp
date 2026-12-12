@@ -576,6 +576,18 @@ FX_TEST(core_clz_index_walk) {
     if (cpu.avx && cpu.gfni && cpu.bmi1 && cpu.bmi2 && !core::codegen_knob_bits() && core::isel_on(core::isel_no_fold))
         FX_CHECK(contains(r.machine.regions.front(), {1, 2, 4, 8, 16, 32, 64, 128}));
 
+    for (unsigned bit = 0; bit < 32; ++bit) {
+        auto ctx = r.context(77020 + bit);
+        ctx.x[9] = r.data_base();
+        ctx.x[19] = 0xdeadbeef00000000ull | (1ull << bit);
+        FX_REQUIRE(r.run(from_zero, ctx, "clz walk one hot"));
+        // The first position wraps to zero in W20, then the low bit
+        // (when distinct) must use the distance from that position.
+        ctx.x[19] |= 1;
+        ctx.x[20] = 0u - (31u - bit);
+        FX_REQUIRE(r.run(loop, ctx, "clz walk wrapped start"));
+    }
+
     auto fault = loop;
     fault.insert(fault.begin(), {movw(false, 2, 0, 0, 20), movw(false, 2, 1, 0xc000, 19)});
     check_fold_fault(fault, 4, "clz first load");
