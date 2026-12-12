@@ -186,8 +186,8 @@ struct Plan {
     bool align_loops{};               // cold_layout: every loop header aligned (loopalign)
     bool align_hot{};                 // cold_layout, tier 2: loop headers aligned whatever the loop's size (hotalign)
     bool flag_skip{};                 // direct exits may skip their flag store (RegionExit::skip_rel32_offset)
-    // How BL/BLR push the RSB entry (rsb_push): in line without touching
-    // EFLAGS (default), through the shared helper_rsb_push stub (rsbcall:
+    // How BL/BLR record the RSB entry (rsb_push): in line without touching
+    // EFLAGS (default, fixed slot with cold_layout), through the helper (rsbcall:
     // smaller), or the masked sequence before that (oldrsb; the flags are
     // stored before it).
     enum class RsbPush : std::uint8_t { inline_flag_free, call, old_masked } rsb_push{};

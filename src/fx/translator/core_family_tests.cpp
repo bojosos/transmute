@@ -583,9 +583,8 @@ FX_TEST(core_flag_store_skipped_for_flags_dead_targets) {
     r.machine.options = saved;
 }
 
-// The RSB (256 entries, pushed and popped without touching EFLAGS) under
-// recursion deeper than it: the deepest returns miss and take the lookup,
-// and every depth runs like the reference.
+// Recursion deeper than the 256-entry RSB. The direct continuation can
+// serve every recursive return, and stack-based modes can wrap and miss.
 FX_TEST(core_rsb_wraps_in_deep_recursion) {
     auto& r = runner();
     using namespace a64;

@@ -341,6 +341,52 @@ FX_TEST(core_interpret_exits_and_entries) {
     }
 }
 
+FX_TEST(core_return_cache_collisions) {
+    auto& r = runner();
+    using namespace a64;
+    // Both calls have the same low ten return address bits. The inner
+    // one evicts the outer continuation, which must still be reachable.
+    std::vector<std::uint32_t> prog(kRsbEntries + 6, brk(1));
+    prog[0] = bl(kRsbEntries - 1);
+    prog[1] = add_imm(true, false, false, 0, 0, 7);
+    prog[2] = b(static_cast<int>(prog.size()) - 2);
+    prog[kRsbEntries - 1] = logic_shift(true, 1, 0, false, 30, 0, 31, 11); // mov x11, x30
+    prog[kRsbEntries] = blr(12);
+    prog[kRsbEntries + 1] = add_imm(true, false, false, 0, 0, 3);
+    prog[kRsbEntries + 2] = logic_shift(true, 1, 0, false, 11, 0, 31, 30); // mov x30, x11
+    prog[kRsbEntries + 3] = ret();
+    prog[kRsbEntries + 4] = add_imm(true, false, false, 0, 0, 5);
+    prog[kRsbEntries + 5] = ret();
+    auto ctx = r.context(96996);
+    ctx.x[12] = r.program_base() + 4 * (kRsbEntries + 4);
+    FX_CHECK(r.run(prog, ctx, "colliding BL and BLR continuations"));
+    prog[kRsbEntries + 2] = ret(11);
+    FX_CHECK(r.run(prog, ctx, "return via non-LR after collision"));
+}
+
+FX_TEST(core_return_cache_empty_and_interrupt) {
+    auto& r = runner();
+    auto* program = reinterpret_cast<std::uint32_t*>(static_cast<std::uintptr_t>(r.program_base()));
+    program[0] = a64::blr(12);
+    program[1] = a64::ldst_uimm(2, 0, 0, 1, 0);   // continuation: str w0, [x1]
+    program[2] = a64::movw(true, 2, 0, 0, 30);     // never jump through the zeroed entry
+    program[3] = a64::ret();
+    program[4] = a64::ret();
+    const BufferCode code(r.code_base(), r.program_base() + 20);
+    auto ctx = r.context(96997);
+    ctx.pc = r.program_base();
+    ctx.x[0] = 1;
+    ctx.x[1] = reinterpret_cast<std::uint64_t>(&ctx.interrupt_pending);
+    ctx.x[12] = r.program_base() + 16;
+    r.machine.reset();
+    const auto res = r.machine.run(ctx, code, 0);
+    FX_CHECK(res.ok);
+    FX_CHECK_EQ(ctx.pc, 0u);
+    // The opt-in hardware stack consumes each frame once and has no
+    // continuation-cache poll. Its empty-stack miss must still reach PC 0.
+    if (core::codegen_on(core::knob_hw_rsb)) FX_CHECK_EQ(res.interrupts, 1u);
+}
+
 FX_TEST(core_interrupt_checks) {
     auto& r = runner();
     using namespace a64;

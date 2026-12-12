@@ -727,14 +727,44 @@ void RegionEmitter::e_indirect(const PlanInst& pi) {
             });
             return;
         }
-        // RSB: compare with the top entry, pop and jump directly on a hit.
-        // Plan::cold_layout: the miss path (the full lookup) is cold.
+        // A scrubbed continuation redispatches x30. A RET through a
+        // different register must use the ordinary lookup instead.
+        if (d.rn != 30) {
+            if (target != Gp::rcx) a_.mov(64, Gp::rcx, target);
+            emit_indirect_jump();
+            return;
+        }
         const auto top = ctx_mem(offsetof(GuestContext, rsb_top));
         const auto rsb = ctx_disp(offsetof(GuestContext, rsb));
         const bool cold = plan_.cold_layout;
         const auto miss = cold ? add_stub(Stub::K::lookup, FlagsState::ctx, 0, 0,
                                           target == Gp::rcx ? -1 : static_cast<std::int32_t>(x64::id(target)))
                                : a_.new_label();
+        // A cached continuation can be reused indefinitely, including by
+        // a RET to itself. With no secondary entry, every path into this
+        // region already passes the region-start check.
+        if (options_.interrupt_checks && plan_.entries.size() > 1) {
+            a_.cmp(32, ctx_mem(offsetof(GuestContext, interrupt_pending)), 0);
+            a_.jcc(Cond::ne, add_stub(Stub::K::interrupt, FlagsState::ctx, 0, pi.pc, -1, -1, true));
+        }
+        if (recursive_continuation_ >= 0) {
+            const auto& next = plan_.insts[recursive_continuation_];
+            fixup_imm64(Gp::rax, next.pc);
+            a_.cmp(64, target, Gp::rax);
+            jcc_label(Cond::e, entry_labels_[next.entry_slot]);
+        }
+        // A zero-initialized RSB entry has a null host pointer.
+        a_.test(64, target, target);
+        a_.jcc(Cond::e, miss);
+        if (use_return_cache()) {
+            // Index by instruction address, then validate the full PC.
+            a_.mov(32, Gp::rax, target);
+            a_.and_(32, Gp::rax, (kRsbEntries - 1) * 4);
+            a_.cmp(64, target, ptr(Gp::r15, Gp::rax, 4, rsb));
+            a_.jcc(Cond::ne, miss);
+            a_.jmp(ptr(Gp::r15, Gp::rax, 4, rsb + 8));
+            return;
+        }
         a_.movzx(32, Gp::rax, top, 8);
         a_.alu(x64::Alu::sub, 8, Gp::rax, 1);                  // rsb_top - 1, modulo 256 (kRsbEntries)
         a_.lea(32, Gp::rdx, ptr(Gp::rax, Gp::rax, 1));         // index * 2: entries are 16 bytes (scale 8)

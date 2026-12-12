@@ -246,8 +246,16 @@ aliased, duplicated or cut: its written pages exist only in it.
     entries are scrubbed back to the miss stub when their entry dies
     (`lookup_remove`), and the target is always compared, so the guest table
     may change. `TRANSMUTE_FX_CORE=noshadows` disables them.
-  - BL/BLR push the RSB entry `{return pc, lea of the continuation entry}`.
-    RET compares x30 with the top entry and jumps directly on a hit.
+  - BL/BLR cache the return PC and the host continuation in one of 256
+    thread-local RSB slots, indexed by bits 2 through 9 of the return PC.
+    The slot address is fixed at translation time. The low byte of
+    `rsb_top` still points one past the slot for host leaves and ABI thunks.
+    RET checks the full x30 before using the continuation. A collision,
+    a zero target or a return through another register takes the ordinary
+    lookup. For one direct recursive call site with a local continuation,
+    RET checks the expected address directly and the call skips the stores.
+    The interrupt check at RET covers repeated returns to the same entry.
+    `oldrsb`, `rsbcall` and `oldlayout` retain the stack implementation.
   - Interpret: `mov [r15+pc],imm`; exit_reason = interpret;
     `jmp [r15+stub_dispatch_exit]`.
 - **Register cache** (write-back, carried across blocks): unpinned guest

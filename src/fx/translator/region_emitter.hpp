@@ -464,6 +464,10 @@ private:
     [[nodiscard]] bool use_hw_rsb() const {
         return !codegen_on(knob_hw_rsb) && plan_.cold_layout && plan_.rsb_push == Plan::RsbPush::inline_flag_free;
     }
+    [[nodiscard]] bool use_return_cache() const {
+        return plan_.cold_layout && plan_.rsb_push == Plan::RsbPush::inline_flag_free && !use_hw_rsb();
+    }
+    std::int32_t recursive_continuation_{-1};   // direct self-call with a local continuation entry
     void emit_exit_with_reason(std::uint64_t pc, ExitReason reason, std::uint64_t arg, bool has_arg);
     void emit_interpret_exit(std::int32_t index);
     // Pins to the context (evicted convention registers back), then an exit

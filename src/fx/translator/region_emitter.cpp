@@ -95,6 +95,17 @@ RegionEmitter::RegionEmitter(const Plan& plan, const TranslateOptions& options, 
     out_.entries.reserve(plan.entries.size());
     out_.pins.reserve(8);
     out_.guest_ranges.reserve(4);
+    // Predict the first direct recursive site without consuming any slots.
+    // RET still verifies the full link register before using the entry.
+    if (use_return_cache()) {
+        for (const auto& pi : plan_.insts) {
+            if (pi.flow == Flow::call && pi.inst.kind == Kind::branch_link &&
+                static_cast<std::uint64_t>(pi.inst.imm) == plan_.start && pi.continuation >= 0) {
+                recursive_continuation_ = pi.continuation;
+                break;
+            }
+        }
+    }
 }
 
 // ---- scratch registers ------------------------------------------------------
@@ -1685,7 +1696,7 @@ void RegionEmitter::cond_branch(Cond c, std::int32_t taken, std::uint64_t taken_
 }
 
 void RegionEmitter::rsb_push(std::uint64_t return_pc, std::int32_t continuation, Gp ret_reg) {
-    (void)return_pc;
+    if (continuation >= 0 && continuation == recursive_continuation_) return;
     // ret_reg = return pc on entry. Clobbers rax, r8, rdx (and r9 with
     // rsbcall), not EFLAGS (movzx/lea/byte store: a BL's host-form flags reach
     // its exit), except the oldrsb sequence.
@@ -1713,6 +1724,18 @@ void RegionEmitter::rsb_push(std::uint64_t return_pc, std::int32_t continuation,
         a_.mov(64, ptr(Gp::r15, Gp::rax, 1, rsb + 8), Gp::rdx);
         return;
     case Plan::RsbPush::inline_flag_free: break;
+    }
+    if (use_return_cache()) {
+        // A fixed slot breaks the load/increment/store chain on rsb_top.
+        // Keep top pointing one past it for host leaves and ABI thunks.
+        // A relocation changing these low bits merely causes a miss.
+        static_assert(sizeof(RsbEntry) == 16);
+        const auto slot = static_cast<std::int32_t>((return_pc >> 2) & (kRsbEntries - 1));
+        a_.mov(64, ptr(Gp::r15, rsb + slot * 16), ret_reg);
+        a_.lea(64, Gp::rdx, x64::rip(host));
+        a_.mov(64, ptr(Gp::r15, rsb + slot * 16 + 8), Gp::rdx);
+        a_.mov(8, top, (slot + 1) & (kRsbEntries - 1));
+        return;
     }
     a_.movzx(32, Gp::rax, top, 8);
     a_.lea(32, Gp::r8, ptr(Gp::rax, 1));
