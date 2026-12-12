@@ -2028,15 +2028,25 @@ void test_b39(Fixture& f) {
     require(f.sys("_getfsfile", {f.text("/")}) == root && f.sys("_getfsspec", {f.engine.read64(root)}) == root &&
             f.sys("_getfsfile", {f.text("/nowhere")}) == 0, "getfsfile / getfsspec");
     // scandir_b: its selection block (called with itself first) keeps what it answers non-zero for.
+    // Other processes can change /tmp between scans. Give both callbacks
+    // a stable, nonempty directory so each must actually be invoked.
+    const auto directory = f.text("/tmp/alchemy-scandir-XXXXXX");
+    require(f.sys("_mkdtemp", {directory}) == directory, "scandir fixture directory");
+    const auto child = f.text(f.read(directory) + "/entry");
+    require(f.sys("_mkdir", {child, 0700}) == 0, "scandir fixture entry");
     const auto list = f.process.allocate_guest(8);
-    const auto all = f.sys("_scandir", {f.text("/tmp"), list, 0, 0});
+    const auto all = f.sys("_scandir", {directory, list, 0, 0});
     std::uint64_t seen_block = 0;
     const auto keep = [&](std::uint64_t answer) {
         return block(f.engine.register_guest_call([&seen_block, answer](auto& state, auto&) { seen_block = state.x[0]; state.x[0] = answer; }));
     };
     const auto keep_all = keep(1), keep_none = keep(0);
-    require(all != UINT64_MAX && f.sys("_scandir_b", {f.text("/tmp"), list, keep_all, 0}) == all && (all == 0 || seen_block == keep_all) &&
-            f.sys("_scandir_b", {f.text("/tmp"), list, keep_none, 0}) == 0, "scandir_b selects through its block");
+    require(all != UINT64_MAX && all > 0, "scandir sees the fixture entry");
+    require(f.sys("_scandir_b", {directory, list, keep_all, 0}) == all && seen_block == keep_all,
+            "scandir_b keeps entries through its block");
+    require(f.sys("_scandir_b", {directory, list, keep_none, 0}) == 0 && seen_block == keep_none,
+            "scandir_b rejects entries through its block");
+    require(f.sys("_rmdir", {child}) == 0 && f.sys("_rmdir", {directory}) == 0, "remove scandir fixture");
 }
 
 } // namespace
