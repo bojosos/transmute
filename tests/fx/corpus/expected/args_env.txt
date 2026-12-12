@@ -32,3 +32,5 @@ spawn wait exit=21
 spawn native exit=23
 shell exit=24 wide=25
 spawn missing=1
+exec missing=1
+exec exit=0 args and environment=1

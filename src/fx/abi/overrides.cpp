@@ -602,20 +602,26 @@ intptr_t spawn_child(HMODULE crt, int mode, const std::wstring& file, bool searc
 
 R o_spawn(GuestContext& ctx, const OverrideBinding& b) {
     const bool wide = b.name.starts_with("_w");
-    const auto suffix = std::string_view(b.name).substr(wide ? 7 : 6);
+    const auto family = std::string_view(b.name).substr(wide ? 2 : 1);
+    // CRT exec is spawn with an implicit _P_OVERLAY. The CRT exits the
+    // caller only after the replacement has been created successfully.
+    const bool overlay = family.starts_with("exec");
+    const int mode = overlay ? _P_OVERLAY : static_cast<int>(ctx.x[0]);
+    const unsigned file = overlay ? 0 : 1;
+    const auto suffix = family.substr(overlay ? 4 : 5);
     const bool search = suffix.find('p') != std::string_view::npos;
     const bool explicit_env = suffix.back() == 'e';
     const auto text = [wide](std::uint64_t p) { return wide ? guest_wide(p) : guest_ansi_to_wide(p); };
     std::vector<std::wstring> args;
     const std::uint64_t* env = nullptr;
     if (suffix.front() == 'v') {
-        auto* arg = reinterpret_cast<const std::uint64_t*>(ctx.x[2]);
+        auto* arg = reinterpret_cast<const std::uint64_t*>(ctx.x[file + 1]);
         if (arg) for (; *arg; ++arg) args.push_back(text(*arg));
-        if (explicit_env) env = reinterpret_cast<const std::uint64_t*>(ctx.x[3]);
+        if (explicit_env) env = reinterpret_cast<const std::uint64_t*>(ctx.x[file + 2]);
     } else {
-        // Windows ARM64 passes variadic pointers in x2..x7, then on the stack.
+        // Windows ARM64 passes variadic pointers through x7, then on the stack.
         auto argument = [&](unsigned i) { return i < 8 ? ctx.x[i] : guest_stack_arg(ctx, i - 8); };
-        unsigned i = 2;
+        unsigned i = file + 1;
         while (const auto p = argument(i++)) args.push_back(text(p));
         if (explicit_env) env = reinterpret_cast<const std::uint64_t*>(argument(i));
     }
@@ -627,7 +633,7 @@ R o_spawn(GuestContext& ctx, const OverrideBinding& b) {
         }
         environment.push_back(L'\0');
     }
-    ctx.x[0] = spawn_child(calling_crt(b), static_cast<int>(ctx.x[0]), text(ctx.x[1]), search,
+    ctx.x[0] = spawn_child(calling_crt(b), mode, text(ctx.x[file]), search,
                            std::move(args), std::move(environment));
     return kReturn;
 }
@@ -1842,6 +1848,14 @@ constexpr OverrideEntry kOverrides[] = {
     {"VirtualProtectEx", o_VirtualProtectEx},
     {"VirtualQuery", o_VirtualQuery},
     {"VirtualQueryEx", o_VirtualQueryEx},
+    {"_execl", o_spawn},
+    {"_execle", o_spawn},
+    {"_execlp", o_spawn},
+    {"_execlpe", o_spawn},
+    {"_execv", o_spawn},
+    {"_execve", o_spawn},
+    {"_execvp", o_spawn},
+    {"_execvpe", o_spawn},
     {"_resetstkoflw", o__resetstkoflw},
     {"_spawnl", o_spawn},
     {"_spawnle", o_spawn},
@@ -1851,6 +1865,14 @@ constexpr OverrideEntry kOverrides[] = {
     {"_spawnve", o_spawn},
     {"_spawnvp", o_spawn},
     {"_spawnvpe", o_spawn},
+    {"_wexecl", o_spawn},
+    {"_wexecle", o_spawn},
+    {"_wexeclp", o_spawn},
+    {"_wexeclpe", o_spawn},
+    {"_wexecv", o_spawn},
+    {"_wexecve", o_spawn},
+    {"_wexecvp", o_spawn},
+    {"_wexecvpe", o_spawn},
     {"_wspawnl", o_spawn},
     {"_wspawnle", o_spawn},
     {"_wspawnlp", o_spawn},

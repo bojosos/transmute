@@ -117,6 +117,18 @@ static void check_spawn(void) {
     errno = 0;
     intptr_t missing = _wspawnv(_P_WAIT, L".\\fx_absent_child.exe", wait_args);
     printf("spawn missing=%d\n", missing == -1 && errno == ENOENT);
+    errno = 0;
+    missing = _wexecv(L".\\fx_absent_child.exe", wait_args);
+    printf("exec missing=%d\n", missing == -1 && errno == ENOENT);
+
+    // A successful _exec exits its caller. Check both the intermediate
+    // process's exit status and the final program's arguments/environment.
+    ready = child_event(parent, "exec");
+    const wchar_t* overlay[] = {L"alias", L"--overlay", pid, NULL};
+    status = _wspawnv(_P_WAIT, exe, overlay);
+    observed = status == 0 && WaitForSingleObject(ready, 15000) == WAIT_OBJECT_0;
+    CloseHandle(ready);
+    printf("exec exit=%d args and environment=%d\n", (int)status, observed);
 }
 
 static int compare_strings(const void* a, const void* b) {
@@ -145,16 +157,33 @@ static const char* command_tail(const char* line) {
 }
 
 int main(int argc, char** argv, char** envp) {
+    if (argc == 3 && !strcmp(argv[1], "--overlay")) {
+        WCHAR exe[MAX_PATH], pid[16];
+        GetModuleFileNameW(NULL, exe, MAX_PATH);
+        _ultow_s(strtoul(argv[2], NULL, 10), pid, 16, 10);
+        const wchar_t* args[] = {L"alias", L"--replace", pid, NULL};
+        _wexecv(exe, args);
+        return 31;
+    }
+    if (argc == 3 && !strcmp(argv[1], "--replace")) {
+        char exe[MAX_PATH];
+        GetModuleFileNameA(NULL, exe, MAX_PATH);
+        const char* env[] = {"FX_CHILD_TAG=exec", NULL};
+        _chdir(".");
+        _execlpe(base_name(exe), "alias", "--exec", argv[2], "\"two words\"", "\"\"", NULL, env);
+        return 32;
+    }
     if (argc > 1 && !strcmp(argv[1], "--wait")) return 21;
     if (argc > 1 && !strcmp(argv[1], "--list")) {
         const char* tag = getenv("FX_CHILD_TAG");
         return argc == 8 && !strcmp(argv[7], "last arg") && tag && !strcmp(tag, "list") ? 19 : 16;
     }
-    if (argc > 1 && !strcmp(argv[1], "--spawn")) {
+    if (argc > 1 && (!strcmp(argv[1], "--spawn") || !strcmp(argv[1], "--exec"))) {
         if (argc != 5 || strcmp(argv[0], "alias") || strcmp(argv[3], "two words") || *argv[4]) return 14;
+        const int overlay = !strcmp(argv[1], "--exec");
         const char* tag = getenv("FX_CHILD_TAG");
-        if (!tag || strcmp(tag, "detached")) return 15;
-        HANDLE ready = child_event(strtoul(argv[2], NULL, 10), "spawn");
+        if (!tag || strcmp(tag, overlay ? "exec" : "detached")) return 15;
+        HANDLE ready = child_event(strtoul(argv[2], NULL, 10), overlay ? "exec" : "spawn");
         SetEvent(ready);
         CloseHandle(ready);
         return 0;

@@ -18,7 +18,7 @@ and skip links, code-arena reclamation, and section-backed `alias_guest_memory`
   GetMachineTypeAttributes. The registry (`CentralProcessor\0`), WMI and
   `NtQuerySystemInformation(SystemProcessorInformation)` still describe the
   x64 host. Native children started through `CreateProcessW/A`, the CRT
-  `_spawn*` and `_wspawn*` families, `system` and `_wsystem` get the host's
+  `_spawn*`, `_wspawn*`, `_exec*` and `_wexec*` families, `system` and `_wsystem` get the host's
   `PROCESSOR_*` values back. Calls through `ShellExecute`,
   `CreateProcessAsUser` and launches internal to native libraries can still
   inherit `PROCESSOR_ARCHITECTURE=ARM64`. A native shell also resolves its
@@ -54,6 +54,8 @@ Use the following cases to reproduce process and loader behavior.
   It also checks a detached CRT child with an explicit environment, an
   asynchronous variadic launch through `PATH`, synchronous exit codes,
   missing programs and the processor environment in the native shell.
+  A replacement chain uses `_wexecv` and `_execlpe` to verify that the
+  original exits and the final ARM64 program receives its arguments and environment.
   `dynload` checks the current executable's Win32 and device paths.
   It loads and unloads a DLL
   between search policy changes so a cached handle cannot mask a lookup error.
