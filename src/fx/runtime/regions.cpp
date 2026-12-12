@@ -2514,6 +2514,9 @@ const void* host_callback_code(HostCallback callback, void* user) {
     a.mov(64, Gp::rbx, ptr(Gp::r15, x_disp(30)));
     a.cmp(32, field(offsetof(GuestContext, interrupt_pending)), 0);
     a.jcc(x64::Cond::ne, interrupt);
+    // A zero return address must miss even when the slot is empty.
+    a.test(64, Gp::rbx, Gp::rbx);
+    a.jcc(x64::Cond::z, miss);
     static_assert(kRsbEntries == 256);
     a.movzx(32, Gp::rax, field(offsetof(GuestContext, rsb_top)), 8);
     a.alu(x64::Alu::sub, 8, Gp::rax, 1);
@@ -2557,6 +2560,8 @@ void emit_leaf_return(x64::Assembler& a, int lr_host, x64::Label miss, x64::Labe
     else a.mov(64, x30, ptr(Gp::r15, x_disp(30)));
     a.cmp(32, field(offsetof(GuestContext, interrupt_pending)), 0);   // as host_callback_code
     a.jcc(x64::Cond::ne, interrupt);
+    a.test(64, x30, x30);
+    a.jcc(x64::Cond::z, miss);
     // Hardware RSB hit only when active (hw_rsb_free < kHwRsbEntries). When
     // off (the default), fall straight through into the tight byte-wrapped SW
     // RSB pop with zero taken branches and no redundant host_rsp reload.

@@ -67,6 +67,10 @@ void emit_mirror_last_error(Assembler& a) {
 void emit_return_to_guest(Assembler& a) {
     const auto rsb = ctx_disp(offsetof(GuestContext, rsb));
     a.mov(64, xreg(30), kReturn);
+    const Label miss = a.new_label(), direct = a.new_label();
+    // Empty return slots have a zero guest key and no host continuation.
+    a.test(64, kReturn, kReturn);
+    a.jcc_short(Cond::z, miss);
     // Translated BL/BLR stores only the low byte. A wider load here
     // prevents store forwarding on short host calls.
     static_assert(kRsbEntries == 256);
@@ -75,7 +79,6 @@ void emit_return_to_guest(Assembler& a) {
     a.mov(32, Gp::rdx, Gp::rax);
     a.shl(32, Gp::rdx, 4);
     a.cmp(64, kReturn, ptr(kCtx, Gp::rdx, 1, rsb));
-    const Label miss = a.new_label(), direct = a.new_label();
     a.jcc_short(Cond::ne, miss);
     a.mov(32, field(offsetof(GuestContext, rsb_top)), Gp::rax);
     // (translator core, additive) Cross-region register convention: the RSB

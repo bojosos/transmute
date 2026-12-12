@@ -120,6 +120,19 @@ FX_TEST(thunk_get_current_thread_id) {
     FX_CHECK_EQ(api("kernel32.dll", "GetCurrentThreadId"), thunk);
 }
 
+FX_TEST(thunk_zero_return_address_misses_empty_slot) {
+    const auto thunk = api("kernel32.dll", "GetCurrentProcessId");
+    auto& c = ctx();
+    c.rsb_top = 0;
+    // Give the zero key a harmless hit stub to detect a false hit without
+    // attempting to jump to the null host pointer in an empty slot.
+    push_rsb_hit(c, 0);
+    c.pc = kTestReturnPc;
+    FX_CHECK(!run_guest_call(c, thunk, 0));
+    FX_CHECK_EQ(c.pc, 0u);
+    FX_CHECK_EQ(c.rsb_top, 1u);
+}
+
 FX_TEST(thunk_returns_through_rsb_hit) {
     const auto thunk = api("kernel32.dll", "GetCurrentProcessId");
     auto& c = ctx();
