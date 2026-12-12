@@ -651,6 +651,16 @@ void test_rejections() {
     reject([](auto& b) { put64(b, data_offset, 0x3500 | (2ULL << 51)); }, "rebasing target");
     reject([](auto& b) { put64(b, chain_offset + 56, 0x2000); }, "segment/page");
     reject([](auto& b) { put16(b, chain_offset + 70, 0x8000); }, "overlaps page");
+    {
+        auto chains = fixture();
+        put32(chains, chain_offset + 48, 28);
+        put16(chains, chain_offset + 70, 0x8001);  // two starts in the same page
+        put16(chains, chain_offset + 72, 8);
+        put16(chains, chain_offset + 74, 0x8000);
+        expect_failure([&] { (void)alchemy::MachOImage::parse(chains); }, "repeated fixup");
+        put64(chains, data_offset, 0x500);         // stop before reaching the other chain
+        expect(alchemy::MachOImage::parse(chains).fixup_count() == 2, "independent out-of-order chains");
+    }
     reject([](auto& b) { put32(b, chain_offset + 48, 22); }, "out-of-range");
     reject([](auto& b) { b.at(0x210a) = 0; }, "cyclic export");
     {

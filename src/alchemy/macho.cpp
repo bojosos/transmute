@@ -7,6 +7,7 @@
 #include <algorithm>
 #include <array>
 #include <bit>
+#include <bitset>
 #include <fstream>
 #include <functional>
 #include <limits>
@@ -1142,7 +1143,6 @@ MachOImage MachOImage::parse_omitting(std::span<const std::uint8_t> bytes,
         const auto segment_count = data.u32(starts);
         if (segment_count != image.segments_.size()) invalid("chained segment count differs from load commands");
         data.require(starts + 4ULL, segment_count * 4ULL);
-        std::set<std::uint64_t> fixed_locations;
         for (std::uint32_t index = 0; index < segment_count; ++index) {
             const auto info_offset = data.u32(starts + 4ULL + index * 4ULL);
             if (info_offset == 0) continue;
@@ -1168,7 +1168,11 @@ MachOImage MachOImage::parse_omitting(std::span<const std::uint8_t> bytes,
                 image.pointer_formats_.push_back(format);
             }
             info.require(22, page_count * 2ULL);
-            const auto walk = [&](std::uint32_t page, std::uint16_t start) {
+            // Segments are disjoint, and each chain advances strictly
+            // within a single page. Only separate starts on the same
+            // page can revisit a location. Track those at 4-byte stride.
+            using PageLocations = std::bitset<16384 / 4>;
+            const auto walk = [&](std::uint32_t page, std::uint16_t start, PageLocations* seen) {
                 if ((start & 3U) != 0 || start >= page_size) invalid("invalid chain page start");
                 const auto page_offset = static_cast<std::uint64_t>(page) * page_size;
                 auto offset = add(page_offset, start);
@@ -1178,7 +1182,11 @@ MachOImage MachOImage::parse_omitting(std::span<const std::uint8_t> bytes,
                         invalid("fixup chain leaves its page or file-backed segment");
                     }
                     const auto location = add(segment_offset, offset);
-                    if (!fixed_locations.insert(location).second) invalid("overlapping or repeated fixup chain");
+                    if (seen) {
+                        const auto slot = (offset - page_offset) / 4;
+                        if ((*seen)[slot]) invalid("overlapping or repeated fixup chain");
+                        (*seen)[slot] = true;
+                    }
                     const auto raw = file.u64(add(segment.file_offset, offset));
                     Fixup fixup;
                     fixup.offset = location;
@@ -1210,14 +1218,15 @@ MachOImage MachOImage::parse_omitting(std::span<const std::uint8_t> bytes,
                 const auto start = info.u16(22ULL + page * 2ULL);
                 if (start == 0xffff) continue;
                 if ((start & 0x8000U) == 0) {
-                    walk(page, start);
+                    walk(page, start, nullptr);
                     continue;
                 }
                 auto overflow_index = static_cast<std::uint64_t>(start & 0x7fffU);
                 if (overflow_index < page_count) invalid("chain overflow list overlaps page starts");
+                PageLocations seen;
                 while (true) {
                     const auto overflow = info.u16(22 + overflow_index * 2);
-                    walk(page, static_cast<std::uint16_t>(overflow & 0x7fffU));
+                    walk(page, static_cast<std::uint16_t>(overflow & 0x7fffU), &seen);
                     ++overflow_index;
                     if ((overflow & 0x8000U) != 0) break;
                 }
