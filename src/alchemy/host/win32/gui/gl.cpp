@@ -11,7 +11,6 @@
 #include <GL/gl.h>
 
 #include <algorithm>
-#include <atomic>
 #include <condition_variable>
 #include <functional>
 #include <memory>
@@ -210,6 +209,12 @@ void destroy_window(HWND window) {
     if (window) window_thread().run_on([window] { DestroyWindow(window); });
 }
 
+void* extension_proc(const char* name) noexcept {
+    const auto found = reinterpret_cast<std::intptr_t>(wglGetProcAddress(name));
+    // Some drivers answer small values or -1 instead of NULL for unknown names.
+    return found > 3 || found < -1 ? reinterpret_cast<void*>(found) : nullptr;
+}
+
 // The WGL extension entry points and the driver's strings, from a probe
 // context on a basic pixel format (made once).
 struct Probe {
@@ -217,6 +222,8 @@ struct Probe {
     FormatAttribsArb attributes{};
     CreateContextArb create{};
     SwapIntervalExt swap_interval{};
+    BindFramebufferProc bind_fb{};
+    BlitFramebufferProc blit_fb{};
     Result<Renderer> renderer{Error::unsupported};
 };
 
@@ -236,10 +243,14 @@ const Probe& probe() {
             const auto previous_dc = wglGetCurrentDC();
             const auto previous_rc = wglGetCurrentContext();
             if (wglMakeCurrent(dc, rc)) {
-                out.choose = reinterpret_cast<ChooseFormatArb>(wglGetProcAddress("wglChoosePixelFormatARB"));
-                out.attributes = reinterpret_cast<FormatAttribsArb>(wglGetProcAddress("wglGetPixelFormatAttribivARB"));
-                out.create = reinterpret_cast<CreateContextArb>(wglGetProcAddress("wglCreateContextAttribsARB"));
-                out.swap_interval = reinterpret_cast<SwapIntervalExt>(wglGetProcAddress("wglSwapIntervalEXT"));
+                out.choose = reinterpret_cast<ChooseFormatArb>(extension_proc("wglChoosePixelFormatARB"));
+                out.attributes = reinterpret_cast<FormatAttribsArb>(extension_proc("wglGetPixelFormatAttribivARB"));
+                out.create = reinterpret_cast<CreateContextArb>(extension_proc("wglCreateContextAttribsARB"));
+                out.swap_interval = reinterpret_cast<SwapIntervalExt>(extension_proc("wglSwapIntervalEXT"));
+                out.bind_fb = reinterpret_cast<BindFramebufferProc>(extension_proc("glBindFramebuffer"));
+                if (!out.bind_fb) out.bind_fb = reinterpret_cast<BindFramebufferProc>(extension_proc("glBindFramebufferEXT"));
+                out.blit_fb = reinterpret_cast<BlitFramebufferProc>(extension_proc("glBlitFramebuffer"));
+                if (!out.blit_fb) out.blit_fb = reinterpret_cast<BlitFramebufferProc>(extension_proc("glBlitFramebufferEXT"));
                 const auto text = [](unsigned name) {
                     const auto* value = reinterpret_cast<const char*>(glGetString(name));
                     return std::string(value ? value : "");
@@ -405,6 +416,9 @@ Result<Surface*> create_surface(Context* context, void* parent_native_window, st
                                 std::int32_t width, std::int32_t height) {
     if (!context || !parent_native_window || !context->format.double_buffer || !context->pixel_format)
         return Error::unsupported;
+    // Software OpenGL can supply a double-buffered window without framebuffer
+    // blits. Let the caller choose readback before attaching a child window.
+    if (!probe().bind_fb || !probe().blit_fb) return Error::unsupported;
     auto* const parent = static_cast<HWND>(parent_native_window);
     if (!IsWindow(parent) || GetWindowThreadProcessId(parent, nullptr) != GetCurrentThreadId())
         return Error::unsupported;
@@ -464,24 +478,8 @@ Status present_surface(Context* context, Surface* surface, std::uint32_t read_fr
         if (!wglMakeCurrent(surface->dc, context->rc)) return win32::last_error();
         if (!restore_other) current_context = context;
     }
-    static std::atomic<BindFramebufferProc> cached_bind{nullptr};
-    static std::atomic<BlitFramebufferProc> cached_blit{nullptr};
-    auto* bind_fb = cached_bind.load(std::memory_order_acquire);
-    if (!bind_fb) {
-        bind_fb = reinterpret_cast<BindFramebufferProc>(wglGetProcAddress("glBindFramebuffer"));
-        if (!bind_fb) bind_fb = reinterpret_cast<BindFramebufferProc>(wglGetProcAddress("glBindFramebufferEXT"));
-        if (bind_fb) cached_bind.store(bind_fb, std::memory_order_release);
-    }
-    auto* blit_fb = cached_blit.load(std::memory_order_acquire);
-    if (!blit_fb) {
-        blit_fb = reinterpret_cast<BlitFramebufferProc>(wglGetProcAddress("glBlitFramebuffer"));
-        if (!blit_fb) blit_fb = reinterpret_cast<BlitFramebufferProc>(wglGetProcAddress("glBlitFramebufferEXT"));
-        if (blit_fb) cached_blit.store(blit_fb, std::memory_order_release);
-    }
-    if (!bind_fb || !blit_fb) {
-        if (restore_other) wglMakeCurrent(prev_dc, prev_rc);
-        return Error::unsupported;
-    }
+    const auto bind_fb = probe().bind_fb;
+    const auto blit_fb = probe().blit_fb;
     GLint prev_read_fbo = 0, prev_draw_fbo = 0, prev_read_buf = 0, prev_draw_buf = 0;
     glGetIntegerv(gl_read_framebuffer_binding, &prev_read_fbo);
     glGetIntegerv(gl_draw_framebuffer_binding, &prev_draw_fbo);
@@ -548,9 +546,7 @@ void destroy_surface(Surface* surface) noexcept {
 
 void* proc(const char* name) noexcept {
     if (current_context) {
-        const auto found = reinterpret_cast<std::intptr_t>(wglGetProcAddress(name));
-        // Some drivers answer small values or -1 instead of NULL for unknown names.
-        if (found > 3 || found < -1) return reinterpret_cast<void*>(found);
+        if (auto* found = extension_proc(name)) return found;
     }
     static const HMODULE opengl32 = GetModuleHandleW(L"opengl32.dll");
     return opengl32 ? reinterpret_cast<void*>(GetProcAddress(opengl32, name)) : nullptr;

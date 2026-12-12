@@ -2154,6 +2154,11 @@ void gl_direct_surface_and_cursor_area() {
     }
 
     auto surf1 = host::gl::create_surface(ctx, server->native_handle(win), 0, 0, 160, 120);
+    if (host::backend() == "win32" && host::gl::format(ctx).double_buffer) {
+        const bool can_blit = (bind_fb || host::gl::proc("glBindFramebufferEXT")) &&
+                              (host::gl::proc("glBlitFramebuffer") || host::gl::proc("glBlitFramebufferEXT"));
+        require(static_cast<bool>(surf1) == can_blit, "direct surface availability matches framebuffer blit support");
+    }
     if (surf1) {
         host::gl::resize_surface(*surf1, 4, 6, 140, 100);
         require(static_cast<bool>(host::gl::present_surface(ctx, *surf1, fbo, 160, 120, 0)),
