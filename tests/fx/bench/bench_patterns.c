@@ -217,7 +217,13 @@ __declspec(noinline) static U64 branch_live(U64 reps) {
     return checksum(1);
 }
 
+static char only[64];
 static void run(const char *name, U64 (*fn)(U64), U64 reps) {
+    if (only[0]) {
+        unsigned i = 0;
+        while (name[i] && name[i] == only[i]) ++i;
+        if (name[i] != only[i]) return;
+    }
     sink = fn(100);
     U64 cycles_start, cycles_end;
     if (!QueryThreadCycleTime((HANDLE)(LONG_PTR)-2, &cycles_start)) ExitProcess(90);
@@ -229,6 +235,7 @@ static void run(const char *name, U64 (*fn)(U64), U64 reps) {
     text(" cycles="); number(cycles_end - cycles_start, 10); text("\r\n");
 }
 void guest_entry(void) {
+    if (GetEnvironmentVariableA("TRANSMUTE_FX_PATTERN_KERNEL", only, sizeof only) >= sizeof only) ExitProcess(92);
     QueryPerformanceFrequency(&frequency);
     for (unsigned i = 0; i < 32; ++i) directions[i] = (i + 1) * 0x9e3779b9u;
     for (unsigned i = 0; i < N; ++i)
