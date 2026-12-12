@@ -589,12 +589,17 @@ FX_TEST(core_clz_index_walk) {
         loop[8], nop(),
     };
     check_fold_fault(early_shift, 7, "clz scheduled second load", false, 4092 - 128, 4096, 1);
+    auto from_offset = early_shift;
+    from_offset[0] = movw(false, 2, 0, 7, 20);
+    check_fold_fault(from_offset, 7, "clz scheduled nonzero origin", false, 4092 - 128 - 7 * 4, 4096, 1);
     // Bits at indices 0, 3, 4 and 15. The last access crosses the page.
     auto scheduled = early_shift;
     for (auto* words : {&fault, &scheduled}) {
         (*words)[1] = movw(false, 2, 1, 0x9801, 19);
         const bool late = words == &fault;
         check_fold_fault(*words, late ? 4 : 7, "clz sparse fourth load", late, 4096 - 128 - 15 * 4, 4096, 3);
+        (*words)[1] = movw(false, 0, 0, 0, 19);  // movn w19, #0
+        check_fold_fault(*words, late ? 4 : 7, "clz final bit fault", late, 4096 - 128 - 31 * 4, 4096, 31);
         for (auto bits : {0u, 1u, 0x8021u, 0xffffu}) {
             (*words)[1] = movw(false, 2, 0, bits, 19);
             auto ctx = r.context(77014);

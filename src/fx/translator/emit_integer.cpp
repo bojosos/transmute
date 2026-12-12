@@ -2401,22 +2401,31 @@ bool RegionEmitter::try_clz_index_walk(const PlanInst& pi) {
     // wrapping a 32-bit shift count. A zero input also stays zero.
     if (shifted != Gp::none) a_.lea(32, shifted, ptr(mask, mask, 1));
     const auto loop = a_.bound_label();
-    a_.mov(32, delta, index);
-    a_.neg(32, delta);
-    a_.tzcnt(32, index, remaining);    // zero input: one iteration with CLZ = 32
-    if (!zero_start) a_.add(32, index, start);
-    a_.add(32, delta, index);
+    // In the early schedule the address is overwritten before the load.
+    // Use it for the absolute position so the old index can feed SUB
+    // directly and the increment can run in parallel with both shifts.
+    const Gp position = early ? address : index;
+    if (!early) {
+        a_.mov(32, delta, index);
+        a_.neg(32, delta);
+    }
+    a_.tzcnt(32, position, remaining);    // zero input: one iteration with CLZ = 32
+    if (!zero_start) a_.add(32, position, start);
+    if (early) {
+        a_.mov(32, delta, position);
+        a_.sub(32, delta, index);
+    } else a_.add(32, delta, position);
     const auto advance = [&] {
-        if (shifted != Gp::none) a_.shlx(32, mask, shifted, index);
+        if (shifted != Gp::none) a_.shlx(32, mask, shifted, position);
         else {
             a_.shlx(32, mask, mask, delta);
             a_.shl(32, mask, 1);
         }
-        a_.lea(32, index, ptr(index, 1));
+        a_.lea(32, index, ptr(position, 1));
     };
     if (early) {
-        a_.lea(64, address, ptr(base, index, 4));
         advance();
+        a_.lea(64, address, ptr(base, position, 4));
     }
     // A folded load faults at the ADD with the old address destination.
     // The scheduled version faults at LDR with the new address and index.
