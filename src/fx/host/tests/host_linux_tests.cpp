@@ -2,6 +2,7 @@
 // structures, and the address-space table agrees with /proc/self/maps.
 
 #include <pthread.h>
+#include <sched.h>
 #include <sys/syscall.h>
 #include <ucontext.h>
 #include <unistd.h>
@@ -31,6 +32,12 @@ void remove_directory_for_tests(const std::wstring& path) {
 }
 
 namespace {
+
+FX_TEST(host_available_processors_follows_affinity) {
+    cpu_set_t cpus{};
+    FX_REQUIRE(sched_getaffinity(0, sizeof(cpus), &cpus) == 0);
+    FX_CHECK_EQ(host::available_processors(), static_cast<unsigned>(CPU_COUNT(&cpus)));
+}
 
 // The permissions column of /proc/self/maps for the mapping holding `address`.
 std::string maps_permissions(const void* address) {
