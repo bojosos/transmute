@@ -782,6 +782,47 @@ FX_TEST(search_path_environment_for_guest_dependencies) {
     SetEnvironmentVariableW(L"PATH", size ? previous.c_str() : nullptr);
 }
 
+FX_TEST(vulkan_loader_uses_native_layer_chain_when_available) {
+    FXL_SKIP_UNLESS(fixture(L"fxl_exports.dll"));
+    fresh_loader();
+    stubs().execute = false;
+    namespace fs = std::filesystem;
+    const auto directory = fs::temp_directory_path() / (L"fxl-vk-" + std::to_wstring(GetCurrentProcessId()));
+    FX_REQUIRE(fs::create_directory(directory));
+    const auto path = directory / L"vulkan-1.dll";
+    fs::copy_file(fixture(L"fxl_exports.dll"), path);
+    LoaderConfig config;
+    config.application_path = (directory / L"program.exe").wstring();
+    loader_configure(config);
+
+    // A graphics driver is optional on the test host. Without the system
+    // loader the private guest DLL must still load as usual.
+    const HMODULE system = LoadLibraryExW(L"vulkan-1.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
+    const auto library = guest_load_library(L"Vulkan-1", 0);
+    FX_CHECK(library != 0);
+    if (system) {
+        FX_CHECK_EQ(library, reinterpret_cast<std::uint64_t>(system));
+        FX_CHECK(is_fake_host(proc(library, "vkGetInstanceProcAddr")));
+        FreeLibrary(system);
+    } else {
+        FX_CHECK(find_guest_module(library) != nullptr);
+    }
+    FX_CHECK(guest_free_library(library));
+
+    // Neither an explicit guest path nor an app-only lookup allows the
+    // system loader to replace the requested image.
+    const auto local = guest_load_library(L"vulkan-1.dll", LOAD_LIBRARY_SEARCH_APPLICATION_DIR);
+    FX_CHECK(find_guest_module(local) != nullptr);
+    FX_CHECK(guest_free_library(local));
+    const auto direct = guest_load_library(path.wstring(), 0);
+    FX_CHECK(find_guest_module(direct) != nullptr);
+    FX_CHECK_EQ(guest_load_library(L"vulkan-1.dll", 0), direct);
+    FX_CHECK(guest_free_library(direct));
+    FX_CHECK(guest_free_library(direct));
+    fs::remove(path);
+    fs::remove(directory);
+}
+
 FX_TEST(search_path_directories) {
     FXL_SKIP_UNLESS(legacy_fixture(L"guest_library.dll"));
     // LaunchOptions::dll_directories.

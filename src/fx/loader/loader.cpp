@@ -104,6 +104,18 @@ HMODULE load_host_dll(const std::wstring& name, const SearchContext& search) {
     return h;
 }
 
+// Vulkan layers exchange function pointers directly via the loader's
+// instance/device chains. A native layer calling a guest import thunk there
+// would pass Win64 arguments to code that reads the ARM64 guest context.
+// Keep the chain native for bare-name requests that allow System32. Fall
+// back to normal guest resolution when no system loader is installed.
+HMODULE try_system_vulkan(std::wstring_view key, DWORD flags) {
+    if (key != L"vulkan-1.dll" || (flags & ~kSearchMask)) return nullptr;
+    if (flags && !(flags & (LOAD_LIBRARY_SEARCH_DEFAULT_DIRS | LOAD_LIBRARY_SEARCH_SYSTEM32))) return nullptr;
+    HostActivation activation;
+    return LoadLibraryExW(L"vulkan-1.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
+}
+
 // Resolves an imported DLL name to a guest module (loading it within `tx`)
 // or a host module.
 Dependency resolve_dependency(std::string_view dll, const SearchContext& search,
@@ -125,9 +137,10 @@ Dependency resolve_dependency(std::string_view dll, const SearchContext& search,
         return dep;
     }
     if (const auto it = s.host_by_name.find(key); it != s.host_by_name.end()) return it->second;
+    dep.host = try_system_vulkan(key, search.flags);
     const bool host_only = !has_path_separator(normalized) &&
                            (is_api_set_name(normalized) || is_known_dll(key));
-    if (!host_only) {
+    if (!dep.host && !host_only) {
         const std::wstring path = find_guest_file(normalized, search);
         if (!path.empty()) {
             if (Module* g = find_loaded(path)) {
@@ -147,7 +160,7 @@ Dependency resolve_dependency(std::string_view dll, const SearchContext& search,
             add_diagnostic(std::move(d));
         }
     }
-    dep.host = load_host_dll(normalized, search);
+    if (!dep.host) dep.host = load_host_dll(normalized, search);
     if (dep.host) {
         dep.host_name = narrow(normalized);
         s.host_names.emplace(dep.host, dep.host_name);
@@ -622,6 +635,12 @@ std::uint64_t guest_load_internal(std::wstring_view name, std::uint32_t flags, b
     const std::wstring normalized = normalize_dll_name(name);
     const std::wstring key = lower(file_name_of(normalized));
     const bool by_path = has_path_separator(normalized);
+    if (!by_path) {
+        if (HMODULE system = try_system_vulkan(key, flags)) {
+            ++s.host_guest_refs[system];
+            return reinterpret_cast<std::uint64_t>(system);
+        }
+    }
     const bool host_only = !by_path && (is_api_set_name(normalized) || is_known_dll(key));
     if (!host_only) {
         const std::wstring path = find_guest_file(normalized, search);

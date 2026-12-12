@@ -11,9 +11,15 @@ both the OpenGL and the Vulkan backends:
 ```
 
 `-Engine fx` (the default) uses `build\Release\transmute-fx.exe` (override with `-RuntimeExecutable`);
-`-Engine legacy` keeps the `transmute.exe --jit` path described below. Under
-Vulkan the ARM64 `vulkan-1.dll` loader loads the native x64 ICD; it is
-called through ordinary host thunks. The first Vulkan start compiles shaders
+`-Engine legacy` keeps the `transmute.exe --jit` path described below.
+For a bare `vulkan-1.dll` request, FX tries the system Vulkan loader when
+the search flags allow System32. This keeps the loader, implicit layers and
+driver in the x64 ABI. With the ARM64 loader on an RTX 5080, one native
+layer called another through a guest thunk during `vkCreateInstance` and
+passed a null allocator as the function name. Explicit paths, application-only
+searches and already loaded guest modules retain their usual behavior.
+If the system loader is absent, FX falls back to normal DLL resolution.
+The first Vulkan start compiles shaders
 through the translated ARM64 `shaderc_shared.dll` and can take tens of
 seconds before the first frame. Later starts open the window in about 2-5 s.
 

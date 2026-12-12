@@ -705,3 +705,51 @@ fingerprint `f691335d5f3227ec`. The two intervening commits through
   host memory occupied the preferred range, one per build. Both are
   included. The measurement covers startup through shutdown without a
   render.
+
+### Windows ARM64 EEVEE on the RTX 5080
+
+Blender 4.5.14 (`62c1db4208e8`) on Windows x64 and Windows ARM64,
+driver 610.62, factory scene, four CPU threads, affinity `0x5555`,
+Above Normal priority. Set affinity and priority on the parent before
+launch. Use a fresh process for each observation and a separate warm
+FX cache per build. From the repository root, set `$backend` to
+`vulkan` or `opengl` and use different output paths for each run.
+
+```powershell
+$common = @('-b', '--factory-startup', '-noaudio', '-t', '4',
+            '--python-exit-code', '9', '--gpu-backend', $backend,
+            '--python', "$PWD\tests\fx\bench\render_phases.py", '--')
+& $nativeBlender @common $nativePng 1920 128 BLENDER_EEVEE_NEXT
+& $fx $armBlender @common $guestPng 1920 128 BLENDER_EEVEE_NEXT
+```
+
+In separate 320×180, four-sample runs, add `--debug-gpu` before
+`--python` and check the adapter and the per-process Windows GPU Engine
+Running Time counters. Both processes showed increasing 3D time on the
+RTX 5080 adapter LUID. Vulkan also identified the card and driver in
+Blender's log and showed activity on the copy engine. Remove diagnostics
+for timing. Check the final sample count, decoded RGB and clean exit.
+
+Medians in milliseconds except cycles. Each cell gives native / FX.
+Discard one warmup per side. Alternate seven Vulkan pairs and rotate
+native, original and fixed builds for six OpenGL rounds.
+
+| Backend | Launch to PREPARED | Render ± MAD | Save PNG | After PHASES | Entire process | Billion process cycles |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Vulkan | 460 / 1138 | 284.8 ± 12.4 / 294.1 ± 5.4 | 208 / 343 | 251 / 280 | 1196 / 2069 | 4.21 / 8.63 |
+| OpenGL | 326 / 1025 | 794.2 ± 5.2 / 797.8 ± 5.7 | 210 / 345 | 173 / 208 | 1500 / 2372 | 8.17 / 12.41 |
+
+Render throughput was 96.86% for Vulkan and 99.56% for OpenGL, with
+paired medians of 96.81 ± 3.77 and 99.35 ± 1.05 percentage points.
+This measures the entire Blender render call including CPU submission
+and synchronization. Full-process throughput was 57.81% and 63.25%.
+The largest gap was before the script printed `PREPARED`.
+
+The original FX build at `357e51e` exited with `0xc0000005` during
+Vulkan instance creation. Using the system Vulkan loader kept the
+native layer chain intact. On OpenGL, the original FX render median
+was 827.9 ms and all translated images matched it pixel for pixel.
+On each backend, native and translated RGB differed by one level in
+one channel at 17 of 2,073,600 pixels. Each side produced a stable
+image across rounds. These are headless tests and exclude viewport
+presentation and interactive input.
