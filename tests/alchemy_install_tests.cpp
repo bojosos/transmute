@@ -900,6 +900,12 @@ void shebang_launcher_resolution() {
         const auto fake_sdl = temp.base / "fake_sdl_game";
         write(fake_sdl, blob);
         require(alchemy::uses_legacy_sdl2_air1_metallib(fake_sdl), "detects embedded SDL2 AIR 1.x MTLB");
+        const auto large = std::string(2 * 1024 * 1024 - 109, '\0');
+        write(fake_sdl, large + blob);
+        require(alchemy::uses_legacy_sdl2_air1_metallib(fake_sdl), "detects a shader name spanning a page");
+        blob[fl_off + 8 + 6 + nlen + 6] = 2;
+        write(fake_sdl, large + blob);
+        require(!alchemy::uses_legacy_sdl2_air1_metallib(fake_sdl), "AIR 2.x leaves the render driver alone");
     }
     require(static_cast<bool>(alchemy::host::process::image_path(alchemy::host::process::current_pid())),
             "host::process::image_path(current_pid) resolves self executable");

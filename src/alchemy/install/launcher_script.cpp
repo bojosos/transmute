@@ -1,11 +1,14 @@
 #include "alchemy/launcher_script.hpp"
 #include "alchemy/bundle.hpp"
+#include "alchemy/host/files.hpp"
+#include "alchemy/host/sections.hpp"
 #include "alchemy/path.hpp"
 
 #include <algorithm>
 #include <cctype>
 #include <fstream>
 #include <map>
+#include <span>
 #include <stdexcept>
 #include <string>
 #include <string_view>
@@ -631,28 +634,19 @@ std::uint64_t read_u64_le(const unsigned char* p) noexcept {
     return static_cast<std::uint64_t>(read_u32_le(p)) | (static_cast<std::uint64_t>(read_u32_le(p + 4)) << 32);
 }
 
-bool file_embeds_sdl2_air1_metallib(const std::filesystem::path& file) {
-    std::error_code ec;
-    const auto sz = std::filesystem::file_size(file, ec);
-    if (ec || sz < 128 || sz > 256ULL * 1024 * 1024) return false;
-    std::ifstream in(file, std::ios::binary);
-    if (!in) return false;
-    std::vector<unsigned char> buf(static_cast<std::size_t>(sz));
-    if (!in.read(reinterpret_cast<char*>(buf.data()), static_cast<std::streamsize>(buf.size()))) return false;
-
-    static constexpr char needle[] = "SDL_Solid_vertex";
-    auto cursor = buf.begin();
-    while (cursor != buf.end()) {
-        const auto sdl_it = std::search(cursor, buf.end(), needle, needle + sizeof(needle) - 1);
-        if (sdl_it == buf.end()) break;
-        const std::size_t sdl_off = static_cast<std::size_t>(sdl_it - buf.begin());
-        cursor = sdl_it + 1;
+bool embeds_sdl2_air1_metallib(std::span<const unsigned char> buf) noexcept {
+    const std::string_view bytes(reinterpret_cast<const char*>(buf.data()), buf.size());
+    std::size_t cursor = 0;
+    for (;;) {
+        const auto sdl_off = bytes.find("SDL_Solid_vertex", cursor);
+        if (sdl_off == std::string_view::npos) break;
+        cursor = sdl_off + 1;
         // SDL2's embedded metallib starts right before "SDL_Solid_vertex" (typically ~100 bytes earlier).
         const std::size_t search_begin = sdl_off > 4096 ? sdl_off - 4096 : 0;
         for (std::size_t off = search_begin; off + 96 <= sdl_off; ++off) {
             if (buf[off] != 'M' || buf[off + 1] != 'T' || buf[off + 2] != 'L' || buf[off + 3] != 'B') continue;
             const auto fl_off = read_u64_le(buf.data() + off + 24);
-            if (fl_off < 88 || off + fl_off + 16 > buf.size()) continue;
+            if (fl_off < 88 || fl_off > buf.size() - off - 16) continue;
             const auto entry_sz = read_u32_le(buf.data() + off + static_cast<std::size_t>(fl_off) + 4);
             if (entry_sz < 16 || off + fl_off + 4 + entry_sz > buf.size()) continue;
             const std::size_t tags_off = off + static_cast<std::size_t>(fl_off) + 8;
@@ -672,6 +666,31 @@ bool file_embeds_sdl2_air1_metallib(const std::filesystem::path& file) {
         }
     }
     return false;
+}
+
+bool file_embeds_sdl2_air1_metallib(const std::filesystem::path& file) {
+    // This probe precedes every top-level launch. Scan the shared file
+    // pages directly instead of copying even large, non-SDL executables.
+    const auto opened = host::files::open(path_utf8(file), host::files::Access::read,
+                                          host::files::Create::open_existing, host::files::open_sequential);
+    if (!opened) return false;
+    const host::OwnedHandle handle(*opened);
+    const auto size = host::files::size(handle.get());
+    if (!size || *size < 128 || *size > 256ULL * 1024 * 1024) return false;
+    const auto length = static_cast<std::size_t>(*size);
+    if (const auto created = host::sections::create_file_section(handle.get(), false)) {
+        const host::OwnedHandle section(*created);
+        if (const auto view = host::sections::map(section.get(), 0, length, false)) {
+            const auto found = embeds_sdl2_air1_metallib({reinterpret_cast<const unsigned char*>(*view), length});
+            static_cast<void>(host::sections::unmap(*view));
+            return found;
+        }
+    }
+    std::ifstream in(file, std::ios::binary);
+    if (!in) return false;
+    std::vector<unsigned char> buf(length);
+    return in.read(reinterpret_cast<char*>(buf.data()), static_cast<std::streamsize>(length)) &&
+           embeds_sdl2_air1_metallib(buf);
 }
 
 } // namespace
