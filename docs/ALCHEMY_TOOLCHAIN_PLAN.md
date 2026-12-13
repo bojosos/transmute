@@ -16,8 +16,41 @@ python -I scripts/build_alchemy_sdk.py --build build --out artifacts/AlchemySDK-
 
 See the [SDK guide](../runtime/README.md#building-an-alchemy-sdk) for the
 optional Blender source check. The [Linux port record](ALCHEMY_HOST_LINUX.md)
-also reports running LLVM 23 guest tools. Neither check establishes a
-self-hosted LLVM build or validates all generated binaries on macOS.
+also reports running LLVM 23 guest tools.
+
+## Compile and link with translated macOS LLVM
+
+[Verify the guest toolchain](../scripts/apps-wave/verify_llvm_sdk.py) with
+the staged SDK above. The Windows x64 check used the macOS ARM64 LLVM 23.1.5
+distribution with its original directory structure and the project's
+[LLVM](../scripts/build_alchemy_llvm.ps1) and [libxml2](../scripts/build_alchemy_libxml2.ps1)
+guest libraries. Adjust the LLVM path to the extracted distribution.
+
+```powershell
+python -I scripts/apps-wave/verify_llvm_sdk.py --engine build/Release/alchemy-fx.exe `
+  --llvm-bin C:/tools/LLVM-23.1.5-macOS-ARM64/bin --sdk artifacts/AlchemySDK-arm64
+```
+
+The default runtime directories are `artifacts/alchemy-llvm-arm64` and
+`artifacts/alchemy-libxml2-arm64`. Override them with `--runtime` and
+`--libxml2`. The script checks the SDK manifest, clears missing-symbol probe
+overrides and builds in a fresh temporary directory. Every tool runs through FX.
+
+* Clang compiles the [POSIX fixture](../tests/sdk/posix.c) to an ARM64 object.
+  `llvm-ar` puts it in a static library. `ld64.lld` resolves the entry point
+  from that archive. The program checks memory mapping, pipes and child status.
+* The Clang driver builds the [AppKit guest](../tests/fixtures/macos/sdk_customer.m).
+  Include and linker traces must show the staged AppKit and Foundation headers
+  and framework stubs. The guest checks view geometry and button properties.
+* The Clang++ driver builds the [C++ exception fixture](../scripts/apps-wave/fixtures/hello.cpp)
+  against the guest LLVM libraries. The test exercises throw and catch
+  without requiring C++ standard library headers.
+
+Both driver runs must launch a guest `ld64.lld` child. For all three programs
+the script checks the ARM64 executable header, exit status and exact output
+at the default load address and `0x120000000`. Timings include process startup
+and depend on the translation cache. The check covers small guest builds.
+Rebuilding LLVM itself and comparing the resulting programs on a Mac remain open.
 
 ## Original milestones (2026-10-14)
 

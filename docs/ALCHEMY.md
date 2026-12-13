@@ -131,9 +131,9 @@ CoreFoundation and Foundation use the host locale and ICU via `host::locale` and
 host file sections shared between Alchemy processes ([ALCHEMY_PROCESS.md](ALCHEMY_PROCESS.md)),
 `vm_remap` supports writable shared aliases and immutable code copies, and
 in-process `sigaction` signal delivery and Mach IPC are implemented. Custom
-pthread stack addresses remain unsupported. A parent can terminate a child
-and collect its status. It cannot deliver an arbitrary signal to a handler
-in a different process or suspend and resume the child.
+pthread stack addresses remain unsupported. A parent can terminate a child,
+request a [cooperative stop or resume](ALCHEMY_PROCESS.md#exit-status-and-signals)
+and collect its status. Arbitrary cross-process signal handlers remain open.
 
 ## Installers and child processes
 
@@ -218,7 +218,7 @@ and a test driver. The script needs local source trees for this optional check.
 
 On 2026-12-13 the Windows x64 check with those sources compiled 332 standalone
 headers, imported 32 modules in Objective-C and Objective-C++, and linked and
-ran 47 guest programs at both their default base and `0x120000000`. Header
+ran 48 guest programs at both their default base and `0x120000000`. Header
 compilation checks declarations. A successful link checks symbol availability.
 Each guest run checks only the behavior exercised by that program. These counts
 have no denominator for the whole Apple SDK.
@@ -247,6 +247,28 @@ milestone verification logs are preserved in
 [ALCHEMY_EXPANSION.md](ALCHEMY_EXPANSION.md),
 [ALCHEMY_OBJC_CF.md](ALCHEMY_OBJC_CF.md), and
 [ALCHEMY_BLENDER_AUDIT.md](ALCHEMY_BLENDER_AUDIT.md).
+
+### Selected upstream checks on Windows x64, 2026-12-13
+
+These runs used `alchemy-fx` and the [saved macOS results](../scripts/conformance/baseline/macos).
+The selections stayed fixed between runs. Neither selection lost a passing case.
+
+- **POSIX signals** improved from 198 to 224 passes in 225 cases with
+  `ALCHEMY_FORK_MODE=process`. The 26 gains were `sigaction/4-27` through
+  `4-52`. The remaining `pthread_kill/8-1` also failed on macOS. The filter
+  was `^posix/(sigaction/(22|23|25|4|8)-[0-9]+|sigpending/.*|raise/.*|pthread_kill/.*)$`.
+- **Objective-C** improved from 100 to 105 passes in 119 cases with the
+  default worker and the guest LLVM runtime. The selection used the macOS
+  passes in [objc4](../scripts/conformance/baseline/macos/objc4.tsv) except
+  `bigrc`, `forkSync` and `release-race`. The gains were `exc`,
+  `fakeRealizedClass`, `fakeRealizedClass2`, `imageorder` and
+  `rr-autorelease-fast`. Throwing through `+initialize`, alternate exception
+  handlers and several fork and runtime metadata cases still fail.
+
+See the [translated LLVM check](ALCHEMY_TOOLCHAIN_PLAN.md#compile-and-link-with-translated-macos-llvm)
+for a separate end-to-end test of SDK headers, linker inputs and guest execution.
+
+### External smoke test
 
 Use this configuration option to test a user-owned binary without copying it:
 
