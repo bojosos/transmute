@@ -1,4 +1,4 @@
-"""Run macOS command-line tools under Alchemy, Darling or native Apple Silicon.
+"""Run macOS tools under Alchemy, Darling, Scion or native Apple Silicon.
 
 Use identical universal executables and headers. Specify --arch for controlled
 comparisons. Launcher-selected universal runs are application-level results.
@@ -200,6 +200,8 @@ def launch_command(args, binary):
         return [str(args.launcher), "--runtime-dir", str(args.runtime.resolve()), str(binary)]
     if args.darling:
         return [str(args.launcher), "shell", "/Volumes/SystemRoot" + str(binary)]
+    if args.scion:
+        return [str(args.launcher), str(binary)]
     return [str(args.launcher), "-arm64", str(binary)]
 
 
@@ -210,6 +212,10 @@ def measure(args, work, files, name, options, tool):
     env = dict(os.environ, ALCHEMY_GUI_CLOAK="1", ALCHEMY_GUI_NO_ACTIVATE="1",
                ALCHEMY_GUI_NO_CRASH_DIALOG="1", ALCHEMY_NETWORK="loopback")
     env.pop("ALCHEMY_PROBE_MISSING", None)
+    if args.scion:
+        # Explicit slices are already thin. Leave universal selection to
+        # the launcher when the benchmark did not request an architecture.
+        env.pop("SCION_ARCH", None)
     for iteration in range(args.runs + 1):
         if name == "cpack":
             (work / "headers.zip").unlink(missing_ok=True)
@@ -243,7 +249,9 @@ def run(args):
         raise ValueError("The CMake tools require --cmake-bin")
     if args.runs < 1 or args.timeout <= 0 or (args.max_headers is not None and args.max_headers < 1):
         raise ValueError("--runs, --timeout and --max-headers must be positive")
-    engine = "alchemy" if args.alchemy else "darling" if args.darling else "native"
+    launchers = {"alchemy": args.alchemy, "darling": args.darling, "scion": args.scion,
+                 "native": NATIVE_ARCH if args.native else None}
+    engine, launcher = next((name, path) for name, path in launchers.items() if path)
     machine = platform.machine().lower()
     host = {"os": platform.system(), "release": platform.release(),
             "arch": {"amd64": "x86_64", "aarch64": "arm64"}.get(machine, machine)}
@@ -251,7 +259,7 @@ def run(args):
         if host["os"] != "Darwin" or host["arch"] != "arm64" or args.arch == "x86_64":
             raise ValueError("--native requires Apple Silicon macOS, arm64 Python and an arm64 guest")
         args.arch = "arm64"
-    args.launcher = (args.alchemy or args.darling or NATIVE_ARCH).resolve(strict=True)
+    args.launcher = launcher.resolve(strict=True)
     if args.out.exists() and args.launcher.samefile(args.out):
         raise ValueError("--out would overwrite the launcher")
     launcher_hash = digest(args.launcher.read_bytes())
@@ -282,7 +290,7 @@ def compare(paths, allow_cross_isa=False):
     reports = [json.loads(path.read_text(encoding="utf-8")) for path in paths]
     a, b = sorted(reports, key=lambda report: report["engine"])
     engines = {a["engine"], b["engine"]}
-    if not engines <= {"alchemy", "darling", "native"}:
+    if not engines <= {"alchemy", "darling", "scion", "native"}:
         raise ValueError("Unknown benchmark engine")
     same_engine = len(engines) == 1
     if (a["inputs"] != b["inputs"] or not a["cases"] or a["cases"].keys() != b["cases"].keys()
@@ -341,6 +349,7 @@ def main(argv=None):
     engine = bench.add_mutually_exclusive_group(required=True)
     engine.add_argument("--alchemy", type=Path)
     engine.add_argument("--darling", type=Path)
+    engine.add_argument("--scion", type=Path, help="path to the Scion CLI launcher")
     engine.add_argument("--native", action="store_true", help="use arch -arm64 on Apple Silicon macOS")
     bench.add_argument("--arch", choices=CPU, help="select an exact guest slice (default: leave to launcher)")
     bench.add_argument("--label", help="short build label displayed in comparisons")

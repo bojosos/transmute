@@ -76,6 +76,9 @@ class ToolComparisonTests(unittest.TestCase):
             if engine == "native":
                 self.assertEqual(cmd[:3], [str(launcher), "-arm64", str(self.ninja)])
             else:
+                if engine == "scion":
+                    self.assertEqual(cmd[:-3], [str(launcher), exe])
+                    self.assertNotIn("SCION_ARCH", env)
                 if engine == "darling":
                     self.assertTrue(exe.startswith("/Volumes/SystemRoot"))
                     exe = exe[len("/Volumes/SystemRoot"):]
@@ -91,6 +94,18 @@ class ToolComparisonTests(unittest.TestCase):
             self.assertEqual(launch.call_count, 1 if error else 3)
         self.assertEqual(self.ninja.read_bytes(), universal())
         return output
+
+    def test_scion_compares_exact_slice_and_records_failure(self):
+        fx = self.report("alchemy", "--arch", "arm64")
+        with mock.patch.dict(bench.os.environ, SCION_ARCH="x86_64"):
+            scion = self.report("scion", "--arch", "arm64")
+            self.assertEqual(json.loads(scion.read_text())["engine"], "scion")
+            self.assertEqual(bench.compare([scion, fx]), 0)
+            intel = self.report("scion", "--arch", "x86_64", image=X64)
+            with self.assertRaisesRegex(ValueError, "guest architectures"):
+                bench.compare([fx, intel])
+            failed = self.report("scion", "--arch", "arm64", error=True)
+            self.assertEqual(bench.compare([fx, failed]), 1)
 
     def test_compare_two_builds_in_argument_order(self):
         old = self.report("alchemy", "--arch", "arm64", "--label", "before", build="old")

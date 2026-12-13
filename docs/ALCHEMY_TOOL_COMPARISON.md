@@ -1,4 +1,4 @@
-# Comparing macOS tools under Alchemy, Darling and native macOS
+# Comparing macOS tools under Alchemy, Scion, Darling and native macOS
 
 [`compare_macos_tools.py`](../scripts/apps-wave/compare_macos_tools.py) runs four
 macOS executables with the same SDK header tree. It checks
@@ -24,7 +24,7 @@ tree. Run from a writable scratch directory with host Python. If using a
 Darling prefix, expose that directory and the tools under `/Volumes/SystemRoot`.
 The runner constructs those guest paths from the absolute Linux paths.
 
-Use `--arch arm64` on Windows with Alchemy FX. For both Alchemy and Darling,
+Use `--arch arm64` on Windows with Alchemy FX. For Alchemy, Scion and Darling,
 an explicit architecture selects a private copy of that Mach-O slice, preserving
 its exact bytes. The harness verifies the thin executable header and rejects
 missing, duplicate or malformed slices. The temporary tools retain CMake's
@@ -54,6 +54,22 @@ python3 -I /bench/compare_macos_tools.py compare alchemy-arm64.json native-arm64
 
 ## Test another engine or architecture
 
+On Windows, pass the path to the [Scion CLI](https://github.com/inigo99/scion/releases)
+from an extracted release. Keep its bundled files together. Use the same
+tools, headers, architecture and CPU affinity as the Alchemy run.
+
+```powershell
+python.exe -I C:/dev/transmute/scripts/apps-wave/compare_macos_tools.py run `
+  --scion C:/bench/scion/scion.exe `
+  --ninja C:/bench/ninja --cmake-bin C:/bench/CMake.app/Contents/bin `
+  --headers C:/bench/include --arch arm64 --runs 3 --out scion-arm64.json
+python.exe -I C:/dev/transmute/scripts/apps-wave/compare_macos_tools.py compare alchemy-arm64.json scion-arm64.json
+```
+
+The runner clears `SCION_ARCH` for the child process. Select `--arch x86_64`
+in a separate run to measure Scion's Intel path. An Intel result on an x64
+host answers a different question from the cost of translating ARM64.
+
 Request the same architecture from Darling where supported. The launcher
 must actually run the selected executable. If the guest ISA is unavailable,
 the runner reports the launch failure and cannot produce a speed comparison
@@ -68,7 +84,7 @@ python3 -I /bench/compare_macos_tools.py run \
 python3 -I /bench/compare_macos_tools.py compare alchemy-arm64.json darling-arm64.json
 ```
 
-Omit `--arch` with Alchemy or Darling to leave universal selection to the
+Omit `--arch` with Alchemy, Scion or Darling to leave universal selection to the
 launcher. These reports record `launcher-default` because the runner cannot
 confirm which slice ran. To compare different architectures, launcher defaults
 or older reports without slice information, explicitly request an application-level
