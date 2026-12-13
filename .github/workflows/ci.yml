@@ -41,6 +41,8 @@ jobs:
     name: Windows x64 (Release, ${{ matrix.name }})
     runs-on: windows-latest
     timeout-minutes: 240
+    outputs:
+      fx_artifact: ${{ steps.upload_fx.outputs.artifact-id }}
     strategy:
       fail-fast: false
       matrix:
@@ -98,6 +100,7 @@ jobs:
 
       # The conformance job runs its suites under this alchemy-fx (one self-contained executable).
       - name: Upload alchemy-fx for the conformance job
+        id: upload_fx
         if: matrix.name == 'fx'
         uses: actions/upload-artifact@v4
         with:
@@ -120,6 +123,8 @@ jobs:
     name: Linux x64 (Release, ALCHEMY_HOST=${{ matrix.host }})
     runs-on: ubuntu-24.04
     timeout-minutes: 120
+    outputs:
+      fx_artifact: ${{ steps.upload_fx.outputs.artifact-id }}
     strategy:
       fail-fast: false
       matrix:
@@ -184,6 +189,7 @@ jobs:
           python3 scripts/ci/linux_ctest.py build build scripts/ci/linux_xvfb_tests.txt
 
       - name: Upload alchemy-fx for the Linux conformance job
+        id: upload_fx
         if: matrix.host == 'linux'
         uses: actions/upload-artifact@v4
         with:
@@ -219,8 +225,8 @@ jobs:
   conformance:
     name: Conformance (alchemy-fx)
     needs: windows
-    # Runs when the fx build succeeded, whatever the ctest results of either configuration.
-    if: ${{ !cancelled() }}
+    # Run after an upload even if CTest failed. Only the FX matrix leg sets this output.
+    if: ${{ !cancelled() && needs.windows.outputs.fx_artifact != '' }}
     runs-on: windows-latest
     timeout-minutes: 120
     defaults:
@@ -283,7 +289,7 @@ jobs:
   conformance-linux:
     name: Conformance (alchemy-fx, linux)
     needs: linux
-    if: ${{ !cancelled() }}
+    if: ${{ !cancelled() && needs.linux.outputs.fx_artifact != '' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 120
     steps:
