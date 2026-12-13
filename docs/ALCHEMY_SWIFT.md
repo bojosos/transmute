@@ -336,24 +336,34 @@ Foundation's Swift overlay, the companion described above.
 
 ## Foundation's value types and the ObjectiveC overlay
 
-`runtime/swift/overlays/Foundation` grows to the Foundation Swift API that
-Pika 2.0.2 binds (123 names, all defined), written from Apple's public
-documentation over the Foundation provider's classes:
+`runtime/swift/overlays/Foundation` implements selected Swift APIs over the
+Foundation provider's classes. The original Pika 2.0.2 import audit found
+definitions for all 123 names it requested. The overlay also includes
+APIs exercised by other applications.
+
 - `Notification` (bridged to NSNotification), and the Combine publishers
   `NotificationCenter.Publisher` and `Timer.TimerPublisher`, with
   `RunLoop.SchedulerOptions`. libswiftFoundation therefore builds after
   Combine and links it.
-- `CharacterSet`, `UUID`, `URLComponents` and `URLQueryItem`, `IndexSet`, URL's
-  component accessors, `Date.distantFuture` and Date's `Codable`, and Data's
-  file reading and writing.
-- `JSONEncoder` and `JSONDecoder`: pure Swift, with the documented defaults.
+- `CharacterSet`, `UUID`, `URLComponents`, `URLQueryItem` and `IndexSet`.
+  File URLs support relative construction and requests for names, paths,
+  sizes, file kinds, creation dates and modification dates. A relative URL
+  such as `URL(string: "stdin")` can have no scheme or base.
+- `Date.distantFuture`, Date's `Codable` conformance and `TimeZone` queries
+  through the provider's `NSTimeZone`. Time zone data depends on the host.
+- Data's file I/O, slice indices, copy-on-write mutation and iterator copies.
+  Several storage entry points are called directly by precompiled Swift code.
+- `JSONEncoder` and `JSONDecoder` are written in Swift. The encoder supports
+  snake case and custom coding keys while preserving String dictionary keys.
   Dates use their own `Codable` form, Data codes as base64, URL as its
   absolute string, and `/` is escaped unless `.withoutEscapingSlashes` is set.
 - Key-value observing by key path (`observe(_:options:changeHandler:)`,
   `NSKeyValueObservation`, `willChangeValue`/`didChangeValue(for:)`) over the
   provider's KVO.
-- The String conveniences (`String(format:)`, `trimmingCharacters(in:)`,
-  `components(separatedBy:)`, NSRange conversions, …), `NSLog`,
+- String formatting, search, comparisons, splitting and NSRange conversions.
+  `String(contentsOf:)` defaults to UTF-8 and recognizes UTF-8, UTF-16 and
+  UTF-32 byte-order marks. The encoding-specific overload rejects invalid
+  UTF-8. Also available are `CustomNSError`, `NSLog`,
   `NSLocalizedString`, `LocalizedStringResource`, and NSNumber bridging for
   Bool, Int, Float and Double.
 - An NSString used as an `AnyHashable` (a bridged userInfo key, for example)
@@ -372,8 +382,33 @@ reach libSystem's `os_log_with_args` as a C `va_list`, which formats them
 (`%@` and the `{public}`/`{private}` annotations included). The CoreMedia
 overlay adds `CMSampleBuffer.imageBuffer`.
 
-Guest test: `alchemy_swift_foundation` (`tests/fixtures/macos/swift_foundation.swift`),
-registered once the runtime directory has libswiftObjectiveC.
+The `alchemy_swift_foundation` [guest](../tests/fixtures/macos/swift_foundation.swift)
+also exercises `NSHashTable.weakObjects()` with Swift-allocated objects. The
+Objective-C runtime calls the object's own weak retain operation. Swift then
+calls `objc_destructInstance` before freeing an object that has weak observers.
+
+## Running a precompiled macOS CLI
+
+The [SwiftFormat check](../scripts/apps-wave/verify_swiftformat.py) uses a
+local copy of the unmodified [SwiftFormat 0.64.5 command-line executable](https://github.com/nicklockwood/SwiftFormat/releases/tag/0.64.5).
+It exercises the ARM64 slice on Windows. The executable is supplied separately.
+After a full Swift build, rebuild the affected overlays and run the check
+from the repository root with an up-to-date FX executable.
+
+```powershell
+./scripts/build_alchemy_swift.ps1 -Library all -OverlayOnly Foundation,Dispatch -Jobs 1
+python.exe -I scripts/apps-wave/verify_swiftformat.py `
+  --alchemy build-fx/Release/alchemy-fx.exe `
+  --runtime artifacts/alchemy-llvm-arm64 --runtime artifacts/alchemy-swift-arm64 `
+  --swiftformat C:/tools/swiftformat
+```
+
+The check formats standard input with the default rule set. It then uses a
+parent `.swiftformat` file and two nested source files in a temporary directory.
+It checks diagnostics and exit status before and after formatting, compares
+file contents byte for byte and confirms that a text file is left alone.
+Cache writes are disabled. This covers a small project, leaving other rules,
+project layouts, cache handling and the GUI application untested.
 
 ## OBS's overlay members: CoreFoundation, CoreMediaIO, CoreMedia, Foundation
 
@@ -421,7 +456,8 @@ the timer fires once.
 `DispatchGroup()` uses the guest dispatch runtime. The Swift overlay
 supports `enter()`, `leave()`, `wait()` and `wait(timeout:)`. The generic
 `DispatchQueue.sync(execute:)` runs on the target queue and returns the
-closure's value or rethrows its error.
+closure's value or rethrows its error. `DispatchTimeoutResult` is a frozen
+enum so precompiled ARM64 callers receive the result in `w0`.
 
 Guest tests: `alchemy_swift_overlay_members`
 (`tests/fixtures/macos/swift_overlay_members.swift`) and `alchemy_swift_dispatch_timer`
