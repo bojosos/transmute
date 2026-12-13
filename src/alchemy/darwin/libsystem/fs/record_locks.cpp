@@ -33,6 +33,7 @@ struct Table {
 };
 
 std::atomic<unsigned> held_files{0};
+thread_local std::uint32_t worker_pid{}, waiting_parent{};
 
 bool overlaps(const Entry& entry, std::int64_t start, std::int64_t end) { return entry.start < end && start < entry.end; }
 
@@ -54,7 +55,7 @@ bool owner_running(const Entry& entry) {
 struct File {
     host::Handle mutex, mapping;
     Table* table{};
-    unsigned own{};   // this process's entries
+    unsigned own{};   // all entries in this host, including any worker forks
 };
 std::mutex files_mutex;
 std::map<std::string, File, std::less<>> files;
@@ -110,12 +111,13 @@ void sweep(Table& table) {
     table.count = kept;
 }
 
-bool own_entry(const Entry& entry) { return entry.host_pid == host::process::current_pid() && entry.host_created == own_created(); }
+bool same_host(const Entry& entry) { return entry.host_pid == host::process::current_pid() && entry.host_created == own_created(); }
+bool own_entry(const Entry& entry, std::uint32_t pid) { return entry.guest_pid == pid && same_host(entry); }
 
-std::optional<Conflict> first_conflict(const Table& table, std::int64_t start, std::int64_t end, int type) {
+std::optional<Conflict> first_conflict(const Table& table, std::uint32_t pid, std::int64_t start, std::int64_t end, int type) {
     for (std::uint32_t index = 0; index < table.count; ++index) {
         const auto& entry = table.entries[index];
-        if (own_entry(entry) || !overlaps(entry, start, end)) continue;
+        if (own_entry(entry, pid) || !overlaps(entry, start, end)) continue;
         if (type == read_lock && entry.type == read_lock) continue;
         return Conflict{entry.type, entry.start, entry.end, entry.guest_pid};
     }
@@ -123,16 +125,17 @@ std::optional<Conflict> first_conflict(const Table& table, std::int64_t start, s
 }
 
 std::uint32_t guest_pid() {
+    if (worker_pid) return worker_pid;
     if (const auto self = process_tree::self()) return self->pid;
     return host::process::current_pid();
 }
 
-// Replaces this process's locks on [start, end) by `type`; returns this
-// process's entry count, or nullopt when the table has no room.
-std::optional<unsigned> apply(Table& table, std::int64_t start, std::int64_t end, int type) {
+// Replace only this guest's ranges. Keep the table alive for every owner
+// in this host, even if this guest no longer has any locks.
+std::optional<unsigned> apply(Table& table, std::uint32_t pid, std::int64_t start, std::int64_t end, int type) {
     std::vector<Entry> others, own;
     for (std::uint32_t index = 0; index < table.count; ++index)
-        (own_entry(table.entries[index]) ? own : others).push_back(table.entries[index]);
+        (own_entry(table.entries[index], pid) ? own : others).push_back(table.entries[index]);
     std::vector<Entry> next;
     for (const auto& entry : own) {
         if (!overlaps(entry, start, end)) { next.push_back(entry); continue; }
@@ -141,7 +144,7 @@ std::optional<unsigned> apply(Table& table, std::int64_t start, std::int64_t end
     }
     if (type != unlock) {
         Entry added{};
-        added.host_pid = host::process::current_pid(); added.guest_pid = guest_pid(); added.type = type;
+        added.host_pid = host::process::current_pid(); added.guest_pid = pid; added.type = type;
         added.host_created = own_created(); added.start = start; added.end = end;
         next.push_back(added);
     }
@@ -157,10 +160,46 @@ std::optional<unsigned> apply(Table& table, std::int64_t start, std::int64_t end
     for (const auto& entry : others) table.entries[count++] = entry;
     for (const auto& entry : merged) table.entries[count++] = entry;
     table.count = count;
-    return static_cast<unsigned>(merged.size());
+    return static_cast<unsigned>(merged.size()) + static_cast<unsigned>(std::count_if(others.begin(), others.end(), same_host));
+}
+
+// In-place removal keeps teardown allocation-free. files_mutex is held.
+void drop_owner(File& file, std::uint32_t pid) {
+    if (!file.own) return;
+    Guard guard(file.mutex);
+    auto& table = *file.table;
+    sweep(table);
+    std::uint32_t kept = 0;
+    unsigned local = 0;
+    for (std::uint32_t index = 0; index < table.count; ++index) {
+        const auto& entry = table.entries[index];
+        if (own_entry(entry, pid)) continue;
+        if (same_host(entry)) ++local;
+        table.entries[kept++] = entry;
+    }
+    table.count = kept;
+    file.own = local;
+    if (!local) held_files.fetch_sub(1);
 }
 
 } // namespace
+
+ForkOwner::ForkOwner(std::uint32_t child, std::uint32_t parent) noexcept {
+    worker_pid = child;
+    waiting_parent = parent;
+}
+
+ForkOwner::~ForkOwner() {
+    if (any_held()) {
+        std::lock_guard files_lock(files_mutex);
+        for (auto it = files.begin(); it != files.end();) {
+            const auto current = it++;
+            drop_owner(current->second, worker_pid);
+            close_if_unused(current->first);
+        }
+    }
+    worker_pid = waiting_parent = 0;
+}
 
 std::string file_key(std::intptr_t native) {
     const auto identity = host::files::identity(host::Handle{static_cast<std::uintptr_t>(native)});
@@ -175,6 +214,7 @@ std::string file_key(std::intptr_t native) {
 int set(const std::string& key, std::int64_t start, std::int64_t end, int type, bool wait, const std::function<bool()>& stop) {
     if (key.empty()) return 45;   // ENOTSUP
     if (start >= end) return 0;
+    const auto pid = guest_pid();
     for (auto delay = std::chrono::milliseconds(1);;) {
         {
             std::lock_guard files_lock(files_mutex);
@@ -182,12 +222,12 @@ int set(const std::string& key, std::int64_t start, std::int64_t end, int type, 
             if (!file) return 77;   // ENOLCK
             const auto before = file->own;
             std::optional<unsigned> result;
-            bool conflict = false;
+            std::optional<Conflict> conflict;
             {
                 Guard guard(file->mutex);
                 sweep(*file->table);
-                if (type != unlock && first_conflict(*file->table, start, end, type)) conflict = true;
-                else result = apply(*file->table, start, end, type);
+                if (type != unlock) conflict = first_conflict(*file->table, pid, start, end, type);
+                if (!conflict) result = apply(*file->table, pid, start, end, type);
             }
             if (!conflict) {
                 if (!result) { close_if_unused(key); return 77; }
@@ -197,6 +237,7 @@ int set(const std::string& key, std::int64_t start, std::int64_t end, int type, 
                 return 0;
             }
             close_if_unused(key);
+            if (wait && waiting_parent && conflict->pid == waiting_parent) return 11;   // EDEADLK
         }
         if (!wait) return 35;   // EAGAIN
         if (stop && stop()) return 89;
@@ -207,6 +248,7 @@ int set(const std::string& key, std::int64_t start, std::int64_t end, int type, 
 
 std::optional<Conflict> test(const std::string& key, std::int64_t start, std::int64_t end, int type) {
     if (key.empty() || start >= end) return std::nullopt;
+    const auto pid = guest_pid();
     std::lock_guard files_lock(files_mutex);
     auto* file = open_file(key);
     if (!file) return std::nullopt;
@@ -214,7 +256,7 @@ std::optional<Conflict> test(const std::string& key, std::int64_t start, std::in
     {
         Guard guard(file->mutex);
         sweep(*file->table);
-        result = first_conflict(*file->table, start, end, type == read_lock ? read_lock : write_lock);
+        result = first_conflict(*file->table, pid, start, end, type == read_lock ? read_lock : write_lock);
     }
     close_if_unused(key);
     return result;
@@ -222,15 +264,11 @@ std::optional<Conflict> test(const std::string& key, std::int64_t start, std::in
 
 void release_all(const std::string& key) {
     if (key.empty()) return;
+    const auto pid = guest_pid();
     std::lock_guard files_lock(files_mutex);
     const auto found = files.find(key);
     if (found == files.end()) return;
-    {
-        Guard guard(found->second.mutex);
-        static_cast<void>(apply(*found->second.table, INT64_MIN, to_end, unlock));
-    }
-    if (found->second.own) held_files.fetch_sub(1);
-    found->second.own = 0;
+    drop_owner(found->second, pid);
     close_if_unused(key);
 }
 

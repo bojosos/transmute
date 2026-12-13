@@ -60,6 +60,13 @@ std::uint32_t pidversion(std::uint32_t pid);
 // `version` is nonzero).
 bool alive(std::uint32_t pid, std::uint32_t version = 0);
 
+// Cooperative job control for a separate Alchemy child. A stop becomes
+// observable only when the child reaches a provider boundary or stops itself.
+void child_checkpoint();
+bool stop_self(std::uint32_t signal);
+bool control_child(std::uint32_t pid, std::uint32_t parent, bool resume);
+std::uint32_t child_change(std::uint32_t pid, std::uint32_t parent, bool stops, bool continues, bool consume);
+
 // Calls `on_exit(pid)` once when the process ends: on a host thread-pool
 // thread (never a guest thread), and at once (on the caller's thread) when
 // the process is already gone or has a different generation. Returns a token

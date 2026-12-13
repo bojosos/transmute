@@ -34,6 +34,7 @@ extern int execv(const char*, char* const[]);
 extern void _exit(int) __attribute__((noreturn));
 extern void exit(int) __attribute__((noreturn));
 extern pid_t waitpid(pid_t, int*, int);
+extern int waitid(int, unsigned, void*, int);
 extern pid_t wait4(pid_t, int*, int, void*);
 extern int kill(pid_t, int);
 extern pid_t getpid(void);
@@ -79,6 +80,8 @@ extern void free(void*);
 extern double sqrt(double);
 typedef void (*sig_t)(int);
 extern sig_t signal(int, sig_t);
+struct action { sig_t handler; unsigned mask, flags; };
+extern int sigaction(int, const struct action*, struct action*);
 extern int sigprocmask(int, const unsigned*, unsigned*);
 extern int sigpending(unsigned*);
 extern void* pthread_self(void);
@@ -153,6 +156,13 @@ static int child(int argc, char** argv) {
         out(1, "\n"); return 0;
     }
     if (same(mode, "write")) { out((int)parse(argv[3]), argv[4]); return 0; }
+    if (same(mode, "stop") || same(mode, "stop-exit")) {
+        if (kill(getpid(), 17)) return 7;
+        if (same(mode, "stop-exit")) return 42;
+        /* Stay in guest code after SIGCONT until the parent stops us again. */
+        for (int i = 0; i < 500; ++i) usleep(10000);
+        return 8;
+    }
     if (same(mode, "sleep")) { long ms = parse(argv[3]); while (ms > 0) { usleep(10000); ms -= 10; } return 0; }
     if (same(mode, "pid")) { out(1, "pid="); out(1, number(text, getpid())); out(1, " ppid="); out(1, number(text, getppid())); out(1, "\n"); return 0; }
     if (same(mode, "term")) { kill(getpid(), 15); return 99; }
@@ -327,6 +337,44 @@ static void test_fork_dup2(void) {
     /* The parent's own descriptors are unchanged: stdout still works, the pipe is closed. */
     check(fcntl(1, F_GETFD) != -1, t, "parent stdout open", errno);
     check(fcntl(p[1], F_GETFD) == -1, t, "parent pipe closed", 0);
+    done(t, before);
+}
+
+/* A fork inherits descriptors but not the parent's POSIX record locks.
+   The suspended parent and worker can share a host process. */
+static void test_fork_locks(void) {
+    enum { F_GETLK = 7, F_SETLK = 8, F_RDLCK = 1, F_UNLCK = 2, F_WRLCK = 3 };
+    struct lock { long long start, len; pid_t pid; short type, whence; };
+    const int before = failures; const char* t = "fork_record_locks";
+    char name[64] = "/tmp/alchemy-lock-";
+    number(name + length(name), getpid());
+    const int fd = open(name, O_RDWR | O_CREAT | 0x800 /* O_EXCL */, 0600);
+    if (fd < 0) { check(0, t, "open", errno); return; }
+    const int alias = dup(fd);
+    struct lock range = {0, 8, 0, F_WRLCK, 0};
+    check(alias >= 0 && !fcntl(fd, F_SETLK, &range), t, "parent write lock", errno);
+    int status = -1;
+    pid_t pid = fork();
+    if (pid == 0) {
+        range.type = F_RDLCK;
+        if (fcntl(fd, F_SETLK, &range) != -1 || errno != EAGAIN) _exit(1);
+        range.type = F_UNLCK;
+        if (fcntl(fd, F_SETLK, &range) || close(alias)) _exit(2);
+        range.type = F_WRLCK;
+        if (fcntl(fd, F_GETLK, &range) || range.type != F_WRLCK || range.pid != getppid()) _exit(3);
+        range.start = 8;
+        _exit(fcntl(fd, F_SETLK, &range) ? 4 : 0); /* released on child exit */
+    }
+    check(pid > 0 && waitpid(pid, &status, 0) == pid && status == 0, t, "child lock isolation", status);
+    range.start = 8;
+    check(!fcntl(fd, F_SETLK, &range), t, "child lock released", errno);
+    check(dup2(fd, alias) == alias, t, "dup2 closes an alias", errno);
+    range.start = 0; range.len = 16;
+    status = -1;
+    pid = fork();
+    if (pid == 0) _exit(fcntl(fd, F_SETLK, &range) ? 5 : 0);
+    check(pid > 0 && waitpid(pid, &status, 0) == pid && status == 0, t, "dup2 released parent locks", status);
+    close(alias); close(fd); unlink(name);
     done(t, before);
 }
 
@@ -548,7 +596,41 @@ static void test_interactive_shell(void) {
     done(t, before);
 }
 
+static void test_job_control(void) {
+    enum { WUNTRACED = 2, WEXITED = 4, WSTOPPED = 8, WCONTINUED = 16, WNOWAIT = 32 };
+    const char* t = "job_control";
+    const int before = failures;
+    char* args[] = {(char*)"c", (char*)"child", (char*)"stop", 0};
+    int status = -1;
+    int info[26] = {0};
+    pid_t pid = -1;
+    check(!posix_spawn(&pid, self, 0, 0, args, environ) && pid > 0, t, "spawn", pid);
+    if (pid <= 0) return;
+    check(!waitid(1, pid, info, WSTOPPED | WEXITED | WNOWAIT) && info[0] == 20 &&
+          info[2] == 5 && info[3] == pid && info[5] == 17, t, "peek CLD_STOPPED", info[2]);
+    if (failures != before) goto cleanup;
+    check(!waitpid(pid, &status, WNOHANG), t, "exit-only wait reported a stop", status);
+    check(waitpid(pid, &status, WUNTRACED) == pid && status == ((17 << 8) | 127), t, "consume stop", status);
+    check(!waitpid(pid, &status, WNOHANG | WUNTRACED), t, "stop repeated", status);
+    check(!kill(pid, 19), t, "SIGCONT", errno);
+    check(!waitid(1, pid, info, WCONTINUED | WNOWAIT) && info[2] == 6 && info[5] == 19, t, "peek CLD_CONTINUED", info[2]);
+    check(waitpid(pid, &status, WCONTINUED) == pid && status == ((19 << 8) | 127), t, "consume continue", status);
+    check(!kill(pid, 19) && !waitpid(pid, &status, WNOHANG | WCONTINUED), t, "spurious continue", status);
+    check(!kill(pid, 17), t, "parent SIGSTOP", errno);
+    check(waitpid(pid, &status, WUNTRACED) == pid && status == ((17 << 8) | 127), t, "second stop", status);
+cleanup:
+    check(!kill(pid, 9) && waitpid(pid, &status, 0) == pid && status == 9, t, "kill stopped child", status);
+    if (failures != before) return;
+    args[2] = (char*)"stop-exit";
+    check(!posix_spawn(&pid, self, 0, 0, args, environ) && pid > 0, t, "spawn stop-exit", pid);
+    if (failures != before) return;
+    check(waitpid(pid, &status, WUNTRACED) == pid && status == ((17 << 8) | 127), t, "initial stop", status);
+    check(!kill(pid, 19) && waitpid(pid, &status, 0) == pid && status == (42 << 8), t, "resume to exit", status);
+    done(t, before);
+}
+
 static void test_wait(void) {
+    test_job_control();
     const int before = failures; const char* t = "waitpid_status";
     int status = -1; pid_t pid;
     char* exit7[] = {(char*)"c", (char*)"child", (char*)"exit", (char*)"7", 0};
@@ -563,6 +645,16 @@ static void test_wait(void) {
     check(waitpid(pid, &status, 0) == pid && WIFSIGNALED(status) && WTERMSIG(status) == 15, t, "SIGTERM to itself", status);
     check(waitpid(-1, &status, WNOHANG) == -1 && errno == ECHILD, t, "no children ECHILD", errno);
     check(waitpid(getppid(), &status, 0) == -1 && errno == ECHILD, t, "not a child ECHILD", errno);
+    struct action saved, no_zombies = {0, 0, 0x20}; /* SIGCHLD with SA_NOCLDWAIT */
+    check(!sigaction(20, &no_zombies, &saved), t, "set SA_NOCLDWAIT", errno);
+    for (int ignored = 0; ignored < 2; ++ignored) {
+        if (ignored) check(signal(20, (sig_t)1) != (sig_t)-1, t, "ignore SIGCHLD", errno);
+        check(!posix_spawn(&pid, self, 0, 0, exit7, environ), t, "spawn discarded child", errno);
+        check(waitpid(pid, &status, 0) == -1 && errno == ECHILD, t, "unexpected zombie", status);
+    }
+    check(!sigaction(20, &saved, 0), t, "restore SIGCHLD", errno);
+    check(!posix_spawn(&pid, self, 0, 0, exit7, environ) && waitpid(pid, &status, 0) == pid &&
+          WIFEXITED(status) && WEXITSTATUS(status) == 7, t, "normal wait after restore", status);
     done(t, before);
 }
 
@@ -991,7 +1083,7 @@ int main(int argc, char** argv) {
     else if (same(test, "spawn")) test_spawn();
     else if (same(test, "boost")) test_boost();
     else if (same(test, "forkdup")) test_fork_dup2();
-    else if (same(test, "forktls")) test_fork_tls();
+    else if (same(test, "forktls")) { test_fork_tls(); test_fork_locks(); }
     else if (same(test, "wait")) test_wait();
     else if (same(test, "kqproc")) test_kqueue_proc();
     else if (same(test, "stackguard")) test_stack_guard();

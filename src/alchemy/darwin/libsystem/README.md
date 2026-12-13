@@ -165,8 +165,8 @@ libproc, SysV IPC), for `/usr/lib/libSystem.B.dylib` and its re-exports.
   `proc_pidfdinfo` describes this process's vnode descriptors only. Another thread's registers
   (`thread_get_state`, `thread_set_state`, `thread_abort(_safely)`) are not reachable.
 * **Limits.** A parent can terminate a child and collect its status, but
-  cannot invoke a handler in another process. Child stop and resume and
-  automatic `SIGCHLD` delivery are unavailable. Other limits include
+  cannot invoke a handler in another process. Child stops are cooperative
+  at provider calls. Automatic `SIGCHLD` delivery is unavailable. Other limits include
   real credentials (a virtual user 1000, or root with
   ALCHEMY_SUPERUSER=1), SysV shared memory, sandboxing, and external terminfo
   databases beyond the built-in `xterm-256color` entry (session launchd jobs

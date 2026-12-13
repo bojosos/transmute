@@ -31,13 +31,24 @@ struct Conflict {
     std::uint32_t pid{};           // guest pid of the owner
 };
 
+// A worker fork runs the child on a dedicated host thread while the parent
+// waits. Give that thread its own lock owner and drop its locks on exit.
+class ForkOwner {
+public:
+    ForkOwner(std::uint32_t child, std::uint32_t parent) noexcept;
+    ~ForkOwner();
+    ForkOwner(const ForkOwner&) = delete;
+    ForkOwner& operator=(const ForkOwner&) = delete;
+};
+
 // The table key of an open host file (a HANDLE on Windows, a descriptor
 // elsewhere); empty when the file has no stable identity.
 std::string file_key(std::intptr_t native);
 
 // Applies `type` to [start, end) for this process. 0 on success, else a
 // Darwin errno: 35 (EAGAIN) on a conflict without `wait`, 77 (ENOLCK) when
-// the table is full, 89 (ECANCELED) when `stop()` asks a wait to end.
+// the table is full, 89 (ECANCELED) when `stop()` asks a wait to end,
+// 11 (EDEADLK) when a worker would wait on the suspended parent.
 int set(const std::string& key, std::int64_t start, std::int64_t end, int type, bool wait,
         const std::function<bool()>& stop = {});
 

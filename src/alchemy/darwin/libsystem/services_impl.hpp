@@ -2280,6 +2280,13 @@ public:
         if (descriptor < 3) closed_standard[static_cast<std::size_t>(descriptor)] = false;
         return descriptor;
     }
+    // POSIX drops all record locks on this file when any descriptor closes,
+    // including the implicit close performed by dup2. File mutex held.
+    static void release_record_locks(const File& record) {
+        if (record.native && record.flock_owner && record_locks::any_held())
+            record_locks::release_all(record_locks::file_key(static_cast<std::intptr_t>(record.native.value)));
+    }
+    void release_overlay_locks(int descriptor);
     int duplicate(int descriptor, int minimum, std::optional<int> destination = {}, bool cloexec = false) {
         const int limit = nofile_limit();
         if (minimum < 0 || minimum >= limit || (destination && (*destination < 0 || *destination >= limit)))
@@ -2292,7 +2299,7 @@ public:
             if (!destination) {
                 while (result < limit && overlay->slots.contains(result)) ++result;
                 if (result >= limit) throw ServiceError{emfile};
-            }
+            } else release_overlay_locks(result);
             overlay->slots[result] = OverlaySlot{found->second.file, cloexec};
             return result;
         }
@@ -2339,6 +2346,7 @@ public:
         }
         if (replaced) {
             std::lock_guard lock(replaced->mutex);
+            release_record_locks(*replaced);
             if (replaced->native) host::close(replaced->native);
             replaced->native = {}; replaced->closed = true;
             replaced->release_flock();
@@ -2638,6 +2646,7 @@ public:
     std::uint64_t close(int descriptor) {
         if (overlay) {
             // The open file stays with the parent (or closes with its last slot).
+            release_overlay_locks(descriptor);
             if (!overlay->slots.erase(descriptor)) throw ServiceError{ebadf};
             return 0;
         }
@@ -2663,10 +2672,7 @@ public:
         }
         if (record->socket) { record->closed = true; record->release_socket(); return 0; }
         if (!record->native) throw ServiceError{ebadf};
-        // Closing any descriptor of a file releases all of this process's
-        // fcntl record locks on it (record_locks.hpp).
-        if (record->flock_owner && record_locks::any_held())
-            record_locks::release_all(record_locks::file_key(static_cast<std::intptr_t>(record->native.value)));
+        release_record_locks(*record);
         host::close(record->native);
         record->native = {};
         record->closed = true;

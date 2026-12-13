@@ -108,7 +108,8 @@ execution engine on x64 Windows and x64 Linux.
 
 * **Process isolation** needs broader mapping and thread support, reconstruction
   of framework state, and a way to avoid eagerly copying large private ranges.
-  Cross-process signal handlers and child stop/resume are still open.
+  Child stop and resume work at cooperative boundaries. CPU-bound guests,
+  automatic `SIGCHLD` delivery and cross-process signal handlers need work.
 * **Linux host completion** ([docs/ALCHEMY_HOST_LINUX.md](docs/ALCHEMY_HOST_LINUX.md)):
   case-insensitive lookups under the Alchemy root and any remaining desktop
   edge cases beyond the existing Wayland and X11/XCB backends.

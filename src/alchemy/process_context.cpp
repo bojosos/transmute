@@ -8,6 +8,7 @@
 #include "alchemy/released_ranges.hpp"
 #include "alchemy/perf.hpp"
 #include "alchemy/placeholder_exports.hpp"
+#include "alchemy/process_tree.hpp"
 #include "alchemy/registration_audit.hpp"
 #include "transmute/jit.hpp"
 
@@ -500,8 +501,10 @@ std::uint64_t ProcessContext::install_function(std::string symbol,
     auto key = export_key(library, symbol);
     const auto registered_library = std::string_view(key).substr(0, library.size());
     const auto registered_symbol = std::string_view(key).substr(library.size() + 1);
-    auto guarded = [symbol = std::move(symbol), library = std::move(library), inner = std::move(handler)]
+    auto guarded = [symbol = std::move(symbol), library = std::move(library), inner = std::move(handler),
+                    child = static_cast<bool>(child_launch)]
                    (transmute::CpuState& state, transmute::GuestMemory& memory) {
+        if (child) process_tree::child_checkpoint();
         if (auto* guard = current_fork_child_guard) guard->check_call(library, symbol);
         inner(state, memory);
     };

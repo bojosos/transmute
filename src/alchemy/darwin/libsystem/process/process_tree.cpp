@@ -27,7 +27,14 @@ struct Shared {
     char path[1024];
     char name[256];
     char cwd[1024];
+    // Independent of the record sequence: parent and child both update it.
+    std::atomic<std::uint32_t> job;
 };
+static_assert(std::atomic<std::uint32_t>::is_always_lock_free);
+
+// Low byte = current stop signal, SIGCONT, or zero when running. The
+// parent may request a stop but only a guest thread can acknowledge it.
+constexpr std::uint32_t request_stop = 0x100, reported = 0x200, sigstop = 17, sigcont = 19;
 
 void copy_text(char (&target)[1024], std::string_view value) { const auto n = std::min(value.size(), sizeof target - 1); std::memcpy(target, value.data(), n); target[n] = 0; }
 void copy_text(char (&target)[256], std::string_view value) { const auto n = std::min(value.size(), sizeof target - 1); std::memcpy(target, value.data(), n); target[n] = 0; }
@@ -51,7 +58,7 @@ std::mutex self_mutex;
 std::optional<Record> self_record;
 
 // The session-wide named section of a published record.
-std::string object_name(std::uint32_t pid) { return "alchemy-process-v2-" + std::to_string(pid); }
+std::string object_name(std::uint32_t pid) { return "alchemy-process-v3-" + std::to_string(pid); }
 
 host::Handle self_object;
 Shared* self_view{};
@@ -89,7 +96,80 @@ std::optional<Record> read_shared(const Shared& shared) {
     return std::nullopt;
 }
 
+template<class Action>
+bool with_child_job(std::uint32_t pid, std::uint32_t parent, Action action) {
+    const auto object = host::sections::open_existing(object_name(pid), true);
+    if (!object) return false;
+    const host::OwnedHandle owner(*object);
+    const auto view = host::sections::map(owner.get(), 0, sizeof(Shared), true);
+    if (!view) return false;
+    struct Unmap {
+        std::uintptr_t base;
+        ~Unmap() { static_cast<void>(host::sections::unmap(base)); }
+    } unmap{*view};
+    auto& shared = *reinterpret_cast<Shared*>(*view);
+    const auto record = read_shared(shared);
+    if (!record || record->pid != pid || record->ppid != parent) return false;
+    action(shared.job);
+    return true;
+}
+
 } // namespace
+
+void child_checkpoint() {
+    // The image publishes its record before guest execution and keeps its
+    // view until exit. Never hold a process or descriptor lock while parked.
+    if (!self_view) return;
+    auto& job = self_view->job;
+    for (;;) {
+        auto state = job.load(std::memory_order_acquire);
+        if (!state || state == sigcont) return;
+        if (state == request_stop) {
+            job.compare_exchange_strong(state, sigstop);
+            continue;
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(2));
+    }
+}
+
+bool stop_self(std::uint32_t signal) {
+    {
+        std::lock_guard lock(self_mutex);
+        if (!self_view || !self_record || self_record->ppid <= 1) return false;
+        self_view->job.store(signal, std::memory_order_release);
+    }
+    child_checkpoint();
+    return true;
+}
+
+bool control_child(std::uint32_t pid, std::uint32_t parent, bool resume) {
+    return with_child_job(pid, parent, [resume](auto& job) {
+        auto state = job.load();
+        for (;;) {
+            const bool running = !state || state == sigcont;
+            if (resume == running) return;
+            // SIGCONT before the child actually stops cancels the request.
+            const auto next = resume ? (state == request_stop ? 0U : sigcont) : request_stop;
+            if (job.compare_exchange_weak(state, next)) return;
+        }
+    });
+}
+
+std::uint32_t child_change(std::uint32_t pid, std::uint32_t parent, bool stops, bool continues, bool consume) {
+    std::uint32_t result = 0;
+    with_child_job(pid, parent, [&](auto& job) {
+        auto state = job.load();
+        while (state && !(state & (reported | request_stop))) {
+            if (!(state == sigcont ? continues : stops)) return;
+            const auto next = state == sigcont ? 0U : (state | reported);
+            if (!consume || job.compare_exchange_weak(state, next)) {
+                result = state;
+                return;
+            }
+        }
+    });
+    return result;
+}
 
 Record publish(Record record) {
     std::lock_guard lock(self_mutex);
@@ -107,8 +187,14 @@ Record publish(Record record) {
             if (const auto view = host::sections::map(self_object, 0, sizeof(Shared), true)) self_view = reinterpret_cast<Shared*>(*view);
         }
         // exec in place: the new image keeps the start time of the pid.
-        if (self_view && existed && !record.start_seconds)
-            if (const auto previous = read_shared(*self_view)) { record.start_seconds = previous->start_seconds; record.start_microseconds = previous->start_microseconds; }
+        if (self_view) {
+            const auto previous = existed ? read_shared(*self_view) : std::nullopt;
+            if (!previous || previous->pid != record.pid || previous->host_pid == record.host_pid)
+                self_view->job.store(0);
+            if (previous && !record.start_seconds) {
+                record.start_seconds = previous->start_seconds; record.start_microseconds = previous->start_microseconds;
+            }
+        }
     }
     if (!record.start_seconds) {
         record.start_seconds = started / 1'000'000'000ULL;

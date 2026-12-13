@@ -166,6 +166,16 @@ std::uint32_t DarwinServices::Impl::process_id() const {
 
 bool DarwinServices::Impl::fork_child_handles_exit() const noexcept { return fork_child != nullptr; }
 
+void DarwinServices::Impl::release_overlay_locks(int descriptor) {
+    // A temporary posix_spawn file-action overlay is not a close by the caller.
+    if (!fork_child || overlay != &fork_child->table || !record_locks::any_held()) return;
+    const auto found = overlay->slots.find(descriptor);
+    if (found == overlay->slots.end() || !found->second.file) return;
+    const auto& file = *found->second.file;
+    std::lock_guard lock(file.mutex);
+    release_record_locks(file);
+}
+
 void DarwinServices::Impl::fork_child_exit(std::uint32_t status) {
     if (!fork_child) throw ServiceError{enosys};
     fork_child->exit_status = status & 0xff;
@@ -792,7 +802,12 @@ void DarwinServices::Impl::install_process_services() {
     });
 
     // ---- fork / vfork ----
-    const auto fork = [this, register_child](transmute::CpuState& s, transmute::GuestMemory& m) -> std::uint64_t {
+    const auto discard_child_exit = [this] {
+        std::lock_guard lock(mutex);
+        const auto& action = signal_table()[20]; // SIGCHLD
+        return action.handler == 1 || (action.flags & 0x20U); // SIG_IGN or SA_NOCLDWAIT
+    };
+    const auto fork = [this, register_child, discard_child_exit](transmute::CpuState& s, transmute::GuestMemory& m) -> std::uint64_t {
         auto& parent_engine = context.calling_engine();
         // The stack above the caller's SP is restored after the child: the
         // child's writes to the frames it shares with the parent stay private.
@@ -886,6 +901,7 @@ void DarwinServices::Impl::install_process_services() {
             auto& guard = ProcessContext::fork_child_guard();
             const auto previous_guard = guard;
             overlay = &child->table; fork_child = child.get(); guard = child.get();
+            const record_locks::ForkOwner lock_owner(child->pseudo_pid, child->parent_pid);
             try {
                 const auto result = worker->run();
                 if (!child->exec_process && !child->exit_status && !child->fault_signal && !engine_stop_requested(*worker))
@@ -927,6 +943,7 @@ void DarwinServices::Impl::install_process_services() {
             return spawned.pid;
         }
         // A fault, signal, or child exit without a running process.
+        if (discard_child_exit()) return child->pseudo_pid;
         std::lock_guard lock(children_mutex);
         Child pseudo; pseudo.pid = child->pseudo_pid; pseudo.pgid = child->pgid;
         pseudo.pseudo_status = child->fault_signal ? child->fault_signal : (*child->exit_status & 0xff) << 8;
@@ -1158,7 +1175,10 @@ void DarwinServices::Impl::install_process_services() {
 
     // ---- wait ----
     // Selects a child: pid > 0 that pid, -1 any, 0 this group, < -1 group -pid.
-    const auto wait_child = [this](std::int64_t selector, std::uint64_t options, bool consume) -> std::pair<std::uint32_t, std::uint32_t> {
+    // Use waitid's event bits internally. Reading a job change never reaps
+    // the child, closes its process handle or accounts for its CPU time.
+    const auto wait_child = [this, discard_child_exit](std::int64_t selector, std::uint64_t options) -> std::pair<std::uint32_t, std::uint32_t> {
+        const bool consume = !(options & 0x20), stops = (options & 8) != 0, continues = (options & 16) != 0;
         const auto matches = [&](const Child& child) {
             if (!child.waitable) return false;
             if (selector > 0) return child.pid == static_cast<std::uint32_t>(selector);
@@ -1168,13 +1188,14 @@ void DarwinServices::Impl::install_process_services() {
         };
         for (;;) {
             std::vector<host::Handle> pending;
+            const bool discard = discard_child_exit();
             {
                 std::lock_guard lock(children_mutex);
                 bool any = false;
-                for (auto it = children.begin(); it != children.end(); ++it) {
-                    auto& child = it->second;
+                for (auto it = children.begin(); it != children.end();) {
+                    const auto current = it++;
+                    auto& child = current->second;
                     if (!matches(child)) continue;
-                    any = true;
                     std::optional<std::uint32_t> status = child.pseudo_status;
                     bool ended = !child.process;
                     if (!status) if (const auto code = ended_child(child.process)) { status = darwin_wait_status(*code); ended = true; }
@@ -1184,9 +1205,20 @@ void DarwinServices::Impl::install_process_services() {
                     // CPU time it used. Alchemy delivers no SIGCHLD, so
                     // nothing else can report the child a second time.
                     if (!status && child.kill_certain) status = child.killed_by & 0x7f;
-                    if (!status) { if (child.process) pending.push_back(child_process(child.process)); continue; }
+                    if (!status) {
+                        any = true;
+                        if (child.process) {
+                            if (stops || continues) {
+                                const auto signal = process_tree::child_change(child.pid, process_id(), stops, continues, consume);
+                                if (signal) return {child.pid, (signal << 8) | 127U};
+                            }
+                            pending.push_back(child_process(child.process));
+                        }
+                        continue;
+                    }
+                    if (!discard && !(options & 4)) continue;
                     const std::pair<std::uint32_t, std::uint32_t> result{child.pid, *status};
-                    if (consume) {
+                    if (consume || discard) {
                         if (child.process && ended) {
                             if (const auto used = host::process::usage(child.pid)) {
                                 reaped_user_ns += used->user_ns;
@@ -1197,8 +1229,11 @@ void DarwinServices::Impl::install_process_services() {
                             host::close(child_process(child.process));
                         }
                         else if (child.process) retire_child_process(child.process, child.pid);
-                        children.erase(it);
+                        children.erase(current);
                     }
+                    // SIG_IGN and SA_NOCLDWAIT still allow waiting for stops,
+                    // but an exited child cannot supply a zombie status.
+                    if (discard) continue;
                     return result;
                 }
                 if (!any) throw ServiceError{echild};
@@ -1207,7 +1242,7 @@ void DarwinServices::Impl::install_process_services() {
             if (process_exiting(context)) throw ServiceError{eintr_error};
             if (pending.size() > host::sync::max_wait_handles) pending.resize(host::sync::max_wait_handles);
             if (pending.empty()) std::this_thread::sleep_for(std::chrono::milliseconds(50));
-            else static_cast<void>(host::sync::wait_any(pending, 50'000'000));
+            else static_cast<void>(host::sync::wait_any(pending, (stops || continues) ? 5'000'000 : 50'000'000));
         }
     };
     const auto wait_common = [this, wait_child](auto& s, auto& m, std::int64_t selector, std::uint64_t status_address,
@@ -1216,7 +1251,7 @@ void DarwinServices::Impl::install_process_services() {
         if (status_address) validate(m, status_address, 4, true);
         if (usage) validate(m, usage, 144, true);
         static_cast<void>(s);
-        const auto [pid, status] = wait_child(selector, options, true);
+        const auto [pid, status] = wait_child(selector, 4 | (options & 0x11) | ((options & 2) ? 8 : 0));
         if (pid && status_address) m.write32(status_address, status);
         if (pid && usage) {
             // struct rusage: ru_utime @0 and ru_stime @16 (struct timeval); the rest stays 0.
@@ -1243,22 +1278,25 @@ void DarwinServices::Impl::install_process_services() {
         context.install_export(std::string(system_library), alias,
             *context.resolve(system_library, std::string_view(alias).substr(0, std::string_view(alias).find('$'))));
     // int waitid(idtype_t, id_t, siginfo_t*, int): P_ALL 0, P_PID 1, P_PGID 2;
-    // WEXITED 4, WNOHANG 1, WNOWAIT 0x20.
+    // WEXITED 4, WSTOPPED 8, WCONTINUED 16, WNOHANG 1, WNOWAIT 0x20.
     install("_waitid", [wait_child](auto& s, auto& m) -> std::uint64_t {
         const std::uint64_t type = s.x[0], options = s.x[3];
         const auto id = static_cast<std::uint32_t>(s.x[1]);
-        if (type > 2 || !(options & 4) || (options & ~(1ULL | 2ULL | 4ULL | 8ULL | 0x10ULL | 0x20ULL))) throw ServiceError{einval};
+        if (type > 2 || !(options & 0x1c) || (options & ~0x3dULL)) throw ServiceError{einval};
         const std::int64_t selector = type == 0 ? -1 : type == 1 ? static_cast<std::int64_t>(id) : -static_cast<std::int64_t>(id);
         if (type == 2 && id <= 1) throw ServiceError{einval};
-        const auto [pid, status] = wait_child(selector, options, !(options & 0x20));
+        if (s.x[2]) validate(m, s.x[2], 104, true);
+        const auto [pid, status] = wait_child(selector, options);
         if (s.x[2]) {
-            validate(m, s.x[2], 104, true); m.fill_bytes(s.x[2], 0, 104);
+            m.fill_bytes(s.x[2], 0, 104);
             if (pid) {
-                const bool signaled = (status & 0x7f) != 0;
+                const bool job_change = (status & 0x7f) == 127;
+                const bool signaled = !job_change && (status & 0x7f) != 0;
+                const auto detail = signaled ? (status & 0x7f) : ((status >> 8) & 0xff);
                 m.write32(s.x[2], 20);                              // si_signo SIGCHLD
-                m.write32(s.x[2] + 8, signaled ? 2U : 1U);          // si_code CLD_KILLED / CLD_EXITED
+                m.write32(s.x[2] + 8, job_change ? (detail == 19 ? 6U : 5U) : (signaled ? 2U : 1U));
                 m.write32(s.x[2] + 12, pid); m.write32(s.x[2] + 16, 1000);
-                m.write32(s.x[2] + 20, signaled ? (status & 0x7f) : ((status >> 8) & 0xff));
+                m.write32(s.x[2] + 20, detail);
             }
         }
         return 0;
@@ -1338,7 +1376,8 @@ void DarwinServices::Impl::install_process_services() {
         }
         if (signal_ignored_by_default(signal)) return 0;
         if (signal_stops_by_default(signal)) {
-            std::cerr << "alchemy: stopping a process (signal " << signal << ") is unsupported" << std::endl;
+            if (!fork_child && context.child_launch && process_tree::stop_self(static_cast<std::uint32_t>(signal))) return 0;
+            std::cerr << "alchemy: a job-control stop needs a separate Alchemy child process" << std::endl;
             throw ServiceError{enotsup_error};
         }
         if (fork_child) fork_child_signal(static_cast<std::uint32_t>(signal));
@@ -1354,7 +1393,15 @@ void DarwinServices::Impl::install_process_services() {
         terminate_by_signal(static_cast<int>(signal), reason);
     };
     const auto signal_child = [this](Child& child, std::uint64_t signal) -> std::uint64_t {
-        if (!signal || child.pseudo_status || signal_ignored_by_default(signal)) return 0;
+        if (!signal || child.pseudo_status) return 0;
+        if (signal == 17 || signal == 19) {
+            if (child.killed_by || !child.process || ended_child(child.process)) return 0;
+            if (process_tree::control_child(child.pid, process_id(), signal == 19)) return 0;
+            // A just-spawned child may not have published its record yet.
+            if (signal == 19) return 0;
+            throw ServiceError{eagain_error};
+        }
+        if (signal_ignored_by_default(signal)) return 0;
         if (signal_stops_by_default(signal)) {
             std::cerr << "alchemy: stopping a child process (signal " << signal << ") is unsupported" << std::endl;
             throw ServiceError{enotsup_error};
@@ -1816,7 +1863,7 @@ void DarwinServices::Impl::install_process_services() {
         { std::lock_guard stream_lock(*value.lock); static_cast<void>(close(value.descriptor)); }
         { std::lock_guard lock(mutex); streams.erase(s.x[0]); }
         context.release_guest(s.x[0]);
-        return wait_child(pid, 0, true).second;
+        return wait_child(pid, 4).second;
     });
     // The name with both _POSIX_C_SOURCE and _DARWIN_C_SOURCE. Darwin's version
     // also takes "r+" (one bidirectional socket); here that mode stays EINVAL.
@@ -1830,7 +1877,7 @@ void DarwinServices::Impl::install_process_services() {
         request.target = ExecTarget{"sh", context.executable, "/bin/sh", std::move(argv)};
         try {
             const auto spawned = start(request, "/bin/sh");
-            return wait_child(spawned.pid, 0, true).second;
+            return wait_child(spawned.pid, 4).second;
         } catch (const ServiceError&) { return 127U << 8; }
     }, UINT32_MAX);
 }

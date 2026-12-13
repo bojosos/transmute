@@ -75,24 +75,25 @@ can exit before starting a separate process.
 
 ### Exit status and signals
 
-`waitpid`, `wait`, `wait3`, `wait4` and `waitid` read the Windows exit code of
-the child and decode it into a Darwin `<sys/wait.h>` status word:
+`waitpid`, `wait`, `wait3`, `wait4` and `waitid` translate host exits and
+guest job-control changes into Darwin wait results.
 
 | Child exit | Status |
 | --- | --- |
 | `exit(n)` | `WIFEXITED`, `WEXITSTATUS == n & 0xff` |
-| Ended by a signal's default action: `kill()` from its parent, `raise`/`kill(getpid())`, a fatal guest fault | `WIFSIGNALED`, `WTERMSIG`. The child exits with `0x41430000 | signal`. A top-level process keeps the shell status 128 + signal. |
+| Ended by a signal's default action after `kill`, `raise` or a fatal guest fault | `WIFSIGNALED`, `WTERMSIG`. The child exits with `0x41430000 \| signal`. A top-level process keeps the shell status 128 + signal. |
 | Host crash (NTSTATUS) | `WIFSIGNALED`: SIGSEGV, SIGILL, SIGFPE, SIGINT or SIGABRT, otherwise SIGKILL |
 
-Options:
-
-- `WNOHANG` is supported. `WUNTRACED` and `WCONTINUED` are accepted and never
-  report stops.
-- `waitid` supports `P_ALL`, `P_PID` and `P_PGID`, with `WEXITED`, `WNOHANG`
-  and `WNOWAIT`. It fills `si_signo`, `si_code`, `si_pid`, `si_uid` and
-  `si_status`.
+- `waitpid`, `wait3` and `wait4` accept `WNOHANG`, `WUNTRACED` and
+  `WCONTINUED`. A stop or continuation is reported once and leaves the
+  child available for a later exit wait.
+- `waitid` supports `P_ALL`, `P_PID` and `P_PGID`. Select one or more of
+  `WEXITED`, `WSTOPPED` and `WCONTINUED`. `WNOWAIT` peeks without consuming
+  the status. `WNOHANG` returns immediately. The result includes `si_signo`,
+  `si_code`, `si_pid`, `si_uid` and `si_status`.
 - `pid == 0` and `pid < -1` select a process group.
-- `wait4` and `wait3` return a zeroed `rusage`.
+- `wait4` and `wait3` populate user and system CPU time when host usage is
+  available for the reaped process. Other fields are zero.
 
 `kill(pid, sig)` behaves as follows:
 
@@ -105,8 +106,13 @@ Options:
     signal that ended it), not when the host has finished tearing the process
     down (seconds for a large process); until then its pid is not reused and
     `kill()` answers ESRCH. Other signals alone wait for the host process.
-  - Signals that are ignored by default do nothing.
-  - SIGSTOP and SIGTSTP fail with ENOTSUP.
+  - `SIGSTOP` requests a cooperative stop in a separate Alchemy child.
+    The parent can observe `WIFSTOPPED` after a guest thread reaches a
+    provider call. `SIGCONT` resumes it. A child can also stop itself
+    inside a signal handler. A stop before the child publishes its process
+    record can return `EAGAIN`. Parent-sent `SIGTSTP`, `SIGTTIN` and
+    `SIGTTOU` still fail with `ENOTSUP`.
+  - Other signals ignored by default do nothing.
   - Signal 0 checks that the child exists.
 - **Process groups.** `pid == 0`, `pid < -1` and `killpg` signal every child
   in the group. `pid == -1` signals every child.
@@ -119,8 +125,12 @@ Options:
 - **Other host processes.** Signal 0 checks that the process exists. Any other
   signal fails with EPERM.
 
-There is no SIGCHLD: guest signal handlers are only called for signals a
-thread sends to its own process.
+With `SIGCHLD` explicitly ignored or `SA_NOCLDWAIT` set, waits discard
+exited children and report `ECHILD` once no matching child remains.
+Automatic `SIGCHLD` handler delivery remains open. Stops are cooperative.
+CPU-only loops, blocking host operations and other threads may keep running
+until they reach a provider call. A temporary fork worker cannot park
+independently of its parent.
 
 ## Pipes and descriptors
 
@@ -324,8 +334,14 @@ An unblocked `pthread_kill` can interrupt `sleep`, `usleep` and `nanosleep`.
 The recipient runs the handler on its own guest thread. `sleep` returns the
 unslept seconds, rounded up. The other two calls report `EINTR`, and
 `nanosleep` stores the remaining time when requested. A CPU-bound thread
-still needs to reach a signal delivery point. Child stop and resume remain
-unsupported.
+still needs to reach a signal delivery point.
+
+The worker owns its own POSIX record locks. It sees conflicts with the
+parent's ranges through `F_GETLK` and `F_SETLK`. Closing a descriptor,
+replacing one with `dup2` or exiting releases the worker's locks on the
+affected files. A blocking request that would wait on the suspended parent
+returns `EDEADLK`. Locks acquired by the worker do not transfer to the
+replacement process on exec.
 
 **Checks.** Every libSystem call on the child side passes a guard:
 `ProcessContext::install_function` wraps every provider. Allowed calls:
@@ -735,14 +751,14 @@ job object that must be empty once the top-level process has exited:
 | `spawn` | `posix_spawn` with `adddup2`/`addclose` capturing child stdout (argv with spaces), argv[0], `posix_spawnp("sh")`, ENOENT, `addopen` with a relative path |
 | `boost` | The boost::process sequence: pipe, FD_CLOEXEC, fork, execve, error through the pipe, `_exit(1)`, plus the parent-frame write staying private |
 | `forkdup` | `vfork`, `dup2` onto stdout, `close`, `execv`. The parent's own table is unchanged |
-| `wait` | `exit(7)`, WNOHANG, `wait4(-1)`, a child killing itself with SIGTERM (`WIFSIGNALED`), ECHILD |
+| `wait` | Normal and signaled exits, stop and continue with `waitpid` and `waitid`, `WNOWAIT`, `WNOHANG`, `SA_NOCLDWAIT` and explicit `SIGCHLD` ignore |
 | `popen` | `popen` "r" with `fgets`, `pclose` statuses, `popen` "w", `system(NULL)`, `system` status, 127, an unsupported-syntax status of 2 |
 | `cloexec` | `O_CLOEXEC`, `FD_CLOEXEC` and dup: exactly the right descriptors are inherited; `POSIX_SPAWN_CLOEXEC_DEFAULT` with `addinherit_np` |
 | `kill` | `kill(pid, 0)`, SIGTERM and SIGKILL to a process group, then `waitpid` |
 | `violation` | A forbidden worker call makes `fork()` fail with ENOSYS |
 | `childexit` | FX collects a worker's bare `_exit` and restores the parent's global data |
 | `forkprocess` | A separate child resumes after `fork`, exchanges pipe data with the parent and keeps stack, globals and heap private |
-| `forktls` | The child can use a thread-local variable before exec without changing the parent's value |
+| `forktls` | Thread-local access before exec, independent record locks, close and `dup2` cleanup |
 | `forkmap` | Private mappings diverge while shared file and anonymous writes remain visible |
 | `forklimit` | A snapshot over the size limit fails without creating a worker |
 | `shell` | Quoting, expansion, defaults, `&&`/`||`, a pipeline into a guest child, environment prefixes |
