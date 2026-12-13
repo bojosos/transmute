@@ -37,8 +37,8 @@ function(alchemy_gui_objc_tests)
             DEPENDS "${macos_dir}/${name}.o" "${macos_dir}/link_system.dylib" "${macos_dir}/link_objc.dylib" VERBATIM)
         list(APPEND objc_programs "${macos_dir}/${name}")
     endforeach()
-    # Objective-C exceptions throw and unwind through the guest LLVM libc++abi and libunwind,
-    # which only a --runtime-dir supplies, so this fixture links them and runs with it.
+    # Exercise both explicit LLVM dependencies and an ordinary Objective-C
+    # executable that leaves the exception runtime to libobjc and libSystem.
     if(EXISTS "${ALCHEMY_LLVM_RUNTIME_DIR}/libc++abi.dylib" AND EXISTS "${ALCHEMY_LLVM_RUNTIME_DIR}/libunwind.dylib")
         add_custom_command(OUTPUT "${macos_dir}/objc_exceptions.o"
             COMMAND "${ALCHEMY_CLANG}" --target=arm64-apple-macos11
@@ -48,15 +48,21 @@ function(alchemy_gui_objc_tests)
                 -I "${PROJECT_SOURCE_DIR}/runtime/include" -I "${PROJECT_SOURCE_DIR}/tests/fixtures/macos" -c
                 "${objc_fixture_dir}/objc_exceptions.m" -o "${macos_dir}/objc_exceptions.o"
             DEPENDS "${objc_fixture_dir}/objc_exceptions.m" "${PROJECT_SOURCE_DIR}/tests/fixtures/macos/alchemy_objc_fixture.h" VERBATIM)
-        add_custom_command(OUTPUT "${macos_dir}/objc_exceptions"
-            COMMAND "${ALCHEMY_LD64_LLD}" ${macos_link_options} -e _main -undefined dynamic_lookup -rpath @loader_path "-L${ALCHEMY_LLVM_RUNTIME_DIR}"
-                "${macos_dir}/objc_exceptions.o" "${ALCHEMY_LLVM_RUNTIME_DIR}/libc++abi.dylib" "${ALCHEMY_LLVM_RUNTIME_DIR}/libunwind.dylib"
-                "${macos_dir}/link_system.dylib" "${macos_dir}/link_objc.dylib" -o "${macos_dir}/objc_exceptions"
-            DEPENDS "${macos_dir}/objc_exceptions.o" "${macos_dir}/link_system.dylib" "${macos_dir}/link_objc.dylib" VERBATIM)
-        list(APPEND objc_programs "${macos_dir}/objc_exceptions")
-        add_test(NAME alchemy_gui_objc_exceptions COMMAND alchemy-fx --runtime-dir "${ALCHEMY_LLVM_RUNTIME_DIR}" "${macos_dir}/objc_exceptions")
-        set_tests_properties(alchemy_gui_objc_exceptions PROPERTIES TIMEOUT 120
-            PASS_REGULAR_EXPRESSION "Objective-C exceptions: 1111 3")
+        foreach(name IN ITEMS objc_exceptions objc_exceptions_implicit)
+            set(llvm_libs)
+            if(name STREQUAL "objc_exceptions")
+                set(llvm_libs "${ALCHEMY_LLVM_RUNTIME_DIR}/libc++abi.dylib" "${ALCHEMY_LLVM_RUNTIME_DIR}/libunwind.dylib")
+            endif()
+            add_custom_command(OUTPUT "${macos_dir}/${name}"
+                COMMAND "${ALCHEMY_LD64_LLD}" ${macos_link_options} -e _main -undefined dynamic_lookup -rpath @loader_path "-L${ALCHEMY_LLVM_RUNTIME_DIR}"
+                    "${macos_dir}/objc_exceptions.o" ${llvm_libs}
+                    "${macos_dir}/link_system.dylib" "${macos_dir}/link_objc.dylib" -o "${macos_dir}/${name}"
+                DEPENDS "${macos_dir}/objc_exceptions.o" ${llvm_libs} "${macos_dir}/link_system.dylib" "${macos_dir}/link_objc.dylib" VERBATIM)
+            list(APPEND objc_programs "${macos_dir}/${name}")
+            add_test(NAME alchemy_gui_${name} COMMAND alchemy-fx --runtime-dir "${ALCHEMY_LLVM_RUNTIME_DIR}" "${macos_dir}/${name}")
+            set_tests_properties(alchemy_gui_${name} PROPERTIES TIMEOUT 120
+                PASS_REGULAR_EXPRESSION "Objective-C exceptions: 1111 3")
+        endforeach()
     endif()
     # The hand-encoded dispatcher in objc_runtime.cpp must equal dispatch.S.
     add_custom_command(OUTPUT "${macos_dir}/objc_dispatch.o"

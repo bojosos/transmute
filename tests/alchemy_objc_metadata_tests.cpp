@@ -139,6 +139,22 @@ void malformed_metadata_is_transactional() {
     const std::array overflow{invalid};
     rejects([&] { static_cast<void>(alchemy::parse_objc_images(f.process, f.engine, overflow)); }, "overflow");
 }
+void static_classes_cannot_impersonate_realized_classes() {
+    Fixture f;
+    constexpr auto parent = base + 2048, data = base + 2112;
+    f.engine.write64(base + 72, parent);
+    f.engine.write64(parent + 32, data | (1ULL << 63));
+    f.engine.write32(data, 1U << 31);
+    rejects([&] { static_cast<void>(f.parse()); }, "realized class 0x100000800 has corrupt data pointer");
+    f.engine.write32(data, 0);
+    rejects([&] { static_cast<void>(f.parse()); }, "static class has a runtime data pointer");
+    f.engine.write64(parent + 32, 0x8000000600000000ULL);
+    rejects([&] { static_cast<void>(f.parse()); }, "outside loaded image");
+    f.engine.write64(base + 72, 0);
+    f.engine.write64(base + 96, data | (1ULL << 63));
+    f.engine.write32(data, 1U << 31);
+    rejects([&] { static_cast<void>(f.parse()); }, "realized class 0x100000040 has corrupt data pointer");
+}
 void protocols_and_references() {
     Fixture f;
     constexpr auto first = base + 2048, second = base + 2160;
@@ -216,7 +232,7 @@ void forbids_associated_objects() {
 int main() {
     try {
         ordinary_and_small_methods(); ivars_categories_and_nonlazy_lists(); malformed_metadata_is_transactional();
-        protocols_and_references(); forbids_associated_objects();
+        static_classes_cannot_impersonate_realized_classes(); protocols_and_references(); forbids_associated_objects();
         std::cout << "Objective-C metadata tests passed\n";
         return 0;
     } catch (const std::exception& error) { std::cerr << error.what() << '\n'; return 1; }

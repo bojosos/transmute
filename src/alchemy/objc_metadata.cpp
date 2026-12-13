@@ -78,15 +78,29 @@ public:
         }
         std::set<std::uint64_t> classes, categories, listed;
         std::vector<std::uint64_t> pending;
+        const auto decode_pair = [&](std::uint64_t address) {
+            // A class reached through a non-lazy list can reference a
+            // superclass that has no class-list entry of its own. Validate
+            // locally embedded parent data before using the subclass.
+            if (address % 8) malformed("unaligned class pointer");
+            range(address, 40);
+            const auto parent = memory_.read64(add(address, 8));
+            if (parent && parent >= image.begin && parent < image.end && !classes.contains(parent)) {
+                if (parent % 8) malformed("unaligned superclass pointer");
+                range(parent, 40);
+                check_static_data(parent, memory_.read64(add(parent, 32)));
+            }
+            auto ordinary = klass(address, false);
+            auto meta = klass(ordinary.metaclass, true, ordinary.swift && ordinary.name.empty());
+            if (ordinary.name != meta.name) malformed("class and metaclass names differ");
+            result.classes.push_back(std::move(ordinary));
+            result.classes.push_back(std::move(meta));
+        };
         for (const auto& section : image.sections) {
             if (section.name == "__objc_classlist") {
                 pointers(section, [&](auto address) {
                     if (!classes.insert(address).second) malformed("duplicate class-list entry");
-                    auto ordinary = klass(address, false);
-                    auto meta = klass(ordinary.metaclass, true, ordinary.swift && ordinary.name.empty());
-                    if (ordinary.name != meta.name) malformed("class and metaclass names differ");
-                    result.classes.push_back(std::move(ordinary));
-                    result.classes.push_back(std::move(meta));
+                    decode_pair(address);
                 });
             } else if (section.name == "__objc_stublist") {
                 pointers(section, [&](auto address) {
@@ -140,14 +154,7 @@ public:
         // from __objc_classlist/__objc_catlist in some clang/ld outputs; decode it
         // on demand just as objc4 does.
         for (const auto address : result.nonlazy_classes) {
-            if (!classes.contains(address)) {
-                auto ordinary = klass(address, false);
-                auto meta = klass(ordinary.metaclass, true, ordinary.swift && ordinary.name.empty());
-                if (ordinary.name != meta.name) malformed("class and metaclass names differ");
-                classes.insert(address);
-                result.classes.push_back(std::move(ordinary));
-                result.classes.push_back(std::move(meta));
-            }
+            if (classes.insert(address).second) decode_pair(address);
         }
         for (const auto address : result.nonlazy_categories) {
             if (!categories.contains(address)) {
@@ -353,11 +360,25 @@ private:
         if (result.size >= 96) result.class_properties = properties(memory_.read64(add(address, 88)));
         return result;
     }
+    void check_static_data(std::uint64_t address, std::uint64_t data) const {
+        constexpr auto fast_is_rw_pointer = 1ULL << 63;
+        constexpr auto rw_realized = 1U << 31;
+        if (!(data & fast_is_rw_pointer)) return;
+        const auto rw = data & ~(fast_is_rw_pointer | 7ULL);
+        // range() proves this is mapped image data, not a heap allocation.
+        // Never follow any of the untrusted mutable class_rw_t pointers.
+        range(rw, 4);
+        if (memory_.read32(rw) & rw_realized)
+            throw InvalidRealizedClassData("realized class 0x" + hex64(address) +
+                " has corrupt data pointer: malloc_size(0x" + hex64(rw) + ") = 0");
+        malformed("static class has a runtime data pointer");
+    }
     ObjcClassInfo klass(std::uint64_t address, bool meta, bool lazy_meta = false,
                         ObjcLayoutPhase phase = ObjcLayoutPhase::registration) const {
         if (address % 8) malformed("unaligned class pointer");
         range(address, 40);
         const auto data = memory_.read64(add(address, 32));
+        if (!runtime_) check_static_data(address, data);
         // FAST_IS_SWIFT_LEGACY (1) and FAST_IS_SWIFT_STABLE (2): Swift class metadata.
         const bool swift = (data & 3) != 0;
         const auto ro = data & ~7ULL;
@@ -488,6 +509,7 @@ std::vector<ObjcImageInfo> parse_objc_images(const ProcessContext& process,
         if (!ids.insert(image.module_id).second) malformed("duplicate image identity in batch");
         // A failure names the image it is in.
         try { result.push_back(decoder.image(image)); }
+        catch (const InvalidRealizedClassData&) { throw; }
         catch (const std::runtime_error& error) {
             throw std::runtime_error(std::string(error.what()) + " (in " + (image.name.empty() ? "an unnamed image" : image.name) + ")");
         }

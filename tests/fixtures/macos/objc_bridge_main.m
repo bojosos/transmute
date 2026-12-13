@@ -1,6 +1,11 @@
 #include "objc_leaf.h"
 static int (*plugin_loads)(void);
 static int loads_during_open;
+// This category must override the dependency's category even though the
+// loader discovers the executable first.
+@implementation AlchemyLeaf (ExecutableOverrides)
++ (unsigned long)categoryValue { return 2; }
+@end
 @interface AlchemyDerived : AlchemyLeaf
 @end
 @implementation AlchemyDerived
@@ -19,6 +24,7 @@ int main(void) {
     id leaf = alchemy_leaf_create();
     AlchemyDerived *derived = [[AlchemyDerived alloc] init];
     if ([leaf value] != 12 || [derived value] != 27 || alchemy_leaf_initializations != 2) return 2;
+    if ([AlchemyLeaf categoryValue] != 2 || [AlchemyDerived categoryValue] != 2) return 5;
     if (strcmp(class_getName([derived class]), "AlchemyDerived") != 0) return 3;
     [leaf release]; [derived release];
     puts("Objective-C dylib: 12 27");

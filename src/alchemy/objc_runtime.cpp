@@ -28,6 +28,7 @@
 #include <thread>
 #include <unordered_map>
 #include <unordered_set>
+#include <utility>
 
 namespace alchemy {
 namespace {
@@ -1360,7 +1361,73 @@ struct ObjcRuntime::Impl {
         else thread->autorelease_pools.back().objects.push_back(object);
         return object;
     }
+    // ARM64 ARC return handoff. Keep the pending release in the real pool so
+    // an unclaimed return always drains normally. Only the matching caller
+    // can remove the exact slot produced by this operation.
+    struct ReturnSlot {
+        std::weak_ptr<ThreadContext> thread;
+        Address object{}, caller{}, pool{};
+        std::size_t depth{};
+        bool marked{};
+    };
+    static ReturnSlot& return_slot() {
+        static thread_local ReturnSlot slot;
+        return slot;
+    }
+    static std::vector<Address>& autoreleases(ThreadContext& thread) {
+        return thread.autorelease_pools.empty() ? thread.unpooled_autoreleases : thread.autorelease_pools.back().objects;
+    }
+    static Address pool_token(const ThreadContext& thread) {
+        return thread.autorelease_pools.empty() ? 0 : thread.autorelease_pools.back().token;
+    }
+    Address return_autoreleased(Address object, Address caller, const transmute::GuestMemory& memory) {
+        return_slot() = {};
+        if (!object || immortal(object) || !caller) return autorelease(object);
+        const auto thread = process.current_thread();
+        const auto token = pool_token(*thread);
+        const auto depth = autoreleases(*thread).size();
+        // mov x29, x29 is the caller's promise to accept a +1 return. For
+        // unmarked calls, run the usual -autorelease override first. A claim
+        // may undo its root autorelease only if it actually queued one.
+        const auto region = memory.query_region(caller);
+        const bool marked = region && region->readable && region->executable &&
+                            region->size - (caller - region->base) >= 4 && memory.read32(caller) == 0xaa1d03fdU;
+        const auto result = marked ? queue_autorelease(object) : autorelease(object);
+        const auto& entries = autoreleases(*thread);
+        if (result == object && token == pool_token(*thread) && entries.size() == depth + 1 && entries.back() == object)
+            return_slot() = {thread, object, caller, token, depth + 1, marked};
+        return result;
+    }
+    enum class Claim { retain, unsafe, immediate };
+    Address claim_return(Address object, Address caller, Claim kind) {
+        const auto slot = std::exchange(return_slot(), ReturnSlot{});
+        if (slot.object && slot.object == object) {
+            const auto thread = slot.thread.lock();
+            if (thread && thread == process.current_thread() && slot.pool == pool_token(*thread)) {
+                auto& entries = autoreleases(*thread);
+                if (entries.size() == slot.depth && entries.back() == object) {
+                    // BL advances the return PC another four bytes. A
+                    // conventional claim leaves one instruction before BL,
+                    // or an extra instruction after the explicit marker.
+                    const auto distance = caller - slot.caller;
+                    const bool matches = kind == Claim::immediate ? distance == 4 :
+                        distance == 8 || (slot.marked && distance == 12);
+                    if (matches) {
+                        entries.pop_back();
+                        if (kind == Claim::unsafe) release(object);
+                        return object;
+                    }
+                    if (slot.marked) {
+                        entries.pop_back();
+                        static_cast<void>(autorelease(object));
+                    }
+                }
+            }
+        }
+        return kind == Claim::unsafe ? object : retain(object);
+    }
     void drain(ThreadContext& thread, Address token, std::uint64_t* cleanup_count = nullptr) {
+        return_slot() = {};
         const auto found = std::find_if(thread.autorelease_pools.begin(), thread.autorelease_pools.end(),
             [token](const auto& pool) { return pool.token == token; });
         if (found == thread.autorelease_pools.end()) {
@@ -2138,7 +2205,7 @@ struct ObjcRuntime::Impl {
         // id objc_retain_autorelease(id): retained, then autoreleased.
         function("_objc_retain_autorelease", [this](auto& s, auto&) { s.x[0] = autorelease(retain(s.x[0])); });
         // id objc_retain_autoreleaseReturnValue(id): retained, then returned autoreleased.
-        function("_objc_retain_autoreleaseReturnValue", [this](auto& s, auto&) { s.x[0] = autorelease(retain(s.x[0])); });
+        function("_objc_retain_autoreleaseReturnValue", [this](auto& s, auto& m) { s.x[0] = return_autoreleased(retain(s.x[0]), s.x[30], m); });
         function("_objc_isUniquelyReferenced", [this](auto& s, auto&) {
             const auto record = s.x[0] ? process.objects().find(s.x[0]) : nullptr;
             s.x[0] = record && !record->immortal && record->references.load() == 1;
@@ -3379,12 +3446,12 @@ struct ObjcRuntime::Impl {
         function("_objc_retain", [this](auto& s, auto&) { s.x[0] = retain(s.x[0]); });
         function("_objc_release", [this](auto& s, auto&) { release(s.x[0]); });
         function("_objc_autorelease", [this](auto& s, auto&) { s.x[0] = autorelease(s.x[0]); });
-        function("_objc_retainAutoreleasedReturnValue", [this](auto& s, auto&) { s.x[0] = retain(s.x[0]); });
-        function("_objc_retainAutoreleaseReturnValue", [this](auto& s, auto&) { s.x[0] = autorelease(retain(s.x[0])); });
+        function("_objc_retainAutoreleasedReturnValue", [this](auto& s, auto&) { s.x[0] = claim_return(s.x[0], s.x[30], Claim::retain); });
+        function("_objc_retainAutoreleaseReturnValue", [this](auto& s, auto& m) { s.x[0] = return_autoreleased(retain(s.x[0]), s.x[30], m); });
         function("_objc_retainAutorelease", [this](auto& s, auto&) { s.x[0] = autorelease(retain(s.x[0])); });
-        function("_objc_autoreleaseReturnValue", [this](auto& s, auto&) { s.x[0] = autorelease(s.x[0]); });
-        function("_objc_unsafeClaimAutoreleasedReturnValue", [](auto&, auto&) {});
-        function("_objc_claimAutoreleasedReturnValue", [this](auto& s, auto&) { s.x[0] = retain(s.x[0]); });
+        function("_objc_autoreleaseReturnValue", [this](auto& s, auto& m) { s.x[0] = return_autoreleased(s.x[0], s.x[30], m); });
+        function("_objc_unsafeClaimAutoreleasedReturnValue", [this](auto& s, auto&) { s.x[0] = claim_return(s.x[0], s.x[30], Claim::unsafe); });
+        function("_objc_claimAutoreleasedReturnValue", [this](auto& s, auto&) { s.x[0] = claim_return(s.x[0], s.x[30], Claim::immediate); });
         function("_objc_storeStrong", [this](auto& s, auto& m) { const auto old = m.read64(s.x[0]); if (old == s.x[1]) return;
             const auto replacement = retain(s.x[1]); try { m.write64(s.x[0], replacement); } catch (...) { release(replacement); throw; } release(old); });
         // copy: 0 retains the new value, 1 stores -copy, 2 stores -mutableCopy
@@ -3424,6 +3491,7 @@ struct ObjcRuntime::Impl {
             } else s.x[0] = value;
         });
         const auto pool_push = function("_objc_autoreleasePoolPush", [this](auto& s, auto&) { Address token{}; { std::lock_guard lock(mutex); token = next_pool++; }
+            return_slot() = {};
             process.current_thread()->autorelease_pools.push_back({token, {}}); s.x[0] = token; });
         const auto pool_pop = function("_objc_autoreleasePoolPop", [this](auto& s, auto&) { drain(*process.current_thread(), s.x[0]); });
         // _objc_autoreleasePoolPush / Pop: objc4's SPI names of the same calls (NSObject.mm), which some
@@ -4062,7 +4130,9 @@ void ObjcRuntime::cleanup_thread(ThreadContext& thread) {
     static_cast<void>(thread.engine->invoke_callback(impl_->cleanup, std::span<const Address>{}));
 }
 void ObjcRuntime::prepare_images(std::span<const ImageRuntimeInfo> runtime_images) {
-    const auto decoded = parse_objc_images(impl_->process, impl_->process.main_engine(), runtime_images);
+    std::vector<ObjcImageInfo> decoded;
+    try { decoded = parse_objc_images(impl_->process, impl_->process.main_engine(), runtime_images); }
+    catch (const InvalidRealizedClassData& error) { impl_->fatal_error(error.what()); }
     std::vector<Address> added;
     try {
         std::lock_guard lock(impl_->mutex);

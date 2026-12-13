@@ -2,10 +2,17 @@
 
 #include "alchemy/process_context.hpp"
 
+#include <stdexcept>
 #include <string>
 #include <vector>
 
 namespace alchemy {
+// A realized class claims to carry runtime-owned mutable state. Finding
+// that state inside a static image is fatal even during a dynamic load.
+struct InvalidRealizedClassData : std::runtime_error {
+    using std::runtime_error::runtime_error;
+};
+
 struct ObjcMethodInfo {
     std::string selector, types;
     std::uint64_t implementation{};

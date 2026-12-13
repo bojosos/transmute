@@ -358,7 +358,9 @@ struct ModuleLoader::Implementation {
                 if (dependency.install_name == "/usr/lib/libSystem.B.dylib") load_system_unwinder(module);
                 if (provider(dependency.install_name) || dependency.weak) {
                     module->dependencies.push_back(nullptr);
-                    load_companion(*module, dependency.install_name, static_cast<std::int32_t>(module->dependencies.size()));
+                    const auto ordinal = static_cast<std::int32_t>(module->dependencies.size());
+                    if (dependency.install_name == "/usr/lib/libobjc.A.dylib") load_objc_exception_runtime(*module, ordinal);
+                    load_companion(*module, dependency.install_name, ordinal);
                     continue;
                 }
                 if (const auto* rt = runtime_library_identity(dependency.install_name)) {
@@ -457,6 +459,29 @@ struct ModuleLoader::Implementation {
     void load_system_unwinder(const Module* loader) {
         for (const auto& module : modules) if (module->image.install_name() == "/usr/lib/libunwind.dylib") return;
         if (const auto path = find_path("/usr/lib/libunwind.dylib", loader)) static_cast<void>(load(*path, loader, false));
+    }
+
+    // Pure Objective-C clients link libobjc without naming its exception
+    // runtime. Only pull in the guest LLVM ABI when the client needs it.
+    // A missing pack leaves objc_exception_throw's diagnostic intact.
+    void load_objc_exception_runtime(Module& module, std::int32_t ordinal) {
+        if (runtime_directories.empty()) return;
+        const auto& imports = module.image.imports();
+        if (std::none_of(imports.begin(), imports.end(), [&](const MachOImport& item) {
+            if (item.weak || (item.library_ordinal != ordinal && item.library_ordinal != -2 && !module.image.flat_namespace()))
+                return false;
+            return item.symbol == "_objc_exception_throw" || item.symbol == "_objc_exception_rethrow" ||
+                   item.symbol == "_objc_begin_catch" || item.symbol == "___objc_personality_v0";
+        })) return;
+
+        constexpr auto identity = "/usr/lib/libc++abi.dylib";
+        const auto path = find_path(identity, &module);
+        if (!path) return;
+        // ObjcRuntime looks up __cxa_* through dlsym(RTLD_DEFAULT).
+        auto* abi = load(*path, &module, true);
+        if (!abi->image.is_dylib() || abi->image.install_name() != identity)
+            throw std::runtime_error("guest runtime library identity mismatch: /usr/lib/libc++abi.dylib");
+        if (abi != &module) module.companions.push_back(abi);
     }
 
     // Darwin's libSystem re-exports libunwind. Alchemy's libSystem provider has
@@ -711,11 +736,30 @@ struct ModuleLoader::Implementation {
         return info;
     }
 
+    // Discovery visits the importer before its dylibs. Objective-C attaches
+    // categories in initialization order instead, so an importer's method
+    // overrides one supplied by its dependency. Match initialize_module's
+    // traversal, including companions and cycles, within this load only.
+    std::vector<Module*> preparation_order(std::size_t first) const {
+        std::vector<Module*> order;
+        if (first == modules.size()) return order;
+        order.reserve(modules.size() - first);
+        std::set<std::uint64_t> seen;
+        const auto visit = [&](auto&& self, Module* module) -> void {
+            if (!module || module->id < modules[first]->id || !seen.insert(module->id).second) return;
+            for (auto* dependency : module->dependencies) self(self, dependency);
+            for (auto* companion : module->companions) self(self, companion);
+            order.push_back(module);
+        };
+        for (auto index = first; index < modules.size(); ++index) visit(visit, modules[index].get());
+        return order;
+    }
+
     void rollback(std::size_t first) noexcept {
         if (context.rollback_images) {
             try {
                 std::vector<std::uint64_t> ids;
-                for (std::size_t index = first; index < modules.size(); ++index) ids.push_back(modules[index]->id);
+                for (auto* module : preparation_order(first)) ids.push_back(module->id);
                 context.rollback_images(ids);
             } catch (...) { }
         }
@@ -757,7 +801,7 @@ struct ModuleLoader::Implementation {
                 perf::phase("first Python extension module (dlopen)");
         }
         perf::phase("loader: bound");
-        for (std::size_t index = first; index < modules.size(); ++index) images.push_back(metadata(*modules[index]));
+        for (auto* module : preparation_order(first)) images.push_back(metadata(*module));
         perf::phase("loader: image metadata read");
         if (context.prepare_images) context.prepare_images(images);
         perf::phase("loader: Objective-C/CF images prepared");
@@ -777,6 +821,8 @@ struct ModuleLoader::Implementation {
             added.push_back(&module);
         }
         perf::phase("loader: protected and validated");
+        // Keep dyld's public image list in discovery order (main at index 0).
+        std::ranges::sort(images, {}, &ImageRuntimeInfo::module_id);
         for (auto& image : images) context.publish_image(std::move(image));
         perf::phase("loader: images published (fx modules registered)");
         return added;

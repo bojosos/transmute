@@ -1,9 +1,11 @@
 if(NOT DEFINED ALCHEMY OR NOT DEFINED PROGRAM)
     message(FATAL_ERROR "ALCHEMY and PROGRAM required")
 endif()
-# The fixture's protocol metadata loads. Objective-C exceptions are thrown through the guest
-# libc++abi, which this fixture does not load: doctor accepts the import, and the throw stops
-# with a diagnostic naming the missing runtime.
+# Keep this no-runtime case independent of the installed runtime packs.
+set(ENV{ALCHEMY_NO_AUTO_RUNTIME} 1)
+unset(ENV{ALCHEMY_RUNTIME_DIR})
+# The fixture's protocol metadata loads. Doctor accepts the import, and
+# the throw stops with a diagnostic naming the missing guest libc++abi.
 execute_process(COMMAND "${ALCHEMY}" doctor --deps --json "${PROGRAM}"
     RESULT_VARIABLE result OUTPUT_VARIABLE output ERROR_VARIABLE errors TIMEOUT 30)
 if(NOT errors STREQUAL "")

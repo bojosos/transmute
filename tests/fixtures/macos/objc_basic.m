@@ -1,6 +1,9 @@
 #include "alchemy_objc_fixture.h"
 struct LargeResult { unsigned long a, b, c; };
-static int destroyed, initialized, loaded;
+static int destroyed, initialized, loaded, autoreleased;
+extern id objc_autoreleaseReturnValue(id);
+extern id objc_retainAutoreleasedReturnValue(id);
+extern id objc_unsafeClaimAutoreleasedReturnValue(id);
 @interface Arithmetic : NSObject { unsigned long _base; }
 - (id)initWithBase:(unsigned long)value;
 - (unsigned long)sum:(unsigned long)a b:(unsigned long)b c:(unsigned long)c d:(unsigned long)d
@@ -18,6 +21,7 @@ static int destroyed, initialized, loaded;
 }
 - (double)scale:(double)value { return value * 2.0; }
 - (struct LargeResult)large:(unsigned long)value { return (struct LargeResult){value, value + 1, value + 2}; }
+- (id)autorelease { ++autoreleased; return [super autorelease]; }
 - (void)dealloc { ++destroyed; [super dealloc]; }
 @end
 int main(void) {
@@ -31,6 +35,26 @@ int main(void) {
     if ([nothing scale:7.0] != 0.0 || [nothing sum:1 b:2 c:3 d:4 e:5 f:6 g:7 h:8] != 0) return 5;
     [object release];
     if (destroyed != 1) return 6;
+    @autoreleasepool {
+        id returned = objc_autoreleaseReturnValue([[Arithmetic alloc] init]);
+        __asm__ volatile("mov x29, x29");
+        id owned = objc_retainAutoreleasedReturnValue(returned);
+        if (autoreleased != 0) return 7;
+        [owned release];
+        if (destroyed != 2) return 8;
+
+        returned = objc_autoreleaseReturnValue([[Arithmetic alloc] init]);
+        __asm__ volatile("mov x29, x29");
+        objc_unsafeClaimAutoreleasedReturnValue(returned);
+        if (autoreleased != 0 || destroyed != 3) return 9;
+
+        // A claim across an intervening pool must not consume this entry.
+        returned = objc_autoreleaseReturnValue([[Arithmetic alloc] init]);
+        @autoreleasepool {}
+        [objc_retainAutoreleasedReturnValue(returned) release];
+        if (autoreleased != 1 || destroyed != 3) return 10;
+    }
+    if (destroyed != 4) return 11;
     puts("Objective-C dispatch: 42 27");
     return 0;
 }
