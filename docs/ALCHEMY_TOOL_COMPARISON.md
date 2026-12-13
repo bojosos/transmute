@@ -54,6 +54,21 @@ python.exe -I scripts/apps-wave/verify_go_tools.py `
 This covers two local packages and the compiler driver. It does not exercise
 linking a complete Go executable or building the standard library.
 
+The [media check](../scripts/apps-wave/verify_ffmpeg.py) uses the macOS ARM64
+FFmpeg and ffprobe command-line tools. The 9.0.2 binaries passed at the default
+load address and with `--load-base 0x120000000`. The test generates two
+different 16×16 YUV frames and one second of stereo PCM, encodes them as FFV1
+and FLAC in a Matroska file, then checks the stream metadata and every decoded
+byte. It also checks the diagnostic for invalid input and verifies that the
+files are unchanged. This exercises software codecs, files and binary pipes.
+Hardware video acceleration and playback remain untested here.
+
+```powershell
+python.exe -I scripts/apps-wave/verify_ffmpeg.py `
+  --alchemy build-fx/Release/alchemy-fx.exe --runtime artifacts/alchemy-llvm-arm64 `
+  --ffmpeg C:/tools/mac/ffmpeg --ffprobe C:/tools/mac/ffprobe
+```
+
 ## Compare the same ARM64 guest
 
 Use the universal macOS Ninja executable and an intact macOS CMake.app bundle.
