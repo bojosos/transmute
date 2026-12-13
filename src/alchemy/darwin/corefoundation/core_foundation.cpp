@@ -948,8 +948,12 @@ struct CoreFoundation::Impl {
     }
     std::uint64_t make_url(std::string_view path, bool directory) {
         if (path.find('\0') != std::string_view::npos) invalid("NUL in file URL path");
-        std::filesystem::path native = context.map_guest_path ? context.map_guest_path(path) : utf8_path(path);
-        if (native.is_relative()) native = context.working_directory / native;
+        // Keep virtual ancestors in guest space. Mapping /Volumes through
+        // its host directory makes parent traversal cycle at /Volumes/C.
+        // A URL may also name a missing volume. Resolve it only on access.
+        const bool virtual_path = path == "/" || path == "/Volumes" || path.starts_with("/Volumes/");
+        auto native = !virtual_path && context.map_guest_path ? context.map_guest_path(path) : utf8_path(path);
+        if (!virtual_path && native.is_relative()) native = context.working_directory / native;
         auto normalized = guest_path_string(native.lexically_normal());
         while (normalized.size() > 1 && normalized.ends_with('/')) normalized.pop_back(); // CFURL paths drop the directory slash.
         auto p = std::make_shared<UrlPayload>(); p->path = normalized; p->directory = directory;

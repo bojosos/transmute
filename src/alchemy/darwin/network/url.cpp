@@ -177,7 +177,8 @@ std::string percent_decode(std::string_view text) {
 }
 
 std::string UrlParts::text() const {
-    std::string result = scheme + ":";
+    std::string result;
+    if (!scheme.empty()) result = scheme + ":";
     if (has_authority) {
         result += "//";
         if (user) {
@@ -308,7 +309,9 @@ Address Urls::create(std::string_view text, Address base) {
             b->release(string);
             return b->retain(result);
         }
-        parts = parse_url(text);
+        // NSURL also represents a relative reference without a base. Keep
+        // parse_url strict for callers that require an absolute network URL.
+        parts = parse_reference(encode_invalid(text));
     }
     if (!parts) return 0;
     if (parts->scheme == "file") {
@@ -375,7 +378,10 @@ void install_urls(Urls& urls) {
     }, false, "v@:");
     for (const auto* name : {"absoluteString", "relativeString", "description", "debugDescription"})
         b.method(cls, name, [get](CpuState& s, GuestMemory&) { s.x[0] = get(s.x[0])->string; });
-    b.method(cls, "scheme", [get, text_or_nil](CpuState& s, GuestMemory&) { s.x[0] = text_or_nil(get(s.x[0])->parts.scheme); });
+    b.method(cls, "scheme", [get, text_or_nil](CpuState& s, GuestMemory&) {
+        const auto value = get(s.x[0]);
+        s.x[0] = value->parts.scheme.empty() ? 0 : text_or_nil(value->parts.scheme);
+    });
     b.method(cls, "host", [get, text_or_nil](CpuState& s, GuestMemory&) {
         const auto value = get(s.x[0]);
         s.x[0] = value->parts.has_authority && !value->parts.host.empty() ? text_or_nil(value->parts.host_name()) : 0;
@@ -525,7 +531,7 @@ void install_urls(Urls& urls) {
     wrap("_CFURLHasDirectoryPath", [](UrlState& u, CpuState&, GuestMemory&) -> Address { return u.parts.path.ends_with('/'); });
     wrap("_CFURLCopyFileSystemPath", [self](UrlState& u, CpuState&, GuestMemory&) { return self->b->string(percent_decode(u.parts.path)); });
     wrap("_CFURLGetFileSystemRepresentation", [](UrlState&, CpuState&, GuestMemory&) -> Address { return 0; });
-    wrap("_CFURLCopyScheme", [self](UrlState& u, CpuState&, GuestMemory&) { return self->b->string(u.parts.scheme); });
+    wrap("_CFURLCopyScheme", [self](UrlState& u, CpuState&, GuestMemory&) { return u.parts.scheme.empty() ? 0 : self->b->string(u.parts.scheme); });
     wrap("_CFURLCopyHostName", [string_or_null](UrlState& u, CpuState&, GuestMemory&) {
         return string_or_null(u.parts.has_authority && !u.parts.host.empty() ? std::optional(u.parts.host_name()) : std::nullopt);
     });
@@ -566,7 +572,7 @@ void install_urls(Urls& urls) {
     if (!b.exported(core, "_CFURLCreateWithString"))
         b.function(core, "_CFURLCreateWithString", [self](CpuState& s, GuestMemory&) {
             const auto text = self->b->maybe_text(s.x[1]);
-            s.x[0] = text ? self->create(*text, s.x[2]) : 0;
+            s.x[0] = text && text->find_first_of(" \t\r\n") == std::string::npos ? self->create(*text, s.x[2]) : 0;
         });
     if (!b.exported(core, "_CFURLCreateWithBytes"))
         b.function(core, "_CFURLCreateWithBytes", [self](CpuState& s, GuestMemory& m) {
@@ -576,7 +582,7 @@ void install_urls(Urls& urls) {
             if (encoding != 0x08000100 && encoding != 0x0600 && encoding != 0x0201) security::unsupported("CFURLCreateWithBytes encoding");
             std::string text(static_cast<std::size_t>(s.x[2]), '\0');
             if (!text.empty()) m.read_bytes(s.x[1], std::span(reinterpret_cast<std::uint8_t*>(text.data()), text.size()));
-            s.x[0] = self->create(text, s.x[4]);
+            s.x[0] = text.find_first_of(" \t\r\n") == std::string::npos ? self->create(text, s.x[4]) : 0;
         });
 }
 

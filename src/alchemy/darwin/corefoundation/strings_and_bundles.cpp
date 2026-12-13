@@ -42,6 +42,9 @@ public:
     }
     Address create_url(Address text, Address base) {
         if (!text) return 0;
+        // CFURL expects escaped input even for relative references. NSURL
+        // can percent-encode spaces when constructing a URL from a string.
+        if (cf.utf8(text).find_first_of(" \t\r\n") != std::string::npos) return 0;
         const auto cls = class_named("NSURL");
         if (!base) return retained(send(cls, "URLWithString:", {text}));
         // The URL provider resolves references, including dot segments, against the base.

@@ -468,7 +468,12 @@ void test_urls(Fixture& f) {
     const auto host = f.core("_CFURLCopyHostName", {cfurl});
     require(f.text(host) == "fd00::1" && f.core("_CFURLGetPortNumber", {cfurl}) == 8080, "CFURL host / port");
     require(f.text(f.core("_CFURLGetString", {cfurl})) == "http://[fd00::1]:8080/x", "CFURLGetString");
-    require(f.core("_CFURLCreateWithString", {0, f.string("no scheme here"), 0}) == 0, "a string without a scheme is not a URL");
+    const auto reference = f.core("_CFURLCreateWithString", {0, f.string("notes/item?view=1#title"), 0});
+    require(reference && !f.core("_CFURLCopyScheme", {reference}) && !f.send(reference, "scheme") &&
+            f.text(f.core("_CFURLGetString", {reference})) == "notes/item?view=1#title" &&
+            f.text(f.send(reference, "path")) == "notes/item", "scheme-less URL reference without a base");
+    static_cast<void>(f.core("_CFRelease", {reference}));
+    require(f.core("_CFURLCreateWithString", {0, f.string("no scheme here"), 0}) == 0, "unescaped spaces in a CFURL");
     for (const auto object : {host, cfurl, text}) static_cast<void>(f.core("_CFRelease", {object}));
 }
 
