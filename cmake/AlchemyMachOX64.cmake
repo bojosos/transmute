@@ -47,5 +47,26 @@ if(BUILD_TESTING)
         add_test(NAME alchemy_macho_x64_compiled COMMAND alchemy_macho_x64_tests "${intel_dir}")
         add_test(NAME alchemy_macho_x64_cli COMMAND alchemy-x64 "${intel_dir}/hello")
         set_tests_properties(alchemy_macho_x64_compiled alchemy_macho_x64_cli PROPERTIES TIMEOUT 30)
+
+        # Optional integration test against the same pinned upstream source
+        # and XML workload as the ARM64 runtime. No network or SDK download.
+        set(ALCHEMY_EXPAT_X64_RUNTIME_DIR "${CMAKE_SOURCE_DIR}/artifacts/alchemy-expat-x86_64" CACHE PATH
+            "Intel guest libexpat runtime built with build_alchemy_expat.ps1 -Architecture x86_64")
+        set(intel_expat "${ALCHEMY_EXPAT_X64_RUNTIME_DIR}/libexpat.1.dylib")
+        if(EXISTS "${intel_expat}" AND EXISTS "${ALCHEMY_EXPAT_X64_RUNTIME_DIR}/provenance.json")
+            add_custom_command(OUTPUT "${intel_dir}/expat_app"
+                COMMAND "${ALCHEMY_CLANG}" --target=x86_64-apple-macos11
+                    -ffreestanding -fno-builtin -fno-stack-protector -O1 -c
+                    "${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures/macos/expat_app.c" -o "${intel_dir}/expat_app.o"
+                COMMAND "${ALCHEMY_LD64_LLD}" ${intel_link} -e _main "${intel_dir}/expat_app.o"
+                    "${intel_expat}" "${intel_dir}/link_system.dylib" -o "${intel_dir}/expat_app"
+                DEPENDS tests/fixtures/macos/expat_app.c "${intel_expat}" "${intel_dir}/link_system.dylib"
+                BYPRODUCTS "${intel_dir}/expat_app.o" VERBATIM)
+            add_custom_target(alchemy_macho_x64_expat_fixture DEPENDS "${intel_dir}/expat_app")
+            add_dependencies(alchemy_macho_x64_tests alchemy_macho_x64_expat_fixture)
+            add_test(NAME alchemy_macho_x64_expat COMMAND alchemy_macho_x64_tests
+                "${intel_dir}/expat_app" "${ALCHEMY_EXPAT_X64_RUNTIME_DIR}")
+            set_tests_properties(alchemy_macho_x64_expat PROPERTIES TIMEOUT 60)
+        endif()
     endif()
 endif()

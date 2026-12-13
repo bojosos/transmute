@@ -201,6 +201,9 @@ alchemy_launchd_units
 alchemy_loader_expansion
 alchemy_mach_vm
 alchemy_macho
+alchemy_macho_x64
+alchemy_macho_x64_cli
+alchemy_macho_x64_compiled
 alchemy_metal_external_memory
 alchemy_metal_libraries
 alchemy_metal_objects

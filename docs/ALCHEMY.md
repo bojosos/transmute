@@ -67,12 +67,40 @@ Supported hosts are x64 Windows 10/11 (or Windows Server 2016+) and x64 Linux
 
 ## Intel Mac executables
 
-`alchemy-x64 program [arguments...]` selects the x86_64 slice of a thin or
-universal Mach-O. It runs a [checked integer interpreter](../src/alchemy/macho_x64.cpp)
-with a private address space, constructors, Darwin integer calling conventions,
-`puts`, a subset of `printf` and Darwin `write` and `exit`. It defaults to
-one million instructions and 16 MiB of output. SIMD, thread-local storage,
-arbitrary dylibs and full Intel GUI applications are outside this profile.
+`alchemy-x64 [--runtime-dir directory]... program [arguments...]` selects
+the generic x86_64 slice of a thin or universal Mach-O. Its
+[checked interpreter](../src/alchemy/macho_x64.cpp) runs constructors and
+`main` in private guest memory. It implements Darwin integer calls, integer
+multiply and divide, bit tests, selected XMM moves, packed integer operations
+and scalar SSE arithmetic. The default limits are one million instructions,
+64 MiB of live guest heap allocations and 16 MiB of output.
+
+The libSystem subset includes heap, memory and string functions, guest
+`getenv`, integer `printf` formats, standard output and error streams, and
+Darwin `write` and `exit`. The CLI starts with an empty guest environment.
+Non-system code runs as interpreted Mach-O instructions. The loader accepts
+registered runtime libraries from explicit directories, checks their source
+and SHA-256 against `provenance.json`, and verifies the architecture and
+install name. The manifest checks consistency with the local build, so use
+trusted runtime directories. `dlopen` and `dlsym` can only access these
+startup dependencies.
+
+To try the same XML workload as the ARM64 runner on Windows, build the
+[pinned Expat runtime](../runtime/README.md#guest-libexpat) before configuring
+CMake. With Clang and ld64.lld available, run the following from the repository root.
+
+```powershell
+./scripts/build_alchemy_expat.ps1 -Fetch -Architecture x86_64
+cmake -S . -B build -DBUILD_TESTING=ON
+cmake --build build --config Release --target alchemy-x64 alchemy_macho_x64_tests
+ctest --test-dir build -C Release -R "^alchemy_macho_x64" --output-on-failure
+```
+
+The optional `alchemy_macho_x64_expat` test checks all output at two load
+addresses and exercises missing and modified runtime packages. Set
+`ALCHEMY_EXPAT_X64_RUNTIME_DIR` at configure time for a custom location.
+The interpreter still lacks AVX, most SIMD operations, TLS, finalizers,
+cyclic dependencies, reexports and general Intel GUI application support.
 The rest of this guide describes the ARM64 runners.
 
 ## Supported behavior

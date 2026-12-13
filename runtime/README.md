@@ -187,7 +187,10 @@ the build has the `alchemy-fx` target and Mach-O LLD.
 
 `scripts/build_alchemy_expat.ps1 -Fetch` builds Expat 2.8.5 (MIT, tag
 `R_2_8_5`, commit `4b3f0b06f39fb5529cead381694f8929901bc273`, verified before
-building) into `artifacts/alchemy-expat-arm64/libexpat.1.dylib`. The library
+building) into `artifacts/alchemy-expat-arm64/libexpat.1.dylib` by default.
+Use `-Architecture x86_64` to build the Intel guest library separately in
+`artifacts/alchemy-expat-x86_64` for [alchemy-x64](../docs/ALCHEMY.md#intel-mac-executables).
+Both builds use the same source and export list. The library
 uses the install name `/usr/lib/libexpat.1.dylib`, with compatibility version
 7.0.0 and current version 8.0.0. These are the versions macOS applications
 record for libexpat.1; a Blender add-on installer requires

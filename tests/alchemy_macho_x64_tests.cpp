@@ -1,7 +1,9 @@
 #include "alchemy/macho_x64.hpp"
+#include "expat_output.hpp"
 
 #include <algorithm>
 #include <array>
+#include <fstream>
 #include <iostream>
 #include <stdexcept>
 
@@ -70,6 +72,30 @@ void interpreter_tests() {
           "nested call, return and lea");
     check(run({0xb8, 1, 2, 3, 4, 0x66, 0xb8, 5, 6, 0xc3}).exit_code == 0x04030605,
           "16-bit immediate writes preserve high register bits");
+    check(run({0x66, 0x66, 0x66, 0x66, 0x66, 0x66, 0x2e, 0x0f, 0x1f, 0x84, 0, 0, 0, 0, 0,
+               0x89, 0xf8, 0xc3}).exit_code == 1, "Clang 15-byte NOP neither accesses nor changes memory");
+    check(run({0x66, 0x0f, 0x76, 0xc0, 0x0f, 0x11, 0x44, 0x24, 0xef, 0x0f, 0x57, 0xc0,
+               0xf3, 0x0f, 0x6f, 0x44, 0x24, 0xef, 0x66, 0x0f, 0x7e, 0xc0, 0xc3}).exit_code == UINT32_MAX,
+          "unaligned XMM store and load in the stack red zone");
+    rejects([&] { (void)run({0x0f, 0x28, 0x04, 0x24, 0xc3}); }, "misaligned");
+    check(run({0x66, 0x0f, 0x76, 0xc0, 0xf3, 0x0f, 0x2a, 0xcf, 0xf3, 0x0f, 0x10, 0xc1,
+               0x66, 0x0f, 0x3a, 0x16, 0xc0, 3, 0xc3}).exit_code == UINT32_MAX,
+          "register movss preserves the upper lanes");
+    check(run({0x66, 0x0f, 0x76, 0xc0, 0xf3, 0x0f, 0x10, 0x04, 0x24,
+               0x66, 0x0f, 0x3a, 0x16, 0xc0, 3, 0xc3}).exit_code == 0,
+          "memory movss reads only one float and clears upper lanes");
+    check(run({0x66, 0x0f, 0x76, 0xc0, 0x0f, 0x2e, 0xc0, 0x0f, 0x9a, 0xc0, 0xc3}).exit_code == 1,
+          "unordered scalar floating-point comparison sets parity");
+    check(run({0x0f, 0x57, 0xc0, 0x66, 0x0f, 0x3a, 0x20, 0xc7, 7,
+               0x66, 0x0f, 0x3a, 0x16, 0xc0, 1, 0xc3}).exit_code == 0x01000000,
+          "pinsrb selects the low byte of edi and pextrd selects a dword");
+    check(run({0xb9, 32, 0, 0, 0, 0x0f, 0xa3, 0xcf, 0x0f, 0x92, 0xc0, 0xc3}).exit_code == 1,
+          "register bt wraps the bit index at operand width");
+    check(run({0xc7, 0x44, 0x24, 0xfc, 0, 0, 0, 0x80, 0xb9, 0xff, 0xff, 0xff, 0xff,
+               0x0f, 0xa3, 0x0c, 0x24, 0x0f, 0x92, 0xc0, 0xc3}).exit_code == 1,
+          "memory bt accepts a negative bit index");
+    check(run({0x0f, 0xba, 0xe8, 30, 0x0f, 0xba, 0xf8, 2, 0x0f, 0xba, 0xf0, 30,
+               0x83, 0xd0, 0, 0xc3}).exit_code == 5, "bts, btc and btr report the old bit in carry");
     check(run({0x66, 0xc7, 0x44, 0x24, 0xfe, 0x80, 0xff, 0x0f, 0xbf, 0x44, 0x24, 0xfe, 0xc3}).exit_code == 0xffffff80,
           "signed 16-bit guest memory load from red zone");
     check(run({0xb8, 0xff, 0xff, 0xff, 0xff, 0x48, 0x63, 0xc0, 0x48, 0xc1, 0xe8, 63, 0xc3}).exit_code == 1,
@@ -82,6 +108,30 @@ void interpreter_tests() {
           "signed multiply of INT_MIN by -1 overflows");
     check(run({0x6b, 0xc7, 0xf9, 0x0f, 0xaf, 0xc0, 0xc1, 0xc8, 1, 0xc3}).exit_code == 0x80000018,
           "signed immediate multiply, two-operand imul and rotate");
+    check(run({0xb8, 0xff, 0, 0xaa, 0xbb, 0xb1, 2, 0xf6, 0xe1, 0xc3}).exit_code == 0xbbaa01fe,
+          "byte mul writes the full product to AX without changing the upper bytes");
+    check(run({0x66, 0xb8, 0, 0x80, 0x66, 0xb9, 0xff, 0xff, 0x66, 0xf7, 0xe9,
+               0x0f, 0x90, 0xc0, 0xc3}).exit_code == 0x8001, "word imul reports signed overflow");
+    check(run({0x48, 0xc7, 0xc0, 0xff, 0xff, 0xff, 0xff, 0x48, 0xf7, 0xe0, 0x48, 0x89, 0xd0, 0xc3}).exit_code == 0xfffffffe,
+          "unsigned product high half for UINT64_MAX squared");
+    check(run({0x48, 0xc7, 0xc0, 0xff, 0xff, 0xff, 0xff, 0x48, 0xf7, 0xef, 0x0f, 0x90, 0xc2,
+               0x48, 0x89, 0xd0, 0xc3}).exit_code == 0xffffff00, "signed product sign extension is not overflow");
+    check(run({0xb8, 2, 1, 0, 0, 0xb1, 7, 0xf6, 0xf1, 0xc3}).exit_code == 0x0624,
+          "byte div reads AX and writes remainder to AH");
+    check(run({0xb8, 0xef, 0xff, 0, 0, 0xb1, 5, 0xf6, 0xf9, 0xc3}).exit_code == 0xfefd,
+          "signed byte division truncates toward zero and keeps the dividend sign on the remainder");
+    check(run({0xba, 1, 0, 0, 0, 0x66, 0xb9, 3, 0, 0x66, 0xf7, 0xf1, 0xc3}).exit_code == 0x5555,
+          "word div uses the entire DX:AX dividend");
+    check(run({0xb8, 17, 0, 0, 0, 0x99, 0xb9, 0xfb, 0xff, 0xff, 0xff, 0xf7, 0xf9, 0xc3}).exit_code == 0xfffffffd,
+          "signed long division with negative divisor");
+    check(run({0xba, 1, 0, 0, 0, 0xb9, 3, 0, 0, 0, 0x48, 0xf7, 0xf1, 0xc3}).exit_code == 0x55555555,
+          "quadword div uses the entire RDX:RAX dividend");
+    check(run({0x48, 0xc7, 0xc0, 0xef, 0xff, 0xff, 0xff, 0x48, 0x99, 0xb9, 5, 0, 0, 0,
+               0x48, 0xf7, 0xf9, 0x89, 0xd0, 0xc3}).exit_code == 0xfffffffe, "signed quadword remainder");
+    rejects([&] { (void)run({0x31, 0xc9, 0x48, 0xf7, 0xf1, 0xc3}); }, "division by zero");
+    rejects([&] { (void)run({0x31, 0xc0, 0xba, 1, 0, 0, 0, 0x48, 0xf7, 0xf7, 0xc3}); }, "division overflow");
+    rejects([&] { (void)run({0xb8, 0, 0, 0, 0x80, 0x99, 0xb9, 0xff, 0xff, 0xff, 0xff, 0xf7, 0xf9, 0xc3}); },
+            "division overflow");
     check(run({0xb8, 0, 0, 0, 0x80, 0xb1, 33, 0xd3, 0xf8, 0xc3}).exit_code == 0xc0000000,
           "arithmetic shift uses the masked CL count");
     check(run({0xbf, 17, 0, 0, 0, 0xb8, 1, 0, 0, 2, 0x0f, 5, 0x0f, 0x0b}).exit_code == 17,
@@ -141,9 +191,59 @@ void compiled_tests(const std::filesystem::path& directory) {
     run("weak_import", program, {}, "weak import null\n", 0);
     run("intel_abi", program, {}, "1 -2 3 4 5 6 /test\n", 19, true);
     run("intel_abi", argv, {}, "6 -5000000000 123456789 4294967295 A FEED -9223372036854775808\n", 37);
+    const std::array<std::string, 2> memory_args{"/test", "memory"}, limited_args{"/test", "limited"};
+    const std::array<std::string, 2> integer_env{"ALCHEMY_INTEGER_MORE=0", "ALCHEMY_INTEGER=  +0xface!"};
+    run("intel_abi", memory_args, integer_env, "value 42 ok!\n", 0);
+    check(alchemy::run_macho_x64(alchemy::MachOImage::load(directory / "intel_abi", intel),
+              limited_args, {}, {}, {.heap_limit = 16}).exit_code == 0, "guest heap limit and Darwin ENOMEM");
     rejects([&] { run("strong_import", program, {}, "", 0); }, "_alchemy_missing_export");
     rejects([&] { run("unsupported_format", program, {}, "", 0); }, "unsupported printf conversion");
     rejects([&] { run("link_system.dylib", program, {}, "", 0); }, "expected an executable");
+}
+
+void expat_test(const std::filesystem::path& executable, const std::filesystem::path& runtime) {
+    const auto load = [&] { return alchemy::MachOImage::load(executable, intel); };
+    rejects([&] { (void)alchemy::run_macho_x64(load(), program); }, "libexpat.1.dylib");
+    alchemy::MachOX64Options options;
+    options.runtime_directories.push_back(runtime);
+    for (const auto base : {0x100000000ULL, 0x180000000ULL}) {
+        options.load_base = base;
+        std::string output;
+        const auto result = alchemy::run_macho_x64(load(), program, {},
+            [&](unsigned fd, std::span<const std::uint8_t> bytes) {
+                check(fd == 1, "unexpected XML parser diagnostic");
+                output.append(bytes.begin(), bytes.end());
+                return alchemy::OutputResult{bytes.size(), 0};
+            }, options);
+        check(result.exit_code == 0 && output == expat_fixture::expected,
+              "Intel libexpat callbacks, namespaces, custom encoding or error reporting");
+    }
+
+    // Stage a private copy. Never mutate the installed guest runtime.
+    struct Scratch {
+        std::filesystem::path path;
+        explicit Scratch(const std::filesystem::path& parent) {
+            for (unsigned i = 0; i < 128; ++i) {
+                path = parent / ("unverified-expat-" + std::to_string(i));
+                if (std::filesystem::create_directory(path)) return;
+            }
+            throw std::runtime_error("cannot create private Expat test directory");
+        }
+        ~Scratch() {
+            std::error_code ignored;
+            std::filesystem::remove(path / "libexpat.1.dylib", ignored);
+            std::filesystem::remove(path / "provenance.json", ignored);
+            std::filesystem::remove(path, ignored);
+        }
+    } scratch(executable.parent_path());
+    const auto staged = scratch.path / "libexpat.1.dylib";
+    std::filesystem::copy_file(runtime / "libexpat.1.dylib", staged);
+    options.runtime_directories = {scratch.path, runtime};
+    const auto try_load = [&] { (void)alchemy::run_macho_x64(load(), program, {}, {}, options); };
+    rejects(try_load, "missing provenance.json");
+    std::filesystem::copy_file(runtime / "provenance.json", scratch.path / "provenance.json");
+    check(std::ofstream(staged, std::ios::binary | std::ios::app).put('!').good(), "cannot change staged Expat copy");
+    rejects(try_load, "SHA-256 differs from provenance.json");
 }
 
 } // namespace
@@ -152,6 +252,7 @@ int main(int argc, char** argv) {
     try {
         if (argc == 1) interpreter_tests();
         else if (argc == 2) compiled_tests(argv[1]);
+        else if (argc == 3) expat_test(argv[1], argv[2]);
         else throw std::runtime_error("expected an optional Intel fixture directory");
         std::cout << "Alchemy Intel Mach-O tests passed\n";
         return 0;
