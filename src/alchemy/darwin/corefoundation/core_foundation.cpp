@@ -422,7 +422,7 @@ double absolute_time(std::chrono::system_clock::time_point point) {
     return std::chrono::duration<double>(point.time_since_epoch()).count() - absolute_epoch;
 }
 constexpr std::string_view url_keys[] = {
-    "NameKey", "LocalizedNameKey", "IsRegularFileKey", "IsDirectoryKey", "IsSymbolicLinkKey", "IsVolumeKey",
+    "NameKey", "LocalizedNameKey", "PathKey", "IsRegularFileKey", "IsDirectoryKey", "IsSymbolicLinkKey", "IsVolumeKey",
     "IsPackageKey", "IsHiddenKey", "IsReadableKey", "IsWritableKey", "IsExecutableKey", "IsAliasFileKey",
     "FileSizeKey", "ContentModificationDateKey", "VolumeURLKey", "VolumeNameKey", "VolumeLocalizedNameKey",
     "VolumeIsLocalKey", "VolumeIsEjectableKey", "VolumeIsRemovableKey", "VolumeIsInternalKey", "VolumeIsReadOnlyKey",
@@ -1021,6 +1021,7 @@ struct CoreFoundation::Impl {
         std::error_code error;
         const auto status = std::filesystem::symlink_status(host, error);
         if (error || !std::filesystem::exists(status)) return std::nullopt;
+        if (name == "PathKey") return utf8_string(p->path);
         const auto boolean = [this](bool value) { return value ? true_object : false_object; };
         const auto volume = host_volume(host);
         const bool is_volume = host.lexically_normal() == host.root_path();

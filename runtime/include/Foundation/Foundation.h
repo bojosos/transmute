@@ -616,8 +616,8 @@ enum { NSJSONWritingPrettyPrinted = 1, NSJSONWritingSortedKeys = 2,
 @end
 
 typedef NSString *NSURLResourceKey;
-FOUNDATION_EXPORT NSURLResourceKey const NSURLNameKey, NSURLLocalizedNameKey;
-FOUNDATION_EXPORT NSURLResourceKey const NSURLIsRegularFileKey, NSURLIsDirectoryKey, NSURLIsSymbolicLinkKey;
+FOUNDATION_EXPORT NSURLResourceKey const NSURLNameKey, NSURLLocalizedNameKey, NSURLPathKey;
+FOUNDATION_EXPORT NSURLResourceKey const NSURLIsRegularFileKey, NSURLIsDirectoryKey, NSURLIsSymbolicLinkKey, NSURLIsAliasFileKey;
 FOUNDATION_EXPORT NSURLResourceKey const NSURLIsHiddenKey, NSURLIsPackageKey, NSURLIsApplicationKey;
 FOUNDATION_EXPORT NSURLResourceKey const NSURLIsReadableKey, NSURLIsWritableKey, NSURLIsExecutableKey;
 FOUNDATION_EXPORT NSURLResourceKey const NSURLFileSizeKey, NSURLCreationDateKey, NSURLContentModificationDateKey;

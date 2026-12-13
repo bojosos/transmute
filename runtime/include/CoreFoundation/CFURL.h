@@ -49,7 +49,7 @@ CFStringRef CFURLCreateStringByReplacingPercentEscapes(CFAllocatorRef, CFStringR
 CFStringRef CFURLCreateStringByReplacingPercentEscapesUsingEncoding(CFAllocatorRef, CFStringRef,
                                                                    CFStringRef leaveEscaped, CFStringEncoding);
 
-extern const CFStringRef kCFURLNameKey, kCFURLLocalizedNameKey, kCFURLTypeIdentifierKey;
+extern const CFStringRef kCFURLNameKey, kCFURLLocalizedNameKey, kCFURLTypeIdentifierKey, kCFURLPathKey, kCFURLIsAliasFileKey;
 extern const CFStringRef kCFURLIsRegularFileKey, kCFURLIsDirectoryKey, kCFURLIsSymbolicLinkKey, kCFURLIsHiddenKey;
 extern const CFStringRef kCFURLIsReadableKey, kCFURLIsWritableKey, kCFURLIsExecutableKey;
 extern const CFStringRef kCFURLFileSizeKey, kCFURLFileAllocatedSizeKey, kCFURLParentDirectoryURLKey;

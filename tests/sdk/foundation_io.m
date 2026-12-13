@@ -22,6 +22,10 @@ static int exercise(NSFileManager *manager, NSURL *directory) {
     NSString *text = @"line one\n\u03c0\n";
     NSData *utf8 = [text dataUsingEncoding:NSUTF8StringEncoding];
     if (![utf8 writeToURL:file options:NSDataWritingAtomic error:&error]) return 4;
+    NSDictionary *properties = [file resourceValuesForKeys:@[NSURLPathKey, NSURLIsRegularFileKey, NSURLIsAliasFileKey]
+                                                   error:&error];
+    if (![properties[NSURLPathKey] isEqualToString:file.path] || ![properties[NSURLIsRegularFileKey] boolValue] ||
+        !properties[NSURLIsAliasFileKey] || [properties[NSURLIsAliasFileKey] boolValue]) return 18;
     if ([[NSData data] writeToURL:file options:NSDataWritingWithoutOverwriting error:&error] ||
         ![error.domain isEqualToString:NSCocoaErrorDomain] || error.code != NSFileWriteFileExistsError) return 5;
     error = nil;
