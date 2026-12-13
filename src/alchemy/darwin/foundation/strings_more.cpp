@@ -55,8 +55,9 @@ struct More {
         if (count) s.memory().read_bytes(bytes, std::span(head.data(), std::min<std::size_t>(4, static_cast<std::size_t>(count))));
         // A byte-order mark names the encoding; otherwise UTF-8, then Mac OS Roman.
         std::vector<std::uint64_t> candidates;
-        if (count >= 4 && head[0] == 0xff && head[1] == 0xfe && head[2] == 0 && head[3] == 0) candidates = {0x9c000100};   // UTF-32LE
-        else if (count >= 4 && head[0] == 0 && head[1] == 0 && head[2] == 0xfe && head[3] == 0xff) candidates = {0x98000100};
+        if (count >= 4 && ((head[0] == 0xff && head[1] == 0xfe && head[2] == 0 && head[3] == 0) ||
+                           (head[0] == 0 && head[1] == 0 && head[2] == 0xfe && head[3] == 0xff)))
+            candidates = {0x8c000100};   // NSUTF32StringEncoding consumes the BOM.
         else if (count >= 2 && ((head[0] == 0xff && head[1] == 0xfe) || (head[0] == 0xfe && head[1] == 0xff))) candidates = {10};   // NSUnicodeStringEncoding
         else candidates = {ns_utf8, ns_mac_roman};
         for (const auto encoding : candidates) {

@@ -24,7 +24,8 @@ typedef NSUInteger NSStringEncoding;
 enum {
     NSASCIIStringEncoding = 1, NSUTF8StringEncoding = 4, NSISOLatin1StringEncoding = 5,
     NSUnicodeStringEncoding = 10, NSUTF16StringEncoding = 10, NSUTF16BigEndianStringEncoding = 0x90000100,
-    NSUTF16LittleEndianStringEncoding = 0x94000100, NSUTF32StringEncoding = 0x8c000100
+    NSUTF16LittleEndianStringEncoding = 0x94000100, NSUTF32StringEncoding = 0x8c000100,
+    NSUTF32BigEndianStringEncoding = 0x98000100, NSUTF32LittleEndianStringEncoding = 0x9c000100
 };
 typedef NSUInteger NSStringCompareOptions;
 enum {

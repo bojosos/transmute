@@ -35,7 +35,8 @@ using transmute::CpuState;
 using transmute::GuestMemory;
 constexpr Address not_found = static_cast<Address>(INT64_MAX); // NSNotFound
 constexpr std::uint32_t cf_ascii = 0x600, cf_utf8 = 0x08000100, cf_latin1 = 0x201, cf_utf16 = 0x100,
-    cf_utf16le = 0x14000100, cf_utf16be = 0x10000100;
+    cf_utf16le = 0x14000100, cf_utf16be = 0x10000100,
+    cf_utf32 = 0x0c000100, cf_utf32le = 0x1c000100, cf_utf32be = 0x18000100;
 [[noreturn]] void fail(std::string_view why) { throw std::runtime_error("Alchemy Foundation: " + std::string(why)); }
 // NSStringEncoding to CFStringEncoding for the encodings CoreFoundation implements.
 // MacRoman and Windows-1252 agree with ASCII only; other text reports failure.
@@ -47,6 +48,9 @@ std::optional<std::uint32_t> cf_encoding(Address encoding) {
     case 10: return cf_utf16;
     case 0x94000100: return cf_utf16le;
     case 0x90000100: return cf_utf16be;
+    case 0x8c000100: return cf_utf32;
+    case 0x9c000100: return cf_utf32le;
+    case 0x98000100: return cf_utf32be;
     default: return std::nullopt;
     }
 }
@@ -557,12 +561,14 @@ struct Extra {
         factory(s, "stringWithCharacters:length:", "", [this](auto& state, auto&) { return cf.invoke("CFStringCreateWithCharacters", std::array<Address, 3>{0, state.x[2], state.x[3]}); });
         method(s, "initWithBytes:length:encoding:", [this](auto& state, auto&) {
             const auto encoding = cf_encoding(state.x[4]);
-            replace(state, encoding ? cf.invoke("CFStringCreateWithBytes", std::array<Address, 5>{0, state.x[2], state.x[3], *encoding, 0}) : 0);
+            replace(state, encoding ? cf.invoke("CFStringCreateWithBytes", std::array<Address, 5>{0, state.x[2], state.x[3], *encoding,
+                *encoding == cf_utf16 || *encoding == cf_utf32}) : 0);
         });
         method(s, "initWithData:encoding:", [this](auto& state, auto&) {
             const auto encoding = cf_encoding(state.x[3]);
             const auto bytes = state.x[2] ? cf.invoke("CFDataGetBytePtr", std::array<Address, 1>{state.x[2]}) : 0;
-            replace(state, encoding && state.x[2] ? cf.invoke("CFStringCreateWithBytes", std::array<Address, 5>{0, bytes, cf.length(state.x[2]), *encoding, 0}) : 0);
+            replace(state, encoding && state.x[2] ? cf.invoke("CFStringCreateWithBytes", std::array<Address, 5>{0, bytes, cf.length(state.x[2]), *encoding,
+                *encoding == cf_utf16 || *encoding == cf_utf32}) : 0);
         });
         method(s, "cStringUsingEncoding:", [this](auto& state, auto&) {
             const auto encoding = cf_encoding(state.x[2]);
@@ -599,7 +605,7 @@ struct Extra {
             const auto encoding = cf_encoding(ns_encoding);
             if (!encoding) return 0;
             const auto size = cf.length(object);
-            const auto bytes = lossy ? 3 * size + 2 : encoded_length(object, ns_encoding);
+            const auto bytes = lossy ? 4 * size : encoded_length(object, ns_encoding);
             if (!lossy && !bytes && size) return 0;
             const auto buffer = process.allocate_guest(std::max<Address>(bytes, 1)), used = process.allocate_guest(8);
             try {

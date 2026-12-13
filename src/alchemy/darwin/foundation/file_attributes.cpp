@@ -13,8 +13,8 @@
 // NSFilePosixPermissions, NSFileReferenceCount, NSFileSystemNumber,
 // NSFileSystemFileNumber, NSFileOwnerAccountID, NSFileGroupOwnerAccountID,
 // NSFileImmutable, NSFileAppendOnly, NSFileExtensionHidden (NO).
-// -setAttributes:ofItemAtPath:error: sets NSFilePosixPermissions (chmod) and
-// NSFileModificationDate (utimes), and owner/group names or IDs (getpwnam /
+// -setAttributes:ofItemAtPath:error: sets NSFilePosixPermissions (chmod),
+// creation and modification dates (setattrlist), and owner/group names or IDs (getpwnam /
 // getgrnam, chown: the emulated libSystem's single unprivileged user makes
 // most of these fail, returning NO with an error); other keys fail
 // explicitly. Missing items
@@ -52,6 +52,35 @@ struct Files {
     std::uint64_t errno_value() {
         const auto location = support.call(libsystem, "___error", {});
         return location ? support.memory().read32(location) : 0;
+    }
+    std::int32_t set_date(Address path_object, Address date, bool creation) {
+        const auto time = support.cf.date_time(date);
+        if (!std::isfinite(time)) return -1;
+        // Split the fractional part before changing epochs. Both host
+        // backends ultimately store signed 64-bit Unix nanoseconds.
+        constexpr std::int64_t scale = 1'000'000'000;
+        auto seconds = std::floor(time) + unix_to_reference;
+        auto nanos = std::llround((time - std::floor(time)) * scale);
+        if (nanos == scale) { ++seconds; nanos = 0; }
+        if (seconds < static_cast<double>(INT64_MIN / scale) ||
+            seconds > static_cast<double>((INT64_MAX - nanos) / scale)) return -1;
+        // Darwin attrlist (24 bytes) followed by one timespec. Updating a
+        // single attribute preserves both the other date and the access time.
+        constexpr std::uint32_t attr_cmn_crtime = 0x200, attr_cmn_modtime = 0x400;
+        const auto list = support.process.allocate_guest(40);
+        try {
+            auto& m = support.memory();
+            m.fill_bytes(list, 40, 0);
+            m.write32(list, 5);
+            m.write32(list + 4, creation ? attr_cmn_crtime : attr_cmn_modtime);
+            m.write64(list + 24, static_cast<std::uint64_t>(static_cast<std::int64_t>(seconds)));
+            m.write64(list + 32, static_cast<std::uint64_t>(nanos));
+            const auto result = with_path(path_object, [&](Address path) {
+                return static_cast<std::int32_t>(support.call(libsystem, "_setattrlist", {path, list, list + 24, 16, 0}));
+            });
+            support.process.release_guest(list);
+            return result;
+        } catch (...) { support.process.release_guest(list); throw; }
     }
     // lstat (or stat when following links); nullopt with errno.
     std::optional<Stat> stat(Address path_object, bool follow, std::uint64_t& error) {
@@ -234,16 +263,8 @@ void install_file_attributes(Support& support) {
                 if (name == "NSFilePosixPermissions") {
                     const auto mode = static_cast<Address>(sp.send(value, "longLongValue").x0 & 07777);
                     result = files->with_path(s.x[3], [&](Address path) { return static_cast<std::int32_t>(sp.call(libsystem, "_chmod", {path, mode})); });
-                } else if (name == "NSFileModificationDate") {
-                    // struct timeval[2] {access, modification}, both set to the date.
-                    const auto unix_time = sp.cf.date_time(value) + unix_to_reference;
-                    const auto seconds = static_cast<std::int64_t>(std::floor(unix_time));
-                    const auto micros = static_cast<std::int64_t>((unix_time - static_cast<double>(seconds)) * 1e6);
-                    const auto times = sp.process.allocate_guest(32);
-                    for (const Address at : {Address{0}, Address{16}}) { m.write64(times + at, static_cast<std::uint64_t>(seconds)); m.write64(times + at + 8, static_cast<std::uint64_t>(micros)); }
-                    try { result = files->with_path(s.x[3], [&](Address path) { return static_cast<std::int32_t>(sp.call(libsystem, "_utimes", {path, times})); }); }
-                    catch (...) { sp.process.release_guest(times); throw; }
-                    sp.process.release_guest(times);
+                } else if (name == "NSFileModificationDate" || name == "NSFileCreationDate") {
+                    result = files->set_date(s.x[3], value, name == "NSFileCreationDate");
                 } else if (name == "NSFileOwnerAccountName" || name == "NSFileGroupOwnerAccountName" ||
                            name == "NSFileOwnerAccountID" || name == "NSFileGroupOwnerAccountID") {
                     // Resolve the name (getpwnam / getgrnam), then chown; the
