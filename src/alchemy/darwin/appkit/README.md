@@ -14,6 +14,21 @@ Drawing (NSGraphicsContext, NSBezierPath, string and image drawing) is
 CoreGraphics' `appkit_drawing.cpp`; NSFont and the text attribute keys are
 CoreText's.
 
+### File-based documents
+
+The [document provider](documents.cpp) routes ordinary file reads and atomic
+saves through Foundation. It tracks the file modification date and keeps
+edits since the last save separate from edits since the last recovery copy.
+An export leaves both checkpoints unchanged. Explicit saves, in-place
+autosaves and successful reverts reset both. An autosave elsewhere updates
+the recovery URL while keeping the original document URL.
+
+The [SDK document test](../../../../tests/sdk/document_io.m) uses a guest
+subclass and temporary files. It checks save, export, autosave, undo and
+redo, failed writes and reads, revert, and reopening the saved file.
+Periodic autosave scheduling, crash recovery, directory packages and
+the interactive revert panel remain outside this implementation.
+
 **Pasteboards.** [`resources.cpp`](resources.cpp) stores ordered snapshots
 of private pasteboard items. Reading URLs can select files only and filter
 them by content type. The general pasteboard exchanges text and images with

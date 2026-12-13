@@ -595,8 +595,9 @@ FOUNDATION_EXPORT NSErrorUserInfoKey const NSFilePathErrorKey;
 FOUNDATION_EXPORT NSErrorUserInfoKey const NSURLErrorKey;
 enum {
     NSFileNoSuchFileError = 4, NSFileReadUnknownError = 256, NSFileReadNoPermissionError = 257,
-    NSFileReadNoSuchFileError = 260, NSFileWriteUnknownError = 512, NSFileWriteNoPermissionError = 513,
-    NSFileWriteFileExistsError = 516
+    NSFileReadNoSuchFileError = 260, NSFileReadUnsupportedSchemeError = 262,
+    NSFileWriteUnknownError = 512, NSFileWriteNoPermissionError = 513,
+    NSFileWriteFileExistsError = 516, NSFileWriteUnsupportedSchemeError = 518
 };
 
 typedef NSUInteger NSJSONReadingOptions;

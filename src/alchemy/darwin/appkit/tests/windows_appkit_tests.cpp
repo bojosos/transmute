@@ -41,6 +41,8 @@ Fixture::Fixture() {
     gui::install_quartzcore(context);
     gui::install_quartz2d(context);   // AppKit drawing, as in install_darwin_gui
     support = std::make_shared<gui::completion_kit::Support>(process, objc, cf);
+    gui::completion_kit::install_data_files(*support);
+    gui::completion_kit::install_file_attributes(*support);
     gui::completion_kit::install_group_windows(*support);
     app = id(cls("NSApplication"), "sharedApplication");
     static_cast<void>(id(app, "finishLaunching"));
@@ -572,6 +574,7 @@ void panels_documents_alerts(Fixture& f) {
     std::string contents((std::istreambuf_iterator<char>(written)), std::istreambuf_iterator<char>());
     written.close();
     require(contents == "hello", "the document's data was written");
+    require(f.id(document, "fileModificationDate") != 0, "the document remembers the file's modification date");
     require(f.text(f.id(f.id(document, "fileURL"), "path")) == target && f.id(document, "isDocumentEdited") == 0, "saved document state");
     std::filesystem::remove(host_target, ignored);
     gui::appkit::set_file_dialog_override({});

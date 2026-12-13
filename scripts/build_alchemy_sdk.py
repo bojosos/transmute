@@ -129,6 +129,8 @@ def verify(sdk, temp, engine, compiler, linker, env, blender_source, llvm_source
          "SDK Foundation collections passed"),
         (tests / "documents.mm", ["-std=c++17", "-fblocks", "-fobjc-arc", "-fno-objc-exceptions"],
          cocoa, "SDK documents passed"),
+        (tests / "document_io.m", ["-fblocks", "-fobjc-arc", "-fno-objc-exceptions"],
+         cocoa, "SDK document I/O passed"),
         (tests / "controls.m", ["-fblocks"], cocoa, "SDK controls passed"),
         (tests / "graphics.c", ["-std=c11"], ["CoreGraphics", "CoreFoundation", "CoreServices", "ImageIO"],
          "SDK graphics passed"),

@@ -1,10 +1,7 @@
 #include "alchemy/darwin/appkit/appkit_internal.hpp"
-#include "alchemy/path.hpp"
 
 #include <algorithm>
 #include <array>
-#include <filesystem>
-#include <fstream>
 #include <optional>
 #include <string>
 #include <vector>
@@ -38,21 +35,23 @@
 //                         -writeToURL:ofType:forSaveOperation:originalContentsURL:error:
 //                         -> -writeToURL:ofType:error: -> -dataOfType:error:
 //                         (or an overridden -fileWrapperOfType:error:), written
-//                         to a temporary file and moved over the target.
+//                         atomically using Foundation's guest file APIs.
 //                         Drafts, the autosaved contents URL and the backup URL
 //                         (none: backups are not kept) are properties.
 //                         Recent documents: resources.cpp.
 // Open panels: -openDocument: / -URLsFromRunningOpenPanel (panels.cpp).
-// Autosaving (in place or elsewhere) is not provided.
+// Explicit saves and autosaves only. No timer or recovery database.
 namespace alchemy::gui::appkit {
 namespace {
 
 struct DocumentState final : ObjectPayload {
     Address file_url{}, file_type{}, display_name{}, undo_manager{};   // +1
-    Address autosaved_url{};                                           // +1
+    Address autosaved_url{}, modification_date{};                      // +1
     bool draft{};
     std::vector<Address> window_controllers;                           // +1
-    std::int64_t change_count{};
+    // Signed distance to each checkpoint. A new edit after undo may make
+    // the old checkpoint unreachable on the new branch.
+    std::optional<std::int64_t> change_count{0}, unautosaved_count{0};
     bool has_undo_manager{true}, closing{};
 };
 struct DocumentControllerState final : ObjectPayload {
@@ -354,6 +353,11 @@ void AppKit::install_documents() {
 
     // ---- NSDocument ----
     const auto d = document_class;
+    const auto refresh_date = [this](Address self, Address url) {
+        const auto manager = send(objc.find_class("NSFileManager"), "defaultManager").x0;
+        const auto attributes = send_id(manager, "attributesOfItemAtPath:error:", {send(url, "path").x0, 0});
+        send_id(self, "setFileModificationDate:", {attributes ? send(attributes, "fileModificationDate").x0 : 0});
+    };
     method(d, "init", [this, d, ds](CpuState& s, GuestMemory&) {
         const auto self = objc.send_super(s.x[0], d, sel("init")).x0;
         s.x[0] = self;
@@ -364,7 +368,7 @@ void AppKit::install_documents() {
         s.x[0] = self;
         if (self) send_id(self, "setFileType:", {s.x[2]});
     }, "@@:@^@");
-    method(d, "initWithContentsOfURL:ofType:error:", [this](CpuState& s, GuestMemory&) {
+    method(d, "initWithContentsOfURL:ofType:error:", [this, refresh_date](CpuState& s, GuestMemory&) {
         const auto self = send(s.x[0], "init").x0;
         s.x[0] = self;
         if (!self) return;
@@ -374,33 +378,32 @@ void AppKit::install_documents() {
         registers.x[2] = s.x[2];
         registers.x[3] = s.x[3];
         registers.x[4] = s.x[4];
-        if (!(send(self, "readFromURL:ofType:error:", registers).x0 & 0xff)) { release(self); s.x[0] = 0; }
+        if (!(send(self, "readFromURL:ofType:error:", registers).x0 & 0xff)) { release(self); s.x[0] = 0; return; }
+        refresh_date(self, s.x[2]);
     }, "@@:@@^@");
     // Files: their bytes to -readFromData:ofType:error:. Packages need NSFileWrapper.
     method(d, "readFromURL:ofType:error:", [this, cocoa_error, set_error](CpuState& s, GuestMemory&) {
-        const auto path = s.x[2] ? cf.url_path(s.x[2]) : std::string();
-        if (cf.url_is_directory(s.x[2])) unsupported("NSDocument reading of a file package (" + path + "; NSFileWrapper)");
-        const auto bytes = read_file(path);
-        if (!bytes) { set_error(s.x[4], cocoa_error(260, "The file " + path + " couldn't be opened.")); s.x[0] = 0; return; }
-        const auto data_class = objc.find_class("NSData");
-        const auto block = process.allocate_guest(std::max<std::size_t>(bytes->size(), 1));
-        Address value{};
-        try {
-            if (!bytes->empty()) memory().write_bytes(block, *bytes);
-            CallRegs make;
-            make.x[2] = block;
-            make.x[3] = bytes->size();
-            value = send(data_class, "dataWithBytes:length:", make).x0;
-        } catch (...) { process.release_guest(block); throw; }
-        process.release_guest(block);
-        CallRegs registers;
-        registers.x[2] = value;
-        registers.x[3] = s.x[3];
-        registers.x[4] = s.x[4];
-        s.x[0] = send(s.x[0], "readFromData:ofType:error:", registers).x0 & 0xff;
+        const auto url = s.x[2];
+        if (!url || !send_bool(url, "isFileURL")) {
+            set_error(s.x[4], cocoa_error(262, "The document must be read from a file URL."));
+            s.x[0] = 0;
+            return;
+        }
+        if (cf.url_is_directory(url)) unsupported("NSDocument reading of a file package (" + cf.url_path(url) + "; NSFileWrapper)");
+        const auto value = send_id(objc.find_class("NSData"), "dataWithContentsOfURL:options:error:", {url, 0, s.x[4]});
+        s.x[0] = value && send_bool(s.x[0], "readFromData:ofType:error:", {value, s.x[3], s.x[4]});
     }, "B@:@@^@");
     method(d, "readFromData:ofType:error:", [](CpuState&, GuestMemory&) {
         unsupported("-[NSDocument readFromData:ofType:error:] (the subclass must override it)");
+    }, "B@:@@^@");
+    method(d, "revertToContentsOfURL:ofType:error:", [this, ds, refresh_date](CpuState& s, GuestMemory&) {
+        const auto self = s.x[0];
+        if (!send_bool(self, "readFromURL:ofType:error:", {s.x[2], s.x[3], s.x[4]})) { s.x[0] = 0; return; }
+        if (const auto undo = ds(self)->undo_manager) static_cast<void>(send(undo, "removeAllActions"));
+        refresh_date(self, s.x[2]);
+        send_id(self, "setAutosavedContentsFileURL:", {0});
+        send_id(self, "updateChangeCount:", {2});   // NSChangeCleared
+        s.x[0] = 1;
     }, "B@:@@^@");
     for (const auto* name : {"revertDocumentToSaved:", "runPageLayout:", "printDocument:"})
         method(d, name, [name](CpuState&, GuestMemory&) { unsupported(std::string("-[NSDocument ") + name + "] (reverting and printing)"); }, "v@:@");
@@ -411,7 +414,11 @@ void AppKit::install_documents() {
     }, "@@:@^@");
     method(d, "writeToURL:ofType:error:", [this, cocoa_error, set_error](CpuState& s, GuestMemory&) {
         const auto self = s.x[0], url = s.x[2], type = s.x[3], out = s.x[4];
-        if (!url) fail("-[NSDocument writeToURL:ofType:error:] without a URL");
+        if (!url || !send_bool(url, "isFileURL")) {
+            set_error(out, cocoa_error(518, "The document must be saved to a file URL."));
+            s.x[0] = 0;
+            return;
+        }
         // NSDocument itself has no -fileWrapperOfType:error:, so a receiver
         // that answers it is a subclass saving file wrappers.
         if (responds(self, "fileWrapperOfType:error:")) {
@@ -428,30 +435,8 @@ void AppKit::install_documents() {
         }
         const auto data = send_id(self, "dataOfType:error:", {type, out});
         if (!data) { s.x[0] = 0; return; }
-        const auto bytes = data_bytes(data);
-        const std::filesystem::path target(utf8_path(host_path(cf.url_path(url))));
-        auto temporary = target;
-        temporary += ".alchemy-saving";
-        {
-            std::ofstream file(temporary, std::ios::binary | std::ios::trunc);
-            if (file) file.write(reinterpret_cast<const char*>(bytes.data()), static_cast<std::streamsize>(bytes.size()));
-            if (!file) {
-                std::error_code ignored;
-                std::filesystem::remove(temporary, ignored);
-                set_error(out, cocoa_error(513, "The document could not be saved to " + cf.url_path(url) + "."));
-                s.x[0] = 0;
-                return;
-            }
-        }
-        std::error_code error;
-        std::filesystem::rename(temporary, target, error);
-        if (error) {
-            std::filesystem::remove(temporary, error);
-            set_error(out, cocoa_error(513, "The document could not be saved to " + cf.url_path(url) + "."));
-            s.x[0] = 0;
-            return;
-        }
-        s.x[0] = 1;
+        // NSDataWritingAtomic uses exclusive creation for its temporary file.
+        s.x[0] = send_bool(data, "writeToURL:options:error:", {url, 1, out});
     }, "B@:@@^@");
     method(d, "writeToURL:ofType:forSaveOperation:originalContentsURL:error:", [this](CpuState& s, GuestMemory&) {
         s.x[0] = send_id(s.x[0], "writeToURL:ofType:error:", {s.x[2], s.x[3], s.x[6]}) & 0xff;
@@ -467,10 +452,10 @@ void AppKit::install_documents() {
         registers.x[6] = s.x[5];
         s.x[0] = send(s.x[0], "writeToURL:ofType:forSaveOperation:originalContentsURL:error:", registers).x0 & 0xff;
     }, "B@:@@Q^@");
-    // One save: write, then adopt the URL and type (save / save as) and
-    // clear the change count; returns the error (nil on success).
-    const auto save_to = [this, ds](Address self, Address url, Address type, Address operation) -> std::pair<bool, Address> {
-        if (operation == 4 || operation == 3) unsupported("NSDocument autosaving (NSAutosaveElsewhere / InPlace operations)");
+    // Export leaves both checkpoints untouched. A recovery copy moves only
+    // the autosave checkpoint. A committed save adopts the URL and type.
+    const auto save_to = [this, ds, refresh_date, cocoa_error](Address self, Address url, Address type, Address operation) -> std::pair<bool, Address> {
+        if (operation > 5) unsupported("unknown NSDocument save operation");
         const auto error_slot = process.allocate_guest(8);
         memory().write64(error_slot, 0);
         CallRegs registers;
@@ -483,13 +468,19 @@ void AppKit::install_documents() {
         catch (...) { process.release_guest(error_slot); throw; }
         const auto error = memory().read64(error_slot);
         process.release_guest(error_slot);
-        if (ok && operation != 2) {
+        if (!ok) return {false, error ? error : cocoa_error(512, "The document could not be saved.")};
+        if (operation == 3) {   // NSAutosaveElsewhereOperation
+            send_id(self, "setAutosavedContentsFileURL:", {url});
+            send_id(self, "updateChangeCount:", {4});   // NSChangeAutosaved
+        } else if (operation != 2) {   // NSSaveToOperation
             static_cast<void>(send_id(self, "setFileURL:", {url}));
             static_cast<void>(send_id(self, "setFileType:", {type}));
+            refresh_date(self, url);
+            send_id(self, "setAutosavedContentsFileURL:", {0});
             static_cast<void>(send_id(self, "updateChangeCount:", {2}));   // NSChangeCleared
             ds(self)->draft = false;
         }
-        return {ok, ok ? 0 : error};
+        return {true, 0};
     };
     // -document:didSave:contextInfo: of the delegate.
     const auto tell_delegate = [this](Address self, Address delegate, Address selector, bool saved, Address context) {
@@ -500,6 +491,11 @@ void AppKit::install_documents() {
         registers.x[4] = context;
         static_cast<void>(objc.send(delegate, selector, registers));
     };
+    method(d, "saveToURL:ofType:forSaveOperation:error:", [save_to, set_error](CpuState& s, GuestMemory&) {
+        const auto [ok, error] = save_to(s.x[0], s.x[2], s.x[3], s.x[4]);
+        if (!ok) set_error(s.x[5], error);
+        s.x[0] = ok;
+    }, "B@:@@Q^@");
     method(d, "saveToURL:ofType:forSaveOperation:completionHandler:", [this, save_to](CpuState& s, GuestMemory&) {
         const auto [ok, error] = save_to(s.x[0], s.x[2], s.x[3], s.x[4]);
         static_cast<void>(ok);
@@ -577,8 +573,10 @@ void AppKit::install_documents() {
     method(d, "setFileType:", [this, ds](CpuState& s, GuestMemory&) {
         release(std::exchange(ds(s.x[0])->file_type, s.x[2] ? cf.copy(s.x[2]) : 0));
     }, "v@:@");
-    method(d, "fileModificationDate", [](CpuState& s, GuestMemory&) { s.x[0] = 0; });
-    method(d, "setFileModificationDate:", [](CpuState&, GuestMemory&) {}, "v@:@");
+    method(d, "fileModificationDate", [ds](CpuState& s, GuestMemory&) { s.x[0] = ds(s.x[0])->modification_date; });
+    method(d, "setFileModificationDate:", [this, ds](CpuState& s, GuestMemory&) {
+        assign(ds(s.x[0])->modification_date, s.x[2]);
+    }, "v@:@");
     // The file name without its extension, else the set name, else "Untitled".
     method(d, "displayName", [this, ds](CpuState& s, GuestMemory&) {
         const auto state = ds(s.x[0]);
@@ -601,16 +599,24 @@ void AppKit::install_documents() {
     // NSChangeAutosaved 4, NSChangeRedone 5; NSChangeDiscardable (256) is a flag.
     method(d, "updateChangeCount:", [this, ds](CpuState& s, GuestMemory&) {
         const auto state = ds(s.x[0]);
-        switch (s.x[2] & 0xff) {
-        case 0: case 5: ++state->change_count; break;
-        case 1: --state->change_count; break;
-        case 2: case 3: state->change_count = 0; break;
-        default: break;
+        const auto change = s.x[2] & 0xff;
+        for (auto* distance : {&state->change_count, &state->unautosaved_count}) {
+            switch (change) {
+            case 0: case 5:
+                if (change == 0 && *distance < 0) distance->reset();
+                else if (*distance) ++**distance;
+                break;
+            case 1: if (*distance) --**distance; break;
+            case 2: *distance = 0; break;
+            case 3: distance->reset(); break;
+            default: break;
+            }
         }
+        if (change == 4) state->unautosaved_count = 0;
         for (const auto controller : state->window_controllers)
             if (const auto target = send(controller, "window").x0) send_id(target, "setDocumentEdited:", {static_cast<Address>(state->change_count != 0)});
     }, "v@:Q");
-    method(d, "hasUnautosavedChanges", [ds](CpuState& s, GuestMemory&) { return_bool(s, ds(s.x[0])->change_count != 0); }, "B@:");
+    method(d, "hasUnautosavedChanges", [ds](CpuState& s, GuestMemory&) { return_bool(s, ds(s.x[0])->unautosaved_count != 0); }, "B@:");
     class_method(d, "autosavesInPlace", [](CpuState& s, GuestMemory&) { s.x[0] = 0; }, "B@:");
     class_method(d, "preservesVersions", [](CpuState& s, GuestMemory&) { s.x[0] = 0; }, "B@:");
     class_method(d, "usesUbiquitousStorage", [](CpuState& s, GuestMemory&) { s.x[0] = 0; }, "B@:");
@@ -699,7 +705,8 @@ void AppKit::install_documents() {
     method(d, "dealloc", [this, d](CpuState& s, GuestMemory&) {
         if (const auto state = objc.find_host_state<DocumentState>(s.x[0])) {
             for (const auto controller : std::exchange(state->window_controllers, {})) release(controller);
-            for (auto* slot : {&state->file_url, &state->file_type, &state->display_name, &state->undo_manager, &state->autosaved_url}) release(std::exchange(*slot, 0));
+            for (auto* slot : {&state->file_url, &state->file_type, &state->display_name, &state->undo_manager,
+                               &state->autosaved_url, &state->modification_date}) release(std::exchange(*slot, 0));
         }
         static_cast<void>(objc.send_super(s.x[0], d, sel("dealloc")));
     }, "v@:");
