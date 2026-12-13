@@ -70,7 +70,7 @@ struct Files {
         const auto list = support.process.allocate_guest(40);
         try {
             auto& m = support.memory();
-            m.fill_bytes(list, 40, 0);
+            m.fill_bytes(list, 0, 40);
             m.write32(list, 5);
             m.write32(list + 4, creation ? attr_cmn_crtime : attr_cmn_modtime);
             m.write64(list + 24, static_cast<std::uint64_t>(static_cast<std::int64_t>(seconds)));
