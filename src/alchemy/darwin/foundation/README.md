@@ -20,9 +20,10 @@
   NSUnit, NSUnitConverter, NSUnitConverterLinear, NSDimension, NSMeasurement
   and the 22 standard NSDimension subclasses (units.cpp);
   NSProtocolFromString / NSStringFromProtocol (foundation_bridge.cpp).
-- **Also here for now:** libobjc's associated objects (objc_assoc.cpp). They
-  belong to the Objective-C runtime (src/alchemy/objc/), which stays put in
-  this wave.
+- **Associated objects.** [`objc_assoc.cpp`](objc_assoc.cpp) keeps
+  Objective-C associations in a per-process table.
+- **XPC.** The [launchd provider](../launchd/README.md#nsxpcconnection-alchemy-fx)
+  implements NSXPCConnection, NSXPCInterface and NSXPCListener in FX.
 - **Headless shells** (headless_shells.hpp): Foundation's own answers for
   names a GUI provider owns in alchemy-fx (NSRunLoop, block notification
   observers). Each `<name>_headless.cpp` is in alchemy.exe
@@ -33,13 +34,15 @@
 - **Host dependencies:** files and time through the guest's libSystem;
   Unicode and locale data (normalization, character classes, the system
   time zone, Mac OS Roman text) through the host `locale` area.
-- **Unsupported, failing explicitly:** Objective-C exceptions cannot unwind
-  guest frames, so -raise stops the program with the exception's name and
-  reason; distributed notifications stay in the process.
-- **Registration:** headless when the process starts; the GUI-set files are
-  still called from the qt, export-fill, qlab and fwgaps aggregators.
-- **Tests:** tests/alchemy_foundation_services_tests.cpp (headless); the
-  completion kit core, data and runtime tests until they are split out.
+- **Exceptions.** In FX, [`-raise` and `+raise:format:`](exceptions.cpp)
+  use the Objective-C exception path. Catching them requires guest
+  libc++abi and libunwind. Unwinding through native provider frames is
+  unsupported. Distributed notifications stay within the process.
+- **Registration.** The bridge is installed at startup. The
+  [GUI installer](../../gui/install.cpp) registers additional services.
+- **Tests.** See the [headless tests](../../../../tests/alchemy_foundation_services_tests.cpp)
+  and the [FX test targets](../../../../cmake/darwin/foundation.cmake),
+  including `alchemy_gui_foundation_exceptions_fixture` with the LLVM runtime.
 
 ## Moved from darwin/identities/
 

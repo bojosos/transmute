@@ -1,35 +1,49 @@
-# Alchemy requirements for Transmute
-
-Alchemy uses the existing format-neutral engine, checked memory, synthetic
-calls, callbacks, shared address spaces, and worker creation. This expansion
-does not edit Transmute's execution or Windows code. Engine requests go to the
-separately owned Transmute task with a reproducing workload.
+# Alchemy engine requirements and Python bring-up history
 
 ## Current Python execution gate
 
-The next gate is bundled `_ctypes` callback creation. Its libffi requests
+Alchemy supports configurable main and worker stacks, RCpc loads and the
+CRC instructions exercised by the Python probes below. Guest `setjmp` and
+`longjmp` use the [libSystem register-transfer implementation](../src/alchemy/darwin/libsystem/misc/libsystem_extra.cpp).
+The [Mach VM provider](../src/alchemy/darwin/libsystem/vm/mach_vm.cpp)
+supports copying an immutable executable page with its protections, as
+needed for [libffi closures](ALCHEMY_OSS_RUNTIMES.md#libffi-usrliblibffidylib).
+FX can also alias shared-backed regions. Writable sources without shared
+backing still have limits. See the [FX engine tests](../cmake/AlchemyFx.cmake)
+and the [current process model](ALCHEMY_PROCESS.md).
+
+## Historical Python execution gates
+
+These are observations from successive bring-up builds. The failures and
+group counts describe those builds, including requirements addressed later.
+
+The bundled `_ctypes` callback test exposed a Mach VM requirement. Its libffi requests
 `vm_allocate(self, &address, 32768, VM_FLAGS_ANYWHERE)`, then replaces the
 second 16 KiB with `vm_remap` of the loaded `__TEXT` trampoline page, using
 `copy=false`, `VM_FLAGS_OVERWRITE` and `VM_INHERIT_SHARE`. Each trampoline
 uses a PC-relative address 16 KiB earlier to find its writable configuration.
 
-Alchemy needs a checked shared-backing alias operation with source range,
-destination overwrite and subrange splitting. Aliases must retain backing after
-source unmap, preserve protections and participate in JIT/write invalidation.
-Range protection and unmapping are also required for existing mappings.
-The current public engine API cannot express these operations. Copying code
-into a new mapping would not implement the requested shared alias semantics.
-Ordinary ctypes imports and native function calls are separate gates and can
-proceed while callback support waits for the engine contract.
+The early engine lacked a checked shared-backing alias operation with
+destination overwrite and subrange splitting. Writable aliases need to
+preserve protections, survive source unmap and participate in code
+invalidation. Ordinary ctypes imports and native calls were separate gates.
 
-The original-Python callback regression reaches this request at synthetic call
+The original-Python callback regression reached this request at synthetic call
 `0x710000002500`, run step 44,260,292 in the 72-group Release suite. The independent
-Mach VM unit verifies that a valid request leaves the output words and destination
-mappings unchanged before raising the capability diagnostic. The ordinary ctypes
-call workload already passes for both launchers, interpreter/JIT and both load bases.
+Mach VM unit then verified that an unsupported request left the output words
+and destination mappings unchanged. The ordinary ctypes call workload
+already passed for both launchers, interpreter/JIT and both load bases.
+
+To rerun the standalone callback test, configure the [optional Python
+fixtures](../cmake/AlchemyPython.cmake) with `ALCHEMY_PYTHON_HOME` and
+`ALCHEMY_PYTHON_RUNTIME_DIRECTORY`. The Python home must contain
+`bin/python3.11` and `lib/python3.11/LICENSE.txt`. Build the `python_embed`
+launcher in the runtime directory using [the Python setup guide](ALCHEMY_PYTHON.md).
+Use your configured build directory in place of `build`.
 
 ```powershell
-ctest --test-dir build/alchemy-expansion -C Release -R '^alchemy_python_standalone_ctypes$' --output-on-failure
+cmake --build build --config Release --target alchemy_python_tests
+ctest --test-dir build -C Release -R '^alchemy_python_standalone_ctypes$' --output-on-failure --no-tests=error
 ```
 
 The interface references are public XNU
@@ -60,9 +74,9 @@ It processes the eight bytes `12345678`, complements the result and compares
 against IEEE CRC-32 `0x9ae0daaf`. Both commands now return 0:
 
 ```powershell
-cmake --build build/alchemy-expansion --config Release --target alchemy_python_engine_probe
-build/alchemy-expansion/Release/alchemy.exe build/alchemy-expansion/macos/python_crc_probe
-build/alchemy-expansion/Release/alchemy.exe --jit build/alchemy-expansion/macos/python_crc_probe
+cmake --build build --config Release --target alchemy alchemy_python_engine_probe
+./build/Release/alchemy.exe build/macos/python_crc_probe
+./build/Release/alchemy.exe --jit build/macos/python_crc_probe
 ```
 
 The reproducer initially stopped at step 6, PC `0x1000002a4`. The passing JIT
@@ -70,13 +84,17 @@ probe executes 11 translated guest instructions in two blocks with one fallback
 instruction. Complete compression and Python worker workloads now pass for both
 the embedding launcher and original bundled executable, in interpreter/JIT and
 at both load bases. The final Release suite passed all 58 groups in 100.30
-seconds before the networking/ctypes/NumPy wave. The expanded suite passes 70 of
-72 groups; its only failures are the two enabled ctypes callback gates awaiting
-shared aliases. Guest `_longjmp`, also reported by doctor, needs an engine
-context-restoration contract before Alchemy can support that operation. The
-historical observations below retain their original evidence.
+seconds before the networking/ctypes/NumPy wave. The expanded suite passed
+70 of 72 groups. Its two failures were ctypes callback tests. Doctor also
+reported guest `_longjmp` as missing in that build.
 
-| Capability | Evidence and current treatment |
+## Original engine requests
+
+The table preserves the original reproducers and requirements as recorded
+before the corresponding fixes. See [the current Python gate](#current-python-execution-gate)
+for the status of the Python blockers.
+
+| Capability | Evidence and treatment at the time |
 | --- | --- |
 | ARM64 RCpc acquire loads | The first independently built LLVM ABI used `LDAPR x0,[x8]`, opcode `0xf8bfc100`, in `std::get_unexpected`. The interpreter rejected it at guest PC `0x20002a9b8`. The authored LLVM build now explicitly selects generic ARMv8-A and emits supported `LDAR`; stock macOS binaries still need RCpc instruction coverage. |
 | Partial range protection/unmapping | Whole 16 KiB-rounded private or anonymous mappings work. Darwin partial `mprotect`/`munmap` cannot be expressed by the current whole-region API and fail with named adapter requirements. |
@@ -121,10 +139,10 @@ failed `test_guest_opengl_builtin_window`:
 native helper pointers escaped into a guest message
 ```
 
-The isolated reproduction also fails:
+The same build also failed the isolated reproduction.
 
 ```powershell
-build\alchemy-expansion\Release\transmute_tests.exe --test test_guest_opengl_builtin_window
+./build/Release/transmute_tests.exe --test test_guest_opengl_builtin_window
 ```
 
 This executable links `transmute_core`, without Alchemy, and tests native
@@ -133,22 +151,20 @@ workers did not edit its implementation or assertions. At observation time,
 `win32_bridge.cpp`, `jit_x64_windows.cpp`, and `tests/win32_gui_tests.inc` had
 concurrent edits in the shared checkout; the latter two continued changing
 after the tested binary was built. The cause is not assigned from timestamps.
-The Transmute owner needs to resolve and rerun this gate. No Alchemy behavior
-depends on Windows windowing, and the failing test remains enabled.
+The test isolates the Windows guest personality from the Alchemy integration.
 
 During the subsequent Python-support integration, a fresh shared-checkout
 Release build passed all four Windows shards along with the 34 runnable
 Alchemy groups. The previous OpenGL helper-message failure no longer reproduces
 in that tested snapshot. CPython's configurable-stack and RCpc requirements
-remain separate open execution gates.
+were still open at that point.
 
 The final Python integration ran 42 groups: 39 passed, including all four
 Windows shards and the four-mode real CPython archive version gate. The three
-optional Python script/extension/compression groups remain enabled and fail at
-the recorded `0xb8bfc108` instruction. Their deeper workload assertions have
-not run.
+optional Python script/extension/compression groups failed at the recorded
+`0xb8bfc108` instruction before reaching their deeper workload assertions.
 
 The dependency follow-up ran 46 groups in 32.66 seconds: 43 passed, including
 all Windows shards and the new threaded Foundation/dispatch workloads. The same
-three Python gates remain blocked at the recorded RCpc load. No Transmute
+three Python gates were still blocked at the recorded RCpc load. No Transmute
 source or engine tests were changed by the Alchemy workers.

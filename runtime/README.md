@@ -50,8 +50,9 @@ autolinking supplies the framework names for this test.
 
 The [sample](../tests/fixtures/macos/sdk_customer.m) and the [guest tests](../tests/sdk)
 link with Mach-O LLD against the staged stubs and run at two load addresses.
-The builder publishes the directory and its SHA-256 manifest only after
-these checks pass. Use
+The builder publishes the directory and its SHA-256 manifest after validation.
+If neither run finds a Metal device, the builder reports the texture test
+as skipped. Device availability must agree across both runs. Use
 `--engine` and `--fixture` for nonstandard build layouts.
 
 The guest checks exercise these parts of the SDK.
@@ -68,6 +69,15 @@ The guest checks exercise these parts of the SDK.
 - AppKit collection views, outline views, split views, grids, stacks, bitmap
   storage and drawing, plus WebKit, MetalFX and Core ML/Vision. Table view
   checks include fractional row bounds, selection and hidden columns.
+- [Private pasteboards](../tests/sdk/pasteboard.m) preserve ordered item
+  snapshots and filter file URLs by content type without changing the
+  desktop clipboard.
+- [Metal texture transfers](../tests/sdk/metal_texture.m) preserve row and
+  image padding for array slices and 3D regions. A guard page checks the
+  bounds of a transfer.
+- [Signal tests](../tests/sdk/signals.c) exercise handler masks, nested
+  delivery, pending signals and child exit status. The separate
+  [process tests](../docs/ALCHEMY_PROCESS.md) cover concurrent FX forks.
 - Darwin child processes, pipes, memory mapping, character widths and BSD
   byte escaping. The Mach guest uses local ports and memory in its own task.
 - Darwin directory iteration, wide stream encoding, caller-supplied pthread
@@ -124,8 +134,9 @@ and base are not preserved separately.
 Use the resulting directory as Clang's `-isysroot` and LLD's `-syslibroot`
 for `arm64-apple-macos11`. Each generated stub records symbols available
 to the linker. Runtime behavior, supported selectors, and source header
-coverage vary by provider. Swift modules and LLVM C++ runtimes have
-separate builds. Regenerate the SDK when the providers or headers change.
+coverage vary by provider. [Swift modules](../docs/ALCHEMY_SWIFT.md) and
+LLVM C++ runtimes have separate builds. Regenerate the SDK when the
+providers or headers change.
 
 ## LLVM ABI and notices
 
@@ -285,10 +296,14 @@ providers. `include/alchemy/runtime_libraries.hpp` and
   plus `Combine.framework`, `CryptoKit.framework`, `SwiftUI.framework`, and
   `DeveloperToolsSupport.framework`.
 
-Each entry names its upstream repository and build script. The loader
-and `doctor` accept an allow-listed identity only when all of these hold:
+Each entry names its upstream repository and build script. Alchemy searches
+`--runtime-dir` paths first, then `ALCHEMY_RUNTIME_DIR`, then
+[automatically discovered runtime directories](../include/alchemy/runtime_libraries.hpp).
+`--no-auto-runtime` or `ALCHEMY_NO_AUTO_RUNTIME=1` disables the last step.
 
-- The file is found through `--runtime-dir`. `--dylib-dir` and `@rpath` never
+The loader and `doctor` accept a runtime file only when all of these hold:
+
+- The file is found in a runtime directory. `--dylib-dir` and `@rpath` never
   serve Apple identities.
 - The file name matches the install name.
 - A `provenance.json` beside the file records the entry's upstream `source`.

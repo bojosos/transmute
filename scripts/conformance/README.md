@@ -1,9 +1,10 @@
 # Conformance suites
 
-Established open-source test suites, built as arm64 macOS guest programs and run under `alchemy-fx`.
-They check Alchemy against what the real system specifies, not against Alchemy's previous build.
-Each suite has an expected-results baseline in `baseline/<suite>.tsv`. `report` exits non-zero when
-a test that passed in the baseline no longer passes.
+The harness builds upstream tests as arm64 macOS programs. It runs them under
+`alchemy-fx` and compares results with the checked-in [baselines](baseline/).
+The [native macOS run](#ground-truth-on-real-macos) checks which tests also
+pass on Apple hardware. A pass rate describes the selected tests and their
+build settings. It cannot establish the fraction of the macOS SDK implemented.
 
 | suite | upstream | licence | what it covers |
 |---|---|---|---|
@@ -22,24 +23,28 @@ a test that passed in the baseline no longer passes.
 - Pins are reproducible. Archives that a host generates from a tag or commit (GitHub tag archives)
   are pinned by a digest of their extracted content (`tree_sha256`), because their compressed bytes
   can change. libc-test is fetched with git at its pinned commit: repo.or.cz serves web snapshots
-  only behind a bot check. LTP's uploaded release asset keeps a byte SHA-256. `fetch_sources.py
-  --digest <name>` prints a source's content digest.
+  only behind a bot check. LTP's uploaded release asset keeps a byte SHA-256.
+  `fetch_sources.py --sources C:\dev\conformance --digest <name>` prints a source's content digest.
 - GPL code (the Open POSIX suite) is never copied into this repository. It is built from the
   extracted release into the output directory, and `suites/posix.py` only names those paths.
 - When built programs leave the machine (the public artifact of the macOS workflow), their source goes
   with them. `fetch_sources.py --copy-copyleft` adds the pinned archive and licence text of every
   source marked `ship_with_binaries` in `sources.json`. That covers Open POSIX (GPL-2.0) and Apple's
   objc4, Libc and libpthread tests (APSL-2.0).
-- Guest programs run only through `alchemy-fx`. Every run has `ALCHEMY_GUI_CLOAK=1`,
-  `ALCHEMY_GUI_NO_ACTIVATE=1`, `ALCHEMY_GUI_NO_CRASH_DIALOG=1` and `ALCHEMY_NETWORK=loopback`. It
-  also gets an Alchemy root of its own (`out\root`), so `/usr`, `/etc`, `/var` and `/private` never
-  reach the host drive. Output goes to `out\logs`. A timeout kills only the `alchemy-fx` process the
+- Translated runs use `alchemy-fx` with `ALCHEMY_GUI_CLOAK=1`,
+  `ALCHEMY_GUI_NO_ACTIVATE=1`, `ALCHEMY_GUI_NO_CRASH_DIALOG=1` and `ALCHEMY_NETWORK=loopback`.
+  Runs in the same output tree share a guest root (`out\root`).
+  Output goes to `out\logs`. A timeout kills only the `alchemy-fx` process the
   runner started, together with its child processes.
-- Check the fx perf measurement window before building or running.
 
 ## Usage
 
-```
+Run from the repository root with a [built engine](../../docs/ALCHEMY_BUILD.md).
+These commands use the Windows defaults. On POSIX the harness defaults to
+`~/conformance` for sources and `~/conformance/out` for results. If using a
+different location, pass both `--sources` and `--out` to `conformance.py`.
+
+```powershell
 python -I scripts/conformance/fetch_sources.py --sources C:\dev\conformance
 python -I scripts/conformance/build_sysroot.py --sources C:\dev\conformance --out C:\dev\conformance\out\sysroot
 python -I scripts/conformance/conformance.py build all
@@ -47,9 +52,13 @@ python -I scripts/conformance/conformance.py run all --jobs 6
 python -I scripts/conformance/conformance.py report all
 ```
 
-`run <suite> --filter <regex>` reruns a subset and merges it into the stored results.
-`report <suite> --write-baseline` records the current results as the new baseline. It keeps
-existing owners, notes and XFAIL labels, and labels the expected failures each suite knows about.
+`run <suite> --filter <regex>` merges a subset into any existing results.
+Use a fresh output directory for an independent measurement. `report` exits
+nonzero if a baseline pass stops passing or a baseline failure stops building.
+`report <suite> --write-baseline` replaces that suite's TSV with the stored
+results. Check for a complete run first, since a filtered run in a fresh
+directory contains only the selected tests. Passing cases lose their old
+failure notes. Review the diff before committing it.
 The default `alchemy-fx` is `build\Release\alchemy-fx.exe` on Windows (falling back to
 `build-fx` / `build-ninja`) and `build/alchemy-fx` on POSIX (falling back to `build-linux`).
 `--alchemy` selects another. `repro <file.c>` builds one source against the sysroot and runs it the same way.
@@ -60,13 +69,13 @@ The `conformance` (Windows) and `conformance-linux` (Ubuntu) jobs in `.github/wo
 build the suites on hosted runners, run them under each platform's `alchemy-fx` and judge them
 with `gate`:
 
-```
-python -I scripts/conformance/conformance.py gate all --alchemy <alchemy-fx.exe> --jobs 4 --tsv results.tsv
+```powershell
+python -I scripts/conformance/conformance.py gate all --alchemy build\Release\alchemy-fx.exe --jobs 4 --tsv results.tsv
 ```
 
-- A test the baseline expects to pass (or a FAIL test that now does not build) that fails three
-  times in a row is a regression and fails the job. Expected failures, XFAILs and Alchemy-only
-  failures never do.
+- A baseline `PASS` that fails at runtime three times in a row fails the gate.
+  A build error on a baseline `PASS` or `FAIL` is a regression immediately.
+  CI skips and known-flaky cases are handled separately.
 - A baseline-PASS test that fails and then passes on a rerun is reported as unstable, with a
   warning, and does not fail the job.
 - A newly passing test prints "update the baseline" and does not fail the job.
@@ -75,12 +84,13 @@ python -I scripts/conformance/conformance.py gate all --alchemy <alchemy-fx.exe>
   reason, and never counts as a pass.
 - C++ tests need the guest libc++ from `artifacts/`, which a runner lacks. The gate reports them as
   skipped.
-- Pushes and pull requests run `gate --quick`, which leaves out the tests the baseline expects to
-  fail. Those cannot regress, so the verdict is the same. The weekly run (Wednesdays) and runs started
-  by hand run every test and also report the ones that start passing.
+- Pushes and pull requests run `gate --quick`. It omits baseline `FAIL`,
+  `XFAIL`, `BUILD` and `SKIP` cases unless they have build errors or a flaky rule.
+  Wednesday and manual runs include the full selection, still applying CI rules.
 
-The job prints a summary table, adds it to the job summary, and uploads `conformance-results` (the
-TSV, plus `results/*.json` with each test's output tail).
+The jobs publish summaries and upload a TSV plus `results/*.json` with each
+test's output tail. The artifacts are `conformance-results` on Windows and
+`conformance-results-linux` on Linux.
 
 ## Ground truth on real macOS
 
@@ -92,19 +102,20 @@ never gates CI. Download its `conformance-macos-results` artifact, then compare:
 python -I scripts/conformance/conformance.py compare all --macos-results <artifact>\results
 ```
 
-`compare` lists Alchemy-only failures (the program passes on macOS, so these are Alchemy bugs),
-failures on both, and programs that pass only under Alchemy. It classifies the macOS results again
+`compare` lists failures seen only under Alchemy, failures on both systems and
+programs that pass only under Alchemy. Check differences in environment,
+timeouts and test parameters before assigning a cause. It classifies the macOS results again
 from their exit codes and output with the current harness, so an older run still reads correctly
 after a harness fix. It also records the macOS status in
-`baseline/macos/<suite>.tsv`. From then on, `report --write-baseline` marks a failure that also
+`baseline/macos/<suite>.tsv`. From then on, `report <suite> --write-baseline` marks a failure that also
 fails on macOS as XFAIL.
 
 ## The sysroot
 
-The tests are compiled against Darwin's real declarations, never against `runtime/include`. A wrong
-constant in Alchemy's own headers would otherwise agree with the same wrong constant in a provider.
-`build_sysroot.py` assembles `usr/include` from Apple's open-source releases (no SDK). It follows
-their installs:
+The harness uses a separate sysroot so that an incorrect constant in the
+Alchemy SDK is less likely to mask the same bug in a provider.
+[`build_sysroot.py`](build_sysroot.py) assembles `usr/include` from Apple's
+open-source releases and the exceptions described below.
 
 - xnu's `bsd/`, `osfmk/`, `libkern/`, `libsyscall/` and `EXTERNAL_HEADERS/` headers;
 - Libc's `include/`, with `//Begin-Libc` blocks stripped as `strip-header.ed` does;
@@ -141,17 +152,19 @@ Gaps and substitutes:
 - `libc_apple` and `libpthread` use `darwintest/`, a darwintest-compatible harness. darwintest is not
   open source; the harness implements the macros the way the open-source tests use them. Each
   `T_DECL` is one test, run as `<program> <case>`.
-- `dispatch` copies the tests out of the Swift runtime build's existing checkout and applies the
-  small portability patches listed in the suite (test-side declarations only).
+- `dispatch` copies the pinned swift-corelibs-libdispatch tests from the
+  conformance source directory. [The suite](suites/dispatch.py) lists its
+  portability patches and uses private headers from Apple's libdispatch release.
 
 ## Results
 
 Baselines are in `baseline/`. Each row is test, expected (PASS, FAIL, XFAIL, BUILD, SKIP), owner, and
-a note. XFAIL marks a failure that is not an Alchemy bug:
+a note. The harness can classify a failure as XFAIL for several reasons.
 
-- a feature Alchemy honestly refuses by policy (sandbox, launchd/XPC services today);
+- a diagnostic matching the harness's sandbox or launchd/XPC policy patterns;
 - an interface Darwin does not have (Linux or musl behaviour, POSIX options macOS lacks);
-- a test that needs root, entitlements or kernel features.
+- a test that needs root, entitlements or kernel features;
+- a corresponding failure in the stored native macOS results.
 
 ## Comparing SDK headers
 

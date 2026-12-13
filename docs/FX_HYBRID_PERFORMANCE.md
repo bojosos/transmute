@@ -9,6 +9,11 @@ process time and steady-state work separately.
 
 ## Setup
 
+The [A/B suite](FX_PERF.md) compares two Alchemy builds. The pattern
+benchmark below compares Windows ARM64 and x64 binaries using
+`transmute-fx`. Keep the guest platform, input and timing boundary with
+each result when comparing the tables.
+
 The December 2026 measurements used a plugged-in Core i7-1355U on Windows.
 GetSystemCpuSetInformation reported two P-cores with SMT on logical CPUs
 0–3 and eight E-cores on 4–11. Check the topology on each machine before

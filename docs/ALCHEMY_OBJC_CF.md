@@ -1,15 +1,14 @@
 # Alchemy Objective-C and CoreFoundation profile
 
-This milestone provides a bounded, general object runtime for command-line
-programs and guest libraries. It adds independently authored providers for
+This guide covers the object runtime shared by the reference engine and
+Alchemy FX. Alchemy supplies independently authored providers for
 `/usr/lib/libobjc.A.dylib`, CoreFoundation's `Versions/A` identity, and
-Foundation's `Versions/C` identity. These providers expose a useful subset;
-they do not claim complete framework compatibility or Blender execution.
+Foundation's `Versions/C` identity. For additional services available to
+FX guests, see the [provider guide](ALCHEMY_PROVIDERS.md).
 
 No Apple SDK, runtime binary, framework payload, or implementation is required
-to build or run the authored workloads. Alchemy continues to use Transmute's
-existing execution, checked memory, callback, and worker interfaces. This
-milestone changes Alchemy code and tests; engine development stays separate.
+to build or run the authored workloads. Alchemy uses Transmute's execution,
+checked memory, callback and worker interfaces.
 
 ## Objective-C
 
@@ -47,6 +46,15 @@ with objc4: Swift's `-dealloc` thunk for a Swift subclass of an Objective-C
 class retains `self` before its deinit consumes it. A weak load of such an
 object fails.
 
+The [runtime](../src/alchemy/objc_runtime.cpp) also supports declared
+protocols, associated objects, weak references, Blocks, tagged pointers
+and copying property setters. For Swift classes with a metadata initializer,
+the [decoder](../src/alchemy/objc_metadata.cpp) waits for the completed
+layout before reading ivar offsets. The runtime can resolve lazy class
+references and attach categories after resolving a Swift stub. See the
+[Swift guide](ALCHEMY_SWIFT.md) for the separate guest libraries and
+precompiled layout constraints.
+
 ## CoreFoundation values
 
 | Family | Implemented behavior |
@@ -72,13 +80,17 @@ and hash behavior; null callbacks treat values as opaque pointers. Container
 copies preserve child identity and ownership. Dictionary key comparisons occur
 outside mutation locks, with revision checks before committing an update.
 Callers must break ownership cycles and coordinate their shared mutable data.
-Custom allocator and callback behavior is unsupported.
+Custom callback support varies by container. See the
+[CoreFoundation provider](../src/alchemy/darwin/corefoundation/README.md)
+for allocator callbacks and collection-specific limits.
 
 Type IDs and hashes are authored values; callers must obtain type IDs through
 the corresponding query functions. Descriptions are authored text, with bounded
 traversal. These values are not hardcoded Apple private representations. File
-URLs use the existing Alchemy path namespace and file services; other URL
-schemes, Windows/HFS CF path styles, and networking are deferred.
+URLs use the Alchemy path namespace and file services. In FX builds the
+[network provider](../src/alchemy/darwin/network/README.md) extends CFURL
+and NSURL with network URL handling. Parsing a URL does not grant network
+access.
 
 ## Foundation value bridge
 
@@ -121,22 +133,23 @@ No formatting method forwards guest arguments to a Windows formatter.
 
 ## Explicit boundaries
 
-(Later work added declared protocols, weak references, Blocks, message
-forwarding and Objective-C exceptions: `@throw`/`@catch` are C++ ABI exceptions
-thrown and unwound by the guest LLVM libc++abi and libunwind through guest
-frames; an exception that reaches a provider's native frame or nothing catches
-stops with its name and reason.) Originally deferred: tagged pointers, Swift/GC/preoptimized metadata, arm64e,
-copy properties, custom allocation zones, and full Foundation are deferred.
-Unsupported metadata fails before guest constructors. Known deferred helper
-functions produce specific diagnostics when invoked; doctor marks their
-imports as unsupported. Other unavailable strong imports fail during linking.
-Windowing, AppKit, graphics, GPU translation, run loops, bundles/preferences,
-property-list serialization, notifications, and dispatch queues are later
-milestones. The follow-up provides counting dispatch semaphores and deadlines.
+`@throw` and `@catch` use the [guest LLVM runtime](../runtime/README.md).
+The guest's libc++abi and libunwind handle guest frames. An uncaught
+exception, an unavailable ABI library or an unwind across a native provider
+frame stops execution. The FX Foundation provider uses this path for
+`NSException` too.
+
+The profile does not cover arbitrary Swift layouts, garbage-collected
+metadata, preoptimized shared-cache images or arm64e. Unavailable strong
+imports fail during linking. Metadata checks run as the loader registers
+each image. Dynamic selector lookup and lazy Swift initialization can still
+fail later.
 
 `doctor --deps --json` includes partial provider profiles and Objective-C
-section names. It identifies known unsupported protocol/stub-category sections
-without running guest code. `objc_metadata_verified` and `execution_verified`
+section names. The [static inspector](../src/alchemy/inspection.cpp)
+conservatively flags `__objc_catlist2` even though the runtime decoder
+handles this section. Confirm the result by loading the image.
+`objc_metadata_verified` and `execution_verified`
 remain false: static symbol resolution does not validate every relocated
 metadata pointer or predict selectors requested at runtime.
 
@@ -166,10 +179,14 @@ in interpreter and JIT modes at the preferred base and at `0x120000000`, checks
 exact output/exit/stderr, and requires nonzero native JIT instruction counts.
 Separate units check malformed metadata, protected-selector rollback, shared
 ownership, concurrent initialization, recursive dictionary keys, concurrent
-mutation, and numeric conversion boundaries. A protocol fixture proves that
-unsupported metadata cannot execute its main function.
+mutation, and numeric conversion boundaries. The
+[protocol fixture](../tests/fixtures/macos/objc_unsupported.m) checks
+protocol lookup, inheritance and adoption before deliberately throwing
+without a guest exception runtime. The separate
+`alchemy_gui_foundation_exceptions_fixture` tests catching exceptions
+with the guest LLVM libraries present.
 
-## Verified result
+## Historical verification
 
 On October 1, 2026, all 31 Alchemy CTest groups passed on the final Release
 build, including the 15 object-profile groups, the original external sample,
@@ -186,15 +203,14 @@ in all four execution modes. Captured direct JIT runs produced:
 Each line includes a final newline and each program returns zero. The supplied
 sample's SHA-256 remained
 `63097a1ee99e51840230c98692bade514ed5bbdfe4ef5005f0b4a4f9ad8d6602`.
-All four existing LLVM runtime binary hashes and six notice hashes still match
-their saved provenance.
+At the time, the four LLVM runtime binary hashes and six notice hashes
+matched their saved provenance.
 
 An earlier complete snapshot passed all 35 groups. After subsequent concurrent
-Transmute updates, the final complete run passed 34 of 35: Windows shard 2 fails
+Transmute updates, the final complete run passed 34 of 35. Windows shard 2 failed
 `test_guest_opengl_builtin_window` with "native helper pointers escaped into a
-guest message". It reproduces when run alone in the engine test executable,
-which does not link Alchemy. This remaining regression belongs to the separately
-owned Transmute work; no engine code or test was changed or bypassed here.
+guest message". The failure reproduced in the standalone engine test
+executable, which does not link Alchemy.
 The reproduction and ownership are recorded in
 [engine requirements](ALCHEMY_ENGINE_REQUIREMENTS.md#regression-gate-during-object-profile-integration).
 The later dependency follow-up passed all four Windows shards on its tested

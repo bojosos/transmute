@@ -1,30 +1,52 @@
-# Alchemy toolchain plan (2026-10-14): a macOS toolchain under Alchemy, then self-hosting
+# Alchemy SDK and toolchain roadmap
 
-The user's direction:
+## What works today
+
+The [SDK builder](../scripts/build_alchemy_sdk.py) stages an
+`arm64-apple-macos11` sysroot with project headers, Clang modules, generated
+link stubs and a SHA-256 manifest. It uses host Clang and `ld64.lld` and
+verifies the resulting guest programs under `alchemy-fx` at two load addresses.
+From a [configured Windows FX build](ALCHEMY_BUILD.md), run the following
+from the repository root. Choose a new output directory.
+
+```powershell
+cmake --build build --config Release --target alchemy-fx alchemy_personality_fixtures --parallel 2
+python -I scripts/build_alchemy_sdk.py --build build --out artifacts/AlchemySDK-arm64
+```
+
+See the [SDK guide](../runtime/README.md#building-an-alchemy-sdk) for the
+optional Blender source check. The [Linux port record](ALCHEMY_HOST_LINUX.md)
+also reports running LLVM 23 guest tools. Neither check establishes a
+self-hosted LLVM build or validates all generated binaries on macOS.
+
+## Original milestones (2026-10-14)
+
 1. First, run the normal macOS LLVM/clang through Transmute/Alchemy, compile small C++ programs with it, and run those programs again through Alchemy.
 2. Then ship a clang and a basic set of tools, the way macOS ships them.
 3. Only after that, compile full LLVM with the shipped clang.
 4. Later, possibly build bigger things such as Blender from source.
 
-Building for macOS (not just cross-compiling to Windows) is the goal. It forces a real "Alchemy SDK". All work stays project-authored with recorded provenance: no Apple SDK, Xcode or Apple binaries.
+The goal is to produce macOS binaries using project-authored SDK interfaces
+and tools with recorded provenance. The staged SDK excludes Xcode, Apple's
+SDK and Apple binaries.
 
-## T0: Inputs (needs user approval before any download)
+## T0: Proposed inputs
 - **Official LLVM 19.1.5 macOS ARM64 release tarball** (`LLVM-19.1.5-macOS-ARM64.tar.xz`, github.com/llvm/llvm-project/releases, Apache-2.0 with the LLVM exception). Pin it and record its SHA-256 in `artifacts/alchemy-llvm-toolchain/provenance.json`.
 - **Optional quick track:** the Windows ARM64 release (`LLVM-19.1.5-woa64.exe`), extracted rather than installed. Run it under transmute-fx as a Windows-personality compile benchmark.
 
 ## T1: The macOS clang runs under Alchemy and builds small programs
-- **Get the tools running:** `alchemy-fx clang --version`, `ld64.lld --version`, `llvm-ar`, `llvm-nm`, `llvm-objdump`. Fix the libSystem, process, file and mmap gaps they hit; run in strict mode, not probe mode.
-- **Compile:** use `--target=arm64-apple-macos11 -isysroot <Alchemy SDK>`, where the SDK is `runtime/include` plus link stubs. Compile clang inside the guest and link with the guest `ld64.lld`. The clang driver spawns `ld` through our posix_spawn path.
+- **Get the tools running.** Pass the path to each ARM64 Mach-O executable to `alchemy-fx`, with its required `--runtime-dir` options. Exercise Clang, `ld64.lld`, `llvm-ar`, `llvm-nm` and `llvm-objdump` with `ALCHEMY_PROBE_MISSING` unset.
+- **Compile.** Use `--target=arm64-apple-macos11 -isysroot <Alchemy SDK>` with the staged sysroot. Compile a source file with guest Clang and link it with the guest `ld64.lld`. Verify that the driver can launch the linker through `posix_spawn`.
 - **Corpus:** hello world (C and C++); STL-heavy code; exceptions across dylibs; threads and atomics; `std::filesystem`; iostreams/locale; ObjC + Foundation; the existing `tests/fixtures/macos/*` sources; a couple of small open-source CLIs (e.g. `zlib` examples, `lua`, `sqlite3` shell).
 - **Run** every output under alchemy-fx and alchemy (interpreter/JIT, two load bases).
-- **Differential check:** compile the same sources with VS's native clang 19.1.5 and with the translated macOS clang 19.1.5, using deterministic flags (`-fno-ident`, `-ffile-prefix-map`, no timestamps). The **objects must be byte-identical**. Any diff is a translator, libSystem or runtime bug, localized to a function.
+- **Differential check.** Compare objects produced by VS's native Clang 19.1.5 and the translated macOS Clang 19.1.5. Match targets, headers and flags, normalize paths and timestamps, and investigate differences in toolchain builds and metadata before attributing a mismatch to translation.
 - **Optional Transmute variant:** the Windows ARM64 clang-cl under transmute-fx builds the same corpus for x64 Windows, with the same byte-identical check.
 - **Measure:** compile time versus native clang, per file and per corpus.
 
 ## T2: The Alchemy SDK
 - **Headers:** grow `runtime/include` into a coherent macOS SDK profile: POSIX, BSD, `mach/*`, `sys/*`, `dispatch`, `os/*`, `CoreFoundation`, `Foundation`, `objc`, plus the AppKit/Metal/QuartzCore declarations we already have. Write everything from public documentation and man pages.
 - **Header tests** compare struct sizes, offsets and constants against what the providers implement. The 2026-10-13 `wint_t` mismatch is the kind of bug these catch.
-- **Link stubs:** generate `.tbd` text stubs automatically from Alchemy's provider export tables (`ProcessContext` exports, ObjC classes) and from the runtime-library identities. The SDK then always matches exactly what Alchemy implements, and a missing symbol fails at link time instead of at load time.
+- **Link stubs.** The current builder generates `.tbd` files from the registration audit of the selected engine. A successful link verifies the presence of the requested symbols. Selector behavior, ABI compatibility and feature support still need runtime checks.
 - **Layout and wrappers:** `SDKs/Alchemy.sdk` with `SDKSettings.json`, an `xcrun`/`xcode-select`-style shim, and `alchemy cc` / `alchemy c++` wrappers. Building against the SDK works both from Windows (VS clang) and inside the guest.
 
 ## T3: Ship a base system with the runtime ("what macOS ships")
@@ -43,20 +65,20 @@ Building for macOS (not just cross-compiling to Windows) is the goal. It forces 
 
 ## T5: Build real applications from source
 - **Candidates:** small, then medium, then large. CLIs first (sqlite, lua, zstd, cmake itself), then a GUI ObjC/AppKit sample app, then **Blender for macOS from source**.
-- **What Blender needs:** its macOS dependency libraries (built from source with our toolchain, or Blender's prebuilt macOS libs where licensing allows), plus an SDK covering the AppKit, Metal, QuartzCore and CoreVideo headers it compiles against. Our headers only declare what Alchemy implements, so gaps surface at compile and link time.
+- **What Blender needs.** Build or obtain compatible macOS dependency libraries and cover the AppKit, Metal, QuartzCore and CoreVideo headers Blender uses. Exercise the resulting code to catch gaps that compile and link checks miss.
 - **Gate:** the source-built Blender runs under Alchemy like the official binary (M4 scenarios, the headless Cycles regression).
 
 ## Risks and notes
 - **Header ABI fidelity:** our headers must match real macOS layouts exactly; otherwise binaries would work under Alchemy but not on a real Mac. Test layouts against public ABI documentation and the official binaries' expectations, e.g. imported symbol signatures and struct sizes used by the official LLVM build.
 - **Licensing:** what we ship (LLVM binaries, shells, tools) must be redistributable. Track provenance and licenses per file, like the expat, LLVM runtime and robin-map entries.
-- **Ordering:** T1 → T2 → T3 → T4 → T5. Each phase gates the next. The optional Windows-ARM64 Transmute compile benchmark can run in parallel with T1.
+- **Original ordering.** T1 → T2 → T3 → T4 → T5. SDK work can also proceed independently using the host compiler.
 
 ## Cross-cutting requirement (user, 2026-10-14): outputs must also run on real macOS
 
-Everything our toolchain and SDK produce must be valid ARM64 macOS binaries that run on a real Mac, not only under Alchemy. Consequences, which apply to T1-T5:
+The goal across T1–T5 is for the same ARM64 binaries to run on macOS and under Alchemy. The items below describe proposed acceptance criteria.
 - **Exact ABI headers.** SDK headers must match Apple's public ABI exactly: struct layouts, constants, macro values, inline-function behavior, symbol names (including any `$DARWIN_EXTSN`-style variants), and the `TargetConditionals`/`Availability` semantics. "Consistent with our providers" is not enough. Sources remain public documentation and man pages; nothing is copied from Apple's SDK or APSL headers. A header/ABI test suite compiles probes for `sizeof`/`offsetof`/constants. Its expected values come from public specs and are confirmed on a real Mac (see validation below).
-- **Link stubs.** `.tbd` stubs generated from our providers must use Apple's real install names and current/compatibility versions. They must only list symbols that actually exist in the macOS release we target. Otherwise a program could link and run under Alchemy but fail in dyld on a real Mac. So generated `.tbd` files are intersected with a verified per-OS-version export list. That list is built by checking symbol presence on a real Mac (`dlsym`/`nm` probes). Apple binaries are never copied into the repo.
+- **Link stubs.** Verify install names, compatibility versions and symbol availability for each target macOS release. A future validation step could intersect generated stubs with export lists measured on a Mac using `dlsym` or `nm`. The current registration audit checks Alchemy's providers only.
 - **libc++ policy.** System `/usr/lib/libc++.1.dylib` on a real Mac is Apple's build. Programs compiled against libc++ 19 headers can reference symbols an older macOS libc++ lacks. Default mode: link libc++/libc++abi statically, or bundle our own libc++ under a non-Apple install name via `@rpath`; both work on Mac and under Alchemy. Optional "system libc++" mode: enable libc++ availability markup for the deployment target and validate on a real Mac.
 - **Load commands and signing.** Correct `LC_BUILD_VERSION` (platform macOS, minos/sdk), and chained fixups for macOS ≥ 12 targets (classic binds for 11). Mandatory ad-hoc code signing for arm64: LLD's `-adhoc_codesign`, verified by `codesign --verify` on a real Mac. Developer ID signing and notarization for distribution is a later, separate step that needs the user's certificates.
 - **Frameworks.** Our AppKit/Metal/Foundation declaration headers may stay subsets. Everything they declare must match Apple's real selectors, signatures, types and enum values.
-- **Real-Mac validation gate.** Every phase's test corpus (T1 programs, T2 SDK probes, T3 tools, T4 stage-2/3 compilers, T5 apps) is run both under Alchemy and on a real ARM64 Mac (CI runner or the user's machine over SSH). A phase is done only when both pass and outputs agree. **Open question for the user: which Mac (and macOS version) is available for this.**
+- **Real-Mac validation gate.** Run each phase's corpus on an ARM64 Mac and under Alchemy, record the OS version and compare outputs. The [native conformance workflow](../.github/workflows/conformance-macos.yml) already does native runs of upstream suites built with a separate sysroot. It does not validate the full T1–T5 corpus.

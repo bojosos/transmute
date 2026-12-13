@@ -4,7 +4,26 @@ How much private memory each alchemy-fx process holds, where it goes, and what
 changed when Mach-O images and the fx translation cache's main files became
 shared file views (2026-10-18).
 
-## Summary
+## Preload controls
+
+The [Alchemy FX engine](../src/alchemy/fx/fx_engine.cpp) enables the persistent
+translation cache by default. `ALCHEMY_FX_CACHE=0` disables the cache and
+preloading together. With the cache enabled, the [FX preloader](../src/fx/runtime/regions.cpp)
+and [child launch path](../src/alchemy/process.cpp) use these settings.
+
+* `TRANSMUTE_FX_PRELOAD` selects the worker count. The top-level process
+  defaults to one quarter of hardware concurrency, bounded to 1–3 workers.
+  An Alchemy child defaults to zero unless it inherits an explicit setting.
+  Set `0` to skip preloading or choose up to 8 workers.
+* `TRANSMUTE_FX_PRELOAD_MB` sets a per-process budget in MiB for arena code
+  installed by background workers. The default `0` is unlimited. Metadata,
+  guest allocations and on-demand translation can increase private memory
+  beyond that budget.
+
+## October 2026 measurements
+
+The results below describe the builds and workloads tested at the time.
+The before/after figures predate the optional preload budget.
 
 * **Before:** every guest process held two private copies of each image.
   * `MachOImage::load` read the whole file into a buffer that lived as long as
@@ -537,11 +556,11 @@ Throughput varies with the machine's load, which was 80–100 % throughout.
 * **Not changed.** Bounding the browser's preload is a startup-speed trade
   (the 2026-10-20 measurements above). It must be measured on a quiet
   machine, and this one was at 80–100 % load throughout. Two options:
-  * a preload budget per process;
+  * a preload budget per process (now available via `TRANSMUTE_FX_PRELOAD_MB`)
   * evicting stable chunks the guest never entered once the preload queue
     drains. This needs an entry bit per region, so it's a translator change.
 
-## What remains
+## Unattributed memory in the original runs
 
 Per renderer, with preloading on:
 
@@ -550,7 +569,7 @@ Per renderer, with preloading on:
 * 256 MB committed in [4, 16) GiB that is not images: unattributed, probably
   a guest reservation committed up front.
 
-## Tests
+## Tests run for the shared-view changes
 
 * **Units:**
   * `fx_runtime_tests`: 83/83, including the new
@@ -567,9 +586,10 @@ Per renderer, with preloading on:
     `alchemy_shared_memory_fx`, `alchemy_process_tree_fx` and its
     `_rebased` variant;
   * all 14 `alchemy_gui_objc_fx_*`.
-* **Registration audit** (`ALCHEMY_REGISTRATION_AUDIT=1 alchemy-fx doctor` on
-  Chrome): identical to main. There are 2 pre-existing runtime duplicates,
-  `_printf` and `_puts`, and 0 skipped.
+* **Registration audit** with `ALCHEMY_REGISTRATION_AUDIT=1` and
+  `alchemy-fx doctor <path-to-Chrome>` printed the report to stderr.
+  It matched main with two pre-existing runtime duplicates, `_printf` and
+  `_puts`, and zero skipped.
 * **Not run here:**
   * the full `ctest -R "^alchemy_"`. Most of its executables and fixtures
     were not built in this worktree;

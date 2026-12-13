@@ -101,13 +101,13 @@ region tests: keep its API additive).
   materialize (inline on fall-through, edge stub on taken jcc).
 - Materialization (no pushfq): `[cmc] lahf; seto al; and eax,0xC101;
   imul eax,eax,0x10210000; and eax,0xF0000000; mov [nzcv],rax`.
-- NZCV is dead at BL/BLR/RET exits (abi_flags): host flags are dropped
-  there, not materialized (begin_instruction). Opt-in
-  `TRANSMUTE_FX_CORE=brdeadflags`: also at a BR that does not look
-  intra-function (no recognised table, no ADR/ADRP in its block): tail
-  calls, veneers and V8's bytecode dispatch, whose BR otherwise keeps NZCV
-  live back through the handler (materializations at its loop headers and
-  merge points too).
+- `TranslateOptions::abi_flags` defaults to false. The translator preserves
+  NZCV across calls, returns and indirect branches unless it proves the
+  incoming flags dead. Enabling `abi_flags` lets it drop flags at BL, BLR
+  and RET exits. The experimental `TRANSMUTE_FX_CORE=brdeadflags` also
+  targets BR sites without a recognized table or ADR/ADRP in the block.
+  Hand-written assembly can read those flags at the destination. See the
+  [dav1d regressions](../../../docs/FX_ENGINE.md#abi-assumptions).
 - Flags that outlive an instruction that must clobber EFLAGS (EOR/ORR/AND,
   shifts without a flag-free form, REV, ...) and are read within three
   instructions stay in host form: `lahf; seto al` before it and

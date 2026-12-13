@@ -8,12 +8,13 @@ For Linux x64 builds (`ALCHEMY_HOST=linux`), see [Linux (x64)](#linux-x64) below
 
 ## One-time setup (per machine)
 
-* **sccache:** `sccache.exe` (Mozilla sccache, Apache-2.0) lives in the main checkout's
-  `artifacts/tools/sccache/`, which git ignores.
+* **sccache** is optional. For a cached build, put `sccache.exe` in the main checkout's
+  ignored `artifacts/tools/sccache/` directory, add it to `PATH`, or pass
+  `-DTRANSMUTE_SCCACHE=<absolute-path-to-sccache.exe>` at configure time.
   * Version 0.18.0 came from the official GitHub release
     (`sccache-v0.18.0-x86_64-pc-windows-msvc.zip`, SHA-256
     `8965c74d5e8a225244f741e18ad2f3f504f48228dc1bac948fc22761a348363d`).
-  * Install it again only with the user's OK, because that is a download.
+  * For a build without sccache, omit `-DTRANSMUTE_COMPILER_CACHE=ON` in a new build tree.
 * **Ninja:** the copy Visual Studio ships, `Common7\IDE\CommonExtensions\Microsoft\CMake\Ninja`.
   `build_env.ps1` puts it on PATH.
 * **The cache:** `C:\dev\sccache-cache`, capped at 20 GB. Override it with
@@ -22,17 +23,18 @@ For Linux x64 builds (`ALCHEMY_HOST=linux`), see [Linux (x64)](#linux-x64) below
 ## Each PowerShell session that builds
 
 ```powershell
-. scripts/dev/build_env.ps1        # VS x64 environment, ninja, sccache settings for this checkout
+. ./scripts/dev/build_env.ps1      # VS x64 environment, Ninja, sccache settings for this checkout
 ```
 
-Every build command, configure included, must run in a session that has dot-sourced it. Ninja
-calls `cl.exe` directly, so it needs the developer environment.
+Run the commands from the repository root. Ninja calls `cl.exe` directly, so
+configure and build in the same x64 developer environment. Dot-source the
+script again when starting a fresh PowerShell session.
 
 ## Configure (once per build directory)
 
 ```powershell
 cmake -S . -B build -G "Ninja Multi-Config" -DCMAKE_CONFIGURATION_TYPES=Release `
-  -DTRANSMUTE_COMPILER_CACHE=ON -DTRANSMUTE_WITH_FX=ON <the usual -DALCHEMY_* values>
+  -DTRANSMUTE_COMPILER_CACHE=ON -DTRANSMUTE_WITH_FX=ON
 ```
 
 * "Ninja Multi-Config" keeps the outputs in `build\Release\`, as with the Visual Studio
@@ -44,18 +46,29 @@ cmake -S . -B build -G "Ninja Multi-Config" -DCMAKE_CONFIGURATION_TYPES=Release 
 ## Build
 
 ```powershell
-cmake --build build --config Release --target alchemy-fx <test targets> -- -j 4
+cmake --build build --config Release --target alchemy-fx --parallel 2
 ```
 
-* `-j` is Ninja's job count: one compiler per job. Use `-j 4` (or `-j 2` when
-  several builds run concurrently on the same machine).
-* Never build the guest runtime targets (`alchemy_llvm_runtimes`,
+* `--parallel` sets the build's job count. Share the machine's job budget across concurrent builds.
+* The guest runtime targets (`alchemy_llvm_runtimes`,
   `alchemy_swift_runtime`, `alchemy_expat_runtime`, `alchemy_libxml2_runtime`,
   `alchemy_libxslt_runtime`, `alchemy_libcurl_runtime`, `alchemy_libffi_runtime`,
-  `alchemy_sqlite_runtime`, `alchemy_icu_runtime`) from a secondary worktree:
-  they write into shared `artifacts/` directories.
-* `sccache --show-stats` (in `$env:TRANSMUTE_SCCACHE_DIR`) shows the hits and misses for this
-  checkout's server.
+  `alchemy_sqlite_runtime`, `alchemy_icu_runtime`) write into `artifacts/` by default.
+  If worktrees share those directories, run only one writer at a time.
+* For the default sccache installation, run
+  `& "$env:TRANSMUTE_SCCACHE_DIR\sccache.exe" --show-stats` to see this checkout's cache statistics.
+
+## Check the ARM64 SDK on Windows
+
+With Clang, `ld64.lld`, Python 3 and testing enabled, build the executable and
+the Mach-O fixture used to enumerate providers. Run both the source checks and
+the staged SDK checks, or see the [toolchain plan](ALCHEMY_TOOLCHAIN_PLAN.md)
+to keep a copy of the SDK.
+
+```powershell
+cmake --build build --config Release --target alchemy-fx alchemy_personality_fixtures --parallel 2
+ctest --test-dir build -C Release -R '^alchemy_sdk(_staged)?$' --output-on-failure --no-tests=error
+```
 
 ## How sharing works
 
@@ -98,15 +111,17 @@ cmake --build build --config Release --target alchemy-fx <test targets> -- -j 4
 
 ## Linux (x64)
 
-Alchemy's Linux host backend (`ALCHEMY_HOST=linux`) and poison-header boundary
-build (`ALCHEMY_HOST=null`) are built and tested in CI on Ubuntu 24.04 with
-Clang 21, LLD, Ninja, and `ccache` (`.github/workflows/ci.yml` lists the exact
-`apt-get` `-dev` packages):
+The [CI workflow](../.github/workflows/ci.yml) lists the Ubuntu 24.04
+dependencies for the Linux host and the poison-header boundary build
+(`ALCHEMY_HOST=null`). For the Linux host, point CMake at the same Clang 21
+installation for both host code and ARM64 Mach-O fixtures.
 
 ```sh
+llvm=/usr/lib/llvm-21/bin
 cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release \
-  -DCMAKE_C_COMPILER=clang -DCMAKE_CXX_COMPILER=clang++ -DCMAKE_LINKER_TYPE=LLD \
+  -DCMAKE_C_COMPILER=$llvm/clang -DCMAKE_CXX_COMPILER=$llvm/clang++ -DCMAKE_LINKER_TYPE=LLD \
   -DCMAKE_C_COMPILER_LAUNCHER=ccache -DCMAKE_CXX_COMPILER_LAUNCHER=ccache \
+  -DALCHEMY_CLANG=$llvm/clang -DALCHEMY_LD64_LLD=$llvm/ld64.lld \
   -DTRANSMUTE_WITH_FX=ON -DALCHEMY_HOST=linux
 cmake --build build --target alchemy-fx
 ```
@@ -115,6 +130,7 @@ To build and run the full Linux CI test sets (headless and Xvfb GUI suites):
 
 ```sh
 python3 scripts/ci/linux_ctest.py build build scripts/ci/linux_tests.txt
+python3 scripts/ci/linux_ctest.py build build scripts/ci/linux_xvfb_tests.txt
 python3 scripts/ci/linux_ctest.py test build scripts/ci/linux_tests.txt
 xvfb-run -a -s "-screen 0 1280x800x24 -noreset" \
   python3 scripts/ci/linux_ctest.py test build scripts/ci/linux_xvfb_tests.txt

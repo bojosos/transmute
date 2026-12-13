@@ -1,6 +1,11 @@
 # fx follow-ups
 
-Open correctness and performance items for the fx engine. Completed wave items
+This page collects compatibility checks and profiling leads. The October
+performance notes record the hardware and builds used at the time. For
+later results and reproduction commands, see the
+[hybrid CPU measurements](FX_HYBRID_PERFORMANCE.md) and [benchmark guide](FX_PERF.md).
+
+Completed wave items
 (FPSR bracketing at host-code boundaries, Embree movemask fusion, tier-2
 optimizing translation, hot/cold code layout, exact NZCV with raw-form exits
 and skip links, code-arena reclamation, and section-backed `alias_guest_memory`
@@ -72,7 +77,7 @@ the parent. Independently launched guests, siblings and grandchildren still
 go through Windows' process APIs. Cross-process module enumeration can also
 show the launcher and its host DLLs.
 
-## Performance
+## Performance observations and follow-up experiments
 
 - Cold-cache throughput (measured 2 October 2026, 15 W i7-1355U).
   - Headless EEVEE (64x64, 1 sample): the first run took 43 s, but JIT was
@@ -116,6 +121,6 @@ show the launcher and its host DLLs.
   runs at 5.6 fps, against 7.8 fps native.
 - "Dead upper lanes" query for vector reductions (ADDV etc.), so they can drop
   the remaining `insertps`.
-- See also the open items in [FX_PERF_WAVE2.md](FX_PERF_WAVE2.md) (RET flag
+- See also the proposals recorded in [wave 2](FX_PERF_WAVE2.md) (RET flag
   stores, `libc_calls` host-call overhead, indirect calls, dead-target scan
   under `alchemy-fx`).

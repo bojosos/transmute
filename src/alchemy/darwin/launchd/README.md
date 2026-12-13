@@ -97,8 +97,8 @@ table that `launchctl`, `SMJobSubmit` and friends talk to.
 
 ## XPC connections (alchemy-fx)
 
-`xpc_connections.cpp` (moved from `libsystem/misc/xpc_objects.cpp`, whose
-internals it shares through `misc/xpc_internal.hpp`):
+[`xpc_connections.cpp`](xpc_connections.cpp) shares the C object
+implementation's [internal interfaces](../libsystem/misc/xpc_internal.hpp).
 
 * **Transport.** Both ends are Alchemy's libxpc, so the wire format is
   Alchemy's own. One Mach message carries one XPC message: the object graph
@@ -140,9 +140,11 @@ internals it shares through `misc/xpc_internal.hpp`):
 
 ## NSXPCConnection (alchemy-fx)
 
-`nsxpc.cpp` (moved from `libsystem/misc/xpc.cpp`) puts NSXPCInterface,
-NSXPCConnection and NSXPCListener on the C XPC connections above, so the
-transport, bundled services, job services and peer identity are theirs.
+[`nsxpc.cpp`](nsxpc.cpp) implements NSXPCInterface, NSXPCConnection and
+NSXPCListener using the C XPC connections above. The
+[Foundation header](../../../../runtime/include/Foundation/NSXPCConnection.h)
+declares the listener delegate, connection and proxy interfaces used by
+the [client and service fixture](../../../../tests/fixtures/macos/launchd_nsxpc.m).
 
 * **Connections:** `initWithServiceName:` is a bundled service,
   `initWithMachServiceName:options:` a Mach service (the privileged option is
@@ -182,7 +184,7 @@ transport, bundled services, job services and peer identity are theirs.
 ## launchctl
 
 A built-in tool child (`launchctl.cpp`), like `sh`. `asuser` still execs its
-program directly (`process/launch.cpp`).
+program directly through [the process launcher](../libsystem/process/launch.cpp).
 
 * **Domains:** `gui/1000` and `user/1000` (Alchemy's one user) are the
   session. `system` is refused with EPERM, as for a user who is not root.

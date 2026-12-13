@@ -112,14 +112,22 @@ libproc, SysV IPC), for `/usr/lib/libSystem.B.dylib` and its re-exports.
   host's hidden attribute, which stat reports in st_flags; other flags are ENOTSUP. Network
   interfaces have one set of names (`net/interface_names.hpp`: lo0, en<n>, utun<n>) for getifaddrs
   and the if_* calls.
-* **Signals within the process** (core, `process/process_model.cpp`): a signal blocked where it
-  goes stays pending (for the calling thread: raise; another thread: pthread_kill; the process:
-  kill to itself, the interval timer, which follows the mask of the thread that armed it) until
-  sigprocmask/pthread_sigmask unblocks it or sigsuspend/pause wait with it unblocked, which run
-  its handler on that thread; sigwait takes it without the handler, sigpending reports it,
-  SIG_IGN discards it. New threads inherit their creator's mask. A signal for another thread
-  does not interrupt it: it waits for that thread's next unblocking or wait. sigaltstack keeps an
-  alternate stack per thread; a handler with SA_ONSTACK runs on it (a trampoline switches sp).
+* **Fork and exec.** FX normally runs the pre-exec child on a restricted
+  worker while the caller waits. With `ALCHEMY_FORK_MODE=process`, an
+  eligible single-threaded guest can fork an independent process. The
+  [snapshot](process/fork_snapshot.hpp) has a 64 MiB limit and requires the
+  guest addresses to be available in the child. `vfork` still uses the
+  worker. See the [process guide](../../../../docs/ALCHEMY_PROCESS.md)
+  for the two modes and their limits.
+* **Signals within the process.** [Delivery](process/process_model.cpp)
+  distinguishes thread-directed `raise` and `pthread_kill` from process-directed
+  `kill`. Blocked signals stay pending until unblocked or consumed by
+  `sigwait`. `sigpending` reports them and `SIG_IGN` discards them.
+  Handlers add `sa_mask` and, unless `SA_NODEFER` is set, the current signal
+  to the thread's mask. `SA_ONSTACK` uses that thread's alternate stack.
+  New threads inherit their creator's mask. A thread can receive a signal
+  during a signal wait, a mask change or a [sleep call](fs/files.cpp).
+  There is no general asynchronous interruption of CPU-bound threads.
 * **Attribute lists** (alchemy-fx, `install_libsystem_gaps`): `fs/attrlist.cpp`, the getattrlist(2)
   family (get/set, f and at forms) packed from stat, statfs, the extended attributes and the host
   volume: the common attributes this file system keeps, the directory and file ones, the volume's
@@ -143,8 +151,10 @@ libproc, SysV IPC), for `/usr/lib/libSystem.B.dylib` and its re-exports.
   `mach/machsys.cpp`; the *printf_l forms and posix_spawnattr_{set,get}archpref_np (core). random's initstate/setstate keep one generator per state array
   (`misc/libsystem_runtime.cpp`, with the compiler-rt 128-bit, overflow, half-precision and
   complex builtins); Blocks introspection is `misc/libsystem_extra.cpp`'s. sigsuspend, sigpause
-  and pause (`process/process_model.cpp`) wait until a handler has run for a signal raised in
-  this process; ualarm stops, as alarm does (no asynchronous SIGALRM). getopt_long_only is
+  and pause (`process/process_model.cpp`) wait for signal delivery.
+  `alarm`, `ualarm` and `setitimer(ITIMER_REAL)` share a real-time timer.
+  Its guest worker delivers `SIGALRM` or leaves it pending if the arming
+  thread blocked it. The CPU-time timers remain unavailable. getopt_long_only is
   `misc/leftovers.cpp`'s; err_set_file/err_set_exit and the whole err/warn family are
   `misc/fts_err.cpp`'s.
 * **Unavailable services, answered with their own error codes:** NIS (`yp_get_default_domain`
@@ -154,8 +164,10 @@ libproc, SysV IPC), for `/usr/lib/libSystem.B.dylib` and its re-exports.
   (DES from FIPS 46-3's tables). No file carries an ACL.
   `proc_pidfdinfo` describes this process's vnode descriptors only. Another thread's registers
   (`thread_get_state`, `thread_set_state`, `thread_abort(_safely)`) are not reachable.
-* **Unsupported** (each fails explicitly): guest signal delivery to other
-  processes and asynchronous signals (SIGALRM, SIGCHLD), real credentials (a virtual user 1000, or root with
+* **Limits.** A parent can terminate a child and collect its status, but
+  cannot invoke a handler in another process. Child stop and resume and
+  automatic `SIGCHLD` delivery are unavailable. Other limits include
+  real credentials (a virtual user 1000, or root with
   ALCHEMY_SUPERUSER=1), SysV shared memory, sandboxing, and external terminfo
   databases beyond the built-in `xterm-256color` entry (session launchd jobs
   are handled by `darwin/launchd/`).

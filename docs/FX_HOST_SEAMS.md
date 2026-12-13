@@ -13,7 +13,7 @@ path, and whether it goes through a seam in `src/fx/host/` or stays in place
   `src/fx/host/linux/`. CMake picks the backend (`TRANSMUTE_FX_HOST=win32|linux`,
   `src/fx/host/component.cmake`); there are no virtual calls. `src/fx/host/host.hpp`
   has the rules.
-* **Zero cost on hot paths.** The calls that run per lookup, per
+* **Inline hot paths.** The calls that run per lookup, per
   translation or per guest memory copy are inline in the backend's headers
   (`win32/{sync,time,thread,fault,guard}.hpp`, `linux/{sync,time,thread,fault,guard}.hpp`).
   On Windows, `win32/kernel32.hpp` declares the few kernel32 functions needed
@@ -137,16 +137,12 @@ exit, cache files, diagnostics.
 
 ### PE guest personality (left in place)
 
-These implement Windows for Windows ARM64 PE guests (`transmute-fx`) by
-binding guest imports to the host's own Win32 DLLs. They are Windows-host
-only by nature: on Linux there are no host Win32 DLLs to bind (that would be
-Wine). Alchemy (Mach-O guests) does not use them; it links them today only
-because `alchemy_fx_engine` links every fx library
-(`cmake/AlchemyFx.cmake`). A Linux build of Alchemy would link
-`fx_runtime`, `fx_translator`, `fx_emit_*`, `fx_common`, `fx_cache` and
-`fx_seh` and stub the loader hooks the runtime calls (`loader_thread_attach`,
-`guest_activation_context`, `bind_unknown_host_target`, as the runtime tests
-do in `runtime_test_stubs.cpp`).
+The Windows PE loader and ABI components bind ARM64 imports to host Win32
+DLLs. [Alchemy's CMake target](../cmake/AlchemyFx.cmake) links the FX
+components available on each host. On Linux the runtime builds
+[`pe_absent.cpp`](../src/fx/runtime/pe_absent.cpp), which registers external
+Mach-O modules and supplies the runtime hooks for a process without PE
+modules, DLL entry points or activation contexts.
 
 | What | Where | Windows | Linux | Status |
 | --- | --- | --- | --- | --- |
@@ -164,12 +160,11 @@ do in `runtime_test_stubs.cpp`).
 | Core statistics (`TRANSMUTE_FX_CORESTATS`): P-core/E-core share of the process's threads | `src/fx/host/win32/corestats.cpp` (moved), `src/fx/host/diagnostics.hpp`; the runtime passes guest thread ids (`runtime.cpp`) | CPU sets, special user APCs (`QueueUserAPC2`), `NtGetNextThread`, `QueryThreadCycleTime` | `/proc/self/task/*/stat`, `sched_getcpu`; or no-ops | **done** (batch 2: a backend diagnostic) |
 | Translator image audit tool (`fx_translator_image_audit`) | `src/fx/translator/core_image_audit.cpp` -> `host::sample`, `host::vm`, `host::thread` | `SuspendThread`, `GetThreadContext`, dbghelp, `SetThreadAffinityMask` | as the profiler | **done** (batch 2) |
 
-## Performance gate
+## Host migration measurements, October 2026
 
-Measured with interleaved runs of the before-binary (d2e8ef8, a copy of
-this worktree's build before any change) and the after-binary, cloaked,
-`ALCHEMY_NETWORK=loopback`, on the shared laptop (13th Gen i7-1355U)
-while other groups built. See the r4 report for the numbers; the method is
+These interleaved runs used cloaked windows and `ALCHEMY_NETWORK=loopback`
+on the shared laptop (13th Gen i7-1355U) during concurrent builds. The
+reported load matters when interpreting the outliers. The measurements used
 `scripts/perf/startup.ps1` (Blender windowed), Blender `-b
 --factory-startup` + `primitive_monkey_add` process CPU time, and
 `scripts/fx_bench.ps1` (the `docs/FX_ENGINE.md` gates: compute, mem,
@@ -197,20 +192,12 @@ The pre-change measurement on the unchanged tree (lighter load) gave
 headless 4.75-5.06 s CPU and the same four fx_bench gate failures
 (CriticalSection, SRWLock, HeapAlloc, malloc), which predate this work.
 
-## Allow-list changes
+## Checking the host boundary
 
-Files that no longer include an OS header (remove them from
-`scripts/host_boundary_allow.txt` when `integ/refactor-host` and this
-branch meet):
-
-`src/fx/runtime/runtime_internal.hpp`, `shared_memory.cpp`;
-`src/fx/translator/emit_system_timer.cpp`; `src/fx/common/interpreter.cpp`;
-`src/fx/cache/aot.cpp`, `background.cpp`, `cache.cpp`, `external_aot.cpp`,
-`merge.cpp`, `pe_view.cpp`; `src/fx/seh/diag.cpp`, `dispatch.cpp`,
-`guest_call.cpp`, `vectored.cpp`; `src/alchemy/fx/fx_engine.cpp`,
-`fx_profile_window.cpp`.
-
-Files that still do (outside `src/fx/host/` and tests):
+Run `./scripts/check_host_boundary.ps1 -List` from the checkout root to
+inspect OS includes. Omit `-List` to check for both new includes and stale
+entries in the [allow list](../scripts/host_boundary_allow.txt). The
+remaining exceptions belong to the Windows guest personality.
 
 | File | Group |
 | --- | --- |
@@ -218,13 +205,6 @@ Files that still do (outside `src/fx/host/` and tests):
 | `src/fx/loader/image.cpp`, `loader_internal.hpp`, `process.cpp` | PE personality |
 | `src/fx/seh/seh.hpp` | guest ABI layouts (winnt.h) |
 
-Batch 2 also removes `src/fx/runtime/profiler.cpp`, `profiler_window.hpp`,
-`corestats.cpp` (moved to `src/fx/host/win32/`),
-`src/fx/translator/core_image_audit.cpp` and `src/fx/loader/main.cpp` from
-the allow list.
-
-fx's unit tests live next to their sources (`src/fx/*/*_tests.cpp`,
-`src/fx/cache/test_support.cpp`, `src/fx/translator/core_test_machine.cpp`,
-`src/fx/testing/harness.cpp`) rather than in `tests/` directories, so the
-check's `tests?/` exemption does not cover them; they stay on the allow list
-or the check learns fx's `*_tests.cpp` naming.
+The [check](../scripts/check_host_boundary.ps1) exempts test directories,
+adjacent `*_test.cpp` and `*_tests.cpp` files, `src/fx/testing/` and the
+test support, utility and machine filenames listed in `Exempt`.

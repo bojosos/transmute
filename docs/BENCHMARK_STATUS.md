@@ -1,11 +1,15 @@
-# Blender Classroom benchmark status
+# Blender Classroom benchmark history through Stage16
 
-The latest implementation and normal timing results are recorded in
-[`PERFORMANCE_IMPLEMENTATION_RESULTS.md`](PERFORMANCE_IMPLEMENTATION_RESULTS.md).
-The frozen Stage16 build passes 468 named tests plus the ARM64 child-process
+This log records the checked-memory engine through 1 October 2026, newest
+results first. See the [implementation report](PERFORMANCE_IMPLEMENTATION_RESULTS.md)
+for the Stage16 changes. The [FX Classroom profile](FX_CLASSROOM_PROFILE.md)
+and [hybrid CPU measurements](FX_HYBRID_PERFORMANCE.md) cover the production
+translator with different workloads and timing boundaries.
+
+The frozen Stage16 build passed 468 named tests plus the ARM64 child-process
 check in 14.45 seconds. Its whole tiny process took 88.127 seconds on AC,
-versus a fresh native median of 0.997 seconds. Pixels match exactly; the
-one-second target remains unmet by about 88x. The parallel source batch
+versus a fresh native median of 0.997 seconds. Pixels matched exactly. The
+run took about 88 times the one-second target. The parallel source batch
 reduces memory refills, implements native REV/EXTR and shortens span guards.
 Shared Q admission regressed eight-thread rendering to 210-211 seconds.
 An isolated Q-exclusive control restores 58-72-second calls with identical

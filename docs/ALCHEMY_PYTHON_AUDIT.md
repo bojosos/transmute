@@ -157,7 +157,7 @@ them unsupported rather than treating the registered names as full support.
 The summary's `unsupported_images=0` records parsing success; it does not assert
 that every requested operation is implemented. Actual networking, ordinary ctypes
 and named NumPy workloads pass separately in the
-[execution milestone](ALCHEMY_PYTHON.md#current-verified-result).
+[execution milestone](ALCHEMY_PYTHON.md#historical-verification-before-trampoline-support).
 
 Reproduce the selected audit with an array-valued `-ImagePattern` argument:
 

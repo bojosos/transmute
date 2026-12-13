@@ -17,13 +17,13 @@ engine: fx (src/fx/...), with its own host seams (src/fx/host/)
 
 ## Where things are
 
-* **`src/alchemy/darwin/<framework>/`:** one directory per macOS framework
-  or system library. Each has:
+* **`src/alchemy/darwin/<framework>/`** groups providers by framework or
+  system library. A typical directory contains
   * `install.cpp` with the framework's install entry point;
   * `README.md`: what the framework covers, its host dependencies, and
     what is explicitly unsupported;
   * `tests/`;
-  * subdirectories for large areas (`libsystem/{vm,mach,net,fs,process,malloc,misc}/`,
+  * subdirectories for large areas (`libsystem/{vm,mach,net,fs,process,malloc,misc,terminal}/`,
     `appkit/controls/`).
 * **`cmake/darwin/<framework>.cmake`:** the framework's sources and tests,
   picked up automatically by `cmake/AlchemyDarwin.cmake`.
@@ -31,7 +31,7 @@ engine: fx (src/fx/...), with its own host seams (src/fx/host/)
   frameworks share (`completion/`, `support/`, `export_fill/`, `fwgaps/`; see its README).
   * Each kit's install group is one ordered row of the installer table. It
     calls the frameworks' entry points with the kit's shared state.
-  * Merging the kits into one helper is planned for a later wave.
+  * The [kit guide](../src/alchemy/darwin/kit/README.md) lists the current groups.
 * **Provider helpers** next to the installer table, in `src/alchemy/gui/`:
   `fill_provider.hpp` (`gui::fill::Provider`, fill-only registration) and
   `value_provider.hpp` (`gui::values::Provider`: fill-only plus value-class
@@ -89,13 +89,11 @@ use the complete table from the start.
   `ALCHEMY_REGISTRATION_AUDIT=1 alchemy-fx doctor <any Mach-O>`, or
   `=<file>.json` to write JSON. It lists every name registered more than
   once, with all owners as `<installer row> <file>:<line>`.
-* **The test** `alchemy_gui_registration_audit` holds two ratchets:
-  duplicates and skipped fill-only registrations. The target and the
-  end state of the refactor are 0 for both.
-* **Install order then doesn't matter,** because no two rows register the
-  same name. The table keeps its order only where one framework uses
-  another during installation, for example AppKit drawing through the
-  window server.
+* **The [registration test](../src/alchemy/gui/tests/registration_audit_tests.cpp)**
+  (`alchemy_gui_registration_audit`) requires zero duplicates and zero
+  skipped fill-only registrations.
+* **Install order** still matters when one framework uses another during
+  installation, for example AppKit drawing through the window server.
 
 ### Registering
 
@@ -133,13 +131,10 @@ use the complete table from the start.
     URL schemes. Registration rejects overlaps, so order cannot change
     the outcome.
   * The audit lists extensions as their own kind.
-* **Fill-only** registration ("install only if nobody has it") is only for
-  stubs clearly marked as stubs:
-  * the explicit failure values and explicit "unsupported" stops of
-    `gui::fill::Provider`;
-  * every fill-only registration is listed by the audit (`fill-only`), and
-    one that loses to another owner (`fill-skipped`) is a bug: dead code
-    or a second implementation.
+* **Fill-only** registration installs a name only if it has no owner yet.
+  Some providers use this mechanism for implemented services as well as
+  explicit failure paths. The audit lists these entries as `fill-only`.
+  A `fill-skipped` entry means another owner already registered that name.
 
 ## Adding an API
 
@@ -166,29 +161,24 @@ use the complete table from the start.
 6. **Real behaviour first.** Otherwise fail explicitly, with the documented
    failure value or an "unsupported" stop. Never invent a success.
 
-## Frameworks with no host service
+## Frameworks with partial services
 
-Some frameworks have nothing on the host to stand on, yet programs link
-them: CoreML, Vision, UserNotifications, AuthenticationServices,
-ScreenCaptureKit, MediaPlayer and others. Each is still its own provider:
+The [installer table](../src/alchemy/gui/install.cpp) registers each
+framework's identity. Check the provider's README and tests for individual
+operations and host requirements.
 
-* `src/alchemy/darwin/<framework>/install.cpp`: a small `values::Provider`
-  subclass that registers the identity and answers the documented
-  "unavailable" way: nil plus an NSError in the framework's domain, a
-  completion handler called with that error, "authorization denied", an
-  empty list, or an explicit "unsupported" stop. Value classes (content,
-  requests, settings) are real value objects. Constants carry the values of
-  Apple's public headers; a value that could not be checked against a header
-  is marked "(unverified)".
-* Its own row of the installer table (`install_<framework>`).
-* `README.md` says what is real, what is unavailable as documented and why,
-  and what host service would make it real (for example UserNotifications
-  through Windows toast notifications).
-* `tests/<framework>_tests.cpp`: a case of the shared test executable (see
-  below).
+| Provider | Guest behavior |
+| --- | --- |
+| [Core ML](../src/alchemy/darwin/coreml/README.md) | Runs supported fixed-shape regression and sequential neural network models on the CPU. |
+| [Vision](../src/alchemy/darwin/vision/README.md) | Supports foreground segmentation and, with an installed Windows recognizer, text recognition. |
+| [MetalFX](ALCHEMY_METALFX.md) | Runs spatial and temporal reconstruction on a supported Vulkan device. |
+| [ScreenCaptureKit](../src/alchemy/darwin/screencapturekit/README.md) | Captures the guest's own presented content. The host desktop and other applications are excluded. |
+| [UserNotifications](../src/alchemy/darwin/usernotifications/README.md) | Delivers through the host notification backend. Cloaked runs track notifications without popups. |
+| [AuthenticationServices](../src/alchemy/darwin/authenticationservices/README.md) | Creates request objects and completes authentication requests with a documented error. |
+| [MediaPlayer](../src/alchemy/darwin/mediaplayer/README.md) | Stores now-playing data and command state locally. Host media commands are unavailable. |
 
-Making one real later replaces the answers in that one directory; nothing
-else changes.
+For unavailable operations, use the API's error path or an explicit
+unsupported-operation diagnostic. Document what callers can observe.
 
 ## Adding a framework
 

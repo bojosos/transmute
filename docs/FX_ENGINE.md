@@ -6,19 +6,21 @@ oracle and as a one-instruction fallback. fx code lives in `src/fx/`,
 `include/transmute/fx/` and `tests/fx/`; it never includes or links
 `win32_bridge.cpp`.
 
-Goal: ARM64 Windows applications on x64 Windows at native-like speed, with
-native threading and direct Win32 calls. Rosetta 2 translates whole binaries
-ahead of time and caches them; Prism JITs with a per-module persistent cache
-and runs system DLLs natively. fx does all three with one translator:
-JIT on miss, persistent cache for warm runs, optional AOT from `.pdata`.
+`transmute-fx` runs ARM64 Windows programs on x64 Windows. `alchemy-fx`
+uses the same translator for ARM64 macOS programs on x64 Windows and Linux.
+Both compile on demand and can reuse cached translations. The Windows
+launcher also supports ahead-of-time translation from PE `.pdata`.
+See [Architecture](ARCHITECTURE.md) for the two operating-system layers.
 
 ## Non-negotiable invariants
 
 1. **Guest VA == host VA.** Images, stacks, heaps and mappings are host
    allocations at the address the guest sees. Loads/stores are plain x64
-   `mov`s. No region maps, span tables, journals, revisions or leases.
-2. **Guest threads are host threads.** No global execution lock. Locks exist
-   only on cold paths (translation miss, module load, invalidation).
+   `mov`s. Ordinary translated loads and stores bypass software region
+   lookups. The runtime still tracks mappings, permissions and aliases.
+2. **Guest threads are host threads.** They can execute concurrently.
+   Shared operations such as translation, module loading and invalidation
+   use locks.
 3. **Atomics and ordering are native.** x64 TSO keeps every program-order
    pair except store->load, so only ARM orderings of an earlier store before
    a later load need a fence: LDR/STR/LDAPR = `mov`; STLR = `mov` that sets
@@ -34,7 +36,7 @@ JIT on miss, persistent cache for warm runs, optional AOT from `.pdata`.
    bodies and the DMB after them) fuse into one locked op. Proof and knobs
    (`TRANSMUTE_FX_SYSTEM=oldorder,oldfusion`, folded into the family name and
    so the translator fingerprint): src/fx/translator/NOTES_SYSTEM.md.
-4. **System DLLs run natively.** Imports that do not resolve to an ARM64 DLL
+4. **Windows system DLLs run natively.** Imports that do not resolve to an ARM64 DLL
    on the guest search path bind once, at load time, to x64 thunks generated
    from the signature database. Pointers pass through unchanged: ARM64 and
    x64 Windows share LLP64 data layouts, CRITICAL_SECTION/SRWLOCK/TEB layouts,
@@ -47,7 +49,7 @@ JIT on miss, persistent cache for warm runs, optional AOT from `.pdata`.
 6. **No instruction budgets in production code.** Asynchronous requests use
    `GuestContext::interrupt_pending`, checked at loop back-edges and region
    entries only.
-7. **Steady state never returns to C++.** Direct branches link by patching
+7. **Linked branches stay in generated code.** Direct branches link by patching
    rel32, indirect branches use the runtime lookup stub, RET uses the RSB,
    imports are registered host entries (thunks). Unsupported instructions
    exit to the one-instruction interpreter and resume translated code.
@@ -69,9 +71,9 @@ JIT on miss, persistent cache for warm runs, optional AOT from `.pdata`.
   `TranslateOptions::abi_flags = true` (and the measurement knob
   `TRANSMUTE_FX_CORE=brdeadflags`, which extends the assumption to BR) treat
   NZCV as dead at BL/BLR/RET. That is faster and only correct for programs
-  that follow AAPCS64 everywhere. Exact flags are kept cheap by the raw form below;
-  flags proven dead across known translated targets are open work
-  (`FX_PERF.md`).
+  that follow AAPCS64 everywhere. The raw form below reduces the cost of
+  exact flags. The translator can also skip stores when a known target
+  overwrites the flags before reading them.
 - **Flags at region exits (raw form).** An exit to other translated code
   (B to another region, BL/BLR, BR, RET) with NZCV live stores only
   `lahf; seto al` (the ARM carry already set up) into the low 16 bits of
@@ -88,18 +90,21 @@ JIT on miss, persistent cache for warm runs, optional AOT from `.pdata`.
 
 ## Stacks
 
-Guest stacks are host `VirtualAlloc` reservations sized per thread, with a
-guard region below them; there is no fixed limit (CPython needs ~16 MiB):
+The [stack allocator](../src/fx/runtime/threads.cpp) rounds the usable
+size up to 64 KiB, commits it and reserves a further 64 KiB guard below it.
+The first guard fault raises `STATUS_STACK_OVERFLOW` and commits 60 KiB
+for emergency handling. The lowest page remains inaccessible.
 
-- Main thread: the EXE's `SizeOfStackReserve`/`SizeOfStackCommit`.
-- `CreateThread`/`_beginthreadex`: the requested size (commit size, or
-  reserve with `STACK_SIZE_PARAM_IS_A_RESERVATION`); 0 = image default.
-- Override: `transmute-fx --stack-size <bytes|NNk|NNm>` or the
-  `TRANSMUTE_FX_STACK_SIZE` environment variable (main thread and
-  default-sized threads).
-- `GuestContext::guest_stack_base/limit` and the guest TEB's
-  StackBase/StackLimit describe the guest stack; guard hits raise a guest
-  `STATUS_STACK_OVERFLOW`.
+* The Windows main thread uses the EXE's `SizeOfStackReserve`, with a
+  1 MiB fallback. `transmute-fx --stack-size <bytes|NNk|NNm>` overrides
+  `TRANSMUTE_FX_STACK_SIZE`, which overrides the image default.
+* For `CreateThread` and `_beginthreadex`, zero selects that default.
+  `STACK_SIZE_PARAM_IS_A_RESERVATION` specifies the reserve directly.
+  A larger commit request raises the reserve to the next MiB multiple.
+* Alchemy takes the main stack size from the Mach-O image, with a 1 MiB
+  fallback. Its optional [process fork mode](ALCHEMY_PROCESS.md) reserves
+  the caller's stack at the same guest addresses in the new process.
+  It refuses a conflicting placement so saved pointers remain valid.
 
 ## Shared guest memory
 
@@ -522,19 +527,27 @@ Each component lists its sources in `src/fx/<component>/component.cmake`
 
 ## Building and testing
 
-Use a private build directory per agent so parallel builds never collide:
+From a Visual Studio developer PowerShell session, build and run the runtime
+tests in a dedicated directory.
 
 ```powershell
-cmake -S . -B build-fx-<component> -G "Visual Studio 17 2022" -A x64 -DTRANSMUTE_FX_ONLY=ON
-cmake --build build-fx-<component> --config Release --target <your targets>
+cmake -S . -B build-fx-runtime -G "Visual Studio 17 2022" -A x64 -DTRANSMUTE_FX_ONLY=ON
+cmake --build build-fx-runtime --config Release --target fx_runtime_tests
+ctest --test-dir build-fx-runtime -C Release -R '^fx_runtime_tests$' --output-on-failure
 ```
 
-`TRANSMUTE_FX_ONLY=ON` builds only the oracle library and fx targets. Tests
+`TRANSMUTE_FX_ONLY=ON` builds only the oracle library and fx targets. For
+`alchemy-fx`, use the [full build](ALCHEMY_BUILD.md) with `TRANSMUTE_WITH_FX=ON`. Tests
 are plain executables built on `src/fx/testing/test.hpp`; run them directly.
 Differential tests compare translated execution with
 `fx::testing::Oracle` (the reference interpreter on direct host memory).
 
 ## Performance gates
+
+For new comparisons use the [A/B suite](FX_PERF.md) and
+[hybrid CPU measurement guide](FX_HYBRID_PERFORMANCE.md). The throughput
+goal is over 80% of native for each workload. The original component
+gates below also track absolute latency.
 
 `tests/fx/bench` contains the same C sources built for ARM64 (run under fx)
 and x64 (run natively). Pin both to the same core, report medians of five
@@ -626,6 +639,11 @@ Startup timing:
 
 ## Translation cache files
 
+The cache [format version](../src/fx/cache/format.hpp) and
+[translator ABI version](../src/fx/cache/abi_version.hpp) are tracked
+separately. Earlier version numbers in the optimization notes identify
+when a feature landed.
+
 Per module key (`<cache dir>\<module>.<key16>`):
 
 - `.fxc`, the main file. It holds the records the guest used, in first-use
@@ -638,9 +656,11 @@ Per module key (`<cache dir>\<module>.<key16>`):
   by earlier processes are folded into main files of at most 8 MiB at the next
   exit regardless of size, so the preloader installs them (Blender translated
   ~6k detach regions, ~45 ms, on every warm exit before).
-- `.fxa`, the cold AOT file. It covers every function of the image. Lookups
-  fall back to it after the main file and the journals, and the preloader
-  never walks it.
+- `.fxa`, the cold AOT file. The [PE translator](../src/fx/cache/aot.cpp)
+  starts from the entry point, exports, `.pdata` and executable relocation
+  targets. Code missed by static discovery can still be translated on
+  demand. Lookups fall back to `.fxa` after the main file and the journals.
+  The preloader skips it.
 
 Background AOT: a module with neither a main nor an AOT file is queued once
 the JIT has stored 200 of its regions. Once the guest process has run 20 s,
@@ -696,11 +716,10 @@ guest exceptions (`TerminateProcess`) run no detach code.
 
 ## Scheduling on hybrid CPUs
 
-Windows gives a new process launch QoS for about 3 s. After that, a process
-without a foreground window (e.g. `blender -b` from a hidden console) drops to
-low QoS, and its busy threads move to E-cores. Native short renders finish
-inside that window; translated ones mostly do not. `transmute-fx` therefore
-sets HighQoS on the guest process:
+On the hybrid Windows test machine, background processes such as
+`blender -b` could move to E-cores roughly three seconds after launch.
+Short native renders often finished before that change. To reduce this
+source of timing variation, `transmute-fx` requests HighQoS by default.
 
 - `TRANSMUTE_FX_QOS=high|default|eco` (default `high`). An explicit state set
   by a parent wins, and guest `SetProcessInformation` / `SetThreadInformation`

@@ -1,9 +1,14 @@
 # fx performance: suite, method and hot list
 
-The fx engine runs plain translated arm64 code at about 20 % of native in Chrome: Speedometer 3 is about 6 % of
-native with V8's JIT and 16–20 % jitless, and JetStream about 17 % (`ALCHEMY_CHROME_AUDIT.md`). Good translators
-reach 50–80 %. This page is the shared measuring stick for making translated code faster in general: the perf suite
-every change is measured with, how to profile, and the ranked list of where translated code spends its time.
+Use this guide to compare two FX builds and profile translated code. For
+P-core and E-core comparisons see the [hybrid CPU guide](FX_HYBRID_PERFORMANCE.md).
+
+The October [Chrome investigation](ALCHEMY_CHROME_AUDIT.md) measured
+Speedometer 3 at about 6% of native with V8's JIT and 16–20% jitless.
+The selected JetStream tests reached about 17% by geometric mean.
+The hot list below describes that period.
+[Wave 1](FX_PERF_WAVE1.md) and [wave 2](FX_PERF_WAVE2.md) document later
+changes to the translator and their measured effects.
 
 ## The perf suite
 
@@ -28,14 +33,15 @@ tools use this override. Add the directory to PATH before configuring CMake.
 Run the Windows builds from the developer shell for the intended MSVC version.
 
 ```powershell
-. scripts/dev/build_env.ps1
-scripts/perf/build_fixtures.ps1                       # once: <checkout>\build-perf-fixtures
-scripts/perf/fx_ab.ps1 -A <main build dir> -B <your build dir> -LabelA main -LabelB mine -Out <scratch>\ab -Bench quick -Rounds 5
-scripts/perf/fx_ab.ps1 ... -Bench micro -MicroAffinity 16 -MicroOnly 'call_ret,indirect_calls,libc_calls' -Rounds 6
-scripts/perf/fx_ab.ps1 ... -Bench cycles,plugin,qlab,blender -Rounds 3          # apps
-scripts/perf/fx_ab.ps1 ... -Bench sp-jitless,js-jitless,js-jit,fps -Rounds 3   # Chrome (network: see below)
+. .\scripts\dev\build_env.ps1
+.\scripts\perf\build_fixtures.ps1
+$pair = @{ A = '.\build-baseline'; B = '.\build-fx'; LabelA = 'baseline'; LabelB = 'candidate' }
+.\scripts\perf\fx_ab.ps1 @pair -Out .\build-fx\ab-quick -Bench quick -Rounds 5
+.\scripts\perf\fx_ab.ps1 @pair -Out .\build-fx\ab-calls -Bench micro -MicroAffinity 16 -MicroOnly 'call_ret,indirect_calls,libc_calls' -Rounds 6
 ```
 
+Run the example from the checkout root and set `A` and `B` to your two builds.
+Replace mask 16 with the logical CPU mask for the machine under test.
 `-A`/`-B` take a build directory (its `Release\alchemy-fx.exe` and `fx_translator_tests.exe`) or an
 `alchemy-fx.exe` (a `fx_translator_tests.exe` next to it is used too).
 
@@ -71,17 +77,17 @@ kernels, including LL/SC variants of any selected atomics.
   comparisons set `TRANSMUTE_FX_CACHE_DIR` per build or use `ALCHEMY_FX_CACHE=0`.
 * **Quiet machine.** Before each sample: no `cl`, `link`, `lld-link`, `ninja` or MSBuild process, and CPU load under
   `-MaxLoad` (25 %) on three samples 2 s apart, waiting up to `-QuietMinutes` (30); the load is stored with the
-  sample (`busy:` when it measured anyway). While a sample runs, `<LockDir>\perf.lock` (`-LockDir` or `ALCHEMY_PERF_LOCK_DIR`) holds new builds back
-  (the wave's `build_locked.ps1` waits for it).
-* **Measurement windows.** The shared machine never goes quiet by itself, so the lead opens windows on purpose:
-  `scripts/perf/window.ps1 -Minutes 40` holds `perf.lock` and writes `<LockDir>\window.md`. While a window is
-  open, sessions start no builds (`build_locked.ps1` waits by itself) and no guest app runs, and let running ones
-  finish. fx_ab.ps1 inside a window leaves the window's lock alone and still waits, sample by sample, for no compiler,
-  linker or other alchemy-fx process and low load. One or two 30–45 minute windows every few hours measure the
-  integration rounds.
-* **Hybrid CPU.** The i7-1355U has 2 P-cores (logical 0–3) and 8 E-cores. The micro kernels are pinned to logical 0
-  and 2; everything runs at high priority with HighQoS (`scripts/fx_bench_control.ps1`). App benchmarks are not
-  pinned.
+  sample (`busy:` when it measured anyway).
+* **Measurement windows.** In another PowerShell session,
+  `./scripts/perf/window.ps1 -Minutes 40` holds `perf.lock` and writes `window.md`
+  under `-LockDir`, `ALCHEMY_PERF_LOCK_DIR` or the default `%TEMP%\alchemy-perf`.
+  The lock is advisory. Pause unrelated builds and guest runs during the window.
+  `fx_ab.ps1` still checks load before each sample.
+* **Hybrid CPU.** The default masks for `-MicroAffinity` and `-CyclesAffinity`
+  are both 5, selecting logical CPUs 0 and 2 on the i7-1355U test machine.
+  Set them separately on other hardware. `-CyclesThreads` and `-CyclesSamples`
+  default to 2 and 64. Use `-CyclesFixedSamples` to disable adaptive sampling
+  for both builds.
 * **Statistics.** Speedup is A/B for times and B/A for scores, so above 1 means B is faster. "Paired" is the median of
   the per-round speedups, which cancels slow drift. The verdict comes from a bootstrap 95 % interval of the speedup
   of the medians: "faster"/"slower" only when it excludes 1.

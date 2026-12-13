@@ -14,6 +14,12 @@ Drawing (NSGraphicsContext, NSBezierPath, string and image drawing) is
 CoreGraphics' `appkit_drawing.cpp`; NSFont and the text attribute keys are
 CoreText's.
 
+**Pasteboards.** [`resources.cpp`](resources.cpp) stores ordered snapshots
+of private pasteboard items. Reading URLs can select files only and filter
+them by content type. The general pasteboard exchanges text and images with
+the host. The [SDK guest](../../../../tests/sdk/pasteboard.m) uses a private
+board so its checks leave the desktop clipboard alone.
+
 **Headless:** `appkit_headless.cpp` (alchemy.exe only), empty
 `appkit_fx.cpp` in alchemy-fx (`darwin/shells.hpp`).
 

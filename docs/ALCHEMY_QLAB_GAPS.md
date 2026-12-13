@@ -1,10 +1,10 @@
 # QLab 5.6.3 gap list and batch plan
 
-This is the complete list of interfaces that QLab 5.6.3 references and
-Alchemy does not implement yet. It is split into six implementation groups.
-Each group owns disjoint files, so parallel agents can work without merge
-conflicts. It complements [the QLab audit](ALCHEMY_QLAB_AUDIT.md). The audit
-counts binding records, while this list is selector- and class-level.
+This historical plan grouped the missing interfaces from the initial
+[QLab audit](ALCHEMY_QLAB_AUDIT.md) into six batches. It lists selectors
+and classes. The audit counts binding records. Later builds display the
+welcome window. Recheck each item against the current providers before
+using this list to plan work.
 
 Measured on `mac/qlab-scan`, which is `mac/qlab@84241e7` plus the diagnostics
 below.

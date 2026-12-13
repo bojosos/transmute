@@ -1,14 +1,39 @@
-# Swift runtime strategy
+# Alchemy's guest Swift runtime
 
-QLab 5.6.3 is the first Alchemy target that links Swift. Every Swift
-dependency is a system library (`/usr/lib/swift/*.dylib`) that a Mac supplies
-from its dyld shared cache, so Alchemy has to provide one. This document
-records what is needed, the options that were evaluated, and the
-recommendation. No toolchain or source was downloaded for this evaluation.
-The findings come from the QLab bundle, the swift.org project layout and its
-published ABI documents. An approval request for the download is at the end.
+Alchemy runs the open-source Swift 6.2 runtime and standard library as ARM64
+Mach-O code. Project overlays supply selected framework APIs. The
+[Objective-C bridge](ALCHEMY_OBJC_CF.md) handles class metadata and
+interoperability. See [SwiftUI hosting](#swiftui-hosting-and-binary-compatibility)
+for the differences between compiling an app from source and loading a
+precompiled one.
 
-## What QLab needs
+## Building on Windows
+
+Build the [guest LLVM libraries](../runtime/README.md) first. The
+[Swift builder](../scripts/build_alchemy_swift.ps1) needs their outputs,
+the LLVM source checkout, a Swift 6.2 Windows toolchain, Mach-O LLD and
+Python. From the repository root with the toolchain already available, run
+
+```powershell
+./scripts/build_alchemy_swift.ps1 -Fetch -Library all -Jobs 2
+```
+
+The script writes to `artifacts/alchemy-swift-arm64` by default. Give
+`alchemy-fx` both runtime directories with separate `--runtime-dir` options.
+For source and toolchain details see [acquisition and provenance](#acquisition-and-provenance).
+
+Reconfigure the FX build after producing the libraries.
+[CMake](../cmake/AlchemySwift.cmake) checks for the modules and libraries
+at configure time. Its fixture targets also require an extracted toolchain
+with `LocalApp/Programs/Swift/Toolchains/6.2.0+Asserts/usr/bin/swift-frontend.exe`
+under `ALCHEMY_SWIFT_TOOLCHAIN_DIR` (default `artifacts/swift-toolchain`).
+The standalone script also accepts a per-user installation.
+
+## Original QLab audit
+
+QLab 5.6.3 motivated the initial runtime design. The import counts and
+estimates below describe that evaluation. They do not measure general Swift
+compatibility.
 
 These numbers come from `scripts/audit_alchemy_app.ps1`. See
 [the QLab audit](ALCHEMY_QLAB_AUDIT.md) for the full per-image tables.
@@ -56,11 +81,10 @@ Exception. That covers the compiler, the runtime (`stdlib/public/runtime`,
 C++), the standard library (`stdlib/public/core`, Swift), Demangling,
 SwiftShims, Concurrency, the Darwin/Platform overlay sources, and
 `swift-corelibs-libdispatch` (which includes Dispatch's Swift overlay
-sources). Like the pinned LLVM runtimes, it would be a permissively licensed
-third-party source. It would have recorded provenance (`provenance.json`,
-license, NOTICE) and would be built from a pinned tag.
+sources). The build uses pinned revisions and records their provenance.
 
-The following are **not** open source, and Alchemy must implement them itself:
+Alchemy supplies its own interfaces and implementations for the following
+parts of the audited application profile:
 * The Apple SDK, including `MacOSX.sdk` headers and module maps.
 * The Apple-SDK overlays: `libswiftFoundation` (the Darwin build),
   `libswiftos`, `libswiftOSLog`, `libswiftAVFoundation`, `libswiftCoreAudio`,
@@ -71,7 +95,7 @@ The following are **not** open source, and Alchemy must implement them itself:
 semantics. Its module names and mangling (`FoundationEssentials`) do not match
 the `$s10Foundation...` symbols that QLab imports.
 
-## Options evaluated
+## Original design options
 
 ### (a) Build the open-source runtime and stdlib for `arm64-apple-macosx` on Windows
 
@@ -132,9 +156,9 @@ the `$s10Foundation...` symbols that QLab imports.
      `os_unfair_lock`, `dispatch_once_f`, `__crashreporter_info__`. Most
      already exist; the doctor will list any that are missing.
 
-**Result.** This produces the genuine stdlib layouts and witness tables by
-construction, so the app's inlined stdlib code is correct. Effort, in agent
-waves (one agent-week ≈ one wave slot):
+**Expected result.** Building the pinned sources provides the standard
+library layouts and witness tables. Each app's inlined assumptions still
+need verification. The original implementation estimates were:
 
 | Step | Work | Estimate |
 | --- | --- | --- |
@@ -144,8 +168,8 @@ waves (one agent-week ≈ one wave slot):
 | S4 | `libswiftDispatch` (from `swift-corelibs-libdispatch/src/swift`) and `libswiftDarwin`/`libswiftObjectiveC` from the Swift repo | 0.5–1 agent-week |
 | S5 | Project-authored overlays for the measured symbol sets: Foundation (54), os (10), OSLog (2), CryptoKit (24: ChaCha20-Poly1305, P-521 ECDH, HKDF-SHA512, bit-exact; backed by Windows CNG where it offers the algorithm and project code otherwise), and the single-symbol weak overlays. Written in Swift as modules named `Foundation`/`os`/`CryptoKit`, so the mangled names match, and compiled against the sysroot | 2 agent-weeks |
 
-**Total: about 7–8 agent-weeks, or 2–3 parallel waves.** The first QLab
-benefit comes after S1–S3.
+The initial estimate was about 7–8 agent-weeks, with the first QLab
+benefit expected after S1–S3.
 
 **Risks**
 * **Flag drift.** Replicating the stdlib build flags exactly matters most;
@@ -198,45 +222,25 @@ the dyld/ObjC hooks and the SDK overlays.
   how far Objective-C startup reaches before the first Swift call. **Not a
   provider.**
 
-## Recommendation
-
-Adopt **(a)**: build the open-source Swift runtime and stdlib as guest ARM64
-libraries from a pinned swift.org release, using a project-authored Darwin
-sysroot and Alchemy's own `ld64.lld` link step. The libraries are installed
-like the LLVM C++ runtimes. Use `--runtime-dir`, or better, a
-`runtime/swift/` identity map for `/usr/lib/swift/libswiftCore.dylib` and the
-other Swift libraries. Implement the Apple-SDK overlays (Foundation subset,
-os/OSLog, CryptoKit subset) as project-authored Swift modules, bounded by the
-audited symbol sets. Extend the ObjC runtime for Swift classes.
-Sequence: S1 → S2 → S3, then S4/S5 in parallel. Swift work for the renderer add-on is not
-needed: its installer has no Swift dependencies.
-
-### Download needing approval
-
-### Acquisition and provenance (initial setup)
+## Acquisition and provenance
 
 The Swift guest runtime is built locally from pinned swift.org releases into
 git-ignored `artifacts/` (never committed to the repository):
 
-1. **Swift toolchain for Windows x64**, from the swift.org release page:
-   `https://download.swift.org/swift-6.2-release/windows10/swift-6.2-RELEASE/swift-6.2-RELEASE-windows10.exe`.
-   It is an installer of about 0.6–0.8 GB, plus Visual Studio's Windows SDK
-   component, which is already present. Any newer swift.org 6.x RELEASE works
-   if it is pinned together with the matching source tag. The build uses only
-   its `swiftc` and `clang`, never a macOS SDK.
-2. **Sources at the same tag** (`swift-6.2-RELEASE`), as git sparse checkouts
-   under ignored `artifacts/alchemy-swift-source/`:
-   * `https://github.com/swiftlang/swift` (sparse: `stdlib/`, `include/swift/`,
-     `lib/Demangling`, `cmake/`, `utils/`, `LICENSE.txt`/`NOTICE.txt`).
-   * `https://github.com/swiftlang/swift-corelibs-libdispatch` (sparse: `src/swift`
-     for the Dispatch overlay and `LICENSE`).
-   * Optional, read-only reference for S5 semantics:
-     `https://github.com/swiftlang/swift-foundation`.
-
-All three are Apache 2.0 with the Runtime Library Exception. Provenance
-(URL, tag, commit SHA, licenses) is recorded in
-`artifacts/alchemy-swift-arm64/provenance.json` and in
-`runtime/THIRD_PARTY_NOTICES.md`, as for the LLVM runtimes.
+1. **Toolchain.** The builder looks for `swift-frontend.exe` and uses
+   `clang.exe` from the same directory. If no frontend is found, the
+   optional `-FetchToolchain` flag downloads the pinned Swift 6.2 Windows
+   x64 installer, verifies its SHA-256 hash and runs a per-user install.
+2. **Sources.** On a fresh checkout, `-Fetch` obtains
+   [Swift](https://github.com/swiftlang/swift) and
+   [libdispatch](https://github.com/swiftlang/swift-corelibs-libdispatch)
+   under `artifacts/alchemy-swift-source/`. The builder verifies both
+   `swift-6.2-RELEASE` commits even when reusing local sources.
+3. **Outputs.** The full build records revisions, tool versions, local
+   patches and hashes in `artifacts/alchemy-swift-arm64/provenance.json`.
+   It copies `LICENSE.swift.txt`, `LICENSE.libdispatch.txt` and
+   [third-party notices](../runtime/THIRD_PARTY_NOTICES.md) beside the
+   libraries.
 
 ## Open-source stdlib modules beyond the core
 
@@ -264,8 +268,10 @@ groups, actors, `AsyncStream`, task-locals, cancellation, checked continuations 
 * Swift classes, including actors, whose `class_ro` sets RO_FORBIDS_ASSOCIATED_OBJECTS (0x400);
 * `dlsym` on a handle from `dlopen(".../CoreFoundation.framework/CoreFoundation", RTLD_NOLOAD)` (the CFRunLoop main
   executor);
-* `dispatch_time_t` deadlines in Apple arm64 mach time: absolute 24 MHz ticks with the fixed timebase 125/3, and
-  bit 63 set for the continuous clock. `DispatchGlobalExecutor.cpp` builds these values itself.
+* `dispatch_time_t` deadlines in nanoseconds. Alchemy's
+  [Mach timebase](../src/alchemy/darwin/libsystem/misc/support.cpp) is 1/1.
+  The build patches a generated copy of `DispatchGlobalExecutor.cpp` to
+  select nanoseconds instead of the upstream arm64 conversion of 125/3.
 
 The libSystem, libdispatch and Objective-C runtime providers own these items.
 
@@ -419,10 +425,10 @@ Guest tests: `alchemy_swift_overlay_members`
 ## SwiftUI hosting and binary compatibility
 
 `/System/Library/Frameworks/SwiftUI.framework/Versions/A/SwiftUI` is built
-from `runtime/swift/swiftui`. It is our own SwiftUI declarations, written from
-Apple's public documentation, and it exports every SwiftUI name Pika 2.0.2
-binds (890). Every body Alchemy doesn't implement yet stops with "SwiftUI:
-<API> is not implemented in Alchemy yet"; nothing returns a silent default.
+from [Alchemy's SwiftUI sources](../runtime/swift/swiftui/). The Pika 2.0.2
+audit found exports for all 890 SwiftUI names it bound. This measured symbol
+resolution only. Many declared members still stop with an explicit
+unimplemented-API or unverified-layout diagnostic.
 
 `App.main` builds the app and its scene tree, installs an
 `NSApplicationDelegateAdaptor`'s delegate, opens the first `Window` or
@@ -598,14 +604,14 @@ ForEach is declared in Apple's SwiftUICore module and its `create(_:id:content:)
 in SwiftUI. That name has an extension context one module can't produce, so it
 is exported as a linker alias of our same method.
 
-It also exports every SwiftUI name Ice 0.11.12 binds: gestures, scenes and
+The Ice 0.11.12 audit also found exports for all its SwiftUI imports, including gestures, scenes and
 windows, list and split views, styles, shapes, graphics contexts and the
 modifiers it uses (`runtime/swift/swiftui/Surface.swift` and
-`Resources.swift`). The protocols gain the requirements apps' conformances
+`runtime/swift/swiftui/Resources.swift`). The protocols gain the requirements apps' conformances
 name, with defaults: Scene's `_makeScene`, Shape's role, layout direction
 behaviour and sizing, the button and toggle styles' `makeBody`, the variadic
 roots' list entry points, and `CoordinateSpaceProtocol.coordinateSpace`. Maccy
-2.8.0 still lacks 190 names.
+2.8.0 had 190 unresolved names at the time of that audit.
 
 Pieces it builds on:
 - Three more libraries, each with an identity row:
@@ -625,8 +631,7 @@ Pieces it builds on:
 - `runtime/swift/include` gains Clang modules for Swift builds:
   - `CoreGraphics/CoreGraphics.h` layers `runtime/include/CoreGraphics` over
     this directory's CoreFoundation;
-  - `AppKit/AppKit.h` declares the AppKit classes the overlays use (fw-ui
-    reviews changes). It promises only what Alchemy's AppKit provider does.
+  - `AppKit/AppKit.h` declares the AppKit classes the overlays use.
 
 The link stubs bind those AppKit classes to AppKit.framework, read from the
 header's `@interface` names, and CoreGraphics' `CG*`/`kCG*` names to
@@ -638,7 +643,8 @@ and reconfigure CMake before running it. With the hosting overlay, the test
 checks AppKit control values, state and binding updates through actual
 clicks, nested layout and resize, scrolling/list content, images, environment
 objects and disabled controls. It also checks native view reuse across keyed
-reordering, coordinator cleanup, and model updates through `@Published`.
+reordering, coordinator cleanup, model updates through `@Published` and
+`.onChange` delivery across value and identity changes.
 Older runtime directories retain the launch test only.
 
 Source-built apps opting into `AlchemySourceApp` can use `@Environment` and

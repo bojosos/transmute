@@ -228,8 +228,10 @@ CNTFRQ_EL0 = 19.2 MHz (a common Windows-on-ARM value). With an invariant TSC,
 CNTVCT/CNTPCT(SS) = (rdtsc * mult) >> 32 inline. `mult` is read through
 `helpers[helper_system_timer_data]`, a data pointer, so translated bytes stay
 process-independent (the cache component must still key on host features).
-The TSC rate comes from CPUID 0x15, or the best of three 2 ms QPC windows.
-Without an invariant TSC, a helper scales QueryPerformanceCounter.
+The TSC rate comes from CPUID 0x15 or the best of three 2 ms windows
+against `host::ticks()`. When the invariant TSC or its calibrated multiplier
+is unavailable, a helper scales the host tick counter instead.
+PMCCNTR_EL0 reads the host TSC directly, without scaling to 19.2 MHz.
 
 ## CRC and crypto
 

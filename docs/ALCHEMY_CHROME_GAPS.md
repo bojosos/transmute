@@ -1,10 +1,10 @@
 # Google Chrome 155 (macOS arm64): import and Objective-C inventory
 
-This is the complete static inventory of what Google Chrome for macOS
-references and how Alchemy binds it today. It complements
-[the Chrome audit](ALCHEMY_CHROME_AUDIT.md), which has the probe runs, the
-area plan and the JIT analysis. Nothing was implemented for Chrome. The
-numbers count binding decisions, not behavior.
+This is the initial static scan of Chrome 155 for macOS. Its counts and
+[generated symbol list](ALCHEMY_CHROME_GAPS_SYMBOLS.md) describe binding
+decisions in that build. The [Chrome execution report](ALCHEMY_CHROME_AUDIT.md)
+records subsequent provider work, browser workflows, JIT results and remaining
+issues. Re-run the scan before treating an entry as a current gap.
 
 ## Input and method
 

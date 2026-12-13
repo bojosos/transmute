@@ -1,22 +1,26 @@
 # Transmute and Alchemy
 
-**Transmute** runs ARM64 Windows (PE) programs on x64 Windows. **Alchemy** is a
-macOS application compatibility layer on top of the same engine: it runs ARM64
-macOS (Mach-O) applications on x64 Windows and x64 Linux, in the spirit of Wine.
-Alchemy is implemented independently. It contains no Apple code, and it uses no
-Apple SDKs or binaries and no reverse engineering. Its Darwin, Objective-C and
-framework behavior is written from public documentation and observed program
-behavior.
+Transmute and Alchemy run user-space applications through translation and
+host API bridges. Choose the runner by the executable you want to open.
 
-Both run guest code on **fx**, an in-house ARM64-to-x64 translator. fx JITs
-regions into native x64 code with a persistent translation cache and optional
-AOT, with guest addresses equal to host addresses and guest threads running as
-host threads ([FX_ENGINE.md](docs/FX_ENGINE.md)).
+| Guest program | Host | Runner |
+| --- | --- | --- |
+| Windows ARM64 PE | Windows x64 | [`transmute-fx`](docs/TRANSMUTE.md) |
+| macOS ARM64 Mach-O or a universal binary with an ARM64 slice | Windows or Linux x64 | [`alchemy-fx`](docs/ALCHEMY.md) |
+| Small Intel macOS x86_64 Mach-O programs | Windows or Linux x64 | [`alchemy-x64`](docs/ALCHEMY.md#intel-mac-executables), experimental interpreter |
+
+The ARM64 runners use [FX](docs/FX_ENGINE.md), the project's ARM64-to-x64
+translator. It compiles guest regions to native code, caches translations
+and runs guest threads on host threads. Alchemy supplies its own Darwin
+and framework implementations. The [Alchemy SDK](docs/ALCHEMY.md#alchemy-sdk)
+uses project headers and generated link interfaces. Proprietary macOS
+frameworks and the Apple SDK are not bundled.
 
 ## Status
 
-This is early, experimental work. What runs today on x64 Windows and x64 Linux
-([Linux host status](docs/ALCHEMY_HOST_LINUX.md)):
+Compatibility is experimental. The application reports cover particular
+versions and workflows. Host capabilities differ, especially for graphics
+and desktop integration. See the [Linux host notes](docs/ALCHEMY_HOST_LINUX.md).
 
 * **Google Chrome 155 for macOS (arm64)**, windowed and multi-process with V8's
   JIT, loads real web sites on Windows (20+ public sites, WebGL on SwiftShader
@@ -31,16 +35,17 @@ This is early, experimental work. What runs today on x64 Windows and x64 Linux
   Vulkan, plus Cycles Classroom, under Transmute on Windows).
 * **QLab 5** reaches its welcome window on Windows and Linux, **LLVM/clang**
   compiles objects, and **CPython 3.11** with NumPy runs scripts.
-* **Conformance suites:** six open-source suites (Open POSIX, musl libc-test,
-  Apple Libc, libpthread, libdispatch, objc4) run continuously in CI on both
-  Windows and Linux against real macOS ground-truth baselines
-  ([scripts/conformance/README.md](scripts/conformance/README.md)).
 
-Speed is below native on browser workloads, though fx reaches about 1.11× native
-geomean on the `fxbench` micro-suite with exact NZCV flags by default
-([FX_PERF_WAVE2.md](docs/FX_PERF_WAVE2.md)) and reclaims dead JIT arena chunks
-([ALCHEMY_MEMORY.md](docs/ALCHEMY_MEMORY.md)). Many APIs are partial;
-unsupported ones stop with an explicit diagnostic instead of guessing.
+Alchemy supports spawn and exec. By default, `fork` uses a temporary worker.
+An [opt-in FX process mode](docs/ALCHEMY_PROCESS.md#fork-and-vfork) isolates
+private memory for a limited set of single-threaded guests.
+
+The [conformance jobs](scripts/conformance/README.md) check regressions in
+six upstream suites against recorded baselines. Pushes run the expected-pass
+selection. [SDK checks](docs/ALCHEMY.md#alchemy-sdk) exercise compilation,
+linking and specific guest behavior. Neither measures overall macOS coverage.
+For performance, see the [workload measurements](docs/FX_HYBRID_PERFORMANCE.md)
+and [historical microbenchmarks](docs/FX_PERF_WAVE2.md).
 
 ## Build
 

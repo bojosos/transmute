@@ -15,9 +15,35 @@ upstream sources as ARM64 guest libraries under Apple's install names, as it doe
 | Loader allow-list: the install name is accepted only from a `--runtime-dir` whose `provenance.json` records the upstream and the file's SHA-256 | `src/alchemy/runtime_libraries.cpp` |
 | Test: allow-list, doctor, refusal of a missing or foreign provenance and a modified file, and a guest fixture in alchemy-fx processes at two load bases | `cmake/AlchemyOssRuntimes.cmake` (`alchemy_oss_runtime(...)`), `tests/alchemy_oss_runtime_tests.cpp`, `tests/fixtures/macos/<name>_app.c` and `.expected` |
 
-Runs pass one `--runtime-dir` per library: `--runtime-dir artifacts/alchemy-libffi-arm64` and so on, next to
-the LLVM and Expat runtime directories. The build scripts write only to their output directory; the
-`alchemy_<name>_runtime` targets rebuild the shared artifacts and are run on main only.
+Pass one `--runtime-dir` per runtime directory, for example
+`--runtime-dir artifacts/alchemy-libffi-arm64` alongside the LLVM and Expat
+directories. See the [runtime identity allow-list](../runtime/README.md#runtime-identity-allow-list).
+Avoid concurrent builds writing to the same artifact directory.
+
+## Building and testing on Windows
+
+Start with a [configured FX build](ALCHEMY_BUILD.md) with testing enabled,
+PowerShell, Clang and Mach-O LLD. ICU also needs the [guest LLVM build](../runtime/README.md)
+and its libc++ source headers. The default directories are
+`artifacts/alchemy-llvm-arm64` and `artifacts/alchemy-llvm-source`.
+The following commands assume the scripts' default Visual Studio 2022
+Professional LLVM path. For a different installation, run the three
+`scripts/build_alchemy_<name>.ps1` scripts with `-Clang` pointing to
+`clang.exe` in place of the first build command.
+
+```powershell
+. ./scripts/dev/build_env.ps1
+cmake --build build --config Release --target alchemy_libffi_runtime alchemy_sqlite_runtime alchemy_icu_runtime --parallel 2
+cmake -S . -B build
+cmake --build build --config Release --target alchemy_oss_runtime_tests --parallel 2
+ctest --test-dir build -C Release -R '^alchemy_(libffi|sqlite|icu)_runtime$' --no-tests=error --output-on-failure
+```
+
+Reconfigure after building the libraries. [CMake](../cmake/AlchemyOssRuntimes.cmake)
+registers each test only when it finds both the dylib and its
+`provenance.json` in `ALCHEMY_<NAME>_RUNTIME_DIR` at configure time.
+Check that CTest runs all three tests. Only libffi and ICU also run in the
+reference interpreter and JIT. SQLite uses FX for shared file mappings.
 
 ## libffi: /usr/lib/libffi.dylib
 

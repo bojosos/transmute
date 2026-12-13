@@ -1,5 +1,9 @@
 # fx performance, wave 1: result
 
+These are historical A/B measurements. [Wave 2](FX_PERF_WAVE2.md#correction-to-wave-1s-table)
+corrected the jitless Speedometer comparison after reverting the unsafe BR
+flag assumption. Use [the benchmark guide](FX_PERF.md) for new runs.
+
 The first fx performance wave made translated arm64 code faster in general, measured with the suite in
 `FX_PERF.md`. Four groups worked on disjoint parts of the engine:
 
@@ -148,7 +152,7 @@ Network denials were only the known ones: Chrome's `[2001:4860:4860::8888]:443` 
 * **The landing tree** (r9 + main 0cc88d60), round 10: full build exit 0, ctest **246/249** (the two mDNS tests and
   `alchemy_gui_windowserver_win32`), deep fuzz 8/8.
 
-## Follow-ups (open)
+## Follow-ups recorded at the end of wave 1
 
 * **Loop alignment and layout.**
   * The two layout regressions seen during the wave were both code layout, not codegen:

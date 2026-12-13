@@ -1,10 +1,9 @@
-# Alchemy expansion
+# Alchemy expansion history
 
-Alchemy implements macOS user-space services on Windows and delegates ARM64
-execution to Transmute. This expansion edits Alchemy sources, authored guest
-declarations and fixtures, build registration, and documentation. Transmute's
-interpreter, translator, memory internals, Windows bridge, and engine tests are
-owned separately.
+This is the early Windows bring-up log. Its ownership assignments, test totals
+and open requirements refer to those builds. Start with the [runtime guide](ALCHEMY.md),
+[provider inventory](ALCHEMY_PROVIDERS.md) and [roadmap](../ROADMAP.md)
+for current Windows and Linux support.
 
 ## Contracts and ownership
 

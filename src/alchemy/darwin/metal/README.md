@@ -19,9 +19,17 @@ constants (counter names, error domains, MTLCommandBufferEncoderInfoErrorKey)
 are in `metal_objects.cpp` (install_counter_names).
 `gpu_identity.cpp` lists the host's GPUs (Vulkan physical devices) with the
 name and registry ID their MTLDevice reports, for IOKit's GPU registry
-entries. Shaders
-compile through `darwin/msl/`. Without Vulkan headers at build time only
-`metal_unavailable.cpp` is built.
+entries. Source shaders compile through [the MSL compiler](../msl/README.md).
+Without Vulkan headers the [build](../../../../cmake/darwin/metal.cmake)
+selects `metal_unavailable.cpp` for the device provider and still builds
+MetalKit and the display bridge.
+
+**Texture transfers.** [`metal_objects.cpp`](metal_objects.cpp) stages
+only the addressed texels or compressed blocks. Guest row and image
+strides locate each row, so uploads and readbacks leave padding untouched.
+The [ARM64 texture guest](../../../../tests/sdk/metal_texture.m) checks
+array slices, 3D regions, a blit and an inaccessible page between rows.
+The SDK builder reports a skip when no Metal device is available.
 
 **Headless:** `metal_headless.cpp` (alchemy.exe only, no device), empty
 `metal_fx.cpp` in alchemy-fx (`darwin/shells.hpp`).

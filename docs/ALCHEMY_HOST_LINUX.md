@@ -2,16 +2,19 @@
 
 This page documents Alchemy's Linux host backend (`ALCHEMY_HOST=linux`), how
 each host area and fx seam maps to Linux, and what runs in CI.
+For a reproducible build and both test lists, see the
+[Linux build instructions](ALCHEMY_BUILD.md#linux-x64).
 
-## State (2026-12-05)
+## Linux port snapshot (2026-12-05)
 
-* **Build.** Clang 21 on Ubuntu 26.04 (x86-64) builds `alchemy`, `alchemy-fx`,
-  `alchemy_host_tests` and `fx_host_tests`:
+* **Local build.** The Ubuntu 26.04 x86-64 run used Clang 21 and LLD on
+  `PATH`. The hosted CI build uses Ubuntu 24.04 and explicit LLVM paths.
 
   ```sh
   cmake -S . -B build-linux -G Ninja -DCMAKE_BUILD_TYPE=Release \
     -DCMAKE_C_COMPILER=clang -DCMAKE_CXX_COMPILER=clang++ -DCMAKE_LINKER_TYPE=LLD \
     -DTRANSMUTE_WITH_FX=ON -DALCHEMY_HOST=linux
+  cmake --build build-linux --target alchemy alchemy-fx alchemy_host_tests fx_host_tests
   ```
 
   `ALCHEMY_HOST=null` builds too. The Mach-O fixtures build with the
@@ -286,16 +289,20 @@ each host area and fx seam maps to Linux, and what runs in CI.
 * **Guest runs on WSL.** WSL sessions inherit WSLg's `DISPLAY=:0` (the
   desktop): set `DISPLAY` to a private `Xvfb` display or unset it. Don't set
   `HOME` to a guest path either: the host reads it too.
-* **CI.** `.github/workflows/ci.yml`'s `linux` job builds both backends on
-  `ubuntu-24.04` with Clang 21 and runs the headless tests in
-  `scripts/ci/linux_tests.txt` (209 tests, including `alchemy_gui_devices` and
-  `alchemy_gui_opengl`) and the display-backed GUI tests in
-  `scripts/ci/linux_xvfb_tests.txt` (8 tests, including `alchemy_gui_host`'s
-  in-process Wayland mock compositor and PulseAudio loopback) on Xvfb. The
-  `conformance-linux` job runs all six open-source conformance suites
-  (`scripts/conformance/`, 2,606 tests: 1,104/1,104 baseline passes plus 118
-  newly passing and `dispatch/context_for_key` = 1,223 total passes, 0
-  regressions) under the Linux `alchemy-fx` build.
+* **Recorded CI results.** This snapshot used 209 headless tests and 8
+  display-backed tests. The six conformance suites had 2,606 cases. The
+  recorded Linux run passed 1,104/1,104 baseline passes plus 118 newly
+  passing tests and `dispatch/context_for_key`, for 1,223 passes and zero regressions.
+
+## Linux CI coverage
+
+The [Linux job](../.github/workflows/ci.yml) builds the Linux and null
+backends separately. The Linux backend runs the [headless list](../scripts/ci/linux_tests.txt)
+and the [display-backed list](../scripts/ci/linux_xvfb_tests.txt) under Xvfb
+for tests that need a display. The latter includes `alchemy_gui_host`'s
+Wayland mock compositor and PulseAudio loopback. The `conformance-linux` job
+uses the [conformance harness](../scripts/conformance/README.md#in-ci).
+Pushes and pull requests select its quick mode.
 
 The macOS layer (`src/alchemy/darwin/`, the loader, the Objective-C
 runtime) talks to the operating system only through the host API in
@@ -304,10 +311,11 @@ Windows is `src/alchemy/host/win32/`, Linux is `src/alchemy/host/linux/`, and
 fx has its own host seams under `src/fx/host/`. Nothing in `src/alchemy/darwin/`
 branches on the host OS.
 
-* **Boundary verification (`ALCHEMY_HOST=null`).** The null backend fails every
-  call and places poison copies of 56 OS headers first on the macOS layer's
-  include path, so any stray OS include fails the build. CI builds and tests
-  both `ALCHEMY_HOST=linux` and `ALCHEMY_HOST=null` on Ubuntu 24.04.
+* **Boundary verification (`ALCHEMY_HOST=null`).** The null backend reports
+  unsupported host operations. [AlchemyHost.cmake](../cmake/AlchemyHost.cmake)
+  puts poison headers first on the macOS layer's include path so a direct
+  include of a listed OS header fails the build. CI builds `alchemy` and
+  `alchemy_host_tests` and runs `alchemy_host` for this backend.
 
 ## Host API areas
 

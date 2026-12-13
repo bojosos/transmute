@@ -1,9 +1,12 @@
-# Blender 4.5.14 ARM64 audit
+# Blender 4.5.14 ARM64 initial import audit
 
-Alchemy inspects the official macOS ARM64 bundle and resolves available symbols
-without executing Blender. Blender is not yet runnable. Background mode still
-loads framework and Objective-C dependencies, and scanning every Python extension
-finds requirements that may not be needed by a particular startup command.
+This historical scan predates the [headless Cycles run](ALCHEMY_FX.md) and
+[interactive Metal viewport measurements](ALCHEMY_PERF.md). For Linux results,
+see the [host report](ALCHEMY_HOST_LINUX.md).
+
+The scan inspected the macOS ARM64 bundle without executing Blender. It
+includes dependencies of every Python extension, even ones a particular
+startup command never loads.
 
 ## Input and reproduction
 
@@ -85,7 +88,7 @@ The pinned [Blender Apple build configuration](https://github.com/blender/blende
 also declares framework dependencies. The audited binary is the evidence used
 to select implementation work.
 
-## Next execution gates
+## Execution gates proposed at the time of the scan
 
 1. Bring up bundled CPython 3.11 with filesystem, entropy, locale and signal/error
    behavior that its startup actually uses. Load a real extension with a guest

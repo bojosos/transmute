@@ -81,23 +81,22 @@ Non-obvious decisions in `emit_neon*` / `emit_vector_memory*`.
 - UZP/TRN/ZIP of 64-bit arrangements: shuffle then zero the upper half; all
   Q=0 results zero bits 127:64.
 
-## Oracle gaps (C++ references in emit_neon_test_reference.cpp)
+## Independent checks for interpreter gaps
 
-The reference interpreter lacks: SQDMULL/SQDMLAL/SQDMLSL (all forms),
-scalar SSHL/USHL/SRSHL/URSHL, scalar SUB, SUQADD/USQADD, scalar SQNEG,
-scalar compare-with-zero/ABS/NEG (D), scalar SQXTN/UQXTN/SQXTUN, vector RBIT,
-PMUL, PMULL (8- and 64-bit), DUP (general) with don't-care imm5 bits.
-It gets UQRSHRN wrong for a 64-bit all-ones lane shifted by 1 (int64
-overflow: returns 0 instead of saturating); the shift tests use a C++
-reference whenever the two disagree.
-It also accepts several reserved encodings (scalar CMGT/CMHI/... with
-size != D, DUP general .1D, store forms of LDnR); the family declines those.
+[C++ references](emit_neon_test_reference.cpp) cover cases such as
+SQDMULL/SQDMLAL/SQDMLSL, scalar shifts, SUB, SUQADD/USQADD, SQNEG,
+PMUL and DUP encodings with ignored imm5 bits. The
+[interpreter](../../a64.cpp) now implements both 8- and 64-bit PMULL.
+Keep the independent shift checks for UQRSHRN of a 64-bit all-ones
+lane shifted by one. Rounding can overflow a signed 64-bit intermediate.
+The emitter rejects reserved encodings including scalar CMGT/CMHI
+outside D lanes, DUP general .1D and store forms of LDnR.
 
 ## Test harness note
 
-`testing::Snippet`'s trampoline does not preserve xmm6-xmm15 (Win64
-callee-saved). Sequences using more than six XMM registers corrupt the C++
-caller; the NEON tests use their own prologue/epilogue that saves them.
+The shared [snippet trampoline](../testing/harness.cpp) saves and restores
+the Win64 nonvolatile registers XMM6–XMM15 and the host MXCSR around a
+test. Snippets can use those registers without corrupting the C++ caller.
 
 ## Whole-region and end-to-end checks
 

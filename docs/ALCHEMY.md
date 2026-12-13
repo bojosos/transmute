@@ -50,7 +50,7 @@ bundle. An interrupted update can leave an `Applications/Name.app.installing`
 directory. Check its `previous` folder for the original bundle before retrying.
 
 `alchemy-fx` runs guest code through the fx engine ([FX_ENGINE.md](FX_ENGINE.md))
-and includes the full GUI framework provider set (AppKit, Quartz 2D, CoreText,
+and includes GUI framework providers (AppKit, Quartz 2D, CoreText,
 ImageIO, QuartzCore, Metal-on-Vulkan, OpenGL, media, Security, CFNetwork).
 `alchemy` defaults to the reference interpreter; `--jit` uses the legacy
 Windows-only x64 block translator with interpreter fallback, and `--jit-stats`
@@ -64,6 +64,16 @@ path; subsequent arguments belong to the guest.
 
 Supported hosts are x64 Windows 10/11 (or Windows Server 2016+) and x64 Linux
 (`ALCHEMY_HOST=linux`; see [ALCHEMY_HOST_LINUX.md](ALCHEMY_HOST_LINUX.md)).
+
+## Intel Mac executables
+
+`alchemy-x64 program [arguments...]` selects the x86_64 slice of a thin or
+universal Mach-O. It runs a [checked integer interpreter](../src/alchemy/macho_x64.cpp)
+with a private address space, constructors, Darwin integer calling conventions,
+`puts`, a subset of `printf` and Darwin `write` and `exit`. It defaults to
+one million instructions and 16 MiB of output. SIMD, thread-local storage,
+arbitrary dylibs and full Intel GUI applications are outside this profile.
+The rest of this guide describes the ARM64 runners.
 
 ## Supported behavior
 
@@ -121,7 +131,9 @@ CoreFoundation and Foundation use the host locale and ICU via `host::locale` and
 host file sections shared between Alchemy processes ([ALCHEMY_PROCESS.md](ALCHEMY_PROCESS.md)),
 `vm_remap` supports writable shared aliases and immutable code copies, and
 in-process `sigaction` signal delivery and Mach IPC are implemented. Custom
-pthread stack addresses and cross-process signal delivery remain unsupported.
+pthread stack addresses remain unsupported. A parent can terminate a child
+and collect its status. It cannot deliver an arbitrary signal to a handler
+in a different process or suspend and resume the child.
 
 ## Installers and child processes
 
@@ -151,12 +163,14 @@ program run in its command-line mode), which installs headless as root
   and 1000 under setuid(2) rules. Host files stay owned by the host user.
   `AuthorizationExecuteWithPrivileges` fails explicitly, because no
   privileged helper process can be launched.
-- **Child processes.** The Darwin process model of
-  [ALCHEMY_PROCESS.md](ALCHEMY_PROCESS.md): every guest child is a new
-  instance of the running Alchemy executable with the parent's runtime
-  options and `--root`; pipes, `fork`/`vfork` (emulated up to `exec`),
-  `posix_spawn`, `exec*`, `wait*`, `kill`, `popen` and `system` with a
-  built-in POSIX shell subset. A fork child's `setenv` and credential changes
+- **Child processes.** The [Darwin process model](ALCHEMY_PROCESS.md) supports
+  pipes, `posix_spawn`, `exec*`, `wait*`, `kill`, `popen` and `system` with a
+  built-in POSIX shell subset. Spawn and exec pass the runtime options and
+  `--root` to a new Alchemy process. By default `fork` and `vfork` use a
+  temporary worker until exec or exit. For single-threaded FX guests,
+  [`ALCHEMY_FORK_MODE=process`](ALCHEMY_PROCESS.md#fork-and-vfork) gives
+  `fork` a separate host process with a bounded snapshot of guest state.
+  A fork child's `setenv` and credential changes
   are its own and reach its exec'd image. A child of a root process is root.
   `socketfilterfw` is a built-in tool: no application firewall exists under
   Alchemy, so adding an exception is a no-op.
@@ -184,11 +198,36 @@ program run in its command-line mode), which installs headless as root
 - **Diagnostics.** `ALCHEMY_TRACE_CALLS=_open,_fork` (symbol prefixes, or
   `*`) logs provider calls with their first arguments and results to stderr.
 
+## Alchemy SDK
+
+The [SDK builder](../scripts/build_alchemy_sdk.py) stages the project's
+[headers](../runtime/include), Clang module map and `.tbd` link interfaces
+generated from the FX provider inventory. Its target is `arm64-apple-macos11`.
+After [configuring an FX build](ALCHEMY_BUILD.md) with guest fixture tools,
+use a new destination directory.
+
+```powershell
+cmake --build build --config Release --target alchemy-fx alchemy_personality_fixtures
+python -I scripts/build_alchemy_sdk.py --build build --out artifacts/AlchemySDK-arm64
+```
+
+Use `--check-only` in place of `--out artifacts/AlchemySDK-arm64` to discard
+the temporary SDK after verification. Adding `--blender-source <blender>` and
+`--llvm-source <llvm-project>` includes Blender's `GHOST_SystemPathsCocoa.mm`
+and a test driver. The script needs local source trees for this optional check.
+
+On 2026-12-13 the Windows x64 check with those sources compiled 332 standalone
+headers, imported 32 modules in Objective-C and Objective-C++, and linked and
+ran 47 guest programs at both their default base and `0x120000000`. Header
+compilation checks declarations. A successful link checks symbol availability.
+Each guest run checks only the behavior exercised by that program. These counts
+have no denominator for the whole Apple SDK.
+
 ## Fixtures and verification
 
 With Clang and `ld64.lld` available, CMake builds project-owned Mach-O fixtures
-under `build/macos`. Every source includes its own required declarations; none
-needs an Apple SDK. The `link_system.dylib` and `link_cpp.dylib` outputs are
+under `build/macos` using local declarations or project headers. The
+`link_system.dylib` and `link_cpp.dylib` outputs are
 project-authored link-only inputs. They are never runtime replacements and
 their placeholder functions must never supply successful application output.
 
@@ -199,11 +238,11 @@ Standalone engine, loader, and Darwin suites test malformed inputs, mapping
 permissions, unavailable reservations, trap accounting, syscall errors, partial
 output, and checked guest pointers. The original Windows suite remains enabled.
 
-CI (`.github/workflows/ci.yml`) runs the full Windows core and fx suites, 209
-headless + 8 Xvfb GUI tests on Linux (`scripts/ci/linux_tests.txt` and
-`scripts/ci/linux_xvfb_tests.txt`), and six open-source conformance suites on
-both Windows and Linux against real macOS baselines
-([scripts/conformance/README.md](../scripts/conformance/README.md)). Early
+[CI](../.github/workflows/ci.yml) runs Windows core and FX configurations,
+Linux [headless](../scripts/ci/linux_tests.txt) and
+[Xvfb](../scripts/ci/linux_xvfb_tests.txt) selections, and regression checks
+from [six upstream suites](../scripts/conformance/README.md). Local application
+and runtime tests depend on their fixtures being installed. Early
 milestone verification logs are preserved in
 [ALCHEMY_EXPANSION.md](ALCHEMY_EXPANSION.md),
 [ALCHEMY_OBJC_CF.md](ALCHEMY_OBJC_CF.md), and
@@ -226,14 +265,12 @@ runtime owns guest ABI decoding, startup vectors, output, and syscall policy.
 loader errors, TLS, and thread cleanup. `ModuleLoader` owns dependency discovery,
 linking, handles, symbol scopes, and initialization. The Alchemy engine adapter
 uses existing engine APIs; engine requirements are documented separately.
-Shared build
-configuration and cross-module tests are maintained by the integration owner.
 
-All new compatibility implementations are project-authored under the existing
-MIT license. No Apple implementation code, system-library binaries, SDK
-payloads, dyld shared cache, frameworks, fonts, or other platform assets are
-included. The optional guest C++ profile builds LLVM runtime dependencies from
-their pinned permissively licensed source and preserves their notices.
+The project supplies its own Darwin and framework implementations. Proprietary
+macOS system libraries, SDK payloads and the dyld shared cache are not included.
+The [third-party notices](../THIRD_PARTY_NOTICES.md) and
+[guest runtime notices](../runtime/THIRD_PARTY_NOTICES.md) cover separately
+licensed components and optional source builds.
 
 Interface references used in the design include
 [Apple's ARM64 ABI](https://developer.apple.com/documentation/xcode/writing-arm64-code-for-apple-platforms),
@@ -267,8 +304,8 @@ implemented. Ongoing tracks live in [ROADMAP.md](../ROADMAP.md):
 1. Raise conformance pass rates across the six open-source suites on Windows
    and Linux.
 2. Add case-insensitive root lookups on Linux and close remaining desktop gaps.
-3. Grow `runtime/include` into an ABI-exact Alchemy SDK and self-hosting macOS
-   toolchain ([ALCHEMY_TOOLCHAIN_PLAN.md](ALCHEMY_TOOLCHAIN_PLAN.md)).
+3. Expand SDK ABI checks and work toward a [self-hosting
+   toolchain](ALCHEMY_TOOLCHAIN_PLAN.md).
 4. Continue closing fx code-generation and multi-process memory gaps.
 
 OS boot and kernel drivers are outside this user-space application runtime.

@@ -72,10 +72,10 @@ not established.
 These are individual checks. They do not establish equivalence for combined
 policies, existing app-specific brokers, inherited secrets, network access,
 cache integrity, or fallback behavior in a particular application.
-The separate [Alchemy runtime](ALCHEMY_PROCESS.md#L239) emulates the
-pre-exec side of fork in shared memory and [does not implement macOS
-Seatbelt profiles](../src/alchemy/darwin/libsystem/misc/sandbox.cpp). Those
-paths were reviewed in source only.
+The separate [Alchemy runtime](ALCHEMY_PROCESS.md#fork-and-vfork) defaults
+to a shared-memory fork worker. Its experimental FX process mode isolates
+supported private guest memory. Neither mode implements [macOS Seatbelt
+profiles](../src/alchemy/darwin/libsystem/misc/sandbox.cpp).
 
 ## Reproduce
 

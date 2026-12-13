@@ -9,7 +9,7 @@
 (`src/alchemy/fx/`, `cmake/AlchemyFx.cmake`), while `alchemy` keeps the
 checked-memory reference engine (`a64.cpp` plus the legacy Windows JIT).
 
-## Status
+## October 2026 headless results
 
 The official macOS ARM64 Blender 4.5.14 renders headless with Cycles CPU on
 `alchemy-fx.exe` in strict mode (`ALCHEMY_PROBE_MISSING` unset). Final
@@ -41,20 +41,21 @@ Regressions on the same build:
 - `ctest -R "^alchemy_" -E alchemy_python`: 40/40.
 - The `alchemy_python_{services,support,loader}` unit groups: 3/3.
 
-Without `-b`, Blender takes the GUI path. It stops explicitly at
-`+[NSApplication sharedApplication]` (unsupported message), as expected for
-headless-only AppKit classes. `scripts/alchemy_blender_gui.ps1` reproduces
-this; see "Interactive Blender" below.
+Without `-b`, this build stopped at `+[NSApplication sharedApplication]`.
+Later builds added interactive AppKit and Metal support. See the
+[Blender GUI guide](BLENDER_GUI.md) for the current launch and test paths.
 
 ## alchemy-fx
 
 `alchemy-fx.exe` compiles Alchemy's unchanged sources against
 `transmute::FxEngine` (`src/alchemy/fx/`, `cmake/AlchemyFx.cmake`, forced
-prelude `alchemy_fx_prelude.hpp`). Build it with:
+prelude `alchemy_fx_prelude.hpp`). For a fresh Windows build, follow
+[the build prerequisites](ALCHEMY_BUILD.md) and run from the repository root.
 
 ```powershell
+. ./scripts/dev/build_env.ps1
 cmake -S . -B build -G "Ninja Multi-Config" -DCMAKE_CONFIGURATION_TYPES=Release -DTRANSMUTE_WITH_FX=ON
-cmake --build build --config Release --target alchemy-fx
+cmake --build build --config Release --target alchemy-fx --parallel 2
 ```
 
 - **Memory.** Guest memory is host memory at the guest address. Optional
@@ -184,7 +185,7 @@ Original bring-up notes preserved below:
   `pthread_mutex_init` returned EINVAL and Blender aborted at load).
 - **Interactive Blender.** The macOS binary is Metal-only: it contains no
   `GLBackend` or `VKBackend`, so there is no `--gpu-backend opengl` route and
-  no NSOpenGL/CGL to map to WGL. The plan is Wine-style: project-authored
+  no NSOpenGL/CGL to map to WGL. The original design called for project-authored
   AppKit, QuartzCore and CoreGraphics providers over a Win32 window server,
   and Metal translated to host Vulkan (`vulkan-1.dll`, loaded at run time),
   with MSL compiled by the host libclang front end plus an in-house AST to
@@ -199,11 +200,17 @@ Original bring-up notes preserved below:
   - Diagnostics: `ALCHEMY_TRACE_OBJC=<class prefixes>` logs each message as
     `[objc] -[Class sel] from <module>+0x<offset>`; `ALCHEMY_MSL_DUMP=<dir>`
     collects every `newLibraryWithSource:` source.
-  - Probe: `scripts/alchemy_blender_gui.ps1` launches `Blender.app
-    --factory-startup` on `build-wf-gui`, captures any window with
-    PrintWindow and writes `artifacts/alchemy-blender/gui/<timestamp>/`.
+  - [The GUI probe](../scripts/alchemy_blender_gui.ps1) launches
+    `Blender.app --factory-startup` through `build/Release/alchemy-fx.exe`
+    (override with `-Exe`) and saves the log, status and available screenshot
+    under `artifacts/alchemy-blender/gui/<timestamp>/` (override with `-OutRoot`).
+    The default prevents focus changes. Set `$env:ALCHEMY_GUI_CLOAK='1'`
+    to keep guest windows hidden as well.
 
-## Requests to the Transmute/fx owner
+## Historical requests to the Transmute/fx owner
+
+These requests were implemented after the initial audit. The final section
+records the delivered APIs and settings.
 
 1. **Section-backed `vm_remap`** for writable sources (`MapViewOfFile3` into
    placeholders). Immutable sources are handled in Alchemy.
@@ -237,21 +244,30 @@ Original bring-up notes preserved below:
    - Lazy region formation: 0.88M instead of 14M guest instructions for
      `--version`.
 
-## Working method
+## Reproducing the headless checks
 
-- `alchemy-fx doctor --deps --json` lists every unresolved import by library up
-  front (`artifacts/alchemy-blender/unresolved.txt` is the original list).
-- `scripts/alchemy_blender_matrix.ps1 -Probe off|zero|trap -Stages ... -Threads N -OutDir ...`
-  runs the stage matrix. Call it from PowerShell with an array for `-Stages`.
-  `powershell -File` passes one string, and Blender then starts without `-b`.
+These PowerShell commands assume the extracted app and the ARM64 LLVM
+runtime are in the default artifact directories. Run them from the repository
+root. Pass the stage array directly from PowerShell so each entry stays separate.
+
+```powershell
+$blender = 'artifacts/alchemy-blender/extracted/Blender/Blender.app/Contents/MacOS/Blender'
+./build/Release/alchemy-fx.exe doctor --deps --json --runtime-dir artifacts/alchemy-llvm-arm64 $blender
+./scripts/alchemy_blender_matrix.ps1 -Probe off -Stages version,factory,python,render -Threads 1
+./scripts/fx_alchemy_cold_start.ps1 -Exe ./build/Release/alchemy-fx.exe -Mode fresh -Repeat 3
+```
+
+- Doctor reports dependency resolution and missing imports. The original
+  list was saved to `artifacts/alchemy-blender/unresolved.txt`.
+- The [matrix](../scripts/alchemy_blender_matrix.ps1) defaults to `-Probe zero`.
+  Use `off` for strict execution or `trap` to stop on a missing call.
 - Symbolize Blender frames with `llvm-symbolizer --obj=.../MacOS/Blender 0x100xxxxxx`.
   The main binary loads at `0x100000000`.
 - `scripts/alchemy_python_suite.ps1` runs the Python acceptance suite on either
   engine.
-- `scripts/fx_alchemy_cold_start.ps1 -Exe <alchemy-fx> -Mode fresh|off|warm -Repeat 3`
-  times a headless start (`-b --factory-startup --python-expr`): seconds to the
-  startup script and to exit, fx translation counters and the machine's CPU
-  load during the run. Opens no window.
+- [The startup script](../scripts/fx_alchemy_cold_start.ps1) records time
+  to the Python expression and exit, fx translation counters and CPU load.
+  `fresh` uses an empty cache per run. It also supports `off` and `warm`.
 
 ## fx requests delivered (branch fx/alchemy-requests)
 

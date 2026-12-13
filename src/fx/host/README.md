@@ -1,8 +1,9 @@
 # src/fx/host: the fx engine's host seams
 
-The only fx code that talks to the operating system. `host.hpp` has the
-rules; `docs/FX_HOST_SEAMS.md` lists every host dependency of fx, which
-ones go through here and which are left in place.
+The FX engine uses this directory for portable host operations.
+[`host.hpp`](host.hpp) defines the rules. The
+[host boundary guide](../../../docs/FX_HOST_SEAMS.md) describes the backends
+and the remaining Windows-specific calls in the PE guest personality.
 
 * **Areas:** `sync` (RwLock, CondVar), `time`, `thread` (threads, TEB,
   activation contexts, the thread exit hook, the thread pool), `process`,

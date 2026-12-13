@@ -1,15 +1,18 @@
 # FX Classroom performance investigation
 
-Measured on 2 October 2026 on the i7-1355U in this workspace. The main target
-is steady Cycles CPU rendering of the staged ARM64 Blender 4.5 Classroom scene,
+The 2 October 2026 baseline and 3 October follow-up used an i7-1355U.
+The [implementation results](#implementation-results-3-october-2026) record
+which proposed optimizations landed. For later measurements, see the
+[hybrid CPU report](FX_HYBRID_PERFORMANCE.md).
+
+The main target was steady Cycles CPU rendering of the staged ARM64 Blender 4.5 Classroom scene,
 compared with the installed x64 Blender 4.5. The initial investigation measured
 FX without changing engine implementation or defaults. Follow-up optimization
 experiments keep Embree and the rest of the ARM64 application translated.
 
-FX retires about twice as many host instructions as native on this workload.
-Reducing that generated work is the main route forward. The clearest small
-optimization is an Embree movemask idiom that measures 3.5 times slower than
-native. The larger opportunity is register allocation across hot control flow,
+The baseline retired about twice as many host instructions as native on
+this workload. An Embree movemask idiom took 3.5 times as long as native.
+The larger opportunity was register allocation across hot control flow,
 supported by context traffic in the profile and real instruction-cache stalls.
 
 The initial warm 192 by 108, 16-sample, one-thread render took 5.30 s in FX
@@ -628,7 +631,8 @@ indices and 0.970 with them):
   whole disp8 window, any V register moved in pushes X registers out. A
   second base register needs a free GPR in tier-2 regions, and the hot
   ones have none (noise_fbm, Embree: all nine pin hosts used). It changes
-  bytes, not instructions (the loops fit the µop cache). Not done.
+  byte counts while the loops fit the micro-op cache. The instruction counts
+  stayed the same. This change was deferred.
 - Vector pin weights by reload distance: 0.977 vs 0.978, not kept.
 
 Not measured: pybench (`fx_pybench_pair.ps1`), because of the foreign load;

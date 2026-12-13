@@ -1,10 +1,9 @@
 # QLab 5.6.3 ARM64 audit
 
-This audit inspects Figure 53's QLab 5.6.3 after it was installed into an
-Alchemy root. No guest instruction ran. The goal is to select the provider
-work for the first QLab target, which is launching to the main window. The
-numbers count binding records and symbol references. They measure lookup
-coverage, not behavior or compatibility.
+This report records an initial static scan and early launch attempts. The
+counts cover binding records and symbol references. Later builds reached
+the welcome window on [Windows](ALCHEMY_REFACTOR_FOLLOWUPS.md) and
+[Linux](ALCHEMY_HOST_LINUX.md). These observations establish startup only.
 
 ## Input and reproduction
 
@@ -331,7 +330,7 @@ alchemy: missing guest dylib: /System/Library/Frameworks/MetalKit.framework/Vers
   edge that older ld64 emits (`_OBJC_CLASS_$_SyphonServer`). dyld accepts
   that edge, and so does the parser now.
 
-## Next gates for "launch to the main window"
+## Launch gates proposed after the initial scan
 
 1. **Library identities.** Make every strong framework identity loadable,
    with exports bound to real providers or explicit failure on use. Order the

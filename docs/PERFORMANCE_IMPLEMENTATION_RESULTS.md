@@ -1,13 +1,15 @@
-# Performance implementation results
+# Checked-memory engine performance through Stage16
 
-Measurements from 30 September and 1 October 2026. The acceptance target is
-about one second for the complete tiny Blender process. It remains unmet.
-The full Classroom render and running the installer through Transmute are
-also incomplete.
+These measurements cover 30 September and 1 October 2026. The checked-memory
+engine missed the one-second goal for the complete tiny Blender process.
+The full Classroom render and installer run were still incomplete at the
+end of this experiment. For production FX measurements, see the
+[Classroom profile](FX_CLASSROOM_PROFILE.md) and
+[hybrid CPU report](FX_HYBRID_PERFORMANCE.md).
 
-The latest normal Stage16 tiny process takes 88.127 seconds, versus a fresh
-native x64 median of 0.997 seconds. All decoded pixels match. The corrected
-runtime passes 468 named tests plus the ARM64 child-process check in 14.45
+The final normal Stage16 tiny process took 88.127 seconds, versus a fresh
+native x64 median of 0.997 seconds. All decoded pixels matched. The corrected
+runtime passed 468 named tests plus the ARM64 child-process check in 14.45
 seconds. The remaining complete-process gap is about 88x. A controlled Q-memory
 admission comparison identifies and removes a threading regression below;
 none of these results establishes the requested 100x improvement.

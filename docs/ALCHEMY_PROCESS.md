@@ -8,6 +8,7 @@ across these files:
 
 - `src/alchemy/darwin/libsystem/process/process_model.cpp`: the libSystem interface, part of `DarwinServices`.
 - `src/alchemy/darwin/libsystem/process/launch.cpp`: launch specifications, exec target resolution and process creation.
+- [fork_snapshot.hpp](../src/alchemy/darwin/libsystem/process/fork_snapshot.hpp) captures and restores the supported FX guest state.
 - `src/alchemy/darwin/libsystem/process/shell.cpp`: the built-in shell.
 - `include/alchemy/darwin_process.hpp`: the contract between them.
 
@@ -20,8 +21,9 @@ sections below describe the shared Darwin model and the Windows host mechanics
 
 ## Children are Alchemy processes
 
-Every guest child is a new instance of the running Alchemy executable
-(`GetModuleFileNameW`).
+Spawn, exec and the experimental process mode of `fork` start a new instance
+of the running Alchemy executable. The default [fork worker](#fork-and-vfork)
+can exit before starting a separate process.
 
 - **Launch specification.** The parent writes the child's settings into a
   read-only launch specification: argv (including argv[0] as given), envp,
@@ -234,11 +236,52 @@ thread sends to its own process.
   `sh`, `env` and `python3`. Children receive their parent's guest
   environment unchanged.
 
-## fork and vfork: the fork-exec emulation
+## fork and vfork
 
-A full fork, which copies the address space, is not implemented. Alchemy
-emulates the pattern almost every caller uses, `fork` followed by descriptor
-set-up and `exec`. `vfork` takes the same path.
+On FX, `fork` and `vfork` default to a temporary worker for the common
+fork–prepare–exec sequence. For a single-threaded ARM64 guest on `alchemy-fx`,
+set the host environment variable `ALCHEMY_FORK_MODE=process` to try a separate
+process for `fork`. This mode has been exercised on Windows x64. `vfork` and
+nested calls inside a temporary worker continue to use the worker path.
+The reference engine cannot resume a child on the caller's stack and
+returns `ENOSYS` for this operation.
+
+### Experimental process mode
+
+The child starts a new FX instance, reloads the executable and its dependencies
+at the original addresses, rebinds imports and skips constructors. It resumes at
+the caller's return address with `x0 = 0`. The parent waits for acknowledgement
+of restoration, then gets the child's PID. Neither process needs to wait for
+the other to call `exec` or `_exit`. They can exchange data over pipes or shared
+mappings, and the parent can collect status with `waitpid`.
+
+* The snapshot copies registers, the active stack, writable image data, tracked
+  heap allocations, thread-local blocks and finalizers, and supported private VM
+  mappings. The child rebuilds loader-owned bindings and TLS descriptors.
+* The child inherits descriptors including their `FD_CLOEXEC` flags, signal
+  dispositions and mask, the inactive alternate stack and guest credentials.
+  Pending signals start empty. Shared file and anonymous mappings use inherited
+  sections, so writes remain visible across processes.
+* This is an eager copy with a 64 MiB snapshot budget, up to 65,536 tracked
+  allocations and 4,096 shared mappings. There is no copy-on-write. Host-side
+  framework objects, GUI and GPU resources and arbitrary JIT state are outside
+  the snapshot. Do not rely on this mode for Cocoa apps or general worker pools.
+* Multiple guest threads, active autorelease pools, pthread key values, an
+  alternate execution stack, unsupported VM aliases or protections and changed
+  image layouts can make `fork` fail. A child image placement conflict gets one
+  fresh launch before guest execution. Each launch has a 30-second readiness
+  timeout. A failed restore returns an error to the parent without running the
+  continuation in shared memory.
+
+The two dedicated CTests set process mode themselves. With guest fixtures
+enabled, run them from a Windows Release build using PowerShell.
+
+```powershell
+cmake --build build --config Release --target alchemy_process_model_tests
+ctest --test-dir build -C Release -R "^alchemy_fork_.*_fx$" --output-on-failure
+```
+
+### Default worker mode
 
 1. **The temporary child.** `fork()` saves the caller's stack, from SP to the
    top of its stack region. It then starts a temporary guest thread, the child
@@ -314,7 +357,7 @@ says which call the child made:
 alchemy: fork emulation: the child called _pthread_mutex_lock before exec; ... fork() fails with ENOSYS
 ```
 
-**Limits:**
+**Worker limits**
 
 - `os.fork()` without exec, fork-based worker pools and anything else that
   needs a second address space fail as described above. Python's
@@ -479,9 +522,9 @@ reference engine keeps private copies and reports that explicitly.
     prints a diagnostic. Darwin would allow it.
 - **`unlink` of a mapped file** removes the name with POSIX semantics. The
   pages stay mapped, and the name can be created again at once.
-- **`MAP_SHARED | MAP_ANON`** is ordinary anonymous memory. The fork
-  emulation shares the whole address space anyway, and exec'd children start
-  fresh.
+- **`MAP_SHARED | MAP_ANON`** uses a shared section in FX process mode.
+  The default worker shares the parent's address space directly. Exec starts
+  a fresh address space in either mode.
 - **Not supported**:
   - `MAP_SHARED | MAP_FIXED` (EINVAL and a diagnostic).
   - Mapping a range wholly past the end of a file.
@@ -696,8 +739,12 @@ job object that must be empty once the top-level process has exited:
 | `popen` | `popen` "r" with `fgets`, `pclose` statuses, `popen` "w", `system(NULL)`, `system` status, 127, an unsupported-syntax status of 2 |
 | `cloexec` | `O_CLOEXEC`, `FD_CLOEXEC` and dup: exactly the right descriptors are inherited; `POSIX_SPAWN_CLOEXEC_DEFAULT` with `addinherit_np` |
 | `kill` | `kill(pid, 0)`, SIGTERM and SIGKILL to a process group, then `waitpid` |
-| `violation` | A forbidden child call makes `fork()` fail with ENOSYS |
-| `childexit` | FX collects a child's bare `_exit` and restores the parent's global data |
+| `violation` | A forbidden worker call makes `fork()` fail with ENOSYS |
+| `childexit` | FX collects a worker's bare `_exit` and restores the parent's global data |
+| `forkprocess` | A separate child resumes after `fork`, exchanges pipe data with the parent and keeps stack, globals and heap private |
+| `forktls` | The child can use a thread-local variable before exec without changing the parent's value |
+| `forkmap` | Private mappings diverge while shared file and anonymous writes remain visible |
+| `forklimit` | A snapshot over the size limit fails without creating a worker |
 | `shell` | Quoting, expansion, defaults, `&&`/`||`, a pipeline into a guest child, environment prefixes |
 | `interactive` | Shell and lsof metadata, a live prompt on a PTY, single echo, editing and interruption, persistent state, working directory and exit status |
 | `installer` | `command -v`, `getconf ARG_MAX`, `ps` and `socketfilterfw` through `popen` and `system` |

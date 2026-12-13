@@ -1020,7 +1020,7 @@ hardware GPU (below).
       time by `src/alchemy/darwin/metal/air_translator.cpp`. Without the DLL, `newLibraryWithData:` fails as
       before. Nothing of metal2vulkan's code is in the MIT tree. Its license, the pinned revision, the crates and
       what distributing the DLL requires are in
-      [THIRD_PARTY_NOTICES.md](../THIRD_PARTY_NOTICES.md#loaded-at-run-time-when-present-m2v_capidll-metal2vulkan).
+      [THIRD_PARTY_NOTICES.md](../THIRD_PARTY_NOTICES.md#loaded-at-run-time-when-present-m2v_capidll--libm2v_capiso-metal2vulkan).
       `alchemy_metal_air` creates real VkPipelines for all 37 of ANGLE's pipelines on this machine's GPU. It also
       draws ANGLE's clear through the encoders (the right color at every pixel) and runs its 8-to-16-bit index
       conversion (`commands_foreign.cpp`; the translator's binding plan per draw and dispatch).

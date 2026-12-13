@@ -1,7 +1,6 @@
 # Translator and operating-system boundaries
 
-Transmute and Alchemy share an in-house ARM64 execution stack: no external
-binary translation library is used.
+Transmute and Alchemy share an in-house ARM64 execution stack.
 
 * **fx** (`src/fx/`, [FX_ENGINE.md](FX_ENGINE.md)) is the production
   ARM64-to-x64 translator. It maps guest virtual addresses 1:1 with host
@@ -14,6 +13,10 @@ binary translation library is used.
   The legacy checked-memory engine (`transmute` / `alchemy`) also keeps an
   opt-in Windows-only x64 block JIT (`src/jit_x64_windows.cpp`) for small
   headless regression tests.
+* **Intel Mach-O interpreter** ([`alchemy-x64`](../src/alchemy/macho_x64.cpp))
+  runs a subset of x86-64 macOS programs against the checked memory backend.
+  It selects the Intel slice of a universal binary. The ARM64 launchers
+  continue to select the ARM64 slice.
 
 ## Core engine contracts
 
@@ -28,9 +31,9 @@ format-neutral contracts:
    explicit icache flushes).
 3. **Execution events:** calls into imported libraries or host providers,
    system calls, exceptions/faults, host-to-guest callbacks, and thread
-   transitions leave translated code through typed boundaries. Neither the
-   decoder nor generated x64 code calls Win32 or Darwin provider functions
-   directly.
+   transitions use typed boundaries. Win32 imports can use generated
+   thunks. Alchemy registers synthetic guest entry points for Darwin
+   providers and can install native fast paths for selected calls.
 4. **Translation cache:** guest module identity (PE headers or Mach-O
    `LC_UUID`), module-relative offsets, translator fingerprint/ABI version,
    guest ISA policy, and host CPU features key reusable relocatable
@@ -91,8 +94,10 @@ guest Mach-O -> loader / dyld (macho, module_loader) -> exports
 * **Loader and runtime core (`src/alchemy/`):** Mach-O and universal binary
   loading, chained fixups and classic binds, `@rpath`/reexports/weak imports,
   `dlopen`/`dlsym`, Objective-C runtime and metadata, bundle installation, and
-  provenance-verified guest runtime libraries (`runtime/README.md`,
+  provenance-verified guest runtime libraries ([runtime sources](../runtime/README.md),
   [ALCHEMY_OSS_RUNTIMES.md](ALCHEMY_OSS_RUNTIMES.md)).
+  [Process handling](ALCHEMY_PROCESS.md) covers launch, fork and exec,
+  descriptor inheritance, signal delivery and the limits of child isolation.
 * **Darwin providers (`src/alchemy/darwin/<framework>/`):** one directory per
   macOS framework or system library, implementing Darwin ABI layouts, errno /
   `kern_return_t` / `OSStatus` semantics, and framework behavior strictly over
@@ -100,8 +105,8 @@ guest Mach-O -> loader / dyld (macho, module_loader) -> exports
   owner enforced by `alchemy_gui_registration_audit`.
 * **Host backends (`src/alchemy/host/`):** selected at compile time with
   `ALCHEMY_HOST=win32|linux|null`. The `null` backend compiles the entire macOS
-  layer with poisoned OS headers, and `alchemy_host_boundary` enforces that no
-  OS header leaks outside `src/alchemy/host/<backend>/` and `src/fx/host/`.
+  layer with poisoned OS headers. `alchemy_host_boundary` checks OS includes
+  outside the backends against the [remaining PE exceptions](../scripts/host_boundary_allow.txt).
 * **Graphics and media:** Metal translates to host Vulkan (`vulkan-1.dll` /
   `libvulkan.so.1`) using an in-house MSL-to-SPIR-V compiler
   (`src/alchemy/darwin/msl/`) and an optional runtime-loaded AIR translator

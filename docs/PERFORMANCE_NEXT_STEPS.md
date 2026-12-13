@@ -1,10 +1,12 @@
-# Performance assessment and next steps
+# Checked-memory engine assessment, 30 September 2026
 
-Measured on 30 September 2026. New optimization work stopped for this audit.
-The subsequent implemented batch and 1 October measurements are recorded in
-[performance implementation results](PERFORMANCE_IMPLEMENTATION_RESULTS.md).
-The subsequent implementation request sets the tiny whole-process acceptance
-target to about one second. That needs approximately 130-144x improvement
+This audit records the proposals before Stage16. See the
+[implementation results](PERFORMANCE_IMPLEMENTATION_RESULTS.md) for what
+landed by 1 October. For the production translator, use the
+[FX benchmark suite](FX_PERF.md) and [hybrid CPU guide](FX_HYBRID_PERFORMANCE.md).
+
+The subsequent implementation request set the tiny whole-process acceptance
+target to about one second. That required approximately 130-144x improvement
 from the fresh normal ARM timings. The native comparison gap is 164-182x.
 The already-started shared-LSE work passed 405 named tests across four
 processes plus the ARM64 child-process test in 17.79 seconds. The frozen

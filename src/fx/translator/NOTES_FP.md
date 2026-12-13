@@ -223,14 +223,16 @@ object so tests link without the core). Tests: `emit_fp_tests*.cpp`.
 * Region-level checks (translator core, caching, tracking across a loop
   header): `fp_region_*` in emit_neon_region_tests.cpp.
 
-## Reference interpreter issues found (for integration)
+## Reference interpreter checks
 
 * (Fixed with the NaN-exact min/max: `floating_minmax_bits` masks single
   precision sources to 32 bits.) Scalar single-precision FMAX/FMIN/FMAXNM/FMINNM
   did not mask the 64-bit source: bits 63:32 leaked into the result and broke
   the +-0 rule. `ref_scalar_minmax` still sanitizes (harmless now).
-* Missing: FMULX (all forms), vector FMAXP/FMINP/FMAXNMP/FMINNMP, scalar
-  register FCMEQ/FCMGE/FCMGT, FRECPX, FCVTXN, FJCVTZS, FMOV Xd,Vn.D[1] /
-  Vd.D[1],Xn, FMOV H<->W/X, FP16 arithmetic (scalar FP16 is decoded as double).
-  Tests use references built from oracle primitives or written by hand
-  (`emit_fp_tests_ref.cpp`, `emit_fp_tests_half.cpp`).
+* The family tests use independent references for cases that needed extra
+  coverage during integration, including FMULX, pairwise min/max, compares,
+  FRECPX, FCVTXN, FJCVTZS, lane moves and FP16 operations. See
+  [the reference helpers](emit_fp_tests_ref.cpp) and [half tests](emit_fp_tests_half.cpp).
+  The [interpreter](../../a64.cpp) now handles FJCVTZS and several
+  half-precision conversions. Scalar and vector fixed-point conversions
+  involving half precision still raise explicit unsupported-operation errors.

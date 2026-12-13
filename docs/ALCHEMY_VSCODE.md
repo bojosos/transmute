@@ -6,8 +6,9 @@ and the file watchers. Under Alchemy it opens a folder and a file with syntax
 highlighting, searches the workspace with ripgrep, and runs integrated
 terminals through node-pty.
 
-Every gap was fixed generically, in the framework or libSystem area that owns
-the name, with a test. VS Code and Electron run unmodified.
+The fixes below live in the framework and libSystem providers. The runs used
+unmodified VS Code and Electron binaries. Coverage is limited to the workflows
+described here.
 
 ## Input
 

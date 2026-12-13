@@ -5,11 +5,17 @@ is to run ARM64 Windows installers and installed applications on x64 Windows.
 Alchemy ([ALCHEMY.md](ALCHEMY.md)) uses the same execution engine for macOS
 applications.
 
-The `transmute` executable loads plain ARM64 PE32+ files, applies 64-bit base
+For applications, build `transmute-fx` with `-DTRANSMUTE_WITH_FX=ON`. The
+[FX engine](FX_ENGINE.md) translates ARM64 to x64 and supports ARM64 child
+processes. See the [Blender GUI report](BLENDER_GUI.md) for an example and
+the [child process audit](TRANSMUTE_CHILD_POLICY.md) for policy limitations.
+General installation, repair and removal remain [roadmap work](../ROADMAP.md).
+
+The reference `transmute` executable loads plain ARM64 PE32+ files, applies 64-bit base
 relocations, and loads ARM64 DLLs with named and ordinal function and data
 exports and guest-DLL forwarded exports. It sets up initial-thread static TLS,
 invokes TLS and process-attach callbacks, and executes ARM64 code through an
-in-house reference interpreter, or through the fx engine ([FX_ENGINE.md](FX_ENGINE.md)).
+in-house interpreter or the optional legacy block translator.
 Its Win32/CRT bridge covers selected file, environment, heap, locale,
 synchronization, and process APIs. It is not yet an installer or a general
 Windows application compatibility layer. Unsupported instructions and APIs stop
@@ -21,7 +27,7 @@ with a diagnostic instead of silently continuing.
 compiler cache. The plain Visual Studio build also works:
 
 ```powershell
-cmake -S . -B build -G "Visual Studio 17 2022" -A x64
+cmake -S . -B build -G "Visual Studio 17 2022" -A x64 -DTRANSMUTE_WITH_FX=ON
 cmake --build build --config Release
 ctest --test-dir build -C Release --parallel 4 --output-on-failure
 ```
@@ -41,6 +47,14 @@ fixture paths after these options to include loader integration tests. Keep
 performance measurements separate from parallel correctness tests.
 
 ## Run and inspect
+
+Run an ARM64 Windows executable with FX from a Release build.
+
+```powershell
+build\Release\transmute-fx.exe --dll-dir C:\guest\bin C:\guest\app_arm64.exe
+```
+
+The inspection and interpreter options below belong to `transmute.exe`.
 
 * `build\Release\transmute.exe doctor program_arm64.exe` inspects a PE image.
 * `build\Release\transmute.exe program_arm64.exe` executes a supported program

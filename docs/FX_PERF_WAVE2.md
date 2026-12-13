@@ -90,7 +90,11 @@ Wave 1's jitless Speedometer row (4.32 -> 4.66, 1.08x, same) included the BR fla
 reverted. Measured again without it (wave 1's base against the hotfix binary, 5 rounds): 3.72 -> 4.25, 1.14x,
 interval 0.81-1.57, still "same". The base side was noisy (68 % spread), so the row stays "same".
 
-## Open
+## Open at the end of wave 2
+
+The items below describe the October builds. See the
+[hybrid CPU results](FX_HYBRID_PERFORMANCE.md) for later call, branch and
+application measurements.
 
 * Rerun `nodeadtargets` and `noflagskip` in a quiet window. They are the two halves of round 16's flag work, and the
   overnight runs could not separate them. Found since: the dead-target scan never fires under alchemy-fx (its image

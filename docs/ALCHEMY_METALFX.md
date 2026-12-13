@@ -93,6 +93,10 @@ frames of input require two history textures. Submit frames in order.
 
 ## Render results
 
+The [saved captures](figures/metalfx/compare.html) and scores below come
+from the Iris Xe demo run. Rebuilding the SDK or running the regression
+tests leaves these checked-in images unchanged.
+
 | Final input, 480 × 270 | Spatial output, 960 × 540 |
 |---|---|
 | [![Source frame](figures/metalfx/input.png)](figures/metalfx/input.png) | [![Spatial result](figures/metalfx/spatial.png)](figures/metalfx/spatial.png) |
@@ -163,7 +167,12 @@ ctest --test-dir build-fx -C Release -R '^alchemy_metal_scalers$' --output-on-fa
 
 The [runner](../scripts/metalfx/render.ps1) writes four PNGs to
 `artifacts/metalfx-render` and prints the device and error scores. It
-accepts `-Build`, `-Sdk`, `-OutDir` and `-Rebase`. On this Iris Xe system
+accepts `-Build`, `-Sdk`, `-OutDir` and `-Rebase`. In the recorded Iris Xe run
 all four PNGs matched byte for byte at the default guest load address and
-at `0x120000000`. A device without the required features reports that the
-scalers are unavailable. There is no substitute software render in the test.
+at `0x120000000`. The runner stops if either scaler is unavailable.
+
+The [CMake fragment](../cmake/darwin/metalfx.cmake) registers
+`alchemy_metal_scalers` only with Vulkan headers and `glslangValidator`.
+CTest records a skip (exit 77) when the GPU test finds no Metal device
+or no support for formatless storage image writes. The separate
+`alchemy_gui_metalfx` case exercises descriptors and unsupported devices.

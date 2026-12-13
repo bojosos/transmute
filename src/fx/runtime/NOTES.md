@@ -53,7 +53,19 @@ Regions die when their guest bytes overlap the range, not when they merely share
 - Execute fault at guest code from host code: redirect to the host-call bridge, with positional Win64 → AArch64 marshalling and the result returned in rax/xmm0.
 - Fault inside translated code with a FaultSite: rebuild pins (GPR and XMM), flags and pc, stash the exception record, and resume at `dispatch_exit` with `ExitReason::raise`. The guest exception is then dispatched from the dispatcher, outside the handler.
 
-**Guest stacks.** `GuestThreadStart::stack_reserve` is the usable reserve (0 = `guest_image_stack_reserve()`, else 1 MiB). It is fully committed, with a 64 KiB reserved guard region below it. The first fault in the guard region commits 60 KiB of emergency space and raises STATUS_STACK_OVERFLOW. The kernel only grows the *host* stack, so the VEH emulates growth for the guest stack: a `PAGE_GUARD` hit moves the guard down a page and the access is retried; reaching the guard region raises STATUS_STACK_OVERFLOW. This makes a guest-aware `_resetstkoflw` work. The host ucrtbase one operates on the host stack, so it needs an abi override. Fibers use `allocate_guest_stack` / `switch_guest_stack`.
+**Guest stacks.** A zero `GuestThreadStart::stack_reserve` selects the image
+default, falling back to 1 MiB. The runtime commits the usable reserve and
+keeps a 64 KiB guard below it. A `PAGE_GUARD` hit inside the stack moves
+the guard down one page and retries the access. The first fault in the
+bottom guard region commits 60 KiB of emergency space and raises
+`STATUS_STACK_OVERFLOW`. The PE ABI routes `_resetstkoflw` to the guest
+stack. Fibers use `allocate_guest_stack` and `switch_guest_stack`.
+
+**Process fork.** Alchemy's [process mode](../../../docs/ALCHEMY_PROCESS.md)
+calls `allocate_guest_stack_at` to reserve the original stack and guard
+without replacing a host mapping. After the adapter restores the guest
+bytes and registers, `resume_guest_prepared` preserves the caller's LR.
+The inherited frames already contain the eventual return to the host.
 
 **Thread teardown** runs from a PE TLS callback in `.CRT$XLB` on DLL_THREAD_DETACH. Two consequences:
 - It runs after ntdll's FLS callbacks, so guest FLS callbacks reuse the thread's state, and guest DLL_THREAD_DETACH comes after them, as natively.

@@ -3,9 +3,10 @@
 This milestone adds Alchemy support for ARM64 guest CPython and its Mach-O
 extensions through Transmute. The original bundled executable now runs Python
 commands, scripts, native extensions, compression, threaded workloads, networking,
-ordinary ctypes calls and a bounded NumPy workload. The complete configured
-suite passes 70 of 72 groups. The two ctypes callback groups require an engine
-shared-memory alias capability and remain enabled failures.
+ordinary ctypes calls and a bounded NumPy workload. The 70 of 72 result below
+predates [immutable trampoline support](ALCHEMY_ENGINE_REQUIREMENTS.md#current-python-execution-gate).
+The [Python suite](../scripts/alchemy_python_suite.ps1) now includes the
+[callback workload](../tests/fixtures/macos/python_ctypes.py) as a positive test.
 The first workload uses Blender's bundled CPython 3.11, but the loader and
 Darwin implementations are general runtime support. No Windows Python process
 or Windows extension substitutes for guest execution.
@@ -175,7 +176,7 @@ empty stderr, guest exit status, interpreter/JIT and both load bases. JIT gates
 require nonzero translated-instruction counters. All tests remain enabled;
 no expected-failure flags or output bypasses are used.
 
-## Current verified result
+## Historical verification before trampoline support
 
 Three workers implemented networking, ctypes and NumPy concurrently. The
 networking worker extended the shared descriptor namespace with Darwin sockets,
@@ -207,9 +208,9 @@ again in 238.07 seconds. The earlier 58-group baseline remains passing.
 | ctypes callback allocation and invocation | Blocked: engine aliases | Blocked: engine aliases |
 | NumPy 1.26.4 arrays, ufuncs, BLAS, LU, Cholesky and least squares | Passed | Passed |
 
-Every passed cell covers interpreter/JIT and the default/second load base. The
-callback tests stop before their callback assertions; callback execution is not
-certified. The suite also passed all four Windows shards, guest LLVM
+Every passed cell covers interpreter/JIT and the default/second load base. At
+the time of this run the callback tests stopped before their assertions.
+The suite also passed all four Windows shards, guest LLVM
 C++/exception workloads, Objective-C/CoreFoundation/Foundation, dispatch, loader
 and malformed-input regressions. The original Python executable and archive
 SHA-256 values still match the audit; external inputs were not modified.
@@ -236,10 +237,10 @@ The ctypes workload imports the real guest `_ctypes`/libffi extension and calls
 an authored ARM64 Mach-O dylib. It checks LP64 integers, doubles, mixed structures
 by value, arrays, strings, checked memory functions, mutable exported data and
 `CDLL(None)` lookup. Mach VM replacements provide bounded private allocations,
-deallocation and protection. Bundled libffi's callback trampolines need shared
-aliases with destination overwrite and subrange splitting. Alchemy reports the
-[engine requirement](ALCHEMY_ENGINE_REQUIREMENTS.md#current-python-execution-gate)
-without copying a trampoline or changing guest binaries.
+deallocation and protection. The [Mach VM provider](../src/alchemy/darwin/libsystem/vm/mach_vm.cpp)
+can copy immutable executable trampoline pages and preserve their protections.
+FX can also alias shared-backed regions. Writable mappings without shared
+backing have [additional limits](ALCHEMY_ENGINE_REQUIREMENTS.md#current-python-execution-gate).
 
 The numeric provider implements real/complex single/double BLAS, LU factorization
 and solves, Cholesky and bounded least squares. Least squares uses an authored

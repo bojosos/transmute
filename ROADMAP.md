@@ -57,16 +57,23 @@ execution engine on x64 Windows and x64 Linux.
   libxslt/libexslt, libcurl, libffi, SQLite, and ICU
   ([runtime/README.md](runtime/README.md),
   [docs/ALCHEMY_OSS_RUNTIMES.md](docs/ALCHEMY_OSS_RUNTIMES.md)).
-* **Real applications running today:** Google Chrome 155 (windowed,
+* **Guest processes** support spawn, exec and a default fork–exec worker.
+  [Process-mode fork](docs/ALCHEMY_PROCESS.md#fork-and-vfork) can resume a
+  single-threaded FX guest in a separate process with private copies and
+  shared mappings. It has a bounded snapshot and requires matching addresses.
+* **Development tools** include a [staged ARM64 SDK](docs/ALCHEMY.md#alchemy-sdk)
+  with generated `.tbd` files and a separate [Intel Mach-O interpreter](docs/ALCHEMY.md#intel-mac-executables)
+  for small x86_64 programs.
+* **Demonstrated workflows** cover Google Chrome 155 (windowed,
   multi-process, V8 JIT, SwiftShader WebGL and Dawn/ANGLE Metal, AV1), Visual
   Studio Code 1.142 (TypeScript editor, ripgrep, `node-pty` terminals),
   Blender 4.5 (windowed Metal and headless Cycles), QLab 5 (welcome window),
   LLVM/clang, and bundled CPython 3.11 with NumPy.
-* **CI and conformance:** GitHub Actions runs Windows (`core` + `fx`), Linux
-  (`ALCHEMY_HOST=linux` + `null`, 209 headless + 8 Xvfb GUI tests), and six
-  open-source conformance suites gated on both Windows and Linux against real
-  macOS baselines (`.github/workflows/ci.yml`,
-  `.github/workflows/conformance-macos.yml`).
+* **CI and conformance** include Windows core and FX builds, Linux headless
+  and Xvfb checks, a null host boundary check and regression gates for
+  [six upstream suites](scripts/conformance/README.md). The [CI workflow](.github/workflows/ci.yml)
+  defines the selections. [Native macOS runs](.github/workflows/conformance-macos.yml)
+  provide a separate reference.
 
 ## Remaining milestones
 
@@ -99,6 +106,9 @@ execution engine on x64 Windows and x64 Linux.
 
 ### 3. Alchemy (macOS ARM64)
 
+* **Process isolation** needs broader mapping and thread support, reconstruction
+  of framework state, and a way to avoid eagerly copying large private ranges.
+  Cross-process signal handlers and child stop/resume are still open.
 * **Linux host completion** ([docs/ALCHEMY_HOST_LINUX.md](docs/ALCHEMY_HOST_LINUX.md)):
   case-insensitive lookups under the Alchemy root and any remaining desktop
   edge cases beyond the existing Wayland and X11/XCB backends.
@@ -108,9 +118,9 @@ execution engine on x64 Windows and x64 Linux.
   window geometry, Media/CoreVideo, and desktop integration gaps across Chrome,
   VS Code, Firefox, VLC, QLab, and SwiftUI apps.
 * **Toolchain and self-hosting** ([docs/ALCHEMY_TOOLCHAIN_PLAN.md](docs/ALCHEMY_TOOLCHAIN_PLAN.md)):
-  grow `runtime/include` into an ABI-exact Alchemy SDK with generated `.tbd`
-  stubs, ship a redistributable base toolchain, bootstrap LLVM under Alchemy,
-  and validate outputs on real ARM64 macOS.
+  verify more SDK declarations against runtime behavior and native ABI results,
+  broaden real-source builds, bootstrap LLVM under Alchemy and validate outputs
+  on ARM64 macOS.
 
 Windows ARM64 and macOS ARM64 keep independent compatibility and performance
 gates; OS boot and kernel drivers remain outside this user-space runtime.

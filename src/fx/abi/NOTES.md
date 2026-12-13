@@ -133,9 +133,13 @@ is kept by the ABI.
 
 ## Diagnostics
 
-`TRANSMUTE_FX_TRACE_IMPORTS=1` (or `first`) logs every call through a host
-thunk or override, `fx call <dll>!<name> from <module>+0x<off>`, and every
-callback entry, `fx callback <function> <signature>`. Thunks bound while it is
-off contain no tracing code. `TRANSMUTE_FX_TRACE_EXIT=1` logs the exit paths
-above with their guest caller. Both write straight to the stderr handle and
-preserve the thread's last error.
+`TRANSMUTE_FX_TRACE_IMPORTS=1` logs every call through a host thunk or
+override. Set it to `first` to log only the first call per import. Two
+threads racing on the first call can produce a duplicate line. Both modes
+log every callback entry, including its signature, thread ID and whether
+the thread already had a guest context. Thunks bound while tracing is off
+contain no tracing code.
+
+`TRANSMUTE_FX_TRACE_EXIT=1` logs the exit paths above with their guest
+caller. Both [traces](diagnostics.cpp) write to stderr and preserve the
+thread's last error.
