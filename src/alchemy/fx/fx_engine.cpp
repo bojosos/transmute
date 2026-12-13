@@ -1103,11 +1103,13 @@ struct FxEngine::Shared {
             it = allocations.erase(it);
         }
     }
-    // Darwin munmap of [begin, end) (page aligned): every region it overlaps
+    // Drop the guest mappings but keep the private host reservations until
+    // the caller knows whether this is a munmap or a fixed replacement.
+    // For [begin, end) (page aligned), every region it overlaps
     // loses that part, translations there are dropped, private pages are
     // decommitted and shared views cut (fx::unmap_shared_guest_range).
     // Stacks and bookkeeping-only ranges refuse.
-    void unmap_range(std::uint64_t begin, std::uint64_t end) {
+    void remove_mappings(std::uint64_t begin, std::uint64_t end) {
         std::vector<Region> cut;
         auto it = regions.upper_bound(begin);
         if (it != regions.begin()) --it;
@@ -1152,6 +1154,9 @@ struct FxEngine::Shared {
         if (page_shared(first, 0)) first += kPage;
         if (last > first && page_shared(last - kPage, 0)) last -= kPage;
         if (last > first) decommit_ours(first, last);
+    }
+    void unmap_range(std::uint64_t begin, std::uint64_t end) {
+        remove_mappings(begin, end);
         release_empty(begin, end);
     }
     // A fresh lazy region at exactly [base, base + size) in free or our own
@@ -3286,11 +3291,19 @@ void FxEngine::replace_range(std::uint64_t address, std::uint64_t size, bool rea
         throw std::invalid_argument("alchemy-fx: a replaced range must be page aligned");
     std::unique_lock lock(shared_->memory_lock);
     const auto end = align_up(address + size, kPage);
-    shared_->unmap_range(address, end);
-    if (!shared_->reserve_at(address, end - address, readable, writable)) {
-        std::ostringstream message;
-        message << "alchemy-fx: cannot map the replaced range 0x" << std::hex << address << "+0x" << size;
-        throw std::runtime_error(message.str());
+    // MAP_FIXED often replaces an entire PROT_NONE reservation. A host
+    // allocation can take the address between release and reserve even
+    // while memory_lock excludes every other guest mapping operation.
+    shared_->remove_mappings(address, end);
+    try {
+        if (!shared_->reserve_at(address, end - address, readable, writable)) {
+            std::ostringstream message;
+            message << "alchemy-fx: cannot map the replaced range 0x" << std::hex << address << "+0x" << size;
+            throw std::runtime_error(message.str());
+        }
+    } catch (...) {
+        shared_->release_empty(address, end);
+        throw;
     }
     if (executable) fx::register_guest_code_memory(address, end - address);
 }

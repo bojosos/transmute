@@ -286,22 +286,19 @@ int main(void) {
         if (munmap(view, 0xa000) != 0) return 85;   /* nothing mapped there any more: still 0 */
         /* A hole in a three-page shared view. */
         if (pwrite(fd, bytes, 0xc000, 0) != 0xc000) return 86;
-        view = mmap(0, 0xc000, PROT_READ, MAP_SHARED, fd, 0);
-        if (view == MAP_FAILED || munmap(view + PAGE, PAGE) != 0) return 87;
+        /* Reuse the free hint from step 1 so the next 64 KiB granule
+         * stays available for the adjacent anonymous mapping below. */
+        view = mmap(hint, 0xc000, PROT_READ, MAP_SHARED, fd, 0);
+        if (view != (unsigned char*)hint || munmap(view + PAGE, PAGE) != 0) return 87;
         if (view[0x100] != bytes[0x100] || view[2 * PAGE + 0x100] != bytes[2 * PAGE + 0x100]) return 88;
         if (region((unsigned long)view + PAGE, &base, &size, &protection, 19) != 19 || base != (unsigned long)view + 2 * PAGE) return 89;
         /* One munmap over a shared view and anonymous memory right after it. */
         unsigned char* after = mmap(view + 0x10000, PAGE, PROT_READ | PROT_WRITE, ANON, -1, 0);
-        if (after == MAP_FAILED) return 90;
-        if (after == view + 0x10000) {
-            after[1] = 1;
-            if (munmap(view, 0x10000 + PAGE) != 0) return 91;
-            if (region((unsigned long)view, &base, &size, &protection, 19) == 19 && base < (unsigned long)view + 0x10000 + PAGE) return 92;
-            puts("spanning munmap: ok");
-        } else {
-            if (munmap(view, 0xc000) != 0 || munmap(after, PAGE) != 0) return 93;
-            puts("spanning munmap: hint not honoured, not tested");
-        }
+        if (after != view + 0x10000) return 90;
+        after[1] = 1;
+        if (munmap(view, 0x10000 + PAGE) != 0) return 91;
+        if (region((unsigned long)view, &base, &size, &protection, 19) == 19 && base < (unsigned long)view + 0x10000 + PAGE) return 92;
+        puts("spanning munmap: ok");
         /* Private copies: writable without reaching the file, partial munmap, MAP_FIXED into an own reservation. */
         unsigned char* copy = mmap(0, 2 * PAGE, PROT_READ | PROT_WRITE, MAP_PRIVATE, fd, 0);
         if (copy == MAP_FAILED || copy[PAGE + 5] != bytes[PAGE + 5]) return 94;
@@ -315,6 +312,20 @@ int main(void) {
         if (munmap(slot, 2 * PAGE) != 0 || munmap(copy, PAGE) != 0) return 99;
         close(fd);
         unlink(name);
+    }
+
+    /* Go's page allocator reserves an inaccessible summary table, then
+     * replaces the entire 128 KiB reservation at its original address. */
+    {
+        const size_t table_size = 8 * PAGE;
+        unsigned char* table = mmap(0, table_size, PROT_NONE, ANON, -1, 0);
+        if (table == MAP_FAILED) return 100;
+        if (mmap(table, table_size, PROT_READ | PROT_WRITE, ANON | MAP_FIXED, -1, 0) != table) return 101;
+        table[0] = 1;
+        table[table_size - 1] = 2;
+        if (mmap(table, table_size, PROT_READ, ANON | MAP_FIXED, -1, 0) != table ||
+            !zeros(table, table_size)) return 102;
+        if (munmap(table, table_size)) return 103;
     }
 
     puts("fx vm reserve: ok");

@@ -94,6 +94,7 @@ else()
 endif()
 
 if(BUILD_TESTING AND COMMAND alchemy_gui_add_unit_test)
+    alchemy_gui_add_unit_test(alchemy_fx_vm_ranges tests/alchemy_fx_vm_ranges.cpp)
     alchemy_gui_add_unit_test(alchemy_fx_callback_lifetime tests/alchemy_fx_callback_lifetime_tests.cpp)
     set_tests_properties(alchemy_fx_callback_lifetime PROPERTIES ENVIRONMENT "ALCHEMY_PERF=0;ALCHEMY_FX_SVC_CALLS=0")
     add_test(NAME alchemy_fx_callback_lifetime_svc COMMAND alchemy_fx_callback_lifetime --svc)

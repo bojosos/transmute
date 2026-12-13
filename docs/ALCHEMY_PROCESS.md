@@ -493,6 +493,23 @@ gives `system()` and `popen()` a real pid and the usual status.
 A command that is not found reports status 127. A command that cannot run
 reports 126.
 
+## Fixed anonymous mappings on FX
+
+The [Go runtime on Darwin](https://go.dev/src/runtime/mem_darwin.go)
+reserves inaccessible pages, then uses `mmap(MAP_PRIVATE | MAP_ANON | MAP_FIXED)`
+to make a range writable at the same address. During replacement FX drops
+the old guest mappings and their translations while retaining the private
+host reservation. Releasing it first would allow another host allocation
+to take the address. The replacement gets zero-filled pages and the requested
+permissions. A final `munmap` releases the reservation when no guest mappings
+remain in it.
+
+[The FX range test](../tests/alchemy_fx_vm_ranges.cpp) checks the identity of
+the reservation across replacement of the last mapped portion. The
+[Mac guest fixture](../tests/fixtures/macos/fx_vm_reserve.c) exercises a
+128 KiB replacement and a single `munmap` across a file view and anonymous
+pages. Fixed replacement of images and guest heap allocations remains refused.
+
 ## Shared memory between Alchemy processes
 
 Two Alchemy processes can share pages. Only alchemy-fx supports this: the

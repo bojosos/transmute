@@ -57,9 +57,10 @@ public:
     // __PAGEZERO), false when any of the range is in use. unmap_range removes
     // a page range from the regions it overlaps, private or shared views
     // (their other parts stay), drops its translations and code registration,
-    // decommits private pages and releases reservations left empty. replace_range is unmap_range then
-    // reserve_at (mmap MAP_FIXED: fresh zero-filled pages with the new
-    // protection). discard_range lets the host drop the contents of committed
+    // decommits private pages and releases reservations left empty.
+    // replace_range keeps the private host reservations across MAP_FIXED
+    // while providing fresh zero-filled pages with the new protection.
+    // discard_range lets the host drop the contents of committed
     // pages (MADV_FREE: later reads see the old bytes or zeros). region_from
     // is the region containing `address` or the lowest above it; inside a
     // reservation, the run of pages with one protection.
