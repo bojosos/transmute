@@ -31,11 +31,15 @@ def verify(engine, runtimes, tool, work):
         raise RuntimeError("No version from SwiftFormat")
     print("SwiftFormat", version.decode().strip())
     options = ["--cache", "ignore", "--swift-version", "5.10"]
-    formatted, _ = run("stdin", *options, source=b"let answer=42\n")
-    if formatted != b"let answer = 42\n":
+    source = (b"import Foundation\nimport Dispatch\n\nstruct Meter{\nvar value:Int\n"
+              b"func doubled()->Int{\nreturn value*2\n}\n}\n")
+    expected = (b"import Dispatch\nimport Foundation\n\nstruct Meter {\n    var value: Int\n"
+                b"    func doubled() -> Int {\n        value * 2\n    }\n}\n")
+    formatted, _ = run("stdin", *options, source=source)
+    if formatted != expected:
         raise RuntimeError(f"Unexpected default rule output {formatted!r}")
     sample = work / "Sample.swift"
-    sample.write_bytes(b"let answer=42\n")
+    sample.write_bytes(source)
     before = sample.stat()
     run(sample.name, *options)
     if sample.read_bytes() != formatted:
@@ -47,7 +51,11 @@ def verify(engine, runtimes, tool, work):
         created = "st_birthtime_ns" if hasattr(before, "st_birthtime_ns") else "st_ctime_ns"
         if abs(getattr(before, created) - getattr(after, created)) > 2_000:
             raise RuntimeError("Formatting changed the file creation date")
-    print("Default rules on stdin and a file passed")
+    malformed = b"let answer = (\n"
+    unchanged, err = run("stdin", *options, source=malformed, expected=70)
+    if unchanged != malformed or b"Unexpected end of file at 2:1" not in err:
+        raise RuntimeError(f"Incorrect parse failure: {unchanged!r}, {err[:500]!r}")
+    print("Default rules on stdin and a file, and parse diagnostics passed")
 
     # A nested source directory exercises URL traversal and config discovery.
     # The single configured rule leaves the extra spaces after 'let' alone.

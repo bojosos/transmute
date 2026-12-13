@@ -404,9 +404,11 @@ python.exe -I scripts/apps-wave/verify_swiftformat.py `
   --swiftformat C:/tools/swiftformat
 ```
 
-The check formats standard input and a file with the default rule set and
-compares the output. On Windows it checks that the original file creation
-date survives formatting within two microseconds. It then uses a
+The check formats a Swift struct from standard input and a file, checking
+import order, indentation, operator spacing and implicit returns. On Windows
+it checks that the original file creation date survives formatting within two
+microseconds. It also checks that malformed input is returned unchanged with
+exit status 70 and the expected source location. It then uses a
 parent `.swiftformat` file and two nested source files in a temporary directory.
 It checks diagnostics and exit status before and after formatting, compares
 file contents byte for byte and confirms that a text file is left alone.
