@@ -1137,7 +1137,9 @@ void install_patterns(const std::shared_ptr<State>& state) {
     install_code(state, "_fnmatch", [](auto& s, auto& m) {
         return std::uint64_t{fnmatch(text(m, s.x[0]), text(m, s.x[1]), static_cast<int>(s.x[2])) ? 0U : 1U};
     });
-    const auto compile = [state](auto& s, auto& m, bool bounded) -> std::uint64_t {
+    // Keep these callbacks non-template. Clang 21 with libstdc++ can omit
+    // the shared_ptr control block definitions in nested generic lambdas.
+    const auto compile = [state](transmute::CpuState& s, transmute::GuestMemory& m, bool bounded) -> std::uint64_t {
         const auto flags = static_cast<std::uint32_t>(s.x[bounded ? 3 : 2]);
         if (!accessible(m, s.x[0], 32, true) || !s.x[1]) return reg_invarg;
         if (flags & ~(reg_extended | reg_icase | reg_nosub | reg_newline | reg_nospec | reg_pend)) return reg_invarg;
@@ -1189,7 +1191,7 @@ void install_patterns(const std::shared_ptr<State>& state) {
     };
     install_code(state, "_regcomp", [compile](auto& s, auto& m) { return compile(s, m, false); });
     install_code(state, "_regncomp", [compile](auto& s, auto& m) { return compile(s, m, true); });
-    const auto execute = [state](auto& s, auto& m, bool bounded) -> std::uint64_t {
+    const auto execute = [state](transmute::CpuState& s, transmute::GuestMemory& m, bool bounded) -> std::uint64_t {
         std::shared_ptr<State::Program> program;
         { std::lock_guard lock(state->mutex); const auto found = state->programs.find(s.x[0]);
           if (found == state->programs.end() || m.read32(s.x[0]) != regex_magic) return reg_badpat; program = found->second; }
