@@ -198,9 +198,18 @@ struct Extra {
         });
         method(enumerator_class, "countByEnumeratingWithState:objects:count:", [this](auto& state, auto& memory) {
             const auto value = state_of<EnumeratorState>(state.x[0]);
-            std::vector<Address> rest;
-            { std::lock_guard lock(value->mutex); rest.assign(value->values.begin() + static_cast<std::ptrdiff_t>(value->next), value->values.end()); }
-            state.x[0] = enumerate(memory, state.x[2], state.x[3], state.x[4], rest);
+            std::lock_guard lock(value->mutex);
+            if (!state.x[4] || value->next >= value->values.size()) { state.x[0] = 0; return; }
+            // A break can abandon a batch at any element. NSEnumerator
+            // must resume at the next unconsumed object, also for nextObject.
+            const auto cursor = state.x[2], buffer = state.x[3];
+            memory.write64(buffer, value->values[value->next]);
+            memory.write64(cursor + 24, 0); // immutable snapshot
+            memory.write64(cursor + 16, cursor + 24);
+            memory.write64(cursor + 8, buffer);
+            memory.write64(cursor, value->next + 1);
+            ++value->next;
+            state.x[0] = 1;
         }, false, "Q@:^v^@Q");
         method(enumerator_class, "dealloc", [this](auto& state, auto&) {
             if (const auto value = state_of<EnumeratorState>(state.x[0], false)) {

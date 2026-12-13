@@ -148,7 +148,22 @@ Gaps and substitutes:
   with no `BAD:` line. The configuration is MEM=arc unless the test allows only mrc. Swift tests are
   skipped, and so are `TEST_BUILD` recipes that need the shell. Tests run in test.pl's environment:
   `OBJC_DEBUG_DONT_CRASH=YES` for `TEST_CRASHES` tests (the runtime prints `objc[pid]: HALTED` and
-  exits) and `MallocScribble=1`.
+  exits) and `MallocScribble=1`. Nine tests also use
+  [declaration-only Foundation and CoreFoundation headers](shims/objc4_arc/)
+  and the sysroot's link stubs. The test sources and Objective-C runtime
+  declarations still come from the pinned objc4 release. The two `ARCLayouts`
+  recipes exercise reflective ivar access and object copies with manual weak
+  support enabled and disabled. The two load-image notification tests check
+  callback replay and later loads across five dynamic libraries. Alchemy's
+  `objc_addLoadImageFunc2` passes an opaque guest snapshot of loaded section
+  ranges. Code that reads private dyld fields is unsupported.
+  Those four tests, `accessors`, `foreach`, `literals` and `uniquelyref` run
+  on Alchemy without an Apple SDK or guest LLVM libraries.
+  The uniqueness test checks ownership. Alchemy shares immutable small signed
+  numbers in ordinary guest objects, so this pass does not establish support
+  for Foundation's tagged number representation. `subscripting` also builds but
+  needs the guest LLVM runtime for `_Unwind_Resume`. The no-runtime baseline
+  records that missing symbol as a failure. No other test sees these headers.
 - `libc_apple` and `libpthread` use `darwintest/`, a darwintest-compatible harness. darwintest is not
   open source; the harness implements the macros the way the open-source tests use them. Each
   `T_DECL` is one test, run as `<program> <case>`.

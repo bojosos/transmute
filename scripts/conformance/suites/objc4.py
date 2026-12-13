@@ -21,6 +21,11 @@ import conformance as c
 CONFIG = {"OS": "macosx", "ARCH": "arm64", "CC": "clang", "CXX": "clang++", "SDK": "macosx", "BATS": "0",
           "GUARDMALLOC": "0", "BUILD": "1"}
 EXT_LANGUAGE = {".m": "objective-c", ".mm": "objective-c++", ".c": "c", ".cpp": "c++", ".swift": "swift"}
+ARC_LAYOUTS = {"ARCLayouts", "06-ARCLayoutsWithoutWeak"}
+FOUNDATION_TESTS = ARC_LAYOUTS | {
+    "04-load-image-notification", "05-load-image-notification2",
+    "accessors", "foreach", "literals", "subscripting", "uniquelyref",
+}
 WARNINGS = ["-W", "-Wall", "-Wno-deprecated-volatile", "-Wno-undef-prefix", "-Wno-unknown-warning-option",
             "-Wno-objc-load-method", "-Wno-objc-weak-compat", "-Wno-arc-bridge-casts-disallowed-in-nonarc",
             "-Wno-missing-field-initializers", "-Qunused-arguments", "-fno-caret-diagnostics"]
@@ -94,7 +99,7 @@ def build(ctx):
     def host_path(arg):
         return str(empty) if arg == "/dev/null" else arg
 
-    def compiler(language, mem, link=True):
+    def compiler(name, language, mem, link=True):
         cxx = language in ("objective-c++", "c++")
         cmd = [str(ctx.clangxx if cxx else ctx.clang), *ctx.cflags(cxx=cxx), "-I", str(out / "inc"),
                "-I", str(testdir), *WARNINGS, "-Os", "-fuse-ld=lld", "-Wl,-undefined,dynamic_lookup",
@@ -106,6 +111,8 @@ def build(ctx):
                 "objective-c++": ["-x", "objective-c++", "-std=gnu++20"]}[language]
         if language.startswith("objective"):
             cmd += ["-fobjc-arc"] if mem == "arc" else []
+            if name in FOUNDATION_TESTS:
+                cmd += ["-I", str(c.HERE / "shims" / "objc4_arc")]
         if link:
             # Libraries go before -x, which would otherwise make them source files.
             libs = (["-lobjc"] if language.startswith("objective") else []) + (ctx.cxx_link_flags() if cxx else [])
@@ -151,7 +158,9 @@ def build(ctx):
             commands = []
             for line in script.splitlines():
                 line = line.strip()
-                if not line:
+                # OBJDIR is the already created working directory. Windows
+                # does not have a standalone mkdir command.
+                if not line or line == "mkdir -p $T{OBJDIR}":
                     continue
                 line = line.replace("\\\\", "\\").replace("$DIR", str(testdir).replace("\\", "/"))
                 line = line.replace("$T{DYLIBDIR}", "@loader_path").replace("$T{OBJDIR}", ".")
@@ -167,14 +176,18 @@ def build(ctx):
                         var = m.group(1)
                         lang = {"COMPILE_C": "c", "COMPILE_CXX": "c++", "COMPILE_MM": "objective-c++",
                                 "COMPILE_M": "objective-c"}.get(var, language)
-                        args += compiler(lang, "mrc" if var.endswith("NOMEM") else mem, link="NOLINK" not in var)
+                        args += compiler(name, lang, "mrc" if var.endswith("NOMEM") else mem, link="NOLINK" not in var)
+                    elif name in ARC_LAYOUTS and tok.startswith("-DNAME="):
+                        # test.pl removes the extra quotation layer around
+                        # the filename. Clang needs a C string in argv.
+                        args.append(tok.replace(r'\"', '"'))
                     else:
                         args.append(host_path(tok))
                 commands.append(args)
         else:
             m = re.search(r"\bTEST_CFLAGS\b(.*)$", text, re.M)
             cflags = [host_path(a) for a in shlex.split(m.group(1))] if m else []
-            commands = [compiler(language, mem) + cflags + [str(path), "-o", f"{name}.exe"]]
+            commands = [compiler(name, language, mem) + cflags + [str(path), "-o", f"{name}.exe"]]
         for cmd in commands:
             err = run_in(cmd, builddir)
             if err:

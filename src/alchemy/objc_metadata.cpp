@@ -393,9 +393,6 @@ private:
         // RO_FORBIDS_ASSOCIATED_OBJECTS (0x400): recorded (forbids_associated_objects).
         if (flags & ~(swift ? 0x7f7U : 0x7b7U)) malformed("unsupported class flags 0x" + hex(flags) + " (obsolete ivar releasers)");
         if (((flags & 1U) != 0) != meta) malformed("class/metaclass flag mismatch");
-        // ro+56 is the weak ivar layout. ARC code manages __weak ivars itself
-        // through objc_initWeak/objc_storeWeak/objc_destroyWeak (provided),
-        // so the layout is descriptive only.
         ObjcClassInfo result;
         result.address = address;
         result.metaclass = memory_.read64(address);
@@ -423,15 +420,17 @@ private:
         result.methods = methods(memory_.read64(add(ro, 32)));
         result.protocols = protocol_list(memory_.read64(add(ro, 40)));
         result.properties = properties(memory_.read64(add(ro, 64)));
-        const auto layout = memory_.read64(add(ro, 16));
-        if (layout) {
+        // Reflection and object_copy interpret both byte strings after loading.
+        for (const bool weak : {false, true}) {
+            const auto layout = memory_.read64(add(ro, weak ? 56 : 16));
+            if (!layout) continue;
             bool terminated = false;
             for (std::uint64_t offset = 0; offset < 4096; ++offset) {
                 const auto at = add(layout, offset);
                 range(at, 1);
                 if (!memory_.read8(at)) { terminated = true; break; }
             }
-            if (!terminated) malformed("unterminated strong ivar layout");
+            if (!terminated) malformed(weak ? "unterminated weak ivar layout" : "unterminated strong ivar layout");
         }
         const auto ivars = memory_.read64(add(ro, 48));
         // The Swift initializer publishes the real ivar offsets and sizes.

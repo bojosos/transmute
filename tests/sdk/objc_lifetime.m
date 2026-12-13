@@ -1,5 +1,6 @@
 #import <objc/NSObject.h>
 #import <objc/runtime.h>
+#import <Foundation/Foundation.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -48,6 +49,55 @@ static BOOL findClass(const char *name, Class *out) {
         return YES;
     }
     return previous(name, out);
+}
+
+static int inspect_enumerator(void) {
+    NSArray *items = @[@"first", @"second", @"third", @"fourth"];
+    NSEnumerator *cursor = [items objectEnumerator];
+    NSFastEnumerationState state = {0};
+    id buffer[2];
+    if ([cursor countByEnumeratingWithState:&state objects:buffer count:0]) return 51;
+    for (id value in cursor) {
+        if (value != items[0]) return 52;
+        break;
+    }
+    if ([cursor nextObject] != items[1]) return 53;
+    unsigned index = 2;
+    for (id value in cursor) {
+        if (index >= [items count] || value != items[index++]) return 54;
+    }
+    if (index != 4 || [cursor nextObject] || [[cursor allObjects] count]) return 55;
+    return 0;
+}
+
+static int inspect_shared_numbers(void) {
+    id weak = nil;
+    @autoreleasepool {
+        NSNumber *negative = [NSNumber numberWithInt:-7];
+        NSNumber *owned = [[NSNumber alloc] initWithInt:-7];
+        NSNumber *wide = [NSNumber numberWithLongLong:-7];
+        NSNumber *positive = [NSNumber numberWithUnsignedInt:0xfffffff9U];
+        if (negative != owned || objc_isUniquelyReferenced(owned) || [negative intValue] != -7) return 56;
+        if (wide == negative || [wide longLongValue] != -7 || strcmp([wide objCType], "q") ||
+            strcmp([negative objCType], "i") || positive == negative || [positive unsignedIntValue] != 0xfffffff9U)
+            return 57;
+        if ([NSNumber numberWithInt:1] == [NSNumber numberWithBool:YES] ||
+            [NSNumber numberWithInt:0] == [NSNumber numberWithBool:NO] ||
+            [NSNumber numberWithDouble:-7] == negative) return 58;
+        objc_initWeak(&weak, owned);
+        NSNumber *copy = [owned copy];
+        [owned release];
+        if ([copy intValue] != -7 || ![copy isEqual:negative]) return 59;
+        [copy release];
+    }
+    // The immutable value remains shared after the factory's pool drains.
+    NSNumber *again = [NSNumber numberWithInt:-7];
+    if (objc_loadWeak(&weak) != again || [again intValue] != -7 || objc_isUniquelyReferenced(again)) return 60;
+    objc_destroyWeak(&weak);
+    NSNumber *large = [[NSNumber alloc] initWithInt:50000];
+    if ([large intValue] != 50000 || !objc_isUniquelyReferenced(large)) return 61;
+    [large release];
+    return 0;
 }
 
 int main(int argc, char **argv) {
@@ -108,6 +158,12 @@ int main(int argc, char **argv) {
     objc_setAssociatedObject(meta, &key, [NSObject class], OBJC_ASSOCIATION_ASSIGN);
     objc_disposeClassPair(cls);
     if (objc_getAssociatedObject(cls, &key) || objc_getAssociatedObject(meta, &key)) return 11;
+    @autoreleasepool {
+        int enumeration = inspect_enumerator();
+        if (enumeration) return enumeration;
+        int numbers = inspect_shared_numbers();
+        if (numbers) return numbers;
+    }
     puts("SDK Objective-C lifetime passed");
     return 0;
 }

@@ -124,9 +124,12 @@ void malformed_metadata_is_transactional() {
     // Swift images record their Swift ABI (bits 8-15) and language (16-31) versions.
     f.engine.write32(base + 20, 0x06020700);
     require(f.parse().size() == 1, "Swift image-info version bits rejected");
-    // A weak ivar layout is descriptive (ARC code manages __weak ivars itself).
+    // Both layouts are later read by reflective accessors and object_copy.
     f.engine.write32(base + 20, 0); f.engine.write64(base + 216, base + 608);
     require(f.parse().size() == 1, "weak ivar layout rejected");
+    f.engine.write64(base + 216, base + 4095);
+    f.engine.write_bytes(base + 4095, std::array<std::uint8_t, 1>{1});
+    rejects([&] { static_cast<void>(f.parse()); }, "unreadable memory");
     f.engine.write64(base + 216, 0); f.engine.write32(base + 1024, 16);
     rejects([&] { static_cast<void>(f.parse()); }, "entry size");
     f.engine.write32(base + 1024, 24);

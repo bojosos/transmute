@@ -1,4 +1,5 @@
 #import <objc/runtime.h>
+#import <objc/objc-abi.h>
 #import <objc/message.h>
 #import <objc/objc-sync.h>
 #import <objc/NSObject.h>
@@ -130,6 +131,77 @@ static int inspect_protocol(Protocol *protocol, SEL selector) {
     return 0;
 }
 
+static int inspect_ivar_layouts(void) {
+    Class owner = objc_allocateClassPair([NSObject class], "AlchemySDKReferences", 0);
+    if (!owner || !class_addIvar(owner, "first", sizeof(id), 3, "@") ||
+        !class_addIvar(owner, "second", sizeof(id), 3, "@")) return 39;
+    unsigned char strong[] = {0x01, 0}, weak[] = {0x11, 0};
+    class_setIvarLayout(owner, strong);
+    class_setWeakIvarLayout(owner, weak);
+    strong[0] = weak[0] = 0;
+    objc_registerClassPair(owner);
+    Class clone = objc_duplicateClass(owner, "AlchemySDKReferenceCopy", 0);
+    if (!clone || !class_getIvarLayout(clone) || *class_getIvarLayout(clone) != 0x01 ||
+        !class_getWeakIvarLayout(clone) || *class_getWeakIvarLayout(clone) != 0x11) return 40;
+    id reference = [clone new], value = [NSObject new];
+    Ivar first = object_setInstanceVariable(reference, "first", value);
+    Ivar second = object_setInstanceVariableWithStrongDefault(reference, "second", value);
+    if (!first || !second || [value retainCount] != 2) return 41;
+    [value release];
+    @autoreleasepool {
+        void *read = NULL;
+        if (object_getInstanceVariable(reference, "second", &read) != second ||
+            read != object_getIvar(reference, first)) return 42;
+    }
+    object_setIvar(reference, first, nil);
+    if (object_getIvar(reference, second)) return 43;
+    [reference release];
+    objc_disposeClassPair(clone);
+    objc_disposeClassPair(owner);
+    return 0;
+}
+
+@interface OwnedByGuest : NSObject {
+@public
+    unsigned long owners;
+    unsigned checks;
+}
+@end
+@implementation OwnedByGuest
+- (unsigned long)retainCount { ++checks; return owners; }
+@end
+
+static int inspect_ownership(void) {
+    if (objc_isUniquelyReferenced(nil) || objc_isUniquelyReferenced([NSObject class])) return 44;
+    OwnedByGuest *item = [OwnedByGuest new];
+    item->owners = 2;
+    if (objc_isUniquelyReferenced(item) || item->checks != 1) return 45;
+    item->owners = 1;
+    if (!objc_isUniquelyReferenced(item) || item->checks != 2) return 46;
+    [item release];
+
+    NSObject *plain = [NSObject new];
+    if (!objc_isUniquelyReferenced(plain)) return 47;
+    [plain retain];
+    if (objc_isUniquelyReferenced(plain)) return 48;
+    [plain release];
+    [plain release];
+    return 0;
+}
+
+static int inspect_accessors(void) {
+    Class owner = [RawObject class], replacement = [LookupObject class];
+    id instance = [owner new];
+    SEL selector = @selector(class);
+    if (objc_getProperty(nil, selector, 0, YES) != nil ||
+        objc_getProperty(owner, selector, 0, NO) != object_getClass(owner)) return 49;
+    objc_setProperty(instance, selector, 0, replacement, YES, 0);
+    if (objc_getProperty(instance, selector, 0, YES) != replacement ||
+        object_setClass(instance, owner) != replacement) return 50;
+    [instance release];
+    return 0;
+}
+
 int main(void) {
     @autoreleasepool {
         int first = inspect_initialization();
@@ -140,6 +212,12 @@ int main(void) {
         if (encodings) return encodings;
         int names = inspect_names();
         if (names) return names;
+        int layouts = inspect_ivar_layouts();
+        if (layouts) return layouts;
+        int ownership = inspect_ownership();
+        if (ownership) return ownership;
+        int accessors = inspect_accessors();
+        if (accessors) return accessors;
         SEL selector = sel_registerName("increment:");
         Protocol *pending = objc_allocateProtocol("AlchemySDKPending");
         Protocol *protocol = objc_allocateProtocol("AlchemySDKCounter");

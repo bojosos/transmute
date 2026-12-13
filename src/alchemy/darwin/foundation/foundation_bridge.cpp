@@ -19,6 +19,8 @@ struct FoundationBridge::Impl {
     const std::vector<std::string> initial_environment;
     const std::string process_name;
     std::mutex pool_metadata_mutex;
+    std::mutex integer_mutex;
+    std::array<std::array<std::uint64_t, 256>, 2> small_integers{};
     std::shared_ptr<void> extra;
     struct PoolState final : ObjectPayload {
         std::mutex mutex;
@@ -471,12 +473,29 @@ struct FoundationBridge::Impl {
     std::uint64_t utf8(std::uint64_t object) {
         return call("_CFStringGetCStringPtr", {object, 0x08000100});
     }
+    std::uint64_t signed_number(std::uint64_t bits, unsigned type) {
+        const auto value = type == 3 ? std::bit_cast<std::int32_t>(static_cast<std::uint32_t>(bits))
+                                     : std::bit_cast<std::int64_t>(bits);
+        if (value < -128 || value > 127) return cf.integer(value, type);
+        // Share immutable signed integers within this guest process. Keep a
+        // normal CFNumber payload and separate identities for int and long
+        // long so objCType and CFNumberGetType preserve the constructor.
+        std::lock_guard lock(integer_mutex);
+        auto& slot = small_integers[type == 3 ? 0 : 1][static_cast<std::size_t>(value + 128)];
+        if (!slot) {
+            const auto number = cf.integer(value, type);
+            process.objects().require(number)->immortal = true;
+            slot = number;
+        }
+        return slot;
+    }
     void numeric_constructor(std::uint64_t cls, std::string factory, std::string initialize,
                              std::uint64_t type, bool floating) {
         constructor(cls, std::move(factory), std::move(initialize), [this, type, floating](auto& state, auto& memory) {
+            if (!floating) return signed_number(state.x[2], static_cast<unsigned>(type));
             const auto scratch = process.allocate_guest(8);
             try {
-                memory.write64(scratch, floating ? state.v[0][0] : state.x[2]);
+                memory.write64(scratch, state.v[0][0]);
                 const auto result = call("_CFNumberCreate", {0, type, scratch});
                 process.release_guest(scratch);
                 return result;

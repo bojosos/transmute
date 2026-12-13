@@ -1,11 +1,63 @@
-"""Check the objc4 output classifier without launching a guest."""
+"""Check objc4 build recipes and output classification without launching a guest."""
 from pathlib import Path
 import sys
+import tempfile
+from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts" / "conformance"))
 from suites import objc4
+
+
+class RecipeTests(unittest.TestCase):
+    def test_foundation_header_scope_preserves_test_flags(self):
+        names = {"04-load-image-notification", "05-load-image-notification2",
+                 "accessors", "foreach", "literals", "subscripting", "uniquelyref"}
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            (root / "test").mkdir()
+            (root / "runtime").mkdir()
+            for name in names | {"Other"}:
+                mode = "mrc" if name == "uniquelyref" else "arc"
+                (root / "test" / (name + ".m")).write_text(
+                    f"// TEST_CONFIG MEM={mode}\n// TEST_CFLAGS -framework Foundation\n")
+            ctx = SimpleNamespace(out=root / "out", source=lambda _: root,
+                                  clang="clang", cflags=lambda **_: ["-O1"])
+            with patch.object(objc4, "run_in", return_value="") as run:
+                objc4.build(ctx)
+            self.assertEqual(run.call_count, len(names) + 1)
+            for invocation in run.call_args_list:
+                command, directory = invocation.args
+                header = str(objc4.c.HERE / "shims" / "objc4_arc")
+                self.assertEqual(header in command, directory.name in names)
+                self.assertEqual("-fobjc-arc" in command, directory.name != "uniquelyref")
+                self.assertEqual(command[command.index("-framework") + 1], "Foundation")
+                self.assertEqual(Path(command[-3]).name, directory.name + ".m")
+
+    def test_arc_layout_recipe_scope_and_filename(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            (root / "test").mkdir()
+            (root / "runtime").mkdir()
+            for name in ("ARCLayouts", "06-ARCLayoutsWithoutWeak", "Other"):
+                (root / "test" / (name + ".m")).write_text(
+                    "TEST_BUILD\nmkdir -p $T{OBJDIR}\n"
+                    r"""$C{COMPILE} '-DNAME=\"example.m\"' example.m""" + "\nEND\n")
+            ctx = SimpleNamespace(out=root / "out", source=lambda _: root,
+                                  clang="clang", cflags=lambda **_: ["-O1"])
+            with patch.object(objc4, "run_in", return_value="") as run:
+                objc4.build(ctx)
+            self.assertEqual(run.call_count, 3)
+            for invocation in run.call_args_list:
+                command, directory = invocation.args
+                self.assertEqual(command[0], "clang")
+                header = str(objc4.c.HERE / "shims" / "objc4_arc")
+                if directory.name == "Other":
+                    self.assertNotIn(header, command)
+                else:
+                    self.assertIn(header, command)
+                    self.assertIn('-DNAME="example.m"', command)
 
 
 class OutputTests(unittest.TestCase):

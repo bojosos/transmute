@@ -305,6 +305,7 @@ struct ObjcRuntime::Impl {
         std::vector<std::tuple<Address, Address, std::optional<Method>>> replaced;
         std::vector<std::pair<Address, Address>> loads;
         std::vector<Address> ignored;   // classes with a missing weak-linked superclass
+        Address section_locations{};
         bool initialized{}, initializing{};
         std::thread::id owner;
         std::exception_ptr error;
@@ -342,7 +343,8 @@ struct ObjcRuntime::Impl {
     std::map<Address, std::shared_ptr<Protocol>> protocols;
     std::map<std::string, Address, std::less<>> protocol_names;
     std::set<Address> constructing_protocols;   // objc_allocateProtocol'd, not yet registered
-    std::vector<Address> load_image_functions;  // objc_addLoadImageFunc's, in order
+    struct ImageCallback { Address function; bool with_sections; };
+    std::vector<ImageCallback> load_image_functions; // both APIs in registration order
     string_hash_map<Address> type_strings;
     std::map<Address, Address> protocol_aliases; // Every known protocol_t, canonical ones included.
     Address protocol_class{}, mutation_handler{};
@@ -656,6 +658,17 @@ struct ObjcRuntime::Impl {
         }
         return actual;
     }
+    Address set_object_class(transmute::GuestMemory& memory, Address object, Address replacement) {
+        if (!object) return 0;
+        if (!replacement || !is_class(replacement)) throw std::runtime_error("object_setClass with an unknown class");
+        if (tagged(object)) throw std::runtime_error("object_setClass on an immediate value");
+        const auto record = process.objects().find(object);
+        // A recycled instance may be cleared before its class is restored.
+        const auto previous = record && record->kind == ObjectKind::instance && !memory.read64(object) ? 0 : object_class(object);
+        memory.write64(object, replacement);
+        if (record) record->class_address = replacement;
+        return previous;
+    }
     // class_addMethod publishes a writable, full-size Method in guest memory.
     // An uncached lookup must see a changed selector word. Repair the index
     // under the runtime lock without moving the descriptor or changing its IMP.
@@ -934,6 +947,123 @@ struct ObjcRuntime::Impl {
         ivar_records.emplace(address, value);
         slot = address;
         return address;
+    }
+    // Darwin's objc_ivar_memory_management_t. Unknown is an MRC field for
+    // which the caller chooses a default. ARC's unsafe_unretained is explicit.
+    enum class IvarOwnership : unsigned { unknown, strong, weak, unretained };
+    Address ivar_layout(const Class& owner, bool weak, const transmute::GuestMemory& memory) const {
+        if (owner.metaclass) return 0;
+        if (const auto ro = owner.flags_address.load()) return memory.read64(ro + (weak ? 56 : 16));
+        const auto it = ivar_layouts.find({owner.address, weak});
+        return it == ivar_layouts.end() ? 0 : it->second;
+    }
+    // Each byte skips the high nibble's pointer words, then describes the
+    // low nibble's words. The origin is the first aligned word introduced by
+    // this class, even after a larger superclass slides its ivar offsets.
+    template<class Visitor>
+    bool visit_ivar_layout(const Class& owner, const transmute::GuestMemory& memory, Visitor visit) const {
+        const auto ro = owner.flags_address.load();
+        const bool arc = ro && (memory.read32(ro) & 0x80U); // RO_IS_ARC
+        for (const bool weak : {false, true}) {
+            if (!weak && ro && !arc) continue;
+            const auto layout = ivar_layout(owner, weak, memory);
+            if (!layout) continue;
+            Address cursor = (owner.instance_start + 7ULL) & ~7ULL;
+            for (unsigned index = 0; ; ++index) {
+                if (index >= 4096 || layout > UINT64_MAX - index)
+                    throw std::runtime_error("invalid Objective-C ivar layout");
+                const auto run = memory.read8(layout + index);
+                if (!run) break;
+                cursor += (run >> 4) * 8ULL;
+                const auto end = cursor + (run & 15U) * 8ULL;
+                if (cursor != end && (cursor < 8 || end > owner.size))
+                    throw std::runtime_error("Objective-C ivar layout outside class instance");
+                for (; cursor < end; cursor += 8)
+                    visit(cursor, weak ? IvarOwnership::weak : IvarOwnership::strong);
+            }
+        }
+        return arc;
+    }
+    struct IvarAccess { Address offset; IvarOwnership ownership; };
+    IvarAccess ivar_access(Address owner, Address ivar, const transmute::GuestMemory& memory) {
+        std::lock_guard lock(mutex);
+        const auto found = ivar_records.find(ivar);
+        if (found == ivar_records.end()) throw std::runtime_error("invalid Objective-C Ivar");
+        const auto& field = found->second;
+        for (; owner; owner = cls(owner)->super) {
+            const auto descriptor = ivar_descriptors.find({owner, field.name});
+            if (descriptor == ivar_descriptors.end() || descriptor->second != ivar) continue;
+            auto kind = IvarOwnership::unknown;
+            const bool arc = visit_ivar_layout(*cls(owner), memory, [&](Address offset, IvarOwnership ownership) {
+                if (offset == field.offset) kind = ownership;
+            });
+            if (arc && kind == IvarOwnership::unknown) kind = IvarOwnership::unretained;
+            return {field.offset, kind};
+        }
+        throw std::runtime_error("Objective-C Ivar not found in class hierarchy");
+    }
+    void store_strong(transmute::GuestMemory& memory, Address slot, Address value) {
+        const auto old = memory.read64(slot);
+        if (old == value) return;
+        const auto replacement = retain(value);
+        try { memory.write64(slot, replacement); } catch (...) { release(replacement); throw; }
+        release(old);
+    }
+    void copy_weak(Address destination, Address source) {
+        const auto object = load_weak_retained(source);
+        try { static_cast<void>(store_weak(destination, object, true)); } catch (...) { release(object); throw; }
+        release(object);
+    }
+    Address read_ivar(transmute::GuestMemory& memory, Address object, Address ivar, Address caller = 0) {
+        if (!object || !ivar) return 0;
+        const auto [offset, kind] = ivar_access(object_class(object), ivar, memory);
+        if (kind == IvarOwnership::weak) return return_autoreleased(load_weak_retained(object + offset), caller, memory);
+        return memory.read64(object + offset);
+    }
+    void write_ivar(transmute::GuestMemory& memory, Address object, Address ivar, Address value, bool strong_default) {
+        if (!object || !ivar) return;
+        const auto [offset, kind] = ivar_access(object_class(object), ivar, memory);
+        if (kind == IvarOwnership::weak) store_weak(object + offset, value, false);
+        else if (kind == IvarOwnership::strong || (kind == IvarOwnership::unknown && strong_default))
+            store_strong(memory, object + offset, value);
+        else memory.write64(object + offset, value);
+    }
+    Address copy_instance(transmute::GuestMemory& memory, Address source, Address extra) {
+        if (!source) return 0;
+        const auto address = object_class(source);
+        std::map<Address, IvarOwnership> managed;
+        Address size{};
+        {
+            std::lock_guard lock(mutex);
+            size = cls(address)->size;
+            for (auto owner = address; owner; owner = cls(owner)->super) {
+                visit_ivar_layout(*cls(owner), memory, [&](Address offset, IvarOwnership kind) {
+                    if (offset + 8 > size || !managed.emplace(offset, kind).second)
+                        throw std::runtime_error("invalid Objective-C ownership layout for object_copy");
+                });
+            }
+        }
+        // Never byte-copy an ARC slot. The copy needs its own retain and its
+        // own weak registration, and the source's weak value may already be dying.
+        const auto copy = allocate(address, extra);
+        try {
+            Address cursor = 8; // keep the new isa
+            for (const auto& [offset, kind] : managed) {
+                if (offset > cursor) memory.copy_bytes(copy + cursor, source + cursor, offset - cursor);
+                if (kind == IvarOwnership::weak) copy_weak(copy + offset, source + offset);
+                else store_strong(memory, copy + offset, memory.read64(source + offset));
+                cursor = offset + 8;
+            }
+            if (size > cursor) memory.copy_bytes(copy + cursor, source + cursor, size - cursor);
+        } catch (...) {
+            for (const auto& [offset, kind] : managed) {
+                if (kind == IvarOwnership::weak) destroy_weak(copy + offset);
+                else release(memory.read64(copy + offset));
+            }
+            process.objects().dispose(copy);
+            throw;
+        }
+        return copy;
     }
     Address add_native(Address address, std::string name, transmute::GuestCallHandler handler, bool class_method, std::string types = "@@:") {
         if (!handler) throw std::runtime_error("Objective-C native method has no handler");
@@ -1940,7 +2070,11 @@ struct ObjcRuntime::Impl {
             meta->flags_address = meta_info.flags_address;
             if (info.superclass && is_class(info.superclass)) value->super = info.superclass;
             if (meta_info.superclass && is_class(meta_info.superclass)) meta->super = meta_info.superclass;
-            if (!info.swift_initializer) { value->ivars = info.ivars; value->size = std::max<std::uint32_t>(info.instance_size, 8); }
+            if (!info.swift_initializer) {
+                value->instance_start = info.instance_start;
+                value->ivars = info.ivars;
+                value->size = std::max<std::uint32_t>(info.instance_size, 8);
+            }
             flush_caches();
             return address;
         }
@@ -1958,6 +2092,7 @@ struct ObjcRuntime::Impl {
             value->address = source.address; value->meta = source.metaclass; value->super = source.superclass;
             value->name = source.name; value->name_address = string(source.name);
             value->size = source.is_metaclass ? 40 : std::max<std::uint32_t>(source.instance_size, 8);
+            value->instance_start = source.instance_start;
             value->metaclass = source.is_metaclass; value->ivars = source.ivars; value->properties = source.properties;
             value->swift = source.swift; value->swift_initializer = source.swift_initializer;
             value->swift_pending = source.swift_initializer != 0;
@@ -2229,21 +2364,22 @@ struct ObjcRuntime::Impl {
         // id objc_retain_autoreleaseReturnValue(id): retained, then returned autoreleased.
         function("_objc_retain_autoreleaseReturnValue", [this](auto& s, auto& m) { s.x[0] = return_autoreleased(retain(s.x[0]), s.x[30], m); });
         function("_objc_isUniquelyReferenced", [this](auto& s, auto&) {
-            const auto record = s.x[0] ? process.objects().find(s.x[0]) : nullptr;
+            const auto object = s.x[0];
+            if (!object || immortal(object)) { s.x[0] = 0; return; }
+            // Classes with custom retain/release may keep their count
+            // outside the object store, including in their own ivars.
+            auto* owner = ownership_class(object);
+            if (owner && !default_rr(*owner)) {
+                const auto imp = class_imp(owner->address, sel_retain_count);
+                s.x[0] = imp && invoke_imp(imp, {object, sel_retain_count}) == 1;
+                return;
+            }
+            const auto record = process.objects().find(object);
             s.x[0] = record && !record->immortal && record->references.load() == 1;
         });
         function("_object_isClass", [this](auto& s, auto&) { s.x[0] = s.x[0] && is_class(s.x[0]); });
         function("_object_setClass", [this](auto& s, auto& m) {
-            const auto object = s.x[0], replacement = s.x[1];
-            if (!object) { s.x[0] = 0; return; }
-            if (!replacement || !is_class(replacement)) throw std::runtime_error("object_setClass with an unknown class");
-            if (tagged(object)) throw std::runtime_error("object_setClass on an immediate value");
-            const auto record = process.objects().find(object);
-            // A recycled instance may be cleared before its class is restored.
-            const auto previous = record && record->kind == ObjectKind::instance && !m.read64(object) ? 0 : object_class(object);
-            m.write64(object, replacement);
-            if (record) record->class_address = replacement;
-            s.x[0] = previous;
+            s.x[0] = set_object_class(m, s.x[0], s.x[1]);
         });
         const auto set_superclass = [this](Address address, Address superclass, transmute::GuestMemory& m) {
             std::lock_guard lock(mutex);
@@ -2376,6 +2512,48 @@ struct ObjcRuntime::Impl {
                 return image_names.emplace(module, address).first->second;
             }
         return 0;
+    }
+    void notify_image(ImageCallback callback, const ImageRuntimeInfo& info) {
+        std::array<Address, 2> args{info.header, 0};
+        if (callback.with_sections) {
+            std::lock_guard lock(mutex);
+            const auto found = images.find(info.module_id);
+            if (found == images.end()) return;
+            auto& locations = found->second.section_locations;
+            if (!locations) {
+                // Alchemy's opaque snapshot, not a reconstruction of dyld's
+                // private layout. Keep a stable guest address per image, with
+                // the actual slid ranges in load-command order.
+                const auto snapshot = arena_allocate(16 + info.sections.size() * 16);
+                auto& memory = process.calling_engine();
+                memory.write64(snapshot, info.header);
+                memory.write64(snapshot + 8, info.sections.size());
+                Address cursor = snapshot + 16;
+                for (const auto& section : info.sections) {
+                    memory.write64(cursor, section.address);
+                    memory.write64(cursor + 8, section.size);
+                    cursor += 16;
+                }
+                locations = snapshot;
+            }
+            args[1] = locations;
+        }
+        static_cast<void>(process.calling_engine().invoke_callback(
+            callback.function, std::span<const Address>(args.data(), callback.with_sections ? 2 : 1)));
+    }
+    void add_image_callback(ImageCallback callback) {
+        if (!callback.function) return;
+        std::set<Address> modules;
+        {
+            std::lock_guard lock(mutex);
+            load_image_functions.push_back(callback);
+            // initialize_image snapshots the preceding callbacks before it
+            // marks an image initializing, so replay that image exactly once.
+            for (const auto& [module, image] : images)
+                if (image.initialized || image.initializing) modules.insert(module);
+        }
+        for (const auto& info : process.images())
+            if (modules.contains(info.module_id) && info.header) notify_image(callback, info);
     }
     // A malloc'd block the guest frees (method_copyReturnType, property_copyAttributeList).
     Address malloc_block(std::uint64_t size) {
@@ -2966,15 +3144,11 @@ struct ObjcRuntime::Impl {
         // initialized, then for each image initialized later, after its classes are set up and before
         // its +load methods.
         function("_objc_addLoadImageFunc", [this](auto& s, auto&) {
-            if (!s.x[0]) return;
-            std::set<Address> modules;
-            { std::lock_guard lock(mutex); load_image_functions.push_back(s.x[0]);
-              for (const auto& [module, image] : images) if (image.initialized || image.initializing) modules.insert(module); }
-            for (const auto& info : process.images())
-                if (modules.contains(info.module_id) && info.header) {
-                    const std::array<Address, 1> argument{info.header};
-                    static_cast<void>(process.calling_engine().invoke_callback(s.x[0], argument));
-                } });
+            add_image_callback({s.x[0], false});
+        });
+        function("_objc_addLoadImageFunc2", [this](auto& s, auto&) {
+            add_image_callback({s.x[0], true});
+        });
         // void objc_enumerateClasses(const void* image, const char* prefix, Protocol* conforming,
         //     Class subclassing, void (^block)(Class, BOOL* stop)): the image's registered classes (NULL: the
         // caller's image; OBJC_DYNAMIC_CLASSES, -1: classes made at run time) whose name starts with
@@ -3077,58 +3251,33 @@ struct ObjcRuntime::Impl {
         function("_method_getDescription", [this](auto& s, auto&) {
             if (!s.x[0]) return;
             std::lock_guard lock(mutex); if (!method_owners.contains(s.x[0])) throw std::runtime_error("invalid Objective-C Method"); });
-        // Instance variables by Ivar: object_getIvar reads the word; object_setIvar stores it
-        // unretained (no ivar layout is kept), object_setIvarWithStrongDefault as a strong ivar.
-        const auto ivar_offset = [this](Address ivar) {
-            std::lock_guard lock(mutex);
-            const auto found = ivar_records.find(ivar);
-            if (found == ivar_records.end()) throw std::runtime_error("invalid Objective-C Ivar");
-            return static_cast<Address>(found->second.offset);
-        };
-        function("_object_getIvar", [ivar_offset](auto& s, auto& m) { s.x[0] = s.x[0] && s.x[1] ? m.read64(s.x[0] + ivar_offset(s.x[1])) : 0; });
-        function("_object_setIvar", [ivar_offset](auto& s, auto& m) { if (s.x[0] && s.x[1]) m.write64(s.x[0] + ivar_offset(s.x[1]), s.x[2]); });
-        function("_object_setIvarWithStrongDefault", [this, ivar_offset](auto& s, auto& m) {
-            if (!s.x[0] || !s.x[1]) return;
-            const auto slot = s.x[0] + ivar_offset(s.x[1]);
-            const auto previous = m.read64(slot);
-            if (previous == s.x[2]) return;
-            m.write64(slot, retain(s.x[2]));
-            release(previous); });
+        function("__class_getIvarMemoryManagement", [this](auto& s, auto& m) {
+            s.x[0] = s.x[0] && s.x[1] ? static_cast<unsigned>(ivar_access(s.x[0], s.x[1], m).ownership) : 0;
+        });
+        function("_object_getIvar", [this](auto& s, auto& m) { s.x[0] = read_ivar(m, s.x[0], s.x[1], s.x[30]); });
+        for (const bool strong : {false, true})
+            function(strong ? "_object_setIvarWithStrongDefault" : "_object_setIvar", [this, strong](auto& s, auto& m) {
+                write_ivar(m, s.x[0], s.x[1], s.x[2], strong); });
         // Ivar object_getInstanceVariable(id, const char* name, void** out) / object_setInstanceVariable(id, name, void* value)
-        const auto named_ivar = [this](transmute::GuestMemory& m, Address object, Address name_address) -> std::pair<Address, Address> {
-            if (!object || !name_address) return {0, 0};
+        const auto named_ivar = [this](transmute::GuestMemory& m, Address object, Address name_address) -> Address {
+            if (!object || !name_address) return 0;
             const auto name = text(m, name_address);
             std::lock_guard lock(mutex);
             for (auto address = object_class(object); address; address = cls(address)->super)
-                for (const auto& ivar : cls(address)->ivars) if (ivar.name == name) return {ivar_descriptor(address, ivar), ivar.offset};
-            return {0, 0};
+                for (const auto& ivar : cls(address)->ivars) if (ivar.name == name) return ivar_descriptor(address, ivar);
+            return 0;
         };
-        function("_object_getInstanceVariable", [named_ivar](auto& s, auto& m) {
-            const auto [ivar, offset] = named_ivar(m, s.x[0], s.x[1]);
-            if (s.x[2]) m.write64(s.x[2], ivar ? m.read64(s.x[0] + offset) : 0);
+        function("_object_getInstanceVariable", [this, named_ivar](auto& s, auto& m) {
+            const auto ivar = named_ivar(m, s.x[0], s.x[1]);
+            if (s.x[2]) m.write64(s.x[2], read_ivar(m, s.x[0], ivar));
             s.x[0] = ivar; });
         for (const bool strong : {false, true})
             function(strong ? "_object_setInstanceVariableWithStrongDefault" : "_object_setInstanceVariable", [this, named_ivar, strong](auto& s, auto& m) {
-                const auto [ivar, offset] = named_ivar(m, s.x[0], s.x[1]);
-                if (ivar) {
-                    const auto slot = s.x[0] + offset, previous = m.read64(slot);
-                    if (!strong) m.write64(slot, s.x[2]);
-                    else if (previous != s.x[2]) { m.write64(slot, retain(s.x[2])); release(previous); }
-                }
+                const auto ivar = named_ivar(m, s.x[0], s.x[1]);
+                write_ivar(m, s.x[0], ivar, s.x[2], strong);
                 s.x[0] = ivar; });
-        // id object_copy(id, size_t extra): a new instance with the object's bytes (a shallow copy).
         function("_object_copy", [this](auto& s, auto& m) {
-            if (!s.x[0]) return;
-            const auto address = object_class(s.x[0]);
-            std::uint32_t size{};
-            { std::lock_guard lock(mutex); size = cls(address)->size; }
-            const auto copy = allocate(address, s.x[1]);
-            if (size > 8) {
-                std::vector<std::uint8_t> bytes(size - 8);
-                m.read_bytes(s.x[0] + 8, bytes);
-                m.write_bytes(copy + 8, bytes);
-            }
-            s.x[0] = copy; });
+            s.x[0] = copy_instance(m, s.x[0], s.x[1]); });
         // void* object_getIndexedIvars(id): the extra bytes after the instance (class_createInstance).
         function("_object_getIndexedIvars", [this](auto& s, auto&) {
             if (!s.x[0]) return;
@@ -3142,14 +3291,14 @@ struct ObjcRuntime::Impl {
             for (; address && !name.empty(); address = cls(address)->super)
                 for (const auto& ivar : cls(address)->ivars) if (ivar.name == name) { s.x[0] = ivar_descriptor(address, ivar); return; }
         });
-        // Ivar layouts: Alchemy keeps none (NULL, as for a class without layout information);
-        // a layout set before registration is kept and reported back.
         for (const bool weak : {false, true}) {
-            function(weak ? "_class_getWeakIvarLayout" : "_class_getIvarLayout", [this, weak](auto& s, auto&) {
-                std::lock_guard lock(mutex); const auto found = ivar_layouts.find({s.x[0], weak});
-                s.x[0] = found == ivar_layouts.end() ? 0 : found->second; });
-            function(weak ? "_class_setWeakIvarLayout" : "_class_setIvarLayout", [this, weak](auto& s, auto&) {
-                std::lock_guard lock(mutex); if (s.x[0] && !cls(s.x[0])->registered) ivar_layouts[{s.x[0], weak}] = s.x[1]; });
+            function(weak ? "_class_getWeakIvarLayout" : "_class_getIvarLayout", [this, weak](auto& s, auto& m) {
+                std::lock_guard lock(mutex);
+                s.x[0] = s.x[0] ? ivar_layout(*cls(s.x[0]), weak, m) : 0; });
+            function(weak ? "_class_setWeakIvarLayout" : "_class_setIvarLayout", [this, weak](auto& s, auto& m) {
+                std::lock_guard lock(mutex);
+                if (s.x[0] && !cls(s.x[0])->registered)
+                    ivar_layouts[{s.x[0], weak}] = s.x[1] ? string(text(m, s.x[1])) : 0; });
         }
         // BOOL sel_isMapped(SEL)
         function("_sel_isMapped", [this](auto& s, auto&) { std::lock_guard lock(mutex); s.x[0] = s.x[0] && selector_addresses.contains(s.x[0]); });
@@ -3380,7 +3529,12 @@ struct ObjcRuntime::Impl {
         function("_objc_allocateClassPair", [this](auto& s, auto& m) {
             const auto name = s.x[1] ? text(m, s.x[1]) : std::string();
             { std::lock_guard lock(mutex); if (name.empty() || names.contains(name)) { s.x[0] = 0; return; } }
-            const auto result = native_class(name, s.x[0], 8, false, 0, s.x[2]); { std::lock_guard lock(mutex); cls(result)->registered = false; } s.x[0] = result; });
+            const auto result = native_class(name, s.x[0], 8, false, 0, s.x[2]);
+            std::lock_guard lock(mutex);
+            const auto value = cls(result);
+            value->registered = false;
+            value->instance_start = value->size;
+            s.x[0] = result; });
         function("_objc_registerClassPair", [this](auto& s, auto&) { std::lock_guard lock(mutex); cls(s.x[0])->registered = true; });
         // Class objc_duplicateClass(Class original, const char* name, size_t extraBytes): a registered copy under
         // a new name sharing original's metaclass (as objc4 does), with the original's superclass, instance
@@ -3403,6 +3557,8 @@ struct ObjcRuntime::Impl {
             target->name = name;
             target->name_address = string(name);
             target->size = original->size;
+            target->instance_start = original->instance_start;
+            target->flags_address = original->flags_address.load();
             target->native = original->native;
             target->forbids_associated_objects = forbids_associations(*original, m);
             target->registered = true;
@@ -3474,11 +3630,12 @@ struct ObjcRuntime::Impl {
         function("_objc_autoreleaseReturnValue", [this](auto& s, auto& m) { s.x[0] = return_autoreleased(s.x[0], s.x[30], m); });
         function("_objc_unsafeClaimAutoreleasedReturnValue", [this](auto& s, auto&) { s.x[0] = claim_return(s.x[0], s.x[30], Claim::unsafe); });
         function("_objc_claimAutoreleasedReturnValue", [this](auto& s, auto&) { s.x[0] = claim_return(s.x[0], s.x[30], Claim::immediate); });
-        function("_objc_storeStrong", [this](auto& s, auto& m) { const auto old = m.read64(s.x[0]); if (old == s.x[1]) return;
-            const auto replacement = retain(s.x[1]); try { m.write64(s.x[0], replacement); } catch (...) { release(replacement); throw; } release(old); });
+        function("_objc_storeStrong", [this](auto& s, auto& m) { store_strong(m, s.x[0], s.x[1]); });
         // copy: 0 retains the new value, 1 stores -copy, 2 stores -mutableCopy
         // (objc_setProperty's shouldCopy).
         const auto set_property = [this](auto& s, auto& m, unsigned copy) {
+            // Offset zero names the isa, not a retained property.
+            if (!s.x[2]) { set_object_class(m, s.x[0], s.x[3]); return; }
             if (s.x[2] > UINT64_MAX - s.x[0]) throw std::runtime_error("Objective-C property address overflow");
             const auto record = process.objects().require(s.x[0]);
             if (s.x[2] > record->size || record->size - s.x[2] < 8) throw std::runtime_error("Objective-C property outside instance");
@@ -3499,6 +3656,7 @@ struct ObjcRuntime::Impl {
         function("_objc_setProperty_atomic_copy", [set_property](auto& s, auto& m) { std::swap(s.x[2], s.x[3]); set_property(s, m, true); });
         function("_objc_setProperty_nonatomic_copy", [set_property](auto& s, auto& m) { std::swap(s.x[2], s.x[3]); set_property(s, m, true); });
         function("_objc_getProperty", [this](auto& s, auto& m) {
+            if (!s.x[2]) { s.x[0] = object_class(s.x[0]); return; }
             const auto record = process.objects().require(s.x[0]);
             if (s.x[2] > record->size || record->size - s.x[2] < 8) throw std::runtime_error("Objective-C property outside instance");
             Address value{}; bool pinned{};
@@ -3569,12 +3727,12 @@ struct ObjcRuntime::Impl {
         function("_objc_initWeakOrNil", [this](auto& s, auto&) { s.x[0] = store_weak(s.x[0], s.x[1], true, true); });
         function("_objc_storeWeakOrNil", [this](auto& s, auto&) { s.x[0] = store_weak(s.x[0], s.x[1], false, true); });
         function("_objc_loadWeakRetained", [this](auto& s, auto&) { s.x[0] = load_weak_retained(s.x[0]); });
-        function("_objc_loadWeak", [this](auto& s, auto&) { s.x[0] = autorelease(load_weak_retained(s.x[0])); });
+        // Synthesized MRC weak getters can tail-call objc_loadWeak. An ARC
+        // caller can then immediately claim the temporary retain.
+        function("_objc_loadWeak", [this](auto& s, auto& m) {
+            s.x[0] = return_autoreleased(load_weak_retained(s.x[0]), s.x[30], m); });
         function("_objc_destroyWeak", [this](auto& s, auto&) { destroy_weak(s.x[0]); });
-        function("_objc_copyWeak", [this](auto& s, auto&) {
-            const auto object = load_weak_retained(s.x[1]);
-            try { static_cast<void>(store_weak(s.x[0], object, true)); } catch (...) { release(object); throw; }
-            release(object); });
+        function("_objc_copyWeak", [this](auto& s, auto&) { copy_weak(s.x[0], s.x[1]); });
         function("_objc_moveWeak", [this](auto& s, auto&) { move_weak(s.x[0], s.x[1]); });
         // Objective-C exceptions are C++ ABI exceptions (as in objc4): thrown with the guest
         // libc++abi's __cxa_throw and unwound by its libunwind through guest frames. The
@@ -4451,7 +4609,7 @@ void ObjcRuntime::rollback_images(std::span<const Address> ids) {
 }
 void ObjcRuntime::initialize_image(Address id) {
     const auto owner = std::this_thread::get_id();
-    std::vector<Address> load_image_functions;
+    std::vector<Impl::ImageCallback> load_image_functions;
     bool has_loads{};
     {
         std::unique_lock lock(impl_->mutex);
@@ -4492,9 +4650,7 @@ void ObjcRuntime::initialize_image(Address id) {
         if (!load_image_functions.empty())
             for (const auto& info : impl_->process.images())
                 if (info.module_id == id && info.header) {
-                    const std::array<Address, 1> argument{info.header};
-                    for (const auto function : load_image_functions)
-                        static_cast<void>(impl_->process.calling_engine().invoke_callback(function, argument));
+                    for (const auto callback : load_image_functions) impl_->notify_image(callback, info);
                     break;
                 }
         if (has_loads) {
