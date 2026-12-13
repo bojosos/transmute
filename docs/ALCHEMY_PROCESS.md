@@ -28,7 +28,8 @@ can exit before starting a separate process.
 - **Launch specification.** The parent writes the child's settings into a
   read-only launch specification: argv (including argv[0] as given), envp,
   working directory, Darwin identity, umask, ignored signals, signal mask and
-  descriptor table. It is an inheritable anonymous file mapping, named on the
+  descriptor table. Explicit resource limits travel with the launch too.
+  The specification is an inheritable anonymous file mapping, named on the
   child's command line by the internal option `--alchemy-child-spec <handle>`.
   The child maps it and closes it before any guest code runs.
 - **Runtime options.** The child's command line repeats the parent's runtime
@@ -168,6 +169,11 @@ independently of its parent.
 - **Close-on-exec.** It is tracked per descriptor (`O_CLOEXEC`, `FD_CLOEXEC`,
   `F_DUPFD_CLOEXEC`, `ioctl(FIOCLEX)`). Exec and spawn pass every descriptor
   without it. There is no `pipe2` or `dup3` because Darwin has neither.
+- **File limits.** On LP64, `sysconf(_SC_OPEN_MAX)` and
+  `sysconf(_SC_STREAM_MAX)` report the soft limit, including `RLIM_INFINITY`.
+  `getdtablesize()` and descriptor allocation cap it at 4096. A
+  child can reset its own soft limit between fork and exec without changing
+  the parent's limit. Other resources remain subject to the engine's limits.
 
 ## posix_spawn
 
@@ -269,8 +275,9 @@ the other to call `exec` or `_exit`. They can exchange data over pipes or shared
 mappings, and the parent can collect status with `waitpid`.
 
 * The snapshot copies registers, the active stack, writable image data, tracked
-  heap allocations, thread-local blocks and finalizers, and supported private VM
-  mappings. The child rebuilds loader-owned bindings and TLS descriptors.
+  heap allocations, thread-local blocks and finalizers, registered pthread
+  keys with their values and destructors, and supported private VM mappings.
+  The child rebuilds loader-owned bindings and TLS descriptors.
 * The child inherits descriptors including their `FD_CLOEXEC` flags, signal
   dispositions and mask, the inactive alternate stack and guest credentials.
   Pending signals start empty. Shared file and anonymous mappings use inherited
@@ -279,7 +286,7 @@ mappings, and the parent can collect status with `waitpid`.
   allocations and 4,096 shared mappings. There is no copy-on-write. Host-side
   framework objects, GUI and GPU resources and arbitrary JIT state are outside
   the snapshot. Do not rely on this mode for Cocoa apps or general worker pools.
-* Multiple guest threads, active autorelease pools, pthread key values, an
+* Multiple guest threads, active autorelease pools, an
   alternate execution stack, unsupported VM aliases or protections and changed
   image layouts can make `fork` fail. A child image placement conflict gets one
   fresh launch before guest execution. Each launch has a 30-second readiness
@@ -305,7 +312,8 @@ ctest --test-dir build -C Release -R "^alchemy_fork_.*_fx$" --output-on-failure
 2. **The child's private table.** The child works on a private copy of the
    descriptor table: `close`, `dup2`, `open`, `fcntl` and `pipe` change only
    that copy. It also has its own copies of the signal dispositions,
-   calling thread's signal mask and alternate stack, working directory, umask, and
+   calling thread's signal mask and alternate stack, working directory, umask,
+   resource limits, pthread-specific values and
    process group and session requests (`setpgid`, `setpgrp`, `setsid`).
    Reads and writes reach the shared open files, as after a real fork. This
    covers the error pipe of boost::process and Python.
@@ -382,12 +390,18 @@ alchemy: fork emulation: the child called _pthread_mutex_lock before exec; ... f
   needs a second address space fail as described above. Python's
   `multiprocessing` on macOS uses spawn (fork + exec through
   `_posixsubprocess`), which is supported.
-- For larger or multithreaded fork-exec programs only the stack is restored.
-  Changes to globals or heap blocks can reach the parent.
+- For larger or multithreaded fork-exec programs the worker restores the
+  caller's stack and initialized thread-local blocks. Changes to globals or
+  heap blocks can still reach the parent. For Go's ARM64 `asmcgocall` ABI
+  the runtime also recognizes the suspended goroutine stack from its saved
+  registers and stack bounds. The [Go driver check](ALCHEMY_TOOL_COMPARISON.md#check-real-mac-programs-without-collecting-timings)
+  covers this path with Go 1.27.3. Other split-stack layouts are unverified.
 - Another parent thread that writes into the forking thread's stack while the
   child runs has those writes overwritten by the restore.
-- The child side has fresh thread-local storage and errno. Its
-  `pthread_self()` differs from the parent thread's.
+- The worker preserves the caller's `pthread_self()`, starts with a copy of
+  its errno and pthread key values and uses a private `TPIDRRO_EL0` array.
+  A pthread value that points into the shared heap still refers to the same
+  allocation until exec.
 - `setsid()` on the child side returns a placeholder (the pseudo pid). The
   real session id exists only after exec.
 
@@ -778,7 +792,7 @@ job object that must be empty once the top-level process has exited:
 | `violation` | A forbidden worker call makes `fork()` fail with ENOSYS |
 | `childexit` | FX collects a worker's bare `_exit` and restores the parent's global data |
 | `forkprocess` | A separate child resumes after `fork`, exchanges pipe data with the parent and keeps stack, globals and heap private |
-| `forktls` | Thread-local access before exec, independent record locks, close and `dup2` cleanup |
+| `forktls` | First and inherited thread-local access, cached TLV pointers, independent record locks, close and `dup2` cleanup |
 | `forkmap` | Private mappings diverge while shared file and anonymous writes remain visible |
 | `forklimit` | A snapshot over the size limit fails without creating a worker |
 | `shell` | Quoting, expansion, defaults, `&&`/`||`, a pipeline into a guest child, environment prefixes |

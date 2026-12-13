@@ -126,7 +126,7 @@ if (Test-Wanted 'node') { Remove-Item -Force (Join-Path $Work 'npm-hello\package
 Step node npm-init $node @($npmCli, 'init', '-y') -Environment $npmEnv -Directory (Join-Path $Work 'npm-hello')
 Step node npm-pack $node @($npmCli, 'pack') -Environment $npmEnv -Directory (Join-Path $Work 'npm-hello') -Expect 'npm-hello-1\.0\.0\.tgz'
 
-# Go (blocked at load today).
+# For the smaller offline compiler and archive checks, see verify_go_tools.py.
 Step go go-run $go @('run', 'hello.go') -Expect 'hello from go' -Environment @{ GOCACHE = (ConvertTo-AwGuestPath (Join-Path $Work 'home\gocache')); GOPATH = (ConvertTo-AwGuestPath (Join-Path $Work 'home\go')); GOTOOLCHAIN = 'local'; GOFLAGS = '-mod=mod' } -NoRuntime -Timeout 1200
 
 $results | Export-Csv -NoTypeInformation -LiteralPath (Join-Path $Out 'summary.csv')

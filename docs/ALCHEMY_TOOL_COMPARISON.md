@@ -38,6 +38,22 @@ formats a file under a path with spaces. The check verifies that a dry
 run leaves the file alone and that a second check sees a clean file.
 See also the [SwiftFormat project check](ALCHEMY_SWIFT.md#running-a-precompiled-macos-cli).
 
+The [Go toolchain check](../scripts/apps-wave/verify_go_tools.py) uses a local
+macOS ARM64 Go distribution. It passed here with Go 1.27.3. It runs `gofmt`,
+compiles a package both directly and through `go tool compile`, compares the
+object bytes, then builds an archive that imports the first package. It also
+checks a compiler error and confirms the driver reaped the compiler child on
+both success and failure. The project, cache and home are temporary. Module
+downloads, toolchain switching and cgo are disabled.
+
+```powershell
+python.exe -I scripts/apps-wave/verify_go_tools.py `
+  --alchemy build-fx/Release/alchemy-fx.exe --goroot C:/tools/mac/go
+```
+
+This covers two local packages and the compiler driver. It does not exercise
+linking a complete Go executable or building the standard library.
+
 ## Compare the same ARM64 guest
 
 Use the universal macOS Ninja executable and an intact macOS CMake.app bundle.
