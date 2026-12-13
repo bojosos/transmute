@@ -107,7 +107,13 @@ struct GuestStack {
 };
 // reserve = usable bytes (0 = the image default). Throws std::bad_alloc.
 GuestStack allocate_guest_stack(std::uint64_t reserve);
+// A process continuation needs the caller's exact usable stack interval.
+// Includes an additional guard below lower. Never replaces existing mappings.
+GuestStack allocate_guest_stack_at(std::uint64_t lower, std::uint64_t upper);
 void free_guest_stack(const GuestStack& stack);
+// Enter a saved guest continuation with its existing LR. Unlike a fresh
+// call, the eventual return to the host is already in a saved guest frame.
+void resume_guest_prepared(GuestContext& ctx, std::uint64_t entry);
 // Makes `stack` the calling thread's current guest stack (GuestContext
 // bounds, shadow TEB StackBase/StackLimit/DeallocationStack, overflow
 // tracking) and returns the previous one with its current state. Does not

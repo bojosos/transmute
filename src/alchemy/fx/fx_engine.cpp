@@ -519,6 +519,8 @@ struct FxEngine::Stack {
     fx::GuestStack stack{};
     fx::GuestStack previous{};
     bool switched{};
+    enum class ForkState { none, prepared, armed, resumed } fork_state{ForkState::none};
+    void attach(FxEngine& owner, fx::GuestStack allocated);
 };
 
 struct FxEngine::Shared {
@@ -1301,20 +1303,56 @@ FxEngine::~FxEngine() {
     }
 }
 
+// Called with the engine's stack lock held. Guest mappings can include
+// bookkeeping-only reservations, so also check the region table.
+void FxEngine::Stack::attach(FxEngine& owner, fx::GuestStack allocated) {
+    try {
+        std::unique_lock lock(owner.shared_->memory_lock);
+        if (owner.shared_->overlaps(allocated.allocation, allocated.size))
+            throw std::runtime_error("alchemy-fx: guest stack overlaps an existing region");
+        Region region;
+        region.base = allocated.guard_end;
+        region.size = allocated.base - allocated.guard_end;
+        region.stack = true;
+        owner.shared_->regions.emplace(region.base, region);
+    } catch (...) {
+        fx::free_guest_stack(allocated);
+        throw;
+    }
+    stack = allocated;
+    if (!owner.initial_sp_set_) owner.state_.sp = stack.base;
+    owner.stack_ready_ = true;
+}
+
 void FxEngine::ensure_stack() {
     std::lock_guard guard(stack_lock_);
-    if (stack_ready_) return;
-    stack_->stack = fx::allocate_guest_stack(align_up(stack_size_, kGranule));
-    {
-        std::unique_lock lock(shared_->memory_lock);
-        Region region;
-        region.base = stack_->stack.guard_end;
-        region.size = stack_->stack.base - stack_->stack.guard_end;
-        region.stack = true;
-        shared_->regions[region.base] = region;
-    }
-    if (!initial_sp_set_) state_.sp = stack_->stack.base;
-    stack_ready_ = true;
+    if (!stack_ready_) stack_->attach(*this, fx::allocate_guest_stack(align_up(stack_size_, kGranule)));
+}
+
+void FxEngine::prepare_fork_stack(std::uint64_t lower, std::uint64_t upper) {
+    std::lock_guard guard(stack_lock_);
+    if (!main_ || stack_ready_ || initial_sp_set_)
+        throw std::logic_error("alchemy-fx: fork needs a fresh process engine");
+    if (lower >= upper || upper - lower > (1ULL << 30))
+        throw std::invalid_argument("alchemy-fx: invalid fork stack size");
+    stack_->attach(*this, fx::allocate_guest_stack_at(lower, upper));
+    stack_->fork_state = Stack::ForkState::prepared;
+    stack_size_ = upper - lower;
+}
+
+void FxEngine::resume_fork(const CpuState& state) {
+    std::lock_guard guard(stack_lock_);
+    if (stack_->fork_state != Stack::ForkState::prepared || depth_ != 0)
+        throw std::logic_error("alchemy-fx: fork stack was not prepared or was already resumed");
+    if ((state.sp & 15) || state.sp < stack_->stack.guard_end || state.sp > stack_->stack.base)
+        throw std::invalid_argument("alchemy-fx: invalid fork stack pointer");
+    const auto code = query_region(state.pc);
+    if (state.x[0] || state.pc != state.x[30] || (state.pc & 3) || !code || !code->mapped ||
+        !code->executable || code->base + code->size - state.pc < 4)
+        throw std::invalid_argument("alchemy-fx: invalid fork return state");
+    state_ = state;
+    initial_sp_set_ = true;
+    stack_->fork_state = Stack::ForkState::armed;
 }
 
 // Makes this engine's stack the calling thread's guest stack.
@@ -1327,10 +1365,10 @@ void FxEngine::enter_thread() {
     }
 }
 
-// Restores the calling thread's previous guest stack after the outermost
-// guest entry of a worker (the main engine keeps its stack current).
+// Workers and restored processes return their stack to the engine after
+// the outermost guest entry. An ordinary main engine keeps its stack current.
 void FxEngine::leave_thread() noexcept {
-    if (!main_ && stack_->switched) {
+    if ((!main_ || stack_->fork_state != Stack::ForkState::none) && stack_->switched) {
         fx::switch_guest_stack(stack_->previous);
         stack_->switched = false;
     }
@@ -1489,6 +1527,8 @@ std::unique_ptr<FxEngine> FxEngine::fork_thread(std::uint64_t entry, std::uint64
 }
 
 RunResult FxEngine::run(std::uint64_t) {
+    if (stack_->fork_state == Stack::ForkState::prepared)
+        throw std::logic_error("alchemy-fx: cannot run without restoring fork registers");
     ActiveEngine active(this);
     const bool outermost = depth_ == 0;
     enter_thread();
@@ -1503,7 +1543,12 @@ RunResult FxEngine::run(std::uint64_t) {
     store_state(state_, ctx);
     std::uint32_t exit_code = 0;
     try {
-        fx::call_guest_prepared(ctx, state_.pc);
+        if (stack_->fork_state == Stack::ForkState::armed) {
+            stack_->fork_state = Stack::ForkState::resumed;
+            fx::resume_guest_prepared(ctx, state_.pc);
+        } else {
+            fx::call_guest_prepared(ctx, state_.pc);
+        }
         load_state(state_, ctx);
         state_.pc = fx::kReturnToHostPc;
         exit_code = static_cast<std::uint32_t>(state_.x[0]);

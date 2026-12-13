@@ -1,6 +1,7 @@
 #include "alchemy/module_loader.hpp"
 #include "alchemy/alchemy_root.hpp"
 #include "alchemy/darwin_frameworks.hpp"
+#include "alchemy/darwin_process.hpp"
 #include "alchemy/deferred_frameworks.hpp"
 #include "alchemy/engine_adapter.hpp"
 #include "alchemy/host/files.hpp"
@@ -166,6 +167,7 @@ struct ModuleLoader::Implementation {
     using FileIdentity = std::pair<std::uint64_t, std::array<std::uint8_t, 16>>;
     std::map<FileIdentity, Module*> by_identity;
     std::uint64_t next_base{0x200000000ULL};
+    std::vector<std::uint64_t> fork_bases;
     std::uint64_t next_id{1};
     std::uint64_t next_handle{0xa10000000ULL};
 
@@ -300,7 +302,15 @@ struct ModuleLoader::Implementation {
             selected->base = next_base;
             next_base = granule_aligned(checked_add(next_base, checked_add(extent, 0x4000)));
         };
-        if (root) selected->base = main_base.value_or(selected->image.preferred_base());
+        if (!fork_bases.empty()) {
+            // Host allocations can differ between processes. Never slide a
+            // dylib underneath pointers copied from the caller's address space.
+            if (modules.size() >= fork_bases.size()) throw std::runtime_error("unexpected fork dependency");
+            selected->base = fork_bases[modules.size()];
+            if (root && selected->base != main_base.value_or(selected->image.preferred_base()))
+                throw std::runtime_error("fork executable base mismatch");
+            if (!root) next_base = std::max(next_base, granule_aligned(checked_add(selected->base, checked_add(extent, 0x4000))));
+        } else if (root) selected->base = main_base.value_or(selected->image.preferred_base());
         else place();
         for (const auto& path : selected->image.runpaths()) {
             std::filesystem::path expanded;
@@ -320,6 +330,10 @@ struct ModuleLoader::Implementation {
             } catch (const std::exception&) {
                 // A dylib's range taken by another host thread after the
                 // availability check: place it at the next free range.
+                if (!fork_bases.empty()) {
+                    if (!context.main_engine().is_range_available(selected->base, extent)) throw ForkImageConflict{};
+                    throw;
+                }
                 if (root || attempt >= 8 || context.main_engine().is_range_available(selected->base, extent)) throw;
                 place();
             }
@@ -1044,6 +1058,25 @@ void ModuleLoader::initialize(std::span<const std::uint64_t> startup) {
     { std::lock_guard lock(loader.mutex); loader.startup.assign(startup.begin(), startup.end()); }
     if (!loader.main) throw std::runtime_error("main module has not been loaded");
     loader.initialize_module(*loader.main);
+}
+
+void ModuleLoader::require_fork_layout(std::vector<std::uint64_t> bases) {
+    auto& loader = *implementation_;
+    std::lock_guard lock(loader.mutex);
+    if (!loader.modules.empty() || bases.empty()) throw std::runtime_error("invalid fork image list");
+    loader.fork_bases = std::move(bases);
+}
+
+void ModuleLoader::resume_after_fork(std::array<std::uint64_t, 4> startup) {
+    auto& loader = *implementation_;
+    std::lock_guard lock(loader.mutex);
+    if (!loader.main || loader.modules.size() != loader.fork_bases.size())
+        throw std::runtime_error("fork requires the original set of loaded images");
+    loader.fork_bases.clear();
+    loader.startup.assign(startup.begin(), startup.end());
+    // Remapping binds the images. Their constructors already ran in the
+    // parent, including those of dependencies encountered by later dlopen.
+    for (auto& module : loader.modules) module->initialized = true;
 }
 
 std::uint64_t ModuleLoader::open(std::string_view path, unsigned flags, std::uint64_t caller) {

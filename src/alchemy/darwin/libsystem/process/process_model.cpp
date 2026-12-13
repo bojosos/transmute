@@ -3,6 +3,7 @@
 // (docs/ALCHEMY_PROCESS.md). Part of DarwinServices::Impl (services_impl.hpp,
 // one of its translation units); the host machinery is launch.cpp.
 #include "alchemy/darwin/libsystem/services_impl.hpp"
+#include "alchemy/darwin/libsystem/process/fork_snapshot.hpp"
 #include "alchemy/deferred_frameworks.hpp"
 
 namespace alchemy {
@@ -494,6 +495,14 @@ std::vector<ChildFd> child_descriptors(const Overlay& table, const std::set<int>
 }
 } // namespace
 
+std::vector<std::uint64_t> DarwinServices::prepare_fork(transmute::ReferenceEngine& engine, const ChildLaunch& launch) {
+    return ForkSnapshot::prepare(engine, launch);
+}
+
+void DarwinServices::restore_fork(const ChildLaunch& launch) {
+    ForkSnapshot::restore(*impl_, impl_->context.main_engine(), launch);
+}
+
 void DarwinServices::Impl::install_process_services() {
     // ---- portable descriptors (Mach fileports) ----
     context.export_descriptor = [this](int fd, std::uint32_t target) -> std::optional<PortableDescriptor> {
@@ -924,7 +933,40 @@ void DarwinServices::Impl::install_process_services() {
         children[pseudo.pid] = std::move(pseudo);
         return child->pseudo_pid;
     };
-    install("_fork", fork);
+    // Keep vfork on its synchronous path. Process fork resumes the caller's
+    // continuation in a fresh FX process and never executes guest code on
+    // the parent's behalf. A failed restore must not silently retry in-place.
+    const bool process_fork = host::process::environment("ALCHEMY_FORK_MODE") == "process";
+    install("_fork", [this, process_fork, fork, base_request, current_environment, register_child]
+            (transmute::CpuState& s, transmute::GuestMemory& m) -> std::uint64_t {
+        if (!process_fork || fork_child) return fork(s, m);
+        if constexpr (!engine_can_stop<transmute::ReferenceEngine>) throw ServiceError{enosys};
+        try {
+            auto request = base_request(current_environment());
+            const auto images = context.images();
+            if (context.executable.empty() || images.empty()) throw ProcessError(enotsup_error, "missing fork executable");
+            request.target.host_program = context.executable;
+            request.target.guest_program = guest_path_string(context.executable);
+            request.target.argv = context.arguments;
+            request.launch_options.push_back("--load-base");
+            request.launch_options.push_back(std::to_string(images.front().header));
+            const auto table = snapshot_table<Impl, FdOverlay>(*this, request.cwd, request.umask);
+            std::set<int> inherited;
+            for (const auto& [fd, slot] : table.slots) { static_cast<void>(slot); inherited.insert(fd); }
+            request.fds = child_descriptors(table, &inherited);
+            if (request.fds.size() != table.slots.size()) throw ProcessError(enotsup_error, "non-inheritable descriptor at fork");
+            std::vector<host::OwnedHandle> sections;
+            request.fork_snapshot = ForkSnapshot::capture(*this, table, s, sections);
+            const auto spawned = spawn_fork_child(request, sections);
+            register_child(spawned, request.pgid, request.target.guest_program, true);
+            return spawned.pid;
+        } catch (const ProcessError& error) {
+            std::cerr << "alchemy: process fork: " << error.what() << std::endl;
+            throw ServiceError{error.error()};
+        } catch (const std::bad_alloc&) {
+            throw ServiceError{enomem};
+        }
+    });
     install("_vfork", fork);
     // daemon(3) keeps running the program in a forked child, which fork
     // emulation cannot do (its child runs only up to exec or _exit).

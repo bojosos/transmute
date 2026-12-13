@@ -370,12 +370,11 @@ void refresh_helpers(unsigned id, const void* function) {
 
 namespace transmute::fx {
 
-GuestStack allocate_guest_stack(std::uint64_t reserve) {
-    if (reserve == 0) reserve = rt::image_stack_reserve();
-    reserve = std::max(rt::round_up(reserve, rt::kStackGranularity), rt::kStackGranularity);
+static GuestStack reserve_stack(std::uint64_t reserve, void* placement) {
     const auto total = reserve + rt::kGuardSize;
-    auto* memory = static_cast<std::uint8_t*>(host::vm::reserve(nullptr, total, host::vm::kReadWrite));
-    if (!memory || !host::vm::commit(memory + rt::kGuardSize, reserve, host::vm::kReadWrite)) {
+    auto* memory = static_cast<std::uint8_t*>(host::vm::reserve(placement, total, host::vm::kReadWrite));
+    if (!memory || (placement && memory != placement) ||
+        !host::vm::commit(memory + rt::kGuardSize, reserve, host::vm::kReadWrite)) {
         if (memory) host::vm::release(memory);
         throw std::bad_alloc();
     }
@@ -386,6 +385,19 @@ GuestStack allocate_guest_stack(std::uint64_t reserve) {
     stack.base = stack.allocation + total;
     stack.limit = stack.guard_end;
     return stack;
+}
+
+GuestStack allocate_guest_stack(std::uint64_t reserve) {
+    if (reserve == 0) reserve = rt::image_stack_reserve();
+    reserve = std::max(rt::round_up(reserve, rt::kStackGranularity), rt::kStackGranularity);
+    return reserve_stack(reserve, nullptr);
+}
+
+GuestStack allocate_guest_stack_at(std::uint64_t lower, std::uint64_t upper) {
+    if (lower <= rt::kGuardSize || upper <= lower || upper > kReturnToHostPc ||
+        (lower | upper) % rt::kStackGranularity != 0)
+        throw std::invalid_argument("invalid fixed guest stack bounds");
+    return reserve_stack(upper - lower, reinterpret_cast<void*>(lower - rt::kGuardSize));
 }
 
 void free_guest_stack(const GuestStack& stack) {

@@ -610,6 +610,8 @@ int launch(const std::vector<std::string>& arguments, const std::vector<std::str
         if (options.child && result.signal)
             return static_cast<int>(alchemy::child_signal_exit_marker | static_cast<std::uint32_t>(result.signal));
         return static_cast<int>(result.exit_code);
+    } catch (const alchemy::ForkImageConflict&) {
+        return alchemy::fork_image_conflict_exit;
     } catch (const std::exception& error) {
         std::cerr << "alchemy: " << error.what() << '\n';
         return 1;

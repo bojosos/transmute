@@ -3,6 +3,7 @@
 #include "alchemy/macho.hpp"
 #include "alchemy/process_context.hpp"
 
+#include <array>
 #include <memory>
 #include <span>
 
@@ -24,6 +25,8 @@ public:
     // source must be the loader's executable): the image is not read twice.
     [[nodiscard]] std::uint64_t load_main(MachOImage parsed);
     void initialize(std::span<const std::uint64_t> startup);
+    void require_fork_layout(std::vector<std::uint64_t> bases);
+    void resume_after_fork(std::array<std::uint64_t, 4> startup);
     [[nodiscard]] std::uint64_t open(std::string_view path, unsigned flags,
                                      std::uint64_t caller = 0);
     [[nodiscard]] std::optional<RuntimeExport> symbol(std::uint64_t handle,

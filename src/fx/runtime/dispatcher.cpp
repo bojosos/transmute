@@ -317,10 +317,11 @@ void push_return_to_host(GuestContext& ctx) {
     ++ctx.rsb_top;
 }
 
-// Runs `entry` with x30 = kReturnToHostPc; restores the saved state after.
+// New calls return to kReturnToHostPc. A resumed guest already has an LR
+// and an outer return address in the inherited frames.
 // host_rsp and MXCSR are restored too: a C++ exception unwinding through
 // translated frames (unwind info from the arena) skips dispatch_exit.
-void invoke(GuestContext& ctx, std::uint64_t entry, const SavedState& saved) {
+void invoke(GuestContext& ctx, std::uint64_t entry, const SavedState& saved, bool resume = false) {
     auto& ts = *static_cast<ThreadState*>(ctx.thread);
     const bool from_guest_mxcsr = ctx.fp_mxcsr_live != 0;
     const unsigned saved_mxcsr = _mm_getcsr();
@@ -365,7 +366,7 @@ void invoke(GuestContext& ctx, std::uint64_t entry, const SavedState& saved) {
     // of the outermost guest entry only (see ThreadState::borrowed).
     if (ctx.nesting == 0 && ts.borrowed)
         if (void* activation = guest_activation_context()) restore.activation_cookie = host::activate_context(activation);
-    ctx.x[30] = kReturnToHostPc;
+    if (!resume) ctx.x[30] = kReturnToHostPc;
     ctx.pc = entry;
     push_return_to_host(ctx);
     ++ctx.nesting;
@@ -600,6 +601,14 @@ void call_guest_prepared(GuestContext& ctx, std::uint64_t entry) {
     rt::SavedState saved;
     rt::save_state(ctx, saved);
     rt::invoke(ctx, entry, saved);
+}
+
+void resume_guest_prepared(GuestContext& ctx, std::uint64_t entry) {
+    rt::ensure_initialized();
+    if (ctx.nesting) throw std::logic_error("cannot resume a process inside another guest call");
+    rt::SavedState saved;
+    rt::save_state(ctx, saved);
+    rt::invoke(ctx, entry, saved, true);
 }
 
 std::uint64_t call_guest(std::uint64_t entry, std::span<const std::uint64_t> args) {

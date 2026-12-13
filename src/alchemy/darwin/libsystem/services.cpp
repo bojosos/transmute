@@ -790,14 +790,38 @@ void DarwinServices::Impl::install_all() {
     context.calling_engine().write64(canary, 0x8a13be027ff30000ULL);
     context.install_export(std::string(system_library), "___stack_chk_guard", {canary, ExportKind::data});
     // libm: install_darwin_numeric (misc/numeric_math.cpp).
-    install("_mmap", [this](auto& s, auto& m) {
+    const bool fork_sections = host::process::environment("ALCHEMY_FORK_MODE") == "process" &&
+                               engine_can_stop<transmute::ReferenceEngine>;
+    install("_mmap", [this, fork_sections](auto& s, auto& m) {
         constexpr std::uint64_t map_shared = 1, map_private = 2, map_anonymous = 0x1000;
         auto flags = s.x[3];
         const auto protection = s.x[2];
-        // Shared anonymous memory is shared only with fork children; the fork
-        // emulation shares the whole address space anyway and exec'd children
-        // start fresh, so it is ordinary anonymous memory here.
-        if ((flags & map_shared) && (flags & map_anonymous) && !(flags & map_private)) flags = (flags & ~map_shared) | map_private;
+        if ((flags & map_shared) && (flags & map_anonymous) && !(flags & map_private)) {
+            if (fork_sections) {
+                // A fork must inherit a view of the same anonymous object.
+                // Give that object a process-independent key for shared waits.
+                if (!s.x[1] || s.x[5] || s.x[1] > transfer_limit || (protection & ~3ULL) ||
+                    (flags & ~(map_shared | map_anonymous | 0x40ULL | 0x200ULL | 0x400ULL))) throw ServiceError{einval};
+                const auto size = page_round(s.x[1]);
+                const auto handle = host::sections::create_section(size);
+                if (!handle) throw ServiceError{enomem};
+                const host::OwnedHandle owned(*handle);
+                std::optional<std::uint64_t> mapped;
+                try {
+                    mapped = engine_map_section(context.main_engine(), 0, size, reinterpret_cast<void*>(handle->value),
+                                                0, size, true, (protection & 3) != 0, (protection & 2) != 0);
+                } catch (const std::exception&) { throw ServiceError{enomem}; }
+                if (!mapped) throw ServiceError{enosys};
+                static std::atomic<std::uint64_t> next_object{};
+                auto key = "anon-" + std::to_string(process_id()) + "-" + std::to_string(++next_object);
+                std::lock_guard lock(mutex);
+                mappings.emplace(*mapped, Mapping{size, false, true, true, std::move(key), 0, size});
+                section_mappings.fetch_add(1);
+                return *mapped;
+            }
+            // The synchronous worker already shares its parent's address space.
+            flags = (flags & ~map_shared) | map_private;
+        }
         else if (flags & map_shared) {
             if (const auto mapped = map_shared_file(s.x[0], s.x[1], protection, flags, static_cast<int>(s.x[4]), s.x[5]))
                 return mapped;

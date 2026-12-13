@@ -8,6 +8,7 @@
 #include "alchemy/host/net.hpp"
 #include "alchemy/host/process.hpp"
 #include "alchemy/host/sections.hpp"
+#include "alchemy/host/sync.hpp"
 #include "alchemy/host/vm.hpp"
 #include "alchemy/path.hpp"
 #include "alchemy/process_tree.hpp"
@@ -69,12 +70,23 @@ std::string native_text(const std::filesystem::path& path) {
 
 // ---- launch specification -------------------------------------------------------
 constexpr std::array<char, 8> spec_magic{'A', 'L', 'C', 'H', 'S', 'P', 'C', '2'};
+// Ordinary launches retain the existing format. A fork prefixes the regular
+// fields with its event and snapshot length. The snapshot follows the fields
+// so the parent can write it directly into the inherited section.
+constexpr std::array<char, 8> fork_magic{'A', 'L', 'C', 'H', 'F', 'R', 'K', '1'};
+constexpr std::size_t max_spec_fields = 16U * 1024 * 1024;
+constexpr std::uint64_t fork_ready_timeout_ns = 30'000'000'000ULL;
 
 class SpecWriter {
 public:
     void u32(std::uint32_t value) { for (int i = 0; i < 4; ++i) bytes.push_back(static_cast<std::uint8_t>(value >> (8 * i))); }
     void u64(std::uint64_t value) { u32(static_cast<std::uint32_t>(value)); u32(static_cast<std::uint32_t>(value >> 32)); }
-    void blob(std::span<const std::uint8_t> value) { u32(static_cast<std::uint32_t>(value.size())); bytes.insert(bytes.end(), value.begin(), value.end()); }
+    void blob(std::span<const std::uint8_t> value) {
+        if (bytes.size() > max_spec_fields || value.size() > max_spec_fields - bytes.size())
+            throw ProcessError(e2big, "child launch specification is too large");
+        u32(static_cast<std::uint32_t>(value.size()));
+        bytes.insert(bytes.end(), value.begin(), value.end());
+    }
     void string(std::string_view value) { blob(std::span(reinterpret_cast<const std::uint8_t*>(value.data()), value.size())); }
     void strings(const std::vector<std::string>& values) { u32(static_cast<std::uint32_t>(values.size())); for (const auto& value : values) string(value); }
     std::vector<std::uint8_t> bytes;
@@ -89,6 +101,7 @@ public:
         at += 4; return value;
     }
     std::uint64_t u64() { const auto low = u32(); return low | (static_cast<std::uint64_t>(u32()) << 32); }
+    std::span<const std::uint8_t> remaining() const { return data.subspan(at); }
     std::vector<std::uint8_t> blob() { const auto size = u32(); need(size); std::vector<std::uint8_t> value(data.begin() + static_cast<std::ptrdiff_t>(at), data.begin() + static_cast<std::ptrdiff_t>(at + size)); at += size; return value; }
     std::string string() { const auto value = blob(); return {value.begin(), value.end()}; }
     std::vector<std::string> strings() { const auto count = u32(); if (count > (1U << 20)) bad(); std::vector<std::string> values; for (std::uint32_t i = 0; i < count; ++i) values.push_back(string()); return values; }
@@ -99,9 +112,14 @@ private:
     std::size_t at{};
 };
 
-std::vector<std::uint8_t> encode(const ChildLaunch& launch) {
+std::vector<std::uint8_t> encode(const ChildLaunch& launch, host::Handle ready, std::size_t snapshot_size) {
     SpecWriter w;
-    for (const auto c : spec_magic) w.bytes.push_back(static_cast<std::uint8_t>(c));
+    const auto& magic = ready ? fork_magic : spec_magic;
+    for (const auto c : magic) w.bytes.push_back(static_cast<std::uint8_t>(c));
+    if (ready) {
+        w.u64(ready.value);
+        w.u32(static_cast<std::uint32_t>(snapshot_size));
+    }
     w.string(launch.tool);
     w.string(text_of(launch.host_program));
     w.string(launch.guest_program);
@@ -121,14 +139,29 @@ std::vector<std::uint8_t> encode(const ChildLaunch& launch) {
     }
     w.u32(static_cast<std::uint32_t>(launch.special_ports.size()));
     for (const auto& [which, wire] : launch.special_ports) { w.u32(which); w.blob(wire); }
+    if (w.bytes.size() > max_spec_fields) throw ProcessError(e2big, "child launch specification is too large");
     return std::move(w.bytes);
 }
 
-ChildLaunch decode(std::span<const std::uint8_t> bytes) {
-    if (bytes.size() < spec_magic.size() || std::memcmp(bytes.data(), spec_magic.data(), spec_magic.size()) != 0)
+ChildLaunch decode(std::span<const std::uint8_t> bytes, host::Handle mapping) {
+    const bool forked = bytes.size() >= fork_magic.size() && std::memcmp(bytes.data(), fork_magic.data(), fork_magic.size()) == 0;
+    if (bytes.size() < spec_magic.size() || (!forked && std::memcmp(bytes.data(), spec_magic.data(), spec_magic.size()) != 0))
         throw std::runtime_error("Alchemy child launch specification has an unknown format");
-    SpecReader r(bytes.subspan(spec_magic.size()));
     ChildLaunch launch;
+    auto fields = bytes.subspan(spec_magic.size());
+    std::uint32_t snapshot_size = 0;
+    if (forked) {
+        SpecReader header(fields);
+        const auto ready = header.u64();
+        snapshot_size = header.u32();
+        if (!ready || ready >= UINTPTR_MAX || ready == mapping.value || !snapshot_size ||
+            snapshot_size > max_fork_snapshot_size || snapshot_size > header.remaining().size())
+            throw std::runtime_error("Alchemy fork launch header is malformed");
+        fields = header.remaining().first(header.remaining().size() - snapshot_size);
+        launch.fork_ready = std::make_shared<host::OwnedHandle>(host::Handle{static_cast<std::uintptr_t>(ready)});
+    }
+    if (bytes.size() - snapshot_size > max_spec_fields) throw std::runtime_error("Alchemy child launch specification is too large");
+    SpecReader r(fields);
     launch.tool = r.string();
     launch.host_program = utf8_path(r.string());
     launch.guest_program = r.string();
@@ -154,6 +187,16 @@ ChildLaunch decode(std::span<const std::uint8_t> bytes) {
     for (std::uint32_t i = 0; i < specials; ++i) {
         const auto which = r.u32();
         launch.special_ports.emplace_back(which, r.blob());
+    }
+    if (!r.remaining().empty()) throw std::runtime_error("Alchemy child launch specification has trailing data");
+    if (forked) {
+        if (!launch.tool.empty() || launch.host_program.empty())
+            throw std::runtime_error("Alchemy fork requires a guest executable");
+        for (const auto& fd : launch.fds)
+            if (fd.handle == launch.fork_ready->get().value)
+                throw std::runtime_error("Alchemy fork event aliases an inherited descriptor");
+        const auto snapshot = bytes.last(snapshot_size);
+        launch.fork_snapshot.assign(snapshot.begin(), snapshot.end());
     }
     return launch;
 }
@@ -396,7 +439,14 @@ ExecTarget resolve_exec(std::string_view guest_path, std::vector<std::string> ar
 
 // ---- process creation -------------------------------------------------------------------------
 SpawnedProcess spawn_child(const SpawnRequest& request) {
+    return spawn_fork_child(request, {});
+}
+
+static SpawnedProcess spawn_once(const SpawnRequest& request, std::span<const host::OwnedHandle> sections) {
     using libsystem::darwin_spawn_errno;
+    const auto snapshot_size = request.fork_snapshot.size();
+    if (snapshot_size > max_fork_snapshot_size) throw ProcessError(e2big, "fork snapshot exceeds 64 MiB");
+    if (request.fds.size() > 4096) throw ProcessError(e2big, "too many descriptors in child launch");
     struct Owned {
         std::vector<host::Handle> handles;
         ~Owned() { for (const auto handle : handles) host::close(handle); }
@@ -408,6 +458,15 @@ SpawnedProcess spawn_child(const SpawnRequest& request) {
         owned.handles.push_back(*copy);
         return *copy;
     };
+    host::Handle ready;
+    if (snapshot_size) {
+        if (!request.target.tool.empty() || request.target.host_program.empty())
+            throw ProcessError(einval, "fork requires a guest executable");
+        const auto event = host::sync::create_event(true, false);
+        if (!event) throw ProcessError(darwin_spawn_errno(event.error()), "cannot create the fork readiness event");
+        const host::OwnedHandle original(*event);
+        ready = inheritable(original.get());
+    }
     ChildLaunch launch;
     launch.tool = request.target.tool;
     launch.host_program = request.target.host_program;
@@ -440,8 +499,8 @@ SpawnedProcess spawn_child(const SpawnRequest& request) {
     }
     // Room for the socket records written once the child's id is known (a
     // host socket export is under a kilobyte).
-    auto bytes = encode(launch);
-    const auto capacity = bytes.size() + sockets.size() * (1024 + 64) + 4096;
+    auto bytes = encode(launch, ready, snapshot_size);
+    const auto capacity = sizeof(std::uint64_t) + bytes.size() + snapshot_size + sockets.size() * (1024 + 64) + 4096;
     const auto mapping = host::sections::create_section(capacity, true);
     if (!mapping) throw ProcessError(darwin_spawn_errno(mapping.error()), "cannot create the child launch specification");
     owned.handles.push_back(*mapping);
@@ -467,6 +526,8 @@ SpawnedProcess spawn_child(const SpawnRequest& request) {
     options.standard_output = standard[1];
     options.standard_error = standard[2];
     options.inherit = owned.handles;
+    if (!sections.empty() && !snapshot_size) throw ProcessError(einval, "section inheritance requires a process fork");
+    for (const auto& section : sections) options.inherit.push_back(section.get());
     options.new_group = request.new_session || request.new_group;
     options.suspended = true;
     // The root of an Alchemy process tree (started from the host) puts its children in its
@@ -481,12 +542,17 @@ SpawnedProcess spawn_child(const SpawnRequest& request) {
         throw ProcessError(darwin_spawn_errno(spawned.error()), "cannot start the Alchemy child process");
     }
     struct Started {
-        const host::process::Child& value; bool keep{};
+        const host::process::Child& value; bool forked; bool keep{};
         ~Started() {
-            if (!keep) { static_cast<void>(host::process::terminate(value.process, 1)); host::close(value.process); }
+            if (!keep) {
+                const auto stopped = host::process::terminate(value.process, 1);
+                if (forked && (stopped || host::process::exit_code(value.process)))
+                    static_cast<void>(host::process::wait_exit(value.process));
+                host::close(value.process);
+            }
             host::close(value.thread);
         }
-    } started{*spawned};
+    } started{*spawned, snapshot_size != 0};
     if (request.special_ports) launch.special_ports = request.special_ports(spawned->pid);
     if (!sockets.empty() || !launch.special_ports.empty()) {
         for (const auto& [index, socket] : sockets) {
@@ -494,20 +560,39 @@ SpawnedProcess spawn_child(const SpawnRequest& request) {
             if (!blob) throw ProcessError(eio, "cannot pass a socket to the child (WSADuplicateSocketW)");
             launch.fds[index].blob = std::move(*blob);
         }
-        bytes = encode(launch);
+        bytes = encode(launch, ready, snapshot_size);
     }
-    if (bytes.size() > capacity) throw ProcessError(enomem, "child launch specification overflow");
+    if (bytes.size() > capacity - sizeof(std::uint64_t) - snapshot_size)
+        throw ProcessError(enomem, "child launch specification overflow");
     {
         const auto view = host::sections::map(*mapping, 0, static_cast<std::size_t>(capacity), true);
         if (!view) throw ProcessError(darwin_spawn_errno(view.error()), "cannot write the child launch specification");
         auto* target = reinterpret_cast<std::uint8_t*>(*view);
-        const auto size = static_cast<std::uint64_t>(bytes.size());
+        const auto size = static_cast<std::uint64_t>(bytes.size() + snapshot_size);
         std::memcpy(target, &size, sizeof(size));
         std::memcpy(target + sizeof(size), bytes.data(), bytes.size());
+        if (snapshot_size)
+            std::memcpy(target + sizeof(size) + bytes.size(), request.fork_snapshot.data(), snapshot_size);
         static_cast<void>(host::sections::unmap(*view));
     }
     if (const auto resumed = host::process::resume(spawned->thread); !resumed)
         throw ProcessError(darwin_spawn_errno(resumed.error()), "cannot resume the child");
+    if (ready) {
+        // The child can finish before we wake. A signalled event takes
+        // precedence over process exit so a fast _exit still succeeds.
+        const std::array wait_for{ready, spawned->process};
+        const auto result = host::sync::wait_any(wait_for, fork_ready_timeout_ns);
+        if (!result) {
+            if (result.error() == host::Error::timed_out)
+                throw ProcessError(libsystem::darwin::etimedout, "fork child timed out during restoration");
+            throw ProcessError(darwin_spawn_errno(result.error()), "cannot wait for the fork child to restore");
+        }
+        if (*result != 0) {
+            const auto code = host::process::exit_code(spawned->process);
+            if (code && *code == fork_image_conflict_exit) throw ForkImageConflict{};
+            throw ProcessError(eio, "fork child exited before restoring guest state");
+        }
+    }
     started.keep = true;
     // Diagnostic: ALCHEMY_TRACE_PROCESS=1 logs every child with its argv.
     static const bool trace = [] { const auto value = host::process::environment("ALCHEMY_TRACE_PROCESS"); return value && value->starts_with("1"); }();
@@ -524,23 +609,43 @@ SpawnedProcess spawn_child(const SpawnRequest& request) {
     return {reinterpret_cast<void*>(spawned->process.value), spawned->pid};
 }
 
+SpawnedProcess spawn_fork_child(const SpawnRequest& request, std::span<const host::OwnedHandle> sections) {
+    for (unsigned attempt = 0;; ++attempt) {
+        try {
+            return spawn_once(request, sections);
+        } catch (const ForkImageConflict&) {
+            // The previous process and its handles have been released. Only
+            // retry a pre-acknowledgement image placement conflict, once.
+            if (attempt != 0) throw ProcessError(enomem, "fork child could not reserve the original image addresses");
+        }
+    }
+}
+
 ChildLaunch read_child_launch(std::string_view handle_text) {
     std::uintptr_t value = 0;
-    for (const auto c : handle_text) {
-        const int digit = c >= '0' && c <= '9' ? c - '0' : c >= 'a' && c <= 'f' ? c - 'a' + 10 : c >= 'A' && c <= 'F' ? c - 'A' + 10 : -1;
-        if (digit < 0) throw std::runtime_error("invalid --alchemy-child-spec handle");
-        value = value * 16 + static_cast<std::uintptr_t>(digit);
-    }
-    const auto mapping = host::Handle{value};
+    const auto [end, error] = std::from_chars(handle_text.data(), handle_text.data() + handle_text.size(), value, 16);
+    if (error != std::errc{} || end != handle_text.data() + handle_text.size() || !value || value == UINTPTR_MAX)
+        throw std::runtime_error("invalid --alchemy-child-spec handle");
+    const host::OwnedHandle mapping(host::Handle{value});
     // The whole section (size 0); its extent bounds the recorded size.
-    const auto view = host::sections::map(mapping, 0, 0, false);
+    const auto view = host::sections::map(mapping.get(), 0, 0, false);
     if (!view) throw std::runtime_error("cannot read the Alchemy child launch specification");
-    struct Unmap { std::uintptr_t view; host::Handle mapping; ~Unmap() { static_cast<void>(host::sections::unmap(view)); host::close(mapping); } } unmap{*view, mapping};
+    struct Unmap { std::uintptr_t view; ~Unmap() { static_cast<void>(host::sections::unmap(view)); } } unmap{*view};
     const auto region = host::vm::query(*view);
     std::uint64_t size = 0;
+    if (!region || region->size < sizeof(size)) throw std::runtime_error("Alchemy child launch specification is truncated");
     std::memcpy(&size, reinterpret_cast<const void*>(*view), sizeof(size));
-    if (!region || size > region->size - sizeof(size)) throw std::runtime_error("Alchemy child launch specification is truncated");
-    return decode(std::span(reinterpret_cast<const std::uint8_t*>(*view) + sizeof(size), static_cast<std::size_t>(size)));
+    if (size > region->size - sizeof(size) || size > max_spec_fields + max_fork_snapshot_size)
+        throw std::runtime_error("Alchemy child launch specification is truncated or oversized");
+    return decode(std::span(reinterpret_cast<const std::uint8_t*>(*view) + sizeof(size), static_cast<std::size_t>(size)), mapping.get());
+}
+
+void acknowledge_fork(const ChildLaunch& launch) {
+    if (!launch.fork_ready || !*launch.fork_ready || launch.fork_snapshot.empty())
+        throw std::runtime_error("Alchemy fork acknowledgement without an active restore");
+    const host::OwnedHandle event(std::move(*launch.fork_ready));
+    std::vector<std::uint8_t>().swap(launch.fork_snapshot);
+    if (!host::sync::set_event(event.get())) throw std::runtime_error("cannot acknowledge Alchemy fork restoration");
 }
 
 // ---- descriptors of the root process ----------------------------------------------------------

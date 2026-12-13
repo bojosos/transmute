@@ -354,6 +354,9 @@ ProcessResult run_program(const std::filesystem::path& executable,
     if (const auto preload = child_preload_setting(options.child != nullptr, host::process::environment("TRANSMUTE_FX_PRELOAD")))
         static_cast<void>(host::process::set_environment("TRANSMUTE_FX_PRELOAD", *preload));
     transmute::ReferenceEngine engine(transmute::ExecutionStart{image.entry(base), image.stack_size()});
+    const bool fork_resume = options.child && !options.child->fork_snapshot.empty();
+    std::vector<std::uint64_t> fork_bases;
+    if (fork_resume) fork_bases = DarwinServices::prepare_fork(engine, *options.child);
     // Destroyed after the workers are joined: persist translations at the end.
     struct FlushTranslations {
         transmute::ReferenceEngine& engine;
@@ -443,6 +446,7 @@ ProcessResult run_program(const std::filesystem::path& executable,
         return stub;
     };
     ModuleLoader loader(context, source, load_base, options.dylib_directories, options.runtime_directories);
+    if (fork_resume) loader.require_fork_layout(std::move(fork_bases));
     engine.set_supervisor_call_handler([&](const transmute::SupervisorCall& call,
                                           transmute::CpuState& state,
                                           transmute::GuestMemory& memory) -> std::optional<std::uint32_t> {
@@ -502,7 +506,13 @@ ProcessResult run_program(const std::filesystem::path& executable,
         if (selected) std::this_thread::sleep_for(std::chrono::milliseconds(std::strtoull(delay->c_str(), nullptr, 10)));
     }
     try {
-        loader.initialize(startup);
+        if (fork_resume) {
+            services.restore_fork(*options.child);
+            loader.resume_after_fork({context.startup_argc, context.startup_argv, startup[2], startup[3]});
+            acknowledge_fork(*options.child);
+        } else {
+            loader.initialize(startup);
+        }
         perf::phase("initializers done: guest main starts");
         std::uint32_t exit = 0;
         std::uint64_t instructions = 0;

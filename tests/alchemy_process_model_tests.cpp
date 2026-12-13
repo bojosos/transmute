@@ -29,7 +29,7 @@
 
 namespace {
 
-struct Outcome { DWORD status{}; std::string output; double seconds{}; DWORD leftover{}; };
+struct Outcome { DWORD status{}; std::string output; double seconds{}; DWORD leftover{}, launched{}; };
 
 std::wstring wide(const std::string& text) {
     std::wstring result(text.size(), L'\0');
@@ -45,7 +45,8 @@ std::wstring quote(const std::string& argument) {
     return text + L"\"";
 }
 
-Outcome run(const std::vector<std::string>& command, DWORD timeout_ms = 180'000) {
+constexpr DWORD default_timeout_ms = 180'000;
+Outcome run(const std::vector<std::string>& command, DWORD timeout_ms = default_timeout_ms) {
     const auto job = CreateJobObjectW(nullptr, nullptr);
     JOBOBJECT_EXTENDED_LIMIT_INFORMATION limits{};
     limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
@@ -62,7 +63,8 @@ Outcome run(const std::vector<std::string>& command, DWORD timeout_ms = 180'000)
     // A defined standard input (the fixtures check the inherited descriptor set).
     const auto input = CreateFileW(L"NUL", GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, &inherit, OPEN_EXISTING, 0, nullptr);
     STARTUPINFOW startup{sizeof(startup)};
-    startup.dwFlags = STARTF_USESTDHANDLES;
+    startup.dwFlags = STARTF_USESTDHANDLES | STARTF_USESHOWWINDOW;
+    startup.wShowWindow = SW_HIDE;
     startup.hStdInput = input;
     startup.hStdOutput = write;
     startup.hStdError = write;
@@ -91,6 +93,7 @@ Outcome run(const std::vector<std::string>& command, DWORD timeout_ms = 180'000)
         Sleep(20);
     }
     outcome.leftover = accounting.ActiveProcesses;
+    outcome.launched = accounting.TotalProcesses;
     CloseHandle(job);   // ends anything left
     reader.join();
     CloseHandle(read);
@@ -220,15 +223,22 @@ int main(int argc, char** argv) {
             command.push_back(test);
             // "superuser" runs as the sudo-equivalent root identity.
             if (test == "superuser") SetEnvironmentVariableW(L"ALCHEMY_SUPERUSER", L"1");
-            const auto outcome = run(command);
+            const bool process_fork = test == "forkprocess" || test == "forkmap";
+            const auto outcome = run(command, process_fork ? 45'000 : default_timeout_ms);
             if (test == "superuser") SetEnvironmentVariableW(L"ALCHEMY_SUPERUSER", nullptr);
             const auto name = test == "exec" ? std::string("exec_in_place") : test;
             const auto expected_status = test == "exec" ? 42U : 0U;
-            const bool passed = outcome.status == expected_status && outcome.leftover == 0 &&
+            // Require a second host process, but only one run of the guest's
+            // constructor. An in-process worker cannot satisfy this check.
+            constexpr auto marker = "fork constructor";
+            const bool resumed = !process_fork || (outcome.launched >= 2 && contains(outcome.output, marker) &&
+                outcome.output.find(marker) == outcome.output.rfind(marker) && contains(outcome.output, "ok " + test));
+            const bool passed = outcome.status == expected_status && outcome.leftover == 0 && resumed &&
                 (contains(outcome.output, "ok ") && !contains(outcome.output, "FAIL"));
             std::cout << (passed ? "  ok   " : "  FAIL ") << test << (rebased ? " (rebased)" : "") << " (" << outcome.seconds << " s)\n";
             if (!passed) {
                 ++failures;
+                if (process_fork) std::cout << "    processes in job: " << outcome.launched << " (expected at least 2, one constructor)\n";
                 std::cout << "    status " << outcome.status << ", leftover processes " << outcome.leftover << "\n" << outcome.output << "\n";
             }
         }

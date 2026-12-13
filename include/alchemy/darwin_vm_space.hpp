@@ -60,6 +60,7 @@ public:
     bool replace_with_alias(std::uint64_t address, std::uint64_t length, const std::function<void()>& alias);
 
 private:
+    friend class ForkSnapshot;
     [[nodiscard]] bool owns(std::uint64_t begin, std::uint64_t end) const;   // mutex held
     void own(std::uint64_t begin, std::uint64_t end);                        // mutex held
     void disown(std::uint64_t begin, std::uint64_t end);                     // mutex held

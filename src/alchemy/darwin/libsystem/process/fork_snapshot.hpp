@@ -1,0 +1,364 @@
+#pragma once
+
+// Guest state carried by a process fork. The envelope and descriptors are
+// handled by launch.cpp. No C++ object layouts, host pointers or JIT code
+// are serialized. A failed restore exits before acknowledging the parent.
+#include "alchemy/darwin/libsystem/services_impl.hpp"
+
+namespace alchemy {
+
+class ForkSnapshot {
+    static constexpr std::uint64_t version = 0x314b524f464d4c41ULL;
+    static constexpr std::size_t max_ranges = 65536;
+    using Memory = transmute::GuestMemory;
+    using Range = std::pair<std::uint64_t, std::uint64_t>;
+
+    struct Writer {
+        std::vector<std::uint8_t> data;
+        std::span<std::uint8_t> append(std::uint64_t size) {
+            if (size > max_fork_snapshot_size - data.size()) throw ProcessError(12, "fork snapshot exceeds 64 MiB");
+            const auto offset = data.size();
+            data.resize(offset + static_cast<std::size_t>(size));
+            return std::span(data).subspan(offset);
+        }
+        void word(std::uint64_t value) {
+            auto bytes = append(8);
+            for (auto& byte : bytes) { byte = static_cast<std::uint8_t>(value); value >>= 8; }
+        }
+        void bytes(Memory& memory, std::uint64_t address, std::uint64_t size) {
+            if (size) memory.read_bytes(address, append(size));
+        }
+    };
+
+    struct Reader {
+        std::span<const std::uint8_t> data;
+        [[noreturn]] static void bad() { throw std::runtime_error("invalid Alchemy fork snapshot"); }
+        std::span<const std::uint8_t> take(std::uint64_t size) {
+            if (size > data.size()) bad();
+            const auto bytes = data.first(static_cast<std::size_t>(size));
+            data = data.subspan(bytes.size());
+            return bytes;
+        }
+        std::uint64_t word() {
+            auto bytes = take(8);
+            std::uint64_t value = 0;
+            for (unsigned i = 0; i != 8; ++i) value |= static_cast<std::uint64_t>(bytes[i]) << (8 * i);
+            return value;
+        }
+        std::uint32_t count(std::uint32_t maximum = static_cast<std::uint32_t>(max_ranges)) {
+            const auto value = word();
+            if (value > maximum) bad();
+            return static_cast<std::uint32_t>(value);
+        }
+        void expect(std::uint64_t value, const char* field) {
+            const auto parent = word();
+            if (parent != value) throw std::runtime_error(std::string("fork layout mismatch for ") + field +
+                " (parent " + std::to_string(parent) + ", child " + std::to_string(value) + ")");
+        }
+        Range stack() {
+            expect(version, "version");
+            const auto lower = word(), upper = word();
+            if (lower >= upper || upper - lower > (1ULL << 30)) bad();
+            return {lower, upper};
+        }
+    };
+
+    // A guest block inherited from malloc now owns a guest mapping. Register
+    // it with the normal release path, never with the child's native heap.
+    static void map_block(ProcessContext& context, std::uint64_t address, std::span<const std::uint8_t> bytes) {
+        const auto size = std::max<std::size_t>(1, bytes.size());
+        auto& engine = context.main_engine();
+        if (!address || size > UINT64_MAX - address || !engine.is_range_available(address, size))
+            throw std::runtime_error("fork child cannot reserve a private allocation");
+        engine.map_memory(address, size);
+        if (!context.allocations_.emplace(address, size).second) Reader::bad();
+        if (!bytes.empty()) engine.write_bytes(address, bytes);
+    }
+
+    static std::uint64_t tls_size(const std::vector<ImageRuntimeInfo>& images, std::uint64_t module) {
+        for (const auto& image : images) for (const auto& tls : image.tls)
+            if (tls.module_id == module && tls.zero_fill_size <= UINT64_MAX - tls.initial_data.size())
+                return tls.initial_data.size() + tls.zero_fill_size;
+        throw std::runtime_error("fork cannot locate the guest TLS template");
+    }
+
+    static std::vector<Range> writable_sections(Memory& memory, const ImageRuntimeInfo& image) {
+        std::vector<Range> ranges;
+        for (const auto& section : image.sections) {
+            if (!section.size) continue;
+            // These slots belong to the child's loader. In particular a
+            // thread-local descriptor can point at a generated TLV stub at a
+            // different address, even for an identical Mach-O slide. The
+            // thread's actual values are copied separately below.
+            const auto type = section.flags & 0xffU;
+            if (type == 0x6 || type == 0x7 || type == 0x10 || type == 0x13 || type == 0x14) continue;
+            const auto region = memory.query_region(section.address);
+            if (!region || !region->mapped) throw ProcessError(45, "unmapped section in fork image");
+            if (!region->writable) continue;
+            if (!region->readable || section.size > region->base + region->size - section.address)
+                throw ProcessError(45, "inaccessible section in fork image");
+            ranges.emplace_back(section.address, section.size);
+        }
+        return ranges;
+    }
+
+    static void write_vm(Writer& out, DarwinVmSpace& space) {
+        std::lock_guard lock(space.mutex_);
+        auto& engine = space.context_.main_engine();
+        // A single owned extent may span several protection runs.
+        std::vector<std::array<std::uint64_t, 3>> runs;
+        for (const auto& [begin, end] : space.owned_) {
+            for (auto address = begin; address < end;) {
+                const auto info = engine_region_from(engine, address);
+                std::uint64_t offset{}, extent{};
+                bool writable{};
+                if (const auto alias = engine_duplicate_section(engine, address, offset, extent, writable)) {
+                    host::close(host::Handle{reinterpret_cast<std::uintptr_t>(alias)});
+                    throw ProcessError(45, "cannot clone a Mach VM alias as private memory");
+                }
+                if (!info || info->base > address || !info->readable || info->executable ||
+                    info->size <= address - info->base || runs.size() >= max_ranges)
+                    throw ProcessError(45, "unsupported protection in private fork mapping");
+                const auto size = std::min(end - address, info->size - (address - info->base));
+                if (size % darwin_arm64_page_size) throw ProcessError(45, "unaligned private fork mapping");
+                runs.push_back({address, size, info->writable ? 3ULL : 1ULL});
+                address += size;
+            }
+        }
+        out.word(runs.size());
+        for (const auto& [address, size, protection] : runs) {
+            out.word(address); out.word(size); out.word(protection);
+            out.bytes(engine, address, size);
+        }
+    }
+
+    static void read_vm(Reader& in, DarwinVmSpace& space) {
+        auto& engine = space.context_.main_engine();
+        for (auto count = in.count(); count; --count) {
+            const auto address = in.word(), size = in.word(), protection = in.word();
+            if (!size || (address | size) % darwin_arm64_page_size || size > UINT64_MAX - address ||
+                (protection != 1 && protection != 3)) Reader::bad();
+            const auto bytes = in.take(size);
+            if (!engine.is_range_available(address, size)) throw std::runtime_error("fork child private mapping collision");
+            try {
+                // MAP_PRIVATE | MAP_FIXED | MAP_ANON, in unowned memory only.
+                if (space.map(address, size, 3, 0x1012) != address) Reader::bad();
+                engine.write_bytes(address, bytes);
+                if (protection != 3 && !space.protect(address, size, protection)) Reader::bad();
+            } catch (const DarwinVmError&) {
+                throw std::runtime_error("fork child could not restore private mapping");
+            }
+        }
+    }
+
+    template<class Services>
+    static void write_sections(Writer& out, Services& services, std::vector<host::OwnedHandle>& sections) {
+        auto& engine = services.context.main_engine();
+        if (services.mappings.size() > 4096) throw ProcessError(12, "too many shared mappings for fork");
+        out.word(services.mappings.size());
+        sections.reserve(services.mappings.size());
+        for (const auto& [address, mapping] : services.mappings) {
+            const auto info = engine.query_region(address);
+            if (!mapping.section || !info || info->base != address || info->size != mapping.size ||
+                !mapping.view || mapping.view > mapping.size || mapping.object.size() > 1024)
+                throw ProcessError(45, "unsupported shared mapping at fork");
+            std::uint64_t offset{}, size{};
+            bool writable{};
+            const auto raw = engine_duplicate_section(engine, address, offset, size, writable);
+            const host::OwnedHandle copy(host::Handle{reinterpret_cast<std::uintptr_t>(raw)});
+            if (!copy || offset != mapping.file_offset || (info->writable && !writable))
+                throw ProcessError(45, "cannot export shared mapping at fork");
+            const auto inherited = host::process::inheritable(copy.get());
+            if (!inherited) throw ProcessError(12, "cannot pass shared mapping to fork child");
+            sections.emplace_back(*inherited);
+            out.word(inherited->value); out.word(address); out.word(mapping.size);
+            out.word(offset); out.word(mapping.view);
+            out.word(writable); out.word(info->readable); out.word(info->writable);
+            out.word(mapping.object.size());
+            auto bytes = out.append(mapping.object.size());
+            std::copy(mapping.object.begin(), mapping.object.end(), bytes.begin());
+        }
+    }
+
+    template<class Services>
+    static void read_sections(Reader& in, Services& services, const ChildLaunch& launch) {
+        auto& engine = services.context.main_engine();
+        std::set<std::uint64_t> handles;
+        if (launch.fork_ready) handles.insert(launch.fork_ready->get().value);
+        for (const auto& fd : launch.fds) handles.insert(fd.handle);
+        for (auto count = in.count(4096); count; --count) {
+            const auto handle = in.word(), address = in.word(), size = in.word();
+            if (!handle || !handles.insert(handle).second) Reader::bad();
+            const host::OwnedHandle owned(host::Handle{static_cast<std::uintptr_t>(handle)});
+            const auto offset = in.word(), view = in.word();
+            const bool can_write = in.count(1) != 0, readable = in.count(1) != 0, writable = in.count(1) != 0;
+            const auto name = in.take(in.count(1024));
+            if (!size || !view || view > size || (address | size | offset) % darwin_arm64_page_size ||
+                address < 0x100000000ULL || size > UINT64_MAX - address || view > UINT64_MAX - offset ||
+                (writable && !can_write)) Reader::bad();
+            const auto mapped = engine_map_section(engine, address, size, reinterpret_cast<void*>(owned.get().value),
+                                                   offset, view, can_write, readable, writable);
+            if (!mapped || *mapped != address) throw std::runtime_error("fork shared mapping address conflict");
+            services.mappings.emplace(address, typename Services::Mapping{
+                size, false, true, can_write, std::string(name.begin(), name.end()), offset, view});
+            services.section_mappings.fetch_add(1);
+        }
+    }
+
+public:
+    template<class Engine>
+    static std::vector<std::uint64_t> prepare(Engine& engine, const ChildLaunch& launch) {
+        if constexpr (requires { engine.prepare_fork_stack(0, 0); }) {
+            Reader in{launch.fork_snapshot};
+            const auto [lower, upper] = in.stack();
+            engine.prepare_fork_stack(lower, upper);
+            std::vector<std::uint64_t> bases(in.count());
+            for (auto& base : bases) {
+                base = in.word();
+                if (base < 0x100000000ULL || (base & (darwin_arm64_page_size - 1))) Reader::bad();
+            }
+            return bases;
+        } else throw std::runtime_error("process fork requires alchemy-fx");
+    }
+
+    template<class Services, class Table>
+    static std::vector<std::uint8_t> capture(Services& services, const Table& table, const transmute::CpuState& s,
+                                              std::vector<host::OwnedHandle>& sections) {
+        auto& context = services.context;
+        auto& engine = context.main_engine();
+        const auto thread = context.current_thread();
+        if (&engine != &context.calling_engine() || context.thread_identities().size() != 1)
+            throw ProcessError(45, "process fork requires a single guest main thread");
+        if (!thread->autorelease_pools.empty() || !thread->key_values.empty())
+            throw ProcessError(45, "active autorelease pools or pthread key values at fork");
+        const auto [lower, upper] = engine.stack_bounds();
+        if (s.sp < lower || s.sp > upper || (s.sp & 15)) throw ProcessError(45, "fork on an alternate guest stack");
+        Writer out;
+        out.word(version); out.word(lower); out.word(upper);
+        const auto images = context.images();
+        out.word(images.size());
+        for (const auto& image : images) out.word(image.header);
+        out.word(s.sp);
+        for (auto reg : s.x) out.word(reg);
+        for (const auto& reg : s.v) { out.word(reg[0]); out.word(reg[1]); }
+        out.word(s.nzcv); out.word(s.fpcr); out.word(s.fpsr);
+        out.word(context.startup_argc); out.word(context.startup_argv);
+        out.bytes(engine, s.sp, upper - s.sp);
+        for (const auto& image : images) {
+            out.word(image.end); out.word(image.module_id);
+            out.word(image.name.size());
+            auto path = out.append(image.name.size());
+            std::copy(image.name.begin(), image.name.end(), path.begin());
+            const auto ranges = writable_sections(engine, image);
+            out.word(ranges.size());
+            for (const auto& [address, size] : ranges) {
+                out.word(address); out.word(size); out.bytes(engine, address, size);
+            }
+        }
+        std::vector<Range> heap;
+        if (!services.allocations.fork_ranges(heap, max_ranges)) throw ProcessError(12, "too many allocations for fork");
+        out.word(heap.size());
+        for (const auto& [address, size] : heap) {
+            out.word(address); out.word(size); out.bytes(engine, address, size);
+        }
+        write_vm(out, services.vm_space);
+        out.word(engine.read32(thread->errno_address));
+        out.word(thread->tls_blocks.size());
+        for (const auto& [module, base] : thread->tls_blocks) {
+            out.word(module); out.word(base); out.bytes(engine, base, tls_size(images, module));
+        }
+        out.word(thread->finalizers.size());
+        for (const auto& [function, argument] : thread->finalizers) { out.word(function); out.word(argument); }
+        {
+            std::lock_guard lock(context.mutex_);
+            out.word(context.finalizers_.size());
+            for (const auto& item : context.finalizers_) { out.word(item.function); out.word(item.argument); out.word(item.dso); }
+        }
+        out.word(table.slots.size());
+        for (const auto& [fd, slot] : table.slots) { out.word(static_cast<unsigned>(fd)); out.word(slot.cloexec); }
+        {
+            std::lock_guard lock(services.mutex);
+            write_sections(out, services, sections);
+            for (const auto& action : services.signal_actions) {
+                out.word(action.handler); out.word(action.mask); out.word(action.flags);
+            }
+            const auto& alt = services.alternate_stacks[thread->identity];
+            if (alt.active) throw ProcessError(45, "fork in active signal stack");
+            out.word(alt.base); out.word(alt.size); out.word(alt.disabled);
+            for (const auto& id : services.credential_ids) out.word(id.load());
+        }
+        return std::move(out.data);
+    }
+
+    template<class Services, class Engine>
+    static void restore(Services& services, Engine& engine, const ChildLaunch& launch) {
+        Reader in{launch.fork_snapshot};
+        auto& context = services.context;
+        const auto thread = context.thread(engine);
+        const auto bounds = in.stack();
+        if (engine.stack_bounds() != bounds) Reader::bad();
+        const auto images = context.images();
+        in.expect(images.size(), "image count");
+        for (const auto& image : images) in.expect(image.header, "image base");
+        transmute::CpuState state{};
+        state.sp = in.word();
+        if (state.sp < bounds.first || state.sp > bounds.second || (state.sp & 15)) Reader::bad();
+        for (auto& reg : state.x) reg = in.word();
+        for (auto& reg : state.v) { reg[0] = in.word(); reg[1] = in.word(); }
+        state.x[0] = 0;
+        state.pc = state.x[30];
+        state.nzcv = in.count(UINT32_MAX); state.fpcr = in.count(UINT32_MAX); state.fpsr = in.count(UINT32_MAX);
+        context.startup_argc = in.word(); context.startup_argv = in.word();
+        engine.write_bytes(state.sp, in.take(bounds.second - state.sp));
+        for (const auto& image : images) {
+            in.expect(image.end, "image end"); in.expect(image.module_id, "module ID");
+            const auto name = in.take(in.word());
+            if (std::string_view(reinterpret_cast<const char*>(name.data()), name.size()) != image.name)
+                throw std::runtime_error("fork child loaded a different image");
+            const auto ranges = writable_sections(engine, image);
+            in.expect(ranges.size(), "section count");
+            for (const auto& [address, size] : ranges) {
+                in.expect(address, "section address"); in.expect(size, "section size");
+                engine.write_bytes(address, in.take(size));
+            }
+        }
+        for (auto count = in.count(); count; --count) {
+            const auto address = in.word(), size = in.word();
+            map_block(context, address, in.take(size));
+            services.allocations.insert(address, {size, 0});
+        }
+        read_vm(in, services.vm_space);
+        engine.write32(thread->errno_address, in.count(UINT32_MAX));
+        for (auto count = in.count(); count; --count) {
+            const auto module = in.word(), base = in.word();
+            map_block(context, base, in.take(tls_size(images, module)));
+            if (!thread->tls_blocks.emplace(module, base).second) Reader::bad();
+        }
+        for (auto count = in.count(); count; --count) {
+            const auto function = in.word(), argument = in.word();
+            thread->finalizers.emplace_back(function, argument);
+        }
+        context.finalizers_.clear();
+        for (auto count = in.count(); count; --count) {
+            const auto function = in.word(), argument = in.word(), dso = in.word();
+            context.register_finalizer(function, argument, dso);
+        }
+        in.expect(launch.fds.size(), "descriptor count");
+        for (const auto& fd : launch.fds) {
+            in.expect(static_cast<unsigned>(fd.fd), "descriptor number");
+            services.set_descriptor_cloexec(fd.fd, in.count(1) != 0);
+        }
+        read_sections(in, services, launch);
+        for (auto& action : services.signal_actions) {
+            action.handler = in.word(); action.mask = in.count(UINT32_MAX); action.flags = in.count(UINT32_MAX);
+        }
+        auto& alt = services.alternate_stacks[thread->identity];
+        alt.base = in.word(); alt.size = in.word(); alt.disabled = in.count(1) != 0;
+        for (auto& id : services.credential_ids) id = in.count(UINT32_MAX);
+        if (!in.data.empty()) Reader::bad();
+        if constexpr (requires { engine.resume_fork(state); }) engine.resume_fork(state);
+        else throw std::runtime_error("process fork requires alchemy-fx");
+    }
+};
+
+} // namespace alchemy

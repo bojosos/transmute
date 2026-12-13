@@ -16,6 +16,10 @@ public:
     DarwinServices(const DarwinServices&) = delete;
     DarwinServices& operator=(const DarwinServices&) = delete;
     void install();
+    // Called only for a fork continuation, before image loading and after
+    // binding respectively. No guest code may run between these two steps.
+    static std::vector<std::uint64_t> prepare_fork(transmute::ReferenceEngine& engine, const ChildLaunch& launch);
+    void restore_fork(const ChildLaunch& launch);
     [[nodiscard]] bool handles_syscall(std::uint64_t number) const noexcept;
     [[nodiscard]] std::optional<std::uint32_t> supervisor_call(
         const transmute::SupervisorCall& call, transmute::CpuState& state,

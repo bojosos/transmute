@@ -305,6 +305,7 @@ public:
     bool jit_stats{};
 
 private:
+    friend class ForkSnapshot;
     struct Finalizer { std::uint64_t function{}, argument{}, dso{}; };
     transmute::ReferenceEngine& engine_;
     OutputWriter writer_;

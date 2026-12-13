@@ -1,3 +1,5 @@
+#include "alchemy/darwin_process.hpp"
+#include "alchemy/host/process.hpp"
 #include "alchemy/process.hpp"
 #include "test_runner.hpp"
 
@@ -7,6 +9,7 @@
 #include <stdexcept>
 #include <string>
 #include <string_view>
+#include <vector>
 
 namespace {
 // The reference x64 JIT is built for Windows hosts only (src/jit_x64_unavailable.cpp
@@ -19,6 +22,54 @@ constexpr bool kHaveX64Jit = false;
 
 void require(bool condition, const char* message) {
     if (!condition) throw std::runtime_error(message);
+}
+
+// Exercise the launch section and readiness protocol without depending on
+// guest CPU state. Include embedded zeroes and cross a 64 KiB boundary.
+std::vector<std::uint8_t> fork_payload() {
+    std::vector<std::uint8_t> bytes(65536 + 13);
+    for (std::size_t i = 0; i < bytes.size(); ++i) bytes[i] = static_cast<std::uint8_t>(i * 17);
+    return bytes;
+}
+
+int fork_test_child(std::string_view handle) {
+    const auto launch = alchemy::read_child_launch(handle);
+    require(launch.fork_snapshot == fork_payload(), "fork snapshot damaged in transit");
+    require(launch.argv.size() == 1 && launch.envp.size() == 1 && launch.envp.front() == "FORK=child",
+            "fork metadata damaged in transit");
+    if (launch.argv.front() == "fail") return 2;
+    if (launch.argv.front() == "conflict" || (launch.argv.front() == "retry" && launch.special_ports.empty()))
+        return alchemy::fork_image_conflict_exit;
+    alchemy::acknowledge_fork(launch);
+    require(launch.fork_snapshot.empty() && launch.fork_ready && !*launch.fork_ready, "fork resources still held");
+    // The same exit status after acknowledgement is an ordinary guest exit.
+    return alchemy::fork_image_conflict_exit;
+}
+
+void test_fork_transport(const char* program, const std::string& scenario) {
+    if (alchemy::host::backend() == "null") transmute::test_detail::skip_test("no host child processes");
+    alchemy::SpawnRequest request;
+    request.target.host_program = program;
+    request.target.argv = {scenario};
+    unsigned attempts = 0;
+    request.special_ports = [&](std::uint32_t) {
+        std::vector<std::pair<std::uint32_t, std::vector<std::uint8_t>>> ports;
+        if (++attempts > 1) ports.push_back({1, {1}});
+        return ports;
+    };
+    request.envp = {"FORK=child"};
+    request.launch_options = {"--fork-test-child"};
+    request.fork_snapshot = fork_payload();
+    try {
+        const auto child = alchemy::spawn_child(request);
+        const alchemy::host::OwnedHandle process(alchemy::host::Handle{reinterpret_cast<std::uintptr_t>(child.process)});
+        const auto status = alchemy::host::process::wait_exit(process.get());
+        require(scenario == "restore" || scenario == "retry", "fork succeeded without child acknowledgement");
+        require(status && *status == alchemy::fork_image_conflict_exit, "acknowledged fork exit status lost");
+    } catch (const alchemy::ProcessError& error) {
+        if (!(scenario == "fail" && error.error() == 5) && !(scenario == "conflict" && error.error() == 12)) throw;
+    }
+    require(attempts == (scenario == "retry" || scenario == "conflict" ? 2u : 1u), "incorrect fork retry count");
 }
 
 void run_fixture(const std::filesystem::path& path, std::string_view expected,
@@ -47,9 +98,15 @@ void run_fixture(const std::filesystem::path& path, std::string_view expected,
 
 int main(int argc, char** argv) {
     try {
+        if (argc == 6 && std::string_view(argv[1]) == "--fork-test-child" &&
+            std::string_view(argv[2]) == "--alchemy-child-spec") return fork_test_child(argv[3]);
         transmute::test_detail::TestRunner runner;
         runner.configure(argc, argv);
         if (argc != 9 && argc != 10) throw std::runtime_error("expected eight fixture paths and optional external binary");
+        runner.run("fork_restore_ack", [&] { test_fork_transport(argv[1], "restore"); });
+        runner.run("fork_restore_failure", [&] { test_fork_transport(argv[1], "fail"); });
+        runner.run("fork_image_retry", [&] { test_fork_transport(argv[1], "retry"); });
+        runner.run("fork_image_conflict", [&] { test_fork_transport(argv[1], "conflict"); });
         // Children of a multi-process app do not preload their app's translation cache unless asked to.
         runner.run("child_preload_setting", [] {
             require(alchemy::child_preload_setting(true, std::nullopt) == "0", "a child turns preloading off");

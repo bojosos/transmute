@@ -70,7 +70,17 @@ extern int pthread_mutex_lock(void*);
 struct kevent { unsigned long ident; short filter; unsigned short flags; unsigned int fflags; long data; void* udata; };
 struct timespec { long tv_sec; long tv_nsec; };
 extern void* mmap(void*, size_t, int, int, int, long);
+extern int ftruncate(int, long);
+extern int munmap(void*, size_t);
 extern int mprotect(void*, size_t, int);
+extern void* malloc(size_t);
+extern size_t malloc_size(const void*);
+extern void free(void*);
+extern double sqrt(double);
+typedef void (*sig_t)(int);
+extern sig_t signal(int, sig_t);
+extern int sigprocmask(int, const unsigned*, unsigned*);
+extern int sigpending(unsigned*);
 extern void* pthread_self(void);
 extern void* pthread_get_stackaddr_np(void*);
 extern size_t pthread_get_stacksize_np(void*);
@@ -690,6 +700,167 @@ static void test_child_exit(void) {
     done(t, before);
 }
 
+/* Process fork must resume the caller without replaying constructors. The
+ * driver counts the output as well, since restoring globals could hide a
+ * second call. Only these cases should affect the fixture's stdout. */
+static volatile int fork_initializations, fork_signal;
+static volatile int fork_data = 11;
+static volatile int *volatile stack_alias, *volatile heap_alias;
+
+__attribute__((constructor)) static void fork_initialize(int argc, char** argv) {
+    if (argc == 2 && (same(argv[1], "forkprocess") || same(argv[1], "forkmap"))) {
+        ++fork_initializations;
+        out(1, "fork constructor\n");
+    }
+}
+
+static void fork_handler(int sig) { fork_signal = sig; }
+
+static int receive_pid(int fd, pid_t* value) {
+    struct pollfd q = {fd, 1, 0};
+    return poll(&q, 1, 10000) == 1 && (q.revents & 1) && read(fd, value, sizeof(*value)) == sizeof(*value);
+}
+
+static void test_fork_process(const char* t, int with_map) {
+    enum { SIGUSR1 = 30, SIG_BLOCK = 1, SIG_UNBLOCK = 2, SIG_SETMASK = 3,
+             MAP_SHARED = 1, MAP_PRIVATE = 2, MAP_ANON = 0x1000, PROT_RW = 3, SIZE = 32768 };
+    const int before = failures;
+    const pid_t parent = getpid();
+    const unsigned bit = 1U << (SIGUSR1 - 1);
+    unsigned pending = 0, mask = 0;
+    int up[2], down[2], status = -1;
+    volatile int local = 17;
+    volatile int* heap = malloc(sizeof(int));
+    volatile unsigned char *map = 0, *shared = 0, *file = 0;
+    char file_name[80] = "/tmp/alchemy-fork-";
+    fork_local = 29;
+    volatile int* tls_alias = &fork_local;
+    if (!heap || pipe(up) || pipe(down)) { check(0, t, "allocation or pipes", errno); return; }
+    if (with_map) {
+        map = mmap(0, SIZE, PROT_RW, MAP_PRIVATE | MAP_ANON, -1, 0);
+        if (map == (void*)-1) { check(0, t, "anonymous mapping", errno); return; }
+        map[0] = 44;
+        map[SIZE - 1] = 45;
+        shared = mmap(0, SIZE, PROT_RW, MAP_SHARED | MAP_ANON, -1, 0);
+        if (shared == (void*)-1) { check(0, t, "shared mapping", errno); return; }
+        shared[0] = 46;
+        shared[SIZE - 1] = 47;
+        number(file_name + length(file_name), parent);
+        const int fd = open(file_name, O_RDWR | O_CREAT | 0x800 /* O_EXCL */, 0600);
+        if (fd < 0 || ftruncate(fd, SIZE)) { check(0, t, "create shared file", errno); return; }
+        file = mmap(0, SIZE, PROT_RW, MAP_SHARED, fd, 0);
+        close(fd); /* The child must inherit the view even after close. */
+        if (file == (void*)-1) { check(0, t, "map shared file", errno); unlink(file_name); return; }
+        file[0] = 48;
+    }
+    stack_alias = &local;
+    heap_alias = heap;
+    fork_data = 12;
+    *heap = 42;
+    /* FD_CLOEXEC survives fork. Mark the read end used by the child. */
+    check(fcntl(down[0], F_SETFD, FD_CLOEXEC) == 0, t, "mark CLOEXEC", errno);
+    check(signal(SIGUSR1, fork_handler) != (sig_t)-1 && !sigprocmask(SIG_BLOCK, &bit, 0) &&
+          !kill(parent, SIGUSR1) && !sigpending(&pending) && (pending & bit), t, "queue parent signal", errno);
+    if (failures != before) return;
+    register double saved __asm__("d8") = (double)local + 0.25;
+    __asm__ volatile("" : "+w"(saved));
+    const pid_t pid = fork();
+    __asm__ volatile("" : "+w"(saved));
+    check(saved == 17.25, t, "callee saved d8", (long)saved);
+    if (pid < 0) { check(0, t, "fork", errno); return; }
+    pid_t received = 0;
+    if (!pid) {
+        close(up[0]); close(down[1]);
+        const pid_t child = getpid();
+        check(child != parent && getppid() == parent, t, "child identity", child);
+        check(fork_initializations == 1, t, "child constructor state", fork_initializations);
+        check(fork_local == 29 && *tls_alias == 29, t, "inherited thread local", fork_local);
+        fork_local = 30;
+        check(fcntl(down[0], F_GETFD) == FD_CLOEXEC, t, "inherited FD_CLOEXEC", errno);
+        check(!sigprocmask(SIG_SETMASK, 0, &mask) && (mask & bit) && !sigpending(&pending) && !pending,
+              t, "inherited mask, empty pending set", pending);
+        check(!kill(child, SIGUSR1) && !fork_signal && !sigprocmask(SIG_UNBLOCK, &bit, 0) &&
+              fork_signal == SIGUSR1, t, "inherited handler", fork_signal);
+        check(stack_alias == &local && heap_alias == heap && fork_data == 12 && local == 17 && *heap == 42,
+              t, "inherited data and pointers", local);
+        check(malloc_size((void*)heap) >= sizeof(int) && sqrt((double)*stack_alias + 8.0) == 5.0,
+              t, "inherited allocation and math call", *heap);
+        if (map) {
+            check(map[0] == 44 && map[SIZE - 1] == 45, t, "inherited mapping", map[0]);
+            map[0] = 64;
+            check(shared[0] == 46 && shared[SIZE - 1] == 47, t, "inherited shared memory", shared[0]);
+            shared[0] = 65;
+            check(file[0] == 48, t, "inherited shared file", file[0]);
+            file[0] = 66;
+        }
+        fork_data = 51;
+        *stack_alias = 52;
+        *heap_alias = 53;
+        /* The child cannot finish until the parent returns from fork and
+         * writes back, and the parent checks its values while we are live. */
+        check(write(up[1], &child, sizeof(child)) == sizeof(child) && receive_pid(down[0], &received) &&
+              received == parent, t, "child pipe exchange", received);
+        check(fork_data == 51 && local == 52 && *heap == 53, t, "parent writes leaked", local);
+        check(fork_local == 30 && *tls_alias == 30, t, "parent TLS write leaked", fork_local);
+        if (map) {
+            check(shared[SIZE - 1] == 75, t, "missing parent shared write", shared[SIZE - 1]);
+            check(!munmap((void*)shared, SIZE), t, "child shared munmap", errno);
+            check(file[SIZE - 1] == 76 && !munmap((void*)file, SIZE), t, "parent shared file write", 0);
+            check(map[0] == 64 && map[SIZE - 1] == 45, t, "parent mapping write leaked", map[SIZE - 1]);
+            check(!munmap((void*)map, SIZE), t, "child munmap", errno);
+        }
+        free((void*)heap);
+        _exit(failures ? 1 : 37);
+    }
+    close(up[1]); close(down[0]);
+    const int ready = receive_pid(up[0], &received);
+    check(ready && received == pid && getpid() == parent, t, "child pid from pipe", received);
+    check(waitpid(pid, &status, WNOHANG) == 0, t, "child still running", status);
+    check(fork_data == 12 && local == 17 && *heap == 42 && !fork_signal, t, "child writes leaked", local);
+    check(!sigpending(&pending) && (pending & bit) && !sigprocmask(SIG_UNBLOCK, &bit, 0) &&
+          fork_signal == SIGUSR1, t, "parent pending signal", fork_signal);
+    fork_data = 71;
+    check(fork_local == 29, t, "child TLS write leaked", fork_local);
+    fork_local = 31;
+    local = 72;
+    *heap = 73;
+    if (map) {
+        check(map[0] == 44, t, "child mapping write leaked", map[0]);
+        map[SIZE - 1] = 74;
+        check(shared[0] == 65, t, "missing child shared write", shared[0]);
+        shared[SIZE - 1] = 75;
+        check(file[0] == 66, t, "child shared file write", file[0]);
+        file[SIZE - 1] = 76;
+    }
+    if (ready) check(write(down[1], &parent, sizeof(parent)) == sizeof(parent), t, "parent pipe reply", errno);
+    close(down[1]); close(up[0]);
+    check(waitpid(pid, &status, 0) == pid && WIFEXITED(status) && WEXITSTATUS(status) == 37,
+          t, "child exit status", status);
+    check(fork_data == 71 && local == 72 && *heap == 73, t, "parent data after wait", local);
+    if (map) {
+        check(map[0] == 44 && map[SIZE - 1] == 74, t, "child unmap affected parent", map[0]);
+        check(shared[0] == 65 && shared[SIZE - 1] == 75, t, "child shared unmap affected parent", shared[0]);
+        check(!munmap((void*)shared, SIZE), t, "parent shared munmap", errno);
+        check(!munmap((void*)file, SIZE) && !unlink(file_name), t, "shared file cleanup", errno);
+        check(!munmap((void*)map, SIZE), t, "parent munmap", errno);
+    }
+    free((void*)heap);
+    done(t, before);
+}
+
+static void test_fork_limit(void) {
+    const int before = failures; const char* t = "forklimit";
+    const size_t size = 65UL * 1024 * 1024;
+    volatile unsigned char* bytes = mmap(0, size, 3, 0x1002, -1, 0);
+    if (bytes == (void*)-1) { check(0, t, "reserve private range", errno); return; }
+    bytes[0] = 17;
+    pid_t pid = fork();
+    if (!pid) { bytes[0] = 42; _exit(1); }
+    check(pid == -1 && errno == 12 /* ENOMEM */, t, "oversized snapshot accepted", pid);
+    check(bytes[0] == 17 && !munmap((void*)bytes, size), t, "parent mapping changed", 0);
+    done(t, before);
+}
+
 static void test_shell(void) {
     const int before = failures; const char* t = "shell";
     int p[2]; char b[256]; pid_t pid; int status;
@@ -831,6 +1002,8 @@ int main(int argc, char** argv) {
     else if (same(test, "kill")) test_kill();
     else if (same(test, "violation")) test_violation();
     else if (same(test, "childexit")) test_child_exit();
+    else if (same(test, "forklimit")) test_fork_limit();
+    else if (same(test, "forkprocess") || same(test, "forkmap")) test_fork_process(test, same(test, "forkmap"));
     else if (same(test, "shell")) test_shell();
     else if (same(test, "shellsock")) test_shell_socket();
     else if (same(test, "installer")) test_installer();

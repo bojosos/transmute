@@ -18,7 +18,9 @@
 #include <cstdint>
 #include <filesystem>
 #include <functional>
+#include <memory>
 #include <optional>
+#include <span>
 #include <stdexcept>
 #include <string>
 #include <string_view>
@@ -27,10 +29,17 @@
 
 namespace alchemy {
 
+namespace host { class OwnedHandle; }
+
 // A child exits with this value | signal when a Darwin signal's default action
 // ended it (kill() from its parent, or a fatal guest signal), so waitpid can
 // report WIFSIGNALED. Top-level processes keep the shell status 128 + signal.
 inline constexpr std::uint32_t child_signal_exit_marker = 0x41430000U;
+inline constexpr std::size_t max_fork_snapshot_size = 64U * 1024 * 1024;
+// Only meaningful before the fork acknowledgement, when no guest code has
+// run. A new host process may have a different set of occupied addresses.
+struct ForkImageConflict {};
+inline constexpr int fork_image_conflict_exit = 75;
 
 // Darwin <sys/wait.h> status word for a Windows exit code of an Alchemy child.
 [[nodiscard]] std::uint32_t darwin_wait_status(std::uint32_t exit_code) noexcept;
@@ -72,6 +81,10 @@ struct ChildLaunch {
     // posix_spawnattr_setspecialport_np's ports as Mach wire rights (slot, bytes), written
     // by the parent before the child runs, so they arrive even when the parent exits at once.
     std::vector<std::pair<std::uint32_t, std::vector<std::uint8_t>>> special_ports;
+    // Only a process fork has these. Consumed on acknowledgement before
+    // guest execution, even though the rest of the launch record is const.
+    mutable std::vector<std::uint8_t> fork_snapshot;
+    std::shared_ptr<host::OwnedHandle> fork_ready;
 };
 
 // Error from process creation: a Darwin errno and a diagnostic.
@@ -129,17 +142,24 @@ struct SpawnRequest {
     // The child's special ports as wire rights, asked for once its pid is known and before
     // it runs (ChildLaunch::special_ports); empty when none was set.
     std::function<std::vector<std::pair<std::uint32_t, std::vector<std::uint8_t>>>(std::uint32_t pid)> special_ports;
+    std::vector<std::uint8_t> fork_snapshot;  // empty for spawn and exec
 };
 struct SpawnedProcess {
     void* process{};       // Windows process HANDLE owned by the caller
     std::uint32_t pid{};   // Windows process id
 };
-// Starts a child; throws ProcessError. Waits for nothing.
+// Starts a child; throws ProcessError. Only a fork waits for restoration.
 [[nodiscard]] SpawnedProcess spawn_child(const SpawnRequest& request);
+// The snapshot names these inheritable section handles by value. They are
+// borrowed until the child has acknowledged remapping them.
+[[nodiscard]] SpawnedProcess spawn_fork_child(const SpawnRequest& request, std::span<const host::OwnedHandle> sections);
 
 // ---- child side ---------------------------------------------------------------------
 // Parses "--alchemy-child-spec <hex handle>" input, maps and closes it.
 [[nodiscard]] ChildLaunch read_child_launch(std::string_view handle_text);
+// Signal successful restoration once, immediately before running the guest.
+// Releases the inherited event and invalidates references into fork_snapshot.
+void acknowledge_fork(const ChildLaunch& launch);
 // Runs a built-in tool child (no guest code). Returns its exit code.
 [[nodiscard]] int run_child_tool(const ChildLaunch& launch, const std::vector<std::string>& launch_options);
 

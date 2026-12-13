@@ -156,6 +156,11 @@ public:
     void set_jit_profiling(bool) noexcept {}
     [[nodiscard]] JitStats jit_stats(std::size_t hottest = 10) const;
     [[nodiscard]] std::pair<std::uint64_t, std::uint64_t> stack_bounds() const;
+    // A forked process must keep guest pointers into the caller's stack valid.
+    // Reserve its exact bounds before loading, then restore the stack bytes
+    // and arm the next run() to continue from the caller's saved registers.
+    void prepare_fork_stack(std::uint64_t lower, std::uint64_t upper);
+    void resume_fork(const CpuState& state);
     std::uint64_t invoke_callback(std::uint64_t address, std::uint64_t argument);
     std::uint64_t invoke_callback(std::uint64_t address, std::span<const std::uint64_t> arguments);
     // Full-register host->guest call: x0..x7, x8 (indirect result), q0..q7
