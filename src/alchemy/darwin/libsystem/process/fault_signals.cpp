@@ -6,21 +6,13 @@
 // handler with a signal frame on its stack, and the handler returns through
 // __alchemy_sigreturn or leaves with siglongjmp.
 #include "alchemy/darwin/libsystem/services_impl.hpp"
+#include "alchemy/darwin/libsystem/process/signal_frame.hpp"
 
 namespace alchemy {
 
 namespace {
 
-// The signal frame, below the faulting sp's 128-byte red zone (or at the top
-// of the alternate stack): ucontext_t at sp, its mcontext64 after it, then
-// siginfo_t. ucontext_t: uc_onstack @0, uc_sigmask @4, uc_stack @8
-// {ss_sp, ss_size, ss_flags}, uc_link @32, uc_mcsize @40, uc_mcontext @48.
-// mcontext64: es @0 {far, esr @8, exception @12}, ss @16 {x0..x28, fp @248,
-// lr @256, sp @264, pc @272, cpsr @280}, ns @288 {v0..v31, fpsr @800, fpcr @804}.
-// siginfo_t: si_signo @0, si_errno @4, si_code @8, si_pid @12, si_uid @16,
-// si_status @20, si_addr @24 (104 bytes).
-constexpr std::uint64_t kUcontext = 64, kMcontext = 816, kSiginfo = 104;
-constexpr std::uint64_t kFrame = (kUcontext + kMcontext + kSiginfo + 15) & ~15ULL;
+using signal_frame::kUcontext, signal_frame::kMcontext, signal_frame::kFrame;
 constexpr std::uint64_t kRedZone = 128;
 constexpr std::uint32_t kUnblockable = (1U << 8) | (1U << 16);   // SIGKILL, SIGSTOP
 
@@ -75,19 +67,8 @@ void DarwinServices::Impl::install_fault_signals() {
         const auto frame = (top - kFrame) & ~15ULL, machine = frame + kUcontext, info = machine + kMcontext;
         try { validate(m, frame, kFrame, true); }
         catch (const ServiceError&) { return unhandled(); }   // no room for the frame: the default action
-        m.fill_bytes(frame, 0, kFrame);
-        m.write32(frame, on_stack ? 1 : 0); m.write32(frame + 4, mask);
-        m.write64(frame + 8, alternate.base); m.write64(frame + 16, alternate.size);
-        m.write32(frame + 24, (on_stack ? 1U : 0U) | (alternate.disabled ? 4U : 0U));
-        m.write64(frame + 40, kMcontext); m.write64(frame + 48, machine);
+        signal_frame::write(m, frame, s, mask, alternate, on_stack);
         m.write64(machine, fault.address); m.write32(machine + 8, fault.esr); m.write32(machine + 12, fault.exception);
-        for (unsigned index = 0; index < 29; ++index) m.write64(machine + 16 + index * 8, s.x[index]);
-        m.write64(machine + 248, s.x[29]); m.write64(machine + 256, s.x[30]);
-        m.write64(machine + 264, s.sp); m.write64(machine + 272, s.pc); m.write32(machine + 280, s.nzcv);
-        for (unsigned index = 0; index < 32; ++index) {
-            m.write64(machine + 288 + index * 16, s.v[index][0]); m.write64(machine + 296 + index * 16, s.v[index][1]);
-        }
-        m.write32(machine + 800, s.fpsr); m.write32(machine + 804, s.fpcr);
         m.write32(info, static_cast<std::uint32_t>(fault.signal)); m.write32(info + 8, static_cast<std::uint32_t>(fault.code));
         m.write64(info + 24, fault.address);
         {

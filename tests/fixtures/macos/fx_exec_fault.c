@@ -12,7 +12,7 @@
  *     was unmapped; a mapped page without execute, and one with no access;
  *  5. a handler that returns: pc moved to lr and x0 set, every other
  *     register (x16, x17, x19..x28) and the mask as at the fault;
- *  6. a handler on the alternate stack (SA_ONSTACK);
+ *  6. fault and raised signal handlers on the alternate stack (SA_ONSTACK);
  *  7. many faults in a row.
  * With "unhandled" as argv[1]: a BLR to 0 without a handler, which ends the
  * process with SIGSEGV (status 139). No SDK headers. Prints
@@ -28,6 +28,7 @@ struct sig_action { void* handler; unsigned mask; int flags; };
 struct sig_info { int signo, error, code, pid; unsigned uid; int status; void* addr; long value, band, pad[7]; };
 struct sig_stack { void* base; size_t size; int flags; };
 extern int sigaction(int, const struct sig_action*, struct sig_action*);
+extern int raise(int);
 extern int sigprocmask(int, const unsigned*, unsigned*);
 extern int sigaltstack(const struct sig_stack*, struct sig_stack*);
 typedef int sig_jmp_buf[49];
@@ -44,6 +45,7 @@ extern void siglongjmp(sig_jmp_buf, int) __attribute__((noreturn));
 #define MAP_FAILED ((void*)-1)
 #define SIGBUS 10
 #define SIGSEGV 11
+#define SIGURG 16
 #define SA_ONSTACK 0x1
 #define SA_SIGINFO 0x40
 #define BIT(signal) (1u << ((signal) - 1))
@@ -124,6 +126,18 @@ static void* volatile got_lr;
 static volatile unsigned long got_sp;
 static volatile unsigned got_mask;
 static volatile long sink;
+
+/* Go reads uc_mcontext at offset 48 even on software-generated SIGURG.
+ * The saved SP is the interrupted thread's, before switching stacks. */
+static void raised(int signal, struct sig_info* info, void* context) {
+    const unsigned long* uc = context;
+    if (signal != SIGURG || !info || info->signo != SIGURG || !uc || uc[5] != 816 || !uc[6]) return;
+    const unsigned long* machine = (const unsigned long*)uc[6];
+    if (!machine[33] || !machine[34] || (machine[33] & 15)) return;
+    got_sp = machine[33];
+    got_mask = ((const unsigned*)context)[1];
+    got_signal = signal;
+}
 
 static void handler(int signal, struct sig_info* info, void* context) {
     char* machine = *(char**)((char*)context + 48);
@@ -248,6 +262,11 @@ int main(int argc, char** argv) {
     if (sigaltstack(&stack, 0) != 0 || !install(SA_ONSTACK)) return 6;
     if (!expect_fault(do_blr, 0, SIGSEGV, blr_after)) return 6;
     if (got_sp < (unsigned long)alternate || got_sp >= (unsigned long)alternate + sizeof alternate) return 6;
+    const struct sig_action action = {(void*)raised, 0, SA_SIGINFO | SA_ONSTACK};
+    got_signal = 0;
+    if (sigaction(SIGURG, &action, 0) || raise(SIGURG) || got_signal != SIGURG ||
+        got_mask != current_mask() || (got_sp >= (unsigned long)alternate && got_sp < (unsigned long)alternate + sizeof alternate))
+        return 6;
     if (sigaltstack(&disable, 0) != 0 || !install(0)) return 6;
     if (!expect_fault(do_blr, 0, SIGSEGV, blr_after)) return 6;
     if (got_sp >= (unsigned long)alternate && got_sp < (unsigned long)alternate + sizeof alternate) return 6;

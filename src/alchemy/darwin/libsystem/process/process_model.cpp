@@ -4,6 +4,7 @@
 // one of its translation units); the host machinery is launch.cpp.
 #include "alchemy/darwin/libsystem/services_impl.hpp"
 #include "alchemy/darwin/libsystem/process/fork_snapshot.hpp"
+#include "alchemy/darwin/libsystem/process/signal_frame.hpp"
 #include "alchemy/deferred_frameworks.hpp"
 
 namespace alchemy {
@@ -1328,6 +1329,7 @@ void DarwinServices::Impl::install_process_services() {
             if (action.flags & 4) { std::lock_guard lock(mutex); signal_table()[static_cast<std::size_t>(signal)] = SignalAction{}; }   // SA_RESETHAND
             const auto identity = context.current_thread()->identity;
             std::optional<std::uint64_t> stack_top;
+            AlternateStack alternate;
             std::uint32_t previous_mask;
             {
                 std::lock_guard lock(mutex);
@@ -1335,9 +1337,12 @@ void DarwinServices::Impl::install_process_services() {
                 previous_mask = mask;
                 const auto self = (action.flags & 0x10U) ? 0U : (1U << (signal - 1)); // SA_NODEFER
                 mask = (mask | action.mask | self) & ~((1U << 8) | (1U << 16)); // never block KILL/STOP
-                if (const auto found = alternate_stacks.find(identity); (action.flags & 1) && found != alternate_stacks.end() && !found->second.disabled && !found->second.active) {
-                    stack_top = (found->second.base + found->second.size) & ~15ULL;
-                    found->second.active = true;
+                if (const auto found = alternate_stacks.find(identity); found != alternate_stacks.end()) {
+                    alternate = found->second;
+                    if ((action.flags & 1) && !alternate.disabled && !alternate.active) {
+                        stack_top = (alternate.base + alternate.size) & ~15ULL;
+                        found->second.active = true;
+                    }
                 }
             }
             const auto invoke_handler = [&](std::uint64_t info, std::uint64_t context_argument) {
@@ -1356,12 +1361,18 @@ void DarwinServices::Impl::install_process_services() {
             };
             try {
                 if (action.flags & 0x40) {   // SA_SIGINFO: (signal, siginfo_t*, ucontext*)
-                    const auto info = context.allocate_guest(104);
-                    auto& memory = context.calling_engine();
-                    memory.fill_bytes(info, 0, 104);
-                    memory.write32(info, static_cast<std::uint32_t>(signal)); memory.write32(info + 12, process_id()); memory.write32(info + 16, 1000);
-                    try { invoke_handler(info, 0); } catch (...) { context.release_guest(info); throw; }
-                    context.release_guest(info);
+                    // Capture the receiving thread before the nested callback
+                    // replaces its argument registers and switches stacks.
+                    const auto frame = context.allocate_guest(signal_frame::kFrame);
+                    try {
+                        auto& engine = context.calling_engine();
+                        const auto info = frame + signal_frame::kUcontext + signal_frame::kMcontext;
+                        signal_frame::write(engine, frame, engine.state(), previous_mask, alternate, alternate.active);
+                        engine.write32(info, static_cast<std::uint32_t>(signal));
+                        engine.write32(info + 12, process_id()); engine.write32(info + 16, 1000);
+                        invoke_handler(info, frame);
+                    } catch (...) { context.release_guest(frame); throw; }
+                    context.release_guest(frame);
                 } else invoke_handler(0, 0);
             } catch (...) { leave_handler(); throw; }
             leave_handler();

@@ -119,8 +119,11 @@ guest job-control changes into Darwin wait results.
 - **The caller itself.** The same applies to `raise`. The calling thread
   receives the signal synchronously:
   - With `SIG_IGN`, the signal does nothing.
-  - An installed handler runs at once, with `SA_SIGINFO` and `SA_RESETHAND`
-    honoured.
+  - An installed handler runs at once. `SA_SIGINFO` handlers receive the
+    signal information and an ARM64 `ucontext_t` snapshot, including the
+    mask and stack pointer from before handler entry. For these cooperative
+    signals, editing the snapshot does not redirect execution on return.
+    `SA_RESETHAND` resets the handler before entry.
   - The default action ends the process with that signal and a backtrace.
 - **Other host processes.** Signal 0 checks that the process exists. Any other
   signal fails with EPERM.

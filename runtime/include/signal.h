@@ -2,16 +2,15 @@
 #define ALCHEMY_SIGNAL_H
 /* Independently authored Darwin <signal.h> declarations (LP64). */
 #include "alchemy_c.h"
+#include <sys/ucontext.h>
 #ifdef __cplusplus
 extern "C" {
 #endif
-typedef unsigned int sigset_t;
 typedef void (*sig_t)(int);
 #define SIG_DFL ((sig_t)0)
 #define SIG_IGN ((sig_t)1)
 #define SIG_ERR ((sig_t)-1)
 typedef int sig_atomic_t;
-typedef struct sigaltstack { void *ss_sp; size_t ss_size; int ss_flags; } stack_t;
 #define SS_ONSTACK 1
 #define SS_DISABLE 4
 #define MINSIGSTKSZ 32768

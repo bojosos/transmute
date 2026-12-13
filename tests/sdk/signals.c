@@ -1,10 +1,24 @@
 #include <signal.h>
+#include <stddef.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <sys/wait.h>
 #include <unistd.h>
 
 static volatile sig_atomic_t calls, depth, peak, error, target;
+
+_Static_assert(offsetof(ucontext_t, uc_mcontext) == 48, "Darwin signal context");
+_Static_assert(sizeof(struct __darwin_mcontext64) == 816, "Darwin ARM64 register state");
+
+static void inspect_context(int sig, siginfo_t *info, void *saved) {
+    const ucontext_t *uc = saved;
+    ++calls;
+    if (sig != SIGUSR2 || !info || info->si_signo != sig || !uc ||
+        uc->uc_mcsize != sizeof(*uc->uc_mcontext) || !uc->uc_mcontext ||
+        !uc->uc_mcontext->__ss.__sp || !uc->uc_mcontext->__ss.__pc ||
+        !sigismember(&uc->uc_sigmask, SIGUSR1) || sigismember(&uc->uc_sigmask, SIGUSR2))
+        error = 1;
+}
 
 static void handle(int sig) {
     ++depth;
@@ -35,6 +49,11 @@ int main(void) {
     calls = target = 0;
     if (sigaddset(&set, SIGUSR1) || sigprocmask(SIG_BLOCK, &set, NULL) ||
         kill(getpid(), SIGUSR1) || calls) return 5;
+    struct sigaction action = {0};
+    action.sa_flags = SA_SIGINFO;
+    action.sa_sigaction = inspect_context;
+    if (sigaction(SIGUSR2, &action, NULL) || raise(SIGUSR2) || calls != 1 || error) return 15;
+    calls = 0;
     volatile int *heap = malloc(sizeof(int));
     if (!heap) return 6;
     *heap = 42;
