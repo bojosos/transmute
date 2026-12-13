@@ -5,6 +5,7 @@
 #include <array>
 #include <fstream>
 #include <iostream>
+#include <iterator>
 #include <stdexcept>
 
 namespace {
@@ -165,6 +166,26 @@ void interpreter_tests() {
                                                {.instruction_limit = 5}); }, "instruction limit");
 }
 
+void malformed_tls(const std::filesystem::path& path) {
+    std::ifstream input(path, std::ios::binary);
+    std::vector<std::uint8_t> bytes((std::istreambuf_iterator<char>(input)), {});
+    const auto guest = alchemy::MachOImage::parse(bytes, {}, intel);
+    rejects([&] { (void)alchemy::run_macho_x64(guest, program, {}, {}, {.tls_limit = 1}); }, "TLS storage limit");
+    // Mutate isolated copies of the descriptor, preserving its chained bind.
+    for (const auto& segment : guest.segments()) for (const auto& section : segment.sections) {
+        if ((section.flags & 0xff) != 0x13 || section.size < 24) continue;
+        const auto address = segment.file_offset + (section.address - segment.address);
+        const auto run = [&] { (void)alchemy::run_macho_x64(alchemy::MachOImage::parse(bytes, {}, intel), program); };
+        bytes.at(address + 8) = 1;
+        rejects(run, "TLS descriptor bootstrap or key");
+        bytes.at(address + 8) = 0;
+        for (unsigned i = 16; i < 24; ++i) bytes.at(address + i) = 0xff;
+        rejects(run, "TLS descriptor offset exceeds template");
+        return;
+    }
+    throw std::runtime_error("missing compiled Mach-O TLS descriptors");
+}
+
 void compiled_tests(const std::filesystem::path& directory) {
     const auto run = [&](const char* name, const auto& argv, std::span<const std::string> envp,
                          std::string_view expected, std::uint32_t status, bool slide = false) {
@@ -194,6 +215,32 @@ void compiled_tests(const std::filesystem::path& directory) {
     const std::array<std::string, 2> memory_args{"/test", "memory"}, limited_args{"/test", "limited"};
     const std::array<std::string, 2> integer_env{"ALCHEMY_INTEGER_MORE=0", "ALCHEMY_INTEGER=  +0xface!"};
     run("intel_abi", memory_args, integer_env, "value 42 ok!\n", 0);
+    // The word counter uses a global object, a function-local static, a
+    // dynamically initialized thread_local object and an aligned TLS array.
+    const std::array<std::string, 3> lines{"/test", "A cat hisses", "a"};
+    for (bool slide : {false, true})
+        run("intel_words", lines, {}, "words 4\na 3\nlines 2\nbytes 13\n", 0, slide);
+    const auto with = [](const char* command) { return std::array<std::string, 2>{"/test", command}; };
+    run("intel_words", program, {}, "bytes 0\n", 1);
+    run("intel_words", with(" \t "), {}, "a 0\nlines 1\nbytes 3\n", 0);
+    malformed_tls(directory / "intel_words");
+
+    run("intel_lifetime", program, {}, "thread 2\nthread\nadding\nadded\nglobal\n", 0, true);
+    const std::array<std::string, 1> early{"EARLY=1"};
+    run("intel_lifetime", program, early, "thread\nglobal\n", 6);
+    run("intel_lifetime", with("exit"), {}, "thread\nglobal\n", 7);
+    run("intel_lifetime", with("immediate"), {}, "", 8);
+    run("intel_lifetime", with("kernel"), {}, "", 9);
+    run("intel_lifetime", with("stop"), {}, "stopping\n", 17);
+    const auto lifetime = alchemy::MachOImage::load(directory / "intel_lifetime", intel);
+    rejects([&] { (void)alchemy::run_macho_x64(lifetime, with("bounded"), {}, {}, {.instruction_limit = 500}); },
+            "instruction limit");
+    rejects([&] { (void)alchemy::run_macho_x64(lifetime, program, {}, {}, {.output_limit = 1}); }, "output limit");
+    rejects([&] { run("intel_lifetime", with("unheld"), {}, "", 0); }, "unacquired static initialization guard");
+    rejects([&] { run("intel_lifetime", with("recursive"), {}, "", 0); }, "recursive static initialization");
+    rejects([&] { run("intel_lifetime", with("forged"), {}, "", 0); }, "unrecognized or modified TLS descriptor");
+    rejects([&] { run("intel_lifetime", with("data"), {}, "", 0); }, "outside executable");
+    rejects([&] { run("intel_lifetime", with("misaligned"), {}, "", 0); }, "invalid static initialization guard");
     check(alchemy::run_macho_x64(alchemy::MachOImage::load(directory / "intel_abi", intel),
               limited_args, {}, {}, {.heap_limit = 16}).exit_code == 0, "guest heap limit and Darwin ENOMEM");
     rejects([&] { run("strong_import", program, {}, "", 0); }, "_alchemy_missing_export");

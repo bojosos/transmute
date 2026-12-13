@@ -73,7 +73,14 @@ the generic x86_64 slice of a thin or universal Mach-O. Its
 `main` in private guest memory. It implements Darwin integer calls, integer
 multiply and divide, bit tests, selected XMM moves, packed integer operations
 and scalar SSE arithmetic. The default limits are one million instructions,
-64 MiB of live guest heap allocations and 16 MiB of output.
+64 MiB each for the guest heap and thread-local storage, and 16 MiB of output.
+
+The single guest thread gets private copies of initialized and zero-filled
+Darwin thread-local data. Function-local C++ statics use checked initialization
+guards. On return from `main` or a call to `exit`, the interpreter runs
+thread-local destructors first, then C++ destructors and `atexit` handlers in
+reverse registration order. All callbacks share the guest instruction and
+output limits. `_exit` and the Darwin exit syscall skip this cleanup.
 
 The libSystem subset includes heap, memory and string functions, guest
 `getenv`, integer `printf` formats, standard output and error streams, and
@@ -94,13 +101,20 @@ CMake. With Clang and ld64.lld available, run the following from the repository 
 cmake -S . -B build -DBUILD_TESTING=ON
 cmake --build build --config Release --target alchemy-x64 alchemy_macho_x64_tests
 ctest --test-dir build -C Release -R "^alchemy_macho_x64" --output-on-failure
+./build/Release/alchemy-x64.exe ./build/macos-x64/intel_words "A cat hisses" "a"
 ```
+
+The [C++ word counter](../tests/fixtures/macos/intel_words.cpp) treats each
+argument as one line and reports four words, three occurrences of the letter
+A (case-insensitive), two lines and 13 bytes for this input. It needs no guest
+C++ standard library or Expat package.
 
 The optional `alchemy_macho_x64_expat` test checks all output at two load
 addresses and exercises missing and modified runtime packages. Set
 `ALCHEMY_EXPAT_X64_RUNTIME_DIR` at configure time for a custom location.
-The interpreter still lacks AVX, most SIMD operations, TLS, finalizers,
-cyclic dependencies, reexports and general Intel GUI application support.
+The interpreter still lacks AVX, most SIMD operations, multiple threads,
+TLS initializer and module termination pointer sections, C++ exception
+handling, cyclic dependencies, reexports and general Intel GUI support.
 The rest of this guide describes the ARM64 runners.
 
 ## Supported behavior

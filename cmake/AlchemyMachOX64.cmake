@@ -21,19 +21,25 @@ if(BUILD_TESTING)
     if(ALCHEMY_CLANG AND ALCHEMY_LD64_LLD AND NOT ALCHEMY_HOST STREQUAL "null")
         set(intel_dir "${CMAKE_CURRENT_BINARY_DIR}/macos-x64")
         file(MAKE_DIRECTORY "${intel_dir}")
-        set(intel_programs hello startup weak_import strong_import unsupported_format intel_abi)
-        foreach(name IN ITEMS link_system ${intel_programs})
+        set(intel_programs hello startup weak_import strong_import unsupported_format intel_abi intel_lifetime)
+        foreach(name IN ITEMS link_system intel_link_system ${intel_programs})
             add_custom_command(OUTPUT "${intel_dir}/${name}.o"
                 COMMAND "${ALCHEMY_CLANG}" --target=x86_64-apple-macos11
                     -ffreestanding -fno-builtin -fno-stack-protector -O1 -c
                     "${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures/macos/${name}.c" -o "${intel_dir}/${name}.o"
                 DEPENDS "tests/fixtures/macos/${name}.c" VERBATIM)
         endforeach()
+        add_custom_command(OUTPUT "${intel_dir}/intel_words.o"
+            COMMAND "${ALCHEMY_CLANG}" --target=x86_64-apple-macos11
+                -ffreestanding -fno-builtin -fno-stack-protector -O1 -fno-exceptions -fno-rtti -std=c++17
+                -c "${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures/macos/intel_words.cpp" -o "${intel_dir}/intel_words.o"
+            DEPENDS tests/fixtures/macos/intel_words.cpp VERBATIM)
+        list(APPEND intel_programs intel_words)
         set(intel_link -arch x86_64 -platform_version macos 11.0 11.0 -fixup_chains)
         add_custom_command(OUTPUT "${intel_dir}/link_system.dylib"
             COMMAND "${ALCHEMY_LD64_LLD}" ${intel_link} -dylib -install_name /usr/lib/libSystem.B.dylib
-                "${intel_dir}/link_system.o" -o "${intel_dir}/link_system.dylib"
-            DEPENDS "${intel_dir}/link_system.o" VERBATIM)
+                "${intel_dir}/link_system.o" "${intel_dir}/intel_link_system.o" -o "${intel_dir}/link_system.dylib"
+            DEPENDS "${intel_dir}/link_system.o" "${intel_dir}/intel_link_system.o" VERBATIM)
         set(intel_fixtures)
         foreach(name IN LISTS intel_programs)
             add_custom_command(OUTPUT "${intel_dir}/${name}"

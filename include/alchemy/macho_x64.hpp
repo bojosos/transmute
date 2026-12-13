@@ -14,6 +14,7 @@ struct MachOX64Options {
     std::uint64_t output_limit{16 * 1024 * 1024};
     std::uint64_t heap_limit{64 * 1024 * 1024};
     std::vector<std::filesystem::path> runtime_directories;
+    std::uint64_t tls_limit{64 * 1024 * 1024};
 };
 
 // Checked Darwin x86_64 interpreter. argv includes argv[0]. The executable

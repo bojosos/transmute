@@ -9,7 +9,9 @@
 #include <charconv>
 #include <cmath>
 #include <cstring>
+#include <iterator>
 #include <map>
+#include <set>
 #include <sstream>
 #include <stdexcept>
 #include <utility>
@@ -29,8 +31,13 @@ constexpr Word import_base = 0xffff'ffff'ff00'0000ULL;
 constexpr auto imports = std::to_array<std::string_view>({
     "_strlen", "_strnlen", "_strcmp", "_strncmp", "_strchr", "_memcpy", "_memmove", "_memset", "_memcmp", "_exit",
     "_malloc", "_calloc", "_realloc", "_free", "_bzero", "___bzero", "___error", "_arc4random_buf", "_getenv",
-    "_strtoul", "_puts", "_printf", "_fprintf", "_fputs", "_fwrite", "_dlopen", "_dlsym", "_dlclose", "_dlerror"});
+    "_strtoul", "_puts", "_printf", "_fprintf", "_fputs", "_fwrite", "_dlopen", "_dlsym", "_dlclose", "_dlerror",
+    "__tlv_bootstrap", "__tlv_atexit", "___cxa_guard_acquire", "___cxa_guard_release", "___cxa_guard_abort",
+    "___cxa_atexit", "_atexit", "__exit"});
 constexpr std::size_t maximum = 1024 * 1024;
+constexpr std::size_t max_registrations = 65536;
+constexpr auto bootstrap = std::find(imports.begin(), imports.end(), "__tlv_bootstrap") - imports.begin();
+static_assert(bootstrap < imports.size());
 
 [[noreturn]] void fail(std::string_view reason) {
     throw std::runtime_error("Darwin x86_64: " + std::string(reason));
@@ -49,7 +56,7 @@ public:
     Interpreter(transmute::ReferenceEngine& memory, DarwinRuntime& runtime, const MachOX64Options& options)
         : memory_(memory), startup_(memory.state()), runtime_(runtime),
           directories_(options.runtime_directories), limit_(options.instruction_limit),
-          output_left_(options.output_limit), heap_limit_(options.heap_limit) {}
+          output_left_(options.output_limit), heap_limit_(options.heap_limit), tls_left_(options.tls_limit) {}
 
     void load(MachOImage& image, Word base) {
         if (!image.dyld_environment().empty()) fail("unsupported LC_DYLD_ENVIRONMENT");
@@ -58,14 +65,13 @@ public:
             if (dependency.reexport) fail("unsupported reexport " + dependency.install_name);
         }
         for (const auto& symbol : image.exports()) {
-            if (symbol.reexport_ordinal || symbol.thread_local_descriptor)
-                fail("unsupported reexport or thread-local symbol " + symbol.name);
+            if (symbol.reexport_ordinal) fail("unsupported reexport " + symbol.name);
         }
         for (const auto& segment : image.segments()) {
             for (const auto& section : segment.sections) {
                 const auto type = section.flags & 0xff;
-                if (type == 0xa || (type >= 0x11 && type <= 0x15))
-                    fail("unsupported finalizer or thread-local section " + section.name);
+                if (type == 0xa || type == 0x15)
+                    fail("unsupported module finalizer or TLS initializer section " + section.name);
             }
             if (!(segment.initial_permissions & 4)) continue;
             if (segment.initial_permissions != 5) fail("expected read-only executable code");
@@ -111,6 +117,7 @@ public:
             if (symbol == "___stderrp") return data_ + 16;
             return std::nullopt;
         });
+        prepare_tls(image, base);
         image.protect(memory_, base);
         const auto entries = image.initializers(memory_, base);
         initializers_.insert(initializers_.end(), entries.begin(), entries.end());
@@ -121,14 +128,27 @@ public:
         for (const auto address : initializers_) require_code(address);
         for (const auto address : initializers_) {
             call(address);
-            if (exit_) return {*exit_, steps_};
+            if (exit_) break;
         }
-        call(entry);
-        return {exit_.value_or(static_cast<std::uint32_t>(regs_[rax])), steps_};
+        if (!exit_) call(entry);
+        auto status = exit_.value_or(static_cast<std::uint32_t>(regs_[rax]));
+        // Darwin tears down the exiting thread before global registrations.
+        // Pop first so each callback can safely register another callback.
+        while (!immediate_exit_ && (!thread_finalizers_.empty() || !finalizers_.empty())) {
+            auto& handlers = thread_finalizers_.empty() ? finalizers_ : thread_finalizers_;
+            const auto handler = handlers.back();
+            handlers.pop_back();
+            exit_.reset();
+            call(handler.function, handler.argument);
+            if (exit_) status = *exit_;
+        }
+        return {status, steps_};
     }
 
 private:
     struct Range { Word start, size; };
+    struct Finalizer { Word function, argument; };
+    struct Descriptor { Word storage, offset; };
     struct Library {
         MachOImage image;
         Word base;
@@ -143,28 +163,90 @@ private:
     std::vector<Word> initializers_;
     Word next_mapping_{0x5000'0000'0000ULL};
     Word limit_, output_left_, steps_{}, rip_{}, instruction_{}, main_sp_{};
-    Word heap_limit_, heap_bytes_{}, data_{}, dlerror_{};
+    Word heap_limit_, heap_bytes_{}, tls_left_, data_{}, dlerror_{};
     std::map<Word, Word> allocations_;
+    std::map<Word, Descriptor> descriptors_;
+    std::set<Word> pending_guards_;
+    std::vector<Finalizer> thread_finalizers_, finalizers_;
     std::array<Word, 16> regs_{};
     using Vector = std::array<std::uint8_t, 16>;
     std::array<Vector, 16> xmm_{};
     std::vector<Range> code_;
     std::array<bool, imports.size()> bound_{};
     std::optional<std::uint32_t> exit_;
-    bool returned_{}, zero_{}, carry_{}, sign_{}, overflow_{}, parity_{};
+    bool immediate_exit_{}, returned_{}, zero_{}, carry_{}, sign_{}, overflow_{}, parity_{};
     unsigned rex_{};
 
-    Word mapping_address(Word size) {
+    Word mapping_address(Word size, Word alignment = 4096, Word phase = 0) {
         constexpr Word end = Word{1} << 47;
-        while (next_mapping_ < end && size && size <= end - next_mapping_) {
-            const auto base = next_mapping_;
-            next_mapping_ += (size + 4095) & ~Word{4095};
+        while (next_mapping_ < end && size) {
+            const auto base = ((next_mapping_ - phase + alignment - 1) & ~(alignment - 1)) + phase;
+            if (base >= end || size > end - base) break;
+            next_mapping_ = (base + size + 4095) & ~Word{4095};
             if (memory_.is_range_available(base, size)) return base;
             // Avoid walking through an existing image a page at a time.
             if (const auto region = memory_.query_region(base))
                 next_mapping_ = std::max(next_mapping_, (region->base + region->size + 4095) & ~Word{4095});
         }
         fail("guest address space exhausted");
+    }
+
+    void prepare_tls(const MachOImage& image, Word base) {
+        // A single guest thread can eagerly allocate its own copy of this
+        // image's template after rebases and binds, before any constructor.
+        // The linker records offsets relative to the first TLS section.
+        std::map<Word, const MachOSection*> parts;
+        std::vector<Range> descriptors, pointers;
+        Word end = 0, alignment = 1, count = 0;
+        for (const auto& segment : image.segments()) for (const auto& section : segment.sections) {
+            if (!section.size) continue;
+            const auto type = section.flags & 0xff;
+            if (type == 0x11 || type == 0x12) {
+                parts.emplace(section.address, &section);
+                alignment = std::max(alignment, Word{1} << section.alignment);
+                end = std::max(end, section.address + section.size);
+            } else if (type == 0x13 || type == 0x14) {
+                count += section.size / (type == 0x13 ? 24 : 8);
+                if (count > max_registrations - descriptors_.size()) fail("excessive TLS descriptors");
+                (type == 0x13 ? descriptors : pointers).push_back(
+                    {base + (section.address - image.preferred_base()), section.size});
+            }
+        }
+        if (!descriptors.empty()) {
+            if (parts.empty() || !bound_[bootstrap]) fail("missing TLS template or bootstrap");
+            const auto begin = parts.begin()->first;
+            const auto size = end - begin;
+            if (size > tls_left_) fail("TLS storage limit exceeded");
+            tls_left_ -= size;
+            const auto storage = mapping_address(size, std::max<Word>(alignment, 4096), begin % alignment);
+            memory_.map_memory(storage, size);
+            for (const auto& [address, part] : parts) {
+                if ((part->flags & 0xff) == 0x11)
+                    memory_.copy_bytes(storage + (address - begin), base + (address - image.preferred_base()), part->size);
+            }
+            for (const auto& table : descriptors) for (Word i = 0; i < table.size; i += 24) {
+                const auto address = table.start + i;
+                const auto offset = memory_.read64(address + 16);
+                if (memory_.read64(address) != import_base + bootstrap || memory_.read64(address + 8))
+                    fail("invalid TLS descriptor bootstrap or key");
+                if (offset >= size) fail("TLS descriptor offset exceeds template");
+                const auto& [start, part] = *std::prev(parts.upper_bound(begin + offset));
+                if (begin + offset - start >= part->size) fail("TLS descriptor points into padding");
+                descriptors_.emplace(address, Descriptor{storage, offset});
+            }
+        }
+        for (const auto& table : pointers) for (Word i = 0; i < table.size; i += 8) {
+            const auto target = memory_.read64(table.start + i);
+            if (target && !descriptors_.contains(target)) fail("unresolved TLS descriptor pointer");
+        }
+    }
+
+    Word thread_local_address(Word address) const {
+        const auto found = descriptors_.find(address);
+        if (found == descriptors_.end() || memory_.read64(address) != import_base + bootstrap ||
+            memory_.read64(address + 8) || memory_.read64(address + 16) != found->second.offset)
+            fail("unrecognized or modified TLS descriptor");
+        return found->second.storage + found->second.offset;
     }
 
     void load_library(const MachODependency& dependency) {
@@ -208,13 +290,14 @@ private:
         }
     }
 
-    void call(Word entry) {
+    void call(Word entry, std::optional<Word> callback_argument = {}) {
         // DarwinRuntime has already constructed argv, envp and apple in
         // guest memory. A SysV call pushes an eight-byte return address
         // below the aligned stack, leaving the 128-byte red zone free.
         regs_.fill(0);
         xmm_.fill({});
-        for (unsigned i = 0; i < 4; ++i) regs_[integer_args[i]] = startup_.x[i];
+        if (callback_argument) regs_[rdi] = *callback_argument;
+        else for (unsigned i = 0; i < 4; ++i) regs_[integer_args[i]] = startup_.x[i];
         regs_[rsp] = startup_.sp;
         push(main_return);
         main_sp_ = regs_[rsp];
@@ -333,7 +416,8 @@ private:
         for (auto& [name, library] : libraries_) {
             if (library.base != handle || !library.handles) continue;
             if (call == "_dlclose") { --library.handles; return 0; }
-            if (auto address = library.image.exported_symbol("_" + string(symbol), library.base)) return *address;
+            if (auto address = library.image.exported_symbol("_" + string(symbol), library.base))
+                return descriptors_.contains(*address) ? thread_local_address(*address) : *address;
             return failed("symbol not found");
         }
         return failed("invalid library handle");
@@ -347,6 +431,29 @@ private:
 
     Word library_call(std::string_view name) {
         const auto a = argument(0), b = argument(1), n = argument(2);
+        if (name == "__tlv_bootstrap") return thread_local_address(a);
+        if (name == "_atexit" || name == "___cxa_atexit" || name == "__tlv_atexit") {
+            require_code(a);
+            if (thread_finalizers_.size() + finalizers_.size() >= max_registrations)
+                fail("excessive finalizer registrations");
+            auto& handlers = name == "__tlv_atexit" ? thread_finalizers_ : finalizers_;
+            handlers.push_back({a, name == "_atexit" ? 0 : b});
+            return 0;
+        }
+        if (name.starts_with("___cxa_guard_")) {
+            const auto region = memory_.query_region(a);
+            if ((a & 7) || !region || !region->writable || region->size - (a - region->base) < 8)
+                fail("invalid static initialization guard");
+            if (name == "___cxa_guard_acquire") {
+                if (memory_.read8(a)) return 0;
+                if (pending_guards_.size() >= max_registrations) fail("excessive static initialization guards");
+                if (!pending_guards_.insert(a).second) fail("recursive static initialization");
+                return 1;
+            }
+            if (!pending_guards_.erase(a)) fail("unacquired static initialization guard");
+            if (name == "___cxa_guard_release") memory_.write8(a, 1);
+            return 0;
+        }
         if (name == "_malloc") return allocate(a);
         if (name == "_calloc") return a && b > UINT64_MAX / a ? error(12) : allocate(a * b);
         if (name == "_realloc") return allocate(b, a);
@@ -395,8 +502,9 @@ private:
             memory_.read_bytes(a, bytes);
             return emit(stream(argument(3)), bytes) / b;
         }
-        if (name == "_exit") {
+        if (name == "_exit" || name == "__exit") {
             exit_ = static_cast<std::uint32_t>(a);
+            immediate_exit_ = name == "__exit";
             return 0;
         }
         if (name == "_memcpy" || name == "_memmove" || name == "_memset" || name == "_memcmp") {
@@ -502,6 +610,7 @@ private:
         state.x[1] = regs_[rsi];
         state.x[2] = regs_[rdx];
         exit_ = runtime_.supervisor_call({instruction_, 0x80}, state, memory_);
+        immediate_exit_ = exit_.has_value();
         regs_[rcx] = rip_;
         regs_[r11] = 0x202U | Word{carry_} | (parity_ << 2) | (zero_ << 6) | (sign_ << 7) | (overflow_ << 11);
         regs_[rax] = state.x[0];
