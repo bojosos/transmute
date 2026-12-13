@@ -1,4 +1,4 @@
-/* Alchemy build configuration for the guest ARM64 libexpat runtime.
+/* Alchemy build configuration for the guest Darwin LP64 libexpat runtime.
  *
  * Project-authored (MIT). Consumed by scripts/build_alchemy_expat.ps1 in place
  * of the configure/CMake-generated header, for the Darwin LP64 profile that

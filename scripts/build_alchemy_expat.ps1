@@ -1,16 +1,22 @@
-# Builds upstream libexpat (MIT) as an ARM64 Mach-O guest runtime library that
+# Builds upstream libexpat (MIT) as a Mach-O guest runtime library that
 # claims Apple's install name /usr/lib/libexpat.1.dylib. Pass the output
-# directory to alchemy/alchemy-fx with --runtime-dir; the loader accepts the
+# directory to alchemy, alchemy-fx or alchemy-x64 with --runtime-dir. The loader accepts the
 # identity only with the provenance.json this script writes (see
 # include/alchemy/runtime_libraries.hpp). No Apple SDK, header or binary is used:
 # declarations come from runtime/include and runtime/expat/expat_config.h.
 param(
     [string]$SourceDirectory = "$PSScriptRoot/../artifacts/expat-source",
-    [string]$OutputDirectory = "$PSScriptRoot/../artifacts/alchemy-expat-arm64",
+    [string]$OutputDirectory,
     [string]$Clang = 'C:/Program Files/Microsoft Visual Studio/2022/Professional/VC/Tools/Llvm/bin/clang.exe',
-    [switch]$Fetch
+    [switch]$Fetch,
+    [ValidateSet('arm64', 'x86_64')][string]$Architecture = 'arm64'
 )
 $ErrorActionPreference = 'Stop'
+$Architecture = $Architecture.ToLowerInvariant()
+if (!$OutputDirectory) { $OutputDirectory = "$PSScriptRoot/../artifacts/alchemy-expat-$Architecture" }
+$target = "$Architecture-apple-macos11"
+$architectureFlags = @()
+if ($Architecture -eq 'arm64') { $architectureFlags = @('-mcpu=generic', '-march=armv8-a') }
 $expatRepository = 'https://github.com/libexpat/libexpat'
 $expatTag = 'R_2_8_5'
 $expatCommit = '4b3f0b06f39fb5529cead381694f8929901bc273'
@@ -20,7 +26,9 @@ $compatibilityVersion = '7.0.0'
 $currentVersion = '8.0.0'
 # Every libSystem symbol the pinned sources may import. A different set fails
 # the build so new host requirements are reviewed against Alchemy's provider.
-$expectedImports = @('___error', '___stderrp', '_arc4random_buf', '_bzero', '_fprintf', '_fputs', '_free', '_fwrite',
+# Clang lowers large zero fills to __bzero on Darwin x86_64.
+$zero = if ($Architecture -eq 'x86_64') { '___bzero' } else { '_bzero' }
+$expectedImports = @('___error', '___stderrp', '_arc4random_buf', $zero, '_fprintf', '_fputs', '_free', '_fwrite',
     '_getenv', '_malloc', '_memcmp', '_memcpy', '_memmove', '_memset', '_realloc', '_strlen', '_strncmp', '_strtoul')
 
 $repo = (Resolve-Path "$PSScriptRoot/..").Path
@@ -45,7 +53,7 @@ $tools = Split-Path $Clang
 $linker = Join-Path $tools 'ld64.lld.exe'
 $nm = Join-Path $tools 'llvm-nm.exe'
 $resourceInclude = ((& $Clang -print-resource-dir).Trim()) + '/include'
-$flags = @('--target=arm64-apple-macos11', '-mcpu=generic', '-march=armv8-a', '-O2', '-fno-stack-protector', '-nostdinc',
+$flags = @("--target=$target") + $architectureFlags + @('-O2', '-fno-stack-protector', '-nostdinc',
     '-isystem', $sdk, '-isystem', $resourceInclude, '-I', $config, '-DHAVE_EXPAT_CONFIG_H', '-DNDEBUG',
     '-DXML_ENABLE_VISIBILITY=1', '-fvisibility=hidden', '-std=c99', '-Wall', '-Werror')
 
@@ -81,12 +89,12 @@ if ($difference) { throw "expat libSystem imports changed: $(($difference | ForE
 # implemented by Alchemy's libSystem provider at run time.
 $stub = Join-Path $out 'link/libSystem.B.tbd'
 $null = New-Item -ItemType Directory -Force -Path (Split-Path $stub)
-$tbd = @('--- !tapi-tbd', 'tbd-version: 4', 'targets: [ arm64-macos ]', "install-name: '/usr/lib/libSystem.B.dylib'",
-    'current-version: 1.0.0', 'exports:', '  - targets: [ arm64-macos ]', "    symbols: [ $($expectedImports -join ', ') ]", '...')
+$tbd = @('--- !tapi-tbd', 'tbd-version: 4', "targets: [ $Architecture-macos ]", "install-name: '/usr/lib/libSystem.B.dylib'",
+    'current-version: 1.0.0', 'exports:', "  - targets: [ $Architecture-macos ]", "    symbols: [ $($expectedImports -join ', ') ]", '...')
 [System.IO.File]::WriteAllLines($stub, [string[]]$tbd)
 
 $dylib = Join-Path $out 'libexpat.1.dylib'
-& $linker -arch arm64 -platform_version macos 11.0 11.0 -fixup_chains -dylib -install_name $installName `
+& $linker -arch $Architecture -platform_version macos 11.0 11.0 -fixup_chains -dylib -install_name $installName `
     -compatibility_version $compatibilityVersion -current_version $currentVersion -exported_symbols_list $exportList `
     @objectFiles $stub -o $dylib
 if ($LASTEXITCODE) { throw 'expat link failed' }
@@ -111,8 +119,8 @@ $provenance = [ordered]@{
     install_name = $installName
     compatibility_version = $compatibilityVersion
     current_version = $currentVersion
-    target = 'arm64-apple-macos11'
-    architecture_flags = @('-mcpu=generic', '-march=armv8-a')
+    target = $target
+    architecture_flags = $architectureFlags
     optimization = '-O2'
     configuration = 'XML_DTD XML_GE XML_NS XML_CONTEXT_BYTES=1024; XML_ATTR_INFO off; entropy arc4random_buf'
     sources = @($files | ForEach-Object { [ordered]@{ name = "expat/lib/$_"; sha256 = (Get-Sha256 (Join-Path $lib $_)) } })
