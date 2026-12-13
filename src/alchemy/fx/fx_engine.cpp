@@ -2281,10 +2281,10 @@ template <Leaf kind>
 FX_GENERATED_ABI bool leaf_call(fx::GuestContext& ctx) {
     auto& x = ctx.x;
     if constexpr (kind == kLeafStackProbe) {
-        // ___chkstk_darwin probes [sp - w9, sp) and keeps every register. A
+        // ___chkstk_darwin probes [sp - x9, sp) and keeps every register. A
         // range inside this thread's guest stack (committed from its limit up)
         // needs no probe; anything else is the handler's (it checks the range).
-        const std::uint64_t size = static_cast<std::uint32_t>(x[9]), sp = x[31];
+        const std::uint64_t size = x[9], sp = x[31];
         return size <= sp && sp <= ctx.guest_stack_base && sp - size >= ctx.guest_stack_limit;
     } else if constexpr (kind == kLeafSchedYield) {
         std::this_thread::yield();
@@ -2443,7 +2443,9 @@ void FxEngine::install_native_entry(std::uint64_t pc) {
             return;
         }
         if (kind == kLeafStackProbe) {
-            fx::register_host_stack_probe(pc, &FxEngine::host_callback, reinterpret_cast<void*>(pc));
+            // The inline FX probe takes a 32-bit size. Darwin LP64 needs all of
+            // X9 and the adapter that publishes SP before entering this leaf.
+            fx::register_host_leaf(pc, &leaf_call<kLeafStackProbe>, &FxEngine::host_callback, reinterpret_cast<void*>(pc));
             shared_->native_entry[index].store(1, std::memory_order_release);
             shared_->native_entries.fetch_add(1, std::memory_order_relaxed);
             return;

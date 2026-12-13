@@ -4,6 +4,8 @@
 #ifdef __cplusplus
 extern "C" {
 #endif
+extern const int sys_nerr;
+extern const char* const sys_errlist[];
 FILE* fmemopen(void*, size_t, const char*);
 FILE* open_memstream(char**, size_t*);
 FILE* funopen(const void*, int (*)(void*, char*, int), int (*)(void*, const char*, int),

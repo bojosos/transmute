@@ -1,5 +1,6 @@
 #define _CRT_SECURE_NO_WARNINGS
 #include "alchemy/darwin_libsystem_extra.hpp"
+#include "alchemy/darwin/libsystem/errno.hpp"
 #include "alchemy/host/system.hpp"
 #include "alchemy/host/time.hpp"
 #include "alchemy/darwin/libsystem/mach/task_shell.hpp"
@@ -1681,7 +1682,7 @@ void install_libc(const std::shared_ptr<State>& state) {
     install(state, "_ctime", [local, buffer](auto& s, auto& m) { return local(m, s.x[0], buffer()); }, 0);
     {
         const auto count = context.allocate_guest(8);
-        context.calling_engine().write32(count, 107); // ELAST + 1
+        context.calling_engine().write32(count, libsystem::darwin::error_count);
         context.install_export(std::string(system_library), "_sys_nerr", {count, ExportKind::data});
     }
     {

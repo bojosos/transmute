@@ -1196,33 +1196,34 @@ void install_libsystem_bsd_extra(Provider& p) {
             return out;
         };
 
-        // char* vis(char* dst, int c, int flag, int nextc)
-        p.libsystem("_vis", [vis_encode_one](CpuState& s, GuestMemory& m) -> std::uint64_t {
-            if (!s.x[0]) throw Errno{einval};
-            const auto encoded = vis_encode_one(static_cast<unsigned char>(s.x[1]),
-                static_cast<int>(s.x[2]), static_cast<unsigned char>(s.x[3]), {});
-            m.write_bytes(s.x[0], std::span(reinterpret_cast<const std::uint8_t*>(encoded.data()), encoded.size()));
-            m.write8(s.x[0] + encoded.size(), 0);
-            return s.x[0] + encoded.size();
-        }, 0);
-
-        // char* nvis(char* dst, size_t dlen, int c, int flag, int nextc)
-        p.libsystem("_nvis", [vis_encode_one](CpuState& s, GuestMemory& m) -> std::uint64_t {
-            if (!s.x[0]) throw Errno{einval};
-            const auto encoded = vis_encode_one(static_cast<unsigned char>(s.x[2]),
-                static_cast<int>(s.x[3]), static_cast<unsigned char>(s.x[4]), {});
-            if (encoded.size() + 1 > s.x[1]) throw Errno{kEnospc};
-            m.write_bytes(s.x[0], std::span(reinterpret_cast<const std::uint8_t*>(encoded.data()), encoded.size()));
-            m.write8(s.x[0] + encoded.size(), 0);
-            return s.x[0] + encoded.size();
-        }, 0);
-
-        const auto run_strvis = [vis_encode_one, p](GuestMemory& m, std::uint64_t dst, std::size_t dlen,
-            bool bounded_dst, const std::string& src, int flag, std::string_view extra) -> std::uint64_t {
+        const auto write_vis = [](GuestMemory& m, std::uint64_t dst, std::uint64_t limit, const std::string& value) {
             if (!dst) throw Errno{einval};
+            if (value.size() >= limit) throw Errno{kEnospc};
+            if (value.size() > UINT64_MAX - dst) throw Errno{efault};
+            m.write_bytes(dst, std::span(reinterpret_cast<const std::uint8_t*>(value.c_str()), value.size() + 1));
+        };
+        // The character interfaces return the address of the terminating NUL.
+        const auto add_vis = [&](const char* name, bool bounded, bool extra_chars) {
+            p.libsystem(name, [=](CpuState& s, GuestMemory& m) -> std::uint64_t {
+                const unsigned i = bounded ? 2 : 1;
+                const auto extra = extra_chars && s.x[i + 3] ? guest_string(m, s.x[i + 3]) : std::string{};
+                const auto encoded = vis_encode_one(static_cast<unsigned char>(s.x[i]),
+                    static_cast<int>(s.x[i + 1]), static_cast<unsigned char>(s.x[i + 2]), extra);
+                write_vis(m, s.x[0], bounded ? s.x[1] : UINT64_MAX, encoded);
+                return s.x[0] + encoded.size();
+            }, 0);
+        };
+        add_vis("_vis", false, false);
+        add_vis("_nvis", true, false);
+        add_vis("_svis", false, true);
+        add_vis("_snvis", true, true);
+
+        const auto encode_vis = [vis_encode_one, p](std::string_view src, int flag, std::string_view extra,
+                                                     bool byte_mode = false) {
             std::string out;
             out.reserve(src.size() * 2);
             std::optional<bool> utf8;
+            if (byte_mode) utf8 = false;
             for (std::size_t i = 0; i < src.size(); ++i) {
                 const unsigned char c = static_cast<unsigned char>(src[i]);
                 if (c >= 0x80 && !(flag & (kVisNoLocale | kVisHttp1808 | kVisMimeStyle | kVisAll))) {
@@ -1240,21 +1241,25 @@ void install_libsystem_bsd_extra(Provider& p) {
                 const unsigned char nextc = (i + 1 < src.size()) ? static_cast<unsigned char>(src[i + 1]) : 0;
                 out += vis_encode_one(c, flag, nextc, extra);
             }
-            if (bounded_dst) {
-                if (dlen == 0 || out.size() + 1 > dlen) {
-                    if (dlen > 0) m.write8(dst, 0);
-                    throw Errno{kEnospc};
-                }
-            }
-            if (!out.empty()) m.write_bytes(dst, std::span(reinterpret_cast<const std::uint8_t*>(out.data()), out.size()));
-            m.write8(dst + out.size(), 0);
-            return static_cast<std::uint64_t>(out.size());
+            return out;
         };
+
+        p.libsystem("_stravis", [=](CpuState& s, GuestMemory& m) -> std::uint64_t {
+            if (!s.x[0]) throw Errno{einval};
+            m.write64(s.x[0], 0);
+            const auto src = s.x[1] ? guest_string(m, s.x[1], 1024 * 1024) : std::string{};
+            const auto out = encode_vis(src, static_cast<int>(s.x[2]), {});
+            const auto dst = p.malloc(out.size() + 1);
+            write_vis(m, dst, out.size() + 1, out);
+            m.write64(s.x[0], dst);
+            return out.size();
+        });
 
         // Darwin orders the optional bound immediately after dst. The x
         // variants take a binary length, including any embedded zero bytes.
-        const auto add_string_vis = [&](const char* name, bool bounded, bool binary, bool extra_chars) {
+        const auto add_string_vis = [&](const char* name, bool bounded, bool binary, bool extra_chars, bool conversion = false) {
             p.libsystem(name, [=](CpuState& s, GuestMemory& m) -> std::uint64_t {
+                if (!s.x[0]) throw Errno{einval};
                 unsigned index = bounded ? 2 : 1;
                 const auto input = s.x[index++];
                 std::string src;
@@ -1262,12 +1267,21 @@ void install_libsystem_bsd_extra(Provider& p) {
                     const auto size = s.x[index++];
                     if (size > INT_MAX / 4) throw Errno{84}; // EOVERFLOW
                     if (size && !input) throw Errno{efault};
+                    if (bounded && size >= s.x[1]) throw Errno{kEnospc};
                     src.resize(static_cast<std::size_t>(size));
                     if (size) m.read_bytes(input, std::span(reinterpret_cast<std::uint8_t*>(src.data()), src.size()));
-                } else if (input) src = bounded_string(m, input, 1024 * 1024);
+                } else if (input) src = guest_string(m, input, 1024 * 1024);
                 const auto flags = static_cast<int>(s.x[index++]);
-                const auto extra = extra_chars && s.x[index] ? bounded_string(m, s.x[index], 4096) : std::string{};
-                return run_strvis(m, s.x[0], bounded ? s.x[1] : 0, bounded, src, flags, extra);
+                const auto extra_addr = extra_chars ? s.x[index++] : 0;
+                const auto extra = extra_addr ? guest_string(m, extra_addr) : std::string{};
+                const auto error = conversion ? s.x[index] : 0;
+                const bool bytes = (flags & kVisNoLocale) || (error && m.read32(error));
+                const auto out = encode_vis(src, flags, extra, bytes);
+                write_vis(m, s.x[0], bounded ? s.x[1] : UINT64_MAX, out);
+                // Darwin accepts an existing conversion error as a request for byte mode
+                // and reports byte mode to the caller when VIS_NOLOCALE was requested.
+                if (error && (flags & kVisNoLocale)) m.write32(error, 1);
+                return out.size();
             });
         };
         add_string_vis("_strvis", false, false, false);
@@ -1278,14 +1292,16 @@ void install_libsystem_bsd_extra(Provider& p) {
         add_string_vis("_strsnvis", true, false, true);
         add_string_vis("_strsvisx", false, true, true);
         add_string_vis("_strsnvisx", true, true, true);
+        add_string_vis("_strenvisx", true, true, false, true);
+        add_string_vis("_strsenvisx", true, true, true, true);
 
         // Stateful BSD unvis(char* cp, int c, int* astate, int flag)
         const auto unvis_step = [](unsigned char& out, int c, int& astate, int flag) -> int {
-            constexpr int kUnvisValid = 1, kUnvisValidPush = 2, kUnvisNoChar = 3, kUnvisSynBad = -1, kUnvisError = -2;
+            constexpr int kUnvisValid = 1, kUnvisValidPush = 2, kUnvisNoChar = 3, kUnvisSynBad = -1;
             constexpr int kVisNoEscape = 0x0800;
             constexpr int kSGround = 0, kSStart = 1, kSMeta = 2, kSMeta1 = 3, kSCtrl = 4, kSOctal2 = 5, kSOctal3 = 6,
                           kSHex1 = 7, kSHex2 = 8, kSMime1 = 9, kSMime2 = 10, kSEatCr = 11,
-                          kSCstyleHex1 = 12, kSCstyleHex2 = 13;
+                          kSCstyleHex1 = 12;
             const auto hex_val = [](int ch) -> int {
                 if (ch >= '0' && ch <= '9') return ch - '0';
                 if (ch >= 'a' && ch <= 'f') return ch - 'a' + 10;
@@ -1294,25 +1310,25 @@ void install_libsystem_bsd_extra(Provider& p) {
             };
             const int state = astate & 0xff;
             if (flag & kUnvisEnd) {
-                if (state == kSOctal2 || state == kSOctal3 || state == kSCstyleHex2) { astate = kSGround; return kUnvisValid; }
+                if (state == kSOctal2 || state == kSOctal3 || state == kSHex2) { astate = kSGround; return kUnvisValid; }
                 return state == kSGround ? kUnvisNoChar : kUnvisSynBad;
             }
             const unsigned char uc = static_cast<unsigned char>(c);
             switch (state) {
             case kSGround:
                 out = 0;
-                if (uc == '\\' && !(flag & kVisNoEscape)) { astate = kSStart; return 0; }
-                if ((flag & kVisHttp1808) && uc == '%') { astate = kSHex1; return 0; }
-                if ((flag & kVisMimeStyle) && uc == '=') { astate = kSMime1; return 0; }
+                if (uc == '\\' && !(flag & kVisNoEscape)) { astate = kSStart; return kUnvisNoChar; }
+                if ((flag & kVisHttp1808) && uc == '%') { astate = kSHex1; return kUnvisNoChar; }
+                if ((flag & kVisMimeStyle) && uc == '=') { astate = kSMime1; return kUnvisNoChar; }
                 out = uc;
                 return kUnvisValid;
             case kSStart:
                 switch (uc) {
                 case '\\': out = '\\'; astate = kSGround; return kUnvisValid;
                 case '0': case '1': case '2': case '3': case '4': case '5': case '6': case '7':
-                    out = static_cast<unsigned char>(uc - '0'); astate = kSOctal2; return 0;
-                case 'M': out = 0x80; astate = kSMeta; return 0;
-                case '^': out = 0; astate = kSCtrl; return 0;
+                    out = static_cast<unsigned char>(uc - '0'); astate = kSOctal2; return kUnvisNoChar;
+                case 'M': out = 0x80; astate = kSMeta; return kUnvisNoChar;
+                case '^': out = 0; astate = kSCtrl; return kUnvisNoChar;
                 case 'n': out = '\n'; astate = kSGround; return kUnvisValid;
                 case 'r': out = '\r'; astate = kSGround; return kUnvisValid;
                 case 'b': out = '\b'; astate = kSGround; return kUnvisValid;
@@ -1322,13 +1338,17 @@ void install_libsystem_bsd_extra(Provider& p) {
                 case 'f': out = '\f'; astate = kSGround; return kUnvisValid;
                 case 's': out = ' '; astate = kSGround; return kUnvisValid;
                 case 'E': out = 0x1b; astate = kSGround; return kUnvisValid;
-                case 'x': astate = kSCstyleHex1; return 0;
+                case 'x': astate = kSCstyleHex1; return kUnvisNoChar;
                 case '\n': case '$': astate = kSGround; return kUnvisNoChar;
-                default: astate = kSGround; return kUnvisSynBad;
+                default:
+                    astate = kSGround;
+                    if (uc < 33 || uc > 126) return kUnvisSynBad;
+                    out = uc;
+                    return kUnvisValid;
                 }
             case kSMeta:
-                if (uc == '-') { astate = kSMeta1; return 0; }
-                if (uc == '^') { astate = kSCtrl; return 0; }
+                if (uc == '-') { astate = kSMeta1; return kUnvisNoChar; }
+                if (uc == '^') { astate = kSCtrl; return kUnvisNoChar; }
                 astate = kSGround; return kUnvisSynBad;
             case kSMeta1:
                 out = static_cast<unsigned char>(out | uc);
@@ -1343,7 +1363,7 @@ void install_libsystem_bsd_extra(Provider& p) {
                 if (uc >= '0' && uc <= '7') {
                     out = static_cast<unsigned char>((out << 3) | (uc - '0'));
                     astate = kSOctal3;
-                    return 0;
+                    return kUnvisNoChar;
                 }
                 astate = kSGround;
                 return kUnvisValidPush;
@@ -1355,36 +1375,31 @@ void install_libsystem_bsd_extra(Provider& p) {
                 }
                 return kUnvisValidPush;
             case kSCstyleHex1:
-                if (const int v = hex_val(uc); v >= 0) { out = static_cast<unsigned char>(v); astate = kSCstyleHex2; return 0; }
-                astate = kSGround; return kUnvisSynBad;
-            case kSCstyleHex2:
+            case kSHex1:
+                if (const int v = hex_val(uc); v >= 0) { out = static_cast<unsigned char>(v); astate = kSHex2; return kUnvisNoChar; }
+                astate = kSGround;
+                return state == kSCstyleHex1 ? kUnvisSynBad : kUnvisValidPush;
+            case kSHex2:
                 astate = kSGround;
                 if (const int v = hex_val(uc); v >= 0) { out = static_cast<unsigned char>((out << 4) | v); return kUnvisValid; }
                 return kUnvisValidPush;
-            case kSHex1:
-                if (const int v = hex_val(uc); v >= 0) { out = static_cast<unsigned char>(v << 4); astate = kSHex2; return 0; }
-                astate = kSGround; return kUnvisSynBad;
-            case kSHex2:
-                astate = kSGround;
-                if (const int v = hex_val(uc); v >= 0) { out = static_cast<unsigned char>(out | v); return kUnvisValid; }
-                return kUnvisSynBad;
             case kSMime1:
-                if (uc == '\n') { astate = kSGround; return kUnvisNoChar; }
-                if (uc == '\r') { astate = kSEatCr; return 0; }
-                if (const int v = hex_val(uc); v >= 0) { out = static_cast<unsigned char>(v << 4); astate = kSMime2; return 0; }
+                if (uc == '\n' || uc == '\r') { astate = kSEatCr; return kUnvisNoChar; }
+                if (const int v = hex_val(uc); v >= 0 && uc <= 'F') { out = static_cast<unsigned char>(v << 4); astate = kSMime2; return kUnvisNoChar; }
                 astate = kSGround; return kUnvisSynBad;
             case kSMime2:
                 astate = kSGround;
-                if (const int v = hex_val(uc); v >= 0) { out = static_cast<unsigned char>(out | v); return kUnvisValid; }
+                if (const int v = hex_val(uc); v >= 0 && uc <= 'F') { out = static_cast<unsigned char>(out | v); return kUnvisValid; }
                 return kUnvisSynBad;
             case kSEatCr:
+                if (uc == '\n' || uc == '\r') return kUnvisNoChar;
+                if (uc == '=') { astate = kSMime1; return kUnvisNoChar; }
                 astate = kSGround;
-                if (uc == '\n') return kUnvisNoChar;
                 out = uc;
                 return kUnvisValid;
             default:
                 astate = kSGround;
-                return kUnvisError;
+                return kUnvisSynBad;
             }
         };
 
@@ -1398,10 +1413,10 @@ void install_libsystem_bsd_extra(Provider& p) {
             return static_cast<std::uint64_t>(static_cast<std::int64_t>(rc));
         });
 
-        const auto run_strunvis = [unvis_step](GuestMemory& m, std::uint64_t dst, std::size_t dlen,
+        const auto run_strunvis = [unvis_step, write_vis](GuestMemory& m, std::uint64_t dst, std::size_t dlen,
             bool bounded_dst, std::uint64_t src_addr, int flag) -> std::uint64_t {
             if (!dst || !src_addr) throw Errno{einval};
-            const auto src = bounded_string(m, src_addr, 1024 * 1024);
+            const auto src = guest_string(m, src_addr, 1024 * 1024);
             std::string out;
             out.reserve(src.size());
             int state = 0;
@@ -1414,17 +1429,9 @@ void install_libsystem_bsd_extra(Provider& p) {
                 else if (rc == 0 || rc == 3) { ++i; }
                 else { throw Errno{einval}; }
             }
-            const int fin = unvis_step(ch, 0, state, flag | kUnvisEnd);
-            if (fin == 1) out.push_back(static_cast<char>(ch));
-            else if (fin != 3 && fin != 0) throw Errno{einval};
-            if (bounded_dst) {
-                if (dlen == 0 || out.size() + 1 > dlen) {
-                    if (dlen > 0) m.write8(dst, 0);
-                    throw Errno{kEnospc};
-                }
-            }
-            if (!out.empty()) m.write_bytes(dst, std::span(reinterpret_cast<const std::uint8_t*>(out.data()), out.size()));
-            m.write8(dst + out.size(), 0);
+            // Only a completed trailing octal or hex escape contributes a final byte.
+            if (unvis_step(ch, 0, state, kUnvisEnd) == 1) out.push_back(static_cast<char>(ch));
+            write_vis(m, dst, bounded_dst ? dlen : UINT64_MAX, out);
             return static_cast<std::uint64_t>(out.size());
         };
 

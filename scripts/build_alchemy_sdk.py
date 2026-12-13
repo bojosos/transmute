@@ -92,6 +92,7 @@ def verify(sdk, temp, engine, compiler, linker, env, blender_source, llvm_source
         (tests / "oslog.m", ["-fno-objc-exceptions", "-fblocks"], ["Foundation", "OSLog"], "SDK oslog passed"),
         (tests / "posix.c", ["-std=c11"], [], "SDK POSIX passed"),
         (tests / "aio.c", ["-std=c11"], [], "SDK asynchronous I/O passed"),
+        (tests / "calendar.c", ["-std=c11"], [], "SDK calendar passed"),
         (tests / "math.c", ["-std=c11", "-fno-builtin"], [], "SDK math passed"),
         (tests / "signals.c", ["-std=c11"], [], "SDK signals passed"),
         (tests / "dynamic_frameworks.c", ["-std=c11"], [], "SDK dynamic frameworks passed"),

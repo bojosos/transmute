@@ -1,6 +1,8 @@
 #define _CRT_SECURE_NO_WARNINGS
 #include "alchemy/darwin_support.hpp"
+#include "alchemy/darwin/libsystem/errno.hpp"
 #include "alchemy/darwin_version.hpp"
+#include "alchemy/engine_adapter.hpp"
 
 #include <algorithm>
 #include <array>
@@ -105,7 +107,7 @@ std::vector<std::uint32_t> decode(std::string_view input) {
     return result;
 }
 std::string error_text(std::int32_t value) {
-    static constexpr std::array<const char*, 107> errors{
+    static constexpr const char* errors[]{
         "Undefined error: 0",
         "Operation not permitted",
         "No such file or directory",
@@ -213,8 +215,10 @@ std::string error_text(std::int32_t value) {
         "State not recoverable",
         "Previous owner died",
         "Interface output queue is full",
+        "Capabilities insufficient",
     };
-    if (value >= 0 && static_cast<std::size_t>(value) < errors.size()) return errors[static_cast<std::size_t>(value)];
+    static_assert(std::size(errors) == libsystem::darwin::error_count);
+    if (value >= 0 && value < libsystem::darwin::error_count) return errors[static_cast<std::size_t>(value)];
     return "Unknown error: " + std::to_string(value);
 }
 std::int64_t floor_div(std::int64_t number, std::int64_t divisor) {
@@ -441,16 +445,34 @@ void install_darwin_support(ProcessContext& context) {
     const auto missing = [&](std::string symbol, Operation operation, std::uint64_t failure = UINT64_MAX) {
         if (!context.resolve(system_library, symbol)) install(state, std::move(symbol), std::move(operation), failure);
     };
-    // Darwin ARM64 stack probing receives byte size in W9. It does not adjust SP.
-    // Preserve even the permitted scratch registers and validate every intervening page.
-    static_cast<void>(context.install_function("___chkstk_darwin", [](auto& s, auto& memory) {
-        const auto size = static_cast<std::uint32_t>(s.x[9]);
-        if (size > s.sp) throw std::runtime_error("Darwin stack probe address underflow");
-        try { validate(memory, s.sp - size, size, true); }
-        catch (const SupportError&) { throw std::runtime_error("Darwin stack probe exceeds checked stack bounds"); }
+    // Darwin ARM64 passes the full frame size in X9. Check mappings down from SP,
+    // stopping at the first fault without touching memory or moving the stack.
+    static_cast<void>(context.install_function("___chkstk_darwin", [&context](auto& s, auto& memory) {
+        const auto fault = [&](std::uint64_t address, bool mapped) {
+            const FaultSignal signal{mapped ? 10 : 11, 1, address, mapped ? 0x9200000fu : 0x92000007u, 1};
+            if (const auto& deliver = fault_signal_delivery(); deliver && deliver(s, memory, signal)) return;
+            terminate_by_signal(signal.signal, "Darwin stack probe exceeds checked stack bounds");
+        };
+        // A normal stack overflow faults one word into its guard, even when
+        // the adjacent address belongs to a different guest allocation.
+        const auto [low, high] = context.calling_engine().stack_bounds();
+        if (s.sp > low && s.sp <= high && s.x[9] > s.sp - low)
+            return fault(low >= 8 ? low - 8 : 0, false);
+        auto cursor = s.sp, remaining = s.x[9];
+        while (remaining) {
+            if (!cursor) return fault(0, false);
+            const auto address = cursor - 1;
+            const auto region = memory.query_region(address);
+            if (!region || !region->readable || !region->writable ||
+                address < region->base || address - region->base >= region->size)
+                return fault(address, region && region->mapped);
+            const auto span = std::min(remaining, cursor - region->base);
+            cursor -= span;
+            remaining -= span;
+        }
     }));
-    // libpthread's name for the same probe.
-    context.install_export(std::string(system_library), "_thread_chkstk_darwin", *context.resolve(system_library, "___chkstk_darwin"));
+    for (const auto* name : {"_thread_chkstk_darwin", "____chkstk_darwin"})
+        context.install_export(std::string(system_library), name, *context.resolve(system_library, "___chkstk_darwin"));
     // libm (double, float and long double): install_darwin_numeric (numeric_math.cpp).
     install(state, "___isPlatformVersionAtLeast", [](auto& s, auto&) {
         // Platform 1 is macOS. This is Alchemy's supported API profile, not image SDK metadata.
@@ -645,14 +667,10 @@ void install_darwin_support(ProcessContext& context) {
     install(state, "_qsort", sorter(Comparator::plain));
     install(state, "_qsort_r", sorter(Comparator::thunk));
     install(state, "_qsort_b", sorter(Comparator::block));
-    install(state, "_strerror", [state](auto& s, auto&) {
-        const auto code = std::bit_cast<std::int32_t>(static_cast<std::uint32_t>(s.x[0]));
-        if (code < 0 || code >= 107) state->context.set_errno(einval);
-        return state->error_buffer(false, error_text(code));
-    }, 0);
     {
-        // const char* const sys_errlist[sys_nerr]: strerror's messages for 0 .. ELAST (sys_nerr is 107), in one block.
-        constexpr std::int32_t count = 107;
+        // Darwin returns the stable sys_errlist entry for known errors. Only
+        // an unknown error needs the thread's writable formatting buffer.
+        constexpr auto count = libsystem::darwin::error_count;
         std::vector<std::string> messages;
         std::size_t total = 0;
         for (std::int32_t value = 0; value < count; ++value) {
@@ -668,10 +686,17 @@ void install_darwin_support(ProcessContext& context) {
             at += messages[static_cast<std::size_t>(value)].size() + 1;
         }
         context.install_export(std::string(system_library), "_sys_errlist", {list, ExportKind::data});
+        install(state, "_strerror", [state, list](auto& s, auto& m) {
+            const auto code = std::bit_cast<std::int32_t>(static_cast<std::uint32_t>(s.x[0]));
+            if (code >= 0 && code < libsystem::darwin::error_count)
+                return m.read64(list + static_cast<std::uint64_t>(code) * 8);
+            state->context.set_errno(einval);
+            return state->error_buffer(false, error_text(code));
+        }, 0);
     }
     install(state, "_strerror_r", [](auto& s, auto& m) {
         const auto code = std::bit_cast<std::int32_t>(static_cast<std::uint32_t>(s.x[0]));
-        const bool known = code >= 0 && code < 107;
+        const bool known = code >= 0 && code < libsystem::darwin::error_count;
         const auto value = error_text(code);
         if (s.x[2] > 0) {
             const auto copy = std::min<std::size_t>(value.size(), static_cast<std::size_t>(s.x[2] - 1));

@@ -6,6 +6,7 @@
 #include <unistd.h>
 
 static volatile sig_atomic_t calls, depth, peak, error, target;
+static unsigned char fault_stack[MINSIGSTKSZ];
 
 _Static_assert(offsetof(ucontext_t, uc_mcontext) == 48, "Darwin signal context");
 _Static_assert(sizeof(struct __darwin_mcontext64) == 816, "Darwin ARM64 register state");
@@ -37,6 +38,31 @@ static int check_delivery(int flags, int blocked, int nested, int expected_depth
     calls = depth = peak = error = 0;
     target = nested;
     return !raise(SIGUSR1) && calls == 2 && peak == expected_depth && !depth && !error;
+}
+
+static void stack_fault(int sig, siginfo_t *info, void *saved) {
+    ucontext_t *uc = saved;
+    mcontext_t mc = uc->uc_mcontext;
+    if (sig != SIGSEGV || info->si_signo != sig || info->si_code != 1 ||
+        (uintptr_t)info->si_addr != mc->__es.__far || mc->__es.__far >= mc->__ss.__sp ||
+        mc->__ss.__x[9] != (1ULL << 32) || !uc->uc_onstack) _exit(17);
+    ++calls;
+    mc->__ss.__pc = mc->__ss.__lr;  // Skip the failed probe on sigreturn.
+}
+
+static int check_stack_probe(void) {
+    stack_t alternate = {.ss_sp = fault_stack, .ss_size = sizeof fault_stack};
+    struct sigaction action = {0};
+    action.sa_flags = SA_SIGINFO | SA_ONSTACK | SA_RESETHAND;
+    action.sa_sigaction = stack_fault;
+    if (sigaltstack(&alternate, NULL) || sigaction(SIGSEGV, &action, NULL)) return 0;
+    calls = 0;
+    // The size is passed in X9. No probe changes SP or reserves a frame.
+    __asm__ volatile ("mov x9, #256\nbl ___chkstk_darwin" ::: "x9", "x30", "memory");
+    __asm__ volatile ("mov x9, #256\nbl ____chkstk_darwin" ::: "x9", "x30", "memory");
+    __asm__ volatile ("mov x9, #0x100000000\nbl _thread_chkstk_darwin" ::: "x9", "x30", "memory");
+    alternate.ss_flags = SS_DISABLE;
+    return calls == 1 && !sigaltstack(&alternate, NULL);
 }
 
 int main(void) {
@@ -80,6 +106,7 @@ int main(void) {
         _exit(13);
     }
     if (pid < 0 || waitpid(pid, &status, 0) != pid || !WIFSIGNALED(status) || WTERMSIG(status) != SIGTERM) return 14;
+    if (!check_stack_probe()) return 16;
     puts("SDK signals passed");
     return 0;
 }

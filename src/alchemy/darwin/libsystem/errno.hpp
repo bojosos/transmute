@@ -21,7 +21,8 @@ inline constexpr std::uint32_t eperm = 1, enoent = 2, eintr = 4, eio = 5, ebadf 
     eaddrinuse = 48, eaddrnotavail = 49, enetdown = 50, enetunreach = 51, enetreset = 52, econnaborted = 53,
     econnreset = 54, enobufs = 55, eisconn = 56, enotconn = 57, eshutdown = 58, etimedout = 60,
     econnrefused = 61, eloop = 62, enametoolong = 63, ehostdown = 64, ehostunreach = 65, enotempty = 66,
-    enolck = 77, enosys = 78;
+    enolck = 77, enosys = 78, enotcapable = 107;
+inline constexpr std::int32_t error_count = enotcapable + 1;
 } // namespace darwin
 
 // The Darwin errno for `error`. Two kinds need the caller's context and get a

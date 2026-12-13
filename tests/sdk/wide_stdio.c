@@ -128,6 +128,16 @@ int main(void) {
     if (!fp || fprintf_l(fp, utf8, "%s%d%n", "Mac", 7, &consumed) != 4 ||
         consumed != 4 || fclose(fp)) return 35;
     freelocale(utf8);
+    errno = EBUSY;
+    if (ELAST != ENOTCAPABLE || sys_nerr != ELAST + 1 ||
+        strcmp(strerror(ENOTCAPABLE), "Capabilities insufficient") || errno != EBUSY) return 36;
+    const char *denied = strerror(EPERM);
+    if (strcmp(strerror(sys_nerr), "Unknown error: 108") || errno != EINVAL ||
+        strcmp(denied, "Operation not permitted") || strcmp(sys_errlist[ENOTCAPABLE], "Capabilities insufficient")) return 37;
+    char truncated[7] = "!!!!!!";
+    errno = EBUSY;
+    if (strerror_r(ENOTCAPABLE, truncated, 5) != ERANGE || strcmp(truncated, "Capa") ||
+        truncated[5] != '!' || errno != EBUSY) return 38;
     puts("SDK wide stdio passed");
     return 0;
 }

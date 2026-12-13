@@ -32,14 +32,19 @@ extern "C" {
 #endif
 char *vis(char *, int, int, int);
 char *nvis(char *, size_t, int, int, int);
+char *svis(char *, int, int, int, const char *);
+char *snvis(char *, size_t, int, int, int, const char *);
 int strvis(char *, const char *, int);
+int stravis(char **, const char *, int);
 int strnvis(char *, size_t, const char *, int);
 int strsvis(char *, const char *, int, const char *);
 int strsnvis(char *, size_t, const char *, int, const char *);
 int strvisx(char *, const char *, size_t, int);
 int strnvisx(char *, size_t, const char *, size_t, int);
+int strenvisx(char *, size_t, const char *, size_t, int, int *);
 int strsvisx(char *, const char *, size_t, int, const char *);
 int strsnvisx(char *, size_t, const char *, size_t, int, const char *);
+int strsenvisx(char *, size_t, const char *, size_t, int, const char *, int *);
 int unvis(char *, int, int *, int);
 int strunvis(char *, const char *);
 int strnunvis(char *, size_t, const char *);

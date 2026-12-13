@@ -67,14 +67,20 @@ The guest checks exercise these parts of the SDK.
   queues, barriers, object lifetimes, finalizers and asynchronous pipe I/O.
 - [File I/O](../tests/sdk/aio.c) covers per-request and grouped operations,
   cancellation, signals, kqueue notifications and descriptor replacement.
-  [Process checks](../tests/sdk/posix.c) verify inheritance of resource
-  limits across fork and exec. [Thread checks](../tests/sdk/threads.c)
-  verify the thread pointer and pthread-specific values in a fork child.
+  [Process checks](../tests/sdk/posix.c) verify resource limits across fork
+  and exec, shell arguments and signals between a child and its guest parent.
+- [Thread checks](../tests/sdk/threads.c) cover suspended creation, resume,
+  introspection, stack bounds, QoS and pthread-specific values in a fork child.
+  [Signal checks](../tests/sdk/signals.c) exercise a full-width ARM64 stack
+  probe and alternate stack delivery without allocating a large stack.
 - [Math](../tests/sdk/math.c) exercises arm64 floating-point flags and
   rounding, including very small arguments and Bessel function zeros.
-  [Text](../tests/sdk/text.c) covers Darwin regex flags, capture ranges and
-  length-delimited patterns. [Wide stdio](../tests/sdk/wide_stdio.c)
-  covers multibyte conversions, stream hooks and reopening files.
+  [Text](../tests/sdk/text.c) covers Darwin regex flags, capture ranges,
+  length-delimited patterns and BSD escaping. [Wide stdio](../tests/sdk/wide_stdio.c)
+  covers multibyte conversions, stream hooks, reopening files and the Darwin
+  error list through `ENOTCAPABLE`.
+- [Calendar parsing](../tests/sdk/calendar.c) covers signed years, leap days,
+  timestamp overflow and round trips through the local time zone name.
 - Foundation collections, pointer identity and weak keys, Unicode and URL
   conversions, files, documents, XML and binary property lists, locks and
   operation dependencies. Calendar checks cover leap days, strict and lenient

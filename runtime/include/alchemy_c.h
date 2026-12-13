@@ -364,6 +364,7 @@ errno_t memset_s(void*, rsize_t, int, rsize_t);
 #define ENOTRECOVERABLE 104
 #define EOWNERDEAD 105
 #define EQFULL 106
+#define ENOTCAPABLE 107
 #define EWOULDBLOCK EAGAIN
-#define ELAST 106
+#define ELAST ENOTCAPABLE
 #endif

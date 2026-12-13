@@ -58,6 +58,7 @@ int vasprintf_l(char**, locale_t, const char*, va_list);
 int sscanf_l(const char*, locale_t, const char*, ...);
 int vsscanf_l(const char*, locale_t, const char*, va_list);
 size_t strftime_l(char*, size_t, const char*, const struct tm*, locale_t);
+char* strptime_l(const char*, const char*, struct tm*, locale_t);
 #ifdef __cplusplus
 }
 #endif

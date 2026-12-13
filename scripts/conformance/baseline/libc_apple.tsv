@@ -217,20 +217,20 @@ libc_apple/netbsd_printf/netbsd_snprintf_float	PASS	fw-system
 libc_apple/netbsd_printf/netbsd_sprintf_zeropad	PASS	fw-system	
 libc_apple/netbsd_stat/stat_chflags	FAIL	fw-system	[FAIL] C:\dev\conformance\out\libc_apple\src\netbsd_stat.c:67: chflags(path, 0x00000001) == 0 (errno -1: Unknown error: -1)
 libc_apple/netbsd_stat/stat_dir	PASS	fw-system	
-libc_apple/netbsd_strerror/netbsd_strerror_basic	FAIL	fw-system	[FAIL] C:\dev\conformance\out\libc_apple\src\netbsd_strerror.c:47: strstr(strerror(i), "Unknown error:") == NULL
-libc_apple/netbsd_strerror/netbsd_strerror_err	FAIL	fw-system	[FAIL] C:\dev\conformance\out\libc_apple\src\netbsd_strerror.c:60: (*__error()) == 22 (0 vs 22)
-libc_apple/netbsd_strerror/netbsd_strerror_r_basic	FAIL	fw-system	[FAIL] C:\dev\conformance\out\libc_apple\src\netbsd_strerror.c:77: strstr(buf, "Unknown error:") == NULL
-libc_apple/netbsd_strerror/netbsd_strerror_r_err	FAIL	fw-system	[FAIL] C:\dev\conformance\out\libc_apple\src\netbsd_strerror.c:98: rv == 22 (0 vs 22)
-libc_apple/netbsd_strptime/strptime_common	FAIL	fw-system	[FAIL] C:\dev\conformance\out\libc_apple\src\netbsd_strptime.c:65: tm.tm_yday == tm_yday (-1 vs 19): strptime("Tue Jan 20 23:27:46 1998", "%a %b %d %T %Y", tm): tm_yday
+libc_apple/netbsd_strerror/netbsd_strerror_basic	PASS	fw-system
+libc_apple/netbsd_strerror/netbsd_strerror_err	PASS	fw-system
+libc_apple/netbsd_strerror/netbsd_strerror_r_basic	PASS	fw-system
+libc_apple/netbsd_strerror/netbsd_strerror_r_err	PASS	fw-system
+libc_apple/netbsd_strptime/strptime_common	PASS	fw-system
 libc_apple/netbsd_strptime/strptime_day	PASS	fw-system	
 libc_apple/netbsd_strptime/strptime_month	PASS	fw-system	
-libc_apple/netbsd_vis/strunvis_hex	FAIL	fw-system	alchemy: Mach-O: unresolved strong import _strunvisx from library ordinal -2
-libc_apple/netbsd_vis/strvis_basic	FAIL	fw-system	alchemy: Mach-O: unresolved strong import _strunvisx from library ordinal -2
-libc_apple/netbsd_vis/strvis_cstyle_mbspace	FAIL	fw-system	alchemy: Mach-O: unresolved strong import _strunvisx from library ordinal -2
-libc_apple/netbsd_vis/strvis_empty	FAIL	fw-system	alchemy: Mach-O: unresolved strong import _strunvisx from library ordinal -2
-libc_apple/netbsd_vis/strvis_null	FAIL	fw-system	alchemy: Mach-O: unresolved strong import _strunvisx from library ordinal -2
-libc_apple/netbsd_vis/strvis_overflow_c	FAIL	fw-system	alchemy: Mach-O: unresolved strong import _strunvisx from library ordinal -2
-libc_apple/netbsd_vis/strvis_overflow_mb	FAIL	fw-system	alchemy: Mach-O: unresolved strong import _strunvisx from library ordinal -2
+libc_apple/netbsd_vis/strunvis_hex	PASS	fw-system
+libc_apple/netbsd_vis/strvis_basic	PASS	fw-system
+libc_apple/netbsd_vis/strvis_cstyle_mbspace	PASS	fw-system
+libc_apple/netbsd_vis/strvis_empty	PASS	fw-system
+libc_apple/netbsd_vis/strvis_null	PASS	fw-system
+libc_apple/netbsd_vis/strvis_overflow_c	PASS	fw-system
+libc_apple/netbsd_vis/strvis_overflow_mb	PASS	fw-system
 libc_apple/nxheap/nxheap	SKIP	fw-system	T_META_ASROOT(true): needs root
 libc_apple/open_memstream/perf_open_memstream	SKIP	fw-system	performance test (darwintest_perf.h)
 libc_apple/os_boot_mode/os_boot_mode_basic	SKIP	fw-system	excluded upstream
@@ -279,14 +279,14 @@ libc_apple/sscanf/libc_hooks_sscanf_l	PASS	fw-system
 libc_apple/stdio/stdio_PR_22813396	XFAIL	fw-system	fails on real macOS too (FAIL); under Alchemy: [FAIL] C:\dev\conformance\out\libc_apple\src\stdio.c:83: (unsigned long long)stream_max == rlim.rlim_cur (20 vs 4096): stream limit equals file limit
 libc_apple/stdio/stdio_PR_22813396_close	XFAIL	fw-system	fails on real macOS too (FAIL); under Alchemy: [FAIL] C:\dev\conformance\out\libc_apple\src\stdio.c:120: (unsigned long long)stream_max == rlim.rlim_cur (20 vs 4096): stream limit equals file limit
 libc_apple/stdio/stdio_PR_63187147_SC_STREAM_MAX	PASS	fw-system
-libc_apple/stdtime/strptime_PR_10842560	FAIL	fw-system	[FAIL] C:\dev\conformance\out\libc_apple\src\stdtime.c:151: Buf == tp->result ("" vs "Sun Feb 12 2012 23:00"): %V:%w:%Y:%H | 6:0:2012:23
-libc_apple/stdtime/strptime_PR_24428248	FAIL	fw-system	[FAIL] C:\dev\conformance\out\libc_apple\src\stdtime.c:19: percent_j_out == standard_out (1167516015 vs 1174428015)
+libc_apple/stdtime/strptime_PR_10842560	PASS	fw-system
+libc_apple/stdtime/strptime_PR_24428248	PASS	fw-system
 libc_apple/stdtime/strptime_PR_5879606	PASS	fw-system	
-libc_apple/stdtime/strptime_PR_6882179	FAIL	fw-system	[FAIL] C:\dev\conformance\out\libc_apple\src\stdtime.c:62: strptime(buf, "%a %b %d %T %Z %Y", &tm) != NULL
+libc_apple/stdtime/strptime_PR_6882179	PASS	fw-system
 libc_apple/stdtime/strptime_asctime	SKIP	fw-system	strptime_asctime: This test expects the device to be in Pacific time
-libc_apple/stdtime/strptime_five_digit_year	FAIL	fw-system	alchemy: stopping after: Alchemy strptime: unsupported conversion %5 during synthetic guest call 0x71000002a240 [guest pc 0x71000002a240, thread 1]
+libc_apple/stdtime/strptime_five_digit_year	PASS	fw-system
 libc_apple/stdtime/strptime_lukemftp	PASS	fw-system	
-libc_apple/strerror/strerror	FAIL	fw-system	[FAIL] C:\dev\conformance\out\libc_apple\src\strerror.c:49: (*__error()) == 22 (0 vs 22)
+libc_apple/strerror/strerror	PASS	fw-system
 libc_apple/strlcat/strlcat	PASS	fw-system	
 libc_apple/strlcat/strlcat_overlap	PASS	fw-system	
 libc_apple/strlcpy/strlcpy_PR_30745460	PASS	fw-system	
@@ -299,9 +299,9 @@ libc_apple/strncat/strncat_nonempty_empty_unlimited	PASS	fw-system
 libc_apple/strncat/strncat_nonempty_nonempty_limited	PASS	fw-system	
 libc_apple/strncat/strncat_nonempty_nonempty_unlimited	PASS	fw-system	
 libc_apple/strncat/strncat_nonempty_nonempty_zero	PASS	fw-system	
-libc_apple/strptime/strptime_PR_27004626	FAIL	fw-system	[FAIL] C:\dev\conformance\out\libc_apple\src\strptime.c:11: strptime("there'snotemplateforthis", "%t", &tm) == NULL
-libc_apple/strptime/strptime_PR_29381762	FAIL	fw-system	[FAIL] C:\dev\conformance\out\libc_apple\src\strptime.c:25: t.tm_wday == 0 (4 vs 0)
-libc_apple/strptime/strptime_PR_42669744_1	FAIL	fw-system	[FAIL] C:\dev\conformance\out\libc_apple\src\strptime.c:64: result != NULL: 2010, %C%y
+libc_apple/strptime/strptime_PR_27004626	PASS	fw-system
+libc_apple/strptime/strptime_PR_29381762	PASS	fw-system
+libc_apple/strptime/strptime_PR_42669744_1	PASS	fw-system
 libc_apple/strtod/strtod	FAIL	fw-system	[FAIL] C:\dev\conformance\out\libc_apple\src\strtod.c:43: T_FAIL: Parsed value mismatch: Input "NaN(11)", mode = TONEAREST, actual = nan nan (0x7fffffffffffffff), expected = nan nan (0x7ff8000000000000) 
 libc_apple/strtod/strtod_locale	PASS	fw-system	
 libc_apple/strtod/strtod_thread_locale	PASS	fw-system	

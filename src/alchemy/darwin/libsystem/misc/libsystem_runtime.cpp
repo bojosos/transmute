@@ -6,6 +6,7 @@
 #include <array>
 #include <atomic>
 #include <bit>
+#include <charconv>
 #include <cmath>
 #include <cstring>
 #include <map>
@@ -151,7 +152,8 @@ struct Tm { std::int32_t sec{}, min{}, hour{}, mday{}, mon{}, year{}, wday{}, yd
 
 class TimeParser {
 public:
-    TimeParser(std::string_view input, Tm& tm, std::uint32_t& set) : in_(input), tm_(tm), set_(set) {}
+    TimeParser(std::string_view input, Tm& tm, const std::array<std::string, 2>& zones)
+        : in_(input), tm_(tm), zones_(zones) {}
     std::size_t position() const noexcept { return at_; }
     bool parse(std::string_view format) {
         for (std::size_t index = 0; index < format.size(); ++index) {
@@ -236,16 +238,21 @@ private:
     bool number(int digits, int minimum, int maximum, std::int32_t& out) {
         skip_space();
         bool sign = false;
-        if (at_ < in_.size() && (in_[at_] == '+' || in_[at_] == '-') && minimum < 0) sign = in_[at_++] == '-';
-        int value = 0, count = 0;
+        if (at_ < in_.size() && (in_[at_] == '+' || in_[at_] == '-') && minimum < 0) {
+            sign = in_[at_++] == '-';
+            --digits; // the sign is included in the conversion's field width
+        }
+        std::int64_t value = 0;
+        int count = 0;
         while (count < digits && at_ < in_.size() && std::isdigit(static_cast<unsigned char>(in_[at_]))) {
             value = value * 10 + (in_[at_++] - '0');
+            if (value > INT32_MAX) return false;
             ++count;
         }
         if (!count) return false;
         if (sign) value = -value;
         if (value < minimum || value > maximum) return false;
-        out = value;
+        out = static_cast<std::int32_t>(value);
         return true;
     }
     bool name(const char* const* names, int count, std::int32_t& out) {
@@ -271,7 +278,12 @@ private:
             skip_space(); return true;
         case 'a': case 'A': if (!name(day_names, 7, tm_.wday)) return false; set_ |= kWday; return true;
         case 'b': case 'B': case 'h': if (!name(month_names, 12, tm_.mon)) return false; set_ |= kMon; return true;
-        case 'C': if (!number(width ? width : 2, 0, 99, value)) return false; century_ = value; apply_year(); set_ |= kYear; return true;
+        case 'C':
+            if (!number(width ? width : 2, -9999999, 9999999, value)) return false;
+            tm_.year = value * 100 - 1900 + (year_part_ == 'y' ? tm_.year % 100 : 0);
+            year_part_ = year_part_ == 'y' ? 0 : 'C';
+            set_ |= kYear;
+            return true;
         case 'd': case 'e': if (!number(width ? width : 2, 1, 31, tm_.mday)) return false; set_ |= kMday; return true;
         case 'D': return parse("%m/%d/%y");
         case 'F': return parse("%Y-%m-%d");
@@ -301,15 +313,35 @@ private:
         case 'U': case 'W': case 'V':
             if (!number(2, conversion == 'V' ? 1 : 0, 53, value)) return false;
             week_kind_ = conversion; week_value_ = value; return true;
-        case 'y': if (!number(width ? width : 2, 0, 99, value)) return false; year2_ = value; apply_year(); set_ |= kYear; return true;
+        case 'y':
+            if (!number(width ? width : 2, -99, 99, value)) return false;
+            tm_.year = year_part_ == 'C' ? tm_.year + value : (value < 69 ? value + 100 : value);
+            year_part_ = year_part_ == 'C' ? 0 : 'y';
+            set_ |= kYear;
+            return true;
         case 'Y': {
             const int digits = width ? width : 4;
             const int bound = digits > 4 ? 9999999 : 9999;
             if (!number(digits, -bound, bound, value)) return false;
+            year_part_ = 0;
             tm_.year = value - 1900; set_ |= kYear; return true;
         }
         case 'Z': {
             skip_space();
+            // A Windows time zone returned by localtime can contain spaces.
+            // Consume only an exact local label, leaving subsequent fields alone.
+            std::size_t matched = 0;
+            for (std::size_t i = 0; i < zones_.size(); ++i) {
+                if (zones_[i].size() > matched && in_.substr(at_).starts_with(zones_[i])) {
+                    matched = zones_[i].size();
+                    tm_.isdst = static_cast<std::int32_t>(i);
+                }
+            }
+            if (matched) {
+                if (zones_[static_cast<std::size_t>(tm_.isdst)] == "UTC") tm_.gmtoff = 0;
+                at_ += matched;
+                return true;
+            }
             const auto start = at_;
             while (at_ < in_.size() && (std::isalnum(static_cast<unsigned char>(in_[at_])) || in_[at_] == '+' || in_[at_] == '-' || in_[at_] == '_')) {
                 if (at_ - start >= 32) return false;
@@ -339,11 +371,9 @@ private:
         case 's': {
             skip_space();
             std::int64_t seconds = 0;
-            bool any = false, minus = false;
-            if (at_ < in_.size() && in_[at_] == '-') { minus = true; ++at_; }
-            while (at_ < in_.size() && std::isdigit(static_cast<unsigned char>(in_[at_]))) { seconds = seconds * 10 + (in_[at_++] - '0'); any = true; }
-            if (!any) return false;
-            if (minus) seconds = -seconds;
+            const auto [end, error] = std::from_chars(in_.data() + at_, in_.data() + in_.size(), seconds);
+            if (error != std::errc{}) return false;
+            at_ = static_cast<std::size_t>(end - in_.data());
             // Civil-from-days (UTC).
             auto days = seconds / 86400; auto rest = seconds % 86400;
             if (rest < 0) { rest += 86400; --days; }
@@ -354,24 +384,22 @@ private:
             const auto doy = doe - (365 * yoe + yoe / 4 - yoe / 100), mp = (5 * doy + 2) / 153;
             const auto d = doy - (153 * mp + 2) / 5 + 1, m = mp < 10 ? mp + 3 : mp - 9;
             const auto y = yoe + era * 400 + (m <= 2 ? 1 : 0);
+            if (y - 1900 < INT32_MIN || y - 1900 > INT32_MAX) return false;
+            year_part_ = 0;
             tm_.year = static_cast<std::int32_t>(y - 1900); tm_.mon = static_cast<std::int32_t>(m - 1); tm_.mday = static_cast<std::int32_t>(d);
             tm_.gmtoff = 0;
             set_ |= kYear | kMon | kMday | kWday;
             return true;
         }
-        default:
-            throw std::runtime_error(std::string("Alchemy strptime: unsupported conversion %") + conversion);
+        default: return false;
         }
-    }
-    void apply_year() {
-        if (century_ >= 0) tm_.year = century_ * 100 + (year2_ >= 0 ? year2_ : 0) - 1900;
-        else if (year2_ >= 0) tm_.year = year2_ < 69 ? year2_ + 100 : year2_;
     }
     std::string_view in_;
     std::size_t at_{};
     Tm& tm_;
-    std::uint32_t& set_;
-    int century_{-1}, year2_{-1};
+    const std::array<std::string, 2>& zones_;
+    std::uint32_t set_{};
+    char year_part_{};
     char week_kind_{};
     int week_value_{};
 };
@@ -852,7 +880,7 @@ void install_libsystem_runtime(Provider& p) {
     }, 0);
 
     // char* strptime(const char* buf, const char* format, struct tm* tm) ("C" locale).
-    p.libsystem("_strptime", [](CpuState& s, GuestMemory& m) -> std::uint64_t {
+    p.libsystem("_strptime", [&process](CpuState& s, GuestMemory& m) -> std::uint64_t {
         const auto input = guest_string(m, s.x[0], 4096), format = guest_string(m, s.x[1], 1024);
         Tm tm{};
         std::array<std::int32_t, 9> fields{};
@@ -860,8 +888,14 @@ void install_libsystem_runtime(Provider& p) {
         tm.sec = fields[0]; tm.min = fields[1]; tm.hour = fields[2]; tm.mday = fields[3]; tm.mon = fields[4];
         tm.year = fields[5]; tm.wday = fields[6]; tm.yday = fields[7]; tm.isdst = fields[8];
         tm.gmtoff = static_cast<std::int64_t>(m.read64(s.x[2] + 40));
-        std::uint32_t set = 0;
-        TimeParser parser(input, tm, set);
+        std::array<std::string, 2> zones;
+        if (format.find('Z') != std::string::npos) {
+            if (const auto names = process.resolve(libsystem_library, "_tzname")) {
+                for (std::size_t i = 0; i < zones.size(); ++i)
+                    if (const auto label = m.read64(names->address + 8 * i)) zones[i] = guest_string(m, label, 256);
+            }
+        }
+        TimeParser parser(input, tm, zones);
         if (!parser.parse(format)) return 0;
         parser.finalize();
         const std::array<std::int32_t, 9> out{tm.sec, tm.min, tm.hour, tm.mday, tm.mon, tm.year, tm.wday, tm.yday, tm.isdst};

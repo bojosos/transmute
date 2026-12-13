@@ -1,4 +1,5 @@
 #include <ctype.h>
+#include <errno.h>
 #include <locale.h>
 #include <regex.h>
 #include <stdio.h>
@@ -64,6 +65,34 @@ static int check_regex(locale_t byte_locale) {
     return 0;
 }
 
+static int check_vis(void) {
+    char out[32], decoded[8];
+    if (svis(out, ':', VIS_OCTAL, 0, ":") != out + 4 || strcmp(out, "\\072")) return 35;
+    memset(out, '!', sizeof out);
+    errno = 0;
+    if (snvis(out, 4, ':', VIS_OCTAL, 0, ":") || errno != ENOSPC || out[4] != '!' ||
+        snvis(out, 5, ':', VIS_OCTAL, 0, ":") != out + 4 || strcmp(out, "\\072") || out[5] != '!') return 36;
+    char *allocated = NULL;
+    if (stravis(&allocated, "a\tb", VIS_TAB | VIS_CSTYLE) != 4 ||
+        !allocated || strcmp(allocated, "a\\tb")) return 37;
+    free(allocated);
+    int byte_mode = 0;
+    if (strenvisx(out, sizeof out, "\xc3\xa9", 2, VIS_SAFE, &byte_mode) != 2 ||
+        byte_mode || strcmp(out, "\xc3\xa9")) return 38;
+    if (strsenvisx(out, sizeof out, "a:\0", 3, VIS_NOLOCALE | VIS_OCTAL, ":", &byte_mode) != 9 ||
+        !byte_mode || strcmp(out, "a\\072\\000") ||
+        strnunvisx(decoded, 4, out, 0) != 3 || memcmp(decoded, "a:\0", 4)) return 39;
+    errno = 0;
+    decoded[3] = '!';
+    if (strnunvis(decoded, 3, out) != -1 || errno != ENOSPC || decoded[3] != '!') return 40;
+    if (strunvisx(decoded, "%41%2", VIS_HTTP1808) != 2 || memcmp(decoded, "A\2", 3) ||
+        strunvis(decoded, "\\:\\&") != 2 || strcmp(decoded, ":&")) return 41;
+    if (strnunvisx(decoded, sizeof decoded, "A=\r\n=3D", VIS_MIMESTYLE) != 2 || strcmp(decoded, "A=")) return 42;
+    errno = 0;
+    if (strunvisx(decoded, "=2a", VIS_MIMESTYLE) != -1 || errno != EINVAL) return 43;
+    return 0;
+}
+
 int main(void) {
     if (!setlocale(LC_CTYPE, "C") || wcwidth(0x754c) != -1 || wcwidth(0) || wcwidth(9) != -1) return 1;
     if (digittoint('7') != 7 || digittoint('A') != 10 || digittoint('f') != 15 || digittoint('z')) return 2;
@@ -80,10 +109,9 @@ int main(void) {
     if (strnunvis(decoded, sizeof decoded, "\\x1z\\x2") != 3 || memcmp(decoded, "\1z\2", 4)) return 6;
     int state = 0;
     char ch = 0;
-    /* A pending escape returns zero. An escaped newline produces no character. */
-    if (unvis(&ch, '\\', &state, 0) || unvis(&ch, '7', &state, 0) ||
+    if (unvis(&ch, '\\', &state, 0) != UNVIS_NOCHAR || unvis(&ch, '7', &state, 0) != UNVIS_NOCHAR ||
         unvis(&ch, 0, &state, UNVIS_END) != UNVIS_VALID || ch != 7 ||
-        unvis(&ch, '\\', &state, 0) || unvis(&ch, '\n', &state, 0) != UNVIS_NOCHAR) return 7;
+        unvis(&ch, '\\', &state, 0) != UNVIS_NOCHAR || unvis(&ch, '\n', &state, 0) != UNVIS_NOCHAR) return 7;
     if (strnvis(escaped, sizeof escaped, "\xc3\xa9\n", VIS_CSTYLE | VIS_NL) != 4 ||
         strcmp(escaped, "\xc3\xa9\\n")) return 8;
     locale_t local = newlocale(LC_ALL_MASK, "C", NULL);
@@ -96,6 +124,8 @@ int main(void) {
         strcmp(querylocale(LC_MONETARY_MASK, local), "C") || MB_CUR_MAX_L(local) != 1) return 11;
     int status = check_regex(local);
     freelocale(local);
+    if (status) return status;
+    status = check_vis();
     if (status) return status;
     puts("SDK text passed");
     return 0;
