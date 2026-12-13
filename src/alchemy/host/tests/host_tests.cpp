@@ -980,6 +980,10 @@ void locale_area() {
     require(static_cast<bool>(locale::classify(u"A1 ", classes)), "classify");
     require((classes[0] & locale::upper) && (classes[0] & locale::alpha) && (classes[1] & locale::digit) && (classes[2] & locale::space),
         "character classes");
+    require(static_cast<bool>(locale::classify(u"!$\u2014", classes)), "punctuation classes");
+    require((classes[0] & locale::punctuation) && !(classes[0] & locale::symbol) &&
+            (classes[1] & locale::punctuation) && (classes[1] & locale::symbol) &&
+            (classes[2] & locale::punctuation) && !(classes[2] & locale::symbol), "punctuation and symbols");
     require(*locale::decode_mac_roman("caf\x8e") == "caf\xc3\xa9", "Mac OS Roman text");
     require(locale::valid("en-US") && !locale::valid("not a locale!"), "valid locales");
     require(locale::user_locale() && !locale::user_locale()->empty(), "user locale");

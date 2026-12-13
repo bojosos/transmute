@@ -12,6 +12,12 @@
 namespace alchemy::host::locale {
 namespace {
 
+// Keep a single reference while the cached ICU function pointers are live.
+HMODULE system_icu() {
+    static const auto module = LoadLibraryExW(L"icu.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
+    return module;
+}
+
 // "" is the user's default locale, "und" the invariant one; other names are BCP 47 tags.
 class Name {
 public:
@@ -232,6 +238,11 @@ Status classify(std::u16string_view text, std::span<std::uint16_t> classes) {
     std::vector<WORD> type1(text.size()), type3(text.size());
     if (!GetStringTypeW(CT_CTYPE1, wide(text), *size, type1.data()) || !GetStringTypeW(CT_CTYPE3, wide(text), *size, type3.data()))
         return win32::last_error();
+    // C3_SYMBOL also covers punctuation such as '!'. Match the Unicode P*
+    // and S* categories used for separate Foundation character sets.
+    using CharacterType = std::int8_t(__cdecl*)(std::int32_t);
+    static const auto category = system_icu() ? reinterpret_cast<CharacterType>(GetProcAddress(system_icu(), "u_charType")) : nullptr;
+    constexpr std::int8_t dash_punctuation = 19, math_symbol = 24, other_symbol = 27, final_punctuation = 29;
     for (std::size_t at = 0; at < text.size(); ++at) {
         const auto t1 = type1[at], t3 = type3[at];
         std::uint16_t value = 0;
@@ -239,7 +250,16 @@ Status classify(std::u16string_view text, std::span<std::uint16_t> classes) {
         if (t1 & C1_LOWER) value |= lower;
         if (t1 & C1_DIGIT) value |= digit;
         if (t1 & C1_SPACE) value |= space;
-        if (t1 & C1_PUNCT) value |= punctuation;
+        if (category) {
+            const auto type = category(text[at]);
+            if (type >= dash_punctuation && type <= final_punctuation) value |= punctuation;
+            if (type >= math_symbol && type <= other_symbol) value |= symbol;
+        } else {
+            if (t1 & C1_PUNCT) value |= punctuation;
+            const bool is_symbol = text[at] < 128 ? std::u16string_view(u"$+<=>^`|~").find(text[at]) != std::u16string_view::npos
+                                                  : (t3 & C3_SYMBOL) != 0;
+            if (is_symbol) value |= symbol | punctuation;
+        }
         if (t1 & C1_CNTRL) value |= control;
         if (t1 & C1_BLANK) value |= blank;
         if (t1 & C1_XDIGIT) value |= hex_digit;
@@ -248,7 +268,6 @@ Status classify(std::u16string_view text, std::span<std::uint16_t> classes) {
         if (t3 & C3_NONSPACING) value |= nonspacing;
         if (t3 & C3_DIACRITIC) value |= diacritic;
         if (t3 & C3_VOWELMARK) value |= vowel_mark;
-        if (t3 & C3_SYMBOL) value |= symbol;
         classes[at] = value;
     }
     return {};
@@ -390,7 +409,7 @@ Result<std::string> currency_name(std::string_view code, bool english) {
 Result<std::string> time_zone() {
     // ICU in Windows 10 1903+ knows the IANA identifier of the system zone.
     using Getter = std::int32_t(__cdecl*)(wchar_t*, std::int32_t, int*);
-    const auto icu = LoadLibraryExW(L"icu.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
+    const auto icu = system_icu();
     if (!icu) return Error::unsupported;
     const auto get = reinterpret_cast<Getter>(GetProcAddress(icu, "ucal_getDefaultTimeZone"));
     if (!get) return Error::unsupported;
