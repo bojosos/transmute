@@ -16,6 +16,28 @@ Ninja plans commands and CTest discovers tests. Neither executes the generated
 test commands. CPack must recreate the archive on each run. Its ZIP timestamps,
 compression ratio and directory entries can differ. The checks compare payloads.
 
+## Check real Mac programs without collecting timings
+
+The [JavaScript tool checks](../scripts/apps-wave/verify_js_tools.py) use
+local macOS ARM64 executables. The versions exercised here are
+`@esbuild/darwin-arm64` 0.28.2 and `@biomejs/cli-darwin-arm64` 2.6.2.
+Pass one or both binaries. Biome needs the guest LLVM libraries for unwinding.
+The esbuild case also works without `--runtime`.
+
+```powershell
+python.exe -I scripts/apps-wave/verify_js_tools.py `
+  --alchemy build-fx/Release/alchemy-fx.exe --runtime artifacts/alchemy-llvm-arm64 `
+  --esbuild C:/tools/mac/esbuild --biome C:/tools/mac/biome
+```
+
+Each program runs in a temporary directory. esbuild bundles TypeScript
+with a Unicode import. The check verifies the output bytes, metadata,
+source URLs and embedded sources, then checks that a missing import fails
+without producing a bundle. Biome discovers a project configuration and
+formats a file under a path with spaces. The check verifies that a dry
+run leaves the file alone and that a second check sees a clean file.
+See also the [SwiftFormat project check](ALCHEMY_SWIFT.md#running-a-precompiled-macos-cli).
+
 ## Compare the same ARM64 guest
 
 Use the universal macOS Ninja executable and an intact macOS CMake.app bundle.
@@ -24,7 +46,9 @@ tree. Run from a writable scratch directory with host Python. If using a
 Darling prefix, expose that directory and the tools under `/Volumes/SystemRoot`.
 The runner constructs those guest paths from the absolute Linux paths.
 
-Use `--arch arm64` on Windows with Alchemy FX. For Alchemy, Scion and Darling,
+Use `--arch arm64` on Windows with Alchemy FX. The Alchemy runner disables
+automatic runtime discovery and clears the inherited `ALCHEMY_RUNTIME_DIR`
+so only the supplied runtime path contributes packs. For Alchemy, Scion and Darling,
 an explicit architecture selects a private copy of that Mach-O slice, preserving
 its exact bytes. The harness verifies the thin executable header and rejects
 missing, duplicate or malformed slices. The temporary tools retain CMake's

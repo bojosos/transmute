@@ -212,6 +212,11 @@ def measure(args, work, files, name, options, tool):
     env = dict(os.environ, ALCHEMY_GUI_CLOAK="1", ALCHEMY_GUI_NO_ACTIVATE="1",
                ALCHEMY_GUI_NO_CRASH_DIALOG="1", ALCHEMY_NETWORK="loopback")
     env.pop("ALCHEMY_PROBE_MISSING", None)
+    if args.alchemy:
+        # A developer's installed packs must not silently fill gaps in
+        # the runtime selected for this comparison.
+        env.pop("ALCHEMY_RUNTIME_DIR", None)
+        env["ALCHEMY_NO_AUTO_RUNTIME"] = "1"
     if args.scion:
         # Explicit slices are already thin. Leave universal selection to
         # the launcher when the benchmark did not request an architecture.

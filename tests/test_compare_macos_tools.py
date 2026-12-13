@@ -76,6 +76,10 @@ class ToolComparisonTests(unittest.TestCase):
             if engine == "native":
                 self.assertEqual(cmd[:3], [str(launcher), "-arm64", str(self.ninja)])
             else:
+                if engine == "alchemy":
+                    self.assertEqual(cmd[:3], [str(launcher), "--runtime-dir", str(self.root)])
+                    self.assertEqual(env.get("ALCHEMY_NO_AUTO_RUNTIME"), "1")
+                    self.assertNotIn("ALCHEMY_RUNTIME_DIR", env)
                 if engine == "scion":
                     self.assertEqual(cmd[:-3], [str(launcher), exe])
                     self.assertNotIn("SCION_ARCH", env)
@@ -89,7 +93,8 @@ class ToolComparisonTests(unittest.TestCase):
             return 1.25
 
         with mock.patch.object(bench, "timed_run", side_effect=fake_run) as launch, \
-                mock.patch.object(bench, "NATIVE_ARCH", self.root / "native"):
+                mock.patch.object(bench, "NATIVE_ARCH", self.root / "native"), \
+                mock.patch.dict(bench.os.environ, ALCHEMY_RUNTIME_DIR="ambient", ALCHEMY_NO_AUTO_RUNTIME="0"):
             self.assertEqual(bench.main(command), int(error))
             self.assertEqual(launch.call_count, 1 if error else 3)
         self.assertEqual(self.ninja.read_bytes(), universal())
