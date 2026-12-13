@@ -1,4 +1,4 @@
-// SwiftUI for Alchemy: the layout survey (ALCHEMY_SWIFTUI_LAYOUTS=report or probe).
+// SwiftUI for Alchemy: the layout survey (ALCHEMY_SWIFTUI_LAYOUTS=report, verify or probe).
 //
 // Apps compiled against Apple's SwiftUI lay out their own structs and classes around the stored layouts of the
 // types Apple declares @frozen, and their Swift metadata records the result: a struct whose fields all have a layout
@@ -37,14 +37,15 @@ internal final class _LayoutProbeObject: NSObject {
 }
 
 internal enum _LayoutSurvey {
-    /// Runs the survey when ALCHEMY_SWIFTUI_LAYOUTS asks for it (`report` or `probe`); any other value stops.
+    /// Runs the requested diagnostic before the application constructs its views.
     static func runIfRequested() {
         guard let setting = getenv("ALCHEMY_SWIFTUI_LAYOUTS") else { return }
         let mode = String(cString: setting)
         switch mode {
         case "report": report()
+        case "verify": verify(emit)
         case "probe": probe()
-        default: fatalError("SwiftUI: ALCHEMY_SWIFTUI_LAYOUTS=\(mode) is not a survey mode (report, probe)")
+        default: fatalError("SwiftUI: ALCHEMY_SWIFTUI_LAYOUTS=\(mode) is not a survey mode (report, verify, probe)")
         }
     }
 
@@ -70,8 +71,18 @@ internal enum _LayoutSurvey {
     private static func frozenName(_ type: Any.Type) -> String? {
         let name = _typeName(type, qualified: true)
         guard name.hasPrefix("SwiftUI.") else { return nil }
-        let base = String(name.dropFirst("SwiftUI.".count).prefix { $0 != "<" && $0 != "." })
-        return _frozenSwiftUITypes.contains(base) ? base : nil
+        let qualified = name.dropFirst("SwiftUI.".count)
+        let base = String(qualified.prefix { $0 != "<" && $0 != "." })
+        guard _frozenSwiftUITypes.contains(base) else { return nil }
+        // A nested type such as FocusState<Bool>.Binding does not have the
+        // layout of its enclosing type. Dots in generic arguments are fine.
+        var depth = 0
+        for character in qualified {
+            if character == "<" { depth += 1 }
+            if character == ">" { depth -= 1 }
+            if character == "." && depth == 0 { return nil }
+        }
+        return base
     }
 
     private typealias Field = (name: String, offset: Int, type: Any.Type)
@@ -88,11 +99,13 @@ internal enum _LayoutSurvey {
             emit("the main executable has no __swift5_types")
             return nil
         }
+        guard size % 4 == 0, size <= UInt(Int.max) else { emit("invalid type record section"); return nil }
         let records = UnsafeRawPointer(section)
         for index in 0 ..< Int(size) / 4 {
             // A TypeMetadataRecord: a 32-bit relative pointer whose low two bits say how it refers to its descriptor.
             let record = records + index * 4
             let value = Int(record.load(as: Int32.self))
+            guard value != 0 else { continue }
             let target = record + (value & ~3)
             let descriptor: UnsafeRawPointer?
             switch value & 3 {
@@ -108,15 +121,22 @@ internal enum _LayoutSurvey {
             // offsets, which is the evidence); 1 means the runtime does, from the field types' sizes in this process.
             let isStatic = (flags >> 16) & 3 == 0
             let accessorOffset = Int(descriptor.load(fromByteOffset: 12, as: Int32.self))
+            guard accessorOffset != 0 else { continue }
+            let fieldCount = Int(descriptor.load(fromByteOffset: 20, as: UInt32.self))
             typealias Accessor = @convention(c) (Int) -> UnsafeRawPointer
             let metadata = unsafeBitCast(descriptor + 12 + accessorOffset, to: Accessor.self)(0)   // MetadataRequest complete
             let type = unsafeBitCast(metadata, to: Any.Type.self)
             var fields: [Field] = []
-            _ = _forEachField(of: type, options: []) { name, offset, fieldType, _ in
+            let complete = _forEachField(of: type, options: []) { name, offset, fieldType, _ in
                 fields.append((String(cString: name), offset, fieldType))
                 return true
             }
             guard fields.contains(where: { frozenName($0.type) != nil }) else { continue }
+            let size = extent(type).size
+            guard complete, fields.count == fieldCount, fields.allSatisfy({ $0.offset >= 0 && $0.offset <= size }) else {
+                emit("\(_typeName(type, qualified: true)): skipped incomplete field metadata")
+                continue
+            }
             body(type, isStatic, fields.sorted { $0.offset < $1.offset })
         }
         return Int(size) / 4
@@ -140,6 +160,48 @@ internal enum _LayoutSurvey {
             }
         }) else { return }
         emit("done: \(records) type records, \(surveyed) fields of @frozen SwiftUI types")
+    }
+
+    // MARK: - passive verification
+
+    /// A compiler-laid-out wrapper with exactly one stored field at offset
+    /// zero supplies independent evidence for that field's representation.
+    /// Multiple fields can introduce padding, and runtime offsets already
+    /// reflect our overlay. Neither can establish an exact match.
+    static func verify(_ output: (String) -> Void) {
+        var consistent = 0, divergent = 0, inconclusive = 0
+        guard forEachStruct({ type, isStatic, fields in
+            let container = extent(type)
+            for field in fields where frozenName(field.type) != nil {
+                let label = "\(_typeName(type, qualified: true)).\(field.name) \(_typeName(field.type, qualified: true))"
+                guard isStatic, fields.count == 1, field.offset == 0 else {
+                    inconclusive += 1
+                    output("inconclusive \(label): \(isStatic ? "shared or padded container" : "runtime layout")")
+                    continue
+                }
+                let overlay = extent(field.type)
+                // ValueWitnessFlags: non-POD, non-bitwise-takable and non-copyable.
+                // Other flags (e.g. enum witnesses) need not match a struct wrapper.
+                let mask: UInt32 = nonPOD | 0x00100000 | 0x00800000
+                var differences: [String] = []
+                if container.size != overlay.size { differences.append("size \(container.size)/\(overlay.size)") }
+                if container.alignment != overlay.alignment { differences.append("alignment \(container.alignment)/\(overlay.alignment)") }
+                if container.flags & mask != overlay.flags & mask {
+                    differences.append("flags \(container.flags & mask)/\(overlay.flags & mask)")
+                }
+                if container.extraInhabitants != overlay.extraInhabitants {
+                    differences.append("extra inhabitants \(container.extraInhabitants)/\(overlay.extraInhabitants)")
+                }
+                if differences.isEmpty {
+                    consistent += 1
+                    output("consistent \(label): size \(container.size) alignment \(container.alignment) xi \(container.extraInhabitants)")
+                } else {
+                    divergent += 1
+                    output("divergent \(label) (container/overlay): \(differences.joined(separator: ", "))")
+                }
+            }
+        }) != nil else { return }
+        output("verify done: \(consistent) consistent, \(divergent) divergent, \(inconclusive) inconclusive")
     }
 
     // MARK: - probe
@@ -167,11 +229,11 @@ internal enum _LayoutSurvey {
             return _typeName(type, qualified: true)
         case 0x200 where depth < 8:
             var reason: String?
-            _ = _forEachField(of: type, options: []) { name, _, fieldType, _ in
+            let complete = _forEachField(of: type, options: []) { name, _, fieldType, _ in
                 if let inner = zeroUnsafety(fieldType, depth: depth + 1) { reason = "\(String(cString: name)): \(inner)"; return false }
                 return true
             }
-            return reason
+            return complete ? reason : (reason ?? _typeName(type, qualified: true))
         default:
             return _typeName(type, qualified: true)
         }

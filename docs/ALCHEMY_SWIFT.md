@@ -520,6 +520,24 @@ the app is built.
 - The survey reads data and calls nothing in the app except metadata accessors.
 - Classes are not surveyed: SwiftUI's values live in views, which are structs.
 
+`ALCHEMY_SWIFTUI_LAYOUTS=verify` compares a compiler-laid-out wrapper's
+size, alignment, copy and move flags, and extra-inhabitant count with the
+Alchemy field type. It only compares wrappers with one stored field at
+offset zero. It reports matching metadata as `consistent`, differences as
+`divergent` (container value first) and runtime or multiple-field layouts
+as `inconclusive`. It skips incomplete reflections and excludes nested
+types such as `FocusState<Bool>.Binding` from the enclosing type's results.
+This check calls no copy or destroy witnesses. A matching shape cannot
+establish field order or ownership, so no layout guard is relaxed.
+
+The [survey fixture](../tests/fixtures/macos/swift_layout_survey.swift)
+checks these classifications using Alchemy-compiled wrappers, including
+one with deliberately different alignment. With the hosting overlay present,
+build `alchemy_swift_layout_survey_fixture` and run the
+`alchemy_swift_layout_survey` CTest. To use the mode in another app,
+rebuild the installed overlay with
+`scripts/build_alchemy_swift.ps1 -Library all -SwiftUIOnly`.
+
 Sizes don't say which word of a type holds what. `ALCHEMY_SWIFTUI_LAYOUTS=probe`
 answers that from the app's own compiled copy and destroy code.
 - It takes each struct the compiler laid out whose only field of the 27 types
