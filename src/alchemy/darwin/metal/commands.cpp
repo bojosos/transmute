@@ -2272,6 +2272,59 @@ VkImageAspectFlags blit_aspect(const Texture& texture, std::uint64_t options) {
     if (options & 2) return VK_IMAGE_ASPECT_STENCIL_BIT;
     return texture.view_aspects();
 }
+
+// Metal specifies both pitches in bytes. Vulkan can express a padded
+// volume as one region only if each plane starts on a whole row.
+void copy_buffer_image(VkCommandBuffer command, const Buffer& buffer, const Texture& texture, bool upload,
+                       std::uint64_t offset, std::uint64_t row, std::uint64_t image, const Region& region,
+                       std::uint32_t level, std::uint32_t slice, VkImageAspectFlags aspect) {
+    if (level >= texture.descriptor.mipmap_levels || slice >= texture.layer_count())
+        throw std::out_of_range("Metal blit outside texture levels or slices");
+    const auto extent = texture.level_extent(level);
+    if (region.x >= extent.width || region.width > extent.width - region.x ||
+        region.y >= extent.height || region.height > extent.height - region.y ||
+        region.z >= extent.depth || region.depth > extent.depth - region.z)
+        throw std::out_of_range("Metal blit outside texture extent");
+
+    const auto& format = *texture.info;
+    const std::uint64_t block = aspect == VK_IMAGE_ASPECT_STENCIL_BIT ? 1 : format.block_bytes;
+    const auto width = (1 + (region.width - 1) / format.block_width) * block;
+    const auto rows = 1 + (region.height - 1) / format.block_height;
+    if (!row) row = width;
+    if (row < width || row > INT32_MAX || row % block)
+        throw std::out_of_range("Metal blit has invalid bytesPerRow");
+    const auto span = (rows - 1) * row + width;
+    if (!image) image = rows * row;
+    if (offset > buffer.length || span > buffer.length - offset ||
+        (region.depth > 1 && (image < span || image > (buffer.length - offset - span) / (region.depth - 1))))
+        throw std::out_of_range("Metal blit has invalid image pitch or exceeds its buffer");
+
+    auto copy = texture.copy_region(offset, row == width ? 0 : row, 0, region, level, slice, aspect);
+    std::vector<VkBufferImageCopy> planes;
+    if (region.depth > 1 && image != rows * row) {
+        const auto image_rows = image / row;
+        if (image_rows * row == image && image_rows <= UINT32_MAX / format.block_height) {
+            copy.bufferImageHeight = static_cast<std::uint32_t>(image_rows * format.block_height);
+        } else {
+            // Keep a single GPU command, even when each plane needs its own
+            // byte offset. Never copy padding or add a barrier per plane.
+            if (image % block) throw std::out_of_range("Metal blit has unaligned image pitch");
+            copy.imageExtent.depth = 1;
+            planes.resize(region.depth, copy);
+            for (std::uint32_t z = 0; z < region.depth; ++z) {
+                planes[z].bufferOffset += z * image;
+                planes[z].imageOffset.z += static_cast<std::int32_t>(z);
+            }
+        }
+    }
+    const auto count = planes.empty() ? 1U : region.depth;
+    const auto* copies = planes.empty() ? &copy : planes.data();
+    auto& vk = texture.device->vk;
+    if (upload)
+        vk.vkCmdCopyBufferToImage(command, buffer.buffer, texture.image, VK_IMAGE_LAYOUT_GENERAL, count, copies);
+    else
+        vk.vkCmdCopyImageToBuffer(command, texture.image, VK_IMAGE_LAYOUT_GENERAL, buffer.buffer, count, copies);
+}
 } // namespace
 
 #define ALCHEMY_BLIT_PROLOGUE(operation)                                                                  \
@@ -2305,9 +2358,8 @@ void CommandBuffer::copy_buffer_to_texture(const std::shared_ptr<Buffer>& source
         device->vk.vkCmdCopyBuffer(current_, source->buffer, destination->buffer->buffer, 1, &copy);
         return;
     }
-    const auto copy = destination->copy_region(offset, bytes_per_row, bytes_per_image, size, level, slice,
-                                               blit_aspect(*destination, options));
-    device->vk.vkCmdCopyBufferToImage(current_, source->buffer, destination->image, VK_IMAGE_LAYOUT_GENERAL, 1, &copy);
+    copy_buffer_image(current_, *source, *destination, true, offset, bytes_per_row, bytes_per_image,
+                      size, level, slice, blit_aspect(*destination, options));
 }
 
 void CommandBuffer::copy_texture_to_buffer(const std::shared_ptr<Texture>& source, std::uint32_t slice, std::uint32_t level,
@@ -2323,8 +2375,8 @@ void CommandBuffer::copy_texture_to_buffer(const std::shared_ptr<Texture>& sourc
         device->vk.vkCmdCopyBuffer(current_, source->buffer->buffer, destination->buffer, 1, &copy);
         return;
     }
-    const auto copy = source->copy_region(offset, bytes_per_row, bytes_per_image, region, level, slice, blit_aspect(*source, options));
-    device->vk.vkCmdCopyImageToBuffer(current_, source->image, VK_IMAGE_LAYOUT_GENERAL, destination->buffer, 1, &copy);
+    copy_buffer_image(current_, *destination, *source, false, offset, bytes_per_row, bytes_per_image,
+                      region, level, slice, blit_aspect(*source, options));
 }
 
 void CommandBuffer::copy_texture(const std::shared_ptr<Texture>& source, std::uint32_t source_slice, std::uint32_t source_level,

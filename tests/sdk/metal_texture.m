@@ -9,6 +9,52 @@
 
 _Static_assert(sizeof(MTLRegion) == 48 && sizeof(MTLOrigin) == 24, "Metal region ABI");
 
+// Test whole-row and fractional-row gaps between adjacent 3D planes.
+static int check_volume_blit(id<MTLDevice> device, id<MTLTexture> texture, MTLRegion area,
+                             NSUInteger sourcePitch, NSUInteger targetPitch) {
+    uint8_t expected[4096];
+    id<MTLBuffer> source = [device newBufferWithLength:sizeof expected options:MTLResourceStorageModeShared];
+    id<MTLBuffer> target = [device newBufferWithLength:sizeof expected options:MTLResourceStorageModeShared];
+    if (!source || !target || !source.contents || !target.contents) return 7;
+    uint8_t *input = source.contents;
+    memset(input, 0x11, sizeof expected);
+    memset(target.contents, 0xcc, sizeof expected);
+    memset(expected, 0xcc, sizeof expected);
+    for (unsigned z = 0; z < 2; ++z) {
+        for (unsigned y = 0; y < 2; ++y) {
+            uint8_t *row = input + 256 + z * sourcePitch + y * 512;
+            for (unsigned i = 0; i < 8; ++i) row[i] = sourcePitch / 16 + z * 16 + y * 8 + i;
+            memcpy(expected + 512 + z * targetPitch + y * 768, row, 8);
+        }
+    }
+
+    id<MTLCommandQueue> queue = [device newCommandQueue];
+    id<MTLCommandBuffer> commands = [queue commandBuffer];
+    id<MTLBlitCommandEncoder> blit = [commands blitCommandEncoder];
+    [blit copyFromBuffer:source sourceOffset:256 sourceBytesPerRow:512 sourceBytesPerImage:sourcePitch
+             sourceSize:area.size toTexture:texture destinationSlice:0 destinationLevel:0 destinationOrigin:area.origin];
+    [blit copyFromTexture:texture sourceSlice:0 sourceLevel:0 sourceOrigin:area.origin sourceSize:area.size
+                 toBuffer:target destinationOffset:512 destinationBytesPerRow:768 destinationBytesPerImage:targetPitch];
+    [blit endEncoding];
+    [commands commit];
+    [commands waitUntilCompleted];
+    int status = 0;
+    if (commands.status != MTLCommandBufferStatusCompleted || commands.error) status = 8;
+    else if (memcmp(target.contents, expected, sizeof expected)) status = 9;
+    else {
+        // A symmetric error in both blit origins would survive a round trip.
+        uint8_t pixels[32];
+        [texture getBytes:pixels bytesPerRow:8 bytesPerImage:16 fromRegion:area mipmapLevel:0 slice:0];
+        for (unsigned z = 0; z < 2; ++z)
+            for (unsigned y = 0; y < 2; ++y)
+                if (memcmp(pixels + z * 16 + y * 8, expected + 512 + z * targetPitch + y * 768, 8)) status = 10;
+    }
+    [(id)queue release];
+    [(id)source release];
+    [(id)target release];
+    return status;
+}
+
 // Two rows of RGBA pixels in a larger CPU atlas. Only the addressed
 // rectangles may change, including between planes of a volume.
 static int check_transfer(id<MTLDevice> device, Class descriptorClass, BOOL volume) {
@@ -41,7 +87,12 @@ static int check_transfer(id<MTLDevice> device, Class descriptorClass, BOOL volu
            fromRegion:area mipmapLevel:0 slice:slice];
     if (memcmp(output, expected, sizeof output)) return 2;
 
-    if (!volume) {
+    if (volume) {
+        int status = check_volume_blit(device, texture, area, 1536, 2304);
+        if (status) return status + 10;
+        status = check_volume_blit(device, texture, area, 1280, 1792);
+        if (status) return status;
+    } else {
         // Even a read of row padding is observable if the caller maps
         // individual scanlines with an inaccessible page between them.
         mach_vm_address_t base = 0;
