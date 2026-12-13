@@ -104,6 +104,7 @@ public struct Date: Comparable, Hashable, CustomStringConvertible, Sendable {
     public static var distantPast: Date { return Date(timeIntervalSinceReferenceDate: -63114076800.0) }
 
     public static func < (lhs: Date, rhs: Date) -> Bool { return lhs._time < rhs._time }
+    public static func > (lhs: Date, rhs: Date) -> Bool { return lhs._time > rhs._time }
     public static func == (lhs: Date, rhs: Date) -> Bool { return lhs._time == rhs._time }
     public func hash(into hasher: inout Hasher) { hasher.combine(_time) }
     public var description: String { return "Date(\(_time) s since 2001-01-01 UTC)" }
@@ -152,6 +153,10 @@ public struct Locale: Hashable, Equatable, CustomStringConvertible, @unchecked S
     public init(identifier: String) { _locale = NSLocale(localeIdentifier: identifier._bridgeToObjectiveC()) }
 
     public static var current: Locale { return Locale(_reference: NSLocale.current) }
+    public static var availableIdentifiers: [String] {
+        let names = NSLocale._availableIdentifiers()
+        return (0 ..< names.count).map { String(_cocoaString: names.object(at: $0) as AnyObject) }
+    }
     public static var autoupdatingCurrent: Locale { return Locale(_reference: NSLocale.autoupdatingCurrent) }
 
     public var identifier: String { return String(_cocoaString: _locale.localeIdentifier) }
@@ -196,6 +201,8 @@ extension String {
         public static var utf16BigEndian: Encoding { return Encoding(rawValue: 0x90000100) }
         public static var utf16LittleEndian: Encoding { return Encoding(rawValue: 0x94000100) }
         public static var utf32: Encoding { return Encoding(rawValue: 0x8c000100) }
+        public static var utf32BigEndian: Encoding { return Encoding(rawValue: 0x98000100) }
+        public static var utf32LittleEndian: Encoding { return Encoding(rawValue: 0x9c000100) }
     }
 
     public init?(data: __shared Data, encoding: Encoding) {

@@ -380,9 +380,13 @@ struct ObjcRuntime::Impl {
     Address message_forward{};   // _objc_msgForward: the dispatcher's slow path in mode 3
     std::mutex payload_mutex; // host_state creation
     // Weak references: location -> object and object -> locations (weak_mutex).
-    std::mutex weak_mutex;
+    std::recursive_mutex weak_mutex;
     std::mutex struct_copy_mutex;   // objc_copyStruct's atomic copies
-    std::unordered_map<Address, Address> weak_targets;
+    struct WeakTarget {
+        Address object;
+        Address external_retain;  // retainWeakReference for guest-managed storage
+    };
+    std::unordered_map<Address, WeakTarget> weak_targets;
     std::unordered_map<Address, std::vector<Address>> weak_referrers;
     std::mutex monitor_mutex;
     std::unordered_map<Address, std::shared_ptr<Monitor>> monitors;
@@ -1479,15 +1483,15 @@ struct ObjcRuntime::Impl {
     void weak_unregister(Address location) {
         const auto found = weak_targets.find(location);
         if (found == weak_targets.end()) return;
-        if (const auto referrers = weak_referrers.find(found->second); referrers != weak_referrers.end()) {
+        if (const auto referrers = weak_referrers.find(found->second.object); referrers != weak_referrers.end()) {
             auto& list = referrers->second;
             list.erase(std::remove(list.begin(), list.end(), location), list.end());
             if (list.empty()) weak_referrers.erase(referrers);
         }
         weak_targets.erase(found);
     }
-    void weak_register(Address location, Address object) {
-        weak_targets[location] = object;
+    void weak_register(Address location, Address object, Address external_retain) {
+        weak_targets[location] = {object, external_retain};
         weak_referrers[object].push_back(location);
     }
     bool is_block(Address object) { return object && !immortal(object) && class_record(object_class(object)).block; }
@@ -1500,21 +1504,32 @@ struct ObjcRuntime::Impl {
         const auto cls = tracked ? object_class(object) : 0;
         const bool block = cls && class_record(cls).block;
         const auto original = object;
-        Address notify{};
+        Address notify{}, external_retain{};
         if (cls && !block) {
             const auto allows = class_imp(cls, sel_allows_weak);
             if (allows && (allows != root_allows_weak || class_imp(cls, sel_is_deallocating) != root_is_deallocating)
                 && !(invoke_imp(allows, {object, sel_allows_weak}) & 0xff)) object = 0;
             if (object && !default_rr(class_record(cls))) notify = class_imp(cls, sel_set_weakly_referenced);
+            // swift_allocObject instances own their reference counts. They
+            // may have no ObjectStore entry or just a forwarding CF bridge.
+            // Swift's _setWeaklyReferenced opts in to objc_destructInstance,
+            // which clears the registered locations before reclaiming memory.
+            if (notify && allows && allows != root_allows_weak) {
+                const auto record = process.objects().find(object);
+                if (!record || record->forward_retain) {
+                    const auto retain = class_imp(cls, sel_retain_weak);
+                    if (retain && retain != root_retain_weak) external_retain = retain;
+                }
+            }
         }
         {
             std::lock_guard lock(weak_mutex);
             if (!initializing) weak_unregister(location);
             else weak_targets.erase(location);
             if (block) { if (!blocks_call("___alchemy_block_weak", object)) object = 0; }
-            else if (tracked && object && !process.objects().mark_weakly_referenced(object)) object = 0;
+            else if (tracked && object && !process.objects().mark_weakly_referenced(object) && !external_retain) object = 0;
             process.calling_engine().write64(location, object);
-            if (tracked && object) weak_register(location, object);
+            if (tracked && object) weak_register(location, object, external_retain);
         }
         if (tracked && !block && !object && !or_nil) {
             std::ostringstream error;
@@ -1534,6 +1549,12 @@ struct ObjcRuntime::Impl {
             std::lock_guard lock(weak_mutex);
             object = process.calling_engine().read64(location);
             if (!object || immortal(object)) return object;
+            // Keep destruction from clearing the slot and freeing this
+            // object until its own atomic try-retain completes. The callback
+            // may reenter the weak API. Do not retain or release it twice.
+            const auto target = weak_targets.find(location);
+            if (target != weak_targets.end() && target->second.object == object && target->second.external_retain)
+                return (invoke_imp(target->second.external_retain, {object, sel_retain_weak}) & 0xff) ? object : 0;
             // A weakly referenced block is cleared before its memory is freed, so it is readable here.
             if (is_block(object)) return blocks_call("__Block_tryRetain", object) ? object : 0;
             // A store reference pins the object until a custom retain has run.
@@ -1566,10 +1587,11 @@ struct ObjcRuntime::Impl {
         const auto object = memory.read64(source);
         const auto found = weak_targets.find(source);
         const bool tracked = found != weak_targets.end();
+        const auto external_retain = tracked ? found->second.external_retain : 0;
         if (tracked) weak_unregister(source);
         weak_targets.erase(destination);
         memory.write64(destination, object);
-        if (tracked && object) weak_register(destination, object);
+        if (tracked && object) weak_register(destination, object, external_retain);
         memory.write64(source, 0);
     }
     std::string diagnostic_prefix() {
@@ -1604,7 +1626,7 @@ struct ObjcRuntime::Impl {
         Address mismatch{}, actual{};
         for (const auto location : found->second) {
             const auto target = weak_targets.find(location);
-            if (target == weak_targets.end() || target->second != object) continue;
+            if (target == weak_targets.end() || target->second.object != object) continue;
             try {
                 auto& memory = process.main_engine();
                 const auto stored = memory.read64(location);

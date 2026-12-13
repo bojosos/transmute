@@ -218,6 +218,14 @@ public struct Data: Equatable, Hashable, RandomAccessCollection, MutableCollecti
     internal struct LargeSlice: @unchecked Sendable {
         @usableFromInline var slice: RangeReference
         @usableFromInline var storage: __DataStorage
+
+        @usableFromInline
+        mutating func ensureUniqueReference() {
+            if !isKnownUniquelyReferenced(&slice) { slice = RangeReference(slice.range) }
+            if !isKnownUniquelyReferenced(&storage) || storage._offset != slice.lowerBound || storage._length != slice.count {
+                storage = storage.mutableCopy(slice.range)
+            }
+        }
     }
 
     @usableFromInline
@@ -236,6 +244,32 @@ public struct Data: Equatable, Hashable, RandomAccessCollection, MutableCollecti
         case inline(InlineData)
         case slice(InlineSlice)
         case large(LargeSlice)
+
+        // Inlined code in existing applications calls these members directly.
+        // Keep the source representation live while copying possibly aliased bytes.
+        @usableFromInline
+        init(_ bytes: UnsafeRawBufferPointer) {
+            guard let start = bytes.baseAddress else { self = .empty; return }
+            self = Data(bytes: start, count: bytes.count)._representation
+        }
+
+        @usableFromInline
+        init(count: Int) { self = Data(count: count)._representation }
+
+        @usableFromInline
+        mutating func append(contentsOf bytes: UnsafeRawBufferPointer) {
+            guard !bytes.isEmpty else { return }
+            var value = Data(_representation: self)
+            value.append(bytes.baseAddress!.assumingMemoryBound(to: UInt8.self), count: bytes.count)
+            self = value._representation
+        }
+
+        @usableFromInline
+        mutating func replaceSubrange(_ range: Range<Int>, with bytes: UnsafeRawPointer?, count: Int) {
+            var value = Data(_representation: self)
+            value._replaceBytes(in: range, with: bytes, count: count)
+            self = value._representation
+        }
     }
 
     @usableFromInline internal var _representation: _Representation
@@ -287,6 +321,7 @@ public struct Data: Equatable, Hashable, RandomAccessCollection, MutableCollecti
     public init(capacity: Int) { self.init() }
 
     public init(count: Int) {
+        precondition(count >= 0 && count < __DataStorage.maxSize, "Invalid Data count")
         if count == 0 { _representation = .empty; return }
         _representation = Data.representation(storage: __DataStorage(length: count), range: 0 ..< count)
     }
@@ -329,16 +364,20 @@ public struct Data: Equatable, Hashable, RandomAccessCollection, MutableCollecti
     internal mutating func _makeUniqueStorage() -> __DataStorage {
         switch _representation {
         case .slice(var slice):
-            if !isKnownUniquelyReferenced(&slice.storage) {
-                slice.storage = slice.storage.mutableCopy(Int(slice.slice.lowerBound) ..< Int(slice.slice.upperBound))
-                _representation = .slice(slice)
+            let range = Int(slice.slice.lowerBound) ..< Int(slice.slice.upperBound)
+            _representation = .empty
+            // A slice may be the last owner of a larger allocation. Appending
+            // still has to start at this slice's end, not the allocation's.
+            if !isKnownUniquelyReferenced(&slice.storage) || slice.storage._offset != range.lowerBound ||
+                slice.storage._length != range.count {
+                slice.storage = slice.storage.mutableCopy(range)
             }
+            _representation = .slice(slice)
             return slice.storage
         case .large(var large):
-            if !isKnownUniquelyReferenced(&large.storage) {
-                large.storage = large.storage.mutableCopy(large.slice.range)
-                _representation = .large(large)
-            }
+            _representation = .empty
+            large.ensureUniqueReference()
+            _representation = .large(large)
             return large.storage
         case .empty, .inline:
             let range = indices
@@ -361,19 +400,47 @@ public struct Data: Equatable, Hashable, RandomAccessCollection, MutableCollecti
             case .large(let large): return large.slice.count
             }
         }
-        set { self = _resized(to: newValue) }
-    }
-
-    private func _resized(to newCount: Int) -> Data {
-        precondition(newCount >= 0, "Data count must be non-negative")
-        var bytes = [UInt8](self)
-        if newCount < bytes.count { bytes.removeLast(bytes.count - newCount) } else { bytes.append(contentsOf: repeatElement(0, count: newCount - bytes.count)) }
-        return Data(bytes)
+        set {
+            precondition(newValue >= 0 && newValue < __DataStorage.maxSize, "Invalid Data count")
+            if newValue == count { return }
+            let start = startIndex
+            let storage = _makeUniqueStorage()
+            storage.setLength(newValue)
+            _representation = Data.representation(storage: storage, range: start ..< start + newValue)
+        }
     }
 
     public var regions: CollectionOfOne<Data> { return CollectionOfOne(self) }
 
     // MARK: Collection
+
+    public struct Iterator: IteratorProtocol, Sendable {
+        private let bytes: Data
+        private var position: Int
+
+        internal init(_ bytes: Data, startingAt index: Int) {
+            self.bytes = bytes
+            position = index
+        }
+
+        public mutating func next() -> UInt8? {
+            guard position < bytes.endIndex else { return nil }
+            defer { position += 1 }
+            return bytes[position]
+        }
+    }
+
+    public func makeIterator() -> Iterator { Iterator(self, startingAt: startIndex) }
+
+    public func _copyContents(initializing buffer: UnsafeMutableBufferPointer<UInt8>) -> (Iterator, Int) {
+        let copied = Swift.min(count, buffer.count)
+        if copied > 0 {
+            _withBytes { source in
+                buffer.baseAddress!.initialize(from: source.baseAddress!.assumingMemoryBound(to: UInt8.self), count: copied)
+            }
+        }
+        return (Iterator(self, startingAt: startIndex + copied), copied)
+    }
 
     public var startIndex: Index {
         switch _representation {
@@ -407,7 +474,6 @@ public struct Data: Equatable, Hashable, RandomAccessCollection, MutableCollecti
     public subscript(bounds: Range<Index>) -> Data {
         get {
             precondition(bounds.lowerBound >= startIndex && bounds.upperBound <= endIndex, "Data range out of bounds")
-            if bounds.isEmpty { return Data() }
             switch _representation {
             case .empty: return Data()
             case .inline(let inline):
@@ -467,16 +533,20 @@ public struct Data: Equatable, Hashable, RandomAccessCollection, MutableCollecti
     }
 
     public mutating func replaceSubrange<C: Collection>(_ subrange: Range<Index>, with newElements: C) where C.Element == UInt8 {
-        precondition(subrange.lowerBound >= startIndex && subrange.upperBound <= endIndex, "Data range out of bounds")
-        let start = startIndex
         let replacement = ContiguousArray(newElements)
-        let newCount = count - subrange.count + replacement.count
-        let storage = _makeUniqueStorage()
-        unsafe replacement.withUnsafeBytes { raw in
-            unsafe storage.replaceBytes(in: subrange, with: raw.baseAddress, length: raw.count)
+        replacement.withUnsafeBytes { raw in
+            _replaceBytes(in: subrange, with: raw.baseAddress, count: raw.count)
         }
+    }
+
+    internal mutating func _replaceBytes(in subrange: Range<Index>, with bytes: UnsafeRawPointer?, count length: Int) {
+        precondition(subrange.lowerBound >= startIndex && subrange.upperBound <= endIndex, "Data range out of bounds")
+        precondition(length >= 0 && length < __DataStorage.maxSize - (count - subrange.count), "Invalid Data replacement size")
+        let start = startIndex
+        let newCount = count - subrange.count + length
+        let storage = _makeUniqueStorage()
+        storage.replaceBytes(in: subrange, with: bytes, length: length)
         _representation = Data.representation(storage: storage, range: start ..< start + newCount)
-        if newCount == 0 { _representation = .empty }
     }
 
     public mutating func resetBytes(in range: Range<Index>) {

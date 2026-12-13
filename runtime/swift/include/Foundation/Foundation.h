@@ -63,7 +63,9 @@ enum {
     NSUTF16StringEncoding = NSUnicodeStringEncoding,
     NSUTF16BigEndianStringEncoding = 0x90000100,
     NSUTF16LittleEndianStringEncoding = 0x94000100,
-    NSUTF32StringEncoding = 0x8c000100
+    NSUTF32StringEncoding = 0x8c000100,
+    NSUTF32BigEndianStringEncoding = 0x98000100,
+    NSUTF32LittleEndianStringEncoding = 0x9c000100
 };
 
 #ifdef __OBJC__
@@ -72,6 +74,21 @@ NS_ASSUME_NONNULL_BEGIN
     NSError, NSURL, NSDate, NSLocale, NSString;
 typedef NSString* NSErrorDomain NS_TYPED_EXTENSIBLE_ENUM;
 typedef NSString* NSErrorUserInfoKey NS_TYPED_EXTENSIBLE_ENUM;
+typedef NSString* NSURLResourceKey NS_TYPED_EXTENSIBLE_ENUM;
+extern NSURLResourceKey const NSURLPathKey;
+extern NSURLResourceKey const NSURLIsRegularFileKey;
+extern NSURLResourceKey const NSURLIsDirectoryKey;
+extern NSURLResourceKey const NSURLIsSymbolicLinkKey;
+extern NSURLResourceKey const NSURLIsAliasFileKey;
+extern NSURLResourceKey const NSURLCreationDateKey;
+extern NSURLResourceKey const NSURLContentModificationDateKey;
+extern NSURLResourceKey const NSURLFileSizeKey;
+extern NSURLResourceKey const NSURLNameKey;
+typedef NS_OPTIONS(NSUInteger, NSURLBookmarkResolutionOptions) {
+    NSURLBookmarkResolutionWithoutUI = 1UL << 8,
+    NSURLBookmarkResolutionWithoutMounting = 1UL << 9,
+    NSURLBookmarkResolutionWithSecurityScope = 1UL << 10
+};
 
 @protocol NSCopying
 - (id)copyWithZone:(nullable NSZone*)zone;
@@ -156,6 +173,18 @@ typedef struct {
 @property (readonly) NSUInteger count;
 @end
 
+@interface NSHashTable<ObjectType> : NSObject <NSCopying, NSFastEnumeration>
++ (instancetype)weakObjectsHashTable NS_SWIFT_NAME(weakObjects());
+@property (readonly) NSUInteger count;
+@property (readonly, copy) NSArray<ObjectType>* allObjects;
+@property (readonly, nullable) ObjectType anyObject;
+- (nullable ObjectType)member:(ObjectType)object;
+- (BOOL)containsObject:(ObjectType)object NS_SWIFT_NAME(contains(_:));
+- (void)addObject:(ObjectType)object NS_SWIFT_NAME(add(_:));
+- (void)removeObject:(ObjectType)object NS_SWIFT_NAME(remove(_:));
+- (void)removeAllObjects;
+@end
+
 @interface NSEnumerator<ObjectType> : NSObject <NSFastEnumeration>
 - (nullable ObjectType)nextObject;
 @end
@@ -183,10 +212,25 @@ typedef struct {
 + (nullable instancetype)URLWithString:(NSString*)URLString;
 - (nullable instancetype)initWithString:(NSString*)URLString;
 - (instancetype)initFileURLWithPath:(NSString*)path;
+- (instancetype)initFileURLWithPath:(NSString*)path isDirectory:(BOOL)isDirectory;
+- (instancetype)initFileURLWithPath:(NSString*)path relativeToURL:(nullable NSURL*)baseURL
+    NS_SWIFT_NAME(init(fileURLWithPath:relativeTo:));
+- (instancetype)initFileURLWithPath:(NSString*)path isDirectory:(BOOL)isDirectory relativeToURL:(nullable NSURL*)baseURL
+    NS_SWIFT_NAME(init(fileURLWithPath:isDirectory:relativeTo:));
 + (NSURL*)fileURLWithPath:(NSString*)path;
 @property (nullable, readonly, copy) NSString* absoluteString;
 @property (nullable, readonly, copy) NSString* path;
 @property (nullable, readonly, copy) NSString* lastPathComponent;
+@property (nullable, readonly, copy) NSString* pathExtension;
+@property (nullable, readonly, copy) NSString* relativePath;
+@property (readonly, copy) NSURL* absoluteURL;
+@property (nullable, readonly, copy) NSURL* standardizedURL;
+@property (nullable, readonly, copy) NSURL* URLByStandardizingPath;
+@property (nullable, readonly, copy) NSURL* URLByResolvingSymlinksInPath;
+- (nullable NSDictionary<NSString*, id>*)resourceValuesForKeys:(NSArray<NSString*>*)keys error:(NSError**)error
+    NS_SWIFT_NAME(_resourceValues(forKeys:));
++ (nullable NSURL*)URLByResolvingAliasFileAtURL:(NSURL*)url options:(NSURLBookmarkResolutionOptions)options error:(NSError**)error
+    NS_SWIFT_NAME(_resolveAlias(at:options:));
 @property (nullable, readonly, copy) NSURL* URLByDeletingPathExtension;
 @property (nullable, readonly, copy) NSURL* URLByDeletingLastPathComponent;
 - (nullable NSURL*)URLByAppendingPathComponent:(NSString*)pathComponent;
@@ -200,10 +244,24 @@ typedef struct {
 @end
 
 @interface NSLocale : NSObject <NSCopying, NSSecureCoding>
++ (NSArray<NSString*>*)availableLocaleIdentifiers NS_SWIFT_NAME(_availableIdentifiers());
 @property (class, readonly, copy) NSLocale* autoupdatingCurrentLocale;
 @property (class, readonly, copy) NSLocale* currentLocale;
 @property (readonly, copy) NSString* localeIdentifier;
 - (instancetype)initWithLocaleIdentifier:(NSString*)string NS_DESIGNATED_INITIALIZER;
+@end
+
+@interface NSTimeZone : NSObject <NSCopying, NSSecureCoding>
++ (nullable NSTimeZone*)timeZoneWithName:(NSString*)name NS_SWIFT_NAME(_zone(identifier:));
++ (nullable NSTimeZone*)timeZoneWithAbbreviation:(NSString*)abbreviation NS_SWIFT_NAME(_zone(abbreviation:));
++ (nullable NSTimeZone*)timeZoneForSecondsFromGMT:(NSInteger)seconds NS_SWIFT_NAME(_zone(secondsFromGMT:));
++ (NSTimeZone*)systemTimeZone NS_SWIFT_NAME(_current());
++ (NSArray<NSString*>*)knownTimeZoneNames NS_SWIFT_NAME(_identifiers());
++ (NSDictionary<NSString*, NSString*>*)abbreviationDictionary NS_SWIFT_NAME(_abbreviations());
+@property (readonly, copy) NSString* name;
+- (NSInteger)secondsFromGMTForDate:(NSDate*)date NS_SWIFT_NAME(secondsFromGMT(for:));
+- (nullable NSString*)abbreviationForDate:(NSDate*)date NS_SWIFT_NAME(abbreviation(for:));
+- (BOOL)isDaylightSavingTimeForDate:(NSDate*)date NS_SWIFT_NAME(isDaylightSavingTime(for:));
 @end
 
 @interface NSFileHandle : NSObject <NSSecureCoding>
@@ -238,15 +296,15 @@ NS_ROOT_CLASS
    (Notification, CharacterSet, UUID, URLComponents, the Combine publishers,
    key-value observing). */
 typedef NS_OPTIONS(NSUInteger, NSStringCompareOptions) {
-    NSCaseInsensitiveSearch = 1,
-    NSLiteralSearch = 2,
-    NSBackwardsSearch = 4,
-    NSAnchoredSearch = 8,
-    NSNumericSearch = 64,
-    NSDiacriticInsensitiveSearch = 128,
-    NSWidthInsensitiveSearch = 256,
-    NSForcedOrderingSearch = 512,
-    NSRegularExpressionSearch = 1024
+    NSCaseInsensitiveSearch NS_SWIFT_NAME(caseInsensitive) = 1,
+    NSLiteralSearch NS_SWIFT_NAME(literal) = 2,
+    NSBackwardsSearch NS_SWIFT_NAME(backwards) = 4,
+    NSAnchoredSearch NS_SWIFT_NAME(anchored) = 8,
+    NSNumericSearch NS_SWIFT_NAME(numeric) = 64,
+    NSDiacriticInsensitiveSearch NS_SWIFT_NAME(diacriticInsensitive) = 128,
+    NSWidthInsensitiveSearch NS_SWIFT_NAME(widthInsensitive) = 256,
+    NSForcedOrderingSearch NS_SWIFT_NAME(forcedOrdering) = 512,
+    NSRegularExpressionSearch NS_SWIFT_NAME(regularExpression) = 1024
 };
 typedef NS_OPTIONS(NSUInteger, NSDataReadingOptions) {
     NSDataReadingMappedIfSafe = 1UL << 0,
@@ -291,6 +349,14 @@ extern NSKeyValueChangeKey const NSKeyValueChangeNotificationIsPriorKey;
 - (instancetype)initWithFormat:(NSString*)format locale:(nullable id)locale arguments:(va_list)argList;
 @property (readonly, copy) NSString* capitalizedString;
 - (NSComparisonResult)caseInsensitiveCompare:(NSString*)string;
+- (NSComparisonResult)localizedStandardCompare:(NSString*)string;
+- (NSComparisonResult)compare:(NSString*)string options:(NSStringCompareOptions)options range:(NSRange)range
+                       locale:(nullable NSLocale*)locale;
+- (NSRange)rangeOfString:(NSString*)string options:(NSStringCompareOptions)options range:(NSRange)range
+                   locale:(nullable NSLocale*)locale NS_SWIFT_NAME(range(of:options:range:locale:));
+- (NSString*)commonPrefixWithString:(NSString*)string options:(NSStringCompareOptions)options
+    NS_SWIFT_NAME(commonPrefix(with:options:));
+- (NSArray<NSString*>*)componentsSeparatedByString:(NSString*)separator NS_SWIFT_NAME(components(separatedBy:));
 - (NSString*)stringByReplacingOccurrencesOfString:(NSString*)target withString:(NSString*)replacement
                                           options:(NSStringCompareOptions)options range:(NSRange)searchRange;
 - (BOOL)writeToURL:(NSURL*)url atomically:(BOOL)useAuxiliaryFile encoding:(NSStringEncoding)enc error:(NSError**)error;
@@ -370,6 +436,7 @@ typedef NSString* NSNotificationName NS_TYPED_EXTENSIBLE_ENUM;
 @property (class, readonly, copy) NSCharacterSet* newlineCharacterSet;
 @property (class, readonly, copy) NSCharacterSet* decimalDigitCharacterSet;
 @property (class, readonly, copy) NSCharacterSet* alphanumericCharacterSet;
+@property (class, readonly, copy) NSCharacterSet* punctuationCharacterSet;
 @property (class, readonly, copy) NSCharacterSet* URLQueryAllowedCharacterSet;
 + (NSCharacterSet*)characterSetWithCharactersInString:(NSString*)aString;
 - (BOOL)longCharacterIsMember:(uint32_t)theLongChar;

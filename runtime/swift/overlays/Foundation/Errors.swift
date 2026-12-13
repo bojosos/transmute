@@ -19,3 +19,20 @@ extension LocalizedError {
     public var recoverySuggestion: String? { nil }
     public var helpAnchor: String? { nil }
 }
+
+public protocol CustomNSError: Error {
+    static var errorDomain: String { get }
+    var errorCode: Int { get }
+    var errorUserInfo: [String: Any] { get }
+}
+
+extension CustomNSError {
+    public static var errorDomain: String { String(reflecting: Self.self) }
+    public var errorCode: Int { _getDefaultErrorCode(self) }
+    public var errorUserInfo: [String: Any] { [:] }
+}
+
+extension Error where Self: CustomNSError {
+    public var _domain: String { Self.errorDomain }
+    public var _code: Int { errorCode }
+}

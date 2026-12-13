@@ -19,6 +19,32 @@ extension NSString: _HasCustomAnyHashableRepresentation {
 // MARK: - Formatting
 
 extension String {
+    public init(contentsOf url: __shared URL, encoding: Encoding) throws {
+        let data = try Data(contentsOf: url)
+        guard let string = String(data: data, encoding: encoding) else {
+            throw NSError(domain: NSErrorDomain(rawValue: "NSCocoaErrorDomain"._bridgeToObjectiveC()),
+                          code: 261, userInfo: nil)
+        }
+        self = string
+    }
+
+    public init(contentsOf url: __shared URL) throws {
+        let data = try Data(contentsOf: url)
+        let encoding: String.Encoding
+        if data.starts(with: [0xff, 0xfe, 0, 0]) || data.starts(with: [0, 0, 0xfe, 0xff]) {
+            encoding = .utf32
+        } else if data.starts(with: [0xff, 0xfe]) || data.starts(with: [0xfe, 0xff]) {
+            encoding = .utf16
+        } else {
+            encoding = .utf8
+        }
+        guard let string = String(data: data, encoding: encoding) else {
+            throw NSError(domain: NSErrorDomain(rawValue: "NSCocoaErrorDomain"._bridgeToObjectiveC()),
+                          code: 261, userInfo: nil)
+        }
+        self = encoding == .utf8 && string.first == "\u{feff}" ? String(string.dropFirst()) : string
+    }
+
     public init(format: __shared String, _ arguments: CVarArg...) {
         self = String(format: format, arguments: arguments)
     }
@@ -76,6 +102,40 @@ extension StringProtocol {
 
     public func caseInsensitiveCompare<T: StringProtocol>(_ aString: T) -> NSComparisonResult {
         return String(self)._bridgeToObjectiveC().caseInsensitiveCompare(String(aString)._bridgeToObjectiveC())
+    }
+
+    public func localizedStandardCompare<T: StringProtocol>(_ other: T) -> NSComparisonResult {
+        return String(self)._bridgeToObjectiveC().localizedStandardCompare(String(other)._bridgeToObjectiveC())
+    }
+
+    public func compare<T: StringProtocol>(_ other: T, options: NSStringCompareOptions = [],
+                                           range: Range<String.Index>? = nil, locale: Locale? = nil) -> NSComparisonResult {
+        let bounds = range.map { NSRange($0, in: self) } ?? NSRange(location: 0, length: utf16.count)
+        return String(self)._bridgeToObjectiveC().compare(String(other)._bridgeToObjectiveC(), options: options,
+                                                         range: bounds, locale: locale?._locale)
+    }
+
+    public func range<T: StringProtocol>(of target: T, options: NSStringCompareOptions = [],
+                                        range: Range<String.Index>? = nil, locale: Locale? = nil) -> Range<String.Index>? {
+        let bounds = range.map { NSRange($0, in: self) } ?? NSRange(location: 0, length: utf16.count)
+        let match = String(self)._bridgeToObjectiveC().range(of: String(target)._bridgeToObjectiveC(),
+                                                             options: options, range: bounds, locale: locale?._locale)
+        // NSString offsets are relative to the start of this slice. Preserve
+        // the caller's indices, including for a Substring with a nonzero start.
+        guard match.location != NSNotFound, match.location >= 0, match.length >= 0,
+              let lower = utf16.index(utf16.startIndex, offsetBy: match.location, limitedBy: utf16.endIndex),
+              let upper = utf16.index(lower, offsetBy: match.length, limitedBy: utf16.endIndex) else { return nil }
+        return lower ..< upper
+    }
+
+    public func commonPrefix<T: StringProtocol>(with other: T, options: NSStringCompareOptions = []) -> String {
+        let value = String(self)._bridgeToObjectiveC().commonPrefix(with: String(other)._bridgeToObjectiveC(), options: options)
+        return String(_cocoaString: value)
+    }
+
+    public func components<T: StringProtocol>(separatedBy separator: T) -> [String] {
+        let parts = String(self)._bridgeToObjectiveC().components(separatedBy: String(separator)._bridgeToObjectiveC())
+        return (0 ..< parts.count).map { String(_cocoaString: parts.object(at: $0) as AnyObject) }
     }
 
     public func replacingOccurrences<Target: StringProtocol, Replacement: StringProtocol>(

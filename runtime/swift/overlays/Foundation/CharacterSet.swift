@@ -21,6 +21,7 @@ public struct CharacterSet: Hashable, Equatable, @unchecked Sendable {
     public static var newlines: CharacterSet { return CharacterSet(_reference: NSCharacterSet.newline) }
     public static var decimalDigits: CharacterSet { return CharacterSet(_reference: NSCharacterSet.decimalDigit) }
     public static var alphanumerics: CharacterSet { return CharacterSet(_reference: NSCharacterSet.alphanumeric) }
+    public static var punctuationCharacters: CharacterSet { return CharacterSet(_reference: NSCharacterSet.punctuation) }
     public static var urlQueryAllowed: CharacterSet { return CharacterSet(_reference: NSCharacterSet.urlQueryAllowed) }
 
     public func contains(_ member: Unicode.Scalar) -> Bool { return _set.longCharacterIsMember(member.value) }

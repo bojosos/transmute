@@ -320,7 +320,9 @@ public class DispatchWorkItem {
 
 // ---- DispatchGroup -------------------------------------------------------------------
 
-public enum DispatchTimeoutResult: Equatable, Sendable {
+// Existing arm64 callers receive the discriminator in w0. A resilient enum
+// would instead require an indirect result buffer in x8.
+@frozen public enum DispatchTimeoutResult: Equatable, Sendable {
     case success, timedOut
 }
 

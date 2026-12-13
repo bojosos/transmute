@@ -28,6 +28,12 @@ internal enum _JSONValue {
 // MARK: - JSONEncoder
 
 open class JSONEncoder {
+    public enum KeyEncodingStrategy: Sendable {
+        case useDefaultKeys
+        case convertToSnakeCase
+        case custom(@Sendable ([CodingKey]) -> CodingKey)
+    }
+
     public struct OutputFormatting: OptionSet, Sendable {
         public let rawValue: UInt
         public init(rawValue: UInt) { self.rawValue = rawValue }
@@ -37,12 +43,13 @@ open class JSONEncoder {
     }
 
     open var outputFormatting: OutputFormatting = []
+    open var keyEncodingStrategy: KeyEncodingStrategy = .useDefaultKeys
     open var userInfo: [CodingUserInfoKey: Any] = [:]
 
     public init() {}
 
     open func encode<T: Encodable>(_ value: T) throws -> Data {
-        let encoder = _JSONEncoder(codingPath: [], userInfo: userInfo)
+        let encoder = _JSONEncoder(codingPath: [], userInfo: userInfo, keyStrategy: keyEncodingStrategy)
         let root = try encoder.box(value, at: [])
         var writer = _JSONWriter(options: outputFormatting)
         writer.write(root, depth: 0)
@@ -79,15 +86,51 @@ internal final class _JSONBox {
     }
 }
 
+// A dictionary's String keys are data and must survive the naming strategy.
+private protocol _JSONStringKeyedDictionary {}
+extension Dictionary: _JSONStringKeyedDictionary where Key == String {}
+
 internal final class _JSONEncoder: Encoder {
     let codingPath: [CodingKey]
     let userInfo: [CodingUserInfoKey: Any]
+    let keyStrategy: JSONEncoder.KeyEncodingStrategy
+    let dictionaryKeys: Bool
     var storage: _JSONBox?
 
-    init(codingPath: [CodingKey], userInfo: [CodingUserInfoKey: Any], storage: _JSONBox? = nil) {
+    init(codingPath: [CodingKey], userInfo: [CodingUserInfoKey: Any], keyStrategy: JSONEncoder.KeyEncodingStrategy,
+         dictionaryKeys: Bool = false, storage: _JSONBox? = nil) {
         self.codingPath = codingPath
         self.userInfo = userInfo
+        self.keyStrategy = keyStrategy
+        self.dictionaryKeys = dictionaryKeys
         self.storage = storage
+    }
+
+    func name(for key: CodingKey, at path: [CodingKey]) -> String {
+        if dictionaryKeys { return key.stringValue }
+        switch keyStrategy {
+        case .useDefaultKeys: return key.stringValue
+        case .custom(let transform): return transform(path + [key]).stringValue
+        case .convertToSnakeCase:
+            // Start a word after a lowercase letter or digit and at the
+            // final capital of an initialism followed by lowercase text.
+            let name = key.stringValue
+            var result = ""
+            var previous: Character?
+            for index in name.indices {
+                let c = name[index]
+                if c.isUppercase, let prior = previous, prior != "_" {
+                    let next = name.index(after: index)
+                    if prior.isLowercase || prior.isNumber ||
+                        (prior.isUppercase && next != name.endIndex && name[next].isLowercase) {
+                        result.append("_")
+                    }
+                }
+                result.append(c)
+                previous = c
+            }
+            return result.lowercased()
+        }
     }
 
     private func claim(_ kind: _JSONBox.Kind) -> _JSONBox {
@@ -119,7 +162,8 @@ internal final class _JSONEncoder: Encoder {
         if let url = value as? URL { return .string(url.absoluteString) }
         if let number = value as? Double { return try _JSONEncoder.number(number, path) }
         if let number = value as? Float { return try _JSONEncoder.number(Double(number), path) }
-        let encoder = _JSONEncoder(codingPath: path, userInfo: userInfo)
+        let encoder = _JSONEncoder(codingPath: path, userInfo: userInfo, keyStrategy: keyStrategy,
+                                   dictionaryKeys: value is _JSONStringKeyedDictionary)
         try value.encode(to: encoder)
         guard let storage = encoder.storage else { return .object([]) }
         return storage.resolved()
@@ -154,7 +198,9 @@ internal struct _JSONKeyedEncodingContainer<Key: CodingKey>: KeyedEncodingContai
         self.codingPath = codingPath
     }
 
-    private func set(_ value: _JSONValue, _ key: Key) { box.member(key.stringValue, kind: .single).value = value }
+    private func set(_ value: _JSONValue, _ key: Key) {
+        box.member(encoder.name(for: key, at: codingPath), kind: .single).value = value
+    }
 
     mutating func encodeNil(forKey key: Key) throws { set(.null, key) }
     mutating func encode(_ value: Bool, forKey key: Key) throws { set(.bool(value), key) }
@@ -174,23 +220,23 @@ internal struct _JSONKeyedEncodingContainer<Key: CodingKey>: KeyedEncodingContai
     mutating func encode<T: Encodable>(_ value: T, forKey key: Key) throws { set(try encoder.box(value, at: codingPath + [key]), key) }
 
     mutating func nestedContainer<NestedKey: CodingKey>(keyedBy keyType: NestedKey.Type, forKey key: Key) -> KeyedEncodingContainer<NestedKey> {
-        let nested = box.member(key.stringValue, kind: .object)
+        let nested = box.member(encoder.name(for: key, at: codingPath), kind: .object)
         return KeyedEncodingContainer(_JSONKeyedEncodingContainer<NestedKey>(encoder: encoder, box: nested, codingPath: codingPath + [key]))
     }
 
     mutating func nestedUnkeyedContainer(forKey key: Key) -> UnkeyedEncodingContainer {
-        let nested = box.member(key.stringValue, kind: .array)
+        let nested = box.member(encoder.name(for: key, at: codingPath), kind: .array)
         return _JSONUnkeyedEncodingContainer(encoder: encoder, box: nested, codingPath: codingPath + [key])
     }
 
     mutating func superEncoder() -> Encoder {
         return _JSONEncoder(codingPath: codingPath + [_JSONKey.super], userInfo: encoder.userInfo,
-                            storage: box.member("super", kind: .single))
+                            keyStrategy: encoder.keyStrategy, storage: box.member(encoder.name(for: _JSONKey.super, at: codingPath), kind: .single))
     }
 
     mutating func superEncoder(forKey key: Key) -> Encoder {
         return _JSONEncoder(codingPath: codingPath + [key], userInfo: encoder.userInfo,
-                            storage: box.member(key.stringValue, kind: .single))
+                            keyStrategy: encoder.keyStrategy, storage: box.member(encoder.name(for: key, at: codingPath), kind: .single))
     }
 }
 
@@ -243,7 +289,7 @@ internal struct _JSONUnkeyedEncodingContainer: UnkeyedEncodingContainer {
         let nested = _JSONBox(.single)
         let path = nextPath
         box.elements.append(nested)
-        return _JSONEncoder(codingPath: path, userInfo: encoder.userInfo, storage: nested)
+        return _JSONEncoder(codingPath: path, userInfo: encoder.userInfo, keyStrategy: encoder.keyStrategy, storage: nested)
     }
 }
 
