@@ -454,6 +454,12 @@ void KitProvider::install_fsevents() {
         s.x[0] = latest;
     });
     raw(core_services, "_FSEventStreamFlushSync", [deliver](CpuState& s, GuestMemory&) { deliver(s.x[0]); });
+    raw(core_services, "_FSEventStreamGetDeviceBeingWatched", [state_of](CpuState& s, GuestMemory&) {
+        static_cast<void>(state_of(s.x[0]));
+        // All supported streams use absolute paths. Only streams created
+        // relative to a device have a nonzero device number.
+        s.x[0] = 0;
+    });
     raw(core_services, "_FSEventStreamGetLatestEventId", [state_of](CpuState& s, GuestMemory&) {
         const auto state = state_of(s.x[0]);
         std::lock_guard lock(state->mutex);

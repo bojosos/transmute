@@ -210,6 +210,7 @@ module ApplicationServices [system] {
 }
 module CoreServices [system] {
   header "CoreServices/CoreServices.h"
+  header "CoreServices/FSEvents.h"
   link framework "CoreServices"
   export *
 }

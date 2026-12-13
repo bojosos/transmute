@@ -2,6 +2,7 @@
 #define ALCHEMY_CORESERVICES_H
 #include "../MacTypes.h"
 #include "../CoreFoundation/CoreFoundation.h"
+#include "FSEvents.h"
 #ifdef __cplusplus
 extern "C" {
 #endif

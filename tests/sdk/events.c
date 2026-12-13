@@ -1,10 +1,33 @@
 #include <sys/event.h>
+#include <CoreServices/FSEvents.h>
 #include <stddef.h>
 #include <stdio.h>
 #include <unistd.h>
 
 _Static_assert(sizeof(struct kevent) == 32 && _Alignof(struct kevent) == 4, "Darwin kevent ABI");
 _Static_assert(sizeof(struct kevent64_s) == 48 && offsetof(struct kevent64_s, ext) == 32, "Darwin kevent64 ABI");
+
+static void changed(ConstFSEventStreamRef stream, void *context, size_t count, void *paths,
+                    const FSEventStreamEventFlags *flags, const FSEventStreamEventId *ids) {
+    (void)stream; (void)context; (void)count; (void)paths; (void)flags; (void)ids;
+}
+
+static int check_stream(void) {
+    const void *root = CFSTR("/tmp");
+    CFArrayRef paths = CFArrayCreate(NULL, &root, 1, &kCFTypeArrayCallBacks);
+    if (!paths) return 0;
+    FSEventStreamRef stream = FSEventStreamCreate(NULL, changed, NULL, paths,
+        kFSEventStreamEventIdSinceNow, 0.1, kFSEventStreamCreateFlagFileEvents);
+    CFRelease(paths);
+    if (!stream) return 0;
+    CFArrayRef watching = FSEventStreamCopyPathsBeingWatched(stream);
+    int ok = FSEventStreamGetDeviceBeingWatched(stream) == 0 && watching &&
+        CFArrayGetCount(watching) == 1 && CFEqual(root, CFArrayGetValueAtIndex(watching, 0));
+    if (watching) CFRelease(watching);
+    FSEventStreamInvalidate(stream);
+    FSEventStreamRelease(stream);
+    return ok;
+}
 
 int main(void) {
     const struct timespec poll = {0, 0}, limit = {2, 0};
@@ -48,6 +71,7 @@ int main(void) {
     if (kevent64(q, NULL, 0, &tick, 1, KEVENT_FLAG_IMMEDIATE, NULL)) return 15;
     EV_SET64(&timer, wake, EVFILT_USER, EV_ENABLE, 0, 7, &tag, 0, 0);
     if (kevent64(q, &timer, 1, &tick, 1, KEVENT_FLAG_IMMEDIATE, NULL) != 1 || tick.data != 7 || close(q)) return 16;
+    if (!check_stream()) return 17;
     puts("SDK events passed");
     return 0;
 }
