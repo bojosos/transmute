@@ -277,10 +277,24 @@ template<class R> R ieee_remainder(R x, R y) {
     return std::remainder(x, y);
 }
 template<class R> R ieee_fma(R x, R y, R z) {
-    if ((std::isinf(x) && y == R{0}) || (x == R{0} && std::isinf(y))) {
+    // Classify before any host FP comparison or fma call: some Windows
+    // implementations raise INVALID for zero times a quiet NaN. Darwin's
+    // FMADD checks signaling operands first, in addend, x, y order.
+    using U = std::conditional_t<sizeof(R) == 4, std::uint32_t, std::uint64_t>;
+    constexpr auto inf = std::bit_cast<U>(std::numeric_limits<R>::infinity());
+    const auto magnitude = [](R v) { return std::bit_cast<U>(v) & (std::numeric_limits<U>::max() >> 1); };
+    const auto a = magnitude(x), b = magnitude(y), c = magnitude(z);
+    if (a < inf && b < inf && c < inf) return std::fma(x, y, z);
+    if (is_snan(z)) return quiet_snan(z);
+    if (is_snan(x)) return quiet_snan(x);
+    if (is_snan(y)) return quiet_snan(y);
+    if ((a == inf && !b) || (!a && b == inf)) {
         std::feraiseexcept(FE_INVALID);
         return std::numeric_limits<R>::quiet_NaN();
     }
+    if (c > inf) return z;
+    if (a > inf) return x;
+    if (b > inf) return y;
     return std::fma(x, y, z);
 }
 template<class R> R ieee_scalbn(R x, std::int64_t n) {

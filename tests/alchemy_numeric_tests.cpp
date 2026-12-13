@@ -177,6 +177,22 @@ void helpers(bool jit) {
     require(std::bit_cast<float>(static_cast<std::uint32_t>(underflow.d0)) == 0 && (underflow.fpsr & 8), "scalar expf omitted guest underflow");
     const auto invalid = f.call("_sqrt", {}, {bits(-1.0)});
     require(std::isnan(std::bit_cast<double>(invalid.d0)) && (invalid.fpsr & 1), "scalar sqrt omitted guest invalid");
+    // Darwin arm64 long double uses the binary64 ABI. Preserve the selected
+    // NaN's payload and never raise invalid for a quiet NaN times zero.
+    constexpr auto quiet = 0x7ff8000000000031ULL, signaling = 0x7ff0000000000032ULL;
+    for (const auto* name : {"_fma", "_fmal"}) {
+        const auto product = f.call(name, {}, {0, quiet, 0}, {}, 0, 2);
+        require(product.d0 == quiet && product.fpsr == 2, "fma quiet NaN raised invalid or lost prior status");
+        const auto sum = f.call(name, {}, {quiet, 0, quiet + 1});
+        require(sum.d0 == quiet + 1 && sum.fpsr == 0, "fma ignored quiet addend priority");
+        const auto signal = f.call(name, {}, {signaling, 0, quiet});
+        require(signal.d0 == quiet + 1 && signal.fpsr == 1, "fma failed to quiet the signaling multiplicand");
+        const auto undefined = f.call(name, {}, {0, bits(std::numeric_limits<double>::infinity()), quiet});
+        require(std::isnan(std::bit_cast<double>(undefined.d0)) && undefined.fpsr == 1,
+                "quiet addend masked invalid zero times infinity");
+    }
+    const auto single = f.call("_fmaf", {}, {0, 0x7fc00031, 0});
+    require(single.d0 == 0x7fc00031 && !single.fpsr, "fmaf raised invalid for a quiet NaN");
     const auto sincos = f.call("___sincosf_stret", {}, {bits(std::numeric_limits<float>::infinity())});
     require(std::isnan(std::bit_cast<float>(static_cast<std::uint32_t>(sincos.d0))) && (sincos.fpsr & 1),
         "sincosf omitted guest invalid");
