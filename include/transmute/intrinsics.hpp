@@ -62,7 +62,9 @@ inline std::uint64_t multiply_128(std::uint64_t a, std::uint64_t b, std::uint64_
 
 inline std::uint64_t divide_128(std::uint64_t high, std::uint64_t low, std::uint64_t divisor,
                                 std::uint64_t* remainder) noexcept {
-#if defined(_MSC_VER)
+// Clang targeting the MSVC ABI defines _MSC_VER, but its intrin.h lacks
+// _udiv128. It accepts the same x64 inline assembly as Clang on Linux.
+#if defined(_MSC_VER) && !defined(__clang__)
     unsigned long long rest;
     const auto quotient = _udiv128(high, low, divisor, &rest);
     *remainder = rest;
