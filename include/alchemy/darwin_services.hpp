@@ -6,6 +6,8 @@
 
 namespace alchemy {
 
+class DarwinThreads;
+
 inline constexpr std::uint64_t darwin_arm64_page_size = 16384;
 
 // Independently authored Darwin services. Host objects never enter guest memory.
@@ -26,6 +28,8 @@ public:
         transmute::GuestMemory& memory);
 
 private:
+    friend class DarwinProviders;
+    void bind_fork_threads(DarwinThreads& threads);
     class Impl;
     std::unique_ptr<Impl> impl_;
 };

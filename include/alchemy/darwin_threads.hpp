@@ -2,6 +2,7 @@
 
 #include "alchemy/process_context.hpp"
 
+#include <map>
 #include <memory>
 
 namespace alchemy {
@@ -47,6 +48,14 @@ public:
     void cleanup_thread(ThreadContext& thread);
 
 private:
+    friend class ForkSnapshot;
+    struct ForkKeys {
+        static constexpr std::uint64_t first_dynamic = 256;
+        std::uint64_t next{};
+        std::map<std::uint64_t, std::uint64_t> destructors;
+    };
+    ForkKeys fork_keys() const;
+    void restore_fork_keys(ForkKeys keys);
     struct Impl;
     std::shared_ptr<Impl> impl_;
 };

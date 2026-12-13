@@ -450,7 +450,8 @@ public:
     }
 
     std::uint64_t create_locale(const LocaleData& data) {
-        const auto address = context.allocate_guest(8);
+        const auto address = context.allocate_guest(DarwinLocaleServices::guest_size);
+        context.calling_engine().fill_bytes(address, 0, DarwinLocaleServices::guest_size);
         context.calling_engine().write64(address, 0x434c4f43414c4521ULL);
         std::lock_guard lock(mutex);
         locales.emplace(address, data);

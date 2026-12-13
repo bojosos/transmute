@@ -4,6 +4,7 @@
 #include "alchemy/host/time.hpp"
 #include "alchemy/darwin/libsystem/mach/task_shell.hpp"
 #include "alchemy/darwin/libsystem/misc/process_usage.hpp"
+#include "alchemy/darwin/libsystem/utf8.hpp"
 #include "alchemy/darwin_version.hpp"
 #include "alchemy/darwin_threads.hpp"
 #include "alchemy/engine_adapter.hpp"
@@ -228,8 +229,67 @@ constexpr std::uint32_t reg_extended = 1, reg_icase = 2, reg_nosub = 4, reg_newl
 constexpr std::uint32_t reg_notbol = 1, reg_noteol = 2, reg_startend = 4;
 constexpr std::uint32_t reg_nomatch = 1, reg_badpat = 2, reg_ecollate = 3, reg_ectype = 4, reg_eescape = 5,
     reg_esubreg = 6, reg_ebrack = 7, reg_eparen = 8, reg_ebrace = 9, reg_badbr = 10, reg_erange = 11,
-    reg_espace = 12, reg_badrpt = 13, reg_invarg = 16;
+    reg_espace = 12, reg_badrpt = 13, reg_invarg = 16, reg_illseq = 17, reg_badmax = 18;
 constexpr std::uint32_t regex_magic = 0xf265;
+constexpr std::size_t regex_pattern_limit = 65536;
+
+// Skip a complete bracket expression, including a literal leading ']' and
+// nested POSIX character classes. Backslashes inside have their own rules.
+std::size_t regex_bracket_end(std::string_view pattern, std::size_t at) {
+    if (at < pattern.size() && pattern[at] == '^') ++at;
+    if (at < pattern.size() && pattern[at] == ']') ++at;
+    while (at < pattern.size()) {
+        if (pattern[at] == ']') return at + 1;
+        if (pattern[at] == '[' && at + 1 < pattern.size() &&
+            std::string_view(":.=").find(pattern[at + 1]) != std::string_view::npos) {
+            const char terminator[]{pattern[at + 1], ']'};
+            const auto end = pattern.find(std::string_view(terminator, 2), at + 2);
+            if (end == std::string_view::npos) return pattern.size();
+            at = end + 2;
+        } else ++at;
+    }
+    return at;
+}
+
+std::uint32_t prepare_regex(std::string& pattern, bool extended) {
+    std::string result;
+    result.reserve(pattern.size());
+    for (std::size_t i = 0; i < pattern.size();) {
+        const auto start = i;
+        char ch = pattern[i++];
+        if (ch == '[') {
+            i = regex_bracket_end(pattern, i);
+            result.append(pattern, start, i - start);
+            continue;
+        }
+        const bool escaped = ch == '\\';
+        if (escaped) {
+            if (i == pattern.size()) return reg_eescape;
+            ch = pattern[i++];
+            // Unenhanced Darwin ERE treats escaped digits as literal. BRE
+            // retains \1 through \9 as backreferences, but \0 is literal.
+            const auto special = extended ? std::string_view(".[\\*^$(){}+?|") : std::string_view(".[\\*^$(){}123456789");
+            if (special.find(ch) != std::string_view::npos) result += '\\';
+        }
+        if (ch == '{' && escaped != extended) {
+            // Darwin limits both bounds of an interval to RE_DUP_MAX (255).
+            auto at = i;
+            for (int bound = 0; bound < 2; ++bound) {
+                unsigned value = 0;
+                while (at < pattern.size() && pattern[at] >= '0' && pattern[at] <= '9') {
+                    value = 10 * value + static_cast<unsigned>(pattern[at++] - '0');
+                    if (value > 255) return reg_badmax;
+                }
+                if (at == pattern.size() || pattern[at] != ',') break;
+                ++at;
+            }
+        }
+        result += ch;
+    }
+    pattern = std::move(result);
+    return 0;
+}
+
 std::uint32_t posix_regex_code(std::regex_constants::error_type code) {
     using namespace std::regex_constants;
     switch (code) {
@@ -248,19 +308,19 @@ std::uint32_t posix_regex_code(std::regex_constants::error_type code) {
     }
 }
 const char* regex_message(std::uint32_t code) {
-    static constexpr std::array<const char*, 18> messages{
+    static constexpr std::array<const char*, 19> messages{
         "success", "regexec() failed to match", "invalid regular expression", "invalid collating element",
         "invalid character class", "trailing backslash (\\)", "invalid backreference number",
         "brackets ([ ]) not balanced", "parentheses not balanced", "braces not balanced",
         "invalid repetition count(s)", "invalid character range", "out of memory",
         "repetition-operator operand invalid", "empty (sub)expression", "cannot happen - you found a bug",
-        "invalid argument to regex routine", "illegal byte sequence"};
+        "invalid argument to regex routine", "illegal byte sequence", "maximum repetition exceeds 255"};
     return code < messages.size() ? messages[code] : "unknown regexp error";
 }
 const char* regex_name(std::uint32_t code) {
-    static constexpr std::array<const char*, 18> names{"REG_0x0", "REG_NOMATCH", "REG_BADPAT", "REG_ECOLLATE",
+    static constexpr std::array<const char*, 19> names{"REG_0x0", "REG_NOMATCH", "REG_BADPAT", "REG_ECOLLATE",
         "REG_ECTYPE", "REG_EESCAPE", "REG_ESUBREG", "REG_EBRACK", "REG_EPAREN", "REG_EBRACE", "REG_BADBR",
-        "REG_ERANGE", "REG_ESPACE", "REG_BADRPT", "REG_EMPTY", "REG_ASSERT", "REG_INVARG", "REG_ILLSEQ"};
+        "REG_ERANGE", "REG_ESPACE", "REG_BADRPT", "REG_EMPTY", "REG_ASSERT", "REG_INVARG", "REG_ILLSEQ", "REG_BADMAX"};
     return code < names.size() ? names[code] : "REG_UNKNOWN";
 }
 
@@ -285,7 +345,7 @@ struct State : std::enable_shared_from_this<State> {
     std::map<std::uint32_t, std::shared_ptr<Semaphore>> semaphores;
     std::uint32_t next_semaphore{0x5e03};
     // POSIX regex programs, keyed by the regex_t address.
-    struct Program { std::regex expression; std::uint32_t flags{}; std::size_t groups{}; };
+    struct Program { std::regex expression; std::optional<std::string> literal; std::uint32_t flags{}; bool utf8{}; };
     std::map<std::uint64_t, std::shared_ptr<Program>> programs;
     std::uint64_t next_program{1};
     // glob results: gl_pathv -> owned string allocations.
@@ -1077,57 +1137,99 @@ void install_patterns(const std::shared_ptr<State>& state) {
     install_code(state, "_fnmatch", [](auto& s, auto& m) {
         return std::uint64_t{fnmatch(text(m, s.x[0]), text(m, s.x[1]), static_cast<int>(s.x[2])) ? 0U : 1U};
     });
-    install_code(state, "_regcomp", [state](auto& s, auto& m) -> std::uint64_t {
-        const auto flags = static_cast<std::uint32_t>(s.x[2]);
-        if (!accessible(m, s.x[0], 32, true)) return reg_invarg;
+    const auto compile = [state](auto& s, auto& m, bool bounded) -> std::uint64_t {
+        const auto flags = static_cast<std::uint32_t>(s.x[bounded ? 3 : 2]);
+        if (!accessible(m, s.x[0], 32, true) || !s.x[1]) return reg_invarg;
         if (flags & ~(reg_extended | reg_icase | reg_nosub | reg_newline | reg_nospec | reg_pend)) return reg_invarg;
+        if ((flags & reg_nospec) && (flags & reg_extended)) return reg_invarg;
         std::string pattern;
-        if (flags & reg_pend) {
-            const auto end = m.read64(s.x[0] + 16);
-            if (end < s.x[1] || end - s.x[1] > string_limit) return reg_invarg;
-            pattern.resize(static_cast<std::size_t>(end - s.x[1]));
+        if (bounded || (flags & reg_pend)) {
+            std::uint64_t length = s.x[2];
+            if (!bounded) {
+                const auto end = m.read64(s.x[0] + 16);
+                if (end < s.x[1]) return reg_invarg;
+                length = end - s.x[1];
+            }
+            if (length > regex_pattern_limit) return reg_espace;
+            if (!accessible(m, s.x[1], length, false)) return reg_invarg;
+            pattern.resize(static_cast<std::size_t>(length));
             m.read_bytes(s.x[1], {reinterpret_cast<std::uint8_t*>(pattern.data()), pattern.size()});
-        } else pattern = text(m, s.x[1]);
-        if (flags & reg_nospec) {
-            if (flags & reg_extended) return reg_invarg;
-            std::string literal;
-            for (const auto c : pattern) { if (std::string_view(".[]\\*^$").find(c) != std::string_view::npos) literal += '\\'; literal += c; }
-            pattern = std::move(literal);
+        } else {
+            bool terminated{};
+            const auto bytes = m.read_string(s.x[1], 1, regex_pattern_limit + 1, &terminated);
+            if (!terminated) return reg_espace;
+            pattern.assign(bytes.begin(), bytes.end());
         }
         auto program = std::make_shared<State::Program>();
-        auto options = (flags & reg_extended) ? std::regex::extended : std::regex::basic;
-        if (flags & reg_icase) options |= std::regex::icase;
-        if (flags & reg_nosub) options |= std::regex::nosubs;
-        try { program->expression = std::regex(pattern, options); }
-        catch (const std::regex_error& error) { return posix_regex_code(error.code()); }
-        catch (const std::bad_alloc&) { return reg_espace; }
         program->flags = flags;
-        program->groups = (flags & reg_nosub) ? 0 : program->expression.mark_count();
+        // Darwin binds character encoding at compile time. The thread's C
+        // locale accepts arbitrary bytes, while a UTF-8 locale rejects them.
+        program->utf8 = state->call("____mb_cur_max", {}) > 1;
+        if (program->utf8 && !libsystem::valid_utf8(pattern)) return reg_illseq;
+        const bool extended = (flags & reg_extended) != 0;
+        if ((flags & reg_nospec) || pattern.find_first_of(extended ? ".[]\\*^$(){}+?|" : ".[]\\*^$") == std::string::npos) {
+            // Literal searches must also work across embedded NULs and newlines.
+            if (flags & reg_icase) std::transform(pattern.begin(), pattern.end(), pattern.begin(), fold);
+            program->literal = std::move(pattern);
+        } else {
+            if (const auto code = prepare_regex(pattern, extended)) return code;
+            auto options = extended ? std::regex::extended : std::regex::basic;
+            if (flags & reg_icase) options |= std::regex::icase;
+            // REG_NOSUB suppresses output only. BRE backreferences still use captures.
+            try { program->expression = std::regex(pattern, options); }
+            catch (const std::regex_error& error) { return posix_regex_code(error.code()); }
+            catch (const std::bad_alloc&) { return reg_espace; }
+        }
         std::lock_guard lock(state->mutex);
         state->programs[s.x[0]] = std::move(program);
         m.write32(s.x[0], regex_magic);
-        m.write64(s.x[0] + 8, (flags & reg_nosub) ? 0 : state->programs[s.x[0]]->expression.mark_count());
+        m.write64(s.x[0] + 8, state->programs[s.x[0]]->expression.mark_count());
         m.write64(s.x[0] + 24, state->next_program++);
         return 0;
-    });
-    install_code(state, "_regexec", [state](auto& s, auto& m) -> std::uint64_t {
+    };
+    install_code(state, "_regcomp", [compile](auto& s, auto& m) { return compile(s, m, false); });
+    install_code(state, "_regncomp", [compile](auto& s, auto& m) { return compile(s, m, true); });
+    const auto execute = [state](auto& s, auto& m, bool bounded) -> std::uint64_t {
         std::shared_ptr<State::Program> program;
         { std::lock_guard lock(state->mutex); const auto found = state->programs.find(s.x[0]);
           if (found == state->programs.end() || m.read32(s.x[0]) != regex_magic) return reg_badpat; program = found->second; }
-        const auto flags = static_cast<std::uint32_t>(s.x[4]);
-        auto count = (program->flags & reg_nosub) ? 0 : s.x[2];
-        const auto matches = s.x[3];
-        if (count && !accessible(m, matches, count * 16, true)) return reg_invarg;
+        const auto flags = static_cast<std::uint32_t>(s.x[bounded ? 5 : 4]);
+        const auto count = (program->flags & reg_nosub) ? 0 : s.x[bounded ? 3 : 2];
+        const auto matches = s.x[bounded ? 4 : 3];
+        if (count > UINT64_MAX / 16 || (count && !accessible(m, matches, count * 16, true))) return reg_invarg;
         std::string subject;
         std::uint64_t base = 0;
-        if (flags & reg_startend) {
-            if (!accessible(m, matches, 16, true)) return reg_invarg;
-            const auto start = m.read64(matches), end = m.read64(matches + 8);
-            if (end < start || end - start > string_limit) return reg_invarg;
-            subject.resize(static_cast<std::size_t>(end - start));
-            m.read_bytes(s.x[1] + start, {reinterpret_cast<std::uint8_t*>(subject.data()), subject.size()});
-            base = start;
+        if (bounded || (flags & reg_startend)) {
+            std::uint64_t length = s.x[2];
+            if (flags & reg_startend) {
+                if (!accessible(m, matches, 16, false)) return reg_invarg;
+                base = m.read64(matches);
+                if (base > INT64_MAX) return reg_invarg;
+                // regnexec takes the length from the explicit argument, even
+                // with REG_STARTEND. Its offsets still include rm_so.
+                if (!bounded) {
+                    const auto end = m.read64(matches + 8);
+                    if (end < base || end > INT64_MAX) return reg_invarg;
+                    length = end - base;
+                }
+            }
+            if (length > string_limit || length > INT64_MAX - base || base > UINT64_MAX - s.x[1] ||
+                !accessible(m, s.x[1] + base, length, false)) return reg_invarg;
+            subject.resize(static_cast<std::size_t>(length));
+            m.read_bytes(s.x[1] + base, {reinterpret_cast<std::uint8_t*>(subject.data()), subject.size()});
         } else subject = text(m, s.x[1]);
+        if (program->utf8 && !libsystem::valid_utf8(subject)) return reg_illseq;
+        if (program->literal) {
+            if (program->flags & reg_icase) std::transform(subject.begin(), subject.end(), subject.begin(), fold);
+            const auto pos = subject.find(*program->literal);
+            if (pos == std::string::npos) return reg_nomatch;
+            if (count) {
+                m.write64(matches, base + pos);
+                m.write64(matches + 8, base + pos + program->literal->size());
+                if (count > 1) m.fill_bytes(matches + 16, 0xff, (count - 1) * 16);
+            }
+            return 0;
+        }
         // REG_NEWLINE: '.' and non-matching lists exclude newline, ^/$ match at line breaks.
         std::vector<std::pair<std::size_t, std::size_t>> lines;
         if (program->flags & reg_newline) {
@@ -1157,16 +1259,24 @@ void install_patterns(const std::shared_ptr<State>& state) {
             return 0;
         }
         return reg_nomatch;
-    });
+    };
+    install_code(state, "_regexec", [execute](auto& s, auto& m) { return execute(s, m, false); });
+    install_code(state, "_regnexec", [execute](auto& s, auto& m) { return execute(s, m, true); });
     install(state, "_regerror", [state](auto& s, auto& m) {
         const auto code = static_cast<std::uint32_t>(s.x[0]);
         std::string message;
         if (code & 256) { // REG_ITOA
-            message = regex_name(code & 255);
+            const auto target = code & ~256U;
+            if (target <= reg_badmax) message = regex_name(target);
+            else {
+                char buffer[16]{};
+                std::snprintf(buffer, sizeof(buffer), "REG_0x%x", target);
+                message = buffer;
+            }
         } else if (code == 255) { // REG_ATOI: the buffer names an error code
             const auto name = text(m, m.read64(s.x[1] + 16));
             message = "0";
-            for (std::uint32_t index = 0; index < 18; ++index) if (name == regex_name(index)) message = std::to_string(index);
+            for (std::uint32_t index = 1; index <= reg_badmax; ++index) if (name == regex_name(index)) message = std::to_string(index);
         } else message = regex_message(code);
         if (s.x[3]) {
             const auto count = std::min<std::uint64_t>(message.size(), s.x[3] - 1);
@@ -1390,23 +1500,6 @@ void install_patterns(const std::shared_ptr<State>& state) {
         if (!*link_text) *link_text = state->context.allocate_guest(64);
         m.write_bytes(*link_text, std::span(reinterpret_cast<const std::uint8_t*>(out.c_str()), out.size() + 1));
         return *link_text;
-    });
-    // void libc_set_introspection_hooks(const libc_hooks_t* new, libc_hooks_t* old, size_t size): Libc's
-    // SPI for address sanitizers (version, will_read, will_read_cstring, will_read_wcstring, will_write).
-    // The hooks are kept and handed back as Libc does; no libc function here calls them (a note says so).
-    const auto hooks = std::make_shared<std::array<std::uint64_t, 5>>();
-    install(state, "_libc_set_introspection_hooks", [state, hooks](auto& s, auto& m) -> std::uint64_t {
-        std::lock_guard lock(state->mutex);
-        if (s.x[1]) {
-            if (s.x[2] > hooks->size() * 8) m.fill_bytes(s.x[1] + hooks->size() * 8, 0, s.x[2] - hooks->size() * 8);
-            for (std::size_t at = 0; at < hooks->size(); ++at) m.write64(s.x[1] + at * 8, (*hooks)[at]);
-        }
-        if (s.x[0]) {
-            for (std::size_t at = 0; at < hooks->size(); ++at) (*hooks)[at] = m.read64(s.x[0] + at * 8);
-            static std::once_flag noted;
-            std::call_once(noted, [] { std::fprintf(stderr, "alchemy: libc introspection hooks are recorded, but no libc function calls them\n"); });
-        }
-        return 0;
     });
     install(state, "_alphasort", [](auto& s, auto& m) {
         const auto left = text(m, m.read64(s.x[0]) + 21), right = text(m, m.read64(s.x[1]) + 21);

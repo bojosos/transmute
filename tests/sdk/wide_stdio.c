@@ -1,10 +1,12 @@
 #include <errno.h>
 #include <locale.h>
+#include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
 #include <wchar.h>
+#include <xlocale.h>
 
 static int malformed(const char *data, size_t count) {
     int fds[2];
@@ -15,6 +17,46 @@ static int malformed(const char *data, size_t count) {
     int failed = fgetwc(input) == WEOF && errno == EILSEQ && ferror(input);
     rewind(input);
     return failed && !ferror(input) && !feof(input) && fclose(input) == 0;
+}
+
+static int collect(void *cookie, const char *data, int count) {
+    *(unsigned *)cookie += (unsigned)count;
+    return count && data[0] == 'M' ? count : -1;
+}
+
+static int memory_streams(void) {
+    errno = 0;
+    if (fmemopen(NULL, 8, "wb") || errno != EINVAL) return 21;
+    char fixed[8] = "abc";
+    FILE *fp = fmemopen(fixed, sizeof fixed, "a+");
+    if (!fp || fseek(fp, 0, SEEK_SET) || fgetc(fp) != 'a' || fseek(fp, 0, SEEK_SET) ||
+        fputs("d", fp) < 0 || strcmp(fixed, "abcd")) return 22;
+    errno = 0;
+    if (!fseeko(fp, INT64_MAX, SEEK_CUR) || errno != EOVERFLOW || ftello(fp) != 4 || fclose(fp)) return 36;
+
+    char *bytes = NULL;
+    size_t count = 0;
+    fp = open_memstream(&bytes, &count);
+    if (!fp || fseeko(fp, 2, SEEK_SET) || fputs("ok", fp) < 0 || fflush(fp) ||
+        count != 4 || memcmp(bytes, "\0\0ok", 5)) return 23;
+    if (fseeko(fp, INT64_MAX - 1, SEEK_SET)) return 24;
+    errno = 0;
+    if (!fseeko(fp, 2, SEEK_CUR) || errno != EOVERFLOW || ftello(fp) != INT64_MAX - 1) return 25;
+    errno = 0;
+    if (fputs("xy", fp) >= 0 || errno != EOVERFLOW || !ferror(fp) || ftello(fp) != INT64_MAX - 1 ||
+        fclose(fp) || count != 4 || memcmp(bytes, "\0\0ok", 5)) return 37;
+    free(bytes);
+
+    wchar_t *wide = NULL;
+    fp = open_wmemstream(&wide, &count);
+    if (!fp || fwide(fp, 0) <= 0 || fputws(L"\u20ac\U0001f642", fp) < 0 ||
+        fclose(fp) || count != 2 || wcscmp(wide, L"\u20ac\U0001f642")) return 26;
+    free(wide);
+
+    unsigned received = 0;
+    fp = fwopen(&received, collect);
+    if (!fp || fwrite("Mac", 1, 3, fp) != 3 || fclose(fp) || received != 3) return 27;
+    return 0;
 }
 
 int main(void) {
@@ -62,6 +104,30 @@ int main(void) {
     float number;
     char tail;
     if (sscanf("3.75x", "%3f%c", &number, &tail) != 2 || number != 3.7f || tail != '5') return 20;
+    const int result = memory_streams();
+    if (result) return result;
+    fp = fopen("/dev/zero", "r");
+    if (!fp || fgetwc(fp) != 0 || fwide(fp, 0) <= 0) return 28;
+    const int descriptor = fileno(fp);
+    if (freopen("/dev/null", "w", fp) != fp || fileno(fp) != descriptor ||
+        fwide(fp, 0) || fputs("ok", fp) < 0 || fwide(fp, 0) >= 0 || fclose(fp)) return 29;
+    wchar_t pair[3] = {0, 0, L'!'}, word[4] = {0, 0, L'!', L'!'};
+    int consumed = -1;
+    if (sscanf("\u20ac\U0001f642abX", "%2lc%2ls%n%c", pair, word, &consumed, &tail) != 3 ||
+        pair[0] != 0x20ac || pair[1] != 0x1f642 || pair[2] != L'!' ||
+        wcscmp(word, L"ab") || word[3] != L'!' || consumed != 9 || tail != 'X') return 30;
+    errno = 0;
+    if (sscanf("A\xed\xa0\x80", "%lc%lc", pair, pair + 1) != 1 ||
+        errno != EILSEQ || pair[0] != L'A' || pair[1] != 0x1f642) return 31;
+    if (!setlocale(LC_CTYPE, "C") || sscanf("\xff", "%lc", pair) != 1 || pair[0] != 255) return 32;
+    locale_t utf8 = newlocale(LC_CTYPE_MASK, "en_US.UTF-8", NULL);
+    if (!utf8 || sscanf_l("\u00e9Z@", utf8, "%2l[A-Z\u00e9]%n%c", word, &consumed, &tail) != 2 ||
+        wcscmp(word, L"\u00e9Z") || consumed != 3 || tail != '@') return 33;
+    if (sscanf_l("!no", utf8, "%3l[^!]", word) != 0 || wcscmp(word, L"\u00e9Z")) return 34;
+    fp = fopen("/dev/null", "w");
+    if (!fp || fprintf_l(fp, utf8, "%s%d%n", "Mac", 7, &consumed) != 4 ||
+        consumed != 4 || fclose(fp)) return 35;
+    freelocale(utf8);
     puts("SDK wide stdio passed");
     return 0;
 }

@@ -45,9 +45,18 @@ int mbtowc_l(wchar_t*, const char*, size_t, locale_t);
 size_t mbrlen_l(const char*, size_t, mbstate_t*, locale_t);
 struct lconv* localeconv_l(locale_t);
 size_t mbsrtowcs_l(wchar_t*, const char**, size_t, mbstate_t*, locale_t);
+int printf_l(locale_t, const char*, ...);
+int vprintf_l(locale_t, const char*, va_list);
+int fprintf_l(FILE*, locale_t, const char*, ...);
+int vfprintf_l(FILE*, locale_t, const char*, va_list);
+int sprintf_l(char*, locale_t, const char*, ...);
+int vsprintf_l(char*, locale_t, const char*, va_list);
 int snprintf_l(char*, size_t, locale_t, const char*, ...);
+int vsnprintf_l(char*, size_t, locale_t, const char*, va_list);
 int asprintf_l(char**, locale_t, const char*, ...);
+int vasprintf_l(char**, locale_t, const char*, va_list);
 int sscanf_l(const char*, locale_t, const char*, ...);
+int vsscanf_l(const char*, locale_t, const char*, va_list);
 size_t strftime_l(char*, size_t, const char*, const struct tm*, locale_t);
 #ifdef __cplusplus
 }

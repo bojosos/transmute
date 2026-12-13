@@ -330,8 +330,25 @@ void DarwinServices::Impl::install_all() {
         const auto original = std::string("_") + target;
         context.install_export(std::string(system_library), original + suffix, *context.resolve(system_library, original));
     }
-    install("_fopen", [this](auto& s, auto& m) {
-        const auto mode = text(m, s.x[1], 16);
+    install("_libc_set_introspection_hooks", [this](auto& s, auto& m) {
+        auto& hooks = libc_hooks.slots;
+        std::array<std::uint64_t, 5> replacement{};
+        if (s.x[2] < sizeof(replacement)) throw ServiceError{einval};
+        if (s.x[0]) {
+            validate(m, s.x[0], sizeof(replacement), false);
+            for (std::size_t i = 0; i < hooks.size(); ++i) replacement[i] = m.read64(s.x[0] + i * 8);
+        }
+        if (s.x[1]) {
+            validate(m, s.x[1], s.x[2], true);
+            for (std::size_t i = 0; i < hooks.size(); ++i) m.write64(s.x[1] + i * 8, hooks[i].load());
+            if (s.x[2] > sizeof(replacement)) m.fill_bytes(s.x[1] + sizeof(replacement), 0, s.x[2] - sizeof(replacement));
+        }
+        if (s.x[0]) {
+            for (std::size_t i = 0; i < hooks.size(); ++i) hooks[i].store(replacement[i]);
+        }
+        return std::uint64_t{0};
+    });
+    const auto fopen_flags = [](std::string_view mode) {
         if (mode.empty() || std::string_view("rwa").find(mode[0]) == std::string_view::npos) throw ServiceError{einval};
         bool plus = false, exclusive = false, cloexec = false;
         // Darwin (FreeBSD __sflags) stops at the first unknown character, so
@@ -348,11 +365,42 @@ void DarwinServices::Impl::install_all() {
         if (mode[0] == 'a') flags |= 0x200 | 8;
         if (exclusive) flags |= 0x800;
         if (cloexec) flags |= 0x1000000;
-        const auto descriptor = open(m, s.x[0], flags, 0666);
+        return flags;
+    };
+    install("_fopen", [this, fopen_flags](auto& s, auto& m) {
+        libc_hooks.notify(LibcHooks::cstring, s.x[0]);
+        libc_hooks.notify(LibcHooks::cstring, s.x[1]);
+        const auto descriptor = open(m, s.x[0], fopen_flags(text(m, s.x[1], 16)), 0666);
         try { return new_stream(descriptor); }
         catch (...) { static_cast<void>(close(descriptor)); throw; }
     }, 0);
+    install("_freopen", [this, fopen_flags](auto& s, auto& m) {
+        if (!s.x[0]) throw ServiceError{einval}; // mode-only changes are unsupported
+        libc_hooks.notify(LibcHooks::cstring, s.x[0]);
+        libc_hooks.notify(LibcHooks::cstring, s.x[1]);
+        libc_hooks.file(s.x[2]);
+        const auto value = stream(s.x[2]);
+        if (value.backend) throw ServiceError{ebadf};
+        std::lock_guard stream_lock(*value.lock);
+        // Keep the FILE address and descriptor number. Reopening discards
+        // unread bytes, error indicators and the old stream's orientation.
+        const auto flags = fopen_flags(text(m, s.x[1], 16));
+        const auto descriptor = open(m, s.x[0], flags, 0666);
+        if (descriptor != value.descriptor) {
+            try { static_cast<void>(duplicate(descriptor, 0, value.descriptor, (flags & 0x1000000) != 0)); }
+            catch (...) { static_cast<void>(close(descriptor)); throw; }
+            static_cast<void>(close(descriptor));
+        }
+        std::lock_guard lock(mutex);
+        auto& current = streams.at(s.x[2]);
+        current.eof = current.error = current.utf8 = false;
+        current.pushed = -1;
+        current.orientation = 0;
+        m.write8(s.x[2] + 16, (flags & 2) ? 18 : (flags & 1) ? 10 : 6);
+        return s.x[2];
+    }, 0);
     install("_fdopen", [this](auto& s, auto& m) {
+        libc_hooks.notify(LibcHooks::cstring, s.x[1]);
         const auto record = file(static_cast<int>(s.x[0]));
         const auto mode = text(m, s.x[1], 16);
         if (mode.empty() || std::string_view("rwa").find(mode[0]) == std::string_view::npos || (mode[0] == 'r' && !record->readable) ||
@@ -361,6 +409,7 @@ void DarwinServices::Impl::install_all() {
         return new_stream(static_cast<int>(s.x[0]));
     }, 0);
     install("_fclose", [this](auto& s, auto& m) {
+        libc_hooks.file(s.x[0]);
         const auto value = stream(s.x[0]);
         std::lock_guard stream_lock(*value.lock);
         if (value.backend) {
@@ -387,6 +436,8 @@ void DarwinServices::Impl::install_all() {
     install("_fread", [this](auto& s, auto& m) {
         if (!s.x[1] || !s.x[2]) return std::uint64_t{0};
         if (s.x[2] > UINT64_MAX / s.x[1]) throw ServiceError{einval};
+        libc_hooks.file(s.x[3]);
+        libc_hooks.notify(LibcHooks::write, s.x[0], s.x[1] * s.x[2]);
         try { const auto count = read_stream(m, s.x[3], s.x[0], s.x[1] * s.x[2]);
             if (count < s.x[1] * s.x[2]) { std::lock_guard lock(mutex); streams.at(s.x[3]).eof = true; }
             return count / s.x[1];
@@ -395,6 +446,8 @@ void DarwinServices::Impl::install_all() {
     install("_fwrite", [this](auto& s, auto& m) {
         if (!s.x[1] || !s.x[2]) return std::uint64_t{0};
         if (s.x[2] > UINT64_MAX / s.x[1]) throw ServiceError{einval};
+        libc_hooks.file(s.x[3]);
+        libc_hooks.notify(LibcHooks::read, s.x[0], s.x[1] * s.x[2]);
         const auto value = stream(s.x[3], -1);
         std::lock_guard stream_lock(*value.lock);
         std::uint64_t total = 0;
@@ -434,14 +487,21 @@ void DarwinServices::Impl::install_all() {
         } catch (...) { context.release_guest(byte); throw; }
     });
     install("_fputc", [this](auto& s, auto& m) { const char byte = static_cast<char>(s.x[0]); static_cast<void>(output_stream(m, s.x[1], std::string_view(&byte, 1))); return s.x[0] & 255; });
-    install("_fputs", [this](auto& s, auto& m) { static_cast<void>(output_stream(m, s.x[1], text(m, s.x[0]))); return std::uint64_t{0}; });
+    install("_fputs", [this](auto& s, auto& m) {
+        libc_hooks.notify(LibcHooks::cstring, s.x[0]);
+        libc_hooks.file(s.x[1]);
+        static_cast<void>(output_stream(m, s.x[1], text(m, s.x[0])));
+        return std::uint64_t{0};
+    });
     context.install_export(std::string(system_library), "_getc", *context.resolve(system_library, "_fgetc"));
     context.install_export(std::string(system_library), "_putc", *context.resolve(system_library, "_fputc"));
     install("_fgets", [this](auto& s, auto& m) {
-        const auto value = stream(s.x[2], -1);
-        std::lock_guard stream_lock(*value.lock);
         const auto count = std::bit_cast<std::int32_t>(static_cast<std::uint32_t>(s.x[1]));
         if (count <= 0) throw ServiceError{einval};
+        libc_hooks.notify(LibcHooks::write, s.x[0], static_cast<std::uint64_t>(count));
+        libc_hooks.file(s.x[2]);
+        const auto value = stream(s.x[2], -1);
+        std::lock_guard stream_lock(*value.lock);
         validate(m, s.x[0], static_cast<std::uint64_t>(count), true);
         std::uint64_t position = 0;
         try {
@@ -500,10 +560,15 @@ void DarwinServices::Impl::install_all() {
     install("_fsetpos", [this](auto& s, auto& m) { static_cast<void>(stream_seek(m, stream(s.x[0]), m.read64(s.x[1]), 0)); std::lock_guard lock(mutex); streams.at(s.x[0]).eof = false; streams.at(s.x[0]).pushed = -1; return std::uint64_t{0}; });
     install("_puts", [this](auto& s, auto& m) { return output_stream(m, standard_streams[1], text(m, s.x[0]) + '\n'); }, UINT32_MAX);
     install("_putchar", [this](auto& s, auto& m) { const char byte = static_cast<char>(s.x[0]); static_cast<void>(output_stream(m, standard_streams[1], std::string_view(&byte, 1))); return s.x[0] & 255; }, UINT32_MAX);
-    install("_printf", [this](auto& s, auto& m) { return output_stream(m, standard_streams[1], format(m, s.x[0], s.sp)); }, UINT32_MAX);
-    install("_fprintf", [this](auto& s, auto& m) { return output_stream(m, s.x[0], format(m, s.x[1], s.sp)); }, UINT32_MAX);
-    install("_vprintf", [this](auto& s, auto& m) { return output_stream(m, standard_streams[1], format(m, s.x[0], s.x[1])); }, UINT32_MAX);
-    install("_vfprintf", [this](auto& s, auto& m) { return output_stream(m, s.x[0], format(m, s.x[1], s.x[2])); }, UINT32_MAX);
+    for (const bool va : {false, true}) {
+        install(va ? "_vprintf" : "_printf", [this, va](auto& s, auto& m) {
+            return output_stream(m, standard_streams[1], format(m, s.x[0], va ? s.x[1] : s.sp, &libc_hooks));
+        }, UINT32_MAX);
+        install(va ? "_vfprintf" : "_fprintf", [this, va](auto& s, auto& m) {
+            libc_hooks.file(s.x[0]);
+            return output_stream(m, s.x[0], format(m, s.x[1], va ? s.x[2] : s.sp, &libc_hooks));
+        }, UINT32_MAX);
+    }
     for (const auto va : {false, true}) install(va ? "_vsnprintf" : "_snprintf", [va](auto& s, auto& m) {
         const auto value = format(m, s.x[2], va ? s.x[3] : s.sp);
         if (s.x[1]) { const auto count = static_cast<std::size_t>(std::min<std::uint64_t>(value.size(), s.x[1] - 1)); put_text(m, s.x[0], std::string_view(value.data(), count)); }
@@ -665,7 +730,8 @@ void DarwinServices::Impl::install_all() {
     // they are the platform's own: ARG_MAX, the passwd/group buffer sizes, IOV_MAX), the processors and
     // physical pages of the host, CLK_TCK 100, and the POSIX options as macOS reports them (200112 when
     // provided; -1, without an error, when not). A name this list does not know is EINVAL.
-    install("_sysconf", [](auto& s, auto&) -> std::uint64_t {
+    install("_getdtablesize", [this](auto&, auto&) { return static_cast<std::uint64_t>(nofile_limit()); });
+    install("_sysconf", [this](auto& s, auto&) -> std::uint64_t {
         constexpr std::int64_t posix = 200112, absent = -1;
         const auto processors = static_cast<std::int64_t>(std::max(1U, std::thread::hardware_concurrency()));
         std::int64_t value{};
@@ -674,7 +740,11 @@ void DarwinServices::Impl::install_all() {
         case 2: value = 2666; break;                        // _SC_CHILD_MAX
         case 3: value = 100; break;                         // _SC_CLK_TCK
         case 4: value = 16; break;                          // _SC_NGROUPS_MAX
-        case 5: value = 4096; break;                        // _SC_OPEN_MAX (getrlimit RLIMIT_NOFILE)
+        case 5: case 26: { // LP64 sysconf reports the soft limit, even RLIM_INFINITY.
+            std::lock_guard lock(mutex);
+            const auto soft = nofile_soft_limit_locked();
+            return soft <= INT64_MAX ? soft : UINT64_MAX;
+        }
         case 6: case 7: case 8: case 17: value = posix; break;   // _SC_JOB_CONTROL, _SC_SAVED_IDS, _SC_VERSION, _SC_2_VERSION
         case 9: case 11: value = 99; break;                 // _SC_BC_BASE_MAX, _SC_BC_SCALE_MAX
         case 10: value = 2048; break;                       // _SC_BC_DIM_MAX
@@ -683,9 +753,11 @@ void DarwinServices::Impl::install_all() {
         case 14: value = 32; break;                         // _SC_EXPR_NEST_MAX
         case 15: value = 2048; break;                       // _SC_LINE_MAX
         case 16: value = 255; break;                        // _SC_RE_DUP_MAX
-        case 26: value = 20; break;                         // _SC_STREAM_MAX
         case 27: value = 255; break;                        // _SC_TZNAME_MAX
         case 29: value = static_cast<std::int64_t>(darwin_arm64_page_size); break;   // _SC_PAGESIZE
+        case 42: value = aio_list_limit; break;             // _SC_AIO_LISTIO_MAX
+        case 43: value = aio_process_limit; break;          // _SC_AIO_MAX
+        case 44: value = absent; break;                     // _SC_AIO_PRIO_DELTA_MAX
         case 56: value = 1024; break;                       // _SC_IOV_MAX
         case 57: case 58: value = processors; break;        // _SC_NPROCESSORS_CONF, _SC_NPROCESSORS_ONLN
         case 70: case 71: value = 4096; break;              // _SC_GETGR_R_SIZE_MAX, _SC_GETPW_R_SIZE_MAX
@@ -948,6 +1020,7 @@ void DarwinServices::Impl::install_all() {
     install_extra();
     install_python_services();
     install_memory_streams();
+    install_async_io();
     install_process_identity();
     install_fault_signals();
     install_file_services();
@@ -973,7 +1046,7 @@ void DarwinServices::Impl::install_all() {
     install_inherited_descriptors();
     // The $NOCANCEL variants libc's own callers bind (after every replacement above). No call here is a pthread
     // cancellation point but those process/threads.cpp names, so each variant is its call; lstat64 is lstat.
-    for (const auto target : {"_accept", "_connect", "_fsync", "_msync", "_nanosleep", "_openat", "_poll", "_pread", "_pwrite",
+    for (const auto target : {"_accept", "_aio_suspend", "_connect", "_fsync", "_msync", "_nanosleep", "_openat", "_poll", "_pread", "_pwrite",
                               "_readv", "_writev", "_recvfrom", "_recvmsg", "_sendmsg", "_sendto", "_select$DARWIN_EXTSN"}) {
         const auto found = context.resolve(system_library, target);
         if (!found) throw std::logic_error(std::string("Alchemy libSystem: no ") + target + " for its $NOCANCEL variant");

@@ -25,6 +25,46 @@ struct ForkChildViolation { std::string message; };
 
 std::vector<std::string> host_environment_strings() { return host::process::environment_block(); }
 
+// A Go libc call runs on the pthread's system stack, with the goroutine
+// suspended on a different stack in a private VM mapping. After the child
+// returns through asmcgocall it reuses those same goroutine frames for exec.
+// The parent must return through the original frames, not the child's.
+// Recognize the arm64 syscallN_trampoline and asmcgocall save records and
+// cross-check them against g.sched. Never roll back the entire Go heap.
+using SavedRange = std::pair<std::uint64_t, std::vector<std::uint8_t>>;
+std::optional<SavedRange> fork_goroutine_stack(
+        const transmute::CpuState& s, transmute::GuestMemory& memory,
+        const DarwinVmSpace& space, const std::vector<ImageRuntimeInfo>& images, std::uint64_t top) {
+    if (s.x[20] != s.sp + 16 || top - s.sp < 64 || !s.x[28]) return {};
+    bool go = false;
+    for (const auto& image : images) {
+        if (s.x[30] < image.begin || s.x[30] >= image.end) continue;
+        for (const auto& section : image.sections) if (section.name == "__gopclntab") go = true;
+    }
+    if (!go) return {};
+    // syscallN_trampoline keeps its 32-byte frame in x20. The caller
+    // saves a pointer to g and the depth of its stack above that frame.
+    const auto saved = s.x[20] + 32;
+    const auto g = memory.read64(saved), depth = memory.read64(saved + 8);
+    if (!g || g == s.x[28] || (g & 7) || !depth || (depth & 15) || depth > 16 * 1024 * 1024)
+        return {};
+    try {
+        validate(memory, g, 80, false);
+        validate(memory, s.x[28], 56, false);
+    } catch (const ServiceError&) { return {}; }
+    const auto lo = memory.read64(g), hi = memory.read64(g + 8);
+    if (lo >= hi || (lo & 15) || (hi & 15) || depth > hi - lo) return {};
+    const auto sp = hi - depth;
+    constexpr auto machine = 48, sched_sp = 56, sched_g = 72;
+    if (memory.read64(g + sched_sp) != sp || memory.read64(g + sched_g) != g ||
+        memory.read64(g + machine) != memory.read64(s.x[28] + machine) ||
+        s.x[19] < sp || s.x[19] >= hi) return {}; // x19 is the caller's libcCallInfo
+    if (!ForkSnapshot::private_stack(space, sp, hi)) throw ServiceError{enotsup_error};
+    SavedRange range{sp, std::vector<std::uint8_t>(static_cast<std::size_t>(depth))};
+    memory.read_bytes(sp, range.second);
+    return range;
+}
+
 // The host process of a child (launch.cpp hands it over as an opaque pointer).
 host::Handle child_process(void* process) { return host::Handle{reinterpret_cast<std::uintptr_t>(process)}; }
 // Whether a child's host process has ended, and its exit code.
@@ -46,11 +86,12 @@ bool fork_child_may_call(std::string_view symbol) {
         "_strtoul", "_strtoull", "_snprintf", "_vsnprintf", "_sprintf", "_vsprintf", "_strcasecmp", "_strncasecmp",
         "___memcpy_chk", "___memmove_chk", "___memset_chk", "___strcpy_chk", "___strlcpy_chk", "___strncpy_chk",
         "___strcat_chk", "___snprintf_chk", "___vsnprintf_chk", "___sprintf_chk", "___stack_chk_fail", "___chkstk_darwin",
-        "__tlv_bootstrap", "_pthread_self", "_pthread_main_np", "_mach_absolute_time", "_mach_timebase_info",
+        "__tlv_bootstrap", "_pthread_self", "_pthread_main_np", "_pthread_getspecific", "_pthread_setspecific",
+        "_mach_absolute_time", "_mach_timebase_info",
         "_close", "_close$NOCANCEL", "_dup", "_dup2", "_fcntl", "_fcntl$NOCANCEL", "_open", "_open$NOCANCEL", "_openat",
         "_read", "_read$NOCANCEL", "_write", "_write$NOCANCEL", "_ioctl", "_pipe", "_isatty", "_lseek",
         "_fstat", "_fstat$INODE64", "_fstat64", "_stat", "_stat$INODE64", "_stat64", "_lstat", "_lstat$INODE64",
-        "_access", "_faccessat", "_readlink", "_getdtablesize", "_sysconf", "_getrlimit",
+        "_access", "_faccessat", "_readlink", "_getdtablesize", "_sysconf", "_getrlimit", "_setrlimit",
         "_opendir", "_readdir", "_readdir$INODE64", "_closedir", "_dirfd", "_fdopendir",
         "_basename_r", "_dirname_r",
         "_chdir", "_fchdir", "_getcwd", "_umask",
@@ -320,6 +361,7 @@ void DarwinServices::Impl::install_inherited_descriptors() {
     publish_identity();
     if (launch) {
         creation_mask = launch->umask & 0777;
+        resource_limits = launch->resource_limits;
         for (std::size_t signal = 1; signal < signal_actions.size(); ++signal)
             if (launch->ignored_signals & (1U << (signal - 1))) signal_actions[signal] = SignalAction{1, 0, 0};
         signal_masks[context.thread(context.main_engine())->identity] = launch->signal_mask & ~((1U << 8) | (1U << 16));
@@ -458,6 +500,7 @@ Overlay snapshot_table(Impl& impl, std::filesystem::path cwd, std::uint64_t umas
     if (Impl::overlay) { result = *Impl::overlay; return result; }
     result.cwd = std::move(cwd); result.umask = umask;
     std::lock_guard lock(impl.mutex);
+    result.resource_limits = impl.resource_limits;
     for (int index = 0; index < 3; ++index) {
         if (impl.files.contains(index) || impl.closed_standard[static_cast<std::size_t>(index)]) continue;
         auto standard = std::make_shared<typename Impl::File>();
@@ -512,6 +555,10 @@ std::vector<std::uint64_t> DarwinServices::prepare_fork(transmute::ReferenceEngi
 
 void DarwinServices::restore_fork(const ChildLaunch& launch) {
     ForkSnapshot::restore(*impl_, impl_->context.main_engine(), launch);
+}
+
+void DarwinServices::bind_fork_threads(DarwinThreads& threads) {
+    impl_->fork_threads = &threads;
 }
 
 void DarwinServices::Impl::install_process_services() {
@@ -672,7 +719,11 @@ void DarwinServices::Impl::install_process_services() {
         request.ppid = process_id();
         request.pgid = fork_child ? fork_child->pgid : own_pgid;
         request.sid = fork_child ? fork_child->sid : own_sid;
-        { std::lock_guard lock(mutex); request.umask = static_cast<std::uint32_t>(overlay ? overlay->umask : creation_mask); }
+        {
+            std::lock_guard lock(mutex);
+            request.umask = static_cast<std::uint32_t>(overlay ? overlay->umask : creation_mask);
+            request.resource_limits = overlay ? overlay->resource_limits : resource_limits;
+        }
         const auto& table = signal_table();
         for (std::size_t signal = 1; signal < table.size(); ++signal)
             if (table[signal].handler == 1) request.ignored_signals |= 1U << (signal - 1);
@@ -836,14 +887,24 @@ void DarwinServices::Impl::install_process_services() {
         // Save its mutable image and live malloc blocks while it is paused.
         // Keep the exec-only contract for other address spaces: in particular
         // never roll another thread's writes or a shared mapping back.
-        const auto caller = context.current_thread()->identity;
-        using SavedRange = std::pair<std::uint64_t, std::vector<std::uint8_t>>;
+        const auto parent_thread = context.current_thread();
+        const auto caller = parent_thread->identity;
+        const auto images = context.images();
         std::vector<SavedRange> saved;
+        if (auto goroutine = fork_goroutine_stack(s, m, vm_space, images, top))
+            saved.push_back(std::move(*goroutine));
+        // A compiled caller can keep a TLV pointer across fork. Use the
+        // existing block at that address for both cached and fresh accesses,
+        // then restore it before letting the caller run again.
+        for (const auto& [module, base] : parent_thread->tls_blocks) {
+            const auto size = ForkSnapshot::tls_size(images, module);
+            auto& bytes = saved.emplace_back(base, std::vector<std::uint8_t>(static_cast<std::size_t>(size))).second;
+            m.read_bytes(base, bytes);
+        }
         const auto snapshot = [&]() -> const char* {
             if (context.thread_identities().size() != 1) return "multiple guest threads";
             if (vm_space.intersects(0, UINT64_MAX)) return "active VM mappings";
             { std::lock_guard lock(mutex); if (!mappings.empty()) return "active file mappings"; }
-            const auto images = context.images();
             if (images.empty()) return "missing loaded image metadata";
             std::vector<std::pair<std::uint64_t, std::uint64_t>> ranges;
             for (const auto& image : images) {
@@ -886,7 +947,8 @@ void DarwinServices::Impl::install_process_services() {
             throw ServiceError{enosys};
         }
         set_initial_vectors(*worker, s);
-        const auto child_identity = context.thread(*worker)->identity;
+        const auto child_thread = context.thread(*worker);
+        const auto child_identity = child_thread->identity;
         {
             std::lock_guard lock(mutex);
             child->actions = signal_table();
@@ -904,6 +966,19 @@ void DarwinServices::Impl::install_process_services() {
             overlay = &child->table; fork_child = child.get(); guard = child.get();
             const record_locks::ForkOwner lock_owner(child->pseudo_pid, child->parent_pid);
             try {
+                // Runtimes such as Go read TPIDRRO_EL0 as soon as fork returns,
+                // before making any pthread calls. Do this on the worker host
+                // thread, and never write the caller's slots while preparing exec.
+                child_thread->key_values = parent_thread->key_values;
+                child_thread->tls_blocks = parent_thread->tls_blocks;
+                m.write32(child_thread->errno_address, m.read32(parent_thread->errno_address));
+                if (parent_thread->pthread_storage) {
+                    std::array<std::uint8_t, ThreadContext::pthread_storage_size> bytes;
+                    m.read_bytes(parent_thread->pthread_storage, bytes);
+                    child_thread->pthread_storage = context.allocate_guest(bytes.size(), 16);
+                    m.write_bytes(child_thread->pthread_storage, bytes);
+                    set_engine_thread_readonly_pointer(*worker, child_thread->pthread_storage);
+                }
                 const auto result = worker->run();
                 if (!child->exec_process && !child->exit_status && !child->fault_signal && !engine_stop_requested(*worker))
                     child->exit_status = result.exit_code & 0xffU;
@@ -917,8 +992,15 @@ void DarwinServices::Impl::install_process_services() {
                 stopped = true;   // process stop (the engine unwinds the thread)
             }
             overlay = previous_overlay; fork_child = previous_child; guard = previous_guard;
-            if (const auto thread = context.thread(*worker))
-                for (const auto& [module, address] : thread->tls_blocks) { static_cast<void>(module); try { context.release_guest(address); } catch (...) {} }
+            if (child_thread->pthread_storage) {
+                set_engine_thread_readonly_pointer(*worker, 0);
+                context.release_guest(child_thread->pthread_storage);
+                child_thread->pthread_storage = 0;
+            }
+            for (const auto& [module, address] : child_thread->tls_blocks) {
+                if (parent_thread->tls_blocks.contains(module)) continue;
+                try { context.release_guest(address); } catch (...) {}
+            }
             context.release_thread(*worker);
         });
         host.join();
@@ -1831,6 +1913,8 @@ void DarwinServices::Impl::install_process_services() {
 
     // ---- popen, pclose, system: the built-in shell ----
     install("_popen", [this, base_request, start, current_environment](auto& s, auto& m) -> std::uint64_t {
+        libc_hooks.notify(LibcHooks::cstring, s.x[0]);
+        libc_hooks.notify(LibcHooks::cstring, s.x[1]);
         const auto command = text(m, s.x[0]);
         const auto mode = text(m, s.x[1], 8);
         const bool reading = !mode.empty() && mode[0] == 'r';
@@ -1852,6 +1936,7 @@ void DarwinServices::Impl::install_process_services() {
             const auto spawned = start(request, "/bin/sh");
             static_cast<void>(close(theirs));
             if (mode.find('e') == std::string::npos) set_descriptor_cloexec(ours, false);
+            libc_hooks.notify(LibcHooks::cstring, s.x[1]); // fdopen's mode
             const auto stream = new_stream(ours);
             std::lock_guard lock(children_mutex);
             popen_streams[stream] = spawned.pid;
@@ -1863,6 +1948,8 @@ void DarwinServices::Impl::install_process_services() {
         }
     }, 0);
     install("_pclose", [this, wait_child](auto& s, auto&) -> std::uint64_t {
+        libc_hooks.notify(LibcHooks::read, s.x[0], guest_file_size);
+        libc_hooks.file(s.x[0]);
         std::uint32_t pid;
         {
             std::lock_guard lock(children_mutex);

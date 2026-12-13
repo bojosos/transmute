@@ -48,6 +48,8 @@ DarwinProviders::DarwinProviders(ProcessContext& context)
       objc(context),
       cf(context),
       foundation(context, objc, cf),
-      frameworks_installed_(install_frameworks(context, objc, cf)) {}
+      frameworks_installed_(install_frameworks(context, objc, cf)) {
+    services.bind_fork_threads(threads);
+}
 
 } // namespace alchemy

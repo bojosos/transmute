@@ -18,6 +18,14 @@ namespace {
 
 constexpr std::uint32_t enospc = 28, espipe = 29, eilseq = 92;
 
+std::uint64_t seek_position(std::uint64_t base, std::int64_t offset) {
+    if (base > static_cast<std::uint64_t>(INT64_MAX) || (offset > 0 && base > static_cast<std::uint64_t>(INT64_MAX - offset)))
+        throw ServiceError{eoverflow};
+    const auto target = static_cast<std::int64_t>(base) + offset;
+    if (target < 0) throw ServiceError{einval};
+    return static_cast<std::uint64_t>(target);
+}
+
 // The calling guest thread's errno (a callback's failure), or `fallback`.
 std::uint32_t guest_errno(ProcessContext& context, std::uint32_t fallback) {
     const auto thread = context.current_thread();
@@ -60,10 +68,9 @@ public:
         return count;
     }
     std::uint64_t seek(transmute::GuestMemory&, std::int64_t offset, int whence) override {
-        const auto base = static_cast<std::int64_t>(whence == 0 ? 0 : whence == 1 ? position_ : size_);
-        const auto target = base + offset;
-        if (target < 0 || static_cast<std::uint64_t>(target) > capacity_) throw ServiceError{einval};
-        position_ = static_cast<std::uint64_t>(target);
+        const auto target = seek_position(whence == 0 ? 0 : whence == 1 ? position_ : size_, offset);
+        if (target > capacity_) throw ServiceError{einval};
+        position_ = target;
         return position_;
     }
     std::uint64_t close(transmute::GuestMemory&) override {
@@ -86,6 +93,8 @@ public:
     }
     std::uint64_t read(transmute::GuestMemory&, std::uint64_t, std::uint64_t) override { throw ServiceError{ebadf}; }
     std::uint64_t write(transmute::GuestMemory& memory, std::uint64_t address, std::uint64_t size) override {
+        if (!size) return 0;
+        if (size > allocation_limit) throw ServiceError{enomem};
         if (element_ == 1) {
             place(memory, size);
             memory.copy_bytes(buffer_ + position_, address, size);
@@ -100,30 +109,23 @@ public:
         std::size_t at = 0;
         while (at < pending_.size()) {
             const auto lead = pending_[at];
-            const std::size_t length = lead < 0x80 ? 1 : (lead & 0xe0) == 0xc0 ? 2 : (lead & 0xf0) == 0xe0 ? 3 : (lead & 0xf8) == 0xf0 ? 4 : 0;
-            if (!length) { pending_.clear(); throw ServiceError{eilseq}; }
+            if (lead >= 0x80 && (lead < 0xc2 || lead > 0xf4)) { pending_.clear(); throw ServiceError{eilseq}; }
+            const std::size_t length = lead < 0x80 ? 1 : lead < 0xe0 ? 2 : lead < 0xf0 ? 3 : 4;
             if (at + length > pending_.size()) break;
-            std::uint32_t value = length == 1 ? lead : lead & (0x7fU >> length);
-            for (std::size_t index = 1; index < length; ++index) {
-                const auto next = pending_[at + index];
-                if ((next & 0xc0) != 0x80) { pending_.clear(); throw ServiceError{eilseq}; }
-                value = (value << 6) | (next & 0x3fU);
-            }
+            ++at;
+            const auto value = read_utf8_scalar(lead, [&] { return pending_[at++]; });
+            if (value == UINT32_MAX) { pending_.clear(); throw ServiceError{eilseq}; }
             characters.push_back(value);
-            at += length;
         }
         pending_.erase(pending_.begin(), pending_.begin() + static_cast<std::ptrdiff_t>(at));
+        if (characters.empty()) return size;
         place(memory, characters.size());
         for (std::size_t index = 0; index < characters.size(); ++index) memory.write32(buffer_ + (position_ + index) * 4, characters[index]);
         advance(memory, characters.size());
         return size;
     }
     std::uint64_t seek(transmute::GuestMemory& memory, std::int64_t offset, int whence) override {
-        const auto base = static_cast<std::int64_t>(whence == 0 ? 0 : whence == 1 ? position_ : length_);
-        if (offset > 0 && base > INT64_MAX - offset) throw ServiceError{84};   // EOVERFLOW
-        if (offset < -base) throw ServiceError{einval};
-        const auto target = base + offset;
-        position_ = static_cast<std::uint64_t>(target);
+        position_ = seek_position(whence == 0 ? 0 : whence == 1 ? position_ : length_, offset);
         publish(memory);
         return position_;
     }
@@ -132,6 +134,9 @@ public:
 
 private:
     void reserve(transmute::GuestMemory& memory, std::uint64_t elements) {
+        // A sparse seek can be arbitrarily far beyond the buffer. Include
+        // the terminator in the allocator limit before doubling the capacity.
+        if (elements >= allocation_limit / element_) throw ServiceError{enomem};
         if (buffer_ && elements + 1 <= capacity_) return;
         auto capacity = std::max<std::uint64_t>(capacity_, 64);
         while (capacity < elements + 1) capacity *= 2;
@@ -143,6 +148,7 @@ private:
     }
     // Room for `count` elements at the position (a seek past the end leaves zeros between).
     void place(transmute::GuestMemory& memory, std::uint64_t count) {
+        if (count > static_cast<std::uint64_t>(INT64_MAX) - position_) throw ServiceError{eoverflow};
         reserve(memory, position_ + count);
         if (position_ > length_) memory.fill_bytes(buffer_ + length_ * element_, 0, (position_ - length_) * element_);
     }

@@ -58,7 +58,23 @@ as skipped. Device availability must agree across both runs. Use
 The guest checks exercise these parts of the SDK.
 
 - Objective-C class initialization, autorelease pools, weak references,
-  protocol metadata, class duplication and dynamic method dispatch.
+  protocol metadata, class duplication, dynamic method dispatch and the
+  strong and weak ivar layouts used by reflective reads, writes and copies.
+- [Logging](../tests/sdk/oslog.m) checks public and private arguments, precision,
+  disabled messages and forward and reverse enumeration in the current
+  process. Signposts remain disabled.
+- [Dispatch](../tests/sdk/dispatch.c) exercises queue-specific data, target
+  queues, barriers, object lifetimes, finalizers and asynchronous pipe I/O.
+- [File I/O](../tests/sdk/aio.c) covers per-request and grouped operations,
+  cancellation, signals, kqueue notifications and descriptor replacement.
+  [Process checks](../tests/sdk/posix.c) verify inheritance of resource
+  limits across fork and exec. [Thread checks](../tests/sdk/threads.c)
+  verify the thread pointer and pthread-specific values in a fork child.
+- [Math](../tests/sdk/math.c) exercises arm64 floating-point flags and
+  rounding, including very small arguments and Bessel function zeros.
+  [Text](../tests/sdk/text.c) covers Darwin regex flags, capture ranges and
+  length-delimited patterns. [Wide stdio](../tests/sdk/wide_stdio.c)
+  covers multibyte conversions, stream hooks and reopening files.
 - Foundation collections, pointer identity and weak keys, Unicode and URL
   conversions, files, documents, XML and binary property lists, locks and
   operation dependencies. Calendar checks cover leap days, strict and lenient

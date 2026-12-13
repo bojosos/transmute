@@ -85,6 +85,10 @@ extern int sigaction(int, const struct action*, struct action*);
 extern int sigprocmask(int, const unsigned*, unsigned*);
 extern int sigpending(unsigned*);
 extern void* pthread_self(void);
+extern int pthread_key_create(unsigned long*, void (*)(void*));
+extern int pthread_key_delete(unsigned long);
+extern int pthread_setspecific(unsigned long, const void*);
+extern void* pthread_getspecific(unsigned long);
 extern void* pthread_get_stackaddr_np(void*);
 extern size_t pthread_get_stacksize_np(void*);
 extern int kqueue(void);
@@ -382,6 +386,8 @@ static void test_fork_locks(void) {
    child's thread runs __tlv_bootstrap's host slow path, which the fork guard
    must allow (the parent has not touched it either). */
 static __thread int fork_local = 7;
+__attribute__((noinline)) static int *fork_local_pointer(void) { return &fork_local; }
+__attribute__((noinline)) static void fork_local_update(int value) { fork_local = value; }
 static void test_fork_tls(void) {
     const int before = failures; const char* t = "fork_tls_exec";
     int status = -1;
@@ -396,6 +402,22 @@ static void test_fork_tls(void) {
     check(pid > 0, t, "fork", errno);
     check(waitpid(pid, &status, 0) == pid && WIFEXITED(status) && WEXITSTATUS(status) == 0, t, "status", status);
     check(fork_local == 7, t, "the parent's own value", fork_local);
+    // Code may keep the address of a TLV in a register across fork. Both
+    // that pointer and a fresh descriptor lookup must see the inherited
+    // value. Neither child write may reach the parent's TLS block.
+    int *cached = fork_local_pointer();
+    fork_local_update(41);
+    pid = fork();
+    if (pid == 0) {
+        if (*cached != 41 || fork_local_pointer() != cached) _exit(4);
+        fork_local_update(42);
+        if (*cached != 42) _exit(5);
+        *cached = 43;
+        if (fork_local != 43) _exit(6);
+        _exit(0);
+    }
+    check(pid > 0 && waitpid(pid, &status, 0) == pid && status == 0, t, "inherit initialized TLV", status);
+    check(*cached == 41 && fork_local == 41, t, "restore parent TLV after fork", *cached);
     done(t, before);
 }
 
@@ -827,6 +849,20 @@ static void test_fork_process(const char* t, int with_map) {
     char file_name[80] = "/tmp/alchemy-fork-";
     fork_local = 29;
     volatile int* tls_alias = &fork_local;
+    void* caller = pthread_self();
+    unsigned long key = 0;
+    // Cover both direct slots and keys allocated after a full generation
+    // has been deleted, which this runtime stores outside the slot array.
+    if (with_map) for (int i = 0; i < 512; ++i) {
+        if (pthread_key_create(&key, 0) || pthread_key_delete(key)) {
+            check(0, t, "replace pthread key", i);
+            return;
+        }
+    }
+    if (pthread_key_create(&key, 0) || pthread_setspecific(key, (void*)heap)) {
+        check(0, t, "prepare pthread key", (int)key);
+        return;
+    }
     if (!heap || pipe(up) || pipe(down)) { check(0, t, "allocation or pipes", errno); return; }
     if (with_map) {
         map = mmap(0, SIZE, PROT_RW, MAP_PRIVATE | MAP_ANON, -1, 0);
@@ -867,6 +903,12 @@ static void test_fork_process(const char* t, int with_map) {
         check(child != parent && getppid() == parent, t, "child identity", child);
         check(fork_initializations == 1, t, "child constructor state", fork_initializations);
         check(fork_local == 29 && *tls_alias == 29, t, "inherited thread local", fork_local);
+        check(pthread_self() == caller && pthread_getspecific(key) == heap, t, "inherited pthread key", (int)key);
+        unsigned long fresh;
+        check(!pthread_key_create(&fresh, 0) && fresh != key && !pthread_key_delete(fresh),
+              t, "create independent key", (int)key);
+        check(!pthread_setspecific(key, (void*)&local) && pthread_getspecific(key) == &local &&
+              !pthread_key_delete(key) && !pthread_getspecific(key), t, "change child key", (int)key);
         fork_local = 30;
         check(fcntl(down[0], F_GETFD) == FD_CLOEXEC, t, "inherited FD_CLOEXEC", errno);
         check(!sigprocmask(SIG_SETMASK, 0, &mask) && (mask & bit) && !sigpending(&pending) && !pending,
@@ -913,6 +955,8 @@ static void test_fork_process(const char* t, int with_map) {
           fork_signal == SIGUSR1, t, "parent pending signal", fork_signal);
     fork_data = 71;
     check(fork_local == 29, t, "child TLS write leaked", fork_local);
+    check(pthread_self() == caller && pthread_getspecific(key) == heap && !pthread_key_delete(key),
+          t, "child pthread key changes leaked", (int)key);
     fork_local = 31;
     local = 72;
     *heap = 73;

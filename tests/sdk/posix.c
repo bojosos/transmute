@@ -12,7 +12,39 @@ _Static_assert(sizeof(posix_spawnattr_t) == 8 && sizeof(posix_spawn_file_actions
 _Static_assert(sizeof(struct rlimit) == 16 && sizeof(struct rusage) == 144, "resource ABI");
 _Static_assert(offsetof(struct rusage, ru_stime) == 16 && sizeof(siginfo_t) == 104, "wait ABI");
 
-int main(void) {
+static int file_limit(rlim_t expected) {
+    struct rlimit files;
+    return getrlimit(RLIMIT_NOFILE, &files) == 0 && files.rlim_cur == expected &&
+           sysconf(_SC_OPEN_MAX) == (long)expected;
+}
+
+static int check_limits(char *self) {
+    struct rlimit original;
+    if (getrlimit(RLIMIT_NOFILE, &original) || original.rlim_cur <= 64) return 16;
+    struct rlimit full = { original.rlim_max, original.rlim_max };
+    if (setrlimit(RLIMIT_NOFILE, &full) || !file_limit(full.rlim_cur) ||
+        sysconf(_SC_STREAM_MAX) != (long)full.rlim_cur || getdtablesize() <= 0) return 20;
+    struct rlimit reduced = { 64, original.rlim_max };
+    if (setrlimit(RLIMIT_NOFILE, &reduced) || getdtablesize() != 64) return 17;
+    char *args[] = { self, "check-limit", NULL };
+    pid_t pid = fork();
+    if (!pid) {
+        if (!file_limit(64)) _exit(1);
+        reduced.rlim_cur = 48;
+        if (setrlimit(RLIMIT_NOFILE, &reduced) || !file_limit(48)) _exit(2);
+        execv(self, args);
+        _exit(3);
+    }
+    int status;
+    if (pid < 0 || waitpid(pid, &status, 0) != pid || !WIFEXITED(status) || WEXITSTATUS(status)) return 18;
+    if (!file_limit(64) || setrlimit(RLIMIT_NOFILE, &original) || !file_limit(original.rlim_cur)) return 19;
+    return 0;
+}
+
+int main(int argc, char **argv) {
+    if (argc == 2 && !strcmp(argv[1], "check-limit")) return file_limit(48) ? 0 : 4;
+    int limits = check_limits(argv[0]);
+    if (limits) return limits;
     long page = sysconf(_SC_PAGESIZE);
     if (page != 16384 || getpagesize() != page) return 1;
     void *mapping = mmap(NULL, page, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);

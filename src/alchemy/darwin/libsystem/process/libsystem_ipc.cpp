@@ -1,4 +1,5 @@
 #include "alchemy/darwin/kit/export_fill/export_fill.hpp"
+#include "alchemy/darwin/libsystem/utf8.hpp"
 #include "alchemy/darwin_threads.hpp"
 #include "alchemy/host/sync.hpp"
 
@@ -38,27 +39,9 @@ struct Semaphores {
     std::set<std::string> reported;
 };
 
-// Whether `text` is well-formed UTF-8 (shortest forms, no surrogates).
-bool valid_utf8(std::string_view text) {
-    for (std::size_t index = 0; index < text.size();) {
-        const auto lead = static_cast<unsigned char>(text[index]);
-        const std::size_t length = lead < 0x80 ? 1 : (lead >> 5) == 6 ? 2 : (lead >> 4) == 14 ? 3 : (lead >> 3) == 30 ? 4 : 0;
-        if (!length || index + length > text.size()) return false;
-        std::uint32_t value = length == 1 ? lead : lead & (0x7fU >> length);
-        for (std::size_t next = 1; next < length; ++next) {
-            const auto byte = static_cast<unsigned char>(text[index + next]);
-            if ((byte >> 6) != 2) return false;
-            value = (value << 6) | (byte & 0x3fU);
-        }
-        constexpr std::uint32_t smallest[] = {0, 0, 0x80, 0x800, 0x10000};
-        if (value < smallest[length] || value > 0x10ffff || (value >= 0xd800 && value <= 0xdfff)) return false;
-        index += length;
-    }
-    return true;
-}
 // The host object name: "alchemy.psem.<name>" ('\\' would be a namespace separator: '/').
 std::string object_name(std::string name) {
-    if (!valid_utf8(name)) throw Errno{einval};
+    if (!libsystem::valid_utf8(name)) throw Errno{einval};
     for (auto& character : name) if (character == '\\') character = '/';
     return "alchemy.psem." + name;
 }

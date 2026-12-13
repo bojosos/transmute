@@ -16,6 +16,18 @@ typedef int sig_atomic_t;
 #define MINSIGSTKSZ 32768
 #define SIGSTKSZ 131072
 union sigval { int sival_int; void *sival_ptr; };
+#define SIGEV_NONE 0
+#define SIGEV_SIGNAL 1
+#define SIGEV_THREAD 3
+#define SIGEV_KEVENT 4
+struct _opaque_pthread_attr_t;
+struct sigevent {
+    int sigev_notify;
+    int sigev_signo;
+    union sigval sigev_value;
+    void (*sigev_notify_function)(union sigval);
+    struct _opaque_pthread_attr_t *sigev_notify_attributes;
+};
 typedef struct __siginfo {
     int si_signo; int si_errno; int si_code; pid_t si_pid; uid_t si_uid; int si_status;
     void *si_addr; union sigval si_value; long si_band; unsigned long __pad[7];

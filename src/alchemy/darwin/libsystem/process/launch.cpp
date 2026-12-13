@@ -139,6 +139,15 @@ std::vector<std::uint8_t> encode(const ChildLaunch& launch, host::Handle ready, 
     }
     w.u32(static_cast<std::uint32_t>(launch.special_ports.size()));
     for (const auto& [which, wire] : launch.special_ports) { w.u32(which); w.blob(wire); }
+    // Keep launch records without overrides byte-compatible. The optional
+    // tail belongs to the fields, before any independent fork snapshot.
+    if (!launch.resource_limits.empty()) {
+        w.u32(static_cast<std::uint32_t>(launch.resource_limits.size()));
+        for (const auto& [resource, pair] : launch.resource_limits) {
+            w.u32(static_cast<std::uint32_t>(resource));
+            w.u64(pair[0]); w.u64(pair[1]);
+        }
+    }
     if (w.bytes.size() > max_spec_fields) throw ProcessError(e2big, "child launch specification is too large");
     return std::move(w.bytes);
 }
@@ -187,6 +196,16 @@ ChildLaunch decode(std::span<const std::uint8_t> bytes, host::Handle mapping) {
     for (std::uint32_t i = 0; i < specials; ++i) {
         const auto which = r.u32();
         launch.special_ports.emplace_back(which, r.blob());
+    }
+    if (!r.remaining().empty()) {
+        const auto limits = r.u32();
+        if (!limits || limits > 9) throw std::runtime_error("Alchemy child resource count is invalid");
+        for (std::uint32_t i = 0; i < limits; ++i) {
+            const auto resource = r.u32();
+            const auto soft = r.u64(), hard = r.u64();
+            if (resource > 8 || soft > hard || !launch.resource_limits.emplace(resource, std::array{soft, hard}).second)
+                throw std::runtime_error("Alchemy child resource limits are invalid");
+        }
     }
     if (!r.remaining().empty()) throw std::runtime_error("Alchemy child launch specification has trailing data");
     if (forked) {
@@ -476,6 +495,7 @@ static SpawnedProcess spawn_once(const SpawnRequest& request, std::span<const ho
     launch.cwd = request.cwd;
     launch.pid = request.pid; launch.ppid = request.ppid; launch.pgid = request.pgid; launch.sid = request.sid;
     launch.umask = request.umask; launch.ignored_signals = request.ignored_signals; launch.signal_mask = request.signal_mask;
+    launch.resource_limits = request.resource_limits;
     std::array<host::Handle, 3> standard{};
     std::vector<std::pair<std::size_t, host::Handle>> sockets;
     for (const auto& fd : request.fds) {

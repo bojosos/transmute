@@ -385,6 +385,7 @@ public:
         pid = launch.pid ? launch.pid : host::process::current_pid();
         ppid = launch.ppid; pgid = launch.pgid ? launch.pgid : pid; sid = launch.sid ? launch.sid : pid;
         umask = launch.umask; ignored = launch.ignored_signals;
+        resource_limits = launch.resource_limits;
         for (const auto& fd : launch.fds)
             if (auto slot = launch_slot(fd)) fds[fd.fd] = std::move(*slot);
         exec_environment.main_executable = launch.host_program;
@@ -778,6 +779,7 @@ private:
         request.pid = replace ? pid : 0;
         request.pgid = pgid; request.sid = sid;
         request.umask = umask; request.ignored_signals = ignored;
+        request.resource_limits = resource_limits;
         request.launch_options = launch_options;
         for (const auto& [fd, slot] : table) {
             ChildFd entry = slot.socket ? *slot.socket : ChildFd{};
@@ -814,6 +816,7 @@ private:
     FdTable fds;
     int status{};
     std::uint32_t pid{}, ppid{}, pgid{}, sid{}, umask{022}, ignored{};
+    DarwinResourceLimits resource_limits;
 };
 
 // Only report the working directory of a live Alchemy process. The macOS

@@ -6,6 +6,8 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/wait.h>
+#include <unistd.h>
 
 _Static_assert(sizeof(pthread_attr_t) == 64 && sizeof(pthread_t) == 8, "Darwin arm64 pthread ABI");
 
@@ -13,6 +15,25 @@ enum { capacity = 4 * PTHREAD_STACK_MIN };
 static pthread_key_t key;
 static unsigned char *storage;
 static int token, parent, destroyed, initialised, cleared;
+
+// ARM64 runtimes can read the thread pointer before making any library
+// calls in a fork child. A fresh pthread, or a zero pointer, loses its keys.
+static int fork_keys(void) {
+    pthread_t caller = pthread_self();
+    int status;
+    pid_t pid = fork();
+    if (!pid) {
+        uintptr_t slots;
+        __asm__ volatile ("mrs %0, tpidrro_el0" : "=r"(slots));
+        if (!(slots & ~(uintptr_t)7)) _exit(1);
+        if (pthread_self() != caller || pthread_getspecific(key) != &parent) _exit(2);
+        if (pthread_setspecific(key, &token) || pthread_getspecific(key) != &token) _exit(3);
+        _exit(0);
+    }
+    if (pid < 0 || waitpid(pid, &status, 0) != pid || !WIFEXITED(status)) return 4;
+    if (pthread_getspecific(key) != &parent || pthread_self() != caller) return 5;
+    return WEXITSTATUS(status);
+}
 
 static void cleanup(void *value) {
     if (value == &token) ++destroyed;
@@ -54,6 +75,8 @@ int main(void) {
     storage = allocation;
     storage[0] = 77;
     if (pthread_key_create(&key, cleanup) || pthread_setspecific(key, &parent)) return 2;
+    int child = fork_keys();
+    if (child) return 10 + child;
     pthread_introspection_hook_t previous = pthread_introspection_hook_install(observe);
     for (int legacy = 0; legacy < 2; ++legacy) {
         pthread_attr_t attr;

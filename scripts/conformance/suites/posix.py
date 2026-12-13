@@ -24,7 +24,7 @@ AREAS = [(r"^pthread_(mutex|cond|rwlock|spin|barrier|once)", "sync"), (r"^pthrea
 NOT_ON_DARWIN = r"^(mq_|timer_|clock_nanosleep|clock_getcpuclockid|pthread_barrier|pthread_spin|sem_init|sem_destroy|" \
                 r"sem_timedwait|pthread_mutex_timedlock|pthread_rwlock_timed|pthread_condattr_setclock|" \
                 r"pthread_condattr_getclock|posix_fallocate|sched_rr_get_interval|pthread_getcpuclockid|" \
-                r"aio_fsync|lio_listio|sigqueue|sigwaitinfo|sigtimedwait|mlockall)"
+                r"sigqueue|sigwaitinfo|sigtimedwait|mlockall)"
 
 
 def owner(name):

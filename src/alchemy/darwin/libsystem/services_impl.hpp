@@ -162,6 +162,7 @@ inline constexpr std::uint32_t eperm = 1, enoent = 2, eio = 5, ebadf = 9, enomem
 
 inline constexpr std::size_t string_limit = 1024 * 1024;
 inline constexpr std::uint64_t transfer_limit = 256ULL * 1024 * 1024;
+inline constexpr std::size_t aio_list_limit = 16, aio_process_limit = 128;
 // One malloc block. Larger than transfer_limit: installers read multi-GiB
 // payload files into memory (an installer reads its 1.9 GB executable).
 inline constexpr std::uint64_t allocation_limit = 4ULL * 1024 * 1024 * 1024;
@@ -886,6 +887,33 @@ inline HostMetadata host_metadata(const std::filesystem::path& path, bool nofoll
 }
 inline HostMetadata host_metadata(host::Handle file) { return host_metadata(host::files::metadata(file)); }
 
+inline constexpr std::uint64_t guest_file_size = 152; // sizeof(Darwin LP64 FILE)
+
+// The guest's libc_hooks_t v1. The installer is a single-threaded SPI.
+// Readers never hold a descriptor or registration lock across guest code.
+struct LibcHooks {
+    ProcessContext& process;
+    std::array<std::atomic<std::uint64_t>, 5> slots{};
+    enum Access : std::size_t { read = 1, cstring, wcstring, write };
+    void notify(Access access, std::uint64_t address, std::uint64_t size = 0) const {
+        const auto hook = slots[access].load(std::memory_order_relaxed);
+        if (!hook || !address) return;
+        const std::array arguments{address, size};
+        const auto count = access == cstring || access == wcstring ? 1U : 2U;
+        static_cast<void>(EngineAdapter(process.calling_engine()).call(hook, std::span(arguments).first(count)));
+    }
+    void file(std::uint64_t address) const { notify(write, address, guest_file_size); }
+    void locale(Access access, std::uint64_t address) const {
+        if (address != UINT64_MAX) notify(access, address, DarwinLocaleServices::guest_size);
+    }
+};
+
+inline std::uint64_t integer_field_size(std::string_view length) {
+    if (length == "hh") return 1;
+    if (length == "h") return 2;
+    return length.empty() || length == "L" ? 4 : 8;
+}
+
 // %n stores the count written so far, with the width its length modifier
 // gives (hh char, h short, l/ll/q/z/t/j 64 bits, otherwise int), and a NULL
 // pointer is skipped, as Apple's Libc (FreeBSD vfprintf) does. Its printf
@@ -981,7 +1009,7 @@ inline bool unicode_scalar(std::uint32_t c) {
 inline std::string utf32_to_utf8(std::u32string_view text);
 
 inline std::string format_text(const transmute::GuestMemory& memory, std::string_view input, std::uint64_t& arguments,
-                               transmute::GuestMemory* counts = nullptr) {
+                               transmute::GuestMemory* counts = nullptr, const LibcHooks* hooks = nullptr) {
     std::string output;
     const auto numbered = numbered_format(input);
     if (numbered) input = numbered->first;
@@ -1053,7 +1081,9 @@ inline std::string format_text(const transmute::GuestMemory& memory, std::string
         if (at == input.size()) throw std::runtime_error("Darwin printf has an incomplete conversion");
         const auto conversion = input[at++];
         if (conversion == 'n') {
-            store_printf_count(counts, length, next(), output.size());
+            const auto target = next();
+            if (hooks && counts) hooks->notify(LibcHooks::write, target, integer_field_size(length));
+            store_printf_count(counts, length, target, output.size());
             continue;
         }
         if ((length == "L" && std::string_view("eEfFgGaA").find(conversion) == std::string_view::npos) ||
@@ -1078,6 +1108,7 @@ inline std::string format_text(const transmute::GuestMemory& memory, std::string
         };
         const auto value = next();
         if (conversion == 's') {
+            if (hooks && !string_precision) hooks->notify(length == "l" ? LibcHooks::wcstring : LibcHooks::cstring, value);
             std::string string;
             if (value == 0) string = "(null)";
             else if (length == "l") {
@@ -1148,9 +1179,11 @@ inline std::string format(const transmute::GuestMemory& memory, std::uint64_t fo
 }
 
 // The printf family proper: %n may store into the guest when the format is a literal.
-inline std::string format(transmute::GuestMemory& memory, std::uint64_t format_address, std::uint64_t arguments) {
+inline std::string format(transmute::GuestMemory& memory, std::uint64_t format_address, std::uint64_t arguments,
+                          const LibcHooks* hooks = nullptr) {
+    if (hooks) hooks->notify(LibcHooks::cstring, format_address);
     const auto input = text(memory, format_address);
-    return format_text(memory, input, arguments, immutable_format(memory, format_address) ? &memory : nullptr);
+    return format_text(memory, input, arguments, immutable_format(memory, format_address) ? &memory : nullptr, hooks);
 }
 
 // UTF-8 -> code points (invalid sequences become U+FFFD).
@@ -1333,14 +1366,40 @@ inline std::u32string wide_format_text(transmute::GuestMemory& memory, std::uint
 
 inline bool space(char character) { return character == ' ' || (character >= '\t' && character <= '\r'); }
 
-inline std::uint64_t scan(transmute::GuestMemory& memory, std::uint64_t input_address,
-                   std::uint64_t format_address, std::uint64_t arguments) {
+// Decode a scalar from either a stream or a scanf input item. UINT32_MAX
+// denotes a missing continuation byte or an invalid sequence.
+template<class Next>
+inline std::uint32_t read_utf8_scalar(std::uint32_t lead, Next next) {
+    if (lead < 0x80) return lead;
+    if (lead < 0xc2 || lead > 0xf4) return UINT32_MAX;
+    const unsigned extra = lead < 0xe0 ? 1 : lead < 0xf0 ? 2 : 3;
+    std::uint32_t scalar = lead & (0x3fU >> extra);
+    for (unsigned i = 0; i < extra; ++i) {
+        const auto part = next();
+        if ((part & 0xc0) != 0x80) return UINT32_MAX;
+        scalar = (scalar << 6) | (part & 0x3f);
+    }
+    if ((extra == 2 && scalar < 0x800) || (extra == 3 && scalar < 0x10000) || !unicode_scalar(scalar))
+        return UINT32_MAX;
+    return scalar;
+}
+
+inline std::uint64_t scan(ProcessContext& context, transmute::GuestMemory& memory, std::uint64_t input_address,
+                           std::uint64_t format_address, std::uint64_t arguments,
+                           const LibcHooks* hooks = nullptr, std::uint64_t locale = 0) {
+    if (hooks) {
+        hooks->notify(LibcHooks::cstring, input_address);
+        hooks->locale(LibcHooks::write, locale);
+        hooks->notify(LibcHooks::cstring, format_address);
+    }
     // Keep an independent ceiling for input. A single numeric field can be
     // much larger than the maximum format string or formatted output.
     constexpr std::size_t scan_limit = 16 * 1024 * 1024;
     const auto input = text(memory, input_address, scan_limit), specification = text(memory, format_address);
     std::size_t position = 0, assigned = 0;
+    std::optional<bool> utf8;
     const auto store_integer = [&](std::uint64_t address, std::uint64_t value, std::string_view length) {
+        if (hooks) hooks->notify(LibcHooks::write, address, integer_field_size(length));
         if (length == "hh") memory.write8(address, static_cast<std::uint8_t>(value));
         else if (length == "h") { memory.write8(address, static_cast<std::uint8_t>(value)); memory.write8(address + 1, static_cast<std::uint8_t>(value >> 8)); }
         else if (length == "l" || length == "ll" || length == "j" || length == "z" || length == "t") memory.write64(address, value);
@@ -1365,8 +1424,9 @@ inline std::uint64_t scan(transmute::GuestMemory& memory, std::uint64_t input_ad
         if (suppress) ++at;
         const auto width_begin = at;
         while (at < specification.size() && specification[at] >= '0' && specification[at] <= '9') ++at;
+        const bool explicit_width = at != width_begin;
         std::size_t width = scan_limit;
-        if (at != width_begin) {
+        if (explicit_width) {
             const auto value = std::from_chars(specification.data() + width_begin, specification.data() + at, width);
             if (value.ec != std::errc{} || width == 0 || width > scan_limit) throw std::runtime_error("Darwin scanf field width exceeds limit");
         }
@@ -1377,54 +1437,85 @@ inline std::uint64_t scan(transmute::GuestMemory& memory, std::uint64_t input_ad
         }
         if (at == specification.size()) throw std::runtime_error("incomplete Darwin scanf conversion");
         const auto conversion = specification[at++];
-        if (conversion == '[') {
-            // Scan set: [chars], [^chars], with ']' first taken literally and
-            // a-b ranges (FreeBSD scanf semantics).
-            std::array<bool, 256> member{};
-            const bool negate = at < specification.size() && specification[at] == '^';
-            if (negate) ++at;
-            const auto set_begin = at;
-            for (; at < specification.size() && (specification[at] != ']' || at == set_begin); ++at) {
-                const auto first = static_cast<unsigned char>(specification[at]);
-                if (at + 2 < specification.size() && specification[at + 1] == '-' && specification[at + 2] != ']' &&
-                    static_cast<unsigned char>(specification[at + 2]) >= first) {
-                    for (unsigned value = first; value <= static_cast<unsigned char>(specification[at + 2]); ++value) member[value] = true;
-                    at += 2;
-                } else member[first] = true;
-            }
-            if (at == specification.size()) throw std::runtime_error("incomplete Darwin scanf scan set");
-            ++at; // ']'
-            if (!length.empty()) throw std::runtime_error("unsupported Darwin scanf wide conversion");
-            std::uint64_t destination = 0;
-            if (!suppress) { destination = memory.read64(arguments); arguments = add(arguments, 8); }
-            if (position == input.size()) return assigned == 0 ? UINT32_MAX : assigned;
-            std::size_t count = 0;
-            while (count < width && position + count < input.size() &&
-                   member[static_cast<unsigned char>(input[position + count])] != negate) ++count;
-            if (!count) break;
-            if (!suppress) {
-                memory.write_bytes(destination, std::span(reinterpret_cast<const std::uint8_t*>(input.data() + position), count));
-                memory.write8(add(destination, count), 0);
-                ++assigned;
-            }
-            position += count;
-            continue;
-        }
-        if (std::string_view("diuoxXfFeEgGaAcsnp").find(conversion) == std::string_view::npos)
+        if (std::string_view("diuoxXfFeEgGaAcsnp[").find(conversion) == std::string_view::npos)
             throw std::runtime_error(std::string("unsupported Darwin scanf conversion %") + conversion);
         std::uint64_t destination = 0;
         if (!suppress) { destination = memory.read64(arguments); arguments = add(arguments, 8); }
         if (conversion == 'n') { if (!suppress) store_integer(destination, position, length); continue; }
-        if (conversion != 'c') while (position < input.size() && space(input[position])) ++position;
+        if (conversion != 'c' && conversion != '[') while (position < input.size() && space(input[position])) ++position;
         if (position == input.size()) return assigned == 0 ? UINT32_MAX : assigned;
-        if (conversion == 's' || conversion == 'c') {
-            if (!length.empty()) throw std::runtime_error("unsupported Darwin scanf wide conversion");
-            const auto maximum = conversion == 'c' && at == width_begin + 1 ? 1 : width;
+        if (conversion == 's' || conversion == 'c' || conversion == '[') {
+            const auto maximum = conversion == 'c' && !explicit_width ? 1 : width;
+            const bool wide = length == "l";
+            if (!wide && !length.empty()) throw std::runtime_error("unsupported Darwin scanf character length");
+            if (wide && !utf8) {
+                const auto mb = context.resolve(system_library, locale ? "___mb_cur_max_l" : "____mb_cur_max");
+                if (!mb) throw ServiceError{enosys};
+                const std::array args{locale};
+                utf8 = EngineAdapter(context.calling_engine()).call(mb->address, std::span(args).first(locale ? 1 : 0)) > 1;
+            }
+            const auto next = [&](std::string_view bytes, std::size_t& cursor) -> std::uint32_t {
+                const auto lead = static_cast<unsigned char>(bytes[cursor++]);
+                if (!wide || !utf8.value_or(false)) return lead;
+                return read_utf8_scalar(lead, [&]() -> std::uint32_t {
+                    if (cursor == bytes.size()) return UINT32_MAX;
+                    return static_cast<unsigned char>(bytes[cursor++]);
+                });
+            };
+            // Both the set and input use the same units. A first ']' is
+            // literal and a descending range is three individual characters.
+            std::vector<bool> member;
+            bool negate = false;
+            if (conversion == '[') {
+                negate = at < specification.size() && specification[at] == '^';
+                if (negate) ++at;
+                const auto set_begin = at;
+                while (at < specification.size() && (specification[at] != ']' || at == set_begin)) {
+                    const auto first = next(specification, at);
+                    auto last = first;
+                    if (at + 1 < specification.size() && specification[at] == '-' && specification[at + 1] != ']') {
+                        auto end = at + 1;
+                        const auto candidate = next(specification, end);
+                        if (candidate >= first) { last = candidate; at = end; }
+                    }
+                    if (last == UINT32_MAX) throw ServiceError{92};
+                    if (member.size() <= last) member.resize(last + 1);
+                    std::fill(member.begin() + first, member.begin() + last + 1, true);
+                }
+                if (at == specification.size()) throw std::runtime_error("incomplete Darwin scanf scan set");
+                ++at;
+            }
+            // Width counts characters, while %n counts input bytes. On a
+            // mismatch leave the first nonmatching character for the next field.
+            const auto begin = position;
             std::size_t count = 0;
-            while (count < maximum && position + count < input.size() && (conversion == 'c' || !space(input[position + count]))) ++count;
+            while (count < maximum && position < input.size()) {
+                if (conversion == 's' && space(input[position])) break;
+                auto end = position;
+                const auto scalar = next(input, end);
+                if (scalar == UINT32_MAX) {
+                    context.set_errno(92); // EILSEQ
+                    return assigned ? assigned : UINT32_MAX;
+                }
+                if (conversion == '[' && (scalar < member.size() && member[scalar]) == negate) break;
+                if (wide && !suppress) memory.write32(add(destination, count * 4), scalar);
+                position = end;
+                ++count;
+            }
             if (!count || (conversion == 'c' && count != maximum)) break;
-            if (!suppress) { memory.write_bytes(destination, std::span(reinterpret_cast<const std::uint8_t*>(input.data() + position), count)); if (conversion == 's') memory.write8(add(destination, count), 0); ++assigned; }
-            position += count;
+            if (!suppress) {
+                if (wide) {
+                    if (conversion != 'c') memory.write32(add(destination, count * 4), 0);
+                } else {
+                    if (hooks && conversion == 'c') hooks->notify(LibcHooks::write, destination, count);
+                    memory.write_bytes(destination, std::span(reinterpret_cast<const std::uint8_t*>(input.data() + begin), count));
+                    if (conversion != 'c') {
+                        memory.write8(add(destination, count), 0);
+                        if (hooks) hooks->notify(LibcHooks::cstring, destination);
+                    }
+                }
+                ++assigned;
+            }
             continue;
         }
         // strto* needs a terminator. Only copy a field if a width actually
@@ -1455,17 +1546,22 @@ inline std::uint64_t scan(transmute::GuestMemory& memory, std::uint64_t input_ad
                     if (incomplete_exp) break;
                 }
             }
-            if (!suppress) { if (length.empty()) memory.write32(destination, std::bit_cast<std::uint32_t>(static_cast<float>(number))); else memory.write64(destination, std::bit_cast<std::uint64_t>(number)); ++assigned; }
+            if (!suppress) {
+                if (hooks) hooks->notify(LibcHooks::write, destination, length.empty() ? 4 : 8);
+                if (length.empty()) memory.write32(destination, std::bit_cast<std::uint32_t>(static_cast<float>(number)));
+                else memory.write64(destination, std::bit_cast<std::uint64_t>(number));
+                ++assigned;
+            }
         } else if (conversion == 'p') {
             if (!length.empty()) throw std::runtime_error("unsupported Darwin scanf pointer length");
             if (width >= 5 && input.compare(position, 5, "(nil)") == 0) {
-                if (!suppress) { memory.write64(destination, 0); ++assigned; }
+                if (!suppress) { store_integer(destination, 0, "l"); ++assigned; }
                 position += 5;
                 continue;
             }
             const auto number = std::strtoull(token, &end, 16);
             if (end == token) break;
-            if (!suppress) { memory.write64(destination, static_cast<std::uint64_t>(number)); ++assigned; }
+            if (!suppress) { store_integer(destination, static_cast<std::uint64_t>(number), "l"); ++assigned; }
         } else {
             const auto base = conversion == 'i' ? 0 : (conversion == 'o' ? 8 : (conversion == 'x' || conversion == 'X' ? 16 : 10));
             const auto number = conversion == 'd' || conversion == 'i' ? static_cast<unsigned long long>(std::strtoll(token, &end, base)) : std::strtoull(token, &end, base);
@@ -1682,7 +1778,7 @@ public:
     std::chrono::microseconds real_timer_period{};
     bool real_timer_thread{};
     std::uint64_t real_timer_owner{};   // the thread that armed it: its mask decides whether SIGALRM is pending
-    std::map<std::uint64_t, std::array<std::uint64_t, 2>> resource_limits;
+    DarwinResourceLimits resource_limits;
     std::mutex vnode_watchers_mutex;
     std::vector<std::weak_ptr<VnodeState>> vnode_watchers;
     std::uint64_t creation_mask{022};
@@ -1696,6 +1792,7 @@ public:
         std::map<int, OverlaySlot> slots;
         std::filesystem::path cwd;
         std::uint64_t umask{022};
+        DarwinResourceLimits resource_limits;
     };
     static inline thread_local FdOverlay* overlay = nullptr;
     struct ForkChild;
@@ -2246,10 +2343,14 @@ public:
         if (record->closed) throw ServiceError{ebadf};
         record->cloexec = value;
     }
-    int nofile_limit_locked() const {
-        if (const auto found = resource_limits.find(8); found != resource_limits.end())
-            return static_cast<int>(std::min<std::uint64_t>(found->second[0], 4096ULL));
+    std::uint64_t nofile_soft_limit_locked() const {
+        const auto& limits = overlay ? overlay->resource_limits : resource_limits;
+        if (const auto found = limits.find(8); found != limits.end())
+            return found->second[0];
         return 4096;
+    }
+    int nofile_limit_locked() const {
+        return static_cast<int>(std::min<std::uint64_t>(nofile_soft_limit_locked(), 4096));
     }
     int nofile_limit() {
         std::lock_guard lock(mutex);
@@ -2345,6 +2446,7 @@ public:
             if (result < 3) closed_standard[static_cast<std::size_t>(result)] = false;
         }
         if (replaced) {
+            drain_async_io(*replaced);
             std::lock_guard lock(replaced->mutex);
             release_record_locks(*replaced);
             if (replaced->native) host::close(replaced->native);
@@ -2665,6 +2767,7 @@ public:
         }
         // Detach the descriptor before any blocking backend operation. A new
         // open or dup2 may reuse its number without this close erasing it.
+        drain_async_io(*record);
         std::lock_guard file_lock(record->mutex);
         if (record->closed) throw ServiceError{ebadf};
         if (record->directory || record->standard >= 0 || record->random_device || record->queue) {
@@ -2784,9 +2887,12 @@ public:
     }
     std::uint64_t positioned_io(transmute::GuestMemory& memory, int descriptor,
         std::uint64_t address, std::uint64_t size, std::uint64_t offset, bool writing) {
+        return positioned_io(memory, file(descriptor), address, size, offset, writing, false);
+    }
+    std::uint64_t positioned_io(transmute::GuestMemory& memory, const std::shared_ptr<File>& record,
+        std::uint64_t address, std::uint64_t size, std::uint64_t offset, bool writing, bool allow_append) {
         const auto count = bounded_size(size);
         if (offset > INT64_MAX || size > INT64_MAX - offset) throw ServiceError{einval};
-        const auto record = file(descriptor);
         if (record->directory) throw ServiceError{eisdir};
         if (record->standard >= 0 || record->random_device || record->socket || record->pipe) throw ServiceError{29};
         if (writing ? !record->writable : !record->readable) throw ServiceError{ebadf};
@@ -2795,12 +2901,14 @@ public:
         if (writing) memory.read_bytes(address, bytes);
         std::lock_guard lock(record->mutex);
         if (record->closed) throw ServiceError{ebadf};
-        if (writing && (record->flags & 8)) throw ServiceError{enosys};
+        const bool append = writing && (record->flags & 8);
+        if (append && !allow_append) throw ServiceError{enosys};
         // Duplicated handles share the position. The shared gate also covers
         // ordinary read/write/seek, so save/restore cannot race another alias.
         const auto previous = host::files::seek(record->native, 0, host::files::Whence::current);
         if (!previous) throw ServiceError{crt_failure(previous.error())};
-        if (const auto moved = host::files::seek(record->native, static_cast<std::int64_t>(offset), host::files::Whence::set); !moved)
+        if (const auto moved = host::files::seek(record->native, append ? 0 : static_cast<std::int64_t>(offset),
+                append ? host::files::Whence::end : host::files::Whence::set); !moved)
             throw ServiceError{crt_failure(moved.error())};
         const auto result = writing ? host::files::write(record->native, std::as_bytes(std::span(bytes.data(), count)))
                                     : host::files::read(record->native, std::as_writable_bytes(std::span(bytes.data(), count)));
@@ -2896,10 +3004,10 @@ public:
     }
     // A FILE over a backend (no descriptor: _file is -1).
     std::uint64_t new_backend_stream(std::shared_ptr<StreamBackend> backend, bool readable, bool writable, bool wide = false) {
-        const auto address = context.allocate_guest(152);
+        const auto address = context.allocate_guest(guest_file_size);
         try {
             auto& memory = static_cast<transmute::GuestMemory&>(context.calling_engine());
-            memory.fill_bytes(address, 0, 152);
+            memory.fill_bytes(address, 0, guest_file_size);
             memory.write64(address, address + 119);
             memory.write8(address + 16, static_cast<std::uint8_t>(readable && writable ? 18 : (readable ? 6 : 10)));
             memory.write8(address + 18, 0xff);
@@ -2922,10 +3030,10 @@ public:
         const auto record = descriptor_file(descriptor);
         const auto flags = !record ? (descriptor == 0 ? 6 : 10) :
             (record->readable && record->writable ? 18 : (record->readable ? 6 : 10));
-        const auto address = context.allocate_guest(152);
+        const auto address = context.allocate_guest(guest_file_size);
         try {
             auto& memory = static_cast<transmute::GuestMemory&>(context.calling_engine());
-            memory.fill_bytes(address, 0, 152);
+            memory.fill_bytes(address, 0, guest_file_size);
             memory.write64(address, address + 119);
             memory.write8(address + 16, static_cast<std::uint8_t>(flags));
             memory.write8(address + 18, static_cast<std::uint8_t>(descriptor));
@@ -3140,6 +3248,9 @@ public:
     void install_extra();
     void install_python_services();
     void install_memory_streams();   // fs/memory_streams.cpp
+    void install_async_io();
+    void drain_async_io(const File&);
+    bool take_async_event(const NetworkQueue&, NetworkQueue::Watch&);
     void install_process_identity();
     void install_fault_signals();    // process/fault_signals.cpp
     void install_file_services();
@@ -3187,6 +3298,11 @@ public:
     }
     std::uint64_t network_poll(transmute::CpuState& state, transmute::GuestMemory& memory, bool select_mode);
     std::uint64_t syscall(std::uint64_t number, transmute::CpuState& state, transmute::GuestMemory& memory);
+
+    LibcHooks libc_hooks{context};
+    DarwinThreads* fork_threads{}; // installed together by DarwinProviders
+    struct AsyncIO;
+    std::shared_ptr<AsyncIO> async_io;
 };
 
 } // namespace alchemy

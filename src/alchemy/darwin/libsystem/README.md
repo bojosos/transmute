@@ -30,7 +30,28 @@ libproc, SysV IPC), for `/usr/lib/libSystem.B.dylib` and its re-exports.
   fscanf/vfscanf/scanf/vscanf read the stream (`misc/native.cpp`), sscanf/vsscanf a string;
   the wide forms (fwscanf, wscanf, swscanf and their va_list forms, wprintf/vwprintf/vfwprintf,
   fputws, fgetws, putwc/putwchar/getwchar, fwide) work on ASCII formats; gets, ctermid and
-  vasprintf_l too.
+  vasprintf_l too. The byte-oriented string scanner also converts multibyte
+  characters into wide destinations for `%lc`, `%ls` and `%l[]`. The stream
+  introspection hooks are partial. Reopening a stream still requires a path.
+* **Asynchronous file I/O** (`fs/async_io.cpp`, core) uses one worker per
+  process, started on demand. A request pins its open file through completion.
+  Close and descriptor replacement cancel queued requests and drain running
+  operations. The queue holds up to 128 outstanding requests, with up to 16
+  per `lio_listio` batch. A result is collected once by `aio_return` or
+  through the associated kqueue for `SIGEV_KEVENT`. Signals are cooperative.
+  There is no `SIGEV_THREAD` callback or per-request priority scheduling.
+  Darwin advertises `_SC_ASYNCHRONOUS_IO` as absent despite providing the
+  entry points, so the [SDK guest](../../../../tests/sdk/aio.c) exercises
+  the APIs directly. Open POSIX's feature-gated skips do not test them.
+* **Logging** (`misc/oslog.cpp`, `misc/log_store.cpp`, GUI) decodes Clang's
+  packed argument records and Darwin arm64 variadic calls. The store belongs
+  to the guest process. Private and sensitive fields render as `<private>`
+  in the store and optional stderr output. Masked fields do not produce
+  hashes. Signpost IDs exist but interval recording remains disabled.
+* **Regular expressions** (`misc/libsystem_extra.cpp`) distinguish Darwin
+  basic and extended quoting, including backreferences, and accept explicit
+  lengths through `regncomp` and `regnexec`. The nonliteral matcher remains
+  byte-oriented. Enhanced syntax and Unicode matching are incomplete.
 * **Permissions** (`fs/files.cpp`, `services_impl.hpp`): the host keeps a file's write
   permission as its read-only attribute and no other mode bit, as Darwin's msdosfs does.
   stat reports read, write unless read-only, execute for directories and .exe/.cmd/.bat/.com,

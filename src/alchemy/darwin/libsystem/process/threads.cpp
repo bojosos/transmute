@@ -160,7 +160,7 @@ struct DarwinThreads::Impl : std::enable_shared_from_this<Impl> {
     std::set<std::uint64_t> cancel_requests;
     std::atomic<std::size_t> cancel_count{};
     std::vector<std::array<std::uint64_t, 3>> fork_handlers;
-    static constexpr std::uint64_t first_dynamic_key = 256;   // libpthread's __pthread_tsd_start
+    static constexpr std::uint64_t first_dynamic_key = ForkKeys::first_dynamic;   // libpthread's __pthread_tsd_start
     std::uint64_t next_key{first_dynamic_key};
     std::uint64_t worker_generation{};
     std::uint64_t exit_shim{};
@@ -169,7 +169,7 @@ struct DarwinThreads::Impl : std::enable_shared_from_this<Impl> {
     // thread's pthread_t, then the pthread_getspecific value of every key below 768 (the framework-
     // reserved ones below 256). Programs read their slots directly: Go scans the array for the value it
     // just stored with pthread_setspecific. Keys from 768 (left after many deletions) keep key_values.
-    static constexpr std::uint64_t tsd_slots = 768;
+    static constexpr std::uint64_t tsd_slots = ThreadContext::pthread_slots;
     // pthread_introspection_hook_install's hook, void (*)(unsigned event, pthread_t, void* addr, size_t),
     // called as libpthread does: CREATE (1) in the creating thread with the pthread_t's range, START (2)
     // on the new thread and TERMINATE (3) as it ends with its stack's range, DESTROY (4) when its
@@ -212,18 +212,16 @@ struct DarwinThreads::Impl : std::enable_shared_from_this<Impl> {
     }
 
     // The calling thread's TSD array, made (and given to TPIDRRO_EL0) on first use.
-    std::uint64_t tsd_array(std::uint64_t identity, std::uint64_t handle, transmute::ReferenceEngine& engine) {
-        {
-            std::lock_guard lock(metadata);
-            if (const auto found = tsd_arrays.find(identity); found != tsd_arrays.end()) return found->second;
-        }
-        const auto array = process.allocate_guest((tsd_slots + 1) * 8, 16);
-        process.main_engine().fill_bytes(array, 0, (tsd_slots + 1) * 8);
+    std::uint64_t tsd_array(ThreadContext& thread, std::uint64_t handle) {
+        if (thread.pthread_storage) return thread.pthread_storage;
+        const auto array = process.allocate_guest(ThreadContext::pthread_storage_size, 16);
+        process.main_engine().fill_bytes(array, 0, ThreadContext::pthread_storage_size);
         process.main_engine().write64(array, handle);
-        process.main_engine().write32(array + tsd_slots * 8, unfair_token(identity));
-        set_engine_thread_readonly_pointer(engine, array);
+        process.main_engine().write32(array + tsd_slots * 8, unfair_token(thread.identity));
+        set_engine_thread_readonly_pointer(*thread.engine, array);
         std::lock_guard lock(metadata);
-        tsd_arrays.emplace(identity, array);
+        tsd_arrays.emplace(thread.identity, array);
+        thread.pthread_storage = array;
         return array;
     }
     // pthread_getspecific is hot (the Swift runtime, ObjC): the host thread keeps its array at hand.
@@ -234,16 +232,19 @@ struct DarwinThreads::Impl : std::enable_shared_from_this<Impl> {
     const std::uint64_t serial = [] { static std::atomic<std::uint64_t> next{1}; return next.fetch_add(1); }();
     std::uint64_t own_tsd() {
         auto& cache = tsd_cache();
-        const auto identity = process.current_thread()->identity;
+        const auto thread = process.current_thread();
+        const auto identity = thread->identity;
         if (cache.owner == serial && cache.identity == identity && cache.array) return cache.array;
         const auto handle = self();
-        cache = {serial, identity, tsd_array(identity, handle, process.calling_engine())};
+        cache = {serial, identity, tsd_array(*thread, handle)};
         set_engine_thread_readonly_pointer(process.calling_engine(), cache.array);   // from inside the thread's guest call
         return cache.array;
     }
 
     std::uint64_t self() {
         const auto thread = process.current_thread();
+        if (ProcessContext::fork_child_guard() && thread->pthread_storage)
+            return thread->engine->read64(thread->pthread_storage);
         std::lock_guard lock(metadata);
         const auto found = handles.find(thread->identity);
         if (found != handles.end()) return found->second;
@@ -542,6 +543,7 @@ struct DarwinThreads::Impl : std::enable_shared_from_this<Impl> {
                 if (const auto found = tsd_arrays.find(thread.identity); found != tsd_arrays.end()) { array = found->second; tsd_arrays.erase(found); }
             }
             if (array) process.release_guest(array);
+            thread.pthread_storage = 0;
             if (auto& cache = tsd_cache(); cache.owner == serial && cache.identity == thread.identity) cache = {};
         }
         // So do the main thread's thread-local variables, as Darwin's: a static destructor or atexit handler that
@@ -661,7 +663,7 @@ struct DarwinThreads::Impl : std::enable_shared_from_this<Impl> {
                         }
                         if (owned->stopping()) throw GuestThreadStop{};
                     }
-                    const auto array = owned->tsd_array(worker->context->identity, worker->handle, *worker->engine);
+                    const auto array = owned->tsd_array(*worker->context, worker->handle);
                     if (!worker->initial_keys.empty()) {
                         std::lock_guard lock(owned->metadata);
                         for (const auto& [key, value] : worker->initial_keys) {
@@ -889,6 +891,9 @@ struct DarwinThreads::Impl : std::enable_shared_from_this<Impl> {
     // Publishes `base` as this thread's TLS block of `module` to the fast path.
     void publish_tlv(ThreadContext& thread, transmute::GuestMemory& memory, std::uint64_t module, std::uint64_t base) {
         if constexpr (engine_has_thread_pointer<transmute::ReferenceEngine>) {
+            // A short-lived fork worker uses the checked descriptor path.
+            // It must neither overwrite the caller's table nor leak its own.
+            if (ProcessContext::fork_child_guard()) return;
             if (module >= tlv_table_entries) return;
             if (!thread.tlv_table) {
                 // Never released: a stale TPIDR_EL0 of an ended thread then
@@ -1991,5 +1996,16 @@ DarwinThreads::~DarwinThreads() {
 }
 void DarwinThreads::join_workers() { impl_->join_all(); }
 void DarwinThreads::cleanup_thread(ThreadContext& thread) { impl_->cleanup(thread); }
+
+DarwinThreads::ForkKeys DarwinThreads::fork_keys() const {
+    std::lock_guard lock(impl_->metadata);
+    return {impl_->next_key, impl_->keys};
+}
+
+void DarwinThreads::restore_fork_keys(ForkKeys keys) {
+    std::lock_guard lock(impl_->metadata);
+    impl_->next_key = keys.next;
+    impl_->keys = std::move(keys.destructors);
+}
 
 } // namespace alchemy

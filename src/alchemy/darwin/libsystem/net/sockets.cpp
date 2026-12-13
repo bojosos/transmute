@@ -1139,6 +1139,13 @@ void DarwinServices::Impl::install_network_services() {
         for (;;) {
             if (queue_record->closed) throw ServiceError{ebadf}; if (process_exiting(context)) throw ServiceError{89};
             const auto epoch = mach ? mach->epoch() : 0;
+            // SIGEV_KEVENT installs a one-shot EVFILT_AIO at submission.
+            // The extended record carries errno and the signed I/O result.
+            NetworkQueue::Watch completion;
+            while (take_async_event(*queue, completion)) {
+                emit(completion, 0x10 | 0x20, 0, 1, completion.ext1);
+                if (produced == static_cast<std::uint64_t>(capacity)) return produced;
+            }
             std::vector<NetworkQueue::Watch> watches;
             { std::lock_guard lock(queue->gate); for (const auto& [key, watch] : queue->watches) { static_cast<void>(key); if (watch.enabled) watches.push_back(watch); } }
             bool watching_ports = false;

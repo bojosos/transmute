@@ -27,6 +27,7 @@ struct kevent64_s {
 
 #define EVFILT_READ     (-1)
 #define EVFILT_WRITE    (-2)
+#define EVFILT_AIO      (-3)
 #define EVFILT_VNODE    (-4)
 #define EVFILT_PROC     (-5)
 #define EVFILT_TIMER    (-7)

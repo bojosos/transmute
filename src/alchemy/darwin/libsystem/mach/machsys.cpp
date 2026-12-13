@@ -705,9 +705,6 @@ void Machsys::install_libc() {
         if (s.x[1]) m.write64(s.x[1], static_cast<std::uint64_t>(length));
         s.x[0] = m.read64(slots.first);
     });
-    raw(libsystem, "_getdtablesize", [this](CpuState& s, GuestMemory&) {
-        s.x[0] = call(libsystem, "_sysconf", {5});   // _SC_OPEN_MAX
-    });
     // Groups: the user's own primary group (named after the user) and wheel.
     raw(libsystem, "_getgrgid", [this](CpuState& s, GuestMemory&) { s.x[0] = group(static_cast<std::uint32_t>(s.x[0]), {}); });
     raw(libsystem, "_getgrnam", [this](CpuState& s, GuestMemory& m) { s.x[0] = group(std::nullopt, read_cstring(m, s.x[0])); });

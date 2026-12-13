@@ -63,7 +63,7 @@ void DarwinServices::Impl::install_process_identity() {
     }, 0);
     const auto default_rlimit = [this](std::uint64_t resource) -> std::array<std::uint64_t, 2> {
         if (resource == 3) {
-            const auto bounds = context.calling_engine().stack_bounds();
+            const auto bounds = context.main_engine().stack_bounds();
             return {bounds.second - bounds.first, bounds.second - bounds.first};
         }
         if (resource == 4) return {0, 0};
@@ -75,7 +75,11 @@ void DarwinServices::Impl::install_process_identity() {
         if (s.x[0] > 8) throw ServiceError{einval}; validate(m, s.x[1], 16, true);
         const auto resource = s.x[0];
         auto value = default_rlimit(resource);
-        { std::lock_guard lock(mutex); const auto found = resource_limits.find(resource); if (found != resource_limits.end()) value = found->second; }
+        {
+            std::lock_guard lock(mutex);
+            const auto& limits = overlay ? overlay->resource_limits : resource_limits;
+            if (const auto found = limits.find(resource); found != limits.end()) value = found->second;
+        }
         m.write64(s.x[1], value[0]); m.write64(s.x[1] + 8, value[1]); return std::uint64_t{0};
     });
     install("_setrlimit", [this, default_rlimit](auto& s, auto& m) {
@@ -86,12 +90,13 @@ void DarwinServices::Impl::install_process_identity() {
         const auto baseline = default_rlimit(resource);
         std::lock_guard lock(mutex);
         auto current = baseline;
-        if (const auto found = resource_limits.find(resource); found != resource_limits.end()) current = found->second;
+        auto& limits = overlay ? overlay->resource_limits : resource_limits;
+        if (const auto found = limits.find(resource); found != limits.end()) current = found->second;
         if (soft == current[0] && hard == current[1]) return std::uint64_t{0};
         // Engine stack bounds cannot grow dynamically past the mapped stack.
         if (resource == 3 && (soft > baseline[1] || hard > baseline[1])) throw ServiceError{enosys};
         if (hard > current[1] && !superuser) throw ServiceError{eperm};
-        resource_limits[resource] = {soft, hard};
+        limits[resource] = {soft, hard};
         return std::uint64_t{0};
     });
     // getrusage(RUSAGE_SELF 0 / RUSAGE_CHILDREN -1): ru_utime and ru_stime (struct timeval) from this process's

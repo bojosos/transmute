@@ -21,7 +21,7 @@
 // Process, Mach host and dyld queries a renderer plug-in imports: libproc (proc_listpids),
 // host_statistics,
 // vm_page_size, dyld image lookups by address, plus small POSIX leftovers
-// (issetugid, getlogin_r, mktemp, clonefile, freopen, pthread
+// (issetugid, getlogin_r, mktemp, clonefile, pthread
 // scheduling/QoS attributes, __ulock_wait2). _NSGetArgc/_NSGetArgv, host_info
 // and termios are misc/crt_and_host_info.cpp's; proc_pidpath and
 // execvp are DarwinServices'.
@@ -323,37 +323,6 @@ void install_libsystem_process(Provider& p) {
         throw Errno{enotsup};
     });
 
-
-    // FILE* freopen(const char* path, const char* mode, FILE* stream): the
-    // stream's descriptor is replaced by the newly opened file (dup2), as
-    // Darwin does for a named path. A NULL path (mode change) is unsupported.
-    p.libsystem("_freopen", [p](CpuState& s, GuestMemory& m) -> std::uint64_t {
-        if (!s.x[0]) throw Errno{einval};
-        const auto mode = guest_string(m, s.x[1], 16);
-        std::uint64_t flags = 0;
-        const bool plus = mode.find('+') != std::string::npos;
-        if (mode.starts_with('r')) flags = plus ? 2 : 0;
-        else if (mode.starts_with('w')) flags = (plus ? 2 : 1) | 0x200 | 0x400;
-        else if (mode.starts_with('a')) flags = (plus ? 2 : 1) | 0x200 | 0x8;
-        else throw Errno{einval};
-        if (mode.find('x') != std::string::npos) flags |= 0x800;
-        static_cast<void>(p.call(libsystem_library, "_fflush", {s.x[2]}));
-        const auto target = static_cast<std::int32_t>(p.call(libsystem_library, "_fileno", {s.x[2]}));
-        if (target < 0) throw Errno{ebadf};
-        CallRegs open;
-        open.x[0] = s.x[0]; open.x[1] = flags;
-        open.push_variadic(std::uint64_t{0666});
-        const auto descriptor = static_cast<std::int32_t>(p.call_regs(libsystem_library, "_open", open));
-        if (descriptor < 0) throw Errno{p.guest_errno()};
-        if (descriptor != target) {
-            const auto duplicated = static_cast<std::int32_t>(p.call(libsystem_library, "_dup2", {static_cast<std::uint32_t>(descriptor), static_cast<std::uint32_t>(target)}));
-            const auto error = p.guest_errno();
-            static_cast<void>(p.call(libsystem_library, "_close", {static_cast<std::uint32_t>(descriptor)}));
-            if (duplicated < 0) throw Errno{error};
-        }
-        static_cast<void>(p.call(libsystem_library, "_clearerr", {s.x[2]}));
-        return s.x[2];
-    }, 0);
 
     // pthread attributes and scheduling (error-number return convention).
     // QoS classes and guard sizes are scheduling hints Alchemy's workers do not model; they are

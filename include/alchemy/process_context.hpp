@@ -99,6 +99,11 @@ struct ThreadContext {
     std::vector<std::string> call_ring;
     std::size_t call_ring_next{};
     std::vector<std::string> call_stack;   // with the ring: the traced calls in progress (guest callbacks inside)
+    // Darwin's pthread_self plus the direct pthread-specific slots, followed
+    // by the fast lock owner token. A fork worker inherits a private copy.
+    static constexpr std::uint64_t pthread_slots = 768;
+    static constexpr std::uint64_t pthread_storage_size = (pthread_slots + 1) * 8;
+    std::uint64_t pthread_storage{};
 };
 
 // Owns compatibility state; engine execution and memory internals remain Transmute's.

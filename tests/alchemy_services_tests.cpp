@@ -649,6 +649,23 @@ void patterns_and_directories() {
     require(f.call("_regerror", {8, regex, message, 128}) > 1 && get(f.engine, message) == "parentheses not balanced", "regerror");
     require(f.call("_regcomp", {regex, f.string("^b"), 9}) == 0 && f.call("_regexec", {regex, f.string("a\nb"), 0, 0, 0}) == 0, "REG_NEWLINE anchors");
     static_cast<void>(f.call("_regfree", {regex}));
+    require(f.call("_regncomp", {regex, f.string("([[:digit:]])\\2!"), 15, 1}) == 0, "length-delimited ERE compile");
+    const auto digits = f.string("x529");
+    f.engine.write64(matches, 1);
+    f.engine.write64(matches + 8, 1);
+    require(f.call("_regnexec", {regex, digits, 2, 2, matches, 4}) == 0 &&
+            f.engine.read64(matches) == 1 && f.engine.read64(matches + 8) == 3 &&
+            f.engine.read64(matches + 16) == 1 && f.engine.read64(matches + 24) == 2,
+            "regnexec did not apply REG_STARTEND offset to its explicit length and captures");
+    require(f.call("_regexec", {regex, digits, 1ULL << 60, matches, 0}) == 16,
+            "regexec accepted an overflowing match buffer length");
+    static_cast<void>(f.call("_regfree", {regex}));
+    require(f.call("_regcomp", {regex, f.string("\\(xy\\)\\1\\0"), 4}) == 0 &&
+            f.call("_regexec", {regex, f.string("xyxy0"), 1, 0, 0}) == 0 &&
+            f.call("_regexec", {regex, f.string("xyxy1"), 0, 0, 0}) == 1,
+            "REG_NOSUB suppressed a BRE backreference or changed a quoted zero");
+    static_cast<void>(f.call("_regfree", {regex}));
+    require(f.call("_regcomp", {regex, f.string("x\\{2,256\\}"), 0}) == 18, "BRE repetition limit");
 
     const auto unique = std::to_string(std::chrono::steady_clock::now().time_since_epoch().count());
     const auto directory = std::filesystem::temp_directory_path() / ("alchemy-glob-" + unique);

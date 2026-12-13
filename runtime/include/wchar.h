@@ -57,6 +57,7 @@ unsigned long wcstoul(const wchar_t*, wchar_t**, int);
 long long wcstoll(const wchar_t*, wchar_t**, int);
 unsigned long long wcstoull(const wchar_t*, wchar_t**, int);
 int fwide(FILE*, int);
+FILE* open_wmemstream(wchar_t**, size_t*);
 wint_t fgetwc(FILE*);
 wint_t getwc(FILE*);
 wint_t getwchar(void);

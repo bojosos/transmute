@@ -89,7 +89,10 @@ def verify(sdk, temp, engine, compiler, linker, env, blender_source, llvm_source
         (tests / "modules.m", [*module_flags, "-fno-objc-exceptions"], [], "SDK modules passed"),
         (tests / "objc_runtime.m", ["-fno-objc-exceptions"], [], "SDK Objective-C runtime passed"),
         (tests / "objc_lifetime.m", ["-fno-objc-exceptions"], ["Foundation"], "SDK Objective-C lifetime passed"),
+        (tests / "oslog.m", ["-fno-objc-exceptions", "-fblocks"], ["Foundation", "OSLog"], "SDK oslog passed"),
         (tests / "posix.c", ["-std=c11"], [], "SDK POSIX passed"),
+        (tests / "aio.c", ["-std=c11"], [], "SDK asynchronous I/O passed"),
+        (tests / "math.c", ["-std=c11", "-fno-builtin"], [], "SDK math passed"),
         (tests / "signals.c", ["-std=c11"], [], "SDK signals passed"),
         (tests / "dynamic_frameworks.c", ["-std=c11"], [], "SDK dynamic frameworks passed"),
         (tests / "text.c", ["-std=c11"], [], "SDK text passed"),
@@ -150,7 +153,10 @@ def verify(sdk, temp, engine, compiler, linker, env, blender_source, llvm_source
         outputs = []
         for args in ([], ["--load-base", "0x120000000"]):
             run = subprocess.run([engine, *args, app], env=env, text=True, stdout=subprocess.PIPE,
-                                 timeout=60, check=True)
+                                 timeout=60)
+            if run.returncode:
+                address = args[-1] if args else "default"
+                raise RuntimeError(f"{name} exited with status {run.returncode} at load base {address}")
             outputs.append(run.stdout)
         if name == "metal_texture.m" and outputs == ["SDK Metal texture skipped (no device)\n"] * 2:
             print(f"Skipped {name} at both load addresses (no Metal device).")

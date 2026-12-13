@@ -15,9 +15,11 @@
 // posix_spawn, exec*, wait*, kill, popen, system) lives in darwin_services;
 // this header is the host machinery it shares with alchemy's main().
 
+#include <array>
 #include <cstdint>
 #include <filesystem>
 #include <functional>
+#include <map>
 #include <memory>
 #include <optional>
 #include <span>
@@ -66,6 +68,9 @@ struct ChildFd {
     bool terminal_master{};
 };
 
+// Only explicitly set resources are carried through fork, spawn and exec.
+using DarwinResourceLimits = std::map<std::uint64_t, std::array<std::uint64_t, 2>>;
+
 // Decoded launch specification of an Alchemy child.
 struct ChildLaunch {
     std::string tool;                    // "" (Mach-O program) or "sh"
@@ -85,6 +90,7 @@ struct ChildLaunch {
     // guest execution, even though the rest of the launch record is const.
     mutable std::vector<std::uint8_t> fork_snapshot;
     std::shared_ptr<host::OwnedHandle> fork_ready;
+    DarwinResourceLimits resource_limits;
 };
 
 // Error from process creation: a Darwin errno and a diagnostic.
@@ -143,6 +149,7 @@ struct SpawnRequest {
     // it runs (ChildLaunch::special_ports); empty when none was set.
     std::function<std::vector<std::pair<std::uint32_t, std::vector<std::uint8_t>>>(std::uint32_t pid)> special_ports;
     std::vector<std::uint8_t> fork_snapshot;  // empty for spawn and exec
+    DarwinResourceLimits resource_limits;
 };
 struct SpawnedProcess {
     void* process{};       // Windows process HANDLE owned by the caller

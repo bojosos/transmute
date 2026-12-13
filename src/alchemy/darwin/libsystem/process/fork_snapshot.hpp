@@ -8,7 +8,7 @@
 namespace alchemy {
 
 class ForkSnapshot {
-    static constexpr std::uint64_t version = 0x314b524f464d4c41ULL;
+    static constexpr std::uint64_t version = 0x324b524f464d4c41ULL;
     static constexpr std::size_t max_ranges = 65536;
     using Memory = transmute::GuestMemory;
     using Range = std::pair<std::uint64_t, std::uint64_t>;
@@ -75,6 +75,69 @@ class ForkSnapshot {
         if (!bytes.empty()) engine.write_bytes(address, bytes);
     }
 
+    // Darwin places the pthread handle in slot 0 and the owner token after
+    // the array. Keep both of the new thread's own values. The child's
+    // provider must have allocated the same guest handle before resumption.
+    static void write_keys(Writer& out, Memory& memory, const ThreadContext& thread, DarwinThreads* threads) {
+        if (!threads || !thread.pthread_storage) throw ProcessError(45, "missing pthread state at fork");
+        const auto keys = threads->fork_keys();
+        out.word(memory.read64(thread.pthread_storage));
+        out.bytes(memory, thread.pthread_storage + 8, (ThreadContext::pthread_slots - 1) * 8);
+        out.word(keys.next);
+        out.word(keys.destructors.size());
+        for (const auto& [key, destructor] : keys.destructors) {
+            out.word(key);
+            out.word(destructor);
+            if (key >= ThreadContext::pthread_slots) {
+                const auto value = thread.key_values.find(key);
+                out.word(value == thread.key_values.end() ? 0 : value->second);
+            }
+        }
+    }
+
+    static void read_keys(Reader& in, Memory& memory, ThreadContext& thread, DarwinThreads* threads) {
+        if (!threads || !thread.pthread_storage) Reader::bad();
+        in.expect(memory.read64(thread.pthread_storage), "pthread handle");
+        memory.write_bytes(thread.pthread_storage + 8, in.take((ThreadContext::pthread_slots - 1) * 8));
+        DarwinThreads::ForkKeys keys;
+        keys.next = in.word();
+        if (keys.next < keys.first_dynamic || keys.next > UINT64_MAX - 512) Reader::bad();
+        thread.key_values.clear();
+        unsigned dynamic = 0;
+        for (auto count = in.count(ThreadContext::pthread_slots - 1); count; --count) {
+            const auto key = in.word(), destructor = in.word();
+            if (!key || key >= keys.next || !keys.destructors.emplace(key, destructor).second) Reader::bad();
+            if (key >= keys.first_dynamic && ++dynamic > 512) Reader::bad();
+            if (key >= ThreadContext::pthread_slots) {
+                const auto value = in.word();
+                if (value) thread.key_values.emplace(key, value);
+            }
+        }
+        threads->restore_fork_keys(std::move(keys));
+    }
+
+public:
+    // Saving a split stack must never restore over a shared or unrelated
+    // mapping. A private VM reservation can contain a Mach remap alias.
+    static bool private_stack(const DarwinVmSpace& space, std::uint64_t begin, std::uint64_t end) {
+        std::lock_guard lock(space.mutex_);
+        if (begin >= end || !space.owns(begin, end)) return false;
+        auto& engine = space.context_.main_engine();
+        for (auto address = begin; address < end;) {
+            const auto info = engine_region_from(engine, address);
+            if (!info || info->base > address || !info->readable || !info->writable || info->executable ||
+                info->size <= address - info->base) return false;
+            std::uint64_t offset{}, extent{};
+            bool writable{};
+            if (const auto alias = engine_duplicate_section(engine, address, offset, extent, writable)) {
+                host::close(host::Handle{reinterpret_cast<std::uintptr_t>(alias)});
+                return false;
+            }
+            address += std::min(end - address, info->size - (address - info->base));
+        }
+        return true;
+    }
+
     static std::uint64_t tls_size(const std::vector<ImageRuntimeInfo>& images, std::uint64_t module) {
         for (const auto& image : images) for (const auto& tls : image.tls)
             if (tls.module_id == module && tls.zero_fill_size <= UINT64_MAX - tls.initial_data.size())
@@ -82,6 +145,7 @@ class ForkSnapshot {
         throw std::runtime_error("fork cannot locate the guest TLS template");
     }
 
+private:
     static std::vector<Range> writable_sections(Memory& memory, const ImageRuntimeInfo& image) {
         std::vector<Range> ranges;
         for (const auto& section : image.sections) {
@@ -229,8 +293,8 @@ public:
         const auto thread = context.current_thread();
         if (&engine != &context.calling_engine() || context.thread_identities().size() != 1)
             throw ProcessError(45, "process fork requires a single guest main thread");
-        if (!thread->autorelease_pools.empty() || !thread->key_values.empty())
-            throw ProcessError(45, "active autorelease pools or pthread key values at fork");
+        if (!thread->autorelease_pools.empty())
+            throw ProcessError(45, "active autorelease pools at fork");
         const auto [lower, upper] = engine.stack_bounds();
         if (s.sp < lower || s.sp > upper || (s.sp & 15)) throw ProcessError(45, "fork on an alternate guest stack");
         Writer out;
@@ -263,6 +327,7 @@ public:
         }
         write_vm(out, services.vm_space);
         out.word(engine.read32(thread->errno_address));
+        write_keys(out, engine, *thread, services.fork_threads);
         out.word(thread->tls_blocks.size());
         for (const auto& [module, base] : thread->tls_blocks) {
             out.word(module); out.word(base); out.bytes(engine, base, tls_size(images, module));
@@ -329,6 +394,7 @@ public:
         }
         read_vm(in, services.vm_space);
         engine.write32(thread->errno_address, in.count(UINT32_MAX));
+        read_keys(in, engine, *thread, services.fork_threads);
         for (auto count = in.count(); count; --count) {
             const auto module = in.word(), base = in.word();
             map_block(context, base, in.take(tls_size(images, module)));

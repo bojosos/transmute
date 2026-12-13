@@ -2022,12 +2022,26 @@ void test_b39(Fixture& f) {
     static_cast<void>(f.sys("_backtrace_set_pcs_func", {0}));
     // libc_set_introspection_hooks: the old hooks come back, zero to begin with, then the set ones.
     const auto hooks = f.process.allocate_guest(40), old = f.process.allocate_guest(48);
-    for (unsigned at = 0; at < 5; ++at) f.engine.write64(hooks + at * 8, at == 0 ? 1 : 0x1000 + at);
+    std::vector<std::pair<std::uint64_t, std::uint64_t>> writes;
+    const auto will_write = f.engine.register_guest_call([&writes](auto& state, auto&) {
+        writes.emplace_back(state.x[0], state.x[1]);
+    });
+    f.engine.fill_bytes(hooks, 0, 40);
+    f.engine.write64(hooks, 1);
+    f.engine.write64(hooks + 32, will_write);
     f.engine.write64(old + 40, 0x77);
     static_cast<void>(f.sys("_libc_set_introspection_hooks", {hooks, old, 48}));
     require(f.engine.read64(old) == 0 && f.engine.read64(old + 40) == 0, "the first old hooks are empty, the extra size zeroed");
     static_cast<void>(f.sys("_libc_set_introspection_hooks", {0, old, 40}));
-    require(f.engine.read64(old) == 1 && f.engine.read64(old + 32) == 0x1004, "the set hooks come back");
+    require(f.engine.read64(old) == 1 && f.engine.read64(old + 32) == will_write, "the set hooks come back");
+    const auto file = f.sys("_fopen", {f.text("/dev/null"), f.text("r")});
+    const auto dest = f.process.allocate_guest(32);
+    require(file && f.sys("_fread", {dest, 4, 5, file}) == 0, "read at EOF");
+    f.engine.write64(hooks + 32, 0);
+    static_cast<void>(f.sys("_libc_set_introspection_hooks", {hooks, 0, 40}));
+    require(f.sys("_fclose", {file}) == 0 && writes.size() == 2 &&
+            writes[0].first == file && writes[0].second == 152 && writes[1].first == dest && writes[1].second == 20,
+            "fread reports FILE and requested bytes even at EOF, then clearing the hook stops notifications");
     // <fstab.h>: one entry, the root file system; getfsfile("/") and getfsspec of its device find it.
     require(f.sys("_setfsent") == 1, "setfsent");
     const auto root = f.sys("_getfsent");

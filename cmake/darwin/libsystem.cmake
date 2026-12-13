@@ -9,6 +9,7 @@
 target_sources(alchemy_core PRIVATE
     src/alchemy/darwin/libsystem/runtime.cpp
     src/alchemy/darwin/libsystem/services.cpp
+    src/alchemy/darwin/libsystem/fs/async_io.cpp
     src/alchemy/darwin/libsystem/fs/files.cpp
     src/alchemy/darwin/libsystem/fs/memory_streams.cpp
     src/alchemy/darwin/libsystem/fs/record_locks.cpp
