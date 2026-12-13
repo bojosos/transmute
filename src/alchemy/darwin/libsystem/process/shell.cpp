@@ -50,10 +50,16 @@ struct Word {
     }
 };
 struct Redirect { int fd{}; std::string op; Word target; };
-struct Command { std::vector<std::pair<std::string, Word>> assignments; std::vector<Word> words; std::vector<Redirect> redirects; };
+struct AndOr;
+using Script = std::vector<AndOr>;
+struct Command {
+    std::vector<std::pair<std::string, Word>> assignments;
+    std::vector<Word> words;
+    std::vector<Redirect> redirects;
+    std::shared_ptr<const Script> group;
+};
 struct Pipeline { std::vector<Command> commands; bool negate{}; };
 struct AndOr { std::vector<Pipeline> pipelines; std::vector<std::string> operators; };
-using Script = std::vector<AndOr>;
 
 struct Token {
     enum class Kind { word, op, io_number, end } kind{Kind::end};
@@ -217,9 +223,17 @@ public:
         Script result;
         for (;;) {
             while (is_op(";")) ++at;
-            if (peek().kind == Token::Kind::end) break;
+            if (depth && peek().kind == Token::Kind::word && peek().word.plain("}")) {
+                if (result.empty()) throw SyntaxError{"empty command group"};
+                ++at;
+                break;
+            }
+            if (peek().kind == Token::Kind::end) {
+                if (depth) throw SyntaxError{"unterminated command group"};
+                break;
+            }
             result.push_back(and_or());
-            if (peek().kind == Token::Kind::end) break;
+            if (peek().kind == Token::Kind::end && !depth) break;
             if (!is_op(";")) throw SyntaxError{"unexpected " + describe(peek())};
         }
         return result;
@@ -256,6 +270,13 @@ private:
         static const std::array<std::string_view, 17> reserved{"if", "then", "else", "elif", "fi", "case", "esac", "for",
             "while", "until", "do", "done", "in", "function", "{", "}", "[["};
         Command result;
+        if (peek().kind == Token::Kind::word && peek().word.plain("{")) {
+            if (depth == 64) throw SyntaxError{"command groups nested too deeply"};
+            ++at;
+            ++depth;
+            result.group = std::make_shared<Script>(script());
+            --depth;
+        }
         bool assignments = true;
         for (;;) {
             const auto& token = peek();
@@ -267,6 +288,7 @@ private:
                 continue;
             }
             if (token.kind != Token::Kind::word) break;
+            if (result.group) throw SyntaxError{"unexpected word after command group"};
             const auto& word = token.word;
             if (result.words.empty()) {
                 for (const auto name : reserved)
@@ -288,12 +310,13 @@ private:
             result.words.push_back(word);
             ++at;
         }
-        if (result.words.empty() && result.assignments.empty() && result.redirects.empty())
+        if (!result.group && result.words.empty() && result.assignments.empty() && result.redirects.empty())
             throw SyntaxError{"missing command before " + describe(peek())};
         return result;
     }
     std::vector<Token> tokens;
     std::size_t at{};
+    unsigned depth{};
 };
 
 Script parse(std::string_view text) { return Parser(Lexer(text).tokens()).script(); }
@@ -340,7 +363,7 @@ bool socket_ready(host::Handle socket, std::uint16_t events) {
     return ready && !(*ready & (host::net::ready_error | host::net::ready_invalid));
 }
 
-void write_all(const Slot& slot, std::string_view text) {
+bool write_all(const Slot& slot, std::string_view text) {
     // Built-in tools use the transported socket directly, outside the
     // guest's write(2) path. Apply normal slave output mapping here.
     std::string mapped;
@@ -355,12 +378,78 @@ void write_all(const Slot& slot, std::string_view text) {
         const auto chunk = std::as_bytes(std::span(text.data(), std::min<std::size_t>(text.size(), 1U << 20)));
         const auto written = slot.socket ? host::net::send(slot.handle, chunk) : host::files::write(slot.handle, chunk);
         if (slot.socket && !written && written.error() == host::Error::would_block) {
-            if (!socket_ready(slot.handle, host::net::ready_writable)) return;
+            if (!socket_ready(slot.handle, host::net::ready_writable)) return false;
             continue;
         }
-        if (!written || !*written) return;
+        if (!written || !*written) return false;
         text.remove_prefix(*written);
     }
+    return true;
+}
+
+// Both /bin/echo and the shell builtin take their arguments literally.
+std::string echo_output(const std::vector<std::string>& argv) {
+    const bool newline = argv.size() < 2 || argv[1] != "-n";
+    const std::size_t first = newline ? 1 : 2;
+    std::string text;
+    for (std::size_t i = first; i < argv.size(); ++i) {
+        if (i > first) text += ' ';
+        text += argv[i];
+    }
+    if (newline) text += '\n';
+    return text;
+}
+
+template<class T>
+bool decimal(std::string_view input, T& result) {
+    if (input.empty()) return false;
+    if (input.front() == '+' && input.size() > 1 && input[1] != '-') input.remove_prefix(1);
+    const auto end = input.data() + input.size();
+    const auto parsed = std::from_chars(input.data(), end, result);
+    return parsed.ec == std::errc{} && parsed.ptr == end;
+}
+
+// A malformed test is distinct from a valid, false predicate.
+std::optional<bool> predicate(std::span<const std::string> args) {
+    bool invert = false;
+    while (args.size() > 1 && args[0] == "!" && !(args.size() == 3 && (args[1] == "=" || args[1] == "!="))) {
+        invert = !invert;
+        args = args.subspan(1);
+    }
+    if (args.empty()) return false;
+    if (args.size() == 1) return invert != !args[0].empty();
+    if (args.size() == 2) {
+        if (args[0] == "-n") return invert != !args[1].empty();
+        if (args[0] == "-z") return invert != args[1].empty();
+    }
+    if (args.size() != 3) return std::nullopt;
+    const auto& op = args[1];
+    if (op == "=" || op == "==") return invert != (args[0] == args[2]);
+    if (op == "!=") return invert != (args[0] != args[2]);
+    std::int64_t left{}, right{};
+    if (!decimal(args[0], left) || !decimal(args[2], right)) return std::nullopt;
+    if (op == "-eq") return invert != (left == right);
+    if (op == "-ne") return invert != (left != right);
+    if (op == "-lt") return invert != (left < right);
+    if (op == "-le") return invert != (left <= right);
+    if (op == "-gt") return invert != (left > right);
+    if (op == "-ge") return invert != (left >= right);
+    return std::nullopt;
+}
+
+std::optional<std::uint32_t> signal_number(std::string_view name) {
+    std::uint32_t number{};
+    if (decimal(name, number) && number <= 31) return number;
+    static constexpr std::array<std::string_view, 31> names{
+        "HUP", "INT", "QUIT", "ILL", "TRAP", "ABRT", "EMT", "FPE", "KILL", "BUS", "SEGV", "SYS", "PIPE",
+        "ALRM", "TERM", "URG", "STOP", "TSTP", "CONT", "CHLD", "TTIN", "TTOU", "IO", "XCPU", "XFSZ",
+        "VTALRM", "PROF", "WINCH", "INFO", "USR1", "USR2"};
+    std::string upper(name);
+    for (auto& c : upper) if (c >= 'a' && c <= 'z') c = static_cast<char>(c - 'a' + 'A');
+    if (upper.starts_with("SIG")) upper.erase(0, 3);
+    const auto found = std::find(names.begin(), names.end(), upper);
+    if (found == names.end()) return std::nullopt;
+    return static_cast<std::uint32_t>(found - names.begin()) + 1;
 }
 
 template<class Consumer>
@@ -385,6 +474,7 @@ public:
         pid = launch.pid ? launch.pid : host::process::current_pid();
         ppid = launch.ppid; pgid = launch.pgid ? launch.pgid : pid; sid = launch.sid ? launch.sid : pid;
         umask = launch.umask; ignored = launch.ignored_signals;
+        blocked = launch.signal_mask;
         resource_limits = launch.resource_limits;
         for (const auto& fd : launch.fds)
             if (auto slot = launch_slot(fd)) fds[fd.fd] = std::move(*slot);
@@ -398,6 +488,7 @@ public:
             record.cwd = guest_path_string(cwd);
             set_variable("PWD", record.cwd);
             static_cast<void>(process_tree::publish(std::move(record)));
+            if (ppid > 1) parent_generation = process_tree::pidversion(ppid);
         }
     }
 
@@ -482,7 +573,7 @@ public:
         catch (const ExitRequest& request) { return request.status; }
     }
     // The tools' own output and the script read from standard input.
-    void output(int fd, std::string_view text) { write_to(fds, fd, text); }
+    bool output(int fd, std::string_view text) { return write_to(fds, fd, text); }
     template<class Consumer>
     void standard_input(Consumer consume) {
         const auto found = fds.find(0);
@@ -523,6 +614,7 @@ private:
     std::optional<std::string> variable(std::string_view name) const {
         if (name == "?") return std::to_string(status);
         if (name == "$") return std::to_string(pid);
+        if (name == "PPID") return std::to_string(ppid);
         if (name == "#") return std::to_string(positional.empty() ? 0 : positional.size() - 1);
         if (name.size() == 1 && name[0] >= '0' && name[0] <= '9') {
             const auto index = static_cast<std::size_t>(name[0] - '0');
@@ -599,8 +691,8 @@ private:
         int result = 0;
         if (pipeline.commands.size() == 1) result = run_command(pipeline.commands[0], fds, false);
         else {
-            // Every stage runs at once, connected by host pipes. Built-in stages
-            // run on threads of this shell.
+            // Stages run at once. Each stage gets its own shell variables,
+            // descriptor table and working directory, including brace groups.
             std::vector<FdTable> tables(pipeline.commands.size(), fds);
             for (std::size_t i = 0; i + 1 < pipeline.commands.size(); ++i) {
                 const auto pipe = host::files::create_pipe();
@@ -612,8 +704,15 @@ private:
             std::vector<int> results(pipeline.commands.size());
             for (std::size_t i = 0; i < pipeline.commands.size(); ++i) {
                 threads.emplace_back([&, i] {
-                    try { results[i] = run_command(pipeline.commands[i], tables[i], true); }
+                    try {
+                        Shell stage(*this);
+                        stage.pipeline_stage = true;
+                        stage.exec_environment.map_path = [&stage](std::string_view path) { return stage.map(path); };
+                        stage.fds = std::move(tables[i]);
+                        results[i] = stage.run_command(pipeline.commands[i], stage.fds, true);
+                    }
                     catch (const ExitRequest& request) { results[i] = request.status; }
+                    catch (const SyntaxError& error) { diagnose(error.message); results[i] = 2; }
                     catch (const std::exception& error) { diagnose(error.what()); results[i] = 2; }
                     tables[i].clear();   // close this stage's pipe ends so its neighbours see EOF
                 });
@@ -665,6 +764,95 @@ private:
         return (value & 0x7f) ? 128 + static_cast<int>(value & 0x7f) : static_cast<int>((value >> 8) & 0xff);
     }
 
+    int read_fields(const FdTable& table, std::span<const std::string> args, std::string_view separators) {
+        const bool raw = !args.empty() && args[0] == "-r";
+        if (raw) args = args.subspan(1);
+        if (!args.empty() && args[0] == "--") args = args.subspan(1);
+        for (const auto& name : args) {
+            if (name.empty() || !name_start(name.front()) || !std::all_of(name.begin() + 1, name.end(), name_char)) {
+                write_to(table, 2, "sh: read: invalid variable name\n");
+                return 2;
+            }
+        }
+        const auto input = table.find(0);
+        if (input == table.end() || input->second.flags == 1) return 1;
+        const auto& slot = input->second;
+        // Consume only one logical line. A second read or an external child
+        // must still see everything after its newline.
+        std::string line;
+        std::vector<bool> escaped;
+        bool quote{}, terminated{};
+        for (;;) {
+            std::byte byte{};
+            const auto buffer = std::span(&byte, 1);
+            const auto count = slot.socket ? host::net::receive(slot.handle, buffer) : host::files::read(slot.handle, buffer);
+            if (slot.socket && !count && count.error() == host::Error::would_block) {
+                if (!socket_ready(slot.handle, host::net::ready_readable)) return 1;
+                continue;
+            }
+            if (!count || !*count) break;
+            const auto c = static_cast<char>(byte);
+            if (!c) continue;
+            if (c == '\n') {
+                if (quote) { quote = false; continue; }
+                terminated = true;
+                break;
+            }
+            if (!raw && !quote && c == '\\') { quote = true; continue; }
+            if (line.size() == 1024 * 1024) { write_to(table, 2, "sh: read: line too long\n"); return 1; }
+            line += c;
+            escaped.push_back(quote);
+            quote = false;
+        }
+        if (args.empty()) set_variable("REPLY", line);
+        const auto delimiter = [&](std::size_t i) { return !escaped[i] && separators.find(line[i]) != separators.npos; };
+        const auto blank = [&](std::size_t i) { return delimiter(i) && (line[i] == ' ' || line[i] == '\t' || line[i] == '\n'); };
+        std::size_t start = 0, end = line.size();
+        while (end && blank(end - 1)) --end;
+        for (std::size_t index = 0; index < args.size(); ++index) {
+            while (start < end && blank(start)) ++start;
+            auto stop = start;
+            // The final variable gets all remaining fields and their separators.
+            if (index + 1 == args.size()) stop = end;
+            else while (stop < end && !delimiter(stop)) ++stop;
+            set_variable(args[index], std::string_view(line).substr(start, stop - start));
+            start = stop;
+            while (start < end && blank(start)) ++start;
+            if (start < end && delimiter(start)) ++start;
+        }
+        return terminated ? 0 : 1;
+    }
+
+    int send_signal(const FdTable& table, std::span<const std::string> args) {
+        std::optional<std::uint32_t> number = 15;  // SIGTERM
+        if (args.size() >= 2 && args[0] == "-s") {
+            number = signal_number(args[1]);
+            args = args.subspan(2);
+        } else if (!args.empty() && args[0].starts_with('-') && args[0] != "--") {
+            number = signal_number(std::string_view(args[0]).substr(1));
+            args = args.subspan(1);
+        }
+        if (!args.empty() && args[0] == "--") args = args.subspan(1);
+        if (!number || args.empty()) { write_to(table, 2, "sh: kill: invalid signal or missing pid\n"); return 2; }
+        const auto signal = *number;
+        int result = 0;
+        for (const auto& arg : args) {
+            std::uint32_t target{};
+            if (decimal(arg, target) && target) {
+                if (target == pid) {
+                    if (!signal || signal == 16 || signal == 19 || signal == 20 || signal == 23 || signal == 28 || signal == 29)
+                        continue;   // existence check or ignored by default
+                    if (signal != 9 && signal != 17 && ((ignored | blocked) & (1U << (signal - 1)))) continue;
+                    if (signal != 17 && signal != 18 && signal != 21 && signal != 22)
+                        throw ExitRequest{static_cast<int>(child_signal_exit_marker | signal)};
+                } else if (target == ppid && process_tree::signal_parent(parent_generation, signal)) continue;
+            }
+            write_to(table, 2, "sh: kill: unavailable target or unsupported signal\n");
+            result = 1;
+        }
+        return result;
+    }
+
     int run_command(const Command& command, FdTable& base, bool in_pipeline) {
         FdTable table = base;
         std::vector<std::string> argv;
@@ -673,6 +861,15 @@ private:
         for (const auto& [name, value] : command.assignments) assignments.emplace_back(name, expand_one(value));
         try { apply_redirects(command.redirects, table); }
         catch (const ProcessError& error) { write_to(table, 2, std::string("sh: ") + error.what() + "\n"); return 1; }
+        if (command.group) {
+            // A brace group runs in this shell. Only its redirections are local.
+            struct Restore {
+                FdTable& active;
+                FdTable saved;
+                ~Restore() { active = std::move(saved); }
+            } restore{fds, std::exchange(fds, std::move(table))};
+            return execute(*command.group);
+        }
         if (argv.empty()) {
             for (const auto& [name, value] : assignments) set_variable(name, value);
             return 0;
@@ -686,14 +883,22 @@ private:
             if (in_pipeline) return code;
             throw ExitRequest{code};
         }
-        if (name == "echo") {
-            std::size_t first = 1; bool newline = true;
-            if (argv.size() > 1 && argv[1] == "-n") { newline = false; first = 2; }
-            std::string text;
-            for (std::size_t i = first; i < argv.size(); ++i) { if (i > first) text += ' '; text += argv[i]; }
-            if (newline) text += '\n';
-            write_to(table, 1, text);
-            return 0;
+        if (name == "echo") return write_to(table, 1, echo_output(argv)) ? 0 : 1;
+        if (name == "kill") return send_signal(table, std::span<const std::string>(argv).subspan(1));
+        if (name == "read") {
+            auto separators = variable("IFS").value_or(" \t\n");
+            for (const auto& [key, value] : assignments) if (key == "IFS") separators = value;
+            return read_fields(table, std::span<const std::string>(argv).subspan(1), separators);
+        }
+        if (name == "test" || name == "[") {
+            auto args = std::span<const std::string>(argv).subspan(1);
+            if (name == "[") {
+                if (args.empty() || args.back() != "]") { write_to(table, 2, "sh: [: missing ]\n"); return 2; }
+                args = args.first(args.size() - 1);
+            }
+            if (const auto result = predicate(args)) return *result ? 0 : 1;
+            write_to(table, 2, "sh: " + name + ": invalid or unsupported expression\n");
+            return 2;
         }
         if (name == "pwd") {
             write_to(table, 1, logical_cwd() + "\n");
@@ -715,7 +920,7 @@ private:
             cwd = host;
             pwd = guest;
             set_variable("PWD", guest);
-            process_tree::set_cwd(guest);
+            if (!pipeline_stage) process_tree::set_cwd(guest);
             return 0;
         }
         if (name == "export" || name == "unset") {
@@ -729,8 +934,8 @@ private:
         if (name == "command") {
             // command -v NAME: built-ins print their name, programs their path.
             if (argv.size() != 3 || argv[1] != "-v") { write_to(table, 2, "sh: command: only 'command -v NAME' is supported\n"); return 2; }
-            static const std::array<std::string_view, 13> builtins{":", "true", "false", "exit", "echo", "cd", "pwd", "export",
-                "unset", "exec", "command", "getconf", "ps"};
+            static const std::array<std::string_view, 17> builtins{":", "true", "false", "exit", "echo", "cd", "pwd", "export",
+                "unset", "exec", "command", "getconf", "ps", "test", "[", "read", "kill"};
             if (std::find(builtins.begin(), builtins.end(), argv[2]) != builtins.end()) {
                 write_to(table, 1, argv[2] + "\n"); return 0;
             }
@@ -753,7 +958,7 @@ private:
             argv.erase(argv.begin());
             replace = true;
         }
-        static const std::array<std::string_view, 12> unsupported{"[", "test", "read", "set", "shift", "eval", ".", "source",
+        static const std::array<std::string_view, 9> unsupported{"set", "shift", "eval", ".", "source",
             "trap", "wait", "printf", "local"};
         if (std::find(unsupported.begin(), unsupported.end(), argv[0]) != unsupported.end())
             throw SyntaxError{"built-in '" + argv[0] + "' is not supported"};
@@ -796,9 +1001,9 @@ private:
         return result;
     }
 
-    void write_to(const FdTable& table, int fd, std::string_view text) {
+    bool write_to(const FdTable& table, int fd, std::string_view text) {
         const auto found = table.find(fd);
-        if (found != table.end()) write_all(found->second, text);
+        return found != table.end() && write_all(found->second, text);
     }
     static void set_in(std::vector<std::string>& values, std::string_view name, std::string_view value) {
         const auto entry = std::string(name) + "=" + std::string(value);
@@ -814,8 +1019,9 @@ private:
     std::filesystem::path cwd;
     std::string pwd;
     FdTable fds;
+    bool pipeline_stage{};
     int status{};
-    std::uint32_t pid{}, ppid{}, pgid{}, sid{}, umask{022}, ignored{};
+    std::uint32_t pid{}, ppid{}, pgid{}, sid{}, umask{022}, ignored{}, blocked{}, parent_generation{};
     DarwinResourceLimits resource_limits;
 };
 
@@ -908,6 +1114,7 @@ std::optional<std::string> shell_syntax_error(std::string_view script) {
 
 int run_child_tool(const ChildLaunch& launch, const std::vector<std::string>& launch_options) {
     Shell shell(launch, launch_options);
+    if (launch.tool == "echo") return shell.output(1, echo_output(launch.argv)) ? 0 : 1;
     if (launch.tool == "lsof") return lsof_cwd(shell, launch.argv);
     if (launch.tool == "grep") return grep_stdin(shell, launch.argv);
     if (launch.tool == "env") {

@@ -349,6 +349,7 @@ void DarwinServices::Impl::publish_identity() {
         record.start_seconds = previous->start_seconds; record.start_microseconds = previous->start_microseconds;
     }
     static_cast<void>(process_tree::publish(std::move(record)));
+    process_tree::accept_child_signals();
 }
 
 // ---- inherited state of an Alchemy child --------------------------------------------------------
@@ -1272,9 +1273,10 @@ void DarwinServices::Impl::install_process_services() {
         for (;;) {
             std::vector<host::Handle> pending;
             const bool discard = discard_child_exit();
+            bool any = false;
+            std::optional<std::pair<std::uint32_t, std::uint32_t>> finished;
             {
                 std::lock_guard lock(children_mutex);
-                bool any = false;
                 for (auto it = children.begin(); it != children.end();) {
                     const auto current = it++;
                     auto& child = current->second;
@@ -1293,7 +1295,7 @@ void DarwinServices::Impl::install_process_services() {
                         if (child.process) {
                             if (stops || continues) {
                                 const auto signal = process_tree::child_change(child.pid, process_id(), stops, continues, consume);
-                                if (signal) return {child.pid, (signal << 8) | 127U};
+                                if (signal) { finished.emplace(child.pid, (signal << 8) | 127U); break; }
                             }
                             pending.push_back(child_process(child.process));
                         }
@@ -1317,10 +1319,26 @@ void DarwinServices::Impl::install_process_services() {
                     // SIG_IGN and SA_NOCLDWAIT still allow waiting for stops,
                     // but an exited child cannot supply a zombie status.
                     if (discard) continue;
-                    return result;
+                    finished = result;
+                    break;
                 }
-                if (!any) throw ServiceError{echild};
             }
+            // A shell may have posted a signal just before exiting. Run
+            // ordinary guest signal handling before returning from wait or
+            // pclose, never with the child table or a stream locked.
+            if (!fork_child && deliver_self_signal) {
+                auto bits = process_tree::take_child_signals();
+                if (bits) {
+                    while (bits) {
+                        deliver_self_signal(static_cast<std::uint64_t>(std::countr_zero(bits)) + 1);
+                        bits &= bits - 1;
+                    }
+                    // A handler could itself have waited and closed a handle.
+                    if (!finished) continue;
+                }
+            }
+            if (finished) return *finished;
+            if (!any) throw ServiceError{echild};
             if (options & 1) return {0, 0};   // WNOHANG
             if (process_exiting(context)) throw ServiceError{eintr_error};
             if (pending.size() > host::sync::max_wait_handles) pending.resize(host::sync::max_wait_handles);

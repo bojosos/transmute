@@ -1,7 +1,9 @@
 #include <errno.h>
+#include <signal.h>
 #include <spawn.h>
 #include <stddef.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #include <sys/mman.h>
 #include <sys/resource.h>
@@ -38,6 +40,50 @@ static int check_limits(char *self) {
     int status;
     if (pid < 0 || waitpid(pid, &status, 0) != pid || !WIFEXITED(status) || WEXITSTATUS(status)) return 18;
     if (!file_limit(64) || setrlimit(RLIMIT_NOFILE, &original) || !file_limit(original.rlim_cur)) return 19;
+    return 0;
+}
+
+static volatile sig_atomic_t caught;
+static void on_user(int sig) { caught = sig; }
+
+static int check_shell(void) {
+    // spawnp passes an argv vector. A literal semicolon and dollar sign must
+    // not turn it into a second shell command or a parameter expansion.
+    int data[2], status;
+    posix_spawn_file_actions_t actions;
+    if (pipe(data) || posix_spawn_file_actions_init(&actions) ||
+        posix_spawn_file_actions_addclose(&actions, data[0]) ||
+        posix_spawn_file_actions_adddup2(&actions, data[1], STDOUT_FILENO) ||
+        posix_spawn_file_actions_addclose(&actions, data[1])) return 21;
+    char *args[] = { "echo", "-n", "$X; echo bogus", "two words", NULL };
+    pid_t pid;
+    int error = posix_spawnp(&pid, "echo", &actions, NULL, args, NULL);
+    if (posix_spawn_file_actions_destroy(&actions) || close(data[1]) || error ||
+        waitpid(pid, &status, 0) != pid || status) return 22;
+    const char expected[] = "$X; echo bogus two words";
+    char actual[sizeof expected];
+    if (read(data[0], actual, sizeof actual) != sizeof expected - 1 ||
+        memcmp(actual, expected, sizeof expected - 1) || close(data[0])) return 23;
+
+    if (system("n=4; [ \"$n\" -gt 3 ] || { exit 7; }; "
+               "false || { n=9; { test -z '' && test \"$n\" -eq 9; } || exit 4; }; "
+               "[ \"$n\" = 9 ] && exit 3") != (3 << 8)) return 24;
+    if (system("[ x = x 2>/dev/null") != (2 << 8)) return 25;
+    status = system("kill -TERM $$");
+    if (!WIFSIGNALED(status) || WTERMSIG(status) != SIGTERM) return 26;
+    if (system("kill -0 2147483647 2>/dev/null") != (1 << 8)) return 27;
+
+    // A final incomplete line sets the variable but gives read a nonzero
+    // status. The parent should see its blocked signal pending after pclose.
+    sigset_t set = 0, pending = 0;
+    if (signal(SIGUSR2, on_user) == SIG_ERR || sigaddset(&set, SIGUSR2) ||
+        sigprocmask(SIG_BLOCK, &set, NULL)) return 28;
+    FILE *stream = popen("read -r first rest && [ \"$first\" = alpha ] && [ \"$rest\" = 'two words' ] || exit 3; "
+                         "read -r part && exit 4; [ \"$part\" = partial ] && kill -s USR2 \"$PPID\"", "w");
+    if (!stream || fputs("alpha two words\npartial", stream) < 0 || pclose(stream)) return 29;
+    if (caught || sigpending(&pending) || !sigismember(&pending, SIGUSR2) ||
+        sigprocmask(SIG_UNBLOCK, &set, NULL) || caught != SIGUSR2) return 30;
+    if (system("x=outer; echo inner | { read x; [ \"$x\" = inner ]; } && [ \"$x\" = outer ]")) return 31;
     return 0;
 }
 
@@ -96,6 +142,8 @@ int main(int argc, char **argv) {
     struct rusage usage;
     if (getrusage(RUSAGE_CHILDREN, &usage) || usage.ru_utime.tv_usec < 0 ||
         usage.ru_utime.tv_usec >= 1000000) return 15;
+    int shell = check_shell();
+    if (shell) return shell;
     puts("SDK POSIX passed");
     return 0;
 }

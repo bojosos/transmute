@@ -231,6 +231,7 @@ bool is_launchctl_path(std::string_view path) { return path == "/bin/launchctl";
 // macOS system programs Alchemy answers itself (run_child_tool): their guest
 // binaries do not exist, but installers call them.
 std::string_view system_tool(std::string_view path) {
+    if (path == "/bin/echo") return "echo";
     if (path == "/usr/sbin/lsof" || path == "/usr/bin/lsof") return "lsof";
     if (path == "/usr/bin/grep" || path == "/bin/grep") return "grep";
     if (path == "/usr/libexec/ApplicationFirewall/socketfilterfw") return "socketfilterfw";
@@ -614,8 +615,11 @@ static SpawnedProcess spawn_once(const SpawnRequest& request, std::span<const ho
         }
     }
     started.keep = true;
-    // Diagnostic: ALCHEMY_TRACE_PROCESS=1 logs every child with its argv.
-    static const bool trace = [] { const auto value = host::process::environment("ALCHEMY_TRACE_PROCESS"); return value && value->starts_with("1"); }();
+    // The spawn-only mode records child argv without enabling exit diagnostics.
+    static const bool trace = [] {
+        const auto value = host::process::environment("ALCHEMY_TRACE_PROCESS");
+        return value && (*value == "spawn" || value->starts_with("1"));
+    }();
     if (trace) {
         std::ostringstream line;
         line << "[alchemy process] child " << spawned->pid << " of " << host::process::current_pid() << ": "

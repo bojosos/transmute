@@ -22,7 +22,7 @@ functional/ipc_shm	FAIL	fw-system	C:\dev\conformance\out\libc-test\src\functiona
 functional/mbc	PASS	fw-system
 functional/memstream	PASS	fw-system	
 functional/mntent	XFAIL	fw-system	mntent.h is Linux-only
-functional/popen	FAIL	fw-system	alchemy: Mach-O: unresolved strong import _popen$DARWIN_EXTSN from library ordinal -2
+functional/popen	PASS	fw-system
 functional/pthread_cancel	XFAIL	fw-system	fails on real macOS too (TIMEOUT); under Alchemy: C:\dev\conformance\out\libc-test\src\functional\pthread_cancel.c:69: sem_init(&sem1, 0, 0) failed: Unknown error: -1 (creating semaphore)
 functional/pthread_cancel-points	XFAIL	fw-system	unnamed and timed semaphores are not on Darwin
 functional/pthread_cond	PASS	fw-system	
@@ -41,7 +41,7 @@ functional/sem_open	XFAIL	fw-system	fails on real macOS too (FAIL); under Alchem
 functional/setjmp	PASS	fw-system	
 functional/snprintf	FAIL	fw-system	C:\dev\conformance\out\libc-test\src\functional\snprintf.c:191: snprintf(b, sizeof b, "%a", 0.000000) returned 20 wanted 6
 functional/socket	XFAIL	fw-system	SOCK_CLOEXEC is not on Darwin
-functional/spawn	FAIL	fw-system	C:\dev\conformance\out\libc-test\src\functional\spawn.c:35: posix_spawnp(&pid, "echo", &fa, 0, (char *[]){"echo","hello",0}, 0) failed, got 2 want 0
+functional/spawn	PASS	fw-system
 functional/sscanf	XFAIL	fw-system	fails on real macOS too (FAIL); under Alchemy: C:\dev\conformance\out\libc-test\src\functional\sscanf.c:83: sscanf("10e", "%lf", &d) failed (got 1 fields, expected no match (0))
 functional/sscanf_long	FAIL	fw-system	C:\dev\conformance\out\libc-test\src\common\setrlim.c:21: setrlimit(3, 102400): Function not implemented
 functional/stat	PASS	fw-system	
@@ -71,7 +71,7 @@ functional/tls_local_exec	PASS	fw-system
 functional/udiv	PASS	fw-system	
 functional/ungetc	XFAIL	fw-system	fails on real macOS too (FAIL); under Alchemy: C:\dev\conformance\out\libc-test\src\functional\ungetc.c:33: ftell(f) failed (1 != 0)
 functional/utime	XFAIL	fw-system	Darwin's struct stat has st_atimespec
-functional/vfork	FAIL	fw-system	C:\dev\conformance\out\libc-test\src\functional\vfork.c:31: vfork failed: Function not implemented
+functional/vfork	PASS	fw-system
 functional/wcsstr	PASS	fw-system	
 functional/wcstol	XFAIL	fw-system	fails on real macOS too (FAIL); under Alchemy: C:\dev\conformance\out\libc-test\src\functional\wcstol.c:79: wcstol(s=L"0xz", &c, 16) failed (wrong final position 0 != 1)
 functional/wordexp	XFAIL	fw-system	fails on real macOS too (CRASH); under Alchemy: C:\dev\conformance\out\libc-test\src\functional\wordexp.c:555: wordexp("${X-"$"{A}B}", WRDE_NOCMD) returned 0, want WRDE_BADCHAR
@@ -277,7 +277,7 @@ math/ynf	XFAIL	fw-system	musl/glibc-only math function
 regression/daemon-failure	XFAIL	fw-system	fails on real macOS too (FAIL); under Alchemy: alchemy: Mach-O: unresolved strong import _daemon from library ordinal -2
 regression/dn_expand-empty	BUILD	fw-system	C:\dev\conformance\out\libc-test\src\regression\dn_expand-empty.c:4:10: fatal error: 'resolv.h' file not found
 regression/dn_expand-ptr-0	BUILD	fw-system	C:\dev\conformance\out\libc-test\src\regression\dn_expand-ptr-0.c:4:10: fatal error: 'resolv.h' file not found
-regression/execle-env	FAIL	fw-system	sh: shell control structure '{' is not supported
+regression/execle-env	PASS	fw-system
 regression/fflush-exit	PASS	fw-system
 regression/fgets-eof	PASS	fw-system	
 regression/fgetwc-buffering	PASS	fw-system

@@ -67,6 +67,12 @@ bool stop_self(std::uint32_t signal);
 bool control_child(std::uint32_t pid, std::uint32_t parent, bool resume);
 std::uint32_t child_change(std::uint32_t pid, std::uint32_t parent, bool stops, bool continues, bool consume);
 
+// Cooperative signals from a shell child to its own virtual parent. The
+// receiver opts in and drains coalesced bits outside the wait table lock.
+void accept_child_signals();
+bool signal_parent(std::uint32_t parent_generation, std::uint32_t signal);
+std::uint32_t take_child_signals();
+
 // Calls `on_exit(pid)` once when the process ends: on a host thread-pool
 // thread (never a guest thread), and at once (on the caller's thread) when
 // the process is already gone or has a different generation. Returns a token

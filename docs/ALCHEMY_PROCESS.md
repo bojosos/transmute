@@ -469,16 +469,31 @@ gives `system()` and `popen()` a real pid and the usual status.
 - Single and double quotes, and backslash escapes.
 - `$NAME`, `${NAME}`, `${NAME:-word}`, `${NAME-word}`, `$?`, `$$`, `$#`,
   `$@`, `"$@"`, `$*` and `$0`-`$9`, with field splitting of unquoted
-  expansions.
+  expansions. The shell sets `$PPID` to its guest parent pid.
 - `~` (HOME).
 - Redirections `<`, `>`, `>|`, `>>`, `<>`, `N>&M`, `N<&M` and `N>&-`.
   `/dev/null` is supported.
-- Pipelines with `|` and `!`.
-- Lists with `;`, newlines, `&&` and `||`.
+- Pipelines with `|` and `!`. Each stage has its own variables and working
+  directory.
+- Lists with `;`, newlines, `&&` and `||`. Nested `{ list; }` groups share
+  the current shell's variables. Redirections on a group end with the group.
 - Comments.
 - The built-ins `:`, `true`, `false`, `exit`, `echo` (with `-n`), `cd`, `pwd`,
   `export`, `unset` and `exec`, plus `command -v NAME`, `getconf ARG_MAX`
   (1048576) and `ps` (the header only: no process is visible).
+- A guest can also spawn `/bin/echo` directly. Its arguments stay literal.
+- `test` and `[ ... ]` accept strings, `-n`, `-z`, string equality and inequality,
+  signed integer comparisons and negation. A false condition returns 1.
+  Malformed and unsupported expressions, including file tests, return 2.
+- `read` consumes one logical line and splits fields using `IFS`. The last
+  variable receives the remaining fields. Use `-r` to preserve backslashes.
+  A partial line at EOF sets the variables and returns 1.
+- The shell's `kill` accepts signal names and numbers, including a zero
+  signal to check for a live target. It can target only the shell itself
+  and its verified guest parent. A parent running guest code receives
+  pending signals when it waits for children, including during `pclose`.
+  This delivery is cooperative. Repeated signals of the same kind coalesce.
+  The shell never sends a host signal.
 - Options `-c`, `-e`, `-i`, and script files. `-u`, `-x`, `-f` and `-h` are
   accepted and have no effect.
 - On a pseudo-terminal slave, or with `-i`, the shell reads one command at
@@ -494,15 +509,14 @@ gives `system()` and `popen()` a real pid and the usual status.
 
 **Unsupported, with an explicit `sh: ...` message and exit status 2:**
 
-- `if`, `case`, loops, functions and `{ }`.
+- `if`, `case`, loops and functions.
 - Subshells.
 - `$(...)`, backquotes and arithmetic.
 - Pathname expansion (unquoted `*` and `?`).
 - Here-documents.
 - Background jobs.
 - `$!`.
-- The built-ins `[`/`test`, `read`, `set`, `shift`, `eval`, `.`, `trap`,
-  `wait`, `printf` and `local`.
+- The built-ins `set`, `shift`, `eval`, `.`, `trap`, `wait`, `printf` and `local`.
 
 A command that is not found reports status 127. A command that cannot run
 reports 126.
@@ -804,8 +818,10 @@ job object that must be empty once the top-level process has exited:
 `ctest -R alchemy_process_model` runs the reference engine (`alchemy.exe`) and
 alchemy-fx.
 
-`ALCHEMY_TRACE_PROCESS=1` logs every child with its argv on stderr
-(`[alchemy process] child <pid> of <pid>: ...`).
+`ALCHEMY_TRACE_PROCESS=spawn` logs every child with its argv on stderr
+(`[alchemy process] child <pid> of <pid>: ...`). Use this mode to verify
+which executable a compiler driver launched. The broader
+`ALCHEMY_TRACE_PROCESS=1` also logs exits and teardown.
 
 The `shm_model` fixture (`tests/fixtures/macos/shm_model.c`, linked against
 `shm_link_system.dylib`) is run by `alchemy_shared_memory_fx` with the same

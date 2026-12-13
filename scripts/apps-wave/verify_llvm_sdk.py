@@ -14,7 +14,7 @@ import tempfile
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parents[1]
 sys.path.insert(0, str(HERE))  # Also works under python -I.
-from compare_macos_tools import digest, timed_run
+from compare_macos_tools import digest
 
 TARGET = "arm64-apple-macos11"
 MH_OBJECT, MH_EXECUTE = 1, 2
@@ -84,10 +84,15 @@ def verify(args, work):
     flags = ["--target=" + TARGET, "-isysroot", sdk, "-O1", "-Werror"]
 
     def run(label, command, *, driver=False, cocoa=False, expected=None):
-        options = dict(env, ALCHEMY_TRACE_PROCESS="1") if driver else env
+        options = dict(env, ALCHEMY_TRACE_PROCESS="spawn") if driver else env
         with tempfile.TemporaryFile() as out, tempfile.TemporaryFile() as err:
             try:
-                ms = timed_run([args.engine, *command], work, options, out, err, args.timeout)
+                result = subprocess.run([args.engine, *command], cwd=work, env=options,
+                                        stdin=subprocess.DEVNULL, stdout=out, stderr=err,
+                                        creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+                                        timeout=args.timeout)
+                if result.returncode:
+                    raise ValueError(f"exit {result.returncode}")
                 if driver:
                     err.seek(0)
                     trace = err.read()
@@ -103,7 +108,7 @@ def verify(args, work):
             except (OSError, ValueError, subprocess.TimeoutExpired) as exc:
                 err.seek(max(0, err.seek(0, os.SEEK_END) - 4096))
                 raise RuntimeError(f"{label} failed ({exc})\n{err.read().decode(errors='replace')}") from exc
-        print(f"{label:26} {ms:9.1f} ms", flush=True)
+        print(f"{label} passed", flush=True)
 
     def execute(name, expected):
         app = work / name

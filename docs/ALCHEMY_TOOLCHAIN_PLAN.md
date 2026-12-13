@@ -48,8 +48,9 @@ overrides and builds in a fresh temporary directory. Every tool runs through FX.
 
 Both driver runs must launch a guest `ld64.lld` child. For all three programs
 the script checks the ARM64 executable header, exit status and exact output
-at the default load address and `0x120000000`. Timings include process startup
-and depend on the translation cache. The check covers small guest builds.
+at the default load address and `0x120000000`. The verifier requests only the
+child launch trace and reports pass or failure for each step. The check
+covers small guest builds.
 Rebuilding LLVM itself and comparing the resulting programs on a Mac remain open.
 
 ## Original milestones (2026-10-14)

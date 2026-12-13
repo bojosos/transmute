@@ -29,8 +29,10 @@ struct Shared {
     char cwd[1024];
     // Independent of the record sequence: parent and child both update it.
     std::atomic<std::uint32_t> job;
+    std::atomic<std::uint32_t> child_signals;
 };
 static_assert(std::atomic<std::uint32_t>::is_always_lock_free);
+constexpr std::uint32_t accepts_signals = 1U << 31;  // lower bits are Darwin signals 1..31
 
 // Low byte = current stop signal, SIGCONT, or zero when running. The
 // parent may request a stop but only a guest thread can acknowledge it.
@@ -97,7 +99,7 @@ std::optional<Record> read_shared(const Shared& shared) {
 }
 
 template<class Action>
-bool with_child_job(std::uint32_t pid, std::uint32_t parent, Action action) {
+bool with_record(std::uint32_t pid, Action action) {
     const auto object = host::sections::open_existing(object_name(pid), true);
     if (!object) return false;
     const host::OwnedHandle owner(*object);
@@ -109,12 +111,49 @@ bool with_child_job(std::uint32_t pid, std::uint32_t parent, Action action) {
     } unmap{*view};
     auto& shared = *reinterpret_cast<Shared*>(*view);
     const auto record = read_shared(shared);
-    if (!record || record->pid != pid || record->ppid != parent) return false;
-    action(shared.job);
-    return true;
+    return record && record->pid == pid && action(*record, shared);
+}
+
+template<class Action>
+bool with_child_job(std::uint32_t pid, std::uint32_t parent, Action action) {
+    return with_record(pid, [&](const Record& record, Shared& shared) {
+        if (record.ppid != parent) return false;
+        action(shared.job);
+        return true;
+    });
 }
 
 } // namespace
+
+void accept_child_signals() {
+    std::lock_guard lock(self_mutex);
+    if (self_view) self_view->child_signals.fetch_or(accepts_signals);
+}
+
+bool signal_parent(std::uint32_t parent_generation, std::uint32_t signal) {
+    // Never use a caller-supplied PID or send a host signal. The recorded
+    // parent must still be the same guest image the shell saw at startup.
+    const auto child = self();
+    if (!child || child->ppid <= 1 || !parent_generation || signal > 31) return false;
+    const auto parent = lookup(child->ppid);
+    if (!parent || parent->pidversion != parent_generation || parent->start_seconds > child->start_seconds ||
+        (parent->start_seconds == child->start_seconds && parent->start_microseconds > child->start_microseconds))
+        return false;
+    return with_record(child->ppid, [&](const Record& record, Shared& shared) {
+        if (record.pidversion != parent_generation || record.host_pid != parent->host_pid) return false;
+        if (!signal) return true;  // A probe never needs a receiving handler.
+        auto bits = shared.child_signals.load();
+        while (bits & accepts_signals) {
+            if (shared.child_signals.compare_exchange_weak(bits, bits | (1U << (signal - 1)))) return true;
+        }
+        return false;
+    });
+}
+
+std::uint32_t take_child_signals() {
+    std::lock_guard lock(self_mutex);
+    return self_view ? self_view->child_signals.fetch_and(accepts_signals) & ~accepts_signals : 0U;
+}
 
 void child_checkpoint() {
     // The image publishes its record before guest execution and keeps its
@@ -189,6 +228,7 @@ Record publish(Record record) {
         // exec in place: the new image keeps the start time of the pid.
         if (self_view) {
             const auto previous = existed ? read_shared(*self_view) : std::nullopt;
+            self_view->child_signals.store(0);
             if (!previous || previous->pid != record.pid || previous->host_pid == record.host_pid)
                 self_view->job.store(0);
             if (previous && !record.start_seconds) {
