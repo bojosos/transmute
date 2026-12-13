@@ -1,11 +1,11 @@
 #pragma once
 
-// The process's os_log entries (recorded by kit/completion/oslog.cpp, read by
-// OSLogStore in oslog_store.cpp) and the composition of an os_log message
-// from its format string and argument buffer (host-only core, unit tested).
+// oslog.cpp records a process's entries, oslog_store.cpp reads them.
+#include "alchemy/object_store.hpp"
 
 #include <cstdint>
 #include <functional>
+#include <mutex>
 #include <span>
 #include <string>
 #include <string_view>
@@ -20,18 +20,28 @@ struct Entry {
     std::uint64_t thread{};
 };
 
-void record(Entry entry);
-[[nodiscard]] std::vector<Entry> entries();
+// Owned by this guest's immortal OS_LOG_DEFAULT object. Two translated
+// processes sharing a host must not see one another's messages.
+class Store final : public ObjectPayload {
+public:
+    void record(Entry entry);
+    [[nodiscard]] std::vector<Entry> entries() const;
+private:
+    mutable std::mutex mutex_;
+    std::vector<Entry> entries_;
+};
 
-// Composes a message: `buffer` is os_log's argument buffer (a summary byte,
-// a count byte, then per argument a descriptor byte, a size byte and the
-// data). Pointer arguments are resolved through `c_string` (%s) and
-// `describe` (%@); a private argument without data prints "<private>".
+using ReadSlot = std::function<std::uint64_t(std::size_t)>;
+
+// Use either Clang's packed argument buffer or Darwin arm64 variadic slots.
+// Privacy is applied before resolving a pointer. Public string reads receive
+// their maximum byte count, including when there is no NUL in that range.
 // Supported conversions: d i u o x X c p s @ f F e E g G a A %, with the
 // h hh l ll q j z t L length modifiers, flags, width and precision, and
 // os_log's {public}/{private}/{...} annotations.
 [[nodiscard]] std::string compose(std::string_view format, std::span<const std::uint8_t> buffer,
-                                  const std::function<std::string(std::uint64_t)>& c_string,
-                                  const std::function<std::string(std::uint64_t)>& describe);
+                                  const std::function<std::string(std::uint64_t, std::size_t)>& c_string,
+                                  const std::function<std::string(std::uint64_t)>& describe,
+                                  const ReadSlot& variadic = {});
 
 } // namespace alchemy::gui::completion_kit::logs

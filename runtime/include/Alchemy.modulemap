@@ -4,6 +4,7 @@
 // stubs under System/Library/Frameworks. Keep imports and autolinking together.
 module ObjectiveC [system] {
   header "objc/objc.h"
+  header "objc/objc-abi.h"
   header "objc/objc-sync.h"
   header "objc/NSObject.h"
   header "objc/message.h"
@@ -14,6 +15,18 @@ module ObjectiveC [system] {
 module Dispatch [system] {
   header "dispatch/dispatch.h"
   link "System"
+  export *
+}
+module os [system] {
+  header "os/object.h"
+  header "os/log.h"
+  header "os/signpost.h"
+  link "System"
+  export *
+}
+module OSLog [system] {
+  header "OSLog/OSLog.h"
+  link framework "OSLog"
   export *
 }
 module PThread [system] {

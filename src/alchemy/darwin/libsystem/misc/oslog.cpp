@@ -12,7 +12,7 @@
 // (os.Logger.logObject: OSLog) and retains and releases it through the
 // Objective-C runtime. These objects live in guest memory with an OS_os_log
 // isa; the classes implement -retain/-release themselves, so the runtime
-// dispatches to them without the object store.
+// dispatches to them directly. The default log owns the process's store.
 //   os_log_create, os_log_type_enabled, _os_log_impl, os_retain/os_release
 //   (for these objects; other os objects keep their earlier provider), and the
 //   OS_LOG_DEFAULT object (_os_log_default), immortal.
@@ -88,6 +88,8 @@ void install_os_log(Support& support) {
     };
     // OS_LOG_DEFAULT is the address of _os_log_default itself.
     const auto default_log = make("", "", true);
+    const auto store = std::make_shared<logs::Store>();
+    support.process.objects().adopt(default_log, 32, logs->log_class, ObjectKind::instance, store, true);
     support.process.install_export(std::string(libsystem), "__os_log_default", {default_log, ExportKind::data});
     support.method(logs->object_class, "retain", [retain](CpuState& s, GuestMemory&) {
         if (!retain(s.x[0])) fail("-[OS_object retain] on an unknown os object");
@@ -123,7 +125,7 @@ void install_os_log(Support& support) {
         s.x[0] = s.x[0] != disabled && (type == 0x00 || type == 0x10 || type == 0x11);
     });
     // Records one message (and echoes it with ALCHEMY_OS_LOG=1).
-    const auto record = [&support, logs](Address dso, Address log, std::uint8_t type, std::string format, std::string message) {
+    const auto record = [&support, logs, store](Address dso, Address log, std::uint8_t type, std::string format, std::string message) {
         logs::Entry entry;
         entry.date = CoreFoundation::absolute_time_now();
         entry.type = type;
@@ -143,68 +145,51 @@ void install_os_log(Support& support) {
             const auto line = prefix + "] " + entry.message + "\n";
             std::fwrite(line.data(), 1, line.size(), stderr);
         }
-        logs::record(std::move(entry));
+        store->record(std::move(entry));
+    };
+    // Both ABIs share the same redaction rules. In particular a private
+    // object must never be sent -description, even for diagnostic output.
+    const auto compose = [&support](GuestMemory& m, std::string_view format,
+                                    std::span<const std::uint8_t> buffer, Address args) {
+        logs::ReadSlot read_slot;
+        if (args) {
+            // Darwin arm64 variadic arguments start on the stack and use
+            // eight-byte slots, including promoted int and double values.
+            read_slot = [&m, args](std::size_t index) { return m.read64(args + 8 * index); };
+        }
+        return logs::compose(format, buffer,
+            [&m](Address pointer, std::size_t limit) { return guest_text(m, pointer, limit); },
+            [&support](Address object) {
+                const auto description = support.send_id(object, "description");
+                return description ? support.cf.utf8(description) : std::string("(null)");
+            }, read_slot);
     };
     // void _os_log_impl(void* dso, os_log_t, os_log_type_t, const char* format, uint8_t* buffer, uint32_t size),
     // and the older per-type entry points with the same arguments.
-    const auto log_impl = [&support, record, disabled](CpuState& s, GuestMemory& m) {
+    const auto log_impl = [compose, record, disabled](CpuState& s, GuestMemory& m) {
         if (!s.x[3] || s.x[1] == disabled) return;
         auto format = guest_text(m, s.x[3]);
         std::vector<std::uint8_t> buffer(static_cast<std::size_t>(std::min<std::uint64_t>(static_cast<std::uint32_t>(s.x[5]), 65536)));
         if (s.x[4] && !buffer.empty()) m.read_bytes(s.x[4], buffer);
-        auto message = logs::compose(format, buffer,
-            [&m](std::uint64_t pointer) { return guest_text(m, pointer, 65536); },
-            [&support](std::uint64_t object) {
-                const auto description = support.send_id(object, "description");
-                return description ? support.cf.utf8(description) : std::string("(null)");
-            });
+        auto message = compose(m, format, buffer, 0);
         record(s.x[0], s.x[1], static_cast<std::uint8_t>(s.x[2]), std::move(format), std::move(message));
     };
     for (const auto* name : {"__os_log_impl", "__os_log_error_impl", "__os_log_fault_impl", "__os_log_debug_impl"})
         support.function(libsystem, name, log_impl);
-    // void os_log_with_args(os_log_t, os_log_type_t, const char* format, va_list, void* return_address):
-    // the arguments are a va_list, which Foundation's formatter composes.
-    support.function(libsystem, "_os_log_with_args", [&support, record, disabled](CpuState& s, GuestMemory& m) {
+    // void os_log_with_args(os_log_t, os_log_type_t, const char* format, va_list, void* return_address)
+    support.function(libsystem, "_os_log_with_args", [&support, compose, record, disabled](CpuState& s, GuestMemory& m) {
         if (!s.x[2] || s.x[0] == disabled) return;
         const auto format = guest_text(m, s.x[2]);
-        std::string plain;
-        for (std::size_t i = 0; i < format.size(); ++i) {
-            plain.push_back(format[i]);
-            if (format[i] == '%' && i + 1 < format.size() && format[i + 1] == '{') {
-                const auto close = format.find('}', i + 1);
-                if (close != std::string::npos) i = close;
-            }
-        }
-        const auto format_object = support.cf.string(plain);
-        const auto text = support.send_id(support.send_id(support.objc.find_class("NSString"), "alloc"), "initWithFormat:arguments:", {format_object, s.x[3]});
-        support.release(format_object);
-        auto message = text ? support.cf.utf8(text) : plain;
-        support.release(text);
         Address dso{};
         for (const auto& image : support.process.images())
             if (s.x[4] >= image.begin && s.x[4] < image.end) { dso = image.header; break; }
-        record(dso, s.x[0], static_cast<std::uint8_t>(s.x[1]), format, std::move(message));
+        record(dso, s.x[0], static_cast<std::uint8_t>(s.x[1]), format, compose(m, format, {}, s.x[3]));
     });
-    // void _os_log_internal(void* dso, os_log_t, os_log_type_t, const char* format, ...): the
-    // arguments are C variadic arguments; Foundation's formatter composes them.
-    support.function(libsystem, "__os_log_internal", [&support, record](CpuState& s, GuestMemory& m) {
-        if (!s.x[3]) return;
+    // void _os_log_internal(void* dso, os_log_t, os_log_type_t, const char* format, ...)
+    support.function(libsystem, "__os_log_internal", [compose, record, disabled](CpuState& s, GuestMemory& m) {
+        if (!s.x[3] || s.x[1] == disabled) return;
         const auto format = guest_text(m, s.x[3]);
-        std::string plain;   // without os_log's {public}/{private} annotations
-        for (std::size_t i = 0; i < format.size(); ++i) {
-            plain.push_back(format[i]);
-            if (format[i] == '%' && i + 1 < format.size() && format[i + 1] == '{') {
-                const auto close = format.find('}', i + 1);
-                if (close != std::string::npos) i = close;
-            }
-        }
-        const auto format_object = support.cf.string(plain);
-        const auto string_class = support.objc.find_class("NSString");
-        const auto text = support.send_id(support.send_id(string_class, "alloc"), "initWithFormat:arguments:", {format_object, s.sp});
-        support.release(format_object);
-        auto message = text ? support.cf.utf8(text) : plain;
-        support.release(text);
-        record(s.x[0], s.x[1], static_cast<std::uint8_t>(s.x[2]), format, std::move(message));
+        record(s.x[0], s.x[1], static_cast<std::uint8_t>(s.x[2]), format, compose(m, format, {}, s.sp));
     });
     // os_retain/os_release: these log objects here, os_activity objects
     // through libsystem_misc.cpp's internal retain/release.

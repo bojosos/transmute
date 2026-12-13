@@ -63,7 +63,7 @@ void test_file_handles(Fixture& f) {
 
 void test_log_composition() {
     namespace logs = alchemy::gui::completion_kit::logs;
-    // %d (4 bytes), %{public}s (pointer), %@ (object), %.2f (8 bytes), %{private}s redacted (no data), %%.
+    // %d (4 bytes), %{public}s (pointer), %{public}@ (object), %.2f (8 bytes), %{private}s redacted (no data), %%.
     std::vector<std::uint8_t> buffer{0x02, 6};
     const auto add = [&](std::uint8_t descriptor, std::uint64_t value, std::uint8_t size) {
         buffer.push_back(descriptor);
@@ -72,14 +72,38 @@ void test_log_composition() {
     };
     add(0x00, static_cast<std::uint32_t>(-42), 4);
     add(0x22, 0x1000, 8);
-    add(0x40, 0x2000, 8);
+    add(0x42, 0x2000, 8);
     add(0x00, std::bit_cast<std::uint64_t>(3.14159), 8);
     add(0x21, 0, 0);
     add(0x00, 255, 8);
-    const auto text = logs::compose("v=%d name=%{public}s obj=%@ pi=%.2f secret=%{private}s hex=%llx 100%%", buffer,
-        [](std::uint64_t pointer) { return pointer == 0x1000 ? std::string("cue") : std::string("?"); },
+    const auto text = logs::compose("v=%d name=%{public}s obj=%{public}@ pi=%.2f secret=%{private}s hex=%llx 100%%", buffer,
+        [](std::uint64_t pointer, std::size_t) { return pointer == 0x1000 ? std::string("cue") : std::string("?"); },
         [](std::uint64_t object) { return object == 0x2000 ? std::string("<Workspace>") : std::string("?"); });
     require(text == "v=-42 name=cue obj=<Workspace> pi=3.14 secret=<private> hex=ff 100%", "os_log composition: " + text);
+
+    // Never dereference a private string or call -description on a private
+    // object. A packed privacy bit and a format annotation each suffice.
+    buffer = {3, 8};
+    add(0x21, 0x1000, 8);
+    add(0x40, 0x2000, 8);
+    add(0x02, 4321, 4);
+    add(0x70, 0x68736168, 8);  // hash mask
+    add(0x10, 4, 4);           // string length
+    add(0x21, 0x3000, 8);
+    add(0x25, 0x4000, 8);
+    add(0x00, 13, 4);
+    const auto redacted = logs::compose("%{public}s %@ %{private}u %{private,mask.hash}.*s %s %d", buffer,
+        [](std::uint64_t, std::size_t) -> std::string { throw std::runtime_error("private log string read"); },
+        [](std::uint64_t) -> std::string { throw std::runtime_error("private log object described"); });
+    require(redacted == "<private> <private> <private> <private> <private> 13", "os_log privacy and alignment");
+    buffer = {2, 2};
+    add(0x12, 3, 4);           // literal precision is encoded as its own count
+    add(0x22, 0x1000, 8);
+    const auto bounded = logs::compose("%{public}.3s", buffer, [](std::uint64_t pointer, std::size_t limit) {
+        require(pointer == 0x1000 && limit == 3, "os_log respects the caller's readable range");
+        return std::string("abc");
+    }, {});
+    require(bounded == "abc", "os_log precision");
 }
 
 void test_system_functions(Fixture& f) {
@@ -177,6 +201,9 @@ void test_system_functions(Fixture& f) {
     require(f.send(store_class, "localStoreAndReturnError:", {error_cell}) == 0 && f.engine.read64(error_cell) != 0, "the local store needs an entitlement");
     const auto store = f.send(store_class, "storeWithScope:error:", {1, 0});
     const auto enumerator = f.send(store, "entriesEnumeratorWithOptions:position:predicate:error:", {1, 0, 0, 0});
+    const auto framework = "/System/Library/Frameworks/OSLog.framework/Versions/A/OSLog";
+    require(f.send(enumerator, "isKindOfClass:", {f.symbol(framework, "_OBJC_CLASS_$_OSLogEnumerator")}) & 1,
+            "OSLogStore returns an OSLogEnumerator from the public framework");
     const auto entry = f.send(enumerator, "nextObject");
     require(entry && f.text(f.send(entry, "composedMessage")) == "cue 5 failed" && f.send(entry, "level") == 4 &&
             f.text(f.send(entry, "subsystem")) == "com.figure53.qlab.test", "OSLogStore enumerates this process's entries");
@@ -194,6 +221,15 @@ void test_xpc(Fixture& f) {
     require(f.send(connection, "remoteObjectInterface") == interface && f.text(f.send(connection, "serviceName")) == "org.sparkle-project.Downloader",
             "NSXPCConnection configuration");
     require(failure_of([&] { f.send(connection, "resume"); }).starts_with("unsupported:"), "NSXPCConnection resume fails explicitly");
+}
+
+// This new ProcessContext uses the same host as the fixture that logged
+// "cue 5 failed". Current-process enumeration must start empty again.
+void test_fresh_log_store() {
+    Fixture fresh;
+    const auto store = fresh.send(fresh.cls("OSLogStore"), "storeWithScope:error:", {1, 0});
+    const auto entries = fresh.send(store, "entriesEnumeratorAndReturnError:", {0});
+    require(store && entries && !fresh.send(entries, "nextObject"), "OSLogStore leaked entries across guest processes");
 }
 
 void test_libsystem_extras(Fixture& f) {
@@ -262,12 +298,15 @@ void test_libsystem_extras(Fixture& f) {
 int main() {
     try {
         test_log_composition();
-        Fixture fixture;
-        test_locks(fixture);
-        test_file_handles(fixture);
-        test_system_functions(fixture);
-        test_xpc(fixture);
-        test_libsystem_extras(fixture);
+        {
+            Fixture fixture;
+            test_locks(fixture);
+            test_file_handles(fixture);
+            test_system_functions(fixture);
+            test_xpc(fixture);
+            test_libsystem_extras(fixture);
+        }
+        test_fresh_log_store();
         std::cout << "Alchemy libSystem Foundation pieces tests passed\n";
         return 0;
     } catch (const std::exception& error) {

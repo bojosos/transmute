@@ -31,12 +31,17 @@ struct EnumeratorState final : ObjectPayload { std::mutex mutex; std::vector<Add
 } // namespace
 
 void install_os_log_store(Support& support) {
+    const auto default_log = support.process.resolve(libsystem, "__os_log_default");
+    const auto store = default_log ? support.objc.find_host_state<logs::Store>(default_log->address) : nullptr;
+    if (!store) fail("OSLogStore needs the process's default log");
     ProcessContext::add_provider_library(std::string(oslog_framework));
     const auto store_class = support.declare_class("OSLogStore", "NSObject", oslog_framework);
     const auto position = support.declare_class("OSLogPosition", "NSObject", oslog_framework);
     const auto entry = support.declare_class("OSLogEntry", "NSObject", oslog_framework);
     const auto entry_log = support.declare_class("OSLogEntryLog", "OSLogEntry", oslog_framework);
-    const auto enumerator = support.declare_class("_OSLogEnumerator", support.objc.find_class("NSEnumerator") ? "NSEnumerator" : "NSObject");
+    const auto enumerator = support.declare_class("OSLogEnumerator",
+        support.objc.find_class("NSEnumerator") ? "NSEnumerator" : "NSObject", oslog_framework);
+    const auto concrete = support.declare_class("_OSLogEnumerator", "OSLogEnumerator");
     support.objc.add_native_protocol(entry_log, "OSLogEntryFromProcess");
     support.objc.add_native_protocol(entry_log, "OSLogEntryWithPayload");
 
@@ -67,11 +72,11 @@ void install_os_log_store(Support& support) {
         const auto uptime = static_cast<double>(support.call(libsystem, "_mach_absolute_time", {})) / 1e9;   // nanoseconds here
         s.x[0] = make_position(CoreFoundation::absolute_time_now() - uptime + std::bit_cast<double>(s.v[0][0]));
     }, "@@:d");
-    const auto entries_from = [&support, entry_log, enumerator](std::uint64_t options, Address position_object, Address predicate) {
+    const auto entries_from = [&support, entry_log, concrete, store](std::uint64_t options, Address position_object, Address predicate) {
         constexpr std::uint64_t reverse = 1;
         double from = -INFINITY;
         if (position_object) if (const auto state = support.objc.find_host_state<PositionState>(position_object)) from = state->date;
-        auto list = logs::entries();
+        auto list = store->entries();
         if (options & reverse) std::reverse(list.begin(), list.end());
         auto state = std::make_shared<EnumeratorState>();
         for (auto& value : list) {
@@ -85,7 +90,7 @@ void install_os_log_store(Support& support) {
             }
             state->entries.push_back(object);
         }
-        return autoreleased(support, make_object(support, enumerator, state));
+        return autoreleased(support, make_object(support, concrete, state));
     };
     support.method(store_class, "entriesEnumeratorWithOptions:position:predicate:error:", [entries_from](CpuState& s, GuestMemory&) {
         s.x[0] = entries_from(s.x[2], s.x[3], s.x[4]);
