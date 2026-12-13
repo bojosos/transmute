@@ -8,7 +8,24 @@ import Foundation
 
 @main
 struct SwiftDispatchTimer {
+    enum Failure: Error { case expected }
+
     static func main() {
+        let queue = DispatchQueue(label: "group")
+        let group = DispatchGroup()
+        group.enter()
+        let busy = group.wait(timeout: .now()) == .timedOut
+        group.leave()
+        let completed = group.wait(timeout: .now()) == .success
+        let number = queue.sync { 42 }
+        var caught = false
+        do {
+            try queue.sync { throw Failure.expected }
+        } catch Failure.expected { caught = true } catch {}
+        queue.async(group: group) {}
+        group.wait()
+        print("group", busy, completed, number, caught)
+
         print("interval", DispatchTimeInterval.seconds(1) == .milliseconds(1000), DispatchTimeInterval.never == .seconds(1))
 
         // The handler counts on the timer's queue; the main thread polls the count (raw memory, an aligned word).

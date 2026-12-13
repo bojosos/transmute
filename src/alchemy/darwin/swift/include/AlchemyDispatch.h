@@ -23,6 +23,8 @@ __attribute__((objc_runtime_visible)) __attribute__((swift_name("DispatchQueue")
 @end
 __attribute__((objc_runtime_visible)) __attribute__((swift_name("DispatchGroup")))
 @interface OS_dispatch_group : OS_dispatch_object
+/* Swift's DispatchGroup() must call dispatch_group_create, not NSObject.init. */
+- (instancetype)init __attribute__((unavailable));
 @end
 /* Dispatch sources, as Apple's headers declare them for Swift: the class OS_dispatch_source (DispatchSource), the
    protocol of the same name every source adopts (DispatchSourceProtocol), and one protocol per source type
@@ -90,10 +92,14 @@ __attribute__((swift_private)) static inline bool _alchemy_dispatch_has_autorele
 }
 void dispatch_set_target_queue(dispatch_object_t object, dispatch_queue_t _Nullable queue) __attribute__((swift_private));
 void dispatch_async(dispatch_queue_t queue, dispatch_block_t block) __attribute__((swift_private));
+void dispatch_sync(dispatch_queue_t queue, dispatch_block_t __attribute__((noescape)) block) __attribute__((swift_private));
 void dispatch_barrier_async(dispatch_queue_t queue, dispatch_block_t block) __attribute__((swift_private));
 void dispatch_group_async(dispatch_group_t group, dispatch_queue_t queue, dispatch_block_t block) __attribute__((swift_private));
+dispatch_group_t dispatch_group_create(void)
+    __attribute__((ns_returns_retained)) __attribute__((swift_name("DispatchGroup.init()")));
 void dispatch_group_enter(dispatch_group_t group) __attribute__((swift_private));
 void dispatch_group_leave(dispatch_group_t group) __attribute__((swift_private));
+long dispatch_group_wait(dispatch_group_t group, dispatch_time_t timeout) __attribute__((swift_private));
 const char* dispatch_queue_get_label(dispatch_queue_t _Nullable queue) __attribute__((swift_private));
 
 /* Times, the global queues, group notification and work-item blocks (the Swift API of Maccy and Pika). */

@@ -1,3 +1,4 @@
+group true true 42 true
 interval true false
 timer 3
 done

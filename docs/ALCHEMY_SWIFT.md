@@ -418,6 +418,11 @@ The Dispatch overlay adds the timer source the camera extension uses:
 timer source type and `dispatch_source_set_timer`. An infinite interval means
 the timer fires once.
 
+`DispatchGroup()` uses the guest dispatch runtime. The Swift overlay
+supports `enter()`, `leave()`, `wait()` and `wait(timeout:)`. The generic
+`DispatchQueue.sync(execute:)` runs on the target queue and returns the
+closure's value or rethrows its error.
+
 Guest tests: `alchemy_swift_overlay_members`
 (`tests/fixtures/macos/swift_overlay_members.swift`) and `alchemy_swift_dispatch_timer`
 (`tests/fixtures/macos/swift_dispatch_timer.swift`).
@@ -477,8 +482,11 @@ stored for that identity. The zero- and two-argument forms support
 inside a callback schedule another refresh.
 
 With an existing full Swift build, run
-`./scripts/build_alchemy_swift.ps1 -SwiftUIOnly -Jobs 2` to rebuild the
-SwiftUI overlay against the installed dependencies. Reconfigure CMake
+`./scripts/build_alchemy_swift.ps1 -OverlayOnly Foundation,Dispatch -Jobs 1`
+in PowerShell to rebuild those overlays against the installed dependencies.
+You can select `SwiftUI` the same way or use `-SwiftUIOnly`. This mode
+reuses the built Swift modules and the Combine helper module map under
+`obj/`. It updates provenance for the selected libraries. Reconfigure CMake
 before building `alchemy_swift_swiftui_app_fixture` if the previous build
 predates the hosting implementation.
 

@@ -170,6 +170,15 @@ extension DispatchQueue {
         return String(cString: __dispatch_queue_get_label(self))
     }
 
+    /// Execute on this queue and propagate the closure's return value or error.
+    public func sync<T>(execute work: () throws -> T) rethrows -> T {
+        return try withoutActuallyEscaping(work) { body in
+            var result: Result<T, Error>!
+            __dispatch_sync(self) { result = Result(catching: body) }
+            return try result.get()
+        }
+    }
+
     /// Schedules a block asynchronously for execution and optionally associates it with a dispatch group.
     public func async(group: DispatchGroup? = nil, qos: DispatchQoS = .unspecified, flags: DispatchWorkItemFlags = [],
                       execute work: @escaping @convention(block) () -> Void) {
@@ -311,7 +320,20 @@ public class DispatchWorkItem {
 
 // ---- DispatchGroup -------------------------------------------------------------------
 
+public enum DispatchTimeoutResult: Equatable, Sendable {
+    case success, timedOut
+}
+
 extension DispatchGroup {
+    public func enter() { __dispatch_group_enter(self) }
+    public func leave() { __dispatch_group_leave(self) }
+
+    public func wait() { _ = __dispatch_group_wait(self, DispatchTime.distantFuture.rawValue) }
+
+    public func wait(timeout: DispatchTime) -> DispatchTimeoutResult {
+        return __dispatch_group_wait(self, timeout.rawValue) == 0 ? .success : .timedOut
+    }
+
     /// Schedules a block to run on a queue when every task in the group has finished.
     public func notify(qos: DispatchQoS = .unspecified, flags: DispatchWorkItemFlags = [], queue: DispatchQueue,
                        execute work: @escaping @convention(block) () -> Void) {

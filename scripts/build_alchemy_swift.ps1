@@ -13,8 +13,9 @@ param(
     [int]$Jobs = [Environment]::ProcessorCount,
     [switch]$Fetch,
     [switch]$FetchToolchain,
-    # Rebuild just the SwiftUI overlay against a previous -Library all build.
-    [switch]$SwiftUIOnly
+    # Rebuild selected overlays against a previous -Library all build.
+    [switch]$SwiftUIOnly,
+    [ValidateSet('Foundation', 'Dispatch', 'SwiftUI')][string[]]$OverlayOnly = @()
 )
 # Builds the open-source Swift 6.2 runtime and standard library as guest
 # ARM64 Mach-O libraries for the /usr/lib/swift identities (see
@@ -23,7 +24,9 @@ param(
 # headers, and the project-authored Darwin declarations in runtime/swift/include
 # and runtime/include. No Apple SDK is used.
 $ErrorActionPreference = 'Stop'
-if ($SwiftUIOnly -and $Library -ne 'all') { throw '-SwiftUIOnly is incompatible with -Library core' }
+if ($SwiftUIOnly) { $OverlayOnly += 'SwiftUI' }
+$partialBuild = $OverlayOnly.Count -gt 0
+if ($partialBuild -and $Library -ne 'all') { throw 'Rebuilding individual overlays requires -Library all' }
 $swiftTag = 'swift-6.2-RELEASE'
 $swiftCommit = '1ff1cc1170617ab23ab74aa8b741c8daca1903f6'
 $dispatchCommit = 'a554fa8222f7d30d6286b10480ef1e188e0b5420'
@@ -184,7 +187,7 @@ function Needs-Build([string]$output, [string]$signature, [string[]]$inputs, [sw
     return $false
 }
 
-if (!$SwiftUIOnly) {
+if (!$partialBuild) {
 # --- gyb expansion.
 $coreGyb = @('AtomicInt', 'FloatingPointParsing', 'FloatingPointTypes', 'IntegerTypes', 'LegacyInt128',
     'UnsafeBufferPointer', 'UnsafeRawBufferPointer', 'Tuple', 'SIMDConcreteOperations', 'SIMDVectorTypes')
@@ -417,7 +420,7 @@ function Link-Library([string]$name, [string]$installName, [string[]]$objects, [
         @($aliases | ForEach-Object { $pair = $_ -split '=', 2; @('-alias', $pair[0], $pair[1]) })) "$obj/link-$name"
     Write-Host "Built $dylib"
 }
-if (!$SwiftUIOnly) {
+if (!$partialBuild) {
     Link-Library 'swiftCore' '/usr/lib/swift/libswiftCore.dylib' @($coreObjects + $cObjects) @($cxx)
 }
 
@@ -461,7 +464,7 @@ function Expand-Gyb([string]$source, [string]$output) {
     & $Python -I "$repo/scripts/alchemy_swift_gyb.py" "$swift/utils" -DCMAKE_SIZEOF_VOID_P=8 '--line-directive=' -o $output $source
     if ($LASTEXITCODE) { throw "gyb failed: $source" }
 }
-if ($Library -eq 'all' -and !$SwiftUIOnly) {
+if ($Library -eq 'all' -and !$partialBuild) {
     # /usr/lib/swift/libswiftDarwin.dylib (Platform/CMakeLists.txt: swift_platform_sources, POSIXError, MachError and
     # Darwin.swift.gyb, an SDK overlay).
     $platform = "$swift/stdlib/public/Platform"
@@ -581,6 +584,7 @@ $overlayFlags = @('-frontend', '-c', '-target', 'arm64-apple-macosx11.0', '-pars
     '-I', "$swift/stdlib/public/SwiftShims/swift/shims", '-module-cache-path', "$obj/module-cache") +
     @($sysroot | ForEach-Object { @('-Xcc', "-I$_") })
 $null = New-Item -ItemType Directory -Force -Path "$obj/overlays"
+$rebuilt = [System.Collections.Generic.List[string]]::new()
 # An overlay module: its *.swift sources (by default runtime/swift/overlays/<Module>)
 # compiled into `$fileName` with install name `$installName`, linked against
 # libswiftCore and the given already-built `$dependencies` (output file names).
@@ -591,6 +595,7 @@ function Build-Overlay([string]$module, [string]$library, [string]$sourceDirecto
         [string]$installName = "/usr/lib/swift/lib$library.dylib", [string]$fileName = "lib$library.dylib",
         [string[]]$dependencies = @(), [string[]]$extraFlags = @(), [string[]]$extraInputs = @(), [switch]$concurrency,
         [string[]]$aliases = @()) {
+    if ($partialBuild -and $OverlayOnly -notcontains $module) { return }
     $sources = @(Get-ChildItem -LiteralPath $sourceDirectory -Filter '*.swift' | Sort-Object Name | ForEach-Object { Slash $_.FullName })
     if (!$sources.Count) { throw "No Swift sources for overlay $module in $sourceDirectory" }
     $objects = @($sources | ForEach-Object { "$obj/overlays/$module-" + [System.IO.Path]::GetFileNameWithoutExtension($_) + '.o' })
@@ -598,7 +603,7 @@ function Build-Overlay([string]$module, [string]$library, [string]$sourceDirecto
     $flags = $base + $extraFlags + @('-module-name', $module, '-module-link-name', $library,
         '-emit-module-path', "$obj/overlays/$module.swiftmodule")
     $signature = ($flags + $sources) -join "`n"
-    if ($SwiftUIOnly -or (Needs-Build $objects[-1] $signature @($sources + $extraInputs))) {
+    if ($partialBuild -or (Needs-Build $objects[-1] $signature @($sources + $extraInputs))) {
         $arguments = $flags + $sources
         foreach ($object in $objects) { $arguments += @('-o', $object) }
         Invoke-Tool $frontend $arguments "$obj/overlays/$module"
@@ -606,6 +611,11 @@ function Build-Overlay([string]$module, [string]$library, [string]$sourceDirecto
     }
     Link-Library $library $installName $objects (@($cxx, "$out/libswiftCore.dylib") + @($dependencies | ForEach-Object { "$out/$_" })) $fileName `
         $aliases
+    if ($partialBuild) { $rebuilt.Add($fileName) }
+}
+function Build-FoundationOverlay {
+    Build-Overlay 'Foundation' 'swiftFoundation' -dependencies @('libswiftObjectiveC.dylib', 'Combine', 'libswift_Concurrency.dylib',
+        'libswiftDarwin.dylib')
 }
 # Overlays authored outside runtime/swift/overlays (QLab gap group G6,
 # src/alchemy/darwin/swift): Apple SDK Swift modules that
@@ -646,7 +656,7 @@ $extraOverlays = @(
 )
 $extraIncludeRoots = [System.Collections.Generic.List[string]]::new()
 $combineObj = "$obj/combine"
-if ($Library -eq 'all' -and !$SwiftUIOnly) {
+if ($Library -eq 'all' -and !$partialBuild) {
     # /usr/lib/swift/libswiftObjectiveC.dylib first: once its module exists, SEL imports as ObjectiveC.Selector and
     # NSObject is Hashable in every overlay built after it.
     Build-Overlay 'ObjectiveC' 'swiftObjectiveC'
@@ -701,8 +711,7 @@ if ($Library -eq 'all' -and !$SwiftUIOnly) {
     # os_unfair_lock) need Combine, _Concurrency and Darwin. Foundation's interface names Combine, so every overlay
     # compiled after it (any that imports Foundation) finds those modules too.
     $overlayFlags += @('-I', $stdlibObj, '-I', $combineObj)
-    Build-Overlay 'Foundation' 'swiftFoundation' -dependencies @('libswiftObjectiveC.dylib', 'Combine', 'libswift_Concurrency.dylib',
-        'libswiftDarwin.dylib')
+    Build-FoundationOverlay
     Build-Overlay 'os' 'swiftos'
     # /usr/lib/swift/libswift_StringProcessing.dylib: the collection algorithms of Swift's string processing library
     # (trimPrefix); Regex is not here yet.
@@ -718,15 +727,16 @@ if ($Library -eq 'all' -and !$SwiftUIOnly) {
 if ($Library -eq 'all') {
     $swiftUIDependencies = @('libswiftCoreGraphics.dylib', 'Combine', 'libswiftFoundation.dylib', 'libswiftos.dylib',
         'libswiftObservation.dylib', 'libswift_Concurrency.dylib', 'libswiftUniformTypeIdentifiers.dylib', 'DeveloperToolsSupport')
-    if ($SwiftUIOnly) {
+    if ($partialBuild) {
         $required = $swiftUIDependencies + @('provenance.json', 'libswiftCore.dylib', 'libswiftDarwin.dylib',
-            'libswiftObjectiveC.dylib', 'libswiftCoreFoundation.dylib', 'obj/core/Swift.swiftmodule', 'obj/combine/Combine.swiftmodule')
+            'libswiftObjectiveC.dylib', 'libswiftCoreFoundation.dylib', 'obj/core/Swift.swiftmodule', 'obj/combine/Combine.swiftmodule',
+            'obj/combine/helpers/module.modulemap')
         $required += @('Observation', '_Concurrency', 'Darwin' | ForEach-Object { "obj/stdlib/$_.swiftmodule" })
         $required += @('CoreGraphics', 'CoreFoundation', 'Foundation', 'ObjectiveC', 'os', 'UniformTypeIdentifiers',
             'DeveloperToolsSupport' | ForEach-Object { "obj/overlays/$_.swiftmodule" })
         foreach ($file in $required) {
             if (!(Test-Path -LiteralPath "$out/$file" -PathType Leaf)) {
-                throw "Missing $out/$file. Run a full -Library all build before using -SwiftUIOnly."
+                throw "Missing $out/$file. Run a full -Library all build before rebuilding individual overlays."
             }
         }
         $previous = Get-Content -LiteralPath "$out/provenance.json" -Raw | ConvertFrom-Json
@@ -734,6 +744,7 @@ if ($Library -eq 'all') {
             throw 'Incompatible Swift runtime. Run a full -Library all build first.'
         }
         $overlayFlags += @('-I', $stdlibObj, '-I', $combineObj)
+        Build-FoundationOverlay
     }
     # /System/Library/Frameworks/SwiftUI.framework/Versions/A/SwiftUI (runtime/swift/swiftui): SwiftUI's declarations
     # over AppKit, with an explicit stop in every body Alchemy does not implement yet. ForEach.create is declared in
@@ -742,16 +753,8 @@ if ($Library -eq 'all') {
     Build-Overlay 'SwiftUI' 'SwiftUI' "$repo/runtime/swift/swiftui" '/System/Library/Frameworks/SwiftUI.framework/Versions/A/SwiftUI' 'SwiftUI' `
         -dependencies $swiftUIDependencies -concurrency -aliases @(
         '_$s7SwiftUI7ForEachV6create_2id7contentACyxq_q0_Gx_s7KeyPathCy7ElementQzq_Gq0_AKctFZ=_$s7SwiftUI7ForEachVAAE6create_2id7contentACyxq_q0_Gx_s7KeyPathCy7ElementQzq_Gq0_AKctFZ')
-    if ($SwiftUIOnly) {
-        # Preserve the inputs and hashes of the runtime we actually reused.
-        $previous.outputs = @($previous.outputs | Where-Object { $_.name -ne 'SwiftUI' }) + @([ordered]@{
-            name = 'SwiftUI'; sha256 = (Get-FileHash -LiteralPath "$out/SwiftUI" -Algorithm SHA256).Hash.ToLowerInvariant()
-            build_script_sha256 = $scriptHash
-        })
-        $previous | ConvertTo-Json -Depth 8 | Set-Content -LiteralPath "$out/provenance.json" -Encoding utf8
-        return
-    }
     foreach ($overlay in $extraOverlays) {
+        if ($partialBuild -and $OverlayOnly -notcontains $overlay.Module) { continue }
         if (!(Test-Path -LiteralPath $overlay.Source)) { continue }
         $extraFlags = @()
         $extraInputs = @()
@@ -762,6 +765,18 @@ if ($Library -eq 'all') {
             if (!$extraIncludeRoots.Contains($include)) { $extraIncludeRoots.Add($include) }
         }
         Build-Overlay $overlay.Module $overlay.Library $overlay.Source $overlay.Install $overlay.File $overlay.Dependencies $extraFlags $extraInputs
+    }
+    if ($partialBuild) {
+        # Preserve the inputs and hashes of the runtime we actually reused.
+        if ($rebuilt.Count -ne @($OverlayOnly | Sort-Object -Unique).Count) { throw 'A requested overlay was not built' }
+        $previous.outputs = @($previous.outputs | Where-Object { $rebuilt -notcontains $_.name }) + @(foreach ($file in $rebuilt) {
+            [ordered]@{
+                name = $file; sha256 = (Get-FileHash -LiteralPath "$out/$file" -Algorithm SHA256).Hash.ToLowerInvariant()
+                build_script_sha256 = $scriptHash
+            }
+        })
+        $previous | ConvertTo-Json -Depth 8 | Set-Content -LiteralPath "$out/provenance.json" -Encoding utf8
+        return
     }
 }
 
