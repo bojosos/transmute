@@ -1220,7 +1220,7 @@ void DarwinServices::Impl::install_process_services() {
                     case 4: {
                         const auto directory = translate_path(action.path);
                         std::error_code error;
-                        if (!std::filesystem::is_directory(directory, error)) throw ServiceError{enotdir};
+                        if (!std::filesystem::is_directory(directory, error)) throw ServiceError{error ? host_error(error) : enotdir};
                         table.cwd = directory; break;
                     }
                     case 5: {

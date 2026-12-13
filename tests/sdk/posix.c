@@ -46,6 +46,19 @@ static int check_limits(char *self) {
 static volatile sig_atomic_t caught;
 static void on_user(int sig) { caught = sig; }
 
+static int spawn_chdir_error(const char *directory) {
+    posix_spawn_file_actions_t actions;
+    if (posix_spawn_file_actions_init(&actions)) return -1;
+    char *args[] = { "sh", "-c", ":", NULL };
+    pid_t pid;
+    int result = -1;
+    if (!posix_spawn_file_actions_addchdir_np(&actions, directory)) {
+        result = posix_spawn(&pid, "/bin/sh", &actions, NULL, args, environ);
+        if (!result) waitpid(pid, NULL, 0);
+    }
+    return posix_spawn_file_actions_destroy(&actions) ? -1 : result;
+}
+
 static int check_shell(void) {
     // spawnp passes an argv vector. A literal semicolon and dollar sign must
     // not turn it into a second shell command or a parameter expansion.
@@ -144,6 +157,8 @@ int main(int argc, char **argv) {
         usage.ru_utime.tv_usec >= 1000000) return 15;
     int shell = check_shell();
     if (shell) return shell;
+    if (spawn_chdir_error(argv[0]) != ENOTDIR) return 32;
+    if (spawn_chdir_error("./missing-alchemy-sdk-directory") != ENOENT) return 33;
     puts("SDK POSIX passed");
     return 0;
 }

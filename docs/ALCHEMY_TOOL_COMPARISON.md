@@ -38,6 +38,21 @@ formats a file under a path with spaces. The check verifies that a dry
 run leaves the file alone and that a second check sees a clean file.
 See also the [SwiftFormat project check](ALCHEMY_SWIFT.md#running-a-precompiled-macos-cli).
 
+The [Node.js check](../scripts/apps-wave/verify_node_tools.py) runs a local
+macOS ARM64 distribution, including its bundled npm. Node 26.13.0 and npm
+11.20.0 passed here. The guest checks child arguments and working directories,
+binary pipes, IPC messages, worker transfers, package exports and file
+operations. A missing child directory must produce `ENOENT`, while a regular
+file in its place produces `ENOTDIR`. The host checks the names, bytes and
+SHA-512 integrity of the offline npm archive and verifies that a malformed
+manifest leaves the previous archive unchanged. Lifecycle scripts are disabled.
+
+```powershell
+python.exe -I scripts/apps-wave/verify_node_tools.py `
+  --alchemy build-fx/Release/alchemy-fx.exe --runtime artifacts/alchemy-llvm-arm64 `
+  --node C:/tools/mac/node-v26.13.0-darwin-arm64/bin/node
+```
+
 The [Go toolchain check](../scripts/apps-wave/verify_go_tools.py) uses a local
 macOS ARM64 Go distribution. It passed here with Go 1.27.3. It runs `gofmt`,
 compiles a package both directly and through `go tool compile`, compares the
