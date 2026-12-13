@@ -12,6 +12,7 @@
 #include "alchemy/inspection.hpp"
 #include "alchemy/process.hpp"
 #include "alchemy/runtime_libraries.hpp"
+#include "expat_output.hpp"
 
 #include <filesystem>
 #include <fstream>
@@ -25,10 +26,7 @@
 
 namespace {
 
-const std::string expected =
-    "Expat 2.8.5: elements 4 depth 2 attributes 4 comments 1 pi 1 cdata 1 doctype installer default 77 lines 10 "
-    "text f\xC3\xBCrBlendera<b&ccaf\xC3\xA9\xE2\x98\xBA&<done> checksum 471889384\n"
-    "Expat error 7 (mismatched tag) line 3; namespace urn:alchemy|c; encoding \xD1\x81\xD1\x82\n";
+using expat_fixture::expected;
 
 void require(bool condition, const std::string& message) {
     if (!condition) throw std::runtime_error(message);
@@ -219,6 +217,9 @@ Run process(const std::vector<std::string>& command) {
 }
 
 void fx(const std::string& alchemy_fx, const std::filesystem::path& program, const std::filesystem::path& runtime) {
+    // Exercise only the packs named by this test, even in a developer build
+    // adjacent to artifacts/ or a shell with ALCHEMY_RUNTIME_DIR configured.
+    SetEnvironmentVariableW(L"ALCHEMY_RUNTIME_DIR", nullptr);
     for (const bool rebased : {false, true}) {
         std::vector<std::string> command{alchemy_fx, "--no-auto-runtime", "--runtime-dir", runtime.string()};
         if (rebased) { command.push_back("--load-base"); command.push_back("0x120000000"); }

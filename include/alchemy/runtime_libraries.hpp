@@ -55,7 +55,8 @@ void verify_runtime_library(const RuntimeLibraryIdentity& identity, const std::f
 
 // Expands a runtime directory: if `directory/provenance.json` exists, returns
 // {canonical(directory)}; otherwise returns sorted direct subdirectories that
-// contain a `provenance.json` (ignoring `.bak-*` backup directories).
+// contain a `provenance.json`. ARM64 discovery skips `.bak-*` backups and
+// `alchemy-*-x86_64` Intel packs. An explicit leaf is always preserved.
 [[nodiscard]] std::vector<std::filesystem::path> expand_runtime_directory(const std::filesystem::path& directory);
 
 // Discovers guest runtime pack directories in priority order:

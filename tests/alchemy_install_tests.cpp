@@ -490,6 +490,7 @@ void runtime_discovery_and_bottle_cli() {
     const auto root = alchemy::create_alchemy_root(scratch.base / "bottle");
     // Runtime pack expansion + discovery + inspection.
     const auto pack_a = root / ".alchemy" / "runtimes" / "alchemy-expat-arm64";
+    const auto intel = root / ".alchemy" / "runtimes" / "alchemy-expat-x86_64";
     const auto pack_b = scratch.base / "extra-runtimes" / "alchemy-sqlite-arm64";
     const auto pack_bak = root / ".alchemy" / "runtimes" / "alchemy-expat-arm64.bak-old";
     write(pack_a / "libexpat.1.dylib", "expat-bytes");
@@ -497,6 +498,7 @@ void runtime_discovery_and_bottle_cli() {
           "{\"source\":\"https://github.com/libexpat/libexpat\",\"outputs\":[{\"name\":\"libexpat.1.dylib\",\"sha256\":\"" +
               alchemy::sha256_file(pack_a / "libexpat.1.dylib") + "\"}]}");
     write(pack_bak / "provenance.json", "{\"source\":\"ignored\",\"outputs\":[]}");
+    write(intel / "provenance.json", "{\"target\":\"x86_64-apple-macos11\",\"outputs\":[]}");
     write(pack_b / "libsqlite3.dylib", "sqlite-bytes");
     write(pack_b / "provenance.json",
           "{\"source\":\"https://www.sqlite.org\",\"outputs\":[{\"name\":\"libsqlite3.dylib\",\"sha256\":\"" +
@@ -504,7 +506,8 @@ void runtime_discovery_and_bottle_cli() {
 
     const auto expanded = alchemy::expand_runtime_directory(root / ".alchemy" / "runtimes");
     require(expanded.size() == 1 && expanded[0].filename() == "alchemy-expat-arm64",
-            "expand_runtime_directory skips .bak-* and finds canonical packs");
+            "ARM64 discovery skips backup and Intel packs");
+    require(alchemy::expand_runtime_directory(intel).size() == 1, "an explicit Intel leaf is preserved");
     const std::vector<std::string> env{"ALCHEMY_RUNTIME_DIR=" + alchemy::path_utf8(scratch.base / "extra-runtimes")};
     const auto discovered = alchemy::discover_runtime_directories({}, root, env, true);
     require(discovered.size() >= 2, "discover_runtime_directories finds env and root runtimes");

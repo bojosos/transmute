@@ -428,6 +428,9 @@ std::vector<std::filesystem::path> expand_runtime_directory(const std::filesyste
         if (!entry.is_directory(error)) continue;
         const auto name = utf8(entry.path().filename());
         if (name.find(".bak-") != std::string::npos) continue;
+        // This directory scan feeds the ARM64 runners. The Intel runner
+        // takes explicit leaves and both builds use the same install names.
+        if (name.starts_with("alchemy-") && name.ends_with("-x86_64")) continue;
         if (std::filesystem::is_regular_file(entry.path() / "provenance.json", error)) {
             const auto canonical = std::filesystem::canonical(entry.path(), error);
             children.push_back(error ? entry.path() : canonical);

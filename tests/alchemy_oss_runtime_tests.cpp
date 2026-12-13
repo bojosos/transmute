@@ -197,6 +197,8 @@ Run process(const std::vector<std::string>& command) {
 }
 
 void fx(const Test& test) {
+    // Installed packs must not satisfy the intentionally missing dependency.
+    SetEnvironmentVariableW(L"ALCHEMY_RUNTIME_DIR", nullptr);
     for (const bool rebased : {false, true}) {
         std::vector<std::string> command{test.alchemy_fx, "--no-auto-runtime"};
         for (const auto& runtime : test.runtimes) { command.push_back("--runtime-dir"); command.push_back(runtime.string()); }
