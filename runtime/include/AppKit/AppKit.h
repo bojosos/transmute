@@ -15,6 +15,7 @@ APPKIT_EXTERN double NSAppKitVersionNumber;
 
 #ifdef __OBJC__
 @class NSApplication, NSWindow, NSView, NSEvent, NSScreen, NSMenu, NSMenuItem, CALayer;
+@class NSPasteboard;
 @class NSViewController, NSWindowController, NSColor, NSImage, NSFont, NSCursor, NSToolbar;
 @class NSButton, NSTextField, NSTextView, NSControl, NSCell, NSGraphicsContext, UTType;
 typedef NSString *NSUserInterfaceItemIdentifier;
@@ -493,6 +494,10 @@ APPKIT_EXTERN NSAttributedStringKey const NSBackgroundColorAttributeName;
 @end
 @interface NSImage : NSObject
 + (NSImage *)imageNamed:(NSString *)name;
++ (NSArray<NSString *> *)imageTypes;
++ (NSArray<NSString *> *)imageUnfilteredTypes;
++ (BOOL)canInitWithPasteboard:(NSPasteboard *)pasteboard;
+- (instancetype)initWithPasteboard:(NSPasteboard *)pasteboard;
 #if __has_feature(blocks)
 + (NSImage *)imageWithSize:(NSSize)size flipped:(BOOL)flipped drawingHandler:(BOOL (^)(NSRect dst))handler;
 #endif
@@ -563,12 +568,21 @@ APPKIT_EXTERN NSAttributedStringKey const NSBackgroundColorAttributeName;
 @end
 
 typedef NSString *NSPasteboardType;
+typedef NSString *NSPasteboardName;
+typedef NSString *NSPasteboardReadingOptionKey;
+APPKIT_EXTERN NSPasteboardName const NSPasteboardNameGeneral, NSPasteboardNameDrag;
+APPKIT_EXTERN NSPasteboardReadingOptionKey const NSPasteboardURLReadingFileURLsOnlyKey;
+APPKIT_EXTERN NSPasteboardReadingOptionKey const NSPasteboardURLReadingContentsConformToTypesKey;
+APPKIT_EXTERN NSPasteboardType const NSFilenamesPboardType, NSPasteboardTypeURL;
 APPKIT_EXTERN NSPasteboardType const NSPasteboardTypeString;
 APPKIT_EXTERN NSPasteboardType const NSPasteboardTypeFileURL;
 APPKIT_EXTERN NSPasteboardType const NSPasteboardTypePNG;
 APPKIT_EXTERN NSPasteboardType const NSPasteboardTypeTIFF;
 @interface NSPasteboardItem : NSObject
 - (NSArray<NSPasteboardType> *)types;
+- (NSPasteboardType)availableTypeFromArray:(NSArray<NSPasteboardType> *)types;
+- (BOOL)setPropertyList:(id)propertyList forType:(NSPasteboardType)type;
+- (id)propertyListForType:(NSPasteboardType)type;
 - (BOOL)setString:(NSString *)string forType:(NSPasteboardType)type;
 - (NSString *)stringForType:(NSPasteboardType)type;
 - (BOOL)setData:(NSData *)data forType:(NSPasteboardType)type;
@@ -577,6 +591,16 @@ APPKIT_EXTERN NSPasteboardType const NSPasteboardTypeTIFF;
 @interface NSPasteboard : NSObject
 + (NSPasteboard *)generalPasteboard;
 + (NSPasteboard *)pasteboardWithUniqueName;
++ (NSPasteboard *)pasteboardWithName:(NSPasteboardName)name;
+- (NSPasteboardName)name;
+- (void)releaseGlobally;
+- (NSInteger)declareTypes:(NSArray<NSPasteboardType> *)types owner:(id)owner;
+- (NSInteger)addTypes:(NSArray<NSPasteboardType> *)types owner:(id)owner;
+- (NSPasteboardType)availableTypeFromArray:(NSArray<NSPasteboardType> *)types;
+- (NSArray<NSPasteboardItem *> *)pasteboardItems;
+- (BOOL)canReadItemWithDataConformingToTypes:(NSArray<NSString *> *)types;
+- (BOOL)canReadObjectForClasses:(NSArray<Class> *)classes options:(NSDictionary<NSPasteboardReadingOptionKey, id> *)options;
+- (NSArray *)readObjectsForClasses:(NSArray<Class> *)classes options:(NSDictionary<NSPasteboardReadingOptionKey, id> *)options;
 - (NSInteger)changeCount;
 - (NSInteger)clearContents;
 - (NSArray<NSPasteboardType> *)types;
@@ -585,6 +609,7 @@ APPKIT_EXTERN NSPasteboardType const NSPasteboardTypeTIFF;
 - (BOOL)setData:(NSData *)data forType:(NSPasteboardType)type;
 - (NSData *)dataForType:(NSPasteboardType)type;
 - (BOOL)writeObjects:(NSArray *)objects;
+- (id)propertyListForType:(NSPasteboardType)type;
 @end
 @interface NSWorkspace : NSObject
 + (NSWorkspace *)sharedWorkspace;

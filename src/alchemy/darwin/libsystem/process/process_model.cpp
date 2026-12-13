@@ -56,7 +56,7 @@ bool fork_child_may_call(std::string_view symbol) {
         "_setsid", "_setpgid", "_setpgrp", "_setgroups", "_setuid", "_seteuid", "_setreuid", "_setgid", "_setegid",
         "_setregid", "_initgroups", "_getenv", "_setenv", "_unsetenv",
         "_signal", "_sigaction", "_sigprocmask", "_pthread_sigmask", "_sigemptyset", "_sigfillset", "_sigaddset",
-        "_sigdelset", "_sigismember",
+        "_sigdelset", "_sigismember", "_raise", "_sigpending",
         "_execve", "_execv", "_execvp", "_execvP", "_execl", "_execle", "_execlp", "_fork", "_vfork", "_proc_pidinfo",
         "_posix_spawn", "_posix_spawnp", "_waitpid", "_wait4", "_wait", "_kill",
         "_nanosleep", "_usleep", "_sleep", "_clock_gettime", "_gettimeofday", "_time",
@@ -85,7 +85,7 @@ struct DarwinServices::Impl::ForkChild : ForkChildGuard {
     std::set<std::uint64_t> allocations;     // child-phase malloc blocks
     std::uint32_t pgid{}, sid{};             // inherited identity
     bool new_group{}, new_session{};         // setpgid(0, 0) / setsid() before exec
-    std::uint32_t pseudo_pid{};
+    std::uint32_t pseudo_pid{}, parent_pid{}, pending{};
     bool exec_attempted{}, spawned_any{};
     std::optional<SpawnedProcess> exec_process;
     std::string exec_program;                // guest path exec ran
@@ -120,6 +120,22 @@ std::array<DarwinServices::Impl::SignalAction, 32>& DarwinServices::Impl::signal
     return fork_child ? fork_child->actions : signal_actions;
 }
 
+void DarwinServices::Impl::discard_pending_signal(std::uint64_t signal) {
+    const auto bit = ~(1U << (signal - 1));
+    if (fork_child) {
+        fork_child->pending &= bit;
+        return;
+    }
+    process_pending &= bit;
+    for (auto& [identity, pending] : thread_pending) { static_cast<void>(identity); pending &= bit; }
+}
+
+std::uint32_t DarwinServices::Impl::pending_for_thread(std::uint64_t identity) {
+    if (fork_child) return fork_child->pending;
+    const auto found = thread_pending.find(identity);
+    return process_pending | (found == thread_pending.end() ? 0U : found->second);
+}
+
 // Called with `mutex` held.
 std::vector<std::string>* DarwinServices::Impl::fork_child_environment(bool create) {
     if (!fork_child) return nullptr;
@@ -142,6 +158,7 @@ void DarwinServices::Impl::set_credential(std::size_t index, std::uint32_t value
 }
 
 std::uint32_t DarwinServices::Impl::process_id() const {
+    if (fork_child) return fork_child->pseudo_pid;
     if (own_pid) return own_pid;
     return host::process::current_pid();
 }
@@ -548,7 +565,7 @@ void DarwinServices::Impl::install_process_services() {
         try { return add_file(std::move(record)); } catch (const ServiceError&) { return -1; }
     };
     // ---- identity ----
-    install("_getppid", [this](auto&, auto&) { return static_cast<std::uint64_t>(own_ppid); });
+    install("_getppid", [this](auto&, auto&) { return static_cast<std::uint64_t>(fork_child ? fork_child->parent_pid : own_ppid); });
     install("_getpgrp", [this](auto&, auto&) { return static_cast<std::uint64_t>(fork_child ? fork_child->pgid : own_pgid); });
     install("_getpgid", [this](auto& s, auto&) {
         const auto pid = static_cast<std::uint32_t>(s.x[0]);
@@ -707,6 +724,7 @@ void DarwinServices::Impl::install_process_services() {
         request.target = resolve(path, std::move(argv), request.envp);
         if (fork_child) {
             // The child side of an emulated fork: the real child process starts here.
+            request.ppid = fork_child->parent_pid;
             request.fds = child_descriptors(fork_child->table);
             request.new_group = fork_child->new_group; request.new_session = fork_child->new_session;
             if (fork_child->new_group) request.pgid = 0;
@@ -781,7 +799,7 @@ void DarwinServices::Impl::install_process_services() {
             { std::lock_guard lock(mutex); cwd = context.working_directory; mask = creation_mask; }
             child->table = snapshot_table<Impl, FdOverlay>(*this, cwd, mask);
         }
-        { std::lock_guard lock(mutex); child->actions = signal_table(); }
+        child->parent_pid = process_id();
         child->pgid = fork_child ? fork_child->pgid : own_pgid;
         child->sid = fork_child ? fork_child->sid : own_sid;
         { std::lock_guard lock(children_mutex); child->pseudo_pid = next_pseudo_pid; next_pseudo_pid += 2; }
@@ -789,6 +807,48 @@ void DarwinServices::Impl::install_process_services() {
 #ifdef ALCHEMY_WITH_GUI
         DeferredFrameworks::complete(context, "providers: fork");
 #endif
+        // A small single-threaded program may also finish in the worker.
+        // Save its mutable image and live malloc blocks while it is paused.
+        // Keep the exec-only contract for other address spaces: in particular
+        // never roll another thread's writes or a shared mapping back.
+        const auto caller = context.current_thread()->identity;
+        using SavedRange = std::pair<std::uint64_t, std::vector<std::uint8_t>>;
+        std::vector<SavedRange> saved;
+        const auto snapshot = [&]() -> const char* {
+            if (context.thread_identities().size() != 1) return "multiple guest threads";
+            if (vm_space.intersects(0, UINT64_MAX)) return "active VM mappings";
+            { std::lock_guard lock(mutex); if (!mappings.empty()) return "active file mappings"; }
+            const auto images = context.images();
+            if (images.empty()) return "missing loaded image metadata";
+            std::vector<std::pair<std::uint64_t, std::uint64_t>> ranges;
+            for (const auto& image : images) {
+                if (image.sections.empty()) return "missing image section metadata";
+                for (const auto& section : image.sections) {
+                    if (!section.size) continue;
+                    const auto info = m.query_region(section.address);
+                    if (!info) return "unmapped image section";
+                    if (info->writable) ranges.emplace_back(section.address, section.size);
+                    if (ranges.size() > 4096) return "too many private ranges";
+                }
+            }
+            if (!allocations.fork_ranges(ranges, 4096)) return "too many private ranges";
+            std::uint64_t remaining = 16 * 1024 * 1024;
+            for (const auto& [address, size] : ranges) {
+                if (!size) continue;
+                const auto info = m.query_region(address);
+                if (size > remaining) return "private data exceeds 16 MiB";
+                if (!info || !info->readable || !info->writable ||
+                    size > info->base + info->size - address) return "inaccessible private range";
+                remaining -= size;
+            }
+            for (const auto& [address, size] : ranges) {
+                if (!size) continue;
+                auto& bytes = saved.emplace_back(address, std::vector<std::uint8_t>(static_cast<std::size_t>(size))).second;
+                m.read_bytes(address, bytes);
+            }
+            return nullptr;
+        };
+        const auto isolation_error = snapshot();
         auto worker = EngineAdapter(parent_engine).create_worker(s.x[30], 0, 256 * 1024);
         worker->set_instruction_limit(context.instruction_limit);
         for (unsigned index = 1; index < 31; ++index) worker->set_initial_register(index, s.x[index]);
@@ -801,6 +861,14 @@ void DarwinServices::Impl::install_process_services() {
             throw ServiceError{enosys};
         }
         set_initial_vectors(*worker, s);
+        const auto child_identity = context.thread(*worker)->identity;
+        {
+            std::lock_guard lock(mutex);
+            child->actions = signal_table();
+            signal_masks[child_identity] = signal_masks[caller];
+            if (const auto found = alternate_stacks.find(caller); found != alternate_stacks.end())
+                alternate_stacks[child_identity] = found->second;
+        }
         std::string failure;
         bool stopped = false;
         std::thread host([&] {
@@ -810,9 +878,9 @@ void DarwinServices::Impl::install_process_services() {
             const auto previous_guard = guard;
             overlay = &child->table; fork_child = child.get(); guard = child.get();
             try {
-                static_cast<void>(worker->run());
-                if (!child->exec_process && !child->exit_status && !engine_stop_requested(*worker))
-                    failure = "the child returned from the function that called fork without exec";
+                const auto result = worker->run();
+                if (!child->exec_process && !child->exit_status && !child->fault_signal && !engine_stop_requested(*worker))
+                    child->exit_status = result.exit_code & 0xffU;
                 stopped = engine_stop_requested(*worker);
             } catch (const ForkChildEnd&) {
             } catch (const ForkChildViolation& violation) {
@@ -828,12 +896,18 @@ void DarwinServices::Impl::install_process_services() {
             context.release_thread(*worker);
         });
         host.join();
+        {
+            std::lock_guard lock(mutex);
+            signal_masks.erase(child_identity);
+            alternate_stacks.erase(child_identity);
+        }
         worker.reset();
         m.write_bytes(s.sp, stack);
+        for (const auto& [address, bytes] : saved) m.write_bytes(address, bytes);
         for (const auto address : child->allocations) { try { release(address); } catch (...) {} }
         if (stopped) throw ServiceError{89};
-        if (!failure.empty() || (child->exit_status && !child->exec_attempted && !child->spawned_any)) {
-            if (failure.empty()) failure = "the child called _exit before any exec (a fork without exec is not supported)";
+        if (!failure.empty() || (isolation_error && child->exit_status && !child->exec_attempted && !child->spawned_any)) {
+            if (failure.empty()) failure = std::string("cannot isolate child exiting without exec: ") + isolation_error;
             std::cerr << "alchemy: fork emulation: " << failure << "; fork() fails with ENOSYS" << std::endl;
             throw ServiceError{enosys};
         }
@@ -843,7 +917,7 @@ void DarwinServices::Impl::install_process_services() {
             if (fork_child) fork_child->spawned_any = true;
             return spawned.pid;
         }
-        // A fault, or _exit after a failed exec or after starting a grandchild.
+        // A fault, signal, or child exit without a running process.
         std::lock_guard lock(children_mutex);
         Child pseudo; pseudo.pid = child->pseudo_pid; pseudo.pgid = child->pgid;
         pseudo.pseudo_status = child->fault_signal ? child->fault_signal : (*child->exit_status & 0xff) << 8;
@@ -1174,9 +1248,14 @@ void DarwinServices::Impl::install_process_services() {
             if (action.flags & 4) { std::lock_guard lock(mutex); signal_table()[static_cast<std::size_t>(signal)] = SignalAction{}; }   // SA_RESETHAND
             const auto identity = context.current_thread()->identity;
             std::optional<std::uint64_t> stack_top;
-            if (action.flags & 1) {   // SA_ONSTACK
+            std::uint32_t previous_mask;
+            {
                 std::lock_guard lock(mutex);
-                if (const auto found = alternate_stacks.find(identity); found != alternate_stacks.end() && !found->second.disabled && !found->second.active) {
+                auto& mask = signal_masks[identity];
+                previous_mask = mask;
+                const auto self = (action.flags & 0x10U) ? 0U : (1U << (signal - 1)); // SA_NODEFER
+                mask = (mask | action.mask | self) & ~((1U << 8) | (1U << 16)); // never block KILL/STOP
+                if (const auto found = alternate_stacks.find(identity); (action.flags & 1) && found != alternate_stacks.end() && !found->second.disabled && !found->second.active) {
                     stack_top = (found->second.base + found->second.size) & ~15ULL;
                     found->second.active = true;
                 }
@@ -1190,10 +1269,10 @@ void DarwinServices::Impl::install_process_services() {
                     static_cast<void>(EngineAdapter(context.calling_engine()).call(action.handler, arguments));
                 }
             };
-            const auto leave_stack = [&] {
-                if (!stack_top) return;
+            const auto leave_handler = [&] {
                 std::lock_guard lock(mutex);
-                alternate_stacks[identity].active = false;
+                signal_masks[identity] = previous_mask;
+                if (stack_top) alternate_stacks[identity].active = false;
             };
             try {
                 if (action.flags & 0x40) {   // SA_SIGINFO: (signal, siginfo_t*, ucontext*)
@@ -1204,8 +1283,9 @@ void DarwinServices::Impl::install_process_services() {
                     try { invoke_handler(info, 0); } catch (...) { context.release_guest(info); throw; }
                     context.release_guest(info);
                 } else invoke_handler(0, 0);
-            } catch (...) { leave_stack(); throw; }
-            leave_stack();
+            } catch (...) { leave_handler(); throw; }
+            leave_handler();
+            if (fork_child) return 0;
             {
                 std::lock_guard lock(mutex);
                 ++handled_signals;
@@ -1219,6 +1299,7 @@ void DarwinServices::Impl::install_process_services() {
             std::cerr << "alchemy: stopping a process (signal " << signal << ") is unsupported" << std::endl;
             throw ServiceError{enotsup_error};
         }
+        if (fork_child) fork_child_signal(static_cast<std::uint32_t>(signal));
         const auto reason = "Darwin signal " + std::to_string(signal) + " sent to the process itself (default action)";
         if constexpr (!engine_can_stop<transmute::ReferenceEngine>) {
             // The reference engine cannot carry a signal termination out of
@@ -1260,12 +1341,12 @@ void DarwinServices::Impl::install_process_services() {
     // pending while it is blocked: in the thread it is for, or for the process in `mask_owner` (the calling thread,
     // or the thread that armed the timer). SIG_IGN discards it. Not blocked, it is delivered now on the calling
     // thread; a signal for another thread waits until that thread unblocks it, waits for signals (sigsuspend,
-    // pause, sigwait) or changes its mask; it does not interrupt the thread. SIGKILL and SIGSTOP cannot be blocked.
-    // Dispatch signal sources (signal_observed) see every signal generated.
+    // pause, sigwait), sleeps or changes its mask. SIGKILL and SIGSTOP cannot be blocked.
+    // A fork worker does not notify the parent's dispatch signal sources.
     const auto generate = [this, run_action](std::uint64_t signal, bool process_wide, std::optional<std::uint64_t> other_thread,
                                              std::optional<std::uint64_t> mask_owner) -> std::uint64_t {
         if (!signal) return 0;
-        if (context.signal_observed) context.signal_observed(static_cast<int>(signal));
+        if (!fork_child && context.signal_observed) context.signal_observed(static_cast<int>(signal));
         const auto bit = 1U << (signal - 1);
         const auto identity = context.current_thread()->identity;
         {
@@ -1279,13 +1360,20 @@ void DarwinServices::Impl::install_process_services() {
             const auto owner = mask_owner.value_or(identity);
             const bool blocked = signal != 9 && signal != 17 && (signal_masks[owner] & bit);
             if (blocked) {
+                if (fork_child) { fork_child->pending |= bit; return 0; }
                 if (process_wide) process_pending |= bit;
                 else thread_pending[identity] |= bit;
                 signal_handled.notify_all();
                 return 0;
             }
         }
-        return run_action(signal);
+        const auto result = run_action(signal);
+        // A handler may have raised a temporarily blocked signal. Drain it
+        // iteratively with the restored mask, including further re-raises.
+        std::uint32_t mask;
+        { std::lock_guard lock(mutex); mask = signal_masks[identity]; }
+        if (!context.requested_exit()) static_cast<void>(deliver_pending_signals(mask));
+        return result;
     };
     // Runs the pending signals `mask` does not block on the calling thread, its own first, lowest number first.
     const auto deliver_pending = [this, run_action](std::uint32_t mask) -> bool {
@@ -1295,15 +1383,16 @@ void DarwinServices::Impl::install_process_services() {
             std::uint64_t signal = 0;
             {
                 std::lock_guard lock(mutex);
-                auto& own = thread_pending[identity];
-                const auto ready = (own | process_pending) & ~mask;
+                const auto ready = pending_for_thread(identity) & ~mask;
                 if (!ready) return delivered;
                 const auto bit = ready & (~ready + 1);
+                auto& own = fork_child ? fork_child->pending : thread_pending[identity];
                 if (own & bit) own &= ~bit; else process_pending &= ~bit;
                 signal = static_cast<std::uint64_t>(std::countr_zero(bit)) + 1;
             }
             static_cast<void>(run_action(signal));
             delivered = true;
+            if (context.requested_exit()) return true;
         }
     };
     deliver_pending_signals = deliver_pending;
@@ -1327,8 +1416,9 @@ void DarwinServices::Impl::install_process_services() {
     };
     const auto kill = [this, deliver_self, signal_child](std::int64_t pid, std::uint64_t signal) -> std::uint64_t {
         if (signal > 31) throw ServiceError{einval};
+        if (pid > 0 && static_cast<std::uint32_t>(pid) == process_id()) return deliver_self(signal);
+        if (fork_child && signal) throw ServiceError{enotsup_error};
         if (pid > 0) {
-            if (static_cast<std::uint32_t>(pid) == process_id() && !fork_child) return deliver_self(signal);
             {
                 std::lock_guard lock(children_mutex);
                 const auto found = children.find(static_cast<std::uint32_t>(pid));

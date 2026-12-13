@@ -109,13 +109,18 @@ inline double real(const CpuState& state, unsigned index) { return std::bit_cast
 inline void return_single(CpuState& state, float value) { state.v[0] = {std::bit_cast<std::uint32_t>(value), 0}; }
 inline void return_real(CpuState& state, double value) { state.v[0] = {std::bit_cast<std::uint64_t>(value), 0}; }
 inline Region read_region(const GuestMemory& memory, Address pointer) {   // MTLRegion {origin, size}
+    const auto component = [&](Address offset) {
+        const auto value = memory.read64(pointer + offset);
+        if (value > UINT32_MAX) throw std::out_of_range("Alchemy Metal: MTLRegion component exceeds 32 bits");
+        return static_cast<std::uint32_t>(value);
+    };
     Region region;
-    region.x = static_cast<std::uint32_t>(memory.read64(pointer));
-    region.y = static_cast<std::uint32_t>(memory.read64(pointer + 8));
-    region.z = static_cast<std::uint32_t>(memory.read64(pointer + 16));
-    region.width = static_cast<std::uint32_t>(memory.read64(pointer + 24));
-    region.height = static_cast<std::uint32_t>(memory.read64(pointer + 32));
-    region.depth = static_cast<std::uint32_t>(memory.read64(pointer + 40));
+    region.x = component(0);
+    region.y = component(8);
+    region.z = component(16);
+    region.width = component(24);
+    region.height = component(32);
+    region.depth = component(40);
     return region;
 }
 inline std::array<std::uint32_t, 3> read_size(const GuestMemory& memory, Address pointer) {   // MTLSize / MTLOrigin

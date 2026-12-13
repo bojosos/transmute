@@ -1,4 +1,5 @@
 #include "alchemy/darwin/appkit/windows/windows_internal.hpp"
+#include "alchemy/darwin/coreservices/uttype.hpp"
 #include "alchemy/path.hpp"
 
 #include <algorithm>
@@ -290,14 +291,24 @@ void install_workspace_and_dragging(Support& support) {
 
     // ---- NSPasteboard items ----
     const auto pb = k.pasteboard;
-    // One NSPasteboardItem per file of a file drag, else one item with every
-    // type the pasteboard holds.
+    // Return fresh objects so callers cannot mutate the stored representations.
     k.method(pb, "pasteboardItems", [](CpuState& s, GuestMemory&) {
         auto& kk = kit();
         const auto self = s.x[0];
         const auto state = kk.objc.host_state<appkit::PasteboardState>(self);
         std::vector<Address> made;
-        if (!state->file_paths.empty()) {
+        if (!state->items.empty()) {
+            for (const auto& entry : state->items) {
+                const auto item = kk.autorelease(kk.alloc_init(kk.pasteboard_item));
+                for (const auto& flavor : entry) {
+                    const auto value = flavor.string ? kk.auto_string(flavor.bytes)
+                        : kk.make_data(std::span(reinterpret_cast<const std::uint8_t*>(flavor.bytes.data()), flavor.bytes.size()));
+                    static_cast<void>(kk.send_id(item, flavor.string ? "setString:forType:" : "setData:forType:",
+                                                 {value, kk.auto_string(flavor.type)}));
+                }
+                made.push_back(item);
+            }
+        } else if (!state->file_paths.empty()) {
             for (const auto& path : state->file_paths) {
                 const auto item = kk.autorelease(kk.alloc_init(kk.pasteboard_item));
                 const auto url = kk.autorelease(kk.cf.file_url(path, false));
@@ -330,7 +341,13 @@ void install_workspace_and_dragging(Support& support) {
             available.insert("public.text");
         }
         bool any = false;
-        for (const auto type : kk.items(s.x[2])) any = any || available.contains(kk.text(type));
+        for (const auto type : kk.items(s.x[2])) {
+            const auto requested = kk.text(type);
+            any = std::any_of(available.begin(), available.end(), [&](const auto& actual) {
+                return completion_kit::uttype::conforms(actual, requested);
+            });
+            if (any) break;
+        }
         return_bool(s, any);
     }, "B@:@");
 

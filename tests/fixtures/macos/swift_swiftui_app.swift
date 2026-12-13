@@ -69,6 +69,15 @@ final class FixtureDelegate: NSObject, NSApplicationDelegate {
         owned.rootView = OwnedRow(id: 2, factory: factory)
         print("new identity", checkOwned("0:true"), factory.created)
         factory.model?.count = 79
+        let changes = ChangeEvents()
+        let observer = NSHostingView(rootView: ChangeRow(value: nil, events: changes).id(1))
+        observer.rootView = ChangeRow(value: 2, events: changes).id(1)
+        observer.rootView = ChangeRow(value: 2, events: changes).id(1)
+        let preserved = observer.subviews.object(at: 0) as! NSTextField
+        print("changes", changes.values, changes.current, changes.calls, preserved.stringValue.isEqual(to: "2"._bridgeToObjectiveC()))
+        observer.rootView = ChangeRow(value: 2, events: changes).id(2)
+        let reset = observer.subviews.object(at: 0) as! NSTextField
+        print("changed identity", changes.values, changes.current, changes.calls, reset.stringValue.isEqual(to: "0"._bridgeToObjectiveC()))
         let model = CounterModel()
         let active = NSHostingView(rootView: Form(model: model))
         (active.subviews.object(at: 1) as! NSButton).performClick(nil)
@@ -83,6 +92,8 @@ final class FixtureDelegate: NSObject, NSApplicationDelegate {
             let label = active.subviews.object(at: 0) as! NSTextField
             print("observed", label.stringValue.isEqual(to: "Count 25"._bridgeToObjectiveC()))
             print("owned observed", checkOwned("79:true"), factory.created)
+            let refreshed = observer.subviews.object(at: 0) as! NSTextField
+            print("change refresh", refreshed.stringValue.isEqual(to: "1"._bridgeToObjectiveC()), changes.calls)
             print("done")
             exit(0)
         }
@@ -191,6 +202,32 @@ struct OwnedCounter: View {
 struct ModelLabel: View {
     @EnvironmentObject var model: CounterModel
     var body: some View { Text("Count \(model.count)") }
+}
+
+final class ChangeEvents {
+    var values: [Int] = []
+    var current: [Int] = []
+    var calls = 0
+}
+
+struct ChangeRow: View {
+    let value: Int?
+    let events: ChangeEvents
+    @State private var count = 0
+    init(value: Int?, events: ChangeEvents) {
+        self.value = value
+        self.events = events
+    }
+    var body: some View {
+        Text("\(count)")
+            .onChange(of: value, initial: true) { previous, current in
+                events.values.append(previous ?? -1)
+                events.values.append(current ?? -1)
+                count += 1
+            }
+            .onChange(of: value, perform: { events.current.append($0 ?? -1) })
+            .onChange(of: value) { events.calls += 1 }
+    }
 }
 
 struct Form: View {

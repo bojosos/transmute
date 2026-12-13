@@ -671,14 +671,22 @@ static void test_kill(void) {
 }
 
 static void test_violation(void) {
-    const int before = failures; const char* t = "fork_without_exec_fails";
+    const int before = failures; const char* t = "fork_guard";
     long mutex[8] = {0x32aaaba7, 0};
     pid_t pid = fork();
     if (pid == 0) { pthread_mutex_lock(mutex); _exit(0); }
     check(pid == -1 && errno == ENOSYS, t, "unsupported call before exec", pid);
-    pid = fork();
-    if (pid == 0) _exit(0);
-    check(pid == -1 && errno == ENOSYS, t, "_exit without exec", pid);
+    done(t, before);
+}
+
+static void test_child_exit(void) {
+    const int before = failures; const char* t = "child_exit";
+    static volatile int data = 7;
+    int status = -1;
+    pid_t pid = fork();
+    if (pid == 0) { data = 99; _exit(42); }
+    check(pid > 0 && waitpid(pid, &status, 0) == pid && status == (42 << 8), t, "wait for _exit", status);
+    check(data == 7, t, "child wrote parent data", data);
     done(t, before);
 }
 
@@ -822,6 +830,7 @@ int main(int argc, char** argv) {
     else if (same(test, "cloexec")) test_cloexec();
     else if (same(test, "kill")) test_kill();
     else if (same(test, "violation")) test_violation();
+    else if (same(test, "childexit")) test_child_exit();
     else if (same(test, "shell")) test_shell();
     else if (same(test, "shellsock")) test_shell_socket();
     else if (same(test, "installer")) test_installer();

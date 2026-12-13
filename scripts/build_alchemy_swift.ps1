@@ -12,7 +12,9 @@ param(
     [ValidateSet('core', 'all')][string]$Library = 'all',
     [int]$Jobs = [Environment]::ProcessorCount,
     [switch]$Fetch,
-    [switch]$FetchToolchain
+    [switch]$FetchToolchain,
+    # Rebuild just the SwiftUI overlay against a previous -Library all build.
+    [switch]$SwiftUIOnly
 )
 # Builds the open-source Swift 6.2 runtime and standard library as guest
 # ARM64 Mach-O libraries for the /usr/lib/swift identities (see
@@ -21,6 +23,7 @@ param(
 # headers, and the project-authored Darwin declarations in runtime/swift/include
 # and runtime/include. No Apple SDK is used.
 $ErrorActionPreference = 'Stop'
+if ($SwiftUIOnly -and $Library -ne 'all') { throw '-SwiftUIOnly is incompatible with -Library core' }
 $swiftTag = 'swift-6.2-RELEASE'
 $swiftCommit = '1ff1cc1170617ab23ab74aa8b741c8daca1903f6'
 $dispatchCommit = 'a554fa8222f7d30d6286b10480ef1e188e0b5420'
@@ -181,6 +184,7 @@ function Needs-Build([string]$output, [string]$signature, [string[]]$inputs, [sw
     return $false
 }
 
+if (!$SwiftUIOnly) {
 # --- gyb expansion.
 $coreGyb = @('AtomicInt', 'FloatingPointParsing', 'FloatingPointTypes', 'IntegerTypes', 'LegacyInt128',
     'UnsafeBufferPointer', 'UnsafeRawBufferPointer', 'Tuple', 'SIMDConcreteOperations', 'SIMDVectorTypes')
@@ -339,6 +343,7 @@ foreach ($unit in $units) {
         Done = { Set-Content -LiteralPath "$objectCopy.flags" -Value $signatureCopy -Encoding utf8 }.GetNewClosure() })
 }
 if ($work.Count) { Write-Host "Compiling $($work.Count) runtime units"; Invoke-Jobs $work }
+}
 
 # --- Link /usr/lib/swift/libswiftCore.dylib against the guest libc++
 # (/usr/lib/libc++.1.dylib, which re-exports libc++abi and libunwind) and
@@ -412,7 +417,9 @@ function Link-Library([string]$name, [string]$installName, [string[]]$objects, [
         @($aliases | ForEach-Object { $pair = $_ -split '=', 2; @('-alias', $pair[0], $pair[1]) })) "$obj/link-$name"
     Write-Host "Built $dylib"
 }
-Link-Library 'swiftCore' '/usr/lib/swift/libswiftCore.dylib' @($coreObjects + $cObjects) @($cxx)
+if (!$SwiftUIOnly) {
+    Link-Library 'swiftCore' '/usr/lib/swift/libswiftCore.dylib' @($coreObjects + $cObjects) @($cxx)
+}
 
 # --- Open-source stdlib modules beyond the core, from the same pinned sources
 # and with the core's Swift flags (so their ABI matches Apple's builds of the
@@ -454,7 +461,7 @@ function Expand-Gyb([string]$source, [string]$output) {
     & $Python -I "$repo/scripts/alchemy_swift_gyb.py" "$swift/utils" -DCMAKE_SIZEOF_VOID_P=8 '--line-directive=' -o $output $source
     if ($LASTEXITCODE) { throw "gyb failed: $source" }
 }
-if ($Library -eq 'all') {
+if ($Library -eq 'all' -and !$SwiftUIOnly) {
     # /usr/lib/swift/libswiftDarwin.dylib (Platform/CMakeLists.txt: swift_platform_sources, POSIXError, MachError and
     # Darwin.swift.gyb, an SDK overlay).
     $platform = "$swift/stdlib/public/Platform"
@@ -591,7 +598,7 @@ function Build-Overlay([string]$module, [string]$library, [string]$sourceDirecto
     $flags = $base + $extraFlags + @('-module-name', $module, '-module-link-name', $library,
         '-emit-module-path', "$obj/overlays/$module.swiftmodule")
     $signature = ($flags + $sources) -join "`n"
-    if (Needs-Build $objects[-1] $signature @($sources + $extraInputs)) {
+    if ($SwiftUIOnly -or (Needs-Build $objects[-1] $signature @($sources + $extraInputs))) {
         $arguments = $flags + $sources
         foreach ($object in $objects) { $arguments += @('-o', $object) }
         Invoke-Tool $frontend $arguments "$obj/overlays/$module"
@@ -638,7 +645,8 @@ $extraOverlays = @(
         Dependencies = @('libswiftFoundation.dylib'); IncludeDirectory = "$qlabSwift/include" }
 )
 $extraIncludeRoots = [System.Collections.Generic.List[string]]::new()
-if ($Library -eq 'all') {
+$combineObj = "$obj/combine"
+if ($Library -eq 'all' -and !$SwiftUIOnly) {
     # /usr/lib/swift/libswiftObjectiveC.dylib first: once its module exists, SEL imports as ObjectiveC.Selector and
     # NSObject is Hashable in every overlay built after it.
     Build-Overlay 'ObjectiveC' 'swiftObjectiveC'
@@ -652,7 +660,6 @@ if ($Library -eq 'all') {
     # vendored by scripts/vendor_opencombine.py) and the project's runtime/swift/combine, as the resilient module
     # Combine. Its async publishers use _Concurrency, so that module is imported implicitly here.
     $opencombine = "$repo/third_party/opencombine/Sources"
-    $combineObj = "$obj/combine"
     $null = New-Item -ItemType Directory -Force -Path "$combineObj/helpers"
     $helperHeader = Slash "$opencombine/COpenCombineHelpers/include/COpenCombineHelpers.h"
     $helperMap = "module COpenCombineHelpers [system] {`n  header `"$helperHeader`"`n  export *`n}`n"
@@ -707,14 +714,43 @@ if ($Library -eq 'all') {
     Build-Overlay 'DeveloperToolsSupport' 'DeveloperToolsSupport' "$repo/runtime/swift/overlays/DeveloperToolsSupport" `
         '/System/Library/Frameworks/DeveloperToolsSupport.framework/Versions/A/DeveloperToolsSupport' 'DeveloperToolsSupport' `
         -dependencies @('libswiftFoundation.dylib')
+}
+if ($Library -eq 'all') {
+    $swiftUIDependencies = @('libswiftCoreGraphics.dylib', 'Combine', 'libswiftFoundation.dylib', 'libswiftos.dylib',
+        'libswiftObservation.dylib', 'libswift_Concurrency.dylib', 'libswiftUniformTypeIdentifiers.dylib', 'DeveloperToolsSupport')
+    if ($SwiftUIOnly) {
+        $required = $swiftUIDependencies + @('provenance.json', 'libswiftCore.dylib', 'libswiftDarwin.dylib',
+            'libswiftObjectiveC.dylib', 'libswiftCoreFoundation.dylib', 'obj/core/Swift.swiftmodule', 'obj/combine/Combine.swiftmodule')
+        $required += @('Observation', '_Concurrency', 'Darwin' | ForEach-Object { "obj/stdlib/$_.swiftmodule" })
+        $required += @('CoreGraphics', 'CoreFoundation', 'Foundation', 'ObjectiveC', 'os', 'UniformTypeIdentifiers',
+            'DeveloperToolsSupport' | ForEach-Object { "obj/overlays/$_.swiftmodule" })
+        foreach ($file in $required) {
+            if (!(Test-Path -LiteralPath "$out/$file" -PathType Leaf)) {
+                throw "Missing $out/$file. Run a full -Library all build before using -SwiftUIOnly."
+            }
+        }
+        $previous = Get-Content -LiteralPath "$out/provenance.json" -Raw | ConvertFrom-Json
+        if ($previous.source_commit -ne $swiftCommit -or $previous.target -ne 'arm64-apple-macos11') {
+            throw 'Incompatible Swift runtime. Run a full -Library all build first.'
+        }
+        $overlayFlags += @('-I', $stdlibObj, '-I', $combineObj)
+    }
     # /System/Library/Frameworks/SwiftUI.framework/Versions/A/SwiftUI (runtime/swift/swiftui): SwiftUI's declarations
     # over AppKit, with an explicit stop in every body Alchemy does not implement yet. ForEach.create is declared in
     # Apple's SwiftUI module on a type from SwiftUICore, so its name has an extension context one module cannot
     # produce: it is exported as an alias of the same method.
     Build-Overlay 'SwiftUI' 'SwiftUI' "$repo/runtime/swift/swiftui" '/System/Library/Frameworks/SwiftUI.framework/Versions/A/SwiftUI' 'SwiftUI' `
-        -dependencies @('libswiftCoreGraphics.dylib', 'Combine', 'libswiftFoundation.dylib', 'libswiftos.dylib', 'libswiftObservation.dylib',
-        'libswift_Concurrency.dylib', 'libswiftUniformTypeIdentifiers.dylib', 'DeveloperToolsSupport') -concurrency -aliases @(
+        -dependencies $swiftUIDependencies -concurrency -aliases @(
         '_$s7SwiftUI7ForEachV6create_2id7contentACyxq_q0_Gx_s7KeyPathCy7ElementQzq_Gq0_AKctFZ=_$s7SwiftUI7ForEachVAAE6create_2id7contentACyxq_q0_Gx_s7KeyPathCy7ElementQzq_Gq0_AKctFZ')
+    if ($SwiftUIOnly) {
+        # Preserve the inputs and hashes of the runtime we actually reused.
+        $previous.outputs = @($previous.outputs | Where-Object { $_.name -ne 'SwiftUI' }) + @([ordered]@{
+            name = 'SwiftUI'; sha256 = (Get-FileHash -LiteralPath "$out/SwiftUI" -Algorithm SHA256).Hash.ToLowerInvariant()
+            build_script_sha256 = $scriptHash
+        })
+        $previous | ConvertTo-Json -Depth 8 | Set-Content -LiteralPath "$out/provenance.json" -Encoding utf8
+        return
+    }
     foreach ($overlay in $extraOverlays) {
         if (!(Test-Path -LiteralPath $overlay.Source)) { continue }
         $extraFlags = @()

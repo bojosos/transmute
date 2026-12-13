@@ -24,8 +24,15 @@ enum {
 };
 typedef NSUInteger MTLStorageMode;
 enum { MTLStorageModeShared = 0, MTLStorageModeManaged = 1, MTLStorageModePrivate = 2, MTLStorageModeMemoryless = 3 };
+typedef NSUInteger MTLTextureType;
+enum {
+    MTLTextureType1D = 0, MTLTextureType1DArray = 1, MTLTextureType2D = 2, MTLTextureType2DArray = 3,
+    MTLTextureType2DMultisample = 4, MTLTextureTypeCube = 5, MTLTextureTypeCubeArray = 6,
+    MTLTextureType3D = 7, MTLTextureType2DMultisampleArray = 8, MTLTextureTypeTextureBuffer = 9
+};
 typedef NSUInteger MTLTextureUsage;
-enum { MTLTextureUsageShaderRead = 1, MTLTextureUsageShaderWrite = 2, MTLTextureUsageRenderTarget = 4 };
+enum { MTLTextureUsageUnknown = 0, MTLTextureUsageShaderRead = 1, MTLTextureUsageShaderWrite = 2,
+       MTLTextureUsageRenderTarget = 4, MTLTextureUsagePixelFormatView = 16, MTLTextureUsageShaderAtomic = 32 };
 typedef NSUInteger MTLLoadAction;
 enum { MTLLoadActionDontCare = 0, MTLLoadActionLoad = 1, MTLLoadActionClear = 2 };
 typedef NSUInteger MTLStoreAction;
@@ -48,15 +55,28 @@ typedef struct { double originX, originY, width, height, znear, zfar; } MTLViewp
 typedef struct { NSUInteger width, height, depth; } MTLSize;
 static inline MTLSize MTLSizeMake(NSUInteger w, NSUInteger h, NSUInteger d) { MTLSize s = {w, h, d}; return s; }
 typedef struct { NSUInteger x, y, z; } MTLOrigin;
+static inline MTLOrigin MTLOriginMake(NSUInteger x, NSUInteger y, NSUInteger z) {
+    MTLOrigin o = {x, y, z}; return o;
+}
 typedef struct { MTLOrigin origin; MTLSize size; } MTLRegion;
+static inline MTLRegion MTLRegionMake1D(NSUInteger x, NSUInteger w) {
+    MTLRegion r = {{x, 0, 0}, {w, 1, 1}}; return r;
+}
 static inline MTLRegion MTLRegionMake2D(NSUInteger x, NSUInteger y, NSUInteger w, NSUInteger h) {
     MTLRegion r = {{x, y, 0}, {w, h, 1}}; return r;
 }
+static inline MTLRegion MTLRegionMake3D(NSUInteger x, NSUInteger y, NSUInteger z,
+                                       NSUInteger w, NSUInteger h, NSUInteger d) {
+    MTLRegion r = {{x, y, z}, {w, h, d}}; return r;
+}
 
 @protocol MTLDevice, MTLCommandBuffer, MTLTexture, MTLFunction;
+@class MTLTextureDescriptor;
 
 @protocol MTLResource
 - (id<MTLDevice>)device;
+- (MTLStorageMode)storageMode;
+- (MTLResourceOptions)resourceOptions;
 - (NSString *)label;
 - (void)setLabel:(NSString *)label;
 @end
@@ -64,15 +84,33 @@ static inline MTLRegion MTLRegionMake2D(NSUInteger x, NSUInteger y, NSUInteger w
 - (void *)contents;
 - (NSUInteger)length;
 - (void)didModifyRange:(NSRange)range;
+- (id<MTLTexture>)newTextureWithDescriptor:(MTLTextureDescriptor *)descriptor offset:(NSUInteger)offset
+                              bytesPerRow:(NSUInteger)bytesPerRow;
 @end
 @protocol MTLTexture <MTLResource>
 - (NSUInteger)width;
 - (NSUInteger)height;
+- (NSUInteger)depth;
+- (NSUInteger)arrayLength;
+- (NSUInteger)mipmapLevelCount;
+- (NSUInteger)sampleCount;
+- (MTLTextureType)textureType;
+- (MTLTextureUsage)usage;
 - (MTLPixelFormat)pixelFormat;
+- (id<MTLTexture>)parentTexture;
+- (NSUInteger)parentRelativeLevel;
+- (NSUInteger)parentRelativeSlice;
+- (id<MTLTexture>)newTextureViewWithPixelFormat:(MTLPixelFormat)format;
+- (id<MTLTexture>)newTextureViewWithPixelFormat:(MTLPixelFormat)format textureType:(MTLTextureType)type
+                                         levels:(NSRange)levels slices:(NSRange)slices;
 - (void)replaceRegion:(MTLRegion)region mipmapLevel:(NSUInteger)level withBytes:(const void *)bytes
           bytesPerRow:(NSUInteger)bytesPerRow;
 - (void)getBytes:(void *)bytes bytesPerRow:(NSUInteger)bytesPerRow fromRegion:(MTLRegion)region
      mipmapLevel:(NSUInteger)level;
+- (void)replaceRegion:(MTLRegion)region mipmapLevel:(NSUInteger)level slice:(NSUInteger)slice
+            withBytes:(const void *)bytes bytesPerRow:(NSUInteger)row bytesPerImage:(NSUInteger)image;
+- (void)getBytes:(void *)bytes bytesPerRow:(NSUInteger)row bytesPerImage:(NSUInteger)image
+      fromRegion:(MTLRegion)region mipmapLevel:(NSUInteger)level slice:(NSUInteger)slice;
 @end
 @protocol MTLSamplerState
 @end
@@ -121,6 +159,15 @@ static inline MTLRegion MTLRegionMake2D(NSUInteger x, NSUInteger y, NSUInteger w
 - (void)dispatchThreads:(MTLSize)threads threadsPerThreadgroup:(MTLSize)group;
 @end
 @protocol MTLBlitCommandEncoder <MTLCommandEncoder>
+- (void)fillBuffer:(id<MTLBuffer>)buffer range:(NSRange)range value:(uint8_t)value;
+- (void)copyFromTexture:(id<MTLTexture>)source toTexture:(id<MTLTexture>)destination;
+- (void)copyFromTexture:(id<MTLTexture>)source sourceSlice:(NSUInteger)sourceSlice sourceLevel:(NSUInteger)sourceLevel
+           sourceOrigin:(MTLOrigin)origin sourceSize:(MTLSize)size toTexture:(id<MTLTexture>)destination
+       destinationSlice:(NSUInteger)slice destinationLevel:(NSUInteger)level destinationOrigin:(MTLOrigin)target;
+- (void)copyFromBuffer:(id<MTLBuffer>)source sourceOffset:(NSUInteger)offset sourceBytesPerRow:(NSUInteger)row
+   sourceBytesPerImage:(NSUInteger)image sourceSize:(MTLSize)size toTexture:(id<MTLTexture>)destination
+      destinationSlice:(NSUInteger)slice destinationLevel:(NSUInteger)level destinationOrigin:(MTLOrigin)origin;
+- (void)generateMipmapsForTexture:(id<MTLTexture>)texture;
 - (void)copyFromBuffer:(id<MTLBuffer>)source sourceOffset:(NSUInteger)sourceOffset toBuffer:(id<MTLBuffer>)destination
      destinationOffset:(NSUInteger)destinationOffset size:(NSUInteger)size;
 - (void)copyFromTexture:(id<MTLTexture>)source sourceSlice:(NSUInteger)slice sourceLevel:(NSUInteger)level
@@ -128,9 +175,10 @@ static inline MTLRegion MTLRegionMake2D(NSUInteger x, NSUInteger y, NSUInteger w
       destinationOffset:(NSUInteger)offset destinationBytesPerRow:(NSUInteger)bytesPerRow
     destinationBytesPerImage:(NSUInteger)bytesPerImage;
 - (void)synchronizeResource:(id<MTLResource>)resource;
+- (void)synchronizeTexture:(id<MTLTexture>)texture slice:(NSUInteger)slice level:(NSUInteger)level;
 @end
 
-@class MTLRenderPassDescriptor, MTLRenderPipelineDescriptor, MTLTextureDescriptor, MTLCompileOptions,
+@class MTLRenderPassDescriptor, MTLRenderPipelineDescriptor, MTLCompileOptions,
     MTLSamplerDescriptor;
 typedef void (^MTLCommandBufferHandler)(id<MTLCommandBuffer> buffer);
 @protocol MTLCommandBuffer
@@ -191,8 +239,16 @@ typedef void (^MTLCommandBufferHandler)(id<MTLCommandBuffer> buffer);
 @interface MTLTextureDescriptor : NSObject
 + (MTLTextureDescriptor *)texture2DDescriptorWithPixelFormat:(MTLPixelFormat)format width:(NSUInteger)width
                                                       height:(NSUInteger)height mipmapped:(BOOL)mipmapped;
-- (void)setUsage:(MTLTextureUsage)usage;
-- (void)setStorageMode:(MTLStorageMode)mode;
++ (MTLTextureDescriptor *)textureCubeDescriptorWithPixelFormat:(MTLPixelFormat)format size:(NSUInteger)size
+                                                        mipmapped:(BOOL)mipmapped;
++ (MTLTextureDescriptor *)textureBufferDescriptorWithPixelFormat:(MTLPixelFormat)format width:(NSUInteger)width
+                                                resourceOptions:(MTLResourceOptions)options usage:(MTLTextureUsage)usage;
+@property(nonatomic) MTLTextureType textureType;
+@property(nonatomic) MTLPixelFormat pixelFormat;
+@property(nonatomic) NSUInteger width, height, depth, mipmapLevelCount, sampleCount, arrayLength;
+@property(nonatomic) MTLTextureUsage usage;
+@property(nonatomic) MTLStorageMode storageMode;
+@property(nonatomic) MTLResourceOptions resourceOptions;
 @end
 @interface MTLCompileOptions : NSObject
 @end

@@ -34,8 +34,8 @@ objc4/badPoolCompat-tvos	SKIP	fw-system	TEST_CONFIG OS=appletvos
 objc4/badPoolCompat-tvos-simulator	SKIP	fw-system	TEST_CONFIG OS=appletvsimulator
 objc4/badPoolCompat-watchos	SKIP	fw-system	TEST_CONFIG OS=watchos
 objc4/badPoolCompat-watchos-simulator	SKIP	fw-system	TEST_CONFIG OS=watchsimulator
-objc4/badSuperclass	FAIL	fw-system	alchemy: Mach-O: unresolved strong import __objc_flush_caches from library ordinal -2
-objc4/badSuperclass2	FAIL	fw-system	alchemy: Mach-O: unresolved strong import __objc_flush_caches from library ordinal -2
+objc4/badSuperclass	PASS	fw-system
+objc4/badSuperclass2	PASS	fw-system
 objc4/badTagClass	PASS	fw-system
 objc4/badTagIndex	PASS	fw-system
 objc4/bigrc	FAIL	fw-system	timed out
@@ -149,7 +149,7 @@ objc4/ptrauth	SKIP	fw-system	TEST_CONFIG ARCH=arm64e
 objc4/rawisa	FAIL	fw-system	OK: rawisa.m
 objc4/readClassPair	PASS	fw-system
 objc4/readClassPairIvarFixup	PASS	fw-system
-objc4/realizedClassGenerationCount	FAIL	fw-system	alchemy: Mach-O: unresolved strong import _objc_debug_realized_class_generation_count from library ordinal -2
+objc4/realizedClassGenerationCount	PASS	fw-system
 objc4/release-race	FAIL	fw-system	timed out
 objc4/release-workaround	SKIP	fw-system	TEST_CONFIG ARCH=x86_64
 objc4/resolve	PASS	fw-system	
@@ -174,9 +174,9 @@ objc4/super	PASS	fw-system
 objc4/supported-inline-refcnt	BUILD	fw-system	C:\dev\conformance\out\objc4\test\supported-inline-refcnt.m:10:10: fatal error: 'CoreFoundation/CoreFoundation.h' file not found
 objc4/swift-allocateClassPair	SKIP	fw-system	Swift test
 objc4/swiftMetaMeta	SKIP	fw-system	TEST_CONFIG ARCH=arm64e
-objc4/swiftMetadataInitializer	FAIL	fw-system	BAD: SwiftSuper's init should not have been called
-objc4/swiftMetadataInitializerRealloc	FAIL	fw-system	alchemy: Mach-O: unresolved strong import _objc_loadClassref from library ordinal -2
-objc4/swiftStubClassList	FAIL	fw-system	BAD: failed assertion 'initCount != 4' (0x00000000 != 0x00000004) at swiftStubClassList.m:52
+objc4/swiftMetadataInitializer	PASS	fw-system
+objc4/swiftMetadataInitializerRealloc	PASS	fw-system
+objc4/swiftStubClassList	PASS	fw-system
 objc4/swiftobject-no-custom-core	BUILD	fw-system	ld64.lld: error: library not found for -lc++
 objc4/sync-error-checking	FAIL	fw-system	OK: sync-error-checking.m
 objc4/synchronized	PASS	fw-system	

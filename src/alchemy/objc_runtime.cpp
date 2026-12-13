@@ -236,12 +236,14 @@ struct ObjcRuntime::Impl {
         bool protocol_marker{}; // The shared class-map entry of protocol objects; not a class.
         bool block{};           // A Blocks isa class: its objects live outside the object store.
         bool native{};          // Registered by a host provider (native_class).
+        bool generation_pending{}; // A provider can preinstall a class long before guest realization.
         // Swift class metadata (class_t data bits FAST_IS_SWIFT_*). A class
         // with a Swift metadata initializer has no layout until that
         // initializer publishes it through _objc_realizeClassFromSwift.
         bool swift{};
         Address swift_initializer{};
         std::atomic<bool> swift_pending{false};
+        std::thread::id swift_owner;
         bool forbids_associated_objects{};   // RO_FORBIDS_ASSOCIATED_OBJECTS (subclasses inherit it)
         bool custom_dealloc_initiation{};    // Inherited at final release, including by existing subclasses.
         std::atomic<Address> flags_address{};
@@ -288,6 +290,10 @@ struct ObjcRuntime::Impl {
         std::array<std::vector<ObjcPropertyInfo>, 2> properties;
     };
     struct Image {
+        struct Stub { Address initializer{}, target{}; };
+        struct DeferredCategory { ObjcCategoryInfo category; std::vector<Address> protocols; };
+        std::map<Address, Stub> stubs;
+        std::vector<DeferredCategory> deferred_categories;
         std::vector<Address> classes;
         // Guest pointers and 32-bit ivar offsets rewritten during preparation.
         struct Patch { Address slot, original; std::uint64_t width{8}; };
@@ -312,6 +318,7 @@ struct ObjcRuntime::Impl {
     ProcessContext& process;
     std::recursive_mutex mutex;
     std::condition_variable_any image_changed;
+    std::map<Address, std::thread::id> resolving_classrefs;
     // Selector names are looked up on every sel_registerName/@selector fixup;
     // `names` stays ordered (objc_copyClassList enumerates it).
     string_hash_map<Address> selectors;
@@ -469,14 +476,22 @@ struct ObjcRuntime::Impl {
         const auto it = property_records.find(address);
         if (it != property_records.end() && --it->second == 0) property_records.erase(it);
     }
+    void advance_class_generation() {
+        if (!realized_class_generation_slot) return;
+        const auto next = realized_class_generation.fetch_add(1, std::memory_order_acq_rel) + 1;
+        process.main_engine().write64(realized_class_generation_slot, next);
+    }
     void publish_class(const std::shared_ptr<Class>& value) {
         if (value->metaclass) value->initialized = true;
         for (const auto& property : value->properties) ++property_records[property.address];
         classes.emplace(value->address, value);
         class_table.insert(value->address, value.get());
-        if (!value->metaclass && realized_class_generation_slot) {
-            const auto next = realized_class_generation.fetch_add(1, std::memory_order_acq_rel) + 1;
-            process.main_engine().write64(realized_class_generation_slot, next);
+        if (!value->metaclass && !value->generation_pending) advance_class_generation();
+    }
+    void observe_class(Class& value) {
+        if (value.generation_pending) {
+            value.generation_pending = false;
+            advance_class_generation();
         }
     }
     void retire_class(Address address) {
@@ -662,12 +677,19 @@ struct ObjcRuntime::Impl {
         }
         return table.end();
     }
+    // The guest can alter its own class records after the loader has
+    // validated them. A cached host superclass must not mask a self-cycle.
+    void check_superclass(const Class& value) {
+        if (value.module && !value.metaclass && process.main_engine().read64(value.address + 8) == value.address)
+            fatal_error("Memory corruption in class list.");
+    }
     std::optional<Method> method(Address start, Address sel, bool own = false) {
         std::lock_guard lock(mutex);
         // Metadata validation rejects cyclic superclass chains; the bound guards runtime additions.
         for (std::uint32_t depth = 0; start; ++depth) {
             if (depth > 4096) throw std::runtime_error("cyclic Objective-C inheritance");
             const auto value = cls(start);
+            if (!own) check_superclass(*value);
             if (const auto found = find_method(*value, sel); found != value->methods.end()) return found->second;
             if (own) break;
             start = value->super;
@@ -877,6 +899,7 @@ struct ObjcRuntime::Impl {
         value->super = superclass; value->name = std::move(name); value->name_address = string(value->name); value->size = size;
         meta->address = value->meta; meta->name = value->name; meta->name_address = value->name_address; meta->metaclass = true;
         value->native = meta->native = true;
+        value->generation_pending = publish && superclass && realized_class_generation_slot;
         meta->size = 40;
         meta->meta = superclass ? cls(cls(superclass)->meta)->meta : meta->address;
         meta->super = superclass ? cls(superclass)->meta : value->address;
@@ -945,8 +968,11 @@ struct ObjcRuntime::Impl {
     void initialize(Address address) {
         auto& value = class_record(address);
         if (value.metaclass || value.initialized.load(std::memory_order_acquire)) return;
-        if (value.super) initialize(value.super);
+        if (value.native) { std::lock_guard lock(mutex); observe_class(value); }
+        // Swift initializes the requested metadata and publishes its ancestry.
+        // Objective-C +initialize itself still runs superclass first.
         realize_swift(value);
+        if (value.super) initialize(value.super);
         {
             std::unique_lock lock(value.initialize_mutex);
             while (value.state == Class::State::running && value.owner != std::this_thread::get_id())
@@ -1613,8 +1639,24 @@ struct ObjcRuntime::Impl {
     // _objc_realizeClassFromSwift, which publishes it.
     void realize_swift(Class& value) {
         if (!value.swift_pending.load(std::memory_order_acquire)) return;
+        {
+            std::unique_lock lock(value.initialize_mutex);
+            while (value.swift_owner != std::thread::id{}) {
+                if (value.swift_owner == std::this_thread::get_id()) return;
+                value.initialize_changed.wait(lock);
+            }
+            if (!value.swift_pending.load(std::memory_order_acquire)) return;
+            value.swift_owner = std::this_thread::get_id();
+        }
+        struct Finish {
+            Class& value;
+            ~Finish() {
+                std::lock_guard lock(value.initialize_mutex);
+                value.swift_owner = {};
+                value.initialize_changed.notify_all();
+            }
+        } finish{value};
         static_cast<void>(invoke_imp(value.swift_initializer, {value.address, 0}));
-        // An initializer that did not call back still wrote its layout.
         if (value.swift_pending.load(std::memory_order_acquire)) publish_swift_layout(value.address);
     }
     // Image metadata stays read-only. Track the effective layout separately
@@ -1712,16 +1754,34 @@ struct ObjcRuntime::Impl {
         return copy;
     }
     // Rebuilds a class's layout from its (Swift-updated) class_ro_t.
-    void publish_swift_layout(Address address) {
-        slide_ivars(address);
-        const auto info = parse_objc_runtime_class(process, process.main_engine(), address, false);
+    void publish_swift_layout(Address address, unsigned depth = 0) {
         std::lock_guard lock(mutex);
+        if (depth > 256) throw std::runtime_error("invalid Swift superclass chain");
         const auto value = cls(address);
+        if (value->super && cls(value->super)->swift_pending)
+            publish_swift_layout(value->super, depth + 1);
+        slide_ivars(address);
+        const auto info = parse_objc_runtime_class(process, process.main_engine(), address, false, ObjcLayoutPhase::completed);
+        value->instance_start = info.instance_start;
         value->ivars = info.ivars;
         value->flags_address = info.flags_address;
         value->size = std::max<std::uint32_t>(info.instance_size, 8);
         if (value->super && value->size < cls(value->super)->size)
             throw std::runtime_error("Swift class " + value->name + " is smaller than its superclass");
+        if (value->swift && value->swift_pending) {
+            // Reflect realization in class data without marking a static
+            // template shared by other Swift metadata instances as realized.
+            auto& memory = process.main_engine();
+            const auto data = memory.read64(address + 32);
+            std::array<std::uint8_t, 80> layout{};
+            memory.read_bytes(info.flags_address, layout);
+            const auto copy = arena_allocate(layout.size());
+            memory.write_bytes(copy, layout);
+            memory.write32(copy, memory.read32(copy) | 0x80000000U);
+            if (value->module) patch(images.at(value->module), address + 32, copy | (data & 7));
+            else memory.write64(address + 32, copy | (data & 7));
+            value->flags_address = copy;
+        }
         value->swift_pending = false;
         flush_caches();
     }
@@ -1913,17 +1973,128 @@ struct ObjcRuntime::Impl {
         const auto result = found ? engine.read64(out) : 0;
         return result && is_class(result) ? result : 0;
     }
+    // Both ordinary image categories and categories on Swift stubs belong
+    // to the contributing image, including their rollback records.
+    void attach_category(Image& image, const ObjcCategoryInfo& category, Address target,
+                         const std::vector<Address>& adopted_protocols) {
+        const auto value = cls(target);
+        if (value->metaclass) throw std::runtime_error("Objective-C category target is a metaclass");
+        const auto append = [&](const std::shared_ptr<Class>& owner, const auto& methods, const auto& properties) {
+            for (const auto& info : methods) {
+                auto entry = make_method(info.selector, info.implementation, info.types);
+                const auto previous = method(owner->address, entry.selector, true);
+                image.replaced.emplace_back(owner->address, entry.selector, previous);
+                if (previous) owner->shadowed_methods.push_back(previous->descriptor);
+                owner->methods[entry.selector] = entry;
+                method_owners[entry.descriptor] = owner->address;
+            }
+            owner->properties.insert(owner->properties.begin(), properties.begin(), properties.end());
+            for (const auto& info : properties) {
+                ++property_records[info.address];
+                image.attached_properties.emplace_back(owner->address, info.address);
+            }
+        };
+        append(value, category.instance_methods, category.properties);
+        append(cls(value->meta), category.class_methods, category.class_properties);
+        for (const auto proto : adopted_protocols) {
+            if (std::find(value->protocols.begin(), value->protocols.end(), proto) != value->protocols.end()) continue;
+            value->protocols.push_back(proto);
+            image.adopted.emplace_back(target, proto);
+        }
+    }
+    Image::Stub* swift_stub(Address address) {
+        for (auto& [id, image] : images) {
+            static_cast<void>(id);
+            if (const auto found = image.stubs.find(address); found != image.stubs.end()) return &found->second;
+        }
+        return nullptr;
+    }
+    void publish_stub(Address stub, Address target) {
+        std::lock_guard lock(mutex);
+        auto* record = swift_stub(stub);
+        if (!record) return;
+        if (record->target && record->target != target)
+            throw std::runtime_error("Swift stub returned conflicting classes");
+        if (record->target) return;
+        for (auto& [id, image] : images) {
+            static_cast<void>(id);
+            for (const auto& item : image.deferred_categories)
+                if (item.category.target_class == stub) attach_category(image, item.category, target, item.protocols);
+            for (auto& [address, entry] : image.stubs) if (address == stub) entry.target = target;
+        }
+        flush_caches();
+    }
+    // Different images may have tagged references to the same stub. Run
+    // the initializer once per referencing cell, even after another image
+    // has published the target. Enumeration has no cell and realizes once.
+    Address load_classref(Address slot, Address stub = 0) {
+        auto& memory = process.calling_engine();
+        std::unique_lock lock(mutex);
+        for (;;) {
+            if (slot) {
+                const auto reference = memory.read64(slot);
+                if (!(reference & 1)) return reference;
+                stub = reference - 1;
+            }
+            const auto* record = swift_stub(stub);
+            if (!record) throw std::runtime_error("unlisted Swift class stub");
+            if (!slot && record->target) return record->target;
+            const auto [it, acquired] = resolving_classrefs.emplace(stub, std::this_thread::get_id());
+            if (acquired) break;
+            if (it->second == std::this_thread::get_id()) {
+                if (record->target) return record->target;
+                throw std::runtime_error("recursive Swift class stub");
+            }
+            image_changed.wait(lock);
+        }
+        struct Finish {
+            Impl& runtime;
+            Address stub;
+            ~Finish() {
+                std::lock_guard guard(runtime.mutex);
+                runtime.resolving_classrefs.erase(stub);
+                runtime.image_changed.notify_all();
+            }
+        } finish{*this, stub};
+        const auto initializer = swift_stub(stub)->initializer;
+        lock.unlock();
+        const auto target = invoke_imp(initializer, {stub, 0});
+        lock.lock();
+        if (!target || !is_class(target) || cls(target)->metaclass)
+            throw std::runtime_error("Swift initializer returned an invalid class");
+        publish_stub(stub, target);
+        if (slot) memory.write64(slot, target);
+        return target;
+    }
+    void realize_stubs() {
+        std::set<Address> pending;
+        {
+            std::lock_guard lock(mutex);
+            for (const auto& [id, image] : images) {
+                static_cast<void>(id);
+                for (const auto& [stub, entry] : image.stubs) if (!entry.target) pending.insert(stub);
+            }
+        }
+        for (const auto stub : pending) static_cast<void>(load_classref(0, stub));
+    }
     void install_swift_support() {
         const auto function = [this](std::string name, transmute::GuestCallHandler handler) {
             return process.install_function(std::move(name), std::move(handler), objc_library);
         };
-        function("__objc_realizeClassFromSwift", [this](auto& s, auto&) {
+        function("__objc_realizeClassFromSwift", [this](auto& s, auto& m) {
             const auto address = s.x[0];
             if (!address) { s.x[0] = 0; return; }
             bool known{};
             { std::lock_guard lock(mutex); known = classes.contains(address); }
-            if (!known) { s.x[0] = register_runtime_pair(address); return; }
+            if (!known) {
+                const auto super = m.read64(address + 8);
+                if ((super && !register_image_class(super)) || !register_runtime_pair(address)) {
+                    s.x[0] = 0;
+                    return;
+                }
+            }
             publish_swift_layout(address);
+            if (s.x[1] && s.x[1] != address) publish_stub(s.x[1], address);
             s.x[0] = address;
         });
         function("_objc_readClassPair", [this](auto& s, auto&) { s.x[0] = s.x[0] ? register_runtime_pair(s.x[0], true) : 0; });
@@ -2561,7 +2732,12 @@ struct ObjcRuntime::Impl {
             {
                 std::lock_guard lock(mutex);
                 const auto it = names.find(name);
-                if (it != names.end()) { s.x[0] = cls(it->second)->registered ? it->second : 0; return; }
+                if (it != names.end()) {
+                    const auto value = cls(it->second);
+                    s.x[0] = value->registered ? it->second : 0;
+                    if (s.x[0]) observe_class(*value);
+                    return;
+                }
             }
             s.x[0] = class_from_hook(name_address, name);
         };
@@ -2570,6 +2746,7 @@ struct ObjcRuntime::Impl {
             if (!s.x[0]) throw std::runtime_error("required Objective-C class is not registered"); });
         function("_objc_getMetaClass", [this, find](auto& s, auto& m) { find(s,m); if (s.x[0]) { std::lock_guard lock(mutex); s.x[0] = cls(s.x[0])->meta; } });
         function("_objc_getClassList", [this](auto& s, auto& m) {
+            realize_stubs();
             if (s.x[1] > INT32_MAX) throw std::runtime_error("invalid Objective-C class-list capacity");
             std::vector<Address> result;
             { std::lock_guard lock(mutex); for (const auto& [name, address] : names) {
@@ -2766,6 +2943,7 @@ struct ObjcRuntime::Impl {
             s.x[0] = copy_words(classes, s.x[1], m); });
         // Class* objc_copyClassList(unsigned* count): every registered class, NULL-terminated.
         function("_objc_copyClassList", [this](auto& s, auto& m) {
+            realize_stubs();
             std::vector<Address> result;
             { std::lock_guard lock(mutex); for (const auto& [name, address] : names) { static_cast<void>(name); if (cls(address)->registered) result.push_back(address); } }
             s.x[0] = copy_words(result, s.x[0], m); });
@@ -3039,9 +3217,12 @@ struct ObjcRuntime::Impl {
         }
         // objc4 SPI the conformance suite links:
         // _objc_flush_caches(Class): every method cache goes (any class's; a NULL class too).
-        function("__objc_flush_caches", [this](auto&, auto&) { std::lock_guard lock(mutex); flush_caches(); });
-        // Class objc_loadClassref(Class* ref): classes are realized when their image loads.
-        function("_objc_loadClassref", [](auto& s, auto& m) { s.x[0] = s.x[0] ? m.read64(s.x[0]) : 0; });
+        function("__objc_flush_caches", [this](auto&, auto&) {
+            std::lock_guard lock(mutex);
+            for (const auto& pair : classes) check_superclass(*pair.second);
+            flush_caches();
+        });
+        function("_objc_loadClassref", [this](auto& s, auto&) { s.x[0] = s.x[0] ? load_classref(s.x[0]) : 0; });
         // Class gdb_class_getClass(Class): the debugger's view of a realized class is the class.
         function("_gdb_class_getClass", [](auto&, auto&) {});
         // IMP object_getMethodImplementation(id, SEL): its class's, NULL for nil.
@@ -3887,7 +4068,13 @@ void ObjcRuntime::prepare_images(std::span<const ImageRuntimeInfo> runtime_image
         std::lock_guard lock(impl_->mutex);
         for (const auto& image : decoded) {
             if (impl_->images.contains(image.module_id)) continue;
-            impl_->images.emplace(image.module_id, Impl::Image{}); added.push_back(image.module_id);
+            auto& transaction = impl_->images.try_emplace(image.module_id).first->second;
+            added.push_back(image.module_id);
+            for (const auto& entry : image.swift_stubs) {
+                const auto* previous = impl_->swift_stub(entry.address);
+                transaction.stubs.emplace(entry.address, Impl::Image::Stub{
+                    entry.initializer, previous ? previous->target : 0});
+            }
         }
         const auto fresh = [&](const ObjcImageInfo& image) { return std::find(added.begin(), added.end(), image.module_id) != added.end(); };
         // Canonicalize protocols by name, first definition wins: listed protocols in batch
@@ -4061,31 +4248,18 @@ void ObjcRuntime::prepare_images(std::span<const ImageRuntimeInfo> runtime_image
             for (const auto& info : image.classes) if (!ignored(info.address)) impl_->cls(info.address)->protocols = adopt(info.protocols);
             for (const auto& category : image.categories) {
                 if (!category.target_class || ignored(category.target_class)) continue;   // objc4 drops categories of missing/ignored classes
-                const auto target = impl_->cls(category.target_class);
-                if (target->metaclass) throw std::runtime_error("Objective-C category target is a metaclass");
-                const auto append = [&](Address owner, const auto& methods) {
-                    for (const auto& info : methods) { auto value = impl_->make_method(info.selector, info.implementation, info.types);
-                        const auto previous = impl_->method(owner, value.selector, true);
-                        transaction.replaced.emplace_back(owner, value.selector, previous);
-                        if (previous) impl_->cls(owner)->shadowed_methods.push_back(previous->descriptor);
-                        impl_->cls(owner)->methods[value.selector] = value; impl_->method_owners[value.descriptor] = owner;
+                auto target = category.target_class;
+                auto protocols = adopt(category.protocols);
+                if (const auto* stub = impl_->swift_stub(target)) {
+                    if (!stub->target) {
+                        transaction.deferred_categories.push_back({category, std::move(protocols)});
+                        continue;
                     }
-                };
-                append(target->address, category.instance_methods); append(target->meta, category.class_methods);
-                const auto attach = [&](Address owner, const std::vector<ObjcPropertyInfo>& list) {
-                    auto& properties = impl_->cls(owner)->properties;
-                    properties.insert(properties.begin(), list.begin(), list.end());
-                    for (const auto& info : list) {
-                        ++impl_->property_records[info.address]; transaction.attached_properties.emplace_back(owner, info.address);
-                    }
-                };
-                attach(target->address, category.properties); attach(target->meta, category.class_properties);
-                for (const auto proto : adopt(category.protocols)) {
-                    if (std::find(target->protocols.begin(), target->protocols.end(), proto) != target->protocols.end()) continue;
-                    target->protocols.push_back(proto); transaction.adopted.emplace_back(target->address, proto);
+                    target = stub->target;
                 }
+                impl_->attach_category(transaction, category, target, protocols);
                 if (std::find(image.nonlazy_categories.begin(), image.nonlazy_categories.end(), category.address) != image.nonlazy_categories.end())
-                    for (const auto& entry : category.class_methods) if (entry.selector == "load") transaction.loads.emplace_back(target->address, entry.implementation);
+                    for (const auto& entry : category.class_methods) if (entry.selector == "load") transaction.loads.emplace_back(target, entry.implementation);
             }
             std::vector<std::pair<Address, Address>> class_loads;
             std::set<Address> loaded;

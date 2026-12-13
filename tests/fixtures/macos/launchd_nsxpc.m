@@ -15,28 +15,6 @@
  * service that does not exist. Project-authored; classes are looked up by name. Prints
  * "ok nsxpc" when every check passes (the process model driver's convention). */
 
-@class Protocol;
-@interface NSObject (NsxpcFixture)
-+ (id)interfaceWithProtocol:(Protocol *)protocol;
-+ (id)serviceListener;
-+ (id)currentConnection;
-- (id)initWithServiceName:(id)name;
-- (void)setRemoteObjectInterface:(id)interface;
-- (void)setExportedInterface:(id)interface;
-- (void)setExportedObject:(id)object;
-- (void)setInvalidationHandler:(void (^)(void))handler;
-- (void)setDelegate:(id)delegate;
-- (id)remoteObjectProxyWithErrorHandler:(void (^)(id error))handler;
-- (id)synchronousRemoteObjectProxyWithErrorHandler:(void (^)(id error))handler;
-- (void)resume;
-- (void)invalidate;
-- (int)processIdentifier;
-- (NSInteger)code;
-- (id)domain;
-@end
-
-extern int getpid(void);
-
 @protocol AlchemyCalc
 - (void)add:(NSInteger)a to:(NSInteger)b reply:(void (^)(NSInteger sum, NSString *who))reply;
 - (void)scale:(double)value by:(float)factor flag:(BOOL)flag reply:(void (^)(double result, BOOL flag))reply;
@@ -69,10 +47,10 @@ static int same(id value, const char *text) { return value && strcmp([value UTF8
 - (void)lastNote:(void (^)(NSString *))reply { reply(last); }
 @end
 
-@interface Delegate : NSObject
+@interface Delegate : NSObject <NSXPCListenerDelegate>
 @end
 @implementation Delegate
-- (BOOL)listener:(id)listener shouldAcceptNewConnection:(id)connection {
+- (BOOL)listener:(NSXPCListener *)listener shouldAcceptNewConnection:(NSXPCConnection *)connection {
     (void)listener;
     [connection setExportedInterface:[NSClassFromString(@"NSXPCInterface") interfaceWithProtocol:@protocol(AlchemyCalc)]];
     [connection setExportedObject:[[Calc new] autorelease]];
@@ -82,9 +60,7 @@ static int same(id value, const char *text) { return value && strcmp([value UTF8
 @end
 
 int main(void) {
-    /* Resolve setDelegate: through NSObject (NsxpcFixture). With an id
-     * receiver Clang can pick NSCache's unrelated delegate protocol. */
-    NSObject *listener = [NSClassFromString(@"NSXPCListener") serviceListener];
+    NSXPCListener *listener = [NSClassFromString(@"NSXPCListener") serviceListener];
     [listener setDelegate:[Delegate new]];
     [listener resume];   /* serves until the process ends */
     return 1;
@@ -109,8 +85,8 @@ static id note_result;
 static NSInteger error_code;
 static id error_domain;
 
-static id connect_to(const char *name) {
-    id connection = [[NSClassFromString(@"NSXPCConnection") alloc] initWithServiceName:S(name)];
+static NSXPCConnection *connect_to(const char *name) {
+    NSXPCConnection *connection = [[NSClassFromString(@"NSXPCConnection") alloc] initWithServiceName:S(name)];
     [connection setRemoteObjectInterface:[NSClassFromString(@"NSXPCInterface") interfaceWithProtocol:@protocol(AlchemyCalc)]];
     [connection resume];
     return connection;
@@ -125,7 +101,7 @@ static void error_handler(id error) {
 int main(int argc, char **argv) {
     if (argc < 2 || strcmp(argv[1], "nsxpc") != 0) { printf("FAIL nsxpc: usage: nsxpc_client nsxpc\n"); return 2; }
     done = dispatch_semaphore_create(0);
-    id connection = connect_to("com.alchemy.test.nsxpc");
+    NSXPCConnection *connection = connect_to("com.alchemy.test.nsxpc");
     id<AlchemyCalc> proxy = [connection remoteObjectProxyWithErrorHandler:^(id error) { error_handler(error); }];
 
     /* Integer arguments, a reply with an integer and an object; +currentConnection in the service. */

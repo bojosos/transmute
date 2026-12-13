@@ -404,7 +404,14 @@ struct PasteboardState final : ObjectPayload {
     std::int64_t change_count{};
     std::vector<std::string> declared;        // types declared by the owner since clearContents
     std::vector<std::string> file_paths;      // guest paths (drag pasteboard)
-    std::map<std::string, std::string> strings;   // private pasteboards
+    // Private pasteboards snapshot the bytes of each representation in
+    // insertion order. Do not retain mutable guest objects across reads.
+    struct Flavor {
+        std::string type, bytes;
+        bool string{};
+    };
+    using Item = std::vector<Flavor>;
+    std::vector<Item> items;
 };
 
 struct CursorState final : ObjectPayload {

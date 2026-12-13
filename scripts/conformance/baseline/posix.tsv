@@ -563,8 +563,8 @@ posix/pthread_key_create/speculative/5-1	PASS	fw-system
 posix/pthread_key_delete/1-1	PASS	fw-system	
 posix/pthread_key_delete/1-2	PASS	fw-system	
 posix/pthread_key_delete/2-1	PASS	fw-system	
-posix/pthread_kill/1-1	FAIL	fw-system	Test FAILED: Kill request timed out
-posix/pthread_kill/1-2	FAIL	fw-system	[13:17:34]
+posix/pthread_kill/1-1	PASS	fw-system
+posix/pthread_kill/1-2	PASS	fw-system
 posix/pthread_kill/2-1	PASS	fw-system	
 posix/pthread_kill/3-1	PASS	fw-system	
 posix/pthread_kill/7-1	PASS	fw-system	
@@ -749,7 +749,7 @@ posix/pthread_spin_unlock/3-1	XFAIL	fw-system	optional POSIX feature macOS does 
 posix/pthread_testcancel/1-1	PASS	fw-system	
 posix/pthread_testcancel/2-1	PASS	fw-system	
 posix/raise/1-1	PASS	fw-system	
-posix/raise/1-2	FAIL	fw-system	UNRESOLVED: alchemy: fork emulation: the child called _raise before exec; between fork and exec only descriptor, directory, signal-disposition, wait and exec operations are supported; fork() fails with ENOSYS
+posix/raise/1-2	PASS	fw-system
 posix/raise/10000-1	PASS	fw-system	
 posix/raise/2-1	PASS	fw-system	
 posix/raise/4-1	PASS	fw-system	
@@ -1145,84 +1145,84 @@ posix/sigaction/2-7	PASS	fw-system
 posix/sigaction/2-8	PASS	fw-system	
 posix/sigaction/2-9	PASS	fw-system	
 posix/sigaction/21-1	PASS	fw-system	
-posix/sigaction/22-1	FAIL	fw-system	UNRESOLVED: alchemy: fork emulation: the child called _raise before exec; between fork and exec only descriptor, directory, signal-disposition, wait and exec operations are supported; fork() fails with ENOSYS
-posix/sigaction/22-10	FAIL	fw-system	UNRESOLVED: alchemy: fork emulation: the child called _raise before exec; between fork and exec only descriptor, directory, signal-disposition, wait and exec operations are supported; fork() fails with ENOSYS
-posix/sigaction/22-11	FAIL	fw-system	UNRESOLVED: alchemy: fork emulation: the child called _raise before exec; between fork and exec only descriptor, directory, signal-disposition, wait and exec operations are supported; fork() fails with ENOSYS
-posix/sigaction/22-12	FAIL	fw-system	UNRESOLVED: alchemy: fork emulation: the child called _raise before exec; between fork and exec only descriptor, directory, signal-disposition, wait and exec operations are supported; fork() fails with ENOSYS
-posix/sigaction/22-13	FAIL	fw-system	UNRESOLVED: alchemy: fork emulation: the child called _raise before exec; between fork and exec only descriptor, directory, signal-disposition, wait and exec operations are supported; fork() fails with ENOSYS
-posix/sigaction/22-14	FAIL	fw-system	UNRESOLVED: alchemy: fork emulation: the child called _raise before exec; between fork and exec only descriptor, directory, signal-disposition, wait and exec operations are supported; fork() fails with ENOSYS
-posix/sigaction/22-15	FAIL	fw-system	UNRESOLVED: alchemy: fork emulation: the child called _raise before exec; between fork and exec only descriptor, directory, signal-disposition, wait and exec operations are supported; fork() fails with ENOSYS
-posix/sigaction/22-16	FAIL	fw-system	UNRESOLVED: alchemy: fork emulation: the child called _raise before exec; between fork and exec only descriptor, directory, signal-disposition, wait and exec operations are supported; fork() fails with ENOSYS
-posix/sigaction/22-17	FAIL	fw-system	UNRESOLVED: alchemy: fork emulation: the child called _raise before exec; between fork and exec only descriptor, directory, signal-disposition, wait and exec operations are supported; fork() fails with ENOSYS
-posix/sigaction/22-18	FAIL	fw-system	UNRESOLVED: alchemy: fork emulation: the child called _raise before exec; between fork and exec only descriptor, directory, signal-disposition, wait and exec operations are supported; fork() fails with ENOSYS
-posix/sigaction/22-19	FAIL	fw-system	UNRESOLVED: alchemy: fork emulation: the child called _raise before exec; between fork and exec only descriptor, directory, signal-disposition, wait and exec operations are supported; fork() fails with ENOSYS
-posix/sigaction/22-2	FAIL	fw-system	UNRESOLVED: alchemy: fork emulation: the child called _raise before exec; between fork and exec only descriptor, directory, signal-disposition, wait and exec operations are supported; fork() fails with ENOSYS
-posix/sigaction/22-20	FAIL	fw-system	UNRESOLVED: alchemy: fork emulation: the child called _raise before exec; between fork and exec only descriptor, directory, signal-disposition, wait and exec operations are supported; fork() fails with ENOSYS
-posix/sigaction/22-21	FAIL	fw-system	UNRESOLVED: alchemy: fork emulation: the child called _raise before exec; between fork and exec only descriptor, directory, signal-disposition, wait and exec operations are supported; fork() fails with ENOSYS
-posix/sigaction/22-22	FAIL	fw-system	UNRESOLVED: alchemy: fork emulation: the child called _raise before exec; between fork and exec only descriptor, directory, signal-disposition, wait and exec operations are supported; fork() fails with ENOSYS
-posix/sigaction/22-23	FAIL	fw-system	UNRESOLVED: alchemy: fork emulation: the child called _raise before exec; between fork and exec only descriptor, directory, signal-disposition, wait and exec operations are supported; fork() fails with ENOSYS
-posix/sigaction/22-24	FAIL	fw-system	UNRESOLVED: alchemy: fork emulation: the child called _raise before exec; between fork and exec only descriptor, directory, signal-disposition, wait and exec operations are supported; fork() fails with ENOSYS
-posix/sigaction/22-25	FAIL	fw-system	UNRESOLVED: alchemy: fork emulation: the child called _raise before exec; between fork and exec only descriptor, directory, signal-disposition, wait and exec operations are supported; fork() fails with ENOSYS
-posix/sigaction/22-26	FAIL	fw-system	UNRESOLVED: alchemy: fork emulation: the child called _raise before exec; between fork and exec only descriptor, directory, signal-disposition, wait and exec operations are supported; fork() fails with ENOSYS
-posix/sigaction/22-3	FAIL	fw-system	UNRESOLVED: alchemy: fork emulation: the child called _raise before exec; between fork and exec only descriptor, directory, signal-disposition, wait and exec operations are supported; fork() fails with ENOSYS
-posix/sigaction/22-4	FAIL	fw-system	UNRESOLVED: alchemy: fork emulation: the child called _raise before exec; between fork and exec only descriptor, directory, signal-disposition, wait and exec operations are supported; fork() fails with ENOSYS
-posix/sigaction/22-5	FAIL	fw-system	UNRESOLVED: alchemy: fork emulation: the child called _raise before exec; between fork and exec only descriptor, directory, signal-disposition, wait and exec operations are supported; fork() fails with ENOSYS
-posix/sigaction/22-6	FAIL	fw-system	UNRESOLVED: alchemy: fork emulation: the child called _raise before exec; between fork and exec only descriptor, directory, signal-disposition, wait and exec operations are supported; fork() fails with ENOSYS
-posix/sigaction/22-7	FAIL	fw-system	UNRESOLVED: alchemy: fork emulation: the child called _raise before exec; between fork and exec only descriptor, directory, signal-disposition, wait and exec operations are supported; fork() fails with ENOSYS
-posix/sigaction/22-8	FAIL	fw-system	UNRESOLVED: alchemy: fork emulation: the child called _raise before exec; between fork and exec only descriptor, directory, signal-disposition, wait and exec operations are supported; fork() fails with ENOSYS
-posix/sigaction/22-9	FAIL	fw-system	UNRESOLVED: alchemy: fork emulation: the child called _raise before exec; between fork and exec only descriptor, directory, signal-disposition, wait and exec operations are supported; fork() fails with ENOSYS
-posix/sigaction/23-1	FAIL	fw-system	[13:24:27]
-posix/sigaction/23-10	FAIL	fw-system	[13:24:27]
-posix/sigaction/23-11	FAIL	fw-system	[13:24:36]
-posix/sigaction/23-12	FAIL	fw-system	[13:24:36]
-posix/sigaction/23-13	FAIL	fw-system	[13:24:36]
-posix/sigaction/23-14	FAIL	fw-system	[13:24:36]
-posix/sigaction/23-15	FAIL	fw-system	[13:24:36]
-posix/sigaction/23-16	FAIL	fw-system	[13:24:37]
-posix/sigaction/23-17	FAIL	fw-system	[13:24:43]
-posix/sigaction/23-18	FAIL	fw-system	[13:24:43]
-posix/sigaction/23-19	FAIL	fw-system	[13:24:43]
-posix/sigaction/23-2	FAIL	fw-system	[13:24:44]
-posix/sigaction/23-20	FAIL	fw-system	[13:24:44]
-posix/sigaction/23-21	FAIL	fw-system	[13:24:46]
-posix/sigaction/23-22	FAIL	fw-system	[13:24:50]
-posix/sigaction/23-23	FAIL	fw-system	[13:24:50]
-posix/sigaction/23-24	FAIL	fw-system	[13:24:50]
-posix/sigaction/23-25	FAIL	fw-system	[13:24:51]
-posix/sigaction/23-26	FAIL	fw-system	[13:25:35]
-posix/sigaction/23-3	FAIL	fw-system	[13:25:36]
-posix/sigaction/23-4	FAIL	fw-system	[13:25:36]
-posix/sigaction/23-5	FAIL	fw-system	[13:25:50]
-posix/sigaction/23-6	FAIL	fw-system	[13:25:48]
-posix/sigaction/23-7	FAIL	fw-system	[13:25:48]
-posix/sigaction/23-8	FAIL	fw-system	[13:25:49]
-posix/sigaction/23-9	FAIL	fw-system	[13:25:50]
-posix/sigaction/25-1	FAIL	fw-system	UNRESOLVED: alchemy: fork emulation: the child called _raise before exec; between fork and exec only descriptor, directory, signal-disposition, wait and exec operations are supported; fork() fails with ENOSYS
-posix/sigaction/25-10	FAIL	fw-system	UNRESOLVED: alchemy: fork emulation: the child called _raise before exec; between fork and exec only descriptor, directory, signal-disposition, wait and exec operations are supported; fork() fails with ENOSYS
-posix/sigaction/25-11	FAIL	fw-system	UNRESOLVED: alchemy: fork emulation: the child called _raise before exec; between fork and exec only descriptor, directory, signal-disposition, wait and exec operations are supported; fork() fails with ENOSYS
-posix/sigaction/25-12	FAIL	fw-system	UNRESOLVED: alchemy: fork emulation: the child called _raise before exec; between fork and exec only descriptor, directory, signal-disposition, wait and exec operations are supported; fork() fails with ENOSYS
-posix/sigaction/25-13	FAIL	fw-system	UNRESOLVED: alchemy: fork emulation: the child called _raise before exec; between fork and exec only descriptor, directory, signal-disposition, wait and exec operations are supported; fork() fails with ENOSYS
-posix/sigaction/25-14	FAIL	fw-system	UNRESOLVED: alchemy: fork emulation: the child called _raise before exec; between fork and exec only descriptor, directory, signal-disposition, wait and exec operations are supported; fork() fails with ENOSYS
-posix/sigaction/25-15	FAIL	fw-system	UNRESOLVED: alchemy: fork emulation: the child called _raise before exec; between fork and exec only descriptor, directory, signal-disposition, wait and exec operations are supported; fork() fails with ENOSYS
-posix/sigaction/25-16	FAIL	fw-system	UNRESOLVED: alchemy: fork emulation: the child called _raise before exec; between fork and exec only descriptor, directory, signal-disposition, wait and exec operations are supported; fork() fails with ENOSYS
-posix/sigaction/25-17	FAIL	fw-system	UNRESOLVED: alchemy: fork emulation: the child called _raise before exec; between fork and exec only descriptor, directory, signal-disposition, wait and exec operations are supported; fork() fails with ENOSYS
-posix/sigaction/25-18	FAIL	fw-system	UNRESOLVED: alchemy: fork emulation: the child called _raise before exec; between fork and exec only descriptor, directory, signal-disposition, wait and exec operations are supported; fork() fails with ENOSYS
-posix/sigaction/25-19	FAIL	fw-system	UNRESOLVED: alchemy: fork emulation: the child called _raise before exec; between fork and exec only descriptor, directory, signal-disposition, wait and exec operations are supported; fork() fails with ENOSYS
-posix/sigaction/25-2	FAIL	fw-system	UNRESOLVED: alchemy: fork emulation: the child called _raise before exec; between fork and exec only descriptor, directory, signal-disposition, wait and exec operations are supported; fork() fails with ENOSYS
-posix/sigaction/25-20	FAIL	fw-system	UNRESOLVED: alchemy: fork emulation: the child called _raise before exec; between fork and exec only descriptor, directory, signal-disposition, wait and exec operations are supported; fork() fails with ENOSYS
-posix/sigaction/25-21	FAIL	fw-system	UNRESOLVED: alchemy: fork emulation: the child called _raise before exec; between fork and exec only descriptor, directory, signal-disposition, wait and exec operations are supported; fork() fails with ENOSYS
-posix/sigaction/25-22	FAIL	fw-system	UNRESOLVED: alchemy: fork emulation: the child called _raise before exec; between fork and exec only descriptor, directory, signal-disposition, wait and exec operations are supported; fork() fails with ENOSYS
-posix/sigaction/25-23	FAIL	fw-system	UNRESOLVED: alchemy: fork emulation: the child called _raise before exec; between fork and exec only descriptor, directory, signal-disposition, wait and exec operations are supported; fork() fails with ENOSYS
-posix/sigaction/25-24	FAIL	fw-system	UNRESOLVED: alchemy: fork emulation: the child called _raise before exec; between fork and exec only descriptor, directory, signal-disposition, wait and exec operations are supported; fork() fails with ENOSYS
-posix/sigaction/25-25	FAIL	fw-system	UNRESOLVED: alchemy: fork emulation: the child called _raise before exec; between fork and exec only descriptor, directory, signal-disposition, wait and exec operations are supported; fork() fails with ENOSYS
-posix/sigaction/25-26	FAIL	fw-system	UNRESOLVED: alchemy: fork emulation: the child called _raise before exec; between fork and exec only descriptor, directory, signal-disposition, wait and exec operations are supported; fork() fails with ENOSYS
-posix/sigaction/25-3	FAIL	fw-system	UNRESOLVED: alchemy: fork emulation: the child called _raise before exec; between fork and exec only descriptor, directory, signal-disposition, wait and exec operations are supported; fork() fails with ENOSYS
-posix/sigaction/25-4	FAIL	fw-system	UNRESOLVED: alchemy: fork emulation: the child called _raise before exec; between fork and exec only descriptor, directory, signal-disposition, wait and exec operations are supported; fork() fails with ENOSYS
-posix/sigaction/25-5	FAIL	fw-system	UNRESOLVED: alchemy: fork emulation: the child called _raise before exec; between fork and exec only descriptor, directory, signal-disposition, wait and exec operations are supported; fork() fails with ENOSYS
-posix/sigaction/25-6	FAIL	fw-system	UNRESOLVED: alchemy: fork emulation: the child called _raise before exec; between fork and exec only descriptor, directory, signal-disposition, wait and exec operations are supported; fork() fails with ENOSYS
-posix/sigaction/25-7	FAIL	fw-system	UNRESOLVED: alchemy: fork emulation: the child called _raise before exec; between fork and exec only descriptor, directory, signal-disposition, wait and exec operations are supported; fork() fails with ENOSYS
-posix/sigaction/25-8	FAIL	fw-system	UNRESOLVED: alchemy: fork emulation: the child called _raise before exec; between fork and exec only descriptor, directory, signal-disposition, wait and exec operations are supported; fork() fails with ENOSYS
-posix/sigaction/25-9	FAIL	fw-system	UNRESOLVED: alchemy: fork emulation: the child called _raise before exec; between fork and exec only descriptor, directory, signal-disposition, wait and exec operations are supported; fork() fails with ENOSYS
+posix/sigaction/22-1	PASS	fw-system
+posix/sigaction/22-10	PASS	fw-system
+posix/sigaction/22-11	PASS	fw-system
+posix/sigaction/22-12	PASS	fw-system
+posix/sigaction/22-13	PASS	fw-system
+posix/sigaction/22-14	PASS	fw-system
+posix/sigaction/22-15	PASS	fw-system
+posix/sigaction/22-16	PASS	fw-system
+posix/sigaction/22-17	PASS	fw-system
+posix/sigaction/22-18	PASS	fw-system
+posix/sigaction/22-19	PASS	fw-system
+posix/sigaction/22-2	PASS	fw-system
+posix/sigaction/22-20	PASS	fw-system
+posix/sigaction/22-21	PASS	fw-system
+posix/sigaction/22-22	PASS	fw-system
+posix/sigaction/22-23	PASS	fw-system
+posix/sigaction/22-24	PASS	fw-system
+posix/sigaction/22-25	PASS	fw-system
+posix/sigaction/22-26	PASS	fw-system
+posix/sigaction/22-3	PASS	fw-system
+posix/sigaction/22-4	PASS	fw-system
+posix/sigaction/22-5	PASS	fw-system
+posix/sigaction/22-6	PASS	fw-system
+posix/sigaction/22-7	PASS	fw-system
+posix/sigaction/22-8	PASS	fw-system
+posix/sigaction/22-9	PASS	fw-system
+posix/sigaction/23-1	PASS	fw-system
+posix/sigaction/23-10	PASS	fw-system
+posix/sigaction/23-11	PASS	fw-system
+posix/sigaction/23-12	PASS	fw-system
+posix/sigaction/23-13	PASS	fw-system
+posix/sigaction/23-14	PASS	fw-system
+posix/sigaction/23-15	PASS	fw-system
+posix/sigaction/23-16	PASS	fw-system
+posix/sigaction/23-17	PASS	fw-system
+posix/sigaction/23-18	PASS	fw-system
+posix/sigaction/23-19	PASS	fw-system
+posix/sigaction/23-2	PASS	fw-system
+posix/sigaction/23-20	PASS	fw-system
+posix/sigaction/23-21	PASS	fw-system
+posix/sigaction/23-22	PASS	fw-system
+posix/sigaction/23-23	PASS	fw-system
+posix/sigaction/23-24	PASS	fw-system
+posix/sigaction/23-25	PASS	fw-system
+posix/sigaction/23-26	PASS	fw-system
+posix/sigaction/23-3	PASS	fw-system
+posix/sigaction/23-4	PASS	fw-system
+posix/sigaction/23-5	PASS	fw-system
+posix/sigaction/23-6	PASS	fw-system
+posix/sigaction/23-7	PASS	fw-system
+posix/sigaction/23-8	PASS	fw-system
+posix/sigaction/23-9	PASS	fw-system
+posix/sigaction/25-1	PASS	fw-system
+posix/sigaction/25-10	PASS	fw-system
+posix/sigaction/25-11	PASS	fw-system
+posix/sigaction/25-12	PASS	fw-system
+posix/sigaction/25-13	PASS	fw-system
+posix/sigaction/25-14	PASS	fw-system
+posix/sigaction/25-15	PASS	fw-system
+posix/sigaction/25-16	PASS	fw-system
+posix/sigaction/25-17	PASS	fw-system
+posix/sigaction/25-18	PASS	fw-system
+posix/sigaction/25-19	PASS	fw-system
+posix/sigaction/25-2	PASS	fw-system
+posix/sigaction/25-20	PASS	fw-system
+posix/sigaction/25-21	PASS	fw-system
+posix/sigaction/25-22	PASS	fw-system
+posix/sigaction/25-23	PASS	fw-system
+posix/sigaction/25-24	PASS	fw-system
+posix/sigaction/25-25	PASS	fw-system
+posix/sigaction/25-26	PASS	fw-system
+posix/sigaction/25-3	PASS	fw-system
+posix/sigaction/25-4	PASS	fw-system
+posix/sigaction/25-5	PASS	fw-system
+posix/sigaction/25-6	PASS	fw-system
+posix/sigaction/25-7	PASS	fw-system
+posix/sigaction/25-8	PASS	fw-system
+posix/sigaction/25-9	PASS	fw-system
 posix/sigaction/28-1	PASS	fw-system	
 posix/sigaction/28-10	PASS	fw-system	
 posix/sigaction/28-11	PASS	fw-system	
@@ -1277,34 +1277,34 @@ posix/sigaction/3-7	PASS	fw-system
 posix/sigaction/3-8	PASS	fw-system	
 posix/sigaction/3-9	PASS	fw-system	
 posix/sigaction/30-1	XFAIL	fw-system	uses a POSIX option or extension macOS does not provide
-posix/sigaction/4-1	FAIL	fw-system	UNRESOLVED: alchemy: fork emulation: the child called _raise before exec; between fork and exec only descriptor, directory, signal-disposition, wait and exec operations are supported; fork() fails with ENOSYS
-posix/sigaction/4-10	FAIL	fw-system	UNRESOLVED: alchemy: fork emulation: the child called _raise before exec; between fork and exec only descriptor, directory, signal-disposition, wait and exec operations are supported; fork() fails with ENOSYS
+posix/sigaction/4-1	PASS	fw-system
+posix/sigaction/4-10	PASS	fw-system
 posix/sigaction/4-100	PASS	fw-system	
 posix/sigaction/4-101	PASS	fw-system	
 posix/sigaction/4-102	PASS	fw-system	
 posix/sigaction/4-103	PASS	fw-system	
 posix/sigaction/4-104	PASS	fw-system	
-posix/sigaction/4-11	FAIL	fw-system	UNRESOLVED: alchemy: fork emulation: the child called _raise before exec; between fork and exec only descriptor, directory, signal-disposition, wait and exec operations are supported; fork() fails with ENOSYS
-posix/sigaction/4-12	FAIL	fw-system	UNRESOLVED: alchemy: fork emulation: the child called _raise before exec; between fork and exec only descriptor, directory, signal-disposition, wait and exec operations are supported; fork() fails with ENOSYS
-posix/sigaction/4-13	FAIL	fw-system	UNRESOLVED: alchemy: fork emulation: the child called _raise before exec; between fork and exec only descriptor, directory, signal-disposition, wait and exec operations are supported; fork() fails with ENOSYS
-posix/sigaction/4-14	FAIL	fw-system	UNRESOLVED: alchemy: fork emulation: the child called _raise before exec; between fork and exec only descriptor, directory, signal-disposition, wait and exec operations are supported; fork() fails with ENOSYS
-posix/sigaction/4-15	FAIL	fw-system	UNRESOLVED: alchemy: fork emulation: the child called _raise before exec; between fork and exec only descriptor, directory, signal-disposition, wait and exec operations are supported; fork() fails with ENOSYS
-posix/sigaction/4-16	FAIL	fw-system	UNRESOLVED: alchemy: fork emulation: the child called _raise before exec; between fork and exec only descriptor, directory, signal-disposition, wait and exec operations are supported; fork() fails with ENOSYS
-posix/sigaction/4-17	FAIL	fw-system	UNRESOLVED: alchemy: fork emulation: the child called _raise before exec; between fork and exec only descriptor, directory, signal-disposition, wait and exec operations are supported; fork() fails with ENOSYS
-posix/sigaction/4-18	FAIL	fw-system	UNRESOLVED: alchemy: fork emulation: the child called _raise before exec; between fork and exec only descriptor, directory, signal-disposition, wait and exec operations are supported; fork() fails with ENOSYS
-posix/sigaction/4-19	FAIL	fw-system	UNRESOLVED: alchemy: fork emulation: the child called _raise before exec; between fork and exec only descriptor, directory, signal-disposition, wait and exec operations are supported; fork() fails with ENOSYS
-posix/sigaction/4-2	FAIL	fw-system	UNRESOLVED: alchemy: fork emulation: the child called _raise before exec; between fork and exec only descriptor, directory, signal-disposition, wait and exec operations are supported; fork() fails with ENOSYS
-posix/sigaction/4-20	FAIL	fw-system	UNRESOLVED: alchemy: fork emulation: the child called _raise before exec; between fork and exec only descriptor, directory, signal-disposition, wait and exec operations are supported; fork() fails with ENOSYS
-posix/sigaction/4-21	FAIL	fw-system	UNRESOLVED: alchemy: fork emulation: the child called _raise before exec; between fork and exec only descriptor, directory, signal-disposition, wait and exec operations are supported; fork() fails with ENOSYS
-posix/sigaction/4-22	FAIL	fw-system	UNRESOLVED: alchemy: fork emulation: the child called _raise before exec; between fork and exec only descriptor, directory, signal-disposition, wait and exec operations are supported; fork() fails with ENOSYS
-posix/sigaction/4-23	FAIL	fw-system	UNRESOLVED: alchemy: fork emulation: the child called _raise before exec; between fork and exec only descriptor, directory, signal-disposition, wait and exec operations are supported; fork() fails with ENOSYS
-posix/sigaction/4-24	FAIL	fw-system	UNRESOLVED: alchemy: fork emulation: the child called _raise before exec; between fork and exec only descriptor, directory, signal-disposition, wait and exec operations are supported; fork() fails with ENOSYS
-posix/sigaction/4-25	FAIL	fw-system	UNRESOLVED: alchemy: fork emulation: the child called _raise before exec; between fork and exec only descriptor, directory, signal-disposition, wait and exec operations are supported; fork() fails with ENOSYS
-posix/sigaction/4-26	FAIL	fw-system	UNRESOLVED: alchemy: fork emulation: the child called _raise before exec; between fork and exec only descriptor, directory, signal-disposition, wait and exec operations are supported; fork() fails with ENOSYS
+posix/sigaction/4-11	PASS	fw-system
+posix/sigaction/4-12	PASS	fw-system
+posix/sigaction/4-13	PASS	fw-system
+posix/sigaction/4-14	PASS	fw-system
+posix/sigaction/4-15	PASS	fw-system
+posix/sigaction/4-16	PASS	fw-system
+posix/sigaction/4-17	PASS	fw-system
+posix/sigaction/4-18	PASS	fw-system
+posix/sigaction/4-19	PASS	fw-system
+posix/sigaction/4-2	PASS	fw-system
+posix/sigaction/4-20	PASS	fw-system
+posix/sigaction/4-21	PASS	fw-system
+posix/sigaction/4-22	PASS	fw-system
+posix/sigaction/4-23	PASS	fw-system
+posix/sigaction/4-24	PASS	fw-system
+posix/sigaction/4-25	PASS	fw-system
+posix/sigaction/4-26	PASS	fw-system
 posix/sigaction/4-27	FAIL	fw-system	UNRESOLVED: alchemy: fork emulation: the child called _raise before exec; between fork and exec only descriptor, directory, signal-disposition, wait and exec operations are supported; fork() fails with ENOSYS
 posix/sigaction/4-28	FAIL	fw-system	UNRESOLVED: alchemy: fork emulation: the child called _raise before exec; between fork and exec only descriptor, directory, signal-disposition, wait and exec operations are supported; fork() fails with ENOSYS
 posix/sigaction/4-29	FAIL	fw-system	UNRESOLVED: alchemy: fork emulation: the child called _raise before exec; between fork and exec only descriptor, directory, signal-disposition, wait and exec operations are supported; fork() fails with ENOSYS
-posix/sigaction/4-3	FAIL	fw-system	UNRESOLVED: alchemy: fork emulation: the child called _raise before exec; between fork and exec only descriptor, directory, signal-disposition, wait and exec operations are supported; fork() fails with ENOSYS
+posix/sigaction/4-3	PASS	fw-system
 posix/sigaction/4-30	FAIL	fw-system	UNRESOLVED: alchemy: fork emulation: the child called _raise before exec; between fork and exec only descriptor, directory, signal-disposition, wait and exec operations are supported; fork() fails with ENOSYS
 posix/sigaction/4-31	FAIL	fw-system	UNRESOLVED: alchemy: fork emulation: the child called _raise before exec; between fork and exec only descriptor, directory, signal-disposition, wait and exec operations are supported; fork() fails with ENOSYS
 posix/sigaction/4-32	FAIL	fw-system	UNRESOLVED: alchemy: fork emulation: the child called _raise before exec; between fork and exec only descriptor, directory, signal-disposition, wait and exec operations are supported; fork() fails with ENOSYS
@@ -1315,7 +1315,7 @@ posix/sigaction/4-36	FAIL	fw-system	UNRESOLVED: alchemy: fork emulation: the chi
 posix/sigaction/4-37	FAIL	fw-system	UNRESOLVED: alchemy: fork emulation: the child called _raise before exec; between fork and exec only descriptor, directory, signal-disposition, wait and exec operations are supported; fork() fails with ENOSYS
 posix/sigaction/4-38	FAIL	fw-system	UNRESOLVED: alchemy: fork emulation: the child called _raise before exec; between fork and exec only descriptor, directory, signal-disposition, wait and exec operations are supported; fork() fails with ENOSYS
 posix/sigaction/4-39	FAIL	fw-system	UNRESOLVED: alchemy: fork emulation: the child called _raise before exec; between fork and exec only descriptor, directory, signal-disposition, wait and exec operations are supported; fork() fails with ENOSYS
-posix/sigaction/4-4	FAIL	fw-system	UNRESOLVED: alchemy: fork emulation: the child called _raise before exec; between fork and exec only descriptor, directory, signal-disposition, wait and exec operations are supported; fork() fails with ENOSYS
+posix/sigaction/4-4	PASS	fw-system
 posix/sigaction/4-40	FAIL	fw-system	UNRESOLVED: alchemy: fork emulation: the child called _raise before exec; between fork and exec only descriptor, directory, signal-disposition, wait and exec operations are supported; fork() fails with ENOSYS
 posix/sigaction/4-41	FAIL	fw-system	UNRESOLVED: alchemy: fork emulation: the child called _raise before exec; between fork and exec only descriptor, directory, signal-disposition, wait and exec operations are supported; fork() fails with ENOSYS
 posix/sigaction/4-42	FAIL	fw-system	UNRESOLVED: alchemy: fork emulation: the child called _raise before exec; between fork and exec only descriptor, directory, signal-disposition, wait and exec operations are supported; fork() fails with ENOSYS
@@ -1326,7 +1326,7 @@ posix/sigaction/4-46	FAIL	fw-system	UNRESOLVED: alchemy: fork emulation: the chi
 posix/sigaction/4-47	FAIL	fw-system	UNRESOLVED: alchemy: fork emulation: the child called _raise before exec; between fork and exec only descriptor, directory, signal-disposition, wait and exec operations are supported; fork() fails with ENOSYS
 posix/sigaction/4-48	FAIL	fw-system	UNRESOLVED: alchemy: fork emulation: the child called _raise before exec; between fork and exec only descriptor, directory, signal-disposition, wait and exec operations are supported; fork() fails with ENOSYS
 posix/sigaction/4-49	FAIL	fw-system	UNRESOLVED: alchemy: fork emulation: the child called _raise before exec; between fork and exec only descriptor, directory, signal-disposition, wait and exec operations are supported; fork() fails with ENOSYS
-posix/sigaction/4-5	FAIL	fw-system	UNRESOLVED: alchemy: fork emulation: the child called _raise before exec; between fork and exec only descriptor, directory, signal-disposition, wait and exec operations are supported; fork() fails with ENOSYS
+posix/sigaction/4-5	PASS	fw-system
 posix/sigaction/4-50	FAIL	fw-system	UNRESOLVED: alchemy: fork emulation: the child called _raise before exec; between fork and exec only descriptor, directory, signal-disposition, wait and exec operations are supported; fork() fails with ENOSYS
 posix/sigaction/4-51	FAIL	fw-system	UNRESOLVED: alchemy: fork emulation: the child called _raise before exec; between fork and exec only descriptor, directory, signal-disposition, wait and exec operations are supported; fork() fails with ENOSYS
 posix/sigaction/4-52	FAIL	fw-system	UNRESOLVED: alchemy: fork emulation: the child called _raise before exec; between fork and exec only descriptor, directory, signal-disposition, wait and exec operations are supported; fork() fails with ENOSYS
@@ -1337,7 +1337,7 @@ posix/sigaction/4-56	PASS	fw-system
 posix/sigaction/4-57	PASS	fw-system	
 posix/sigaction/4-58	PASS	fw-system	
 posix/sigaction/4-59	PASS	fw-system	
-posix/sigaction/4-6	FAIL	fw-system	UNRESOLVED: alchemy: fork emulation: the child called _raise before exec; between fork and exec only descriptor, directory, signal-disposition, wait and exec operations are supported; fork() fails with ENOSYS
+posix/sigaction/4-6	PASS	fw-system
 posix/sigaction/4-60	PASS	fw-system	
 posix/sigaction/4-61	PASS	fw-system	
 posix/sigaction/4-62	PASS	fw-system	
@@ -1348,7 +1348,7 @@ posix/sigaction/4-66	PASS	fw-system
 posix/sigaction/4-67	PASS	fw-system	
 posix/sigaction/4-68	PASS	fw-system	
 posix/sigaction/4-69	PASS	fw-system	
-posix/sigaction/4-7	FAIL	fw-system	UNRESOLVED: alchemy: fork emulation: the child called _raise before exec; between fork and exec only descriptor, directory, signal-disposition, wait and exec operations are supported; fork() fails with ENOSYS
+posix/sigaction/4-7	PASS	fw-system
 posix/sigaction/4-70	PASS	fw-system	
 posix/sigaction/4-71	PASS	fw-system	
 posix/sigaction/4-72	PASS	fw-system	
@@ -1359,7 +1359,7 @@ posix/sigaction/4-76	PASS	fw-system
 posix/sigaction/4-77	PASS	fw-system	
 posix/sigaction/4-78	PASS	fw-system	
 posix/sigaction/4-79	PASS	fw-system	
-posix/sigaction/4-8	FAIL	fw-system	UNRESOLVED: alchemy: fork emulation: the child called _raise before exec; between fork and exec only descriptor, directory, signal-disposition, wait and exec operations are supported; fork() fails with ENOSYS
+posix/sigaction/4-8	PASS	fw-system
 posix/sigaction/4-80	PASS	fw-system	
 posix/sigaction/4-81	PASS	fw-system	
 posix/sigaction/4-82	PASS	fw-system	
@@ -1370,7 +1370,7 @@ posix/sigaction/4-86	PASS	fw-system
 posix/sigaction/4-87	PASS	fw-system	
 posix/sigaction/4-88	PASS	fw-system	
 posix/sigaction/4-89	PASS	fw-system	
-posix/sigaction/4-9	FAIL	fw-system	UNRESOLVED: alchemy: fork emulation: the child called _raise before exec; between fork and exec only descriptor, directory, signal-disposition, wait and exec operations are supported; fork() fails with ENOSYS
+posix/sigaction/4-9	PASS	fw-system
 posix/sigaction/4-90	PASS	fw-system	
 posix/sigaction/4-91	PASS	fw-system	
 posix/sigaction/4-92	PASS	fw-system	
@@ -1407,32 +1407,32 @@ posix/sigaction/6-6	PASS	fw-system
 posix/sigaction/6-7	PASS	fw-system	
 posix/sigaction/6-8	PASS	fw-system	
 posix/sigaction/6-9	PASS	fw-system	
-posix/sigaction/8-1	FAIL	fw-system	Caught SIGABRT
-posix/sigaction/8-10	FAIL	fw-system	Caught SIGPIPE
-posix/sigaction/8-11	FAIL	fw-system	Caught SIGQUIT
-posix/sigaction/8-12	FAIL	fw-system	Caught SIGSEGV
-posix/sigaction/8-13	FAIL	fw-system	Caught SIGTERM
-posix/sigaction/8-14	FAIL	fw-system	Caught SIGTSTP
-posix/sigaction/8-15	FAIL	fw-system	Caught SIGTTIN
-posix/sigaction/8-16	FAIL	fw-system	Caught SIGTTOU
-posix/sigaction/8-17	FAIL	fw-system	Caught SIGUSR1
-posix/sigaction/8-18	FAIL	fw-system	Caught SIGUSR2
-posix/sigaction/8-19	FAIL	fw-system	Got SIGUSR2
-posix/sigaction/8-2	FAIL	fw-system	Caught SIGUSR2
-posix/sigaction/8-20	FAIL	fw-system	Caught SIGPROF
-posix/sigaction/8-21	FAIL	fw-system	Caught SIGSYS
-posix/sigaction/8-22	FAIL	fw-system	Caught SIGTRAP
-posix/sigaction/8-23	FAIL	fw-system	Caught SIGURG
-posix/sigaction/8-24	FAIL	fw-system	Caught SIGVTALRM
-posix/sigaction/8-25	FAIL	fw-system	Caught SIGXCPU
-posix/sigaction/8-26	FAIL	fw-system	Caught SIGXFSZ
-posix/sigaction/8-3	FAIL	fw-system	Caught SIGBUS
-posix/sigaction/8-4	FAIL	fw-system	Caught SIGCHLD
-posix/sigaction/8-5	FAIL	fw-system	Caught SIGCONT
-posix/sigaction/8-6	FAIL	fw-system	Caught SIGFPE
-posix/sigaction/8-7	FAIL	fw-system	Caught SIGHUP
-posix/sigaction/8-8	FAIL	fw-system	Caught SIGILL
-posix/sigaction/8-9	FAIL	fw-system	Caught SIGINT
+posix/sigaction/8-1	PASS	fw-system
+posix/sigaction/8-10	PASS	fw-system
+posix/sigaction/8-11	PASS	fw-system
+posix/sigaction/8-12	PASS	fw-system
+posix/sigaction/8-13	PASS	fw-system
+posix/sigaction/8-14	PASS	fw-system
+posix/sigaction/8-15	PASS	fw-system
+posix/sigaction/8-16	PASS	fw-system
+posix/sigaction/8-17	PASS	fw-system
+posix/sigaction/8-18	PASS	fw-system
+posix/sigaction/8-19	PASS	fw-system
+posix/sigaction/8-2	PASS	fw-system
+posix/sigaction/8-20	PASS	fw-system
+posix/sigaction/8-21	PASS	fw-system
+posix/sigaction/8-22	PASS	fw-system
+posix/sigaction/8-23	PASS	fw-system
+posix/sigaction/8-24	PASS	fw-system
+posix/sigaction/8-25	PASS	fw-system
+posix/sigaction/8-26	PASS	fw-system
+posix/sigaction/8-3	PASS	fw-system
+posix/sigaction/8-4	PASS	fw-system
+posix/sigaction/8-5	PASS	fw-system
+posix/sigaction/8-6	PASS	fw-system
+posix/sigaction/8-7	PASS	fw-system
+posix/sigaction/8-8	PASS	fw-system
+posix/sigaction/8-9	PASS	fw-system
 posix/sigaction/9-1	FAIL	fw-system	UNRESOLVED: alchemy: fork emulation: the child called _select$DARWIN_EXTSN before exec; between fork and exec only descriptor, directory, signal-disposition, wait and exec operations are supported; fork() fails with ENOSYS
 posix/sigaddset/1-1	PASS	fw-system	
 posix/sigaddset/1-2	PASS	fw-system	
@@ -1482,8 +1482,8 @@ posix/sigpause/2-1	PASS	fw-system
 posix/sigpause/3-1	PASS	fw-system	
 posix/sigpause/4-1	PASS	fw-system	
 posix/sigpending/1-1	PASS	fw-system	
-posix/sigpending/1-2	FAIL	fw-system	alchemy: guest terminated by signal (signal 30, status 158): Darwin signal 30 sent to the process itself (default action) [main thread]
-posix/sigpending/1-3	FAIL	fw-system	Error with send signals
+posix/sigpending/1-2	PASS	fw-system
+posix/sigpending/1-3	PASS	fw-system
 posix/sigpending/2-1	PASS	fw-system	
 posix/sigprocmask/10-1	PASS	fw-system	
 posix/sigprocmask/12-1	PASS	fw-system	

@@ -541,6 +541,30 @@ void test_ivar_sliding() {
     }
     const std::array<Address, 1> ids{41}; f.runtime.rollback_images(ids);
     require(f.engine.read32(offset) == 8, "rollback did not restore the ivar offset");
+    // The Swift version of this class has a placeholder field offset at
+    // image load. Only the initializer can publish its completed layout.
+    const auto code = data + 4096;
+    f.engine.map_memory(code, 4096);
+    f.engine.write32(code, 0xd65f03c0U); // ret
+    f.engine.set_memory_access(code, true, false, true);
+    image.header = data; image.end = code + 4096; image.code_ranges = {{code, code + 4096}};
+    f.engine.write64(cls + 8, base); f.engine.write64(meta + 8, base_meta);
+    f.engine.write64(cls + 32, ro | 2);
+    f.engine.write32(ro, 0x40); f.engine.write64(ro + 72, code);
+    f.engine.write32(offset, UINT32_MAX);
+    f.runtime.prepare_images(std::span(&image, 1));
+    f.process.publish_image(image);
+    f.engine.write32(ro + 4, 64); f.engine.write32(ro + 8, 72); f.engine.write32(offset, 64);
+    require(f.call("__objc_realizeClassFromSwift", {cls, cls}) == cls, "Swift layout publication failed");
+    const auto field = f.call("_class_getInstanceVariable", {cls, f.string("value")});
+    require(field && f.call("_ivar_getOffset", {field}) == 64 &&
+            f.call("_class_getInstanceSize", {cls}) == 72, "Swift field missing from completed class");
+    const auto published = f.engine.read64(cls + 32) & ~7ULL;
+    require((f.engine.read32(published) & 0x80000000U) && f.engine.read32(ro) == 0x40,
+            "Swift realization modified a shared metadata template");
+    f.runtime.rollback_images(ids);
+    require(f.engine.read64(cls + 32) == (ro | 2), "Swift realization rollback lost class data");
+    f.engine.write64(cls + 32, ro); f.engine.write32(ro, 0);
     // Runtime-supplied class metadata can describe the size contributed
     // by the subclass while storing its final, absolute ivar offset.
     f.engine.write64(cls + 8, base); f.engine.write64(meta + 8, base_meta);
@@ -585,6 +609,51 @@ void test_lazy_class_name() {
             calls == 1 && f.runtime.find_class("LazyNamed") == cls, "lazy class name not cached across class and metaclass");
     const std::array<Address, 1> ids{67}; f.runtime.rollback_images(ids);
     require(!f.runtime.find_class("LazyNamed"), "unloading image leaked a lazy class name");
+}
+void test_swift_classrefs() {
+    Fixture f;
+    constexpr Address data = 0x350000000ULL, code = data + 4096, stub = data + 64, ref = data + 128;
+    f.engine.map_memory(data, 4096);
+    f.engine.map_memory(code, 4096);
+    const auto target = f.runtime.register_native_class("StubResult", f.runtime.find_class("NSObject"));
+    // Stub initializer increments a call counter and returns a class.
+    f.engine.write32(code, 0xf9400c02U);      // ldr x2, [x0, #24]
+    f.engine.write32(code + 4, 0x91000442U);  // add x2, x2, #1
+    f.engine.write32(code + 8, 0xf9000c02U);  // str x2, [x0, #24]
+    f.engine.write32(code + 12, 0xf9400800U); // ldr x0, [x0, #16]
+    f.engine.write32(code + 16, 0xd65f03c0U); // ret
+    f.engine.set_memory_access(code, true, false, true);
+    f.engine.write64(data, stub);
+    f.engine.write64(stub, 1);
+    f.engine.write64(stub + 8, data); // invalid callback in non-code data
+    f.engine.write64(stub + 16, target);
+    f.engine.write64(ref, stub | 1);
+    f.engine.write64(ref + 8, stub | 1);
+    alchemy::ImageRuntimeInfo image;
+    image.module_id = 68; image.begin = data; image.end = code + 4096;
+    image.sections = {{"__DATA", "__objc_stublist", data, 8, 0}};
+    image.code_ranges = {{code, code + 4096}};
+    bool rejected{};
+    try { f.runtime.prepare_images(std::span(&image, 1)); }
+    catch (const std::runtime_error&) { rejected = true; }
+    require(rejected, "Swift stub in non-executable data accepted");
+    f.engine.write64(stub + 8, code);
+    f.runtime.prepare_images(std::span(&image, 1));
+    require(!f.engine.read64(stub + 24), "Swift stub ran during image preparation");
+    require(f.call("_objc_getClassList", {0, 0}) && f.call("_objc_getClassList", {0, 0}) &&
+            f.engine.read64(stub + 24) == 1, "class enumeration did not resolve each stub once");
+    require(f.call("_objc_loadClassref", {ref}) == target && f.engine.read64(ref) == target &&
+            f.call("_objc_loadClassref", {ref}) == target && f.engine.read64(stub + 24) == 2,
+            "Swift class reference did not cache the returned class");
+    require(f.call("_objc_loadClassref", {ref + 8}) == target && f.engine.read64(stub + 24) == 3,
+            "Swift class reference was cached across distinct cells");
+    const std::array<Address, 1> ids{68};
+    f.runtime.rollback_images(ids);
+    f.engine.write64(ref, stub | 1);
+    rejected = false;
+    try { f.call("_objc_loadClassref", {ref}); }
+    catch (const std::runtime_error&) { rejected = true; }
+    require(rejected && f.engine.read64(stub + 24) == 3, "unloaded Swift stub remained callable");
 }
 // Diagnostics: ALCHEMY_PROBE_MISSING=zero's message probe and the class dump.
 void test_probe_messages() {
@@ -645,10 +714,18 @@ void test_objc4_conformance_fixes() {
     require(gen_export.has_value(), "_objc_debug_realized_class_generation_count missing");
     const auto debugger_count = f.process.resolve(alchemy::objc_library, "_objc_debug_realized_class_generation_count");
     require(debugger_count && debugger_count->address == gen_export->address, "debugger class generation symbol");
+    const auto provided = f.runtime.register_native_class("GenerationProvider", root);
+    const auto before_lookup = f.engine.read64(gen_export->address);
+    require(f.call("_objc_getClass", {f.string("GenerationProvider")}) == provided &&
+            f.engine.read64(gen_export->address) > before_lookup, "first provider lookup did not advance generation");
     const auto gen_before = f.engine.read64(gen_export->address);
+    require(f.call("_objc_lookUpClass", {f.string("GenerationProvider")}) == provided &&
+            f.engine.read64(gen_export->address) == gen_before, "repeated lookup advanced generation");
     const auto pair = f.call("_objc_allocateClassPair", {root, f.string("AlignedPair"), 0});
     require(pair && f.call("_class_addIvar", {pair, f.string("flag"), 1, 0, f.string("c")}) == 1, "add 1-byte ivar");
+    const auto allocated_generation = f.engine.read64(gen_export->address);
     f.call("_objc_registerClassPair", {pair});
+    require(f.engine.read64(gen_export->address) == allocated_generation, "registering an allocated class advanced generation");
     require(f.call("_class_getInstanceSize", {pair}) == 16, "class_getInstanceSize must word-align 9 -> 16");
     require(f.engine.read64(gen_export->address) > gen_before, "realized class generation did not increment");
     const auto dup = f.call("_objc_duplicateClass", {pair, f.string("AlignedDup"), 0});
@@ -745,7 +822,7 @@ void test_objc4_conformance_fixes() {
 }
 }
 int main() {
-    try { test_dispatch(false); test_dispatch(true); test_native_registration(); test_tagged_pointers(); test_exchange_cache(); test_ownership_and_pools(); test_concurrent_initialization(); test_dynamic_registration(); test_protected_transaction_rollback(); test_protocols(); test_ivar_sliding(); test_lazy_class_name(); test_probe_messages(); test_objc4_conformance_fixes(); }
+    try { test_dispatch(false); test_dispatch(true); test_native_registration(); test_tagged_pointers(); test_exchange_cache(); test_ownership_and_pools(); test_concurrent_initialization(); test_dynamic_registration(); test_protected_transaction_rollback(); test_protocols(); test_ivar_sliding(); test_lazy_class_name(); test_swift_classrefs(); test_probe_messages(); test_objc4_conformance_fixes(); }
     catch (const std::exception& error) { std::cerr << error.what() << '\n'; return 1; }
     std::cout << "Alchemy Objective-C tests passed\n";
 }

@@ -131,6 +131,18 @@ public:
     [[nodiscard]] std::uint64_t count() const noexcept { return count_.load(std::memory_order_relaxed); }
     [[nodiscard]] std::uint64_t bytes() const noexcept { return bytes_.load(std::memory_order_relaxed); }
     [[nodiscard]] std::uint64_t peak() const noexcept { return peak_.load(std::memory_order_relaxed); }
+    // Called with the sole guest thread paused at fork. Copy the ranges,
+    // then drop the shard locks before touching guest memory.
+    bool fork_ranges(std::vector<std::pair<std::uint64_t, std::uint64_t>>& ranges, std::size_t limit) const {
+        for (const auto& shard : shards_) {
+            std::lock_guard lock(shard.mutex);
+            for (const auto& [address, block] : shard.blocks) {
+                if (ranges.size() >= limit) return false;
+                ranges.emplace_back(address, block.size);
+            }
+        }
+        return true;
+    }
 
 private:
     struct Shard {
@@ -1659,11 +1671,8 @@ public:
     std::function<void(std::uint64_t)> deliver_self_signal;
     std::function<void(std::uint32_t, std::uint64_t)> signal_foreground_group;
     // Discards a pending `signal` everywhere (its disposition became SIG_IGN). Caller holds `mutex`.
-    void discard_pending_signal(std::uint64_t signal) {
-        const auto bit = ~(1U << (signal - 1));
-        process_pending &= bit;
-        for (auto& [identity, pending] : thread_pending) { static_cast<void>(identity); pending &= bit; }
-    }
+    void discard_pending_signal(std::uint64_t signal);
+    std::uint32_t pending_for_thread(std::uint64_t identity);
     // struct termios last set on the console (fs/terminal.cpp), under `mutex`.
     std::optional<std::array<std::uint8_t, 72>> console_attributes;
     // ITIMER_REAL (process/process_model.cpp): the next expiry and the period, under `mutex`;

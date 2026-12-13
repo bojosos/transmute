@@ -265,7 +265,7 @@ void DarwinServices::Impl::install_process_identity() {
         validate(m, s.x[0], 4, true);
         const auto identity = context.current_thread()->identity;
         std::lock_guard lock(mutex);
-        m.write32(s.x[0], thread_pending[identity] | process_pending);
+        m.write32(s.x[0], pending_for_thread(identity));
         return std::uint64_t{0};
     });
     // kill: install_process_services (process_model.cpp).

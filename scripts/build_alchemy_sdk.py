@@ -90,6 +90,7 @@ def verify(sdk, temp, engine, compiler, linker, env, blender_source, llvm_source
         (tests / "objc_runtime.m", ["-fno-objc-exceptions"], [], "SDK Objective-C runtime passed"),
         (tests / "objc_lifetime.m", ["-fno-objc-exceptions"], ["Foundation"], "SDK Objective-C lifetime passed"),
         (tests / "posix.c", ["-std=c11"], [], "SDK POSIX passed"),
+        (tests / "signals.c", ["-std=c11"], [], "SDK signals passed"),
         (tests / "dynamic_frameworks.c", ["-std=c11"], [], "SDK dynamic frameworks passed"),
         (tests / "text.c", ["-std=c11"], [], "SDK text passed"),
         (tests / "wide_stdio.c", ["-std=c11"], [], "SDK wide stdio passed"),
@@ -105,6 +106,9 @@ def verify(sdk, temp, engine, compiler, linker, env, blender_source, llvm_source
         (tests / "controllers.m", ["-fblocks", "-fno-objc-exceptions"], cocoa, "SDK controllers passed"),
         (tests / "toolbar_controls.m", ["-fblocks", "-fno-objc-exceptions"], cocoa, "SDK toolbar controls passed"),
         (tests / "appkit_views.m", ["-fblocks", "-fno-objc-exceptions"], cocoa, "SDK AppKit views passed"),
+        (tests / "pasteboard.m", ["-fblocks", "-fno-objc-exceptions"], cocoa, "SDK pasteboard passed"),
+        (tests / "metal_texture.m", ["-fblocks", "-fno-objc-exceptions"], ["Metal", "Foundation"],
+         "SDK Metal texture passed"),
         (tests / "foundation_compat.m", ["-fblocks", "-fno-objc-exceptions"], ["Foundation"],
          "SDK Foundation compatibility passed"),
         (tests / "formatters.m", ["-fblocks", "-fno-objc-exceptions"], ["Foundation"], "SDK formatters passed"),
@@ -141,11 +145,16 @@ def verify(sdk, temp, engine, compiler, linker, env, blender_source, llvm_source
         subprocess.run([linker, "-arch", "arm64", "-platform_version", "macos", "11.0", "11.0",
                         "-syslibroot", sdk, "-e", "_main", "-fixup_chains", *objects, *libraries,
                         "-lSystem", "-o", app], check=True, env=env)
+        outputs = []
         for args in ([], ["--load-base", "0x120000000"]):
             run = subprocess.run([engine, *args, app], env=env, text=True, stdout=subprocess.PIPE,
                                  timeout=60, check=True)
-            if run.stdout != marker + "\n":
-                raise RuntimeError(f"{name}: unexpected SDK probe output {run.stdout!r}")
+            outputs.append(run.stdout)
+        if name == "metal_texture.m" and outputs == ["SDK Metal texture skipped (no device)\n"] * 2:
+            print(f"Skipped {name} at both load addresses (no Metal device).")
+            return
+        if outputs != [marker + "\n"] * 2:
+            raise RuntimeError(f"{name}: unexpected SDK probe outputs {outputs!r}")
         print(f"Linked and ran {name} at both load addresses.")
 
     for source, options, frameworks, marker in cases:

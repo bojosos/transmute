@@ -519,6 +519,7 @@ enum { NSDataBase64DecodingIgnoreUnknownCharacters = 1 };
 #include "NSMapTable.h"
 #include "NSPointerArray.h"
 #include "NSCache.h"
+#include "NSXPCConnection.h"
 @interface NSAutoreleasePool : NSObject
 - (void)drain;
 @end
@@ -656,6 +657,9 @@ FOUNDATION_EXPORT NSURLResourceKey const NSURLFileSizeKey, NSURLCreationDateKey,
 - (NSString *)lastPathComponent;
 - (NSString *)pathExtension;
 - (BOOL)isFileURL;
+- (BOOL)isFileReferenceURL;
+- (NSURL *)filePathURL;
+- (NSString *)resourceSpecifier;
 - (BOOL)hasDirectoryPath;
 - (const char *)fileSystemRepresentation;
 - (BOOL)getFileSystemRepresentation:(char *)buffer maxLength:(NSUInteger)length;

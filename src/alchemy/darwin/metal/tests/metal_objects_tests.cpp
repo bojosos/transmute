@@ -86,6 +86,45 @@ void counter_names(Fixture& f) {
 
 Address device(Fixture& f);
 
+void texture_subregions(Fixture& f) {
+    const auto d = device(f);
+    if (!d) { std::cout << "  no Metal device: skipped\n"; return; }
+    const auto descriptor = f.send(f.cls("MTLTextureDescriptor"),
+        "texture2DDescriptorWithPixelFormat:width:height:mipmapped:", {70, 4, 4, 0});
+    const auto texture = f.send(d, "newTextureWithDescriptor:", {descriptor});
+    require(texture != 0, "RGBA8 texture");
+    const auto region = f.block(48), pixels = f.block(16), atlas = f.block(40, 0xab);
+    for (const auto offset : {0, 8, 40}) f.engine.write64(region + offset, 1);
+    for (const auto offset : {24, 32}) f.engine.write64(region + offset, 2);
+    f.engine.write64(pixels, 0x1122334455667788ULL);
+    f.engine.write64(pixels + 8, 0x8877665544332211ULL);
+    static_cast<void>(f.send(texture, "replaceRegion:mipmapLevel:withBytes:bytesPerRow:", {region, 0, pixels, 8}));
+    const auto read = [&](Address row, Address level = 0) {
+        static_cast<void>(f.send(texture, "getBytes:bytesPerRow:fromRegion:mipmapLevel:", {atlas + 4, row, region, level}));
+    };
+    read(16);
+    require(f.engine.read64(atlas + 4) == f.engine.read64(pixels) &&
+            f.engine.read64(atlas + 20) == f.engine.read64(pixels + 8), "subregion rows in a larger atlas");
+    require(f.engine.read32(atlas) == 0xabababab && f.engine.read64(atlas + 12) == 0xababababababababULL &&
+            f.engine.read32(atlas + 28) == 0xabababab, "getBytes overwrote pixels outside the region");
+    const auto rejected = [&](Address stride, Address level, std::string_view reason) {
+        try { read(stride, level); }
+        catch (const std::exception& e) { return std::string_view(e.what()).find(reason) != std::string_view::npos; }
+        return false;
+    };
+    require(rejected(7, 0, "bytesPerRow") && rejected(UINT64_MAX, 0, "bytesPerRow"), "invalid Metal row stride");
+    require(rejected(16, 1ULL << 32, "levels"), "oversized mipmap level truncated to level zero");
+    f.engine.write64(region, (1ULL << 32) + 1);
+    require(rejected(16, 0, "MTLRegion"), "oversized x coordinate truncated to one");
+    f.engine.write64(region, 3);
+    require(rejected(16, 0, "extent"), "subregion crossed the right edge");
+    f.engine.write64(region, 1);
+    f.engine.write64(region + 32, 0);
+    read(8);
+    require(f.engine.read64(atlas + 12) == 0xababababababababULL, "empty Metal region touched output");
+    static_cast<void>(f.send(texture, "release"));
+}
+
 // kernelStartTime/EndTime (host submit and completion) and GPUStartTime/EndTime
 // (timestamp queries, recorded once the process asked for GPU times).
 void gpu_times(Fixture& f) {
@@ -758,6 +797,7 @@ int main() {
                                  {"queues and logs", queues_and_logs}, {"shared events", shared_events},
                                  {"sampler lod clamps", sampler_lod_clamps}, {"shared event listeners", shared_event_listeners},
                                  {"host buffers", host_buffers}, {"residency and io", residency_and_io},
-                                 {"gpu times", gpu_times}, {"cv metal texture cache", cv_metal_texture_cache},
+                                 {"texture subregions", texture_subregions}, {"gpu times", gpu_times},
+                                 {"cv metal texture cache", cv_metal_texture_cache},
                                  {"heaps and useResource", heaps_and_use_resource}});
 }

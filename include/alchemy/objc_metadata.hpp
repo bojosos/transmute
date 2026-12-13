@@ -60,6 +60,7 @@ struct ObjcCategoryInfo {
 };
 struct ObjcSelectorReference { std::uint64_t slot{}; std::string name; };
 struct ObjcImageInfo {
+    struct SwiftStub { std::uint64_t address{}, initializer{}; };
     std::uint64_t module_id{};
     std::vector<ObjcClassInfo> classes;
     std::vector<ObjcCategoryInfo> categories;
@@ -70,13 +71,17 @@ struct ObjcImageInfo {
     std::vector<std::uint64_t> nonlazy_classes, nonlazy_categories;
     // __objc_classrefs and __objc_superrefs cells (class pointers used by code).
     std::vector<std::uint64_t> class_references;
+    std::vector<SwiftStub> swift_stubs;
 };
 // Decode one class (or metaclass) built at run time, outside any image: the
 // class pairs Swift registers through objc_readClassPair and the layouts it
 // publishes through _objc_realizeClassFromSwift. Pointers must reference
 // readable memory; method implementations must lie in loaded image code.
+// Only inspect a Swift initializer's field offsets after it has supplied them.
+enum class ObjcLayoutPhase { registration, completed };
 [[nodiscard]] ObjcClassInfo parse_objc_runtime_class(const ProcessContext& process,
-    const transmute::GuestMemory& memory, std::uint64_t address, bool metaclass);
+    const transmute::GuestMemory& memory, std::uint64_t address, bool metaclass,
+    ObjcLayoutPhase phase = ObjcLayoutPhase::registration);
 // Decode the complete batch without mutation. Addresses are already relocated.
 [[nodiscard]] std::vector<ObjcImageInfo> parse_objc_images(
     const ProcessContext& process, const transmute::GuestMemory& memory,

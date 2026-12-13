@@ -1,6 +1,7 @@
 #include "alchemy/darwin/appkit/appkit_internal.hpp"
 #include "alchemy/path.hpp"
 #include "alchemy/darwin/coregraphics/imageio/codec.hpp"
+#include "alchemy/darwin/coreservices/uttype.hpp"
 
 #include <algorithm>
 #include <mutex>
@@ -43,7 +44,6 @@ bool string_type(std::string_view type) {
 bool image_type(std::string_view type) {
     return type == "public.png" || type == "public.tiff" || type == "NSTIFFPboardType" || type == "Apple PNG pasteboard type";
 }
-bool file_type(std::string_view type) { return type == "public.file-url" || type == "NSFilenamesPboardType"; }
 
 std::string percent_encode_path(std::string_view path) {
     std::string out;
@@ -755,9 +755,7 @@ void AppKit::install_resources() {
                 if (clipboard_text_if_free(*server)) { add("public.utf8-plain-text"); add("NSStringPboardType"); }
                 if (clipboard_image_if_free(*server)) { add("public.tiff"); add("public.png"); add("NSTIFFPboardType"); }
             }
-        } else if (!state->drag) {
-            for (const auto& [type, value_text] : state->strings) { static_cast<void>(value_text); add(type); }
-        }
+        } else for (const auto& item : state->items) for (const auto& flavor : item) add(flavor.type);
         return types;
     };
     const auto change_count = [this, board](Address value) -> std::int64_t {
@@ -774,7 +772,7 @@ void AppKit::install_resources() {
     method(pb, "changeCount", [change_count](CpuState& s, GuestMemory&) { s.x[0] = static_cast<Address>(change_count(s.x[0])); }, "q@:");
     method(pb, "clearContents", [board, change_count](CpuState& s, GuestMemory&) {
         const auto state = board(s.x[0]);
-        state->declared.clear(); state->strings.clear(); state->file_paths.clear();
+        state->declared.clear(); state->items.clear(); state->file_paths.clear();
         ++state->change_count;
         s.x[0] = static_cast<Address>(change_count(s.x[0]));
     }, "q@:");
@@ -800,7 +798,7 @@ void AppKit::install_resources() {
     }, "B@:@@");
     method(pb, "declareTypes:owner:", [this, board, change_count](CpuState& s, GuestMemory&) {
         const auto state = board(s.x[0]);
-        state->declared.clear(); state->strings.clear();
+        state->declared.clear(); state->items.clear(); state->file_paths.clear();
         for (const auto value : items(s.x[2])) state->declared.push_back(text(value));
         ++state->change_count;
         s.x[0] = static_cast<Address>(change_count(s.x[0]));
@@ -821,15 +819,19 @@ void AppKit::install_resources() {
             if (std::find(types.begin(), types.end(), text(value)) != types.end()) { s.x[0] = value; return; }
         s.x[0] = 0;
     });
-    const auto write_string = [this, board](Address self, std::string_view type, std::string_view value) {
+    const auto write_string = [this, board](Address self, std::string_view type, std::string_view value, bool string = true) {
         const auto state = board(self);
-        if (state->drag) return false;
+        if (state->drag || type.empty()) return false;
         if (state->general) {
             if (!string_type(type)) return false;
             try { require_window_server("-[NSPasteboard setString:forType:]").set_clipboard_text(value); }
             catch (const ClipboardBusy&) { return false; }   // the host clipboard is busy: not written
         } else {
-            state->strings[std::string(type)] = value;
+            if (state->items.empty()) state->items.emplace_back();
+            auto& first = state->items.front();
+            auto it = std::find_if(first.begin(), first.end(), [&](const auto& flavor) { return flavor.type == type; });
+            if (it == first.end()) first.push_back({std::string(type), std::string(value), string});
+            else { it->bytes = value; it->string = string; }
         }
         if (std::find(state->declared.begin(), state->declared.end(), type) == state->declared.end()) state->declared.emplace_back(type);
         return true;
@@ -845,15 +847,16 @@ void AppKit::install_resources() {
             const auto server = window_server_or_null();
             return server ? clipboard_text_if_free(*server) : std::nullopt;
         }
-        const auto found = state->strings.find(std::string(type));
-        if (found == state->strings.end()) return std::nullopt;
-        return found->second;
+        for (const auto& item : state->items)
+            for (const auto& flavor : item) if (flavor.type == type) return flavor.bytes;
+        return std::nullopt;
     };
     method(pb, "setString:forType:", [this, write_string](CpuState& s, GuestMemory&) {
         return_bool(s, s.x[2] && write_string(s.x[0], text(s.x[3]), text(s.x[2])));
     }, "B@:@@");
     method(pb, "stringForType:", [this, read_string](CpuState& s, GuestMemory&) {
-        const auto value = read_string(s.x[0], text(s.x[2]));
+        const auto type = text(s.x[2]);
+        const auto value = image_type(type) ? std::nullopt : read_string(s.x[0], type);
         s.x[0] = value ? auto_string(*value) : 0;
     });
     method(pb, "propertyListForType:", [this, board, read_string](CpuState& s, GuestMemory&) {
@@ -876,9 +879,9 @@ void AppKit::install_resources() {
     }, "B@:@@");
     method(pb, "dataForType:", [this, board, read_string](CpuState& s, GuestMemory&) {
         const auto type = text(s.x[2]);
-        if (image_type(type)) {
+        if (image_type(type) && board(s.x[0])->general) {
             // The clipboard image in the requested file format.
-            const auto server = board(s.x[0])->general ? window_server_or_null() : nullptr;
+            const auto server = window_server_or_null();
             const auto pixels = server ? clipboard_image_if_free(*server) : std::nullopt;
             const auto bytes = pixels ? encode_image(*pixels, type.find("png") != std::string::npos || type.find("PNG") != std::string::npos
                                                                    ? ImageFileType::png : ImageFileType::tiff)
@@ -893,41 +896,122 @@ void AppKit::install_resources() {
         const auto type = text(s.x[3]);
         if (!s.x[2]) { s.x[0] = 0; return; }
         const auto bytes = data_bytes(s.x[2]);
-        if (image_type(type)) {
-            const auto decoded = board(s.x[0])->general ? decode_image(bytes) : std::nullopt;
+        if (image_type(type) && board(s.x[0])->general) {
+            const auto decoded = decode_image(bytes);
             if (!decoded) { s.x[0] = 0; return; }
             try { require_window_server("-[NSPasteboard setData:forType:]").set_clipboard_image(decoded->pixels); }
             catch (const ClipboardBusy&) { s.x[0] = 0; return; }   // the host clipboard is busy
             s.x[0] = 1;
             return;
         }
-        return_bool(s, write_string(s.x[0], type, std::string(bytes.begin(), bytes.end())));
+        return_bool(s, write_string(s.x[0], type, std::string(bytes.begin(), bytes.end()), false));
     }, "B@:@@");
-    const auto read_objects = [this, board, read_string](Address self, Address classes) {
+    const auto read_objects = [this, board, read_string](Address self, Address classes, Address options) {
+        namespace uti = completion_kit::uttype;
         std::vector<Address> found;
         const auto state = board(self);
         const auto url_class = objc.find_class("NSURL"), string_class = objc.find_class("NSString");
-        for (const auto wanted : items(classes)) {
-            if (wanted == url_class) {
-                for (const auto& path : state->file_paths) found.push_back(autorelease(cf.file_url(path, false)));
-            } else if (wanted == string_class) {
-                if (const auto value = read_string(self, "public.utf8-plain-text")) found.push_back(auto_string(*value));
-            } else if (wanted == image) {
-                if (state->general) if (const auto server = window_server_or_null())
-                    if (const auto pixels = clipboard_image_if_free(*server)) found.push_back(autorelease(image_from_pixels(*pixels)));
+        const auto wanted = items(classes);
+        if (state->general) {
+            for (const auto cls : wanted) {
+                if (cls == string_class) {
+                    if (const auto value = read_string(self, "public.utf8-plain-text")) found.push_back(auto_string(*value));
+                } else if (cls == image) {
+                    if (const auto server = window_server_or_null())
+                        if (const auto pixels = clipboard_image_if_free(*server)) found.push_back(autorelease(image_from_pixels(*pixels)));
+                } else if (cls == pasteboard_item) found = items(send(self, "pasteboardItems").x0);
+                if (!found.empty()) break;
             }
-            if (!found.empty()) break;
+            return found;
+        }
+        const auto option = [&](const char* key) { return options ? send_id(options, "objectForKey:", {auto_string(key)}) : Address{}; };
+        const auto only = option("NSPasteboardURLReadingFileURLsOnlyKey");
+        const bool files_only = only && send_bool(only, "boolValue");
+        const auto filter = option("NSPasteboardURLReadingContentsConformToTypesKey");
+        std::vector<std::string> content_types;
+        if (filter) for (const auto type : items(filter)) content_types.push_back(text(type));
+        const auto accepts = [&](Address url) {
+            const bool file = send_bool(url, "isFileURL");
+            if (!file && (files_only || filter)) return false;
+            if (!filter) return true;
+            const auto ext = text(send(url, "pathExtension").x0);
+            const auto type = send_bool(url, "hasDirectoryPath") ? std::optional<std::string>("public.folder")
+                : ext.empty() ? std::optional<std::string>("public.data") : uti::for_tag(uti::Tag::filename_extension, ext);
+            return type && std::any_of(content_types.begin(), content_types.end(),
+                [&](const auto& requested) { return uti::conforms(*type, requested); });
+        };
+        // A drop can contain both documents and images. Select the first
+        // requested class that represents each item independently.
+        const auto file_type_key = auto_string("public.file-url"), url_type_key = auto_string("public.url");
+        const auto text_key = auto_string("public.utf8-plain-text");
+        for (const auto item : items(send(self, "pasteboardItems").x0)) {
+            for (const auto cls : wanted) {
+                Address value{};
+                if (cls == url_class) {
+                    auto string = send_id(item, "stringForType:", {file_type_key});
+                    if (!string) string = send_id(item, "stringForType:", {url_type_key});
+                    if (string) value = send_id(url_class, "URLWithString:", {string});
+                    if (value && !accepts(value)) value = 0;
+                } else if (cls == string_class) value = send_id(item, "stringForType:", {text_key});
+                else if (cls == pasteboard_item) value = item;
+                else if (cls == image) {
+                    for (const auto type : items(send(item, "types").x0)) {
+                        if (!image_type(text(type))) continue;
+                        const auto data = send_id(item, "dataForType:", {type});
+                        if (data) value = autorelease(send_id(objc.allocate(image), "initWithData:", {data}));
+                        if (value) break;
+                    }
+                }
+                if (value) { found.push_back(value); break; }
+            }
         }
         return found;
     };
     method(pb, "readObjectsForClasses:options:", [this, read_objects](CpuState& s, GuestMemory&) {
-        const auto found = read_objects(s.x[0], s.x[2]);
+        const auto found = read_objects(s.x[0], s.x[2], s.x[3]);
         s.x[0] = found.empty() ? 0 : auto_array(found);
     }, "@@:@@");
     method(pb, "canReadObjectForClasses:options:", [read_objects](CpuState& s, GuestMemory&) {
-        return_bool(s, !read_objects(s.x[0], s.x[2]).empty());
+        return_bool(s, !read_objects(s.x[0], s.x[2], s.x[3]).empty());
     }, "B@:@@");
     method(pb, "writeObjects:", [this, board, write_string](CpuState& s, GuestMemory&) {
+        const auto state = board(s.x[0]);
+        if (state->drag) { s.x[0] = 0; return; }
+        if (!state->general) {
+            std::vector<PasteboardState::Item> snapshot;
+            for (const auto object : items(s.x[2])) {
+                auto& item = snapshot.emplace_back();
+                if (cf.kind(object) == ObjectKind::string)
+                    item.push_back({"public.utf8-plain-text", text(object), true});
+                else if (is_kind(object, objc.find_class("NSURL"))) {
+                    const auto url = text(send(object, "absoluteString").x0);
+                    if (send_bool(object, "isFileURL")) item.push_back({"public.file-url", url, true});
+                    item.push_back({"public.url", url, true});
+                } else if (is_kind(object, pasteboard_item)) {
+                    for (const auto type : items(send(object, "types").x0)) {
+                        const auto value = send_id(object, "propertyListForType:", {type});
+                        if (!value) continue;
+                        if (cf.kind(value) == ObjectKind::string) item.push_back({text(type), text(value), true});
+                        else if (cf.kind(value) == ObjectKind::data) {
+                            const auto bytes = data_bytes(value);
+                            item.push_back({text(type), std::string(bytes.begin(), bytes.end()), false});
+                        }
+                    }
+                } else if (is_kind(object, image)) {
+                    if (const auto data = send(object, "TIFFRepresentation").x0) {
+                        const auto bytes = data_bytes(data);
+                        item.push_back({"public.tiff", std::string(bytes.begin(), bytes.end()), false});
+                    }
+                }
+                if (item.empty()) { s.x[0] = 0; return; }
+            }
+            if (snapshot.empty()) { s.x[0] = 0; return; }
+            state->items = std::move(snapshot);
+            state->declared.clear();
+            ++state->change_count;
+            s.x[0] = 1;
+            return;
+        }
         bool written = true;
         for (const auto value : items(s.x[2])) {
             if (cf.kind(value) == ObjectKind::string) {
@@ -937,8 +1021,9 @@ void AppKit::install_resources() {
                 if (!pixels || !board(s.x[0])->general) { written = false; continue; }
                 try { require_window_server("-[NSPasteboard writeObjects:]").set_clipboard_image(*pixels); }
                 catch (const ClipboardBusy&) { written = false; }   // the host clipboard is busy
-            } else if (cf.kind(value) == ObjectKind::url) {
-                written = write_string(s.x[0], "public.utf8-plain-text", cf.url_path(value)) && written;
+            } else if (is_kind(value, objc.find_class("NSURL"))) {
+                const auto string = send(value, send_bool(value, "isFileURL") ? "path" : "absoluteString").x0;
+                written = write_string(s.x[0], "public.utf8-plain-text", text(string)) && written;
             } else {
                 written = false;
             }
@@ -1230,16 +1315,25 @@ void AppKit::install_resources() {
                 s.x[0] = auto_array({auto_string("public.tiff"), auto_string("public.png"), auto_string("public.jpeg"),
                                      auto_string("com.compuserve.gif"), auto_string("com.microsoft.bmp")});
             });
-    class_method(im, "canInitWithPasteboard:", [this](CpuState& s, GuestMemory&) {
-        const auto state = objc.host_state<PasteboardState>(s.x[2]);
-        const auto server = state->general ? window_server_or_null() : nullptr;
-        return_bool(s, server && clipboard_image_if_free(*server).has_value());
+    const auto board_pixels = [this, board](Address value) -> std::optional<Image> {
+        const auto state = board(value);
+        if (state->general) {
+            const auto server = window_server_or_null();
+            return server ? clipboard_image_if_free(*server) : std::nullopt;
+        }
+        for (const auto& item : state->items) for (const auto& flavor : item) {
+            if (!image_type(flavor.type)) continue;
+            const auto bytes = std::span(reinterpret_cast<const std::uint8_t*>(flavor.bytes.data()), flavor.bytes.size());
+            if (auto decoded = decode_image(bytes)) return std::move(decoded->pixels);
+        }
+        return std::nullopt;
+    };
+    class_method(im, "canInitWithPasteboard:", [board_pixels](CpuState& s, GuestMemory&) {
+        return_bool(s, s.x[2] && board_pixels(s.x[2]).has_value());
     }, "B@:@");
-    method(im, "initWithPasteboard:", [this, image_of](CpuState& s, GuestMemory&) {
+    method(im, "initWithPasteboard:", [this, image_of, board_pixels](CpuState& s, GuestMemory&) {
         const auto self = s.x[0];
-        const auto state = objc.host_state<PasteboardState>(s.x[2]);
-        const auto server = state->general ? window_server_or_null() : nullptr;
-        const auto pixels = server ? clipboard_image_if_free(*server) : std::nullopt;
+        const auto pixels = s.x[2] ? board_pixels(s.x[2]) : std::nullopt;
         if (!pixels) { release(self); s.x[0] = 0; return; }
         const auto source = image_from_pixels(*pixels);
         const auto info = image_of(self);

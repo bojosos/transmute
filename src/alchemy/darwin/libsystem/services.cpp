@@ -660,7 +660,6 @@ void DarwinServices::Impl::install_all() {
         return std::uint64_t{0};
     });
     install("_time", [](auto& s, auto& m) { const auto value = static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::seconds>(std::chrono::system_clock::now().time_since_epoch()).count()); if (s.x[0]) m.write64(s.x[0], value); return value; });
-    install("_nanosleep", [](auto& s, auto& m) { perf::Scope timed(perf::guest_sleep_ticks, perf::guest_sleeps); const auto seconds = m.read64(s.x[0]), nanos = m.read64(s.x[0] + 8); if (seconds > 86400 || nanos >= 1000000000) throw ServiceError{einval}; if (s.x[1]) validate(m, s.x[1], 16, true); precise_sleep_for(std::chrono::duration_cast<std::chrono::steady_clock::duration>(std::chrono::seconds(seconds) + std::chrono::nanoseconds(nanos))); if (s.x[1]) m.fill_bytes(s.x[1], 0, 16); return std::uint64_t{0}; });
     install("_getpagesize", [](auto&, auto&) { return darwin_arm64_page_size; });
     // long sysconf(int name), Darwin's <unistd.h> numbering: the limits this system has (macOS 14's where
     // they are the platform's own: ARG_MAX, the passwd/group buffer sizes, IOV_MAX), the processors and

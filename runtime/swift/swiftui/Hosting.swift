@@ -21,6 +21,9 @@ internal final class _HostGraph {
     var state: [[AnyHashable]: Any] = [:]
     var used: Set<[AnyHashable]> = []
     private var updating = false
+    private var afterMount: [() -> Void] = []
+    private var deliveringChanges = false
+    private var deferredRefresh = false
 
     func render<V: View>(_ root: V) -> _HostedLayout {
         precondition(!updating, "SwiftUI: state changed while evaluating body")
@@ -50,7 +53,41 @@ internal final class _HostGraph {
     }
 
     func changed() {
-        if !updating { invalidate?() }
+        guard !updating else { return }
+        if !deliveringChanges { invalidate?(); return }
+        // A callback may write several state values. Let every observer see
+        // the same completed render before requesting the next one.
+        guard !deferredRefresh else { return }
+        deferredRefresh = true
+        Task { @MainActor [weak self] in
+            self?.deferredRefresh = false
+            self?.changed()
+        }
+    }
+
+    func observeChange<Value: Equatable>(at path: [AnyHashable], value: Value, initial: Bool,
+                                          action: @escaping (Value, Value) -> Void) {
+        used.insert(path)
+        if let box = state[path] as? _StateBox<Value> {
+            let previous = box.value
+            guard previous != value else { return }
+            box.value = value
+            afterMount.append { action(previous, value) }
+        } else {
+            state[path] = _StateBox(value)
+            if initial { afterMount.append { action(value, value) } }
+        }
+    }
+
+    func deliverChanges() {
+        guard !afterMount.isEmpty, !deliveringChanges else { return }
+        deliveringChanges = true
+        while !afterMount.isEmpty {
+            let callbacks = afterMount
+            afterMount = []
+            for callback in callbacks { callback() }
+        }
+        deliveringChanges = false
     }
 
     func observe<Object: ObservableObject>(_ object: Object) {
@@ -177,6 +214,31 @@ extension _ConditionalContent: _HostPrimitive where TrueContent: View, FalseCont
 extension ForEach: _HostPrimitive where Content: View {
     func elements(_ context: _HostContext) -> [_HostedLayout] {
         data.flatMap { context.child($0[keyPath: idKeyPath]).expand(content($0)) }
+    }
+}
+
+// Keep explicit identities and change history in the hosting graph. These
+// private views back opaque results and add no fields to frozen SDK types.
+internal struct _IdentifiedView<Content: View, ID: Hashable>: View, _HostPrimitive {
+    let content: Content
+    let id: ID
+    var body: Never { _alchemyUnimplemented("View.id body") }
+    func elements(_ context: _HostContext) -> [_HostedLayout] {
+        context.child(ObjectIdentifier(Self.self)).child(id).expand(content)
+    }
+}
+
+internal struct _ChangeView<Content: View, Value: Equatable>: View, _HostPrimitive {
+    let content: Content
+    let value: Value
+    let initial: Bool
+    let action: (Value, Value) -> Void
+    var body: Never { _alchemyUnimplemented("View.onChange body") }
+    func elements(_ context: _HostContext) -> [_HostedLayout] {
+        let scope = context.child(ObjectIdentifier(Self.self))
+        let children = scope.expand(content)
+        scope.graph.observeChange(at: scope.path, value: value, initial: initial, action: action)
+        return children
     }
 }
 

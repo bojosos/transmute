@@ -587,12 +587,10 @@ extension View {
         return never
     }
     public func onChange<V: Equatable>(of value: V, initial: Bool = false, _ action: @escaping () -> Void) -> some View {
-        let never: Never = _alchemyUnimplemented("View.onChange(of:initial:_:)")
-        return never
+        _ChangeView(content: self, value: value, initial: initial) { _, _ in action() }
     }
     public func onChange<V: Equatable>(of value: V, initial: Bool = false, _ action: @escaping (V, V) -> Void) -> some View {
-        let never: Never = _alchemyUnimplemented("View.onChange(of:initial:_:) with values")
-        return never
+        _ChangeView(content: self, value: value, initial: initial, action: action)
     }
     public func onContinuousHover<C: CoordinateSpaceProtocol>(coordinateSpace: C = .local,
                                                               perform action: @escaping (HoverPhase) -> Void) -> some View {

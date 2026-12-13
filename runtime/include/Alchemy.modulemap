@@ -115,6 +115,7 @@ module Foundation [system] {
   header "Foundation/Foundation.h"
   header "Foundation/NSByteCountFormatter.h"
   header "Foundation/NSCache.h"
+  header "Foundation/NSXPCConnection.h"
   header "Foundation/NSCalendar.h"
   header "Foundation/NSDateComponents.h"
   header "Foundation/NSDateComponentsFormatter.h"
@@ -179,6 +180,8 @@ module AppKit [system] {
   header "AppKit/NSLevelIndicatorCell.h"
   header "AppKit/NSObjectController.h"
   header "AppKit/NSOutlineView.h"
+  header "AppKit/NSPasteboard.h"
+  header "AppKit/NSPasteboardItem.h"
   header "AppKit/NSSplitView.h"
   header "AppKit/NSSplitViewController.h"
   header "AppKit/NSSplitViewItem.h"
@@ -257,6 +260,10 @@ module QuartzCore [system] {
 module Metal [system] {
   requires objc
   header "Metal/Metal.h"
+  header "Metal/MTLTexture.h"
+  header "Metal/MTLTypes.h"
+  header "Metal/MTLResource.h"
+  header "Metal/MTLBlitCommandEncoder.h"
   link framework "Metal"
   export *
 }

@@ -1134,35 +1134,63 @@ void DarwinServices::Impl::install_file_services() {
         return static_cast<std::uint64_t>(descriptor);
     });
     install("_flock", [this](auto& s, auto&) { return flock(static_cast<int>(s.x[0]), static_cast<std::uint32_t>(s.x[1])); });
-    // Actual guest signal delivery is a separate capability. At process exit a
-    // worker stops here (process_exiting); elsewhere shutdown cancels the wait
-    // with ECANCELED, which must not be reported as a delivered signal.
-    install("_sleep", [this](auto& s, auto&) {
+    // Keep short waits on the high-resolution host timer. Longer waits wake
+    // on pthread_kill and run the handler on the receiving guest thread.
+    const auto wait_for_sleep = [this](std::chrono::steady_clock::time_point deadline) -> std::uint32_t {
+        using namespace std::chrono;
+        const auto identity = context.current_thread()->identity;
+        for (;;) {
+            if (process_exiting(context)) return 89; // ECANCELED
+            std::unique_lock lock(mutex);
+            const auto mask = signal_masks[identity];
+            if (pending_for_thread(identity) & ~mask) {
+                lock.unlock();
+                if (deliver_pending_signals(mask)) return libsystem::darwin::eintr;
+                continue;
+            }
+            const auto remaining = deadline - steady_clock::now();
+            if (remaining <= steady_clock::duration::zero()) return 0;
+            if (remaining > milliseconds(30)) {
+                signal_handled.wait_for(lock, milliseconds(10));
+            } else {
+                lock.unlock();
+                precise_sleep_for(std::min(remaining, duration_cast<steady_clock::duration>(milliseconds(10))));
+            }
+        }
+    };
+    install("_nanosleep", [wait_for_sleep](auto& s, auto& m) {
+        using namespace std::chrono;
+        perf::Scope timed(perf::guest_sleep_ticks, perf::guest_sleeps);
+        const auto secs = m.read64(s.x[0]), nanos = m.read64(s.x[0] + 8), output = s.x[1];
+        if (secs > 86400 || nanos >= 1000000000) throw ServiceError{einval};
+        if (output) validate(m, output, 16, true);
+        const auto deadline = steady_clock::now() + duration_cast<steady_clock::duration>(seconds(secs) + nanoseconds(nanos));
+        const auto error = wait_for_sleep(deadline);
+        if (output) {
+            const auto left = std::max(deadline - steady_clock::now(), steady_clock::duration::zero());
+            const auto whole = duration_cast<seconds>(left);
+            m.write64(output, static_cast<std::uint64_t>(whole.count()));
+            m.write64(output + 8, static_cast<std::uint64_t>(duration_cast<nanoseconds>(left - whole).count()));
+        }
+        if (error) throw ServiceError{error};
+        return std::uint64_t{0};
+    });
+    install("_sleep", [this, wait_for_sleep](auto& s, auto&) {
         const auto seconds = static_cast<std::uint32_t>(s.x[0]);
         const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(seconds);
-        for (;;) {
-            const auto remaining = deadline - std::chrono::steady_clock::now();
-            if (remaining <= std::chrono::steady_clock::duration::zero()) return std::uint64_t{0};
-            if (process_exiting(context)) {
-                context.set_errno(89);
-                return static_cast<std::uint64_t>(std::chrono::ceil<std::chrono::seconds>(remaining).count());
-            }
-            precise_sleep_for(std::min(remaining,
-                std::chrono::duration_cast<std::chrono::steady_clock::duration>(std::chrono::milliseconds(10))));
-        }
+        const auto error = wait_for_sleep(deadline);
+        if (!error) return std::uint64_t{0};
+        context.set_errno(error);
+        const auto remaining = std::max(deadline - std::chrono::steady_clock::now(), std::chrono::steady_clock::duration::zero());
+        return static_cast<std::uint64_t>(std::chrono::ceil<std::chrono::seconds>(remaining).count());
     });
-    install("_usleep", [this](auto& s, auto&) {
+    install("_usleep", [wait_for_sleep](auto& s, auto&) {
         perf::Scope timed(perf::guest_sleep_ticks, perf::guest_sleeps);
         if (perf::enabled() && perf::is_main_thread())
             perf::count_key("usleep on the main thread (us requested)", std::to_string(static_cast<std::uint32_t>(s.x[0])));
         const auto deadline = std::chrono::steady_clock::now() + std::chrono::microseconds(static_cast<std::uint32_t>(s.x[0]));
-        for (;;) {
-            const auto remaining = deadline - std::chrono::steady_clock::now();
-            if (remaining <= std::chrono::steady_clock::duration::zero()) return std::uint64_t{0};
-            if (process_exiting(context)) throw ServiceError{89};
-            precise_sleep_for(std::min(remaining,
-                std::chrono::duration_cast<std::chrono::steady_clock::duration>(std::chrono::milliseconds(10))));
-        }
+        if (const auto error = wait_for_sleep(deadline)) throw ServiceError{error};
+        return std::uint64_t{0};
     });
 }
 

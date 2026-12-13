@@ -88,6 +88,16 @@ public:
                     result.classes.push_back(std::move(ordinary));
                     result.classes.push_back(std::move(meta));
                 });
+            } else if (section.name == "__objc_stublist") {
+                pointers(section, [&](auto address) {
+                    if (!address) return;
+                    if (address % 8) malformed("unaligned Swift stub");
+                    range(address, 16);
+                    if (memory_.read64(address) != 1) malformed("invalid Swift stub kind");
+                    const auto initializer = memory_.read64(add(address, 8));
+                    implementation(initializer);
+                    result.swift_stubs.push_back({address, initializer});
+                });
             } else if (section.name == "__objc_catlist" || section.name == "__objc_catlist2") {
                 pointers(section, [&](auto address) {
                     if (!address) return;
@@ -175,7 +185,9 @@ public:
         return result;
     }
 
-    ObjcClassInfo runtime_class(std::uint64_t address, bool meta) const { return klass(address, meta); }
+    ObjcClassInfo runtime_class(std::uint64_t address, bool meta, ObjcLayoutPhase phase) const {
+        return klass(address, meta, false, phase);
+    }
 
 private:
     const transmute::GuestMemory& memory_;
@@ -341,7 +353,8 @@ private:
         if (result.size >= 96) result.class_properties = properties(memory_.read64(add(address, 88)));
         return result;
     }
-    ObjcClassInfo klass(std::uint64_t address, bool meta, bool lazy_meta = false) const {
+    ObjcClassInfo klass(std::uint64_t address, bool meta, bool lazy_meta = false,
+                        ObjcLayoutPhase phase = ObjcLayoutPhase::registration) const {
         if (address % 8) malformed("unaligned class pointer");
         range(address, 40);
         const auto data = memory_.read64(add(address, 32));
@@ -349,7 +362,10 @@ private:
         const bool swift = (data & 3) != 0;
         const auto ro = data & ~7ULL;
         range(ro, 72);
-        const auto flags = memory_.read32(ro);
+        auto flags = memory_.read32(ro);
+        // Alchemy publishes completed Swift layouts in a private copy.
+        // A compiler-emitted record cannot already be realized.
+        if (runtime_ && swift) flags &= ~0x80000000U;
         // RO_HAS_SWIFT_INITIALIZER (0x40) is meaningful for Swift classes only.
         // RO_HAS_WEAK_WITHOUT_ARC (0x200): manual-retain-release code with
         // __weak ivars, which it manages through objc_storeWeak/objc_loadWeak.
@@ -398,7 +414,7 @@ private:
         }
         const auto ivars = memory_.read64(add(ro, 48));
         // The Swift initializer publishes the real ivar offsets and sizes.
-        if (!ivars || result.swift_initializer) return result;
+        if (!ivars || (result.swift_initializer && phase == ObjcLayoutPhase::registration)) return result;
         if (meta) malformed("metaclass has instance variables");
         range(ivars, 8);
         const auto stride = memory_.read32(ivars), count = memory_.read32(add(ivars, 4));
@@ -457,9 +473,9 @@ private:
 } // namespace
 
 ObjcClassInfo parse_objc_runtime_class(const ProcessContext& process,
-    const transmute::GuestMemory& memory, std::uint64_t address, bool metaclass) {
+    const transmute::GuestMemory& memory, std::uint64_t address, bool metaclass, ObjcLayoutPhase phase) {
     Decoder decoder(process, memory, {}, true);
-    return decoder.runtime_class(address, metaclass);
+    return decoder.runtime_class(address, metaclass, phase);
 }
 
 std::vector<ObjcImageInfo> parse_objc_images(const ProcessContext& process,

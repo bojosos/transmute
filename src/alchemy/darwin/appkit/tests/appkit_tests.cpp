@@ -579,6 +579,17 @@ void resources(Fixture& f) {
     require((f.id(board, "writeObjects:", {f.cf.array(std::array<Address, 1>{loaded})}) & 0xff) == 1 &&
                 f.server.clipboard_picture && f.server.clipboard_picture->rgba == square.rgba, "-writeObjects: image");
 
+    const auto private_board = f.id(f.cls("NSPasteboard"), "pasteboardWithUniqueName");
+    require(!f.id(f.cls("NSImage"), "canInitWithPasteboard:", {private_board}), "private board read host image");
+    f.server.clipboard_picture.reset();
+    require(f.id(private_board, "setData:forType:", {png_data, f.str("public.png")}) &&
+                !f.server.clipboard_picture && f.id(f.cls("NSImage"), "canInitWithPasteboard:", {private_board}),
+            "private PNG escaped to host clipboard or could not be decoded");
+    const auto private_image = f.id(f.id(f.cls("NSImage"), "alloc"), "initWithPasteboard:", {private_board});
+    require(private_image && near(f.send(private_image, "size").d(0), 2), "private PNG dimensions");
+    static_cast<void>(f.id(private_board, "clearContents"));
+    require(!f.id(f.cls("NSImage"), "canInitWithPasteboard:", {private_board}), "private PNG survived a clear");
+
     // Screens.
     const auto main = f.id(f.cls("NSScreen"), "mainScreen");
     require(main && same(f.rect_of(f.send(main, "frame")), {{0, 0}, {1440, 900}}) &&

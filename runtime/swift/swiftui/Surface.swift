@@ -806,8 +806,7 @@ extension View {
         return never
     }
     public func id<ID: Hashable>(_ id: ID) -> some View {
-        let never: Never = _alchemyUnimplemented("View.id(_:)")
-        return never
+        _IdentifiedView(content: self, id: id)
     }
     public func offset(x: CGFloat = 0, y: CGFloat = 0) -> some View {
         modifier(_OffsetEffect(offset: CGSize(width: x, height: y)))
@@ -817,8 +816,7 @@ extension View {
         return never
     }
     public func onChange<V: Equatable>(of value: V, perform action: @escaping (V) -> Void) -> some View {
-        let never: Never = _alchemyUnimplemented("View.onChange(of:perform:)")
-        return never
+        _ChangeView(content: self, value: value, initial: false) { _, current in action(current) }
     }
     public func alert<A: View>(_ titleKey: LocalizedStringKey, isPresented: Binding<Bool>, @ViewBuilder actions: () -> A) -> some View {
         let never: Never = _alchemyUnimplemented("View.alert(_:isPresented:actions:)")

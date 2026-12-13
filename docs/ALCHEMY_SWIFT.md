@@ -463,6 +463,19 @@ structural path and ForEach identity. Target/action batches a button's
 writes. Observed and environment objects subscribe to Combine's
 `objectWillChange` and schedule refresh on the main actor.
 
+An explicit `.id()` contributes to the identity of the hosted subtree.
+Changing it starts fresh state and observations. The zero-, one- and
+two-argument forms of `.onChange` compare the current value with the one
+stored for that identity. The zero- and two-argument forms support
+`initial: true`. Observers run after the view tree is built, so state writes
+inside a callback schedule another refresh.
+
+With an existing full Swift build, run
+`./scripts/build_alchemy_swift.ps1 -SwiftUIOnly -Jobs 2` to rebuild the
+SwiftUI overlay against the installed dependencies. Reconfigure CMake
+before building `alchemy_swift_swiftui_app_fixture` if the previous build
+predates the hosting implementation.
+
 Supported containers include H/V/Z stacks, groups, optional and conditional
 views, ForEach, ScrollView and eager unselected lists. Supported modifiers
 include padding, fixed and flexible frames, fixedSize, offset and disabled.

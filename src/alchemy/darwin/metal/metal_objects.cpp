@@ -1689,6 +1689,62 @@ void install_buffer() {
     }), false, "@@:@QQ");
 }
 
+// A caller can point into a larger image or atlas. Only the addressed texels
+// belong to the transfer: padding can contain other pixels or unmapped pages.
+// Stage tightly so memory use is independent of the guest's row/image stride.
+void transfer_texture(Texture& texture, GuestMemory& memory, Address pointer, const Region& region,
+                      std::uint64_t level, std::uint64_t slice, std::uint64_t row, std::uint64_t image, bool upload) {
+    if (!region.width || !region.height || !region.depth) return;
+    if (level >= texture.descriptor.mipmap_levels || slice >= texture.layer_count())
+        throw std::out_of_range("Alchemy Metal: transfer outside texture levels or slices");
+    const auto mip = static_cast<std::uint32_t>(level);
+    const auto layer = static_cast<std::uint32_t>(slice);
+    const auto extent = texture.level_extent(mip);
+    if (region.x >= extent.width || region.width > extent.width - region.x ||
+        region.y >= extent.height || region.height > extent.height - region.y ||
+        region.z >= extent.depth || region.depth > extent.depth - region.z)
+        throw std::out_of_range("Alchemy Metal: transfer outside texture extent");
+
+    const auto& format = *texture.info;
+    const std::uint64_t rows = 1 + (region.height - 1) / format.block_height;
+    const std::uint64_t blocks = 1 + (region.width - 1) / format.block_width;
+    const auto width = blocks * format.block_bytes;
+    if (!row) row = width;
+    if (row < width || (rows > 1 && row > (UINT64_MAX - width) / (rows - 1)))
+        throw std::out_of_range("Alchemy Metal: invalid bytesPerRow");
+    const auto span = (rows - 1) * row + width;
+    if (region.depth > 1) {
+        if (!image) {
+            if (row > UINT64_MAX / rows) throw std::out_of_range("Alchemy Metal: image stride overflow");
+            image = row * rows;
+        }
+        if (image < span || image > (UINT64_MAX - span) / (region.depth - 1))
+            throw std::out_of_range("Alchemy Metal: invalid bytesPerImage");
+    }
+    const auto footprint = (region.depth - 1) * image + span;
+    if (!pointer || pointer > UINT64_MAX - (footprint - 1))
+        throw std::out_of_range("Alchemy Metal: invalid texture transfer address");
+
+    std::vector<std::uint8_t> bytes(static_cast<std::size_t>(width * rows * region.depth));
+    const auto transfer = [&](Address address, std::span<std::uint8_t> data) {
+        if (upload) memory.read_bytes(address, data);
+        else memory.write_bytes(address, data);
+    };
+    if (!upload) texture.get_bytes(bytes, 0, 0, region, mip, layer);
+    if (bytes.size() == footprint) {
+        transfer(pointer, bytes);
+    } else {
+        auto remaining = std::span(bytes);
+        for (std::uint64_t z = 0; z < region.depth; ++z) {
+            for (std::uint64_t y = 0; y < rows; ++y) {
+                transfer(pointer + z * image + y * row, remaining.first(width));
+                remaining = remaining.subspan(width);
+            }
+        }
+    }
+    if (upload) texture.replace_region(region, mip, layer, bytes, 0, 0);
+}
+
 void install_texture() {
     auto& r = runtime();
     const auto cls = classes.texture;
@@ -1733,31 +1789,18 @@ void install_texture() {
     getter("rootResource", [](Texture&, TextureState& state) -> std::uint64_t { return state.parent ? state.parent : state.buffer; }, "@@:");
 
     r.method(cls, "replaceRegion:mipmapLevel:withBytes:bytesPerRow:", on<TextureState>(what, [](TextureState& t, CpuState& s, GuestMemory& m) {
-        const auto region = read_region(m, s.x[2]);
-        const auto size = t.texture->copy_size(s.x[5], 0, region);
-        const auto bytes = guest_bytes(m, s.x[4], size);
-        t.texture->replace_region(region, static_cast<std::uint32_t>(s.x[3]), 0, bytes, s.x[5], 0);
+        transfer_texture(*t.texture, m, s.x[4], read_region(m, s.x[2]), s.x[3], 0, s.x[5], 0, true);
     }), false, "v@:{MTLRegion={MTLOrigin=QQQ}{MTLSize=QQQ}}Q^vQ");
     r.method(cls, "replaceRegion:mipmapLevel:slice:withBytes:bytesPerRow:bytesPerImage:", on<TextureState>(what,
         [](TextureState& t, CpuState& s, GuestMemory& m) {
-            const auto region = read_region(m, s.x[2]);
-            const auto size = t.texture->copy_size(s.x[6], s.x[7], region);
-            const auto bytes = guest_bytes(m, s.x[5], size);
-            t.texture->replace_region(region, static_cast<std::uint32_t>(s.x[3]), static_cast<std::uint32_t>(s.x[4]), bytes, s.x[6], s.x[7]);
+            transfer_texture(*t.texture, m, s.x[5], read_region(m, s.x[2]), s.x[3], s.x[4], s.x[6], s.x[7], true);
         }), false, "v@:{MTLRegion={MTLOrigin=QQQ}{MTLSize=QQQ}}QQ^vQQ");
-    const auto get_bytes = [](TextureState& t, GuestMemory& m, Address pointer, std::uint64_t row, std::uint64_t image,
-                              const Region& region, std::uint32_t level, std::uint32_t slice) {
-        std::vector<std::uint8_t> bytes(static_cast<std::size_t>(t.texture->copy_size(row, image, region)));
-        t.texture->get_bytes(bytes, row, image, region, level, slice);
-        m.write_bytes(pointer, bytes);
-    };
-    r.method(cls, "getBytes:bytesPerRow:fromRegion:mipmapLevel:", on<TextureState>(what, [get_bytes](TextureState& t, CpuState& s, GuestMemory& m) {
-        get_bytes(t, m, s.x[2], s.x[3], 0, read_region(m, s.x[4]), static_cast<std::uint32_t>(s.x[5]), 0);
+    r.method(cls, "getBytes:bytesPerRow:fromRegion:mipmapLevel:", on<TextureState>(what, [](TextureState& t, CpuState& s, GuestMemory& m) {
+        transfer_texture(*t.texture, m, s.x[2], read_region(m, s.x[4]), s.x[5], 0, s.x[3], 0, false);
     }), false, "v@:^vQ{MTLRegion={MTLOrigin=QQQ}{MTLSize=QQQ}}Q");
     r.method(cls, "getBytes:bytesPerRow:bytesPerImage:fromRegion:mipmapLevel:slice:", on<TextureState>(what,
-        [get_bytes](TextureState& t, CpuState& s, GuestMemory& m) {
-            get_bytes(t, m, s.x[2], s.x[3], s.x[4], read_region(m, s.x[5]), static_cast<std::uint32_t>(s.x[6]),
-                      static_cast<std::uint32_t>(s.x[7]));
+        [](TextureState& t, CpuState& s, GuestMemory& m) {
+            transfer_texture(*t.texture, m, s.x[2], read_region(m, s.x[5]), s.x[6], s.x[7], s.x[3], s.x[4], false);
         }), false, "v@:^vQQ{MTLRegion={MTLOrigin=QQQ}{MTLSize=QQQ}}QQ");
     const auto view = [](TextureState& t, Address self, std::uint64_t format, std::uint64_t type, std::uint64_t level,
                          std::uint64_t levels, std::uint64_t slice, std::uint64_t slices, std::array<std::uint8_t, 4> swizzle) {

@@ -17,7 +17,10 @@ dismantled [2, 1] 0
 retained 0 42.0
 owned true 1
 new identity true 2
+changes [-1, -1, -1, 2] [2] 1 true
+changed identity [-1, -1, -1, 2, 2, 2] [2] 1 true
 model true 10 false
 observed true
 owned observed true 2
+change refresh true 1
 done

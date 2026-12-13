@@ -132,6 +132,7 @@ open class NSHostingView<Content: View>: NSView {
         layout.aligned(in: bounds)
         for child in pending { addSubview(child) }
         setNeedsDisplay(true)
+        graph.deliverChanges()
     }
 }
 

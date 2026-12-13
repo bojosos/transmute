@@ -518,7 +518,7 @@ void AppKit::handle_drag(Address target, const Event& event) {
         {
             const auto info = objc.host_state<PasteboardState>(board);
             info->file_paths.clear();
-            info->strings.clear();
+            info->items.clear();
             for (const auto& path : event.paths) info->file_paths.push_back(guest_path_string(utf8_path(path)));
             info->declared = file_drag_types();
             ++info->change_count;

@@ -11,6 +11,11 @@ typedef void (*sig_t)(int);
 #define SIG_IGN ((sig_t)1)
 #define SIG_ERR ((sig_t)-1)
 typedef int sig_atomic_t;
+typedef struct sigaltstack { void *ss_sp; size_t ss_size; int ss_flags; } stack_t;
+#define SS_ONSTACK 1
+#define SS_DISABLE 4
+#define MINSIGSTKSZ 32768
+#define SIGSTKSZ 131072
 union sigval { int sival_int; void *sival_ptr; };
 typedef struct __siginfo {
     int si_signo; int si_errno; int si_code; pid_t si_pid; uid_t si_uid; int si_status;
@@ -76,6 +81,10 @@ int sigaddset(sigset_t *, int);
 int sigdelset(sigset_t *, int);
 int sigismember(const sigset_t *, int);
 int sigprocmask(int, const sigset_t *, sigset_t *);
+int sigpending(sigset_t *);
+int sigwait(const sigset_t *, int *);
+int sigsuspend(const sigset_t *);
+int sigaltstack(const stack_t *, stack_t *);
 int pthread_sigmask(int, const sigset_t *, sigset_t *);
 struct _opaque_pthread_t;
 int pthread_kill(struct _opaque_pthread_t *, int);

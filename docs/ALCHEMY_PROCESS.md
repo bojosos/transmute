@@ -248,8 +248,8 @@ set-up and `exec`. `vfork` takes the same path.
    vfork; the parent thread waits.
 2. **The child's private table.** The child works on a private copy of the
    descriptor table: `close`, `dup2`, `open`, `fcntl` and `pipe` change only
-   that copy. It also has its own copies of the signal dispositions
-   (`signal`, `sigaction`), working directory (`chdir`, `fchdir`), umask, and
+   that copy. It also has its own copies of the signal dispositions,
+   calling thread's signal mask and alternate stack, working directory, umask, and
    process group and session requests (`setpgid`, `setpgrp`, `setsid`).
    Reads and writes reach the shared open files, as after a real fork. This
    covers the error pipe of boost::process and Python.
@@ -263,8 +263,26 @@ set-up and `exec`. `vfork` takes the same path.
    `malloc` block the child did not free is released. `fork()` then returns
    the real child's pid. If the child called `_exit` after a failed exec, or
    after it started a grandchild with a nested fork, `fork()` returns a pseudo
-   pid (an odd number; Windows pids are multiples of 4). `waitpid` reports
-   that pid's exit status.
+   pid. `waitpid` also reports an isolated child's exit or fatal signal
+   under its pseudo pid when no exec occurred.
+
+The child starts with no pending signals. `getpid()` in the worker returns
+the pseudo pid and `getppid()` returns the caller's pid. The child's
+`raise()` and `kill(getpid(), sig)` deliver locally. A fatal default action
+ends the worker. A worker cannot signal other processes. If it execs,
+the new host process uses its own pid.
+
+Signal handlers run with `sa_mask` added to the previous mask. The delivered
+signal is blocked during the call unless `SA_NODEFER` is set. An explicit
+entry in `sa_mask` still applies. Alchemy restores the original mask on
+return and drains unblocked pending signals before resuming the guest.
+
+An unblocked `pthread_kill` can interrupt `sleep`, `usleep` and `nanosleep`.
+The recipient runs the handler on its own guest thread. `sleep` returns the
+unslept seconds, rounded up. The other two calls report `EINTR`, and
+`nanosleep` stores the remaining time when requested. A CPU-bound thread
+still needs to reach a signal delivery point. Child stop and resume remain
+unsupported.
 
 **Checks.** Every libSystem call on the child side passes a guard:
 `ProcessContext::install_function` wraps every provider. Allowed calls:
@@ -280,11 +298,14 @@ set-up and `exec`. `vfork` takes the same path.
   installer's process launcher (its license settings tool) frees its
   argument strings between fork and exec.
 
-Anything else fails explicitly. These cases also count as failures:
-
-- `_exit` or `exit()` without any exec or grandchild. `exit()` on the child
-  side never runs the parent's atexit handlers.
-- Returning from the function that called `fork`.
+**Short-lived children.** The FX engine can collect a child that calls
+`_exit`, calls `exit` or returns from the guest entry point without exec.
+This requires a single guest thread, accessible writable sections across
+all loaded images, tracked allocations, and no active guest VM or file mappings. Alchemy
+saves up to 16 MiB across 4096 ranges and restores them before the parent
+continues. Child exit skips the parent's atexit handlers. The pre-exec call
+guard still applies. Programs outside these bounds must exec, attempt an
+exec or start a grandchild before exiting.
 
 On failure, the parent's `fork()` returns -1 with errno ENOSYS, and stderr
 says which call the child made:
@@ -299,11 +320,11 @@ alchemy: fork emulation: the child called _pthread_mutex_lock before exec; ... f
   needs a second address space fail as described above. Python's
   `multiprocessing` on macOS uses spawn (fork + exec through
   `_posixsubprocess`), which is supported.
-- Writes the child makes to global or heap memory are not detected. Only the
-  stack is restored.
+- For larger or multithreaded fork-exec programs only the stack is restored.
+  Changes to globals or heap blocks can reach the parent.
 - Another parent thread that writes into the forking thread's stack while the
   child runs has those writes overwritten by the restore.
-- The child side has fresh thread-local storage, errno and signal mask. Its
+- The child side has fresh thread-local storage and errno. Its
   `pthread_self()` differs from the parent thread's.
 - `setsid()` on the child side returns a placeholder (the pseudo pid). The
   real session id exists only after exec.
@@ -675,7 +696,8 @@ job object that must be empty once the top-level process has exited:
 | `popen` | `popen` "r" with `fgets`, `pclose` statuses, `popen` "w", `system(NULL)`, `system` status, 127, an unsupported-syntax status of 2 |
 | `cloexec` | `O_CLOEXEC`, `FD_CLOEXEC` and dup: exactly the right descriptors are inherited; `POSIX_SPAWN_CLOEXEC_DEFAULT` with `addinherit_np` |
 | `kill` | `kill(pid, 0)`, SIGTERM and SIGKILL to a process group, then `waitpid` |
-| `violation` | A forbidden call and a bare `_exit` on the child side make `fork()` fail with ENOSYS |
+| `violation` | A forbidden child call makes `fork()` fail with ENOSYS |
+| `childexit` | FX collects a child's bare `_exit` and restores the parent's global data |
 | `shell` | Quoting, expansion, defaults, `&&`/`||`, a pipeline into a guest child, environment prefixes |
 | `interactive` | Shell and lsof metadata, a live prompt on a PTY, single echo, editing and interruption, persistent state, working directory and exit status |
 | `installer` | `command -v`, `getconf ARG_MAX`, `ps` and `socketfilterfw` through `popen` and `system` |
