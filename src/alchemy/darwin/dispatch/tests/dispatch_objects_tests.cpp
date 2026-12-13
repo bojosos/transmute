@@ -2,6 +2,9 @@
 // (dispatch_objects.cpp; split from the QLab runtime tests).
 #include "alchemy/darwin/kit/completion/runtime/tests/runtime_test_kit.hpp"
 
+#include <chrono>
+#include <future>
+
 namespace {
 
 void test_dispatch_objects(Fixture& f) {
@@ -42,12 +45,17 @@ void test_dispatch_objects(Fixture& f) {
     });
     f.libsystem("_dispatch_sync_f", {queue, 0, probe});
     require(seen == context, "dispatch_get_specific inside dispatch_sync sees the queue's value");
-    // A destructor runs when the value is replaced.
-    Address destroyed{};
-    const auto destructor = f.process.install_function("_g2_test_destructor", [&destroyed](CpuState& s, GuestMemory&) { destroyed = s.x[0]; s.x[0] = 0; });
+    // Replacement submits the destructor to the default global queue.
+    const auto destroyed = std::make_shared<std::promise<Address>>();
+    auto result = destroyed->get_future();
+    const auto destructor = f.process.install_function("_g2_test_destructor", [destroyed](CpuState& s, GuestMemory&) {
+        destroyed->set_value(s.x[0]);
+        s.x[0] = 0;
+    });
     f.libsystem("_dispatch_queue_set_specific", {queue, key, 0x99, destructor});
     f.libsystem("_dispatch_queue_set_specific", {queue, key, 0, 0});
-    require(destroyed == 0x99, "the destructor ran with the replaced context");
+    require(result.wait_for(std::chrono::seconds(5)) == std::future_status::ready && result.get() == 0x99,
+            "the destructor ran with the replaced context");
     f.call("/usr/lib/libobjc.A.dylib", "_objc_release", {queue});
 }
 

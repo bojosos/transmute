@@ -108,7 +108,7 @@ struct Dispatch : std::enable_shared_from_this<Dispatch> {
     struct Semaphore {
         std::mutex gate;
         std::deque<std::shared_ptr<Waiter>> waiters;
-        std::uint64_t permits{}, references{1}, context{};
+        std::uint64_t permits{}, references{1}, context{}, target{};
         bool retired{};
     };
     struct Group;
@@ -145,6 +145,8 @@ struct Dispatch : std::enable_shared_from_this<Dispatch> {
         // work items of the target, so the target's serialization applies to it.
         std::uint64_t target{};
         bool inactive{};          // created from an initially-inactive attribute until dispatch_activate
+        bool fixed_target{};      // create_with_target only permits retargeting while inactive
+        bool explicit_qos{};      // queue attributes take precedence over a global target
         std::uint32_t qos{};      // the attribute's QoS class (QOS_CLASS_UNSPECIFIED 0)
         std::int32_t relative_priority{};
         unsigned width{};         // concurrent: dispatch_queue_set_width's limit (0: concurrency())
@@ -159,7 +161,7 @@ struct Dispatch : std::enable_shared_from_this<Dispatch> {
         bool operator==(const Attribute&) const = default;
     };
     struct Group {
-        std::uint64_t address{}, count{}, references{1}, context{};
+        std::uint64_t address{}, count{}, generation{}, references{1}, context{}, target{};
         std::vector<std::pair<std::uint64_t, Work>> notifications;   // target queue (retained), work
         bool released{};
     };
@@ -172,10 +174,9 @@ struct Dispatch : std::enable_shared_from_this<Dispatch> {
         Handler event, cancel, registration;
         std::uint64_t pending{}, data{};
         std::uint64_t suspended{}, references{1};
-        unsigned invoking{};             // handlers running now
-        std::vector<Handler> retired;    // released when invoking drops to zero
+        std::vector<Handler> retired;    // released when the current delivery finishes
         std::uint64_t interval{}, generation{};
-        bool inactive{true}, event_queued{}, canceled{}, cancel_delivered{}, registered{}, disposed{};
+        bool inactive{true}, delivering{}, canceled{}, unregistering{}, cancel_delivered{}, disposed{};
         bool dead_reported{};            // MACH_SEND: DISPATCH_MACH_SEND_DEAD was delivered; PROC: EXIT was
         bool known_child{};              // PROC: the pid was a child of this process at creation
     };
@@ -198,8 +199,9 @@ struct Dispatch : std::enable_shared_from_this<Dispatch> {
             if ((*handler)(address, retain)) return;
         reference(address, retain);
     }
-    // Queue-specific destructors of released queues, run outside `metadata`.
-    std::vector<std::pair<std::uint64_t, std::uint64_t>> pending_destructors;
+    // Schedule guest callbacks outside metadata, before dropping target references.
+    struct Cleanup { std::uint64_t target, context, function; };
+    std::vector<Cleanup> pending_destructors;
     std::vector<std::uint64_t> pending_target_releases;   // targets of retired queues, released outside `metadata`
     std::map<std::uint64_t, std::shared_ptr<Semaphore>> semaphores;
     std::map<std::uint64_t, std::shared_ptr<Queue>> queues;
@@ -359,8 +361,8 @@ struct Dispatch : std::enable_shared_from_this<Dispatch> {
             if (const auto old = table.find(key); old != table.end()) { previous = old->second; table.erase(old); }
             if (context) table.emplace(key, std::pair{context, destructor});
         }
-        // The destructor of a replaced value runs with its context.
-        if (previous.first && previous.second) static_cast<void>(call_address(previous.second, {previous.first}));
+        if (previous.first && previous.second)
+            async(global[1], function_work(previous.first, previous.second, "dispatch_queue_set_specific"));
     }
     std::uint64_t get_specific(std::uint64_t address, std::uint64_t key) {
         if (!key || !address) return 0;
@@ -372,11 +374,14 @@ struct Dispatch : std::enable_shared_from_this<Dispatch> {
     }
     void run_destructors() {
         for (;;) {
-            std::vector<std::pair<std::uint64_t, std::uint64_t>> pending;
+            std::vector<Cleanup> pending;
             std::vector<std::uint64_t> targets;
             { std::lock_guard lock(metadata); pending.swap(pending_destructors); targets.swap(pending_target_releases); }
             if (pending.empty() && targets.empty()) return;
-            for (const auto& [context, destructor] : pending) static_cast<void>(call_address(destructor, {context}));
+            for (const auto& [target, context, destructor] : pending) {
+                if (target) async(target, function_work(context, destructor, "dispatch object cleanup"));
+                else static_cast<void>(call_address(destructor, {context}));
+            }
             for (const auto target : targets) reference(target, false);
         }
     }
@@ -399,7 +404,7 @@ struct Dispatch : std::enable_shared_from_this<Dispatch> {
     }
 
     void reference(std::uint64_t address, bool retain) {
-        bool destroy{}, queue_object{};
+        bool destroy{};
         std::shared_ptr<Source> disposed;
         {
             std::lock_guard lock(metadata);
@@ -410,37 +415,40 @@ struct Dispatch : std::enable_shared_from_this<Dispatch> {
                     if (value.references == UINT64_MAX) throw std::runtime_error("dispatch reference count overflow");
                     ++value.references;
                     value.released = false;
-                } else {
-                    if (value.references == 0) throw std::runtime_error("over-released Alchemy dispatch queue");
-                    if (--value.references == 0) {
-                        if (value.suspended) throw std::runtime_error("dispatch queue released while suspended");
-                        value.released = true; retire(address, value);
-                    }
+                    return;
                 }
-                if (!value.released) return;
-                queue_object = true;   // the last reference: its finalizer runs below, outside the lock
+                if (value.references == 0) throw std::runtime_error("over-released Alchemy dispatch queue");
+                if (value.references == 1 && value.suspended) throw std::runtime_error("dispatch queue released while suspended");
+                if (--value.references != 0) return;
+                value.released = true;
+                retire(address, value); // May destroy the last shared_ptr to value.
             } else if (const auto group = groups.find(address); group != groups.end()) {
                 auto& value = *group->second;
+                if (value.released) throw std::runtime_error("released Alchemy dispatch group handle");
                 if (retain) {
                     if (value.references == UINT64_MAX) throw std::runtime_error("dispatch reference count overflow");
                     ++value.references;
                 } else if (--value.references == 0) { value.released = true; retire_group(value); }
             } else if (const auto source = sources.find(address); source != sources.end()) {
                 auto& value = *source->second;
+                if (!value.references) throw std::runtime_error("released Alchemy dispatch source handle");
                 if (retain) {
                     if (value.references == UINT64_MAX) throw std::runtime_error("dispatch reference count overflow");
                     ++value.references;
-                } else if (--value.references == 0) {
-                    if (value.inactive || value.suspended)
-                        throw std::runtime_error("dispatch source released while inactive or suspended");
-                    // The last reference ends an uncancelled source: its timer
-                    // stops and no further handlers are submitted.
-                    value.disposed = value.canceled = true; ++value.generation;
-                    disposed = source->second;
-                    dispose_finalizer(address, value.context);
-                    sources.erase(source);
+                    return;
                 }
-                if (!disposed) return;
+                if (value.references == 1 && (value.inactive || value.suspended))
+                    throw std::runtime_error("dispatch source released while inactive or suspended");
+                if (--value.references) return;
+                // An explicit cancellation still owes its callback. Otherwise
+                // the last external release silently stops new events.
+                if (!value.canceled) {
+                    value.canceled = value.cancel_delivered = true;
+                    ++value.generation;
+                }
+                if (value.delivering || !value.cancel_delivered) return;
+                disposed = source->second;
+                retire_source(value);
             } else {
                 const auto found = semaphores.find(address);
                 if (found == semaphores.end()) throw std::runtime_error("invalid Alchemy dispatch object handle");
@@ -454,22 +462,18 @@ struct Dispatch : std::enable_shared_from_this<Dispatch> {
                     if (value.references == 1 && !value.waiters.empty())
                         throw std::runtime_error("dispatch semaphore released with active waiters");
                     if (--value.references == 0) {
-                        dispose_finalizer(address, value.context);
+                        dispose_finalizer(address, value.context, value.target);
+                        if (value.target) pending_target_releases.push_back(value.target);
                         value.retired = true; semaphores.erase(found); destroy = true;
                     }
                 }
             }
         }
-        run_destructors();
-        if (queue_object) return;
         if (disposed) {
-            // Handlers that are not queued are released now; a queued cancel
-            // handler releases them itself after it ran.
-            if (!disposed->cancel_delivered) release_handlers(*disposed);
-            reference(disposed->queue, false);
+            release_handlers(*disposed);
             process.release_guest(address);
-            return;
         }
+        run_destructors();
         if (destroy) process.release_guest(address);
     }
 
@@ -638,10 +642,12 @@ struct Dispatch : std::enable_shared_from_this<Dispatch> {
     std::uint64_t new_queue(Kind kind, std::string_view label, bool immortal) {
         return new_queue(kind, label, immortal, Attribute{});
     }
-    std::uint64_t new_queue(Kind kind, std::string_view label, bool immortal, const Attribute& attribute) {
+    std::uint64_t new_queue(Kind kind, std::string_view label, bool immortal, const Attribute& attribute,
+                            std::optional<std::uint64_t> target = std::nullopt) {
         auto queue = std::make_shared<Queue>();
         queue->kind = kind; queue->immortal = immortal;
         queue->qos = attribute.qos;
+        queue->explicit_qos = attribute.qos != 0;
         queue->relative_priority = attribute.relative_priority;
         // An initially-inactive queue holds its work until dispatch_activate.
         if (attribute.inactive) { queue->inactive = true; queue->suspended = 1; }
@@ -652,7 +658,11 @@ struct Dispatch : std::enable_shared_from_this<Dispatch> {
             engine.write_bytes(queue->label, {reinterpret_cast<const std::uint8_t*>(label.data()), label.size()});
             engine.fill_bytes(queue->label + label.size(), 0, 1);
             std::lock_guard lock(metadata);
-            queues.emplace(address, std::move(queue));
+            queues.emplace(address, queue);
+            try {
+                if (target && *target) set_queue_target_locked(address, *queue, *target);
+                queue->fixed_target = target.has_value() || attribute.inactive;
+            } catch (...) { queues.erase(address); throw; }
         } catch (...) {
             if (queue->label) process.release_guest(queue->label);
             process.release_guest(address); throw;
@@ -670,14 +680,12 @@ struct Dispatch : std::enable_shared_from_this<Dispatch> {
         const auto found = queues.find(address);
         return found != queues.end() && !found->second->released;
     }
-    // Caller holds metadata. A disposed object's finalizer runs with its context
-    // (run_destructors), and only when that context is non-NULL, as libdispatch's
-    // _dispatch_dispose does; libdispatch runs it on the target queue, here it runs
-    // on the releasing thread.
-    void dispose_finalizer(std::uint64_t address, std::uint64_t context) {
+    // Caller holds metadata. A disposed queue's non-NULL context is passed
+    // to the finalizer on its target. Objects without a queue finalize inline.
+    void dispose_finalizer(std::uint64_t address, std::uint64_t context, std::uint64_t target = 0) {
         const auto finalizer = finalizers.find(address);
         if (finalizer == finalizers.end()) return;
-        if (context) pending_destructors.emplace_back(context, finalizer->second);
+        if (context) pending_destructors.push_back({target, context, finalizer->second});
         finalizers.erase(finalizer);
     }
     // Caller holds metadata. Frees a released queue once nothing references it.
@@ -685,10 +693,10 @@ struct Dispatch : std::enable_shared_from_this<Dispatch> {
         if (!value.released || !value.items.empty() || value.active || value.owner || value.running) return;
         for (const auto& [key, entry] : value.specifics) {
             static_cast<void>(key);
-            if (entry.second) pending_destructors.push_back(entry);
+            if (entry.second) pending_destructors.push_back({global[1], entry.first, entry.second});
         }
         value.specifics.clear();
-        dispose_finalizer(address, value.context);
+        dispose_finalizer(address, value.context, value.target ? value.target : global_queue(value.qos, 0));
         if (value.target) pending_target_releases.push_back(value.target);
         const auto label = value.label;
         queues.erase(address);
@@ -701,6 +709,7 @@ struct Dispatch : std::enable_shared_from_this<Dispatch> {
         Work work;
         work.function = process.calling_engine().read64(copy + 16);
         work.context = work.block = copy;
+        work.barrier = barrier_block(copy);
         return work;
     }
     static Work function_work(std::uint64_t context, std::uint64_t function, std::string_view operation) {
@@ -861,6 +870,7 @@ struct Dispatch : std::enable_shared_from_this<Dispatch> {
     }
 
     void sync(std::uint64_t address, Work work, bool barrier = false) {
+        barrier = barrier || work.barrier;
         const auto value = queue(address);
         const auto self = identity();
         bool targeted{};
@@ -912,12 +922,14 @@ struct Dispatch : std::enable_shared_from_this<Dispatch> {
             std::lock_guard lock(metadata);
             value->owner = 0;
             const auto start = wanted(*value);
+            retire(address, *value);
             value->changed.notify_all();
             return start;
         };
         try { Entered entered(*this, address); execute(work); }
         catch (...) { std::lock_guard lock(metadata); value->owner = 0; value->changed.notify_all(); throw; }
         activate(address, finish());
+        run_destructors();
     }
     // dispatch_sync / dispatch_barrier_sync onto a private concurrent queue:
     // the work runs inline once earlier barriers (and, for a barrier, every
@@ -951,8 +963,14 @@ struct Dispatch : std::enable_shared_from_this<Dispatch> {
         }
         const auto finish = [&] {
             unsigned more;
-            { std::lock_guard lock(metadata); more = finish_concurrent(*value, barrier, false); value->changed.notify_all(); }
+            {
+                std::lock_guard lock(metadata);
+                more = finish_concurrent(*value, barrier, false);
+                retire(address, *value);
+                value->changed.notify_all();
+            }
             activate(address, more);
+            run_destructors();
         };
         try { Entered entered(*this, address); execute(work); } catch (...) { finish(); throw; }
         finish();
@@ -1022,14 +1040,15 @@ struct Dispatch : std::enable_shared_from_this<Dispatch> {
             if (const auto found = queues.find(address); found != queues.end() && !found->second->released) {
                 auto& value = *found->second;
                 if (value.immortal) return;
-                if (!value.suspended) throw std::runtime_error("dispatch_resume of a queue that is not suspended");
+                if (value.suspended <= static_cast<unsigned>(value.inactive))
+                    throw std::runtime_error("dispatch_resume of a queue that is not suspended");
                 if (--value.suspended == 0) start = wanted(value);
                 value.changed.notify_all();
             } else if (const auto entry = sources.find(address); entry != sources.end()) {
                 source = entry->second;
-                if (source->inactive) source->inactive = false;
-                else if (!source->suspended) throw std::runtime_error("dispatch_resume of a source that is not suspended");
-                else --source->suspended;
+                if (source->suspended) --source->suspended;
+                else if (source->inactive) source->inactive = false;
+                else throw std::runtime_error("dispatch_resume of a source that is not suspended");
             } else return;   // not a queue or source: ignored, as libdispatch's dispatch_resume does
         }
         if (source) { source_ready(source); return; }
@@ -1052,8 +1071,7 @@ struct Dispatch : std::enable_shared_from_this<Dispatch> {
                 --value.suspended;
                 start = wanted(value);
                 queue_address = address;
-            }
-            else throw std::runtime_error("dispatch_activate of an object that cannot be activated");
+            } else return;   // Other dispatch object types are already active.
         }
         if (queue_address) { activate(queue_address, start); return; }
         source_ready(source);
@@ -1072,48 +1090,57 @@ struct Dispatch : std::enable_shared_from_this<Dispatch> {
         const auto found = object_contexts.find(address);
         return found == object_contexts.end() ? nullptr : &found->second;
     }
+    // Caller holds metadata. A global target sets a scheduling hint. A private
+    // target (or the main queue) drains this queue's work as its own items.
+    void set_queue_target_locked(std::uint64_t address, Queue& value, std::uint64_t target) {
+        if (value.immortal) return;
+        if (value.fixed_target && !value.inactive) throw std::runtime_error("dispatch queue target already fixed");
+        const auto target_queue = queues.find(target);
+        std::uint64_t selected{};
+        if (target && (target_queue == queues.end() || target_queue->second->released))
+            throw std::runtime_error("invalid dispatch target queue");
+        if (target && (!target_queue->second->immortal || target == main_queue)) {
+            for (auto current = target; current;) {
+                if (current == address) throw std::runtime_error("dispatch_set_target_queue would make a cycle of queues");
+                const auto next = queues.find(current);
+                current = next == queues.end() ? 0 : next->second->target;
+            }
+            selected = target;
+            if (!target_queue->second->immortal) ++target_queue->second->references;
+        }
+        if (!value.explicit_qos) value.qos = selected ? 0 : (target ? target_queue->second->qos : 0x15);
+        const auto previous = std::exchange(value.target, selected);
+        if (previous) pending_target_releases.push_back(previous);
+    }
+    // Sources deliver handlers here. Groups and semaphores use this queue for
+    // finalizers. Drop the old target outside metadata, after queuing cleanups.
+    void set_object_target_locked(std::uint64_t& current, std::uint64_t target) {
+        const auto selected = queues.find(target ? target : global[1]);
+        if (selected == queues.end() || selected->second->released) throw std::runtime_error("invalid dispatch target queue");
+        if (current == selected->first) return;
+        if (!selected->second->immortal) {
+            if (selected->second->references == UINT64_MAX) throw std::runtime_error("dispatch reference count overflow");
+            ++selected->second->references;
+        }
+        if (current) pending_target_releases.push_back(current);
+        current = selected->first;
+    }
     void set_target(std::uint64_t address, std::uint64_t target) {
         std::lock_guard lock(metadata);
-        const auto target_queue = queues.find(target);
-        const bool global_target = !target || (target_queue != queues.end() && target_queue->second->immortal && target != main_queue);
         if (const auto found = sources.find(address); found != sources.end()) {
-            const auto selected = queues.find(target ? target : global[1]);
-            if (selected == queues.end() || selected->second->released) throw std::runtime_error("invalid dispatch target queue");
-            auto& source = *found->second;
-            if (source.queue != selected->first) {
-                // Same reference bookkeeping as dispatch_retain/release; global
-                // queues are immortal, so only private targets count.
-                if (!selected->second->immortal) ++selected->second->references;
-                const auto old = queues.find(source.queue);
-                if (old != queues.end() && !old->second->immortal && --old->second->references == 0) {
-                    old->second->released = true; retire(old->first, *old->second);
-                }
-                source.queue = selected->first;
-            }
+            set_object_target_locked(found->second->queue, target);
+            return;
+        }
+        if (const auto found = groups.find(address); found != groups.end() && !found->second->released) {
+            set_object_target_locked(found->second->target, target);
+            return;
+        }
+        if (const auto found = semaphores.find(address); found != semaphores.end()) {
+            set_object_target_locked(found->second->target, target);
             return;
         }
         if (const auto found = queues.find(address); found != queues.end() && !found->second->released) {
-            auto& value = *found->second;
-            if (value.immortal) throw std::runtime_error("dispatch_set_target_queue of a global or main queue");
-            // A global target only sets a QoS (a host scheduling hint here): the queue runs on
-            // the worker pool. A private target (or the main queue) is retained, and this
-            // queue's work runs as work items of it.
-            std::uint64_t selected{};
-            if (!global_target) {
-                if (target_queue == queues.end() || target_queue->second->released) throw std::runtime_error("invalid dispatch target queue");
-                for (auto current = target; current;) {
-                    if (current == address) throw std::runtime_error("dispatch_set_target_queue would make a cycle of queues");
-                    const auto next = queues.find(current);
-                    current = next == queues.end() ? 0 : next->second->target;
-                }
-                selected = target;
-                if (!target_queue->second->immortal) ++target_queue->second->references;
-            } else {
-                value.qos = target ? target_queue->second->qos : 0x15;
-                value.relative_priority = 0;
-            }
-            const auto previous = std::exchange(value.target, selected);
-            if (previous) pending_target_releases.push_back(previous);
+            set_queue_target_locked(address, *found->second, target);
             return;
         }
         throw std::runtime_error("dispatch_set_target_queue of an object without a target");
@@ -1127,10 +1154,13 @@ struct Dispatch : std::enable_shared_from_this<Dispatch> {
         catch (...) { process.release_guest(group->address); throw; }
         return group->address;
     }
-    std::shared_ptr<Group> group(std::uint64_t address) {
+    std::shared_ptr<Group> group(std::uint64_t address, bool completing = false) {
         std::lock_guard lock(metadata);
         const auto found = groups.find(address);
-        if (found == groups.end() || found->second->released) throw std::runtime_error("invalid Alchemy dispatch group handle");
+        // The outstanding enter holds an internal reference until its matching
+        // leave, even after the client has released its last external reference.
+        if (found == groups.end() || (found->second->released && !completing))
+            throw std::runtime_error("invalid Alchemy dispatch group handle");
         return found->second;
     }
     // Caller holds metadata. A released group keeps its storage while work or
@@ -1138,7 +1168,8 @@ struct Dispatch : std::enable_shared_from_this<Dispatch> {
     void retire_group(Group& value) {
         if (!value.released || value.count || !value.notifications.empty()) return;
         const auto address = value.address;
-        dispose_finalizer(address, value.context);
+        dispose_finalizer(address, value.context, value.target);
+        if (value.target) pending_target_releases.push_back(value.target);
         groups.erase(address);
         process.release_guest(address);
     }
@@ -1149,19 +1180,23 @@ struct Dispatch : std::enable_shared_from_this<Dispatch> {
     }
     void leave(const std::shared_ptr<Group>& value) {
         std::vector<std::pair<std::uint64_t, Work>> ready;
-        bool emptied{};
         {
             std::lock_guard lock(metadata);
             if (value->count == 0) throw std::runtime_error("unbalanced dispatch_group_leave");
-            if (--value->count == 0) { ready.swap(value->notifications); retire_group(*value); emptied = true; }
+            if (--value->count != 0) return;
+            ++value->generation;
+            ready.swap(value->notifications);
+            retire_group(*value);
         }
-        if (emptied) run_destructors();   // a released group's finalizer
         group_changed.notify_all();
         for (auto& [target, work] : ready) { async(target, std::move(work)); reference(target, false); }
+        run_destructors();   // a released group's finalizer
     }
     std::uint64_t group_wait(const std::shared_ptr<Group>& value, std::uint64_t timeout) {
         std::unique_lock lock(metadata);
-        while (value->count) {
+        // A new enter can race the waking waiter. It belongs to the next batch.
+        const auto generation = value->generation;
+        while (value->count && value->generation == generation) {
             if (exiting()) { lock.unlock(); stop("dispatch_group_wait"); }
             std::uint64_t interval = 10'000'000;
             if (timeout != forever) {
@@ -1195,22 +1230,50 @@ struct Dispatch : std::enable_shared_from_this<Dispatch> {
                std::uint64_t block) {
         if (!iterations) return;
         if (!function && !block) throw std::runtime_error("dispatch_apply received a null function");
+        if (!address) {
+            // DISPATCH_APPLY_AUTO selects a global queue. In particular it must
+            // not inherit a serial caller's queue-specific data or exclusion.
+            const auto current = current_queue();
+            std::lock_guard lock(metadata);
+            const auto found = queues.find(current);
+            address = found == queues.end() ? global[1] : global_queue(found->second->qos, 0);
+        }
+        // Enter through sync so an apply respects suspension, earlier barriers
+        // and serial work on the queue or any of its targets. Hold this slot
+        // until every helper has finished with the caller's block or context.
+        Work batch;
+        batch.action = [this, iterations, address, function, context, block] {
+            apply_on_queue(iterations, address, function, context, block);
+        };
+        sync(address, std::move(batch));
+    }
+    void apply_on_queue(std::uint64_t iterations, std::uint64_t address, std::uint64_t function,
+                        std::uint64_t context, std::uint64_t block) {
         const auto invoke = [this, function, context, block](std::uint64_t index) {
             if (block) static_cast<void>(call_address(process.calling_engine().read64(block + 16), {block, index}));
             else static_cast<void>(call_address(function, {context, index}));
         };
-        // DISPATCH_APPLY_AUTO (NULL) and concurrent queues run iterations in
-        // parallel on workers and the caller; serial queues run them in order.
         // As libdispatch, a nested dispatch_apply shares the threads: it gets the
         // CPUs divided by the iterations of the applies around it (at least the
         // caller, which then runs everything inline). Every helper of a nested
         // apply would otherwise start helpers of its own, and 32^3 nested
         // iterations started over a thousand workers.
         thread_local std::uint64_t enclosing = 1;   // product of the enclosing applies' iterations on this thread
-        const bool parallel = address == 0 || queue(address)->kind == Kind::concurrent;
-        const auto share = std::max<std::uint64_t>(1, concurrency() / enclosing);
-        const auto helpers = parallel ? std::min<std::uint64_t>(share - 1, iterations - 1) : 0;
-        const auto nested = std::min<std::uint64_t>(enclosing * iterations, std::uint64_t{1} << 32);
+        auto share = std::max<std::uint64_t>(1, concurrency() / enclosing);
+        int priority = 2;
+        {
+            std::lock_guard lock(metadata);
+            for (auto current = address; current;) {
+                const auto& value = *queues.at(current);
+                if (value.kind != Kind::concurrent) share = 1;
+                else if (value.width) share = std::min<std::uint64_t>(share, value.width);
+                priority = queue_priority_locked(value);
+                current = value.target;
+            }
+        }
+        const auto helpers = std::min<std::uint64_t>(share - 1, iterations - 1);
+        constexpr auto max_nesting = std::uint64_t{1} << 32;
+        const auto nested = iterations > max_nesting / enclosing ? max_nesting : enclosing * iterations;
         struct Nesting {
             std::uint64_t previous;
             explicit Nesting(std::uint64_t value) : previous(enclosing) { enclosing = value; }
@@ -1231,24 +1294,30 @@ struct Dispatch : std::enable_shared_from_this<Dispatch> {
         };
         auto state = std::make_shared<Apply>();
         state->total = iterations;
-        const auto run = [state, invoke, nested] {
+        const auto run = [this, state, invoke, nested, address] {
             const Nesting scope(nested);
             ++state->running;
+            std::optional<Entered> entered;
             for (;;) {
                 const auto index = state->next.fetch_add(1);
                 if (index >= state->total) break;
-                try { invoke(index); }
+                try {
+                    // A late helper may find no work after the queue was released.
+                    if (!entered) entered.emplace(*this, address);
+                    invoke(index);
+                }
                 catch (...) {
                     std::lock_guard lock(state->gate);
                     if (!state->error) state->error = std::current_exception();
                     state->next = state->total; // No further iterations start.
                 }
             }
+            entered.reset();
             std::lock_guard lock(state->gate);
             --state->running;
             state->done.notify_all();
         };
-        for (std::uint64_t index = 0; index < helpers; ++index) static_cast<void>(start_task(run));
+        for (std::uint64_t index = 0; index < helpers; ++index) static_cast<void>(start_task(run, priority));
         run();
         std::unique_lock lock(state->gate);
         // Helpers that start after this returns see no iteration left and never
@@ -1334,13 +1403,21 @@ struct Dispatch : std::enable_shared_from_this<Dispatch> {
         if (block) return {0, call("__Block_copy", {block})};
         return {function, 0};
     }
+    // Caller holds metadata. Keep the queue alive until its finalizer is
+    // submitted, including when a source is released from its own callback.
+    void retire_source(Source& value) {
+        value.disposed = true;
+        dispose_finalizer(value.address, value.context, value.queue);
+        pending_target_releases.push_back(value.queue);
+        sources.erase(value.address);
+    }
     // Replaced and cancelled handler blocks are released once no handler of
     // the source is running (a handler may replace or outlive itself).
     void flush_retired(Source& value) {
         std::vector<Handler> retired;
         {
             std::lock_guard lock(metadata);
-            if (value.invoking) return;
+            if (value.delivering) return;
             retired.swap(value.retired);
         }
         for (const auto& handler : retired) if (handler.block) static_cast<void>(call("__Block_release", {handler.block}));
@@ -1362,75 +1439,73 @@ struct Dispatch : std::enable_shared_from_this<Dispatch> {
             if (handler) value->retired.push_back(handler);
         }
         flush_retired(*value);
-        if (slot == &Source::event) source_ready(value);
+        if (slot != &Source::cancel) source_ready(value);
     }
-    void invoke_handler(Source& value, const Handler& handler, std::uint64_t context) {
-        { std::lock_guard lock(metadata); ++value.invoking; }
-        struct Done {
-            Dispatch& self; Source& value;
-            ~Done() { { std::lock_guard lock(self.metadata); --value.invoking; } try { self.flush_retired(value); } catch (...) {} }
-        } done{*this, value};
-        if (handler.block) static_cast<void>(call_address(process.calling_engine().read64(handler.block + 16), {handler.block}));
-        else if (handler.function) static_cast<void>(call_address(handler.function, {context}));
-    }
-    // Submits the registration, event or cancel handler that is due.
+    // Registration, events and cancellation for a single source never overlap,
+    // even if its target queue is concurrent. Pending data can still coalesce.
     void source_ready(const std::shared_ptr<Source>& value) {
-        std::vector<Work> submissions;
         std::uint64_t target{};
         {
             std::lock_guard lock(metadata);
-            if (value->inactive || value->suspended || value->disposed) return;
+            if (value->inactive || value->suspended || value->disposed || value->delivering ||
+                value->unregistering || value->cancel_delivered) return;
+            if (!value->registration && !value->canceled && !(value->pending && value->event)) return;
+            value->delivering = true;
             target = value->queue;
-            const auto self = shared_from_this();
-            if (!value->registered) {
-                value->registered = true;
-                if (value->registration) {
-                    Work work;
-                    work.action = [self, value] {
-                        Handler handler; std::uint64_t context;
-                        { std::lock_guard lock(self->metadata); handler = value->registration; context = value->context; }
-                        self->invoke_handler(*value, handler, context);
-                    };
-                    submissions.push_back(std::move(work));
-                }
-            }
-            if (value->canceled) {
-                if (!value->cancel_delivered) {
-                    value->cancel_delivered = true;
-                    Work work;
-                    work.action = [self, value] { self->source_cancelled(value); };
-                    submissions.push_back(std::move(work));
-                }
-            } else if (!value->event_queued && value->pending && value->event) {
-                value->event_queued = true;
-                Work work;
-                work.action = [self, value] { self->source_event(value); };
-                submissions.push_back(std::move(work));
-            }
         }
-        for (auto& work : submissions) async(target, std::move(work));
+        Work work;
+        work.action = [self = shared_from_this(), value] { self->deliver_source(value); };
+        async(target, std::move(work));
     }
-    void source_event(const std::shared_ptr<Source>& value) {
+    void deliver_source(const std::shared_ptr<Source>& value) {
         Handler handler;
         std::uint64_t context{};
+        bool event{}, cancellation{};
         {
             std::lock_guard lock(metadata);
-            value->event_queued = false;
-            if (value->canceled) return;
-            value->data = std::exchange(value->pending, 0);
-            if (value->type == SourceType::mach_recv) value->data = 0;   // MACH_RECV has no data
-            handler = value->event; context = value->context;
+            // Recheck at delivery. The source may have been suspended or the
+            // pending DATA_REPLACE value withdrawn while the target was busy.
+            if (!value->suspended && !value->unregistering && !value->cancel_delivered) {
+                context = value->context;
+                if (value->registration) {
+                    handler = std::exchange(value->registration, {});
+                    value->retired.push_back(handler);
+                } else if (value->canceled) {
+                    cancellation = value->cancel_delivered = true;
+                    handler = value->cancel;
+                } else if (value->pending && value->event) {
+                    event = true;
+                    value->data = std::exchange(value->pending, 0);
+                    if (value->type == SourceType::mach_recv) value->data = 0;   // MACH_RECV has no data
+                    handler = value->event;
+                }
+            }
         }
-        invoke_handler(*value, handler, context);
-        // A receive right with messages left (the handler took none or some)
-        // stays pending, as libdispatch's level-triggered MACH_RECV.
-        if (value->type == SourceType::mach_recv) check_mach(value, mach_port_events(process));
+        if (handler.block) static_cast<void>(call_address(process.calling_engine().read64(handler.block + 16), {handler.block}));
+        else if (handler.function) static_cast<void>(call_address(handler.function, {context}));
+        if (cancellation) release_handlers(*value);
         // READ/WRITE are registered with EV_DISPATCH: re-enabled after the handler.
-        if (value->type == SourceType::read || value->type == SourceType::write) {
+        if (event && (value->type == SourceType::read || value->type == SourceType::write)) {
             bool live;
             { std::lock_guard lock(metadata); live = !value->canceled; }
             if (live) static_cast<void>(kevent_change(*value, 0x4));   // EV_ENABLE
         }
+        bool dispose{};
+        {
+            std::lock_guard lock(metadata);
+            value->delivering = false;
+            dispose = !value->references && value->cancel_delivered;
+            if (dispose) retire_source(*value);
+        }
+        if (dispose) {
+            release_handlers(*value);
+            process.release_guest(value->address);
+            run_destructors();
+            return;
+        }
+        flush_retired(*value);
+        // A receive right with messages left stays pending.
+        if (event && value->type == SourceType::mach_recv) check_mach(value, mach_port_events(process));
         source_ready(value); // Events merged while the handler ran.
     }
     // ---- Mach sources -------------------------------------------------------------
@@ -1448,7 +1523,7 @@ struct Dispatch : std::enable_shared_from_this<Dispatch> {
         if (!ready) return;
         {
             std::lock_guard lock(metadata);
-            if (value->canceled || value->disposed || value->event_queued || value->invoking || value->pending) return;
+            if (value->canceled || value->disposed || value->delivering || value->pending) return;
             if (value->type == SourceType::mach_send) {
                 if (value->dead_reported) return;
                 value->dead_reported = true;
@@ -1564,23 +1639,21 @@ struct Dispatch : std::enable_shared_from_this<Dispatch> {
             events->wait(epoch, std::chrono::milliseconds(50));
         }
     }
-    void source_cancelled(const std::shared_ptr<Source>& value) {
-        Handler handler;
-        std::uint64_t context{};
-        { std::lock_guard lock(metadata); handler = value->cancel; context = value->context; }
-        invoke_handler(*value, handler, context);
-        release_handlers(*value);
-    }
     void cancel(std::uint64_t address) {
         const auto value = source(address);
+        const bool descriptor = value->type == SourceType::read || value->type == SourceType::write || value->type == SourceType::vnode;
         {
             std::lock_guard lock(metadata);
             if (value->canceled) return;
             value->canceled = true;
+            value->unregistering = descriptor;
             ++value->generation;
         }
-        if (value->type == SourceType::read || value->type == SourceType::write || value->type == SourceType::vnode)
+        if (descriptor) {
             static_cast<void>(kevent_change(*value, 0x2));   // EV_DELETE
+            std::lock_guard lock(metadata);
+            value->unregistering = false;
+        }
         source_ready(value);
     }
     // ---- descriptor sources: READ, WRITE, VNODE over kqueue ------------------------------
@@ -1835,6 +1908,7 @@ struct Dispatch : std::enable_shared_from_this<Dispatch> {
             Work work;
             work.function = process.calling_engine().read64(notification + 16);
             work.context = work.block = notification;   // the copy notify made
+            work.barrier = barrier_block(notification);
             async(target, std::move(work));
             reference(target, false);
         }
@@ -1879,6 +1953,7 @@ struct Dispatch : std::enable_shared_from_this<Dispatch> {
         Work work;
         work.function = process.calling_engine().read64(copy + 16);
         work.context = work.block = copy;
+        work.barrier = barrier_block(copy);
         async(target, std::move(work));
         reference(target, false);
     }
@@ -1937,12 +2012,17 @@ void Dispatch::install_queues() {
     install("_dispatch_get_global_queue", [](auto& self, auto& s, auto&) {
         return self.global_queue(std::bit_cast<std::int64_t>(s.x[0]), s.x[1]);
     });
-    install("_dispatch_queue_create", [](auto& self, auto& s, auto& m) {
+    const auto create_queue = [](auto& self, auto& s, auto& m, std::optional<std::uint64_t> target) {
         std::string label;
         if (s.x[0]) { const auto bytes = m.read_string(s.x[0], 1, 4096); label.assign(bytes.begin(), bytes.end()); }
         const auto attribute = self.attribute_of(s.x[1]);
-        return self.new_queue(attribute.kind, label, false, attribute);
+        return self.new_queue(attribute.kind, label, false, attribute, target);
+    };
+    install("_dispatch_queue_create", [create_queue](auto& self, auto& s, auto& m) {
+        return create_queue(self, s, m, std::nullopt);
     });
+    for (const auto name : {"_dispatch_queue_create_with_target", "_dispatch_queue_create_with_target$V2"})
+        install(name, [create_queue](auto& self, auto& s, auto& m) { return create_queue(self, s, m, s.x[2]); });
     // Attributes: QoS is a scheduling hint for host threads (dispatch_queue_get_qos_class reports
     // it); the autorelease frequency is kept (Alchemy's work items each run in a pool anyway); an
     // initially-inactive queue holds its work until dispatch_activate.
@@ -2021,7 +2101,7 @@ void Dispatch::install_queues() {
         if (!self.on_queue(s.x[0])) assertion(self, s.x[0], "Block was expected to execute on queue");
         const auto value = self.queue(s.x[0]);
         bool exclusive{};
-        { std::lock_guard lock(self.metadata); exclusive = value->kind != Kind::concurrent || value->barrier_running || value->running <= 1; }
+        { std::lock_guard lock(self.metadata); exclusive = value->kind != Kind::concurrent || value->barrier_running || value->width == 1; }
         if (!exclusive) assertion(self, s.x[0], "Block was expected to act as a barrier on queue");
         return std::uint64_t{0};
     });
@@ -2042,9 +2122,7 @@ void Dispatch::install_queues() {
         return self.queue(address)->label;
     });
     install("_dispatch_async", [](auto& self, auto& s, auto&) {
-        auto work = self.block_work(s.x[1]);
-        work.barrier = self.barrier_block(s.x[1]);
-        self.async(s.x[0], std::move(work)); return std::uint64_t{0};
+        self.async(s.x[0], self.block_work(s.x[1])); return std::uint64_t{0};
     });
     install("_dispatch_async_f", [](auto& self, auto& s, auto&) {
         self.async(s.x[0], function_work(s.x[1], s.x[2], "dispatch_async_f")); return std::uint64_t{0};
@@ -2164,7 +2242,7 @@ void Dispatch::install_queues() {
 void Dispatch::install_groups_and_sources() {
     install("_dispatch_group_create", [](auto& self, auto&, auto&) { return self.new_group(); });
     install("_dispatch_group_enter", [](auto& self, auto& s, auto&) { self.enter(self.group(s.x[0])); return std::uint64_t{0}; });
-    install("_dispatch_group_leave", [](auto& self, auto& s, auto&) { self.leave(self.group(s.x[0])); return std::uint64_t{0}; });
+    install("_dispatch_group_leave", [](auto& self, auto& s, auto&) { self.leave(self.group(s.x[0], true)); return std::uint64_t{0}; });
     install("_dispatch_group_wait", [](auto& self, auto& s, auto&) { return self.group_wait(self.group(s.x[0]), s.x[1]); });
     install("_dispatch_group_notify", [](auto& self, auto& s, auto&) {
         const auto value = self.group(s.x[0]);

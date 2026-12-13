@@ -26,8 +26,7 @@
 //   nan/nanf/fmaf/nearbyintf, __math_errhandling (MATH_ERREXCEPT: Darwin's
 //   libm does not set errno) and
 //   __maskrune_l (over the locale provider), tmpnam, _dirhelper (over
-//   confstr's _CS_DARWIN_USER_* names), dispatch_queue_create_with_target
-//   (create, then set the target queue), the Mach-O byte-swap helpers of
+//   confstr's _CS_DARWIN_USER_* names), the Mach-O byte-swap helpers of
 //   libmacho (swap_*), mbr_uid_to_uuid (Open Directory's compatibility UUID
 //   FFFFEEEE-DDDD-CCCC-BBBB-AAAA<uid>), audit_token_to_* (libbsm), QoS
 //   queries and overrides (QoS is a scheduling hint: an override is a real
@@ -414,7 +413,7 @@ void Leftovers::install() {
     for (const auto& [name, field] : token_fields)
         fn(libbsm, name, [field](CpuState& s, GuestMemory& m) -> Address { return m.read32(s.x[0] + field * 4ULL); });
 
-    // ---- threads and queues ----
+    // ---- threads ----
     // QoS is a scheduling hint the host scheduler does not take.
     fn(libsystem, "_pthread_override_qos_class_start_np", [this](CpuState& s, GuestMemory&) -> Address {
         const auto qos = static_cast<std::uint32_t>(s.x[1]);
@@ -425,11 +424,6 @@ void Leftovers::install() {
         if (!s.x[0]) return einval;
         process.release_guest(s.x[0]);
         return 0;
-    });
-    fn(libsystem, "_dispatch_queue_create_with_target$V2", [this](CpuState& s, GuestMemory&) {
-        const auto queue = call(libsystem, "_dispatch_queue_create", {s.x[0], s.x[1]});
-        if (queue && s.x[2]) static_cast<void>(call(libsystem, "_dispatch_set_target_queue", {queue, s.x[2]}));
-        return queue;
     });
 }
 

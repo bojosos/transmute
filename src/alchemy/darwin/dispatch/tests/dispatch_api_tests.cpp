@@ -87,6 +87,21 @@ void test_assertions(Fixture& f) {
     });
     f.libsystem("_dispatch_sync_f", {queue, 0, probe});
     require(inside_ok && not_stopped, "the assertions hold inside the queue's work");
+    const auto concurrent = f.symbol(sys, "__dispatch_queue_attr_concurrent");
+    probed = f.libsystem("_dispatch_queue_create", {f.c_string("api.barrier"), concurrent});
+    const auto check_barrier = f.process.install_function("_dispatch_api_barrier_probe", [](CpuState& s, GuestMemory&) {
+        inside_ok = !stops([] { fixture->libsystem("_dispatch_assert_queue_barrier", {probed}); });
+        s.x[0] = 0;
+    });
+    f.libsystem("_dispatch_sync_f", {probed, 0, check_barrier});
+    require(!inside_ok, "a lone ordinary concurrent item is not a barrier");
+    f.libsystem("_dispatch_barrier_sync_f", {probed, 0, check_barrier});
+    require(inside_ok, "a concurrent queue barrier passes dispatch_assert_queue_barrier");
+    const auto flagged = f.libsystem("_dispatch_block_create", {1, f.block(check_barrier)});
+    f.libsystem("_dispatch_sync", {probed, flagged});
+    require(inside_ok, "DISPATCH_BLOCK_BARRIER survives dispatch_sync");
+    f.libsystem("__Block_release", {flagged});
+    f.libsystem("_dispatch_release", {probed});
     require(f.libsystem("_dispatch_get_current_queue") == f.symbol(sys, "__dispatch_main_q"), "dispatch_get_current_queue on the main thread");
     f.libsystem("_dispatch_release", {queue});
 }
@@ -98,6 +113,9 @@ void test_attributes(Fixture& f) {
     const auto inactive = f.libsystem("_dispatch_queue_attr_make_initially_inactive", {0});
     require(inactive != 0, "dispatch_queue_attr_make_initially_inactive");
     const auto queue = f.libsystem("_dispatch_queue_create", {f.c_string("api.inactive"), inactive});
+    f.libsystem("_dispatch_suspend", {queue});
+    f.libsystem("_dispatch_resume", {queue});
+    require(stops([&] { f.libsystem("_dispatch_resume", {queue}); }), "an inactive queue still needs activation");
     f.libsystem("_dispatch_async_f", {queue, 0, body});
     std::this_thread::sleep_for(std::chrono::milliseconds(50));
     require(runs == 0, "an inactive queue holds its work");
@@ -139,6 +157,9 @@ void test_targets(Fixture& f) {
     const auto concurrent = f.symbol(sys, "__dispatch_queue_attr_concurrent");
     const auto first = f.libsystem("_dispatch_queue_create", {f.c_string("api.first"), concurrent});
     const auto second = f.libsystem("_dispatch_queue_create", {f.c_string("api.second"), 0});
+    const auto fixed = f.libsystem("_dispatch_queue_create_with_target$V2", {f.c_string("api.fixed"), 0, target});
+    require(stops([&] { f.libsystem("_dispatch_set_target_queue", {fixed, second}); }), "an active queue with a fixed target rejects retargeting");
+    f.libsystem("_dispatch_release", {fixed});
     f.libsystem("_dispatch_set_target_queue", {first, target});
     f.libsystem("_dispatch_set_target_queue", {second, target});
     key = f.c_string("api.key");
@@ -154,7 +175,7 @@ void test_targets(Fixture& f) {
 }
 
 void test_finalizers(Fixture& f) {
-    static Address finalized{};
+    static std::atomic<Address> finalized{};
     const auto finalizer = f.process.install_function("_dispatch_api_finalizer", [](CpuState& s, GuestMemory&) { finalized = s.x[0]; s.x[0] = 0; });
     const auto queue = f.libsystem("_dispatch_queue_create", {f.c_string("api.finalizer"), 0});
     f.libsystem("_dispatch_set_context", {queue, 0x77});

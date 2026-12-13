@@ -12,6 +12,21 @@ dispatch blocks (`dispatch_block_create`, `_wait`, `_notify`, `_cancel`,
 and finalizers (`dispatch.cpp`, alchemy_core). Queue work runs on pooled guest
 worker threads. `dispatch_once` is `libsystem/misc/libsystem_misc.cpp`'s.
 
+`dispatch_queue_create_with_target` retains private targets. The target becomes
+fixed on activation and an explicit QoS attribute takes priority over a global
+target's QoS. `dispatch_apply` enters the queue through normal synchronous
+submission. Its helpers see the queue's specific data, and a serial queue
+anywhere in the target chain keeps the iterations serial. Replaced and retired
+keys run their destructors on the default global queue.
+
+An outstanding group enter keeps the group alive through the matching leave.
+A waiter observes completion of its batch even when another batch starts
+before it wakes. Groups and semaphores send their finalizers to an explicitly
+assigned target queue. Without a target they run inline on disposal.
+Each source delivers registration, events and cancellation
+one at a time, including on concurrent targets. Cancellation finishes before
+the source's finalizer may run.
+
 * **GUI** (alchemy-fx): dispatch data objects (`dispatch_data.cpp`) and
   dispatch objects as Objective-C objects plus I/O channels
   (`dispatch_objects.cpp`). They add reference handlers to the provider
@@ -24,8 +39,13 @@ worker threads. `dispatch_once` is `libsystem/misc/libsystem_misc.cpp`'s.
   NULL). QoS classes, autorelease frequencies, workloop workgroups and QoS
   floors are accepted as scheduling hints only. `dispatch_async_and_wait` runs
   its work as `dispatch_sync` does. Signal sources see the signals libSystem
-  delivers to the process (kill/raise to itself). I/O channels hand data over
-  as it is read (`dispatch_io_set_interval` does not pace deliveries).
-* **Tests:** `tests/alchemy_dispatch_tests.cpp` (repository root);
-  `tests/dispatch_api_tests.cpp` (ctest `alchemy_gui_dispatch_api`), and the
-  GUI pieces in the QLab runtime and export-fill tests.
+  delivers to the process (kill/raise to itself). Process sources report child
+  exit only. The SDK also declares Darwin's fork, exec and signal masks.
+  I/O channels hand data over as it is read (`dispatch_io_set_interval` does
+  not pace deliveries).
+
+The [SDK guest](../../../../tests/sdk/dispatch.c) checks queue context, group
+and source lifetimes, finalizers and a binary pipe round-trip through dispatch
+data and an I/O channel. The [core tests](../../../../tests/alchemy_dispatch_tests.cpp) and GUI
+`alchemy_gui_dispatch_api`, `alchemy_gui_dispatch_objects` and
+`alchemy_gui_dispatch_data` tests exercise the providers directly.
