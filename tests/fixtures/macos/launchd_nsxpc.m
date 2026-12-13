@@ -156,13 +156,21 @@ int main(int argc, char **argv) {
     check(wait_done() && invalidated, "invalidation handler");
 
     /* A service that does not exist: the proxy's error handler, NSCocoaErrorDomain 4099. */
-    id missing = connect_to("com.alchemy.test.missing");
-    [[missing remoteObjectProxyWithErrorHandler:^(id error) { error_handler(error); }] add:1 to:1 reply:^(NSInteger sum, NSString *who) {
-        (void)sum; (void)who; check(0, "missing service: reply");
-    }];
-    check(wait_done(), "missing service: error handler");
-    check(error_code == 4099 && same(error_domain, "NSCocoaErrorDomain"), "missing service: NSXPCConnectionInvalid");
-    [missing invalidate];
+    /* A bundled lookup can finish while the caller registers its first reply. */
+    for (int attempt = 0; attempt < 8; ++attempt) {
+        error_code = 0;
+        id missing = connect_to("com.alchemy.test.missing");
+        [[missing remoteObjectProxyWithErrorHandler:^(id error) { error_handler(error); }] add:1 to:1 reply:^(NSInteger sum, NSString *who) {
+            (void)sum; (void)who; check(0, "missing service: reply");
+        }];
+        const int delivered = wait_done();
+        check(delivered, "missing service: error handler");
+        check(error_code == 4099 && same(error_domain, "NSCocoaErrorDomain"), "missing service: NSXPCConnectionInvalid");
+        [missing invalidate];
+        [error_domain release];
+        error_domain = 0;
+        if (!delivered) break;
+    }
 
     if (failures) return 1;
     printf("ok nsxpc\n");

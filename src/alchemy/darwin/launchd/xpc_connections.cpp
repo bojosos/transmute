@@ -492,6 +492,13 @@ public:
         return c->finished || !c->interrupts ? xpc_->connection_invalid : xpc_->connection_interrupted;
     }
 
+    void fail_reply(PendingReply& reply, std::uint64_t error) {
+        cancel_source(reply.source);
+        drop_receive(reply.port);
+        xpc_->deliver(reply.queue, reply.block, error);
+        static_cast<void>(sys("__Block_release", {reply.block}));
+    }
+
     // The peer is gone or the connection ended: pending replies get the error, then the handler.
     void fail(const std::shared_ptr<Conn>& c, bool interrupted) {
         std::vector<PendingReply> replies;
@@ -503,12 +510,7 @@ public:
             if (!interrupted) c->finished = true;
         }
         const auto error = interrupted ? xpc_->connection_interrupted : xpc_->connection_invalid;
-        for (auto& reply : replies) {
-            cancel_source(reply.source);
-            drop_receive(reply.port);
-            xpc_->deliver(reply.queue, reply.block, error);
-            static_cast<void>(sys("__Block_release", {reply.block}));
-        }
+        for (auto& reply : replies) fail_reply(reply, error);
         cancel_source(c->dead_source);
         cancel_source(c->inbox_source);
         std::uint32_t inbox, peer;
@@ -828,10 +830,12 @@ public:
             bool connected, finished;
             {
                 std::lock_guard lock(mutex);
-                c->replies.push_back(pending);
                 connected = c->connected; finished = c->finished; peer = c->peer;
+                // Bundled lookup can fail while we create the reply source.
+                // Once finished, the connection has already drained its list.
+                if (!finished) c->replies.push_back(pending);
             }
-            if (finished) { fail(c, false); return; }   // ended meanwhile: the reply above gets the error
+            if (finished) { fail_reply(pending, xpc_->connection_invalid); return; }
             if (!connected) {
                 // A reply right needs the peer: connect and send once there.
                 ensure_connected(c);
@@ -965,12 +969,7 @@ public:
             c->finished = true;
             replies.swap(c->replies);
         }
-        for (auto& reply : replies) {
-            cancel_source(reply.source);
-            drop_receive(reply.port);
-            xpc_->deliver(reply.queue, reply.block, xpc_->connection_invalid);
-            static_cast<void>(sys("__Block_release", {reply.block}));
-        }
+        for (auto& reply : replies) fail_reply(reply, xpc_->connection_invalid);
         cancel_source(c->dead_source);
         cancel_source(c->inbox_source);
         std::uint32_t inbox;
