@@ -2,6 +2,7 @@
 #include <CoreFoundation/CFArray.h>
 #include <CoreFoundation/CFDictionary.h>
 #include <CoreFoundation/CFNumber.h>
+#include <CoreFoundation/CFString.h>
 #include <CoreFoundation/CFSet.h>
 #include <CoreFoundation/CFPreferences.h>
 #include <CoreFoundation/CFBundle.h>
@@ -10,6 +11,32 @@
 
 _Static_assert(sizeof(CFPropertyListFormat) == 8, "Darwin property list format ABI");
 _Static_assert(sizeof(CFSetCallBacks) == 48, "Darwin set callback ABI");
+
+static int check_key_callbacks(void) {
+    CFMutableDictionaryRef retained = CFDictionaryCreateMutable(NULL, 0,
+        &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
+    CFMutableDictionaryRef pointers = CFDictionaryCreateMutable(NULL, 0, NULL, NULL);
+    if (!retained || !pointers) return 23;
+    for (int i = 0; i < 32; ++i) {
+        CFNumberRef n = CFNumberCreate(NULL, kCFNumberSInt32Type, &i);
+        CFDictionarySetValue(retained, n, kCFBooleanTrue);
+        CFDictionarySetValue(pointers, n, kCFBooleanTrue);
+        CFRelease(n);
+    }
+    CFMutableStringRef key = CFStringCreateMutableCopy(NULL, 0, CFSTR("name"));
+    CFDictionarySetValue(retained, key, kCFBooleanTrue);
+    CFDictionarySetValue(pointers, key, kCFBooleanTrue);
+    if (!CFDictionaryGetValue(retained, CFSTR("name")) || CFDictionaryGetValue(pointers, CFSTR("name"))) return 24;
+    CFStringAppend(key, CFSTR("s"));
+    if (CFDictionaryGetValue(retained, CFSTR("name")) || !CFDictionaryGetValue(retained, CFSTR("names")) ||
+        !CFDictionaryGetValue(pointers, key) || CFDictionaryGetValue(pointers, CFSTR("names"))) return 25;
+    CFDictionaryRemoveValue(retained, CFSTR("names"));
+    if (CFDictionaryGetCount(retained) != 32 || CFDictionaryGetValue(retained, key)) return 26;
+    CFRelease(key);
+    CFRelease(pointers);
+    CFRelease(retained);
+    return 0;
+}
 
 static int round_trip(CFDictionaryRef root, CFPropertyListFormat format) {
     CFErrorRef error = NULL;
@@ -73,6 +100,8 @@ int main(void) {
         !CFEqual(CFErrorGetDomain(error), kCFErrorDomainCocoa)) return 22;
     CFRelease(error);
     CFRelease(truncated);
+    int key_status = check_key_callbacks();
+    if (key_status) return key_status;
     puts("SDK property lists passed");
     return 0;
 }

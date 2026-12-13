@@ -75,6 +75,30 @@ static int collection_edits(void) {
     return 0;
 }
 
+static int dictionary_keys(void) {
+    NSMutableDictionary *d = [NSMutableDictionary dictionary];
+    for (int i = 0; i < 64; ++i) d[@(i)] = @(i + 300);
+    if ([d[@42.0] intValue] != 342 || [d[@(-0.0)] intValue] != 300) return 17;
+    // Both round to the same double but represent distinct integer keys.
+    d[@9007199254740992LL] = @1;
+    d[@9007199254740993LL] = @2;
+    if ([d[@9007199254740992LL] intValue] != 1 || [d[@9007199254740993LL] intValue] != 2) return 18;
+    d[@42.0] = @77;
+    if ([d[@42] intValue] != 77 || d.count != 66) return 19;
+    [d removeObjectForKey:@0];
+    if (d[@0] || [d[@1] intValue] != 301 || [d[@63] intValue] != 363) return 20;
+    for (int i = 0; i < 32; ++i) d[[NSString stringWithFormat:@"key-%d", i]] = @(1000 + i);
+    [d removeObjectForKey:@"key-10"];
+    if (d[@"key-10"] || [d[@"key-11"] intValue] != 1011) return 21;
+    NSDictionary *copy = [d copy];
+    [d removeAllObjects];
+    for (int i = 0; i < 32; ++i) d[@(i)] = @(i);
+    if (d.count != 32 || d[@42] || d[@"key-11"] || [d[@30] intValue] != 30 ||
+        [copy[@42] intValue] != 77 || [copy[@"key-11"] intValue] != 1011) return 22;
+    [copy release];
+    return 0;
+}
+
 static int string_edits(void) {
     NSMutableString *s = [NSMutableString stringWithString:@"xAaA!"];
     NSUInteger count = [s replaceOccurrencesOfString:@"aa" withString:@"b"
@@ -100,6 +124,7 @@ int main(void) {
     @autoreleasepool {
         int status = sorted_search();
         if (!status) status = collection_edits();
+        if (!status) status = dictionary_keys();
         if (!status) status = string_edits();
         if (status) return status;
     }

@@ -1,6 +1,7 @@
 #include "alchemy/core_foundation.hpp"
 #include "alchemy/darwin/corefoundation/cf_allocators.hpp"
 #include "alchemy/darwin/corefoundation/cf_encodings.hpp"
+#include "alchemy/hash_map.hpp"
 #include "alchemy/host/files.hpp"
 #include "alchemy/host/locale.hpp"
 #include "alchemy/host/process.hpp"
@@ -240,6 +241,15 @@ struct StringPayload : ObjectPayload { std::mutex mutex; std::vector<std::uint16
     std::uint64_t guest_class{}; std::function<std::vector<std::uint16_t>(std::uint64_t)> read_guest; };
 struct DataPayload : ObjectPayload { std::mutex mutex; std::vector<std::uint8_t> data; std::uint64_t storage{}, capacity{}; bool mutable_data{}; };
 struct NumberPayload : ObjectPayload { std::int64_t integer{}; double floating{}; unsigned type{}; bool is_float{}; };
+std::uint64_t number_hash(const NumberPayload& number) {
+    const auto value = number.is_float ? number.floating : static_cast<double>(number.integer);
+    return std::isnan(value) ? 0x7ff80000 : value == 0 ? 0 : std::bit_cast<std::uint64_t>(value);
+}
+std::uint64_t cf_string_hash(const StringPayload& string) {
+    std::uint64_t result = 1469598103934665603ULL;
+    for (auto unit : string.units) result = (result ^ unit) * 1099511628211ULL;
+    return result;
+}
 int compare_number(const NumberPayload& left, const NumberPayload& right) {
     if (!left.is_float && !right.is_float) return left.integer < right.integer ? -1 : left.integer > right.integer ? 1 : 0;
     if (left.is_float && right.is_float) {
@@ -270,7 +280,34 @@ struct ArrayPayload : ObjectPayload { std::mutex mutex; std::vector<std::uint64_
     // its own -count and -objectAtIndex:.
     std::uint64_t guest_class{}; std::function<std::vector<std::uint64_t>(std::uint64_t)> read_guest;
     std::function<std::uint64_t(std::uint64_t)> count_guest; std::function<std::uint64_t(std::uint64_t, std::uint64_t)> at_guest; };
+// Only immutable native payloads enter this table. Its hash and equality
+// match CFHash and CFEqual without adopting objects or calling guest code.
+struct DictionaryIndex {
+    using Key = std::shared_ptr<const ObjectRecord>;
+    struct Hash {
+        std::size_t operator()(const Key& key) const noexcept {
+            const auto hash = key->kind == ObjectKind::string
+                ? cf_string_hash(static_cast<const StringPayload&>(*key->payload))
+                : number_hash(static_cast<const NumberPayload&>(*key->payload));
+            return address_hash{}(hash);
+        }
+    };
+    struct Equal {
+        bool operator()(const Key& a, const Key& b) const noexcept {
+            if (a == b) return true;
+            if (a->kind != b->kind) return false;
+            if (a->kind == ObjectKind::string)
+                return static_cast<const StringPayload&>(*a->payload).units == static_cast<const StringPayload&>(*b->payload).units;
+            return compare_number(static_cast<const NumberPayload&>(*a->payload), static_cast<const NumberPayload&>(*b->payload)) == 0;
+        }
+    };
+    hash_map<Key, std::size_t, Hash, Equal> slots;
+    std::size_t covered{};
+};
 struct DictionaryPayload : ObjectPayload { std::mutex mutex; std::vector<std::pair<std::uint64_t, std::uint64_t>> values; std::uint64_t revision{}; bool mutable_dictionary{}, own_keys{}, own_values{}, copy_keys{};
+    std::unique_ptr<DictionaryIndex> index;
+    bool unindexable{};
+    void invalidate_index() { index.reset(); unindexable = false; }
     // A dictionary implemented by guest code (adopt_guest_dictionary): its object's class, how to read its entries,
     // and its own -count and -objectForKey:.
     std::uint64_t guest_class{}; std::function<std::vector<std::pair<std::uint64_t, std::uint64_t>>(std::uint64_t)> read_guest;
@@ -685,11 +722,18 @@ struct CoreFoundation::Impl {
     }
     std::vector<std::uint64_t> array_values(std::uint64_t address) { const auto p = payload<ArrayPayload>(address, ObjectKind::array); std::lock_guard lock(p->mutex); return p->values; }
     std::vector<std::pair<std::uint64_t, std::uint64_t>> dictionary_values(std::uint64_t address) { const auto p = payload<DictionaryPayload>(address, ObjectKind::dictionary); std::lock_guard lock(p->mutex); return p->values; }
+    std::uint64_t dictionary_count(std::uint64_t address) {
+        if (const auto guest = guest_collection<DictionaryPayload>(address)) return guest->count_guest(address);
+        const auto p = payload<DictionaryPayload>(address, ObjectKind::dictionary);
+        std::lock_guard lock(p->mutex);
+        return p->values.size();
+    }
     std::uint64_t length(std::uint64_t address) {
         switch (object(address)->kind) {
         case ObjectKind::string: return payload<StringPayload>(address, ObjectKind::string)->units.size();
         case ObjectKind::data: { const auto p = payload<DataPayload>(address, ObjectKind::data); std::lock_guard lock(p->mutex); return p->data.size(); }
-        case ObjectKind::array: return array_values(address).size(); case ObjectKind::dictionary: return dictionary_values(address).size();
+        case ObjectKind::array: return array_values(address).size();
+        case ObjectKind::dictionary: return dictionary_count(address);
         default: invalid("object has no length");
         }
     }
@@ -716,11 +760,11 @@ struct CoreFoundation::Impl {
         const auto record = object(address); std::uint64_t result = 1469598103934665603ULL;
         auto add = [&](std::uint64_t value) { result = (result ^ value) * 1099511628211ULL; };
         switch (record->kind) {
-        case ObjectKind::string: for (auto value : payload<StringPayload>(address, record->kind)->units) add(value); break;
+        case ObjectKind::string: return cf_string_hash(*payload<StringPayload>(address, record->kind));
         case ObjectKind::data: { const auto p = payload<DataPayload>(address, record->kind); std::lock_guard lock(p->mutex); sync_data(*p); for (auto value : p->data) add(value); break; }
-        case ObjectKind::number: case ObjectKind::boolean: { const auto p = payload<NumberPayload>(address, record->kind); const auto value = p->is_float ? p->floating : static_cast<double>(p->integer); return std::isnan(value) ? 0x7ff80000 : value == 0 ? 0 : std::bit_cast<std::uint64_t>(value); }
+        case ObjectKind::number: case ObjectKind::boolean: return number_hash(*payload<NumberPayload>(address, record->kind));
         case ObjectKind::array: { const auto p = payload<ArrayPayload>(address, record->kind); for (auto value : array_values(address)) add(p->own ? hash(value, depth + 1) : value); break; }
-        case ObjectKind::dictionary: return dictionary_values(address).size();
+        case ObjectKind::dictionary: return dictionary_count(address);
         case ObjectKind::url: { const auto p = payload<UrlPayload>(address, record->kind); for (const auto value : p->path) add(static_cast<unsigned char>(value)); add(p->directory); break; }
         case ObjectKind::date: { const auto value = payload<DatePayload>(address, record->kind)->time; return value == 0 ? 0 : std::bit_cast<std::uint64_t>(value); }
         case ObjectKind::locale: for (const auto value : payload<LocalePayload>(address, record->kind)->parts.identifier) add(static_cast<unsigned char>(value)); break;
@@ -789,45 +833,89 @@ struct CoreFoundation::Impl {
         }
         dictionary_store(p, key, value, mode);
     }
+    DictionaryIndex::Key stable_dictionary_key(std::uint64_t address) {
+        const auto record = context.objects().find(address);
+        if (!record || record->forward_release) return {};
+        if (record->kind == ObjectKind::number || record->kind == ObjectKind::boolean) {
+            if (dynamic_cast<const NumberPayload*>(record->payload.get())) return record;
+        } else if (record->kind == ObjectKind::string) {
+            const auto* s = dynamic_cast<const StringPayload*>(record->payload.get());
+            if (s && !s->mutable_string && !s->guest_class && !s->external) return record;
+        }
+        return {};
+    }
+    // The ordered vector owns the entries. Appends extend the indexed prefix
+    // lazily, replacements keep their slots, and removals invalidate the index.
+    std::optional<std::size_t> indexed_position(DictionaryPayload& p, std::uint64_t key) {
+        if (p.values.size() < 16 || p.guest_class || p.unindexable) return {};
+        const auto query = stable_dictionary_key(key);
+        if (!query) return {};
+        if (!p.index) {
+            p.index = std::make_unique<DictionaryIndex>();
+            p.index->slots.reserve(p.values.size());
+        }
+        while (p.index->covered < p.values.size()) {
+            const auto i = p.index->covered;
+            auto stored = stable_dictionary_key(p.values[i].first);
+            if (!stored) {
+                p.index.reset();
+                p.unindexable = true;
+                return {};
+            }
+            p.index->slots.emplace(std::move(stored), i);
+            ++p.index->covered;
+        }
+        const auto it = p.index->slots.find(query);
+        return it == p.index->slots.end() ? p.values.size() : it->second;
+    }
+    std::size_t dictionary_position(DictionaryPayload& p, std::uint64_t key, std::unique_lock<std::mutex>& lock) {
+        if (!p.own_keys) {
+            const auto it = std::find_if(p.values.begin(), p.values.end(), [key](const auto& pair) { return pair.first == key; });
+            return static_cast<std::size_t>(it - p.values.begin());
+        }
+        for (;;) {
+            if (const auto position = indexed_position(p, key)) return *position;
+            // General equality can reenter this dictionary through guest hooks.
+            const auto snapshot = p.values;
+            const auto revision = p.revision;
+            lock.unlock();
+            const auto found = std::find_if(snapshot.begin(), snapshot.end(), [&](const auto& pair) { return equal(key, pair.first); });
+            lock.lock();
+            if (revision == p.revision) return static_cast<std::size_t>(found - snapshot.begin());
+        }
+    }
     void dictionary_store(const std::shared_ptr<DictionaryPayload>& p, std::uint64_t key, std::uint64_t value, unsigned mode) {
         if (p->own_values) object(value);
         if (p->own_keys) object(key);
-        for (;;) {
-            std::vector<std::pair<std::uint64_t, std::uint64_t>> snapshot;
-            std::uint64_t revision;
-            { std::lock_guard lock(p->mutex); snapshot = p->values; revision = p->revision; }
-            const auto found = std::find_if(snapshot.begin(), snapshot.end(), [&](const auto& pair) { return p->own_keys ? equal(key, pair.first) : key == pair.first; });
-            const bool inserting = found == snapshot.end();
-            const auto index = static_cast<std::size_t>(found - snapshot.begin());
-            std::uint64_t old{};
-            bool retained_value = false, retained_key = false;
-            try {
-                std::lock_guard lock(p->mutex);
-                if (revision != p->revision) continue;
-                if ((mode == 1 && !inserting) || (mode == 2 && inserting)) return;
-                if (inserting) { count(p->values.size() + 1); p->values.reserve(p->values.size() + 1); }
-                if (p->own_values) { static_cast<void>(context.objects().retain(value)); retained_value = true; }
-                if (inserting) {
-                    if (p->own_keys) { static_cast<void>(context.objects().retain(key)); retained_key = true; }
-                    p->values.emplace_back(key, value);
-                } else { old = p->values[index].second; p->values[index].second = value; }
-                ++p->revision;
-            } catch (...) {
-                // Releasing may invoke a guest destructor. The mutation lock has
-                // unwound before either ownership rollback runs.
-                if (retained_key) context.objects().release(key);
-                if (retained_value) context.objects().release(value);
-                throw;
-            }
-            if (!inserting && p->own_values) context.objects().release(old);
-            return;
+        std::uint64_t old{};
+        bool retained_value = false, retained_key = false;
+        try {
+            std::unique_lock lock(p->mutex);
+            const auto index = dictionary_position(*p, key, lock);
+            const bool inserting = index == p->values.size();
+            if ((mode == 1 && !inserting) || (mode == 2 && inserting)) return;
+            if (inserting) count(p->values.size() + 1);
+            if (p->own_values) { static_cast<void>(context.objects().retain(value)); retained_value = true; }
+            if (inserting) {
+                if (p->own_keys) { static_cast<void>(context.objects().retain(key)); retained_key = true; }
+                p->values.emplace_back(key, value);
+            } else { old = p->values[index].second; p->values[index].second = value; }
+            ++p->revision;
+        } catch (...) {
+            // Releasing may invoke a guest destructor. The mutation lock has
+            // unwound before either ownership rollback runs.
+            if (retained_key) context.objects().release(key);
+            if (retained_value) context.objects().release(value);
+            throw;
         }
+        if (old && p->own_values) context.objects().release(old);
     }
     std::uint64_t dictionary_value(std::uint64_t address, std::uint64_t key) {
         if (const auto g = guest_collection<DictionaryPayload>(address)) return g->lookup_guest(address, key);
         const auto p = payload<DictionaryPayload>(address, ObjectKind::dictionary);
-        const auto values = dictionary_values(address); const auto found = std::find_if(values.begin(), values.end(), [&](const auto& pair) { return p->own_keys ? equal(key, pair.first) : key == pair.first; });
-        return found == values.end() ? 0 : found->second;
+        std::unique_lock lock(p->mutex);
+        const auto index = dictionary_position(*p, key, lock);
+        return index == p->values.size() ? 0 : p->values[index].second;
     }
     std::uint64_t utf8_string(std::string_view text, bool immortal = false) {
         return string(decode(std::span(reinterpret_cast<const std::uint8_t*>(text.data()), text.size()), utf8_encoding), immortal);
@@ -1193,9 +1281,7 @@ void CoreFoundation::Impl::install_all() {
     install("CFDictionaryCreateCopy", 2, [this](auto a) { allocator(a[0]); payload<DictionaryPayload>(a[1], ObjectKind::dictionary); return copy(a[1]); });
     install("CFDictionaryCreateMutable", 4, [this](auto a) { allocator(a[0]); count(a[1]); const bool copy_keys = copy_string_keys(a[2]); return dictionary(true, copy_keys || callbacks(a[2], key_callbacks, 48), callbacks(a[3], value_callbacks, 40), copy_keys); });
     install("CFDictionaryCreateMutableCopy", 3, [this](auto a) { allocator(a[0]); count(a[1]); payload<DictionaryPayload>(a[2], ObjectKind::dictionary); return copy(a[2], true); });
-    install("CFDictionaryGetCount", 1, [this](auto a) {
-        if (const auto g = guest_collection<DictionaryPayload>(a[0])) return g->count_guest(a[0]);
-        return static_cast<std::uint64_t>(dictionary_values(a[0]).size()); });
+    install("CFDictionaryGetCount", 1, [this](auto a) { return dictionary_count(a[0]); });
     install("CFDictionaryGetValue", 2, [this](auto a) { return dictionary_value(a[0], a[1]); });
     install("CFDictionaryGetValueIfPresent", 3, [this](auto a) { const auto value = dictionary_value(a[0], a[1]); if (value && a[2]) memory().write64(a[2], value); return value ? 1 : 0; });
     install("CFDictionaryContainsKey", 2, [this](auto a) { return dictionary_value(a[0], a[1]) ? 1 : 0; });
@@ -1208,19 +1294,17 @@ void CoreFoundation::Impl::install_all() {
         const auto p = payload<DictionaryPayload>(address, ObjectKind::dictionary);
         if (!p->mutable_dictionary) invalid("mutation of immutable dictionary");
         std::vector<std::pair<std::uint64_t, std::uint64_t>> removed;
-        if (all) { std::lock_guard lock(p->mutex); removed.swap(p->values); ++p->revision; }
-        else for (;;) {
-            std::vector<std::pair<std::uint64_t, std::uint64_t>> snapshot;
-            std::uint64_t revision;
-            { std::lock_guard lock(p->mutex); snapshot = p->values; revision = p->revision; }
-            const auto found = std::find_if(snapshot.begin(), snapshot.end(), [&](const auto& pair) { return p->own_keys ? equal(key, pair.first) : key == pair.first; });
-            const auto index = static_cast<std::size_t>(found - snapshot.begin());
-            {
-                std::lock_guard lock(p->mutex);
-                if (revision != p->revision) continue;
-                if (found != snapshot.end()) { removed.push_back(p->values[index]); p->values.erase(p->values.begin() + static_cast<std::ptrdiff_t>(index)); ++p->revision; }
+        {
+            std::unique_lock lock(p->mutex);
+            if (all) removed.swap(p->values);
+            else {
+                const auto index = dictionary_position(*p, key, lock);
+                if (index == p->values.size()) return;
+                removed.push_back(p->values[index]);
+                p->values.erase(p->values.begin() + static_cast<std::ptrdiff_t>(index));
             }
-            break;
+            p->invalidate_index();
+            ++p->revision;
         }
         for (auto [old_key, value] : removed) { if (p->own_keys) context.objects().release(old_key); if (p->own_values) context.objects().release(value); }
     };
