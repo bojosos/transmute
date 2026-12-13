@@ -368,6 +368,13 @@ APIs exercised by other applications.
   Bool, Int, Float and Double.
 - An NSString used as an `AnyHashable` (a bridged userInfo key, for example)
   compares and hashes as its String.
+- `NSFastEnumerationIterator` borrows the entries supplied by an `NSSet`.
+  The `swift_foundation` guest checks successful and rejected set conversions
+  and copying an iterator across enumeration batches. Existing Swift guest
+  packs need their Foundation overlay rebuilt for these checks. Run
+  `scripts/build_alchemy_swift.ps1 -OverlayOnly Foundation -OutputDirectory <pack>`
+  against a full Swift pack. The `swift_cf_collections` set checks use the
+  host CoreFoundation bridge and work with the earlier overlay.
 
 `/usr/lib/swift/libswiftObjectiveC.dylib` is the project's own ObjectiveC
 overlay. It defines `Selector`, a single `OpaquePointer` with C `SEL`'s layout,

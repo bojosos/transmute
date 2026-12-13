@@ -1,4 +1,5 @@
 #include "alchemy/gui/value_kit_installers.hpp"
+#include "alchemy/darwin/corefoundation/cf_guest_set.hpp"
 
 #include <algorithm>
 #include <array>
@@ -109,23 +110,25 @@ void KitProvider::install_foundation() {
         });
     }
 
-    // Strings, arrays and dictionaries implemented by guest code: instances of guest classes that inherit from
-    // NSString, NSArray or NSDictionary. Swift's bridged strings and collections are such objects, and CF meets
+    // Strings, arrays, dictionaries and sets implemented by guest code: instances of guest classes that inherit
+    // from NSString, NSArray, NSDictionary or NSSet. Swift's bridged strings and collections are such objects, and CF meets
     // them as arguments (a dictionary key, a notification name, registered defaults). Each joins the object
     // store as a forwarding record (CoreFoundation::adopt_guest_string/_array/_dictionary): retain and release
     // are the object's own -retain/-release, and its contents are read through the class cluster's primitive
     // methods (-length/-getCharacters:range:, -count/-objectAtIndex:, -count/-keyEnumerator/-objectForKey:),
     // again at every lookup; CF's single-element collection accessors send -count, -objectAtIndex: and
-    // -objectForKey: to the object instead. A class with a guest mutation primitive (its own, or inherited
+    // -objectForKey: to the object instead. CFSet uses -count, -member: and -objectEnumerator directly.
+    // A class with a guest mutation primitive (its own, or inherited
     // from a guest subclass of the mutable class) can't be followed by CF, so it stops.
     {
-        enum class Cluster { string, array, dictionary };
+        enum class Cluster { string, array, dictionary, set };
         struct Base { Cluster cluster; Address cls, mutable_cls, mutation; const char* noun; };
         std::vector<Base> bases;
         for (const auto& [cluster, name, mutable_name, mutation, noun] : {
                  std::tuple{Cluster::string, "NSString", "NSMutableString", "replaceCharactersInRange:withString:", "string"},
                  std::tuple{Cluster::array, "NSArray", "NSMutableArray", "replaceObjectAtIndex:withObject:", "array"},
-                 std::tuple{Cluster::dictionary, "NSDictionary", "NSMutableDictionary", "setObject:forKey:", "dictionary"}})
+                 std::tuple{Cluster::dictionary, "NSDictionary", "NSMutableDictionary", "setObject:forKey:", "dictionary"},
+                 std::tuple{Cluster::set, "NSSet", "NSMutableSet", "addObject:", "set"}})
             if (const auto cls = objc.find_class(name)) bases.push_back({cluster, cls, objc.find_class(mutable_name), objc.selector(mutation), noun});
         const auto retain = objc.selector("retain"), release = objc.selector("release"), retain_count = objc.selector("retainCount");
         const auto note_associated = objc.selector("_noteAssociatedObjects");
@@ -224,6 +227,9 @@ void KitProvider::install_foundation() {
                     " implemented by guest code; CoreFoundation can't follow its changes");
             // Its reference count must be its own: the class cluster's -retain would come back to this record.
             if (!own(retain) || !own(release) || !own(retain_count)) return false;
+            // Inherited NSSet primitives would try to read the provider's native SetState.
+            if (base->cluster == Cluster::set && (!own(objc.selector("count")) || !own(objc.selector("member:")) ||
+                                                !own(objc.selector("objectEnumerator")))) return false;
             // The record is runtime state attached to the object, as an associated object is: Swift's objects
             // answer -_noteAssociatedObjects (objc4 sends it for associated objects) by running
             // objc_destructInstance when they are freed, which retires the record (ObjectStore::note_destructed).
@@ -245,6 +251,14 @@ void KitProvider::install_foundation() {
             case Cluster::dictionary:
                 cf.adopt_guest_dictionary(address, isa, read_dictionary, forward_retain, forward_release, dictionary_count, value_for_key);
                 break;
+            case Cluster::set: {
+                auto payload = std::make_shared<GuestSetPayload>();
+                payload->type_id = static_cast<Address>(fill::TypeId::cf_set);
+                payload->retain_count = [this, retain_count](Address object) { return objc.send(object, retain_count).x0; };
+                process.objects().adopt_forwarding(address, 16, isa, std::move(forward_retain), std::move(forward_release),
+                                                   ObjectKind::instance, std::move(payload));
+                break;
+            }
             }
             return true;
         });

@@ -10,7 +10,7 @@
 
 // CoreFoundation gaps of the Qt WebEngine images (all real unless noted):
 // - CFSet with kCFTypeSetCallBacks is the NSSet/NSMutableSet bridge (the
-//   Foundation provider's native sets, membership by -isEqual: = CFEqual):
+//   Foundation provider's native sets and guest immutable NSSet subclasses):
 //   create, copy, count, membership, get, apply, add, replace, set, remove.
 //   Other callback structures are unsupported and stop explicitly.
 // - CFNotificationCenter: the local center is NSNotificationCenter's default
@@ -75,14 +75,60 @@ public:
         for (const auto argument : arguments) registers.x[index++] = argument;
         return objc.send(receiver, selector, registers).x0;
     }
-    bool is_set(Address object) {
+    bool native_set(Address object) {
         if (!object) return false;
         const auto cls = objc.object_class(object);
         return cls == set_class || cls == mutable_set_class;
     }
+    bool is_set(Address object) {
+        // The foreign adopter verifies the class, ownership hooks and immutable set primitives.
+        return native_set(object) || (object && cf.invoke("CFGetTypeID", std::array{object}) == static_cast<Address>(TypeId::cf_set));
+    }
+    Address set_count(Address object) {
+        const auto count = send(object, "count");
+        if (count > (1ULL << 28)) throw std::runtime_error("Alchemy CoreFoundation: a guest set reported an impossible count");
+        return count;
+    }
+    std::vector<Address> set_values(Address object) {
+        if (native_set(object)) return cf.array_values(send(object, "allObjects"));
+        // Guest sets don't have Foundation's native backing store. Snapshot their
+        // elements through the primitive enumerator before writing any output.
+        const auto count = set_count(object);
+        std::vector<Address> values;
+        const auto enumerator = send(object, "objectEnumerator");
+        while (const auto value = enumerator ? send(enumerator, "nextObject") : 0) {
+            if (values.size() == count) throw std::runtime_error("Alchemy CoreFoundation: a guest set enumerated more values than its count");
+            values.push_back(value);
+        }
+        if (values.size() != count) throw std::runtime_error("Alchemy CoreFoundation: a guest set enumerated fewer values than its count");
+        return values;
+    }
+    Address copy_set(Address target, Address object) {
+        if (native_set(object)) return send(send(target, "alloc"), "initWithSet:", {object});
+        const auto array = cf.array(set_values(object));
+        Address copy{};
+        try {
+            copy = send(target, "alloc");
+            copy = send(copy, "initWithArray:", {array});
+        } catch (...) {
+            if (copy) release(copy);
+            release(array);
+            throw;
+        }
+        release(array);
+        return copy;
+    }
     void require_type_set_callbacks(Address callbacks) {
-        if (callbacks != set_callbacks)
-            throw std::runtime_error("Alchemy: CFSet supports only kCFTypeSetCallBacks (custom set callbacks are unsupported)");
+        if (callbacks == set_callbacks) return;
+        // Swift passes a local copy of the imported constant by address. Match the
+        // complete record, including version and every callback, just as CFArray does.
+        if (callbacks) {
+            std::array<std::uint8_t, 48> supplied{}, standard{};
+            memory().read_bytes(callbacks, supplied);
+            memory().read_bytes(set_callbacks, standard);
+            if (supplied == standard) return;
+        }
+        throw std::runtime_error("Alchemy: CFSet supports only kCFTypeSetCallBacks (custom set callbacks are unsupported)");
     }
     void install();
     void install_sets();
@@ -133,12 +179,11 @@ void CoreFoundationGaps::install_sets() {
     });
     raw(core_foundation, "_CFSetGetCount", [this](CpuState& s, GuestMemory&) {
         if (!is_set(s.x[0])) throw std::runtime_error("Alchemy: CFSetGetCount of a non-CFSet object");
-        s.x[0] = send(s.x[0], "count");
+        s.x[0] = set_count(s.x[0]);
     });
     raw(core_foundation, "_CFSetGetValues", [this](CpuState& s, GuestMemory& m) {
         if (!is_set(s.x[0])) throw std::runtime_error("Alchemy: CFSetGetValues of a non-CFSet object");
-        const auto all = send(s.x[0], "allObjects");
-        const auto values = cf.array_values(all);
+        const auto values = set_values(s.x[0]);
         for (std::size_t index = 0; index < values.size(); ++index) m.write64(s.x[1] + index * 8, values[index]);
     });
     const auto require_set = [this](Address object, const char* function) {
@@ -151,11 +196,11 @@ void CoreFoundationGaps::install_sets() {
     // CFSetCreateCopy(alloc, set) / CFSetCreateMutableCopy(alloc, capacity, set)
     raw(core_foundation, "_CFSetCreateCopy", [this, require_set](CpuState& s, GuestMemory&) {
         require_set(s.x[1], "CFSetCreateCopy");
-        s.x[0] = send(send(set_class, "alloc"), "initWithSet:", {s.x[1]});
+        s.x[0] = copy_set(set_class, s.x[1]);
     });
     raw(core_foundation, "_CFSetCreateMutableCopy", [this, require_set](CpuState& s, GuestMemory&) {
         require_set(s.x[2], "CFSetCreateMutableCopy");
-        s.x[0] = send(send(mutable_set_class, "alloc"), "initWithSet:", {s.x[2]});
+        s.x[0] = copy_set(mutable_set_class, s.x[2]);
     });
     raw(core_foundation, "_CFSetGetCountOfValue", [this, require_set](CpuState& s, GuestMemory&) {
         require_set(s.x[0], "CFSetGetCountOfValue");
@@ -179,7 +224,7 @@ void CoreFoundationGaps::install_sets() {
     // void CFSetApplyFunction(set, CFSetApplierFunction applier(value, context), context)
     raw(core_foundation, "_CFSetApplyFunction", [this, require_set](CpuState& s, GuestMemory&) {
         require_set(s.x[0], "CFSetApplyFunction");
-        const auto values = cf.array_values(send(s.x[0], "allObjects"));
+        const auto values = set_values(s.x[0]);
         for (const auto value : values) {
             const std::array<Address, 2> arguments{value, s.x[2]};
             static_cast<void>(bridge->call_address(s.x[1], arguments));

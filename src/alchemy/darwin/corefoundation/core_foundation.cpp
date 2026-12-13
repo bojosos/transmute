@@ -1,6 +1,7 @@
 #include "alchemy/core_foundation.hpp"
 #include "alchemy/darwin/corefoundation/cf_allocators.hpp"
 #include "alchemy/darwin/corefoundation/cf_encodings.hpp"
+#include "alchemy/darwin/corefoundation/cf_guest_set.hpp"
 #include "alchemy/hash_map.hpp"
 #include "alchemy/host/files.hpp"
 #include "alchemy/host/locale.hpp"
@@ -552,12 +553,18 @@ struct CoreFoundation::Impl {
         context.objects().retire_forwarding(record);
         return false;
     }
-    // The record of a guest-implemented string, array or dictionary, current: nullptr when the address no
+    // The record of a guest-implemented string or collection, current: nullptr when the address no
     // longer holds that object, else with its contents re-read. Swift changes a native string's characters, or
     // a collection's storage, in place only while it is uniquely referenced, never while CF holds a reference
     // (forward_retain made it shared): retained objects keep their hash and equality, and only an unretained
     // lookup sees new contents. The guest is read with no store or CF lock held.
     std::shared_ptr<ObjectRecord> current_guest_object(std::uint64_t address, std::shared_ptr<ObjectRecord> record) {
+        if (record->kind == ObjectKind::instance) {
+            // Forwarded blocks have no collection payload. Sets read their elements through NSSet primitives.
+            if (dynamic_cast<GuestSetPayload*>(record->payload.get()) &&
+                !holds_guest_object(address, record, record->class_address.load())) return nullptr;
+            return record;
+        }
         if (const auto p = std::dynamic_pointer_cast<StringPayload>(record->payload); p && p->guest_class) {
             if (!holds_guest_object(address, record, p->guest_class)) return nullptr;
             auto units = p->read_guest(address);
@@ -579,7 +586,7 @@ struct CoreFoundation::Impl {
     std::shared_ptr<ObjectRecord> object(std::uint64_t address) {
         if (!address) invalid("null object");
         if (auto found = context.objects().find(address)) {
-            if (!found->forward_release || found->kind == ObjectKind::instance) return found;
+            if (!found->forward_release) return found;
             if (auto current = current_guest_object(address, std::move(found))) return current;
         }
         if (const auto isa = memory().read64(address); isa) {
@@ -1172,8 +1179,16 @@ void CoreFoundation::Impl::install_all() {
     number_constant("kCFNumberNaN", std::numeric_limits<double>::quiet_NaN()); number_constant("kCFNumberPositiveInfinity", std::numeric_limits<double>::infinity()); number_constant("kCFNumberNegativeInfinity", -std::numeric_limits<double>::infinity());
     install("CFRetain", 1, [this](auto a) { object(a[0]); return context.objects().retain(a[0]); });
     install("CFRelease", 1, [this](auto a) { object(a[0]); context.objects().release(a[0]); return 0; });
-    install("CFGetRetainCount", 1, [this](auto a) { const auto p = object(a[0]); return p->immortal ? static_cast<std::uint64_t>(INT64_MAX) : p->references.load(); });
-    install("CFGetTypeID", 1, [this](auto a) { return type_id(object(a[0])->kind); });
+    install("CFGetRetainCount", 1, [this](auto a) {
+        const auto p = object(a[0]);
+        if (const auto* set = dynamic_cast<const GuestSetPayload*>(p->payload.get())) return set->retain_count(a[0]);
+        return p->immortal ? static_cast<std::uint64_t>(INT64_MAX) : p->references.load();
+    });
+    install("CFGetTypeID", 1, [this](auto a) {
+        const auto p = object(a[0]);
+        if (const auto* set = dynamic_cast<const GuestSetPayload*>(p->payload.get())) return set->type_id;
+        return type_id(p->kind);
+    });
     install("CFGetAllocator", 1, [this](auto a) { object(a[0]); return 0; });
     install("CFEqual", 2, [this](auto a) { return equal(a[0], a[1]); });
     install("CFHash", 1, [this](auto a) { return hash(a[0]); });

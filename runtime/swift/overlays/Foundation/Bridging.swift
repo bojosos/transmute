@@ -205,25 +205,38 @@ extension NSSet: Sequence {
 public struct NSFastEnumerationIterator: IteratorProtocol {
     private let enumerable: NSFastEnumeration
     private var state = NSFastEnumerationState(state: 0, itemsPtr: nil, mutationsPtr: nil, extra: (0, 0, 0, 0, 0))
-    private var buffer: (AnyObject?, AnyObject?, AnyObject?, AnyObject?, AnyObject?, AnyObject?, AnyObject?, AnyObject?) =
+    // NSFastEnumeration writes borrowed references. Strong tuple elements would
+    // release the collection's members when the iterator is destroyed.
+    private typealias Slot = Unmanaged<AnyObject>?
+    private var buffer: (Slot, Slot, Slot, Slot, Slot, Slot, Slot, Slot) =
         (nil, nil, nil, nil, nil, nil, nil, nil)
+    private var usesBuffer = false
     private var count = 0
     private var position = 0
 
     public init(_ enumerable: NSFastEnumeration) { self.enumerable = enumerable }
 
     public mutating func next() -> Any? {
-        if position >= count {
-            position = 0
-            count = unsafe withUnsafeMutablePointer(to: &buffer) { pointer in
-                unsafe pointer.withMemoryRebound(to: AnyObject?.self, capacity: 8) { objects in
-                    unsafe enumerable.countByEnumerating(with: &state, objects: AutoreleasingUnsafeMutablePointer(objects), count: 8)
+        return unsafe withUnsafeMutablePointer(to: &buffer) { pointer in
+            unsafe pointer.withMemoryRebound(to: Slot.self, capacity: 8) { slots -> Any? in
+                let objects = unsafe AutoreleasingUnsafeMutablePointer<AnyObject?>(slots)
+                // A collection can return its own storage or use our buffer, and
+                // may set itemsPtr only once. Rebuild the latter pointer on every
+                // access because this value-type iterator can move between calls.
+                if usesBuffer { unsafe state.itemsPtr = objects }
+                defer {
+                    usesBuffer = unsafe state.itemsPtr == objects
+                    if usesBuffer { unsafe state.itemsPtr = nil }
                 }
+                if position >= count {
+                    position = 0
+                    count = unsafe enumerable.countByEnumerating(with: &state, objects: objects, count: 8)
+                    if count == 0 { return nil }
+                }
+                defer { position += 1 }
+                return unsafe state.itemsPtr![position]
             }
-            if count == 0 { return nil }
         }
-        defer { position += 1 }
-        return unsafe state.itemsPtr![position]
     }
 }
 

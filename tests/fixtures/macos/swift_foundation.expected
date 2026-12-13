@@ -1,5 +1,7 @@
 notification AlchemyPing 3 true
 publisher ["AlchemyPing", "AlchemyPing"]
+set bridge true true true true
+set iteration true true
 timer true
 trim [hello world]
 split ["a", "b", "c"]

@@ -4,4 +4,10 @@ balance true true
 defaults 7 registered value
 plist true 3
 invalid 2 true true
+set true 4 1 0
+member true kind true false true
+members true true
+copies 4 3 4 true false
+created 0 1 true
+set balance true true true true
 done

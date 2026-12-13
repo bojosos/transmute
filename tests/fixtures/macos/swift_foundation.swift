@@ -2,7 +2,7 @@
 // libswiftObjectiveC: Notification bridging, NotificationCenter's and Timer's
 // publishers, CharacterSet and the String conveniences, UUID, URL and
 // URLComponents, IndexSet, JSON coding, key-value observing, Data's files,
-// NSNumber bridging, os_log, Selector and NSObject hashing.
+// NSNumber bridging, NSSet iteration, os_log, Selector and NSObject hashing.
 
 import Combine
 import Foundation
@@ -48,6 +48,30 @@ struct Report: Encodable {
 
 @main
 struct SwiftFoundation {
+    static func checkSetIteration() {
+        // Swift's deferred NSSet writes borrowed references into the iterator's
+        // buffer. Use more than one batch and exercise early exit on a failed cast.
+        let expected = Set((0..<11).map { "member-\($0)" })
+        let source = expected._bridgeToObjectiveC()
+        var strings: Set<String>?
+        var numbers: Set<Int>? = [0]
+        let accepted = Set<String>._conditionallyBridgeFromObjectiveC(source, result: &strings)
+        let rejected = !Set<Int>._conditionallyBridgeFromObjectiveC(source, result: &numbers)
+        print("set bridge", accepted, strings == expected, rejected, numbers == nil)
+
+        // Copy an iterator partway through its first batch, then exhaust each
+        // copy independently. Neither may keep a pointer into the other's slots.
+        var iterator = source.makeIterator()
+        let first = iterator.next() as! String
+        var copy = iterator
+        func collect(_ iterator: inout NSFastEnumerationIterator) -> Set<String> {
+            var members = Set([first])
+            while let element = iterator.next() { members.insert(element as! String) }
+            return members
+        }
+        print("set iteration", collect(&iterator) == expected, collect(&copy) == expected)
+    }
+
     static func main() {
         let name = NSNotificationName(rawValue: "AlchemyPing"._bridgeToObjectiveC())
         let note = Notification(name: name, object: nil, userInfo: ["count": 3])
@@ -63,6 +87,7 @@ struct SwiftFoundation {
         subscription.cancel()
         center.post(note)
         print("publisher", received)
+        checkSetIteration()
 
         var ticks = 0
         let timer = NSTimer.publish(every: 0.05, on: NSRunLoop.current, in: .defaultRunLoopMode).autoconnect().sink { _ in ticks += 1 }
