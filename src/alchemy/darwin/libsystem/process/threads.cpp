@@ -1,6 +1,8 @@
 #include "alchemy/darwin_threads.hpp"
+#include "alchemy/darwin/libsystem/errno.hpp"
 #include "alchemy/deferred_frameworks.hpp"
 #include "alchemy/engine_adapter.hpp"
+#include "alchemy/host/system.hpp"
 #include "alchemy/shared_wait.hpp"
 #include "transmute/jit.hpp"
 
@@ -139,6 +141,7 @@ struct DarwinThreads::Impl : std::enable_shared_from_this<Impl> {
     std::mutex metadata;
     std::map<std::uint64_t, std::shared_ptr<Worker>> workers;
     std::map<std::uint64_t, std::uint64_t> handles;
+    std::uint64_t main_handle{};
     std::map<std::uint64_t, unsigned> attributes;
     std::map<std::uint64_t, ThreadAttribute> thread_attributes;
     // Guest synchronization objects by address (every pthread_mutex_lock and
@@ -153,7 +156,12 @@ struct DarwinThreads::Impl : std::enable_shared_from_this<Impl> {
     std::map<std::uint64_t, std::uint64_t> keys;
     std::map<std::uint64_t, unsigned> mutex_shared, condition_attributes;
     std::map<std::uint64_t, std::string> names;
-    std::map<std::uint64_t, std::pair<std::uint32_t, std::int32_t>> thread_qos;
+    using QoS = std::pair<std::uint32_t, std::int32_t>;
+    std::map<std::uint64_t, QoS> thread_qos;
+    QoS qos_locked(std::uint64_t identity) const {
+        const auto found = thread_qos.find(identity);
+        return found == thread_qos.end() ? QoS{0x15U, 0} : found->second;
+    }
     std::map<std::uint64_t, std::pair<unsigned, unsigned>> cancel_modes;
     // pthread_cancel requests not yet acted on, by thread identity, and how many (so cancellation points cost one
     // load while there are none).
@@ -978,9 +986,8 @@ struct DarwinThreads::Impl : std::enable_shared_from_this<Impl> {
         // pthread_create_from_mach_thread: pthread_create for a caller that is a Mach thread, which every
         // thread here can call pthread_create from.
         add("_pthread_create_from_mach_thread", [](auto& self, auto& s, auto& m) { self.create(s, m, false); });
-        // Internal hook called by machsys _thread_resume to release a thread created with
-        // pthread_create_suspended_np (KERN_SUCCESS 0, KERN_INVALID_ARGUMENT 4, KERN_FAILURE 5).
-        add("___alchemy_thread_resume", [](auto& self, auto& s, auto&) {
+        // Release a thread created with pthread_create_suspended_np, including in the headless runtime.
+        add("_thread_resume", [](auto& self, auto& s, auto&) {
             const auto port = static_cast<std::uint32_t>(s.x[0]);
             std::shared_ptr<Worker> worker;
             {
@@ -998,6 +1005,8 @@ struct DarwinThreads::Impl : std::enable_shared_from_this<Impl> {
             if (--worker->suspend_count == 0) worker->changed.notify_all();
             s.x[0] = 0;   // KERN_SUCCESS
         });
+        process.install_export("/usr/lib/libSystem.B.dylib", "___alchemy_thread_resume",
+                               *process.resolve("/usr/lib/libSystem.B.dylib", "_thread_resume"));
         // pthread_introspection_hook_t pthread_introspection_hook_install(hook): the previous hook.
         add("_pthread_introspection_hook_install", [](auto& self, auto& s, auto&) { s.x[0] = self.introspection_hook.exchange(s.x[0]); });
         add("_pthread_introspection_setspecific_np", [](auto& self, auto& s, auto&) {
@@ -1060,8 +1069,12 @@ struct DarwinThreads::Impl : std::enable_shared_from_this<Impl> {
             std::lock_guard lock(self.metadata); self.thread_attributes[s.x[0]] = {};
             m.fill_bytes(s.x[0], 0, 64); m.write64(s.x[0], 0x5448524441545452ULL); s.x[0] = 0;
         });
-        add("_pthread_attr_destroy", [](auto& self, auto& s, auto&) {
-            std::lock_guard lock(self.metadata); s.x[0] = self.thread_attributes.erase(s.x[0]) ? 0 : einval;
+        add("_pthread_attr_destroy", [](auto& self, auto& s, auto& m) {
+            std::lock_guard lock(self.metadata);
+            if (!accessible(m, s.x[0], 8) || !self.thread_attributes.erase(s.x[0])) { s.x[0] = einval; return; }
+            // Guard size and QoS accessors validate the in-memory attribute signature.
+            m.write64(s.x[0], 0);
+            s.x[0] = 0;
         });
         add("_pthread_attr_setscope", [](auto& self, auto& s, auto&) {
             std::lock_guard lock(self.metadata);
@@ -1130,6 +1143,18 @@ struct DarwinThreads::Impl : std::enable_shared_from_this<Impl> {
             if (found == self.thread_attributes.end() || !accessible(m, s.x[1], 4)) { s.x[0] = einval; return; }
             m.write32(s.x[1], found->second.detached ? 2 : 1); s.x[0] = 0;
         });
+        add("_pthread_cpu_number_np", [](auto& self, auto& s, auto& m) {
+            if (!accessible(m, s.x[0], 8)) { self.process.set_errno(einval); s.x[0] = einval; return; }
+            const auto cpu = host::system::current_processor();
+            if (!cpu) {
+                const auto error = libsystem::darwin_errno(cpu.error());
+                self.process.set_errno(error);
+                s.x[0] = error;
+                return;
+            }
+            m.write64(s.x[0], *cpu);
+            s.x[0] = 0;
+        });
         add("_pthread_threadid_np", [](auto& self, auto& s, auto& m) {
             if (!accessible(m, s.x[1], 8)) { s.x[0] = einval; return; }
             if (!s.x[0]) { m.write64(s.x[1], self.process.current_thread()->identity); s.x[0] = 0; return; }
@@ -1144,12 +1169,17 @@ struct DarwinThreads::Impl : std::enable_shared_from_this<Impl> {
                 const auto size = bounds.second - bounds.first;
                 return requested && requested <= size ? requested : size;
             };
+            if (s.x[0] == self.main_handle) {
+                s.x[0] = reported(self.process.main_engine().stack_bounds(), self.process.main_stack_size);
+                return;
+            }
             const auto own = self.self();
             std::lock_guard lock(self.metadata); const auto found = self.workers.find(s.x[0]);
             if (found != self.workers.end()) { s.x[0] = reported(found->second->engine->stack_bounds(), found->second->stack_size); return; }
             s.x[0] = s.x[0] == own ? reported(self.process.calling_engine().stack_bounds(), self.process.main_stack_size) : 0;
         });
         add("_pthread_get_stackaddr_np", [](auto& self, auto& s, auto&) {
+            if (s.x[0] == self.main_handle) { s.x[0] = self.process.main_engine().stack_bounds().second; return; }
             const auto own = self.self();
             if (s.x[0] == own) { s.x[0] = self.process.calling_engine().stack_bounds().second; return; }
             std::lock_guard lock(self.metadata); const auto found = self.workers.find(s.x[0]);
@@ -1216,12 +1246,17 @@ struct DarwinThreads::Impl : std::enable_shared_from_this<Impl> {
             // QoS is a scheduling hint; valid classes are accepted, the host scheduler is unchanged.
             const auto qos = static_cast<std::uint32_t>(s.x[0]);
             const auto relative = static_cast<std::int32_t>(static_cast<std::uint32_t>(s.x[1]));
-            const bool known = qos == 0x21 || qos == 0x19 || qos == 0x15 || qos == 0x11 || qos == 0x09 || qos == 0;
+            const bool known = qos == 0x21 || qos == 0x19 || qos == 0x15 || qos == 0x11 || qos == 0x09;
             if (!known || relative > 0 || relative < -15) { s.x[0] = einval; return; }
             const auto identity = self.process.current_thread()->identity;
             std::lock_guard lock(self.metadata);
-            self.thread_qos[identity] = {qos ? qos : 0x15U, relative};
+            self.thread_qos[identity] = {qos, relative};
             s.x[0] = 0;
+        });
+        add("_qos_class_self", [](auto& self, auto& s, auto&) {
+            const auto identity = self.process.current_thread()->identity;
+            std::lock_guard lock(self.metadata);
+            s.x[0] = self.qos_locked(identity).first;
         });
         add("_pthread_get_qos_class_np", [](auto& self, auto& s, auto& m) {
             if ((s.x[1] && !accessible(m, s.x[1], 4)) || (s.x[2] && !accessible(m, s.x[2], 4))) { s.x[0] = einval; return; }
@@ -1232,9 +1267,7 @@ struct DarwinThreads::Impl : std::enable_shared_from_this<Impl> {
             if (s.x[0] == own) identity = current;
             else for (const auto& [thread, handle] : self.handles) if (handle == s.x[0]) { identity = thread; break; }
             if (!identity) { s.x[0] = esrch; return; }
-            const auto found = self.thread_qos.find(*identity);
-            const auto [qos, relative] = found == self.thread_qos.end()
-                ? std::pair<std::uint32_t, std::int32_t>{0x15U, 0} : found->second;
+            const auto [qos, relative] = self.qos_locked(*identity);
             if (s.x[1]) m.write32(s.x[1], qos);
             if (s.x[2]) m.write32(s.x[2], static_cast<std::uint32_t>(relative));
             s.x[0] = 0;
@@ -1970,6 +2003,7 @@ struct DarwinThreads::Impl : std::enable_shared_from_this<Impl> {
         finalize_fast_paths();
         // The main thread has its TSD array from the start, as on Darwin, where libpthread sets it up before
         // any image's initializers run: mimalloc (Python 3.14) reads tsd[0] through TPIDRRO_EL0 in one.
+        main_handle = self();
         static_cast<void>(own_tsd());
     }
 };

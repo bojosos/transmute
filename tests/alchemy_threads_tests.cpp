@@ -556,7 +556,7 @@ void test_normal_mutex_and_suspended_create() {
     require(f.call("_pthread_join", {f.engine.read64(data + 1152), 0}) == 0, "unlocker join");
     require(unlocked_by_worker.load(), "worker did not unlock normal mutex");
 
-    // 2. _pthread_create_suspended_np stays paused until ___alchemy_thread_resume.
+    // 2. _pthread_create_suspended_np stays paused until thread_resume.
     std::atomic<bool> started{false};
     const auto suspended_fn = f.engine.register_guest_call([&](auto& s, auto&) {
         started.store(true);
@@ -568,7 +568,7 @@ void test_normal_mutex_and_suspended_create() {
     require(!started.load(), "suspended thread ran before resume");
     const auto mach_port = f.call("_pthread_mach_thread_np", {th});
     require(mach_port != 0, "pthread_mach_thread_np failed");
-    require(f.call("___alchemy_thread_resume", {mach_port}) == 0, "thread resume failed");
+    require(f.call("_thread_resume", {mach_port}) == 0, "thread resume failed");
     require(f.call("_pthread_join", {th, data + 1312}) == 0, "suspended thread join");
     require(started.load() && f.engine.read64(data + 1312) == 0x55, "resumed thread did not return expected value");
 }

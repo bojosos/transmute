@@ -1,8 +1,10 @@
 #include <pthread.h>
 #include <pthread/introspection.h>
+#include <pthread/introspection_private.h>
 #include <pthread/qos.h>
 #include <dlfcn.h>
 #include <errno.h>
+#include <mach/mach.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -15,6 +17,10 @@ enum { capacity = 4 * PTHREAD_STACK_MIN };
 static pthread_key_t key;
 static unsigned char *storage;
 static int token, parent, destroyed, initialised, cleared;
+static pthread_t main_thread;
+static void *main_top;
+static size_t main_size;
+static unsigned events;
 
 // ARM64 runtimes can read the thread pointer before making any library
 // calls in a fork child. A fresh pthread, or a zero pointer, loses its keys.
@@ -42,6 +48,7 @@ static void cleanup(void *value) {
 static void observe(unsigned event, pthread_t worker, void *address, size_t size) {
     (void)address;
     (void)size;
+    events = 10 * events + event;
     if (event == PTHREAD_INTROSPECTION_THREAD_CREATE &&
         !pthread_introspection_setspecific_np(worker, key, &token)) ++initialised;
     if (event == PTHREAD_INTROSPECTION_THREAD_DESTROY &&
@@ -54,6 +61,8 @@ static void *run(void *arg) {
     pthread_t self = pthread_self();
     if (frame < (uintptr_t)storage || frame >= (uintptr_t)storage + capacity ||
         pthread_get_stackaddr_np(self) != storage + capacity || pthread_get_stacksize_np(self) != capacity) return NULL;
+    if (pthread_get_stackaddr_np(main_thread) != main_top || pthread_get_stacksize_np(main_thread) != main_size ||
+        mach_thread_self() != pthread_mach_thread_np(self)) return NULL;
     uint64_t id;
     char name[16];
     qos_class_t qos;
@@ -61,7 +70,11 @@ static void *run(void *arg) {
     if (pthread_main_np() || pthread_threadid_np(NULL, &id) || !id ||
         pthread_getspecific(key) != &token || pthread_setname_np("sdk.worker") || pthread_getname_np(self, name, sizeof(name)) ||
         strcmp(name, "sdk.worker") || pthread_get_qos_class_np(self, &qos, &relative) ||
-        qos != QOS_CLASS_UTILITY || relative != -3) return NULL;
+        qos != QOS_CLASS_UTILITY || relative != -3 || qos_class_self() != qos) return NULL;
+    if (pthread_set_qos_class_self_np(QOS_CLASS_BACKGROUND, -2) ||
+        pthread_set_qos_class_self_np(QOS_CLASS_UNSPECIFIED, 0) != EINVAL ||
+        pthread_get_qos_class_np(self, &qos, &relative) || qos != QOS_CLASS_BACKGROUND ||
+        relative != -2 || qos_class_self() != qos) return NULL;
     // The first framework lookup happens on a worker. Its provider table
     // must already include classes installed late in AppKit registration.
     void *kit = dlopen("/System/Library/Frameworks/AppKit.framework/AppKit", RTLD_NOW | RTLD_LOCAL);
@@ -77,6 +90,14 @@ int main(void) {
     if (pthread_key_create(&key, cleanup) || pthread_setspecific(key, &parent)) return 2;
     int child = fork_keys();
     if (child) return 10 + child;
+    main_thread = pthread_self();
+    main_top = pthread_get_stackaddr_np(main_thread);
+    main_size = pthread_get_stacksize_np(main_thread);
+    if (!main_top || !main_size) return 16;
+    size_t cpu = (size_t)-1;
+    errno = 0;
+    if (pthread_cpu_number_np(NULL) != EINVAL || errno != EINVAL ||
+        pthread_cpu_number_np(&cpu) || cpu == (size_t)-1) return 17;
     pthread_introspection_hook_t previous = pthread_introspection_hook_install(observe);
     for (int legacy = 0; legacy < 2; ++legacy) {
         pthread_attr_t attr;
@@ -91,10 +112,23 @@ int main(void) {
             pthread_attr_getstackaddr(&attr, &top) || top != storage + capacity) return 6;
         pthread_t worker;
         void *result;
-        if (pthread_create(&worker, &attr, run, &token) || pthread_attr_destroy(&attr)) return 7;
-        if (pthread_join(worker, &result) || result != &token || storage[0] != 77) return 8;
+        events = 0;
+        int err = legacy ? pthread_create_suspended_np(&worker, &attr, run, &token)
+                         : pthread_create(&worker, &attr, run, &token);
+        if (err || pthread_attr_destroy(&attr)) return 7;
+        qos_class_t qos;
+        int relative;
+        if (pthread_attr_getstacksize(&attr, &size) != EINVAL ||
+            pthread_attr_getguardsize(&attr, &size) != EINVAL ||
+            pthread_attr_get_qos_class_np(&attr, &qos, &relative) != EINVAL) return 18;
+        mach_port_t port = legacy ? pthread_mach_thread_np(worker) : MACH_PORT_NULL;
+        if (legacy && (events != 1 || !port || pthread_from_mach_thread_np(port) != worker ||
+            pthread_get_qos_class_np(worker, &qos, &relative) || qos != QOS_CLASS_UTILITY ||
+            relative != -3 || thread_resume(port) != KERN_SUCCESS)) return 19;
+        if (pthread_join(worker, &result) || result != &token || storage[0] != 77 || events != 1234) return 8;
+        if (legacy && pthread_from_mach_thread_np(port)) return 20;
     }
-    if (pthread_introspection_hook_install(previous) != observe ||
+    if (!pthread_is_threaded_np() || pthread_introspection_hook_install(previous) != observe ||
         initialised != 2 || destroyed != 2 || cleared != 2 || pthread_getspecific(key) != &parent) return 9;
     if (pthread_key_delete(key)) return 10;
     free(storage);

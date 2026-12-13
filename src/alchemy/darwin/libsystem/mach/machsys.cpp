@@ -242,13 +242,7 @@ void Machsys::install_mach() {
     // task_policy_get and task_policy_set: mach/mach_exports.cpp.
     for (const auto* name : {"_task_suspend", "_task_resume", "_thread_suspend"})
         failure(libsystem, name, kern_not_supported);
-    raw(libsystem, "_thread_resume", [this](CpuState& s, GuestMemory&) {
-        if (const auto resume = process.resolve(libsystem, "___alchemy_thread_resume")) {
-            s.x[0] = call(libsystem, "___alchemy_thread_resume", {s.x[0]});
-            return;
-        }
-        s.x[0] = kern_not_supported;
-    });
+    // DarwinThreads owns thread_resume in both headless and GUI builds.
     raw(libsystem, "_thread_get_state", [](CpuState& s, GuestMemory& m) {
         if (s.x[3]) m.write32(s.x[3], 0);
         s.x[0] = kern_not_supported;

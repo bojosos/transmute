@@ -1,0 +1,4 @@
+#ifndef ALCHEMY_PTHREAD_INTROSPECTION_PRIVATE_H
+#define ALCHEMY_PTHREAD_INTROSPECTION_PRIVATE_H
+#include <pthread/introspection.h>
+#endif

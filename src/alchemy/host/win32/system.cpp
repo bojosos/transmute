@@ -20,6 +20,19 @@ Result<Memory> memory() {
     return Memory{status.ullTotalPhys, status.ullAvailPhys};
 }
 
+Result<std::uint32_t> current_processor() {
+    PROCESSOR_NUMBER current{};
+    GetCurrentProcessorNumberEx(&current);
+    // Darwin has a single numbering space, even with multiple Windows processor groups.
+    std::uint32_t index = current.Number;
+    for (WORD group = 0; group < current.Group; ++group) {
+        const auto count = GetActiveProcessorCount(group);
+        if (!count) return win32::last_error();
+        index += count;
+    }
+    return index;
+}
+
 Result<CpuTimes> cpu_times() {
     FILETIME idle{}, kernel{}, user{};
     if (!GetSystemTimes(&idle, &kernel, &user)) return win32::last_error();

@@ -12,6 +12,7 @@
 #include <fcntl.h>
 #include <linux/netlink.h>
 #include <pwd.h>
+#include <sched.h>
 #include <sys/socket.h>
 #include <sys/sysinfo.h>
 #include <unistd.h>
@@ -75,6 +76,12 @@ Result<Memory> memory() {
         meminfo.ignore(64, '\n');
     }
     return m;
+}
+
+Result<std::uint32_t> current_processor() {
+    const auto cpu = sched_getcpu();
+    if (cpu < 0) return linux_backend::last_error();
+    return static_cast<std::uint32_t>(cpu);
 }
 
 Result<CpuTimes> cpu_times() {

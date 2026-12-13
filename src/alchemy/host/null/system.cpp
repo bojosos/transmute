@@ -5,6 +5,7 @@
 namespace alchemy::host::system {
 
 Result<Memory> memory() { return Error::unsupported; }
+Result<std::uint32_t> current_processor() { return Error::unsupported; }
 Result<CpuTimes> cpu_times() { return Error::unsupported; }
 Result<std::vector<CpuTimes>> processor_times() { return Error::unsupported; }
 Result<std::array<std::uint8_t, 16>> machine_uuid() { return Error::unsupported; }

@@ -14,7 +14,7 @@
 namespace alchemy::export_fill {
 namespace {
 
-constexpr std::uint64_t qos_user_interactive = 0x21, qos_default = 0x15;
+constexpr std::uint64_t qos_user_interactive = 0x21;
 
 struct Dependency {
     std::mutex mutex;
@@ -34,12 +34,8 @@ struct Threads {
 
 void install_libsystem_threads_extra(Provider& p) {
     const auto state = std::make_shared<Threads>();
-    // qos_class_t qos_class_self(void) / qos_class_main(void): the main thread runs at
-    // USER_INTERACTIVE, other threads at DEFAULT (QoS is a scheduling hint here).
+    // The main thread's launch class is independent of later per-thread QoS changes.
     p.libsystem("_qos_class_main", [](CpuState&, GuestMemory&) -> std::uint64_t { return qos_user_interactive; });
-    p.libsystem("_qos_class_self", [p](CpuState&, GuestMemory&) -> std::uint64_t {
-        return p.call(libsystem_library, "_pthread_main_np", {}) ? qos_user_interactive : qos_default;
-    });
     // int pthread_setschedprio(pthread_t, int): pthread_setschedparam with SCHED_OTHER.
     p.libsystem("_pthread_setschedprio", [p](CpuState& s, GuestMemory&) -> std::uint64_t {
         auto& process = p.process();
@@ -95,12 +91,6 @@ void install_libsystem_threads_extra(Provider& p) {
         return EngineAdapter(p.process().calling_engine()).call(s.x[0], std::array<std::uint64_t, 1>{s.x[1]}) & 0xffffffffULL;
     });
     p.libsystem("_pthread_jit_write_freeze_callbacks_np", [](CpuState&, GuestMemory&) -> std::uint64_t { return 0; });
-    // pthread_cpu_number_np(size_t *cpu_number_out): report a valid logical CPU index.
-    p.libsystem("_pthread_cpu_number_np", [](CpuState& s, GuestMemory& m) -> std::uint64_t {
-        if (!s.x[0]) return einval;
-        m.write64(s.x[0], 0);
-        return 0;
-    });
     // pthread_dependency_{init,fulfill,wait}_np: one-shot producer/consumer synchronization
     // primitive from <pthread/dependency_private.h>.
     p.libsystem("_pthread_dependency_init_np", [state](CpuState& s, GuestMemory&) -> std::uint64_t {

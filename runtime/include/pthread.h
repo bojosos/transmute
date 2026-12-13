@@ -48,6 +48,7 @@ typedef unsigned int mach_port_t;
 extern "C" {
 #endif
 int pthread_create(pthread_t*, const pthread_attr_t*, void* (*)(void*), void*);
+int pthread_create_suspended_np(pthread_t*, const pthread_attr_t*, void* (*)(void*), void*);
 int pthread_attr_init(pthread_attr_t*);
 int pthread_attr_destroy(pthread_attr_t*);
 int pthread_attr_getdetachstate(const pthread_attr_t*, int*);
@@ -75,6 +76,8 @@ int pthread_threadid_np(pthread_t, uint64_t*);
 int pthread_getname_np(pthread_t, char*, size_t);
 int pthread_setname_np(const char*);
 int pthread_main_np(void);
+int pthread_is_threaded_np(void);
+int pthread_cpu_number_np(size_t*);
 void* pthread_get_stackaddr_np(pthread_t);
 size_t pthread_get_stacksize_np(pthread_t);
 void pthread_yield_np(void);

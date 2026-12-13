@@ -26,6 +26,9 @@ struct Memory {
 };
 [[nodiscard]] Result<Memory> memory();
 
+// Zero-based logical processor on which the caller is running at this instant.
+[[nodiscard]] Result<std::uint32_t> current_processor();
+
 // CPU time since boot (host_statistics HOST_CPU_LOAD_INFO): all processors
 // together, or one record per processor (host_processor_info). system_ns
 // excludes idle time.
