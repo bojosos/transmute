@@ -10,6 +10,7 @@
 #include <cmath>
 #include <complex>
 #include <limits>
+#include <numbers>
 #include <stdexcept>
 #include <string>
 
@@ -151,7 +152,12 @@ template<class R> R ieee_atan2(R y, R x) {
     if (std::isnan(y)) return is_snan(y) ? quiet_snan(y) : y;
     if (std::isnan(x)) return is_snan(x) ? quiet_snan(x) : x;
     if (std::isinf(x) && x > R{0} && std::isfinite(y)) return std::copysign(R{0}, y);
-    return std::atan2(y, x);
+    const R value = std::atan2(y, x);
+    // Even when y/x is exact, its nonzero arctangent is inexact. Some host
+    // libms return that ratio without raising any flags for tiny angles.
+    if (y != R{0} && x > R{0} && std::fabs(value) < std::numeric_limits<R>::min())
+        std::feraiseexcept(FE_UNDERFLOW | FE_INEXACT);
+    return value;
 }
 template<class R> R ieee_exp2(R x) {
     if (std::isnan(x)) return is_snan(x) ? quiet_snan(x) : x;
@@ -486,6 +492,86 @@ template<class R> R cos_pi(R x) {
     return static_cast<R>(std::cos(static_cast<long double>(r) * 3.14159265358979323846264338327950288L));
 }
 
+// TwoSum keeps the low part even when the addends nearly cancel.
+void compensated_add(double& value, double& error, double addend) {
+    const double sum = value + addend;
+    const double delta = sum - value;
+    error += (value - (sum - delta)) + (addend - delta);
+    value = sum;
+}
+
+double bessel_j0(double x) {
+    if (std::isnan(x)) return is_snan(x) ? quiet_snan(x) : x;
+    if (std::isinf(x)) return 0.0;
+    x = std::fabs(x);
+    if (x == 0.0) return 1.0;
+    if (x < 0x1p-27) {
+        // J0(x) = 1 - x^2/4 + ... . Squaring tiny x can spuriously underflow.
+        const int mode = std::fegetround();
+        std::feraiseexcept(FE_INEXACT);
+        return mode == FE_DOWNWARD || mode == FE_TOWARDZERO ? std::nextafter(1.0, 0.0) : 1.0;
+    }
+    if (x <= 12.0) {
+        // Evaluate sum(z^k / (k!)^2) backwards. Retain the rounding residuals
+        // of z and of each multiply, divide and add near the first few zeros.
+        // At x = 12 the first term omitted after k = 40 is below 6e-36.
+        const double half = 0.5 * x;
+        const double z = -half * half, dz = std::fma(-half, half, -z);
+        double sum = 1.0, error = 0.0, tail = 0.0;
+        for (int k = x <= 1.0 ? 16 : 40; k > 0; --k) {
+            const double divisor = k * k;
+            const double product = sum * z;
+            double residual = std::fma(sum, z, -product);
+            tail = tail * z + error * dz;
+            // J0 can be ~1e-16 when individual series terms exceed 100.
+            // Retain a third component to avoid losing the last result bits.
+            const auto add_product = [&](double a, double b) {
+                const double part = a * b;
+                tail += std::fma(a, b, -part);
+                compensated_add(residual, tail, part);
+            };
+            add_product(error, z);
+            add_product(sum, dz);
+            const double term = product / divisor;
+            compensated_add(residual, tail, std::fma(-term, divisor, product));
+            const double correction = residual / divisor;
+            tail = (std::fma(-correction, divisor, residual) + tail) / divisor;
+            sum = 1.0 + term;
+            error = std::fabs(term) <= 1.0 ? (1.0 - sum) + term : (term - sum) + 1.0;
+            compensated_add(error, tail, correction);
+        }
+        compensated_add(sum, tail, error);
+        return sum + tail;
+    }
+    if (x >= 0x1p1023) {
+        // Here 2*x overflows. Reduce x + pi/4 in turns before taking the sine
+        // so near-opposite sin(x) and cos(x) do not cancel. Every x in this
+        // binade is m * 2^971. These are successive binary64 parts of the
+        // fractional part of 2^971 / (2*pi).
+        constexpr double hi = 0x1.3dd63f5f2f8bep-2, mid = -0x1.85f18c10eb5aep-56, lo = 0x1.7535fdafd88fcp-110;
+        const double m = x * 0x1p-971;
+        const double product = m * hi, correction = m * mid;
+        double turns = std::remainder(product, 1.0) + 0.125, error = 0.0;
+        compensated_add(turns, error, std::fma(m, hi, -product));
+        compensated_add(turns, error, correction);
+        error += std::fma(m, mid, -correction) + m * lo;
+        const int half_turns = static_cast<int>(std::round(2 * turns));
+        const double angle = ((turns - 0.5 * half_turns) + error) * (2 * std::numbers::pi);
+        const double phase = std::sin(half_turns % 2 ? -angle : angle);
+        return (std::numbers::sqrt2 * std::numbers::inv_sqrtpi) * phase / std::sqrt(x);
+    }
+    if (x >= 0x1p27) {
+        // The large-x expansion avoids both pi*x overflow and loss of the
+        // phase shift when subtracting pi/4 from a very large argument.
+        const double c = std::cos(x), s = std::sin(x);
+        double phase = c + s;
+        if (std::fabs(phase) < std::fabs(c - s)) phase = std::cos(x + x) / (c - s);
+        if (x < 0x1p110) phase += (s - c) / (8 * x);
+        return std::numbers::inv_sqrtpi * phase / std::sqrt(x);
+    }
+    return std::cyl_bessel_j(0.0, x);
+}
+
 void install_numeric_extra(ProcessContext& context) {
     install_precision_extra<float>(context, "f"); install_precision_extra<double>(context, ""); install_precision_extra<double>(context, "l");
     const auto missing = [&](std::string_view name) { return !context.resolve("/usr/lib/libSystem.B.dylib", name); };
@@ -494,6 +580,7 @@ void install_numeric_extra(ProcessContext& context) {
     };
     // Bessel functions of the first (j) and second (y) kind; y of x < 0 is NaN (invalid), of 0 is -inf.
     const auto bessel_j = [](unsigned order, double x) {
+        if (order == 0) return bessel_j0(x);
         const auto value = std::cyl_bessel_j(static_cast<double>(order), std::fabs(x));
         return (x < 0 && (order & 1)) ? -value : value;
     };

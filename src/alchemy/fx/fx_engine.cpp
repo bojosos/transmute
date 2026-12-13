@@ -2090,6 +2090,11 @@ FX_GENERATED_ABI bool leaf_trig(fx::GuestContext& ctx) {
             r = Fn(x);
         }
     } else {
+        if constexpr (Fn == static_cast<double (*)(double)>(&std::atan)) {
+            // Some host libms signal underflow before rounding at DBL_MIN.
+            // Let ieee_atan determine tininess from the guest result instead.
+            if (x != 0.0 && std::fabs(x) < 0x1p-27) return false;
+        }
         r = Fn(x);
     }
     if (!safe_normal_or_zero(r)) return false;
