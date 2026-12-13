@@ -7,7 +7,7 @@ import tempfile
 
 
 def verify(engine, runtimes, tool, work):
-    command = [engine]
+    command = [engine, "--no-auto-runtime"]
     for directory in runtimes:
         command.extend(["--runtime-dir", directory])
     command.append(tool)
@@ -15,6 +15,7 @@ def verify(engine, runtimes, tool, work):
                TEMP=str(work), TMP=str(work), NO_COLOR="1", ALCHEMY_NETWORK="loopback",
                ALCHEMY_GUI_CLOAK="1", ALCHEMY_GUI_NO_ACTIVATE="1", ALCHEMY_GUI_NO_CRASH_DIALOG="1")
     env.pop("ALCHEMY_PROBE_MISSING", None)
+    env.pop("ALCHEMY_RUNTIME_DIR", None)
 
     def run(*args, source=b"", expected=0):
         result = subprocess.run([*command, *args], input=source, cwd=work, env=env,
@@ -33,7 +34,20 @@ def verify(engine, runtimes, tool, work):
     formatted, _ = run("stdin", *options, source=b"let answer=42\n")
     if formatted != b"let answer = 42\n":
         raise RuntimeError(f"Unexpected default rule output {formatted!r}")
-    print("Default rules on stdin passed")
+    sample = work / "Sample.swift"
+    sample.write_bytes(b"let answer=42\n")
+    before = sample.stat()
+    run(sample.name, *options)
+    if sample.read_bytes() != formatted:
+        raise RuntimeError("Default file formatting differs from stdin")
+    if os.name == "nt":
+        # Windows Python before 3.12 exposes creation time as st_ctime.
+        # Foundation Date round-trips the timestamp through a floating-point interval.
+        after = sample.stat()
+        created = "st_birthtime_ns" if hasattr(before, "st_birthtime_ns") else "st_ctime_ns"
+        if abs(getattr(before, created) - getattr(after, created)) > 2_000:
+            raise RuntimeError("Formatting changed the file creation date")
+    print("Default rules on stdin and a file passed")
 
     # A nested source directory exercises URL traversal and config discovery.
     # The single configured rule leaves the extra spaces after 'let' alone.

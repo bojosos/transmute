@@ -389,7 +389,8 @@ calls `objc_destructInstance` before freeing an object that has weak observers.
 
 ## Running a precompiled macOS CLI
 
-The [SwiftFormat check](../scripts/apps-wave/verify_swiftformat.py) uses a
+SwiftFormat is an open-source command-line tool that formats Swift source
+and checks it for style problems. The [SwiftFormat check](../scripts/apps-wave/verify_swiftformat.py) uses a
 local copy of the unmodified [SwiftFormat 0.64.5 command-line executable](https://github.com/nicklockwood/SwiftFormat/releases/tag/0.64.5).
 It exercises the ARM64 slice on Windows. The executable is supplied separately.
 After a full Swift build, rebuild the affected overlays and run the check
@@ -403,11 +404,14 @@ python.exe -I scripts/apps-wave/verify_swiftformat.py `
   --swiftformat C:/tools/swiftformat
 ```
 
-The check formats standard input with the default rule set. It then uses a
+The check formats standard input and a file with the default rule set and
+compares the output. On Windows it checks that the original file creation
+date survives formatting within two microseconds. It then uses a
 parent `.swiftformat` file and two nested source files in a temporary directory.
 It checks diagnostics and exit status before and after formatting, compares
 file contents byte for byte and confirms that a text file is left alone.
-Cache writes are disabled. This covers a small project, leaving other rules,
+Cache writes and automatic runtime discovery are disabled. The check uses
+only the directories supplied with `--runtime`. This covers a small project, leaving other rules,
 project layouts, cache handling and the GUI application untested.
 
 ## OBS's overlay members: CoreFoundation, CoreMediaIO, CoreMedia, Foundation
