@@ -18,13 +18,23 @@ void DarwinServices::Impl::install_extra() {
             throw std::runtime_error("Darwin assertion failed with an invalid guest diagnostic string");
         }
     }));
-    install("_openat", [this](auto& s, auto& m) { return static_cast<std::uint64_t>(open_path(path_at(m, s.x[0], s.x[1]), s.x[2], (s.x[2] & 0x200) ? m.read64(s.sp) : 0666)); });
+    install("_openat", [this](auto& s, auto& m) {
+        const auto mode = (s.x[2] & 0x200) ? m.read64(s.sp) : 0666;
+        if (static_cast<std::int32_t>(s.x[0]) == -2 || (s.x[1] && m.read8(s.x[1]) == '/'))
+            return static_cast<std::uint64_t>(open(m, s.x[1], s.x[2], mode));
+        return static_cast<std::uint64_t>(open_path(path_at(m, s.x[0], s.x[1]), s.x[2], mode));
+    });
     install("_unlinkat", [this](auto& s, auto& m) {
         if (s.x[2] != 0 && s.x[2] != 0x80) throw ServiceError{einval};
         remove_path(filesystem_path_at(m, s.x[0], s.x[1]), s.x[2] != 0);
         return std::uint64_t{0};
     });
-    install("_fdopendir", [this](auto& s, auto& m) { const auto record = file(static_cast<int>(s.x[0])); if (!record->directory) throw ServiceError{enotdir}; return new_directory(m, record->path, static_cast<int>(s.x[0])); }, 0);
+    install("_fdopendir", [this](auto& s, auto& m) {
+        const auto descriptor = static_cast<int>(s.x[0]);
+        const auto record = file(descriptor);
+        if (!record->directory) throw ServiceError{enotdir};
+        return new_directory(m, record->path, record->guest_root, descriptor);
+    }, 0);
     install("_lstat", [this](auto& s, auto& m) {
         const auto name = path(m, s.x[0]);
         if (system_directory_at(name) != SystemDirectory::none) return stat(m, s.x[0], s.x[1], false);
@@ -575,17 +585,37 @@ void DarwinServices::Impl::install_extra() {
     });
     for (const auto& [alias, original] : std::array<std::pair<const char*, const char*>, 3>{{{"_fseeko", "_fseek"}, {"_ftello", "_ftell"}, {"_lstat$INODE64", "_lstat"}}})
         context.install_export(std::string(system_library), alias, *context.resolve(system_library, original));
-    // Buffering modes. Every write reaches the descriptor (or backend) at once and nothing is
-    // read ahead, so a buffered mode (_IOFBF 0, _IOLBF 1) changes only when bytes arrive, never
-    // which; a caller's buffer is accepted and left unused.
-    install("_setvbuf", [this](auto& s, auto&) { static_cast<void>(stream(s.x[0])); if (s.x[2] > 2) throw ServiceError{einval}; return std::uint64_t{0}; });
-    install("_setbuf", [this](auto& s, auto&) { static_cast<void>(stream(s.x[0])); return std::uint64_t{0}; });
-    install("_setbuffer", [this](auto& s, auto&) { static_cast<void>(stream(s.x[0])); return std::uint64_t{0}; });
-    install("_setlinebuf", [this](auto& s, auto&) { static_cast<void>(stream(s.x[0])); return std::uint64_t{0}; });
-    // fpurge: drops the pushed-back character (nothing else is buffered).
-    install("_fpurge", [this](auto& s, auto&) {
-        static_cast<void>(stream(s.x[0]));
-        std::lock_guard lock(mutex); streams.at(s.x[0]).pushed = -1; return std::uint64_t{0};
+    const auto set_buffer = [this](auto& m, std::uint64_t address, std::uint64_t data, std::uint32_t mode, std::uint64_t size) {
+        if (mode > 2 || (mode != 2 && size > INT32_MAX)) throw ServiceError{einval};
+        libc_hooks.file(address);
+        libc_hooks.notify(LibcHooks::write, data, size);
+        const auto value = stream(address);
+        std::lock_guard stream_lock(*value.lock);
+        flush_output(m, value);
+        configure_stream_buffer(m, value, data, static_cast<std::uint8_t>(mode), static_cast<std::uint32_t>(size));
+        std::lock_guard lock(mutex);
+        auto& current = streams.at(address);
+        current.pushed = -1;
+        current.eof = false;
+        m.write8(address + 16, static_cast<std::uint8_t>(m.read8(address + 16) & ~0x20U));
+        m.write32(address + 8, 0);
+        return std::uint64_t{0};
+    };
+    install("_setvbuf", [set_buffer](auto& s, auto& m) {
+        return set_buffer(m, s.x[0], s.x[1], static_cast<std::uint32_t>(s.x[2]), s.x[3]);
+    });
+    install("_setbuf", [set_buffer](auto& s, auto& m) { return set_buffer(m, s.x[0], s.x[1], s.x[1] ? 0U : 2U, 1024); });
+    install("_setbuffer", [set_buffer](auto& s, auto& m) { return set_buffer(m, s.x[0], s.x[1], s.x[1] ? 0U : 2U, s.x[2]); });
+    install("_setlinebuf", [set_buffer](auto& s, auto& m) { return set_buffer(m, s.x[0], 0, 1, 0); });
+    install("_fpurge", [this](auto& s, auto& m) {
+        const auto value = stream(s.x[0]);
+        std::lock_guard stream_lock(*value.lock);
+        value.buffer->used = 0;
+        publish_buffer(m, value);
+        m.write32(s.x[0] + 8, 0);
+        std::lock_guard lock(mutex);
+        streams.at(s.x[0]).pushed = -1;
+        return std::uint64_t{0};
     });
     // isatty: fs/terminal.cpp (is_terminal).
     install("_isatty", [this](auto& s, auto&) {

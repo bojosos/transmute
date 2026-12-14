@@ -18,6 +18,32 @@ namespace {
 
 constexpr std::uint32_t enospc = 28, espipe = 29, eilseq = 92;
 
+// Darwin accepts the NetBSD mode letters, GNU numeric sizes, and the BSD
+// aliases. The environment limit applies only to automatic buffer selection.
+struct BufferChoice { std::uint8_t mode; std::uint32_t size; };
+BufferChoice buffer_choice(std::string_view spec) {
+    constexpr BufferChoice direct{2, 1};
+    if (spec.empty()) return direct;
+    std::uint8_t mode = 0;
+    switch (spec.front()) {
+    case 'U': case 'u': case '0': return direct;
+    case 'L': case 'l': mode = 1; spec.remove_prefix(1); break;
+    case 'F': case 'f': case 'B': spec.remove_prefix(1); break;
+    default: break;
+    }
+    constexpr std::uint64_t maximum = 1U << 24;
+    std::uint64_t size = 0;
+    while (!spec.empty() && spec.front() >= '0' && spec.front() <= '9') {
+        size = std::min(maximum, size * 10 + static_cast<unsigned>(spec.front() - '0'));
+        spec.remove_prefix(1);
+    }
+    if (spec.starts_with('K') || spec.starts_with('k')) { size *= 1024; spec.remove_prefix(1); }
+    else if (spec.starts_with('M')) { size *= 1024 * 1024; spec.remove_prefix(1); }
+    if (spec.starts_with('B')) spec.remove_prefix(1);
+    if (!spec.empty()) return direct;
+    return {mode, static_cast<std::uint32_t>(size ? std::min(maximum, size) : 1024)};
+}
+
 std::uint64_t seek_position(std::uint64_t base, std::int64_t offset) {
     if (base > static_cast<std::uint64_t>(INT64_MAX) || (offset > 0 && base > static_cast<std::uint64_t>(INT64_MAX - offset)))
         throw ServiceError{eoverflow};
@@ -210,6 +236,195 @@ private:
 };
 
 } // namespace
+
+// Darwin LP64 FILE. Keep the inline getc/putc counters at zero so that
+// compiled callers still enter the checked __srget/__swbuf paths. _p and
+// _bf describe the actual bytes, including a caller-supplied setvbuf buffer.
+void DarwinServices::Impl::publish_buffer(transmute::GuestMemory& memory, const Stream& value) {
+    if (fork_child) return; // the worker has its own buffer, but shares the parent's FILE address
+    const auto& buffer = *value.buffer;
+    const auto base = buffer.data ? buffer.data : value.address + 119;
+    memory.write64(value.address, base + buffer.used);
+    memory.write32(value.address + 12, 0);
+    const auto flags = (memory.read8(value.address + 16) & ~0x83U) | buffer.mode | (buffer.owned ? 0x80U : 0U);
+    memory.write8(value.address + 16, static_cast<std::uint8_t>(flags));
+    memory.write64(value.address + 24, base);
+    memory.write32(value.address + 32, buffer.size ? buffer.size : 1);
+    std::lock_guard lock(mutex);
+    streams.at(value.address).buffered_output = buffer.mode != 2 && (flags & 0x18U) != 0;
+}
+
+void DarwinServices::Impl::discard_stream_buffer(const Stream& value) {
+    if (value.buffer->owned) release(value.buffer->data);
+    *value.buffer = {};
+}
+
+void DarwinServices::Impl::configure_stream_buffer(transmute::GuestMemory& memory, const Stream& value,
+                                                    std::uint64_t data, std::uint8_t mode, std::uint32_t size) {
+    StreamBuffer next;
+    next.mode = mode;
+    next.size = 1;
+    if (mode != 2) {
+        if (!size) { data = 0; size = 1024; }
+        if (data) validate(memory, data, size, true);
+        next.size = size;
+        next.data = data ? data : allocate(size);
+        next.owned = !data;
+    }
+    discard_stream_buffer(value);
+    *value.buffer = next;
+    publish_buffer(memory, value);
+}
+
+void DarwinServices::Impl::prepare_stream_buffer(transmute::GuestMemory& memory, const Stream& value) {
+    if (value.buffer->size || fork_child) return;
+    BufferChoice choice{2, 1};
+    if (!value.backend) {
+        // As in Darwin, read the environment once, at the first automatic
+        // selection. Explicit setvbuf calls always take precedence.
+        std::lock_guard lock(mutex);
+        if (!stdio_environment) {
+            std::array<std::string, 4> names;
+            const auto load = [&](std::size_t index, std::string_view prefix) {
+                for (const auto& entry : context.environment) if (entry.starts_with(prefix)) {
+                    names[index] = entry.substr(prefix.size(), 15);
+                    break;
+                }
+            };
+            load(3, "STDBUF=");
+            load(0, "STDBUF0="); load(1, "STDBUF1="); load(2, "STDBUF2=");
+            load(0, "_STDBUF_I="); load(1, "_STDBUF_O="); load(2, "_STDBUF_E=");
+            stdio_environment = std::move(names);
+        }
+        const auto& names = *stdio_environment;
+        const auto fd = static_cast<unsigned>(value.descriptor);
+        choice = buffer_choice(fd < 3 && !names[fd].empty() ? names[fd] : names[3]);
+    }
+    if (choice.mode == 2) value.buffer->size = 1;   // initial direct mode
+    else configure_stream_buffer(memory, value, 0, choice.mode, choice.size);
+}
+
+void DarwinServices::Impl::stream_error(transmute::GuestMemory& memory, const Stream& value) {
+    if (fork_child) return;
+    std::lock_guard lock(mutex);
+    const auto found = streams.find(value.address);
+    if (found == streams.end() || found->second.lock != value.lock) return;
+    found->second.error = true;
+    memory.write8(value.address + 16, static_cast<std::uint8_t>(memory.read8(value.address + 16) | 0x40U));
+}
+
+void DarwinServices::Impl::flush_output(transmute::GuestMemory& memory, const Stream& value) {
+    auto& buffer = stream_buffer(memory, value);
+    if (!buffer.used) return;
+    // Reset first so a funopen write callback can reenter fflush without
+    // writing the same bytes twice. On a short write retain the unsent tail.
+    const auto base = buffer.data;
+    const auto pending = buffer.used;
+    buffer.used = 0;
+    if (!fork_child) memory.write64(value.address, base);
+    std::uint32_t sent = 0;
+    try {
+        while (sent < pending) {
+            const auto count = value.backend ? value.backend->write(memory, base + sent, pending - sent)
+                                             : write(memory, value.descriptor, base + sent, pending - sent);
+            if (!count) throw ServiceError{eio};
+            sent += static_cast<std::uint32_t>(count);
+        }
+    } catch (const ServiceError&) {
+        if (buffer.data == base && !buffer.used) {
+            buffer.used = pending - sent;
+            if (sent) memory.copy_bytes(base, base + sent, buffer.used, true);
+            if (!fork_child) memory.write64(value.address, base + buffer.used);
+        }
+        stream_error(memory, value);
+        throw;
+    }
+}
+
+void DarwinServices::Impl::flush_stream(transmute::GuestMemory& memory, const Stream& value) {
+    flush_output(memory, value);
+    if (value.backend) value.backend->flush(memory);
+}
+
+void DarwinServices::Impl::flush_streams(transmute::GuestMemory& memory, bool exiting) {
+    std::vector<Stream> snapshot;
+    {
+        std::lock_guard lock(mutex);
+        // In particular, never wait for another thread blocked reading
+        // stdin while the last exit handler tries to flush stdout.
+        for (const auto& entry : streams) {
+            const auto& value = entry.second;
+            if (value.buffered_output || (!exiting && value.backend)) snapshot.push_back(value);
+        }
+    }
+    std::optional<ServiceError> failure;
+    for (const auto& value : snapshot) {
+        std::lock_guard stream_lock(*value.lock);
+        {
+            std::lock_guard lock(mutex);
+            const auto found = streams.find(value.address);
+            if (found == streams.end() || found->second.lock != value.lock) continue;
+        }
+        try { flush_stream(memory, value); }
+        catch (const ServiceError& error) { if (!failure) failure = error; }
+    }
+    if (failure) throw *failure;
+}
+
+std::uint64_t DarwinServices::Impl::close_stream(transmute::GuestMemory& memory, const Stream& value) {
+    std::lock_guard stream_lock(*value.lock);
+    // Even a failed flush must close the backend and retire the FILE.
+    std::optional<ServiceError> failure;
+    std::uint64_t result = 0;
+    try { flush_stream(memory, value); } catch (const ServiceError& error) { failure = error; }
+    try { result = value.backend ? value.backend->close(memory) : close(value.descriptor); }
+    catch (const ServiceError& error) { if (!failure) failure = error; }
+    discard_stream_buffer(value);
+    { std::lock_guard lock(mutex); streams.erase(value.address); }
+    context.release_guest(value.address);
+    if (failure) throw *failure;
+    return result;
+}
+
+std::uint64_t DarwinServices::Impl::stream_write(transmute::GuestMemory& memory, const Stream& value,
+                                                 std::uint64_t address, std::uint64_t size) {
+    prepare_stream_buffer(memory, value);
+    auto& buffer = stream_buffer(memory, value);
+    if (buffer.mode == 2)
+        return value.backend ? value.backend->write(memory, address, size) : write(memory, value.descriptor, address, size);
+    if (!(memory.read8(value.address + 16) & 0x18U)) throw ServiceError{ebadf};
+    if (buffer.used == buffer.size) flush_output(memory, value);
+    auto count = static_cast<std::uint32_t>(std::min<std::uint64_t>(size, buffer.size - buffer.used));
+    bool newline = false;
+    if (buffer.mode == 1) {
+        std::array<std::uint8_t, 4096> bytes;
+        count = std::min(count, static_cast<std::uint32_t>(bytes.size()));
+        validate(memory, address, count, false);
+        memory.read_bytes(address, std::span(bytes).first(count));
+        const auto end = bytes.begin() + count;
+        const auto found = std::find(bytes.begin(), end, '\n');
+        newline = found != end;
+        if (newline) count = static_cast<std::uint32_t>(found - bytes.begin()) + 1;
+        memory.write_bytes(buffer.data + buffer.used, std::span(bytes).first(count));
+    } else {
+        validate(memory, address, count, false);
+        memory.copy_bytes(buffer.data + buffer.used, address, count);
+    }
+    buffer.used += count;
+    if (!fork_child) memory.write64(value.address, buffer.data + buffer.used);
+    if (newline || buffer.used == buffer.size) flush_output(memory, value);
+    return count;
+}
+
+std::uint64_t DarwinServices::Impl::stream_seek(transmute::GuestMemory& memory, const Stream& value,
+                                                std::uint64_t offset, int whence, bool tell) {
+    if (whence < 0 || whence > 2) throw ServiceError{einval};
+    std::lock_guard stream_lock(*value.lock);
+    if (!tell) flush_output(memory, value);
+    const auto position = value.backend ? value.backend->seek(memory, std::bit_cast<std::int64_t>(offset), whence)
+                                        : seek(value.descriptor, offset, whence);
+    return tell ? add(position, stream_buffer(memory, value).used) : position;
+}
 
 void DarwinServices::Impl::install_memory_streams() {
     // FILE* fmemopen(void* buf, size_t size, const char* mode)

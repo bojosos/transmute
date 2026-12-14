@@ -8,7 +8,7 @@
 namespace alchemy {
 
 class ForkSnapshot {
-    static constexpr std::uint64_t version = 0x334b524f464d4c41ULL;
+    static constexpr std::uint64_t version = 0x344b524f464d4c41ULL;
     static constexpr std::size_t max_ranges = 65536;
     using Memory = transmute::GuestMemory;
     using Range = std::pair<std::uint64_t, std::uint64_t>;
@@ -285,6 +285,57 @@ public:
         } else throw std::runtime_error("process fork requires alchemy-fx");
     }
 
+    // The standard FILE records are installed at deterministic addresses.
+    // Their buffers are already in the copied stack, heap or image. Carry
+    // the mode and cursor as well, without prematurely flushing either copy.
+    template<class Services>
+    static void write_stdio(Writer& out, Services& services) {
+        std::lock_guard lock(services.mutex);
+        for (const auto address : services.standard_streams) {
+            out.word(address);
+            const auto found = services.streams.find(address);
+            out.word(found != services.streams.end());
+            if (found == services.streams.end()) continue;
+            const auto& stream = found->second;
+            const auto& buffer = *stream.buffer;
+            out.word(buffer.mode); out.word(buffer.data); out.word(buffer.size); out.word(buffer.used); out.word(buffer.owned);
+            out.word(static_cast<unsigned>(stream.orientation + 1)); out.word(stream.utf8);
+        }
+    }
+
+    template<class Services>
+    static void read_stdio(Reader& in, Services& services, Memory& memory) {
+        for (const auto address : services.standard_streams) {
+            in.expect(address, "standard FILE");
+            if (!in.count(1)) {
+                services.streams.erase(address);
+                services.context.release_guest(address);
+                continue;
+            }
+            auto& stream = services.streams.at(address);
+            auto& buffer = *stream.buffer;
+            buffer.mode = static_cast<std::uint8_t>(in.count(2));
+            buffer.data = in.word();
+            buffer.size = in.count(INT32_MAX);
+            buffer.used = in.count(buffer.size);
+            buffer.owned = in.count(1) != 0;
+            if (buffer.mode == 2) {
+                if (buffer.data || buffer.used || buffer.owned || buffer.size > 1) Reader::bad();
+            } else {
+                if (!buffer.data || !buffer.size) Reader::bad();
+                if (buffer.owned) {
+                    const auto block = services.allocations.find(buffer.data);
+                    if (!block || block->size != buffer.size) Reader::bad();
+                }
+                try { validate(memory, buffer.data, buffer.size, true); }
+                catch (const ServiceError&) { Reader::bad(); }
+            }
+            stream.orientation = static_cast<int>(in.count(2)) - 1;
+            stream.utf8 = in.count(1) != 0;
+            services.publish_buffer(memory, stream);
+        }
+    }
+
     template<class Services, class Table>
     static std::vector<std::uint8_t> capture(Services& services, const Table& table, const transmute::CpuState& s,
                                               std::vector<host::OwnedHandle>& sections) {
@@ -342,6 +393,7 @@ public:
         }
         out.word(table.slots.size());
         for (const auto& [fd, slot] : table.slots) { out.word(static_cast<unsigned>(fd)); out.word(slot.cloexec); }
+        write_stdio(out, services);
         {
             std::lock_guard lock(services.mutex);
             write_sections(out, services, sections);
@@ -416,6 +468,7 @@ public:
             in.expect(static_cast<unsigned>(fd.fd), "descriptor number");
             services.set_descriptor_cloexec(fd.fd, in.count(1) != 0);
         }
+        read_stdio(in, services, engine);
         read_sections(in, services, launch);
         for (auto& action : services.signal_actions) {
             action.handler = in.word(); action.mask = in.count(UINT32_MAX); action.flags = in.count(UINT32_MAX);

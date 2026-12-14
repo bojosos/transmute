@@ -242,6 +242,58 @@ void files_stdio_syscalls() {
     require(f.call("_fclose", {stream}) == 0 && f.call("_unlink", {pathname}) == 0, "stdio/file cleanup failed");
 }
 
+void stdio_buffering() {
+    Fixture f;
+    const transmute::GuestMemory& guest = f.engine;
+    const auto out = f.engine.read64(f.context.resolve(system_library, "___stdoutp")->address);
+    require(f.call("_setenv", {f.string("STDBUF"), f.string("F16"), 1}) == 0 &&
+            f.call("_setenv", {f.string("STDBUF1"), f.string("L32"), 1}) == 0, "stdio environment setup");
+    const auto file = f.call("_tmpfile", {});
+    require(file != 0 && f.call("_fputs", {f.string("abc\n"), file}) == 0 &&
+            !(guest.read8(file + 16) & 3) && guest.read32(file + 32) == 16, "STDBUF full buffering");
+    const auto fd = f.call("_fileno", {file});
+    require(f.call("_ftell", {file}) == 4 && f.call("_lseek", {fd, 0, 1}) == 0, "ftell must include pending output");
+    require(f.call("_printf", {f.string("first\nsecond")}) == 12 && f.output == "first\n" &&
+            (guest.read8(out + 16) & 3) == 1 && guest.read32(out + 32) == 32, "STDBUF1 line buffering");
+    require(f.call("_fflush", {0}) == 0 && f.output == "first\nsecond" && f.call("_lseek", {fd, 0, 1}) == 4,
+            "fflush(NULL) must flush every descriptor stream");
+    require(f.call("_fputs", {f.string("next"), file}) == 0 && f.call("_fseek", {file, 4, 0}) == 0 &&
+            f.call("_fgetc", {file}) == 'n' && f.call("_fclose", {file}) == 0, "seek flushes pending output");
+
+    f.output.clear();
+    const auto user = f.context.allocate_guest(4);
+    require(f.call("_setvbuf", {out, user, 0, 4}) == 0 && f.engine.read64(out + 24) == user &&
+            f.call("_fwrite", {f.string("xy\n"), 1, 3, out}) == 3 && f.output.empty() &&
+            guest.read8(user + 2) == '\n' && guest.read64(out) == user + 3, "user-supplied buffer");
+    require(f.call("_putchar", {'z'}) == 'z' && f.output == "xy\nz", "capacity flush");
+    require(f.call("_fputs", {f.string("bad"), out}) == 0 && f.call("_fpurge", {out}) == 0 &&
+            f.call("_fflush", {out}) == 0 && f.output == "xy\nz", "fpurge discards output");
+    require(f.call("_setvbuf", {out, 0, 9, 0}) != 0 && f.call("_putchar", {'a'}) == 'a' &&
+            f.output == "xy\nz", "invalid mode changed buffering");
+    require(f.call("_setbuf", {out, 0}) == 0 && f.output == "xy\nza" && (guest.read8(out + 16) & 3) == 2 &&
+            guest.read32(out + 32) == 1 && f.call("_putchar", {'b'}) == 'b' && f.output == "xy\nzab",
+            "setbuf(NULL) flushes once and keeps unbuffered mode");
+    f.context.release_guest(user);
+
+    // A reentrant short write followed by a failed flush must leave only
+    // the unwritten suffix for the caller's next fflush.
+    unsigned writes = 0;
+    std::string received;
+    const auto writer = f.context.install_function("_test_short_writer", [&](auto& state, auto& memory) {
+        if (++writes == 2) { state.x[0] = 0; return; }
+        require(f.call("_fflush", {0}) == 0 && state.x[2] >= 2, "reentrant fflush");
+        received += static_cast<char>(memory.read8(state.x[1]));
+        received += static_cast<char>(memory.read8(state.x[1] + 1));
+        state.x[0] = 2;
+    });
+    const auto custom = f.call("_funopen", {0, 0, writer, 0, 0});
+    require(custom && f.call("_setvbuf", {custom, 0, 0, 8}) == 0 &&
+            f.call("_fputs", {f.string("abcd"), custom}) == 0 && !writes, "buffered funopen write");
+    require(f.call("_fflush", {custom}) != 0 && f.call("_ferror", {custom}) && received == "ab", "short fflush");
+    require(f.call("_fflush", {custom}) == 0 && received == "abcd" && f.call("_fclose", {custom}) == 0,
+            "retry must not duplicate bytes already written");
+}
+
 void environment_clock_mapping() {
     Fixture f;
     const auto name = f.string("ALCHEMY_TEST"), value = f.string("value");
@@ -359,22 +411,35 @@ void environment_clock_mapping() {
 }
 
 void termination_wrappers() {
-    for (const auto normal : {false, true}) {
+    for (const std::string_view kind : {"__exit", "__Exit", "_quick_exit", "_exit"}) {
+        const bool normal = kind == "_exit";
+        const bool quick = kind == "_quick_exit";
         Fixture f;
+        const auto out = f.engine.read64(f.context.resolve(system_library, "___stdoutp")->address);
+        require(f.call("_setlinebuf", {out}) == 0 && f.call("_printf", {f.string("hello, ")}) == 7 &&
+                f.call("_fflush", {out}) == 0 && f.call("_printf", {f.string("world")}) == 5 &&
+                f.output == "hello, ", "explicit line buffering before exit");
         unsigned finalized = 0, cleaned = 0;
         const auto finalizer = f.context.install_function("_service_test_finalizer",
             [&](auto&, auto&) { ++finalized; });
         f.context.register_finalizer(finalizer, 0, 0);
+        const auto raw = f.string("abc");
+        const auto quick_handler = f.context.install_function("_service_quick_handler", [&](auto&, auto&) {
+            require(f.call("_write", {1, raw, 3}) == 3, "quick-exit raw write");
+        });
+        require(f.call("_at_quick_exit", {quick_handler}) == 0, "quick-exit registration");
         f.context.cleanup_thread = [&](auto&) { ++cleaned; };
         f.engine.set_supervisor_call_handler([&](const auto& call, auto& state, auto&) {
             require(call.immediate == 0x80 && state.x[16] == 1, "termination did not issue Darwin exit");
             f.context.request_exit(static_cast<std::uint32_t>(state.x[0]));
             return std::optional(static_cast<std::uint32_t>(state.x[0]));
         });
-        require(f.call(normal ? "_exit" : "__exit", {7}) == 7 &&
-            f.context.requested_exit() == 7, "termination status lost");
+        const auto status = f.call(kind, {7});
+        require(status == 7 && f.context.requested_exit() == 7, "termination status lost");
         require(finalized == (normal ? 1U : 0U) && cleaned == (normal ? 1U : 0U),
             "raw and normal exit cleanup rules wrong");
+        require(f.output == (normal ? "hello, world" : quick ? "hello, abc" : "hello, "),
+            "only normal exit flushes pending output");
     }
 }
 
@@ -419,6 +484,57 @@ void locale_and_scanning() {
     require(f.call("_iswalpha_l", {0x00e9, utf8_loc}) == 1 && f.call("_towupper_l", {0x00e9, utf8_loc}) == 0x00c9,
         "UTF-8 Unicode iswalpha/towupper failed");
     require(f.call("_freelocale", {utf8_loc}) == 0, "UTF-8 locale cleanup failed");
+    {
+        const auto weights = f.context.allocate_guest(12);
+        const auto lookup = [&](std::uint64_t address, std::uint64_t handle = 0) {
+            f.engine.write32(weights, 0);
+            if (handle) f.call("___collate_lookup_l", {address, weights, weights + 4, weights + 8, handle});
+            else f.call("___collate_lookup", {address, weights, weights + 4, weights + 8});
+            return std::array{f.engine.read32(weights), f.engine.read32(weights + 4), f.engine.read32(weights + 8)};
+        };
+        require(lookup(high_byte) == std::array{1U, 255U, 0U}, "C lookup read beyond the first unsigned byte");
+        require(lookup(f.string("")) == std::array{0U, 0U, 0U}, "empty lookup returned a weight");
+        const auto latin = f.call("_newlocale", {63, f.string("fr_FR.ISO8859-1"), 0});
+        require(latin && f.call("_uselocale", {latin}) == UINT64_MAX, "Latin-1 thread locale");
+        require(get(f.engine, f.call("_nl_langinfo", {0})) == "ISO8859-1" && f.call("_isalpha", {0xe9}) == 1 &&
+                f.call("_toupper", {0xe9}) == 0xc9, "Latin-1 character encoding and case");
+        const auto plain = lookup(f.string("ex")), accent = lookup(f.string("\xe9x"));
+        require(plain[0] == 1 && plain[1] && plain[2] && accent[1] == plain[1] && accent[2] > plain[2],
+            "Latin-1 accent level");
+        f.engine.write32(wide, 0xe9);
+        f.engine.write32(wide + 4, 0);
+        require(lookup(wide, latin) == accent && lookup(wide, UINT64_MAX) == std::array{1U, 233U, 0U},
+            "locale-specific wide lookup ignored the explicit locale");
+        const auto regex = f.context.allocate_guest(32);
+        require(f.call("_regcomp", {regex, f.string("^[[=\xe9=]]$"), 0}) == 0 &&
+                f.call("_regexec", {regex, f.string("e"), 0, 0, 0}) == 0 &&
+                f.call("_regexec", {regex, f.string("\xc9"), 0, 0, 0}) == 1, "case-sensitive Latin-1 equivalence");
+        f.call("_regfree", {regex});
+        require(f.call("_regcomp", {regex, f.string("[[=o=]]"), 2}) == 0, "case-insensitive equivalence compile");
+        require(f.call("_uselocale", {UINT64_MAX}) == latin, "restore global locale");
+        require(f.call("_regexec", {regex, f.string("\xd6"), 0, 0, 0}) == 0 &&
+                f.call("_regexec", {regex, f.string("\xba"), 0, 0, 0}) == 0 &&
+                f.call("_regexec", {regex, f.string("q"), 0, 0, 0}) == 1, "regex lost its compile-time locale");
+        f.call("_regfree", {regex});
+        require(f.call("_regcomp", {regex, f.string("[[=o=]]"), 0}) == 0 &&
+                f.call("_regexec", {regex, f.string("O"), 0, 0, 0}) == 1 &&
+                f.call("_regexec", {regex, f.string("\xf6"), 0, 0, 0}) == 1, "C equivalence folded non-identical bytes");
+        f.call("_regfree", {regex});
+        f.call("_freelocale", {latin});
+        require(f.call("_setlocale", {0, f.string("fr_FR.UTF-8")}) != 0, "UTF-8 global locale");
+        const auto utf8_accent = lookup(utf8_str);
+        require(utf8_accent[0] == 2 && utf8_accent[1] == accent[1] && utf8_accent[2] == accent[2] &&
+                lookup(utf8_str + 2)[0] == 4, "UTF-8 lookup weights or consumed byte count");
+        f.context.set_errno(0);
+        require(lookup(f.string("\xed\xa0\x80")) == std::array{1U, 237U, 0U} && f.engine.read32(f.call("___error", {})) == 92,
+                "UTF-8 invalid scalar fallback");
+        const auto left = f.string("\xc3\xa9"), right = f.string("f");
+        const auto keys = f.context.allocate_guest(128);
+        require(static_cast<std::int32_t>(f.call("_strcoll", {left, right})) < 0 &&
+                f.call("_strxfrm", {keys, left, 64}) < 64 && f.call("_strxfrm", {keys + 64, right, 64}) < 64 &&
+                get(f.engine, keys) < get(f.engine, keys + 64), "strcoll and transformed sort order disagree");
+        require(f.call("_setlocale", {0, f.string("C")}) != 0, "restore C locale");
+    }
     const auto integer = f.context.allocate_guest(8), number = f.context.allocate_guest(8);
     const auto word = f.context.allocate_guest(32), count = f.context.allocate_guest(8);
     f.slot(0, integer); f.slot(1, number); f.slot(2, word); f.slot(3, count);
@@ -887,6 +1003,25 @@ void volumes_lookups() {
             static_cast<transmute::GuestMemory&>(f.engine).read8(entry + 20) == 4) listed = true;
     }
     require(f.call("_closedir", {library}) == 0 && listed, "System/Library lists the Frameworks directory");
+    const auto list_root = [&](std::uint64_t stream) {
+        require(stream != 0, "open a guest root stream");
+        unsigned bin = 0, usr = 0, system_count = 0;
+        while (const auto item = f.call("_readdir", {stream})) {
+            const auto name = get(f.engine, item + 21);
+            if (name == "bin") ++bin;
+            else if (name == "usr") ++usr;
+            else if (name == "System") ++system_count;
+            else continue;
+            require(static_cast<transmute::GuestMemory&>(f.engine).read8(item + 20) == 4, "mounted paths must have DT_DIR type");
+        }
+        require(bin == 1 && usr == 1 && system_count == 1, "the guest root must list its mounts exactly once");
+        const auto descriptor = f.call("_dirfd", {stream});
+        require(f.call("_fstatat", {descriptor, f.string("System/Library"), status, 0}) == 0 &&
+                f.call("_closedir", {stream}) == 0, "root stream descriptor preserves guest mount lookup");
+    };
+    list_root(f.call("_opendir", {f.string("/")}));
+    const auto root_at = f.call("_openat", {UINT64_MAX, f.string("/"), 0x100000});
+    list_root(f.call("_fdopendir", {root_at}));
     const auto stream_fd = f.call("_open", {system_library, 0x100000});
     const auto alias_fd = f.call("_dup", {stream_fd});
     const auto basep = f.context.allocate_guest(8);
@@ -1007,7 +1142,7 @@ void libc_conformance_fixes() {
 
 int main(int argc, char** argv) {
     try {
-        memory_and_format(); files_stdio_syscalls(); environment_clock_mapping(); termination_wrappers(); locale_and_scanning(); guest_path_roundtrips();
+        memory_and_format(); files_stdio_syscalls(); stdio_buffering(); environment_clock_mapping(); termination_wrappers(); locale_and_scanning(); guest_path_roundtrips();
         jumps_and_contexts(); blocks_runtime(); mach_and_identity(); patterns_and_directories(); libc_leftovers();
         runtime_link_renames(); volumes_lookups(); freed_large_blocks(); libc_conformance_fixes();
         if (argc == 2) compiled_fixture(argv[1]);

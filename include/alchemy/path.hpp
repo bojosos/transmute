@@ -25,7 +25,7 @@ inline std::string path_utf8(const std::filesystem::path& path) {
 
 // Alchemy root mapping (alchemy_root.hpp configures it once before guest
 // execution). Guest /Applications, /Library and /Users, and the system
-// directories installers write (/etc, /opt, /private, /usr, /var), live under
+// directories installers write (/bin, /etc, /opt, /private, /usr, /var), live under
 // the root; an empty host_generic keeps the default drive-relative mapping.
 struct GuestRootMapping {
     std::string host_generic;  // absolute generic UTF-8 root, no trailing '/'
@@ -34,8 +34,8 @@ inline GuestRootMapping& guest_root_mapping() {
     static GuestRootMapping value;
     return value;
 }
-inline constexpr std::array<std::string_view, 8> guest_root_directories{
-    "Applications", "Library", "Users", "etc", "opt", "private", "usr", "var"};
+inline constexpr std::array<std::string_view, 9> guest_root_directories{
+    "Applications", "Library", "Users", "bin", "etc", "opt", "private", "usr", "var"};
 
 inline bool guest_system_path(std::string_view name) {
     return name == "/System" || name.starts_with("/System/");

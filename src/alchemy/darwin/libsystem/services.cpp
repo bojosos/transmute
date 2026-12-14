@@ -60,7 +60,7 @@ std::uint64_t DarwinServices::Impl::change_directory(std::filesystem::path direc
     return 0;
 }
 
-void DarwinServices::Impl::Directory::snapshot(const std::filesystem::path& directory) {
+void DarwinServices::Impl::Directory::snapshot(const std::filesystem::path& directory, bool guest_root) {
     // Keep the raw directory stream's stable name hash in both interfaces.
     for (const auto c : guest_path_string(directory) + "/") {
         inode_seed ^= static_cast<std::uint8_t>(c);
@@ -96,6 +96,29 @@ void DarwinServices::Impl::Directory::snapshot(const std::filesystem::path& dire
     }
     if (error) throw ServiceError{host_error(error)};
     for (auto& name : links) entries.push_back({std::move(name), 10});
+    if (!guest_root) return;
+
+    // '/' and a host volume can have the same backing directory. Only the
+    // former includes Darwin mounts. An entry on the host (such as Linux's
+    // /bin symlink) must not shadow a mounted guest directory or duplicate it.
+    const auto mount = [&](std::string_view name, bool exists = true) {
+        std::erase_if(entries, [name](const Entry& entry) {
+            return entry.name.size() == name.size() && path_detail::same_ascii_ci(entry.name, name);
+        });
+        if (exists) entries.push_back({std::string(name), 4});
+    };
+    mount("System");
+    if (!guest_root_mapping().host_generic.empty()) {
+        for (const auto name : guest_root_directories) {
+            const auto mapped = guest_root_host_path("/" + std::string(name));
+            std::error_code status_error;
+            mount(name, mapped && std::filesystem::is_directory(*mapped, status_error));
+        }
+#ifdef _WIN32
+        mount("Volumes");
+        mount("tmp");
+#endif
+    }
 }
 
 void DarwinServices::Impl::Directory::write_entry(transmute::GuestMemory& memory, std::uint64_t address,
@@ -208,6 +231,15 @@ void DarwinServices::Impl::install_all() {
         const std::array names{"___stdinp", "___stdoutp", "___stderrp"};
         context.install_export(std::string(system_library), names[static_cast<std::size_t>(descriptor)], {cell, ExportKind::data});
     }
+    // Both return from main and exit() run finalizers in reverse order.
+    // Register before guest atexit handlers. The raw exit paths (including
+    // quick_exit) bypass this entirely; service destruction must not flush.
+    const auto stdio_cleanup = context.install_function("__alchemy_stdio_cleanup",
+        [this](auto&, auto& memory) {
+            try { flush_streams(memory, true); }
+            catch (const ServiceError&) {} // exit status is independent of late I/O failures
+        }, "alchemy.internal");
+    context.register_finalizer(stdio_cleanup, 0, 0);
     install("___error", [this](auto&, auto&) { return context.current_thread()->errno_address; });
     install("__NSGetEnviron", [this](auto&, auto& m) {
         std::lock_guard lock(mutex);
@@ -595,12 +627,15 @@ void DarwinServices::Impl::install_all() {
         // Keep the FILE address and descriptor number. Reopening discards
         // unread bytes, error indicators and the old stream's orientation.
         const auto flags = fopen_flags(text(m, s.x[1], 16));
+        flush_output(m, value);
         const auto descriptor = open(m, s.x[0], flags, 0666);
         if (descriptor != value.descriptor) {
             try { static_cast<void>(duplicate(descriptor, 0, value.descriptor, (flags & 0x1000000) != 0)); }
             catch (...) { static_cast<void>(close(descriptor)); throw; }
             static_cast<void>(close(descriptor));
         }
+        discard_stream_buffer(value);
+        publish_buffer(m, value);
         std::lock_guard lock(mutex);
         auto& current = streams.at(s.x[2]);
         current.eof = current.error = current.utf8 = false;
@@ -620,23 +655,7 @@ void DarwinServices::Impl::install_all() {
     }, 0);
     install("_fclose", [this](auto& s, auto& m) {
         libc_hooks.file(s.x[0]);
-        const auto value = stream(s.x[0]);
-        std::lock_guard stream_lock(*value.lock);
-        if (value.backend) {
-            // The stream goes away even when its close function fails.
-            std::optional<ServiceError> failure;
-            std::uint64_t result = 0;
-            try { value.backend->flush(m); result = value.backend->close(m); } catch (const ServiceError& error) { failure = error; }
-            { std::lock_guard lock(mutex); streams.erase(s.x[0]); }
-            context.release_guest(s.x[0]);
-            if (failure) throw *failure;
-            return result;
-        }
-        if (value.descriptor < 3) throw ServiceError{enosys};
-        const auto result = close(value.descriptor);
-        { std::lock_guard lock(mutex); streams.erase(s.x[0]); }
-        context.release_guest(s.x[0]);
-        return result;
+        return close_stream(m, stream(s.x[0]));
     });
     install("_fileno", [this](auto& s, auto&) {
         const auto value = stream(s.x[0]);
@@ -665,25 +684,25 @@ void DarwinServices::Impl::install_all() {
                 total += count;
             }
         } catch (const ServiceError& error) {
-            { std::lock_guard lock(mutex); streams.at(s.x[3]).error = true; }
+            stream_error(m, value);
             context.set_errno(error.value);
         }
         return total / s.x[1];
     }, 0);
-    // Descriptor streams are unbuffered; a backend stream publishes its state (open_memstream's
-    // buffer and size). fflush(NULL) does that for every stream.
     install("_fflush", [this](auto& s, auto& m) {
-        if (s.x[0]) { const auto value = stream(s.x[0]); if (value.backend) { std::lock_guard stream_lock(*value.lock); value.backend->flush(m); } return std::uint64_t{0}; }
-        std::vector<Stream> backends;
-        { std::lock_guard lock(mutex); for (const auto& entry : streams) if (entry.second.backend) backends.push_back(entry.second); }
-        for (const auto& value : backends) { std::lock_guard stream_lock(*value.lock); value.backend->flush(m); }
+        if (s.x[0]) {
+            libc_hooks.file(s.x[0]);
+            const auto value = stream(s.x[0]);
+            std::lock_guard stream_lock(*value.lock);
+            flush_stream(m, value);
+        } else flush_streams(m);
         return std::uint64_t{0};
     });
     install("_feof", [this](auto& s, auto&) { return static_cast<std::uint64_t>(stream(s.x[0]).eof); });
     install("_ferror", [this](auto& s, auto&) { return static_cast<std::uint64_t>(stream(s.x[0]).error); });
     install("_clearerr", [this](auto& s, auto& m) { static_cast<void>(stream(s.x[0])); std::lock_guard lock(mutex); streams.at(s.x[0]).eof = false; streams.at(s.x[0]).error = false; m.write8(s.x[0] + 16, static_cast<std::uint8_t>(m.read8(s.x[0] + 16) & ~0x60U)); return std::uint64_t{0}; });
     install("_fseek", [this](auto& s, auto& m) { const auto value = stream(s.x[0]); static_cast<void>(stream_seek(m, value, s.x[1], static_cast<int>(s.x[2]))); std::lock_guard lock(mutex); streams.at(s.x[0]).eof = false; streams.at(s.x[0]).pushed = -1; return std::uint64_t{0}; });
-    install("_ftell", [this](auto& s, auto& m) { return stream_seek(m, stream(s.x[0]), 0, 1); });
+    install("_ftell", [this](auto& s, auto& m) { return stream_seek(m, stream(s.x[0]), 0, 1, true); });
     install("_fgetc", [this](auto& s, auto& m) {
         const auto byte = context.allocate_guest(1);
         try { const auto count = read_stream(m, s.x[0], byte, 1);
@@ -763,7 +782,7 @@ void DarwinServices::Impl::install_all() {
     };
     install("_getdelim", [getdelim](auto& s, auto& m) { return getdelim(s, m, s.x[2], s.x[3]); });
     install("_getline", [getdelim](auto& s, auto& m) { return getdelim(s, m, '\n', s.x[2]); });
-    install("_fgetpos", [this](auto& s, auto& m) { m.write64(s.x[1], stream_seek(m, stream(s.x[0]), 0, 1)); return std::uint64_t{0}; });
+    install("_fgetpos", [this](auto& s, auto& m) { m.write64(s.x[1], stream_seek(m, stream(s.x[0]), 0, 1, true)); return std::uint64_t{0}; });
     install("_fsetpos", [this](auto& s, auto& m) { static_cast<void>(stream_seek(m, stream(s.x[0]), m.read64(s.x[1]), 0)); std::lock_guard lock(mutex); streams.at(s.x[0]).eof = false; streams.at(s.x[0]).pushed = -1; return std::uint64_t{0}; });
     install("_puts", [this](auto& s, auto& m) { return output_stream(m, standard_streams[1], text(m, s.x[0]) + '\n'); }, UINT32_MAX);
     install("_putchar", [this](auto& s, auto& m) { const char byte = static_cast<char>(s.x[0]); static_cast<void>(output_stream(m, standard_streams[1], std::string_view(&byte, 1))); return s.x[0] & 255; }, UINT32_MAX);
@@ -863,7 +882,10 @@ void DarwinServices::Impl::install_all() {
         rename_and_notify(filesystem_path(m, s.x[0]), filesystem_path(m, s.x[1], true, CaseResolveMode::parent_only));
         return std::uint64_t{0};
     });
-    install("_opendir", [this](auto& s, auto& m) { return new_directory(m, path(m, s.x[0])); }, 0);
+    install("_opendir", [this](auto& s, auto& m) {
+        const auto name = text(m, s.x[0]);
+        return new_directory(m, translate_path(name), path_text(utf8_path(name).lexically_normal()) == "/");
+    }, 0);
     // __getdirentries64 uses 8-byte records and a descriptor-owned cursor.
     // Validate the complete result before writing it or advancing the cursor.
     install("___getdirentries64", [this](auto& s, auto& m) -> std::uint64_t {
@@ -875,7 +897,7 @@ void DarwinServices::Impl::install_all() {
         auto& cursor = *record->directory_cursor;
         if (!cursor.listing) {
             auto listing = std::make_shared<Directory>();
-            listing->snapshot(record->path);
+            listing->snapshot(record->path, record->guest_root);
             cursor.listing = std::move(listing);
         }
         const auto& listing = *cursor.listing;

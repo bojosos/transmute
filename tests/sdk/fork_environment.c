@@ -23,6 +23,30 @@ static int reaped(pid_t pid) {
     return 0;
 }
 
+// Both fork modes must give the child its own copy of any pending output.
+// The raw exit discards only the child's trailing partial line.
+static int fork_stdio(void) {
+    int p[2], saved = dup(1);
+    if (saved < 0 || pipe(p) || dup2(p[1], 1) != 1 || close(p[1])) return 0;
+    if (setvbuf(stdout, NULL, _IOLBF, 0) || fputs("held-", stdout) < 0) return 0;
+    pid_t pid = fork();
+    if (!pid) {
+        if (fputs("child\n", stdout) < 0 || fputs("discard", stdout) < 0) _exit(26);
+        _exit(0);
+    }
+    if (!reaped(pid) || fputs("parent\n", stdout) < 0 || setvbuf(stdout, NULL, _IONBF, 0) ||
+        dup2(saved, 1) != 1 || close(saved)) return 0;
+    char data[48] = {0};
+    size_t used = 0;
+    while (used < sizeof data - 1) {
+        ssize_t got = read(p[0], data + used, sizeof data - 1 - used);
+        if (got < 0) return 0;
+        if (!got) break;
+        used += (size_t)got;
+    }
+    return !close(p[0]) && !strcmp(data, "held-child\nheld-parent\n");
+}
+
 int main(int argc, char **argv) {
     uint32_t magic;
     struct mach_header_64 *header = _NSGetMachExecuteHeader();
@@ -102,6 +126,7 @@ int main(int argc, char **argv) {
     *original = saved;
     if (!matches("parent") || getenv("SDK_OVERLAY")) return 23;
     if (posix_spawn(&pid, argv[0], NULL, NULL, args, NULL) || !reaped(pid)) return 9;
+    if (!fork_stdio()) return 25;
     puts("SDK fork environment passed");
     return 0;
 }

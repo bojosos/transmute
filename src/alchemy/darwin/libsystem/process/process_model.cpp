@@ -139,6 +139,7 @@ struct DarwinServices::Impl::ForkChild : ForkChildGuard {
     FdOverlay table;
     std::array<SignalAction, 32> actions{};
     std::set<std::uint64_t> allocations;     // child-phase malloc blocks
+    std::map<std::uint64_t, StreamBuffer> stream_buffers;
     std::uint32_t pgid{}, sid{};             // inherited identity
     bool new_group{}, new_session{};         // setpgid(0, 0) / setsid() before exec
     std::uint32_t pseudo_pid{}, parent_pid{}, pending{};
@@ -167,6 +168,20 @@ struct DarwinServices::Impl::ForkChild : ForkChildGuard {
 };
 
 void DarwinServices::Impl::note_child_allocation(std::uint64_t address) { fork_child->allocations.insert(address); }
+
+DarwinServices::Impl::StreamBuffer& DarwinServices::Impl::child_buffer(transmute::GuestMemory& memory, const Stream& value) {
+    // A worker shares the FILE pointer, but must never flush or overwrite
+    // the parent's pending output. Its private storage dies with the worker.
+    auto& buffers = fork_child->stream_buffers;
+    if (const auto found = buffers.find(value.address); found != buffers.end()) return found->second;
+    auto buffer = *value.buffer;
+    if (buffer.data) {
+        buffer.data = allocate(buffer.size);
+        buffer.owned = true;
+        if (buffer.used) memory.copy_bytes(buffer.data, value.buffer->data, buffer.used);
+    }
+    return buffers.emplace(value.address, buffer).first->second;
+}
 
 // free/realloc on the child side: true for the child's own blocks (released
 // now); a block the parent allocated is left to the parent (the child's copy
@@ -2007,7 +2022,7 @@ void DarwinServices::Impl::install_process_services() {
             throw;
         }
     }, 0);
-    install("_pclose", [this, wait_child](auto& s, auto&) -> std::uint64_t {
+    install("_pclose", [this, wait_child](auto& s, auto& m) -> std::uint64_t {
         libc_hooks.notify(LibcHooks::read, s.x[0], guest_file_size);
         libc_hooks.file(s.x[0]);
         std::uint32_t pid;
@@ -2017,11 +2032,12 @@ void DarwinServices::Impl::install_process_services() {
             if (found == popen_streams.end()) throw ServiceError{echild};
             pid = found->second; popen_streams.erase(found);
         }
-        const auto value = stream(s.x[0]);
-        { std::lock_guard stream_lock(*value.lock); static_cast<void>(close(value.descriptor)); }
-        { std::lock_guard lock(mutex); streams.erase(s.x[0]); }
-        context.release_guest(s.x[0]);
-        return wait_child(pid, 4).second;
+        std::optional<ServiceError> failure;
+        try { static_cast<void>(close_stream(m, stream(s.x[0]))); }
+        catch (const ServiceError& error) { failure = error; }
+        const auto status = wait_child(pid, 4).second;
+        if (failure) throw *failure;
+        return status;
     });
     // The name with both _POSIX_C_SOURCE and _DARWIN_C_SOURCE. Darwin's version
     // also takes "r+" (one bidirectional socket); here that mode stays EINVAL.

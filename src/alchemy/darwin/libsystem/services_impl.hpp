@@ -1715,8 +1715,17 @@ public:
         std::map<std::pair<std::uint64_t, std::int16_t>, Watch> watches;
         std::uint64_t serial{};
     };
+    struct StreamBuffer {
+        std::uint64_t data{};   // guest storage, either caller-supplied or a tracked allocation
+        std::uint32_t size{}, used{};   // size == 0 until the first I/O or an explicit setvbuf
+        std::uint8_t mode{2};   // Darwin _IOFBF, _IOLBF, _IONBF
+        bool owned{};
+    };
     struct Stream {
         int descriptor{}; bool eof{}, error{}; int pushed{-1}; std::shared_ptr<std::recursive_mutex> lock{std::make_shared<std::recursive_mutex>()};
+        std::uint64_t address{};
+        std::shared_ptr<StreamBuffer> buffer{std::make_shared<StreamBuffer>()}; // protected by lock
+        bool buffered_output{}; // descriptor table snapshot for fflush(NULL) and exit
         std::shared_ptr<StreamBackend> backend;   // set: the stream has no descriptor (fileno is EBADF)
         int orientation{};                        // fwide: < 0 bytes, > 0 wide, 0 not yet set
         bool utf8{};                              // encoding bound when the stream becomes wide
@@ -1728,7 +1737,7 @@ public:
         std::size_t at{};
         std::uint64_t buffer{};
         std::optional<int> descriptor;
-        void snapshot(const std::filesystem::path& directory);
+        void snapshot(const std::filesystem::path& directory, bool guest_root);
         std::size_t size() const { return entries.size() + 2; }   // include "." and ".."
         std::pair<std::string_view, std::uint8_t> entry_at(std::size_t index) const {
             if (index < 2) return {index ? ".." : ".", 4};
@@ -1759,6 +1768,7 @@ public:
     std::set<std::uint64_t> network_interface_results;
     std::map<std::string, std::uint64_t> network_strings;
     std::map<std::uint64_t, Stream> streams;
+    std::optional<std::array<std::string, 4>> stdio_environment;
     std::map<std::uint64_t, Directory> directories;
     std::map<std::uint64_t, Mapping> mappings;
     // Anonymous private memory with Darwin range semantics (vm/vm_space.cpp),
@@ -2528,15 +2538,21 @@ public:
         refuse_read_only(result);
         return result;
     }
-    std::uint64_t new_directory(transmute::GuestMemory& memory, const std::filesystem::path& directory_path, std::optional<int> descriptor = {}) {
+    std::uint64_t new_directory(transmute::GuestMemory& memory, const std::filesystem::path& directory_path,
+                                bool guest_root, std::optional<int> descriptor = {}) {
         if (is_random_device(directory_path)) throw ServiceError{enotdir};
         Directory value;
-        value.snapshot(directory_path);
+        value.snapshot(directory_path, guest_root);
         const auto address = context.allocate_guest(16);
         std::optional<int> owned_descriptor;
         try {
             value.buffer = context.allocate_guest(1048);
             owned_descriptor = descriptor ? *descriptor : open_path(directory_path, 0x100000, 0);
+            if (guest_root && !descriptor) {
+                const auto record = file(*owned_descriptor);
+                std::lock_guard lock(record->mutex);
+                record->guest_root = true;
+            }
             value.descriptor = owned_descriptor;
             memory.write64(address, 0x414c434844495221ULL);
             std::lock_guard lock(mutex); directories.emplace(address, std::move(value));
@@ -3027,6 +3043,7 @@ public:
         std::unique_lock lock(mutex);
         auto found = streams.find(address);
         if (found == streams.end()) throw ServiceError{ebadf};
+        if (fork_child) return found->second; // the worker cannot change the parent's orientation
         if (!found->second.orientation && orientation > 0) {
             // Consult the calling thread's locale outside the descriptor lock.
             lock.unlock();
@@ -3044,6 +3061,10 @@ public:
         const auto value = stream(stream_address, -1);
         std::lock_guard stream_lock(*value.lock);
         validate(memory, address, size, true);
+        if (size) {
+            prepare_stream_buffer(memory, value);
+            flush_output(memory, value);
+        }
         std::uint64_t prefix = 0;
         { std::lock_guard lock(mutex); auto& current = streams.at(stream_address);
           if (size && current.pushed != -1) { memory.write8(address, static_cast<std::uint8_t>(current.pushed)); current.pushed = -1; prefix = 1; } }
@@ -3071,14 +3092,24 @@ public:
         }
         return total;
     }
-    // Writes and seeks of a stream: its descriptor's, or its backend's.
-    std::uint64_t stream_write(transmute::GuestMemory& memory, const Stream& value, std::uint64_t address, std::uint64_t size) {
-        return value.backend ? value.backend->write(memory, address, size) : write(memory, value.descriptor, address, size);
+    // Stream operations hold the individual recursive FILE lock across I/O,
+    // never the descriptor table lock. A funopen callback can reenter stdio.
+    StreamBuffer& child_buffer(transmute::GuestMemory& memory, const Stream& value);
+    StreamBuffer& stream_buffer(transmute::GuestMemory& memory, const Stream& value) {
+        return fork_child ? child_buffer(memory, value) : *value.buffer;
     }
-    std::uint64_t stream_seek(transmute::GuestMemory& memory, const Stream& value, std::uint64_t offset, int whence) {
-        if (whence < 0 || whence > 2) throw ServiceError{einval};
-        return value.backend ? value.backend->seek(memory, std::bit_cast<std::int64_t>(offset), whence) : seek(value.descriptor, offset, whence);
-    }
+    void publish_buffer(transmute::GuestMemory& memory, const Stream& value);
+    void prepare_stream_buffer(transmute::GuestMemory& memory, const Stream& value);
+    void configure_stream_buffer(transmute::GuestMemory& memory, const Stream& value, std::uint64_t data,
+                                 std::uint8_t mode, std::uint32_t size);
+    void discard_stream_buffer(const Stream& value);
+    void stream_error(transmute::GuestMemory& memory, const Stream& value);
+    void flush_output(transmute::GuestMemory& memory, const Stream& value);
+    void flush_stream(transmute::GuestMemory& memory, const Stream& value);
+    void flush_streams(transmute::GuestMemory& memory, bool exiting = false);
+    std::uint64_t close_stream(transmute::GuestMemory& memory, const Stream& value);
+    std::uint64_t stream_write(transmute::GuestMemory& memory, const Stream& value, std::uint64_t address, std::uint64_t size);
+    std::uint64_t stream_seek(transmute::GuestMemory& memory, const Stream& value, std::uint64_t offset, int whence, bool tell = false);
     // A FILE over a backend (no descriptor: _file is -1).
     std::uint64_t new_backend_stream(std::shared_ptr<StreamBackend> backend, bool readable, bool writable, bool wide = false) {
         const auto address = context.allocate_guest(guest_file_size);
@@ -3092,6 +3123,7 @@ public:
             memory.write64(address + 24, address + 119);
             memory.write32(address + 32, 1);
             Stream value;
+            value.address = address;
             value.descriptor = -1;
             value.backend = std::move(backend);
             // open_wmemstream stores wchar_t directly. Its backing buffer
@@ -3117,35 +3149,23 @@ public:
             memory.write8(address + 19, static_cast<std::uint8_t>(descriptor >> 8));
             memory.write64(address + 24, address + 119);
             memory.write32(address + 32, 1);
-            std::lock_guard lock(mutex); streams.emplace(address, Stream{descriptor});
+            Stream value;
+            value.address = address;
+            value.descriptor = descriptor;
+            std::lock_guard lock(mutex); streams.emplace(address, std::move(value));
         } catch (...) { context.release_guest(address); throw; }
         return address;
-    }
-    std::uint64_t output_text(transmute::GuestMemory& memory, int descriptor, std::string_view value) {
-        const auto temporary = context.allocate_guest(std::max<std::size_t>(value.size(), 1));
-        try {
-            memory.write_bytes(temporary, std::span(reinterpret_cast<const std::uint8_t*>(value.data()), value.size()));
-            std::uint64_t total = 0;
-            while (total < value.size()) {
-                const auto result = write(memory, descriptor, temporary + total, value.size() - total);
-                if (!result) throw ServiceError{eio};
-                total += result;
-            }
-            context.release_guest(temporary);
-            return total;
-        } catch (...) { context.release_guest(temporary); throw; }
     }
     std::uint64_t output_stream(transmute::GuestMemory& memory, std::uint64_t address, std::string_view value, int orientation = -1) {
         const auto record = stream(address, orientation);
         std::lock_guard stream_lock(*record.lock);
         try {
-            if (!record.backend) return output_text(memory, record.descriptor, value);
             const auto temporary = context.allocate_guest(std::max<std::size_t>(value.size(), 1));
             try {
                 memory.write_bytes(temporary, std::span(reinterpret_cast<const std::uint8_t*>(value.data()), value.size()));
                 std::uint64_t total = 0;
                 while (total < value.size()) {
-                    const auto count = record.backend->write(memory, temporary + total, value.size() - total);
+                    const auto count = stream_write(memory, record, temporary + total, value.size() - total);
                     if (!count) throw ServiceError{eio};
                     total += count;
                 }
@@ -3154,9 +3174,7 @@ public:
             } catch (...) { context.release_guest(temporary); throw; }
         }
         catch (const ServiceError&) {
-            std::lock_guard lock(mutex);
-            const auto found = streams.find(address);
-            if (found != streams.end()) found->second.error = true;
+            stream_error(memory, record);
             throw;
         }
     }

@@ -29,6 +29,7 @@ def build(ctx):
     # searches for them. Supply a real arm64 executable in the isolated root.
     # The native runner uses the system's copy on macOS.
     if not ctx.native:
+        (ctx.guest_root() / "bin").mkdir(exist_ok=True)
         obj = ctx.out / "guest-tools" / "true.o"
         error = ctx.compile(c.HERE / "darwintest" / "true.c", obj) or \
             ctx.link([obj], ctx.guest_root() / "usr" / "bin" / "true")

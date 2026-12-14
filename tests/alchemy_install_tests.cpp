@@ -276,7 +276,7 @@ void link_list_install() {
 void runtime_links_and_system_directories() {
     Scratch scratch;
     const auto root = alchemy::create_alchemy_root(scratch.base / "root");
-    for (const auto* directory : {"Users", "etc", "usr/local", "var/log", "var/tmp", ".alchemy/Volumes"})
+    for (const auto* directory : {"Users", "bin", "etc", "usr/local", "var/log", "var/tmp", ".alchemy/Volumes"})
         require(std::filesystem::is_directory(root / directory), std::string("root layout lacks ") + directory);
     alchemy::configure_alchemy_root(root);
     require(alchemy::guest_root_host_path("/Users/alchemy/Library") == alchemy::utf8_path(generic(root) + "/Users/alchemy/Library"),
@@ -284,6 +284,8 @@ void runtime_links_and_system_directories() {
     require(alchemy::guest_root_host_path("/etc/hosts").has_value() && alchemy::guest_root_host_path("/var/log/x").has_value(),
             "/etc or /var not mapped");
     require(!alchemy::guest_root_host_path("/System/Library/Frameworks"), "/System must not map into the root");
+    require(alchemy::guest_root_host_path("/bin/tool") == root / "bin" / "tool" &&
+            !alchemy::guest_root_host_path("/binary/tool"), "map the complete /bin component only");
     require(alchemy::guest_path_string(root / "Users" / "alchemy") == "/Users/alchemy", "reverse /Users mapping");
 
     const auto product = root / "Users" / "alchemy" / "Product";
