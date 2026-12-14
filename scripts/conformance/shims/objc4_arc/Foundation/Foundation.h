@@ -7,6 +7,14 @@
 @class NSData, NSError, NSEnumerator;
 enum { NSNotFound = __LONG_MAX__, NSUTF8StringEncoding = 4 };
 
+@interface NSException : NSObject
+@end
+@interface NSAutoreleasePool : NSObject
+@end
+@interface NSThread : NSObject
++ (NSThread *)currentThread;
+@end
+
 typedef struct {
     unsigned long state;
     __unsafe_unretained id *itemsPtr;
@@ -40,8 +48,10 @@ typedef struct {
 @interface NSArray : NSObject <NSFastEnumeration>
 + (instancetype)array;
 + (instancetype)arrayWithArray:(NSArray *)source;
++ (instancetype)arrayWithObjects:(id)first, ...;
 + (instancetype)arrayWithObjects:(const __unsafe_unretained id *)values count:(NSUInteger)count;
 - (NSUInteger)count;
+- (NSUInteger)indexOfObject:(id)object;
 - (id)objectAtIndex:(NSUInteger)index;
 - (NSEnumerator *)objectEnumerator;
 @end
@@ -51,14 +61,17 @@ typedef struct {
 @end
 @interface NSSet : NSObject <NSFastEnumeration>
 + (instancetype)set;
++ (instancetype)setWithObjects:(id)first, ...;
 + (instancetype)setWithArray:(NSArray *)array;
 - (NSUInteger)count;
+- (BOOL)containsObject:(id)object;
 - (id)member:(id)object;
 - (NSEnumerator *)objectEnumerator;
 @end
 @interface NSMutableSet : NSSet
 - (void)addObject:(id)object;
 @end
+#import <Foundation/NSDictionary.h>
 @interface NSJSONSerialization : NSObject
 + (NSData *)dataWithJSONObject:(id)object options:(NSUInteger)options error:(NSError **)error;
 @end

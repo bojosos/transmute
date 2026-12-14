@@ -27,8 +27,13 @@ def build(ctx):
     # Libc's tests use a few Libc-internal headers (libc_private.h and friends) from the sources.
     return dt.build_suite(ctx, "libc_apple", libc / "tests", owner, excluded=EXCLUDED,
                           extra_includes=[libc / "darwin"],
-                          # fts_simple uses MAXPATHLEN without including its defining header.
-                          file_flags={"fts_simple": ["-include", "sys/param.h"]})
+                          # Upstream relies on transitive includes for these
+                          # declarations. Keep implicit-function errors enabled.
+                          file_flags={
+                              "execvp": ["-include", "fcntl.h", "-include", "sys/stat.h", "-include", "spawn.h"],
+                              "fts_fd_leak": ["-include", "sys/stat.h"],
+                              "fts_simple": ["-include", "sys/param.h"],
+                          })
 
 
 classify = dt.classify

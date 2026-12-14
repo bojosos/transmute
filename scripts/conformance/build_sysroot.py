@@ -134,6 +134,9 @@ def main():
     copy_tree(xnu / "bsd" / "arm", inc / "arm")
     copy_tree(xnu / "bsd" / "machine", inc / "machine")
     copy_tree(xnu / "bsd" / "sys", inc / "sys", recursive=True)
+    # Libc's mktemp test includes the System path even on macOS, where
+    # the iOS-only data-protection case is compiled out.
+    copy_files(xnu / "bsd" / "sys", inc / "System" / "sys", ["content_protection.h"])
     for sub in ("net", "netinet", "netinet6", "uuid", "vfs", "miscfs", "bsm"):
         copy_tree(xnu / "bsd" / sub, inc / sub, recursive=True)
     copy_tree(xnu / "osfmk" / "mach", inc / "mach", recursive=True)
@@ -179,8 +182,10 @@ def main():
     for header in inc.rglob("*.h"):
         rewrite(header, lambda text: re.sub(r"(?m)^//Begin-Libc\n(?:.*\n)*?//End-Libc\n", "", text))
     copy_files(libc / "os", inc / "os", ["api.h", "assumes.h"])
+    copy_tree(libc / "collections" / "PublicHeader", inc / "os")
 
     copy_tree(src["libplatform"] / "include", inc, recursive=True, exclude=("exclavekit",))
+    copy_files(src["libplatform"] / "private" / "platform", inc / "platform", ["string.h"])
     pthread = src["libpthread"] / "include"
     copy_tree(pthread, inc, recursive=True)
     copy_files(pthread / "pthread", inc, ["pthread.h", "pthread_impl.h", "pthread_spis.h", "sched.h"])
@@ -192,7 +197,7 @@ def main():
     copy_files(info / "membership.subproj", inc, ["membership.h", "ntsid.h"])
     copy_tree(info / "rpc.subproj", inc / "rpc")
 
-    copy_files(src["libclosure"], inc, ["Block.h"])
+    copy_files(src["libclosure"], inc, ["Block.h", "Block_private.h"])
     dispatch = src["libdispatch"]
     copy_tree(dispatch / "dispatch", inc / "dispatch")
     copy_files(dispatch / "os", inc / "os", ["object.h", "clock.h", "workgroup.h", "workgroup_base.h",

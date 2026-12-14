@@ -25,6 +25,9 @@ ARC_LAYOUTS = {"ARCLayouts", "06-ARCLayoutsWithoutWeak"}
 FOUNDATION_TESTS = ARC_LAYOUTS | {
     "04-load-image-notification", "05-load-image-notification2",
     "accessors", "foreach", "literals", "subscripting", "uniquelyref",
+    "02-concurrentcat", "blocksAsImps", "cacheflush-constant", "initializeVersusWeak",
+    "nonpointerisa", "nsexc", "rr-autorelease", "rr-autorelease-stacklogging",
+    "rr-nsautorelease", "supported-inline-refcnt", "taggedNSPointers",
 }
 WARNINGS = ["-W", "-Wall", "-Wno-deprecated-volatile", "-Wno-undef-prefix", "-Wno-unknown-warning-option",
             "-Wno-objc-load-method", "-Wno-objc-weak-compat", "-Wno-arc-bridge-casts-disallowed-in-nonarc",
