@@ -29,7 +29,6 @@
 //   FFFFEEEE-DDDD-CCCC-BBBB-AAAA<uid>), audit_token_to_* (libbsm), QoS
 //   queries and overrides (QoS is a scheduling hint: an override is a real
 //   token that changes nothing on the host, like pthread_set_qos_class_self_np),
-//   csr_get_active_config (no System Integrity Protection flags disabled),
 //   and csops(CS_OPS_STATUS) (the process is not code-signed: flags 0).
 //   libbz2's streaming decompressor is darwin/compression/bzip2_stream.cpp's,
 //   installed first here.
@@ -378,11 +377,6 @@ void Leftovers::install() {
         if (s.x[1] != 0) { set_errno(enotsup); return minus_one; }
         if (!s.x[2] || s.x[3] < 4) { set_errno(einval); return minus_one; }
         m.write32(s.x[2], 0);
-        return 0;
-    });
-    fn(libsystem, "_csr_get_active_config", [](CpuState& s, GuestMemory& m) -> Address {
-        if (!s.x[0]) return einval;
-        m.write32(s.x[0], 0);
         return 0;
     });
     // int mbr_uid_to_uuid(uid_t, uuid_t): the compatibility UUID FFFFEEEE-DDDD-CCCC-BBBB-AAAA<uid>.
