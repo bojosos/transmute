@@ -145,9 +145,7 @@ jobs:
 
       - name: Install Clang 21 and the Linux host's packages
         run: |
-          wget -q https://apt.llvm.org/llvm.sh
-          sudo bash llvm.sh 21
-          sudo apt-get update
+          bash scripts/ci/install_llvm.sh
           # The Linux host's libraries (cmake/AlchemyHost.cmake), GStreamer's headers (codecs are
           # loaded at run time), and for the tests: Xvfb, Mesa's lavapipe Vulkan + llvmpipe EGL/GL drivers, fonts.
           sudo apt-get install -y --no-install-recommends ninja-build ccache \
@@ -214,7 +212,7 @@ jobs:
 
       - name: Compiler cache statistics
         if: always()
-        run: ccache --show-stats
+        run: if command -v ccache >/dev/null; then ccache --show-stats; fi
 
   # Six open-source suites, built as SDK-free arm64 macOS programs the way conformance-macos.yml
   # builds them, run under the fx job's alchemy-fx. `conformance.py gate` fails the job only when a
@@ -297,9 +295,7 @@ jobs:
 
       - name: Install Clang 21 and alchemy-fx runtime libraries
         run: |
-          wget -q https://apt.llvm.org/llvm.sh
-          sudo bash llvm.sh 21
-          sudo apt-get update
+          bash scripts/ci/install_llvm.sh
           sudo apt-get install -y --no-install-recommends \
             libxcb1-dev libxcb-xkb-dev libxcb-cursor-dev libxcb-icccm4-dev libxcb-randr0-dev \
             libxcb-xfixes0-dev libxcb-render0-dev libxcb-render-util0-dev libxcb-screensaver0-dev \

@@ -372,9 +372,7 @@ jobs:
 
       - name: Install Clang 21 and Linux host dependencies
         run: |
-          wget -q https://apt.llvm.org/llvm.sh
-          sudo bash llvm.sh 21
-          sudo apt-get update
+          bash scripts/ci/install_llvm.sh
           sudo apt-get install -y --no-install-recommends ninja-build ccache 7zip \
             libxcb1-dev libxcb-xkb-dev libxcb-cursor-dev libxcb-icccm4-dev libxcb-randr0-dev \
             libxcb-xfixes0-dev libxcb-render0-dev libxcb-render-util0-dev libxcb-screensaver0-dev \
