@@ -865,7 +865,44 @@ void install_darwin_support(ProcessContext& context) {
         if (s.x[2] <= value.size()) return std::uint64_t{erange};
         return std::uint64_t{0};
     });
-    install(state, "_perror", [state](auto& s, auto& m) { const auto error = m.read32(state->context.current_thread()->errno_address); std::string value = s.x[0] ? text(m, s.x[0]) : ""; if (!value.empty()) value += ": "; value += error_text(std::bit_cast<std::int32_t>(error)) + '\n'; std::span bytes(reinterpret_cast<const std::uint8_t*>(value.data()), value.size()); while (!bytes.empty()) { const auto result = state->context.output(2, bytes); if (result.error || !result.bytes_written || result.bytes_written > bytes.size()) throw std::runtime_error("Darwin perror output failed"); bytes = bytes.subspan(result.bytes_written); } return s.x[0]; });
+    install(state, "_perror", [state](auto& s, auto& m) {
+        const auto error = m.read32(state->context.current_thread()->errno_address);
+        std::string value = s.x[0] ? text(m, s.x[0]) : "";
+        if (!value.empty()) value += ": ";
+        value += error_text(std::bit_cast<std::int32_t>(error)) + '\n';
+
+        // Darwin flushes stderr, then writes to its descriptor without
+        // changing the FILE's orientation. Keep the stream locked across
+        // short writes and let a failed guest write report its own errno.
+        const auto cell = state->context.resolve(system_library, "___stderrp");
+        if (!cell) throw SupportError{9};
+        const std::array stream{m.read64(cell->address)};
+        if (!stream[0]) throw SupportError{9};
+        struct Buffer {
+            ProcessContext& context;
+            std::uint64_t address;
+            ~Buffer() { context.release_guest(address); }
+        } buffer{state->context, state->context.allocate_guest(value.size())};
+        m.write_bytes(buffer.address, {reinterpret_cast<const std::uint8_t*>(value.data()), value.size()});
+        if (state->call("_flockfile", stream)) return s.x[0];
+        try {
+            const auto flushed = state->call("_fflush", stream);
+            const auto fd = state->call("_fileno", stream);
+            std::uint64_t written = 0;
+            while (fd != UINT64_MAX && written < value.size()) {
+                const std::array<std::uint64_t, 3> args{fd, buffer.address + written, value.size() - written};
+                const auto count = state->call("_write", args);
+                if (!count || count > args[2]) break;
+                written += count;
+            }
+            if (!flushed && written == value.size()) state->context.set_errno(error);
+        } catch (...) {
+            static_cast<void>(state->call("_funlockfile", stream));
+            throw;
+        }
+        static_cast<void>(state->call("_funlockfile", stream));
+        return s.x[0];
+    });
     install(state, "_strsignal", [state](auto& s, auto&) {
         static constexpr const char* descriptions[] = {"Unknown signal", "Hangup", "Interrupt", "Quit", "Illegal instruction", "Trace/BPT trap", "Abort trap", "EMT trap", "Floating point exception", "Killed", "Bus error", "Segmentation fault", "Bad system call", "Broken pipe", "Alarm clock", "Terminated", "Urgent I/O condition", "Stopped (signal)", "Stopped", "Continued", "Child exited", "Stopped (tty input)", "Stopped (tty output)", "I/O possible", "Cputime limit exceeded", "Filesize limit exceeded", "Virtual timer expired", "Profiling timer expired", "Window size changes", "Information request", "User defined signal 1", "User defined signal 2"};
         return state->error_buffer(true, s.x[0] < std::size(descriptions) ? descriptions[s.x[0]] : "Unknown signal: " + std::to_string(s.x[0]));

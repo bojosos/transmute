@@ -425,6 +425,41 @@ void calendar_clocks_and_errors() {
     require(f.call("_strerror_r", {2, output, 2}) == 34, "strerror_r short buffer");
 }
 
+void redirected_perror() {
+    Fixture f;
+    const auto stream = f.memory().read64(f.symbol("___stderrp"));
+    const auto error = f.context.current_thread()->errno_address;
+    const auto ends = f.context.allocate_guest(8);
+    require(!f.call("_pipe", {ends}), "perror pipe");
+    const auto reader = f.memory().read32(ends), writer = f.memory().read32(ends + 4);
+    f.slot(0, 4); // O_NONBLOCK, so a leaked writer fails the read instead of hanging the suite
+    require(!f.call("_fcntl", {reader, 4}), "nonblocking stderr reader");
+    require(f.call("_dup2", {writer, 2}) == 2 && !f.call("_close", {writer}) &&
+            !f.call("_setvbuf", {stream, 0, 0, 64}), "redirect and buffer stderr");
+    f.context.set_errno(2);
+    static_cast<void>(f.call("_perror", {0}));
+    require(f.memory().read32(error) == 2 && !f.call("_fwide", {stream, 0}),
+            "perror must preserve errno and leave stderr unoriented");
+    require(f.call("_fwrite", {f.string("pending "), 1, 8, stream}) == 8, "queue stderr bytes");
+    f.context.set_errno(2);
+    static_cast<void>(f.call("_perror", {f.string("")}));
+    require(f.memory().read32(error) == 2 && !f.call("_close", {2}), "close redirected stderr");
+    const auto buffer = f.context.allocate_guest(128);
+    std::uint64_t total = 0;
+    while (total < 127) {
+        const auto count = f.call("_read", {reader, buffer + total, 127 - total});
+        require(count <= 127 - total, "read redirected stderr");
+        if (!count) break;
+        total += count;
+    }
+    f.memory().write8(buffer + total, 0);
+    require(f.get(buffer) == "No such file or directory\npending No such file or directory\n" &&
+            !f.call("_close", {reader}), "perror must follow pending stderr output");
+    f.context.set_errno(2);
+    static_cast<void>(f.call("_perror", {f.string("closed")}));
+    require(f.memory().read32(error) == 9 && f.output.empty(), "closed stderr must report EBADF without host output");
+}
+
 void locale_environment_selection() {
     Fixture f;
     const auto empty = f.string("");
@@ -512,7 +547,7 @@ void floating_guest_abi(bool jit) {
 int main() {
     try {
         checked_memory_and_format(); bounded_string_helpers(); sorting_and_wide_abi(); calendar_clocks_and_errors();
-        sort_callbacks(); clock_resolution_and_cpu_accounting();
+        sort_callbacks(); clock_resolution_and_cpu_accounting(); redirected_perror();
         locale_environment_selection(); iso_calendar_formatting();
         floating_guest_abi(false); floating_guest_abi(true);
         std::cout << "Alchemy Python support tests passed\n"; return 0;
