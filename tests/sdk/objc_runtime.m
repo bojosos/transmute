@@ -4,6 +4,7 @@
 #import <objc/message.h>
 #import <objc/objc-sync.h>
 #import <objc/NSObject.h>
+#include <pthread.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -241,12 +242,28 @@ static int inspect_accessors(void) {
     return 0;
 }
 
+static void *synchronize_only(void *context) {
+    id lock = (id)context;
+    if (pthread_getspecific(40)) return context;
+    if (objc_sync_enter(lock) || objc_sync_enter(lock) || objc_sync_exit(lock) || objc_sync_exit(lock))
+        return context;
+    return pthread_getspecific(40);
+}
+
 int main(void) {
     @autoreleasepool {
         int realized = inspect_realized_classes();
         if (realized) return realized;
         int first = inspect_initialization();
         if (first) return first;
+        // objc4's first reserved key is needed by +initialize, whereas a
+        // fresh pthread doing only recursive synchronization needs no data.
+        NSObject *lock = [NSObject new];
+        void *threadData = pthread_getspecific(40), *workerResult = NULL;
+        pthread_t worker;
+        if (!lock || !threadData || pthread_create(&worker, NULL, synchronize_only, (void *)lock)) return 61;
+        if (pthread_join(worker, &workerResult) || workerResult || pthread_getspecific(40) != threadData) return 62;
+        [lock release];
         int identity = inspect_class_identity();
         if (identity) return identity;
         int encodings = inspect_encodings();

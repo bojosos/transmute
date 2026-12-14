@@ -1,5 +1,6 @@
 #include <crt_externs.h>
 #include <dispatch/dispatch.h>
+#include <dlfcn.h>
 #include <errno.h>
 #include <pthread.h>
 #include <signal.h>
@@ -29,6 +30,33 @@ static int reaped_as(pid_t pid, int expected) {
 }
 
 static int reaped(pid_t pid) { return reaped_as(pid, 0); }
+
+// Trigger +initialize only in the parent. A fork worker may inspect TSD,
+// but must not call into the Objective-C runtime before exec.
+static int fork_objc_data(int worker) {
+    void *(*lookup)(const char *) = (void *(*)(const char *))dlsym(RTLD_DEFAULT, "objc_getClass");
+    void *(*selector)(const char *) = (void *(*)(const char *))dlsym(RTLD_DEFAULT, "sel_registerName");
+    void *(*send)(void *, void *) = (void *(*)(void *, void *))dlsym(RTLD_DEFAULT, "objc_msgSend");
+    if (!lookup || !selector || !send) return 0;
+    void *root = lookup("NSObject");
+    if (!root || send(root, selector("class")) != root) return 0;
+    struct initialization { int capacity; void **entries; };
+    struct objc_data { struct initialization *list; };
+    struct objc_data *parent = pthread_getspecific(40);
+    if (!parent || !parent->list || parent->list->capacity <= 0 ||
+        !parent->list->entries || parent->list->entries[0]) return 0;
+    pid_t pid = fork();
+    if (!pid) {
+        struct objc_data *child = pthread_getspecific(40);
+        if (!child || !child->list || child->list->capacity <= 0 ||
+            !child->list->entries || child->list->entries[0]) _exit(1);
+        if (worker && (parent == child || parent->list == child->list ||
+                       parent->list->entries == child->list->entries)) _exit(2);
+        child->list->entries[0] = root;
+        _exit(0);
+    }
+    return reaped(pid) && pthread_getspecific(40) == parent && !parent->list->entries[0];
+}
 
 static int pipe_equals(int fd, const char *expected) {
     char data[48];
@@ -227,6 +255,7 @@ int main(int argc, char **argv) {
         if (at_quick_exit(quick_c) || at_quick_exit(quick_b)) return 29;
         if (!fork_quick_exit(1) || !fork_quick_exit(0)) return 30;
     }
+    if (!fork_objc_data(worker_mode)) return 36;
     puts("SDK fork environment passed");
     return 0;
 }

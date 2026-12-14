@@ -28,7 +28,7 @@ FOUNDATION_TESTS = ARC_LAYOUTS | {
     "02-concurrentcat", "blocksAsImps", "cacheflush-constant", "initializeVersusWeak",
     "nonpointerisa", "nsexc", "rr-autorelease", "rr-autorelease-stacklogging",
     "rr-nsautorelease", "supported-inline-refcnt", "taggedNSPointers",
-    "nscdtors", "preAttachedCategories", "unexpectedBuildOutput",
+    "nscdtors", "osVersion", "preAttachedCategories", "unexpectedBuildOutput",
 }
 WARNINGS = ["-W", "-Wall", "-Wno-deprecated-volatile", "-Wno-undef-prefix", "-Wno-unknown-warning-option",
             "-Wno-objc-load-method", "-Wno-objc-weak-compat", "-Wno-arc-bridge-casts-disallowed-in-nonarc",

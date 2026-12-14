@@ -83,6 +83,30 @@ void ObjectStore::adopt_malloc(std::uint64_t address, std::uint64_t size, std::u
         throw std::runtime_error("conflicting malloc-backed compatibility object");
 }
 
+std::shared_ptr<ObjectRecord> ObjectStore::begin_in_place(std::uint64_t address, std::uint64_t size,
+    std::uint64_t class_address, std::uint64_t guest_free, std::function<void(std::uint64_t)> destroy) {
+    if (!address || size < 8 || !class_address || !destroy)
+        throw std::runtime_error("invalid caller-provided Objective-C storage");
+    auto record = std::make_shared<ObjectRecord>();
+    record->address = address;
+    record->size = size;
+    record->class_address = class_address;
+    record->destroy = std::move(destroy);
+    record->in_place = true;
+    record->owned_memory = guest_free != 0;
+    record->guest_free = guest_free;
+    auto& part = shard(address);
+    std::lock_guard lock(part.mutex);
+    if (!part.objects.try_emplace(address, record).second) return {};
+    return record;
+}
+
+void ObjectStore::cancel_in_place(const std::shared_ptr<ObjectRecord>& record) {
+    // Preserve caller storage even when the failed construction used malloc.
+    // finish checks identity in case a callback already retired the record.
+    if (record && record->in_place) finish(record, true);
+}
+
 void ObjectStore::set_immediate_resolver(ImmediateResolver resolver) { immediate_ = std::move(resolver); }
 
 std::shared_ptr<ObjectRecord> ObjectStore::find(std::uint64_t address) const {
@@ -289,9 +313,11 @@ void ObjectStore::note_destructed(std::uint64_t address) {
     // The runtime that keeps a forwarding record's object is freeing it (Swift's
     // swift_deallocClassInstance destructs before it frees, and never calls
     // object_dispose): the record goes with the object.
-    // Outside -dealloc, objc_destructInstance gives a guest malloc block
-    // back to its caller, who can now reuse or free it directly.
-    if (!record->destroying && !record->custom_deallocation && (record->forward_release || record->guest_free))
+    // Outside -dealloc, objc_destructInstance returns a malloc block to
+    // its caller. Non-heap storage always belongs to the caller, including
+    // when a custom -dealloc destructs an instance in place.
+    if ((record->in_place && !record->owned_memory) ||
+        (!record->destroying && !record->custom_deallocation && (record->forward_release || record->guest_free)))
         finish(record, true);
 }
 

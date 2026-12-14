@@ -280,7 +280,9 @@ struct ObjcRuntime::Impl {
         std::atomic<std::uint64_t> default_rr{0}, default_alloc{0};
         // .cxx_construct IMPs root first and .cxx_destruct IMPs leaf first,
         // valid while hooks_generation matches (runtime lock).
-        std::vector<Address> constructors, destructors;
+        struct Constructor { Address implementation, superclass; };
+        std::vector<Constructor> constructors;
+        std::vector<Address> destructors;
         std::uint64_t hooks_generation{};
     };
     // Canonical protocol_t: first definition by name across images wins.
@@ -1028,7 +1030,7 @@ struct ObjcRuntime::Impl {
             uses_root_methods(class_record(value.meta), value.default_alloc, {sel_alloc, sel_alloc_zone});
     }
     // .cxx_construct (construct) or .cxx_destruct IMPs of a class.
-    std::vector<Address> hooks(Class& value, bool construct) {
+    template<bool construct> auto hooks(Class& value) {
         std::lock_guard lock(mutex);
         const auto now = generation.load(std::memory_order_relaxed);
         if (value.hooks_generation != now) {
@@ -1039,12 +1041,14 @@ struct ObjcRuntime::Impl {
             }
             value.constructors.clear(); value.destructors.clear();
             for (auto it = ancestors.rbegin(); it != ancestors.rend(); ++it)
-                if (const auto entry = method(*it, sel_construct, true)) value.constructors.push_back(entry->implementation);
+                if (const auto entry = method(*it, sel_construct, true))
+                    value.constructors.push_back({entry->implementation, cls(*it)->super});
             for (const auto address : ancestors)
                 if (const auto entry = method(address, sel_destruct, true)) value.destructors.push_back(entry->implementation);
             value.hooks_generation = now;
         }
-        return construct ? value.constructors : value.destructors;
+        if constexpr (construct) return value.constructors;
+        else return value.destructors;
     }
     // Calls an IMP with integer arguments: a host native method's handler
     // directly on this thread, anything else through the guest.
@@ -1289,6 +1293,58 @@ struct ObjcRuntime::Impl {
         }
         drain(*thread, token);
     }
+    // objc4's private thread record starts with an initializing-classes
+    // descriptor (int capacity, Class *metaclasses). Keep the active stack
+    // visible during observers, +initialize itself and pool draining. Use
+    // host-owned bounds and addresses even if guest code edits the record.
+    template<class Callback>
+    void with_initializing_class(Address meta, Callback callback) {
+        const auto thread = process.current_thread();
+        if (!thread->pthread_storage || ProcessContext::fork_child_guard()) return callback();
+        auto& memory = process.calling_engine();
+        const auto data = thread->pthread_storage + ThreadContext::objc_offset;
+        const auto key = memory.read64(thread->pthread_storage + ThreadContext::objc_key * 8);
+        const auto index = thread->objc_initializing_depth;
+        if (key != data) {
+            if (key || index) return callback();
+            thread->bind_objc_storage(memory);
+        }
+        if (index >= 65536) throw std::runtime_error("Objective-C class initialization nesting exceeds 65536");
+        const auto list = data + ThreadContext::objc_list_offset;
+        const auto previous = thread->objc_initializing_array;
+        const bool grow = index >= ThreadContext::objc_inline_count && std::has_single_bit(index);
+        const auto entries = grow ? process.allocate_guest(index * 16ULL, 8)
+                                  : (index ? previous : data + ThreadContext::objc_entries_offset);
+        const auto restore = [&] {
+            thread->objc_initializing_array = previous;
+            thread->objc_initializing_depth = index;
+            if (grow) {
+                process.release_guest(entries);
+                memory.write64(list + 8, previous);
+                memory.write32(list, index);
+            } else {
+                memory.write64(entries + index * 8ULL, 0);
+            }
+        };
+        try {
+            if (grow) {
+                // The outer array remains live and unchanged until this
+                // nested initializer returns, including on an exception.
+                memory.copy_bytes(entries, previous, index * 8ULL);
+                memory.fill_bytes(entries + index * 8ULL, 0, index * 8ULL);
+                memory.write64(list + 8, entries);
+                memory.write32(list, index * 2);
+            }
+            memory.write64(entries + index * 8ULL, meta);
+            thread->objc_initializing_array = entries;
+            thread->objc_initializing_depth = index + 1;
+            callback();
+        } catch (...) {
+            try { restore(); } catch (...) {}
+            throw;
+        }
+        restore();
+    }
     void initialize(Address address) {
         auto& value = class_record(address);
         if (value.metaclass || value.initialized.load(std::memory_order_acquire)) return;
@@ -1306,14 +1362,16 @@ struct ObjcRuntime::Impl {
             value.state = Class::State::running; value.owner = std::this_thread::get_id();
         }
         try {
-            std::vector<std::pair<Address, Address>> observers;
-            { std::lock_guard lock(will_initialize_mutex); observers = will_initialize; }
-            for (const auto& [function, context] : observers) static_cast<void>(invoke_imp(function, {context, address}));
-            if (const auto entry = method(value.meta, sel_initialize)) {
-                with_autorelease_pool([&] {
-                    static_cast<void>(invoke_imp(entry->implementation, {address, sel_initialize}));
-                });
-            }
+            with_initializing_class(value.meta, [&] {
+                std::vector<std::pair<Address, Address>> observers;
+                { std::lock_guard lock(will_initialize_mutex); observers = will_initialize; }
+                for (const auto& [function, context] : observers) static_cast<void>(invoke_imp(function, {context, address}));
+                if (const auto entry = method(value.meta, sel_initialize)) {
+                    with_autorelease_pool([&] {
+                        static_cast<void>(invoke_imp(entry->implementation, {address, sel_initialize}));
+                    });
+                }
+            });
             { std::lock_guard lock(value.initialize_mutex); value.state = Class::State::complete; }
             value.initialized.store(true, std::memory_order_release);
             value.initialize_changed.notify_all();
@@ -1698,14 +1756,73 @@ struct ObjcRuntime::Impl {
                 [this](Address self) { deallocate(self); });
         }
         try {
-            for (const auto imp : hooks(value, true))
-                if (!invoke_imp(imp, {object, sel_construct})) throw std::runtime_error("Objective-C instance construction failed");
+            if (!construct(value, object)) throw std::runtime_error("Objective-C instance construction failed");
         } catch (...) { process.objects().dispose(object); throw; }
         return object;
     }
-    void destruct(Address object) {
-        for (const auto imp : hooks(class_record(object_class(object)), false))
+    void destruct(Address object, Address start = 0) {
+        for (const auto imp : hooks<false>(class_record(start ? start : object_class(object))))
             static_cast<void>(invoke_imp(imp, {object, sel_destruct}));
+    }
+    void end_instance(Address object, bool dispose) {
+        auto& objects = process.objects();
+        const auto record = objects.find(object);
+        try {
+            // A destructed, kept object is only freed. Its isa may now
+            // name a zombie class with entirely different destructors.
+            if (!dispose || !objects.destructed(object)) destruct(object);
+            if (dispose) objects.dispose(object);
+            else objects.note_destructed(object);
+        } catch (...) { objects.cancel_in_place(record); throw; }
+    }
+    bool construct(Class& value, Address object) {
+        for (const auto& ctor : hooks<true>(value)) {
+            if (invoke_imp(ctor.implementation, {object, sel_construct})) continue;
+            // A nil result leaves only the superclass portion constructed.
+            if (ctor.superclass) destruct(object, ctor.superclass);
+            return false;
+        }
+        return true;
+    }
+    Address construct_in_place(Address address, Address bytes, transmute::GuestMemory& memory) {
+        if (!address || !bytes || (bytes & 7)) return 0;
+        auto& value = class_record(address);
+        auto& objects = process.objects();
+        if (!value.registered || value.metaclass || value.block || immortal(bytes) || objects.peek(bytes)) return 0;
+
+        // A caller can use a stack buffer, static storage, or a malloc block.
+        // Only the latter should ever go through free on normal disposal.
+        // The size query can enter guest code, so do it before locking layout.
+        Address extent{}, guest_free{};
+        if (const auto size = process.resolve(system_library, "_malloc_size")) {
+            const std::array<Address, 1> args{bytes};
+            extent = process.calling_engine().invoke_callback(size->address, args);
+            if (extent) {
+                if (const auto release = process.resolve(system_library, "_free")) guest_free = release->address;
+            }
+        }
+        std::shared_ptr<ObjectRecord> record;
+        {
+            std::shared_lock allocation(value.allocation_mutex, std::defer_lock);
+            if (value.module) allocation.lock();
+            const auto required = std::max<Address>((static_cast<Address>(value.size) + 7) & ~Address{7}, 8);
+            const auto region = memory.query_region(bytes);
+            if (!region || !region->readable || !region->writable || bytes < region->base ||
+                required > region->size || bytes - region->base > region->size - required ||
+                (extent && extent < required)) return 0;
+            const auto capacity = extent ? std::min(extent, region->size - (bytes - region->base)) : required;
+            record = objects.begin_in_place(bytes, capacity, address, guest_free,
+                [this](Address self) { deallocate(self); });
+        }
+        if (!record) return 0;
+        // Like class_createInstance, constructing storage does not send
+        // +initialize. Constructors can already send messages to self.
+        try {
+            memory.write64(bytes, address);
+            if (construct(value, bytes)) return bytes;
+        } catch (...) { objects.cancel_in_place(record); throw; }
+        objects.cancel_in_place(record);
+        return 0;
     }
     Class* ownership_class(Address object) {
         if (!object || tagged(object)) return nullptr;
@@ -2865,14 +2982,7 @@ struct ObjcRuntime::Impl {
             s.x[0] = copy_words(values, s.x[1], m);
         });
         function("_objc_constructInstance", [this](auto& s, auto& m) {
-            const auto address = s.x[0], bytes = s.x[1];
-            if (!address || !bytes) { s.x[0] = 0; return; }
-            auto& value = class_record(address);
-            initialize(address);
-            m.write64(bytes, address);
-            for (const auto imp : hooks(value, true))
-                if (!invoke_imp(imp, {bytes, sel_construct})) { s.x[0] = 0; return; }
-            s.x[0] = bytes;
+            s.x[0] = construct_in_place(s.x[0], s.x[1], m);
         });
     }
     void install_blocks(Address root) {
@@ -3396,29 +3506,28 @@ struct ObjcRuntime::Impl {
         memory.write64(debugger.table, prototype);
         memory.write32(debugger.table + 8, 0);
         grow_debugger_table();
-        const auto slot = arena_allocate(8);
-        memory.write64(slot, debugger.table);
-        process.install_export(objc_library, "_gdb_objc_realized_classes", {slot, ExportKind::data});
-        const auto mask = arena_allocate(8);
-        memory.write64(mask, ~((1ULL << 63) | 7ULL)); // class_data_bits_t flags and the rw pointer tag
-        process.install_export(objc_library, "_objc_debug_class_rw_data_mask", {mask, ExportKind::data});
-        // Instance isa is a full class pointer. Reference counts live in
-        // ObjectStore, and there is no packed cookie or indexed class table.
-        // These are readable uintptr_t globals, not absolute mask symbols.
-        const auto isa_word = [&](const char* name, Address value) {
+        const auto debugger_word = [&](const char* name, Address value) {
             const auto cell = arena_allocate(sizeof(Address));
             memory.write64(cell, value);
             process.install_export(objc_library, name, {cell, ExportKind::data});
         };
-        isa_word("_objc_debug_isa_class_mask", UINT64_MAX);
-        isa_word("_objc_debug_isa_magic_mask", 0);
-        isa_word("_objc_debug_isa_magic_value", 0);
-        isa_word("_objc_debug_indexed_isa_magic_mask", 0);
-        isa_word("_objc_debug_indexed_isa_magic_value", 0);
-        isa_word("_objc_debug_indexed_isa_index_mask", 0);
-        isa_word("_objc_debug_indexed_isa_index_shift", 0);
-        isa_word("_objc_indexed_classes_count", 0);
-        isa_word("_objc_indexed_classes", 0); // reserved, invalid index zero
+        debugger_word("_gdb_objc_realized_classes", debugger.table);
+        debugger_word("_objc_debug_class_rw_data_mask", ~((1ULL << 63) | 7ULL)); // class_data_bits_t flags and the rw pointer tag
+        // objc_headeropt_rw_t belongs to the dyld shared cache. Alchemy
+        // maps each Mach-O independently, so the debugger pointer is null.
+        debugger_word("_objc_debug_headerInfoRWs", 0);
+        // Instance isa is a full class pointer. Reference counts live in
+        // ObjectStore, and there is no packed cookie or indexed class table.
+        // These are readable uintptr_t globals, not absolute mask symbols.
+        debugger_word("_objc_debug_isa_class_mask", UINT64_MAX);
+        debugger_word("_objc_debug_isa_magic_mask", 0);
+        debugger_word("_objc_debug_isa_magic_value", 0);
+        debugger_word("_objc_debug_indexed_isa_magic_mask", 0);
+        debugger_word("_objc_debug_indexed_isa_magic_value", 0);
+        debugger_word("_objc_debug_indexed_isa_index_mask", 0);
+        debugger_word("_objc_debug_indexed_isa_index_shift", 0);
+        debugger_word("_objc_indexed_classes_count", 0);
+        debugger_word("_objc_indexed_classes", 0); // reserved, invalid index zero
         for (const auto& [address, value] : classes) { static_cast<void>(address); publish_realized(*value); }
 
         // Only the runtime's string-keyed class map is supported. Never interpret
@@ -4336,13 +4445,10 @@ struct ObjcRuntime::Impl {
             if (!s.x[0]) return;
             // A heap block's last _Block_release: its weak references (it has no object record).
             if (is_block(s.x[0])) { process.objects().clear_untracked_references(s.x[0]); return; }
-            destruct(s.x[0]); process.objects().note_destructed(s.x[0]); });
+            end_instance(s.x[0], false);
+        });
         function("_object_dispose", [this](auto& s, auto&) {
-            if (s.x[0]) {
-                // A destructed, kept object (a zombie) is only freed: its isa may name another class now.
-                if (!process.objects().destructed(s.x[0])) destruct(s.x[0]);
-                process.objects().dispose(s.x[0]);
-            }
+            if (s.x[0]) end_instance(s.x[0], true);
             s.x[0] = 0; });
         cleanup = function("___alchemy_objc_cleanup", [this](auto&, auto&) { cleanup_thread(*process.current_thread()); });
         function("_objc_initWeak", [this](auto& s, auto&) { s.x[0] = store_weak(s.x[0], s.x[1], true); });

@@ -103,10 +103,30 @@ struct ThreadContext {
     std::size_t call_ring_next{};
     std::vector<std::string> call_stack;   // with the ring: the traced calls in progress (guest callbacks inside)
     // Darwin's pthread_self plus the direct pthread-specific slots, followed
-    // by the fast lock owner token. A fork worker inherits a private copy.
+    // by the fast lock owner token and an inline objc4 thread record. The
+    // latter is published only on first class initialization on this thread.
     static constexpr std::uint64_t pthread_slots = 768;
-    static constexpr std::uint64_t pthread_storage_size = (pthread_slots + 1) * 8;
+    static constexpr std::uint64_t objc_key = 40, objc_offset = (pthread_slots + 1) * 8;
+    static constexpr std::uint64_t objc_list_offset = 72, objc_entries_offset = objc_list_offset + 16;
+    static constexpr std::uint32_t objc_inline_count = 4;
+    static constexpr std::uint64_t objc_storage_size = objc_entries_offset + objc_inline_count * 8;
+    static constexpr std::uint64_t pthread_storage_size = objc_offset + objc_storage_size;
     std::uint64_t pthread_storage{};
+    std::uint64_t objc_initializing_array{};
+    std::uint32_t objc_initializing_depth{};
+
+    // Rebuild only runtime-owned links. A client may supply its own value
+    // for the reserved pthread key. Never follow or overwrite that value.
+    void bind_objc_storage(transmute::GuestMemory& memory, std::uint32_t count = objc_inline_count) const {
+        const auto data = pthread_storage + objc_offset;
+        memory.write64(data, data + objc_list_offset);
+        memory.write32(data + objc_list_offset, count);
+        memory.write64(data + objc_list_offset + 8, data + objc_entries_offset);
+        memory.write64(pthread_storage + objc_key * 8, data);
+    }
+    [[nodiscard]] bool owns_objc_storage(const transmute::GuestMemory& memory) const {
+        return pthread_storage && memory.read64(pthread_storage + objc_key * 8) == pthread_storage + objc_offset;
+    }
 };
 
 // Owns compatibility state; engine execution and memory internals remain Transmute's.

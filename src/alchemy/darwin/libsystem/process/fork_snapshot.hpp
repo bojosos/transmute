@@ -8,7 +8,7 @@
 namespace alchemy {
 
 class ForkSnapshot {
-    static constexpr std::uint64_t version = 0x354b524f464d4c41ULL;
+    static constexpr std::uint64_t version = 0x364b524f464d4c41ULL;
     static constexpr std::size_t max_ranges = 65536;
     using Memory = transmute::GuestMemory;
     using Range = std::pair<std::uint64_t, std::uint64_t>;
@@ -83,6 +83,9 @@ class ForkSnapshot {
         const auto keys = threads->fork_keys();
         out.word(memory.read64(thread.pthread_storage));
         out.bytes(memory, thread.pthread_storage + 8, (ThreadContext::pthread_slots - 1) * 8);
+        const auto objc = thread.owns_objc_storage(memory);
+        out.word(objc);
+        if (objc) out.bytes(memory, thread.pthread_storage + ThreadContext::objc_offset, ThreadContext::objc_storage_size);
         out.word(keys.next);
         out.word(keys.destructors.size());
         for (const auto& [key, destructor] : keys.destructors) {
@@ -99,6 +102,10 @@ class ForkSnapshot {
         if (!threads || !thread.pthread_storage) Reader::bad();
         in.expect(memory.read64(thread.pthread_storage), "pthread handle");
         memory.write_bytes(thread.pthread_storage + 8, in.take((ThreadContext::pthread_slots - 1) * 8));
+        if (in.count(1)) {
+            memory.write_bytes(thread.pthread_storage + ThreadContext::objc_offset, in.take(ThreadContext::objc_storage_size));
+            thread.bind_objc_storage(memory);
+        }
         DarwinThreads::ForkKeys keys;
         keys.next = in.word();
         if (keys.next < keys.first_dynamic || keys.next > UINT64_MAX - 512) Reader::bad();
@@ -346,6 +353,8 @@ public:
             throw ProcessError(45, "process fork requires a single guest main thread");
         if (!thread->autorelease_pools.empty())
             throw ProcessError(45, "active autorelease pools at fork");
+        if (thread->objc_initializing_depth)
+            throw ProcessError(45, "active Objective-C class initialization at fork");
         const auto [lower, upper] = engine.stack_bounds();
         if (s.sp < lower || s.sp > upper || (s.sp & 15)) throw ProcessError(45, "fork on an alternate guest stack");
         Writer out;

@@ -11,7 +11,9 @@
 #include <set>
 #include <sstream>
 #include <stdexcept>
+#include <string>
 #include <thread>
+#include <utility>
 #include <vector>
 
 namespace {
@@ -99,13 +101,16 @@ void test_native_registration() {
             "interned types changed Method exchange");
     f.call("_objc_release", {object});
 }
-void test_raw_isa_debug_info() {
+void test_debugger_data() {
     Fixture f;
     const auto read = [&](const char* name) {
         const auto symbol = f.process.resolve(alchemy::objc_library, name);
-        require(symbol && symbol->address && symbol->kind == alchemy::ExportKind::data, "missing isa debugger data");
+        require(symbol && symbol->address && symbol->address % alignof(Address) == 0 &&
+                symbol->kind == alchemy::ExportKind::data, "missing or misaligned Objective-C debugger data");
         return f.engine.read64(symbol->address);
     };
+    require(read("_gdb_objc_realized_classes") && !read("_objc_debug_headerInfoRWs"),
+            "individually mapped classes should have a class map and no shared-cache header table");
     const auto mask = read("_objc_debug_isa_class_mask");
     require(mask == UINT64_MAX && !read("_objc_debug_isa_magic_mask") && !read("_objc_debug_isa_magic_value"),
             "isa debugger exported non-pointer bits");
@@ -308,6 +313,85 @@ void test_autorelease_lifetime() {
     f.call("_objc_autoreleasePoolPop", {large});
     require(!f.process.objects().find(object), "finite pool hit the reentrant cleanup limit");
 }
+void test_in_place_construction() {
+    Fixture f;
+    const auto root = f.runtime.find_class("NSObject");
+    const auto base = f.runtime.register_native_class("PlacementBase", root, 16);
+    const auto middle = f.runtime.register_native_class("PlacementMiddle", base, 24);
+    const auto leaf = f.runtime.register_native_class("PlacementLeaf", middle, 32);
+    const auto weak = f.process.allocate_guest(8);
+    enum class Failure { none, nil_result, constructor, destructor, disposal };
+    auto failure = Failure::none;
+    unsigned initialized{};
+    std::string calls;
+    static_cast<void>(f.runtime.add_native_method(leaf, "initialize", [&](auto&, auto&) { ++initialized; }, true, "v@:"));
+    static_cast<void>(f.runtime.add_native_method(base, ".cxx_construct", [&](auto& s, auto& m) {
+        require(f.runtime.object_class(s.x[0]) == leaf, "constructor could not inspect self");
+        m.write64(s.x[0] + 8, 42);
+        calls += 'A';
+    }));
+    static_cast<void>(f.runtime.add_native_method(leaf, ".cxx_construct", [&](auto& s, auto& m) {
+        require(m.read64(s.x[0] + 8) == 42, "subclass ran before superclass construction");
+        calls += 'B';
+        if (failure != Failure::none) f.call("_objc_initWeak", {weak, s.x[0]});
+        if (failure == Failure::nil_result) s.x[0] = 0;
+        if (failure == Failure::constructor) throw std::runtime_error("constructor failed");
+    }));
+    static_cast<void>(f.runtime.add_native_method(leaf, ".cxx_destruct", [&](auto&, auto&) {
+        calls += 'b';
+        if (failure == Failure::destructor || failure == Failure::disposal) throw std::runtime_error("destructor failed");
+    }, false, "v@:"));
+    static_cast<void>(f.runtime.add_native_method(middle, ".cxx_destruct", [&](auto&, auto&) { calls += 'm'; }, false, "v@:"));
+    static_cast<void>(f.runtime.add_native_method(base, ".cxx_destruct", [&](auto&, auto&) { calls += 'a'; }, false, "v@:"));
+
+    constexpr Address buffer = 0x300000000ULL;
+    f.engine.map_memory(buffer, 64);
+    const auto construct = [&] {
+        calls.clear();
+        f.engine.fill_bytes(buffer, 0, 32);
+        return f.call("_objc_constructInstance", {leaf, buffer});
+    };
+    require(!f.call("_objc_constructInstance", {0, buffer}) && !f.call("_objc_constructInstance", {leaf, 0}) &&
+            !f.call("_objc_constructInstance", {leaf, buffer + 1}) &&
+            !f.call("_objc_constructInstance", {leaf, buffer + 40}), "accepted invalid instance storage");
+    f.engine.set_memory_access(buffer, true, false, false);
+    require(!f.call("_objc_constructInstance", {leaf, buffer}), "accepted read-only instance storage");
+    f.engine.set_memory_access(buffer, true, true, false);
+    require(construct() == buffer && calls == "AB" && !initialized, "in-place construction sent +initialize or lost a constructor");
+    require(!f.call("_objc_constructInstance", {base, buffer}) && f.engine.read64(buffer) == leaf,
+            "duplicate construction replaced a live object");
+    require(f.call("_objc_msgSend", {buffer, f.runtime.selector("class")}) == leaf && initialized == 1,
+            "in-place NSObject did not initialize on first message");
+    require(f.call("_objc_initWeak", {weak, buffer}) == buffer && f.call("_objc_retain", {buffer}) == buffer,
+            "in-place object could not be retained or observed");
+    f.call("_objc_release", {buffer});
+    require(f.call("_objc_destructInstance", {buffer}) == buffer && calls == "ABbma" &&
+            !f.process.objects().find(buffer) && !f.engine.read64(weak) && f.engine.read64(buffer + 8) == 42,
+            "in-place destruction lost caller memory, weak cleanup or destructor order");
+    f.call("_objc_destroyWeak", {weak});
+
+    failure = Failure::nil_result;
+    require(!construct() && calls == "ABma" && !f.process.objects().find(buffer) && !f.engine.read64(weak),
+            "failed construction did not unwind just the constructed superclass portion");
+    for (const auto phase : {Failure::constructor, Failure::destructor, Failure::disposal}) {
+        failure = phase;
+        bool threw{};
+        try {
+            if (construct()) f.call(phase == Failure::disposal ? "_object_dispose" : "_objc_destructInstance", {buffer});
+        } catch (const std::runtime_error& error) {
+            threw = std::string_view(error.what()).starts_with(phase == Failure::constructor ? "constructor failed" : "destructor failed");
+        }
+        require(threw && !f.process.objects().find(buffer) && !f.engine.read64(weak),
+                "exception lost its cause or stranded caller storage");
+    }
+    f.call("_objc_destroyWeak", {weak});
+    failure = Failure::none;
+    require(construct() == buffer, "could not reuse caller storage");
+    f.call("_objc_release", {buffer});
+    require(calls == "ABbma" && !f.process.objects().find(buffer) && f.engine.read64(buffer + 8) == 42,
+            "final release mishandled caller storage");
+    f.engine.unmap_memory(buffer);
+}
 void test_raw_ownership() {
     Fixture f;
     // A guest class with 24 bytes of instance storage and ordinary NSObject ownership.
@@ -387,6 +471,18 @@ void test_raw_ownership() {
     f.call("_objc_release_x3", {0, 0, 0, live});
     f.call("_objc_autoreleasePoolPop", {pool});
     require(!live && overrides == 1 && initiated == 1 && frees == 2 && destroyed == 2, "raw [super release] lost its owner");
+
+    // Explicit construction in a malloc block hands storage back unchanged
+    // on destruction, while object_dispose still uses the original allocator.
+    live = f.process.allocate_guest(size);
+    const auto block = live;
+    require(f.call("_objc_constructInstance", {cls, block}) == block &&
+            f.call("_objc_destructInstance", {block}) == block && live == block && !f.process.objects().find(block) && frees == 2,
+            "in-place destruction freed a malloc block");
+    f.engine.fill_bytes(live, 0, size);
+    require(f.call("_objc_constructInstance", {cls, live}) == live, "in-place malloc reuse failed");
+    f.call("_object_dispose", {live});
+    require(!live && frees == 3, "in-place disposal did not return malloc storage exactly once");
 }
 void test_main_queue_dealloc() {
     Fixture f;
@@ -471,6 +567,61 @@ void test_main_queue_dealloc() {
     require(f.process.objects().destructed(storage), "deferred destruction lost caller-owned storage");
     f.call("_object_dispose", {storage});
     require(!f.process.objects().find(storage), "deferred disposal left an object record");
+}
+void test_initializing_thread_data() {
+    Fixture f;
+    const auto thread = f.process.current_thread();
+    thread->pthread_storage = f.process.allocate_guest(alchemy::ThreadContext::pthread_storage_size, 16);
+    const auto key = thread->pthread_storage + 40 * 8;
+    const auto root = f.runtime.find_class("NSObject");
+    require(!f.call("_objc_sync_enter", {root}) && !f.call("_objc_sync_enter", {root}) &&
+            !f.call("_objc_sync_exit", {root}) && !f.call("_objc_sync_exit", {root}) &&
+            !f.engine.read64(key), "recursive synchronization published Objective-C thread data");
+
+    // Even an opaque tag in a pre-existing TSD slot is owned by its caller.
+    f.engine.write64(key, 0x1234);
+    const auto touch = f.runtime.selector("touch");
+    const auto make = [&](std::string name) {
+        const auto cls = f.runtime.register_native_class(std::move(name), root);
+        static_cast<void>(f.runtime.add_native_method(cls, "touch", [](auto& s, auto&) { s.x[0] = 27; }, true));
+        return cls;
+    };
+    const auto foreign = make("ForeignThreadData");
+    require(f.call("_objc_msgSend", {foreign, touch}) == 27 && f.engine.read64(key) == 0x1234, "foreign TSD replaced");
+    f.engine.write64(key, 0);
+
+    std::array<Address, 6> classes{}, metas{};
+    Address temporary{};
+    unsigned visits{};
+    for (std::size_t i = 0; i < classes.size(); ++i) {
+        classes[i] = make("NestedInitializer" + std::to_string(i));
+        metas[i] = f.call("_object_getClass", {classes[i]});
+        static_cast<void>(f.runtime.add_native_method(classes[i], "initialize", [&, i](auto&, auto& m) {
+            ++visits;
+            const auto data = m.read64(key), list = m.read64(data), entries = m.read64(list + 8);
+            require(m.read32(list) > i, "missing initialization stack capacity");
+            for (std::size_t j = 0; j <= i; ++j)
+                require(m.read64(entries + 8 * j) == metas[j], "incorrect nested metaclass order");
+            if (i + 1 == classes.size()) {
+                temporary = entries;
+                throw std::runtime_error("throwing initializer");
+            }
+            try {
+                require(f.call("_objc_msgSend", {classes[i + 1], touch}) == 27, "nested message failed");
+            } catch (const std::runtime_error& error) {
+                if (i != 3 || std::string_view(error.what()) != "throwing initializer") throw;
+            }
+            require(m.read64(key) == data && m.read64(list + 8) == entries && m.read64(entries + i * 8) == metas[i],
+                    "nested initialization lost the parent");
+        }, true));
+    }
+    require(f.call("_objc_msgSend", {classes.front(), touch}) == 27 && visits == classes.size(), "nested +initialize");
+    const auto list = f.engine.read64(f.engine.read64(key)), entries = f.engine.read64(list + 8);
+    require(f.engine.read32(list) == 4 && temporary && f.engine.is_range_available(temporary, 64),
+            "exception leaked temporary metaclass storage");
+    for (unsigned i = 0; i < 4; ++i) require(!f.engine.read64(entries + i * 8), "stale active metaclass");
+    f.process.release_guest(thread->pthread_storage);
+    thread->pthread_storage = 0;
 }
 void test_concurrent_initialization() {
     Fixture f; std::atomic<unsigned> count{};
@@ -1265,13 +1416,15 @@ int main() {
         test_dispatch(false);
         test_dispatch(true);
         test_native_registration();
-        test_raw_isa_debug_info();
+        test_debugger_data();
         test_tagged_pointers();
         test_exchange_cache();
         test_ownership_and_pools();
         test_autorelease_lifetime();
+        test_in_place_construction();
         test_raw_ownership();
         test_main_queue_dealloc();
+        test_initializing_thread_data();
         test_concurrent_initialization();
         test_dynamic_registration();
         test_protected_transaction_rollback();

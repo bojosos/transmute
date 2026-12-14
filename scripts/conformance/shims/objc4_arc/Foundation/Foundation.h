@@ -23,6 +23,13 @@ enum { NSNotFound = __LONG_MAX__, NSUTF8StringEncoding = 4 };
 @interface NSThread : NSObject
 + (NSThread *)currentThread;
 @end
+typedef struct _NSOperatingSystemVersion {
+    NSInteger majorVersion, minorVersion, patchVersion;
+} NSOperatingSystemVersion;
+@interface NSProcessInfo : NSObject
++ (NSProcessInfo *)processInfo;
+- (NSOperatingSystemVersion)operatingSystemVersion;
+@end
 
 typedef struct {
     unsigned long state;

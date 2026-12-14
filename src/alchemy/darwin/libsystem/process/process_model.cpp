@@ -305,8 +305,9 @@ void DarwinServices::Impl::fatal_signal(std::uint32_t signal, const std::string&
         std::cout.flush();
         std::cerr << "alchemy: guest terminated by signal " << signal << ": " << reason << std::endl;
         host::process::terminate_self(context.child_launch ? child_signal_exit_marker | signal : 128U + signal);
+    } else {
+        terminate_by_signal(static_cast<int>(signal), reason);
     }
-    terminate_by_signal(static_cast<int>(signal), reason);
 }
 
 ExecEnvironment DarwinServices::Impl::exec_environment() {
@@ -1061,8 +1062,17 @@ void DarwinServices::Impl::install_process_services() {
                 if (parent_thread->pthread_storage) {
                     std::array<std::uint8_t, ThreadContext::pthread_storage_size> bytes;
                     m.read_bytes(parent_thread->pthread_storage, bytes);
-                    child_thread->pthread_storage = context.allocate_guest(bytes.size(), 16);
+                    const auto count = std::max(ThreadContext::objc_inline_count, parent_thread->objc_initializing_depth);
+                    const auto extra = (count - ThreadContext::objc_inline_count) * 8ULL;
+                    child_thread->pthread_storage = context.allocate_guest(bytes.size() + extra, 16);
                     m.write_bytes(child_thread->pthread_storage, bytes);
+                    if (parent_thread->owns_objc_storage(m)) {
+                        child_thread->bind_objc_storage(m, count);
+                        if (extra) {
+                            const auto entries = child_thread->pthread_storage + ThreadContext::objc_offset + ThreadContext::objc_entries_offset;
+                            m.copy_bytes(entries, parent_thread->objc_initializing_array, count * 8ULL);
+                        }
+                    }
                     set_engine_thread_readonly_pointer(*worker, child_thread->pthread_storage);
                 }
                 const auto result = worker->run();

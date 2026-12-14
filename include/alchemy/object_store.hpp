@@ -29,6 +29,7 @@ struct ObjectRecord {
     std::function<void(std::uint64_t)> destroy;
     bool immortal{}, owned_memory{true};
     bool heap_memory{}; // owned memory came from the engine heap (engine_heap_allocate)
+    bool in_place{}; // explicit objc_constructInstance, possibly in non-heap storage
     std::atomic<bool> destroying{false};
     std::atomic<bool> weakly_referenced{false}; // an Objective-C weak reference names this object
     std::atomic<bool> has_associations{false};
@@ -64,6 +65,12 @@ public:
     // storage and initial +1, and dispose through libSystem after dealloc.
     void adopt_malloc(std::uint64_t address, std::uint64_t size, std::uint64_t class_address,
         std::uint64_t guest_free, std::function<void(std::uint64_t)> destroy);
+    // Reserve a new lifetime before writing the isa or entering constructors.
+    // Only storage positively identified as a malloc block has a guest_free.
+    // A live object at the same address makes construction fail.
+    [[nodiscard]] std::shared_ptr<ObjectRecord> begin_in_place(std::uint64_t address, std::uint64_t size,
+        std::uint64_t class_address, std::uint64_t guest_free, std::function<void(std::uint64_t)> destroy);
+    void cancel_in_place(const std::shared_ptr<ObjectRecord>& record);
     // An object whose reference count another runtime keeps (a heap Block, a
     // guest-implemented string): retain/release forward to the hooks, and the
     // record goes away when `release` reports the object gone or that runtime
