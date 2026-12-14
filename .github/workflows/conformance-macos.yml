@@ -30,8 +30,12 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  guest_llvm:
+    uses: ./.github/workflows/guest-llvm.yml
+
   build:
     name: Build suites (Windows)
+    needs: guest_llvm
     runs-on: windows-latest
     timeout-minutes: 90
     defaults:
@@ -50,9 +54,18 @@ jobs:
           python -I scripts/conformance/build_sysroot.py --sources "$env:RUNNER_TEMP\conformance" --out "$env:RUNNER_TEMP\conformance\out\sysroot"
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
+      - uses: actions/download-artifact@v4
+        with:
+          name: guest-llvm
+          path: ${{ runner.temp }}
+
       - name: Build suites
-        # Tests that need the guest libc++ (not on the runner) report BUILD; the run skips them.
+        # Link against the same install names as the translated runs. The
+        # native runner uses macOS's own libraries. Only the test tree travels.
         run: |
+          New-Item -ItemType Directory -Force artifacts | Out-Null
+          tar.exe -xf "$env:RUNNER_TEMP\guest-llvm.tar" -C artifacts
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
           python -I scripts/conformance/conformance.py build all --sources "$env:RUNNER_TEMP\conformance" --out "$env:RUNNER_TEMP\conformance\out"
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 

@@ -43,6 +43,9 @@ Run from the repository root with a [built engine](../../docs/ALCHEMY_BUILD.md).
 These commands use the Windows defaults. On POSIX the harness defaults to
 `~/conformance` for sources and `~/conformance/out` for results. If using a
 different location, pass both `--sources` and `--out` to `conformance.py`.
+For C++ and Objective-C unwinding, first build the guest LLVM libraries with
+[`build_alchemy_llvm.ps1`](../build_alchemy_llvm.ps1). Use `-Fetch` for a new
+checkout and pass `-Clang` if Visual Studio's LLVM is in another location.
 
 ```powershell
 python -I scripts/conformance/fetch_sources.py --sources C:\dev\conformance
@@ -98,8 +101,10 @@ test's output tail. The artifacts are `conformance-results` on Windows and
 
 ## Ground truth on real macOS
 
-`.github/workflows/conformance-macos.yml` builds the suites on a Windows runner and runs the same
-programs natively on an Apple-silicon runner (`run all --native`). It runs by hand or weekly, and
+`.github/workflows/conformance-macos.yml` builds the suites on Windows with the
+same [guest LLVM build](../../.github/workflows/guest-llvm.yml) as the translated
+jobs. The native Apple Silicon runner uses the system libraries at those
+install names (`run all --native`). The workflow runs by hand or weekly, and
 never gates CI. Download its `conformance-macos-results` artifact, then compare:
 
 ```

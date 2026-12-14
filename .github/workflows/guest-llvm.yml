@@ -1,0 +1,63 @@
+name: Guest LLVM runtimes
+
+on:
+  workflow_call:
+
+permissions:
+  contents: read
+
+jobs:
+  # One set of arm64 Mach-O libraries for both host platforms. Cache only the
+  # final libraries, provenance, notices and headers needed by the C++ tests.
+  guest_llvm:
+    name: Guest LLVM runtimes (arm64 macOS)
+    runs-on: windows-latest
+    timeout-minutes: 30
+    defaults:
+      run:
+        shell: powershell
+    steps:
+      - run: git config --global core.autocrlf false
+      - uses: actions/checkout@v5
+      - name: Restore guest libraries and libc++ headers
+        id: guest_cache
+        uses: actions/cache@v4
+        with:
+          path: ${{ runner.temp }}/guest-llvm.tar
+          key: conformance-llvm-v1-${{ hashFiles('runtime/include/**', 'runtime/THIRD_PARTY_NOTICES.md', 'scripts/build_alchemy_llvm.ps1') }}
+      - name: Check out the pinned LLVM runtime sources
+        if: steps.guest_cache.outputs.cache-hit != 'true'
+        uses: actions/checkout@v5
+        with:
+          repository: llvm/llvm-project
+          ref: ab4b5a2db582958af1ee308a790cfdb42bd24720
+          path: artifacts/alchemy-llvm-source
+          persist-credentials: false
+          sparse-checkout: |
+            compiler-rt/lib/builtins
+            libunwind/include
+            libunwind/src
+            libcxxabi/include
+            libcxxabi/src
+            libcxx/include
+            libcxx/src
+      - name: Build and pack LLVM with the Alchemy SDK
+        if: steps.guest_cache.outputs.cache-hit != 'true'
+        run: |
+          . scripts/dev/build_env.ps1 -CacheDirectory "$env:RUNNER_TEMP\sccache"
+          $clang = @(
+            (Join-Path $env:VCINSTALLDIR 'Tools\Llvm\x64\bin\clang.exe'),
+            (Join-Path $env:VCINSTALLDIR 'Tools\Llvm\bin\clang.exe'),
+            (Get-Command clang.exe -ErrorAction SilentlyContinue).Source
+          ) | Where-Object { $_ -and (Test-Path -LiteralPath $_) -and (Test-Path -LiteralPath (Join-Path (Split-Path $_) 'ld64.lld.exe')) } | Select-Object -First 1
+          if (-not $clang) { throw 'Clang with ld64.lld not found' }
+          & scripts/build_alchemy_llvm.ps1 -Clang $clang
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          tar.exe -cf "$env:RUNNER_TEMP\guest-llvm.tar" '--exclude=*.o' '--exclude=*.flags' -C artifacts alchemy-llvm-arm64 alchemy-llvm-source/libcxx/include
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+      - uses: actions/upload-artifact@v4
+        with:
+          name: guest-llvm
+          path: ${{ runner.temp }}/guest-llvm.tar
+          if-no-files-found: error
+          retention-days: 1
