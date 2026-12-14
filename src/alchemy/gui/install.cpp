@@ -3,6 +3,7 @@
 #include "alchemy/deferred_frameworks.hpp"
 #include "alchemy/host/process.hpp"
 #include "alchemy/macho.hpp"
+#include "alchemy/objc_runtime.hpp"
 #include "alchemy/process_context.hpp"
 #include "alchemy/gui/fill_provider.hpp"
 #include "alchemy/gui/value_provider.hpp"
@@ -45,6 +46,7 @@
 #include "alchemy/darwin/libsystem/install.hpp"
 #include "alchemy/darwin/security/install.hpp"
 
+#include <array>
 #include <stdexcept>
 #include <string_view>
 
@@ -162,12 +164,28 @@ bool simple_image(const MachOImage& image) {
 enum class InstallSet { all, command_line, remaining };
 
 void install_set(gui::InstallContext install, InstallSet set) {
-    for (const auto& installer : installers) {
-        if (set != InstallSet::all && installer.command_line != (set == InstallSet::command_line)) continue;
-        registration_audit::Scope scope(installer.name);
-        installer.install(install);
-        if (perf::enabled()) perf::phase(std::string("providers: ") + installer.name);
+    // Installers can send Objective-C messages to inspect class clusters.
+    // Lazy installation can run inside dlsym on a thread with an existing
+    // guest pool. Release only the temporaries made by registration.
+    auto& process = install.process;
+    const auto push = process.resolve(objc_library, "_objc_autoreleasePoolPush");
+    const auto pop = process.resolve(objc_library, "_objc_autoreleasePoolPop");
+    if (!push || !pop) throw std::runtime_error("framework registration requires Objective-C autorelease pools");
+    auto& engine = process.calling_engine();
+    const std::array token{engine.invoke_callback(push->address, {})};
+    const auto drain = [&] { static_cast<void>(engine.invoke_callback(pop->address, token)); };
+    try {
+        for (const auto& installer : installers) {
+            if (set != InstallSet::all && installer.command_line != (set == InstallSet::command_line)) continue;
+            registration_audit::Scope scope(installer.name);
+            installer.install(install);
+            if (perf::enabled()) perf::phase(std::string("providers: ") + installer.name);
+        }
+    } catch (...) {
+        try { drain(); } catch (...) {} // keep the registration failure
+        throw;
     }
+    drain();
 }
 
 } // namespace

@@ -38,8 +38,13 @@ std::filesystem::path scratch_directory() {
 void startup_and_immutable_copies(Fixture& f) {
     // This must run first, before any guest sends on the shared fixture.
     const auto thread = f.process.current_thread();
-    require(thread->autorelease_pools.empty() && thread->unpooled_autoreleases.empty(),
-            "provider installation left pending guest autoreleases");
+    require(thread->autorelease_pools.empty(), "provider installation left an open guest pool");
+    if (!thread->unpooled_autoreleases.empty()) {
+        const auto first = thread->unpooled_autoreleases.front();
+        const auto name = f.read_text(f.call(objc, "_object_getClassName", {first}));
+        throw std::runtime_error("provider installation left " + std::to_string(thread->unpooled_autoreleases.size()) +
+                                 " unpooled guest objects, first class " + name);
+    }
     const auto pool = f.call(objc, "_objc_autoreleasePoolPush");
     const auto zone = f.send(f.cls("NSTimeZone"), "localTimeZone");
     const auto copy = f.send(zone, "copyWithZone:", {0});
