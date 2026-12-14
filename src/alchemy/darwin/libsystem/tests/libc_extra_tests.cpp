@@ -91,6 +91,59 @@ void test_search(Fixture& f) {
     require(f.engine.read64(one) == 0, "remque unlinks");
 }
 
+void test_os_collections(Fixture& f) {
+    auto& memory = static_cast<transmute::GuestMemory&>(f.engine);
+    const auto config = f.process.allocate_guest(16), original = f.process.allocate_guest(24);
+    memory.write64(config, 0);
+    memory.write32(config + 8, 3);
+    f.sys("_os_map_128_init", {original, config, 1});
+    for (Address i = 0; i < 96; ++i) f.sys("_os_map_128_insert", {original, 0, i, 1000 + i});
+    for (Address i = 0; i < 96; i += 2)
+        require(f.sys("_os_map_128_delete", {original, 0, i}) == 1000 + i, "delete by both key words");
+
+    // Move the opaque object as part of relocating its enclosing allocation.
+    const auto table = f.process.allocate_guest(32);
+    memory.write64(table + 24, UINT64_MAX);
+    memory.copy_bytes(table, original, 24);
+    memory.fill_bytes(original, 0, 24);
+    require(f.sys("_os_map_128_count", {table}) == 48, "collection survives a guest move");
+    for (Address i = 0; i < 96; ++i)
+        require(f.sys("_os_map_128_find", {table, 0, i}) == (i % 2 ? 1000 + i : 0), "probe across deleted keys");
+
+    const auto block = f.process.allocate_guest(40);
+    memory.fill_bytes(block, 0, 40);
+    const auto visit = f.process.install_function("_test_os_map_visit", [&f, table, block](auto& s, auto& m) {
+        const auto key = s.x[2], value = s.x[3];
+        require(s.x[0] == block && s.x[1] == 0 && value == 1000 + key, "128-bit map block argument registers");
+        require(f.sys("_os_map_128_find", {table, 0, key}) == value, "lookup from a map callback");
+        m.write64(block + 32, m.read64(block + 32) + 1);
+        s.x[0] = 0;
+    });
+    memory.write64(block + 16, visit);
+    f.sys("_os_map_128_foreach", {table, block});
+    require(memory.read64(block + 32) == 1, "false ends iteration");
+    f.sys("_os_map_128_clear", {table, 0});
+    f.sys("_os_map_128_insert", {table, 1, 0, 77});
+    require(f.sys("_os_map_128_count", {table}) == 1 && f.sys("_os_map_128_find", {table, 1, 0}) == 77,
+            "map is reusable after clear");
+    f.sys("_os_map_128_destroy", {table});
+    require(memory.read64(table + 24) == UINT64_MAX, "map fits the 24-byte Darwin object");
+
+    const auto key = f.text("guest"), equal = f.text("guest"), pointer = f.process.allocate_guest(8);
+    memory.write64(pointer, key);
+    f.sys("_os_map_str_init", {table, 0, 1});
+    f.sys("_os_map_str_insert", {table, key, pointer});
+    require(f.sys("_os_map_str_entry", {table, equal}) == key && f.sys("_os_map_str_find", {table, equal}) == pointer,
+            "string entry keeps the original address");
+    f.sys("_os_map_str_destroy", {table});
+    f.sys("_os_set_str_ptr_init", {table, 0, 1});
+    f.sys("_os_set_str_ptr_insert", {table, pointer});
+    require(f.sys("_os_set_str_ptr_delete", {table, equal}) == pointer &&
+            !f.sys("_os_set_str_ptr_count", {table}), "string set returns the pointer to the stored string");
+    f.sys("_os_set_str_ptr_destroy", {table});
+    require(memory.read64(pointer) == key && f.read(key) == "guest", "collection payloads remain caller-owned");
+}
+
 void test_stdlib(Fixture& f) {
     require(f.sys("_putenv", {f.text("ALCHEMY_PUTENV=yes")}) == 0 && f.read(f.sys("_getenv", {f.text("ALCHEMY_PUTENV")})) == "yes", "putenv");
     require(f.sys("_putenv", {f.text("novalue")}) == UINT64_MAX, "putenv without '=' fails");
@@ -231,6 +284,7 @@ int main() {
         stage("strings"); test_strings(f);
         stage("wide"); test_wide(f);
         stage("search"); test_search(f);
+        stage("os collections"); test_os_collections(f);
         stage("stdlib"); test_stdlib(f);
         stage("time, ctype, signals"); test_time_ctype_signals(f);
         stage("io and paths"); test_io_paths(f);

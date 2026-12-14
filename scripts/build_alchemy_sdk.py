@@ -118,6 +118,7 @@ def verify(sdk, temp, engine, compiler, linker, env, blender_source, llvm_source
          "SDK Foundation compatibility passed"),
         (tests / "formatters.m", ["-fblocks", "-fno-objc-exceptions"], ["Foundation"], "SDK formatters passed"),
         (tests / "dispatch.c", ["-std=c11", "-fblocks"], [], "SDK dispatch passed"),
+        (tests / "os_collections.c", ["-std=c11", "-fblocks"], [], "SDK OS collections passed"),
         (tests / "events.c", ["-std=c11"], ["CoreServices", "CoreFoundation"], "SDK events passed"),
         (tests / "mach.c", ["-std=c11"], [], "SDK Mach passed"),
         (tests / "common_crypto.c", ["-std=c11"], [], "SDK CommonCrypto passed"),

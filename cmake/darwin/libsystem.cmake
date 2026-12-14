@@ -19,6 +19,7 @@ target_sources(alchemy_core PRIVATE
     src/alchemy/darwin/libsystem/misc/locale.cpp
     src/alchemy/darwin/libsystem/misc/support.cpp
     src/alchemy/darwin/libsystem/misc/libc_extra.cpp
+    src/alchemy/darwin/libsystem/misc/os_collections.cpp
     src/alchemy/darwin/libsystem/misc/native.cpp
     src/alchemy/darwin/libsystem/misc/numeric.cpp
     src/alchemy/darwin/libsystem/misc/numeric_math.cpp
