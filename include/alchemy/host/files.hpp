@@ -40,6 +40,10 @@ inline constexpr std::uint32_t open_owner_only = 1, open_create_read_only = 2, o
 // returns the bytes transferred (a read returns 0 at end of file).
 [[nodiscard]] Result<std::size_t> read(Handle file, Bytes buffer);
 [[nodiscard]] Result<std::size_t> write(Handle file, ConstBytes data);
+// A single regular-file append. The host chooses EOF as part of the write
+// and sets the shared position to the end of the bytes actually written.
+// Leaves the open flags unchanged. No seek-then-write fallback.
+[[nodiscard]] Result<std::size_t> write_append(Handle file, ConstBytes data);
 // The handle's position (lseek); handles duplicated from one open share it.
 enum class Whence : std::uint8_t { set, current, end };
 [[nodiscard]] Result<std::uint64_t> seek(Handle file, std::int64_t offset, Whence whence);

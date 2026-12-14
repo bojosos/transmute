@@ -10,6 +10,7 @@ Result<std::size_t> write_at(Handle, ConstBytes, std::uint64_t) { return Error::
 Result<std::uint64_t> size(Handle) { return Error::unsupported; }
 Result<std::size_t> read(Handle, Bytes) { return Error::unsupported; }
 Result<std::size_t> write(Handle, ConstBytes) { return Error::unsupported; }
+Result<std::size_t> write_append(Handle, ConstBytes) { return Error::unsupported; }
 Result<Attributes> attributes(std::string_view) { return Error::unsupported; }
 Result<Times> times(std::string_view) { return Error::unsupported; }
 Result<Volume> volume(std::string_view) { return Error::unsupported; }

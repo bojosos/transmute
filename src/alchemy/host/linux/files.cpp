@@ -13,7 +13,6 @@
 
 #include <dirent.h>
 #include <fcntl.h>
-#include <linux/fs.h>
 #include <poll.h>
 #include <sys/eventfd.h>
 #include <sys/file.h>
@@ -22,6 +21,7 @@
 #include <sys/stat.h>
 #include <sys/statvfs.h>
 #include <sys/sysmacros.h>
+#include <sys/uio.h>
 #include <sys/xattr.h>
 #include <termios.h>
 #include <unistd.h>
@@ -456,6 +456,22 @@ Result<std::size_t> write(Handle file, ConstBytes data) {
         if (put >= 0) return static_cast<std::size_t>(put);
         if (errno != EINTR) return last_error();
     }
+}
+
+Result<std::size_t> write_append(Handle file, ConstBytes data) {
+    if (data.empty()) return write(file, data);
+#ifdef RWF_APPEND
+    // RWF_APPEND applies only to this call. Offset -1 updates the shared
+    // open-file description, unlike an explicit pwritev2 offset.
+    const iovec part{const_cast<std::byte*>(data.data()), data.size()};
+    for (;;) {
+        const auto put = pwritev2(fd_of(file), &part, 1, -1, RWF_APPEND);
+        if (put >= 0) return static_cast<std::size_t>(put);
+        if (errno != EINTR) return last_error();
+    }
+#else
+    return Error::unsupported;
+#endif
 }
 
 Result<std::uint64_t> seek(Handle file, std::int64_t offset, Whence whence) {

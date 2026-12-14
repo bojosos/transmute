@@ -137,6 +137,14 @@ Result<std::size_t> write(Handle file, ConstBytes data) {
     return static_cast<std::size_t>(done);
 }
 
+Result<std::size_t> write_append(Handle file, ConstBytes data) {
+    if (data.empty()) return write(file, data);
+    // These are synchronous file handles. WriteFile interprets both
+    // OVERLAPPED offsets set to all ones as a write at EOF and updates
+    // the shared file pointer before returning.
+    return write_at(file, data, UINT64_MAX);
+}
+
 Result<std::uint64_t> size(Handle file) {
     LARGE_INTEGER value{};
     if (!GetFileSizeEx(win32::native(file), &value)) return win32::last_error();

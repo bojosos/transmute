@@ -225,12 +225,42 @@ void file_table(const std::string& directory) {
     {
         auto sequential = files::open(path, files::Access::read, files::Create::open_existing, files::open_sequential);
         require(static_cast<bool>(sequential), "open_sequential");
+        require(!files::write_append(*sequential, std::as_bytes(std::span("!", 1))), "append on a read-only handle");
         host::close(*sequential);
         auto appender = files::open(path, files::Access::write, files::Create::open_existing, files::open_append);
         require(static_cast<bool>(appender), "open_append");
         require(*files::write(*appender, std::as_bytes(std::span("zz", 2))) == 2, "an append-only write");
         host::close(*appender);
-        require(*files::size(file.get()) == 2 && files::set_size(file.get(), 0), "the append landed at the end");
+        require(*files::size(file.get()) == 2, "the append landed at the end");
+    }
+    {
+        const auto append_copy = host::duplicate(file.get());
+        const auto opened_peer = files::open(path, files::Access::read_write, files::Create::open_existing);
+        require(append_copy && opened_peer, "duplicate and independent append writers");
+        host::OwnedHandle alias(*append_copy), peer(*opened_peer);
+        require(files::seek(peer.get(), 9, files::Whence::set).value_or(0) == 9 &&
+                files::write_append(peer.get(), {}).value_or(1) == 0 &&
+                files::seek(peer.get(), 0, files::Whence::current).value_or(0) == 9, "empty append moved the position");
+        // Either order is valid. Each writer must end at its own byte,
+        // including the alias whose position we inspect via the original.
+        bool peer_ok = false;
+        std::thread writer([&] {
+            peer_ok = files::write_append(peer.get(), std::as_bytes(std::span("b", 1))).value_or(0) == 1;
+        });
+        const auto put = files::write_append(alias.get(), std::as_bytes(std::span("a", 1)));
+        writer.join();
+        const auto a = files::seek(file.get(), 0, files::Whence::current).value_or(0);
+        const auto b = files::seek(peer.get(), 0, files::Whence::current).value_or(0);
+        require(peer_ok && put.value_or(0) == 1 && ((a == 3 && b == 4) || (a == 4 && b == 3)),
+                "per-write append positions");
+        std::array<std::byte, 4> bytes{};
+        require(files::seek(alias.get(), 0, files::Whence::set) &&
+                files::write(file.get(), std::as_bytes(std::span("Z", 1))).value_or(0) == 1 &&
+                files::size(file.get()).value_or(0) == 4 && files::seek(file.get(), 0, files::Whence::set) &&
+                files::read(file.get(), bytes).value_or(0) == 4 &&
+                std::memcmp(bytes.data(), a == 3 ? "Zzab" : "Zzba", 4) == 0, "append placement or leaked append mode");
+        require(files::set_size(file.get(), 0) && files::seek(file.get(), 0, files::Whence::set),
+                "reset the append fixture");
     }
     require(*files::write(file.get(), std::as_bytes(std::span("abcdef", 6))) == 6 && *files::seek(file.get(), 0, files::Whence::current) == 6,
         "write moves the position");
@@ -677,6 +707,7 @@ void null_backend() {
     require(host::sync::create_event(true, false).error() == host::Error::unsupported, "null create_event fails");
     require(host::files::open("x", host::files::Access::read, host::files::Create::open_existing).error() == host::Error::unsupported,
         "null open fails");
+    require(host::files::write_append({}, {}).error() == host::Error::unsupported, "null per-write append");
     require(host::process::usage().error() == host::Error::unsupported && host::process::list().error() == host::Error::unsupported,
         "null process queries fail");
     require(host::process::priority().error() == host::Error::unsupported && host::process::set_priority(0).error() == host::Error::unsupported &&
