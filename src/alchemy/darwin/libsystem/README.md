@@ -10,7 +10,11 @@ libproc, SysV IPC), for `/usr/lib/libSystem.B.dylib` and its re-exports.
   `misc/{support,locale,native,numeric*,libsystem_extra}.cpp`,
   `process/{threads,launch,shell,shared_wait,process_tree}.cpp`,
   `vm/`, `malloc/` and `fs/{record_locks,symlink_records}.cpp`. One owner per
-  name: libm is `misc/numeric_math.cpp`'s.
+  name: libm is `misc/numeric_math.cpp`'s. The physical stack walker in
+  `misc/native.cpp` serves both `backtrace` and `backtrace_from_fp`.
+  `misc/locale.cpp` supplies `querylocale`, `nl_langinfo` and `rpmatch`.
+  German message locales accept “j” and “y” for yes. Other message
+  locales currently use the C locale's yes and no responses.
 * **GUI** (alchemy-fx): in-process and cross-process Mach IPC (`mach/`), and
   the pieces first written for a renderer plug-in (`*/libsystem_*.cpp`), Qt WebEngine
   (`mach/machsys.cpp`), Chrome (`misc/leftovers.cpp`) and QLab
@@ -25,8 +29,10 @@ libproc, SysV IPC), for `/usr/lib/libSystem.B.dylib` and its re-exports.
   for Win32 (`src/alchemy/host/win32/`) and Linux (`src/alchemy/host/linux/`).
 * **stdio** (core): FILE objects over descriptors (`services.cpp`, `fs/files.cpp`), or over a
   backend without one (`fs/memory_streams.cpp`: fmemopen, open_memstream, open_wmemstream,
-  funopen). Nothing is buffered: every write reaches the descriptor at once, so setvbuf,
-  setbuf, setbuffer and setlinebuf accept every mode and fpurge only drops a pushed-back byte.
+  funopen). Output supports unbuffered, line-buffered and fully buffered writes.
+  The STDBUF environment settings select automatic buffering for descriptors.
+  Explicit setvbuf, setbuf, setbuffer and setlinebuf settings take precedence.
+  fpurge discards pending output and a pushed-back input byte.
   fscanf/vfscanf/scanf/vscanf read the stream (`misc/native.cpp`), sscanf/vsscanf a string;
   the wide forms (fwscanf, wscanf, swscanf and their va_list forms, wprintf/vwprintf/vfwprintf,
   fputws, fgetws, putwc/putwchar/getwchar, fwide) work on ASCII formats; gets, ctermid and
@@ -124,7 +130,7 @@ libproc, SysV IPC), for `/usr/lib/libSystem.B.dylib` and its re-exports.
   Alchemy's own format, through the guest's open/read/write) and `net/rpc_nis.cpp`.
 * **BSD leftovers** (alchemy-fx, `install_libsystem_gaps`): `misc/bsd_extra.cpp` (memrchr,
   strchrnul, explicit_bzero, wcstoimax/wcstoumax, wctrans/towctrans, sranddev, devname_r,
-  getbsize, rpmatch, timeoff, strptime_l, getpass/readpassphrase, the pwcache lookups
+  getbsize, timeoff, strptime_l, getpass/readpassphrase, the pwcache lookups
   user_from_uid and friends, backtrace_symbols_fd, get/setiopolicy_np (kept, no host hint),
   pthread_is_threaded_np, the `__stpcpy_chk` family, fmtcheck and the out-of-line ctype helpers)
   and `net/netdb_extra.cpp` (gethostbyname2 and getipnodeby* over getaddrinfo, herror,
@@ -178,8 +184,8 @@ libproc, SysV IPC), for `/usr/lib/libSystem.B.dylib` and its re-exports.
   deallocate/strncpy, host_kernel_version, clock_sleep, mach_task_is_self,
   mach_vm_behavior_set, bootstrap_look_up2/register2); in `misc/bsd_extra.cpp` libproc dirty
   tracking (this process's own; no launchd acts on it), the membership compatibility UUIDs with
-  getpwuuid(_r), backtrace_from_fp/backtrace_image_offsets, minherit, setmode/getmode, the
-  statfs64 forms, atof_l and querylocale; the getsectbyname/getsegbyname/get_etext family in
+  getpwuuid(_r), backtrace_image_offsets, minherit, setmode/getmode, the
+  statfs64 forms and atof_l. The getsectbyname/getsegbyname/get_etext family is in
   `mach/machsys.cpp`; the *printf_l forms and posix_spawnattr_{set,get}archpref_np (core). random's initstate/setstate keep one generator per state array
   (`misc/libsystem_runtime.cpp`, with the compiler-rt 128-bit, overflow, half-precision and
   complex builtins); Blocks introspection is `misc/libsystem_extra.cpp`'s. sigsuspend, sigpause

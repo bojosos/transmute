@@ -190,6 +190,27 @@ void run(bool jit) {
     require(trace("_backtrace_async", 4) == 2 && !f.engine.read32(extra), "physical frame cycle");
     f.engine.write64(frame, UINT64_MAX - 15);
     require(trace("_backtrace_async", 4) == 2 && !f.engine.read32(extra), "broken physical frame");
+    // Two recursive callers share a PC. The last LR points outside guest
+    // code, just as a guest callback's synthetic return to the host does.
+    f.engine.write64(frame, continuation);
+    f.engine.write64(continuation + 8, (1ULL << 59) | (bridge + 64));
+    f.engine.write64(continuation + 16, 0);
+    f.engine.write64(continuation + 24, chain);
+    const auto from_fp = [&](std::uint64_t start) {
+        const auto fn = f.context.resolve("/usr/lib/libSystem.B.dylib", "_backtrace_from_fp");
+        require(fn.has_value(), "missing frame-pointer backtrace provider");
+        const std::array<std::uint64_t, 5> args{start, addresses, 4, frame, fn->address};
+        return f.engine.invoke_callback(bridge + 128, args);
+    };
+    require(from_fp(0) == 3 && f.engine.read64(addresses) == bridge + 140 &&
+            f.engine.read64(addresses + 8) == bridge + 64 && f.engine.read64(addresses + 16) == bridge + 64,
+            "null FP did not use the ordinary return address and physical frame chain");
+    f.engine.write64(addresses + 16, 0xfeedface);
+    require(from_fp(frame) == 2 && f.engine.read64(addresses) == bridge + 64 &&
+            f.engine.read64(addresses + 8) == bridge + 64 && f.engine.read64(addresses + 16) == 0xfeedface,
+            "saved FP lost recursion or included the non-code return");
+    require(from_fp(continuation) == 1 && f.engine.read64(addresses) == bridge + 64,
+            "saved FP did not start at the supplied record's LR");
     f.context.release_guest(thread->pthread_storage);
     thread->pthread_storage = original_storage;
     // longjmp is implemented (darwin_libsystem_extra); an invalid jmp_buf is a diagnostic.

@@ -297,6 +297,7 @@ struct LocaleData {
     std::uint64_t lconv_addr{};
     bool utf8_ctype() const noexcept { return is_utf8_name(categories[1]); }
     bool latin1_ctype() const noexcept { return categories[1].ends_with(".ISO8859-1"); }
+    bool german_messages() const noexcept { return categories[5].starts_with("de_DE."); }
     bool extended_character(std::uint32_t value, bool wide) const noexcept {
         return (wide && utf8_ctype()) || (value <= 255 && latin1_ctype());
     }
@@ -667,11 +668,23 @@ DarwinLocaleServices install_darwin_locale(ProcessContext& context) {
     state->language_info[50] = point;
     language_value(52, "^[yY]"); language_value(53, "^[nN]");
     language_value(54, "yes"); language_value(55, "no"); language_value(57, "md");
-    for (const auto localized : {false, true}) install(context, localized ? "_nl_langinfo_l" : "_nl_langinfo", [state, empty, localized](auto& s, auto& m) {
+    // Both interfaces consult LC_MESSAGES, independently of the encoding
+    // and numeric categories. The German affirmative accepts y as well as j.
+    const std::array german{state->intern_name_locked("^[jJyY]"), state->language_info[53],
+                            state->intern_name_locked("ja"), state->intern_name_locked("nein")};
+    install(context, "_rpmatch", [state](auto& s, auto& m) -> std::uint64_t {
+        const auto first = m.read8(s.x[0]);
+        if (first == 'y' || first == 'Y') return 1;
+        if (first == 'n' || first == 'N') return 0;
+        if ((first == 'j' || first == 'J') && state->snapshot_locale(0, false).german_messages()) return 1;
+        return UINT64_MAX;
+    });
+    for (const auto localized : {false, true}) install(context, localized ? "_nl_langinfo_l" : "_nl_langinfo", [state, empty, localized, german](auto& s, auto& m) {
         const auto data = state->snapshot_locale(localized ? s.x[1] : 0, localized);
         if (s.x[0] == 0 && data.utf8_ctype()) return state->utf8_codeset; // CODESET
         if (s.x[0] == 0 && data.latin1_ctype()) return state->latin1_codeset;
         if (s.x[0] == 50) return m.read64(state->active_lconv(localized ? s.x[1] : 0, localized)); // RADIXCHAR
+        if (s.x[0] >= 52 && s.x[0] <= 55 && data.german_messages()) return german[s.x[0] - 52];
         // POSIX specifies an empty string for an unrecognized item.
         return s.x[0] < state->language_info.size() ? state->language_info[static_cast<std::size_t>(s.x[0])] : empty;
     }, 0);

@@ -843,14 +843,17 @@ void test_b11(Fixture& f) {
     require(f.sys("_mbr_uuid_to_id", {uuid, id, type}) == 2, "another UUID: ENOENT");
     // Frame-pointer backtraces.
     const auto frames = f.process.allocate_guest(64), addresses = f.process.allocate_guest(32);
-    f.engine.write64(frames, frames + 32); f.engine.write64(frames + 8, 0x1111);
-    f.engine.write64(frames + 32, 0); f.engine.write64(frames + 40, 0x2222);
-    require(f.sys("_backtrace_from_fp", {frames, addresses, 4}) == 2 && f.engine.read64(addresses) == 0x1111 &&
-            f.engine.read64(addresses + 8) == 0x2222, "backtrace_from_fp");
+    const auto code = f.process.allocate_guest(16);
+    f.engine.write32(code, 0xd65f03c0); f.engine.write32(code + 4, 0xd65f03c0);
+    f.engine.set_memory_access(code, true, false, true);
+    f.engine.write64(frames, frames + 32); f.engine.write64(frames + 8, code);
+    f.engine.write64(frames + 32, 0); f.engine.write64(frames + 40, code + 4);
+    require(f.sys("_backtrace_from_fp", {frames, addresses, 4}) == 2 && f.engine.read64(addresses) == code &&
+            f.engine.read64(addresses + 8) == code + 4, "backtrace_from_fp");
     f.engine.write64(frames, (1ULL << 60) | (frames + 32));
     f.engine.write64(frames + 32, frames);
     require(f.sys("_backtrace_from_fp", {frames + 32, addresses, 4}) == 2 &&
-            f.engine.read64(addresses) == 0x2222 && f.engine.read64(addresses + 8) == 0x1111,
+            f.engine.read64(addresses) == code + 4 && f.engine.read64(addresses + 8) == code,
             "frame traversal crosses stacks and terminates on repeated frame pointers");
     require(f.sys("_backtrace_from_fp", {frames, 1, 1}) == 0, "backtrace rejects inaccessible output");
     const auto offsets = f.process.allocate_guest(20), none = f.process.allocate_guest(8);

@@ -16,7 +16,6 @@
 #include <string>
 #include <string_view>
 #include <tuple>
-#include <unordered_set>
 #include <utility>
 #include <vector>
 
@@ -24,14 +23,14 @@
 //   <string.h>    memrchr, strchrnul, explicit_bzero
 //   <inttypes.h>  wcstoimax, wcstoumax; <wctype.h> wctrans, towctrans
 //   <stdlib.h>    sranddev, devname_r, getbsize,
-//                 rpmatch; arc4random_stir and arc4random_addrandom do nothing (arc4random
+//                 arc4random_stir and arc4random_addrandom do nothing (arc4random
 //                 reads the host's random source on every call, there is no pool to stir)
 //   <stdio.h>     fgetwln (over fgetln)
 //   <unistd.h>    getwd; mkfifoat, mknodat, mkpathat_np (relative to a directory descriptor); setmode, getmode
 //   <libproc.h>   proc_track_dirty, proc_set_dirty, proc_get_dirty, proc_clear_dirty (this process's own
 //                 state; no launchd acts on it), proc_libversion
 //   <membership.h> mbr_gid_to_uuid, mbr_uuid_to_id (the compatibility UUIDs); getpwuuid, getpwuuid_r
-//   <execinfo.h>  backtrace_from_fp, backtrace_image_offsets
+//   <execinfo.h>  backtrace_image_offsets
 //   minherit (vm_inherit), statfs64/fstatfs64/getfsstat64/getmntinfo64, atof_l, querylocale
 //   <time.h>      timeoff, strptime_l (the "C" locale); ualarm is process/process_model.cpp's
 //   <unistd.h>    getpass; <readpassphrase.h> readpassphrase (echo off on a terminal)
@@ -370,14 +369,6 @@ void install_libsystem_bsd_extra(Provider& p) {
         if (s.x[1]) m.write64(s.x[1], static_cast<std::uint64_t>(count * unit));
         return bsize_header;
     }, 0);
-    // int rpmatch(const char*): 1 for a yes ("y"/"Y"), 0 for a no ("n"/"N"), -1 otherwise ("C" locale).
-    p.libsystem("_rpmatch", [](CpuState& s, GuestMemory& m) -> std::uint64_t {
-        const auto first = m.read8(s.x[0]);
-        if (first == 'y' || first == 'Y') return 1;
-        if (first == 'n' || first == 'N') return 0;
-        return static_cast<std::uint64_t>(-1);
-    });
-
     // char* getwd(char* buf): getcwd into buf (MAXPATHLEN, 1024); on failure the error text is there.
     p.libsystem("_getwd", [p](CpuState& s, GuestMemory& m) -> std::uint64_t {
         if (p.call(libsystem_library, "_getcwd", {s.x[0], 1024})) return s.x[0];
@@ -555,29 +546,6 @@ void install_libsystem_bsd_extra(Provider& p) {
     });
 
     // ---- <execinfo.h> ----
-    // int backtrace_from_fp(void* fp, void** array, int size): the return addresses of the frame
-    // chain from fp ({previous fp, lr} records; pointer authentication bits cleared).
-    p.libsystem("_backtrace_from_fp", [](CpuState& s, GuestMemory& m) -> std::uint64_t {
-        const auto size = std::min<std::int32_t>(static_cast<std::int32_t>(s.x[2]), 1024);
-        constexpr std::uint64_t pointer_mask = 0x0000ffffffffffffULL;
-        std::unordered_set<std::uint64_t> seen;
-        std::int32_t count = 0;
-        auto out = s.x[1];
-        for (auto frame = s.x[0] & pointer_mask; frame && !(frame & 15) && count < size && seen.insert(frame).second;) {
-            const auto source = m.query_region(frame);
-            if (!source || !source->readable || source->size < 16 || frame - source->base > source->size - 16) break;
-            const std::uint64_t next = m.read64(frame) & pointer_mask, address = m.read64(frame + 8) & pointer_mask;
-            if (!address) break;
-            const auto destination = m.query_region(out);
-            if (!destination || !destination->writable || destination->size < 8 ||
-                out - destination->base > destination->size - 8) throw Errno{efault};
-            m.write64(out, address);
-            ++count;
-            out += 8;
-            frame = next;
-        }
-        return static_cast<std::uint32_t>(count);
-    }, 0);
     // void backtrace_image_offsets(void* const* array, struct image_offset* offsets, int size):
     // {uuid_t of the image (its LC_UUID), uint32_t offset from its header} per address; zeros for
     // an address in no image.

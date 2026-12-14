@@ -278,20 +278,24 @@ struct StackTrace {
 // Only read guest frame records. A stack switch can make the next FP lower
 // than its predecessor, so address ordering alone cannot detect cycles.
 StackTrace walk_frames(ProcessContext& context, const transmute::CpuState& state,
-                       transmute::GuestMemory& memory, std::uint32_t capacity,
-                       bool asynchronous, std::uint64_t entry = 0) {
+                       transmute::GuestMemory& memory, std::uint64_t output,
+                       std::uint32_t capacity, bool asynchronous, std::uint64_t entry = 0,
+                       std::uint64_t start_fp = 0) {
     constexpr std::uint64_t pointer_mask = 0x0000ffffffffffffULL;
     StackTrace result;
     const auto append = [&](std::uint64_t pc) {
         const auto code = memory.query_region(pc);
         if (!pc || !code || !code->executable) return false;
-        memory.write64(state.x[0] + result.frames++ * 8ULL, pc);
+        memory.write64(output + result.frames++ * 8ULL, pc);
         return true;
     };
-    if (entry && capacity) memory.write64(state.x[0] + result.frames++ * 8ULL, entry);
-    if (result.frames >= capacity || !append(state.x[30] & pointer_mask)) return result;
+    if (entry && capacity) memory.write64(output + result.frames++ * 8ULL, entry);
+    // At a provider boundary x30 is the guest call site. An explicit frame
+    // starts at its saved LR instead. Both paths stop at the first return
+    // outside executable guest memory, including the return to the host.
+    if (result.frames >= capacity || (!start_fp && !append(state.x[30] & pointer_mask))) return result;
     std::unordered_set<std::uint64_t> seen;
-    auto frame = state.x[29] & pointer_mask;
+    auto frame = (start_fp ? start_fp : state.x[29]) & pointer_mask;
     while (result.frames < capacity && !(frame & 15) && accessible(memory, frame, 16, false) &&
            seen.insert(frame).second) {
         const auto saved = memory.read64(frame);
@@ -384,7 +388,17 @@ void install_darwin_native(ProcessContext& context) {
             state.x[0] = frames;
             return;
         }
-        state.x[0] = walk_frames(context, state, memory, static_cast<std::uint32_t>(count), false).frames;
+        state.x[0] = walk_frames(context, state, memory, state.x[0], static_cast<std::uint32_t>(count), false).frames;
+    }));
+    static_cast<void>(context.install_function("_backtrace_from_fp", [&context](auto& state, auto& memory) {
+        const auto count = std::min<std::int32_t>(std::bit_cast<std::int32_t>(static_cast<std::uint32_t>(state.x[2])), 1024);
+        if (count <= 0) { state.x[0] = 0; return; }
+        if (!accessible(memory, state.x[1], static_cast<std::uint64_t>(count) * 8, true)) {
+            context.set_errno(14); state.x[0] = 0; return;
+        }
+        // backtrace_set_pcs_func only replaces the ordinary backtrace collector.
+        state.x[0] = walk_frames(context, state, memory, state.x[1], static_cast<std::uint32_t>(count),
+                                 false, 0, state.x[0]).frames;
     }));
     for (const auto* name : {"_thread_stack_pcs", "_thread_stack_async_pcs", "_backtrace_async"}) {
         const bool stack = std::string_view(name) != "_backtrace_async";
@@ -398,7 +412,7 @@ void install_darwin_native(ProcessContext& context) {
                 context.set_errno(14); state.x[0] = 0; return;
             }
             const auto entry = stack ? context.resolve(library, name).value().address : 0;
-            const auto trace = walk_frames(context, state, memory, capacity, asynchronous, entry);
+            const auto trace = walk_frames(context, state, memory, state.x[0], capacity, asynchronous, entry);
             if (extra) memory.write32(extra, stack ? trace.frames : trace.task);
             state.x[0] = stack ? (asynchronous ? trace.task : static_cast<unsigned>(trace.task != 0)) : trace.frames;
         }));

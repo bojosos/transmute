@@ -11,6 +11,23 @@ _Static_assert(sizeof(struct image_offset) == 20, "Darwin compact image offset")
 static unsigned versions;
 
 __attribute__((noinline, disable_tail_calls))
+static int inspect_saved_frame(unsigned level, void *saved) {
+    enum { save_at = 2, trace_at = 5, skipped = trace_at - save_at + 1 };
+    if (level == save_at) saved = __builtin_frame_address(0);
+    if (level < trace_at) return inspect_saved_frame(level + 1, saved);
+    void *all[32], *suffix[32];
+    int total = backtrace(all, 32);
+    int count = backtrace_from_fp(saved, suffix, 32);
+    // Each saved LR identifies the caller. Include every recursive call,
+    // with the same bottom of stack as the ordinary trace.
+    if (total <= skipped || total == 32 || count != total - skipped) return 12;
+    for (int i = 0; i < count; ++i)
+        if (suffix[i] != all[i + skipped]) return 13;
+    if (backtrace_from_fp(NULL, suffix, 32) != total || suffix[1] != all[1]) return 14;
+    return 0;
+}
+
+__attribute__((noinline, disable_tail_calls))
 static int inspect_frames(void) {
     void *pcs[8] = {0};
     int n = backtrace(pcs, 8);
@@ -47,6 +64,8 @@ static int inspect_frames(void) {
 
 int main(void) {
     int result = inspect_frames();
+    if (result) return result;
+    result = inspect_saved_frame(0, NULL);
     if (result) return result;
     puts("SDK stack walk passed");
     return 0;

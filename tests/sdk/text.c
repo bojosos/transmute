@@ -1,5 +1,6 @@
 #include <ctype.h>
 #include <errno.h>
+#include <langinfo.h>
 #include <locale.h>
 #include <regex.h>
 #include <stdio.h>
@@ -123,6 +124,14 @@ int main(void) {
         strcmp(querylocale(LC_TIME_MASK, local), "en_US.UTF-8") ||
         strcmp(querylocale(LC_MONETARY_MASK, local), "C") || MB_CUR_MAX_L(local) != 1) return 11;
     int status = check_regex(local);
+    if (newlocale(LC_MESSAGES_MASK, "de_DE.ISO8859-1", local) != local ||
+        strcmp(nl_langinfo_l(YESSTR, local), "ja") || strcmp(nl_langinfo_l(NOSTR, local), "nein") ||
+        !strchr(nl_langinfo_l(YESEXPR, local), 'j') || strcmp(nl_langinfo_l(CODESET, local), "US-ASCII"))
+        return 81;
+    if (rpmatch("ja") != -1 || uselocale(local) != previous || rpmatch("Ja\n") != 1 ||
+        rpmatch("yes") != 1 || rpmatch("nein") || rpmatch(" j") != -1 ||
+        strcmp(nl_langinfo(YESSTR), "ja") || uselocale(previous) != local || rpmatch("j") != -1)
+        return 82;
     freelocale(local);
     if (status) return status;
     status = check_vis();

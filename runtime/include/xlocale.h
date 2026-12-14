@@ -1,6 +1,7 @@
 #ifndef ALCHEMY_XLOCALE_H
 #define ALCHEMY_XLOCALE_H
 #include "locale.h"
+#include "langinfo.h"
 #include "ctype.h"
 #include "wctype.h"
 #define MB_CUR_MAX_L(locale) (___mb_cur_max_l(locale))
