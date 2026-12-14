@@ -18,6 +18,7 @@
 #include <sys/event.h>
 #include <sys/mman.h>
 #include <sys/resource.h>
+#include <sys/stat.h>
 #include <sys/wait.h>
 #include <unistd.h>
 #include <util.h>
@@ -218,6 +219,56 @@ static int fork_refused(void) {
     if (!pid) _exit(1);
     if (pid > 0) { (void)reaped(pid); return 0; }
     return pid == -1 && errno == ENOTSUP;
+}
+
+static int fork_directory_fds(void) {
+    char root[] = "/tmp/sdk-fork-dir-XXXXXX", path[64], moved[64];
+    if (!mkdtemp(root)) return 0;
+    snprintf(path, sizeof path, "%s/current", root);
+    snprintf(moved, sizeof moved, "%s/original", root);
+    int ok = 0, plain = -1, dir = -1, item = -1;
+    if (mkdir(path, 0700)) goto done;
+    plain = open(path, O_RDONLY | O_CLOEXEC);
+    dir = open(path, O_RDONLY | O_DIRECTORY);
+    if (plain < 0 || dir < 0 || fcntl(plain, F_SETFL, O_NONBLOCK)) goto done;
+    item = openat(dir, "item", O_WRONLY | O_CREAT | O_EXCL, 0600);
+    if (item < 0 || write(item, "x", 1) != 1 || close(item)) goto done;
+    item = -1;
+    pid_t pid = fork();
+    if (!pid) {
+        if (fcntl(plain, F_GETFD) != FD_CLOEXEC || fcntl(plain, F_GETFL) != O_NONBLOCK ||
+            fcntl(dir, F_GETFD) || fcntl(dir, F_GETFL)) _exit(66);
+        char byte;
+        int file = openat(plain, "item", O_RDONLY);
+        if (file < 0 || read(file, &byte, 1) != 1 || byte != 'x' || close(file) ||
+            unlinkat(dir, "item", 0) || close(plain) || close(dir)) _exit(67);
+        _exit(0);
+    }
+    if (!reaped(pid) || fcntl(plain, F_GETFD) != FD_CLOEXEC) goto done;
+    item = openat(dir, "item", O_RDONLY);
+    if (item != -1 || errno != ENOENT) goto done;
+    // Neither an active cursor nor a live directory stream can be recreated
+    // from a path. Refusal must not change the parent's cursor or stream.
+    if (lseek(dir, 1, SEEK_SET) != 1 || !fork_refused() || lseek(dir, 0, SEEK_CUR) != 1 ||
+        close(dir)) goto done;
+    dir = -1;
+    DIR *stream = opendir(path);
+    if (!stream) goto done;
+    int usable = fork_refused() && readdir(stream);
+    if (closedir(stream) || !usable) goto done;
+    // Replacing the path must not silently retarget the original descriptor.
+    if (rename(path, moved) || !fork_refused() || mkdir(path, 0700) || !fork_refused()) goto done;
+    ok = 1;
+done:
+    if (item >= 0) close(item);
+    if (dir >= 0) close(dir);
+    if (plain >= 0) {
+        if (!ok) unlinkat(plain, "item", 0);
+        close(plain);
+    }
+    rmdir(moved);
+    rmdir(path);
+    return !rmdir(root) && ok;
 }
 
 // A loader callback has guest depth one, just like main, but still needs
@@ -649,6 +700,7 @@ int main(int argc, char **argv) {
         if (error) return error;
         if (!fork_stream_refusals()) return 64;
         if (!fork_file_streams()) return 65;
+        if (!fork_directory_fds()) return 66;
         if (!strcmp(mode, "auto")) return fork_automatic();
     }
     const int process_mode = mode && !strcmp(mode, "process");

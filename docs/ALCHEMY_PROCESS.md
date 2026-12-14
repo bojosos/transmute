@@ -313,7 +313,7 @@ For the process route, automatic mode rechecks the guest after prepare
 handlers. It returns `ENOTSUP` for a guest that has already started another
 thread, used a dynamic loader handle or activated additional framework
 providers after startup. It also checks for outstanding asynchronous I/O,
-timers, unsupported streams, directory descriptors, traversal handles, live POSIX
+timers, unsupported streams, directory cursors, traversal handles, live POSIX
 named semaphores and dispatch objects. Closing temporary handles can
 make a later attempt eligible. A refused capture or failed launch never
 replays the child in a worker. Explicit `worker` and `process` keep their
@@ -403,6 +403,14 @@ mappings, and the parent can collect status with `waitpid`.
   dispositions and mask, the inactive alternate stack and guest credentials.
   Pending signals start empty. Shared file and anonymous mappings use inherited
   sections, so writes remain visible across processes.
+* Both process routes can inherit an untouched directory descriptor opened
+  with `O_RDONLY` or `O_DIRECTORY`. The child keeps its status flags,
+  `FD_CLOEXEC` and guest root interpretation. The parent checks the path
+  against the device, file number and creation time recorded at open. The
+  child verifies the same identity before acknowledging restoration. A
+  missing or replaced directory, unavailable identity, live `DIR *`, or a
+  cursor created by a directory read, seek or duplication prevents capture
+  with `ENOTSUP`. These descriptors remain path-based after restoration.
 * The child gets private copies of the standard `FILE` records and ordinary
   descriptor-backed streams from `fopen`, `fdopen` and `tmpfile`. Their guest
   addresses, access modes, pending output, EOF and error indicators, byte or

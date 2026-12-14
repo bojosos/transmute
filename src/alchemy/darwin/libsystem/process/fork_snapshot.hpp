@@ -10,7 +10,7 @@
 namespace alchemy {
 
 class ForkSnapshot {
-    static constexpr std::uint64_t version = 0x454b524f464d4c41ULL;
+    static constexpr std::uint64_t version = 0x464b524f464d4c41ULL;
     static constexpr std::uint64_t pty_tag = 0x31305954504d4c41ULL; // ALMPTY01
     static constexpr std::size_t max_ranges = 65536;
     using Memory = transmute::GuestMemory;
@@ -577,6 +577,16 @@ public:
         }
     }
 
+    // A real directory FD can be recreated from its path only while the
+    // path still names the object opened by the guest. Never substitute a
+    // fresh cursor for a shared offset, snapshot listing or dup alias.
+    template<class File>
+    static bool pristine_directory(const File& file) {
+        if (!file.directory || file.closed || file.directory_cursor || !file.directory_identity) return false;
+        const auto info = host::files::metadata(path_text(file.path));
+        return info && info->directory && info->created_ns && File::directory_id(*info) == *file.directory_identity;
+    }
+
     // Auto selects a process before creating the CRT and mapping shared
     // memory. Recheck after prepare callbacks, before duplicating handles.
     // Never replay a child in a worker after refusing a process snapshot.
@@ -601,16 +611,13 @@ public:
         std::lock_guard lock(services.mutex);
         if (services.real_timer_thread || services.real_timer_due)
             throw ProcessError(45, "active interval timer at automatic fork");
-        if (services.pending_streams || !services.directories.empty() ||
+        if (services.pending_streams ||
             !services.copy_states.empty() || !services.network_results.empty() ||
             !services.network_interface_results.empty() || !services.spawn_actions.empty() ||
             !services.spawn_attributes.empty())
             throw ProcessError(45, "live host library state at automatic fork");
         // write_stdio checks each stream against the actual fork table,
         // after descriptors that cannot be inherited have been removed.
-        for (const auto& entry : services.files)
-            if (entry.second->directory)
-                throw ProcessError(45, "directory descriptor at automatic fork");
     }
 
     template<class Services, class Table>
@@ -694,9 +701,19 @@ public:
             for (const auto function : context.quick_exit_functions_) out.word(function);
         }
         out.word(table.slots.size());
-        for (const auto& [fd, slot] : table.slots) { out.word(static_cast<unsigned>(fd)); out.word(slot.cloexec); }
+        for (const auto& [fd, slot] : table.slots) {
+            out.word(static_cast<unsigned>(fd)); out.word(slot.cloexec);
+            const auto& file = *slot.file;
+            out.word(file.directory);
+            if (!file.directory) continue;
+            if (!pristine_directory(file))
+                throw ProcessError(45, "active or unverified directory descriptor at fork");
+            out.word(file.guest_root);
+            for (const auto value : *file.directory_identity) out.word(value);
+        }
         {
             std::lock_guard lock(services.mutex);
+            if (!services.directories.empty()) throw ProcessError(45, "open directory stream at fork");
             write_sections(out, services, sections);
             write_stdio(out, services, table, engine);
             for (const auto& action : services.signal_actions) {
@@ -790,6 +807,15 @@ public:
         for (const auto& fd : launch.fds) {
             in.expect(static_cast<unsigned>(fd.fd), "descriptor number");
             services.set_descriptor_cloexec(fd.fd, in.count(1) != 0);
+            const bool directory = fd.kind == ChildFdKind::directory;
+            in.expect(directory, "directory descriptor");
+            if (!directory) continue;
+            const auto entry = services.files.find(fd.fd);
+            if (entry == services.files.end() || !pristine_directory(*entry->second)) Reader::bad();
+            auto& file = *entry->second;
+            file.guest_root = in.count(1) != 0;
+            if (file.guest_root && file.path != services.translate_path("/")) Reader::bad();
+            for (const auto value : *file.directory_identity) in.expect(value, "directory identity");
         }
         read_sections(in, services, launch);
         read_stdio(in, services, engine);
