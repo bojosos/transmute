@@ -70,7 +70,7 @@ struct DarwinThreads::Impl : std::enable_shared_from_this<Impl> {
         std::thread host;
         std::mutex mutex;
         std::condition_variable changed;
-        bool detached{}, joining{}, joined{}, finished{}, terminated{}, notifying{};
+        bool detached{}, joining{}, joined{}, finished{}, terminated{}, notifying{}, borrowed_stack{};
         unsigned suspend_count{};
         std::uint64_t result{};
         std::uint64_t stack_size{};   // as libpthread reports it (pthread_get_stacksize_np)
@@ -303,6 +303,28 @@ struct DarwinThreads::Impl : std::enable_shared_from_this<Impl> {
     }
 
     bool stopping() { return closing.load() || process.requested_exit().has_value(); }
+    // Called with metadata locked after the FX rendezvous. A host-backed
+    // object can be discarded only when its guest bytes describe all of its
+    // remaining state. In particular pthread_once completion lives here.
+    bool fork_sync_idle() const {
+        const auto idle = [](const auto& table, auto check) {
+            for (const auto& entry : table) {
+                std::unique_lock lock(entry.second->gate, std::try_to_lock);
+                if (!lock || !check(*entry.second)) return false;
+            }
+            return true;
+        };
+        const auto no_waiters = [](const Condition& c) {
+            return !c.waiters && !c.tickets && c.queue.empty();
+        };
+        return attributes.empty() && thread_attributes.empty() && mutex_shared.empty() &&
+            condition_attributes.empty() && once.empty() &&
+            idle(mutexes, [](const Mutex& m) { return !m.owner && !m.waiters && !m.depth && !m.type; }) &&
+            idle(conditions, no_waiters) && idle(address_waits, no_waiters) &&
+            idle(rwlocks, [](const Rwlock& r) { return !r.writer && !r.waiting_writers && r.readers.empty(); }) &&
+            idle(guards, [](const Guard& g) { return !g.owner; });
+    }
+
     // Deferred cancellation: whether the calling thread has a request and cancellation enabled.
     bool cancel_due() {
         if (cancel_count.load(std::memory_order_relaxed) == 0) return false;
@@ -628,6 +650,7 @@ struct DarwinThreads::Impl : std::enable_shared_from_this<Impl> {
         const auto output = state.x[0];
         auto worker = std::make_shared<Worker>();
         worker->detached = attribute.detached;
+        worker->borrowed_stack = attribute.stack_top != 0;
         worker->suspend_count = start_suspended ? 1U : 0U;
         // The extra 12 KiB belong to libpthread's own allocation. A client
         // supplies exactly the usable range and remains responsible for it.
@@ -2041,6 +2064,215 @@ DarwinThreads::~DarwinThreads() {
 }
 void DarwinThreads::join_workers() { impl_->join_all(); }
 void DarwinThreads::cleanup_thread(ThreadContext& thread) { impl_->cleanup(thread); }
+
+namespace {
+// The reference engine has no cooperative safe points.
+struct NoWorkerPause {
+    explicit operator bool() const noexcept { return false; }
+    bool release() const noexcept { return false; }
+};
+
+template<class Engine>
+auto pause_workers(Engine& engine, std::span<Engine* const> peers) {
+    // One deadline for the whole roster. A worker blocked in a host provider
+    // must not stall fork indefinitely or be suspended with a host lock held.
+    constexpr auto timeout = std::chrono::milliseconds(250);
+    if constexpr (requires { engine.try_pause_for_fork(peers, timeout); })
+        return engine.try_pause_for_fork(peers, timeout);
+    else return NoWorkerPause{};
+}
+
+template<class Engine>
+std::pair<std::uint64_t, std::uint64_t> peer_stack(const Engine& engine) {
+    if constexpr (requires { engine.materialized_stack_bounds(); }) return engine.materialized_stack_bounds();
+    else return {};
+}
+} // namespace
+
+struct DarwinThreads::ForkPeers::State {
+    using Engine = transmute::ReferenceEngine;
+    using Pause = decltype(pause_workers(std::declval<Engine&>(), std::span<Engine* const>{}));
+    struct Peer {
+        std::shared_ptr<Impl::Worker> worker;
+        bool suspended{};
+        // A suspended pthread periodically wakes to check for shutdown.
+        // Give that brief lock holder time to finish, with a single bounded
+        // budget per pass and without holding the registry mutex.
+        std::unique_lock<std::mutex> pin(std::chrono::steady_clock::time_point deadline) const {
+            std::unique_lock lock(worker->mutex, std::defer_lock);
+            while (!lock.try_lock()) {
+                if (std::chrono::steady_clock::now() >= deadline) return {};
+                std::this_thread::yield();
+            }
+            if (worker->joining || worker->joined || worker->notifying || worker->terminated ||
+                worker->finished || !worker->host.joinable()) return {};
+            return lock;
+        }
+    };
+    std::shared_ptr<Impl> owner;
+    std::vector<Peer> peers;
+    std::vector<std::uint64_t> identities;
+    std::uint64_t generation{}, seen{};
+    std::vector<ForkRange> ranges;
+    // In reverse destruction order, unlock the workers and release FX before
+    // dropping the references that keep the engines alive.
+    Pause pause;
+    std::vector<std::unique_lock<std::mutex>> locks;
+
+    bool unchanged() const {
+        if (!pause || owner->stopping() || owner->process.thread_identities() != identities ||
+            owner->process.threads_seen() != seen) return false;
+        std::unique_lock lock(owner->metadata, std::try_to_lock);
+        return lock && generation == owner->worker_generation && owner->workers.size() == peers.size();
+    }
+
+    bool collect_ranges() {
+        std::vector<ImageRuntimeInfo> images;
+        auto& memory = owner->process.main_engine();
+        const auto append = [&](std::uint64_t address, std::uint64_t size, bool stack = false) {
+            if (!size || !accessible(memory, address, size)) return false;
+            ranges.push_back({address, size, stack});
+            return true;
+        };
+        for (const auto& [worker, suspended] : peers) {
+            const auto& thread = *worker->context;
+            if (thread.exiting_process || thread.exit_value || thread.priority_scope || thread.dispatch_qos ||
+                thread.objc_initializing_depth || !thread.objc_exception_handlers.empty() ||
+                thread.autorelease_storage || !thread.autorelease_pools.empty() || !thread.unpooled_autoreleases.empty() ||
+                thread.dlerror_address || !worker->initial_keys.empty()) return false;
+            if (!append(worker->handle, thread_object_size) || memory.read64(worker->handle + 8) ||
+                !append(thread.errno_address, 8)) return false;
+            if (suspended) {
+                if (thread.pthread_storage || thread.tlv_table || !thread.tls_blocks.empty()) return false;
+            } else if (!append(thread.pthread_storage, ThreadContext::pthread_storage_size) ||
+                       memory.read64(thread.pthread_storage) != worker->handle) return false;
+            if (thread.tlv_table && !append(thread.tlv_table, Impl::tlv_table_entries * 8)) return false;
+            if (!thread.tls_blocks.empty() && images.empty()) images = owner->process.images();
+            for (const auto& [module, base] : thread.tls_blocks) {
+                std::uint64_t size = 0;
+                for (const auto& image : images) for (const auto& tls : image.tls) {
+                    if (tls.module_id != module) continue;
+                    if (size || tls.zero_fill_size > UINT64_MAX - tls.initial_data.size()) return false;
+                    size = tls.initial_data.size() + tls.zero_fill_size;
+                }
+                if (!append(base, size)) return false;
+            }
+            // A stack query can materialize even a never-started stack.
+            const auto [low, high] = peer_stack(*worker->engine);
+            if (suspended && !low && !high) continue;
+            if (high <= low || high - low > EngineAdapter::maximum_stack_size || !append(low, high - low, true))
+                return false;
+        }
+        return true;
+    }
+};
+
+DarwinThreads::ForkPeers::ForkPeers() noexcept = default;
+DarwinThreads::ForkPeers::~ForkPeers() = default;
+DarwinThreads::ForkPeers::ForkPeers(ForkPeers&&) noexcept = default;
+DarwinThreads::ForkPeers& DarwinThreads::ForkPeers::operator=(ForkPeers&&) noexcept = default;
+DarwinThreads::ForkPeers::operator bool() const noexcept { return state_ && state_->pause; }
+std::span<const DarwinThreads::ForkRange> DarwinThreads::ForkPeers::ranges() const noexcept {
+    if (!state_) return {};
+    return state_->ranges;
+}
+
+bool DarwinThreads::ForkPeers::release() {
+    auto hold = std::move(state_);
+    if (!hold) return false;
+    const bool unchanged = hold->unchanged();
+    hold->locks.clear();
+    if (!hold->pause.release() || !unchanged) return false;
+    error_ = 0;
+    reason_ = "";
+    return true;
+}
+
+DarwinThreads::ForkPeers DarwinThreads::park_for_fork() {
+    const auto refuse = [](const char* reason, std::uint32_t error = libsystem::darwin::enotsup) {
+        ForkPeers failed;
+        failed.reason_ = reason;
+        failed.error_ = error;
+        return failed;
+    };
+    auto& process = impl_->process;
+    if (&process.calling_engine() != &process.main_engine() || in_fork_handler() || Impl::hook_context().owner)
+        return refuse("process fork requires the main guest outside pthread callbacks");
+    const auto caller = process.current_thread();
+    auto state = std::make_unique<ForkPeers::State>();
+    state->owner = impl_;
+    state->seen = process.threads_seen();
+    state->identities.push_back(caller->identity);
+    {
+        std::unique_lock lock(impl_->metadata, std::try_to_lock);
+        if (!lock) return refuse("busy pthread registry at fork", eagain);
+        state->generation = impl_->worker_generation;
+        for (const auto& [handle, worker] : impl_->workers) {
+            if (worker->borrowed_stack) return refuse("borrowed pthread stack at fork");
+            if (worker->handle != handle || worker->context->engine != worker->engine.get())
+                return refuse("inconsistent pthread registry at fork");
+            state->peers.push_back({worker});
+            state->identities.push_back(worker->context->identity);
+        }
+    }
+    std::vector<transmute::ReferenceEngine*> active;
+    auto deadline = std::chrono::steady_clock::now() + poll_period;
+    for (auto& peer : state->peers) {
+        auto gate = peer.pin(deadline);
+        if (!gate) return refuse("pthread lifecycle transition at fork", eagain);
+        peer.suspended = peer.worker->suspend_count != 0;
+        if (!peer.suspended) active.push_back(peer.worker->engine.get());
+    }
+    std::sort(state->identities.begin(), state->identities.end());
+    if (state->peers.empty() || process.thread_identities() != state->identities)
+        return refuse("guest thread without a stable pthread at fork");
+
+    // Nothing is locked while waiting for FX. A worker can still resume a
+    // suspended sibling, create another thread or exit during this interval.
+    state->pause = pause_workers(process.main_engine(), std::span<transmute::ReferenceEngine* const>{active});
+    if (!state->pause) return refuse("could not park every guest pthread outside host callbacks");
+    if (!state->unchanged()) return refuse("guest thread roster changed while parking", eagain);
+    deadline = std::chrono::steady_clock::now() + poll_period;
+    for (const auto& peer : state->peers) {
+        const auto& gate = state->locks.emplace_back(peer.pin(deadline));
+        if (!gate || peer.suspended != (peer.worker->suspend_count != 0))
+            return refuse("pthread changed while parking", eagain);
+    }
+    {
+        std::unique_lock lock(impl_->metadata, std::try_to_lock);
+        if (!lock || state->generation != impl_->worker_generation)
+            return refuse("pthread registry changed while parking", eagain);
+        if (impl_->introspection_hook.load() || !impl_->cancel_requests.empty() ||
+            impl_->cancel_modes.contains(caller->identity) || impl_->names.contains(caller->identity) ||
+            impl_->thread_qos.contains(caller->identity) || caller->dispatch_qos || caller->priority_scope ||
+            caller->dlerror_address || !caller->dlerror.empty() || caller->exit_value)
+            return refuse("unsupported pthread hook, cancellation or caller state at fork");
+        if (!impl_->fork_sync_idle()) return refuse("live host-backed pthread synchronization state at fork");
+        const auto bound = [&](const ThreadContext& thread, std::uint64_t handle) {
+            const auto entry = impl_->handles.find(thread.identity);
+            const auto tsd = impl_->tsd_arrays.find(thread.identity);
+            return entry != impl_->handles.end() && entry->second == handle &&
+                (tsd != impl_->tsd_arrays.end() ? tsd->second == thread.pthread_storage : !thread.pthread_storage);
+        };
+        if (impl_->handles.size() != state->identities.size() || !bound(*caller, impl_->main_handle))
+            return refuse("unexpected pthread identity at fork");
+        for (const auto& peer : state->peers)
+            if (!bound(*peer.worker->context, peer.worker->handle))
+                return refuse("pthread binding changed while parking", eagain);
+    }
+    auto& memory = process.main_engine();
+    if (!accessible(memory, caller->pthread_storage, ThreadContext::pthread_storage_size) ||
+        memory.read64(caller->pthread_storage) != impl_->main_handle)
+        return refuse("inconsistent main pthread handle at fork");
+    if (!accessible(memory, impl_->main_handle, thread_object_size) ||
+        memory.read64(impl_->main_handle + 8) || !state->collect_ranges())
+        return refuse("unsupported pthread cleanup or private storage at fork");
+    ForkPeers result;
+    result.state_ = std::move(state);
+    result.error_ = eagain;
+    result.reason_ = "guest thread roster changed during fork capture";
+    return result;
+}
 
 std::vector<DarwinThreads::ForkHandler> DarwinThreads::fork_handlers() const {
     std::lock_guard lock(impl_->metadata);

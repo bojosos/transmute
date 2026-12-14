@@ -58,6 +58,34 @@ public:
     void run_fork_handlers(transmute::ReferenceEngine& engine, std::span<const ForkHandler> handlers, ForkPhase phase);
     void resume_fork_child();
 
+    // A fork child inherits these bytes at their original addresses. Only the
+    // caller remains a live pthread, even when a guest pointer names a peer.
+    struct ForkRange {
+        std::uint64_t address{}, size{};
+        bool stack{};
+    };
+    class ForkPeers {
+    public:
+        ForkPeers() noexcept;
+        ~ForkPeers();
+        ForkPeers(ForkPeers&&) noexcept;
+        ForkPeers& operator=(ForkPeers&&) noexcept;
+        [[nodiscard]] explicit operator bool() const noexcept;
+        [[nodiscard]] std::span<const ForkRange> ranges() const noexcept;
+        [[nodiscard]] std::uint32_t error() const noexcept { return *this ? 0 : error_; }
+        [[nodiscard]] const char* reason() const noexcept { return *this ? "" : reason_; }
+        // Check for lifecycle changes up to the end of capture. Destruction
+        // also resumes every parked worker when capture throws.
+        [[nodiscard]] bool release();
+    private:
+        friend class DarwinThreads;
+        struct State;
+        std::unique_ptr<State> state_;
+        std::uint32_t error_{45};   // Darwin ENOTSUP
+        const char* reason_{"process fork requires FX worker pause support"};
+    };
+    [[nodiscard]] ForkPeers park_for_fork();
+
 private:
     friend class ForkSnapshot;
     static constexpr std::uint32_t max_fork_handlers = 1024;
