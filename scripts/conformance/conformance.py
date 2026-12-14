@@ -270,7 +270,12 @@ def output_excerpt(text):
     if len(text) > len(tail):
         failure = re.search(r"(?m)^(?:\[FAIL\]|BAD:).*", text)
         if failure and failure.start() < len(text) - len(tail):
-            first = failure[0][:1000] + "\n...\n"
+            # Very long numeric inputs can fill the prefix before the
+            # rounding mode and actual/expected bit patterns are printed.
+            line = failure[0]
+            if len(line) > 1000:
+                line = line[:495] + " ... " + line[-500:]
+            first = line + "\n...\n"
             return first + tail[len(first):]
     return tail
 

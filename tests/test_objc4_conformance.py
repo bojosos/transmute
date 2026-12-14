@@ -142,6 +142,12 @@ class OutputTests(unittest.TestCase):
         self.assertTrue(output.endswith(summary))
         self.assertLessEqual(len(output), 4000)
         self.assertEqual(objc4.c.output_excerpt(prefix), prefix[-4000:])
+        long_input = "[FAIL] strtod: input " + "9" * 2500 + " actual=0x1 expected=0x0\n"
+        output = objc4.c.output_excerpt(long_input + prefix + summary)
+        self.assertIn("[FAIL] strtod: input ", output)
+        self.assertIn("actual=0x1 expected=0x0", output)
+        self.assertTrue(output.endswith(summary))
+        self.assertLessEqual(len(output), 4000)
 
     def classify(self, output, code, crashes=False):
         test = objc4.c.Result("objc4/example", "FAIL" if code else "PASS", code, 0, "", output)
