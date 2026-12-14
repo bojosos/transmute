@@ -6,6 +6,83 @@
 
 namespace alchemy {
 
+std::optional<std::uint32_t> libsystem::explicit_mode(const std::filesystem::path& path) {
+    return host::files::recorded_attributes(path_text(path)).permissions;
+}
+
+namespace {
+
+// Host attributes are inode-local, so hard links and other Alchemy processes
+// see the same flags and mode. Serialize updates of the shared record.
+void change_attributes(const std::filesystem::path& path, std::optional<std::uint32_t> mode,
+                       std::optional<std::uint32_t> flags, bool follow = true, host::Handle handle = {}) {
+    constexpr std::uint32_t no_dump = 1, hidden = 0x8000;
+    if (flags && (*flags & ~(no_dump | hidden))) throw ServiceError{45}; // ENOTSUP
+    static std::mutex changes;
+    std::lock_guard lock(changes);
+    auto name = path_text(path);
+    auto before = host::files::metadata(name, follow);
+    if (handle) {
+        const auto opened = host::files::metadata(handle);
+        if (!opened) throw ServiceError{file_failure(opened.error())};
+        const auto matches = [&] { return before && opened->device == before->device && opened->inode == before->inode; };
+        // The descriptor survives rename. Its original path can already
+        // refer to another file by the time fchmod or fchflags is called.
+        if (!matches()) {
+            const auto current = host::files::final_path(handle);
+            if (!current) throw ServiceError{file_failure(current.error())};
+            name = *current;
+            before = host::files::metadata(name, follow);
+            if (before && !matches()) throw ServiceError{enoent};
+        }
+    }
+    if (!before) throw ServiceError{file_failure(before.error())};
+    auto next = before->recorded;
+    if (mode) next.permissions = *mode & 0777U; // The guest does not grant set-ID privileges.
+    if (flags) next.no_dump = (*flags & no_dump) != 0;
+    const bool want_hidden = flags ? (*flags & hidden) != 0 : before->hidden;
+    const bool want_read_only = mode ? (*mode & 0200) == 0 : before->read_only;
+    bool read_only = before->read_only, recorded_changed = false, hidden_changed = false;
+    const auto set_read_only = [&](bool value) {
+        if (read_only == value) return;
+        const auto changed = host::files::set_read_only(name, value);
+        if (!changed) throw ServiceError{crt_failure(changed.error())};
+        read_only = value;
+    };
+    const auto update = [&](auto write) {
+        auto changed = write();
+        // Some filesystems require write permission even for an owner's
+        // metadata update. Restore the original attribute on failure.
+        if (!changed && read_only && !before->symlink && changed.error() == host::Error::access_denied) {
+            set_read_only(false);
+            changed = write();
+        }
+        if (!changed && changed.error() == host::Error::unsupported) {
+            // A volume without metadata storage still supports the existing
+            // read-only projection of chmod. Never claim to store a lost flag.
+            if (mode && !before->recorded.permissions) return false;
+            throw ServiceError{45}; // ENOTSUP
+        }
+        if (!changed) throw ServiceError{file_failure(changed.error())};
+        return true;
+    };
+    try {
+        if (!want_read_only && !before->symlink) set_read_only(false);
+        if (next != before->recorded)
+            recorded_changed = update([&] { return host::files::set_recorded_attributes(name, next, follow); });
+        if (before->hidden != want_hidden)
+            hidden_changed = update([&] { return host::files::set_hidden(name, want_hidden, follow); });
+        set_read_only(want_read_only);
+    } catch (...) {
+        if (hidden_changed) static_cast<void>(host::files::set_hidden(name, before->hidden, follow));
+        if (recorded_changed) static_cast<void>(host::files::set_recorded_attributes(name, before->recorded, follow));
+        if (read_only != before->read_only) static_cast<void>(host::files::set_read_only(name, before->read_only));
+        throw;
+    }
+}
+
+} // namespace
+
 void DarwinServices::Impl::install_extra() {
     static_cast<void>(context.install_function("___assert_rtn", [](auto& s, auto& m) {
         try {
@@ -86,6 +163,7 @@ void DarwinServices::Impl::install_extra() {
             m.write64(s.x[1] + 40 + index * 16, details.times[index][1]);
         }
         m.write64(s.x[1] + 104, (details.allocated + 511) / 512); m.write32(s.x[1] + 112, 4096);
+        m.write32(s.x[1] + 116, (details.hidden ? 0x8000U : 0U) | (details.recorded.no_dump ? 1U : 0U));
         return std::uint64_t{0};
     });
     install("_ftruncate", [this](auto& s, auto&) {
@@ -347,47 +425,29 @@ void DarwinServices::Impl::install_extra() {
         put_text(m, address, value);
         return address;
     }, 0);
-    // The chmod family. The host keeps a file's write permission as its read-only
-    // attribute and no other mode bit (stat reports permissions from it). As on a
-    // Darwin volume that stores no Unix permissions (msdosfs's setattr), any mode
-    // is accepted: the owner write bit sets or clears read-only, and group, other,
-    // execute, set-id and sticky bits are ignored.
-    // The chflags family: the BSD flags a Windows volume can keep. UF_HIDDEN (0x8000) is the host's hidden
-    // attribute, which stat reports in st_flags; any other flag is ENOTSUP, as on a Darwin volume that cannot
-    // store it. chflags follows a final symbolic link, lchflags does not.
+    // chflags follows a final symbolic link, lchflags does not.
     for (const auto& [chflags_name, follow] : std::array<std::pair<const char*, bool>, 2>{{{"_chflags", true}, {"_lchflags", false}}})
         install(chflags_name, [this, follow = follow](auto& s, auto& m) {
             const auto name = filesystem_path(m, s.x[0]);
-            const auto flags = static_cast<std::uint32_t>(s.x[1]);
-            if (flags & ~0x8000U) throw ServiceError{45};
-            if (const auto set = host::files::set_hidden(path_text(name), flags != 0, follow); !set) throw ServiceError{file_failure(set.error())};
+            change_attributes(name, std::nullopt, static_cast<std::uint32_t>(s.x[1]), follow);
             return std::uint64_t{0};
         });
-    install("_fchflags", [this](auto& s, auto&) {
+    for (bool flags : {false, true}) install(flags ? "_fchflags" : "_fchmod", [this, flags](auto& s, auto&) {
         const auto record = file(static_cast<int>(s.x[0]));
+        std::lock_guard lock(record->mutex);
+        if (record->closed) throw ServiceError{ebadf};
         if (record->random_device) throw ServiceError{eperm};
-        if (record->socket || record->queue) throw ServiceError{45};
-        const auto flags = static_cast<std::uint32_t>(s.x[1]);
-        if (flags & ~0x8000U) throw ServiceError{45};
+        if (record->socket || record->queue || record->pipe || record->path.empty()) throw ServiceError{45};
         refuse_read_only(record->path);
-        if (const auto set = host::files::set_hidden(path_text(record->path), flags != 0); !set) throw ServiceError{file_failure(set.error())};
-        return std::uint64_t{0};
-    });
-    install("_fchmod", [this](auto& s, auto&) {
-        const auto record = file(static_cast<int>(s.x[0]));
-        if (record->random_device) throw ServiceError{eperm};
-        if (record->socket || record->queue) throw ServiceError{45};
-        const auto mode = s.x[1] & 07777;   // chmod(2) ignores the file-type bits (libuv passes st_mode)
-        refuse_read_only(record->path);
-        if (const auto changed = host::files::set_read_only(path_text(record->path), !(mode & 0200)); !changed)
-            throw ServiceError{crt_failure(changed.error())};
+        const auto value = static_cast<std::uint32_t>(s.x[1]);
+        if (flags) change_attributes(record->path, std::nullopt, value, true, record->native);
+        else change_attributes(record->path, value, std::nullopt, true, record->native);
         return std::uint64_t{0};
     });
     install("_fchmodat", [this](auto& s, auto& m) {
         if (s.x[3]) throw ServiceError{einval};
         const auto name = filesystem_path_at(m, s.x[0], s.x[1]);
-        const auto mode = s.x[2] & 07777;   // only the owner write bit is kept (above)
-        if (const auto changed = host::files::set_read_only(path_text(name), !(mode & 0200)); !changed) throw ServiceError{crt_failure(changed.error())};
+        change_attributes(name, static_cast<std::uint32_t>(s.x[2]), std::nullopt);
         return std::uint64_t{0};
     });
     install("_statvfs", [this](auto& s, auto& m) {
@@ -576,6 +636,7 @@ void DarwinServices::Impl::install_extra() {
         }
         // Copy timestamps last, after writes to the data and attribute streams.
         if (flags & stat) {
+            if (before.recorded != destination.recorded) require_success(host::files::set_recorded_attributes(to, before.recorded));
             if (before.hidden != destination.hidden) require_success(host::files::set_hidden(to, before.hidden));
             if (before.created_ns) require_success(host::files::set_creation_time(to, before.created_ns));
             require_success(host::files::set_times(to, before.accessed_ns, before.modified_ns));
@@ -1108,38 +1169,43 @@ void DarwinServices::Impl::install_python_services() {
         for (const auto positioned : {false, true}) install(writing ? (positioned ? "_pwritev" : "_writev") :
             (positioned ? "_preadv" : "_readv"), [this, writing, positioned](auto& s, auto& m) { return vector_io(s, m, writing, positioned); });
     }
-    const auto check_access = [this](const std::filesystem::path& name, std::uint64_t mode) {
+    const auto check_access = [this](const std::filesystem::path& name, std::uint64_t mode, bool real_ids) {
         if (mode & ~7ULL) throw ServiceError{einval};
         if (mode & 2) refuse_read_only(name);
         if (system_directory_at(name) != SystemDirectory::none) return;
         if (is_random_device(name)) { if (mode & 3) throw ServiceError{eacces}; return; }
         if (is_null_device(name)) { if (mode & 1) throw ServiceError{eacces}; return; }
         if (const auto* node = device_node(name)) {
-            // Permission bits of the node for this process's effective user.
             const auto ids = current_credentials();
-            if (ids[1] == 0) { if (mode & 1) throw ServiceError{eacces}; return; }
-            const auto bits = node->console && ids[1] == ids[0] ? (node->mode >> 6) & 7 : node->mode & 7;
+            const auto uid = ids[real_ids ? 0 : 1];
+            if (uid == 0) { if (mode & 1) throw ServiceError{eacces}; return; }
+            const auto bits = node->console && uid == ids[0] ? (node->mode >> 6) & 7 : node->mode & 7;
             if ((mode & 7) & ~bits) throw ServiceError{eacces};
             return;
         }
         if (const auto allowed = host::files::access(path_text(name), (mode & 2) != 0); !allowed) throw ServiceError{crt_failure(allowed.error())};
+        const auto permissions = mode ? libsystem::explicit_mode(name) : std::nullopt;
+        require_recorded_access(permissions, static_cast<unsigned>(mode & 6), real_ids);
         if (mode & 1) {
             std::error_code error;
             const auto info = std::filesystem::status(name, error);
             if (error) throw ServiceError{host_error(error)};
-            // The host has no Darwin execute bit: directories are traversable;
-            // an ordinary file is executable when exec can run it (a Mach-O
-            // program or bundle, or a #! script).
-            if (!std::filesystem::is_directory(info) && !guest_executable(guest_path_string(name), exec_environment()))
+            if (permissions) {
+                // X_OK tests permissions independently of the executable format.
+                // Even root needs an execute bit on a regular file.
+                if (std::filesystem::is_regular_file(info) && current_credentials()[real_ids ? 0 : 1] == 0 &&
+                    !(*permissions & 0111)) throw ServiceError{eacces};
+                require_recorded_access(permissions, 1, real_ids);
+            } else if (!std::filesystem::is_directory(info) && !guest_executable(guest_path_string(name), exec_environment()))
                 throw ServiceError{eacces};
         }
     };
     install("_access", [this, check_access](auto& s, auto& m) {
         // The built-in /bin/sh, /usr/bin/env and the guest Python alias exist for exec.
         if (const auto value = text(m, s.x[0]); !(s.x[1] & 2) && is_virtual_program(value)) return std::uint64_t{0};
-        check_access(path(m, s.x[0]), s.x[1]); return std::uint64_t{0};
+        check_access(path(m, s.x[0]), s.x[1], true); return std::uint64_t{0};
     });
-    // faccessat flags, as xnu: AT_EACCESS (0x10, effective ids, which are the real ones here) and
+    // faccessat flags, as xnu: AT_EACCESS (0x10, effective ids) and
     // AT_SYMLINK_NOFOLLOW (0x20): a final symbolic link is checked itself (lrwxr-xr-x, the caller's
     // own), not followed, so F_OK holds for a dangling one.
     install("_faccessat", [this, check_access](auto& s, auto& m) {
@@ -1147,12 +1213,11 @@ void DarwinServices::Impl::install_python_services() {
         const auto name = path_at(m, s.x[0], s.x[1]);
         if ((s.x[3] & 0x20) && (libsystem::symlink_record(name) || installed_link(name) || is_host_link(name)))
             return std::uint64_t{0};
-        check_access(name, s.x[2]); return std::uint64_t{0};
+        check_access(name, s.x[2], !(s.x[3] & 0x10)); return std::uint64_t{0};
     });
     install("_chmod", [this](auto& s, auto& m) {
         const auto name = filesystem_path(m, s.x[0]);
-        const auto mode = s.x[1] & 07777;   // only the owner write bit is kept (_fchmod)
-        if (const auto changed = host::files::set_read_only(path_text(name), !(mode & 0200)); !changed) throw ServiceError{crt_failure(changed.error())};
+        change_attributes(name, static_cast<std::uint32_t>(s.x[1]), std::nullopt);
         return std::uint64_t{0};
     });
     install("_fchdir", [this](auto& s, auto&) {
@@ -1585,6 +1650,8 @@ void DarwinServices::Impl::install_libsystem_files() {
     const auto xattr_name = [](auto& m, const std::filesystem::path& host, std::uint64_t name_address) {
         const auto name = text(m, name_address);
         if (name.empty() || name.find_first_of("/\\") != std::string::npos) throw ServiceError{einval};
+        constexpr std::string_view reserved = "alchemy.attributes";
+        if (name.size() == reserved.size() && path_detail::same_ascii_ci(name, reserved)) throw ServiceError{eperm};
         if (name.size() > 127) throw ServiceError{63};
         std::error_code error;
         if (!std::filesystem::exists(host, error)) throw ServiceError{enoent};

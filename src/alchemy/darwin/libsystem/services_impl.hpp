@@ -13,6 +13,7 @@
 #include "alchemy/darwin_locale.hpp"
 #include "alchemy/darwin_libsystem_extra.hpp"
 #include "alchemy/darwin/libsystem/malloc/malloc_zones.hpp"
+#include "alchemy/darwin/libsystem/fs/guest_metadata.hpp"
 #include "alchemy/darwin/libsystem/fs/symlink_records.hpp"
 #include "alchemy/darwin/libsystem/errno.hpp"
 #include "alchemy/darwin/libsystem/system_directories.hpp"
@@ -884,6 +885,7 @@ struct HostMetadata {
     std::uint64_t inode{}, size{}, allocated{}, links{};
     std::uint32_t device{};
     bool directory{}, symlink{}, private_owner{}, read_only{}, hidden{};
+    host::files::RecordedAttributes recorded{};
     std::array<std::array<std::uint64_t, 2>, 4> times{};   // access, modification, change, birth: {seconds, nanoseconds}
 };
 // Unix-epoch nanoseconds as a Darwin timespec (seconds rounded down).
@@ -900,6 +902,7 @@ inline HostMetadata host_metadata(const host::Result<host::files::Metadata>& fou
     result.device = static_cast<std::uint32_t>(value.device);
     result.directory = value.directory; result.symlink = value.symlink; result.private_owner = value.owner_only; result.read_only = value.read_only;
     result.hidden = value.hidden;
+    result.recorded = value.recorded;
     result.times = {darwin_time(value.accessed_ns), darwin_time(value.modified_ns), darwin_time(value.changed_ns), darwin_time(value.created_ns)};
     return result;
 }
@@ -2513,6 +2516,15 @@ public:
         return result;
     }
     std::uint64_t change_directory(std::filesystem::path directory, bool open_directory = false);
+    void require_recorded_access(std::optional<std::uint32_t> permissions, unsigned requested, bool real_ids = false) const {
+        if (!permissions || !requested) return;
+        const auto ids = current_credentials();
+        const auto uid = ids[real_ids ? 0 : 1], gid = ids[real_ids ? 2 : 3];
+        if (!uid) return;
+        // The stat provider projects host files onto the guest's uid/gid 1000.
+        const unsigned shift = uid == 1000 ? 6 : gid == 1000 ? 3 : 0;
+        if (requested & ~(*permissions >> shift)) throw ServiceError{eacces};
+    }
     std::uint64_t make_directory(const std::filesystem::path& directory);
     std::filesystem::path path_at(transmute::GuestMemory& memory, std::uint64_t descriptor, std::uint64_t address,
                                   CaseResolveMode mode = CaseResolveMode::full) {
@@ -2795,6 +2807,7 @@ public:
                 const auto info = host::files::metadata(path_text(name), true);
                 if (!info) throw ServiceError{file_failure(info.error())};
                 if (!info->directory) throw ServiceError{enotdir};
+                if (!(flags & 0x8000)) require_recorded_access(info->recorded.permissions, 4); // O_EVTONLY needs no read access.
             }
             auto record = std::make_shared<File>();
             record->native = {}; record->directory = true; record->path = name;
@@ -2805,12 +2818,16 @@ public:
         // O_DIRECTORY is a directory descriptor too, as on Darwin.
         if ((flags & 3) == 0 && !(flags & (0x200 | 0x400))) {
             const auto info = host::files::metadata(path_text(name), true);
+            if (info && !(flags & 0x8000)) require_recorded_access(info->recorded.permissions, 4);
             if (info && info->directory) {
                 auto record = std::make_shared<File>();
                 record->native = {}; record->directory = true; record->path = name;
                 record->flags = flags; record->cloexec = (flags & 0x1000000) != 0;
                 return add_file(std::move(record));
             }
+        } else if (!exclusive_create) {
+            const unsigned access = (flags & 3) == 1 ? 2U : (flags & 3) == 2 ? 6U : 4U;
+            require_recorded_access(libsystem::explicit_mode(name), access | ((flags & 0x400) ? 2U : 0U));
         }
         // O_CREAT, O_EXCL and O_TRUNC choose how the file is created; O_APPEND
         // is the record's (every write goes to the end of the file).
@@ -3296,6 +3313,7 @@ public:
         permissions |= (permissions & 0700) >> 3;
         permissions |= (permissions & 0700) >> 6;
         if (details.private_owner) permissions &= details.directory ? 0700 : 0600;
+        if (details.recorded.permissions) permissions = *details.recorded.permissions;
         // st_rdev: the drive number (0 = A:).
         std::uint32_t drive = 0;
         if (const auto volume = path_text(host.root_name()); by_path && volume.size() == 2 && volume[1] == ':')
@@ -3306,9 +3324,9 @@ public:
         const auto links = static_cast<std::uint16_t>(std::min<std::uint64_t>(details.links, UINT16_MAX));
         memory.write8(result + 6, static_cast<std::uint8_t>(links));
         memory.write8(result + 7, static_cast<std::uint8_t>(links >> 8));
-        // Darwin uid/gid have no established host mapping. st_flags: UF_HIDDEN is the host's hidden attribute (chflags).
+        // Darwin uid/gid have no established host mapping.
         memory.write32(result + 16, 1000); memory.write32(result + 20, 1000);
-        if (details.hidden) memory.write32(result + 116, 0x8000);
+        memory.write32(result + 116, (details.hidden ? 0x8000U : 0U) | (details.recorded.no_dump ? 1U : 0U));
         memory.write32(result + 24, drive);
         for (std::size_t index = 0; index < details.times.size(); ++index) {
             memory.write64(result + 32 + index * 16, details.times[index][0]);

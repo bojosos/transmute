@@ -47,7 +47,14 @@ std::uint64_t DarwinServices::Impl::change_directory(std::filesystem::path direc
     if (system_directory_at(directory) == SystemDirectory::none) {
         // fchdir already has a verified directory. In particular openat can
         // reach a directory deeper than a single host pathname can express.
-        if (!open_directory && !host_metadata(directory).directory) throw ServiceError{enotdir};
+        // fchdir must recheck search permission even if the descriptor was
+        // opened before chmod revoked access.
+        if (open_directory) require_recorded_access(libsystem::explicit_mode(directory), 1);
+        else {
+            const auto details = host_metadata(directory);
+            if (!details.directory) throw ServiceError{enotdir};
+            require_recorded_access(details.recorded.permissions, 1);
+        }
         // getcwd reports a physical path. Use realpath's spelling even for
         // host junctions, short Windows temp paths and recorded bundle links.
         directory = installed_real_path(directory);

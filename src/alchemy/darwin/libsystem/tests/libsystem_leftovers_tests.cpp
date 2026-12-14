@@ -718,10 +718,9 @@ void unix_sockets(Fixture& f) {
     static_cast<void>(f.call(sys, "_rmdir", {f.text(directory)}));
 }
 
-// The chmod family on a volume that keeps only a read-only attribute, as
-// Darwin's msdosfs does: every mode is accepted, the owner write bit decides
-// read-only and the other bits are ignored. Chrome's updater copies its app
-// with mkdir, chmod(directory, 0700) and fchmod(file, 0755).
+// Untouched files still project host defaults. Explicit chmod permissions
+// survive in file-local metadata, including directory search and executable
+// bits used by Chrome's updater. Set-ID bits do not grant guest privileges.
 void chmod_modes(Fixture& f) {
     const auto directory = scratch_directory(f, "chmod");
     const auto folder = directory + "/App.app", path = directory + "/tool";
@@ -731,20 +730,19 @@ void chmod_modes(Fixture& f) {
         return f.memory().read8(info + 4) | (f.memory().read8(info + 5) << 8);
     };
     require(f.call(sys, "_mkdir", {f.text(folder), 0755}) == 0, "mkdir");
-    require(f.call(sys, "_chmod", {f.text(folder), 0700}) == 0 && f.call(sys, "_chmod", {f.text(folder), 0755}) == 0,
-            "chmod of a directory to 0700 and 0755");
-    require(mode(folder) == 040777, "the directory stays 0777 (stat copies the owner's bits to group and other)");
+    require(f.call(sys, "_chmod", {f.text(folder), 0700}) == 0 && mode(folder) == 040700 &&
+            f.call(sys, "_chmod", {f.text(folder), 0755}) == 0 && mode(folder) == 040755, "directory chmod permissions");
     alchemy::CallRegs open{};
     open.x[0] = f.text(path); open.x[1] = 0x601;   // O_WRONLY | O_CREAT | O_TRUNC
     open.push_variadic(std::uint64_t{0755});
     const auto file = static_cast<std::int32_t>(f.regs(sys, "_open", open).x0);
     require(file >= 0, "create a file");
-    require(f.call(sys, "_fchmod", {static_cast<Address>(file), 0755}) == 0, "fchmod 0755");
-    require(f.call(sys, "_fchmod", {static_cast<Address>(file), 04555}) == 0 && mode(path) == 0100444,
+    require(f.call(sys, "_fchmod", {static_cast<Address>(file), 0755}) == 0 && mode(path) == 0100755, "fchmod 0755");
+    require(f.call(sys, "_fchmod", {static_cast<Address>(file), 04555}) == 0 && mode(path) == 0100555,
             "fchmod 04555: read-only, the set-id bit ignored");
-    require(f.call(sys, "_fchmodat", {static_cast<Address>(-2), f.text(path), 0700, 0}) == 0 && mode(path) == 0100666,
+    require(f.call(sys, "_fchmodat", {static_cast<Address>(-2), f.text(path), 0700, 0}) == 0 && mode(path) == 0100700,
             "fchmodat 0700: writable again");
-    require(f.call(sys, "_chmod", {f.text(path), 0640}) == 0 && mode(path) == 0100666, "chmod 0640");
+    require(f.call(sys, "_chmod", {f.text(path), 0640}) == 0 && mode(path) == 0100640, "chmod 0640");
     static_cast<void>(f.call(sys, "_close", {static_cast<Address>(file)}));
     static_cast<void>(f.call(sys, "_unlink", {f.text(path)}));
     for (const auto& name : {folder, directory}) static_cast<void>(f.call(sys, "_rmdir", {f.text(name)}));

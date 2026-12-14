@@ -29,7 +29,7 @@
 //
 // setattrlist sets, in the same order and packing (without the length): ATTR_CMN_CRTIME (the host creation time),
 // MODTIME and ACCTIME (utimensat / futimens), FNDRINFO (the com.apple.FinderInfo extended attribute), OWNERID /
-// GRPID (chown), ACCESSMASK (chmod) and FLAGS (chflags: UF_HIDDEN). Any other attribute cannot be set: EINVAL.
+// GRPID (chown), ACCESSMASK (chmod) and FLAGS (chflags: UF_HIDDEN and UF_NODUMP). Any other attribute cannot be set: EINVAL.
 //
 // getattrlistbulk packs one such record per directory entry (without "." and ".."; symbolic links not followed),
 // from the directory descriptor's position on, as many as fit; each record's length covers its padding to 8 bytes.

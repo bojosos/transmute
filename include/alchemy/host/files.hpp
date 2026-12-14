@@ -76,6 +76,16 @@ struct Pipe {
 // writers are gone fails with Error::broken_pipe.
 [[nodiscard]] Result<std::size_t> pipe_available(Handle pipe);
 
+// File-local metadata kept by the compatibility layer. Absent permissions
+// mean the caller should project the host defaults for an untouched file.
+struct RecordedAttributes {
+    std::optional<std::uint32_t> permissions;
+    bool no_dump{};
+    bool operator==(const RecordedAttributes&) const = default;
+};
+[[nodiscard]] RecordedAttributes recorded_attributes(std::string_view path);
+[[nodiscard]] Status set_recorded_attributes(std::string_view path, const RecordedAttributes& attributes, bool follow = true);
+
 // stat(2): what the host records for a path (following a final symbolic
 // link unless `follow` is false) or an open file.
 struct Metadata {
@@ -84,6 +94,7 @@ struct Metadata {
     bool directory{}, symlink{}, read_only{}, owner_only{};
     bool hidden{};                             // the host's hidden attribute (chflags UF_HIDDEN)
     std::int64_t accessed_ns{}, modified_ns{}, changed_ns{}, created_ns{};   // Unix epoch
+    RecordedAttributes recorded{};
 };
 [[nodiscard]] Result<Metadata> metadata(std::string_view path, bool follow = true);
 [[nodiscard]] Result<Metadata> metadata(Handle file);

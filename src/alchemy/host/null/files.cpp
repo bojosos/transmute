@@ -37,6 +37,8 @@ Result<Pipe> create_pipe() { return Error::unsupported; }
 Result<std::size_t> pipe_available(Handle) { return Error::unsupported; }
 Result<Metadata> metadata(std::string_view, bool) { return Error::unsupported; }
 Result<Metadata> metadata(Handle) { return Error::unsupported; }
+RecordedAttributes recorded_attributes(std::string_view) { return {}; }
+Status set_recorded_attributes(std::string_view, const RecordedAttributes&, bool) { return Error::unsupported; }
 Result<Identity> identity(Handle) { return Error::unsupported; }
 Result<std::string> path_of(std::uint64_t, std::uint64_t) { return Error::unsupported; }
 Status lock(Handle, std::uint64_t, std::uint64_t, bool) { return Error::unsupported; }

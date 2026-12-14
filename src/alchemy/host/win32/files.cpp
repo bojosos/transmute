@@ -481,6 +481,26 @@ bool owner_only_acl(HANDLE file) {
     LocalFree(security);
     return result;
 }
+// A reserved NTFS stream belongs to the file, surviving hard links and
+// renames without leaving sidecar names in guest directory listings.
+constexpr std::string_view recorded_name = "alchemy.attributes";
+RecordedAttributes read_recorded(std::wstring name) {
+    while (name.size() > 3 && (name.back() == L'/' || name.back() == L'\\')) name.pop_back();
+    name += L":alchemy.attributes";
+    const auto stream = CreateFileW(name.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                                    nullptr, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, nullptr);
+    if (stream == INVALID_HANDLE_VALUE) return {};
+    std::array<std::uint8_t, 8> bytes{};
+    DWORD read{};
+    const auto ok = ReadFile(stream, bytes.data(), static_cast<DWORD>(bytes.size()), &read, nullptr);
+    CloseHandle(stream);
+    if (!ok || read != bytes.size() || std::memcmp(bytes.data(), "ALC\x01", 4)) return {};
+    RecordedAttributes attributes;
+    if (bytes[4] & 1) attributes.permissions = (bytes[5] | (bytes[6] << 8)) & 0777U;
+    attributes.no_dump = (bytes[4] & 2) != 0;
+    return attributes;
+}
+
 Result<Metadata> describe(HANDLE file, bool symlinks) {
     BY_HANDLE_FILE_INFORMATION information{};
     FILE_BASIC_INFO basic{};
@@ -513,15 +533,49 @@ Result<Metadata> describe(HANDLE file, bool symlinks) {
 } // namespace
 
 Result<Metadata> metadata(std::string_view path, bool follow) {
-    const auto file = CreateFileW(win32::widen(path).c_str(), FILE_READ_ATTRIBUTES | READ_CONTROL, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+    auto name = win32::widen(path);
+    const auto file = CreateFileW(name.c_str(), FILE_READ_ATTRIBUTES | READ_CONTROL, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
                                   nullptr, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS | (follow ? 0 : FILE_FLAG_OPEN_REPARSE_POINT), nullptr);
     if (file == INVALID_HANDLE_VALUE) return win32::last_error();
     auto result = describe(file, !follow);
     CloseHandle(file);
+    if (result && !result->symlink) result->recorded = read_recorded(std::move(name));
     return result;
 }
 
-Result<Metadata> metadata(Handle file) { return describe(win32::native(file), false); }
+Result<Metadata> metadata(Handle file) {
+    const auto handle = win32::native(file);
+    auto result = describe(handle, false);
+    if (!result) return result;
+    std::wstring name(512, L'\0');
+    auto length = GetFinalPathNameByHandleW(handle, name.data(), static_cast<DWORD>(name.size()), VOLUME_NAME_DOS);
+    if (length >= name.size()) {
+        name.resize(length + 1);
+        length = GetFinalPathNameByHandleW(handle, name.data(), static_cast<DWORD>(name.size()), VOLUME_NAME_DOS);
+    }
+    if (length && length < name.size()) {
+        name.resize(length);
+        result->recorded = read_recorded(std::move(name));
+    }
+    return result;
+}
+
+RecordedAttributes recorded_attributes(std::string_view path) { return read_recorded(win32::widen(path)); }
+
+Status set_recorded_attributes(std::string_view path, const RecordedAttributes& attributes, bool follow) {
+    while (path.size() > 3 && (path.back() == '/' || path.back() == '\\')) path.remove_suffix(1);
+    const auto info = GetFileAttributesW(win32::widen(path).c_str());
+    if (info == INVALID_FILE_ATTRIBUTES) return win32::last_error();
+    // Opening a stream on a reparse point would modify the target instead.
+    if (!follow && (info & FILE_ATTRIBUTE_REPARSE_POINT)) return Error::unsupported;
+    const auto mode = attributes.permissions.value_or(0);
+    const std::array<std::uint8_t, 8> bytes{'A', 'L', 'C', 1,
+        static_cast<std::uint8_t>((attributes.permissions ? 1 : 0) | (attributes.no_dump ? 2 : 0)),
+        static_cast<std::uint8_t>(mode), static_cast<std::uint8_t>(mode >> 8), 0};
+    const auto written = set_attribute(path, recorded_name, std::as_bytes(std::span(bytes)));
+    if (!written && written.error() == Error::invalid_argument) return Error::unsupported;
+    return written;
+}
 
 Result<std::string> path_of(std::uint64_t device, std::uint64_t inode) {
     // The drive whose volume serial number is `device`, then the file by its 64-bit file index there.
@@ -812,7 +866,7 @@ Result<std::vector<std::string>> list_attributes(std::string_view path) {
         std::wstring stream = data.cStreamName;
         if (stream.size() < 8 || stream.compare(stream.size() - 6, 6, L":$DATA") != 0) continue;
         auto name = stream.substr(1, stream.size() - 7);
-        if (name.empty()) continue;
+        if (name.empty() || CompareStringOrdinal(name.c_str(), -1, L"alchemy.attributes", -1, TRUE) == CSTR_EQUAL) continue;
         std::replace(name.begin(), name.end(), L'\xf03a', L':');
         names.push_back(win32::narrow(name));
     } while (FindNextStreamW(search, &data));

@@ -4,6 +4,7 @@
 // (misc/log_store.cpp), the C leftovers of misc/system_c.cpp, NSXPC*
 // (misc/xpc.cpp), and fts(3) and _c_locale (misc/fts_err.cpp).
 #include "alchemy/darwin/kit/completion/runtime/tests/runtime_test_kit.hpp"
+#include "alchemy/alchemy_root.hpp"
 
 namespace {
 
@@ -315,6 +316,42 @@ void test_libsystem_extras(Fixture& f) {
     require(present && (f.engine.read32(present + 88) & 0xffff) == 1 &&
             f.engine.read32(present + 56) == 0, "valid FTS root after the empty root");
     require(f.call(lib, "_fts_close", {mixed}) == 0, "fts_close with an empty root");
+    // Permission to search the saved directory can change after fts_open.
+    // A failed restoration still closes the descriptor and the walk.
+    const auto locked = f.c_string(guest_path_of(base / "b"));
+    require(f.call(lib, "_chdir", {locked}) == 0, "enter FTS permission fixture");
+    f.engine.write64(argv, f.c_string("."));
+    f.engine.write64(argv + 8, 0);
+    const auto denied = f.call(lib, "_fts_open", {argv, 0x010, 0});
+    require(denied && f.call(lib, "_chmod", {locked, 0}) == 0, "revoke search permission after fts_open");
+    const auto root_entry = f.call(lib, "_fts_read", {denied});
+    const auto unreadable = f.call(lib, "_fts_read", {denied});
+    require(root_entry && unreadable && (f.engine.read32(unreadable + 88) & 0xffff) == 4 &&
+            f.engine.read32(unreadable + 56) == 13 && !f.call(lib, "_fts_read", {denied}), "FTS_DNR reports EACCES");
+    require(f.call(lib, "_fts_close", {denied}) == UINT64_MAX && f.engine.read32(f.call(lib, "___error")) == 13,
+            "fts_close ignored lost search permission");
+    require(f.call(lib, "_chmod", {locked, 0700}) == 0 && f.call(lib, "_chdir", {f.c_string(guest_path_of(base))}) == 0,
+            "restore directory access");
+    {
+        const auto root = alchemy::create_alchemy_root(base / "mount");
+        alchemy::configure_alchemy_root(root);
+        struct ClearRoot { ~ClearRoot() { alchemy::clear_alchemy_root(); } } clear;
+        f.engine.write64(argv, f.c_string("/"));
+        f.engine.write64(argv + 8, f.c_string("/usr/"));
+        f.engine.write64(argv + 16, 0);
+        const auto walk = f.call(lib, "_fts_open", {argv, 0x010, 0});
+        require(walk != 0, "open FTS over mounted directories");
+        std::vector<std::string> paths;
+        for (auto item = f.call(lib, "_fts_read", {walk}); item; item = f.call(lib, "_fts_read", {walk})) {
+            if ((f.engine.read32(item + 88) & 0xffff) != 1 || !(f.engine.read32(item + 84) >> 16)) continue;
+            require(f.call(lib, "_fts_set", {walk, item, 4}) == 0, "skip a mounted directory");
+            if (alchemy::gui::completion_kit::rt::c_string(f.engine, item + 104, 1024) == "bin")
+                paths.push_back(alchemy::gui::completion_kit::rt::c_string(f.engine, f.engine.read64(item + 48), 1024));
+        }
+        require(f.call(lib, "_fts_close", {walk}) == 0 && paths == std::vector<std::string>{"/bin", "/usr/bin"},
+                "physical traversal lost a mounted directory or duplicated its separator");
+    }
+    require(f.call(lib, "_chdir", {f.c_string(guest_path_of(fs::current_path()))}) == 0, "leave the FTS fixture");
     fs::remove_all(base);
 }
 

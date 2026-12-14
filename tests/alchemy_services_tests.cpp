@@ -976,6 +976,58 @@ void volumes_lookups() {
     std::filesystem::create_directories(work);
     std::ofstream(work / "input.txt") << "x";
     Fixture f;
+    {
+        const auto info = f.context.allocate_guest(144);
+        const auto file = f.string(alchemy::guest_path_string(work / "permissions"));
+        const auto renamed = f.string(alchemy::guest_path_string(work / "moved"));
+        std::ofstream(work / "permissions") << "ordinary text";
+        const auto fd = f.call("_open", {file, 0});
+        require(fd < 1024 && f.call("_chflags", {file, 1}) == 0 && f.call("_fstat", {fd, info}) == 0 &&
+                f.engine.read32(info + 116) == 1, "UF_NODUMP must reach an existing descriptor");
+        require(f.call("_fchmod", {fd, 0710}) == 0 && f.call("_access", {file, 1}) == 0 &&
+                f.call("_stat", {file, info}) == 0 && (f.engine.read32(info + 4) & 0777U) == 0710 &&
+                f.engine.read32(info + 116) == 1, "chmod lost flags or treated X_OK as a binary format test");
+        require(f.call("_fchflags", {fd, 0x8001}) == 0 && f.call("_lstat", {file, info}) == 0 &&
+                f.engine.read32(info + 116) == 0x8001 && (f.engine.read32(info + 4) & 0777U) == 0710,
+                "stat combined flags and mode");
+        require(f.call("_chflags", {file, 2}) == UINT64_MAX && f.engine.read32(f.call("___error", {})) == 45 &&
+                f.call("_stat", {file, info}) == 0 && f.engine.read32(info + 116) == 0x8001,
+                "unsupported flags partially changed metadata");
+        require(f.call("_lchflags", {file, 1}) == 0 && f.call("_listxattr", {file, 0, 0, 0}) == 0,
+                "private metadata leaked into listxattr");
+        require(f.call("_rename", {file, renamed}) == 0 &&
+                f.call("_stat", {renamed, info}) == 0 && f.engine.read32(info + 116) == 1 &&
+                (f.engine.read32(info + 4) & 0777U) == 0710, "rename dropped metadata");
+        std::ofstream(work / "permissions") << "replacement";
+        require(f.call("_fchmod", {fd, 0700}) == 0 && f.call("_close", {fd}) == 0 &&
+                f.call("_stat", {renamed, info}) == 0 && (f.engine.read32(info + 4) & 0777U) == 0700,
+                "fchmod lost track of the renamed file");
+        require(f.call("_stat", {file, info}) == 0 && !f.engine.read32(info + 116) &&
+                !(f.engine.read32(info + 4) & 0111U), "replacement inherited stale path metadata");
+        require(f.call("_chmod", {renamed, 0200}) == 0 && f.call("_access", {renamed, 1}) == UINT64_MAX &&
+                f.call("_open", {renamed, 0}) == UINT64_MAX && f.engine.read32(f.call("___error", {})) == 13,
+                "recorded mode did not deny read and execute");
+        require(f.call("_chmod", {renamed, 0601}) == 0 && f.call("_access", {renamed, 1}) == UINT64_MAX,
+                "an owner should not use other execute permission");
+        // A second process sees the file's metadata and distinguishes real
+        // from effective credentials when only the other execute bit is set.
+        transmute::ReferenceEngine engine{transmute::ExecutionStart{0}};
+        alchemy::ProcessContext process{engine, [](unsigned, auto bytes) { return alchemy::OutputResult{bytes.size(), 0}; }};
+        process.environment = {"ALCHEMY_SUPERUSER=1"};
+        alchemy::DarwinServices services{process};
+        const auto target = process.allocate_guest(4096);
+        put(engine, target, alchemy::guest_path_string(work / "moved"));
+        const auto call = [&](std::string_view name, std::initializer_list<std::uint64_t> args) {
+            const auto symbol = process.resolve(system_library, name);
+            require(symbol.has_value(), "credential test symbol");
+            return engine.invoke_callback(symbol->address, std::span(args.begin(), args.size()));
+        };
+        require(call("_seteuid", {1000}) == 0 && call("_access", {target, 1}) == 0 &&
+                call("_faccessat", {static_cast<std::uint64_t>(-2), target, 1, 0x10}) == UINT64_MAX,
+                "AT_EACCESS did not select the effective uid");
+        require(f.call("_chmod", {renamed, 0600}) == 0 && call("_access", {target, 1}) == UINT64_MAX,
+                "root executed an ordinary file without execute permission");
+    }
     const auto resolved = f.context.allocate_guest(1024);
     const auto frameworks = "/System/Library/Frameworks";
     require(!std::filesystem::exists(root / "System") && !alchemy::guest_root_host_path(frameworks) &&

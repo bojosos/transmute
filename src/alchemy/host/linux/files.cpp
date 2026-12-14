@@ -1,9 +1,9 @@
 // Linux host backend, area "files".
 //
 // Most of the area is the POSIX call it is named after. What Linux lacks:
-// - Creation times cannot be set, and there is no hidden flag: both are kept
-//   in one extended attribute, user.alchemy.attributes (8 bytes of creation
-//   time in Unix-epoch nanoseconds, then a hidden byte), which metadata and
+// - Creation time, flags and explicit guest modes share one extended
+//   attribute, user.alchemy.attributes (8 bytes of Unix-epoch nanoseconds,
+//   a flags byte and two mode bytes), which metadata and
 //   times read back and list_attributes leaves out. A file system without
 //   user extended attributes (or a symbolic link, which cannot have them)
 //   reports Error::unsupported.
@@ -49,25 +49,34 @@ constexpr const char* kExtrasAttribute = "user.alchemy.attributes";
 struct Extras {
     std::int64_t created_ns{};   // 0: none recorded
     bool hidden{};
+    RecordedAttributes recorded{};
 };
 
 Extras extras_of(int fd, const char* path, bool follow) {
-    unsigned char bytes[9]{};
+    unsigned char bytes[11]{};
     const auto got = fd >= 0 ? fgetxattr(fd, kExtrasAttribute, bytes, sizeof(bytes))
                      : follow ? getxattr(path, kExtrasAttribute, bytes, sizeof(bytes))
                               : lgetxattr(path, kExtrasAttribute, bytes, sizeof(bytes));
     Extras extras;
-    if (got == static_cast<ssize_t>(sizeof(bytes))) {
+    // Older records held only the creation time and the hidden bit.
+    if (got == 9 || got == static_cast<ssize_t>(sizeof(bytes))) {
         std::memcpy(&extras.created_ns, bytes, 8);
-        extras.hidden = bytes[8] != 0;
+        extras.hidden = (bytes[8] & 1) != 0;
+        extras.recorded.no_dump = (bytes[8] & 2) != 0;
+        if (got == 11 && (bytes[8] & 4)) extras.recorded.permissions = (bytes[9] | (bytes[10] << 8)) & 0777U;
     }
     return extras;
 }
 
 Status store_extras(const char* path, bool follow, const Extras& extras) {
-    unsigned char bytes[9]{};
+    unsigned char bytes[11]{};
     std::memcpy(bytes, &extras.created_ns, 8);
-    bytes[8] = extras.hidden ? 1 : 0;
+    bytes[8] = static_cast<unsigned char>((extras.hidden ? 1 : 0) | (extras.recorded.no_dump ? 2 : 0));
+    if (extras.recorded.permissions) {
+        bytes[8] |= 4;
+        bytes[9] = static_cast<unsigned char>(*extras.recorded.permissions);
+        bytes[10] = static_cast<unsigned char>(*extras.recorded.permissions >> 8);
+    }
     const int result = follow ? setxattr(path, kExtrasAttribute, bytes, sizeof(bytes), 0)
                               : lsetxattr(path, kExtrasAttribute, bytes, sizeof(bytes), 0);
     if (result == 0) return {};
@@ -77,6 +86,7 @@ Status store_extras(const char* path, bool follow, const Extras& extras) {
 void apply_extras(Metadata& m, const Extras& extras) {
     if (extras.created_ns) m.created_ns = extras.created_ns;
     m.hidden = extras.hidden;
+    m.recorded = extras.recorded;
 }
 
 std::int64_t nanoseconds(const timespec& t) {
@@ -643,6 +653,18 @@ Status set_hidden(std::string_view path, bool hidden, bool follow) {
     if (::access(name.c_str(), F_OK) != 0 && follow) return last_error();
     auto extras = extras_of(-1, name.c_str(), follow);
     extras.hidden = hidden;
+    return store_extras(name.c_str(), follow, extras);
+}
+
+RecordedAttributes recorded_attributes(std::string_view path) {
+    const auto name = zstring(path);
+    return extras_of(-1, name.c_str(), true).recorded;
+}
+
+Status set_recorded_attributes(std::string_view path, const RecordedAttributes& attributes, bool follow) {
+    const auto name = zstring(path);
+    auto extras = extras_of(-1, name.c_str(), follow);
+    extras.recorded = attributes;
     return store_extras(name.c_str(), follow, extras);
 }
 
