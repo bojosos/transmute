@@ -136,6 +136,17 @@ struct Dispatch : std::enable_shared_from_this<Dispatch> {
         Kind kind{};
         std::uint64_t label{};
         std::deque<Work> items;
+        std::size_t queued_barriers{};  // includes synchronous gate markers, excludes a running barrier
+        void enqueue(Work&& work) {
+            items.push_back(std::move(work));
+            if (items.back().barrier) ++queued_barriers;
+        }
+        Work dequeue() {
+            auto work = std::move(items.front());
+            items.pop_front();
+            if (work.barrier) --queued_barriers;
+            return work;
+        }
         unsigned active{};        // drainer activations attached to this queue
         unsigned executing{};     // concurrent: drainers running an item
         unsigned running{};       // concurrent: items running (drainers and inline syncs)
@@ -155,7 +166,7 @@ struct Dispatch : std::enable_shared_from_this<Dispatch> {
         bool explicit_qos{};      // queue attributes take precedence over a global target
         std::uint32_t qos{};      // the attribute's QoS class (QOS_CLASS_UNSPECIFIED 0)
         std::int32_t relative_priority{};
-        unsigned width{};         // concurrent: dispatch_queue_set_width's limit (0: concurrency())
+        unsigned width{};         // concurrent: dispatch_queue_set_width's limit (0: default_width)
     };
     // dispatch_queue_attr_t: the two shared attributes and the variants made from them.
     struct Attribute {
@@ -191,6 +202,8 @@ struct Dispatch : std::enable_shared_from_this<Dispatch> {
 
     explicit Dispatch(ProcessContext& context) : process(context) {}
     ProcessContext& process;
+    // Sample the host scheduling hint once per pool, outside the queue lock.
+    const unsigned default_width = std::clamp(std::thread::hardware_concurrency(), 1U, 64U);
     std::mutex metadata;
     // Objective-C classes of dispatch objects (set_dispatch_object_classes);
     // zero until a provider registers them (the isa word then holds a marker).
@@ -544,7 +557,6 @@ struct Dispatch : std::enable_shared_from_this<Dispatch> {
         static_cast<void>(call("_pthread_detach", {process.calling_engine().read64(cell)}));
         return true;
     }
-    unsigned concurrency() const { return std::max(1U, std::min(64U, std::thread::hardware_concurrency())); }
     bool withdraw(std::uint64_t id) {
         std::lock_guard lock(metadata);
         const auto found = std::find_if(tasks.begin(), tasks.end(), [id](const Task& task) { return task.id == id; });
@@ -685,11 +697,15 @@ struct Dispatch : std::enable_shared_from_this<Dispatch> {
         }
         return address;
     }
-    std::shared_ptr<Queue> queue(std::uint64_t address) {
-        std::lock_guard lock(metadata);
+    // Caller holds metadata.
+    std::shared_ptr<Queue> queue_locked(std::uint64_t address) {
         const auto found = queues.find(address);
         if (found == queues.end()) throw std::runtime_error("invalid Alchemy dispatch queue handle");
         return found->second;
+    }
+    std::shared_ptr<Queue> queue(std::uint64_t address) {
+        std::lock_guard lock(metadata);
+        return queue_locked(address);
     }
     bool is_queue(std::uint64_t address) {
         std::lock_guard lock(metadata);
@@ -725,7 +741,6 @@ struct Dispatch : std::enable_shared_from_this<Dispatch> {
         Work work;
         work.function = process.calling_engine().read64(copy + 16);
         work.context = work.block = copy;
-        work.barrier = barrier_block(copy);
         return work;
     }
     static Work function_work(std::uint64_t context, std::uint64_t function, std::string_view operation) {
@@ -788,14 +803,20 @@ struct Dispatch : std::enable_shared_from_this<Dispatch> {
             return 1;
         }
         if (value.barrier_running) return 0;
-        const auto limit = value.width ? value.width : concurrency();
-        std::size_t runnable = 0;
-        for (const auto& item : value.items) {
-            if (item.barrier) { if (runnable == 0 && value.running == 0) runnable = 1; break; }
-            if (++runnable >= limit) break;
+        const auto limit = value.width ? value.width : default_width;
+        if (value.active >= limit) return 0;
+        // Global queues never admit barriers. Even on a private queue we
+        // only need to examine the first width items if a barrier is queued.
+        auto runnable = std::min<std::size_t>(value.items.size(), limit);
+        if (value.queued_barriers) {
+            for (std::size_t index = 0; index < runnable; ++index) {
+                if (!value.items[index].barrier) continue;
+                runnable = index == 0 && value.running == 0 ? 1 : index;
+                break;
+            }
         }
         const auto idle = value.active - value.executing;
-        if (runnable <= idle || value.active >= limit) return 0;
+        if (runnable <= idle) return 0;
         const auto count = std::min(static_cast<unsigned>(runnable - idle), limit - value.active);
         value.active += count;
         return count;
@@ -852,16 +873,22 @@ struct Dispatch : std::enable_shared_from_this<Dispatch> {
         cancel(count);
     }
 
+    // Caller holds metadata. A copied dispatch block keeps its immutable
+    // flags alive until the item is disposed, including delayed submissions.
+    bool barrier_locked(const Queue& value, const Work& work) const {
+        if (value.kind != Kind::concurrent || value.immortal) return false;
+        if (work.barrier || !work.block) return work.barrier;
+        const auto found = dispatch_blocks.find(work.block);
+        return found != dispatch_blocks.end() && (found->second->flags & 1);
+    }
     void async(std::uint64_t address, Work work, bool* submitted = nullptr) {
         std::shared_ptr<Queue> value;
         unsigned start{};
         try {
-            value = queue(address);
             std::lock_guard lock(metadata);
-            // Barriers apply to private concurrent queues only; on serial and
-            // global queues dispatch_barrier_async is dispatch_async.
-            if (value->kind != Kind::concurrent || value->immortal) work.barrier = false;
-            value->items.push_back(std::move(work));
+            value = queue_locked(address);
+            work.barrier = barrier_locked(*value, work);
+            value->enqueue(std::move(work));
             if (submitted) *submitted = true;
             start = wanted(*value);
         } catch (...) {
@@ -869,7 +896,9 @@ struct Dispatch : std::enable_shared_from_this<Dispatch> {
             finish_work(work, error);
             throw;
         }
-        value->changed.notify_all();
+        // Global sync runs inline. Only the main queue and private queues
+        // can have submitters waiting on this condition variable.
+        if (!value->immortal || value->kind == Kind::main) value->changed.notify_all();
         // Main-queue work runs when the main thread drains; a GUI event pump
         // blocked in its wait returns to do so.
         if (value->kind == Kind::main) process.wake_main_thread();
@@ -892,17 +921,20 @@ struct Dispatch : std::enable_shared_from_this<Dispatch> {
 
     // Worker body: runs queued work until the queue has nothing runnable.
     void drain(std::uint64_t address) {
-        std::shared_ptr<Queue> value;
-        { std::lock_guard lock(metadata); const auto found = queues.find(address);
-          if (found == queues.end()) throw std::runtime_error("dispatch worker lost its queue"); value = found->second; }
         const auto self = identity();
         // A queue drained as a work item of its target keeps the target's mark afterwards.
+        std::shared_ptr<Queue> value;
         std::optional<std::uint64_t> enclosing;
-        { std::lock_guard lock(metadata); if (const auto found = draining.find(self); found != draining.end()) enclosing = found->second; }
+        {
+            std::lock_guard lock(metadata);
+            value = queue_locked(address);
+            if (const auto found = draining.find(self); found != draining.end()) enclosing = found->second;
+        }
         const auto leave = [&] {
             --value->active;
             if (enclosing) draining[self] = *enclosing; else draining.erase(self);
-            retire(address, *value); value->changed.notify_all();
+            retire(address, *value);
+            if (!value->immortal) value->changed.notify_all();
         };
         const bool concurrent = value->kind == Kind::concurrent;
         for (;;) {
@@ -910,9 +942,9 @@ struct Dispatch : std::enable_shared_from_this<Dispatch> {
             {
                 std::lock_guard lock(metadata);
                 if (value->items.empty() || value->suspended || exiting()) { leave(); return; }
+                if (concurrent && (value->barrier_running || (value->items.front().barrier && value->running))) { leave(); return; }
+                work = value->dequeue();
                 if (concurrent) {
-                    if (value->barrier_running || (value->items.front().barrier && value->running)) { leave(); return; }
-                    work = std::move(value->items.front()); value->items.pop_front();
                     if (work.barrier) value->barrier_running = true;
                     ++value->running;
                     if (work.gate) {
@@ -923,7 +955,6 @@ struct Dispatch : std::enable_shared_from_this<Dispatch> {
                     }
                     ++value->executing;
                 } else {
-                    work = std::move(value->items.front()); value->items.pop_front();
                     value->owner = self;
                 }
                 if (!work.priority.first) work.priority = queue_priority_locked(*value);
@@ -942,7 +973,7 @@ struct Dispatch : std::enable_shared_from_this<Dispatch> {
                     if (!exiting()) more = wanted(*value);
                 } else {
                     if (concurrent) more = wanted(*value);
-                    value->changed.notify_all();
+                    if (!value->immortal) value->changed.notify_all();
                 }
             }
             if (error) return restart(address, more, error);
@@ -953,13 +984,14 @@ struct Dispatch : std::enable_shared_from_this<Dispatch> {
 
     enum class WaitMode { sync, async_and_wait };
     void sync(std::uint64_t address, Work work, bool barrier = false, WaitMode mode = WaitMode::sync) {
-        barrier = barrier || work.barrier;
-        const auto value = queue(address);
         const auto caller = process.current_thread();
         const auto self = caller->identity;
+        std::shared_ptr<Queue> value;
         bool targeted{};
         {
             std::lock_guard lock(metadata);
+            value = queue_locked(address);
+            barrier = barrier || barrier_locked(*value, work);
             targeted = value->target != 0;
             // Only async-and-wait adopts the queue's attributes. A plain sync
             // that must cross to a target thread carries the caller's QoS.
@@ -1025,9 +1057,8 @@ struct Dispatch : std::enable_shared_from_this<Dispatch> {
         unsigned start{};
         {
             std::unique_lock lock(metadata);
-            const bool queued_barrier = std::any_of(value->items.begin(), value->items.end(), [](const Work& item) { return item.barrier; });
             const bool immediate = !value->suspended && !value->barrier_running &&
-                (barrier ? value->items.empty() && value->running == 0 : !queued_barrier);
+                (barrier ? value->items.empty() && value->running == 0 : !value->queued_barriers);
             if (immediate) {
                 ++value->running;
                 if (barrier) value->barrier_running = true;
@@ -1035,7 +1066,7 @@ struct Dispatch : std::enable_shared_from_this<Dispatch> {
             } else {
                 Work marker;
                 marker.barrier = barrier; marker.gate = gate;
-                value->items.push_back(std::move(marker));
+                value->enqueue(std::move(marker));
                 start = wanted(*value);
             }
         }
@@ -1063,7 +1094,7 @@ struct Dispatch : std::enable_shared_from_this<Dispatch> {
             {
                 std::lock_guard lock(metadata);
                 if (value->items.empty() || value->suspended || exiting()) break;
-                work = std::move(value->items.front()); value->items.pop_front();
+                work = value->dequeue();
                 if (!work.priority.first) work.priority = queue_priority_locked(*value);
             }
             if (!entered) entered.emplace(*this, main_queue);
@@ -1339,7 +1370,7 @@ struct Dispatch : std::enable_shared_from_this<Dispatch> {
         // apply would otherwise start helpers of its own, and 32^3 nested
         // iterations started over a thousand workers.
         thread_local std::uint64_t enclosing = 1;   // product of the enclosing applies' iterations on this thread
-        auto share = std::max<std::uint64_t>(1, concurrency() / enclosing);
+        auto share = std::max<std::uint64_t>(1, default_width / enclosing);
         const auto caller = process.current_thread();
         const Priority priority{caller->dispatch_qos, caller->dispatch_relative};
         {
@@ -1977,11 +2008,6 @@ struct Dispatch : std::enable_shared_from_this<Dispatch> {
         if (found == dispatch_blocks.end()) throw std::runtime_error("dispatch block function on a block dispatch_block_create did not make");
         return found->second;
     }
-    bool barrier_block(std::uint64_t block) {
-        std::lock_guard lock(metadata);
-        const auto found = dispatch_blocks.find(block);
-        return found != dispatch_blocks.end() && (found->second->flags & 1);
-    }
     void invoke_block(std::uint64_t block) {
         const auto state = block_state(block);
         bool cancelled{};
@@ -2003,7 +2029,6 @@ struct Dispatch : std::enable_shared_from_this<Dispatch> {
                 Work work;
                 work.function = process.calling_engine().read64(notification + 16);
                 work.context = work.block = notification;   // the copy notify made
-                work.barrier = barrier_block(notification);
                 async(target, std::move(work));
             });
             attempt(error, [&] { reference(target, false); });
@@ -2050,7 +2075,6 @@ struct Dispatch : std::enable_shared_from_this<Dispatch> {
         Work work;
         work.function = process.calling_engine().read64(copy + 16);
         work.context = work.block = copy;
-        work.barrier = barrier_block(copy);
         async(target, std::move(work));
         reference(target, false);
     }
@@ -2097,13 +2121,13 @@ void Dispatch::install_queues() {
     }, "alchemy.internal");
     // void dispatch_queue_set_width(dispatch_queue_t, long width) (SPI): how many items a private concurrent queue
     // runs at once: a count, or DISPATCH_QUEUE_WIDTH_ACTIVE_CPUS (-1), _MAX_PHYSICAL_CPUS (-2) or
-    // _MAX_LOGICAL_CPUS (-3), all concurrency() here. Serial, main and global queues keep theirs.
+    // _MAX_LOGICAL_CPUS (-3), all default_width here. Serial, main and global queues keep theirs.
     install("_dispatch_queue_set_width", [](auto& self, auto& s, auto&) {
         const auto width = std::bit_cast<std::int64_t>(s.x[1]);
         const auto value = self.queue(s.x[0]);
         std::lock_guard lock(self.metadata);
         if (value->kind != Kind::concurrent || value->immortal || width == 0 || width < -3) return std::uint64_t{0};
-        value->width = width < 0 ? self.concurrency() : static_cast<unsigned>(std::min<std::int64_t>(width, 64));
+        value->width = width < 0 ? self.default_width : static_cast<unsigned>(std::min<std::int64_t>(width, 64));
         return std::uint64_t{0};
     });
     install("_dispatch_get_global_queue", [](auto& self, auto& s, auto&) {

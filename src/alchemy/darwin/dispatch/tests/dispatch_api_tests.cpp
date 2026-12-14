@@ -105,6 +105,46 @@ void test_blocks(Fixture& f) {
     f.libsystem("_dispatch_release", {queue});
 }
 
+void test_queue_admission(Fixture& f) {
+    // Each activation becomes one main-queue item. Count reservations before
+    // allowing a drainer to run, independently of host CPU count and timing.
+    const auto main_queue = f.symbol(sys, "__dispatch_main_q");
+    const auto concurrent = f.symbol(sys, "__dispatch_queue_attr_concurrent");
+    const auto queue = f.libsystem("_dispatch_queue_create_with_target$V2", {0, concurrent, main_queue});
+    const auto pending = [&] { return alchemy::dispatch_main_queue_length(f.process); };
+    f.libsystem("_dispatch_queue_set_width", {queue, 2});
+    f.libsystem("_dispatch_suspend", {queue});
+    static Address order{};
+    const auto append = f.process.install_function("_dispatch_api_admit", [&f, queue](CpuState& s, GuestMemory&) {
+        if (s.x[0] == 6) here(f, "_dispatch_assert_queue_barrier", {queue});
+        order = order * 10 + s.x[0]; s.x[0] = 0;
+    });
+    const auto pause = f.process.install_function("_dispatch_api_pause", [&f, queue, append](CpuState& s, GuestMemory&) {
+        here(f, "_dispatch_assert_queue_barrier", {queue});
+        here(f, "_dispatch_suspend", {queue});
+        here(f, "_dispatch_async_f", {queue, 7, append});
+        order = order * 10 + 2; s.x[0] = 0;
+    });
+    const auto flagged = f.libsystem("_dispatch_block_create", {1, f.block(pause)});
+    f.libsystem("_dispatch_async_f", {queue, 1, append});
+    f.libsystem("_dispatch_async", {queue, flagged});
+    f.libsystem("__Block_release", {flagged});
+    for (Address n = 3; n <= 5; ++n) f.libsystem("_dispatch_async_f", {queue, n, append});
+    f.libsystem("_dispatch_barrier_async_f", {queue, 6, append});
+    require(pending() == 0, "a suspended queue scheduled work");
+    f.libsystem("_dispatch_resume", {queue});
+    require(pending() == 1, "admitted work past a pending block barrier");
+    f.libsystem("__dispatch_main_queue_callback_4CF");
+    require(order == 12 && pending() == 0, "reentrant suspension lost its barrier or ran later work");
+    f.libsystem("_dispatch_resume", {queue});
+    require(pending() == 2, "resume did not reserve the available queue width");
+    f.libsystem("_dispatch_async_f", {queue, 8, append});
+    require(pending() == 2, "a saturated queue reserved an extra drainer");
+    f.libsystem("__dispatch_main_queue_callback_4CF");
+    require(order == 12345678 && pending() == 0, "queue lost or reordered work across barriers");
+    f.libsystem("_dispatch_release", {queue});
+}
+
 void test_failed_work(Fixture& f) {
     // The main queue gives us explicit control of both drains. The serial
     // target must restart too, before the concurrent queue can run again.
@@ -266,12 +306,23 @@ void test_queue_priority(Fixture& f) {
     const auto caller = f.process.current_thread();
     const auto original = caller->effective_priority();
     const auto group = f.libsystem("_dispatch_group_create");
+    static std::atomic<bool> ordinary_global{};
+    const auto global_probe = f.process.install_function("_dispatch_api_global_block", [background](CpuState& s, GuestMemory&) {
+        here(*fixture, "_dispatch_assert_queue", {background});
+        ordinary_global = fixture->process.current_thread()->dispatch_qos == 0x09 &&
+            stops([&] { here(*fixture, "_dispatch_assert_queue_barrier", {background}); });
+        s.x[0] = 0;
+    });
+    const auto flagged = f.libsystem("_dispatch_block_create", {1, f.block(global_probe)});
+    f.libsystem("_dispatch_group_async", {group, background, flagged});
+    f.libsystem("__Block_release", {flagged});
     f.libsystem("_dispatch_group_async_f", {group, background, static_cast<Address>(original), nested});
     f.libsystem("_dispatch_group_async_f", {group, child, 0x19, probe});
     f.libsystem("_dispatch_group_async_f", {group, inherited, 0x09, probe});
     const auto deadline = f.libsystem("_dispatch_time", {0, 5'000'000'000ULL});
     require(f.libsystem("_dispatch_group_wait", {group, deadline}) == 0 && matched.exchange(0) == 5,
             "background work preserves caller priority across sync, adopts async-and-wait QoS and inherits private targets");
+    require(ordinary_global, "global queues must ignore the block barrier flag and retain their QoS");
     f.libsystem("_dispatch_apply_f", {1, 0, caller->requested_qos, probe});
     require(matched.exchange(0) == 1, "DISPATCH_APPLY_AUTO follows the caller's QoS");
     f.libsystem("_dispatch_apply_f", {4, typed, 0x19, probe});
@@ -454,6 +505,7 @@ int main() {
         const auto stage = [](std::string_view name) { std::cout << "[stage] " << name << std::endl; };
         stage("fork state"); test_fork_state(fixture);
         stage("blocks"); test_blocks(fixture);
+        stage("queue admission"); test_queue_admission(fixture);
         stage("callback failures"); test_failed_work(fixture);
         stage("assertions"); test_assertions(fixture);
         stage("attributes"); test_attributes(fixture);
