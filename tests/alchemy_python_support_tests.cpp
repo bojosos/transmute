@@ -96,6 +96,9 @@ void checked_memory_and_format() {
     f.engine.set_initial_register(9, 0);
     const auto source = f.string("abcdef"), destination = f.context.allocate_guest(64);
     require(f.call("___memcpy_chk", {destination, source, 7, 64}) == destination && f.get(destination) == "abcdef", "checked memcpy");
+    const auto filled = f.string("abcdef");
+    require(f.call("__platform_memset", {filled + 1, 0x15a, 3}) == filled + 1 &&
+        f.get(filled) == "aZZZef", "platform memset byte width, bounds and return value");
     bool rejected{};
     try { static_cast<void>(f.call("___memcpy_chk", {destination, source, 7, 3})); }
     catch (const std::runtime_error&) { rejected = true; }

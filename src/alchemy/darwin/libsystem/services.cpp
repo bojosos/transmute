@@ -283,6 +283,7 @@ void DarwinServices::Impl::install_all() {
     install("_memcpy", [](auto& s, auto& m) { m.copy_bytes(s.x[0], s.x[1], s.x[2]); return s.x[0]; });
     install("_memmove", [](auto& s, auto& m) { m.copy_bytes(s.x[0], s.x[1], s.x[2], true); return s.x[0]; });
     install("_memset", [](auto& s, auto& m) { m.fill_bytes(s.x[0], static_cast<std::uint8_t>(s.x[1]), s.x[2]); return s.x[0]; });
+    context.install_export(std::string(system_library), "__platform_memset", *context.resolve(system_library, "_memset"));
     // Apple's bzero/bcopy leave x0 untouched, and clang's Darwin arm64 lowering relies on it:
     // `return memset(p, 0, n)` compiles to a tail call of bzero that returns p.
     install("_bzero", [](auto& s, auto& m) { m.fill_bytes(s.x[0], 0, s.x[1]); return s.x[0]; });
