@@ -19,6 +19,9 @@ public:
     DeferredFrameworks& operator=(const DeferredFrameworks&) = delete;
 
     static bool begin(ProcessContext& context, ObjcRuntime& objc, CoreFoundation& cf);
+    static bool pending(const ProcessContext& context) {
+        return current_ && &current_->context_ == &context && !current_->failed_;
+    }
     static void check_image(ProcessContext& context, const MachOImage& image);
     static bool complete(ProcessContext& context, const char* reason);
 

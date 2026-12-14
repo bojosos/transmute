@@ -70,8 +70,12 @@ The `command_line` rows in `src/alchemy/gui/install.cpp` have no setup
 dependency on an omitted row. Their original relative order is preserved.
 The loader checks transitive images too. A missing binding, including a weak
 one, triggers the remaining rows before retrying resolution. The loader
-also completes installation before `dlopen` and `dlsym`. Both guest worker
-creation paths do the same before starting another thread. This keeps
+also completes installation before `dlopen` and most `dlsym` lookups.
+A default-scope lookup can return an installed libSystem symbol directly
+when no global guest image exports the name or reexports a library. A
+guest export can redirect the lookup to a different, deferred name.
+Both guest worker creation paths finish installation before starting
+another thread. This keeps
 registration on the launching thread and out of concurrent guest execution.
 
 Use `ALCHEMY_EAGER_FRAMEWORKS=1` to compare with the full table.

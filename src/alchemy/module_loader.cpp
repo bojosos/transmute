@@ -1192,11 +1192,26 @@ std::uint64_t ModuleLoader::open(std::string_view path, unsigned flags, std::uin
 std::optional<RuntimeExport> ModuleLoader::symbol(std::uint64_t handle, std::string_view name,
                                                  std::uint64_t caller) {
     auto& loader = *implementation_;
+    const std::string mangled = "_" + std::string(name);
 #ifdef ALCHEMY_WITH_GUI
-    DeferredFrameworks::complete(loader.context, "providers: dlsym");
+    // A libSystem hit can finish without installing the GUI providers if
+    // nothing earlier in RTLD_DEFAULT can interpose. A guest export trie
+    // can rename a deferred symbol, even without LC_REEXPORT_DYLIB.
+    if (handle == UINT64_MAX - 1 && DeferredFrameworks::pending(loader.context)) {
+        std::lock_guard lock(loader.mutex);
+        const auto interposes = [&](const auto& module) {
+            if (!module->global) return false;
+            if (module->export_index.find(mangled) != module->export_index.end()) return true;
+            const auto& deps = module->image.dependencies();
+            return std::any_of(deps.begin(), deps.end(), [](const auto& dep) { return dep.reexport; });
+        };
+        if (std::none_of(loader.modules.begin(), loader.modules.end(), interposes))
+            if (auto value = loader.provider_symbol("/usr/lib/libSystem.B.dylib", mangled)) return value;
+    }
+    if (DeferredFrameworks::complete(loader.context, "providers: dlsym") && perf::enabled())
+        perf::phase("providers: requested " + std::string(name));
 #endif
     std::unique_lock lock(loader.mutex);
-    const std::string mangled = "_" + std::string(name);
     std::optional<RuntimeExport> result;
     if (handle == UINT64_MAX - 1) result = loader.global_symbol(mangled); // RTLD_DEFAULT
     else if (handle == UINT64_MAX) { // RTLD_NEXT
