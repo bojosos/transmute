@@ -267,8 +267,14 @@ void objc_runtime(Fixture& f) {
     const std::array<Address, 3> arguments{0x5000, 0x6000, 0x7000};
     require(f.engine.invoke_callback(imp, arguments) == 0x1234, "trampoline result");
     require(seen[0] == copied && seen[1] == 0x5000 && seen[2] == 0x7000, "self moved, _cmd dropped");
-    require(f.call(objc_lib, "_objc_setExceptionPreprocessor", {0x10}) == 0 && f.call(objc_lib, "_objc_setExceptionPreprocessor", {0}) == 0x10,
-            "exception preprocessor");
+    // Darwin returns the previous preprocessor, including a callable
+    // identity function before the first custom hook is installed.
+    const auto previous = f.call(objc_lib, "_objc_setExceptionPreprocessor", {0x10});
+    const std::array<Address, 1> thrown{0x5000};
+    require(previous && f.engine.invoke_callback(previous, thrown) == thrown[0],
+            "default exception preprocessor must return the exception unchanged");
+    require(f.call(objc_lib, "_objc_setExceptionPreprocessor", {previous}) == 0x10,
+            "restore previous exception preprocessor");
 }
 
 void bzip2_streams(Fixture& f) {
