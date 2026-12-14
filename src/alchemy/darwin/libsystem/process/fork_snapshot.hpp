@@ -8,7 +8,7 @@
 namespace alchemy {
 
 class ForkSnapshot {
-    static constexpr std::uint64_t version = 0x344b524f464d4c41ULL;
+    static constexpr std::uint64_t version = 0x354b524f464d4c41ULL;
     static constexpr std::size_t max_ranges = 65536;
     using Memory = transmute::GuestMemory;
     using Range = std::pair<std::uint64_t, std::uint64_t>;
@@ -390,6 +390,9 @@ public:
             std::lock_guard lock(context.mutex_);
             out.word(context.finalizers_.size());
             for (const auto& item : context.finalizers_) { out.word(item.function); out.word(item.argument); out.word(item.dso); }
+            if (context.quick_exit_functions_.size() > max_ranges) throw ProcessError(12, "too many quick-exit handlers for fork");
+            out.word(context.quick_exit_functions_.size());
+            for (const auto function : context.quick_exit_functions_) out.word(function);
         }
         out.word(table.slots.size());
         for (const auto& [fd, slot] : table.slots) { out.word(static_cast<unsigned>(fd)); out.word(slot.cloexec); }
@@ -463,6 +466,9 @@ public:
             const auto function = in.word(), argument = in.word(), dso = in.word();
             context.register_finalizer(function, argument, dso);
         }
+        context.quick_exit_functions_.clear();
+        for (auto count = in.count(); count; --count)
+            if (!context.register_quick_exit_function(in.word())) Reader::bad();
         in.expect(launch.fds.size(), "descriptor count");
         for (const auto& fd : launch.fds) {
             in.expect(static_cast<unsigned>(fd.fd), "descriptor number");

@@ -5,6 +5,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/mman.h>
 #include <sys/wait.h>
 #include <unistd.h>
 
@@ -15,12 +16,26 @@ static int matches(const char *value) {
     return actual && !strcmp(actual, value);
 }
 
-static int reaped(pid_t pid) {
+static int reaped_as(pid_t pid, int expected) {
     int status;
     if (pid <= 0 || waitpid(pid, &status, 0) != pid) return 0;
-    if (WIFEXITED(status) && !WEXITSTATUS(status)) return 1;
+    if (WIFEXITED(status) && WEXITSTATUS(status) == expected) return 1;
     fprintf(stderr, "fork environment child wait status %#x\n", status);
     return 0;
+}
+
+static int reaped(pid_t pid) { return reaped_as(pid, 0); }
+
+static int pipe_equals(int fd, const char *expected) {
+    char data[48];
+    size_t used = 0;
+    while (used < sizeof data) {
+        ssize_t got = read(fd, data + used, sizeof data - used);
+        if (got < 0) return 0;
+        if (!got) break;
+        used += (size_t)got;
+    }
+    return !close(fd) && used == strlen(expected) && !memcmp(data, expected, used);
 }
 
 // Both fork modes must give the child its own copy of any pending output.
@@ -36,15 +51,49 @@ static int fork_stdio(void) {
     }
     if (!reaped(pid) || fputs("parent\n", stdout) < 0 || setvbuf(stdout, NULL, _IONBF, 0) ||
         dup2(saved, 1) != 1 || close(saved)) return 0;
-    char data[48] = {0};
-    size_t used = 0;
-    while (used < sizeof data - 1) {
-        ssize_t got = read(p[0], data + used, sizeof data - 1 - used);
-        if (got < 0) return 0;
-        if (!got) break;
-        used += (size_t)got;
+    return pipe_equals(p[0], "held-child\nheld-parent\n");
+}
+
+// Prime the generator before fork. The marker also rules out a false pass
+// if the child got a private copy of the zero-filled anonymous mapping.
+static int fork_random(void) {
+    struct page {
+        unsigned char child[32];
+        volatile int written;
+    } *shared = mmap(NULL, sizeof *shared, PROT_READ | PROT_WRITE, MAP_ANON | MAP_SHARED, -1, 0);
+    if (shared == MAP_FAILED) return 0;
+    unsigned char parent[32];
+    arc4random_buf(parent, sizeof parent);
+    pid_t pid = fork();
+    if (!pid) {
+        arc4random_buf(shared->child, sizeof shared->child);
+        shared->written = 1;
+        exit(0);
     }
-    return !close(p[0]) && !strcmp(data, "held-child\nheld-parent\n");
+    arc4random_buf(parent, sizeof parent);
+    int ok = reaped(pid) && shared->written && memcmp(parent, shared->child, sizeof parent);
+    return !munmap(shared, sizeof *shared) && ok;
+}
+
+static void quick_c(void) { if (write(1, "c", 1) != 1) _Exit(1); }
+static void quick_b(void) { if (write(1, "b", 1) != 1) _Exit(1); }
+static void quick_a(void) {
+    // A handler may register another one, but dispatch already took its list.
+    if (at_quick_exit(quick_c) || write(1, "a", 1) != 1) _Exit(1);
+}
+
+static int fork_quick_exit(int add_handler) {
+    int p[2];
+    if (pipe(p)) return 0;
+    pid_t pid = fork();
+    if (!pid) {
+        if (dup2(p[1], 1) != 1 || close(p[1]) || close(p[0])) _Exit(1);
+        if (setvbuf(stdout, NULL, _IOLBF, 0) || printf("hello, ") != 7 || fflush(stdout) ||
+            printf("world") != 5 || (add_handler && at_quick_exit(quick_a))) _Exit(1);
+        quick_exit(37);
+    }
+    if (close(p[1]) || !reaped_as(pid, 37)) return 0;
+    return pipe_equals(p[0], add_handler ? "hello, abc" : "hello, bc");
 }
 
 int main(int argc, char **argv) {
@@ -75,6 +124,7 @@ int main(int argc, char **argv) {
     const char *mode = getenv("ALCHEMY_FORK_MODE");
     const int process_mode = mode && !strcmp(mode, "process");
     const int worker_mode = mode && !strcmp(mode, "worker");
+    if (!process_mode && !worker_mode) return 27;
     pid_t pid = fork();
     if (!pid) {
         char ***slot = _NSGetEnviron();
@@ -127,6 +177,11 @@ int main(int argc, char **argv) {
     if (!matches("parent") || getenv("SDK_OVERLAY")) return 23;
     if (posix_spawn(&pid, argv[0], NULL, NULL, args, NULL) || !reaped(pid)) return 9;
     if (!fork_stdio()) return 25;
+    if (process_mode) {
+        if (!fork_random()) return 28;
+        if (at_quick_exit(quick_c) || at_quick_exit(quick_b)) return 29;
+        if (!fork_quick_exit(1) || !fork_quick_exit(0)) return 30;
+    }
     puts("SDK fork environment passed");
     return 0;
 }

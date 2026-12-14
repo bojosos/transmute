@@ -84,6 +84,9 @@ def verify(sdk, temp, engine, compiler, linker, env, blender_source, llvm_source
     subprocess.run([*flags, "-x", "objective-c++", "-fsyntax-only", sample], check=True, env=env)
     tests = ROOT / "tests/sdk"
     cocoa = ["AppKit", "Foundation"]
+    process_fork = ((os.name == "nt" and engine.name.lower() == "alchemy-fx.exe") or
+                    (sys.platform.startswith("linux") and engine.name == "alchemy-fx"))
+    fork_modes = ("worker", "process") if process_fork else ("worker",)
     cases = [
         (sample, [], cocoa, "Alchemy SDK passed"),
         (tests / "modules.m", [*module_flags, "-fno-objc-exceptions"], [], "SDK modules passed"),
@@ -91,7 +94,7 @@ def verify(sdk, temp, engine, compiler, linker, env, blender_source, llvm_source
         (tests / "objc_lifetime.m", ["-fno-objc-exceptions"], ["Foundation"], "SDK Objective-C lifetime passed"),
         (tests / "oslog.m", ["-fno-objc-exceptions", "-fblocks"], ["Foundation", "OSLog"], "SDK oslog passed"),
         (tests / "posix.c", ["-std=c11"], [], "SDK POSIX passed"),
-        (tests / "fork_environment.c", ["-std=c11"], [], "SDK fork environment passed"),
+        (tests / "fork_environment.c", ["-std=c11"], [], "SDK fork environment passed", *fork_modes),
         (tests / "aio.c", ["-std=c11"], [], "SDK asynchronous I/O passed"),
         (tests / "calendar.c", ["-std=c11"], [], "SDK calendar passed"),
         (tests / "math.c", ["-std=c11", "-fno-builtin"], [], "SDK math passed"),
@@ -165,25 +168,24 @@ def verify(sdk, temp, engine, compiler, linker, env, blender_source, llvm_source
             raise RuntimeError(f"{name}: unexpected SDK probe outputs {outputs!r}")
         print(f"Linked and ran {name} at both load addresses.")
 
-    def link_and_run(name, objects, libraries, marker):
+    def link_and_run(name, objects, libraries, marker, *modes):
         subprocess.run([linker, "-arch", "arm64", "-platform_version", "macos", "11.0", "11.0",
                         "-syslibroot", sdk, "-e", "_main", "-fixup_chains", *objects, *libraries,
                         "-lSystem", "-o", app], check=True, env=env)
-        if name != "fork_environment.c":
+        if not modes:
             run_at_both_addresses(name, marker, env)
             return
-        run_at_both_addresses(f"{name} (worker)", marker, dict(env, ALCHEMY_FORK_MODE="worker"))
-        if os.name == "nt" and engine.name.lower() == "alchemy-fx.exe":
-            run_at_both_addresses(f"{name} (process)", marker, dict(env, ALCHEMY_FORK_MODE="process"))
+        for mode in modes:
+            run_at_both_addresses(f"{name} ({mode})", marker, dict(env, ALCHEMY_FORK_MODE=mode))
 
-    for source, options, frameworks, marker in cases:
+    for source, options, frameworks, marker, *modes in cases:
         subprocess.run([*flags, "-O1", "-fno-exceptions", *options, "-c", source, "-o", obj],
                        check=True, env=env)
         libraries = [arg for framework in frameworks for arg in ("-framework", framework)]
         # modules.m relies on Clang's autolink entries for libobjc and all frameworks.
         if source.suffix in (".m", ".mm") and "-fmodules" not in options:
             libraries.append("-lobjc")
-        link_and_run(source.name, [obj], libraries, marker)
+        link_and_run(source.name, [obj], libraries, marker, *modes)
 
     if blender_source:
         # Build the upstream file as its own translation unit. LTO drops unused

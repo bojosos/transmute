@@ -87,9 +87,8 @@ struct State {
         return value;
     }
     std::uint32_t guest_errno() { return context.calling_engine().read32(context.current_thread()->errno_address); }
-    // <search.h>: the one hsearch table, quick_exit's functions.
+    // <search.h>: the one hsearch table.
     struct Hash { std::vector<std::uint64_t> entries; std::uint64_t table{}, capacity{}, used{}; bool live{}; } hash;
-    std::vector<std::uint64_t> quick_exit_functions;
 };
 using Operation = std::function<std::uint64_t(transmute::CpuState&, transmute::GuestMemory&)>;
 void install(const std::shared_ptr<State>& state, std::string symbol, Operation operation, std::uint64_t failure = UINT64_MAX) {
@@ -553,16 +552,13 @@ void install_stdlib(const std::shared_ptr<State>& state) {
         if (const auto found = context.resolve(system_library, target)) context.install_export(std::string(system_library), alias, *found);
     // at_quick_exit(func) / quick_exit(status): the functions in reverse order, then _Exit.
     install(state, "_at_quick_exit", [state](auto& s, auto&) -> std::uint64_t {
-        std::lock_guard lock(state->mutex);
-        if (state->quick_exit_functions.size() >= 32) return 1;
-        state->quick_exit_functions.push_back(s.x[0]);
-        return 0;
+        return state->context.register_quick_exit_function(s.x[0]) ? 0 : UINT64_MAX;
     });
     install(state, "_quick_exit", [state](auto& s, auto&) -> std::uint64_t {
-        std::vector<std::uint64_t> functions;
-        { std::lock_guard lock(state->mutex); functions = state->quick_exit_functions; }
+        const auto status = s.x[0];
+        const auto functions = state->context.take_quick_exit_functions();
         for (auto function = functions.rbegin(); function != functions.rend(); ++function) static_cast<void>(state->invoke(*function, {}));
-        return state->call("__Exit", {s.x[0]});
+        return state->call("__Exit", {status});
     });
     // long a64l(const char*) / char* l64a(long): radix-64 with "./0-9A-Za-z", up to six digits.
     static constexpr std::string_view digits = "./0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz";

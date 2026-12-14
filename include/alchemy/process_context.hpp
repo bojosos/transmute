@@ -203,7 +203,24 @@ public:
     [[nodiscard]] ObjectStore& objects() noexcept;
     void publish_image(ImageRuntimeInfo image);
     [[nodiscard]] std::vector<ImageRuntimeInfo> images() const;
+    // Framework providers can already be registered in a pure libobjc
+    // process. Their default forwarding handler belongs to Foundation,
+    // and becomes active if the guest subsequently loads a framework.
+    std::atomic<bool> objc_runtime_only{};
     void register_finalizer(std::uint64_t function, std::uint64_t argument, std::uint64_t dso);
+    // quick_exit takes its own list once, independently of exit and DSO cleanup.
+    [[nodiscard]] bool register_quick_exit_function(std::uint64_t function) {
+        if (!function) return false;
+        std::lock_guard lock(mutex_);
+        quick_exit_functions_.push_back(function);
+        return true;
+    }
+    [[nodiscard]] std::vector<std::uint64_t> take_quick_exit_functions() {
+        std::vector<std::uint64_t> functions;
+        std::lock_guard lock(mutex_);
+        functions.swap(quick_exit_functions_);
+        return functions;
+    }
     // Runs `hook` at the start of ~ProcessContext (last registered first),
     // while this context and its engine are still valid. A service owned by
     // its guest-call handlers can outlive the context (FxEngine keeps retired
@@ -328,6 +345,7 @@ private:
     std::map<std::uint64_t, std::uint64_t> allocations_;
     std::vector<ImageRuntimeInfo> images_;
     std::vector<Finalizer> finalizers_;
+    std::vector<std::uint64_t> quick_exit_functions_;
     std::uint64_t next_address_{0x600000000ULL};
     std::uint64_t next_thread_{1};
     std::optional<std::uint32_t> exit_;

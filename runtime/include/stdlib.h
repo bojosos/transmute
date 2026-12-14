@@ -11,6 +11,9 @@ extern "C" {
 #endif
 extern int __mb_cur_max;
 int ___mb_cur_max(void);
+void _Exit(int) __attribute__((noreturn));
+int at_quick_exit(void (*)(void));
+void quick_exit(int) __attribute__((noreturn));
 char *mktemp(char *);
 char *mkdtemp(char *);
 char *mkdtemps(char *, int);
