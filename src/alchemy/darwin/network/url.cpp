@@ -1,8 +1,10 @@
 #include "alchemy/darwin/network/network_internal.hpp"
+#include "alchemy/darwin/foundation/url_encoding.hpp"
 
 #include <algorithm>
 #include <array>
 #include <cctype>
+#include <charconv>
 
 // Network NSURLs. Alchemy's Foundation represents file URLs only; this adds
 // a host class _AlchemyNetworkURL : NSURL for every other scheme (http,
@@ -13,33 +15,13 @@
 namespace alchemy::gui::network {
 namespace {
 
+using url_encoding::encode_invalid;
+
 bool unreserved(char c) {
     return std::isalnum(static_cast<unsigned char>(c)) || c == '-' || c == '.' || c == '_' || c == '~';
 }
 bool sub_delim(char c) { return std::string_view("!$&'()*+,;=").find(c) != std::string_view::npos; }
-bool url_character(char c) {
-    return unreserved(c) || sub_delim(c) || std::string_view(":/?#[]@%").find(c) != std::string_view::npos;
-}
 bool hex_digit(char c) { return std::isxdigit(static_cast<unsigned char>(c)) != 0; }
-
-std::string encode_invalid(std::string_view text) {
-    constexpr char digits[] = "0123456789ABCDEF";
-    std::string result;
-    for (std::size_t index = 0; index < text.size(); ++index) {
-        const auto c = text[index];
-        if (c == '%' && index + 2 < text.size() && hex_digit(text[index + 1]) && hex_digit(text[index + 2])) {
-            result += c;
-        } else if (c != '%' && url_character(c)) {
-            result += c;
-        } else {
-            const auto byte = static_cast<unsigned char>(c);
-            result += '%';
-            result += digits[byte >> 4];
-            result += digits[byte & 15];
-        }
-    }
-    return result;
-}
 
 // Characters a path segment may contain unescaped.
 std::string encode_segment(std::string_view text) {
@@ -75,14 +57,14 @@ std::optional<UrlParts> parse_reference(std::string_view text) {
     std::string_view rest = text;
     const auto colon = rest.find(':');
     const auto delimiter = rest.find_first_of("/?#");
-    if (colon != std::string_view::npos && colon > 0 && (delimiter == std::string_view::npos || colon < delimiter)) {
+    if (colon < delimiter) {
+        if (colon == 0) return std::nullopt;
         const auto scheme = rest.substr(0, colon);
         const bool valid = std::isalpha(static_cast<unsigned char>(scheme[0])) &&
             std::all_of(scheme.begin(), scheme.end(), [](char c) { return std::isalnum(static_cast<unsigned char>(c)) || c == '+' || c == '-' || c == '.'; });
-        if (valid) {
-            parts.scheme = security::lower(scheme);
-            rest.remove_prefix(colon + 1);
-        }
+        if (!valid) return std::nullopt;
+        parts.scheme = security::lower(scheme);
+        rest.remove_prefix(colon + 1);
     }
     if (rest.starts_with("//")) {
         parts.has_authority = true;
@@ -92,6 +74,7 @@ std::optional<UrlParts> parse_reference(std::string_view text) {
         rest = end == std::string_view::npos ? std::string_view{} : rest.substr(end);
         if (const auto at = authority.rfind('@'); at != std::string_view::npos) {
             const auto info = authority.substr(0, at);
+            if (info.find_first_of("@[]") != info.npos) return std::nullopt;
             authority.remove_prefix(at + 1);
             if (const auto separator = info.find(':'); separator != std::string_view::npos) {
                 parts.user = std::string(info.substr(0, separator));
@@ -115,11 +98,13 @@ std::optional<UrlParts> parse_reference(std::string_view text) {
             parts.host = std::string(authority.substr(0, separator));
             if (separator != std::string_view::npos) port = authority.substr(separator + 1);
         }
+        if (!url_encoding::valid_host_delimiters(parts.host)) return std::nullopt;
         if (!port.empty()) {
-            if (port.size() > 5 || !std::all_of(port.begin(), port.end(), [](char c) { return c >= '0' && c <= '9'; })) return std::nullopt;
-            const auto value = std::stoi(std::string(port));
-            if (value > 65535) return std::nullopt;
-            parts.port = value;
+            unsigned value{};
+            const auto end = port.data() + port.size();
+            const auto parsed = std::from_chars(port.data(), end, value);
+            if (parsed.ec != std::errc{} || parsed.ptr != end || value > 65535) return std::nullopt;
+            parts.port = static_cast<int>(value);
         }
     }
     const auto query = rest.find('?'), fragment = rest.find('#');
@@ -131,24 +116,25 @@ std::optional<UrlParts> parse_reference(std::string_view text) {
     return parts;
 }
 
-std::string remove_dot_segments(std::string_view input) {
+std::string remove_dot_segments(std::string_view in) {
     std::string output;
-    std::string in(input);
+    output.reserve(in.size());
     while (!in.empty()) {
-        if (in.starts_with("../")) in.erase(0, 3);
-        else if (in.starts_with("./")) in.erase(0, 2);
-        else if (in.starts_with("/./")) in.erase(0, 2);
+        if (in.starts_with("../")) in.remove_prefix(3);
+        else if (in.starts_with("./")) in.remove_prefix(2);
+        else if (in.starts_with("/./")) in.remove_prefix(2);
         else if (in == "/.") in = "/";
         else if (in.starts_with("/../") || in == "/..") {
             in = in.size() == 3 ? "/" : in.substr(3);
             const auto last = output.rfind('/');
             output.erase(last == std::string::npos ? 0 : last);
-        } else if (in == "." || in == "..") in.clear();
+        } else if (in == "." || in == "..") break;
         else {
             const auto start = in[0] == '/' ? 1 : 0;
             const auto next = in.find('/', static_cast<std::size_t>(start));
             output += in.substr(0, next);
-            in = next == std::string::npos ? std::string{} : in.substr(next);
+            if (next == in.npos) break;
+            in.remove_prefix(next);
         }
     }
     return output;
@@ -221,45 +207,35 @@ std::optional<UrlParts> parse_url(std::string_view text) {
     return parts;
 }
 
-std::optional<UrlParts> resolve_url(const UrlParts& base, std::string_view reference) {
-    auto relative = parse_reference(encode_invalid(reference));
-    if (!relative) return std::nullopt;
-    UrlParts target;
-    if (!relative->scheme.empty()) {
-        target = *relative;
+static UrlParts resolve_reference(const UrlParts& base, const UrlParts& relative) {
+    auto target = relative;
+    if (!relative.scheme.empty() || relative.has_authority) {
+        if (relative.scheme.empty()) target.scheme = base.scheme;
         target.path = remove_dot_segments(target.path);
         return target;
     }
-    target.scheme = base.scheme;
-    if (relative->has_authority) {
-        target.has_authority = true;
-        target.user = relative->user; target.password = relative->password;
-        target.host = relative->host; target.port = relative->port;
-        target.path = remove_dot_segments(relative->path);
-        target.query = relative->query;
+    target.scheme = base.scheme; target.has_authority = base.has_authority;
+    target.user = base.user; target.password = base.password;
+    target.host = base.host; target.port = base.port;
+    if (relative.path.empty()) {
+        target.path = base.path;
+        if (!relative.query) target.query = base.query;
     } else {
-        target.has_authority = base.has_authority;
-        target.user = base.user; target.password = base.password;
-        target.host = base.host; target.port = base.port;
-        if (relative->path.empty()) {
-            target.path = base.path;
-            target.query = relative->query ? relative->query : base.query;
-        } else {
-            if (relative->path.starts_with('/')) target.path = remove_dot_segments(relative->path);
-            else {
-                std::string merged;
-                if (base.has_authority && base.path.empty()) merged = "/" + relative->path;
-                else {
-                    const auto slash = base.path.rfind('/');
-                    merged = (slash == std::string::npos ? std::string{} : base.path.substr(0, slash + 1)) + relative->path;
-                }
-                target.path = remove_dot_segments(merged);
+        if (!relative.path.starts_with('/')) {
+            if (base.has_authority && base.path.empty()) target.path.insert(0, "/");
+            else if (const auto slash = base.path.rfind('/'); slash != std::string::npos) {
+                target.path.insert(0, base.path, 0, slash + 1);
             }
-            target.query = relative->query;
         }
+        target.path = remove_dot_segments(target.path);
     }
-    target.fragment = relative->fragment;
     return target;
+}
+
+std::optional<UrlParts> resolve_url(const UrlParts& base, std::string_view reference) {
+    const auto relative = parse_reference(encode_invalid(reference));
+    if (!relative) return std::nullopt;
+    return resolve_reference(base, *relative);
 }
 
 // ---- Urls --------------------------------------------------------------------------------------
@@ -269,12 +245,21 @@ std::shared_ptr<UrlState> Urls::state(Address object) const {
 }
 
 Address Urls::make(const UrlParts& parts) {
+    return make(parts, parts.text());
+}
+
+Address Urls::make(const UrlParts& parts, std::string_view spelling) {
     const auto object = b->objc.allocate(network_class);
     auto value = std::make_shared<UrlState>();
     value->parts = parts;
-    value->string = b->string(parts.text());
+    value->string = b->string(spelling);
     static_cast<void>(b->objc.host_state<UrlState>(object, [&] { return value; }));
     return object;
+}
+
+Address Urls::absolute(Address object) {
+    const auto value = state(object);
+    return value && value->relative ? make(value->parts) : b->retain(object);
 }
 
 std::optional<UrlParts> Urls::parts(Address object) {
@@ -289,37 +274,45 @@ std::optional<UrlParts> Urls::parts(Address object) {
 }
 
 std::string Urls::text(Address object) {
-    if (const auto value = state(object)) return value->parts.text();
+    if (const auto value = state(object)) return b->text(value->string);
     if (const auto value = parts(object)) return value->text();
     security::fail("expected an NSURL");
 }
 
 Address Urls::create(std::string_view text, Address base) {
-    std::optional<UrlParts> parts;
-    if (base) {
-        const auto base_parts = this->parts(base);
-        if (!base_parts) return 0;
-        parts = resolve_url(*base_parts, text);
-    } else {
-        if (text.size() >= 5 && security::iequals(text.substr(0, 5), "file:")) {
-            // File URLs stay with Foundation's own NSURL.
-            const auto string = b->string(text);
-            const std::array<Address, 3> arguments{url_class, b->objc.selector("URLWithString:"), string};
-            const auto result = b->call_address(original_url_with_string, arguments);
-            b->release(string);
-            return b->retain(result);
-        }
-        // NSURL also represents a relative reference without a base. Keep
-        // parse_url strict for callers that require an absolute network URL.
-        parts = parse_reference(encode_invalid(text));
+    if (text.size() >= 5 && security::iequals(text.substr(0, 5), "file:")) {
+        // An explicit scheme ignores the supplied base. File URLs stay with Foundation.
+        const auto string = b->string(text);
+        const std::array<Address, 3> arguments{url_class, b->objc.selector("URLWithString:"), string};
+        const auto result = b->call_address(original_url_with_string, arguments);
+        b->release(string);
+        return b->retain(result);
     }
-    if (!parts) return 0;
-    if (parts->scheme == "file") {
-        const auto path = percent_decode(parts->path);
+    const auto encoded = encode_invalid(text);
+    auto reference = parse_reference(encoded);
+    if (!reference) return 0;
+    // Transport canonicalizes schemes and port numbers. Preserve the escaped
+    // spelling for URL strings and byte ranges (e.g. HtTpS and :00443).
+    if (!base || !reference->scheme.empty()) return make(*reference, encoded);
+    const auto base_parts = parts(base);
+    if (!base_parts) return 0;
+    const auto resolved = resolve_reference(*base_parts, *reference);
+    if (resolved.scheme == "file") {
+        const auto path = percent_decode(resolved.path);
         if (path.empty() || !path.starts_with('/')) return 0;
         return b->cf.file_url(path, path.ends_with('/'));
     }
-    return make(*parts);
+    // Keep the relative spelling for NSURL/CFURL and the resolved target
+    // for transport. A second relative URL refers to an absolute base.
+    const auto object = make(resolved);
+    try {
+        const auto value = state(object);
+        value->relative = std::make_unique<UrlState::Reference>();
+        value->relative->parts = std::move(*reference);
+        value->relative->string = b->string(encoded);
+        value->relative->base = absolute(base);
+    } catch (...) { b->release(object); throw; }
+    return object;
 }
 
 void install_urls(Urls& urls) {
@@ -350,10 +343,13 @@ void install_urls(Urls& urls) {
     b.method(urls.url_class, "URLWithString:relativeToURL:", [self, with_string](CpuState& s, GuestMemory&) {
         s.x[0] = self->b->autorelease(with_string(s.x[2], s.x[3]));
     }, true, "@@:@@");
-    b.method(urls.url_class, "URLWithString:encodingInvalidCharacters:", [self, with_string](CpuState& s, GuestMemory&) {
-        const auto text = self->b->maybe_text(s.x[2]);
-        if (!text || (!(s.x[3] & 0xff) && !std::all_of(text->begin(), text->end(), url_character))) { s.x[0] = 0; return; }
-        s.x[0] = self->b->autorelease(with_string(s.x[2], 0));
+    const auto with_encoding = [self, string_arg](Address string, bool encode) -> Address {
+        const auto text = string_arg(string);
+        if (!text || (!encode && !url_encoding::valid_spelling(*text))) return 0;
+        return self->create(*text, 0);
+    };
+    b.method(urls.url_class, "URLWithString:encodingInvalidCharacters:", [self, with_encoding](CpuState& s, GuestMemory&) {
+        s.x[0] = self->b->autorelease(with_encoding(s.x[2], (s.x[3] & 0xff) != 0));
     }, true, "@@:@B");
     const auto replace = [self](CpuState& s, Address value) {
         self->b->release(s.x[0]);
@@ -362,6 +358,9 @@ void install_urls(Urls& urls) {
     b.method(urls.url_class, "initWithString:relativeToURL:", [with_string, replace](CpuState& s, GuestMemory&) {
         replace(s, with_string(s.x[2], s.x[3]));
     }, false, "@@:@@");
+    b.method(urls.url_class, "initWithString:encodingInvalidCharacters:", [with_encoding, replace](CpuState& s, GuestMemory&) {
+        replace(s, with_encoding(s.x[2], (s.x[3] & 0xff) != 0));
+    }, false, "@@:@B");
 
     // ---- network URL accessors -----------------------------------------------------------------
     const auto get = [self](Address object) {
@@ -373,11 +372,18 @@ void install_urls(Urls& urls) {
         return value ? self->b->autorelease(self->b->string(*value)) : 0;
     };
     b.method(cls, "dealloc", [self, cls](CpuState& s, GuestMemory&) {
-        if (const auto value = self->state(s.x[0])) self->b->release(std::exchange(value->string, 0));
+        if (const auto value = self->state(s.x[0])) {
+            if (value->relative) {
+                self->b->release(std::exchange(value->relative->base, 0));
+                self->b->release(std::exchange(value->relative->string, 0));
+            }
+            self->b->release(std::exchange(value->string, 0));
+        }
         static_cast<void>(self->b->objc.send_super(s.x[0], cls, self->b->objc.selector("dealloc")));
     }, false, "v@:");
-    for (const auto* name : {"absoluteString", "relativeString", "description", "debugDescription"})
+    for (const auto* name : {"absoluteString", "description", "debugDescription"})
         b.method(cls, name, [get](CpuState& s, GuestMemory&) { s.x[0] = get(s.x[0])->string; });
+    b.method(cls, "relativeString", [get](CpuState& s, GuestMemory&) { s.x[0] = get(s.x[0])->relative_string(); });
     b.method(cls, "scheme", [get, text_or_nil](CpuState& s, GuestMemory&) {
         const auto value = get(s.x[0]);
         s.x[0] = value->parts.scheme.empty() ? 0 : text_or_nil(value->parts.scheme);
@@ -398,17 +404,27 @@ void install_urls(Urls& urls) {
         const auto value = get(s.x[0]);
         s.x[0] = text_or_nil(value->parts.password ? std::optional(percent_decode(*value->parts.password)) : std::nullopt);
     });
-    for (const auto* name : {"path", "relativePath"})
-        b.method(cls, name, [get, text_or_nil](CpuState& s, GuestMemory&) { s.x[0] = text_or_nil(percent_decode(get(s.x[0])->parts.path)); });
+    b.method(cls, "path", [get, text_or_nil](CpuState& s, GuestMemory&) {
+        s.x[0] = text_or_nil(percent_decode(get(s.x[0])->parts.path));
+    });
+    b.method(cls, "relativePath", [get, text_or_nil](CpuState& s, GuestMemory&) {
+        const auto value = get(s.x[0]);
+        auto path = value->relative ? value->relative->parts.path : percent_decode(value->parts.path);
+        if (value->relative && path.size() > 1 && path.ends_with('/')) path.pop_back();
+        s.x[0] = text_or_nil(path);
+    });
     b.method(cls, "query", [get, text_or_nil](CpuState& s, GuestMemory&) { s.x[0] = text_or_nil(get(s.x[0])->parts.query); });
     b.method(cls, "fragment", [get, text_or_nil](CpuState& s, GuestMemory&) { s.x[0] = text_or_nil(get(s.x[0])->parts.fragment); });
     b.method(cls, "parameterString", [](CpuState& s, GuestMemory&) { s.x[0] = 0; });
-    b.method(cls, "resourceSpecifier", [get, text_or_nil](CpuState& s, GuestMemory&) {
+    b.method(cls, "resourceSpecifier", [self, get, text_or_nil](CpuState& s, GuestMemory&) {
         const auto value = get(s.x[0]);
-        s.x[0] = text_or_nil(value->parts.text().substr(value->parts.scheme.size() + 1));
+        const auto& parts = value->relative_parts();
+        const auto text = self->b->text(value->relative_string());
+        s.x[0] = text_or_nil(parts.scheme.empty() ? text : text.substr(parts.scheme.size() + 1));
     });
-    b.method(cls, "baseURL", [](CpuState& s, GuestMemory&) { s.x[0] = 0; });
-    for (const auto* name : {"absoluteURL", "standardizedURL", "URLByStandardizingPath"})
+    b.method(cls, "baseURL", [get](CpuState& s, GuestMemory&) { s.x[0] = get(s.x[0])->base_url(); });
+    b.method(cls, "absoluteURL", [self](CpuState& s, GuestMemory&) { s.x[0] = self->b->autorelease(self->absolute(s.x[0])); });
+    for (const auto* name : {"standardizedURL", "URLByStandardizingPath"})
         b.method(cls, name, [self](CpuState& s, GuestMemory&) { s.x[0] = self->b->autorelease(self->b->retain(s.x[0])); });
     b.method(cls, "isFileURL", [](CpuState& s, GuestMemory&) { s.x[0] = 0; }, false, "B@:");
     b.method(cls, "isFileReferenceURL", [](CpuState& s, GuestMemory&) { s.x[0] = 0; }, false, "B@:");
@@ -437,14 +453,14 @@ void install_urls(Urls& urls) {
         self->b->release_all(values);
     });
     const auto derived = [self, get](CpuState& s, auto change) {
-        auto parts = get(s.x[0])->parts;
+        const auto url = get(s.x[0]);
+        auto parts = url->relative_parts();
         change(parts);
-        parts.query.reset();
-        parts.fragment.reset();
-        s.x[0] = self->b->autorelease(self->make(parts));
+        s.x[0] = self->b->autorelease(url->relative ? self->create(parts.text(), url->base_url()) : self->make(parts));
     };
     const auto append = [](UrlParts& parts, const std::string& component, bool directory) {
-        if (!parts.path.ends_with('/')) parts.path += '/';
+        if ((!parts.path.empty() || parts.has_authority) && !parts.path.ends_with('/') && !component.starts_with('/'))
+            parts.path += '/';
         parts.path += encode_path(component);
         if (directory && !parts.path.ends_with('/')) parts.path += '/';
     };
@@ -471,7 +487,13 @@ void install_urls(Urls& urls) {
             auto path = parts.path;
             while (path.size() > 1 && path.ends_with('/')) path.pop_back();
             const auto slash = path.rfind('/');
-            parts.path = slash == std::string::npos ? std::string("../") : path.substr(0, slash + 1);
+            if (path.empty() && parts.has_authority) {
+                parts.path = "/";
+            } else if (path == "." || path == ".." || path.ends_with("/..") || path.empty()) {
+                parts.path = path.empty() || path == "." ? "../" : path + "/../";
+            } else {
+                parts.path = slash == std::string::npos ? "./" : path.substr(0, slash + 1);
+            }
         });
     });
     b.method(cls, "URLByDeletingPathExtension", [derived](CpuState& s, GuestMemory&) {
@@ -486,9 +508,14 @@ void install_urls(Urls& urls) {
     });
     b.method(cls, "isEqual:", [self](CpuState& s, GuestMemory&) {
         const auto left = self->state(s.x[0]), right = self->state(s.x[2]);
-        s.x[0] = left && right && left->parts.text() == right->parts.text();
+        if (!left || !right) { s.x[0] = 0; return; }
+        const auto lb = left->base_url(), rb = right->base_url();
+        s.x[0] = (lb == rb || (lb && rb && self->text(lb) == self->text(rb))) &&
+            self->b->text(left->relative_string()) == self->b->text(right->relative_string());
     }, false, "B@:@");
-    b.method(cls, "hash", [get](CpuState& s, GuestMemory&) { s.x[0] = std::hash<std::string>{}(get(s.x[0])->parts.text()); }, false, "Q@:");
+    b.method(cls, "hash", [self, get](CpuState& s, GuestMemory&) {
+        s.x[0] = std::hash<std::string>{}(self->b->text(get(s.x[0])->relative_string()));
+    }, false, "Q@:");
     b.method(cls, "copyWithZone:", [self](CpuState& s, GuestMemory&) { s.x[0] = self->b->retain(s.x[0]); }, false, "@@:^v");
 
     // ---- CFURL ------------------------------------------------------------------------------------------
@@ -526,17 +553,21 @@ void install_urls(Urls& urls) {
         });
     };
     const auto string_or_null = [self](const std::optional<std::string>& value) -> Address { return value ? self->b->string(*value) : 0; };
-    wrap("_CFURLGetString", [](UrlState& u, CpuState&, GuestMemory&) { return u.string; });
-    wrap("_CFURLCopyAbsoluteURL", [self](UrlState&, CpuState& s, GuestMemory&) { return self->b->retain(s.x[0]); });
+    wrap("_CFURLGetString", [](UrlState& u, CpuState&, GuestMemory&) { return u.relative_string(); });
+    wrap("_CFURLCopyAbsoluteURL", [self](UrlState&, CpuState& s, GuestMemory&) { return self->absolute(s.x[0]); });
     wrap("_CFURLHasDirectoryPath", [](UrlState& u, CpuState&, GuestMemory&) -> Address { return u.parts.path.ends_with('/'); });
-    wrap("_CFURLCopyFileSystemPath", [self](UrlState& u, CpuState&, GuestMemory&) { return self->b->string(percent_decode(u.parts.path)); });
+    wrap("_CFURLCopyFileSystemPath", [self](UrlState& u, CpuState&, GuestMemory&) {
+        return self->b->string(percent_decode(u.relative_parts().path));
+    });
     wrap("_CFURLGetFileSystemRepresentation", [](UrlState&, CpuState&, GuestMemory&) -> Address { return 0; });
     wrap("_CFURLCopyScheme", [self](UrlState& u, CpuState&, GuestMemory&) { return u.parts.scheme.empty() ? 0 : self->b->string(u.parts.scheme); });
     wrap("_CFURLCopyHostName", [string_or_null](UrlState& u, CpuState&, GuestMemory&) {
         return string_or_null(u.parts.has_authority && !u.parts.host.empty() ? std::optional(u.parts.host_name()) : std::nullopt);
     });
     wrap("_CFURLGetPortNumber", [](UrlState& u, CpuState&, GuestMemory&) { return static_cast<Address>(static_cast<std::int64_t>(u.parts.port.value_or(-1))); });
-    wrap("_CFURLCopyPath", [self](UrlState& u, CpuState&, GuestMemory&) { return self->b->string(u.parts.path); });
+    wrap("_CFURLCopyPath", [self](UrlState& u, CpuState&, GuestMemory&) {
+        return self->b->string(u.relative_parts().path);
+    });
     // (url, charactersToLeaveEscaped): NULL leaves every escape, "" decodes them all.
     const auto escaped = [self](const std::optional<std::string>& value, Address leave) -> Address {
         if (!value) return 0;
@@ -550,29 +581,39 @@ void install_urls(Urls& urls) {
     wrap("_CFURLCopyPassword", [string_or_null](UrlState& u, CpuState&, GuestMemory&) {
         return string_or_null(u.parts.password ? std::optional(percent_decode(*u.parts.password)) : std::nullopt);
     });
-    wrap("_CFURLCopyNetLocation", [string_or_null](UrlState& u, CpuState&, GuestMemory&) {
+    wrap("_CFURLCopyNetLocation", [self, string_or_null](UrlState& u, CpuState&, GuestMemory&) {
         if (!u.parts.has_authority) return string_or_null(std::nullopt);
-        const auto text = u.parts.text();
-        const auto start = u.parts.scheme.size() + 3;
+        const auto text = self->b->text(u.string);
+        const auto start = u.parts.scheme.empty() ? 2 : u.parts.scheme.size() + 3;
         return string_or_null(text.substr(start, u.parts.path.empty() && !u.parts.query && !u.parts.fragment
             ? std::string::npos : text.find_first_of("/?#", start) - start));
     });
-    wrap("_CFURLCopyResourceSpecifier", [self](UrlState& u, CpuState&, GuestMemory&) {
-        return self->b->string(u.parts.text().substr(u.parts.scheme.size() + 1));
+    const auto decomposable = [](const UrlParts& parts) {
+        return parts.scheme.empty() || parts.has_authority || parts.path.starts_with('/');
+    };
+    wrap("_CFURLCopyResourceSpecifier", [self, decomposable](UrlState& u, CpuState&, GuestMemory&) -> Address {
+        const auto& parts = u.relative_parts();
+        const auto text = parts.text();
+        if (!decomposable(parts)) return self->b->string(text.substr(parts.scheme.size() + 1));
+        const auto start = text.find_first_of("?#");
+        return start == std::string::npos ? 0 : self->b->string(text.substr(start));
     });
-    wrap("_CFURLCanBeDecomposed", [](UrlState& u, CpuState&, GuestMemory&) -> Address { return u.parts.has_authority || u.parts.path.starts_with('/'); });
-    wrap("_CFURLGetBaseURL", [](UrlState&, CpuState&, GuestMemory&) -> Address { return 0; });
+    wrap("_CFURLCanBeDecomposed", [decomposable](UrlState& u, CpuState&, GuestMemory&) -> Address {
+        return decomposable(u.relative_parts());
+    });
+    wrap("_CFURLGetBaseURL", [](UrlState& u, CpuState&, GuestMemory&) { return u.base_url(); });
     // CFURLCreateData(alloc, url, encoding, escapeWhitespace): the URL string's
     // bytes (URL strings are ASCII after percent-encoding).
     if (!b.exported(core, "_CFURLCreateData"))
         b.function(core, "_CFURLCreateData", [self](CpuState& s, GuestMemory&) {
-            const auto text = self->text(s.x[1]);
+            const auto value = self->state(s.x[1]);
+            const auto text = value ? self->b->text(value->relative_string()) : self->text(s.x[1]);
             s.x[0] = self->b->data(std::span(reinterpret_cast<const std::uint8_t*>(text.data()), text.size()));
         });
     if (!b.exported(core, "_CFURLCreateWithString"))
         b.function(core, "_CFURLCreateWithString", [self](CpuState& s, GuestMemory&) {
             const auto text = self->b->maybe_text(s.x[1]);
-            s.x[0] = text && text->find_first_of(" \t\r\n") == std::string::npos ? self->create(*text, s.x[2]) : 0;
+            s.x[0] = text && url_encoding::valid_spelling(*text) ? self->create(*text, s.x[2]) : 0;
         });
     if (!b.exported(core, "_CFURLCreateWithBytes"))
         b.function(core, "_CFURLCreateWithBytes", [self](CpuState& s, GuestMemory& m) {
@@ -582,7 +623,7 @@ void install_urls(Urls& urls) {
             if (encoding != 0x08000100 && encoding != 0x0600 && encoding != 0x0201) security::unsupported("CFURLCreateWithBytes encoding");
             std::string text(static_cast<std::size_t>(s.x[2]), '\0');
             if (!text.empty()) m.read_bytes(s.x[1], std::span(reinterpret_cast<std::uint8_t*>(text.data()), text.size()));
-            s.x[0] = text.find_first_of(" \t\r\n") == std::string::npos ? self->create(text, s.x[4]) : 0;
+            s.x[0] = self->create(text, s.x[4]);
         });
 }
 

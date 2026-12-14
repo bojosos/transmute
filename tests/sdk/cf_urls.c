@@ -75,21 +75,54 @@ static int paths(void) {
 
 static int urls(void) {
     CFURLRef base = CFURLCreateWithString(NULL, CFSTR("https://example.org:8443/books/vol1/"), NULL);
+    if (CFURLCreateWithString(NULL, CFSTR("wrong%2z"), base) ||
+        CFURLCreateWithString(NULL, CFSTR("https://example.org/incomplete%"), NULL)) return 32;
+    const unsigned char unescaped[] = "new%zz file?name=100%";
+    CFURLRef repaired = CFURLCreateWithBytes(NULL, unescaped, sizeof unescaped - 1, kCFStringEncodingUTF8, base);
+    if (!repaired || !CFURLGetBaseURL(repaired) ||
+        !CFEqual(CFURLGetString(repaired), CFSTR("new%25zz%20file?name=100%25"))) return 33;
+    CFRelease(repaired);
     CFURLRef item = CFURLCreateWithString(NULL, CFSTR("../info;detail?q=a%20b#top"), base);
     if (!item || CFURLGetPortNumber(item) != 8443 || !matches(CFURLCopyScheme(item), CFSTR("https")) ||
         !matches(CFURLCopyHostName(item), CFSTR("example.org"))) return 20;
-    Boolean absolute = 0;
-    if (!matches(CFURLCopyStrictPath(item, &absolute), CFSTR("books/info")) || !absolute ||
+    Boolean absolute = 1;
+    if (!matches(CFURLCopyStrictPath(item, &absolute), CFSTR("../info")) || absolute ||
         !matches(CFURLCopyParameterString(item, NULL), CFSTR("detail")) ||
         !matches(CFURLCopyQueryString(item, CFSTR("")), CFSTR("q=a b")) ||
         !matches(CFURLCopyFragment(item, NULL), CFSTR("top"))) return 21;
-    CFURLRef url = CFURLCopyAbsoluteURL(item);
-    CFRelease(item);
     const unsigned char reference[] = "../info;detail?q=a%20b#top";
+    unsigned char raw[sizeof reference];
+    if (!CFEqual(CFURLGetString(item), CFSTR("../info;detail?q=a%20b#top")) ||
+        CFURLGetBytes(item, raw, sizeof raw) != sizeof reference - 1 ||
+        memcmp(reference, raw, sizeof reference - 1) ||
+        CFURLGetByteRangeForComponent(item, kCFURLComponentScheme, NULL).location != kCFNotFound ||
+        CFURLGetByteRangeForComponent(item, kCFURLComponentQuery, NULL).location != 15) return 26;
+    CFDataRef relativeData = CFURLCreateData(NULL, item, kCFStringEncodingUTF8, 0);
+    if (!relativeData || CFDataGetLength(relativeData) != sizeof reference - 1 ||
+        memcmp(CFDataGetBytePtr(relativeData), reference, sizeof reference - 1)) return 31;
+    CFRelease(relativeData);
+    CFURLRef url = CFURLCopyAbsoluteURL(item);
+    if (CFURLGetBaseURL(url) || !matches(CFURLCopyStrictPath(url, &absolute), CFSTR("books/info")) ||
+        !absolute) return 27;
+    CFRelease(item);
     CFURLRef fromBytes = CFURLCreateWithBytes(NULL, reference, sizeof reference - 1, kCFStringEncodingUTF8, base);
+    CFURLRef direct = CFURLCreateAbsoluteURLWithBytes(NULL, reference, sizeof reference - 1,
+                                                     kCFStringEncodingUTF8, base, 0);
+    CFRelease(base);
+    if (!CFURLGetBaseURL(fromBytes) ||
+        !CFEqual(CFURLGetString(CFURLGetBaseURL(fromBytes)), CFSTR("https://example.org:8443/books/vol1/")) ||
+        !direct || CFURLGetBaseURL(direct) || !CFEqual(CFURLGetString(direct), CFURLGetString(url))) return 28;
+    CFURLRef queryOnly = CFURLCreateWithString(NULL, CFSTR("?q=two%20words"), direct);
+    if (!queryOnly || CFURLCopyStrictPath(queryOnly, &absolute) || absolute ||
+        !matches(CFURLCopyResourceSpecifier(queryOnly), CFSTR("?q=two%20words"))) return 29;
+    CFRelease(queryOnly);
+    CFURLRef sibling = CFURLCreateWithString(NULL, CFSTR("new%20info"), direct);
+    if (!matches(CFURLCopyPath(sibling), CFSTR("new%20info")) ||
+        !matches(CFURLCopyFileSystemPath(sibling, kCFURLPOSIXPathStyle), CFSTR("new info"))) return 30;
+    CFRelease(sibling);
+    CFRelease(direct);
     CFURLRef resolved = CFURLCopyAbsoluteURL(fromBytes);
     CFRelease(fromBytes);
-    CFRelease(base);
     if (!CFEqual(CFURLGetString(resolved), CFURLGetString(url))) return 22;
     CFRelease(resolved);
     const char expected[] = "https://example.org:8443/books/info;detail?q=a%20b#top";

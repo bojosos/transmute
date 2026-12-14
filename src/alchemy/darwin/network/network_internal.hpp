@@ -29,7 +29,7 @@ using security::GuestMemory;
 inline constexpr std::string_view foundation = "/System/Library/Frameworks/Foundation.framework/Versions/C/Foundation";
 
 // ---- URLs (url.cpp) ----------------------------------------------------------------------
-// RFC 3986 absolute URL. Components keep their percent-encoding.
+// RFC 3986 reference. Components keep their percent-encoding.
 struct UrlParts {
     std::string scheme;                       // lower case
     bool has_authority{};
@@ -38,7 +38,7 @@ struct UrlParts {
     std::optional<int> port;
     std::string path;
     std::optional<std::string> query, fragment;
-    [[nodiscard]] std::string text() const;   // the composed absolute string
+    [[nodiscard]] std::string text() const;   // the composed URL or relative reference
     [[nodiscard]] std::string host_name() const;   // host without IPv6 brackets, percent-decoded
     [[nodiscard]] int effective_port() const; // port or the scheme default (-1 when unknown)
     [[nodiscard]] std::string path_and_query() const;   // request target ("/" when empty)
@@ -52,8 +52,16 @@ struct UrlParts {
 [[nodiscard]] std::string percent_decode(std::string_view text);
 
 struct UrlState final : ObjectPayload {
-    UrlParts parts;
-    Address string{};                         // +1 CFString of parts.text()
+    UrlParts parts;                           // resolved for requests and absolute accessors
+    Address string{};                         // +1 escaped spelling of the resolved URL
+    struct Reference {
+        UrlParts parts;
+        Address string{}, base{};             // +1 original string and absolute base
+    };
+    std::unique_ptr<Reference> relative;
+    [[nodiscard]] Address relative_string() const { return relative ? relative->string : string; }
+    [[nodiscard]] Address base_url() const { return relative ? relative->base : 0; }
+    [[nodiscard]] const UrlParts& relative_parts() const { return relative ? relative->parts : parts; }
 };
 
 class Urls {
@@ -67,6 +75,8 @@ public:
     // URL); 0 when the string is not a URL.
     Address create(std::string_view text, Address base);
     Address make(const UrlParts& parts);      // +1 network NSURL
+    Address make(const UrlParts& parts, std::string_view spelling);
+    Address absolute(Address object);         // +1 URL with no base
     [[nodiscard]] std::shared_ptr<UrlState> state(Address object) const;   // nullptr unless a network URL
     // The absolute string of any NSURL (network or file).
     [[nodiscard]] std::string text(Address object);

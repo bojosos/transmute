@@ -3,6 +3,7 @@
 #include "alchemy/darwin/headless_provider.hpp"
 
 #include "alchemy/darwin/corefoundation/cf_encodings.hpp"
+#include "alchemy/darwin/foundation/url_encoding.hpp"
 #include "alchemy/host/locale.hpp"
 
 #include <array>
@@ -42,9 +43,6 @@ public:
     }
     Address create_url(Address text, Address base) {
         if (!text) return 0;
-        // CFURL expects escaped input even for relative references. NSURL
-        // can percent-encode spaces when constructing a URL from a string.
-        if (cf.utf8(text).find_first_of(" \t\r\n") != std::string::npos) return 0;
         const auto cls = class_named("NSURL");
         if (!base) return retained(send(cls, "URLWithString:", {text}));
         // The URL provider resolves references, including dot segments, against the base.
@@ -142,6 +140,12 @@ public:
         // CFURL shares NSURL's scheme handlers.
         function(core_foundation_library, "_CFURLCreateWithString", [this](CpuState& s, GuestMemory&) {
             default_allocator(s.x[0]);
+            // Only the string constructor requires a legal, escaped reference.
+            // The byte constructor below lets NSURL escape invalid characters.
+            if (cf.kind(s.x[1]) != ObjectKind::string || !url_encoding::valid_spelling(cf.utf8(s.x[1]))) {
+                s.x[0] = 0;
+                return;
+            }
             s.x[0] = create_url(s.x[1], s.x[2]);
         });
         function(core_foundation_library, "_CFURLCreateWithBytes", [this](CpuState& s, GuestMemory&) {

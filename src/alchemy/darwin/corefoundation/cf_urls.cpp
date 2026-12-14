@@ -261,7 +261,7 @@ void Urls::install() {
         const bool absolute = value.starts_with('/');
         if (absolute) value.erase(0, 1);
         if (s.x[1]) m.write8(s.x[1], absolute);
-        s.x[0] = path.location >= 0 ? string_of(value) : 0;
+        s.x[0] = path.location >= 0 && path.length > 0 ? string_of(value) : 0;
     });
     // CFStringRef CFURLCopyParameterString(url, charactersToLeaveEscaped)
     raw(core_foundation, "_CFURLCopyParameterString", [this](CpuState& s, GuestMemory&) {

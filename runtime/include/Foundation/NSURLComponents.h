@@ -9,8 +9,10 @@
 @end
 @interface NSURLComponents : NSObject <NSCopying>
 + (instancetype)componentsWithString:(NSString *)string;
++ (instancetype)componentsWithString:(NSString *)string encodingInvalidCharacters:(BOOL)encode;
 + (instancetype)componentsWithURL:(NSURL *)url resolvingAgainstBaseURL:(BOOL)resolve;
 - (instancetype)initWithString:(NSString *)string;
+- (instancetype)initWithString:(NSString *)string encodingInvalidCharacters:(BOOL)encode;
 - (instancetype)initWithURL:(NSURL *)url resolvingAgainstBaseURL:(BOOL)resolve;
 @property (readonly) NSString *string;
 @property (readonly) NSURL *URL;

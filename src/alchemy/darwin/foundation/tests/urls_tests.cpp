@@ -6,6 +6,7 @@
 // are under /Volumes/C, which maps to itself.
 #include "alchemy/gui/tests/fill_fixture.hpp"
 
+#include <array>
 #include <vector>
 
 namespace {
@@ -58,6 +59,34 @@ void components(Fixture& f) {
     const auto from_url = f.send(cls, "componentsWithURL:resolvingAgainstBaseURL:",
         {f.send(f.cls("NSURL"), "URLWithString:", {str(f, "ftp://host/file.txt")}), 1});
     require(text(f, f.send(from_url, "path")) == "/file.txt", "componentsWithURL:");
+    const auto invalid_utf8 = f.send(cls, "componentsWithString:", {str(f, "?%ED%A0%80=%C0%A9&good=%F4%90%80%80")});
+    const auto decoded = f.send(invalid_utf8, "queryItems");
+    const auto bad_name = f.send(decoded, "objectAtIndex:", {0});
+    require(text(f, f.send(bad_name, "name")).empty() && !f.send(bad_name, "value") &&
+            !f.send(f.send(decoded, "objectAtIndex:", {1}), "value"), "invalid escaped UTF-8 is not a decoded string");
+    const auto raw = f.send(invalid_utf8, "percentEncodedQueryItems");
+    require(text(f, f.send(f.send(raw, "objectAtIndex:", {0}), "value")) == "%C0%A9", "raw query values are preserved");
+    const auto huge = f.send(cls, "componentsWithString:", {str(f, "http://host:999999999999999999999/")});
+    require(!f.send(huge, "port"), "a port larger than NSInteger is not a number");
+    const auto rejects = [&](std::string_view selector, Address input) {
+        try { static_cast<void>(f.send(parts, selector, {input})); }
+        catch (const std::exception& e) {
+            return std::string_view(e.what()).find("NSInvalidArgumentException") != std::string_view::npos &&
+                   yes(f.send(copy, "isEqual:", {parts}));
+        }
+        return false;
+    };
+    const auto single = [&](Address item) { return f.cf.array(std::array<Address, 1>{item}); };
+    require(rejects("setPercentEncodedQueryItems:", single(f.send(item_class, "queryItemWithName:value:", {str(f, "a=b"), 0}))),
+            "a raw separator in an encoded item name leaves the original query intact");
+    require(rejects("setQueryItems:", str(f, "not an array")) && rejects("setQueryItems:", single(str(f, "not an item"))),
+            "reject a non-array and an array containing a non-item");
+    require(rejects("setQueryItems:", single(f.send(item_class, "queryItemWithName:value:", {0, 0}))) &&
+            rejects("setQueryItems:", single(f.send(item_class, "queryItemWithName:value:", {str(f, "name"), f.cf.integer(5)}))),
+            "reject a missing name and a non-string value");
+    require(rejects("setPercentEncodedHost:", str(f, "host:80")) &&
+            rejects("setPercentEncodedQueryItems:", single(f.send(item_class, "queryItemWithName:value:", {str(f, "tag"), str(f, "%zz")}))),
+            "malformed encoded setters leave the components unchanged");
 }
 
 void cf_urls(Fixture& f) {
