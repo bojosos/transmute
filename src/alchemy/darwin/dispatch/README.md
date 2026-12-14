@@ -37,9 +37,11 @@ the source's finalizer may run.
 * **GUI** (alchemy-fx): dispatch data objects (`dispatch_data.cpp`) and
   dispatch objects as Objective-C objects plus I/O channels
   (`dispatch_objects.cpp`). They add reference handlers to the provider
-  (`add_dispatch_reference_handler`, `include/alchemy/darwin_dispatch.hpp`)
-  instead of registering `dispatch_retain`/`dispatch_release` again: the
-  provider owns both exports.
+  (`add_dispatch_reference_handler`, `include/alchemy/darwin_dispatch.hpp`).
+  The provider owns both `dispatch_retain` and `dispatch_release`. Each
+  handler also checks whether a process fork would lose live host state.
+  Nonempty data, retained data maps, I/O channels and pending operations
+  prevent a snapshot. The child recreates the immortal empty data object.
 * **Host dependencies:** host threads and condition variables (through the
   guest thread pool), and the steady and system clocks.
 * **Unsupported:** other source types (`dispatch_source_create` returns

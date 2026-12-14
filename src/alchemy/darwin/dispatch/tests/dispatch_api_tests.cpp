@@ -3,6 +3,7 @@
 // signal sources and the I/O conveniences.
 #include "alchemy/darwin/kit/completion/runtime/tests/runtime_test_kit.hpp"
 #include "alchemy/darwin/dispatch/install.hpp"
+#include "alchemy/darwin_dispatch.hpp"
 #include "alchemy/engine_adapter.hpp"
 #include "alchemy/path.hpp"
 
@@ -35,6 +36,37 @@ Address here(Fixture& f, std::string_view name, std::initializer_list<Address> a
 template <class Operation> bool stops(Operation operation) {
     try { operation(); } catch (const std::exception&) { return true; }
     return false;
+}
+
+void test_fork_state(Fixture& f) {
+    const auto blocked = [&] { return alchemy::dispatch_has_fork_state(f.process); };
+    const auto empty = f.libsystem("_dispatch_data_create", {0, 0, 0, 0});
+    require(empty == f.symbol(sys, "__dispatch_data_empty") && !blocked(), "immortal dispatch data blocked fork");
+    const auto data = f.libsystem("_dispatch_data_create", {f.c_string("abc"), 3, 0, 0});
+    require(data && blocked(), "live dispatch data allowed fork");
+    const auto map = f.libsystem("_dispatch_data_create_map", {data, 0, 0});
+    f.libsystem("_dispatch_release", {data});
+    require(f.libsystem("_dispatch_data_get_size", {map}) == 3 && blocked(), "live map lost its fork guard");
+    f.call(alchemy::objc_library, "_objc_release", {map});
+    require(!blocked(), "Objective-C release left a dispatch data fork guard");
+
+    // Use the immortal main queue so that only the channel holds state.
+    const auto main_queue = f.symbol(sys, "__dispatch_main_q");
+    const auto channel = f.libsystem("_dispatch_io_create", {0, 1, main_queue, 0});
+    require(channel && blocked(), "idle dispatch I/O channel allowed fork");
+    f.libsystem("_dispatch_io_close", {channel, 0});
+    require(blocked(), "a closed but retained channel allowed fork");
+    f.libsystem("_dispatch_release", {channel});
+    require(!blocked(), "last channel release left a fork guard");
+
+    const auto cleanup = f.process.install_function("_dispatch_api_fork_cleanup", [](CpuState& s, GuestMemory&) {
+        require(!s.x[1], "unexpected I/O cleanup error");
+    });
+    const auto pending = f.libsystem("_dispatch_io_create", {0, 1, main_queue, f.block(cleanup)});
+    f.libsystem("_dispatch_release", {pending});
+    require(blocked(), "pending dispatch I/O cleanup allowed fork");
+    f.libsystem("__dispatch_main_queue_callback_4CF");
+    require(!blocked(), "drained dispatch I/O cleanup left a fork guard");
 }
 
 void test_blocks(Fixture& f) {
@@ -420,6 +452,7 @@ int main() {
             alchemy::dispatch::install_dispatch_data(context);
         }
         const auto stage = [](std::string_view name) { std::cout << "[stage] " << name << std::endl; };
+        stage("fork state"); test_fork_state(fixture);
         stage("blocks"); test_blocks(fixture);
         stage("callback failures"); test_failed_work(fixture);
         stage("assertions"); test_assertions(fixture);

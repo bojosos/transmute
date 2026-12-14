@@ -197,12 +197,16 @@ struct Dispatch : std::enable_shared_from_this<Dispatch> {
     enum class ObjectClass : unsigned { serial, concurrent, main, global, attribute, group, source, semaphore, count };
     std::array<std::atomic<std::uint64_t>, static_cast<std::size_t>(ObjectClass::count)> classes{};
     // add_dispatch_reference_handler, oldest first; asked newest first.
-    std::vector<DispatchReferenceHandler> reference_handlers;
+    struct ObjectProvider {
+        DispatchReferenceHandler reference;
+        std::function<bool()> has_fork_state;
+    };
+    std::vector<std::shared_ptr<const ObjectProvider>> object_providers;
     void retain_or_release(std::uint64_t address, bool retain) {
-        std::vector<DispatchReferenceHandler> handlers;
-        { std::lock_guard lock(metadata); handlers = reference_handlers; }
-        for (auto handler = handlers.rbegin(); handler != handlers.rend(); ++handler)
-            if ((*handler)(address, retain)) return;
+        std::vector<std::shared_ptr<const ObjectProvider>> providers;
+        { std::lock_guard lock(metadata); providers = object_providers; }
+        for (auto it = providers.rbegin(); it != providers.rend(); ++it)
+            if ((*it)->reference(address, retain)) return;
         reference(address, retain);
     }
     // Schedule guest callbacks outside metadata, before dropping target references.
@@ -2493,7 +2497,7 @@ std::shared_ptr<Dispatch> dispatch_of(ProcessContext& context) {
 bool dispatch_has_fork_state(ProcessContext& context) {
     const auto dispatch = dispatch_of(context);
     if (!dispatch) return false;
-    std::lock_guard lock(dispatch->metadata);
+    std::unique_lock lock(dispatch->metadata);
     // Installation recreates the main/global queues and the two public
     // attributes. Their labels alone need no snapshot, unlike guest state
     // added to those queues or custom attributes interned at runtime.
@@ -2504,11 +2508,16 @@ bool dispatch_has_fork_state(ProcessContext& context) {
     }
     for (const auto& entry : dispatch->attributes)
         if (entry.first != dispatch->serial_attribute && entry.first != dispatch->concurrent_attribute) return true;
-    return !dispatch->semaphores.empty() || !dispatch->groups.empty() || !dispatch->sources.empty() ||
-           !dispatch->dispatch_blocks.empty() || !dispatch->object_contexts.empty() || !dispatch->finalizers.empty() ||
-           !dispatch->pending_destructors.empty() || !dispatch->pending_target_releases.empty() ||
-           !dispatch->draining.empty() || !dispatch->tasks.empty() || !dispatch->timers.empty() ||
-           dispatch->timer_running || dispatch->mach_watching || dispatch->kqueue_watching || dispatch->polling;
+    if (!dispatch->semaphores.empty() || !dispatch->groups.empty() || !dispatch->sources.empty() ||
+        !dispatch->dispatch_blocks.empty() || !dispatch->object_contexts.empty() || !dispatch->finalizers.empty() ||
+        !dispatch->pending_destructors.empty() || !dispatch->pending_target_releases.empty() ||
+        !dispatch->draining.empty() || !dispatch->tasks.empty() || !dispatch->timers.empty() ||
+        dispatch->timer_running || dispatch->mach_watching || dispatch->kqueue_watching || dispatch->polling) return true;
+    // Other providers hold their own locks while calling into dispatch.
+    const auto providers = dispatch->object_providers;
+    lock.unlock();
+    for (const auto& provider : providers) if (provider->has_fork_state()) return true;
+    return false;
 }
 
 std::size_t drain_dispatch_main_queue(ProcessContext& context, std::size_t limit) {
@@ -2547,10 +2556,13 @@ void dispatch_object_disposed(ProcessContext& context, std::uint64_t object) {
     dispatch->run_destructors();
 }
 
-void add_dispatch_reference_handler(ProcessContext& context, DispatchReferenceHandler handler) {
+void add_dispatch_reference_handler(ProcessContext& context, DispatchReferenceHandler handler,
+                                    std::function<bool()> has_fork_state) {
     const auto dispatch = dispatch_of(context);
     if (!dispatch) throw std::runtime_error("dispatch reference handlers need the dispatch provider");
+    auto provider = std::make_shared<const Dispatch::ObjectProvider>(
+        Dispatch::ObjectProvider{std::move(handler), std::move(has_fork_state)});
     std::lock_guard lock(dispatch->metadata);
-    dispatch->reference_handlers.push_back(std::move(handler));
+    dispatch->object_providers.push_back(std::move(provider));
 }
 } // namespace alchemy

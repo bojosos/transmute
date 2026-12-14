@@ -242,6 +242,10 @@ void install_dispatch_objects(Support& support) {
         }
         if (!retain) release_channel(object);
         return true;
+    }, [channels] {
+        std::lock_guard lock(channels->mutex);
+        // A one-shot dispatch_read or dispatch_write has no channel.
+        return !channels->objects.empty() || !channels->operations.empty();
     });
     // void handler(bool done, dispatch_data_t data, int error) on the target queue.
     channels->deliver_entry = support.process.install_function("___alchemy_completion_dispatch_io_deliver", [&support](CpuState& s, GuestMemory& m) {

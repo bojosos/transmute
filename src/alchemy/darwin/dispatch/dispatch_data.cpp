@@ -5,8 +5,10 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <cstdint>
 #include <memory>
+#include <utility>
 #include <vector>
 
 // libdispatch data objects (dispatch_data_t), imported by Qt Gui's Metal
@@ -26,6 +28,18 @@ namespace alchemy::export_fill {
 namespace {
 
 struct DispatchData : ObjectPayload {
+    // Both Objective-C and dispatch can own the last reference. Count the
+    // payload itself so either release path retires it, including on errors.
+    DispatchData() = default; // the immortal empty object is recreated at startup
+    explicit DispatchData(std::shared_ptr<std::atomic_size_t> count) : live(std::move(count)) {
+        live->fetch_add(1, std::memory_order_relaxed);
+    }
+    DispatchData(const DispatchData&) = delete;
+    DispatchData& operator=(const DispatchData&) = delete;
+    ~DispatchData() override {
+        if (live) live->fetch_sub(1, std::memory_order_relaxed);
+    }
+    std::shared_ptr<std::atomic_size_t> live;
     std::uint64_t buffer{}, size{};
 };
 
@@ -63,15 +77,18 @@ void install_dispatch_data(Provider& p, ObjcRuntime& objc) {
         return value;
     };
     // A new object owning a copy of `bytes` (the empty object for none).
-    const auto make = [&process, data_class, empty](const std::vector<std::uint8_t>& bytes) -> std::uint64_t {
+    const auto live = std::make_shared<std::atomic_size_t>(0);
+    const auto make = [&process, data_class, empty, live](const std::vector<std::uint8_t>& bytes) -> std::uint64_t {
         if (bytes.empty()) return empty;
-        auto value = std::make_shared<DispatchData>();
+        auto value = std::make_shared<DispatchData>(live);
         value->size = bytes.size();
         value->buffer = process.allocate_guest(bytes.size(), 16);
-        process.calling_engine().write_bytes(value->buffer, bytes);
         const auto buffer = value->buffer;
-        return process.objects().create(16, data_class, ObjectKind::instance, std::move(value),
-                                        [&process, buffer](std::uint64_t) { process.release_guest(buffer); });
+        try {
+            process.calling_engine().write_bytes(buffer, bytes);
+            return process.objects().create(16, data_class, ObjectKind::instance, std::move(value),
+                                            [&process, buffer](std::uint64_t) { process.release_guest(buffer); });
+        } catch (...) { process.release_guest(buffer); throw; }
     };
     const auto contents = [&process](const DispatchData& value) {
         std::vector<std::uint8_t> bytes(static_cast<std::size_t>(value.size));
@@ -173,7 +190,7 @@ void install_dispatch_data(Provider& p, ObjcRuntime& objc) {
                 if (!payload_of(object)) dispatch_object_disposed(process, object);
             }
             return true;
-        });
+        }, [live] { return live->load(std::memory_order_relaxed) != 0; });
 }
 
 } // namespace alchemy::export_fill

@@ -54,9 +54,11 @@ struct DispatchObjectInfo {
 // releases `object` and returns true, or returns false for an object it does
 // not own. dispatch_retain/dispatch_release ask the handlers newest first,
 // then the queues, groups, sources and semaphores of the dispatch provider.
-// Handlers run outside the provider's locks and may call back into it.
+// The fork check reports live objects or pending work that would be lost
+// when rebuilding the provider. Both callbacks run outside dispatch locks.
 using DispatchReferenceHandler = std::function<bool(std::uint64_t object, bool retain)>;
-void add_dispatch_reference_handler(ProcessContext& context, DispatchReferenceHandler handler);
+void add_dispatch_reference_handler(ProcessContext& context, DispatchReferenceHandler handler,
+                                    std::function<bool()> has_fork_state);
 // Another provider's dispatch object (an I/O channel, data) is gone: its context and
 // finalizer (dispatch_set_context / dispatch_set_finalizer_f) are dropped, and the
 // finalizer runs when both are set. Call it outside the provider's locks.
