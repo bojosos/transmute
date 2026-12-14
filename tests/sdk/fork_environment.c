@@ -378,6 +378,60 @@ static int fork_stdio(void) {
     return pipe_equals(p[0], "held-child\nheld-parent\n");
 }
 
+// FILE state is private. The underlying file position, including through a
+// dup alias, is shared. Only exec consumes the close-on-exec flag.
+static int fork_file_streams(void) {
+    FILE *file = tmpfile();
+    if (!file || setvbuf(file, NULL, _IOFBF, 32) || fputs("abc", file) < 0 ||
+        fseek(file, 0, SEEK_SET)) return 0;
+    int alias = dup(fileno(file)), p[2];
+    if (alias < 0 || fcntl(alias, F_SETFD, FD_CLOEXEC) || pipe(p)) return 0;
+    FILE *input = fdopen(alias, "r");
+    FILE *output = fdopen(p[1], "w");
+    FILE *sink = fopen("/dev/null", "w");
+    char line[32];
+    if (!input || !output || !sink || fgetc(input) != 'a' || ungetc('!', input) != '!' ||
+        setvbuf(output, line, _IOLBF, sizeof line) || fputs("held-", output) < 0) return 0;
+    pid_t pid = fork();
+    if (!pid) {
+        if (input->_file != alias || fileno(input) != alias || fcntl(alias, F_GETFD) != FD_CLOEXEC ||
+            fwide(input, 0) >= 0 || fgetc(input) != '!' || fgetc(input) != 'b' || ftell(file) != 2)
+            _exit(70);
+        if (output->_bf._base != (unsigned char *)line || output->_p != (unsigned char *)line + 5 ||
+            fputs("child\n", output) < 0 || fclose(output) || fclose(input) || fclose(file) ||
+            fputs("child", sink) < 0 || fclose(sink)) _exit(71);
+        _exit(0);
+    }
+    return reaped(pid) && fcntl(alias, F_GETFD) == FD_CLOEXEC && ftell(file) == 2 &&
+           fgetc(input) == '!' && fgetc(input) == 'c' && !fclose(input) && !fclose(file) &&
+           fputs("parent", sink) >= 0 && !fclose(sink) &&
+           fputs("parent\n", output) >= 0 && !fclose(output) &&
+           pipe_equals(p[0], "held-child\nheld-parent\n");
+}
+
+static int count_bytes(void *cookie, const char *data, int count) {
+    (void)data;
+    *(int *)cookie += count;
+    return count;
+}
+
+static int fork_stream_refusals(void) {
+    int bytes = 0;
+    FILE *callback = fwopen(&bytes, count_bytes);
+    if (!callback || !fork_refused() || fputs("ok", callback) < 0 || fclose(callback) || bytes != 2) return 0;
+    FILE *command = popen("echo hello", "r");
+    char line[16];
+    if (!command || !fork_refused() || !fgets(line, sizeof line, command) ||
+        strcmp(line, "hello\n") || pclose(command)) return 0;
+    // A live FILE whose descriptor is missing cannot be restored. Repair
+    // it in the parent and verify that the refused fork left it intact.
+    FILE *file = tmpfile();
+    if (!file) return 0;
+    int fd = fileno(file), saved = dup(fd);
+    return saved >= 0 && !close(fd) && fork_refused() && dup2(saved, fd) == fd &&
+           !close(saved) && fputs("ok", file) >= 0 && !fclose(file);
+}
+
 static int fork_stdio_input(void) {
     int empty[2], saved_in = dup(0), saved_out = dup(1);
     if (saved_in < 0 || saved_out < 0 || pipe(empty) || close(empty[1]) ||
@@ -496,11 +550,8 @@ static int fork_abort(enum abort_case how) {
 }
 
 static int fork_automatic(void) {
-    // Neither a FILE nor a DIR token is meaningful in a fresh host. A
-    // refused fork must leave the parent able to use and close the handle.
+    // A refused fork must leave the parent able to use the DIR token.
     if (!startup_refused) return 50;
-    FILE *stream = fopen("/dev/null", "w");
-    if (!stream || !fork_refused() || fputs("still usable", stream) < 0 || fclose(stream)) return 51;
     DIR *dir = opendir(".");
     if (!dir || !fork_refused() || !readdir(dir) || closedir(dir)) return 52;
     // Two opens of one named semaphore need two closes. The parent keeps
@@ -596,6 +647,8 @@ int main(int argc, char **argv) {
     if (mode && (!strcmp(mode, "process") || !strcmp(mode, "auto"))) {
         int error = fork_dispatch_state();
         if (error) return error;
+        if (!fork_stream_refusals()) return 64;
+        if (!fork_file_streams()) return 65;
         if (!strcmp(mode, "auto")) return fork_automatic();
     }
     const int process_mode = mode && !strcmp(mode, "process");

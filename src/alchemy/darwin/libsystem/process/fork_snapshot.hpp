@@ -10,7 +10,7 @@
 namespace alchemy {
 
 class ForkSnapshot {
-    static constexpr std::uint64_t version = 0x444b524f464d4c41ULL;
+    static constexpr std::uint64_t version = 0x454b524f464d4c41ULL;
     static constexpr std::uint64_t pty_tag = 0x31305954504d4c41ULL; // ALMPTY01
     static constexpr std::size_t max_ranges = 65536;
     using Memory = transmute::GuestMemory;
@@ -465,21 +465,32 @@ public:
         } else throw std::runtime_error("process fork requires alchemy-fx");
     }
 
-    // The standard FILE records are installed at deterministic addresses.
-    // Their buffers are already in the copied stack, heap or image. Rebuild
-    // the public FILE prefix from stream state without flushing either copy.
-    template<class Services>
-    static void write_stdio(Writer& out, Services& services, Memory& memory) {
-        std::lock_guard lock(services.mutex);
-        for (std::size_t index = 0; index < services.standard_streams.size(); ++index) {
-            const auto address = services.standard_streams[index];
-            out.word(address);
-            const auto found = services.streams.find(address);
-            out.word(found != services.streams.end());
-            if (found == services.streams.end()) continue;
-            const auto& stream = found->second;
-            if (stream.backend || stream.popen_pid || stream.descriptor != static_cast<int>(index) || !stream.counted)
-                throw ProcessError(45, "reused standard FILE address at fork");
+    // The three standard FILEs have fixed startup addresses. The others are
+    // separate guest allocations, outside the malloc snapshot. Rebuild each
+    // public prefix and lock without flushing or reopening the descriptor.
+    // The caller holds services.mutex after verifying a single guest thread.
+    template<class Services, class Table>
+    static void write_stdio(Writer& out, Services& services, const Table& table, Memory& memory) {
+        if (services.pending_streams) throw ProcessError(45, "unfinished FILE at fork");
+        if (services.streams.size() > max_ranges) throw ProcessError(12, "too many streams for fork");
+        const auto& standard = services.standard_streams;
+        for (const auto address : standard) out.word(address);
+        out.word(services.streams.size());
+        for (const auto& [address, stream] : services.streams) {
+            if (stream.backend || stream.popen_pid || stream.address != address)
+                throw ProcessError(45, "unsupported FILE at fork");
+            const auto fixed = std::find(standard.begin(), standard.end(), address);
+            if (fixed != standard.end()) {
+                if (stream.descriptor != static_cast<int>(fixed - standard.begin()) || !stream.counted)
+                    throw ProcessError(45, "reused standard FILE address at fork");
+            } else {
+                const auto slot = table.slots.find(stream.descriptor);
+                if (slot == table.slots.end() || slot->second.file->directory ||
+                    slot->second.file->closed || slot->second.file->popen_endpoint ||
+                    (memory.read8(address + 18) | (memory.read8(address + 19) << 8)) != stream.descriptor)
+                    throw ProcessError(45, "FILE without an inheritable descriptor at fork");
+            }
+            out.word(address); out.word(static_cast<unsigned>(stream.descriptor)); out.word(stream.counted);
             const auto& buffer = *stream.buffer;
             out.word(buffer.mode); out.word(buffer.data); out.word(buffer.size); out.word(buffer.used); out.word(buffer.owned);
             out.word(static_cast<unsigned>(stream.orientation + 1)); out.word(stream.utf8);
@@ -493,12 +504,36 @@ public:
 
     template<class Services>
     static void read_stdio(Reader& in, Services& services, Memory& memory) {
-        for (const auto address : services.standard_streams) {
-            in.expect(address, "standard FILE");
-            if (!in.count(1)) {
-                services.streams.erase(address);
-                services.context.release_guest(address);
-                continue;
+        const auto& standard = services.standard_streams;
+        for (const auto address : standard) in.expect(address, "standard FILE");
+        std::array<bool, 3> present{};
+        std::set<std::uint64_t> owned_buffers;
+        std::uint64_t previous{};
+        for (auto count = in.count(); count; --count) {
+            const auto address = in.word();
+            if (address < 0x100000000ULL || (address & 15) || address <= previous) Reader::bad();
+            previous = address;
+            const auto descriptor = static_cast<int>(in.count(4095));
+            const bool counted = in.count(1) != 0;
+            const auto fixed = std::find(standard.begin(), standard.end(), address);
+            if (fixed != standard.end()) {
+                const auto index = static_cast<std::size_t>(fixed - standard.begin());
+                if (!counted || descriptor != static_cast<int>(index)) Reader::bad();
+                present[index] = true;
+            } else {
+                try {
+                    const auto file = services.descriptor_file(descriptor);
+                    if (file && (file->closed || file->directory || file->queue)) Reader::bad();
+                } catch (const ServiceError&) { Reader::bad(); }
+                services.context.reserve_fork_guest(address, guest_file_size);
+                memory.fill_bytes(address, 0, guest_file_size);
+                auto [it, inserted] = services.streams.try_emplace(address);
+                if (!inserted) Reader::bad();
+                it->second.address = address;
+                it->second.descriptor = descriptor;
+                it->second.counted = counted;
+                memory.write8(address + 18, static_cast<std::uint8_t>(descriptor));
+                memory.write8(address + 19, static_cast<std::uint8_t>(descriptor >> 8));
             }
             auto& stream = services.streams.at(address);
             auto& buffer = *stream.buffer;
@@ -513,7 +548,7 @@ public:
                 if (!buffer.data || !buffer.size) Reader::bad();
                 if (buffer.owned) {
                     const auto block = services.allocations.find(buffer.data);
-                    if (!block || block->size != buffer.size) Reader::bad();
+                    if (!block || block->size != buffer.size || !owned_buffers.insert(buffer.data).second) Reader::bad();
                 }
                 try { validate(memory, buffer.data, buffer.size, true); }
                 catch (const ServiceError&) { Reader::bad(); }
@@ -534,6 +569,11 @@ public:
                 (stream.eof ? 0x20U : 0U) | (stream.error ? 0x40U : 0U)));
             memory.write8(address + 17, static_cast<std::uint8_t>(append));
             services.publish_buffer(memory, stream);
+        }
+        for (std::size_t index = 0; index < standard.size(); ++index) {
+            if (present[index]) continue;
+            services.streams.erase(standard[index]);
+            services.context.release_guest(standard[index]);
         }
     }
 
@@ -566,11 +606,8 @@ public:
             !services.network_interface_results.empty() || !services.spawn_actions.empty() ||
             !services.spawn_attributes.empty())
             throw ProcessError(45, "live host library state at automatic fork");
-        for (const auto& entry : services.streams) {
-            const auto& standard = services.standard_streams;
-            if (std::find(standard.begin(), standard.end(), entry.first) == standard.end())
-                throw ProcessError(45, "nonstandard FILE at automatic fork");
-        }
+        // write_stdio checks each stream against the actual fork table,
+        // after descriptors that cannot be inherited have been removed.
         for (const auto& entry : services.files)
             if (entry.second->directory)
                 throw ProcessError(45, "directory descriptor at automatic fork");
@@ -658,10 +695,10 @@ public:
         }
         out.word(table.slots.size());
         for (const auto& [fd, slot] : table.slots) { out.word(static_cast<unsigned>(fd)); out.word(slot.cloexec); }
-        write_stdio(out, services, engine);
         {
             std::lock_guard lock(services.mutex);
             write_sections(out, services, sections);
+            write_stdio(out, services, table, engine);
             for (const auto& action : services.signal_actions) {
                 out.word(action.handler); out.word(action.mask); out.word(action.flags);
             }
@@ -754,8 +791,8 @@ public:
             in.expect(static_cast<unsigned>(fd.fd), "descriptor number");
             services.set_descriptor_cloexec(fd.fd, in.count(1) != 0);
         }
-        read_stdio(in, services, engine);
         read_sections(in, services, launch);
+        read_stdio(in, services, engine);
         for (auto& action : services.signal_actions) {
             action.handler = in.word(); action.mask = in.count(UINT32_MAX); action.flags = in.count(UINT32_MAX);
         }

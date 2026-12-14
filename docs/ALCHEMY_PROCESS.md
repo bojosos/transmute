@@ -313,7 +313,7 @@ For the process route, automatic mode rechecks the guest after prepare
 handlers. It returns `ENOTSUP` for a guest that has already started another
 thread, used a dynamic loader handle or activated additional framework
 providers after startup. It also checks for outstanding asynchronous I/O,
-timers, extra streams, directory descriptors, traversal handles, live POSIX
+timers, unsupported streams, directory descriptors, traversal handles, live POSIX
 named semaphores and dispatch objects. Closing temporary handles can
 make a later attempt eligible. A refused capture or failed launch never
 replays the child in a worker. Explicit `worker` and `process` keep their
@@ -403,12 +403,15 @@ mappings, and the parent can collect status with `waitpid`.
   dispositions and mask, the inactive alternate stack and guest credentials.
   Pending signals start empty. Shared file and anonymous mappings use inherited
   sections, so writes remain visible across processes.
-* The child gets its own copy of the three standard `FILE` records, including
-  their access modes, pending output, EOF and error indicators, byte or wide
-  orientation, and one character of pushback. Clearing an error or consuming a
-  pushed character in the child leaves the parent's stream state intact.
-  The underlying descriptors still share their file positions. Other `FILE`
-  records, including streams returned by `fdopen`, are outside the snapshot.
+* The child gets private copies of the standard `FILE` records and ordinary
+  descriptor-backed streams from `fopen`, `fdopen` and `tmpfile`. Their guest
+  addresses, access modes, pending output, EOF and error indicators, byte or
+  wide orientation and one character of pushback survive the fork. Clearing
+  an error, consuming pushback or closing a stream in the child leaves the
+  parent's stream state intact. The descriptors share their file positions.
+  Both process routes return `ENOTSUP` for live `popen`, memory or callback
+  streams, unfinished stream creation, or a nonstandard stream whose
+  descriptor is missing from the inherited table.
 * This is an eager copy with a 64 MiB snapshot budget, up to 65,536 tracked
   allocations and 4,096 shared mappings. There is no copy-on-write. Host-side
   framework objects, GUI and GPU resources and arbitrary JIT state are outside
