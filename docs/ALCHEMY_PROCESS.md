@@ -314,6 +314,12 @@ slave. A transport hangup observed on the slave releases ownership.
 Other processes check the session leader's PID and generation to discard
 stale ownership after it exits.
 
+For `posix_spawn` and `exec`, each inherited PTY socket carries a duplicate
+of its attributes section. This keeps the terminal number and window size
+valid even if the parent closes both ends immediately after spawning.
+The built-in shell retains that section when passing an endpoint on to
+another program.
+
 Interactive `forkpty` requires `ALCHEMY_FORK_MODE=process` and the same
 FX capabilities as process `fork`. It opens both ends before calling the
 fork handlers. The child restores the pair, runs its child handlers and

@@ -346,14 +346,19 @@ std::shared_ptr<void> own(host::Handle handle) {
 // the slot's owner).
 std::optional<Slot> launch_slot(const ChildFd& fd) {
     if (fd.kind == ChildFdKind::handle) return Slot{host::Handle{static_cast<std::uintptr_t>(fd.handle)}, fd.flags & 3, {}, {}};
+    host::OwnedHandle attributes(host::Handle{static_cast<std::uintptr_t>(fd.terminal_section)});
     if (fd.kind != ChildFdKind::socket || !host::net::initialize()) return std::nullopt;
     const auto imported = host::net::import_socket(fd.blob);
     if (!imported) return std::nullopt;
     auto described = std::make_shared<ChildFd>(fd);
     described->blob.clear();
     described->handle = static_cast<std::uint64_t>(imported->value);
-    const auto owner = std::shared_ptr<void>(reinterpret_cast<void*>(imported->value), [](void* value) {
+    // A shell may pass this endpoint on to another program. Hold the
+    // inherited attributes for the same lifetime as the socket, even for
+    // a master (which has no slave line editor).
+    const auto owner = std::shared_ptr<void>(reinterpret_cast<void*>(imported->value), [section = attributes.release()](void* value) {
         host::net::close_socket(host::Handle{reinterpret_cast<std::uintptr_t>(value)});
+        host::close(section);
     });
     auto tty = fd.terminal && !fd.terminal_master ? std::make_shared<ShellTerminal>(fd.terminal - 1) : nullptr;
     return Slot{*imported, 2, owner, std::move(described), std::move(tty)};

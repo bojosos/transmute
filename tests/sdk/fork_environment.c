@@ -89,6 +89,35 @@ static int fork_terminal(int process_mode) {
     return reaped(pid) && closed && ok;
 }
 
+// A spawned guest must already own the attributes section when the parent
+// returns from spawn, even if it has not imported its socket records yet.
+static int spawn_terminal(char *program) {
+    struct winsize size = {39, 93, 0, 0};
+    int master, slave, signal_pipe[2];
+    char name[128], next_name[128];
+    if (openpty(&master, &slave, name, NULL, &size) || pipe(signal_pipe)) return 0;
+    char *args[] = {program, "--spawn-terminal", name, NULL};
+    posix_spawn_file_actions_t actions;
+    pid_t pid;
+    // Keep both ends alive in the child so closing the parent's copies
+    // cannot generate a hangup. The child reads its attributes on cue.
+    if (posix_spawn_file_actions_init(&actions) ||
+        posix_spawn_file_actions_adddup2(&actions, signal_pipe[0], 0) ||
+        posix_spawn_file_actions_adddup2(&actions, slave, 1) ||
+        posix_spawn_file_actions_addclose(&actions, signal_pipe[0]) ||
+        posix_spawn_file_actions_addclose(&actions, signal_pipe[1]) ||
+        posix_spawn_file_actions_addclose(&actions, slave) ||
+        posix_spawn(&pid, program, &actions, NULL, args, NULL)) return 0;
+    if (close(master) || close(slave) || close(signal_pipe[0]) || posix_spawn_file_actions_destroy(&actions)) return 0;
+    size.ws_row = 18;
+    size.ws_col = 64;
+    if (openpty(&master, &slave, next_name, NULL, &size)) return 0;
+    const int distinct = strcmp(name, next_name) != 0;
+    const int sent = write(signal_pipe[1], "G", 1) == 1;
+    if (close(signal_pipe[1]) || close(master) || close(slave)) return 0;
+    return reaped(pid) && sent && distinct;
+}
+
 static int fork_limits(char **args) {
     struct rlimit saved;
     if (getrlimit(RLIMIT_NPROC, &saved) || saved.rlim_cur < 2 ||
@@ -433,6 +462,13 @@ int main(int argc, char **argv) {
     setprogname("/tmp/sdk-program");
     if (name != _NSGetProgname() || *name != getprogname() || strcmp(*name, "sdk-program")) return 14;
     setprogname(initial);
+    if (argc == 3 && !strcmp(argv[1], "--spawn-terminal")) {
+        struct winsize size;
+        if (!read_byte(0, 'G') || !isatty(1)) return 90;
+        const char *path = ttyname(1);
+        if (!path || strcmp(path, argv[2])) return 91;
+        return !ioctl(1, TIOCGWINSZ, &size) && size.ws_row == 39 && size.ws_col == 93 ? 0 : 92;
+    }
     if (argc == 2) return matches(argv[1]) ? 0 : 1;
     // Both the vector length and the number of large strings change after
     // provider startup. Neither may shift the child's bound addresses.
@@ -517,6 +553,7 @@ int main(int argc, char **argv) {
     if (!matches("parent") || getenv("SDK_OVERLAY")) return 23;
     if (!fork_limits(args)) return 44;
     if (!fork_terminal(process_mode)) return 45;
+    if (!spawn_terminal(argv[0])) return 46;
     if (posix_spawn(&pid, argv[0], NULL, NULL, args, NULL) || !reaped(pid)) return 9;
     if (!fork_stdio()) return 25;
     if (!fork_abort(direct)) return 31;

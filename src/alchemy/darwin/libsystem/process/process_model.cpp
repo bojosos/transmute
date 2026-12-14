@@ -502,6 +502,7 @@ bool DarwinServices::Impl::install_descriptor(const ChildFd& fd) {
         record->random_device = true; record->path = "/dev/urandom"; record->readable = true; record->writable = false;
         record->random_flags = std::make_shared<std::uint64_t>(fd.flags & 4);
     } else if (fd.kind == ChildFdKind::socket) {
+        const host::OwnedHandle attributes(host::Handle{static_cast<std::uintptr_t>(fd.terminal_section)});
         const auto imported = host::net::import_socket(fd.blob);
         if (!imported) return false;
         auto socket = std::make_shared<NetworkSocket>();
@@ -510,7 +511,11 @@ bool DarwinServices::Impl::install_descriptor(const ChildFd& fd) {
         socket->domain = fd.socket_domain; socket->type = fd.socket_type; socket->protocol = fd.socket_protocol;
         socket->status_flags = 2U | static_cast<std::uint32_t>(fd.flags & 4);
         { std::lock_guard lock(mutex); socket->identity = ++network_identity; }
-        if (fd.terminal) attach_terminal(socket, fd.terminal - 1, fd.terminal_master);
+        if (fd.terminal) {
+            attach_terminal(socket, fd.terminal - 1, fd.terminal_master);
+            if (socket->terminal->local || !host::sections::same(attributes.get(), socket->terminal->section))
+                throw std::runtime_error("inherited PTY attributes do not match the terminal");
+        }
         record->socket = std::move(socket); record->readable = record->writable = true; record->flags = 2;
     } else return false;
     std::lock_guard lock(mutex);
@@ -622,7 +627,11 @@ std::vector<ChildFd> child_descriptors(const Overlay& table, const std::set<int>
             entry.kind = ChildFdKind::socket; entry.handle = static_cast<std::uint64_t>(record.socket->handle.value);
             entry.socket_domain = record.socket->domain; entry.socket_type = record.socket->type; entry.socket_protocol = record.socket->protocol;
             entry.flags = record.socket->status_flags.load() & 4;
-            if (record.socket->terminal) { entry.terminal = record.socket->terminal->number + 1; entry.terminal_master = record.socket->terminal_master; }
+            if (record.socket->terminal) {
+                entry.terminal = record.socket->terminal->number + 1;
+                entry.terminal_master = record.socket->terminal_master;
+                entry.terminal_section = record.socket->terminal->section.value;
+            }
         } else if (record.directory) { entry.kind = ChildFdKind::directory; entry.path = path_text(record.path); }
         else if (record.random_device) { entry.kind = ChildFdKind::random; entry.flags = *record.random_flags & 4; }
         else if (record.queue) continue;   // kqueues are not inherited (as on Darwin)

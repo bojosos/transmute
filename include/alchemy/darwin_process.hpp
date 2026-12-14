@@ -67,6 +67,9 @@ struct ChildFd {
     // kind socket: a pseudo-terminal end, /dev/ttys<terminal - 1> (0: none).
     std::uint32_t terminal{};
     bool terminal_master{};
+    // Keep a PTY's attributes alive while its socket crosses a process
+    // boundary. The socket itself uses blob, leaving handle free on the wire.
+    std::uint64_t terminal_section{};
 };
 
 // Only explicitly set resources are carried through fork, spawn and exec.

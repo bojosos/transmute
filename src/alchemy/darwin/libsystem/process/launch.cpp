@@ -185,6 +185,7 @@ ChildLaunch decode(std::span<const std::uint8_t> bytes, host::Handle mapping) {
     launch.umask = r.u32(); launch.ignored_signals = r.u32(); launch.signal_mask = r.u32();
     const auto count = r.u32();
     if (count > 4096) throw std::runtime_error("Alchemy child launch specification has too many descriptors");
+    std::set<std::uint64_t> inherited_handles;
     for (std::uint32_t i = 0; i < count; ++i) {
         ChildFd fd;
         fd.fd = static_cast<int>(r.u32()); fd.kind = static_cast<ChildFdKind>(r.u32());
@@ -193,6 +194,14 @@ ChildLaunch decode(std::span<const std::uint8_t> bytes, host::Handle mapping) {
         fd.socket_domain = static_cast<std::int32_t>(r.u32()); fd.socket_type = static_cast<std::int32_t>(r.u32());
         fd.socket_protocol = static_cast<std::int32_t>(r.u32());
         fd.terminal = r.u32(); fd.terminal_master = r.u32() != 0;
+        if (fd.handle && (fd.handle >= UINTPTR_MAX || fd.handle == mapping.value ||
+                          !inherited_handles.insert(fd.handle).second))
+            throw std::runtime_error("Alchemy child descriptor has an invalid or repeated handle");
+        if (fd.terminal) {
+            if (fd.kind != ChildFdKind::socket || !fd.handle)
+                throw std::runtime_error("Alchemy child terminal has no attributes section");
+            fd.terminal_section = fd.handle;
+        }
         launch.fds.push_back(std::move(fd));
     }
     const auto specials = r.u32();
@@ -554,7 +563,11 @@ static SpawnedProcess spawn_once(const SpawnRequest& request, std::span<const ho
             entry.handle = inheritable(host::Handle{static_cast<std::uintptr_t>(fd.handle)}).value;
         } else if (fd.kind == ChildFdKind::socket) {
             sockets.emplace_back(launch.fds.size(), host::Handle{static_cast<std::uintptr_t>(fd.handle)});
-            entry.handle = 0;
+            // A spawned parent can close both PTY ends before its child even
+            // enters main. Reserve the original number through child import.
+            if (fd.terminal && !fd.terminal_section)
+                throw ProcessError(eio, "cannot pass a private terminal to a child");
+            entry.handle = fd.terminal ? inheritable(host::Handle{static_cast<std::uintptr_t>(fd.terminal_section)}).value : 0;
         }
         if (entry.kind == ChildFdKind::handle && entry.fd >= 0 && entry.fd < 3)
             standard[static_cast<std::size_t>(entry.fd)] = host::Handle{static_cast<std::uintptr_t>(entry.handle)};
