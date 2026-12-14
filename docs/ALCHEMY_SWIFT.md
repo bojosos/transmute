@@ -22,6 +22,13 @@ The script writes to `artifacts/alchemy-swift-arm64` by default. Give
 `alchemy-fx` both runtime directories with separate `--runtime-dir` options.
 For source and toolchain details see [acquisition and provenance](#acquisition-and-provenance).
 
+An Objective-C client of Foundation can request Swift standard-library classes
+even without direct Swift imports. A missing `Swift.Type` or `_TtCs…` name
+triggers a lazy load of the verified guest `libswiftCore.dylib` when available.
+The loader runs the library's initializers and retries class lookup before
+consulting the guest class hook. Without the pack, Alchemy leaves the class
+unresolved unless an existing hook supplies it.
+
 Reconfigure the FX build after producing the libraries.
 [CMake](../cmake/AlchemySwift.cmake) checks for the modules and libraries
 at configure time. Its fixture targets also require an extracted toolchain

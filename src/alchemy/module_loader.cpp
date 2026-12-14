@@ -547,6 +547,19 @@ struct ModuleLoader::Implementation {
         return nullptr;
     }
 
+    bool foundation_loaded() const {
+        constexpr std::string_view foundation = "/System/Library/Frameworks/Foundation.framework/Versions/C/Foundation";
+        // Providers and their classes stay resident after dlclose, including
+        // providers first brought in by an RTLD_LOCAL bundle.
+        for (const auto& entry : handles) if (entry.second.provider == foundation) return true;
+        for (const auto& module : modules) {
+            for (const auto& dependency : module->image.dependencies()) {
+                if (framework_provider_identity(dependency.install_name) == foundation) return true;
+            }
+        }
+        return false;
+    }
+
     // Loads `provider`'s companion for `module` when one of the module's
     // imports from that dependency (`ordinal`) is a Swift-mangled name the provider lacks.
     // Without the companion in the runtime directories nothing changes: the
@@ -1203,9 +1216,33 @@ ModuleLoader::ModuleLoader(ProcessContext& context, std::filesystem::path execut
     : implementation_(std::make_unique<Implementation>(context, std::move(executable), load_base,
           std::move(dylib_directories), std::move(runtime_directories))) {
     implementation_->install(*this);
+    if (!implementation_->runtime_directories.empty()) context.load_swift_core = [this] {
+        constexpr std::string_view core = "/usr/lib/swift/libswiftCore.dylib";
+        auto& loader = *implementation_;
+        {
+            std::lock_guard lock(loader.mutex);
+            if (!loader.main) return false;
+            for (const auto& module : loader.modules) {
+                if (module->image.install_name() != core) continue;
+                // Another thread could have registered Swift since the
+                // class miss. Never start initialization during binding.
+                if (module->initialized) return true;
+                if (module->initializing == std::thread::id{} ||
+                    module->initializing == std::this_thread::get_id()) return false;
+                break;
+            }
+            if (!loader.foundation_loaded() || !loader.find_path(core, loader.main)) return false;
+        }
+        // Use the ordinary binding, rollback and initializer machinery.
+        // open waits for concurrent initializers without the outer lock.
+        const auto handle = open(core, 2U | 8U); // RTLD_NOW | RTLD_GLOBAL
+        return close(handle);
+    };
 }
 
-ModuleLoader::~ModuleLoader() = default;
+ModuleLoader::~ModuleLoader() {
+    if (!implementation_->runtime_directories.empty()) implementation_->context.load_swift_core = {};
+}
 
 std::uint64_t ModuleLoader::load_main(MachOImage parsed) {
     {
@@ -1315,14 +1352,19 @@ std::uint64_t ModuleLoader::open(std::string_view path, unsigned flags, std::uin
             } else {
                 selected = loader.existing(*source);
                 if (!selected && (flags & 0x10U) != 0) throw std::runtime_error("RTLD_NOLOAD module is not resident");
+                const auto check_identity = [&] {
+                    if (runtime_identity(path) && (!selected->image.is_dylib() || selected->image.install_name() != path))
+                        throw std::runtime_error("guest runtime library identity mismatch: " + std::string(path));
+                };
                 if (!selected) {
                     const auto first = loader.modules.size();
                     const auto previous_base = loader.next_base, previous_id = loader.next_id;
                     try {
                         selected = loader.load(*source, loader.containing(caller), (flags & 4U) == 0);
+                        check_identity();
                         added = loader.finish(first);
                     } catch (...) { loader.rollback(first); loader.next_base = previous_base; loader.next_id = previous_id; throw; }
-                }
+                } else check_identity();
                 if ((flags & 4U) == 0) {
                     std::set<std::uint64_t> seen;
                     const auto promote = [&](auto&& self, Implementation::Module& module) -> void {

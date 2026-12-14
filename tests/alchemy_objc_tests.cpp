@@ -1782,6 +1782,25 @@ void test_swift_class_lookup() {
     const auto nested = allocate("_TtC5Orbit8Pane.Sub");
     f.call("_objc_registerClassPair", {nested});
     require(!f.call("_objc_getClass", {f.string("Orbit.Pane.Sub")}), "nested Swift type was guessed");
+    unsigned attempts{};
+    Address line{}, plane{};
+    f.process.load_swift_core = [&] {
+        ++attempts;
+        if (attempts == 1) line = f.runtime.register_native_class("_TtCs4Line", root);
+        if (attempts == 2) plane = f.runtime.register_native_class("_TtCs5Plane", root);
+        return true;
+    };
+    require(!f.call("_objc_getClass", {f.string("Unrelated")}) &&
+            !f.call("_objc_getClass", {f.string("Other.Line")}) &&
+            f.call("_objc_getClass", {swift}) == standard && !attempts,
+            "ordinary or already registered class lookup loaded Swift Core");
+    const auto resolved_line = f.call("_objc_lookUpClass", {f.string("Swift.Line")});
+    const auto resolved_plane = f.call("_objc_getClass", {f.string("_TtCs5Plane")});
+    require(attempts == 2 && line && plane && resolved_line == line && resolved_plane == plane,
+            "class lookup did not retry after Swift Core published classes");
+    require(!f.call("_objc_getClass", {f.string("Swift.Absent")}) && attempts == 3,
+            "an unknown Swift class must stay absent after a single retry");
+    f.process.load_swift_core = {};
     const auto missing = f.string("Orbit.Missing");
     unsigned calls{};
     const auto hook = f.engine.register_guest_call([&](auto& s, auto& m) {

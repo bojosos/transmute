@@ -734,6 +734,7 @@ void provider_companion_tests() {
         static_cast<void>(loader.load_main());
         loader.initialize({});
         static_cast<void>(loader.open(plain_source.string(), 2 | 4));
+        expect(!context.load_swift_core(), "an empty runtime directory supplied Swift Core");
         fails([&] { static_cast<void>(loader.open(user_source.string(), 2 | 4)); }, "unresolved strong import");
         expect(!loader.symbol(loader.open(std::string(foundation), 2), "$s10Foundation9SwiftOnlyVMn"), "a missing companion answered dlsym");
     }
@@ -751,6 +752,55 @@ void provider_companion_tests() {
         const auto found = loader.symbol(handle, "$s10Foundation9SwiftOnlyVMn");
         expect(found && engine.read32(found->address) == 0xd65f03c0 && context.images().size() == images + 1,
                "dlsym(Foundation) did not load the companion");
+    }
+    // Foundation exposes standard-library classes even to clients that do
+    // not import Swift symbols. Only a class miss should bring in the pack.
+    constexpr std::string_view core = "/usr/lib/swift/libswiftCore.dylib";
+    const auto pack = directory / "swift";
+    std::filesystem::create_directories(pack);
+    auto runtime = image(6, false, core);
+    exports(runtime, "_swift_marker", 0, 0x504);
+    const auto file = write(pack / "libswiftCore.dylib", runtime);
+    {
+        std::ofstream provenance(pack / "provenance.json", std::ios::binary);
+        provenance << "{\"source\":\"https://github.com/swiftlang/swift\",\"outputs\":[{\"name\":\"libswiftCore.dylib\",\"sha256\":\""
+                   << alchemy::sha256_file(file) << "\"}]}";
+    }
+    for (const bool linked : {true, false}) {
+        auto executable = image();
+        if (linked) dependency(executable, foundation);
+        transmute::ReferenceEngine engine(transmute::ExecutionStart{preferred + 0x500});
+        alchemy::ProcessContext context(engine, [](unsigned, auto bytes) { return alchemy::OutputResult{bytes.size(), 0}; });
+        setup(engine, context);
+        {
+            alchemy::ModuleLoader loader(context, write(directory / "swift-main", executable), {}, {}, {pack});
+            static_cast<void>(loader.load_main());
+            loader.initialize({});
+            if (!linked) {
+                expect(!context.load_swift_core(), "a client without Foundation loaded Swift Core");
+                const auto handle = loader.open(foundation, 2 | 4);
+                expect(loader.close(handle), "Foundation handle was not valid");
+            }
+            const auto images = context.images().size();
+            expect(!loader.symbol(UINT64_MAX - 1, "swift_marker"), "Swift Core was loaded eagerly");
+            expect(context.load_swift_core() && context.load_swift_core() &&
+                   context.images().size() == images + 1 && loader.symbol(UINT64_MAX - 1, "swift_marker"),
+                   "Foundation did not make Swift Core available exactly once");
+        }
+        expect(!context.load_swift_core, "class resolution retained a destroyed loader");
+    }
+    {
+        write(file, image(6, false, "@rpath/other.dylib"));
+        transmute::ReferenceEngine engine(transmute::ExecutionStart{preferred + 0x500});
+        alchemy::ProcessContext context(engine, [](unsigned, auto bytes) { return alchemy::OutputResult{bytes.size(), 0}; });
+        setup(engine, context);
+        alchemy::ModuleLoader loader(context, main, {}, {}, {pack});
+        static_cast<void>(loader.load_main());
+        loader.initialize({});
+        static_cast<void>(loader.open(foundation, 2));
+        const auto images = context.images().size();
+        fails([&] { static_cast<void>(context.load_swift_core()); }, "runtime library identity mismatch");
+        expect(context.images().size() == images, "failed Swift Core lookup leaked an image");
     }
 }
 

@@ -4255,16 +4255,22 @@ struct ObjcRuntime::Impl {
             const auto name_address = s.x[0];
             if (!name_address) { s.x[0] = 0; return; }
             const auto name = text(m, name_address);
-            {
+            const auto registered = [&] {
                 std::lock_guard lock(mutex);
                 const auto it = class_name_entry(name);
-                if (it != names.end()) {
-                    const auto value = cls(it->second);
-                    s.x[0] = value->registered ? it->second : 0;
-                    if (s.x[0]) observe_class(*value);
-                    return;
-                }
-            }
+                if (it == names.end()) return false;
+                const auto value = cls(it->second);
+                s.x[0] = value->registered ? it->second : 0;
+                if (s.x[0]) observe_class(*value);
+                return true;
+            };
+            if (registered()) return;
+            // Image registration and Swift's own getClass hook can re-enter
+            // libobjc. Never hold the class table lock while running them.
+            if (process.load_swift_core &&
+                ((name.starts_with("Swift.") && name.size() > 6) ||
+                 (name.starts_with("_TtCs") && name.size() > 5 && name[5] >= '1' && name[5] <= '9')) &&
+                process.load_swift_core() && registered()) return;
             s.x[0] = class_from_hook(name_address, name);
         };
         function("_objc_getClass", find); function("_objc_lookUpClass", find);

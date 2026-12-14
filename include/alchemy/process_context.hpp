@@ -337,6 +337,9 @@ public:
     std::function<void(ThreadContext&)> cleanup_thread;
     std::function<void(ThreadContext&)> cleanup_objects;
     std::function<bool(std::uint64_t)> adopt_object;
+    // Foundation's Swift overlay makes the standard library's classes
+    // visible to Objective-C. Return true when a lookup should be retried.
+    std::function<bool()> load_swift_core;
     std::function<void(std::span<const ImageRuntimeInfo>)> prepare_images;
     std::function<void(std::span<const std::uint64_t>)> rollback_images;
     // A signal delivered to this process (libSystem's kill/raise to itself), before its action
