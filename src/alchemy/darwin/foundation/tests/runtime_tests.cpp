@@ -284,6 +284,24 @@ void test_forwarding(Fixture& f) {
     const auto plain = f.send(f.send(f.cls("NSObject"), "alloc"), "init");
     const auto default_message = failure_of([&] { f.send(plain, "unanswered"); });
     require(default_message.find("unanswered") != std::string::npos, "NSObject: the message stops naming the selector " + default_message);
+
+    // A runtime-only root need not implement NSObject's forwarding protocol.
+    // Looking up a missing hook must not re-enter the same fallback.
+    const auto root = f.objc.register_native_class("FWBareRoot");
+    const auto bare = f.objc.allocate(root);
+    for (const auto receiver : {root, bare}) {
+        const auto error = failure_of([&] { f.send(receiver, "missingAction:"); });
+        require(error.find("missingAction:") != std::string::npos, "missing root hook lost the selector " + error);
+    }
+    f.support->method(root, "methodSignatureForSelector:", [&f](CpuState& s, GuestMemory&) {
+        s.x[0] = f.send(f.cls("NSMethodSignature"), "signatureWithObjCTypes:", {f.c_string("v@:")});
+    }, "@@::");
+    Address rejected{};
+    f.support->method(root, "doesNotRecognizeSelector:", [&rejected](CpuState& s, GuestMemory&) {
+        rejected = s.x[2];
+    }, "v@::");
+    f.send(bare, "missingInvocation");
+    require(rejected == f.objc.selector("missingInvocation"), "a signature alone cannot deliver an invocation");
 }
 
 struct Recorder {

@@ -282,16 +282,27 @@ struct Invocations {
         const auto receiver = s.x[0], selector = s.x[1];
         CallRegs query;
         query.x[2] = selector;
-        const auto signature = support.objc.send(receiver, "methodSignatureForSelector:", query).x0;
-        if (!signature) {
-            static_cast<void>(support.objc.send(receiver, "doesNotRecognizeSelector:", query));
+        // A custom root may have none of NSObject's forwarding methods.
+        // An unconditional send of a missing hook forwards that hook again.
+        auto& objc = support.objc;
+        const auto signature = objc.send_if_responds(receiver, objc.selector("methodSignatureForSelector:"), query);
+        const auto forward_invocation = objc.selector("forwardInvocation:");
+        if (!signature || !signature->x0 || !objc.responds(receiver, forward_invocation)) {
+            if (!objc.send_if_responds(receiver, objc.selector("doesNotRecognizeSelector:"), query))
+                fail("unsupported Objective-C message " + (selector ? c_string(support.memory(), selector) : std::string("<nil>")) +
+                     " (receiver has no forwarding implementation)");
             return;
         }
-        const auto invocation = capture(signature, receiver, selector, s, true);
+        const auto invocation = capture(signature->x0, receiver, selector, s, true);
         CallRegs forwarded;
         forwarded.x[2] = invocation;
-        static_cast<void>(support.objc.send(receiver, "forwardInvocation:", forwarded));
-        deliver(invocation, s);
+        try {
+            static_cast<void>(objc.send(receiver, forward_invocation, forwarded));
+            deliver(invocation, s);
+        } catch (...) {
+            support.release(invocation);
+            throw;
+        }
         support.release(invocation);
     }
 };
