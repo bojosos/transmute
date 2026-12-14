@@ -55,7 +55,7 @@ void _t_atend(void (*fn)(void));
 void _t_setup(int begin);
 const char *_t_name(void);
 enum { T_RESULT_PASS, T_RESULT_FAIL };
-int _t_result(void);
+int _t_current_result(void);
 
 #define _T_CAT2(a, b) a##b
 #define _T_CAT(a, b) _T_CAT2(a, b)
@@ -71,7 +71,7 @@ int _t_result(void);
 #define T_GLOBAL_META(...) _Static_assert(1, "T_GLOBAL_META")
 #define T_META(...)
 #define T_NAME _t_name()
-#define T_RESULT _t_result()
+#define T_RESULT _t_current_result()
 
 #define T_LOG(...) _t_log(__VA_ARGS__)
 #define T_LOG_VERBOSE(...) _t_log(__VA_ARGS__)

@@ -32,7 +32,7 @@ void _t_register(const char *name, _t_fn fn, int helper) {
 }
 
 const char *_t_name(void) { return current ? current : ""; }
-int _t_result(void) { return failures ? T_RESULT_FAIL : T_RESULT_PASS; }
+int _t_current_result(void) { return failures ? T_RESULT_FAIL : T_RESULT_PASS; }
 
 static void vmessage(const char *prefix, const char *fmt, va_list ap) {
     fputs(prefix, stdout);
