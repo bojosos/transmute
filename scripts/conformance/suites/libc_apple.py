@@ -41,6 +41,7 @@ def build(ctx):
     # Scope our declaration to those files without shadowing the other upstream
     # pthread headers used by this suite and libpthread.
     stack_flags = ["-I", str(c.HERE / "shims" / "stack")]
+    have_apfs = (ctx.sysroot / "usr/include/apfs/apfs_fsctl.h").is_file()
     tests = dt.build_suite(ctx, "libc_apple", libc / "tests", owner, excluded=EXCLUDED,
                           extra_includes=[libc / "darwin"],
                           # Upstream relies on transitive includes for these
@@ -49,6 +50,7 @@ def build(ctx):
                               "abort_tests": ["-fstack-check"],  # Libc tests/Makefile
                               "backtrace": stack_flags,
                               "darwin_bsd": ["-include", str(c.HERE / "shims" / "libdarwin" / "bsd_internal.h")],
+                              "dirstat": [] if have_apfs else ["-idirafter", str(c.HERE / "shims" / "dirstat")],
                               "thread_stack_pcs": stack_flags,
                               "execvp": ["-include", "fcntl.h", "-include", "sys/stat.h", "-include", "spawn.h"],
                               "fts_fd_leak": ["-include", "sys/stat.h"],
@@ -70,6 +72,8 @@ def build(ctx):
     # The parent spawns ./subsystem_test_helper relative to its working
     # directory, which travels with the test tree to the native macOS job.
     for test in tests:
+        if not have_apfs and test.name == "libc_apple/dirstat/dirstat_flags" and not test.build_error:
+            test.build_error = "dirstat_flags requires the private apfs/apfs_fsctl.h for APFS directory counters"
         if test.exe.stem == "subsystem_test" and not test.skip and not test.build_error:
             obj = ctx.out / "libc_apple" / "obj" / "subsystem_test_helper.o"
             test.build_error = ctx.compile(libc / "tests" / "subsystem_test_helper.c", obj,

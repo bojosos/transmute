@@ -186,6 +186,9 @@ Gaps and substitutes:
   `T_DECL` is one test, run as `<program> <case>`. The Libc driver stages
   the pinned input for `ftell_ungetc`, the legacy collation table and the
   compiled subsystem helper in the respective programs' working directories.
+  When the private APFS header is absent, a file-specific shim uses the
+  upstream `HAS_APFS` guard to compile the two directory walk cases.
+  `dirstat_flags` remains a build gap because it needs the APFS setup.
 - `dispatch` copies the pinned swift-corelibs-libdispatch tests from the
   conformance source directory. [The suite](suites/dispatch.py) lists its
   portability patches and uses private headers from Apple's libdispatch release.
