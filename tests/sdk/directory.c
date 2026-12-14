@@ -192,8 +192,9 @@ static int check_links_at(void) {
     char target[9] = {0};
     if (fstatat(fd, "links/dir", &status, AT_SYMLINK_NOFOLLOW) || !S_ISLNK(status.st_mode) ||
         readlinkat(fd, "links/dir", target, sizeof target) != 8 || strcmp(target, "../child")) return 74;
-    if (faccessat(fd, "links/missing", F_OK, AT_SYMLINK_NOFOLLOW) ||
-        faccessat(fd, "links/missing", F_OK, 0) != -1 || errno != ENOENT) return 75;
+    if (faccessat(fd, "links/missing", F_OK, AT_SYMLINK_NOFOLLOW)) return 75;
+    if (faccessat(fd, "links/missing", F_OK, 0) != -1 || errno != ENOENT) return 94;
+    if (access("level/links/missing", F_OK) != -1 || errno != ENOENT) return 95;
     if (faccessat(fd, "links/missing", 8, AT_SYMLINK_NOFOLLOW | AT_EACCESS) != -1 || errno != EINVAL ||
         symlinkat("", fd, "links/empty") != -1 || errno != ENOENT) return 84;
     if (openat(fd, "links/missing", O_RDONLY | O_NOFOLLOW) != -1 || errno != ELOOP ||

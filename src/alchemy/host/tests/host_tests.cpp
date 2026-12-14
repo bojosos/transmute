@@ -293,6 +293,25 @@ void file_table(const std::string& directory) {
                 files::access(path, true).error() == host::Error::access_denied && files::set_read_only(path, false),
         "access");
     require(files::access(path + ".missing", false).error() == host::Error::not_found, "access of a missing path");
+    {
+        // Native links may require a privilege on Windows. The SDK test also
+        // exercises the guest-only representation on hosts without it.
+        const auto link = path + ".access-link";
+        std::error_code error;
+        std::filesystem::create_symlink(std::filesystem::path(path).filename(), link, error);
+        if (!error) {
+            const auto readable = files::access(link, false);
+            require(static_cast<bool>(files::set_read_only(path, true)), "make symlink target read-only");
+            const auto writable = files::access(link, true);
+            require(static_cast<bool>(files::set_read_only(path, false)), "restore symlink target permissions");
+            std::filesystem::remove(link);
+            require(readable && writable.error() == host::Error::access_denied, "access consults the target's permissions");
+            std::filesystem::create_symlink(std::filesystem::path(path).filename().string() + ".missing", link);
+            const auto missing = files::access(link, false);
+            std::filesystem::remove(link);
+            require(missing.error() == host::Error::not_found, "access follows a dangling native symlink");
+        }
+    }
     const char value[] = "attribute value";
     require(!*files::has_attribute(path, "com.apple.metadata:kMDItemWhereFroms") &&
                 files::set_attribute(path, "com.apple.metadata:kMDItemWhereFroms", std::as_bytes(std::span(value, 15))) &&

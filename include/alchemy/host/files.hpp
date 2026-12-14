@@ -114,7 +114,7 @@ struct Identity {
 // rename(2); without `replace` an existing `to` fails with Error::exists,
 // checked atomically by the host.
 [[nodiscard]] Status rename(std::string_view from, std::string_view to, bool replace);
-// access(2) as far as the host's attributes go: the path exists, and with
+// access(2) follows a final symbolic link. Its target must exist and with
 // `write` it is not read-only (Error::access_denied).
 [[nodiscard]] Status access(std::string_view path, bool write);
 // A console (an interactive terminal): isatty of the standard streams.

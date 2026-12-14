@@ -686,8 +686,24 @@ Status rename(std::string_view from, std::string_view to, bool replace) {
 }
 
 Status access(std::string_view path, bool write) {
-    const auto attributes = GetFileAttributesW(win32::widen(path).c_str());
+    const auto name = win32::widen(path);
+    auto attributes = GetFileAttributesW(name.c_str());
     if (attributes == INVALID_FILE_ATTRIBUTES) return win32::last_error();
+    if (attributes & FILE_ATTRIBUTE_REPARSE_POINT) {
+        // GetFileAttributesW describes the link itself, even when it dangles.
+        // Open its target for attributes only, including directory targets.
+        const auto target = CreateFileW(name.c_str(), FILE_READ_ATTRIBUTES, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                                        nullptr, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, nullptr);
+        if (target == INVALID_HANDLE_VALUE) return win32::last_error();
+        FILE_BASIC_INFO basic{};
+        if (!GetFileInformationByHandleEx(target, FileBasicInfo, &basic, sizeof(basic))) {
+            const auto error = win32::last_error();
+            CloseHandle(target);
+            return error;
+        }
+        CloseHandle(target);
+        attributes = basic.FileAttributes;
+    }
     if (write && (attributes & FILE_ATTRIBUTE_READONLY)) return Error::access_denied;
     return {};
 }
