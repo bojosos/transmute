@@ -2,6 +2,7 @@
 #include "alchemy/alchemy_root.hpp"
 #include "alchemy/darwin_frameworks.hpp"
 #include "alchemy/darwin_process.hpp"
+#include "alchemy/darwin_version.hpp"
 #include "alchemy/deferred_frameworks.hpp"
 #include "alchemy/engine_adapter.hpp"
 #include "alchemy/host/files.hpp"
@@ -1055,8 +1056,19 @@ struct ModuleLoader::Implementation {
         static_cast<void>(context.install_function("_dladdr", [this](auto& state, auto& memory) {
             std::lock_guard lock(mutex);
             const auto address = state.x[0], destination = state.x[1];
+            if (!destination) { state.x[0] = 0; return; }
             auto* selected = image_at(address);
-            if (!selected || destination == 0) { state.x[0] = 0; return; }
+            if (!selected) {
+                const auto provider = context.provider_image_at(address);
+                if (!provider) { state.x[0] = 0; return; }
+                const auto& name = provider->symbol;
+                memory.write64(destination, provider->path);
+                memory.write64(destination + 8, provider->header);
+                memory.write64(destination + 16, name.empty() ? 0 : string_pointer(name.starts_with('_') ? name.substr(1) : name));
+                memory.write64(destination + 24, name.empty() ? 0 : address);
+                state.x[0] = 1;
+                return;
+            }
             std::optional<RuntimeExport> best;
             std::string symbol_name;
             for (const auto& item : selected->image.exports()) {
@@ -1076,13 +1088,17 @@ struct ModuleLoader::Implementation {
         static_cast<void>(context.install_function("_dyld_image_header_containing_address", [this](auto& state, auto&) {
             std::lock_guard lock(mutex);
             const auto* selected = image_at(state.x[0]);
-            state.x[0] = selected ? selected->base : 0;
+            if (selected) { state.x[0] = selected->base; return; }
+            const auto provider = context.provider_image_at(state.x[0]);
+            state.x[0] = provider ? provider->header : 0;
         }));
         static_cast<void>(context.install_function("__dyld_get_dlopen_image_header", [this](auto& state, auto&) {
             std::lock_guard lock(mutex);
             const auto found = handles.find(state.x[0]);
-            state.x[0] = found != handles.end() && found->second.references && found->second.module
-                ? found->second.module->base : 0;
+            if (found == handles.end() || !found->second.references) { state.x[0] = 0; return; }
+            if (found->second.module) { state.x[0] = found->second.module->base; return; }
+            const auto provider = context.provider_image(found->second.provider);
+            state.x[0] = provider ? provider->header : 0;
         }));
         static_cast<void>(context.install_function("_dyld_get_active_platform", [](auto& state, auto&) {
             state.x[0] = 1; // PLATFORM_MACOS
@@ -1094,9 +1110,14 @@ struct ModuleLoader::Implementation {
             {
                 std::lock_guard lock(mutex);
                 const auto* selected = image_at(state.x[0]);
-                if (!selected || selected->base != state.x[0]) return;
-                sdk = selected->image.sdk_version();
-                minimum = selected->image.minimum_os();
+                if (selected) {
+                    if (selected->base != state.x[0]) return;
+                    sdk = selected->image.sdk_version();
+                    minimum = selected->image.minimum_os();
+                } else {
+                    if (!state.x[0] || context.provider_header_at(state.x[0]) != state.x[0]) return;
+                    minimum = macos_packed_version;
+                }
             }
             if (!sdk && !minimum) return;
             const auto invoke = memory.read64(checked_add(block, 16));

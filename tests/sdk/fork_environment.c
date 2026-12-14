@@ -4,6 +4,7 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <locale.h>
+#include <mach-o/dyld_priv.h>
 #include <pthread.h>
 #include <signal.h>
 #include <spawn.h>
@@ -358,8 +359,22 @@ int main(int argc, char **argv) {
     const int worker_mode = mode && !strcmp(mode, "worker");
     if (!process_mode && !worker_mode) return 27;
     if (process_mode && !startup_refused) return 38;
+    const struct mach_header *provider = NULL;
+    Dl_info image = {0};
+    if (process_mode) {
+        provider = dyld_image_header_containing_address(&environ);
+        if (!provider || !dladdr(provider, &image) || image.dli_fbase != provider ||
+            !image.dli_fname || strcmp(image.dli_fname, "/usr/lib/libSystem.B.dylib")) return 43;
+    }
     pid_t pid = fork();
     if (!pid) {
+        if (process_mode) {
+            // Read inherited pointers before giving dyld a chance to create a fresh header.
+            memcpy(&magic, provider, sizeof magic);
+            if (magic != 0xfeedfacf || strcmp(image.dli_fname, "/usr/lib/libSystem.B.dylib") ||
+                dyld_image_header_containing_address(&environ) != provider ||
+                dyld_image_header_containing_address(image.dli_fname) != provider) _exit(43);
+        }
         char ***slot = _NSGetEnviron();
         const char *inherited = getenv("SDK_FORK_PAYLOAD");
         if (!slot || !*slot || !matches("parent") || !inherited || strcmp(inherited, payload)) _exit(4);

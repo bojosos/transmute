@@ -97,6 +97,7 @@ def verify(sdk, temp, engine, compiler, linker, env, blender_source, llvm_source
         (tests / "stack_walk.c", ["-std=c11", "-fblocks", "-fno-omit-frame-pointer"], [], "SDK stack walk passed"),
         (tests / "os_bsd.c", ["-std=c11", "-fblocks"], [], "SDK OS BSD passed"),
         (tests / "fork_environment.c", ["-std=c11"], [], "SDK fork environment passed", *fork_modes),
+        (tests / "fork_atfork.c", ["-std=c11"], [], "SDK pthread_atfork passed", *fork_modes),
         (tests / "aio.c", ["-std=c11"], [], "SDK asynchronous I/O passed"),
         (tests / "calendar.c", ["-std=c11"], [], "SDK calendar passed"),
         (tests / "math.c", ["-std=c11", "-fno-builtin"], [], "SDK math passed"),

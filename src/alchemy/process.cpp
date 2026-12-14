@@ -510,7 +510,10 @@ ProcessResult run_program(const std::filesystem::path& executable,
         if (fork_resume) {
             services.restore_fork(*options.child);
             loader.resume_after_fork({context.startup_argc, context.startup_argv, startup[2], startup[3]});
+            // A child handler may wait for its parent handler on a pipe.
+            // Release the parent once restoration succeeds, before callbacks.
             acknowledge_fork(*options.child);
+            threads.resume_fork_child();
         } else {
             services.initialize_environment();
             loader.initialize(startup);
@@ -519,7 +522,7 @@ ProcessResult run_program(const std::filesystem::path& executable,
         std::uint32_t exit = 0;
         std::uint64_t instructions = 0;
         if (const auto requested = context.requested_exit()) exit = *requested;
-        else {
+        else if (!fork_resume || !context.thread(engine)->exit_value) {
             const auto result = engine.run();
             exit = context.requested_exit().value_or(result.exit_code);
             instructions = result.instructions;

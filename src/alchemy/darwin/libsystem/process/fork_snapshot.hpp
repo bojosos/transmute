@@ -8,7 +8,7 @@
 namespace alchemy {
 
 class ForkSnapshot {
-    static constexpr std::uint64_t version = 0x394b524f464d4c41ULL;
+    static constexpr std::uint64_t version = 0x424b524f464d4c41ULL;
     static constexpr std::size_t max_ranges = 65536;
     using Memory = transmute::GuestMemory;
     using Range = std::pair<std::uint64_t, std::uint64_t>;
@@ -66,13 +66,38 @@ class ForkSnapshot {
     // A guest block inherited from malloc now owns a guest mapping. Register
     // it with the normal release path, never with the child's native heap.
     static void map_block(ProcessContext& context, std::uint64_t address, std::span<const std::uint8_t> bytes) {
-        const auto size = std::max<std::size_t>(1, bytes.size());
-        auto& engine = context.main_engine();
-        if (!address || size > UINT64_MAX - address || !engine.is_range_available(address, size))
-            throw std::runtime_error("fork child cannot reserve a private allocation");
-        engine.map_memory(address, size);
-        if (!context.allocations_.emplace(address, size).second) Reader::bad();
-        if (!bytes.empty()) engine.write_bytes(address, bytes);
+        context.reserve_fork_guest(address, std::max<std::size_t>(1, bytes.size()));
+        if (!bytes.empty()) context.main_engine().write_bytes(address, bytes);
+    }
+
+    // Guest pointers into the provider metadata must keep their addresses.
+    // Rebuild these pages from the child's registered providers, never from
+    // bytes supplied by the parent or from a new dlopen.
+    static void write_provider_images(Writer& out, const ProcessContext& context) {
+        std::lock_guard lock(context.mutex_);
+        if (context.provider_images_.size() > max_ranges) throw ProcessError(12, "too many provider images at fork");
+        out.word(context.provider_images_.size());
+        for (const auto& [library, image] : context.provider_images_) {
+            out.word(image.header);
+            out.word(library.size());
+            auto name = out.append(library.size());
+            std::copy(library.begin(), library.end(), name.begin());
+        }
+    }
+
+    static void read_provider_images(Reader& in, ProcessContext& context) {
+        std::lock_guard lock(context.mutex_);
+        const auto count = in.count();
+        std::string_view previous;
+        for (std::uint32_t i = 0; i < count; ++i) {
+            const auto header = in.word();
+            const auto bytes = in.take(in.count(4096));
+            if (header < 0x100000000ULL || bytes.empty()) Reader::bad();
+            const std::string_view library(reinterpret_cast<const char*>(bytes.data()), bytes.size());
+            if (library <= previous || !context.provider_image_locked(library, header)) Reader::bad();
+            previous = library;
+        }
+        if (context.provider_images_.size() != count) Reader::bad();
     }
 
     // Guest stack frames keep opaque pool tokens, including the first
@@ -156,10 +181,31 @@ class ForkSnapshot {
         memory.write64(cells.progname, name);
     }
 
+    // Code from a loaded image is re-created at its original address. An
+    // anonymous trampoline or synthetic provider address has no such guarantee.
+    static bool valid_fork_handlers(const Memory& memory, std::span<const ImageRuntimeInfo> images,
+                                    std::span<const DarwinThreads::ForkHandler> handlers) {
+        for (const auto& handler : handlers) {
+            for (const auto entry : {handler.prepare, handler.parent, handler.child}) {
+                if (!entry) continue;
+                const auto code = memory.query_region(entry);
+                if ((entry & 3) || !code || !code->mapped || !code->executable ||
+                    code->size < 4 || entry - code->base > code->size - 4) return false;
+                if (std::none_of(images.begin(), images.end(), [entry](const auto& image) {
+                    return std::any_of(image.code_ranges.begin(), image.code_ranges.end(), [entry](const auto& range) {
+                        return entry >= range.begin && entry < range.end && range.end - entry >= 4;
+                    });
+                })) return false;
+            }
+        }
+        return true;
+    }
+
     // Darwin places the pthread handle in slot 0 and the owner token after
     // the array. Keep both of the new thread's own values. The child's
     // provider must have allocated the same guest handle before resumption.
-    static void write_keys(Writer& out, Memory& memory, const ThreadContext& thread, DarwinThreads* threads) {
+    static void write_keys(Writer& out, Memory& memory, const ThreadContext& thread, DarwinThreads* threads,
+                           std::span<const ImageRuntimeInfo> images, std::size_t active) {
         if (!threads || !thread.pthread_storage) throw ProcessError(45, "missing pthread state at fork");
         const auto keys = threads->fork_keys();
         out.word(memory.read64(thread.pthread_storage));
@@ -177,9 +223,20 @@ class ForkSnapshot {
                 out.word(value == thread.key_values.end() ? 0 : value->second);
             }
         }
+        // Registrations made by prepare handlers are inherited, but their
+        // child handlers first participate in the next fork.
+        if (active > keys.handlers.size() || keys.handlers.size() > DarwinThreads::max_fork_handlers ||
+            !valid_fork_handlers(memory, images, keys.handlers))
+            throw ProcessError(45, "unrestorable pthread_atfork handler");
+        out.word(keys.handlers.size());
+        out.word(active);
+        for (const auto& handler : keys.handlers) {
+            out.word(handler.prepare); out.word(handler.parent); out.word(handler.child);
+        }
     }
 
-    static void read_keys(Reader& in, Memory& memory, ThreadContext& thread, DarwinThreads* threads) {
+    static void read_keys(Reader& in, Memory& memory, ThreadContext& thread, DarwinThreads* threads,
+                          std::span<const ImageRuntimeInfo> images) {
         if (!threads || !thread.pthread_storage) Reader::bad();
         in.expect(memory.read64(thread.pthread_storage), "pthread handle");
         memory.write_bytes(thread.pthread_storage + 8, in.take((ThreadContext::pthread_slots - 1) * 8));
@@ -201,7 +258,12 @@ class ForkSnapshot {
                 if (value) thread.key_values.emplace(key, value);
             }
         }
-        threads->restore_fork_keys(std::move(keys));
+        const auto count = in.count(DarwinThreads::max_fork_handlers);
+        const auto active = in.count(count);
+        keys.handlers.reserve(count);
+        for (std::uint32_t i = 0; i < count; ++i) keys.handlers.push_back({in.word(), in.word(), in.word()});
+        if (!valid_fork_handlers(memory, images, keys.handlers)) Reader::bad();
+        threads->restore_fork_keys(std::move(keys), active);
     }
 
 public:
@@ -447,7 +509,7 @@ public:
 
     template<class Services, class Table>
     static std::vector<std::uint8_t> capture(Services& services, const Table& table, const transmute::CpuState& s,
-                                              std::vector<host::OwnedHandle>& sections) {
+                                              std::vector<host::OwnedHandle>& sections, std::size_t active_handlers) {
         auto& context = services.context;
         auto& engine = context.main_engine();
         const auto thread = context.current_thread();
@@ -489,6 +551,7 @@ public:
                 out.word(address); out.word(size); out.bytes(engine, address, size);
             }
         }
+        write_provider_images(out, context);
         std::vector<Range> heap;
         if (!services.allocations.fork_ranges(heap, max_ranges)) throw ProcessError(12, "too many allocations for fork");
         out.word(heap.size());
@@ -497,7 +560,7 @@ public:
         }
         write_vm(out, services.vm_space);
         out.word(engine.read32(thread->errno_address));
-        write_keys(out, engine, *thread, services.fork_threads);
+        write_keys(out, engine, *thread, services.fork_threads, images, active_handlers);
         if (thread->tls_blocks.size() > max_ranges || thread->finalizers.size() > max_ranges)
             throw ProcessError(12, "too many thread-local blocks or finalizers for fork");
         out.word(thread->tls_blocks.size());
@@ -567,6 +630,7 @@ public:
                 engine.write_bytes(address, in.take(size));
             }
         }
+        read_provider_images(in, context);
         for (auto count = in.count(); count; --count) {
             const auto address = in.word(), size = in.word();
             map_block(context, address, in.take(size));
@@ -574,7 +638,7 @@ public:
         }
         read_vm(in, services.vm_space);
         engine.write32(thread->errno_address, in.count(UINT32_MAX));
-        read_keys(in, engine, *thread, services.fork_threads);
+        read_keys(in, engine, *thread, services.fork_threads, images);
         for (auto count = in.count(); count; --count) {
             const auto module = in.word(), base = in.word();
             map_block(context, base, in.take(tls_size(images, module)));

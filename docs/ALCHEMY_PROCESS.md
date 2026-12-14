@@ -282,6 +282,13 @@ nested calls inside a temporary worker continue to use the worker path.
 The reference engine cannot resume a child on the caller's stack and
 returns `ENOSYS` for this operation.
 
+For `fork`, `pthread_atfork` prepare handlers run in reverse registration
+order before Alchemy captures guest state. Parent and child handlers run in
+registration order, each on its own side of the fork. The parent handlers
+also run after a failed fork attempt. A handler can register another handler
+for the next fork. The registry holds up to 1,024 entries. Calling `fork`
+recursively from a handler returns `ENOTSUP`. `vfork` bypasses these handlers.
+
 ### Experimental process mode
 
 The child starts a new FX instance, reloads the executable and its dependencies
@@ -291,10 +298,25 @@ of restoration, then gets the child's PID. Neither process needs to wait for
 the other to call `exec` or `_exit`. They can exchange data over pipes or shared
 mappings, and the parent can collect status with `waitpid`.
 
+* The child acknowledges restoration before running its `pthread_atfork`
+  handlers, so a handler can wait for a parent notification. It runs those
+  handlers before returning zero from `fork`. The child inherits registrations
+  made during preparation for future forks. Handler addresses must belong to
+  executable ranges in the restored images. Host-side lock ownership and
+  anonymous executable trampolines are outside the process snapshot.
 * The snapshot copies registers, the active stack, writable image data, tracked
   heap allocations, thread-local blocks and finalizers, registered pthread
   keys with their values and destructors, and supported private VM mappings.
   The child rebuilds loader-owned bindings and TLS descriptors.
+* For each built-in provider whose dyld metadata was requested, the snapshot
+  stores its canonical install name and the guest address of its header. The
+  child reuses an identical mapping or rebuilds the read-only page at that
+  address. A missing provider or conflicting mapping fails restoration.
+  These synthetic headers identify exact registered exports and the metadata
+  pages themselves. They report the virtual Mac's OS version as the minimum,
+  SDK version zero and no UUID. They add no executable ranges or files to the
+  loaded image list. A saved pointer to a header or its install name remains
+  valid across a process fork.
 * The mutable environment vector and strings occupy tracked guest heap
   blocks. A pointer returned by `getenv` before the fork stays valid in the
   child. The snapshot also preserves a caller-supplied `*_NSGetEnviron()`
@@ -437,6 +459,12 @@ alchemy: fork emulation: the child called _pthread_mutex_lock before exec; ... f
 
 **Worker limits**
 
+- Child `pthread_atfork` handlers run under the same pre-exec call guard as
+  the rest of the worker. They require a restorable private memory snapshot.
+  If Alchemy cannot isolate their writes, `fork` returns `ENOTSUP` before
+  running the child. Nested `fork` with registered handlers is unsupported
+  inside a temporary worker. The parent waits for that worker, so a child
+  handler must not wait for a parent handler in this mode.
 - `os.fork()` without exec, fork-based worker pools and anything else that
   needs a second address space fail as described above. Python's
   `multiprocessing` on macOS uses spawn (fork + exec through

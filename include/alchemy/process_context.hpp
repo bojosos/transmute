@@ -35,6 +35,13 @@ public:
 
 enum class ExportKind { function, data, thread_local_descriptor };
 struct RuntimeExport { std::uint64_t address{}; ExportKind kind{ExportKind::function}; };
+// Synthetic providers have no executable image ranges. Only their immutable
+// metadata page and the exact addresses of live exports have an image owner.
+struct ProviderImageInfo {
+    static constexpr std::uint64_t size = 0x4000;
+    std::uint64_t header{}, path{};
+    std::string symbol;
+};
 struct ExecutionTotals {
     std::uint64_t instructions{}, native_guest_instructions{}, native_blocks{}, fallback_instructions{};
 };
@@ -179,6 +186,10 @@ public:
     [[nodiscard]] std::vector<ThreadSnapshot> thread_snapshots() const;
     // The provider export at `address` ("symbol (library)"), or "".
     [[nodiscard]] std::string export_name(std::uint64_t address) const;
+    [[nodiscard]] std::optional<ProviderImageInfo> provider_image(std::string_view library);
+    [[nodiscard]] std::optional<ProviderImageInfo> provider_image_at(std::uint64_t address);
+    // Checks existing metadata pages only, without resolving an export or creating a page.
+    [[nodiscard]] std::uint64_t provider_header_at(std::uint64_t address) const;
     [[nodiscard]] std::uint64_t allocate_guest(std::uint64_t size, std::uint64_t alignment = 16);
     void release_guest(std::uint64_t address);
     void set_errno(std::uint32_t value);
@@ -384,6 +395,20 @@ private:
     std::map<transmute::ReferenceEngine*, std::shared_ptr<ThreadContext>> threads_;
     // "<library>\x1f<symbol>" -> export (every import binding looks one up).
     string_hash_map<RuntimeExport> exports_;
+    struct ProviderExports {
+        struct Name { std::string_view library, symbol; };
+        hash_map<std::uint64_t, Name, address_hash> addresses;
+        hash_set<std::string_view, string_hash, string_equal> libraries;
+    };
+    // Built only for dyld queries. Views point into exports_ and must be
+    // discarded before registration can move keys.
+    std::optional<ProviderExports> provider_exports_;
+    std::map<std::string, ProviderImageInfo, std::less<>> provider_images_;
+    const ProviderExports& provider_exports_locked();
+    const ProviderImageInfo* metadata_at_locked(std::uint64_t address) const;
+    std::optional<ProviderImageInfo> provider_image_locked(std::string_view library, std::uint64_t inherited = 0);
+    std::uint64_t allocate_guest_locked(std::uint64_t size, std::uint64_t alignment);
+    void reserve_fork_guest(std::uint64_t address, std::size_t size);
     std::vector<std::uint64_t> callbacks_;
     std::map<std::uint64_t, std::uint64_t> allocations_;
     std::vector<ImageRuntimeInfo> images_;

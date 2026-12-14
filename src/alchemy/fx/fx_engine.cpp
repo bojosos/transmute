@@ -1622,6 +1622,9 @@ std::uint64_t FxEngine::invoke_callback(std::uint64_t address, std::span<const s
     const ScopeExit leave{[&]() noexcept { leave_guest(&ctx); }};
     const auto saved = state_;
     const auto outer_sp = ctx.x[31];
+    // A restored child can run pthread_atfork handlers before run() has
+    // loaded the inherited guest registers and floating-point environment.
+    if (outermost && stack_->fork_state == Stack::ForkState::armed) store_state(saved, ctx);
     const ScopeExit restore{[&]() noexcept {
         ctx.x[31] = outer_sp;
         state_ = saved;

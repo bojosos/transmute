@@ -3,6 +3,7 @@
 #include "alchemy/engine_adapter.hpp"
 #include "alchemy/host/process.hpp"
 #include "alchemy/darwin_frameworks.hpp"
+#include "alchemy/darwin_version.hpp"
 #include "alchemy/object_store.hpp"
 #include "alchemy/path.hpp"
 #include "alchemy/released_ranges.hpp"
@@ -24,6 +25,7 @@
 #include <set>
 #include <stdexcept>
 #include <thread>
+#include <tuple>
 #include <utility>
 
 namespace alchemy {
@@ -95,6 +97,40 @@ std::string export_key(std::string_view library, std::string_view symbol) {
     key.reserve(library.size() + symbol.size() + 1);
     key.append(library).append(1, '\x1f').append(symbol);
     return key;
+}
+
+// A provider has no guest object file. Its header describes just this read-only
+// page, with the virtual platform's minimum and no claimed build SDK or UUID.
+ProviderImageInfo write_provider_header(transmute::ReferenceEngine& memory, std::uint64_t header,
+                                        std::string_view library) {
+    constexpr auto segment = 32U, build = segment + 72U, id = build + 24U;
+    const auto id_size = (24U + static_cast<std::uint32_t>(library.size()) + 1U + 7U) & ~7U;
+    memory.fill_bytes(header, 0, ProviderImageInfo::size);
+    memory.write32(header, 0xfeedfacf);       // mach_header_64
+    memory.write32(header + 4, 0x0100000c);   // CPU_TYPE_ARM64
+    memory.write32(header + 12, 6);           // MH_DYLIB
+    memory.write32(header + 16, 3);
+    memory.write32(header + 20, id + id_size - segment);
+    memory.write32(header + segment, 0x19);   // LC_SEGMENT_64
+    memory.write32(header + segment + 4, 72);
+    constexpr std::array<std::uint8_t, 6> text{'_', '_', 'T', 'E', 'X', 'T'};
+    memory.write_bytes(header + segment + 8, text);
+    memory.write64(header + segment + 24, header);
+    memory.write64(header + segment + 32, ProviderImageInfo::size);
+    memory.write64(header + segment + 48, id + id_size);
+    memory.write32(header + segment + 56, 1); // VM_PROT_READ
+    memory.write32(header + segment + 60, 1);
+    memory.write32(header + build, 0x32);     // LC_BUILD_VERSION
+    memory.write32(header + build + 4, 24);
+    memory.write32(header + build + 8, 1);    // PLATFORM_MACOS
+    memory.write32(header + build + 12, macos_packed_version);
+    memory.write32(header + id, 0xd);         // LC_ID_DYLIB
+    memory.write32(header + id + 4, id_size);
+    memory.write32(header + id + 8, 24);
+    const auto path = header + id + 24;
+    memory.write_bytes(path, {reinterpret_cast<const std::uint8_t*>(library.data()), library.size()});
+    memory.set_memory_access(header, true, false, false);
+    return {header, path, {}};
 }
 
 } // namespace
@@ -225,6 +261,90 @@ std::string ProcessContext::export_name(std::uint64_t address) const {
     return {};
 }
 
+const ProcessContext::ProviderExports& ProcessContext::provider_exports_locked() {
+    if (provider_exports_) return *provider_exports_;
+    ProviderExports index;
+    index.addresses.reserve(exports_.size());
+    const auto rank = [](const ProviderExports::Name& name) {
+        return std::tuple{name.library, name.symbol.size(), name.symbol};
+    };
+    for (const auto& [key, value] : exports_) {
+        // Internal host callbacks have no Darwin install name.
+        if (!value.address || !key.starts_with('/')) continue;
+        const auto split = key.find('\x1f');
+        if (split == std::string::npos || split + 1 == key.size()) continue;
+        const std::string_view full(key);
+        const auto library = full.substr(0, split);
+        const ProviderExports::Name name{system_alias(library) ? libsystem : library, full.substr(split + 1)};
+        index.libraries.insert(name.library);
+        const auto [it, inserted] = index.addresses.emplace(value.address, name);
+        // True aliases share storage. Never let iteration order choose the name.
+        if (!inserted && rank(name) < rank(it->second)) mapped(it) = name;
+    }
+    return provider_exports_.emplace(std::move(index));
+}
+
+std::optional<ProviderImageInfo> ProcessContext::provider_image_locked(std::string_view library,
+                                                                     std::uint64_t inherited) {
+    if (library.empty() || library.size() > 4096 || library.find('\0') != std::string_view::npos) return {};
+    constexpr auto size = ProviderImageInfo::size;
+    if (inherited) {
+        if ((inherited & (size - 1)) || inherited > UINT64_MAX - size) return {};
+        // A sparse file image still owns its full declared address interval.
+        for (const auto& image : images_)
+            if (inherited < image.end && image.begin < inherited + size) return {};
+    }
+    if (const auto it = provider_images_.find(library); it != provider_images_.end()) {
+        if (inherited) {
+            const auto mapping = engine_.query_region(inherited);
+            if (it->second.header != inherited || !mapping || mapping->base != inherited ||
+                mapping->size != size || !mapping->readable || mapping->writable || mapping->executable) return {};
+        }
+        return it->second;
+    }
+    if (!provider_exports_locked().libraries.contains(library)) return {};
+    if (inherited) reserve_fork_guest(inherited, size);
+    const auto header = inherited ? inherited : allocate_guest_locked(size, size);
+    try {
+        auto image = write_provider_header(engine_, header, library);
+        provider_images_.emplace(library, image);
+        return image;
+    } catch (...) {
+        engine_.unmap_memory(header);
+        allocations_.erase(header);
+        throw;
+    }
+}
+
+std::optional<ProviderImageInfo> ProcessContext::provider_image(std::string_view library) {
+    std::lock_guard lock(mutex_);
+    return provider_image_locked(system_alias(library) ? libsystem : library);
+}
+
+const ProviderImageInfo* ProcessContext::metadata_at_locked(std::uint64_t address) const {
+    const auto page = address & ~(ProviderImageInfo::size - 1);
+    for (const auto& entry : provider_images_) if (entry.second.header == page) return &entry.second;
+    return nullptr;
+}
+
+std::uint64_t ProcessContext::provider_header_at(std::uint64_t address) const {
+    std::lock_guard lock(mutex_);
+    const auto* metadata = metadata_at_locked(address);
+    return metadata ? metadata->header : 0;
+}
+
+std::optional<ProviderImageInfo> ProcessContext::provider_image_at(std::uint64_t address) {
+    if (!address) return {};
+    std::lock_guard lock(mutex_);
+    if (const auto* metadata = metadata_at_locked(address)) return *metadata;
+    const auto& exports = provider_exports_locked().addresses;
+    const auto it = exports.find(address);
+    if (it == exports.end()) return {};
+    auto image = provider_image_locked(it->second.library);
+    if (image) image->symbol = it->second.symbol;
+    return image;
+}
+
 void ProcessContext::release_thread(transmute::ReferenceEngine& engine) {
     std::shared_ptr<ThreadContext> retired;
     {
@@ -248,6 +368,21 @@ std::uint64_t ProcessContext::allocate_guest(std::uint64_t size, std::uint64_t a
         throw std::bad_alloc();
     }
     std::lock_guard lock(mutex_);
+    return allocate_guest_locked(size, alignment);
+}
+
+// The child is still single-threaded and has not resumed guest execution.
+void ProcessContext::reserve_fork_guest(std::uint64_t address, std::size_t size) {
+    if (!address || size > UINT64_MAX - address || !engine_.is_range_available(address, size))
+        throw std::runtime_error("fork child cannot reserve a private allocation");
+    engine_.map_memory(address, size);
+    try {
+        if (!allocations_.emplace(address, size).second)
+            throw std::runtime_error("conflicting private allocation in fork child");
+    } catch (...) { engine_.unmap_memory(address); throw; }
+}
+
+std::uint64_t ProcessContext::allocate_guest_locked(std::uint64_t size, std::uint64_t alignment) {
     const auto mask = alignment - 1;
     if (next_address_ > UINT64_MAX - mask) throw std::bad_alloc();
     auto address = (next_address_ + mask) & ~mask;
@@ -535,6 +670,7 @@ std::uint64_t ProcessContext::install_function(std::string symbol,
     try {
         std::lock_guard lock(mutex_);
         callbacks_.push_back(address);
+        provider_exports_.reset();
         exports_.insert_or_assign(std::move(key), RuntimeExport{address});
     } catch (...) {
         engine_.unregister_guest_call(address);
@@ -551,6 +687,7 @@ void ProcessContext::install_export(std::string library, std::string symbol, Run
     }
     static_cast<void>(take_placeholder_export(*this, library, symbol));
     std::lock_guard lock(mutex_);
+    provider_exports_.reset();
     exports_.insert_or_assign(export_key(library, symbol), value);
 }
 

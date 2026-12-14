@@ -951,7 +951,10 @@ void DarwinServices::Impl::install_process_services() {
         const auto& action = signal_table()[20]; // SIGCHLD
         return action.handler == 1 || (action.flags & 0x20U); // SIG_IGN or SA_NOCLDWAIT
     };
-    const auto fork = [this, register_child, discard_child_exit, current_environment](transmute::CpuState& s, transmute::GuestMemory& m) -> std::uint64_t {
+    using ForkHandlers = std::span<const DarwinThreads::ForkHandler>;
+    using ForkPhase = DarwinThreads::ForkPhase;
+    const auto worker_fork = [this, register_child, discard_child_exit, current_environment]
+            (transmute::CpuState& s, transmute::GuestMemory& m, ForkHandlers handlers) -> std::uint64_t {
         auto& parent_engine = context.calling_engine();
         // The stack above the caller's SP is restored after the child: the
         // child's writes to the frames it shares with the parent stay private.
@@ -1028,6 +1031,10 @@ void DarwinServices::Impl::install_process_services() {
             return nullptr;
         };
         const auto isolation_error = snapshot();
+        const bool child_callbacks = std::any_of(handlers.begin(), handlers.end(), [](const auto& h) { return h.child != 0; });
+        // A pre-exec worker can share the caller's memory. Never let a child
+        // handler modify private data that the worker cannot restore.
+        if (child_callbacks && isolation_error) throw ServiceError{enotsup_error};
         auto worker = EngineAdapter(parent_engine).create_worker(s.x[30], 0, 256 * 1024);
         worker->set_instruction_limit(context.instruction_limit);
         for (unsigned index = 1; index < 31; ++index) worker->set_initial_register(index, s.x[index]);
@@ -1081,6 +1088,7 @@ void DarwinServices::Impl::install_process_services() {
                     }
                     set_engine_thread_readonly_pointer(*worker, child_thread->pthread_storage);
                 }
+                if (child_callbacks) fork_threads->run_fork_handlers(*worker, handlers, ForkPhase::child);
                 const auto result = worker->run();
                 if (!child->exec_process && !child->exit_status && !child->fault_signal && !engine_stop_requested(*worker))
                     child->exit_status = result.exit_code & 0xffU;
@@ -1138,9 +1146,9 @@ void DarwinServices::Impl::install_process_services() {
     // Keep vfork on its synchronous path. Process fork resumes the caller's
     // continuation in a fresh FX process and never executes guest code on
     // the parent's behalf. A failed restore must not silently retry in-place.
-    install("_fork", [this, fork, base_request, current_environment, register_child]
-            (transmute::CpuState& s, transmute::GuestMemory& m) -> std::uint64_t {
-        if (!process_fork || fork_child) return fork(s, m);
+    const auto fork = [this, worker_fork, base_request, current_environment, register_child]
+            (transmute::CpuState& s, transmute::GuestMemory& m, ForkHandlers handlers) -> std::uint64_t {
+        if (!process_fork || fork_child) return worker_fork(s, m, handlers);
         if constexpr (!engine_can_stop<transmute::ReferenceEngine>) throw ServiceError{enosys};
         try {
             auto request = base_request(current_environment());
@@ -1160,7 +1168,7 @@ void DarwinServices::Impl::install_process_services() {
             request.fds = child_descriptors(table, &inherited);
             if (request.fds.size() != table.slots.size()) throw ProcessError(enotsup_error, "non-inheritable descriptor at fork");
             std::vector<host::OwnedHandle> sections;
-            request.fork_snapshot = ForkSnapshot::capture(*this, table, s, sections);
+            request.fork_snapshot = ForkSnapshot::capture(*this, table, s, sections, handlers.size());
             const auto spawned = spawn_fork_child(request, sections);
             register_child(spawned, request.pgid, request.target.guest_program, true);
             return spawned.pid;
@@ -1170,8 +1178,31 @@ void DarwinServices::Impl::install_process_services() {
         } catch (const std::bad_alloc&) {
             throw ServiceError{enomem};
         }
+    };
+    install("_fork", [this, fork](auto& s, auto& m) -> std::uint64_t {
+        if (!fork_threads) return fork(s, m, {});
+        if (DarwinThreads::in_fork_handler()) throw ServiceError{enotsup_error};
+        const auto handlers = fork_threads->fork_handlers();
+        if (handlers.empty()) return fork(s, m, {});
+        if (fork_child) throw ServiceError{enotsup_error};
+        auto& engine = context.calling_engine();
+        fork_threads->run_fork_handlers(engine, handlers, ForkPhase::prepare);
+        std::uint64_t pid;
+        try {
+            pid = fork(s, m, handlers);
+        } catch (const ServiceError& failure) {
+            context.set_errno(failure.value);
+            fork_threads->run_fork_handlers(engine, handlers, ForkPhase::parent);
+            throw;
+        } catch (const std::bad_alloc&) {
+            context.set_errno(enomem);
+            fork_threads->run_fork_handlers(engine, handlers, ForkPhase::parent);
+            throw;
+        }
+        fork_threads->run_fork_handlers(engine, handlers, ForkPhase::parent);
+        return pid;
     });
-    install("_vfork", fork);
+    install("_vfork", [worker_fork](auto& s, auto& m) { return worker_fork(s, m, {}); });
     // daemon(3) keeps running the program in a forked child, which fork
     // emulation cannot do (its child runs only up to exec or _exit).
     install("_daemon", [](auto&, auto&) -> std::uint64_t {

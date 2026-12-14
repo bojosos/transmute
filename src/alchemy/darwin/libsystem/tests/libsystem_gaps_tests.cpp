@@ -1496,6 +1496,19 @@ void test_b24(Fixture& f) {
     require(f.sys("__dyld_is_memory_immutable", {header, 16}) == 0 && f.sys("__dyld_image_containing_address", {header}) == 0,
             "heap memory is neither immutable nor in an image");
     require(f.sys("__dyld_bind_fully_image_containing_address", {header}) == 0, "no image to bind for heap memory");
+    const auto cell = f.symbol(system, "_environ");
+    const auto metadata = f.sys("__dyld_get_image_header_containing_address", {cell});
+    const auto provider_path = f.sys("_dyld_image_path_containing_address", {cell});
+    require(metadata && provider_path && f.sys("__dyld_image_containing_address", {cell}) &&
+            f.sys("__dyld_bind_fully_image_containing_address", {cell}) &&
+            f.sys("__dyld_get_image_header_containing_address", {provider_path}) == metadata &&
+            !f.sys("__dyld_get_image_header_containing_address", {cell + 1}), "provider data and install name lookup");
+    const auto install_name = bytes.read_string(provider_path, 1, 256);
+    require(std::string(install_name.begin(), install_name.end()) == system &&
+            !f.sys("__dyld_get_image_uuid", {metadata, uuid}), "synthetic provider identity");
+    require(f.sys("__dyld_is_memory_immutable", {metadata, 0x4000}) &&
+            !f.sys("__dyld_is_memory_immutable", {metadata + 1, 0x4000}) &&
+            !f.sys("__dyld_is_memory_immutable", {cell, 8}), "only the provider metadata page is immutable");
     const auto program = f.sys("__dyld_get_prog_image_header", {});
     require(!program || f.engine.read32(program + 12) == 2, "_dyld_get_prog_image_header is an executable's");
     require(!program || f.sys("__dyld_bind_fully_image_containing_address", {program}) == 1, "the executable is fully bound");

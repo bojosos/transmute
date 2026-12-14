@@ -1,4 +1,5 @@
 #include "alchemy/module_loader.hpp"
+#include "alchemy/darwin_version.hpp"
 #include "alchemy/process.hpp"
 #include "alchemy/runtime_libraries.hpp"
 
@@ -295,6 +296,8 @@ struct LoaderFiles {
     }
 };
 
+void provider_image_tests(transmute::ReferenceEngine& engine, alchemy::ProcessContext& context, alchemy::ModuleLoader& loader);
+
 void registration_order_tests() {
     const LoaderFiles files;
     transmute::ReferenceEngine engine(transmute::ExecutionStart{preferred + 0x500});
@@ -344,6 +347,56 @@ void registration_order_tests() {
     verify(false);
     expect(engine.read64(base + 0x1000) == base + 0x500, "registration fixup was lost");
     context.prepare_images = {};
+    provider_image_tests(engine, context, loader);
+}
+
+void provider_image_tests(transmute::ReferenceEngine& engine, alchemy::ProcessContext& context, alchemy::ModuleLoader& loader) {
+    const auto images = context.images();
+    const auto main_header = images.front().header;
+    constexpr auto system = "/usr/lib/libSystem.B.dylib";
+    constexpr auto objc = "/usr/lib/libobjc.A.dylib";
+    const auto image_at = context.resolve(system, "_dyld_image_header_containing_address");
+    const auto from_handle = context.resolve(system, "__dyld_get_dlopen_image_header");
+    expect(image_at && from_handle, "missing provider dyld queries");
+    const auto lookup = [&](std::uint64_t address) {
+        return engine.invoke_callback(image_at->address, std::array<std::uint64_t, 1>{address});
+    };
+    const auto data = context.allocate_guest(64);
+    expect(!lookup(data) && !context.provider_image(objc), "unregistered provider was materialized");
+    const auto publish = [&](const char* name, std::uint64_t address) {
+        context.install_export(objc, name, {address, alchemy::ExportKind::data});
+    };
+    publish("_counter", data);
+    publish("__counter", data);
+    const auto callback = context.install_function("_increment", [](auto&, auto&) {}, objc);
+    const auto header = lookup(data);
+    expect(header && header != main_header && lookup(callback) == header && lookup(header + 16) == header &&
+           !lookup(data + 1) && !lookup(data + 8), "provider lookup confused an export with adjacent storage");
+    const auto region = engine.query_region(header);
+    expect(region && region->readable && !region->writable && !region->executable, "provider metadata must be read-only");
+    expect(engine.read32(header) == 0xfeedfacf && engine.read32(header + 4) == 0x0100000c &&
+           engine.read32(header + 12) == 6 && engine.read32(header + 16) == 3 &&
+           engine.read32(header + 32) == 0x19 && engine.read64(header + 56) == header &&
+           engine.read32(header + 104) == 0x32 && engine.read32(header + 112) == 1 &&
+           engine.read32(header + 116) == alchemy::macos_packed_version && !engine.read32(header + 120) &&
+           engine.read32(header + 128) == 0xd, "incorrect provider Mach-O version or layout");
+    const auto owner = context.provider_image_at(data);
+    expect(owner && owner->symbol == "_counter" && owner->path == header + 152 && lookup(owner->path) == header,
+           "provider alias or install name was unstable");
+    publish("_counter", data + 8);
+    expect(lookup(data) == header && lookup(data + 8) == header, "replacing one alias discarded a live export");
+    publish("__counter", data + 8);
+    expect(!lookup(data) && lookup(data + 8) == header, "replaced provider address survived re-registration");
+    publish("_also_in_main", main_header + 0x500);
+    const auto internal = context.install_function("_private", [](auto&, auto&) {}, "alchemy.internal");
+    expect(lookup(main_header + 0x500) == main_header && !lookup(internal), "provider shadowed a file image or exposed an internal call");
+    const auto system_header = lookup(image_at->address);
+    const auto handle = loader.open("/usr/lib/libSystem.dylib", 2 | 4);
+    const auto get_header = [&] { return engine.invoke_callback(from_handle->address, std::array<std::uint64_t, 1>{handle}); };
+    expect(system_header && system_header != header && get_header() == system_header &&
+           loader.close(handle) && !get_header() && lookup(image_at->address) == system_header,
+           "provider header lifetime followed the handle instead of the process");
+    expect(context.images().size() == images.size(), "provider metadata leaked into executable image enumeration");
 }
 
 void persistent_loader_tests() {

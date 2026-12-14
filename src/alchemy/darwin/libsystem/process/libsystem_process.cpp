@@ -221,7 +221,7 @@ void install_libsystem_process(Provider& p) {
     // bool _dyld_image_containing_address(const void*)
     p.libsystem("__dyld_image_containing_address", [&process](CpuState& s, GuestMemory&) -> std::uint64_t {
         for (const auto& image : process.images()) if (s.x[0] >= image.begin && s.x[0] < image.end) return 1;
-        return 0;
+        return process.provider_image_at(s.x[0]).has_value();
     }, 0);
     // bool _dyld_is_memory_immutable(const void* address, size_t length): the range lies in one image's __TEXT
     // (never written while the image stays loaded); anything else may change.
@@ -230,9 +230,10 @@ void install_libsystem_process(Provider& p) {
         for (const auto& image : process.images())
             for (const auto& section : image.sections)
                 if (section.segment == "__TEXT" && s.x[0] >= section.address && s.x[0] + s.x[1] <= section.address + section.size) return 1;
-        return 0;
+        const auto header = process.provider_header_at(s.x[0]);
+        return header && s.x[0] + s.x[1] <= header + ProviderImageInfo::size;
     }, 0);
-    // Alchemy maps every image from its own file: there is no dyld shared cache, so its range is NULL (length
+    // Alchemy has no dyld shared cache, so its range is NULL (length
     // untouched) and it has no UUID (false).
     p.libsystem("__dyld_get_shared_cache_range", [](CpuState&, GuestMemory&) -> std::uint64_t { return 0; }, 0);
     p.libsystem("__dyld_get_shared_cache_uuid", [](CpuState&, GuestMemory&) -> std::uint64_t { return 0; }, 0);
@@ -242,7 +243,8 @@ void install_libsystem_process(Provider& p) {
     p.libsystem("__dyld_get_image_header_containing_address", [&process](CpuState& s, GuestMemory&) -> std::uint64_t {
         for (const auto& image : process.images())
             if (s.x[0] >= image.begin && s.x[0] < image.end) return image.header;
-        return 0;
+        const auto provider = process.provider_image_at(s.x[0]);
+        return provider ? provider->header : 0;
     }, 0);
     // bool _dyld_bind_fully_image_containing_address(const void* address): the loader binds every image's lazy
     // pointers when it maps it (macho.cpp), so an image that holds `address` is already fully bound (true); an
@@ -250,7 +252,7 @@ void install_libsystem_process(Provider& p) {
     p.libsystem("__dyld_bind_fully_image_containing_address", [&process](CpuState& s, GuestMemory&) -> std::uint64_t {
         for (const auto& image : process.images())
             if (s.x[0] >= image.begin && s.x[0] < image.end) return 1;
-        return 0;
+        return process.provider_image_at(s.x[0]).has_value();
     }, 0);
     p.libsystem("_dyld_image_path_containing_address", [&process, names](CpuState& s, GuestMemory&) -> std::uint64_t {
         for (const auto& image : process.images()) {
@@ -263,7 +265,8 @@ void install_libsystem_process(Provider& p) {
             }
             return text;
         }
-        return 0;
+        const auto provider = process.provider_image_at(s.x[0]);
+        return provider ? provider->path : 0;
     }, 0);
 
     // int getlogin_r(char* name, size_t size): the getlogin() name.

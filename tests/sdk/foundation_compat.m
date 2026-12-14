@@ -1,5 +1,39 @@
 #import <Foundation/Foundation.h>
+#include <dlfcn.h>
+#include <mach-o/dyld_priv.h>
+#include <objc/objc-gdb.h>
+#include <objc/runtime.h>
 #include <stdio.h>
+#include <string.h>
+
+static int provider_version(void) {
+    const void *data = &objc_debug_realized_class_generation_count;
+    const struct mach_header *header = dyld_image_header_containing_address(data);
+    if (!header || header == _dyld_get_image_header(0) ||
+        dyld_image_header_containing_address(&objc_debug_class_rw_data_mask) != header ||
+        dyld_image_header_containing_address((const void *)&objc_getClass) != header) return 24;
+    Dl_info info;
+    if (!dladdr(data, &info) || info.dli_fbase != header || info.dli_saddr != data ||
+        !info.dli_fname || strcmp(info.dli_fname, "/usr/lib/libobjc.A.dylib") ||
+        !info.dli_sname || strcmp(info.dli_sname, "objc_debug_realized_class_generation_count")) return 25;
+    uuid_t uuid;
+    if (_dyld_get_image_uuid(header, uuid)) return 26;
+    NSOperatingSystemVersion os = [[NSProcessInfo processInfo] operatingSystemVersion];
+    const uint32_t version = (uint32_t)(os.majorVersion << 16 | os.minorVersion << 8 | os.patchVersion);
+    __block unsigned calls = 0;
+    void (^unexpected)(dyld_platform_t, uint32_t, uint32_t) = ^(dyld_platform_t p, uint32_t s, uint32_t v) {
+        (void)p; (void)s; (void)v;
+        ++calls;
+    };
+    // Neither an exported data pointer nor an interior address is a header.
+    dyld_get_image_versions((const struct mach_header *)data, unexpected);
+    dyld_get_image_versions((const struct mach_header *)info.dli_fname, unexpected);
+    if (calls) return 28;
+    dyld_get_image_versions(header, ^(dyld_platform_t platform, uint32_t sdk, uint32_t minimum) {
+        if (platform == dyld_get_active_platform() && sdk == 0 && minimum == version) ++calls;
+    });
+    return version && calls == 1 ? 0 : 27;
+}
 
 // Exercise the public stream callbacks, including short transfers that split
 // a multibyte string, and a transport error after an otherwise valid document.
@@ -84,7 +118,9 @@ static int round_trip(BOOL json) {
 
 int main(void) {
     @autoreleasepool {
-        int status = round_trip(YES);
+        int status = provider_version();
+        if (status) return status;
+        status = round_trip(YES);
         if (status) return status;
         status = round_trip(NO);
         if (status) return 10 + status;

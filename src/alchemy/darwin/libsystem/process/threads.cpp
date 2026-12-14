@@ -167,7 +167,8 @@ struct DarwinThreads::Impl : std::enable_shared_from_this<Impl> {
     // load while there are none).
     std::set<std::uint64_t> cancel_requests;
     std::atomic<std::size_t> cancel_count{};
-    std::vector<std::array<std::uint64_t, 3>> fork_handlers;
+    std::vector<ForkHandler> fork_handlers;
+    std::vector<ForkHandler> pending_child_handlers;
     static constexpr std::uint64_t first_dynamic_key = ForkKeys::first_dynamic;   // libpthread's __pthread_tsd_start
     std::uint64_t next_key{first_dynamic_key};
     std::uint64_t worker_generation{};
@@ -1214,10 +1215,11 @@ struct DarwinThreads::Impl : std::enable_shared_from_this<Impl> {
         });
         add("_sched_yield", [](auto&, auto& s, auto&) { std::this_thread::yield(); s.x[0] = 0; });
         add("_pthread_atfork", [](auto& self, auto& s, auto&) {
-            // Recorded for completeness; fork itself is unsupported, so no handler ever runs.
             std::lock_guard lock(self.metadata);
-            if (self.fork_handlers.size() >= 1024) { s.x[0] = 12; return; }
-            self.fork_handlers.push_back({s.x[0], s.x[1], s.x[2]}); s.x[0] = 0;
+            if (self.fork_handlers.size() >= max_fork_handlers) { s.x[0] = 12; return; }
+            try { self.fork_handlers.push_back({s.x[0], s.x[1], s.x[2]}); }
+            catch (const std::bad_alloc&) { s.x[0] = 12; return; }
+            s.x[0] = 0;
         });
         add("_pthread_setname_np", [](auto& self, auto& s, auto& m) {
             if (!s.x[0] || !accessible(m, s.x[0], 1, false)) { s.x[0] = 14; return; }
@@ -2010,6 +2012,7 @@ struct DarwinThreads::Impl : std::enable_shared_from_this<Impl> {
 
 namespace {
 thread_local bool stop_handled = false;
+thread_local bool invoking_fork_handler = false;
 } // namespace
 
 bool guest_stop_handled() noexcept { return stop_handled; }
@@ -2031,15 +2034,62 @@ DarwinThreads::~DarwinThreads() {
 void DarwinThreads::join_workers() { impl_->join_all(); }
 void DarwinThreads::cleanup_thread(ThreadContext& thread) { impl_->cleanup(thread); }
 
-DarwinThreads::ForkKeys DarwinThreads::fork_keys() const {
+std::vector<DarwinThreads::ForkHandler> DarwinThreads::fork_handlers() const {
     std::lock_guard lock(impl_->metadata);
-    return {impl_->next_key, impl_->keys};
+    return impl_->fork_handlers;
 }
 
-void DarwinThreads::restore_fork_keys(ForkKeys keys) {
+bool DarwinThreads::in_fork_handler() noexcept { return invoking_fork_handler; }
+
+void DarwinThreads::run_fork_handlers(transmute::ReferenceEngine& engine, std::span<const ForkHandler> handlers,
+                                      ForkPhase phase) {
+    if (handlers.empty()) return;
+    // The span belongs to this fork. Hold no registration lock over guest
+    // code, which is allowed to add handlers for a subsequent fork.
+    struct Dispatch {
+        bool previous = std::exchange(invoking_fork_handler, true);
+        ~Dispatch() { invoking_fork_handler = previous; }
+    } dispatch;
+    const auto thread = impl_->process.thread(engine);
+    const auto saved_errno = engine.read32(thread->errno_address);
+    for (std::size_t i = 0; i < handlers.size(); ++i) {
+        const auto entry = phase == ForkPhase::prepare ? handlers[handlers.size() - i - 1].prepare :
+                           phase == ForkPhase::parent ? handlers[i].parent : handlers[i].child;
+        if (!entry) continue;
+        const auto code = engine.query_region(entry);
+        if ((entry & 3) || !code || !code->mapped || !code->executable ||
+            code->size < 4 || entry - code->base > code->size - 4)
+            throw std::runtime_error("pthread_atfork callback is no longer executable");
+        static_cast<void>(EngineAdapter(engine).call(entry));
+        if (impl_->process.requested_exit() || thread->exit_value) {
+            if (phase == ForkPhase::child) return;
+            if (thread->exit_value) EngineAdapter::require("thread exit from a nested guest callback");
+            EngineAdapter::stop_thread(engine, "pthread_atfork");
+        }
+    }
+    engine.write32(thread->errno_address, saved_errno);
+}
+
+void DarwinThreads::resume_fork_child() {
+    std::vector<ForkHandler> pending;
+    {
+        std::lock_guard lock(impl_->metadata);
+        pending.swap(impl_->pending_child_handlers);
+    }
+    run_fork_handlers(impl_->process.main_engine(), pending, ForkPhase::child);
+}
+
+DarwinThreads::ForkKeys DarwinThreads::fork_keys() const {
+    std::lock_guard lock(impl_->metadata);
+    return {impl_->next_key, impl_->keys, impl_->fork_handlers};
+}
+
+void DarwinThreads::restore_fork_keys(ForkKeys keys, std::size_t active) {
     std::lock_guard lock(impl_->metadata);
     impl_->next_key = keys.next;
     impl_->keys = std::move(keys.destructors);
+    impl_->fork_handlers = std::move(keys.handlers);
+    impl_->pending_child_handlers.assign(impl_->fork_handlers.begin(), impl_->fork_handlers.begin() + active);
 }
 
 } // namespace alchemy

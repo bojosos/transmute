@@ -4,6 +4,8 @@
 
 #include <map>
 #include <memory>
+#include <span>
+#include <vector>
 
 namespace alchemy {
 
@@ -47,15 +49,26 @@ public:
     void join_workers();
     void cleanup_thread(ThreadContext& thread);
 
+    struct ForkHandler {
+        std::uint64_t prepare{}, parent{}, child{};
+    };
+    enum class ForkPhase { prepare, parent, child };
+    [[nodiscard]] std::vector<ForkHandler> fork_handlers() const;
+    [[nodiscard]] static bool in_fork_handler() noexcept;
+    void run_fork_handlers(transmute::ReferenceEngine& engine, std::span<const ForkHandler> handlers, ForkPhase phase);
+    void resume_fork_child();
+
 private:
     friend class ForkSnapshot;
+    static constexpr std::uint32_t max_fork_handlers = 1024;
     struct ForkKeys {
         static constexpr std::uint64_t first_dynamic = 256;
         std::uint64_t next{};
         std::map<std::uint64_t, std::uint64_t> destructors;
+        std::vector<ForkHandler> handlers;
     };
     ForkKeys fork_keys() const;
-    void restore_fork_keys(ForkKeys keys);
+    void restore_fork_keys(ForkKeys keys, std::size_t active);
     struct Impl;
     std::shared_ptr<Impl> impl_;
 };
