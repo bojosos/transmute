@@ -88,6 +88,9 @@ public:
     // class_respondsToSelector(object_getClass(receiver), sel). Never runs
     // +initialize and never throws for a missing method; false for nil.
     [[nodiscard]] bool responds(std::uint64_t receiver, std::uint64_t sel) const;
+    // Providers inspect installed instance methods before filling gaps.
+    // Guest reflection can run a resolver and initialize the class.
+    [[nodiscard]] bool instances_respond(std::uint64_t cls, std::uint64_t sel) const;
     // [receiver sel ...]: registers.x[0] and x[1] are overwritten with
     // receiver and sel; arguments start at x[2] / v[0] / the stack exactly as
     // a compiled call site would pass them (see alchemy/call_regs.hpp). A nil

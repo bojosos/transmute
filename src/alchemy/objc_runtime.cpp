@@ -5381,6 +5381,9 @@ bool ObjcRuntime::responds(Address receiver, Address sel) const {
     if (!receiver) return false;
     return impl_->class_responds(impl_->object_class(receiver), sel);
 }
+bool ObjcRuntime::instances_respond(Address cls, Address sel) const {
+    return impl_->class_responds(cls, sel);
+}
 void ObjcRuntime::throw_exception(transmute::CpuState& state, Address exception) {
     impl_->throw_exception(state, impl_->process.calling_engine(), exception);
 }

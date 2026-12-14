@@ -13,7 +13,7 @@ void install_animator(Support& support) {
         const auto cls = support.objc.find_class(name);
         if (!cls) continue;
         const auto has = [sp, cls](const char* selector) {
-            return sp->call("/usr/lib/libobjc.A.dylib", "_class_getInstanceMethod", {cls, sp->objc.selector(selector)}) != 0;
+            return sp->objc.instances_respond(cls, sp->objc.selector(selector));
         };
         if (!has("animator")) support.method(cls, "animator", [](CpuState&, GuestMemory&) {}, "@@:");   // returns self (x0)
         if (!has("animations")) {

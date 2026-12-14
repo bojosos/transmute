@@ -121,7 +121,7 @@ bool Guest::is_subclass(Address cls, Address of) {
 
 bool Guest::has_method(Address cls, std::string_view selector, bool class_method) {
     const auto target = class_method ? s.process.main_engine().read64(cls) : cls;   // the metaclass for class methods
-    return s.call(objc_library, "_class_getInstanceMethod", {target, s.objc.selector(selector)}) != 0;
+    return s.objc.instances_respond(target, s.objc.selector(selector));
 }
 
 bool Guest::is_equal(Address left, Address right) {

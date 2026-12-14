@@ -6,6 +6,7 @@
 #import <objc/objc-sync.h>
 #import <objc/NSObject.h>
 #include <Block_private.h>
+#include <dlfcn.h>
 #include <pthread.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -93,6 +94,17 @@ static int inspect_realized_classes(void) {
     Class owner = objc_getClass("FirstMessage");
     if (!table || table->prototype != &NXStrValueMapPrototype || !table->buckets ||
         (objc_debug_class_rw_data_mask & 7) || strcmp(objc_debug_class_getNameRaw(owner), "FirstMessage")) return 51;
+    // Installing provider methods must leave unused classes pending. The
+    // guest's first lookup publishes the class exactly once.
+    void *foundation = dlopen("/System/Library/Frameworks/Foundation.framework/Foundation", RTLD_LAZY);
+    if (!foundation || NXMapGet(table, "NSFileManager")) return 63;
+    uintptr_t before = objc_debug_realized_class_generation_count;
+    Class manager = objc_getClass("NSFileManager");
+    if (!manager || NXMapGet(table, "NSFileManager") != manager ||
+        objc_debug_realized_class_generation_count <= before) return 64;
+    before = objc_debug_realized_class_generation_count;
+    if (objc_getClass("NSFileManager") != manager || objc_debug_realized_class_generation_count != before ||
+        dlclose(foundation)) return 65;
     unsigned original = NXCountMapTable(table);
     uintptr_t generation = objc_debug_realized_class_generation_count;
     Class pending = objc_allocateClassPair(owner, name, 0);

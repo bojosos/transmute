@@ -147,7 +147,7 @@ void install_data_files(Support& support) {
     auto* sp = &support;
     const auto has = [sp, data_class](const char* selector, bool class_method) {
         const auto target = class_method ? sp->process.main_engine().read64(data_class) : data_class;   // metaclass for class methods
-        return sp->call("/usr/lib/libobjc.A.dylib", "_class_getInstanceMethod", {target, sp->objc.selector(selector)}) != 0;
+        return sp->objc.instances_respond(target, sp->objc.selector(selector));
     };
     // Writing.
     const auto write_with = [files](Address self, Address destination, bool atomic, bool exclusive, Address error_out) {

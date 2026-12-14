@@ -161,7 +161,7 @@ void install_file_attributes(Support& support) {
     if (!manager) return;
     auto files = std::make_shared<Files>(Files{support});
     const auto responds = [&support, manager](const char* selector) {
-        return support.call("/usr/lib/libobjc.A.dylib", "_class_getInstanceMethod", {manager, support.objc.selector(selector)}) != 0;
+        return support.objc.instances_respond(manager, support.objc.selector(selector));
     };
     const auto attributes_at = [files](Address path, bool follow, Address error_out) -> Address {
         std::uint64_t code{};

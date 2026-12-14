@@ -655,8 +655,8 @@ void install_foundation_classes(Provider& p, ObjcRuntime& objc, CoreFoundation& 
     });
 
     // Whether instances of `cls` already respond to `selector` (another provider's method).
-    const auto has_method = [p, &objc](std::uint64_t cls, const char* selector) {
-        return p.call(objc_library, "_class_getInstanceMethod", {cls, objc.selector(selector)}) != 0;
+    const auto has_method = [&objc](std::uint64_t cls, const char* selector) {
+        return objc.instances_respond(cls, objc.selector(selector));
     };
 
     // ---- NSBundle.executableURL: the executablePath as a file URL ----

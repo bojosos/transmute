@@ -113,7 +113,7 @@ void install_small_additions(AppKit& kit) {
 
     // ---- NSProgress ----
     const auto has_method = [k](Address cls, const char* name) {
-        return k->guest_call(objc_runtime, "_class_getInstanceMethod", {cls, k->sel(name)}) != 0;
+        return k->objc.instances_respond(cls, k->sel(name));
     };
     auto progress = kit.objc.find_class("NSProgress");
     if (!progress) {
