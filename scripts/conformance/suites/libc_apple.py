@@ -5,9 +5,8 @@ import shutil
 import _darwintest as dt
 import conformance as c
 
-# tests/Makefile EXCLUDED_SOURCES, plus tests that drive tools a guest does not have.
-EXCLUDED = {"locale": "excluded upstream", "os_boot_mode": "excluded upstream", "qsort_perf": "excluded upstream",
-            "fflush": "drives hdiutil (disk images)"}
+# tests/Makefile EXCLUDED_SOURCES
+EXCLUDED = {"locale": "excluded upstream", "os_boot_mode": "excluded upstream", "qsort_perf": "excluded upstream"}
 AREAS = [(r"printf|scanf|strto|wcs|mbs|wchar|locale|collat|ctype|rune", "stdio-locale"),
          (r"time|strftime|strptime|tz", "time"), (r"str|mem|bcopy", "string"),
          (r"qsort|psort|heap|sort", "sort"), (r"os_|assumes|crash|abort", "os"),
@@ -53,6 +52,7 @@ def build(ctx):
                               "dirstat": [] if have_apfs else ["-idirafter", str(c.HERE / "shims" / "dirstat")],
                               "thread_stack_pcs": stack_flags,
                               "execvp": ["-include", "fcntl.h", "-include", "sys/stat.h", "-include", "spawn.h"],
+                              "fflush": ["-include", str(c.HERE / "shims" / "fflush_no_hdiutil.h")],
                               "fts_fd_leak": ["-include", "sys/stat.h"],
                               "fts_simple": ["-include", "sys/param.h"],
                               # Omit Libc's experimental libtrace flag. XNU's os/log_private.h
@@ -63,6 +63,13 @@ def build(ctx):
                               "realpath_edge": ["-iquote", str(libc / "fbsdcompat")],
                               "subsystem_test": ["-include", "limits.h", "-include", "sys/stat.h"],
                           })
+    # Keep one explicit skip in every manifest. Successful preprocessing
+    # drops this guarded case, while a failed build reports all raw T_DECLs.
+    dmg = "libc_apple/fflush/fclose_enospc"
+    tests = [test for test in tests if test.name != dmg]
+    tests.append(c.Test(name=dmg, exe=ctx.out / "libc_apple" / "bin" / "fflush", args=["fclose_enospc"],
+                        cwd=ctx.out / "libc_apple" / "run" / "fflush",
+                        skip="requires hdiutil to create, mount and fill a disk image"))
     # Darwin tests look up data relative to the installed test directory.
     # Keep those inputs with their individual run directories when the test
     # tree moves to the Apple Silicon runner.
