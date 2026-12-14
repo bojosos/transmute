@@ -1,6 +1,9 @@
-"""Check conformance recipes and classification, plus guest exceptions when configured."""
+"""Check conformance gates, recipes and classification, plus configured guest exceptions."""
+import io
+import json
 import os
 from pathlib import Path
+import re
 import sys
 import tempfile
 from types import SimpleNamespace
@@ -9,6 +12,48 @@ from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts" / "conformance"))
 from suites import _darwintest, objc4
+
+
+class ConformanceInventory(unittest.TestCase):
+    def test_summary_matches_names_without_rewriting_native_baselines(self):
+        c = objc4.c
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            ctx = SimpleNamespace(out=root)
+            args = SimpleNamespace(macos_results=root, summary_only=True)
+            mine = c.results_path(ctx, "sample")
+            mine.parent.mkdir()
+            native = root / "sample.json"
+            cases = ["same", "failed", "unbuilt", "skipped", "absent"]
+            native.write_text(json.dumps([dict(name=name, status="PASS") for name in cases]))
+            mine.write_text(json.dumps([dict(name=name, status=status) for name, status in (
+                ("same", "PASS"), ("failed", "FAIL"), ("unbuilt", "BUILD"), ("skipped", "SKIP"), ("extra", "PASS"))]))
+            with patch.object(c, "HERE", root), patch("sys.stdout", new_callable=io.StringIO) as stdout:
+                c.cmd_compare(ctx, "sample", None, args)
+            output = stdout.getvalue()
+            self.assertIn("matched 1/5 native passes (20.0%)", output)
+            for gap in ("FAIL (1): failed", "BUILD (1): unbuilt", "SKIP (1): skipped", "MISSING (1): absent"):
+                self.assertIn(gap, output)
+            self.assertFalse((root / "baseline").exists())
+            native.write_text(json.dumps([dict(name="user", status="PASS")] * 2))
+            with self.assertRaisesRegex(SystemExit, "duplicate result"):
+                c.cmd_compare(ctx, "sample", None, args)
+
+    def test_quick_gate_requires_discovered_passes_and_honors_intentional_exclusions(self):
+        c = objc4.c
+        ctx = SimpleNamespace(jobs=1, gate=[])
+        args = SimpleNamespace(quick=True, filter="^case/", verbose=False)
+        names = ["case/required", "case/missing", "case/explicit", "unselected"]
+        baseline = {name: {"expected": "PASS"} for name in names}
+        rules = [(re.compile("case/explicit"), "skip", "host requirement", None)]
+        tests = [c.Test(name, Path("unused")) for name in ("case/required", "case/explicit")]
+        ctx.run_test = lambda t: c.Result(t.name, "SKIP", None, 0, t.skip or "unexpected", "")
+        with patch.object(c, "load_baseline", return_value=baseline), patch.object(c, "ci_rules", return_value=rules), \
+                patch.object(c, "load_tests", return_value=tests), patch.object(c, "save_results"):
+            c.cmd_gate(ctx, "sample", None, args)
+        rows = {r["test"]: (r["status"], r["verdict"]) for r in ctx.gate[0][1]}
+        self.assertEqual(rows, {"case/required": ("SKIP", "regression"), "case/missing": ("MISSING", "regression"),
+                                "case/explicit": ("SKIP", "skipped")})
 
 
 class DarwinTestVerdicts(unittest.TestCase):

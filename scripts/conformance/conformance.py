@@ -635,6 +635,14 @@ def cmd_gate(ctx, suite, module, args):
     tests = load_tests(ctx, suite)
     if args.filter:
         tests = [t for t in tests if re.search(args.filter, t.name)]
+    selected = {t.name for t in tests}
+    if len(selected) != len(tests):
+        raise SystemExit(f"{suite}: duplicate test name in build inventory")
+    # A preprocessing or discovery change can remove a required test before
+    # it ever reaches the runner. Keep that visible even on quick runs.
+    missing = [name for name, row in baseline.items() if row["expected"] == "PASS"
+               and name not in selected and (not args.filter or re.search(args.filter, name))
+               and ci_rule(rules, name)[0] not in ("skip", "flaky")]
     not_run = []
     if args.quick:
         not_run = [t for t in tests if baseline.get(t.name, {}).get("expected") in ("FAIL", "XFAIL", "BUILD", "SKIP")
@@ -665,7 +673,9 @@ def cmd_gate(ctx, suite, module, args):
         expected = baseline.get(name, {}).get("expected")
         kind, reason, _ = ci_rule(rules, name)
         retried = tries[name] > 1
-        if r.status == "SKIP":
+        if r.status == "SKIP" and expected == "PASS" and kind not in ("skip", "flaky"):
+            verdict = "regression"
+        elif r.status == "SKIP":
             verdict = "skipped"
         elif kind == "flaky":
             verdict = "flaky"
@@ -684,6 +694,9 @@ def cmd_gate(ctx, suite, module, args):
             detail = f"first try {first[name].status} in {first[name].seconds:.0f}s: {first[name].detail}"
         rows.append({"suite": suite, "test": name, "status": r.status, "expected": expected or "", "verdict": verdict,
                      "tries": tries[name], "seconds": r.seconds, "detail": detail})
+    rows += [{"suite": suite, "test": name, "status": "MISSING", "expected": "PASS",
+              "verdict": "regression", "tries": 0, "seconds": 0, "detail": "absent from build inventory"}
+             for name in sorted(missing)]
     rows += [{"suite": suite, "test": t.name, "status": "", "expected": baseline[t.name]["expected"],
               "verdict": "not run", "tries": 0, "seconds": 0, "detail": "quick run: the baseline expects it to fail"}
              for t in not_run]
@@ -705,8 +718,8 @@ def gate_report(ctx, args):
         counts = [sum(1 for row in suite_rows if row["verdict"] == c) for c in GATE_COLUMNS]
         lines.append(f"| {suite} | {len(suite_rows)} | " + " | ".join(map(str, counts)) + f" | {seconds / 60:.1f} |")
     notes = []
-    for verdict, title in (("regression", "Regressions: the baseline expects these to pass; they failed "
-                                          f"{TRIES} times in a row"),
+    for verdict, title in (("regression", "Required checks missing, unexpectedly skipped, broken at build time "
+                                          f"or still failing after {TRIES} attempts"),
                            ("unstable", "Unstable: failed, then passed on a rerun (fix it, or list it as flaky in "
                                         "scripts/conformance/ci.tsv)"),
                            ("flaky", "Known flaky (scripts/conformance/ci.tsv): run once, never decide the job"),
@@ -741,17 +754,49 @@ def gate_report(ctx, args):
     return any(row["verdict"] == "regression" for row in rows)
 
 
+def recorded_results(path):
+    results = {}
+    for row in json.loads(path.read_text()):
+        if row["name"] in results:
+            raise SystemExit(f"{path}: duplicate result for {row['name']}")
+        results[row["name"]] = row
+    return results
+
+
+def native_summary(suite, mine, mac):
+    """Keep the native pass set fixed even when a quick run omitted cases."""
+    passing = {name for name, row in mine.items() if row["status"] == "PASS"}
+    native = {name for name, row in mac.items() if row["status"] == "PASS"}
+    matched = len(passing & native)
+    fraction = f"{matched / len(native):.1%}" if native else "n/a"
+    gaps = {}
+    for name in sorted(native - passing):
+        status = mine[name]["status"] if name in mine else "MISSING"
+        gaps.setdefault(status, []).append(name)
+    print(f"{suite}: Alchemy {len(passing)}/{len(mine)} recorded, macOS {len(native)}/{len(mac)} recorded, "
+          f"matched {matched}/{len(native)} native passes ({fraction})")
+    for status, names in sorted(gaps.items()):
+        print(f"  {status} ({len(names)}): " + ", ".join(names))
+    if passing - native:
+        print(f"  Alchemy passes outside the native pass set ({len(passing - native)}): "
+              + ", ".join(sorted(passing - native)))
+
+
 def cmd_compare(ctx, suite, module, args):
     """Alchemy's results against a --native run of the same programs on real macOS. A test that fails
     under Alchemy but passes on macOS is an Alchemy bug; one that fails on both is a test expectation
     macOS does not meet either (recorded in baseline/macos/<suite>.tsv, and XFAIL in the baseline)."""
     if not args.macos_results:
         raise SystemExit("compare needs --macos-results <dir>")
-    mine = {r["name"]: r for r in json.loads(results_path(ctx, suite).read_text())}
+    mine = recorded_results(results_path(ctx, suite))
     mac_path = pathlib.Path(args.macos_results) / f"{suite}.json"
     if not mac_path.exists():
         raise SystemExit(f"{suite}: no macOS results at {mac_path}")
-    mac = {r["name"]: reclassify(r, module, ctx) for r in json.loads(mac_path.read_text())}
+    mac = recorded_results(mac_path)
+    if args.summary_only:
+        native_summary(suite, mine, mac)
+        return
+    mac = {name: reclassify(row, module, ctx) for name, row in mac.items()}
     groups = {"Alchemy-only failure": [], "fails on macOS too": [], "passes only under Alchemy": []}
     for name, r in sorted(mine.items()):
         m = mac.get(name)
@@ -826,10 +871,14 @@ def main():
     ap.add_argument("--native", action="store_true",
                     help="run the programs directly instead of under alchemy-fx (real macOS only)")
     ap.add_argument("--macos-results", help="compare: the results directory of a --native run on real macOS")
+    ap.add_argument("--summary-only", action="store_true",
+                    help="compare: match saved statuses by test name without reclassifying or writing baselines")
     ap.add_argument("--tsv", help="gate: write every test's status and verdict to this TSV file")
     ap.add_argument("--quick", action="store_true",
                     help="gate: leave out the tests the baseline expects to fail (they cannot regress)")
     args = ap.parse_args()
+    if args.summary_only and (args.command != "compare" or args.write_baseline):
+        ap.error("--summary-only requires compare without --write-baseline")
     # Guest output can hold any bytes; the console code page must not end the run.
     sys.stdout.reconfigure(encoding="utf-8", errors="replace")
     ctx = Context(args)

@@ -77,6 +77,9 @@ python -I scripts/conformance/conformance.py gate all --alchemy build\Release\al
 ```
 
 - A baseline `PASS` that fails at runtime three times in a row fails the gate.
+  A required test that disappears from the inventory or unexpectedly skips
+  also fails the gate. Explicit exclusions in `ci.tsv` and the selected
+  `--filter` still apply. The gate rejects duplicate test names.
   A build error on a baseline `PASS` or `FAIL` is a regression immediately.
   CI skips and known-flaky cases are handled separately.
 - A baseline-PASS test that fails and then passes on a rerun is reported as unstable, with a
@@ -107,7 +110,24 @@ test's output tail. The artifacts are `conformance-results` on Windows and
 same [guest LLVM build](../../.github/workflows/guest-llvm.yml) as the translated
 jobs. The native Apple Silicon runner uses the system libraries at those
 install names (`run all --native`). The workflow runs by hand or weekly, and
-never gates CI. Download its `conformance-macos-results` artifact, then compare:
+never gates CI. For a read-only comparison, unpack its
+`conformance-macos-results` artifact and the translated results from a
+matching revision into separate directories. Run the following command
+with the translated artifact directory as `--out`.
+
+```
+python -I scripts/conformance/conformance.py compare libc_apple --out <translated> --macos-results <native>\results --summary-only
+python -I scripts/conformance/conformance.py compare objc4 --out <translated> --macos-results <native>\results --summary-only
+```
+
+The summary matches saved test names. Its denominator includes every native
+pass. Missing, skipped and unbuilt translated cases remain gaps. Extra passes
+on Alchemy appear separately. A quick or filtered run can leave large gaps.
+Use full results from both systems to measure the overlap. This comparison
+does not check binary identity or measure SDK or application coverage.
+
+To reclassify the native results and update the tracked macOS tables, omit
+`--summary-only`.
 
 ```
 python -I scripts/conformance/conformance.py compare all --macos-results <artifact>\results
