@@ -8,6 +8,7 @@
 #include <mach-o/dyld_priv.h>
 #include <poll.h>
 #include <pthread.h>
+#include <semaphore.h>
 #include <signal.h>
 #include <spawn.h>
 #include <stdint.h>
@@ -502,6 +503,16 @@ static int fork_automatic(void) {
     if (!stream || !fork_refused() || fputs("still usable", stream) < 0 || fclose(stream)) return 51;
     DIR *dir = opendir(".");
     if (!dir || !fork_refused() || !readdir(dir) || closedir(dir)) return 52;
+    // Two opens of one named semaphore need two closes. The parent keeps
+    // the same semaphore and its permit across both refused attempts.
+    char name[32];
+    snprintf(name, sizeof name, "/sdk-fork-%d", (int)getpid());
+    sem_t *first = sem_open(name, O_CREAT | O_EXCL, 0600, 1U);
+    if (first == SEM_FAILED) return 58;
+    sem_t *second = sem_open(name, 0);
+    if (second == SEM_FAILED || sem_unlink(name) || !fork_refused() ||
+        sem_trywait(first) || sem_post(second) || sem_close(first) ||
+        !fork_refused() || sem_trywait(second) || sem_close(second)) return 59;
     // Releasing temporary host resources re-enables capture. A worker
     // cannot satisfy the shared-page and child-only exit-handler checks.
     if (!fork_random()) return 53;

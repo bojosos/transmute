@@ -548,6 +548,8 @@ public:
             throw ProcessError(45, "automatic fork after dynamic loading");
         if (context.open_fts_handles)
             throw ProcessError(45, "open file hierarchy at automatic fork");
+        if (context.open_named_semaphores)
+            throw ProcessError(45, "open POSIX named semaphore at automatic fork");
         // AIO can still write into guest memory without a guest thread.
         // Its completion path takes the AIO gate before the services lock.
         if (services.has_async_requests())

@@ -35,7 +35,8 @@ constexpr std::size_t psem_name_max = 31;   // PSEMNAMLEN
 
 struct Semaphores {
     std::mutex mutex;
-    std::map<std::uint64_t, host::Handle> handles;
+    // A waiter pins the underlying handle after dropping the registry lock.
+    std::map<std::uint64_t, std::shared_ptr<host::OwnedHandle>> handles;
     std::set<std::string> reported;
 };
 
@@ -76,7 +77,7 @@ void install_libsystem_ipc(Provider& p) {
         const auto name = semaphore_name(m, s.x[0]);
         const auto flags = s.x[1];
         const auto object = object_name(name);
-        host::Handle created;
+        auto created = std::make_shared<host::OwnedHandle>();
         if (flags & o_creat) {
             const auto value = static_cast<std::uint32_t>(variadic(s, m, 1));
             if (value > sem_value_max) throw Errno{einval};
@@ -85,30 +86,36 @@ void install_libsystem_ipc(Provider& p) {
                 const auto error = semaphore.error();
                 throw Errno{error == host::Error::exists ? eexist : error == host::Error::access_denied ? eacces : einval};
             }
-            created = *semaphore;
+            created->reset(*semaphore);
         } else {
             const auto semaphore = host::sync::open_semaphore(object);
             if (!semaphore) throw Errno{semaphore.error() == host::Error::access_denied ? eacces : enoent};
-            created = *semaphore;
+            created->reset(*semaphore);
         }
         // The guest sees an opaque sem_t* (one allocated cell per open).
-        std::uint64_t cell{};
-        try { cell = process.allocate_guest(8); } catch (...) { host::close(created); throw; }
-        m.write64(cell, 0);
-        std::lock_guard lock(state->mutex);
-        state->handles.emplace(cell, created);
+        const auto cell = process.allocate_guest(8);
+        try {
+            m.write64(cell, 0);
+            std::lock_guard lock(state->mutex);
+            if (!state->handles.emplace(cell, created).second) throw Errno{einval};
+            ++process.open_named_semaphores;
+        } catch (...) {
+            process.release_guest(cell);
+            throw;
+        }
         return cell;
     });
     p.libsystem("_sem_close", [&process, state](CpuState& s, GuestMemory&) -> std::uint64_t {
-        host::Handle value;
+        std::shared_ptr<host::OwnedHandle> value;
         {
             std::lock_guard lock(state->mutex);
             const auto found = state->handles.find(s.x[0]);
             if (found == state->handles.end()) throw Errno{einval};
             value = found->second;
             state->handles.erase(found);
+            --process.open_named_semaphores;
         }
-        host::close(value);
+        value.reset();
         process.release_guest(s.x[0]);
         return 0;
     });
@@ -119,18 +126,20 @@ void install_libsystem_ipc(Provider& p) {
         return 0;
     });
     p.libsystem("_sem_post", [handle](CpuState& s, GuestMemory&) -> std::uint64_t {
-        if (!host::sync::release_semaphore(handle(s.x[0]), 1)) throw Errno{einval};
+        if (!host::sync::release_semaphore(handle(s.x[0])->get(), 1)) throw Errno{einval};
         return 0;
     });
     p.libsystem("_sem_trywait", [handle](CpuState& s, GuestMemory&) -> std::uint64_t {
-        const std::array semaphores{handle(s.x[0])};
+        const auto owner = handle(s.x[0]);
+        const std::array semaphores{owner->get()};
         const auto taken = host::sync::wait_any(semaphores, 0);
         if (taken) return 0;
         throw Errno{taken.error() == host::Error::timed_out ? eagain : einval};
     });
     // Blocks in slices so a process exit request interrupts the wait (EINTR).
     p.libsystem("_sem_wait", [&process, handle](CpuState& s, GuestMemory&) -> std::uint64_t {
-        const std::array semaphores{handle(s.x[0])};
+        const auto owner = handle(s.x[0]);
+        const std::array semaphores{owner->get()};
         for (;;) {
             const auto taken = host::sync::wait_any(semaphores, 20'000'000);
             if (taken) return 0;

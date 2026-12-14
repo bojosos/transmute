@@ -280,6 +280,7 @@ public:
     bool auto_process_fork{};
     std::atomic<bool> dynamic_fork_state{};
     std::atomic<std::size_t> open_fts_handles{};
+    std::atomic<std::size_t> open_named_semaphores{};
     // 1 is objc4's per-thread empty-pool placeholder. All other tokens stay
     // unique across threads and must not be reissued after a process fork.
     [[nodiscard]] std::uint64_t allocate_pool_token() {
