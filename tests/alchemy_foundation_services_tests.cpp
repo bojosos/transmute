@@ -349,7 +349,12 @@ void files_bundles_and_notifications() {
 
 int main() {
     try {
-        process_information(false); process_information(true); pool_lifecycle(); logging();
+        process_information(false);
+#ifdef _WIN32
+        // The reference engine's x64 JIT is built only on Windows.
+        process_information(true);
+#endif
+        pool_lifecycle(); logging();
         strings_collections_and_sets(); files_bundles_and_notifications();
         std::cout << "Alchemy Foundation service tests passed\n";
         return 0;

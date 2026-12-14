@@ -309,7 +309,11 @@ The [Linux job](../.github/workflows/ci.yml) builds the Linux and null
 backends separately. The Linux backend runs the [headless list](../scripts/ci/linux_tests.txt)
 and the [display-backed list](../scripts/ci/linux_xvfb_tests.txt) under Xvfb
 for tests that need a display. The latter includes `alchemy_gui_host`'s
-Wayland mock compositor and PulseAudio loopback. The `conformance-linux` job
+Wayland mock compositor and PulseAudio loopback. The headless list includes
+the Foundation service tests with the reference interpreter and the standalone
+SDK check, which runs five ARM64 macOS programs through `alchemy-fx`.
+The Windows job also runs the reference JIT checks and staged SDK tests.
+The `conformance-linux` job
 uses the [conformance harness](../scripts/conformance/README.md#in-ci).
 Pushes and pull requests select its quick mode.
 

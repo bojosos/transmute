@@ -8,7 +8,7 @@
 # - 53 test targets do not build on Linux: Windows-only test sources (the PE
 #   loader, the Win64 ABI and SEH, the x64 JIT, the Win32 window server's
 #   tables, ...).
-# - 29 run their guests through the x64 JIT, which is built for Windows only
+# - 28 run their guests through the x64 JIT, which is built for Windows only
 #   (src/jit_x64_unavailable.cpp elsewhere): alchemy_objc*, alchemy_threads,
 #   the CF/Foundation/dispatch workloads, ...
 # - 8 run in the Xvfb step (scripts/ci/linux_xvfb_tests.txt): alchemy_gui_host,
@@ -23,6 +23,7 @@ alchemy_darwin
 alchemy_dispatch
 alchemy_doctor_json
 alchemy_engine
+alchemy_foundation_services
 alchemy_fx_crash_report
 alchemy_fx_exec_fault
 alchemy_fx_exec_fault_plain
@@ -227,6 +228,7 @@ alchemy_objects
 alchemy_process
 alchemy_python_loader
 alchemy_python_services
+alchemy_sdk
 alchemy_services
 alchemy_services_process
 fx_emit_neon_tests

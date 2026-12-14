@@ -202,9 +202,10 @@ cmake -DALCHEMY_FX=/path/to/alchemy-fx -P tests/sdk/check.cmake
 The first command compiles C, Objective-C and Objective-C++ Mach-O objects
 with only the project headers and Clang's resource headers. It checks arm64
 layouts, selector result types and expected errors for invalid calls. The
-second also uses `ld64.lld` and runs all four programs without opening windows.
+second also uses `ld64.lld` and runs all five programs without opening windows.
 The programs test collection and JSON handling, notifications, control actions
-and constraints, bitmap drawing, Objective-C runtime lookup and dispatch.
+and constraints, bitmap drawing, Objective-C runtime lookup, dispatch,
+directory traversal, symbolic links and child exit status.
 Set `ALCHEMY_CLANG` or `ALCHEMY_LD64_LLD` with `-D` for nonstandard tool
 paths. Standalone outputs go to `artifacts/sdk` by default.
 

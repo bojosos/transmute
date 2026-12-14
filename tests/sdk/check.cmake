@@ -43,11 +43,12 @@ endfunction()
 sdk_program(foundation.m "SDK foundation passed" -fno-objc-exceptions -fno-blocks)
 sdk_program(controls.m "SDK controls passed" -fno-objc-exceptions -fblocks)
 sdk_program(graphics.c "SDK graphics passed" -std=c11)
+sdk_program(directory.c "SDK directory passed" -std=c11)
 sdk_program(abi.mm "SDK ABI passed" -std=c++17 -fno-objc-exceptions -fblocks -fobjc-arc)
 execute_process(COMMAND "${ALCHEMY_CLANG}" ${flags} -fobjc-arc -fsyntax-only
     -Xclang -verify -Xclang -verify-ignore-unexpected=note "${CMAKE_CURRENT_LIST_DIR}/diagnostics.m"
     COMMAND_ERROR_IS_FATAL ANY)
 message(STATUS "Alchemy arm64 SDK compile and diagnostic checks passed")
 if(ALCHEMY_FX)
-    message(STATUS "All four SDK guest programs passed")
+    message(STATUS "All five SDK guest programs passed")
 endif()
