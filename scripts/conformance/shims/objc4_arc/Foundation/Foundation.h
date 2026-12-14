@@ -14,6 +14,8 @@ enum { NSNotFound = __LONG_MAX__, NSUTF8StringEncoding = 4 };
 @interface NSObject (NSKeyValueObserverRegistration)
 - (void)addObserver:(NSObject *)observer forKeyPath:(NSString *)path options:(NSUInteger)options context:(void *)context;
 - (void)removeObserver:(NSObject *)observer forKeyPath:(NSString *)path;
+- (void)willChangeValueForKey:(NSString *)key;
+- (void)didChangeValueForKey:(NSString *)key;
 @end
 @interface NSAutoreleasePool : NSObject
 @end

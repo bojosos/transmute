@@ -2,6 +2,7 @@
 import re
 
 import _darwintest as dt
+import conformance as c
 
 # tests/Makefile EXCLUDED_SOURCES, plus tests that drive tools a guest does not have.
 EXCLUDED = {"locale": "excluded upstream", "os_boot_mode": "excluded upstream", "qsort_perf": "excluded upstream",
@@ -24,6 +25,15 @@ def area(name):
 
 def build(ctx):
     libc = ctx.source("Libc")
+    # execvp.c copies /usr/bin/true with fcopyfile, chmods the copies, and
+    # searches for them. Supply a real arm64 executable in the isolated root.
+    # The native runner uses the system's copy on macOS.
+    if not ctx.native:
+        obj = ctx.out / "guest-tools" / "true.o"
+        error = ctx.compile(c.HERE / "darwintest" / "true.c", obj) or \
+            ctx.link([obj], ctx.guest_root() / "usr" / "bin" / "true")
+        if error:
+            raise SystemExit(f"cannot build guest /usr/bin/true: {error}")
     # Libc's tests use a few Libc-internal headers (libc_private.h and friends) from the sources.
     return dt.build_suite(ctx, "libc_apple", libc / "tests", owner, excluded=EXCLUDED,
                           extra_includes=[libc / "darwin"],
