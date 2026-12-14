@@ -601,9 +601,10 @@ inline std::string path_text(const std::filesystem::path& path) {
 
 // Provider directories live in guest space. Neither an installer-created
 // <root>/System nor a drive's System directory supplies their contents.
-enum class SystemDirectory { none, system, library, frameworks };
+enum class SystemDirectory { none, system, library, frameworks, applications };
 inline SystemDirectory system_directory(std::string_view name) {
     if (name == "/System") return SystemDirectory::system;
+    if (name == "/System/Applications") return SystemDirectory::applications;
     if (name == "/System/Library") return SystemDirectory::library;
     if (name == "/System/Library/Frameworks") return SystemDirectory::frameworks;
     return SystemDirectory::none;
@@ -916,8 +917,9 @@ inline HostMetadata host_metadata(const std::filesystem::path& path, bool nofoll
         result.device = 0x414c43;
         result.inode = 0x5359530000000000ULL | static_cast<std::uint64_t>(directory);
         result.directory = result.read_only = true;
-        result.links = directory == SystemDirectory::frameworks ? 2 : 3;
-        if (directory == SystemDirectory::library && libsystem::host_fonts_directory()) ++result.links;
+        result.links = 2;
+        if (directory == SystemDirectory::system) result.links += 2;
+        if (directory == SystemDirectory::library) result.links += libsystem::host_fonts_directory() ? 2 : 1;
         return result;
     }
     return host_metadata(host::files::metadata(name, !nofollow));
@@ -1987,7 +1989,7 @@ public:
         if (result.has_root_directory() && !result.has_root_name()) {
             if (value.find('\\') != std::string::npos) throw ServiceError{einval};
             const auto normalized = path_text(result);
-            if (normalized == "/System" || normalized.starts_with("/System/")) return system_path(normalized);
+            if (guest_system_path(normalized)) return system_path(normalized);
             if (normalized == "/tmp" || normalized.starts_with("/tmp/")) {
                 result = std::filesystem::temp_directory_path();
                 if (normalized.size() > 5) result /= std::filesystem::path(std::u8string(
@@ -2018,7 +2020,7 @@ public:
         // host's own (there are no drives, so no /Volumes/<drive>).
         if (result.has_root_directory()) {
             const auto normalized = path_text(result);
-            if (normalized == "/System" || normalized.starts_with("/System/")) return system_path(normalized);
+            if (guest_system_path(normalized)) return system_path(normalized);
             if (auto in_root = guest_root_host_path(normalized, mode)) {
                 result = std::move(*in_root);
             }

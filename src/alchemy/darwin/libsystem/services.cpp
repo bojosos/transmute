@@ -56,12 +56,14 @@ void DarwinServices::Impl::Directory::snapshot(const std::filesystem::path& dire
     }
     switch (system_directory_at(directory)) {
     case SystemDirectory::system:
+        entries.push_back({"Applications", 4});
         entries.push_back({"Library", 4});
         return;
     case SystemDirectory::library:
         entries.push_back({"Frameworks", 4});
         if (libsystem::host_fonts_directory()) entries.push_back({"Fonts", 4});
         return;
+    case SystemDirectory::applications:
     case SystemDirectory::frameworks:
         return; // Providers do not install framework bundles on disk.
     case SystemDirectory::none: break;
@@ -119,9 +121,17 @@ std::uint64_t DarwinServices::Impl::Directory::read(transmute::GuestMemory& memo
 void DarwinServices::Impl::install_all() {
     if (installed) return;
     installed = true;
-    context.map_guest_path = [this](std::string_view value) {
-        try { return translate_path(value); }
+    context.map_guest_path = [this](std::string_view value) -> std::filesystem::path {
+        try {
+            auto path = translate_path(value);
+            // A provider can have an install name and a guest URL without
+            // any corresponding host file. Do not expose a drive-relative
+            // /System path to filesystem calls made by framework providers.
+            if (system_directory_at(path) != SystemDirectory::none) return {};
+            return path;
+        }
         catch (const ServiceError& error) {
+            if (error.value == enoent && guest_system_path(value)) return {};
             throw std::runtime_error("invalid Darwin pathname '" + std::string(value) + "' (errno " + std::to_string(error.value) + ")");
         }
     };

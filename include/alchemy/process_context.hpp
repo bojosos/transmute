@@ -254,6 +254,8 @@ public:
     // memory on other threads starts here, never before.
     std::function<void()> main_image_mapped;
     std::function<void(std::uint64_t)> initialize_image;
+    // A host path for direct filesystem access. Guest-only /System entries
+    // have no backing path and return an empty path. Enumerate via libSystem.
     std::function<std::filesystem::path(std::string_view)> map_guest_path;
     // The process-independent name of the memory at a guest address inside a
     // MAP_SHARED file or shm_open mapping ("<volume>-<file index>" of the host

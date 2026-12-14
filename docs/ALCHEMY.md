@@ -188,9 +188,11 @@ program run in its command-line mode), which installs headless as root
   `/System/Library/Fonts/...` is a read-only view of the host's system fonts
   (the Fonts known folder). fontconfig apps look there, and writes there fail
   with EROFS (`refuse_read_only`). The guest can traverse `/System`,
-  `/System/Library` and `/System/Library/Frameworks` without creating
-  directories in the writable app root. Framework providers do not create
-  bundle files in that listing. The Fonts entry appears only when the host
+  `/System/Applications`, `/System/Library` and `/System/Library/Frameworks`
+  without creating directories in the writable app root. `NSFileManager`
+  uses the guest directory listing. System applications are absent, and
+  framework providers can supply bundle URLs without installing files in
+  that listing. The Fonts entry appears only when the host
   supplies a system font directory. The view omits per-user fonts and
   `statfs` does not report MNT_RDONLY for it.
   `/Volumes/<letter>/...` is that host drive. With an Alchemy root configured

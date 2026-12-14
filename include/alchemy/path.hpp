@@ -37,6 +37,10 @@ inline GuestRootMapping& guest_root_mapping() {
 inline constexpr std::array<std::string_view, 8> guest_root_directories{
     "Applications", "Library", "Users", "etc", "opt", "private", "usr", "var"};
 
+inline bool guest_system_path(std::string_view name) {
+    return name == "/System" || name.starts_with("/System/");
+}
+
 namespace path_detail {
 // Host filesystem path prefix comparison (exact on POSIX, ASCII-CI on Windows).
 inline bool same_host_prefix(std::string_view value, std::string_view prefix) {

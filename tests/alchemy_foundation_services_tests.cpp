@@ -283,6 +283,23 @@ void files_bundles_and_notifications() {
     f.engine.fill_bytes(flag, 0, 8);
     require(f.send(manager, "fileExistsAtPath:isDirectory:", {created, flag}) == 1 && static_cast<transmute::GuestMemory&>(f.engine).read8(flag) == 1, "fileExistsAtPath:isDirectory: wrong");
     require(f.send(manager, "fileExistsAtPath:", {f.string(guest + "/absent")}) == 0, "missing file reported present");
+    const auto system_library = f.string("/System/Library");
+    f.engine.fill_bytes(flag, 0, 8);
+    require(f.send(manager, "fileExistsAtPath:isDirectory:", {system_library, flag}) == 1 &&
+        static_cast<transmute::GuestMemory&>(f.engine).read8(flag) == 1, "NSFileManager cannot see the guest System library");
+    const auto system_contents = f.send(manager, "contentsOfDirectoryAtPath:error:", {system_library, 0});
+    bool found_frameworks = false;
+    if (system_contents) for (const auto name : f.cf.array_values(system_contents))
+        if (f.cf.utf8(name) == "Frameworks") found_frameworks = true;
+    require(found_frameworks, "NSFileManager lost virtual framework directories");
+    const auto applications = f.send(manager, "contentsOfDirectoryAtPath:error:", {f.string("/System/Applications"), 0});
+    require(applications && f.cf.array_values(applications).empty(), "guest system application registry must be enumerable");
+    const auto absent = "/System/Library/Frameworks/Absent.framework";
+    const auto absent_url = f.cf.file_url(absent, true);
+    require(f.cf.url_path(absent_url) == absent && !f.send(manager, "fileExistsAtPath:", {f.string(absent)}) &&
+        !f.send(manager, "contentsOfDirectoryAtPath:error:", {f.string(absent), 0}) &&
+        !f.send(cls("NSBundle"), "bundleWithPath:", {f.string(absent)}), "missing system bundles must be harmless URL and directory probes");
+    f.process.objects().release(absent_url);
     require(f.cf.utf8(f.send(manager, "currentDirectoryPath")) == alchemy::guest_path_string(f.process.working_directory), "currentDirectoryPath disagrees with the process");
     const auto search = f.process.resolve(alchemy::foundation_library, "_NSSearchPathForDirectoriesInDomains");
     require(search.has_value(), "NSSearchPathForDirectoriesInDomains missing");

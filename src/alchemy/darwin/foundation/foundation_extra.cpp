@@ -56,7 +56,6 @@ std::optional<std::uint32_t> cf_encoding(Address encoding) {
 }
 double as_double(std::uint64_t bits) { return std::bit_cast<double>(bits); }
 void return_double(CpuState& state, double value) { state.v[0] = {std::bit_cast<std::uint64_t>(value), 0}; }
-std::string host_text(const std::filesystem::path& path) { const auto bytes = path.u8string(); return {reinterpret_cast<const char*>(bytes.data()), bytes.size()}; }
 // Lexical POSIX path operations with NSString path semantics.
 std::vector<std::string> components(std::string_view path) {
     std::vector<std::string> result;
@@ -1406,8 +1405,20 @@ struct Extra {
         return result;
     }
     std::filesystem::path host_path(const std::string& guest) { return process.map_guest_path ? process.map_guest_path(guest) : utf8_path(guest); }
-    std::optional<std::filesystem::path> try_host_path(Address string) {
-        try { return host_path(text(string)); } catch (const std::runtime_error&) { return std::nullopt; }
+    // Guest-only directories and executables have no host path. Use the same
+    // stat and directory interfaces that a caller of libSystem sees.
+    bool file_exists(Address string, Address directory_flag) {
+        if (!string) return false;
+        const auto path = cf.c_string(string, cf_utf8);
+        if (!path) return false;
+        const auto metadata = process.allocate_guest(144);
+        bool exists = false;
+        try {
+            exists = call("/usr/lib/libSystem.B.dylib", "_stat", {path, metadata}) == 0;
+            if (exists && directory_flag) memory().write8(directory_flag, (memory().read32(metadata + 4) & 0xf000) == 0x4000);
+        } catch (...) { process.release_guest(metadata); throw; }
+        process.release_guest(metadata);
+        return exists;
     }
     void install_files() {
         file_manager = define("NSFileManager", root);
@@ -1437,15 +1448,10 @@ struct Extra {
             catch (...) { process.release_guest(path); throw; }
         }, false, "B@:@");
         method(f, "fileExistsAtPath:", [this](auto& state, auto&) {
-            const auto host = state.x[2] ? try_host_path(state.x[2]) : std::nullopt; std::error_code error;
-            state.x[0] = host && std::filesystem::exists(*host, error);
+            state.x[0] = file_exists(state.x[2], 0);
         }, false, "B@:@");
-        method(f, "fileExistsAtPath:isDirectory:", [this](auto& state, auto& memory) {
-            const auto host = state.x[2] ? try_host_path(state.x[2]) : std::nullopt; std::error_code error;
-            const auto status = host ? std::filesystem::status(*host, error) : std::filesystem::file_status{};
-            const bool exists = host && !error && std::filesystem::exists(status);
-            if (exists && state.x[3]) memory.write8(state.x[3], std::filesystem::is_directory(status));
-            state.x[0] = exists;
+        method(f, "fileExistsAtPath:isDirectory:", [this](auto& state, auto&) {
+            state.x[0] = file_exists(state.x[2], state.x[3]);
         }, false, "B@:@^B");
         const auto access = [this](Address path, int mode) {
             const auto guest = guest_text(text(path));
@@ -1458,7 +1464,7 @@ struct Extra {
         method(f, "isDeletableFileAtPath:", [this, access](auto& state, auto&) { state.x[0] = access(auto_string(delete_last_component(text(state.x[2]))), 2); }, false, "B@:@");
         const auto create_directory = [this](const std::string& guest, bool intermediate, Address error_out) {
             std::error_code error; const auto host = host_path(guest);
-            const bool created = intermediate ? (std::filesystem::create_directories(host, error), !error && std::filesystem::is_directory(host)) : std::filesystem::create_directory(host, error);
+            const bool created = !host.empty() && (intermediate ? (std::filesystem::create_directories(host, error), !error && std::filesystem::is_directory(host)) : std::filesystem::create_directory(host, error));
             if (!created && error_out) memory().write64(error_out, 0);
             return created;
         };
@@ -1469,7 +1475,8 @@ struct Extra {
             state.x[0] = create_directory(cf.url_path(state.x[2]), (state.x[3] & 0xff) != 0, state.x[5]);
         }, false, "B@:@B@^@");
         const auto remove = [this](const std::string& guest, Address error_out) {
-            std::error_code error; const auto removed = std::filesystem::remove_all(host_path(guest), error);
+            std::error_code error; const auto host = host_path(guest);
+            const auto removed = host.empty() ? 0 : std::filesystem::remove_all(host, error);
             const bool ok = !error && removed > 0;
             if (!ok && error_out) memory().write64(error_out, 0);
             return ok;
@@ -1478,16 +1485,25 @@ struct Extra {
         method(f, "removeItemAtURL:error:", [this, remove](auto& state, auto&) { state.x[0] = remove(cf.url_path(state.x[2]), state.x[3]); }, false, "B@:@^@");
         for (const auto move : {false, true}) method(f, move ? "moveItemAtPath:toPath:error:" : "copyItemAtPath:toPath:error:", [this, move](auto& state, auto& memory) {
             std::error_code error; const auto from = host_path(text(state.x[2])), to = host_path(text(state.x[3]));
-            if (std::filesystem::exists(to, error)) error = std::make_error_code(std::errc::file_exists);
+            if (from.empty() || to.empty()) error = std::make_error_code(std::errc::no_such_file_or_directory);
+            else if (std::filesystem::exists(to, error)) error = std::make_error_code(std::errc::file_exists);
             else if (move) std::filesystem::rename(from, to, error);
             else std::filesystem::copy(from, to, std::filesystem::copy_options::recursive, error);
             if (error && state.x[4]) memory.write64(state.x[4], 0);
             state.x[0] = !error;
         }, false, "B@:@@^@");
         method(f, "contentsOfDirectoryAtPath:error:", [this](auto& state, auto& memory) {
-            std::error_code error; std::vector<std::string> names;
-            for (std::filesystem::directory_iterator it(host_path(text(state.x[2])), error), end; !error && it != end; it.increment(error)) names.push_back(host_text(it->path().filename()));
-            if (error) { if (state.x[3]) memory.write64(state.x[3], 0); state.x[0] = 0; return; }
+            const auto path = state.x[2] ? cf.c_string(state.x[2], cf_utf8) : 0;
+            const auto directory = path ? call("/usr/lib/libSystem.B.dylib", "_opendir", {path}) : 0;
+            if (!directory) { if (state.x[3]) memory.write64(state.x[3], 0); state.x[0] = 0; return; }
+            std::vector<std::string> names;
+            try {
+                while (const auto entry = call("/usr/lib/libSystem.B.dylib", "_readdir", {directory})) {
+                    auto name = c_text(entry + 21, 1024);
+                    if (name != "." && name != "..") names.push_back(std::move(name));
+                }
+            } catch (...) { call("/usr/lib/libSystem.B.dylib", "_closedir", {directory}); throw; }
+            call("/usr/lib/libSystem.B.dylib", "_closedir", {directory});
             state.x[0] = autorelease(string_array(names));
         }, false, "@@:@^@");
         method(f, "trashItemAtURL:resultingItemURL:error:", [](auto& state, auto& memory) {
