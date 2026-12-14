@@ -503,11 +503,14 @@ void spawn_piped(const std::string& self) {
 // whose handle value is its second argument and exits with its first byte.
 int section_child(char** argv) {
     if (argv[3]) {
+        const auto started = host::process::start_id();
+        if (!started) return 104;
         host::OwnedHandle fixed(host::Handle{static_cast<std::uintptr_t>(std::stoull(argv[3]))});
         if (!host::sections::is_fixed_anonymous(fixed.get(), 4096)) return 101;
         const auto shared = host::sections::map(fixed.get(), 0, 4096, true);
         if (!shared) return 102;
         *reinterpret_cast<unsigned char*>(*shared) = 17;
+        std::memcpy(reinterpret_cast<std::byte*>(*shared) + 8, &*started, sizeof(*started));
         if (!host::sections::unmap(*shared)) return 103;
     }
     const auto value = std::stoull(argv[2], nullptr, 16);
@@ -555,6 +558,9 @@ void spawn_general(const std::string& self) {
     inherited_page.reset();
     require(child && child->pid && child->process && child->thread, "spawn suspended");
     host::OwnedHandle process(child->process), thread(child->thread);
+    // The parent and child must agree exactly on a lock owner's identity,
+    // even when one query precedes exec and the other follows it.
+    const auto child_start = host::process::start_id(child->pid);
     // The child is suspended: the section is written before it reads it.
     const auto view = host::sections::map(owned_section.get(), 0, 4096, true);
     require(static_cast<bool>(view), "map the section");
@@ -566,8 +572,11 @@ void spawn_general(const std::string& self) {
     require(static_cast<bool>(host::sync::wait_any(processes, 10'000'000'000ULL)) && *host::process::exit_code(process.get()) == 42,
         "the child read the inherited section");
     const auto observed = host::sections::map(page.get(), 0, 4096, false);
+    std::uint64_t reported_start{};
+    if (observed) std::memcpy(&reported_start, reinterpret_cast<const std::byte*>(*observed) + 8, sizeof(reported_start));
     require(observed && *reinterpret_cast<const unsigned char*>(*observed) == 17 &&
             host::sections::unmap(*observed), "the child wrote the inherited fixed section");
+    require(child_start && *child_start == reported_start, "cross-process start_id agreement");
     const auto copy = host::process::inheritable(owned_section.get());
     require(copy && copy->value != owned_section.get().value, "inheritable");
     host::close(*copy);
@@ -708,7 +717,8 @@ void null_backend() {
     require(host::files::open("x", host::files::Access::read, host::files::Create::open_existing).error() == host::Error::unsupported,
         "null open fails");
     require(host::files::write_append({}, {}).error() == host::Error::unsupported, "null per-write append");
-    require(host::process::usage().error() == host::Error::unsupported && host::process::list().error() == host::Error::unsupported,
+    require(host::process::usage().error() == host::Error::unsupported && host::process::list().error() == host::Error::unsupported &&
+            host::process::start_id().error() == host::Error::unsupported,
         "null process queries fail");
     require(host::process::priority().error() == host::Error::unsupported && host::process::set_priority(0).error() == host::Error::unsupported &&
             host::process::set_background(true, true).error() == host::Error::unsupported &&
@@ -1326,6 +1336,9 @@ void real_backend() {
     require(started && *started > 1'600'000'000'000'000'000ULL && *host::process::start_time(host::process::current_pid()) == *started &&
                 host::process::start_time(0xfffffff0U).error() != host::Error::none,
         "start_time");
+    const auto identity = host::process::start_id();
+    require(identity && *host::process::start_id(host::process::current_pid()) == *identity &&
+                host::process::start_id(0xfffffff0U).error() != host::Error::none, "start_id");
     spawn_piped(*image);
     spawn_general(*image);
     if (host::backend() == "linux") {

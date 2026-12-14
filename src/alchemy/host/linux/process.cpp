@@ -116,7 +116,7 @@ std::optional<unsigned long long> stat_field(pid_t pid, int index) {
     return std::nullopt;
 }
 
-// The wall-clock time of boot, read once so every start time agrees with the others.
+// One estimate of the boot epoch for wall-clock timestamps in this process.
 std::uint64_t boot_time_ns() {
     static const std::uint64_t boot = [] {
         timespec real{}, boot{};
@@ -376,10 +376,19 @@ void suspend_other_threads() noexcept {
     closedir(tasks);
 }
 
-Result<std::uint64_t> start_time(std::uint32_t host_pid) {
+Result<std::uint64_t> start_id(std::uint32_t host_pid) {
+    // Field 22 is the kernel's start tick since boot. Different processes
+    // sample CLOCK_REALTIME and CLOCK_BOOTTIME at slightly different instants,
+    // so adding their own boot_time_ns() would break exact comparisons.
     const auto pid = host_pid ? static_cast<pid_t>(host_pid) : getpid();
     const auto ticks = stat_field(pid, 22);
     if (!ticks) return Error::not_found;
+    return static_cast<std::uint64_t>(*ticks);
+}
+
+Result<std::uint64_t> start_time(std::uint32_t host_pid) {
+    const auto ticks = start_id(host_pid);
+    if (!ticks) return ticks.error();
     return boot_time_ns() + *ticks * 1000000000ull / static_cast<unsigned long long>(sysconf(_SC_CLK_TCK));
 }
 

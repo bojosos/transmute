@@ -22,7 +22,7 @@ struct Entry {
     std::uint32_t host_pid, guest_pid;
     std::int32_t type;
     std::uint32_t reserved;
-    std::uint64_t host_created;   // host::process::start_time of the owner (a reused host pid is not the owner)
+    std::uint64_t host_start_id;   // paired with host_pid to detect PID reuse
     std::int64_t start, end;
 };
 constexpr std::uint32_t capacity = 500;
@@ -37,17 +37,17 @@ thread_local std::uint32_t worker_pid{}, waiting_parent{};
 
 bool overlaps(const Entry& entry, std::int64_t start, std::int64_t end) { return entry.start < end && start < entry.end; }
 
-std::uint64_t own_created() {
-    static const std::uint64_t value = host::process::start_time().value_or(0);
+std::uint64_t own_start_id() {
+    static const std::uint64_t value = host::process::start_id().value_or(0);
     return value;
 }
 
 bool owner_running(const Entry& entry) {
-    if (entry.host_pid == host::process::current_pid()) return entry.host_created == own_created();
-    const auto created = host::process::start_time(entry.host_pid);
+    if (entry.host_pid == host::process::current_pid()) return entry.host_start_id == own_start_id();
+    const auto created = host::process::start_id(entry.host_pid);
     if (!created) return created.error() == host::Error::access_denied;   // exists, but not ours to ask: keep it
     const auto running = host::process::is_running(entry.host_pid);
-    return running && *running && *created == entry.host_created;
+    return running && *running && *created == entry.host_start_id;
 }
 
 // The named mutex and table of one file. This process keeps them open while
@@ -111,7 +111,7 @@ void sweep(Table& table) {
     table.count = kept;
 }
 
-bool same_host(const Entry& entry) { return entry.host_pid == host::process::current_pid() && entry.host_created == own_created(); }
+bool same_host(const Entry& entry) { return entry.host_pid == host::process::current_pid() && entry.host_start_id == own_start_id(); }
 bool own_entry(const Entry& entry, std::uint32_t pid) { return entry.guest_pid == pid && same_host(entry); }
 
 std::optional<Conflict> first_conflict(const Table& table, std::uint32_t pid, std::int64_t start, std::int64_t end, int type) {
@@ -145,7 +145,7 @@ std::optional<unsigned> apply(Table& table, std::uint32_t pid, std::int64_t star
     if (type != unlock) {
         Entry added{};
         added.host_pid = host::process::current_pid(); added.guest_pid = pid; added.type = type;
-        added.host_created = own_created(); added.start = start; added.end = end;
+        added.host_start_id = own_start_id(); added.start = start; added.end = end;
         next.push_back(added);
     }
     // Coalesce adjacent ranges of one type.
@@ -233,7 +233,10 @@ int set(const std::string& key, std::int64_t start, std::int64_t end, int type, 
                 if (!result) { close_if_unused(key); return 77; }
                 file->own = *result;
                 if (!before && file->own) held_files.fetch_add(1);
-                if (before && !file->own) { held_files.fetch_sub(1); close_if_unused(key); }
+                if (before && !file->own) held_files.fetch_sub(1);
+                // F_UNLCK can be the first call on an inherited descriptor.
+                // A no-op unlock must not keep an empty local table open.
+                if (!file->own) close_if_unused(key);
                 return 0;
             }
             close_if_unused(key);

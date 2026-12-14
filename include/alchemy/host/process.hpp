@@ -90,9 +90,12 @@ void report_exit(std::uint32_t code) noexcept;
 // never runs again).
 void suspend_other_threads() noexcept;
 // When a host process started (0: this process), in nanoseconds since the
-// Unix epoch: a pid reused by a later process has a different one.
+// Unix epoch. Conversion to wall time can differ across observers.
 // Error::not_found / Error::access_denied as is_running.
 [[nodiscard]] Result<std::uint64_t> start_time(std::uint32_t host_pid = 0);
+// Opaque creation value for comparing a PID across processes and detecting
+// its reuse. Compare only together with the PID. Zero PID means this process.
+[[nodiscard]] Result<std::uint64_t> start_id(std::uint32_t host_pid = 0);
 // A handle to a running host process, for sync::wait_any (signalled when it
 // ends) and sync::watch_once; holding it keeps its pid from being reused.
 [[nodiscard]] Result<Handle> open(std::uint32_t host_pid);

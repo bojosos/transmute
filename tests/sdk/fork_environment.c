@@ -221,6 +221,30 @@ static int fork_refused(void) {
     return pid == -1 && errno == ENOTSUP;
 }
 
+// A whole-file record lock belongs to the parent, including when a child
+// inherits the same anonymous file and tries to unlock it.
+static int fork_record_locks(void) {
+    FILE *file = tmpfile();
+    if (!file) return 0;
+    const int fd = fileno(file);
+    struct flock range = {.l_type = F_WRLCK, .l_whence = SEEK_SET};
+    if (fd < 0 || fcntl(fd, F_SETLK, &range)) { fclose(file); return 0; }
+    const pid_t pid = fork();
+    if (!pid) {
+        range.l_type = F_RDLCK;
+        errno = 0;
+        if (fcntl(fd, F_SETLK, &range) != -1 || errno != EAGAIN) _exit(72);
+        range.l_type = F_UNLCK;
+        if (fcntl(fd, F_SETLK, &range)) _exit(73);
+        range.l_type = F_WRLCK;
+        if (fcntl(fd, F_GETLK, &range) || range.l_type != F_WRLCK || range.l_pid != getppid() ||
+            range.l_whence != SEEK_SET || range.l_start || range.l_len) _exit(74);
+        _exit(0);
+    }
+    const int ok = reaped(pid);
+    return !fclose(file) && ok;
+}
+
 static int fork_status_flags(char *self) {
     char name[] = "/tmp/sdk-fork-flags-XXXXXX";
     int file = mkstemp(name);
@@ -739,6 +763,7 @@ int main(int argc, char **argv) {
     char **saved = *original;
     const char *saved_payload = getenv("SDK_FORK_PAYLOAD");
     if (!saved_payload) return 3;
+    if (!fork_record_locks()) return 68;
     const char *mode = getenv("ALCHEMY_FORK_MODE");
     if (mode && (!strcmp(mode, "process") || !strcmp(mode, "auto"))) {
         int error = fork_dispatch_state();

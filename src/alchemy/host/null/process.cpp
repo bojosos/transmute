@@ -32,6 +32,7 @@ void terminate_self(std::uint32_t exit_code) noexcept { std::_Exit(static_cast<i
 void suspend_other_threads() noexcept {}
 Result<bool> is_running(std::uint32_t) { return Error::unsupported; }
 Result<std::uint64_t> start_time(std::uint32_t) { return Error::unsupported; }
+Result<std::uint64_t> start_id(std::uint32_t) { return Error::unsupported; }
 Result<Handle> open(std::uint32_t) { return Error::unsupported; }
 Result<std::string> image_path(std::uint32_t) { return Error::unsupported; }
 Result<std::uint64_t> duplicate_into(Handle, std::uint32_t) { return Error::unsupported; }

@@ -191,6 +191,10 @@ Result<std::uint64_t> start_time(std::uint32_t host_pid) {
     return ticks > 116444736000000000ULL ? (ticks - 116444736000000000ULL) * 100 : 0;
 }
 
+Result<std::uint64_t> start_id(std::uint32_t host_pid) {
+    return start_time(host_pid); // GetProcessTimes returns the same creation FILETIME to each observer.
+}
+
 Result<Handle> open(std::uint32_t host_pid) {
     const auto process = OpenProcess(SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION, FALSE, host_pid);
     if (!process) return GetLastError() == ERROR_INVALID_PARAMETER ? Error::not_found : win32::last_error();
