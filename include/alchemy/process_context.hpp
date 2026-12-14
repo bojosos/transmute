@@ -83,6 +83,24 @@ struct AutoreleasePool { std::uint64_t token{}; std::vector<std::uint64_t> objec
 struct ThreadContext {
     std::uint64_t identity{};
     std::uint64_t host_thread{};   // the host thread id, when its own thread made the context (diagnostics)
+    // Guest timeshare policy. The running guest owns its QoS and active
+    // scopes. A waiter can raise only the atomic floor of its blocking scope.
+    std::uint32_t requested_qos{0x15}, dispatch_qos{};
+    std::int32_t requested_relative{}, dispatch_relative{};
+    struct PriorityScope {
+        explicit PriorityScope(ThreadContext& owner) noexcept;
+        ~PriorityScope();
+        PriorityScope(const PriorityScope&) = delete;
+        PriorityScope& operator=(const PriorityScope&) = delete;
+        void donate(std::int32_t priority) noexcept;
+    private:
+        friend struct ThreadContext;
+        ThreadContext& owner_;
+        PriorityScope* outer_;
+        std::atomic<std::int32_t> floor_{};
+    };
+    PriorityScope* priority_scope{};
+    [[nodiscard]] std::int32_t effective_priority() const noexcept;
     transmute::ReferenceEngine* engine{};
     std::uint64_t errno_address{};
     std::uint64_t dlerror_address{};

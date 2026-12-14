@@ -632,18 +632,52 @@ void test_initializing_thread_data() {
 void test_concurrent_initialization() {
     Fixture f; std::atomic<unsigned> count{};
     const auto cls = f.runtime.register_native_class("Initialized", f.runtime.find_class("NSObject"));
-    static_cast<void>(f.runtime.add_native_method(cls, "initialize", [&count](auto&, auto&) {
-        ++count; std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    std::int32_t initial{}, donated{};
+    std::atomic<bool> ready{};
+    const auto signal = [&] { ready.store(true); ready.notify_one(); };
+    static_cast<void>(f.runtime.add_native_method(cls, "initialize", [&](auto&, auto&) {
+        const auto thread = f.process.current_thread();
+        initial = thread->effective_priority();
+        ++count;
+        signal();
+        // Check the donation while the higher-priority caller is actually
+        // blocked. A broken implementation must not hang the test.
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+        while ((donated = thread->effective_priority()) == initial && std::chrono::steady_clock::now() < deadline)
+            std::this_thread::yield();
     }, true));
     static_cast<void>(f.runtime.add_native_method(cls, "answer", [](auto& s, auto&) { s.x[0] = 27; }, true));
     const auto send = f.process.resolve(alchemy::objc_library, "_objc_msgSend")->address;
     const auto sel = f.runtime.selector("answer");
     auto first = f.engine.fork_thread(send, 0), second = f.engine.fork_thread(send, 0);
+    auto background = f.process.thread(*first);
+    background->requested_qos = 0x09;
+    f.process.thread(*second)->requested_qos = 0x19;
+    {
+        alchemy::ThreadContext::PriorityScope outer(*background);
+        outer.donate(20);
+        {
+            alchemy::ThreadContext::PriorityScope inner(*background);
+            inner.donate(31);
+            inner.donate(4);
+            require(background->effective_priority() == 31, "weaker waiter lowered the priority floor");
+            outer.donate(37);
+            require(background->effective_priority() == 37, "nested work lost an outer donation");
+        }
+        require(background->effective_priority() == 37, "nested scope cleared the outer donation");
+    }
     std::array<Address, 2> results{};
-    std::thread a([&] { const std::array<Address, 2> args{cls, sel}; results[0] = first->invoke_callback(send, args); });
+    std::thread a([&] {
+        const std::array<Address, 2> args{cls, sel};
+        results[0] = first->invoke_callback(send, args);
+        signal(); // also unblock the test if +initialize was incorrectly skipped
+    });
+    ready.wait(false);
     std::thread b([&] { const std::array<Address, 2> args{cls, sel}; results[1] = second->invoke_callback(send, args); });
     a.join(); b.join();
     require(results[0] == 27 && results[1] == 27 && count == 1, "concurrent class initialization ran twice");
+    require(initial == 4 && donated == 37 && background->effective_priority() == 4,
+            "initializer did not temporarily inherit the blocked caller's priority");
     f.process.release_thread(*first); f.process.release_thread(*second);
 }
 void test_inherited_properties() {

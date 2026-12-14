@@ -273,6 +273,7 @@ struct ObjcRuntime::Impl {
         std::condition_variable initialize_changed;
         enum class State { fresh, running, complete, failed } state{State::fresh};
         std::thread::id owner;
+        ThreadContext::PriorityScope* initializer_priority{}; // protected by initialize_mutex
         std::exception_ptr initialize_error;
         std::atomic<bool> initialized{}; // +initialize finished; metaclasses are always initialized.
         // Method cache published at address + 16 (runtime lock).
@@ -1514,17 +1515,31 @@ struct ObjcRuntime::Impl {
         // Objective-C +initialize itself still runs superclass first.
         realize_swift(value);
         if (value.super) initialize(value.super);
+        const auto thread = process.current_thread();
+        ThreadContext::PriorityScope priority(*thread);
         {
             std::unique_lock lock(value.initialize_mutex);
-            while (value.state == Class::State::running && value.owner != std::this_thread::get_id())
-                value.initialize_changed.wait(lock);
+            if (value.state == Class::State::running && value.owner != std::this_thread::get_id()) {
+                // A higher-priority caller cannot make progress until this
+                // +initialize returns. Scope the donation to this class,
+                // including when its owner initializes another class inside.
+                value.initializer_priority->donate(thread->effective_priority());
+                value.initialize_changed.wait(lock, [&] { return value.state != Class::State::running; });
+            }
             if (value.state == Class::State::failed) std::rethrow_exception(value.initialize_error);
             if (value.state != Class::State::fresh) return;
+            value.initializer_priority = &priority;
             value.state = Class::State::running; value.owner = std::this_thread::get_id();
         }
-        const auto complete = [&] {
-            { std::lock_guard lock(value.initialize_mutex); value.state = Class::State::complete; }
-            value.initialized.store(true, std::memory_order_release);
+        const auto complete = [&](std::exception_ptr failure = {}) {
+            {
+                std::lock_guard lock(value.initialize_mutex);
+                value.initializer_priority = nullptr;
+                value.owner = {};
+                value.initialize_error = failure;
+                value.state = failure ? Class::State::failed : Class::State::complete;
+                if (!failure) value.initialized.store(true, std::memory_order_release);
+            }
             value.initialize_changed.notify_all();
         };
         try {
@@ -1543,8 +1558,8 @@ struct ObjcRuntime::Impl {
             complete();
             throw;
         } catch (...) {
-            { std::lock_guard lock(value.initialize_mutex); value.initialize_error = std::current_exception(); value.state = Class::State::failed; }
-            value.initialize_changed.notify_all(); throw;
+            complete(std::current_exception());
+            throw;
         }
     }
     // super_mode: 0 objc_msgSend, 1 objc_msgSendSuper2, 2 objc_msgSendSuper, 3 _objc_msgForward.

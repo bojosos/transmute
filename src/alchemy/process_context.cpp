@@ -163,6 +163,37 @@ transmute::ReferenceEngine& ProcessContext::calling_engine() const {
     return active ? *active : engine_;
 }
 
+ThreadContext::PriorityScope::PriorityScope(ThreadContext& owner) noexcept
+    : owner_(owner), outer_(owner.priority_scope) {
+    owner.priority_scope = this;
+}
+
+ThreadContext::PriorityScope::~PriorityScope() { owner_.priority_scope = outer_; }
+
+void ThreadContext::PriorityScope::donate(std::int32_t priority) noexcept {
+    auto old = floor_.load(std::memory_order_relaxed);
+    while (old < priority && !floor_.compare_exchange_weak(old, priority, std::memory_order_relaxed)) {}
+}
+
+std::int32_t ThreadContext::effective_priority() const noexcept {
+    // Darwin places relative priorities -15..0 within each QoS band.
+    // Requested pthread attributes survive a temporary dispatch override.
+    const auto qos = dispatch_qos ? dispatch_qos : requested_qos;
+    const auto relative = std::clamp(dispatch_qos ? dispatch_relative : requested_relative, -15, 0);
+    const auto band = [relative](int low, int high) { return high + (high - low) * relative / 16; };
+    std::int32_t priority;
+    switch (qos) {
+    case 0x21: priority = band(37, 46); break; // user interactive
+    case 0x19: priority = band(31, 37); break; // user initiated
+    case 0x11: priority = band(4, 20); break;  // utility
+    case 0x09: priority = band(0, 4); break;   // background
+    default: priority = band(20, 31); break;
+    }
+    for (auto scope = priority_scope; scope; scope = scope->outer_)
+        priority = std::max(priority, scope->floor_.load(std::memory_order_relaxed));
+    return priority;
+}
+
 std::shared_ptr<ThreadContext> ProcessContext::thread(transmute::ReferenceEngine& engine) {
     // Per-thread cache of the last answer (__tlv_bootstrap, errno and every
     // libSystem call ask, thousands of times per frame): valid while no
