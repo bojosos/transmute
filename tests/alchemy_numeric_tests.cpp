@@ -322,6 +322,7 @@ void locale_parse(bool jit) {
                 ", expected " + std::to_string(expected));
         require(f.engine.read64(end) == address + token.size(), detail + " end pointer");
         require(f.engine.read32(f.context.thread(f.engine)->errno_address) == (range ? 34U : 77U), detail + " errno");
+        return parsed.fpsr;
     };
     require(f.call("_nan", {text("052")}).d0 == 0x7ff800000000002aULL, "octal nan payload");
     require(f.call("_nanf", {text("0x800025")}).d0 == 0x7fc00025U, "nanf payload width");
@@ -332,8 +333,47 @@ void locale_parse(bool jit) {
     parse("_strtod", "nan", 0, 0x7ff8000000000000ULL, false, "(123!");
     parse("_strtod", "-InF", 3, 0xfff0000000000000ULL, false, "inite");
     parse("_strtod", "0x3p-1074", 0, 3, false);
-    parse("_strtod", "2.2250738585072013e-308", 0, 0x0010000000000000ULL, false);
+    require(parse("_strtod", "2.2250738585072013e-308", 0, 0x0010000000000000ULL, false) == 16,
+            "decimal rounded to the smallest normal must only raise inexact");
     parse("_strtod", "2.2250738585072013e-308", 2, 0x000fffffffffffffULL, true);
+    // Generate exact multiples of 2^-p = 5^p * 10^-p, independently of
+    // the host's floating-point parser and formatter.
+    const auto dyadic = [](int multiplier, int power) {
+        std::string digits = std::to_string(multiplier);
+        for (int i = 0; i < power; ++i) {
+            int carry = 0;
+            for (auto it = digits.rbegin(); it != digits.rend(); ++it) {
+                const int value = (*it - '0') * 5 + carry;
+                *it = static_cast<char>('0' + value % 10);
+                carry = value / 10;
+            }
+            if (carry) digits.insert(digits.begin(), static_cast<char>('0' + carry));
+        }
+        return digits;
+    };
+    for (const bool single : {false, true}) {
+        const auto symbol = single ? "_strtof" : "_strtod";
+        const auto sign = single ? 0x80000000ULL : 0x8000000000000000ULL;
+        const int power = single ? 150 : 1075;
+        auto half = dyadic(1, power);
+        const auto exponent = std::string("e") + std::to_string(static_cast<int>(half.size()) - 1 - power);
+        half.insert(1, 1, '.');
+        const auto tie = half + std::string(1200, '0');
+        const auto above = tie + "1" + exponent;
+        require(parse(symbol, tie + exponent, 0, 0, true) == 24, "half-step omitted underflow or inexact");
+        parse(symbol, above, 0, 1, true);
+        parse(symbol, above, 3, 0, true);
+        parse(symbol, "-" + tie + exponent, 2, sign | 1, true);
+        parse(symbol, "-" + above, 1, sign, true);
+        parse(symbol, tie + exponent, 1, 1, true);
+        auto second_tie = dyadic(3, power);
+        const auto scale = std::string("e-") + std::to_string(power);
+        parse(symbol, second_tie + scale, 0, 2, true);
+        --second_tie.back();
+        parse(symbol, second_tie + "." + std::string(1200, '9') + scale, 0, 1, true);
+        require(parse(symbol, dyadic(2, power) + scale, 0, 1, true) == 0, "exact subnormal raised FP flags");
+        require(parse(symbol, "-0e-999999999999999999", 2, sign, false) == 0, "signed zero raised FP flags");
+    }
     parse("_strtod", "0x0.fffffffffffff8p-1022", 0, 0x0010000000000000ULL, false);
     parse("_strtod", "0x0.fffffffffffff8p-1022", 2, 0x000fffffffffffffULL, true);
     parse("_strtof", "0x0.ffffffp-126", 0, 0x00800000U, false);

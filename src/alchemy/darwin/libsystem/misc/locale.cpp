@@ -584,6 +584,20 @@ struct HexFloat {
     std::uint32_t status;
 };
 
+int float_exponent(std::string_view token, std::size_t& i) {
+    const auto marker = i++;
+    const bool negative = i < token.size() && token[i] == '-';
+    if (i < token.size() && (negative || token[i] == '+')) ++i;
+    const auto first = i;
+    int exponent = 0;
+    // Consume every digit. The guest input limit bounds any cancelling
+    // significand scale to less than 4 * 1024 * 1024.
+    for (; i < token.size() && token[i] >= '0' && token[i] <= '9'; ++i)
+        if (exponent < 10'000'000) exponent = exponent * 10 + (token[i] - '0');
+    if (i == first) i = marker;
+    return negative ? -exponent : exponent;
+}
+
 // Keep the leading significand bits and a sticky bit for the rest. Round
 // once at the guest precision, including the normal/subnormal boundary.
 HexFloat parse_hex_float(std::string_view token, bool single, bool nearest, bool away) {
@@ -601,19 +615,7 @@ HexFloat parse_hex_float(std::string_view token, bool single, bool nearest, bool
         else { scale += 4; sticky = sticky || digit != 0; }
     }
     if (!digit_seen) return {0, 1, 0}; // only the leading zero of "0x" matched
-    if (i < token.size() && (token[i] == 'p' || token[i] == 'P')) {
-        const auto marker = i++;
-        const bool negative = i < token.size() && token[i] == '-';
-        if (i < token.size() && (negative || token[i] == '+')) ++i;
-        const auto first = i;
-        int exponent = 0;
-        // Consume every digit. The guest input limit bounds any cancelling
-        // significand scale to less than 4 * 1024 * 1024.
-        for (; i < token.size() && token[i] >= '0' && token[i] <= '9'; ++i)
-            if (exponent < 10'000'000) exponent = exponent * 10 + (token[i] - '0');
-        if (i == first) i = marker;
-        scale += negative ? -exponent : exponent;
-    }
+    if (i < token.size() && (token[i] == 'p' || token[i] == 'P')) scale += float_exponent(token, i);
     if (!significand) return {0, i, 0};
 
     const int fraction = single ? 23 : 52;
@@ -641,6 +643,60 @@ HexFloat parse_hex_float(std::string_view token, bool single, bool nearest, bool
     if (bits == infinity) status |= 4U;
     if (inexact && bits < (1ULL << fraction)) status |= 8U;
     return {bits, i, status};
+}
+
+struct TinyDecimal {
+    std::uint64_t magnitude;
+    bool inexact;
+};
+
+// Rounding a fixed-length prefix can lose the last digit that breaks a tie.
+// Every subnormal midpoint is an integer multiple of 2^-p, hence also of
+// 10^-p. Keep exactly p fractional places and one sticky bit for the rest.
+TinyDecimal round_tiny_decimal(std::string_view token, bool single, bool nearest, bool away) {
+    auto marker = token.find_first_of("eE");
+    const auto digits = token.substr(0, marker);
+    if (digits.find_first_of("123456789") == std::string_view::npos) return {};
+    const int exponent = marker == std::string_view::npos ? 0 : float_exponent(token, marker);
+    int place = -static_cast<int>(std::min(digits.find('.'), digits.size())) - exponent;
+    const int precision = single ? 150 : 1075;
+    constexpr std::uint32_t weights[]{100'000'000, 10'000'000, 1'000'000, 100'000, 10'000, 1'000, 100, 10, 1};
+    std::array<std::uint32_t, (1075 + 8) / 9> fraction{};
+    std::size_t words = 0;
+    bool sticky = false;
+    for (const char digit : digits) {
+        if (digit == '.') continue;
+        // Only zeros can precede the shifted point for these tiny inputs.
+        if (place >= 0 && digit != '0') {
+            if (place >= precision) { sticky = true; break; }
+            const auto index = static_cast<std::size_t>(place);
+            words = index / 9 + 1;
+            fraction[words - 1] += static_cast<std::uint32_t>(digit - '0') * weights[index % 9];
+        }
+        ++place;
+    }
+    if (!words) return {away ? 1U : 0U, true}; // nonzero but smaller than 10^-p
+
+    // Multiply the base-10^9 fraction by 2^p in chunks. Each carry holds
+    // the next binary digits of the integer count of half-subnormal steps.
+    std::uint64_t halves = 0;
+    for (int remaining = precision; remaining > 0; remaining -= 32) {
+        const int shift = std::min(remaining, 32);
+        std::uint64_t carry = 0;
+        for (auto i = words; i > 0; --i) {
+            const auto value = (static_cast<std::uint64_t>(fraction[i - 1]) << shift) + carry;
+            fraction[i - 1] = static_cast<std::uint32_t>(value % 1'000'000'000);
+            carry = value / 1'000'000'000;
+        }
+        halves = (halves << shift) | carry;
+        while (words && !fraction[words - 1]) --words;
+    }
+    sticky = sticky || words != 0;
+    const bool guard = (halves & 1) != 0;
+    const bool inexact = guard || sticky;
+    auto magnitude = halves >> 1;
+    if (nearest ? guard && (sticky || (magnitude & 1)) : away && inexact) ++magnitude;
+    return {magnitude, inexact};
 }
 
 using Operation = std::function<std::uint64_t(transmute::CpuState&, transmute::GuestMemory&)>;
@@ -1205,12 +1261,17 @@ DarwinLocaleServices install_darwin_locale(ProcessContext& context) {
             auto magnitude = bits & ~sign;
             // Darwin tests tininess after rounding. Some hosts report ERANGE
             // even when a tiny value rounded to the smallest normal instead.
-            if (magnitude < (single ? 0x00800000ULL : 0x0010000000000000ULL)) {
+            const auto min_normal = single ? 0x00800000ULL : 0x0010000000000000ULL;
+            if (magnitude <= min_normal) {
                 const auto token = std::string_view(input).substr(start, consumed - start);
-                if (token.substr(0, token.find_first_of("eE")).find_first_of("123456789") != std::string_view::npos) {
-                    if (!magnitude && away) magnitude = 1;
+                const auto rounded = round_tiny_decimal(token, single, !mode, away);
+                magnitude = rounded.magnitude;
+                status = rounded.inexact ? 16U : 0U;
+                // Darwin's decimal ERANGE includes exact subnormals. The
+                // floating-point underflow flag requires an inexact result.
+                if (magnitude < min_normal && (magnitude || rounded.inexact)) {
                     state->context.set_errno(erange);
-                    status |= 8U | 16U;
+                    if (rounded.inexact) status |= 8U;
                 }
             } else if (magnitude == infinity || (magnitude == infinity - 1 && host_range)) {
                 if (mode && !away) magnitude = infinity - 1;

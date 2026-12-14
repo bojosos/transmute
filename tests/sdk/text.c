@@ -1,5 +1,6 @@
 #include <ctype.h>
 #include <errno.h>
+#include <fenv.h>
 #include <langinfo.h>
 #include <locale.h>
 #include <regex.h>
@@ -64,6 +65,28 @@ static int check_regex(locale_t byte_locale) {
     if (regcomp(&re, "\xff", REG_LITERAL) || uselocale(previous) != byte_locale ||
         regexec(&re, "\xff", 0, NULL, 0)) return 34;
     regfree(&re);
+    return 0;
+}
+
+static int check_tiny_decimals(void) {
+    fenv_t saved;
+    locale_t french = newlocale(LC_NUMERIC_MASK, "fr_FR.UTF-8", NULL);
+    if (!french || feholdexcept(&saved) || fesetround(FE_DOWNWARD)) return 90;
+    const char tiny[] = " -5,0e-324!";
+    char *end = NULL;
+    errno = 0;
+    union { double value; uint64_t bits; } d = {strtod_l(tiny, &end, french)};
+    if (d.bits != 0x8000000000000002ULL || end != tiny + sizeof tiny - 2 || errno != ERANGE ||
+        fetestexcept(FE_ALL_EXCEPT) != (FE_INEXACT | FE_UNDERFLOW)) return 91;
+    freelocale(french);
+
+    if (feclearexcept(FE_ALL_EXCEPT) || fesetround(FE_UPWARD)) return 92;
+    const wchar_t wide[] = L"+1.0e-999999999999999999?";
+    wchar_t *tail = NULL;
+    errno = 0;
+    union { float value; uint32_t bits; } f = {wcstof(wide, &tail)};
+    if (f.bits != 1 || tail != wide + sizeof wide / sizeof *wide - 2 || errno != ERANGE ||
+        fetestexcept(FE_ALL_EXCEPT) != (FE_INEXACT | FE_UNDERFLOW) || fesetenv(&saved)) return 93;
     return 0;
 }
 
@@ -193,6 +216,8 @@ int main(void) {
         strcmp(nl_langinfo(YESSTR), "ja") || uselocale(previous) != local || rpmatch("j") != -1)
         return 82;
     freelocale(local);
+    if (status) return status;
+    status = check_tiny_decimals();
     if (status) return status;
     status = check_vis();
     if (status) return status;
