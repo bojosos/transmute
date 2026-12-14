@@ -333,8 +333,6 @@ static int fork_objc_pools(int process_mode) {
     return object && release_later(object) == object && fork_refused();
 }
 
-// Trigger +initialize only in the parent. A fork worker may inspect TSD,
-// but must not call into the Objective-C runtime before exec.
 static int fork_tagged_number(void) {
     void *(*lookup)(const char *) = dlsym(RTLD_DEFAULT, "objc_getClass");
     void *(*selector)(const char *) = dlsym(RTLD_DEFAULT, "sel_registerName");
@@ -355,6 +353,8 @@ static int fork_tagged_number(void) {
     return reaped(pid) && value(number, selector("intValue")) == -731;
 }
 
+// Trigger +initialize only in the parent. A fork worker may inspect TSD,
+// but must not call into the Objective-C runtime before exec.
 static int fork_objc_data(int worker) {
     void *(*lookup)(const char *) = (void *(*)(const char *))dlsym(RTLD_DEFAULT, "objc_getClass");
     void *(*selector)(const char *) = (void *(*)(const char *))dlsym(RTLD_DEFAULT, "sel_registerName");
@@ -790,8 +790,10 @@ int main(int argc, char **argv) {
         if (!fork_quick_exit(1) || !fork_quick_exit(0)) return 30;
     }
     if (!fork_objc_data(worker_mode)) return 36;
-    if (!fork_objc_pools(process_mode)) return 37;
     if (process_mode && !fork_tagged_number()) return 47;
+    // The final pool check deliberately leaves an unpooled release pending.
+    // Process fork must be refused for the rest of this thread's lifetime.
+    if (!fork_objc_pools(process_mode)) return 37;
     puts("SDK fork environment passed");
     return 0;
 }
