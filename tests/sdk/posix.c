@@ -2,6 +2,7 @@
 #include <fcntl.h>
 #include <limits.h>
 #include <malloc/malloc.h>
+#include <poll.h>
 #include <signal.h>
 #include <spawn.h>
 #include <spawn_private.h>
@@ -48,7 +49,49 @@ static int terminal_full_table(const char *name, int last) {
     return !setrlimit(RLIMIT_NOFILE, &saved) && full;
 }
 
-static int check_terminal(void) {
+static int shell_terminal_child(void) {
+    char byte;
+    if (!isatty(0) || !isatty(1) ||
+        fcntl(0, F_GETFL) != (O_WRONLY | O_NONBLOCK) ||
+        fcntl(1, F_GETFL) != (O_RDONLY | O_NONBLOCK) ||
+        read(0, &byte, 1) != -1 || errno != EBADF ||
+        write(1, "x", 1) != -1 || errno != EBADF) return 118;
+    return read(1, &byte, 1) == 1 && byte == 'B' ? 0 : 119;
+}
+
+static int shell_terminal(char *self, int master, int slave, int reader, int writer) {
+    // Deliberately reverse stdin and stdout. A denied read must leave the
+    // line for the correctly directed duplicate and the next byte for exec.
+    char script[] = "echo denied && exit 120; pwd && exit 121; read -r denied && exit 122; "
+                    ": 2>/dev/null 5>&1 && exit 123; : 2>/dev/null 5<&0 && exit 124; "
+                    "exec 3<&1 4>&0 || exit 125; "
+                    "read -r word <&3 && [ \"$word\" = A ] || exit 126; "
+                    "echo -n X >&4 || exit 127; "
+                    "exec \"$1\" check-shell-pty 0>&4 1<&3 3<&- 4>&-";
+    char *args[] = {"sh", "-c", script, "sh", self, NULL};
+    struct pollfd ready = {reader, POLLIN, 0};
+    posix_spawn_file_actions_t actions;
+    if (write(master, "A\nB", 3) != 3 || poll(&ready, 1, 5000) != 1 ||
+        posix_spawn_file_actions_init(&actions) ||
+        posix_spawn_file_actions_adddup2(&actions, writer, STDIN_FILENO) ||
+        posix_spawn_file_actions_adddup2(&actions, reader, STDOUT_FILENO) ||
+        posix_spawn_file_actions_addclose(&actions, master) ||
+        posix_spawn_file_actions_addclose(&actions, slave) ||
+        posix_spawn_file_actions_addclose(&actions, reader) ||
+        posix_spawn_file_actions_addclose(&actions, writer)) return 115;
+    pid_t pid;
+    int status;
+    const int error = posix_spawn(&pid, "/bin/sh", &actions, NULL, args, environ);
+    if (posix_spawn_file_actions_destroy(&actions) || error ||
+        waitpid(pid, &status, 0) != pid || !WIFEXITED(status)) return 116;
+    if (WEXITSTATUS(status)) return WEXITSTATUS(status);
+    ready.fd = master;
+    ready.revents = 0;
+    char result;
+    return poll(&ready, 1, 5000) == 1 && read(master, &result, 1) == 1 && result == 'X' ? 0 : 117;
+}
+
+static int check_terminal(char *self) {
     int channel[2];
     if (pipe(channel) || !terminal_errors(channel[0], ENOTTY) || close(channel[0]) ||
         !terminal_errors(channel[0], EBADF) || !terminal_errors(-1, EBADF) || close(channel[1])) return 100;
@@ -82,7 +125,7 @@ static int check_terminal(void) {
         fcntl(reader, F_GETFL) != (O_RDONLY | O_NONBLOCK) ||
         fcntl(writer, F_SETFL, O_WRONLY | O_NONBLOCK) ||
         fcntl(alias, F_GETFL) != (O_WRONLY | O_NONBLOCK) ||
-        close(alias) || close(reader) || close(writer)) return 114;
+        close(alias)) return 114;
 
     struct termios mode;
     if (tcgetattr(slave, &mode) || cfsetspeed(&mode, B38400) ||
@@ -100,6 +143,9 @@ static int check_terminal(void) {
         tcflow(slave, TCOOFF) != -1 || errno != ENOTSUP || tcflow(slave, 0) != -1 || errno != EINVAL ||
         tcsendbreak(slave, 0) != -1 || errno != ENOTSUP) return 108;
 
+    int shell = shell_terminal(self, master, slave, reader, writer);
+    if (shell) return shell;
+    if (close(reader) || close(writer)) return 114;
     if (ioctl(slave, TIOCSCTTY) || tcgetsid(slave) != getsid(0) ||
         ioctl(master, TIOCGSID, &sid) || sid != getpid()) return 109;
     return close(slave) || close(master) ? 110 : 0;
@@ -449,6 +495,7 @@ static int check_system_tools(char *self) {
 }
 
 static int check_shell(void) {
+    if (system("echo discarded >/dev/null && exec 8</dev/null && ! read -r reply <&8")) return 128;
     // spawnp passes an argv vector. A literal semicolon and dollar sign must
     // not turn it into a second shell command or a parameter expansion.
     int data[2], status;
@@ -493,6 +540,7 @@ static int check_shell(void) {
 }
 
 int main(int argc, char **argv) {
+    if (argc == 2 && !strcmp(argv[1], "check-shell-pty")) return shell_terminal_child();
     if (argc == 4 && !strcmp(argv[1], "check-popen-fd"))
         return fcntl(atoi(argv[2]), F_GETFD) == -1 && errno == EBADF && fcntl(atoi(argv[3]), F_GETFD) == 0 ? 0 : 90;
     if (argc == 2 && !strcmp(argv[1], "check-limit")) return file_limit(48) ? 0 : 4;
@@ -573,7 +621,7 @@ int main(int argc, char **argv) {
     if (zones) return zones;
     int sorts = check_sort_callbacks();
     if (sorts) return sorts;
-    int terminal = check_terminal();
+    int terminal = check_terminal(argv[0]);
     if (terminal) return terminal;
     puts("SDK POSIX passed");
     return 0;

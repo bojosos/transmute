@@ -326,12 +326,15 @@ Script parse(std::string_view text) { return Parser(Lexer(text).tokens()).script
 // ---- execution ---------------------------------------------------------------------------------
 struct Slot {
     host::Handle handle;
-    std::uint64_t flags{};   // Darwin O_ACCMODE
+    std::uint64_t flags{};   // Darwin open and status flags
     std::shared_ptr<void> owner;   // closes a handle this shell opened
     // A socket descriptor (a Node parent's stdio is a socket pair): how it
     // was handed over; `handle` is the socket imported here.
     std::shared_ptr<const ChildFd> socket;
     std::shared_ptr<ShellTerminal> terminal{};
+
+    bool readable() const { return (flags & 3) == 0 || (flags & 3) == 2; }
+    bool writable() const { return (flags & 3) == 1 || (flags & 3) == 2; }
 };
 using FdTable = std::map<int, Slot>;
 
@@ -345,7 +348,7 @@ std::shared_ptr<void> own(host::Handle handle) {
 // value, or a socket opened here from its export (the handle is closed with
 // the slot's owner).
 std::optional<Slot> launch_slot(const ChildFd& fd) {
-    if (fd.kind == ChildFdKind::handle) return Slot{host::Handle{static_cast<std::uintptr_t>(fd.handle)}, fd.flags & 3, {}, {}};
+    if (fd.kind == ChildFdKind::handle) return Slot{host::Handle{static_cast<std::uintptr_t>(fd.handle)}, fd.flags, {}, {}};
     host::OwnedHandle attributes(host::Handle{static_cast<std::uintptr_t>(fd.terminal_section)});
     if (fd.kind != ChildFdKind::socket || !host::net::initialize()) return std::nullopt;
     const auto imported = host::net::import_socket(fd.blob);
@@ -361,16 +364,20 @@ std::optional<Slot> launch_slot(const ChildFd& fd) {
         host::close(section);
     });
     auto tty = fd.terminal && !fd.terminal_master ? std::make_shared<ShellTerminal>(fd.terminal - 1) : nullptr;
-    return Slot{*imported, 2, owner, std::move(described), std::move(tty)};
+    // The transport is duplex, but each slave open has its own access mode
+    // and O_NONBLOCK. Ordinary sockets and PTY masters stay duplex.
+    return Slot{*imported, tty ? fd.flags : 2U, owner, std::move(described), std::move(tty)};
 }
 
-// Host sockets are non-blocking: wait for room or data instead of failing.
-bool socket_ready(host::Handle socket, std::uint16_t events) {
-    const auto ready = host::net::ready(socket, events, 1'000'000'000ULL);
+// Wait on the nonblocking transport unless this slave open requested O_NONBLOCK.
+bool socket_ready(const Slot& slot, std::uint16_t events) {
+    if (slot.terminal && (slot.flags & 4)) return false;
+    const auto ready = host::net::ready(slot.handle, events, 1'000'000'000ULL);
     return ready && !(*ready & (host::net::ready_error | host::net::ready_invalid));
 }
 
 bool write_all(const Slot& slot, std::string_view text) {
+    if (!slot.writable()) return false;
     // Built-in tools use the transported socket directly, outside the
     // guest's write(2) path. Apply normal slave output mapping here.
     std::string mapped;
@@ -385,7 +392,7 @@ bool write_all(const Slot& slot, std::string_view text) {
         const auto chunk = std::as_bytes(std::span(text.data(), std::min<std::size_t>(text.size(), 1U << 20)));
         const auto written = slot.socket ? host::net::send(slot.handle, chunk) : host::files::write(slot.handle, chunk);
         if (slot.socket && !written && written.error() == host::Error::would_block) {
-            if (!socket_ready(slot.handle, host::net::ready_writable)) return false;
+            if (!socket_ready(slot, host::net::ready_writable)) return false;
             continue;
         }
         if (!written || !*written) return false;
@@ -460,16 +467,18 @@ std::optional<std::uint32_t> signal_number(std::string_view name) {
 }
 
 template<class Consumer>
-void read_chunks(const Slot& slot, Consumer consume) {
+bool read_chunks(const Slot& slot, Consumer consume) {
+    if (!slot.readable()) return false;
     std::array<std::byte, 65536> buffer{};
     for (;;) {
         const auto count = slot.socket ? host::net::receive(slot.handle, buffer) : host::files::read(slot.handle, buffer);
         if (slot.socket && !count && count.error() == host::Error::would_block) {
-            if (!socket_ready(slot.handle, host::net::ready_readable)) break;
+            if (!socket_ready(slot, host::net::ready_readable)) return false;
             continue;
         }
-        if (!count || !*count) break;
-        consume(std::string_view(reinterpret_cast<const char*>(buffer.data()), *count));
+        if (!count) return false;
+        if (!*count) return true;
+        if (!consume(std::string_view(reinterpret_cast<const char*>(buffer.data()), *count))) return false;
     }
 }
 
@@ -509,35 +518,39 @@ public:
     }
 
     int interactive() {
-        const auto tty = terminal_input();
         std::string line;
-        const auto prompt = [&] {
-            if (tty) tty->begin_edit();
-            output(2, variable("PS1").value_or("$ "));
-        };
-        prompt();
+        bool prompt = true;
         for (;;) {
             const auto input = fds.find(0);
             if (input == fds.end()) return status;
             // Read only the current command. A child may need the bytes
             // following its newline on this very same descriptor.
             const auto& slot = input->second;
+            if (!slot.readable()) { diagnose("standard input: bad file descriptor"); return 1; }
+            // A preceding exec with only redirections may have changed fd 0.
+            const auto& tty = slot.terminal;
+            if (prompt) {
+                if (tty) tty->begin_edit();
+                output(2, variable("PS1").value_or("$ "));
+                prompt = false;
+            }
             std::byte byte{};
             const std::span buffer(&byte, 1);
             const auto count = slot.socket ? host::net::receive(slot.handle, buffer) : host::files::read(slot.handle, buffer);
             if (slot.socket && !count && count.error() == host::Error::would_block) {
-                if (!socket_ready(slot.handle, host::net::ready_readable)) return status;
+                if (!socket_ready(slot, host::net::ready_readable)) return 1;
                 continue;
             }
             if (!count || !*count) {
                 if (tty) tty->end_edit();
+                if (!count) return 1;
                 return line.empty() ? status : run_script(line);
             }
             const char c = static_cast<char>(byte);
             if (c == '\003') {
                 line.clear(); status = 130;
                 if (tty) output(2, "^C\n");
-                prompt();
+                prompt = true;
                 continue;
             }
             if (c == '\004' && line.empty()) return status;
@@ -568,7 +581,7 @@ public:
             catch (const SyntaxError& error) { diagnose(error.message); status = 2; }
             catch (const ProcessError& error) { diagnose(error.what()); status = 1; }
             line.clear();
-            prompt();
+            prompt = true;
         }
     }
 
@@ -583,16 +596,18 @@ public:
     // The tools' own output and the script read from standard input.
     bool output(int fd, std::string_view text) { return write_to(fds, fd, text); }
     template<class Consumer>
-    void standard_input(Consumer consume) {
+    bool standard_input(Consumer consume) {
         const auto found = fds.find(0);
-        if (found != fds.end()) read_chunks(found->second, consume);
+        return found != fds.end() && read_chunks(found->second, consume);
     }
     void diagnose(std::string_view message) {
         const auto found = fds.find(2);
         if (found != fds.end()) write_all(found->second, "sh: " + std::string(message) + "\n");
     }
     std::filesystem::path map(std::string_view value) {
+#ifdef _WIN32
         if (value == "/dev/null") return std::filesystem::path(L"NUL");
+#endif
         auto result = utf8_path(value).lexically_normal();
         if (value.find('\\') != std::string_view::npos) throw ProcessError(22, std::string(value) + ": invalid guest path");
         if (result.has_root_directory() && !result.has_root_name()) {
@@ -738,12 +753,14 @@ private:
                 if (target == "-") { table.erase(redirect.fd); continue; }
                 if (target.empty() || !std::all_of(target.begin(), target.end(), [](char c) { return c >= '0' && c <= '9'; }))
                     throw SyntaxError{"redirection " + redirect.op + target + " needs a descriptor number"};
-                const auto found = table.find(std::stoi(target));
-                if (found == table.end()) throw ProcessError(9, target + ": bad file descriptor");
+                int source{};
+                if (!decimal(target, source)) throw ProcessError(9, target + ": bad file descriptor");
+                const auto found = table.find(source);
+                if (found == table.end() || (redirect.op == "<&" ? !found->second.readable() : !found->second.writable()))
+                    throw ProcessError(9, target + ": bad file descriptor");
                 table[redirect.fd] = found->second;
                 continue;
             }
-            const auto host = map(target);
             using host::files::Access;
             using host::files::Create;
             auto access = Access::read;
@@ -753,7 +770,14 @@ private:
             if (redirect.op == ">" || redirect.op == ">|") { access = Access::write; create = Create::create_or_truncate; flags = 1; }
             else if (redirect.op == ">>") { access = Access::write; create = Create::open_or_create; options = host::files::open_append; flags = 1 | 8; }
             else if (redirect.op == "<>") { access = Access::read_write; create = Create::open_or_create; flags = 2; }
+            if (target == "/dev/null") {
+                const auto handle = host::files::open_null(access);
+                if (!handle) throw ProcessError(5, target + ": cannot open");
+                table[redirect.fd] = Slot{*handle, flags, own(*handle), {}};
+                continue;
+            }
             // A directory is not a redirection target (the host could open one).
+            const auto host = map(target);
             std::error_code status_error;
             if (std::filesystem::is_directory(host, status_error)) throw ProcessError(2, target + ": cannot open");
             const auto native = host.u8string();
@@ -783,7 +807,7 @@ private:
             }
         }
         const auto input = table.find(0);
-        if (input == table.end() || input->second.flags == 1) return 1;
+        if (input == table.end() || !input->second.readable()) return 1;
         const auto& slot = input->second;
         // Consume only one logical line. A second read or an external child
         // must still see everything after its newline.
@@ -795,7 +819,7 @@ private:
             const auto buffer = std::span(&byte, 1);
             const auto count = slot.socket ? host::net::receive(slot.handle, buffer) : host::files::read(slot.handle, buffer);
             if (slot.socket && !count && count.error() == host::Error::would_block) {
-                if (!socket_ready(slot.handle, host::net::ready_readable)) return 1;
+                if (!socket_ready(slot, host::net::ready_readable)) return 1;
                 continue;
             }
             if (!count || !*count) break;
@@ -908,10 +932,7 @@ private:
             write_to(table, 2, "sh: " + name + ": invalid or unsupported expression\n");
             return 2;
         }
-        if (name == "pwd") {
-            write_to(table, 1, logical_cwd() + "\n");
-            return 0;
-        }
+        if (name == "pwd") return write_to(table, 1, logical_cwd() + "\n") ? 0 : 1;
         if (name == "cd") {
             const auto target = argv.size() > 1 ? argv[1] : variable("HOME").value_or("/");
             if (target.empty() || target.find('\\') != target.npos || utf8_path(target).has_root_name()) {
@@ -944,21 +965,19 @@ private:
             if (argv.size() != 3 || argv[1] != "-v") { write_to(table, 2, "sh: command: only 'command -v NAME' is supported\n"); return 2; }
             static const std::array<std::string_view, 17> builtins{":", "true", "false", "exit", "echo", "cd", "pwd", "export",
                 "unset", "exec", "command", "getconf", "ps", "test", "[", "read", "kill"};
-            if (std::find(builtins.begin(), builtins.end(), argv[2]) != builtins.end()) {
-                write_to(table, 1, argv[2] + "\n"); return 0;
-            }
-            try { write_to(table, 1, search_path(argv[2], env, exec_environment) + "\n"); return 0; }
+            if (std::find(builtins.begin(), builtins.end(), argv[2]) != builtins.end())
+                return write_to(table, 1, argv[2] + "\n") ? 0 : 1;
+            try { return write_to(table, 1, search_path(argv[2], env, exec_environment) + "\n") ? 0 : 1; }
             catch (const ProcessError&) { return 1; }
         }
         if (name == "getconf") {
-            if (argv.size() == 2 && argv[1] == "ARG_MAX") { write_to(table, 1, "1048576\n"); return 0; }   // Darwin's ARG_MAX
+            if (argv.size() == 2 && argv[1] == "ARG_MAX") return write_to(table, 1, "1048576\n") ? 0 : 1;
             write_to(table, 2, "getconf: unsupported variable (Alchemy built-in shell)\n");
             return 1;
         }
         if (name == "ps") {
             // No process list is visible to a guest: only the header.
-            write_to(table, 1, "  PID COMMAND\n");
-            return 0;
+            return write_to(table, 1, "  PID COMMAND\n") ? 0 : 1;
         }
         bool replace = false;
         if (name == "exec") {
@@ -983,8 +1002,9 @@ private:
         if (request.target.tool == "env") {
             std::string text;
             for (const auto& entry : command_env) text += entry + "\n";
-            write_to(table, 1, text);
-            return 0;
+            const int result = write_to(table, 1, text) ? 0 : 1;
+            if (replace && !in_pipeline) throw ExitRequest{result};
+            return result;
         }
         request.envp = std::move(command_env);
         request.cwd = cwd;
@@ -999,7 +1019,9 @@ private:
             ChildFd entry = slot.socket ? *slot.socket : ChildFd{};
             entry.fd = fd; entry.kind = slot.socket ? ChildFdKind::socket : ChildFdKind::handle;
             entry.handle = static_cast<std::uint64_t>(slot.handle.value);
-            if (!slot.socket) entry.flags = slot.flags;
+            // Socket transport metadata belongs to the source, including
+            // when a redirect made another descriptor refer to that slot.
+            if (!slot.socket || slot.terminal) entry.flags = slot.flags;
             request.fds.push_back(std::move(entry));
         }
         if (request.target.tool == "sh") request.target.host_program = exec_environment.main_executable;
@@ -1071,16 +1093,14 @@ int lsof_cwd(Shell& shell, const std::vector<std::string>& argv) {
     const auto record = process_tree::lookup(pid);
     if (!record || record->cwd.empty()) return 1;
     if (fields.empty()) {
-        shell.output(1, "COMMAND PID USER FD TYPE NAME\n" + record->name + " " + std::to_string(pid) +
-            " " + std::to_string(record->uid) + " cwd DIR " + record->cwd + "\n");
-        return 0;
+        return shell.output(1, "COMMAND PID USER FD TYPE NAME\n" + record->name + " " + std::to_string(pid) +
+            " " + std::to_string(record->uid) + " cwd DIR " + record->cwd + "\n") ? 0 : 1;
     }
     std::string response = "p" + std::to_string(pid) + "\n";
     if (fields.find('c') != fields.npos) response += "c" + record->name + "\n";
     response += "fcwd\n";
     if (fields.find('n') != fields.npos) response += "n" + record->cwd + "\n";
-    shell.output(1, response);
-    return 0;
+    return shell.output(1, response) ? 0 : 1;
 }
 
 // Guest build tools use these programs both as direct children and through
@@ -1183,22 +1203,23 @@ int grep_stdin(Shell& shell, const std::vector<std::string>& argv) {
     int status = 1;
     const auto flush = [&] {
         if (line.find(argv.back()) != line.npos) {
-            shell.output(1, line);
-            shell.output(1, "\n");
+            if (!shell.output(1, line) || !shell.output(1, "\n")) return false;
             status = 0;
         }
         line.clear();
+        return true;
     };
-    shell.standard_input([&](std::string_view chunk) {
+    const bool success = shell.standard_input([&](std::string_view chunk) {
         while (!chunk.empty()) {
             const auto end = chunk.find('\n');
             line += chunk.substr(0, end);
             if (end == chunk.npos) break;
-            flush();
+            if (!flush()) return false;
             chunk.remove_prefix(end + 1);
         }
+        return true;
     });
-    if (!line.empty()) flush();
+    if (!success || (!line.empty() && !flush())) return 2;
     return status;
 }
 
@@ -1221,29 +1242,31 @@ int run_child_tool(const ChildLaunch& launch, const std::vector<std::string>& la
     if (launch.tool == "env") {
         std::string text;
         for (const auto& entry : launch.envp) text += entry + "\n";
-        shell.output(1, text);
-        return 0;
+        return shell.output(1, text) ? 0 : 1;
     }
     if (launch.tool == "socketfilterfw") {
         // The macOS application firewall does not exist under Alchemy:
         // incoming connections of guest programs are not filtered by it, so
         // adding, unblocking or removing an application is a successful no-op.
-        const auto output = [&](int which, std::string_view text) { shell.output(which, text); };
+        const auto output = [&](int which, std::string_view text) { return shell.output(which, text) ? 0 : 1; };
         const auto& argv = launch.argv;
         if (argv.size() >= 2) {
             const auto& option = argv[1];
-            if (option == "--getglobalstate") { output(1, "Firewall is disabled. (State = 0)\n"); return 0; }
-            if (option == "--listapps") { output(1, "ALF: total number of apps = 0 \n"); return 0; }
-            if ((option == "--add" || option == "--remove" || option == "--unblockapp" || option == "--blockapp") && argv.size() >= 3) {
-                output(1, "Alchemy: no application firewall; nothing to change for " + argv[2] + "\n");
-                return 0;
-            }
+            if (option == "--getglobalstate") return output(1, "Firewall is disabled. (State = 0)\n");
+            if (option == "--listapps") return output(1, "ALF: total number of apps = 0 \n");
+            if ((option == "--add" || option == "--remove" || option == "--unblockapp" || option == "--blockapp") && argv.size() >= 3)
+                return output(1, "Alchemy: no application firewall; nothing to change for " + argv[2] + "\n");
         }
         output(2, "socketfilterfw: unsupported option (Alchemy has no application firewall)\n");
         return 1;
     }
-    if (launch.tool == "launchctl")
-        return launchd::launchctl_main(launch, launch_options, [&shell](int fd, std::string_view text) { shell.output(fd, text); });
+    if (launch.tool == "launchctl") {
+        bool failed = false;
+        const auto result = launchd::launchctl_main(launch, launch_options, [&](int fd, std::string_view text) {
+            if (!shell.output(fd, text)) failed = true;
+        });
+        return failed && !result ? 1 : result;
+    }
     if (launch.tool != "sh") throw std::runtime_error("unknown Alchemy child tool " + launch.tool);
     const auto& argv = launch.argv;
     std::size_t index = 1;
@@ -1280,7 +1303,7 @@ int run_child_tool(const ChildLaunch& launch, const std::vector<std::string>& la
     } else {
         shell.positional.push_back(argv.empty() ? std::string("sh") : argv[0]);
         if (interactive || shell.terminal_input()) return shell.interactive();
-        shell.standard_input([&](std::string_view chunk) { script += chunk; });
+        if (!shell.standard_input([&](std::string_view chunk) { script += chunk; return true; })) return 1;
     }
     for (; index < argv.size(); ++index) shell.positional.push_back(argv[index]);
     return shell.run_script(script);
