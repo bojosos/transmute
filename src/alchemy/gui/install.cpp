@@ -182,7 +182,11 @@ thread_local DeferredFrameworks* DeferredFrameworks::current_{};
 
 DeferredFrameworks::DeferredFrameworks(ProcessContext& context, const MachOImage& main)
     : previous_(current_), context_(context) {
+    // The first pthread normally completes deferred registration. In
+    // explicit process mode its parent and a fresh, single-threaded child
+    // need identical provider addresses before either runs any guest code.
     current_ = !registration_audit::enabled() && ProcessContext::probe_mode() == ProcessContext::ProbeMode::off &&
+               host::process::environment("ALCHEMY_FORK_MODE") != "process" &&
                host::process::environment("ALCHEMY_EAGER_FRAMEWORKS") != "1" && simple_image(main) ? this : nullptr;
 }
 
