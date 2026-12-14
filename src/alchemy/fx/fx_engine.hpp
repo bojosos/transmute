@@ -17,6 +17,7 @@
 #include "transmute/fx/context.hpp"   // FX_GENERATED_ABI
 #include "transmute/jit.hpp"
 
+#include <chrono>
 #include <cstdint>
 #include <functional>
 #include <memory>
@@ -32,6 +33,7 @@ namespace fx { struct GuestContext; }
 
 class FxEngine : public GuestMemory {
 public:
+    struct Shared;
     explicit FxEngine(ExecutionStart start);
     ~FxEngine() override;
     FxEngine(const FxEngine&) = delete;
@@ -157,6 +159,8 @@ public:
     void set_jit_profiling(bool) noexcept {}
     [[nodiscard]] JitStats jit_stats(std::size_t hottest = 10) const;
     [[nodiscard]] std::pair<std::uint64_t, std::uint64_t> stack_bounds() const;
+    // Inspect a suspended pthread without allocating a stack for it.
+    [[nodiscard]] std::pair<std::uint64_t, std::uint64_t> materialized_stack_bounds() const noexcept;
     // A forked process must keep guest pointers into the caller's stack valid.
     // Reserve its exact bounds before loading, then restore the stack bytes
     // and arm the next run() to continue from the caller's saved registers.
@@ -165,6 +169,27 @@ public:
     // On the owning thread, only run()'s main guest frame can be restored.
     // invoke_callback() also runs at depth one during startup and teardown.
     [[nodiscard]] bool can_snapshot_fork() const noexcept { return main_ && in_main_run_ && depth_ == 1; }
+    // Acquired by the main run's fork handler. Check the guard before
+    // copying and release() before launching the child. Stop or an unexpected
+    // guest entry invalidates the copy but keeps workers parked until release.
+    class ForkPause {
+    public:
+        ForkPause() = default;
+        ForkPause(ForkPause&&) noexcept = default;
+        ForkPause& operator=(ForkPause&&) noexcept;
+        ~ForkPause();
+        explicit operator bool() const noexcept;
+        bool release() noexcept;
+    private:
+        friend class FxEngine;
+        std::shared_ptr<Shared> shared_;
+        std::uint64_t id_{};
+    };
+    // Supply every other active run, with its lifetime pinned. No provider
+    // locks may be held while collecting safe points. Keep the guard entirely
+    // inside this handler and do not call back into the guest while holding it.
+    [[nodiscard]] ForkPause try_pause_for_fork(std::span<FxEngine* const> workers,
+                                               std::chrono::milliseconds timeout);
     std::uint64_t invoke_callback(std::uint64_t address, std::uint64_t argument);
     std::uint64_t invoke_callback(std::uint64_t address, std::span<const std::uint64_t> arguments);
     // For a synchronous loop inside one host handler whose outer CPU state
@@ -268,9 +293,6 @@ protected:
     [[nodiscard]] std::uint8_t read8(std::uint64_t address) const override;
     void write8(std::uint64_t address, std::uint8_t value) override;
 
-public:
-    struct Shared;
-
 private:
     FxEngine(std::shared_ptr<Shared> shared, std::uint64_t entry, std::uint64_t argument,
              std::uint64_t stack_size);
@@ -291,7 +313,7 @@ private:
     bool initial_sp_set_{};
     bool in_main_run_{};
     unsigned depth_{};          // run/invoke_callback frames active on the owning thread
-    std::mutex stack_lock_;     // stack_bounds() may run on another thread
+    mutable std::mutex stack_lock_;     // stack_bounds() may run on another thread
     struct Stack;
     std::unique_ptr<Stack> stack_;
 };

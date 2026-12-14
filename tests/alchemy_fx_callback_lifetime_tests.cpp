@@ -1,12 +1,15 @@
 #include "alchemy/fx/fx_engine.hpp"
 
 #include <array>
+#include <atomic>
 #include <chrono>
 #include <cstdio>
 #include <future>
 #include <memory>
+#include <mutex>
 #include <stdexcept>
 #include <string_view>
+#include <thread>
 #include <vector>
 
 namespace {
@@ -164,6 +167,155 @@ void concurrent_unregister(FxEngine& engine) {
         engine.unregister_guest_call(later[i]);
     }
 }
+
+// The worker acknowledges 2 by writing 1, spins entirely in translated
+// guest code on 1, and returns 42 on 0. No provider polls the pause flag.
+std::uint64_t map_loop(FxEngine& engine) {
+    constexpr std::uint32_t words[] = {
+        0xd2800021, // mov x1, #1
+        0xc89ffc01, // stlr x1, [x0]
+        0xc8dffc01, // ldar x1, [x0]
+        0xb4000081, // cbz x1, return
+        0xd1000421, // sub x1, x1, #1
+        0xb4ffffa1, // cbz x1, ldar
+        0x17fffffa, // b mov
+        0xd2800540, // return: mov x0, #42
+        0xd65f03c0, // ret
+    };
+    const auto code = engine.reserve_anywhere(0x10000, 0x10000, true, true);
+    auto address = code;
+    for (auto word : words) {
+        engine.write32(address, word);
+        address += 4;
+    }
+    engine.set_memory_access(code, true, false, true);
+    return code;
+}
+
+struct LoopWorker {
+    std::atomic<std::uint64_t> control{};
+    std::unique_ptr<FxEngine> engine;
+    std::future<transmute::RunResult> result;
+
+    LoopWorker(FxEngine& parent, std::uint64_t entry)
+        : engine(parent.fork_thread(entry, reinterpret_cast<std::uint64_t>(&control))),
+          result(std::async(std::launch::async, [this] { return engine->run(); })) {}
+
+    ~LoopWorker() {
+        if (!result.valid()) return;
+        control = 0;
+        if (result.wait_for(1s) != std::future_status::ready) engine->request_stop(99);
+        result.wait();
+    }
+
+    void await_ack() const {
+        const auto deadline = std::chrono::steady_clock::now() + 5s;
+        while (control != 1 && std::chrono::steady_clock::now() < deadline) std::this_thread::yield();
+        require(control == 1, "translated loop did not acknowledge");
+    }
+
+    std::uint32_t exit_code() {
+        require(result.wait_for(5s) == std::future_status::ready, "worker did not exit after release");
+        return result.get().exit_code;
+    }
+};
+
+void reject_unsafe_workers(FxEngine& parent, std::uint64_t loop) {
+    std::mutex provider_lock;
+    const auto nested = parent.register_guest_call([&](CpuState& state, GuestMemory& memory) {
+        if (!state.x[0]) return;
+        std::lock_guard lock(provider_lock);
+        auto& worker = static_cast<FxEngine&>(memory);
+        state.x[0] = worker.repeated_callback(loop)(std::array<std::uint64_t, 1>{state.x[0]});
+    });
+    parent.invoke_callback(nested, 0);
+    LoopWorker callback(parent, nested);
+    callback.await_ack();
+    require(!parent.try_pause_for_fork(std::array{callback.engine.get()}, 2s), "parked a nested host callback");
+    callback.control = 0;
+    require(callback.exit_code() == 42, "failed pause unwound nested callback");
+    parent.unregister_guest_call(nested);
+
+    std::promise<void> entered, resume;
+    auto ready = entered.get_future();
+    auto proceed = resume.get_future();
+    const auto blocked = parent.register_guest_call([&](CpuState& state, GuestMemory&) {
+        if (!state.x[0]) return;
+        entered.set_value();
+        require(proceed.wait_for(5s) == std::future_status::ready, "blocked provider was not released");
+        state.x[0] = 42;
+    });
+    parent.invoke_callback(blocked, 0);
+    auto provider = parent.fork_thread(blocked, 1);
+    auto result = std::async(std::launch::async, [&] { return provider->run(); });
+    require(ready.wait_for(5s) == std::future_status::ready, "provider never started");
+    LoopWorker sibling(parent, loop);
+    sibling.await_ack();
+    const std::array pair{provider.get(), sibling.engine.get()};
+    require(!parent.try_pause_for_fork(pair, 50ms), "parked a provider still running on a host stack");
+    sibling.control = 2;
+    sibling.await_ack();
+    resume.set_value();
+    require(result.get().exit_code == 42, "expired interrupt changed provider result");
+    parent.unregister_guest_call(blocked);
+}
+
+void fork_pause(FxEngine& host) {
+    const auto loop = map_loop(host);
+    const auto unrelated = host.register_guest_call([](CpuState&, GuestMemory&) {
+        throw std::runtime_error("unrelated guest callback ran");
+    });
+    bool complete = false;
+    const auto entry = host.register_guest_call([&](CpuState&, GuestMemory& memory) {
+        auto& parent = static_cast<FxEngine&>(memory);
+        auto inactive = parent.fork_thread(loop, 0);
+        require(!inactive->materialized_stack_bounds().first, "stack query allocated a suspended stack");
+        require(!parent.try_pause_for_fork(std::array{inactive.get()}, 1s), "paused an inactive pthread");
+        require(parent.try_pause_for_fork({}, 1s).release(), "empty pause failed");
+        reject_unsafe_workers(parent, loop);
+
+        LoopWorker spinner(parent, loop);
+        spinner.await_ack();
+        const std::array workers{spinner.engine.get()};
+        require(!parent.try_pause_for_fork({}, 1s), "omitted a running guest thread");
+        require(!parent.try_pause_for_fork(std::array{inactive.get()}, 1s), "accepted the wrong worker");
+        struct CaptureFailure {};
+        try {
+            auto pause = parent.try_pause_for_fork(workers, 5s);
+            require(pause && spinner.engine->materialized_stack_bounds().first, "failed to park a guest loop");
+            spinner.control = 2;
+            bool rejected = false;
+            try {
+                inactive->invoke_callback(unrelated, 0);
+            } catch (const std::runtime_error& error) {
+                rejected = std::string_view(error.what()).find("guest entry during fork") != std::string_view::npos;
+            }
+            require(rejected && !pause && !inactive->materialized_stack_bounds().first,
+                    "new guest entry mutated a held snapshot");
+            require(spinner.control == 2, "invalidated snapshot resumed a writer early");
+            throw CaptureFailure{};
+        } catch (const CaptureFailure&) {
+            spinner.await_ack();
+        }
+        auto pause = parent.try_pause_for_fork(workers, 5s);
+        require(pause && pause.release() && !pause.release(), "pause did not release exactly once");
+        pause = parent.try_pause_for_fork(workers, 5s);
+        require(static_cast<bool>(pause), "could not reacquire pause");
+        parent.request_stop(57);
+        require(!pause && spinner.result.wait_for(10ms) == std::future_status::timeout,
+                "stop resumed a writer before capture ended");
+        require(!pause.release(), "accepted a snapshot invalidated by stop");
+        require(spinner.exit_code() == 57, "stop did not unwind released worker");
+        complete = true;
+    });
+    FxEngine process(transmute::ExecutionStart{entry});
+    require(!process.try_pause_for_fork({}, 1s), "pause succeeded outside the main run");
+    process.run();
+    require(complete, "fork pause handler did not finish");
+    host.unregister_guest_call(entry);
+    host.unregister_guest_call(unrelated);
+    host.unmap_memory(loop);
+}
 } // namespace
 
 int main(int argc, char** argv) {
@@ -174,6 +326,7 @@ int main(int argc, char** argv) {
         repeated_callbacks(engine);
         concurrent_unregister(engine);
         stop_in_nested_callback(engine);
+        fork_pause(engine);
         std::puts("Alchemy fx callback lifetime passed");
     } catch (const std::exception& error) {
         std::fprintf(stderr, "%s\n", error.what());

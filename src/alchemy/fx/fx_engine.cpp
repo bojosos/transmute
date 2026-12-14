@@ -18,6 +18,7 @@
 #include <atomic>
 #include <bit>
 #include <cmath>
+#include <condition_variable>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -652,13 +653,61 @@ struct FxEngine::Shared {
 
     // ---- process stop (stop_lock) -------------------------------------------
     mutable std::mutex stop_lock;
-    std::map<fx::GuestContext*, unsigned> running;   // contexts executing guest code (entry count)
+    struct Registration {
+        FxEngine* engine{};
+        unsigned count{};
+        std::uint64_t probe{};   // at most one queued pause request per registration
+    };
+    std::map<fx::GuestContext*, Registration> running;
     std::atomic<bool> stopping{false};
     std::atomic<std::uint32_t> stop_status{};
     std::optional<FxEngine::Termination> termination;
     std::function<void(std::uint32_t)> stop_observer;
     std::uint64_t stop_generation{};   // stale interrupts of an earlier run are ignored
     std::uint64_t fault_raise_call{};
+
+    // The atomic is also the fast path for nested callbacks. All other
+    // pause state and guest registration changes are under stop_lock.
+    std::atomic<std::uint64_t> pause_id{};
+    std::uint64_t next_pause{};
+    std::size_t remaining{};
+    bool held{}, cancelled{};
+    std::condition_variable pause_changed;
+
+    void cancel_pause() noexcept {
+        if (!pause_id) return;
+        cancelled = true;
+        pause_changed.notify_all();
+    }
+
+    void check_pause_entry() {
+        if (!pause_id) return;
+        cancel_pause();
+        // Never block a new callback here. Its caller may hold a provider
+        // lock needed by the thread taking the snapshot.
+        if (held) throw std::runtime_error("alchemy-fx: guest entry during fork snapshot");
+    }
+
+    void pause_interrupt(fx::GuestContext& ctx, std::uint64_t id) {
+        // The dispatcher invokes us on the worker, outside its interrupt
+        // lock. A timeout may leave an old probe in a blocked host call,
+        // even across reuse of the same host thread's GuestContext.
+        std::unique_lock lock(stop_lock);
+        const auto found = running.find(&ctx);
+        if (found == running.end() || found->second.probe != id) return;
+        found->second.probe = 0;
+        if (pause_id != id || cancelled) return;
+        auto* engine = found->second.engine;
+        if (engine != t_current || engine->main_ || !engine->in_main_run_ || engine->depth_ != 1 ||
+            engine->stack_->outer_context != &ctx || ctx.nesting != 1 || found->second.count != 1) {
+            cancel_pause();
+            return;
+        }
+        if (--remaining == 0) pause_changed.notify_all();
+        // Only the collecting owner times out. Once copying has started,
+        // cancellation invalidates the snapshot without resuming writers.
+        pause_changed.wait(lock, [&] { return pause_id != id || (cancelled && !held); });
+    }
 
     Shared() {
         // Keep the fx code arena and runtime allocations out of the range
@@ -1364,7 +1413,6 @@ void FxEngine::resume_fork(const CpuState& state) {
 // Makes this engine's stack the calling thread's guest stack.
 void FxEngine::enter_thread() {
     ensure_stack();
-    fx::ensure_thread_context();
     if (!stack_->switched) {
         stack_->previous = fx::switch_guest_stack(stack_->stack);
         stack_->switched = true;
@@ -1385,7 +1433,84 @@ std::pair<std::uint64_t, std::uint64_t> FxEngine::stack_bounds() const {
     return {stack_->stack.guard_end, stack_->stack.base};
 }
 
-// ---- process stop -------------------------------------------------------------
+std::pair<std::uint64_t, std::uint64_t> FxEngine::materialized_stack_bounds() const noexcept {
+    std::lock_guard guard(stack_lock_);
+    if (!stack_ready_) return {};
+    return {stack_->stack.guard_end, stack_->stack.base};
+}
+
+// ---- process fork and stop ----------------------------------------------------
+
+FxEngine::ForkPause::~ForkPause() { release(); }
+
+FxEngine::ForkPause& FxEngine::ForkPause::operator=(ForkPause&& other) noexcept {
+    if (this != &other) {
+        release();
+        shared_ = std::move(other.shared_);
+        id_ = other.id_;
+    }
+    return *this;
+}
+
+FxEngine::ForkPause::operator bool() const noexcept {
+    if (!shared_) return false;
+    std::lock_guard lock(shared_->stop_lock);
+    return shared_->pause_id == id_ && shared_->held && !shared_->cancelled;
+}
+
+bool FxEngine::ForkPause::release() noexcept {
+    auto shared = std::move(shared_);
+    if (!shared) return false;
+    std::lock_guard lock(shared->stop_lock);
+    if (shared->pause_id != id_) return false;
+    const bool success = shared->held && !shared->cancelled;
+    shared->pause_id = 0;
+    shared->pause_changed.notify_all();
+    return success;
+}
+
+FxEngine::ForkPause FxEngine::try_pause_for_fork(std::span<FxEngine* const> workers,
+                                                 std::chrono::milliseconds timeout) {
+    using Clock = std::chrono::steady_clock;
+    const auto now = Clock::now();
+    if (timeout <= std::chrono::milliseconds::zero() ||
+        timeout > std::chrono::duration_cast<std::chrono::milliseconds>(Clock::time_point::max() - now)) return {};
+    const auto deadline = now + timeout;
+    const auto* caller = fx::current_context();
+    if (t_current != this || !can_snapshot_fork() || !caller || caller != stack_->outer_context ||
+        caller->nesting != 1) return {};
+    std::set<FxEngine*> expected(workers.begin(), workers.end());
+    if (expected.size() != workers.size() || expected.contains(nullptr) || !expected.insert(this).second) return {};
+
+    // Destroy the lock before the guard on every failed return, including
+    // allocation failure after only some of the interrupts were queued.
+    ForkPause pause;
+    std::unique_lock lock(shared_->stop_lock);
+    if (shared_->stopping || shared_->pause_id || shared_->running.size() != expected.size()) return {};
+    for (const auto& [ctx, entry] : shared_->running) {
+        if (entry.count != 1 || entry.probe || !expected.erase(entry.engine) ||
+            (ctx == caller) != (entry.engine == this)) return {};
+    }
+    pause.shared_ = shared_;
+    pause.id_ = ++shared_->next_pause;
+    shared_->remaining = workers.size();
+    shared_->held = shared_->cancelled = false;
+    shared_->pause_id = pause.id_;
+    for (auto& [ctx, entry] : shared_->running) {
+        if (ctx == caller) continue;
+        if (Clock::now() >= deadline) return {};
+        fx::request_interrupt(*ctx, [weak = std::weak_ptr<Shared>(shared_), id = pause.id_](fx::GuestContext& target) {
+            if (const auto shared = weak.lock()) shared->pause_interrupt(target, id);
+        });
+        entry.probe = pause.id_;
+    }
+    shared_->pause_changed.wait_until(lock, deadline, [&] {
+        return shared_->cancelled || shared_->remaining == 0;
+    });
+    if (shared_->cancelled || shared_->remaining || Clock::now() >= deadline) return {};
+    shared_->held = true;
+    return pause;
+}
 
 bool FxEngine::enter_guest(void* guest_context) {
     auto* ctx = static_cast<fx::GuestContext*>(guest_context);
@@ -1394,12 +1519,20 @@ bool FxEngine::enter_guest(void* guest_context) {
     // stop racing this load. Every frame still blocks a fork at depth > 1.
     if (depth_ && stack_->outer_context == ctx) {
         if (shared_->stopping.load()) return false;
+        if (shared_->pause_id.load(std::memory_order_relaxed)) {
+            std::lock_guard lock(shared_->stop_lock);
+            if (shared_->stopping.load()) return false;
+            shared_->check_pause_entry();
+        }
         ++depth_;
         return true;
     }
     std::lock_guard lock(shared_->stop_lock);
     if (shared_->stopping.load()) return false;
-    ++shared_->running[ctx];
+    shared_->check_pause_entry();
+    auto& entry = shared_->running[ctx];
+    if (!entry.count) entry.engine = this;
+    ++entry.count;
     if (!depth_) stack_->outer_context = ctx;
     ++depth_;
     return true;
@@ -1412,7 +1545,8 @@ void FxEngine::leave_guest(void* guest_context) noexcept {
         return;
     }
     std::lock_guard lock(shared_->stop_lock);
-    if (const auto found = shared_->running.find(ctx); found != shared_->running.end() && --found->second == 0)
+    shared_->cancel_pause();
+    if (const auto found = shared_->running.find(ctx); found != shared_->running.end() && --found->second.count == 0)
         shared_->running.erase(found);
     --depth_;
     if (!depth_) stack_->outer_context = nullptr;
@@ -1423,6 +1557,7 @@ void FxEngine::request_stop(std::uint32_t status) {
     {
         std::lock_guard lock(shared_->stop_lock);
         if (shared_->stopping.exchange(true)) return;
+        shared_->cancel_pause();
         shared_->stop_status = status;
         observer = shared_->stop_observer;
     }
@@ -1433,8 +1568,8 @@ void FxEngine::request_stop(std::uint32_t status) {
     auto* shared = shared_.get();
     // Every thread inside guest code, the caller included: a caller that
     // returns into guest code (exit() below a host frame) stops there too.
-    for (const auto& [ctx, count] : shared_->running) {
-        static_cast<void>(count);
+    for (const auto& [ctx, entry] : shared_->running) {
+        static_cast<void>(entry);
         fx::request_interrupt(*ctx, [shared, generation](fx::GuestContext&) {
             if (shared->stopping.load() && shared->stop_generation == generation) throw ThreadUnwind{};
         });
@@ -1551,19 +1686,21 @@ RunResult FxEngine::run(std::uint64_t) {
         throw std::logic_error("alchemy-fx: cannot run without restoring fork registers");
     ActiveEngine active(this);
     const bool outermost = depth_ == 0;
-    enter_thread();
     auto& ctx = fx::ensure_thread_context();
-    const ScopeExit restore_stack{[&]() noexcept { if (outermost) leave_thread(); }};
     if (!enter_guest(&ctx)) {
         // The process is stopping: this thread runs no guest code.
         if (!outermost) throw ThreadUnwind{};
         return {shared_->stop_status.load(), 0};
     }
-    if (outermost) in_main_run_ = true;
     const ScopeExit leave{[&]() noexcept {
         if (outermost) in_main_run_ = false;
         leave_guest(&ctx);
     }};
+    // Keep stack allocation, switching and restoration inside the registered
+    // interval so a rejected entry cannot mutate the guest memory map.
+    enter_thread();
+    const ScopeExit restore_stack{[&]() noexcept { if (outermost) leave_thread(); }};
+    if (outermost) in_main_run_ = true;
     store_state(state_, ctx);
     std::uint32_t exit_code = 0;
     try {
@@ -1624,9 +1761,7 @@ std::uint64_t FxEngine::invoke_callback(std::uint64_t address, std::span<const s
     if (arguments.size() > 8) throw std::runtime_error("guest callback has too many register arguments");
     ActiveEngine active(this);
     const bool outermost = depth_ == 0;
-    enter_thread();
     auto& ctx = fx::ensure_thread_context();
-    const ScopeExit restore_stack{[&]() noexcept { if (outermost) leave_thread(); }};
     if (!enter_guest(&ctx)) {
         // The process is stopping. Inside guest execution the thread unwinds;
         // host-initiated callbacks (initializers, TSD destructors of a
@@ -1635,6 +1770,8 @@ std::uint64_t FxEngine::invoke_callback(std::uint64_t address, std::span<const s
         return 0;
     }
     const ScopeExit leave{[&]() noexcept { leave_guest(&ctx); }};
+    enter_thread();
+    const ScopeExit restore_stack{[&]() noexcept { if (outermost) leave_thread(); }};
     const auto saved = state_;
     return call_registers(ctx, address, arguments, saved, outermost);
 }
@@ -1686,9 +1823,7 @@ alchemy::CallResult FxEngine::invoke_callback_regs(std::uint64_t address, const 
         throw std::runtime_error("guest callback stack arguments exceed 64 KiB");
     ActiveEngine active(this);
     const bool outermost = depth_ == 0;
-    enter_thread();
     auto& ctx = fx::ensure_thread_context();
-    const ScopeExit restore_stack{[&]() noexcept { if (outermost) leave_thread(); }};
     alchemy::CallResult result{};
     result.complete = true;
     if (!enter_guest(&ctx)) {
@@ -1697,6 +1832,8 @@ alchemy::CallResult FxEngine::invoke_callback_regs(std::uint64_t address, const 
         return result;
     }
     const ScopeExit leave{[&]() noexcept { leave_guest(&ctx); }};
+    enter_thread();
+    const ScopeExit restore_stack{[&]() noexcept { if (outermost) leave_thread(); }};
     const auto saved = state_;
     const auto outer_sp = ctx.x[31];
     const ScopeExit restore{[&]() noexcept {
