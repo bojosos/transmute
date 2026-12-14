@@ -15,6 +15,8 @@ char *mkdtemp(char *);
 char *mkdtemps(char *, int);
 int mkstemp(char *);
 int mkstemps(char *, int);
+int mkostemp(char *, int);
+int mkostemps(char *, int, int);
 const char *getprogname(void);
 void setprogname(const char *);
 #ifdef __cplusplus

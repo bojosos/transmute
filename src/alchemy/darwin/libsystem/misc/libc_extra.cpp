@@ -21,7 +21,7 @@
 // strnstr, index/rindex, ffs/fls, bcmp, timingsafe_bcmp, memset_s, strmode, swab, ...),
 // <wchar.h> (wcscat, wcsdup, wcsspn, wcwidth, wcslcpy, ...), <search.h> (hsearch, tsearch,
 // lsearch, insque), <stdlib.h> (putenv, strtonum, reallocarray, getsubopt, heapsort,
-// mergesort, radixsort, quick_exit, a64l/l64a, mkostemp, mkdtemps), <time.h> (timelocal,
+// mergesort, radixsort, quick_exit, a64l/l64a, mkdtemps), <time.h> (timelocal,
 // timespec_get, posix2time), <ctype.h> (digittoint, ishexnumber, isnumber, ...) and the BSD
 // and System V signal calls over sigaction/sigprocmask (sigset, sighold, sigblock,
 // siginterrupt, psignal, sys_siglist; sigpause is process/process_model.cpp's), dprintf, the
@@ -653,22 +653,6 @@ void install_stdlib(const std::shared_ptr<State>& state) {
             for (std::uint32_t index = 0; index < count; ++index) m.write64(base + index * 8ULL, keys[index].second);
             return 0;
         });
-    // mkostemp(template, oflags) / mkostemps(template, suffixlen, oflags): mkstemp(s), then the
-    // extra open flags (O_APPEND 0x8, O_SHLOCK/O_EXLOCK, O_CLOEXEC 0x1000000) on the descriptor.
-    const auto with_flags = [state](std::uint64_t descriptor, std::uint64_t flags) -> std::uint64_t {
-        if (static_cast<std::int32_t>(descriptor) < 0) throw LibcError{state->guest_errno()};
-        if (flags & 0x1000000) static_cast<void>(state->call("_fcntl", {descriptor, 2, 1}));          // F_SETFD FD_CLOEXEC
-        if (flags & 0x8) static_cast<void>(state->call("_fcntl", {descriptor, 4, 0x8}));              // F_SETFL O_APPEND
-        return descriptor;
-    };
-    install(state, "_mkostemp", [state, with_flags](auto& s, auto&) {
-        if (s.x[1] & ~(0x8ULL | 0x10ULL | 0x20ULL | 0x1000000ULL)) throw LibcError{einval};
-        return with_flags(state->call("_mkstemp", {s.x[0]}), s.x[1]);
-    });
-    install(state, "_mkostemps", [state, with_flags](auto& s, auto&) {
-        if (s.x[2] & ~(0x8ULL | 0x10ULL | 0x20ULL | 0x1000000ULL)) throw LibcError{einval};
-        return with_flags(state->call("_mkstemps", {s.x[0], s.x[1]}), s.x[2]);
-    });
     // char* mkdtemps(char* template, int suffixlen): the X's before the suffix replaced until
     // mkdir(0700) succeeds.
     install(state, "_mkdtemps", [state](auto& s, auto& m) -> std::uint64_t {

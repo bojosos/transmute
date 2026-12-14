@@ -6,6 +6,8 @@
 #define O_RDWR 2
 #define O_NONBLOCK 4
 #define O_APPEND 8
+#define O_SHLOCK 0x10
+#define O_EXLOCK 0x20
 #define O_SYNC 0x80
 #define O_DSYNC 0x400000
 #define O_CREAT 0x200

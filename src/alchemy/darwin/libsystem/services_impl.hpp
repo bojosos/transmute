@@ -2557,7 +2557,7 @@ public:
         if (!value.ends_with("/")) value += '/';
         return value;
     }
-    int private_temporary_file(const std::filesystem::path& name, bool anonymous) {
+    int private_temporary_file(const std::filesystem::path& name, bool anonymous, std::uint32_t flags = 0) {
         if (is_random_device(name)) throw ServiceError{eperm};
         auto record = std::make_shared<File>();
         const auto opened = host::files::open(path_text(name), host::files::Access::read_write, host::files::Create::create_new,
@@ -2566,7 +2566,10 @@ public:
         record->native = *opened;
         bool linked = true;
         try {
-            record->readable = true; record->writable = true; record->path = name; record->flags = 2;
+            record->readable = true; record->writable = true; record->path = name;
+            // Publish the descriptor with its initial status and close-on-exec flags.
+            record->flags = 2 | (flags & 8);
+            record->cloexec = (flags & 0x1000000) != 0;
             record->flock_owner = std::make_shared<FlockOwner>();
             if (anonymous) {
                 if (const auto removed = host::files::remove_open(record->native); !removed) throw ServiceError{file_failure(removed.error())};
@@ -2580,7 +2583,9 @@ public:
         }
     }
     std::uint64_t create_temporary(transmute::GuestMemory& memory, std::uint64_t address,
-        std::uint64_t suffix_length, bool directory) {
+        std::uint64_t suffix_length, bool directory, std::uint32_t flags = 0) {
+        // Darwin mkostemp(s) accepts O_APPEND, O_SHLOCK, O_EXLOCK and O_CLOEXEC.
+        if (flags & ~(0x8U | 0x10U | 0x20U | 0x1000000U)) throw ServiceError{einval};
         const auto specification = text(memory, address);
         validate(memory, address, specification.size() + 1, true);
         if (suffix_length > specification.size() ||
@@ -2615,9 +2620,13 @@ public:
                 catch (...) { std::error_code ignored; std::filesystem::remove(name, ignored); throw; }
             }
             int descriptor;
-            try { descriptor = private_temporary_file(name, false); }
+            try { descriptor = private_temporary_file(name, false, flags); }
             catch (const ServiceError& error) { if (error.value == eexist) continue; throw; }
-            try { put_text(memory, address, candidate); return static_cast<std::uint64_t>(descriptor); }
+            try {
+                if (flags & 0x30) static_cast<void>(flock(descriptor, (flags & 0x20) ? 2 : 1));
+                put_text(memory, address, candidate);
+                return static_cast<std::uint64_t>(descriptor);
+            }
             catch (...) { static_cast<void>(close(descriptor)); std::error_code ignored; std::filesystem::remove(name, ignored); throw; }
         }
         throw ServiceError{eexist};

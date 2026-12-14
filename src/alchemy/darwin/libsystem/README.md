@@ -62,7 +62,7 @@ libproc, SysV IPC), for `/usr/lib/libSystem.B.dylib` and its re-exports.
 * **Core libc additions** (both builds, `misc/libc_extra.cpp`, installed last by
   `install_darwin_support`): string and wide-string helpers, `<search.h>`,
   stdlib (putenv, strtonum, reallocarray, getsubopt, heapsort/mergesort/radixsort,
-  quick_exit, a64l/l64a, mkostemp(s), mkdtemps), time (timelocal,
+  quick_exit, a64l/l64a, mkdtemps), time (timelocal,
   timespec_get; setting the clock is EPERM), ctype extensions, the BSD and
   System V signal calls over sigaction/sigprocmask, dprintf, the `_unlocked` stdio forms, dirname_r/basename_r,
   mkpath_np, ftw/nftw and ether_ntoa/aton.

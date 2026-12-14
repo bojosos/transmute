@@ -1179,6 +1179,14 @@ void DarwinServices::Impl::install_file_services() {
         if (suffix < 0) throw ServiceError{einval};
         return create_temporary(m, s.x[0], static_cast<std::uint64_t>(suffix), false);
     });
+    install("_mkostemp", [this](auto& s, auto& m) {
+        return create_temporary(m, s.x[0], 0, false, static_cast<std::uint32_t>(s.x[1]));
+    });
+    install("_mkostemps", [this](auto& s, auto& m) {
+        const auto suffix = static_cast<std::int32_t>(s.x[1]);
+        if (suffix < 0) throw ServiceError{einval};
+        return create_temporary(m, s.x[0], static_cast<std::uint64_t>(suffix), false, static_cast<std::uint32_t>(s.x[2]));
+    });
     install("_mkdtemp", [this](auto& s, auto& m) { return create_temporary(m, s.x[0], 0, true); }, 0);
     install("_tmpfile", [this](auto&, auto&) {
         const auto directory = translate_path(temporary_directory());

@@ -19,6 +19,26 @@ _Static_assert(offsetof(struct dirent, d_name) == 21 && sizeof(struct dirent) ==
 _Static_assert(offsetof(FTSENT, fts_info) == 88 && offsetof(FTSENT, fts_name) == 104 &&
                sizeof(FTSENT) == 112 && sizeof(FTS) == 72, "Darwin FTS ABI");
 
+static int check_temporary_flags(void) {
+    char path[] = "/tmp/alchemy-flags-XXXXXX.tmp", bytes[2];
+    if (mkostemp(path, O_CREAT) != -1 || errno != EINVAL ||
+        mkostemps(path, -1, 0) != -1 || errno != EINVAL ||
+        strcmp(path, "/tmp/alchemy-flags-XXXXXX.tmp")) return 102;
+
+    int fd = mkostemps(path, 4, O_APPEND | O_CLOEXEC | O_EXLOCK);
+    if (fd < 0) return 103;
+    int result = 0;
+    if (strcmp(path + sizeof path - 5, ".tmp") || fcntl(fd, F_GETFD) != FD_CLOEXEC ||
+        fcntl(fd, F_GETFL) != (O_RDWR | O_APPEND)) result = 104;
+    if (write(fd, "a", 1) != 1 || lseek(fd, 0, SEEK_SET) != 0 || write(fd, "b", 1) != 1 ||
+        pread(fd, bytes, 2, 0) != 2 || memcmp(bytes, "ab", 2)) result = 105;
+    int second = open(path, O_RDONLY | O_SHLOCK | O_NONBLOCK);
+    if (second != -1 || errno != EWOULDBLOCK) result = 106;
+    if (second >= 0) close(second);
+    if (close(fd) || unlink(path)) return 107;
+    return result;
+}
+
 static int check_copy(void) {
     char source[] = "/tmp/alchemy-src-XXXXXX", target[] = "/tmp/alchemy-dst-XXXXXX";
     int from = mkstemp(source), to = mkstemp(target), result = 40;
@@ -371,6 +391,7 @@ int main(void) {
     }
     int status;
     if (waitpid(child, &status, 0) != child || !WIFSIGNALED(status) || WTERMSIG(status) != SIGSEGV) return 16;
+    if ((result = check_temporary_flags())) return result;
     if ((result = check_copy())) return result;
     puts("SDK directory passed");
     return 0;
