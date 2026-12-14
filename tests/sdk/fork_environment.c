@@ -2,6 +2,7 @@
 #include <dispatch/dispatch.h>
 #include <dlfcn.h>
 #include <errno.h>
+#include <locale.h>
 #include <pthread.h>
 #include <signal.h>
 #include <spawn.h>
@@ -12,6 +13,7 @@
 #include <sys/mman.h>
 #include <sys/wait.h>
 #include <unistd.h>
+#include <wchar.h>
 
 extern char **environ;
 extern void __stack_chk_fail(void) __attribute__((noreturn));
@@ -152,6 +154,40 @@ static int fork_stdio(void) {
     if (!reaped(pid) || fputs("parent\n", stdout) < 0 || setvbuf(stdout, NULL, _IONBF, 0) ||
         dup2(saved, 1) != 1 || close(saved)) return 0;
     return pipe_equals(p[0], "held-child\nheld-parent\n");
+}
+
+static int fork_stdio_input(void) {
+    int empty[2], saved_in = dup(0), saved_out = dup(1);
+    if (saved_in < 0 || saved_out < 0 || pipe(empty) || close(empty[1]) ||
+        dup2(empty[0], 0) != 0 || close(empty[0])) return 0;
+    // EOF on the empty pipe and a failed write are independent sticky flags.
+    if (fgetc(stdin) != EOF || fputc('!', stdin) != EOF || !feof(stdin) || !ferror(stdin)) return 0;
+    pid_t pid = fork();
+    if (!pid) {
+        if (!feof(stdin) || !ferror(stdin) || (stdin->_flags & 0x60) != 0x60) _exit(40);
+        clearerr(stdin);
+        if (feof(stdin) || ferror(stdin) || (stdin->_flags & 0x60)) _exit(41);
+        _exit(0);
+    }
+    if (!reaped(pid) || !feof(stdin) || !ferror(stdin)) return 0;
+
+    // A pushed NUL clears EOF only. Reopen stdout for reading to check that
+    // the child retains its new access mode and its bound wide encoding.
+    if (ungetc(0, stdin) != 0 || feof(stdin) || !ferror(stdin) ||
+        freopen("/dev/null", "r", stdout) != stdout || !setlocale(LC_CTYPE, "en_US.UTF-8") ||
+        ungetwc(0x1f642, stdout) != 0x1f642 || !setlocale(LC_CTYPE, "C")) return 0;
+    pid = fork();
+    if (!pid) {
+        if (feof(stdin) || !ferror(stdin) || (stdin->_flags & 0x60) != 0x40 ||
+            fgetc(stdin) != 0 || ungetc('c', stdin) != 'c') _exit(42);
+        if ((stdout->_flags & 0x1c) != 4 || fwide(stdout, 0) <= 0 ||
+            getwc(stdout) != 0x1f642 || ungetwc(0x20ac, stdout) != 0x20ac) _exit(43);
+        _exit(0);
+    }
+    if (!reaped(pid) || fgetc(stdin) != 0 || getwc(stdout) != 0x1f642) return 0;
+    clearerr(stdin);
+    return freopen("/dev/null", "w", stdout) == stdout &&
+           dup2(saved_in, 0) == 0 && dup2(saved_out, 1) == 1 && !close(saved_in) && !close(saved_out);
 }
 
 // Prime the generator before fork. The marker also rules out a false pass
@@ -317,6 +353,7 @@ int main(int argc, char **argv) {
     if (!fork_abort(direct)) return 31;
     if (!fork_abort(stack_check)) return 32;
     if (process_mode) {
+        if (!fork_stdio_input()) return 39;
         if (!fork_abort(caught)) return 33;
         if (!fork_abort(thread)) return 34;
         if (!fork_abort(queue)) return 35;

@@ -703,15 +703,25 @@ void DarwinServices::Impl::install_all() {
         if (cloexec) flags |= 0x1000000;
         return flags;
     };
+    const auto open_stdio = [this](auto& memory, std::uint64_t path_address, std::uint64_t flags) {
+        const auto descriptor = open(memory, path_address, flags, 0666);
+        // Darwin positions a newly opened append stream at EOF before its
+        // first ftell. fdopen, which adopts an existing position, skips this.
+        if (flags & 8) {
+            try { static_cast<void>(seek(descriptor, 0, 2)); }
+            catch (const ServiceError&) {} // An append stream need not be seekable.
+        }
+        return descriptor;
+    };
     // Darwin's extended entry points do not charge STREAM_MAX. Opening a
     // new descriptor still checks RLIMIT_NOFILE in both variants.
     for (const bool counted : {true, false}) {
-        install(counted ? "_fopen" : "_fopen$DARWIN_EXTSN", [this, fopen_flags, counted](auto& s, auto& m) {
+        install(counted ? "_fopen" : "_fopen$DARWIN_EXTSN", [this, fopen_flags, open_stdio, counted](auto& s, auto& m) {
             libc_hooks.notify(LibcHooks::cstring, s.x[0]);
             libc_hooks.notify(LibcHooks::cstring, s.x[1]);
             const auto flags = fopen_flags(text(m, s.x[1], 16));
             StreamSlot slot(*this, counted);
-            const auto descriptor = open(m, s.x[0], flags, 0666);
+            const auto descriptor = open_stdio(m, s.x[0], flags);
             try { return new_stream(descriptor, slot, flags & 3); }
             catch (...) { static_cast<void>(close(descriptor)); throw; }
         }, 0);
@@ -722,7 +732,7 @@ void DarwinServices::Impl::install_all() {
             return new_stream(descriptor, fopen_flags(text(m, s.x[1], 16)), counted);
         }, 0);
     }
-    install("_freopen", [this, fopen_flags](auto& s, auto& m) {
+    install("_freopen", [this, fopen_flags, open_stdio](auto& s, auto& m) {
         if (!s.x[0]) throw ServiceError{einval}; // mode-only changes are unsupported
         libc_hooks.notify(LibcHooks::cstring, s.x[0]);
         libc_hooks.notify(LibcHooks::cstring, s.x[1]);
@@ -734,7 +744,7 @@ void DarwinServices::Impl::install_all() {
         // unread bytes, error indicators and the old stream's orientation.
         const auto flags = fopen_flags(text(m, s.x[1], 16));
         flush_output(m, value);
-        const auto descriptor = open(m, s.x[0], flags, 0666);
+        const auto descriptor = open_stdio(m, s.x[0], flags);
         if (descriptor != value.descriptor) {
             try { static_cast<void>(duplicate(descriptor, 0, value.descriptor, (flags & 0x1000000) != 0)); }
             catch (...) { static_cast<void>(close(descriptor)); throw; }

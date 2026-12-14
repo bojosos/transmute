@@ -301,6 +301,12 @@ mappings, and the parent can collect status with `waitpid`.
   dispositions and mask, the inactive alternate stack and guest credentials.
   Pending signals start empty. Shared file and anonymous mappings use inherited
   sections, so writes remain visible across processes.
+* The child gets its own copy of the three standard `FILE` records, including
+  their access modes, pending output, EOF and error indicators, byte or wide
+  orientation, and one character of pushback. Clearing an error or consuming a
+  pushed character in the child leaves the parent's stream state intact.
+  The underlying descriptors still share their file positions. Other `FILE`
+  records, including streams returned by `fdopen`, are outside the snapshot.
 * This is an eager copy with a 64 MiB snapshot budget, up to 65,536 tracked
   allocations and 4,096 shared mappings. There is no copy-on-write. Host-side
   framework objects, GUI and GPU resources and arbitrary JIT state are outside
@@ -330,7 +336,8 @@ The Windows `alchemy_sdk_staged` test also builds
 fork modes at two load addresses. It checks cached environment pointers in
 process mode, replacing and restoring a vector after a failed `execvp`,
 passing an explicit environment to `execve`, and the parent's subsequent
-`posix_spawn`.
+`posix_spawn`. Both modes check buffered standard output. Process mode also
+checks EOF, stream errors, byte and wide pushback and a reopened standard stream.
 
 ### Default worker mode
 

@@ -8,7 +8,7 @@
 namespace alchemy {
 
 class ForkSnapshot {
-    static constexpr std::uint64_t version = 0x374b524f464d4c41ULL;
+    static constexpr std::uint64_t version = 0x384b524f464d4c41ULL;
     static constexpr std::size_t max_ranges = 65536;
     using Memory = transmute::GuestMemory;
     using Range = std::pair<std::uint64_t, std::uint64_t>;
@@ -325,20 +325,28 @@ public:
     }
 
     // The standard FILE records are installed at deterministic addresses.
-    // Their buffers are already in the copied stack, heap or image. Carry
-    // the mode and cursor as well, without prematurely flushing either copy.
+    // Their buffers are already in the copied stack, heap or image. Rebuild
+    // the public FILE prefix from stream state without flushing either copy.
     template<class Services>
-    static void write_stdio(Writer& out, Services& services) {
+    static void write_stdio(Writer& out, Services& services, Memory& memory) {
         std::lock_guard lock(services.mutex);
-        for (const auto address : services.standard_streams) {
+        for (std::size_t index = 0; index < services.standard_streams.size(); ++index) {
+            const auto address = services.standard_streams[index];
             out.word(address);
             const auto found = services.streams.find(address);
             out.word(found != services.streams.end());
             if (found == services.streams.end()) continue;
             const auto& stream = found->second;
+            if (stream.backend || stream.descriptor != static_cast<int>(index) || !stream.counted)
+                throw ProcessError(45, "reused standard FILE address at fork");
             const auto& buffer = *stream.buffer;
             out.word(buffer.mode); out.word(buffer.data); out.word(buffer.size); out.word(buffer.used); out.word(buffer.owned);
             out.word(static_cast<unsigned>(stream.orientation + 1)); out.word(stream.utf8);
+            // freopen can change the access mode. dup2 alone leaves it alone.
+            out.word(memory.read8(address + 16) & 0x1cU);
+            out.word(memory.read8(address + 17) & 1U); // __SAPP
+            out.word(stream.eof); out.word(stream.error);
+            out.word(static_cast<unsigned>(stream.pushed + 1)); // zero is empty, one is a pushed NUL
         }
     }
 
@@ -371,6 +379,19 @@ public:
             }
             stream.orientation = static_cast<int>(in.count(2)) - 1;
             stream.utf8 = in.count(1) != 0;
+            if (stream.utf8 && stream.orientation != 1) Reader::bad();
+            const auto access = in.count(0x10);
+            const auto append = in.count(1);
+            if (access != 4 && access != 8 && access != 16) Reader::bad();
+            if (access == 4 && (append || buffer.used)) Reader::bad();
+            stream.eof = in.count(1) != 0;
+            stream.error = in.count(1) != 0;
+            stream.pushed = static_cast<int>(in.count(stream.utf8 ? 0x110000U : 256U)) - 1;
+            if (stream.pushed >= 0 && (access == 8 || stream.eof ||
+                !unicode_scalar(static_cast<std::uint32_t>(stream.pushed)))) Reader::bad();
+            memory.write8(address + 16, static_cast<std::uint8_t>(access |
+                (stream.eof ? 0x20U : 0U) | (stream.error ? 0x40U : 0U)));
+            memory.write8(address + 17, static_cast<std::uint8_t>(append));
             services.publish_buffer(memory, stream);
         }
     }
@@ -442,7 +463,7 @@ public:
         }
         out.word(table.slots.size());
         for (const auto& [fd, slot] : table.slots) { out.word(static_cast<unsigned>(fd)); out.word(slot.cloexec); }
-        write_stdio(out, services);
+        write_stdio(out, services, engine);
         {
             std::lock_guard lock(services.mutex);
             write_sections(out, services, sections);

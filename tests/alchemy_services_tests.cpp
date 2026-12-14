@@ -350,7 +350,21 @@ void files_stdio_syscalls() {
     require(f.call("_fseek", {stream, 0, 0}) == 0 && f.call("_feof", {stream}) == 0, "stdio seek did not clear EOF");
     require(f.call("_ungetc", {'Q', stream}) == 'Q' && f.call("_getc", {stream}) == 'Q' &&
         f.call("_getc", {stream}) == 0, "stdio pushback lost a character");
-    require(f.call("_fclose", {stream}) == 0 && f.call("_unlink", {pathname}) == 0, "stdio/file cleanup failed");
+    require(!f.call("_fclose", {stream}), "close read stream");
+    const auto append = f.call("_fopen", {pathname, f.string("a+")});
+    require(append && f.call("_ftell", {append}) == payload.size() && !f.call("_setvbuf", {append, 0, 0, 16}) &&
+            f.call("_fputc", {'!', append}) == '!' && f.call("_ftell", {append}) == payload.size() + 1,
+            "fopen append starts at EOF and counts pending output");
+    require(f.call("_freopen", {pathname, f.string("a"), append}) == append &&
+            f.call("_ftell", {append}) == payload.size() + 1 && !f.call("_fseek", {append, 1, 0}),
+            "freopen append positions after flushing the old stream");
+    const auto append_fd = f.call("_dup", {f.call("_fileno", {append})});
+    const auto adopted = f.call("_fdopen", {append_fd, f.string("a")});
+    require(adopted && (f.call("_fcntl", {append_fd, 3}) & 8) && f.call("_ftell", {adopted}) == 1 &&
+            f.call("_fputc", {'?', adopted}) == '?' && !f.call("_fflush", {adopted}) &&
+            f.call("_ftell", {adopted}) == payload.size() + 2 && !f.call("_fclose", {adopted}),
+            "fdopen preserves the position of an O_APPEND descriptor until write");
+    require(!f.call("_fclose", {append}) && !f.call("_unlink", {pathname}), "stdio/file cleanup failed");
 }
 
 void stdio_descriptor_modes() {
