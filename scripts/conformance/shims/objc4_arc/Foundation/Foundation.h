@@ -6,6 +6,7 @@
 #import <CoreFoundation/CoreFoundation.h>
 
 @class NSData, NSError, NSEnumerator, NSDictionary;
+typedef NSUInteger NSStringEncoding;
 enum { NSNotFound = __LONG_MAX__, NSUTF8StringEncoding = 4 };
 
 @interface NSException : NSObject
@@ -39,12 +40,30 @@ typedef struct {
 + (instancetype)stringWithFormat:(NSString *)format, ...;
 + (instancetype)stringWithUTF8String:(const char *)text;
 - (instancetype)initWithFormat:(NSString *)format, ...;
-- (instancetype)initWithData:(NSData *)data encoding:(NSUInteger)encoding;
+- (instancetype)initWithData:(NSData *)data encoding:(NSStringEncoding)encoding;
+- (NSData *)dataUsingEncoding:(NSStringEncoding)encoding;
 - (const char *)UTF8String;
+- (NSUInteger)length;
+- (int)intValue;
+- (NSInteger)integerValue;
+- (long long)longLongValue;
+- (float)floatValue;
+- (double)doubleValue;
 - (BOOL)isEqualToString:(NSString *)other;
 @end
 @interface NSMutableString : NSString
 - (void)setString:(NSString *)value;
+@end
+@interface NSData : NSObject
++ (instancetype)dataWithContentsOfFile:(NSString *)path;
+@end
+@interface NSFileManager : NSObject
++ (NSFileManager *)defaultManager;
+- (BOOL)fileExistsAtPath:(NSString *)path;
+@end
+@interface NSFileHandle : NSObject
++ (NSFileHandle *)fileHandleWithStandardOutput;
+- (void)writeData:(NSData *)data;
 @end
 @interface NSNumber : NSObject
 + (instancetype)numberWithBool:(BOOL)value;

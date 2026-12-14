@@ -28,6 +28,7 @@ FOUNDATION_TESTS = ARC_LAYOUTS | {
     "02-concurrentcat", "blocksAsImps", "cacheflush-constant", "initializeVersusWeak",
     "nonpointerisa", "nsexc", "rr-autorelease", "rr-autorelease-stacklogging",
     "rr-nsautorelease", "supported-inline-refcnt", "taggedNSPointers",
+    "nscdtors", "preAttachedCategories", "unexpectedBuildOutput",
 }
 WARNINGS = ["-W", "-Wall", "-Wno-deprecated-volatile", "-Wno-undef-prefix", "-Wno-unknown-warning-option",
             "-Wno-objc-load-method", "-Wno-objc-weak-compat", "-Wno-arc-bridge-casts-disallowed-in-nonarc",
@@ -121,7 +122,11 @@ def build(ctx):
                 cmd += ["-I", str(c.HERE / "shims" / "objc4_arc")]
         if link:
             # Libraries go before -x, which would otherwise make them source files.
-            libs = (["-lobjc"] if language.startswith("objective") else []) + (ctx.cxx_link_flags() if cxx else [])
+            libs = ["-lobjc"] if language.startswith("objective") else []
+            if cxx:
+                # The guest pack contains the versioned dylib only. Prevent
+                # clang++ from adding a second, unversioned -lc++ lookup.
+                libs += ["-nostdlib++", *ctx.cxx_link_flags()]
             i = cmd.index("-x")
             cmd[i:i] = libs
         else:

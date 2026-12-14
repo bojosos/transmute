@@ -11,6 +11,22 @@ from suites import objc4
 
 
 class RecipeTests(unittest.TestCase):
+    def test_explicit_cxx_library_precedes_source_language(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            (root / "test").mkdir()
+            (root / "runtime").mkdir()
+            (root / "test" / "example.mm").write_text("// TEST_CONFIG MEM=mrc\n")
+            ctx = SimpleNamespace(out=root / "out", source=lambda _: root,
+                                  clangxx="clang++", cflags=lambda **_: ["-O1"],
+                                  cxx_link_flags=lambda: ["-Lpack", "pack/libc++.1.dylib"])
+            with patch.object(objc4, "run_in", return_value="") as run:
+                objc4.build(ctx)
+            command, _ = run.call_args.args
+            self.assertEqual(command[0], "clang++")
+            self.assertIn("-nostdlib++", command)
+            self.assertLess(command.index("pack/libc++.1.dylib"), command.index("-x"))
+
     def test_foundation_header_scope_preserves_test_flags(self):
         names = {"04-load-image-notification", "05-load-image-notification2",
                  "accessors", "foreach", "literals", "subscripting", "uniquelyref"}
@@ -61,6 +77,16 @@ class RecipeTests(unittest.TestCase):
 
 
 class OutputTests(unittest.TestCase):
+    def test_long_log_includes_earliest_failure_and_final_summary(self):
+        prefix = "[PASS] ok\n" * 800
+        summary = "[FAIL] parser: 1 failure(s)\n"
+        detail = "[FAIL] rounding input 0x1.fffffffffffffp-1023\n"
+        output = objc4.c.output_excerpt(prefix + detail + prefix + summary)
+        self.assertIn(detail, output)
+        self.assertTrue(output.endswith(summary))
+        self.assertLessEqual(len(output), 4000)
+        self.assertEqual(objc4.c.output_excerpt(prefix), prefix[-4000:])
+
     def classify(self, output, code, crashes=False):
         test = objc4.c.Result("objc4/example", "FAIL" if code else "PASS", code, 0, "", output)
         info = {"expected": ["marker"], "crashes": crashes}

@@ -255,7 +255,19 @@ class Context:
         seconds = time.monotonic() - start
         text = log.read_bytes().decode("utf-8", "replace")
         code = proc.returncode
-        return Result(test.name, status or exit_status(code, text), code, round(seconds, 2), "", text[-4000:])
+        return Result(test.name, status or exit_status(code, text), code, round(seconds, 2), "", output_excerpt(text))
+
+
+def output_excerpt(text):
+    # A long run of passing input vectors can bury the first assertion,
+    # leaving only the total failure count in the artifact. Keep both.
+    tail = text[-4000:]
+    if len(text) > len(tail):
+        failure = re.search(r"(?m)^(?:\[FAIL\]|BAD:).*", text)
+        if failure and failure.start() < len(text) - len(tail):
+            first = failure[0][:1000] + "\n...\n"
+            return first + tail[len(first):]
+    return tail
 
 
 def exit_status(code, text):
@@ -618,11 +630,12 @@ def cmd_gate(ctx, suite, module, args):
         if kind == "flaky" and timeout:
             t.timeout = timeout
     results = {r.name: r for r in run_tests(ctx, module, tests, args)}
-    for r in results.values():
-        # The guest libc++ comes from artifacts/ (scripts/build_alchemy_llvm.ps1), which a CI runner
-        # does not have; a C++ test there cannot build.
-        if r.status == "BUILD" and re.search(r"libc\+\+\.1\.dylib", r.output):
-            r.status, r.detail = "SKIP", "not on a CI runner: needs the guest libc++ from artifacts/"
+    # An explicitly empty runtime directory is useful for a standalone
+    # provider audit. Never mask a link failure when the library is present.
+    if args.runtime_dir and not (ctx.runtime_dirs[0] / "libc++.1.dylib").is_file():
+        for r in results.values():
+            if r.status == "BUILD" and re.search(r"libc\+\+\.1\.dylib", r.output):
+                r.status, r.detail = "SKIP", "requested runtime directory lacks guest libc++"
 
     def decides(r):
         expected = baseline.get(r.name, {}).get("expected")

@@ -82,8 +82,12 @@ python -I scripts/conformance/conformance.py gate all --alchemy build\Release\al
 - `ci.tsv` lists known-flaky tests and tests a hosted runner cannot run honestly. A flaky test runs
   once, with the shorter timeout `ci.tsv` gives it, and never decides the job. A skipped test is reported as skipped, with its
   reason, and never counts as a pass.
-- C++ tests need the guest libc++ from `artifacts/`, which a runner lacks. The gate reports them as
-  skipped.
+- Both hosts use one cached set of arm64 guest libraries built from pinned
+  LLVM 19.1.5 with Alchemy's headers. The CI job builds libunwind, libc++abi,
+  compiler builtins and libc++, and supplies libc++ headers for Objective-C++
+  and dispatch. A linker error counts as a build failure. For a separate local
+  check without these libraries, pass the same empty `--runtime-dir` to
+  `build` and `gate`. Cases missing the explicitly omitted libc++ are skipped.
 - Pushes and pull requests run `gate --quick`. It omits baseline `FAIL`,
   `XFAIL`, `BUILD` and `SKIP` cases unless they have build errors or a flaky rule.
   Wednesday and manual runs include the full selection, still applying CI rules.

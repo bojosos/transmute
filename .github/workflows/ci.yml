@@ -6,8 +6,8 @@
 #   The runner has no Vulkan SDK, so Metal builds without a device (its headless
 #   shells) and the Vulkan-only tests are left out.
 #
-# The runner has no artifacts/ directory (guest LLVM, Swift and Expat runtimes,
-# application roots), and CMake leaves out the tests that need it.
+# CMake builds without local artifacts (Swift, Expat, app roots). Both conformance
+# jobs get the same LLVM guest libraries, built in parallel with the host engines.
 #
 # * conformance: runs the conformance suites (scripts/conformance/README.md) under the fx
 #   job's alchemy-fx and fails only on regressions against scripts/conformance/baseline/.
@@ -225,6 +225,61 @@ jobs:
         if: always()
         run: if command -v ccache >/dev/null; then ccache --show-stats; fi
 
+  # One set of arm64 Mach-O libraries for both host platforms. Cache only the
+  # final libraries, provenance, notices and headers needed by the C++ tests.
+  guest_llvm:
+    name: Guest LLVM runtimes (arm64 macOS)
+    runs-on: windows-latest
+    timeout-minutes: 30
+    defaults:
+      run:
+        shell: powershell
+    steps:
+      - run: git config --global core.autocrlf false
+      - uses: actions/checkout@v5
+      - name: Restore guest libraries and libc++ headers
+        id: guest_cache
+        uses: actions/cache@v4
+        with:
+          path: ${{ runner.temp }}/guest-llvm.tar
+          key: conformance-llvm-v1-${{ hashFiles('runtime/include/**', 'runtime/THIRD_PARTY_NOTICES.md', 'scripts/build_alchemy_llvm.ps1') }}
+      - name: Check out the pinned LLVM runtime sources
+        if: steps.guest_cache.outputs.cache-hit != 'true'
+        uses: actions/checkout@v5
+        with:
+          repository: llvm/llvm-project
+          ref: ab4b5a2db582958af1ee308a790cfdb42bd24720
+          path: artifacts/alchemy-llvm-source
+          persist-credentials: false
+          sparse-checkout: |
+            compiler-rt/lib/builtins
+            libunwind/include
+            libunwind/src
+            libcxxabi/include
+            libcxxabi/src
+            libcxx/include
+            libcxx/src
+      - name: Build and pack LLVM with the Alchemy SDK
+        if: steps.guest_cache.outputs.cache-hit != 'true'
+        run: |
+          . scripts/dev/build_env.ps1 -CacheDirectory "$env:RUNNER_TEMP\sccache"
+          $clang = @(
+            (Join-Path $env:VCINSTALLDIR 'Tools\Llvm\x64\bin\clang.exe'),
+            (Join-Path $env:VCINSTALLDIR 'Tools\Llvm\bin\clang.exe'),
+            (Get-Command clang.exe -ErrorAction SilentlyContinue).Source
+          ) | Where-Object { $_ -and (Test-Path -LiteralPath $_) -and (Test-Path -LiteralPath (Join-Path (Split-Path $_) 'ld64.lld.exe')) } | Select-Object -First 1
+          if (-not $clang) { throw 'Clang with ld64.lld not found' }
+          & scripts/build_alchemy_llvm.ps1 -Clang $clang
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          tar.exe -cf "$env:RUNNER_TEMP\guest-llvm.tar" '--exclude=*.o' '--exclude=*.flags' -C artifacts alchemy-llvm-arm64 alchemy-llvm-source/libcxx/include
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+      - uses: actions/upload-artifact@v4
+        with:
+          name: guest-llvm
+          path: ${{ runner.temp }}/guest-llvm.tar
+          if-no-files-found: error
+          retention-days: 1
+
   # Six open-source suites, built as SDK-free arm64 macOS programs the way conformance-macos.yml
   # builds them, run under the fx job's alchemy-fx. `conformance.py gate` fails the job only when a
   # test the baseline expects to pass fails three times in a row. Expected failures, XFAILs and
@@ -233,9 +288,9 @@ jobs:
   # scripts/conformance/ci.tsv and reported as flaky or skipped, never as passes.
   conformance:
     name: Conformance (alchemy-fx)
-    needs: windows
+    needs: [windows, guest_llvm]
     # Run after an upload even if CTest failed. Only the FX matrix leg sets this output.
-    if: ${{ !cancelled() && needs.windows.outputs.fx_artifact != '' }}
+    if: ${{ !cancelled() && needs.windows.outputs.fx_artifact != '' && needs.guest_llvm.result == 'success' }}
     runs-on: windows-latest
     timeout-minutes: 120
     defaults:
@@ -249,6 +304,10 @@ jobs:
         with:
           name: alchemy-fx
           path: ${{ runner.temp }}/fx
+      - uses: actions/download-artifact@v4
+        with:
+          name: guest-llvm
+          path: ${{ runner.temp }}
 
       # The pinned upstream sources change only with sources.json; the cache spares the upstreams a
       # download on every push. fetch_sources.py verifies what it downloads and leaves cached
@@ -265,12 +324,15 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
       - name: Build sysroot and suites
-        # C++ tests need the guest libc++ from artifacts/, which the runner lacks; the gate skips them.
         run: |
-          New-Item -ItemType Directory -Force "$env:RUNNER_TEMP\no-runtime" | Out-Null
+          New-Item -ItemType Directory -Force artifacts | Out-Null
+          tar.exe -xf "$env:RUNNER_TEMP\guest-llvm.tar" -C artifacts
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          python -I tests/test_objc4_conformance.py
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
           python -I scripts/conformance/build_sysroot.py --sources "$env:RUNNER_TEMP\conformance-sources" --out "$env:RUNNER_TEMP\conformance\sysroot"
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          python -I scripts/conformance/conformance.py build all --sources "$env:RUNNER_TEMP\conformance-sources" --out "$env:RUNNER_TEMP\conformance" --runtime-dir "$env:RUNNER_TEMP\no-runtime"
+          python -I scripts/conformance/conformance.py build all --sources "$env:RUNNER_TEMP\conformance-sources" --out "$env:RUNNER_TEMP\conformance"
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
       # --quick leaves out the tests the baseline expects to fail: they cannot regress, so the verdict
@@ -282,7 +344,7 @@ jobs:
           # The runner's file system settings that ci.tsv's skips name.
           cmd /c "fsutil behavior query disablelastaccess 2>&1"
           $scope = @(); if ($env:QUICK -eq 'true') { $scope = @('--quick') }
-          python -I scripts/conformance/conformance.py gate all @scope --out "$env:RUNNER_TEMP\conformance" --alchemy "$env:RUNNER_TEMP\fx\alchemy-fx.exe" --runtime-dir "$env:RUNNER_TEMP\no-runtime" --jobs 4 --tsv "$env:RUNNER_TEMP\conformance\conformance-results.tsv"
+          python -I scripts/conformance/conformance.py gate all @scope --out "$env:RUNNER_TEMP\conformance" --alchemy "$env:RUNNER_TEMP\fx\alchemy-fx.exe" --jobs 4 --tsv "$env:RUNNER_TEMP\conformance\conformance-results.tsv"
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
       # Results only (status, verdict and output tail of each test), no programs.
@@ -297,8 +359,8 @@ jobs:
 
   conformance-linux:
     name: Conformance (alchemy-fx, linux)
-    needs: linux
-    if: ${{ !cancelled() && needs.linux.outputs.fx_artifact != '' }}
+    needs: [linux, guest_llvm]
+    if: ${{ !cancelled() && needs.linux.outputs.fx_artifact != '' && needs.guest_llvm.result == 'success' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 120
     steps:
@@ -320,6 +382,10 @@ jobs:
         with:
           name: alchemy-fx-linux
           path: ${{ runner.temp }}/fx
+      - uses: actions/download-artifact@v4
+        with:
+          name: guest-llvm
+          path: ${{ runner.temp }}
 
       - name: Cache sources
         uses: actions/cache@v4
@@ -332,9 +398,11 @@ jobs:
 
       - name: Build sysroot and suites
         run: |
-          mkdir -p "$RUNNER_TEMP/no-runtime"
+          mkdir -p artifacts
+          tar -xf "$RUNNER_TEMP/guest-llvm.tar" -C artifacts
+          python3 -I tests/test_objc4_conformance.py
           python3 -I scripts/conformance/build_sysroot.py --sources "$RUNNER_TEMP/conformance-sources" --out "$RUNNER_TEMP/conformance/sysroot"
-          python3 -I scripts/conformance/conformance.py build all --sources "$RUNNER_TEMP/conformance-sources" --out "$RUNNER_TEMP/conformance" --runtime-dir "$RUNNER_TEMP/no-runtime"
+          python3 -I scripts/conformance/conformance.py build all --sources "$RUNNER_TEMP/conformance-sources" --out "$RUNNER_TEMP/conformance"
 
       - name: Run suites under alchemy-fx and compare with the baselines
         env:
@@ -346,7 +414,6 @@ jobs:
           python3 -I scripts/conformance/conformance.py gate all "${scope[@]}" \
             --out "$RUNNER_TEMP/conformance" \
             --alchemy "$RUNNER_TEMP/fx/alchemy-fx" \
-            --runtime-dir "$RUNNER_TEMP/no-runtime" \
             --jobs 4 \
             --tsv "$RUNNER_TEMP/conformance/conformance-results.tsv"
 

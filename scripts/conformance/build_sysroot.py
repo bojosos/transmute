@@ -240,8 +240,14 @@ def main():
     # every other macro is left to the compiler.
     defined = {**unifdef.XNU_DEFINED, **unifdef.LIBC_DEFINED}
     undefined = unifdef.XNU_UNDEFINED | unifdef.LIBC_UNDEFINED
+    # libpthread's private TSD header imports the userspace definitions of
+    # these System headers. Their public install variants are empty.
+    private_cpu_headers = {inc / arch / "cpu_capabilities.h" for arch in ("machine", "arm")}
     for header in inc.rglob("*.h"):
-        rewrite(header, lambda text: unifdef.unifdef(text, defined, undefined))
+        if header in private_cpu_headers:
+            rewrite(header, lambda text: unifdef.unifdef(text, {**defined, "PRIVATE": 1}, undefined - {"PRIVATE"}))
+        else:
+            rewrite(header, lambda text: unifdef.unifdef(text, defined, undefined))
 
     # Link-only interfaces with the real install names and no exports: test programs link with
     # -undefined dynamic_lookup and Alchemy's providers supply every name at run time.
