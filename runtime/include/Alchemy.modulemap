@@ -19,6 +19,10 @@ module Dispatch [system] {
   link "System"
   export *
 }
+module simd [system] {
+  header "simd/simd.h"
+  export *
+}
 module os [system] {
   header "os/collections.h"
   header "os/collections_map.h"

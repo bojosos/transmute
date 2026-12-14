@@ -5,6 +5,7 @@
 #import <objc/message.h>
 #import <objc/runtime.h>
 #include <dispatch/dispatch.h>
+#include <simd/simd.h>
 #include <stdio.h>
 
 static_assert(sizeof(BOOL) == 1 && sizeof(NSInteger) == 8 && sizeof(NSUInteger) == 8);
@@ -16,6 +17,8 @@ static_assert(sizeof(NSOperatingSystemVersion) == 24 && sizeof(NSFastEnumeration
 static_assert(offsetof(NSFastEnumerationState, mutationsPtr) == 16);
 static_assert(sizeof(objc_super) == 16 && sizeof(NSEventMask) == 8);
 static_assert(sizeof(MTLSize) == 24 && sizeof(MTLClearColor) == 32);
+static_assert(sizeof(simd_float3) == 16 && alignof(simd_float3) == 16);
+static_assert(sizeof(vector_ulong2) == 16 && __is_same(vector_ulong2, simd_ulong2));
 static_assert(NSNotFound == 0x7fffffffffffffffL && NSControlStateValueMixed == -1);
 static_assert(NSButtonTypeSwitch == 3 && NSButtonTypeMomentaryPushIn == 7);
 static_assert(NSTextAlignmentCenter == 1 && NSTextAlignmentRight == 2);
@@ -28,6 +31,10 @@ static_assert(__is_same(decltype([((NSLayoutConstraint *)nil) priority]), float)
 static_assert(__is_same(decltype([((NSSavePanel *)nil) allowedContentTypes]), NSArray<UTType *> *));
 
 int main() {
+    vector_ulong2 keys = {1, 0x100000001UL};
+    simd_int3 mask = {-1, 1, -1};
+    if (!vector_all(keys == keys.yx.yx) || vector_any(keys == keys.yx) ||
+        simd_all(mask) || !simd_any(mask)) return 50;
     @autoreleasepool {
         Class buttonClass = NSClassFromString(@"NSButton");
         SEL title = sel_registerName("title");

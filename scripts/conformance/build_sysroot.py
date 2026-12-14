@@ -221,6 +221,8 @@ def main():
     # the downloaded projects; Alchemy's own (MIT) declare the same arm64 macOS interface (RTLD_* values
     # as in dlopen(3)).
     copy_files(REPO / "runtime" / "include", inc, ["TargetConditionals.h", "dlfcn.h"])
+    # Clang's native vector types and mask reductions for objc4's message ABI checks.
+    copy_files(REPO / "runtime" / "include" / "simd", inc / "simd", ["simd.h"])
 
     # The installs' unifdef passes: xnu's DATA_UNIFDEF for macOS (selects the MacOSX branches and drops
     # kernel and private sections) and Libc's generate_features.pl set. Their macros are disjoint, and
