@@ -1860,6 +1860,7 @@ public:
         std::shared_ptr<StreamBuffer> buffer{std::make_shared<StreamBuffer>()}; // protected by lock
         bool buffered_output{}; // descriptor table snapshot for fflush(NULL) and exit
         bool counted{};         // UNIX03 STREAM_MAX includes stdin, stdout and stderr
+        std::optional<std::uint32_t> popen_pid; // present for a shell pipe, zero while opening or closing
         std::shared_ptr<StreamBackend> backend;   // set: the stream has no descriptor (fileno is EBADF)
         int orientation{};                        // fwide: < 0 bytes, > 0 wide, 0 not yet set
         bool utf8{};                              // encoding bound when the stream becomes wide
@@ -2036,7 +2037,6 @@ public:
     std::size_t password_cursor{};
     std::array<std::uint32_t, 4> current_credentials() const;
     void set_credential(std::size_t index, std::uint32_t value);
-    std::map<std::uint64_t, std::uint32_t> popen_streams;   // FILE* -> child pid
     struct SpawnFileActions;
     struct SpawnAttributes;
     std::map<std::uint64_t, std::shared_ptr<SpawnFileActions>> spawn_actions;

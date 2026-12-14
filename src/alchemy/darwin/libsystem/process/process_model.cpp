@@ -582,7 +582,7 @@ void set_initial_vectors(Engine& engine, const transmute::CpuState& state) {
 }
 // The table a child starts from: the caller's (process table or overlay).
 template <class Impl, class Overlay>
-Overlay snapshot_table(Impl& impl, std::filesystem::path cwd, std::uint64_t umask) {
+Overlay snapshot_table(Impl& impl, std::filesystem::path cwd, std::uint64_t umask, bool for_popen = false) {
     Overlay result;
     if (Impl::overlay) { result = *Impl::overlay; return result; }
     result.cwd = std::move(cwd); result.umask = umask;
@@ -598,6 +598,13 @@ Overlay snapshot_table(Impl& impl, std::filesystem::path cwd, std::uint64_t umas
     for (const auto& [descriptor, record] : impl.files) {
         if (record->closed) continue;
         result.slots[descriptor] = {record, record->cloexec};
+    }
+    // A shell started by popen must close every earlier popen endpoint,
+    // even if the caller kept it open across ordinary execs. Inheriting a
+    // writer here can prevent the earlier command from ever seeing EOF.
+    if (for_popen) {
+        for (const auto& entry : impl.streams)
+            if (entry.second.popen_pid) result.slots.erase(entry.second.descriptor);
     }
     return result;
 }
@@ -2067,7 +2074,7 @@ void DarwinServices::Impl::install_process_services() {
     }, 0);
 
     // ---- popen, pclose, system: the built-in shell ----
-    install("_popen", [this, base_request, start, current_environment](auto& s, auto& m) -> std::uint64_t {
+    const auto open_command = [this, base_request, start, current_environment](auto& s, auto& m, bool counted) -> std::uint64_t {
         libc_hooks.notify(LibcHooks::cstring, s.x[0]);
         libc_hooks.notify(LibcHooks::cstring, s.x[1]);
         const auto command = text(m, s.x[0]);
@@ -2077,41 +2084,61 @@ void DarwinServices::Impl::install_process_services() {
             mode.find_first_of("rw", 1) != std::string::npos) throw ServiceError{einval};
         const auto ends = create_pipe(true);
         const int ours = reading ? ends[0] : ends[1], theirs = reading ? ends[1] : ends[0];
+        std::uint64_t address{};
         try {
+            // fdopen can reject a counted stream. Reserve the FILE and its
+            // command ownership before the child can produce any side effects.
+            libc_hooks.notify(LibcHooks::cstring, s.x[1]);
+            address = new_stream(ours, std::nullopt, counted);
+            {
+                std::lock_guard lock(mutex);
+                auto& file = streams.at(address);
+                file.orientation = -1;
+                file.popen_pid = 0;
+            }
             auto request = base_request(current_environment());
-            FdOverlay table = snapshot_table<Impl, FdOverlay>(*this, request.cwd, request.umask);
+            FdOverlay table = snapshot_table<Impl, FdOverlay>(*this, request.cwd, request.umask, true);
             {
                 struct Scope { FdOverlay*& slot; FdOverlay* previous; ~Scope() { slot = previous; } } scope{overlay, overlay};
                 overlay = &table;
-                static_cast<void>(duplicate(theirs, 0, reading ? 1 : 0));
+                const int target = reading ? 1 : 0;
+                if (theirs == target) set_descriptor_cloexec(target, false);
+                else static_cast<void>(duplicate(theirs, 0, target));
             }
             request.fds = child_descriptors(table);
             std::vector<std::string> argv{"sh", "-c", command};
             request.target = ExecTarget{"sh", context.executable, "/bin/sh", std::move(argv)};
-            const auto spawned = start(request, "/bin/sh");
-            static_cast<void>(close(theirs));
             if (mode.find('e') == std::string::npos) set_descriptor_cloexec(ours, false);
-            libc_hooks.notify(LibcHooks::cstring, s.x[1]); // fdopen's mode
-            const auto stream = new_stream(ours);
-            std::lock_guard lock(children_mutex);
-            popen_streams[stream] = spawned.pid;
-            return stream;
+            const auto spawned = start(request, "/bin/sh");
+            std::lock_guard lock(mutex);
+            streams.at(address).popen_pid = spawned.pid;
         } catch (...) {
             try { static_cast<void>(close(theirs)); } catch (...) {}
-            try { static_cast<void>(close(ours)); } catch (...) {}
+            try {
+                if (address) static_cast<void>(close_stream(m, stream(address)));
+                else static_cast<void>(close(ours));
+            } catch (...) {}
             throw;
         }
-    }, 0);
+        // The shell owns its copy now. A close error here must not lose the pid.
+        try { static_cast<void>(close(theirs)); } catch (const ServiceError&) {}
+        return address;
+    };
+    for (const bool counted : {true, false})
+        install(counted ? "_popen" : "_popen$DARWIN_EXTSN", [open_command, counted](auto& s, auto& m) {
+            return open_command(s, m, counted);
+        }, 0);
     install("_pclose", [this, wait_child](auto& s, auto& m) -> std::uint64_t {
         libc_hooks.notify(LibcHooks::read, s.x[0], guest_file_size);
-        libc_hooks.file(s.x[0]);
         std::uint32_t pid;
         {
-            std::lock_guard lock(children_mutex);
-            const auto found = popen_streams.find(s.x[0]);
-            if (found == popen_streams.end()) throw ServiceError{echild};
-            pid = found->second; popen_streams.erase(found);
+            std::lock_guard lock(mutex);
+            const auto found = streams.find(s.x[0]);
+            if (found == streams.end() || !found->second.popen_pid.value_or(0)) throw ServiceError{echild};
+            pid = *found->second.popen_pid;
+            found->second.popen_pid = 0;
         }
+        libc_hooks.file(s.x[0]);
         std::optional<ServiceError> failure;
         try { static_cast<void>(close_stream(m, stream(s.x[0]))); }
         catch (const ServiceError& error) { failure = error; }
@@ -2119,9 +2146,6 @@ void DarwinServices::Impl::install_process_services() {
         if (failure) throw *failure;
         return status;
     });
-    // The name with both _POSIX_C_SOURCE and _DARWIN_C_SOURCE. Darwin's version
-    // also takes "r+" (one bidirectional socket); here that mode stays EINVAL.
-    context.install_export(std::string(system_library), "_popen$DARWIN_EXTSN", *context.resolve(system_library, "_popen"));
     install("_system", [this, base_request, start, wait_child, current_environment](auto& s, auto& m) -> std::uint64_t {
         if (!s.x[0]) return 1;   // a command processor is available (the built-in shell)
         auto request = base_request(current_environment());

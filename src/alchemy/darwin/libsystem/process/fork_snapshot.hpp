@@ -448,7 +448,7 @@ public:
             out.word(found != services.streams.end());
             if (found == services.streams.end()) continue;
             const auto& stream = found->second;
-            if (stream.backend || stream.descriptor != static_cast<int>(index) || !stream.counted)
+            if (stream.backend || stream.popen_pid || stream.descriptor != static_cast<int>(index) || !stream.counted)
                 throw ProcessError(45, "reused standard FILE address at fork");
             const auto& buffer = *stream.buffer;
             out.word(buffer.mode); out.word(buffer.data); out.word(buffer.size); out.word(buffer.used); out.word(buffer.owned);

@@ -118,13 +118,19 @@ char* strerror(int);
 int strerror_r(int, char*, size_t);
 int strcoll(const char*, const char*);
 size_t strxfrm(char*, const char*, size_t);
-FILE* fopen(const char*, const char*);
-FILE* popen(const char*, const char*);
+#if defined(__APPLE__) && (defined(_DARWIN_C_SOURCE) || defined(_DARWIN_UNLIMITED_STREAMS))
+#define ALCHEMY_STREAM_SYMBOL(name) __asm__("_" #name "$DARWIN_EXTSN")
+#else
+#define ALCHEMY_STREAM_SYMBOL(name)
+#endif
+FILE* fopen(const char*, const char*) ALCHEMY_STREAM_SYMBOL(fopen);
+FILE* popen(const char*, const char*) ALCHEMY_STREAM_SYMBOL(popen);
+FILE* fdopen(int, const char*) ALCHEMY_STREAM_SYMBOL(fdopen);
+#undef ALCHEMY_STREAM_SYMBOL
 int pclose(FILE*);
 int vdprintf(int, const char*, va_list);
 int dprintf(int, const char*, ...);
 FILE* freopen(const char*, const char*, FILE*);
-FILE* fdopen(int, const char*);
 int fclose(FILE*);
 int fflush(FILE*);
 int feof(FILE*);

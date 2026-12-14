@@ -287,7 +287,7 @@ static int check_stdio_pipes(char *self) {
     return read(output[0], reply, 2) != 2 || memcmp(reply, "Pq", 2) || close(output[0]) ? 87 : 0;
 }
 
-static int check_system_tools(void) {
+static int check_system_tools(char *self) {
     struct utsname host;
     if (uname(&host) || strcmp(host.sysname, "Darwin") || strcmp(host.machine, "arm64")) return 38;
     char kernel[256];
@@ -310,6 +310,14 @@ static int check_system_tools(void) {
                          "sysctl -q hw.optional.arm64 && sysctl -n kern.osrelease hw.pagesize && "
                          "vm_stat | grep 'page size'", "r");
     if (!stream) return 35;
+    // Earlier popen descriptors remain open in the parent and must be
+    // absent from a later popen shell, even without FD_CLOEXEC.
+    const int fd = fileno(stream);
+    char command[96];
+    if (fd < 3 || fcntl(fd, F_GETFD) != 0 || setenv("SDK_STDIO_SELF", self, 1) ||
+        snprintf(command, sizeof command, "exec \"$SDK_STDIO_SELF\" check-popen-fd %d", fd) < 0) return 88;
+    FILE *probe = popen(command, "r");
+    if (unsetenv("SDK_STDIO_SELF") || !probe || pclose(probe)) return 89;
     const char expected[] = "Darwin\nDarwin 23.0.0 arm64 arm\n14.0\nhw.optional.arm64: 1\n23.0.0\n16384\n"
                             "Mach Virtual Memory Statistics: (page size of 16384 bytes)\n";
     char actual[sizeof expected];
@@ -367,6 +375,8 @@ static int check_shell(void) {
 }
 
 int main(int argc, char **argv) {
+    if (argc == 3 && !strcmp(argv[1], "check-popen-fd"))
+        return fcntl(atoi(argv[2]), F_GETFD) == -1 && errno == EBADF ? 0 : 90;
     if (argc == 2 && !strcmp(argv[1], "check-limit")) return file_limit(48) ? 0 : 4;
     if (argc == 2 && !strcmp(argv[1], "stdio-pipes")) return stdio_pipe_child();
     if (argc == 4 && !strcmp(argv[1], "subsystem")) return subsystem_child(argv[2], argv[3]);
@@ -437,7 +447,7 @@ int main(int argc, char **argv) {
     if (read_status) return read_status;
     int pipes = check_stdio_pipes(argv[0]);
     if (pipes) return pipes;
-    int tools = check_system_tools();
+    int tools = check_system_tools(argv[0]);
     if (tools) return tools;
     int search = check_exec_search();
     if (search) return search;

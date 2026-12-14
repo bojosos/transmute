@@ -1,12 +1,49 @@
+#define _DARWIN_UNLIMITED_STREAMS 1
+#include <dlfcn.h>
 #include <errno.h>
 #include <locale.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/resource.h>
+#include <sys/wait.h>
 #include <unistd.h>
 #include <wchar.h>
 #include <xlocale.h>
+
+static int stream_variants(void) {
+    // Keep descriptor slots free while filling the normal FILE quota. Calls
+    // through the header above must bind to the unlimited variants.
+    FILE *(*limited_fdopen)(int, const char *) = (FILE *(*)(int, const char *))dlsym(RTLD_DEFAULT, "fdopen");
+    FILE *(*limited_popen)(const char *, const char *) =
+        (FILE *(*)(const char *, const char *))dlsym(RTLD_DEFAULT, "popen");
+    struct rlimit saved;
+    if (!limited_fdopen || !limited_popen || getrlimit(RLIMIT_NOFILE, &saved)) return 40;
+    struct rlimit limit = {6, saved.rlim_max};
+    int fd = dup(STDIN_FILENO);
+    if (fd < 0 || setrlimit(RLIMIT_NOFILE, &limit)) return 41;
+    FILE *aliases[3];
+    for (int i = 0; i < 3; ++i)
+        if (!(aliases[i] = limited_fdopen(fd, "r"))) return 42;
+    errno = 0;
+    if (limited_fdopen(fd, "r") || errno != EMFILE) return 43;
+    errno = 0;
+    if (limited_popen("exit 7", "r") || errno != EMFILE) return 44;
+    int status;
+    if (waitpid(-1, &status, WNOHANG) != -1 || errno != ECHILD) return 45;
+    FILE *extra = fdopen(dup(STDIN_FILENO), "r");
+    if (!extra || fclose(extra)) return 46;
+    extra = fopen("/dev/null", "r");
+    if (!extra || fclose(extra)) return 47;
+    extra = popen("exit 7", "r");
+    if (!extra || fwide(extra, 0) >= 0 || pclose(extra) != (7 << 8)) return 48;
+    // Each alias owns the descriptor. Restore it between closes.
+    if (fclose(aliases[0])) return 49;
+    for (int i = 1; i < 3; ++i)
+        if (dup2(STDIN_FILENO, fd) != fd || fclose(aliases[i])) return 50;
+    return setrlimit(RLIMIT_NOFILE, &saved) ? 51 : 0;
+}
 
 static int malformed(const char *data, size_t count) {
     int fds[2];
@@ -60,6 +97,8 @@ static int memory_streams(void) {
 }
 
 int main(void) {
+    int variants = stream_variants();
+    if (variants) return variants;
     if (!setlocale(LC_CTYPE, "en_US.UTF-8") || MB_CUR_MAX < 4) return 1;
     FILE *zero = fopen("/dev/zero", "r");
     if (!zero || fwide(zero, 0) || fgetwc(zero) != 0 || fwide(zero, -1) <= 0 || fclose(zero)) return 2;

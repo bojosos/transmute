@@ -2094,7 +2094,9 @@ void test_b31(Fixture& f) {
     require(std::abs(lgamma(3.0) - std::log(2.0)) < 1e-12 && bytes.read32(signgam) == 1, "lgamma(3) sets signgam 1");
 
     // Names programs with _DARWIN_C_SOURCE import, and the ones that are unavailable (ENOSYS 78).
-    require(f.symbol(system, "_popen$DARWIN_EXTSN") == f.symbol(system, "_popen"), "popen$DARWIN_EXTSN is popen");
+    require(f.symbol(system, "_popen$DARWIN_EXTSN") != f.symbol(system, "_popen"), "popen has a separate unlimited-stream entry point");
+    require(!f.sys("_popen$DARWIN_EXTSN", {f.text("exit 0"), f.text("x")}) && errno_value() == 22,
+            "popen$DARWIN_EXTSN still validates the mode");
     require(f.sys("_daemon", {0, 0}) == UINT64_MAX && errno_value() == 78, "daemon is ENOSYS");
     require(static_cast<std::uint32_t>(f.sys("_msgget", {0, 0x200})) == UINT32_MAX && errno_value() == 78, "msgget is ENOSYS");
     require(static_cast<std::uint32_t>(f.sys("_msgctl", {0, 2, 0})) == UINT32_MAX && errno_value() == 78, "msgctl is ENOSYS");
