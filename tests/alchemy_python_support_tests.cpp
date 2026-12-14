@@ -252,20 +252,22 @@ void sorting_and_wide_abi() {
         f.get(f.call("_nl_langinfo", {50})) == "." && f.get(f.call("_nl_langinfo", {UINT64_MAX})).empty(), "Darwin nl_item numbering and invalid item");
 }
 
-void psort_callbacks() {
+void sort_callbacks() {
     Fixture f;
     constexpr std::size_t width = 5;
     const auto block = f.context.allocate_guest(24);
-    for (const std::string_view name : {"_psort", "_psort_r", "_psort_b"}) {
-        const auto first = name == "_psort" ? 0U : 1U;
-        const auto argument = name == "_psort_b" ? block : 0x1234ULL;
-        // A small heap-sort fallback, two already sorted overlapping runs,
-        // and interleaved duplicate keys. All records have odd widths.
-        for (const std::size_t count : {7U, 65U, 67U}) {
+    for (const std::string_view name : {"_psort", "_psort_r", "_psort_b", "_qsort", "_qsort_r", "_qsort_b",
+                                        "_heapsort", "_heapsort_b"}) {
+        const auto first = name.ends_with("_b") || name.ends_with("_r") ? 1U : 0U;
+        const auto argument = name.ends_with("_b") ? block : 0x1234ULL;
+        // A small fallback, sorted input, overlapping runs, and interleaved duplicates.
+        for (const std::size_t count : {7U, 64U, 65U, 67U}) {
+            const bool indexed = !name.starts_with("_heapsort") && count >= 32;
             const auto base = f.context.allocate_guest(count * width + 2) + 1;
             f.memory().write8(base - 1, 0x55);
             f.memory().write8(base + count * width, 0xaa);
-            const auto key = [count](std::size_t i) {
+            const auto key = [count, first](std::size_t i) {
+                if (count == 64) return first ? count - i : i;
                 if (count == 65) return (i < count / 2 ? i : i - count / 2) / 3;
                 return (i * 13 + i / 7) % 11;
             };
@@ -275,12 +277,13 @@ void psort_callbacks() {
             }
             unsigned calls = 0;
             const auto comparator = f.engine.register_guest_call([&](auto& state, auto& memory) {
-                if (first) require(state.x[0] == argument, "psort thunk or block precedes the compared records");
+                if (first) require(state.x[0] == argument, "sort thunk or block precedes the compared records");
                 const auto read = [&](std::uint64_t address) {
                     require(address >= base && address < base + count * width && (address - base) % width == 0,
-                            "psort comparator must receive an actual array element");
-                    if (count >= 32) require(memory.read32(address + 1) == (address - base) / width,
-                                             "psort moved a record before finishing comparisons");
+                            "sort comparator must receive an actual array element");
+                    const auto index = memory.read32(address + 1);
+                    require(index < count && key(index) == memory.read8(address), "sort comparator saw a partial record");
+                    if (indexed) require(index == (address - base) / width, "indexed sort moved a record before finishing comparisons");
                     return memory.read8(address);
                 };
                 const auto a = read(state.x[first]), b = read(state.x[first + 1]);
@@ -289,19 +292,21 @@ void psort_callbacks() {
                 state.x[0] = static_cast<std::uint32_t>(first ? -order : order);
             });
             f.memory().write64(block + 16, comparator);
-            f.call(name, {base, count, width, first ? argument : comparator, comparator});
+            const auto result = f.call(name, {base, count, width, first ? argument : comparator, comparator});
             f.engine.unregister_guest_call(comparator);
+            if (name.starts_with("_heapsort")) require(result == 0, "heapsort failed");
+            if (indexed && count == 64) require(calls == count - 1, "sorted runs should need only adjacent comparisons");
             require(calls && f.memory().read8(base - 1) == 0x55 && f.memory().read8(base + count * width) == 0xaa,
-                    "psort comparison count or record boundaries");
+                    "sort comparison count or record boundaries");
             std::vector<bool> seen(count);
             std::size_t previous = 0;
             for (std::size_t i = 0; i < count; ++i) {
                 const auto index = f.memory().read32(base + i * width + 1);
                 require(index < count && !seen[index] && key(index) == f.memory().read8(base + i * width),
-                        "psort must preserve every complete record exactly once");
+                        "sort must preserve every complete record exactly once");
                 seen[index] = true;
-                require(!i || (first ? key(previous) >= key(index) : key(previous) <= key(index)), "psort order");
-                if (count >= 32 && i && key(previous) == key(index)) require(previous < index, "index merge stability");
+                require(!i || (first ? key(previous) >= key(index) : key(previous) <= key(index)), "sort order");
+                if (indexed && i && key(previous) == key(index)) require(previous < index, "index merge stability");
                 previous = index;
             }
         }
@@ -312,21 +317,52 @@ void psort_callbacks() {
     f.call("_psort", {UINT64_MAX - 2, 65, width, 0});
     require(f.memory().read32(error) == 14, "psort rejects an overflowing guest range");
     const auto records = f.context.allocate_guest(65 * width);
-    f.memory().write32(error, 0);
-    f.call("_psort_b", {records, 65, width, UINT64_MAX});
-    require(f.memory().read32(error) == 14, "psort_b rejects an overflowing block pointer");
+    for (const std::string_view name : {"_psort_b", "_qsort_b", "_heapsort_b"}) {
+        f.memory().write32(error, 0);
+        const auto result = f.call(name, {records, 65, width, UINT64_MAX});
+        require(f.memory().read32(error) == 14, "sort must reject an overflowing block pointer");
+        if (name == "_heapsort_b") require(result == UINT64_MAX, "heapsort_b must propagate the error");
+    }
+    require(f.call("_heapsort", {0, 1, 0, 0}) == 0, "singleton heapsort must not access the array");
+    require(f.call("_heapsort", {records, 2, 0, 0}) == UINT64_MAX && f.memory().read32(error) == 22,
+            "heapsort rejects a zero record width");
+    require(f.call("_mergesort", {records, 1ULL << 63, 2, 0}) == UINT64_MAX && f.memory().read32(error) == 12,
+            "mergesort rejects a wrapped byte count before allocation");
     unsigned attempts = 0;
     const auto failing = f.engine.register_guest_call([&](auto&, auto&) {
         ++attempts;
         throw std::runtime_error("comparator failed");
     });
-    bool propagated = false;
-    try { f.call("_psort", {records, 65, width, failing}); }
-    catch (const std::runtime_error& failure) {
-        propagated = std::string_view(failure.what()).find("comparator failed") != std::string_view::npos;
+    for (const std::string_view name : {"_psort", "_qsort", "_heapsort"}) {
+        attempts = 0;
+        bool propagated = false;
+        try { f.call(name, {records, 65, width, failing}); }
+        catch (const std::runtime_error& failure) {
+            propagated = std::string_view(failure.what()).find("comparator failed") != std::string_view::npos;
+        }
+        require(attempts == 1 && propagated, "comparator failure must propagate without restarting the sort");
     }
     f.engine.unregister_guest_call(failing);
-    require(attempts == 1 && propagated, "comparator failure must propagate without restarting the sort");
+
+    // The heap fallback must swap the final partial chunk as well as full ones.
+    constexpr std::size_t large = 2051;
+    const auto pair = f.context.allocate_guest(2 * large);
+    std::vector<std::uint8_t> payload(2 * large), sorted(2 * large);
+    for (std::size_t i = 0; i < payload.size(); ++i) payload[i] = static_cast<std::uint8_t>(i);
+    payload[0] = 2;
+    payload[large] = 1;
+    const auto compare = f.engine.register_guest_call([](auto& state, auto& memory) {
+        state.x[0] = static_cast<std::uint32_t>(memory.read8(state.x[0]) - memory.read8(state.x[1]));
+    });
+    for (const std::string_view name : {"_psort", "_qsort", "_heapsort"}) {
+        f.memory().write_bytes(pair, payload);
+        f.call(name, {pair, 2, large, compare});
+        f.memory().read_bytes(pair, sorted);
+        require(std::equal(payload.begin() + large, payload.end(), sorted.begin()) &&
+                std::equal(payload.begin(), payload.begin() + large, sorted.begin() + large),
+                "multi-chunk heap swap truncated a record");
+    }
+    f.engine.unregister_guest_call(compare);
 }
 
 void clock_resolution_and_cpu_accounting() {
@@ -476,7 +512,7 @@ void floating_guest_abi(bool jit) {
 int main() {
     try {
         checked_memory_and_format(); bounded_string_helpers(); sorting_and_wide_abi(); calendar_clocks_and_errors();
-        psort_callbacks(); clock_resolution_and_cpu_accounting();
+        sort_callbacks(); clock_resolution_and_cpu_accounting();
         locale_environment_selection(); iso_calendar_formatting();
         floating_guest_abi(false); floating_guest_abi(true);
         std::cout << "Alchemy Python support tests passed\n"; return 0;

@@ -76,14 +76,14 @@ libproc, SysV IPC), for `/usr/lib/libSystem.B.dylib` and its re-exports.
   and advisory lock flags. The naming functions tempnam and tmpnam notify
   guest libc introspection hooks and use the guest's `/var/tmp/` by default.
 * **Sorting and clocks** (both builds, `misc/support.cpp`). The qsort and
-  psort families support plain functions, thunks and blocks. psort merges
-  indices using up to 128 MiB of scratch space, then reorders the records.
-  Small inputs and allocation failures use qsort's heap algorithm. The
-  guest callbacks run serially. Process and thread CPU clocks use host
+  psort families support plain functions, thunks and blocks. Both merge
+  indices using up to 128 MiB of scratch space, then reorder the records.
+  Small inputs and allocation failures use the same in-place algorithm as
+  heapsort and heapsort_b. Guest callbacks run serially. Process and thread CPU clocks use host
   accounting, which can advance in steps larger than the Darwin clock unit.
 * **Core libc additions** (both builds, `misc/libc_extra.cpp`, installed last by
   `install_darwin_support`): string and wide-string helpers, `<search.h>`,
-  stdlib (putenv, strtonum, reallocarray, getsubopt, heapsort/mergesort/radixsort,
+  stdlib (putenv, strtonum, reallocarray, getsubopt, mergesort/radixsort,
   quick_exit, a64l/l64a), time (timelocal,
   timespec_get; setting the clock is EPERM), ctype extensions, the BSD and
   System V signal calls over sigaction/sigprocmask, dprintf, the `_unlocked` stdio forms, dirname_r/basename_r,

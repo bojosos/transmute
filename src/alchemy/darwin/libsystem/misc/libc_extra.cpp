@@ -19,7 +19,7 @@
 // libc names the core lacked (both builds): <string.h> (stpcpy, strsep, memmem, strcasestr,
 // strnstr, index/rindex, ffs/fls, bcmp, timingsafe_bcmp, memset_s, strmode, swab, ...),
 // <wchar.h> (wcscat, wcsdup, wcsspn, wcwidth, wcslcpy, ...), <search.h> (hsearch, tsearch,
-// lsearch, insque), <stdlib.h> (putenv, strtonum, reallocarray, getsubopt, heapsort,
+// lsearch, insque), <stdlib.h> (putenv, strtonum, reallocarray, getsubopt,
 // mergesort, radixsort, quick_exit, a64l/l64a), <time.h> (timelocal,
 // timespec_get, posix2time), <ctype.h> (digittoint, ishexnumber, isnumber, ...) and the BSD
 // and System V signal calls over sigaction/sigprocmask (sigset, sighold, sigblock,
@@ -580,15 +580,14 @@ void install_stdlib(const std::shared_ptr<State>& state) {
         put(m, l64a_buffer, result);
         return l64a_buffer;
     }, 0);
-    // heapsort / mergesort (stable) / their _b forms, and bsearch_b; radixsort / sradixsort sort
+    // mergesort (stable), its _b form, and bsearch_b; radixsort / sradixsort sort
     // strings by bytes mapped through `table` (NULL: the bytes themselves) up to `endbyte`.
-    const auto element_sort = [state](bool stable, bool block) {
-        return [state, stable, block](auto& s, auto& m) -> std::uint64_t {
+    const auto element_sort = [state](bool block) {
+        return [state, block](auto& s, auto& m) -> std::uint64_t {
             const auto base = s.x[0], count = s.x[1], width = s.x[2], comparator = s.x[3];
             if (!width) throw LibcError{einval};
             if (count < 2) return 0;
-            if (count > (1ULL << 26) / std::max<std::uint64_t>(width, 1) && count * width > (1ULL << 30)) throw LibcError{enomem};
-            if (!stable) { static_cast<void>(state->call(block ? "_qsort_b" : "_qsort", {base, count, width, comparator})); return 0; }
+            if (count > (1ULL << 30) / width) throw LibcError{enomem};
             std::vector<std::uint8_t> bytes(static_cast<std::size_t>(count * width));
             m.read_bytes(base, bytes);
             // Merge sort over element indices, comparing the elements in place in guest memory.
@@ -607,10 +606,8 @@ void install_stdlib(const std::shared_ptr<State>& state) {
             return 0;
         };
     };
-    install(state, "_heapsort", element_sort(false, false));
-    install(state, "_heapsort_b", element_sort(false, true));
-    install(state, "_mergesort", element_sort(true, false));
-    install(state, "_mergesort_b", element_sort(true, true));
+    install(state, "_mergesort", element_sort(false));
+    install(state, "_mergesort_b", element_sort(true));
     install(state, "_bsearch_b", [state](auto& s, auto& m) -> std::uint64_t {
         const auto key = s.x[0], base = s.x[1], count = s.x[2], width = s.x[3], block = s.x[4];
         const auto function = m.read64(block + 16);

@@ -498,7 +498,7 @@ std::uint64_t nanoseconds(std::uint64_t clock) {
     return clock_resolution(clock) == 1 ? value : value - value % 1000;
 }
 
-// Keep records at their guest addresses for every psort comparison. Only
+// Keep records at their guest addresses for every qsort/psort comparison. Only
 // indices move until the last callback returns. The caller has validated
 // count * width against transfer_limit, so every index fits in 32 bits.
 template<class Compare>
@@ -742,18 +742,20 @@ void install_darwin_support(ProcessContext& context) {
         catch (...) { state->context.release_guest(cell); throw; }
     });
     install(state, "_memset_pattern16", [](auto& s, auto& m) { if (s.x[2] > transfer_limit) throw SupportError{einval}; std::array<std::uint8_t, 16> pattern{}; m.read_bytes(s.x[1], pattern); for (std::uint64_t at = 0; at < s.x[2]; at += 16) m.write_bytes(add(s.x[0], at), std::span(pattern).first(static_cast<std::size_t>(std::min<std::uint64_t>(16, s.x[2] - at)))); return s.x[0]; });
-    // qsort and psort share the plain, thunk-first and block-invoke ABIs.
-    // qsort and psort's small or memory-constrained cases use heap sort.
+    // Both qsort and psort pay the full cost of a guest call per comparison.
+    // Use the same bounded merge for both. The explicit heapsort API and
+    // small or memory-constrained cases stay on the in-place heap path.
     enum class Comparator { plain, thunk, block };
-    const auto sorter = [state](Comparator kind, bool indexed = false) {
-        return [state, kind, indexed](auto& s, auto& m) {
+    enum class SortApi { quick, parallel, heap };
+    const auto sorter = [state](Comparator kind, SortApi api = SortApi::quick) {
+        return [state, kind, api](auto& s, auto& m) {
             const auto base = s.x[0], count = s.x[1], width = s.x[2];
             const auto comparator = kind == Comparator::thunk ? s.x[4] : s.x[3];
-            const auto result = indexed ? std::uint64_t{0} : base;
+            const auto result = api == SortApi::quick ? base : std::uint64_t{0};
             if (count < 2) return result;
             if (!width || count > transfer_limit / width) throw SupportError{einval};
             validate(m, base, count * width, true);
-            if (indexed && kind == Comparator::block) validate(m, add(comparator, 16), 8, false);
+            if (kind == Comparator::block) validate(m, add(comparator, 16), 8, false);
             const auto function = kind == Comparator::block ? m.read64(comparator + 16) : comparator;
             const auto argument = kind == Comparator::thunk ? s.x[3] : comparator;
             auto& engine = state->context.calling_engine();
@@ -764,13 +766,22 @@ void install_darwin_support(ProcessContext& context) {
                     : engine.invoke_callback(function, std::array{argument, a, b});
                 return std::bit_cast<std::int32_t>(static_cast<std::uint32_t>(value));
             };
-            if (indexed && sort_by_index(m, base, static_cast<std::size_t>(count), static_cast<std::size_t>(width), compare))
+            if (api != SortApi::heap && sort_by_index(m, base, static_cast<std::size_t>(count), static_cast<std::size_t>(width), compare))
                 return result;
-            std::vector<std::uint8_t> left(static_cast<std::size_t>(width)), right(left.size());
+            // A failed index allocation must not require another allocation
+            // for swapping records, even when individual records are large.
+            std::array<std::uint8_t, 1024> scratch{};
             const auto swap = [&](std::uint64_t first, std::uint64_t second) {
                 if (first == second) return;
-                m.read_bytes(base + first * width, left); m.read_bytes(base + second * width, right);
-                m.write_bytes(base + first * width, right); m.write_bytes(base + second * width, left);
+                for (std::uint64_t offset = 0; offset < width;) {
+                    const auto size = std::min<std::uint64_t>(width - offset, scratch.size());
+                    const auto saved = std::span(scratch).first(static_cast<std::size_t>(size));
+                    const auto a = base + first * width + offset, b = base + second * width + offset;
+                    m.read_bytes(a, saved);
+                    m.copy_bytes(a, b, size);
+                    m.write_bytes(b, saved);
+                    offset += size;
+                }
             };
             const auto sift = [&](std::uint64_t root, std::uint64_t end) {
                 while (root < end / 2) {
@@ -788,9 +799,11 @@ void install_darwin_support(ProcessContext& context) {
     install(state, "_qsort", sorter(Comparator::plain));
     install(state, "_qsort_r", sorter(Comparator::thunk));
     install(state, "_qsort_b", sorter(Comparator::block));
-    missing("_psort", sorter(Comparator::plain, true), 0);
-    missing("_psort_r", sorter(Comparator::thunk, true), 0);
-    missing("_psort_b", sorter(Comparator::block, true), 0);
+    missing("_psort", sorter(Comparator::plain, SortApi::parallel), 0);
+    missing("_psort_r", sorter(Comparator::thunk, SortApi::parallel), 0);
+    missing("_psort_b", sorter(Comparator::block, SortApi::parallel), 0);
+    install(state, "_heapsort", sorter(Comparator::plain, SortApi::heap));
+    install(state, "_heapsort_b", sorter(Comparator::block, SortApi::heap));
     {
         // Darwin returns the stable sys_errlist entry for known errors. Only
         // an unknown error needs the thread's writable formatting buffer.
