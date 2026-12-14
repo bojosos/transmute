@@ -38,6 +38,11 @@ static int initializations, subclass_initializations, intercepted;
 + (void)initialize { ++subclass_initializations; }
 @end
 
+static unsigned notifications;
+static void observe_unwind(id unused, void *context) {
+    notifications = 10 * notifications + (unused ? 9 : (unsigned)(uintptr_t)context);
+}
+
 @interface RaisingResolver : NSObject
 @end
 @interface RaisingResolver (Unimplemented)
@@ -46,7 +51,13 @@ static int initializations, subclass_initializations, intercepted;
 @end
 @implementation RaisingResolver
 + (BOOL)resolveClassMethod:(SEL)sel {
-    if (sel == @selector(missingClassMethod)) @throw kept;
+    if (sel == @selector(missingClassMethod)) {
+        objc_addExceptionHandler(observe_unwind, (void *)1);
+        uintptr_t removed = objc_addExceptionHandler(observe_unwind, (void *)9);
+        objc_addExceptionHandler(observe_unwind, (void *)2);
+        objc_removeExceptionHandler(removed);
+        @throw kept;
+    }
     return NO;
 }
 + (BOOL)resolveInstanceMethod:(SEL)sel {
@@ -133,10 +144,11 @@ int main(void) {
     if ([RaisingInitializer probe] != 73 || [AfterInitializer probe] != 73 ||
         initializations != 1 || subclass_initializations != 1 || intercepted != 1) return 11;
     @try {
+        objc_addExceptionHandler(observe_unwind, (void *)3);
         [RaisingResolver missingClassMethod];
         return 12;
     } @catch (Thrown *value) {
-        if (value != kept || intercepted != 2) return 13;
+        if (value != kept || intercepted != 2 || notifications != 123) return 13;
     }
     // Reflection enters the runtime directly, without objc_msgSend's frame.
     @try {
@@ -146,6 +158,20 @@ int main(void) {
         if (value != kept || intercepted != 3) return 15;
     }
     if (objc_setExceptionPreprocessor(previous) != replace_exception) return 7;
+    // Both @try regions can share a frame. Catching inside the nested
+    // region must leave the outer registration live and removable.
+    @try {
+        uintptr_t outer = objc_addExceptionHandler(observe_unwind, (void *)9);
+        @try {
+            objc_addExceptionHandler(observe_unwind, (void *)4);
+            @throw kept;
+        } @catch (Thrown *value) {
+            if (value != kept || notifications != 1234) return 16;
+        }
+        objc_removeExceptionHandler(outer);
+    } @catch (...) {
+        return 17;
+    }
     [original release];
     // Every handler has finished: the exceptions no longer hold their objects.
     if ([kept retainCount] != 1) return 3;

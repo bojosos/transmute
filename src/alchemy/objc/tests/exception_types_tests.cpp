@@ -93,6 +93,33 @@ const Case objc_exception_types_case("objc_exception_types", [](Fixture& f) {
     require(f.call(objc_lib, "_objc_begin_catch", {0x7000}) == 0x7020 && begun == 0x7000, "objc_begin_catch is __cxa_begin_catch");
     static_cast<void>(f.call(objc_lib, "_objc_end_catch"));
     require(ended == 1, "objc_end_catch is __cxa_end_catch");
+
+    // Simulate the unwinder entering an outer frame. Search never fires a
+    // handler. Cleanup removes it before invocation and cannot repeat it.
+    static unsigned notified{};
+    const auto notify = f.process.install_function("__fill_test_alternate_handler", [](auto& s, auto&) {
+        require(s.x[0] == 0, "alternate handlers must receive nil");
+        notified = notified * 10 + static_cast<unsigned>(s.x[1]);
+    });
+    const auto personality = f.process.install_function("__fill_test_personality", [](auto& s, auto&) {
+        s.x[0] = (s.x[1] & 1) ? 6 : 8;
+    });
+    const auto frame = f.process.install_function("__fill_test_CFA", [](auto& s, auto&) {
+        require(s.x[0] == 0x9000, "personality used the wrong unwind context");
+        s.x[0] = UINT64_MAX;
+    });
+    f.process.install_export(std::string(cxxabi), "___gxx_personality_v0", {personality, alchemy::ExportKind::function});
+    f.process.install_export(std::string(cxxabi), "__Unwind_GetCFA", {frame, alchemy::ExportKind::function});
+    const auto first = f.call(objc_lib, "_objc_addExceptionHandler", {notify, 1});
+    const auto removed = f.call(objc_lib, "_objc_addExceptionHandler", {notify, 9});
+    const auto last = f.call(objc_lib, "_objc_addExceptionHandler", {notify, 2});
+    require(first && removed && last && first != last, "alternate handler tokens must be independent");
+    static_cast<void>(f.call(objc_lib, "_objc_removeExceptionHandler", {removed}));
+    require(f.call(objc_lib, "___objc_personality_v0", {1, 1, 0, 0, 0x9000}) == 6 && !notified,
+            "exception search triggered cleanup");
+    for (int pass = 0; pass < 2; ++pass)
+        require(f.call(objc_lib, "___objc_personality_v0", {1, 2, 0, 0, 0x9000}) == 8 && notified == 12,
+                "alternate exception handlers must run once in registration order");
 });
 
 } // namespace

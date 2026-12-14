@@ -179,6 +179,13 @@ in Alchemy's libc++abi capture the primary exception. After the provider
 finishes its work, the guest rethrows it on the original caller's stack. Rebuild the
 guest ABI library to use this path with an older runtime directory.
 
+The desktop `objc_addExceptionHandler` and `objc_removeExceptionHandler`
+interfaces track registrations per guest thread. During cleanup the Objective-C
+personality distinguishes nested catches using Clang's arm64 Mach-O call-site
+tables with a function-relative landing-pad base and ULEB128 or 32-bit fields.
+Unwinding exclusively through C++ frames is outside this path. Process-mode
+fork rejects live alternate handlers.
+
 The LLVM libraries retain Apache-2.0 with LLVM-exception licensing and other
 notices included by their source distributions. The build copies the root and
 component license files and `THIRD_PARTY_NOTICES.md` beside its outputs. The
