@@ -1190,6 +1190,80 @@ void install_identity(const std::shared_ptr<State>& state) {
 constexpr std::uint32_t glob_append = 1, glob_dooffs = 2, glob_err = 4, glob_mark = 8, glob_nocheck = 0x10, glob_nosort = 0x20,
     glob_altdirfunc = 0x40, glob_brace = 0x80, glob_magchar = 0x100, glob_nomagic = 0x200, glob_tilde = 0x800, glob_noescape = 0x2000;
 
+struct GlobScratch {
+    ProcessContext& context;
+    std::uint64_t address;
+    GlobScratch(ProcessContext& owner, std::uint64_t allocation) : context(owner), address(allocation) {}
+    GlobScratch(const GlobScratch&) = delete;
+    GlobScratch& operator=(const GlobScratch&) = delete;
+    ~GlobScratch() { if (address) context.release_guest(address); }
+};
+
+// Darwin LP64 glob_t ends with five guest function pointers. The directory
+// handle is opaque and readdir may reuse its storage across nested calls.
+struct AlternateGlob {
+    State& state;
+    transmute::GuestMemory& memory;
+    const std::uint64_t close_dir, read_dir, open_dir, link_status, status;
+    GlobScratch metadata;
+    std::size_t visited{};
+
+    AlternateGlob(State& owner, transmute::GuestMemory& m, std::uint64_t output)
+        : state(owner), memory(m), close_dir(m.read64(output + 48)), read_dir(m.read64(output + 56)),
+          open_dir(m.read64(output + 64)), link_status(m.read64(output + 72)), status(m.read64(output + 80)),
+          metadata{owner.context, owner.context.allocate_guest(144)} {}
+
+    // Missing paths are not matches. A dangling symlink is still a match,
+    // but cannot receive a directory mark or be traversed.
+    std::optional<bool> directory(std::string_view candidate, bool follow) {
+        const GlobScratch path{state.context, state.guest_string(candidate)};
+        const auto mode = [&](std::uint64_t function) -> std::optional<unsigned> {
+            memory.fill_bytes(metadata.address, 0, 144);
+            if (static_cast<std::uint32_t>(state.invoke(function, {path.address, metadata.address}))) return std::nullopt;
+            return read16(memory, metadata.address + 4) & 0170000U;
+        };
+        const auto type = mode(link_status);
+        if (!type) return std::nullopt;
+        if (*type == 0120000 && follow) return mode(status) == 0040000U;
+        return *type == 0040000;
+    }
+
+    std::uint32_t enumerate(std::string_view directory_name, const std::function<bool(const std::string&)>& visit) {
+        const GlobScratch path{state.context, state.guest_string(directory_name.empty() ? "." : directory_name)};
+        state.context.set_errno(0);
+        const auto handle = state.invoke(open_dir, {path.address});
+        if (!handle) {
+            const auto error = state.errno_value();
+            return error ? error : eio;
+        }
+        std::uint32_t error = 0;
+        try {
+            for (;;) {
+                state.context.set_errno(0);
+                const auto entry = state.invoke(read_dir, {handle});
+                if (!entry) { error = state.errno_value(); break; }
+                if (++visited > 1'000'000) { error = enomem; break; }
+                // d_reclen can be a sentinel for synthetic entries. Bound
+                // the copy by d_namlen and Darwin's 1024-byte d_name field.
+                if (!accessible(memory, entry, 21, false)) { error = efault; break; }
+                const auto length = read16(memory, entry + 18);
+                if (!length || length >= 1024) { error = eio; break; }
+                if (!accessible(memory, entry, 22ULL + length, false)) { error = efault; break; }
+                std::string name(length, '\0');
+                memory.read_bytes(entry + 21, {reinterpret_cast<std::uint8_t*>(name.data()), name.size()});
+                if (memory.read8(entry + 21 + length) || name.find('\0') != std::string::npos ||
+                    name.find('/') != std::string::npos) { error = eio; break; }
+                if (!visit(name)) break;
+            }
+        } catch (...) {
+            static_cast<void>(state.invoke(close_dir, {handle}));
+            throw;
+        }
+        static_cast<void>(state.invoke(close_dir, {handle}));
+        return error;
+    }
+};
+
 void install_patterns(const std::shared_ptr<State>& state) {
     install_code(state, "_fnmatch", [](auto& s, auto& m) {
         return std::uint64_t{fnmatch(text(m, s.x[0]), text(m, s.x[1]), static_cast<int>(s.x[2])) ? 0U : 1U};
@@ -1354,13 +1428,29 @@ void install_patterns(const std::shared_ptr<State>& state) {
     });
 
     // glob_t: gl_pathc @0, gl_matchc @8, gl_offs @16, gl_flags @24, gl_pathv @32, gl_errfunc @40.
-    install_code(state, "_glob", [state](auto& s, auto& m) -> std::uint64_t {
+    install(state, "_glob", [state](auto& s, auto& m) -> std::uint64_t {
         constexpr std::uint64_t nospace = static_cast<std::uint32_t>(-1), aborted = static_cast<std::uint32_t>(-2),
-            nomatch = static_cast<std::uint32_t>(-3), nosys = static_cast<std::uint32_t>(-4);
+            nomatch = static_cast<std::uint32_t>(-3);
         const auto flags = static_cast<std::uint32_t>(s.x[1]);
         const auto output = s.x[3], callback = s.x[2];
         if (!accessible(m, output, 88, true)) return nospace;
-        if (flags & glob_altdirfunc) return nosys;
+        const auto offsets = (flags & glob_dooffs) ? m.read64(output + 16) : 0;
+        if (offsets > 65536) return nospace;
+        if (!(flags & glob_append)) {
+            m.write64(output, 0);
+            m.write64(output + 16, offsets);
+            m.write64(output + 32, 0);
+        }
+        m.write32(output + 8, 0);
+        std::optional<AlternateGlob> alternate;
+        if (flags & glob_altdirfunc) {
+            alternate.emplace(*state, m, output);
+            if (!alternate->close_dir || !alternate->read_dir || !alternate->open_dir ||
+                !alternate->link_status || !alternate->status) {
+                state->context.set_errno(einval);
+                return aborted;
+            }
+        }
         auto pattern = text(m, s.x[0]);
         if ((flags & glob_tilde) && !pattern.empty() && pattern[0] == '~' && (pattern.size() == 1 || pattern[1] == '/')) {
             const auto home = state->environment("HOME").value_or(state->password().directory);
@@ -1370,12 +1460,11 @@ void install_patterns(const std::shared_ptr<State>& state) {
         std::vector<std::string> patterns;
         if (flags & glob_brace) expand_braces(pattern, patterns, literal_escape); else patterns.push_back(pattern);
         std::vector<std::string> found;
-        bool magic{}, abort{};
+        bool magic{}, abort{}, exhausted{};
         const auto failed = [&](const std::string& directory, std::uint32_t error) {
             if (callback) {
-                const auto path = state->guest_string(directory.empty() ? "." : directory);
-                const auto stop = static_cast<std::uint32_t>(state->invoke(callback, {path, error}));
-                state->context.release_guest(path);
+                const GlobScratch path{state->context, state->guest_string(directory.empty() ? "." : directory)};
+                const auto stop = static_cast<std::uint32_t>(state->invoke(callback, {path.address, error}));
                 if (stop) abort = true;
             }
             if (flags & glob_err) abort = true;
@@ -1383,12 +1472,15 @@ void install_patterns(const std::shared_ptr<State>& state) {
         std::function<void(const std::string&, const std::vector<std::string>&, std::size_t, std::vector<std::string>&)> walk;
         walk = [&](const std::string& prefix, const std::vector<std::string>& parts, std::size_t index, std::vector<std::string>& into) {
             if (abort) return;
-            if (into.size() > 1'000'000) throw ExtraError{enomem};
+            if (into.size() >= 1'000'000) { exhausted = abort = true; return; }
             const bool last = index + 1 == parts.size();
             const auto join = [&](const std::string& name) { return prefix.empty() ? name : prefix == "/" ? "/" + name : prefix + "/" + name; };
             const auto host = [&](const std::string& guest) { return state->context.map_guest_path(guest.empty() ? "." : guest); };
             if (parts[index].empty()) { // repeated or trailing separator
-                if (last) into.push_back(prefix.empty() ? "/" : prefix + "/");
+                if (last) {
+                    if (alternate && !alternate->directory(prefix.empty() ? "/" : prefix, true).value_or(false)) return;
+                    into.push_back(prefix.empty() ? "/" : prefix + "/");
+                }
                 else walk(prefix, parts, index + 1, into);
                 return;
             }
@@ -1397,6 +1489,11 @@ void install_patterns(const std::shared_ptr<State>& state) {
                 // Intermediate literal components may be virtual (/Volumes/C); the next
                 // directory listing or the final existence check decides.
                 if (!last) { walk(candidate, parts, index + 1, into); return; }
+                if (alternate) {
+                    const auto directory = alternate->directory(candidate, (flags & glob_mark) != 0);
+                    if (directory) into.push_back((flags & glob_mark) && *directory ? candidate + "/" : candidate);
+                    return;
+                }
                 std::error_code error;
                 const auto status = std::filesystem::symlink_status(host(candidate), error);
                 if (error || !std::filesystem::exists(status)) return;
@@ -1408,6 +1505,20 @@ void install_patterns(const std::shared_ptr<State>& state) {
                 return;
             }
             magic = true;
+            if (alternate) {
+                const auto error = alternate->enumerate(prefix, [&](const std::string& name) {
+                    if (!fnmatch(parts[index], name, fnm_period | (literal_escape ? fnm_noescape : 0))) return true;
+                    const auto candidate = join(name);
+                    const auto directory = alternate->directory(candidate, !last || (flags & glob_mark));
+                    if (!directory) return true;
+                    if (last) into.push_back((flags & glob_mark) && *directory ? candidate + "/" : candidate);
+                    else if (*directory) walk(candidate, parts, index + 1, into);
+                    return !abort;
+                });
+                if (error == enomem) exhausted = abort = true;
+                else if (error) { state->context.set_errno(error); failed(prefix, error); }
+                return;
+            }
             std::error_code error;
             std::filesystem::directory_iterator iterator(host(prefix), error);
             if (error) {
@@ -1436,54 +1547,69 @@ void install_patterns(const std::shared_ptr<State>& state) {
             for (;;) { const auto end = item.find('/', start); parts.push_back(item.substr(start, end == std::string::npos ? std::string::npos : end - start));
                 if (end == std::string::npos) break; start = end + 1; }
             std::vector<std::string> matches;
-            if (item == "/") matches.push_back("/");
-            else walk(prefix, parts, 0, matches);
+            if (parts.size() > 1024) return nospace;
+            if (item == "/") {
+                if (!alternate || alternate->directory("/", true).value_or(false)) matches.push_back("/");
+            } else if (!item.empty()) walk(prefix, parts, 0, matches);
             if (abort) break;
             if (!(flags & glob_nosort)) std::sort(matches.begin(), matches.end());
             if (matches.empty() && ((flags & glob_nocheck) || ((flags & glob_nomagic) && !has_magic(item, literal_escape))))
                 matches.push_back(literal_escape ? item : unescape(item, false));
             found.insert(found.end(), matches.begin(), matches.end());
         }
+        if (exhausted) return nospace;
         if (abort) return aborted;
         // Rebuild gl_pathv: offsets, earlier results with GLOB_APPEND, new matches, NULL.
-        const auto offsets = (flags & glob_dooffs) ? m.read64(output + 16) : 0;
-        if (offsets > 65536) return nospace;
         std::vector<std::uint64_t> previous;
         std::uint64_t old_vector{};
         if (flags & glob_append) {
             old_vector = m.read64(output + 32);
             const auto count = m.read64(output);
-            if (old_vector) { validate(m, old_vector, (offsets + count) * 8, false);
-                for (std::uint64_t index = 0; index < count; ++index) previous.push_back(m.read64(old_vector + (offsets + index) * 8)); }
-        }
-        if (found.empty()) {
-            if (!(flags & glob_append)) { m.write64(output, 0); m.write64(output + 32, 0); }
-            m.write32(output + 8, 0);
-            return nomatch;
-        }
-        const auto total = offsets + previous.size() + found.size() + 1;
-        const auto vector = state->context.allocate_guest(total * 8);
-        std::vector<std::uint64_t> owned;
-        for (std::uint64_t index = 0; index < offsets; ++index) m.write64(vector + index * 8, 0);
-        std::size_t at = static_cast<std::size_t>(offsets);
-        for (const auto value : previous) m.write64(vector + at++ * 8ULL, value);
-        for (const auto& value : found) { const auto address = state->guest_string(value); owned.push_back(address); m.write64(vector + at++ * 8ULL, address); }
-        m.write64(vector + at * 8ULL, 0);
-        {
-            std::lock_guard lock(state->mutex);
+            if (count > 1'000'000 || (!old_vector && count)) return nospace;
             if (old_vector) {
-                const auto prior = state->globs.find(old_vector);
-                if (prior != state->globs.end()) { owned.insert(owned.end(), prior->second.begin(), prior->second.end()); state->globs.erase(prior); state->context.release_guest(old_vector); }
+                validate(m, old_vector, (offsets + count + 1) * 8, false);
+                for (std::uint64_t index = 0; index < count; ++index) previous.push_back(m.read64(old_vector + (offsets + index) * 8));
             }
-            state->globs.emplace(vector, std::move(owned));
         }
+        if (found.empty()) return nomatch;
+        if (found.size() > 1'000'000 - previous.size()) return nospace;
+        const auto total = offsets + previous.size() + found.size() + 1;
+        std::vector<std::uint64_t> owned;
+        owned.reserve(previous.size() + found.size());
+        const auto vector = state->context.allocate_guest(total * 8);
+        try {
+            for (std::uint64_t index = 0; index < offsets; ++index) m.write64(vector + index * 8, 0);
+            std::size_t at = static_cast<std::size_t>(offsets);
+            for (const auto value : previous) m.write64(vector + at++ * 8ULL, value);
+            for (const auto& value : found) {
+                owned.push_back(state->guest_string(value));
+                m.write64(vector + at++ * 8ULL, owned.back());
+            }
+            m.write64(vector + at * 8ULL, 0);
+            // Transfer ownership only after allocation succeeds. An append
+            // failure must leave the previous list valid for globfree.
+            std::lock_guard lock(state->mutex);
+            const auto prior = state->globs.find(old_vector);
+            if (old_vector && (prior == state->globs.end() || prior->second.size() != previous.size())) throw ExtraError{einval};
+            auto& committed = state->globs[vector];
+            committed.swap(owned);
+            if (old_vector) {
+                committed.insert(committed.end(), prior->second.begin(), prior->second.end());
+                state->globs.erase(prior);
+            }
+        } catch (...) {
+            for (const auto address : owned) state->context.release_guest(address);
+            state->context.release_guest(vector);
+            throw;
+        }
+        if (old_vector) state->context.release_guest(old_vector);
         m.write64(output, previous.size() + found.size());
         m.write32(output + 8, static_cast<std::uint32_t>(found.size()));
         m.write32(output + 24, flags | (magic ? glob_magchar : 0));
         m.write64(output + 32, vector);
         m.write64(output + 40, callback);
         return 0;
-    });
+    }, static_cast<std::uint32_t>(-1));
     install(state, "_globfree", [state](auto& s, auto& m) {
         validate(m, s.x[0], 40, true);
         const auto vector = m.read64(s.x[0] + 32);
@@ -1495,7 +1621,7 @@ void install_patterns(const std::shared_ptr<State>& state) {
             for (const auto address : owned) state->context.release_guest(address);
             state->context.release_guest(vector);
         }
-        m.write64(s.x[0], 0); m.write64(s.x[0] + 32, 0);
+        m.write64(s.x[0], 0); m.write32(s.x[0] + 8, 0); m.write64(s.x[0] + 32, 0);
         return std::uint64_t{0};
     });
 

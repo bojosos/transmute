@@ -8,6 +8,7 @@
 #include <bit>
 #include <cmath>
 #include <map>
+#include <memory>
 #include <set>
 #include <thread>
 #include <tuple>
@@ -31,6 +32,112 @@ void test_pure() {
     require(r.first == 0 && r.second == 0, "umodti3");
     require(q.first == 6148914691236517207ULL, "udivti3 low word");
     require(q.second == 2, "udivti3 high word");
+}
+
+void test_alternate_glob(Fixture& f) {
+    // The alternate filesystem has opaque directory handles and a single
+    // reused dirent. Neither path resolution nor stat can consult the host.
+    struct Tree {
+        std::array<unsigned, 2> index{};
+        unsigned opens{}, closes{}, follows{}, failures{};
+        bool read_error{}, malformed{};
+    };
+    const auto tree = std::make_shared<Tree>();
+    const auto result = f.process.allocate_guest(88), entry = f.process.allocate_guest(1048);
+    const auto error = f.sys("___error");
+    f.engine.fill_bytes(result, 0, 88);
+    f.engine.write64(result + 16, 2);
+    const auto path = [](transmute::GuestMemory& memory, Address address) {
+        const auto data = memory.read_string(address, 1, 1024);
+        return std::string(data.begin(), data.end());
+    };
+    const auto open = f.process.install_function("_gaps_glob_open", [tree, path, error](auto& s, auto& m) {
+        const auto name = path(m, s.x[0]);
+        if (name == "virtual" || name == "virtual/sub") {
+            ++tree->opens;
+            s.x[0] = name == "virtual" ? 1 : 2;
+        } else { m.write32(error, 13); s.x[0] = 0; }
+    });
+    const auto read = f.process.install_function("_gaps_glob_read", [tree, entry, error](auto& s, auto& m) {
+        const auto directory = s.x[0];
+        require(directory == 1 || directory == 2, "glob passed an invalid directory handle");
+        auto& next = tree->index[directory - 1];
+        constexpr std::array<std::string_view, 5> names{"zeta", "sub", ".hidden", "vanished", "link"};
+        if (tree->read_error && next == 1) { m.write32(error, 5); s.x[0] = 0; return; }
+        if (tree->malformed) { m.write32(entry + 16, 1024U << 16); s.x[0] = entry; return; }
+        if (next >= (directory == 1 ? names.size() : 1)) { s.x[0] = 0; return; }
+        const std::string_view name = directory == 1 ? names[next] : "child";
+        ++next;
+        m.write32(entry + 16, 0xffffU | (static_cast<std::uint32_t>(name.size()) << 16));
+        m.write8(entry + 20, 0); // DT_UNKNOWN requires a metadata lookup.
+        m.write_bytes(entry + 21, bytes(name));
+        m.write8(entry + 21 + name.size(), 0);
+        s.x[0] = entry;
+    });
+    const auto close = f.process.install_function("_gaps_glob_close", [tree](auto& s, auto&) {
+        require(s.x[0] == 1 || s.x[0] == 2, "glob closed an invalid directory");
+        tree->index[s.x[0] - 1] = 0;
+        ++tree->closes;
+    });
+    const auto lstat = f.process.install_function("_gaps_glob_lstat", [path, error](auto& s, auto& m) {
+        const auto name = path(m, s.x[0]);
+        if (name == "virtual/vanished") { m.write32(error, 2); s.x[0] = UINT64_MAX; return; }
+        m.write32(s.x[1] + 4, name == "virtual/sub" ? 0040000U : name == "virtual/link" ? 0120000U : 0100000U);
+        s.x[0] = 0;
+    });
+    const auto stat = f.process.install_function("_gaps_glob_stat", [tree, path](auto& s, auto& m) {
+        require(path(m, s.x[0]) == "virtual/link", "glob followed a non-link");
+        ++tree->follows;
+        m.write32(s.x[1] + 4, 0040000);
+        s.x[0] = 0;
+    });
+    const auto fail = f.process.install_function("_gaps_glob_error", [tree, path](auto& s, auto& m) {
+        const auto name = path(m, s.x[0]);
+        require((name == "virtual" && s.x[1] == 5) || (name == "absent" && s.x[1] == 13), "glob error path or errno");
+        ++tree->failures;
+        s.x[0] = name == "virtual";
+    });
+    f.engine.write64(result + 48, close);
+    f.engine.write64(result + 56, read);
+    f.engine.write64(result + 64, open);
+    f.engine.write64(result + 72, lstat);
+    f.engine.write64(result + 80, stat);
+    const auto glob = [&](std::string_view pattern, Address flags) { return f.sys("_glob", {f.text(pattern), flags | 0x40, fail, result}); };
+    const auto paths = [&] { return f.engine.read64(result + 32); };
+    const auto item = [&](Address n) { return f.engine.read64(paths() + n * 8); };
+    const auto host_paths = f.process.map_guest_path;
+    f.process.map_guest_path = [](std::string_view) -> std::filesystem::path { throw std::runtime_error("alternate glob consulted host paths"); };
+    require(glob("virtual/**", 2 | 8) == 0 && f.engine.read64(result) == 3 && f.engine.read32(result + 8) == 3 &&
+            !item(0) && !item(1) && f.read(item(2)) == "virtual/link/" && f.read(item(3)) == "virtual/sub/" &&
+            f.read(item(4)) == "virtual/zeta" && !item(5), "alternate glob sorting, offsets or directory marks");
+    require(tree->opens == 1 && tree->closes == 1 && tree->follows == 1, "double star recursed or leaked the stream");
+    const auto first = item(2);
+    require(glob("virtual/s*/c*", 1 | 2) == 0 && f.engine.read64(result) == 4 && f.engine.read32(result + 8) == 1 &&
+            first == item(2) && f.read(item(5)) == "virtual/sub/child" && !item(6), "alternate glob append and nested walk");
+    require(tree->opens == 3 && tree->closes == 3, "nested glob stream lifetime");
+    f.sys("_globfree", {result});
+    require(!paths() && !f.engine.read64(result) && f.engine.read64(result + 64) == open, "globfree modified callback slots");
+    require(glob("virtual/zeta", 0) == 0 && f.read(item(0)) == "virtual/zeta" && tree->opens == 3, "alternate literal lookup");
+    f.sys("_globfree", {result});
+    tree->read_error = true;
+    require(glob("virtual/*", 0) == static_cast<std::uint32_t>(-2) && tree->failures == 1 && tree->closes == 4 && !paths(),
+            "glob read error did not close and abort");
+    require(glob("absent/*", 4) == static_cast<std::uint32_t>(-2) && tree->failures == 2 && tree->closes == 4,
+            "GLOB_ERR did not report the failed directory open");
+    tree->read_error = false;
+    tree->malformed = true;
+    require(glob("virtual/*", 0) == static_cast<std::uint32_t>(-2) && tree->failures == 3 && tree->closes == 5,
+            "glob accepted an oversized d_namlen");
+    tree->malformed = false;
+    require(f.sys("_glob", {f.text("virtual/**"), 0x40, 0, result}) == 0 && f.engine.read64(result) == 3 &&
+            f.read(item(0)) == "virtual/link" && f.read(item(1)) == "virtual/sub" && f.read(item(2)) == "virtual/zeta" &&
+            !item(3) && tree->opens == 6 && tree->closes == 6 && tree->follows == 1, "plain alternate glob without GLOB_MARK");
+    const auto previous = paths();
+    require(glob("absent/*", 1 | 4) == static_cast<std::uint32_t>(-2) && paths() == previous &&
+            f.engine.read64(result) == 3 && f.read(item(2)) == "virtual/zeta", "failed append destroyed earlier paths");
+    f.sys("_globfree", {result});
+    f.sys("_globfree", {result});
+    f.process.map_guest_path = host_paths;
 }
 
 void test_guest_libsystem(Fixture& f) {
@@ -2145,6 +2252,7 @@ int main() {
         const auto stage = [](std::string_view name) { std::cout << "[stage] " << name << std::endl; };
         stage("pure"); test_pure();
         stage("fixture"); Fixture f;
+        stage("alternate glob"); test_alternate_glob(f);
         stage("guest libSystem"); test_guest_libsystem(f);
         stage("guest misc"); test_guest_misc(f);
         stage("guest services"); test_guest_services(f);
