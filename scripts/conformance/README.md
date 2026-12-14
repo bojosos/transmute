@@ -182,7 +182,10 @@ Gaps and substitutes:
   `_BSD_SOURCE` the tests ask for. It is also built with `-D_FORTIFY_SOURCE=0`: the suite checks libc
   behaviour, while the `__*_chk` entry points that optimized builds call are a separate finding.
 - `objc4` follows `test.pl`. A test's output must be exactly `OK: <name>` or match `TEST_RUN_OUTPUT`,
-  with no `BAD:` line. The configuration is MEM=arc unless the test allows only mrc. Swift tests are
+  with no `BAD:` line. The configuration is MEM=arc unless the test allows only mrc
+  or the test is `future`. In that case the ARC branch would skip every assertion.
+  The driver uses manual reference counting and requires a real `objc_getFutureClass`
+  import and a local class reference to `Sub1` in the helper library. Swift tests are
   skipped, and so are `TEST_BUILD` recipes that need the shell. Tests run in test.pl's environment:
   `OBJC_DEBUG_DONT_CRASH=YES` for `TEST_CRASHES` tests (the runtime prints `objc[pid]: HALTED` and
   exits) and `MallocScribble=1`. Output checks remove upstream `VERBOSE:`

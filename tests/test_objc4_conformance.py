@@ -71,6 +71,47 @@ class DarwinTestVerdicts(unittest.TestCase):
 
 
 class RecipeTests(unittest.TestCase):
+    def test_future_uses_mrc_and_only_replaces_the_helper_linker_selection(self):
+        with tempfile.TemporaryDirectory(prefix="objc4 recipes ") as temp:
+            root = Path(temp)
+            (root / "test").mkdir()
+            (root / "runtime").mkdir()
+            helper = ("$C{COMPILE} $DIR/input.m -DKEEP=1 -dynamiclib -ld_classic "
+                      "-install_name $T{DYLIBDIR}/future2.dylib -o future2.dylib\n")
+            (root / "test/future.m").write_text(
+                "TEST_BUILD\n" + helper + "$C{COMPILE} $DIR/main.m -x none support.dylib -o future.exe\nEND\n")
+            (root / "test/other.m").write_text("TEST_BUILD\n" + helper + "END\n")
+            ctx = SimpleNamespace(out=root / "out", source=lambda _: root,
+                                  clang="clang", cflags=lambda **_: ["-O1"])
+            with patch.object(objc4, "run_in", return_value="") as run, \
+                    patch.object(objc4, "verify_future_layout", return_value="missing classref") as verify:
+                cases = {test.name: test for test in objc4.build(ctx)}
+            future = cases["objc4/future"]
+            verify.assert_called_once_with(future.exe, future.cwd / "future2.dylib")
+            self.assertEqual(future.build_error, "missing classref")
+            self.assertFalse(cases["objc4/other"].build_error)
+            self.assertEqual(run.call_count, 3)
+            for invocation in run.call_args_list:
+                command, directory = invocation.args
+                self.assertIn("-fuse-ld=lld", command)
+                self.assertEqual("-fobjc-arc" in command, directory.name == "other")
+                self.assertEqual("-ld_classic" in command, directory.name == "other")
+                if "-dynamiclib" in command:
+                    self.assertIn("-DKEEP=1", command)
+                    self.assertIn("@loader_path/future2.dylib", command)
+                    if directory.name == "future":
+                        self.assertIn((ctx.out / "objc4/test/input.m").as_posix(), command)
+                else:
+                    self.assertEqual(command[-5:], ["-x", "none", "support.dylib", "-o", "future.exe"])
+
+    @unittest.skipUnless(os.environ.get("ALCHEMY_CONFORMANCE_OUT"), "needs the conformance build")
+    def test_future_requires_the_linked_sub1_class_reference(self):
+        directory = Path(os.environ["ALCHEMY_CONFORMANCE_OUT"]) / "objc4/build/future"
+        executable = directory / "future.exe"
+        self.assertEqual(objc4.verify_future_layout(executable, directory / "future2.dylib"), "")
+        # The real support library defines TestRoot but cannot supply Sub1.
+        self.assertIn("Sub1", objc4.verify_future_layout(executable, directory / "future0.dylib"))
+
     def test_guest_paths_survive_changing_to_the_case_directory(self):
         ctx = objc4.c.Context(SimpleNamespace(command="run", sources="sources", out="out", native=False,
                                               jobs=1, alchemy="bin/alchemy-fx", llvm_source="llvm",

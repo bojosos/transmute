@@ -4,16 +4,19 @@ Each test file may carry TEST_CONFIG (conditions), TEST_BUILD (build commands), 
 TEST_RUN_OUTPUT (a regex the output must match), TEST_CRASHES and TEST_DISABLED. Without
 TEST_BUILD the test is compiled alone. A run passes when its output is exactly "OK: <name>"
 (test.h's succeed()) or matches TEST_RUN_OUTPUT, with no "BAD:" line. The configuration is
-test.pl's default for macOS arm64: MEM=arc unless the test allows only mrc.
+test.pl's default for macOS arm64: MEM=arc unless the test allows only mrc
+or the ARC branch of future.m would omit every assertion.
 
 Not supported, so SKIP: Swift tests, and TEST_BUILD recipes that use the shell (pipes, redirection)
 or test.pl variables with no conformance equivalent (TESTLIB, XCRUN, SDK_PATH, ...).
 """
+import importlib.util
 import json
 import os
 import re
 import shlex
 import shutil
+import struct
 import subprocess
 
 import conformance as c
@@ -77,6 +80,38 @@ def allowed(values, value):
     positive = [v for v in values if not v.startswith("!")]
     negative = [v[1:] for v in values if v.startswith("!")]
     return value not in negative and (not positive or value in positive)
+
+
+def verify_future_layout(executable, helper):
+    """Require the MRC program and a real, patchable classref to the helper's own Sub1."""
+    # Use the same Mach-O reader as the app inventory, including its classic
+    # and chained fixup decoding. The driver runs with python -I.
+    spec = importlib.util.spec_from_file_location("alchemy_objc_gap_scan", c.HERE.parent / "alchemy_objc_gap_scan.py")
+    scan = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(scan)
+    try:
+        main = scan.MachO(executable.read_bytes())
+        if main.filetype != 2 or not any(name == "_objc_getFutureClass" for name, _, _ in main.symbols()[0]):
+            return "future.exe does not import objc_getFutureClass (MRC branch required)"
+        image = scan.MachO(helper.read_bytes())
+        if image.filetype != 6:
+            return f"{helper.name} is not a Mach-O dylib"
+
+        def targets(name):
+            pointers = set()
+            for section in image.section(name):
+                if section["size"] % 8 or section["offset"] + section["size"] > len(image.d):
+                    raise ValueError(f"invalid {name} section")
+                for offset in range(0, section["size"], 8):
+                    pointers.add(image.ptr(section["addr"] + offset))
+            return pointers
+
+        shared = targets("__objc_classrefs") & targets("__objc_classlist")
+        if not any(scan.class_name_of(image, target) == ("Sub1", "local") for target in shared):
+            return f"{helper.name} has no __objc_classrefs slot pointing to its own Sub1 class"
+    except (OSError, ValueError, IndexError, struct.error) as error:
+        return f"cannot verify future Mach-O layout: {error}"
+    return ""
 
 
 def build(ctx):
@@ -156,7 +191,10 @@ def build(ctx):
                 return test, "SKIP", f"TEST_CONFIG {key}={','.join(values)}"
         if language == "swift":
             return test, "SKIP", "Swift test"
-        mem = "arc" if allowed(conds["MEM"], "arc") else "mrc"
+        # future.m's ARC main just warns and exits successfully. Compile its
+        # whole recipe under manual reference counting to exercise the API.
+        future = path.name == "future.m"
+        mem = "arc" if not future and allowed(conds["MEM"], "arc") else "mrc"
         env = {}
         m = re.search(r"\bTEST_ENV\b(.*)$", text, re.M)
         if m:
@@ -170,13 +208,16 @@ def build(ctx):
             if UNSUPPORTED_VARS.search(script) or re.search(r"[|;>`]|&&", script.replace("2>&1", "")):
                 return test, "SKIP", "TEST_BUILD recipe needs the shell or test.pl internals"
             commands = []
+            source_dir = str(testdir).replace("\\", "/")
+            if future:
+                source_dir = shlex.quote(source_dir)  # future's recipe uses unquoted $DIR/input.m
             for line in script.splitlines():
                 line = line.strip()
                 # OBJDIR is the already created working directory. Windows
                 # does not have a standalone mkdir command.
                 if not line or line == "mkdir -p $T{OBJDIR}":
                     continue
-                line = line.replace("\\\\", "\\").replace("$DIR", str(testdir).replace("\\", "/"))
+                line = line.replace("\\\\", "\\").replace("$DIR", source_dir)
                 line = line.replace("$T{DYLIBDIR}", "@loader_path").replace("$T{OBJDIR}", ".")
                 for var, lang, link in (("COMPILE_NOLINK_NOMEM", language, False), ("COMPILE_NOLINK", language, False),
                                         ("COMPILE_C", "c", True), ("COMPILE_CXX", "c++", True),
@@ -197,6 +238,12 @@ def build(ctx):
                         args.append(tok.replace(r'\"', '"'))
                     else:
                         args.append(host_path(tok))
+                # -ld_classic selects Apple's old linker to avoid ld-prime
+                # folding away the classref. Keep the driver's ld64.lld and
+                # require the resulting slot below, regardless of fixup format.
+                if future and "-dynamiclib" in args and "-o" in args and "-ld_classic" in args and \
+                        args[args.index("-o") + 1] == "future2.dylib":
+                    args.remove("-ld_classic")
                 commands.append(args)
         else:
             m = re.search(r"\bTEST_CFLAGS\b(.*)$", text, re.M)
@@ -207,6 +254,8 @@ def build(ctx):
             if err:
                 test.build_error = err
                 break
+        if future and not test.build_error:
+            test.build_error = verify_future_layout(test.exe, builddir / "future2.dylib")
         # A TEST_RUN_OUTPUT block may list alternatives separated by a line holding only OR.
         expected = [alt for block in multiline("TEST_RUN_OUTPUT", text) for alt in re.split(r"\nOR\n", block)]
         output_filter = re.search(r"(?m)^[ \t]*TEST_RUN_OUTPUT_FILTER[ \t]+(.+)$", text)
