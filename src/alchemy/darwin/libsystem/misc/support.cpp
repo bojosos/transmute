@@ -9,12 +9,14 @@
 #include <array>
 #include <bit>
 #include <cerrno>
+#include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <ctime>
 #include <limits>
 #include <map>
 #include <mutex>
+#include <optional>
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -299,17 +301,106 @@ void write_tm(transmute::GuestMemory& memory, std::uint64_t address, const std::
     memory.write64(address + 48, zone);
 }
 
+// Use the same host IANA database as NSTimeZone. Keep all zone selection
+// local to a guest, including an explicit TZ and its changes at runtime.
+namespace zones {
+using namespace std::chrono;
+
+struct Selection {
+    const time_zone* rules{};
+    bool native{};
+    std::array<std::uint64_t, 2> names{};
+};
+
+const time_zone* named(std::string_view name) {
+    if (name.starts_with(':')) name.remove_prefix(1);
+    constexpr std::string_view root = "/usr/share/zoneinfo/";
+    if (name.starts_with(root)) name.remove_prefix(root.size());
+    // Only look up database identifiers, never open a guest-supplied path.
+    if (name.empty() || name.front() == '/' || name.find("..") != name.npos) return nullptr;
+    try { return locate_zone(name); }
+    catch (const std::runtime_error&) { return nullptr; }
+}
+
+template<class Instant>
+auto info(const time_zone& zone, Instant instant) {
+    // Bound the conversion to the calendar's representable year range before
+    // a backend converts seconds to milliseconds or probes nearby transitions.
+    constexpr auto first = sys_days{year::min() / January / 1}.time_since_epoch();
+    constexpr auto last = sys_days{year::max() / December / 31}.time_since_epoch() + days{1};
+    if (instant.time_since_epoch() < first || instant.time_since_epoch() >= last) throw SupportError{eoverflow};
+    try { return zone.get_info(instant); }
+    catch (const std::runtime_error&) { throw SupportError{eoverflow}; }
+}
+
+bool summer(const sys_info& rule) { return rule.save != minutes::zero(); }
+
+std::string abbreviation(const time_zone& zone, const sys_info& rule) {
+#ifdef _WIN32
+    // MSVC gets localized short display names from ICU. For the North
+    // American pairs also exposed by Foundation these can be e.g. GMT-8
+    // instead of the abbreviations expected by the C locale. Use only a
+    // matching database interval, including its actual offset and DST flag.
+    struct Pair { std::string_view id; int standard; const char* winter; const char* summer; };
+    static constexpr Pair pairs[]{
+        {"America/New_York", -5, "EST", "EDT"}, {"America/Chicago", -6, "CST", "CDT"},
+        {"America/Denver", -7, "MST", "MDT"}, {"America/Los_Angeles", -8, "PST", "PDT"},
+        {"America/Anchorage", -9, "AKST", "AKDT"}, {"America/Toronto", -5, "EST", "EDT"},
+        {"America/Vancouver", -8, "PST", "PDT"}};
+    for (const auto& pair : pairs)
+        if (zone.name() == pair.id && rule.offset == hours{pair.standard + int(summer(rule))})
+            return summer(rule) ? pair.summer : pair.winter;
+#else
+    static_cast<void>(zone);
+#endif
+    return rule.abbrev;
+}
+
+// Find a neighboring season rather than assuming a one-hour DST change.
+// Ignore long-past or distant changes to a zone's civil time.
+std::optional<sys_info> alternate(const time_zone& zone, const sys_info& current, sys_seconds at) {
+    if (current.end <= at + days{370}) {
+        const auto next = info(zone, current.end);
+        if (summer(next) != summer(current)) return next;
+    }
+    if (current.begin > at - days{370}) {
+        const auto previous = info(zone, current.begin - seconds{1});
+        if (summer(previous) != summer(current)) return previous;
+    }
+    return std::nullopt;
+}
+
+std::int64_t to_epoch(const time_zone& zone, const std::tm& value) {
+    const auto wall = seconds{civil_seconds(value)};
+    const auto local = info(zone, local_seconds{wall});
+    auto offset = local.first.offset;
+    // During a fold an explicit tm_isdst selects the matching occurrence.
+    // In a gap the pre-transition offset normalizes forward, preserving
+    // minutes and seconds. A caller can explicitly request the other side.
+    if (value.tm_isdst >= 0 && summer(local.first) != (value.tm_isdst > 0)) {
+        if (local.result != local_info::unique) {
+            if (summer(local.second) == (value.tm_isdst > 0)) offset = local.second.offset;
+        } else if (const auto other = alternate(zone, local.first, sys_seconds{wall - offset})) {
+            offset = other->offset;
+        }
+    }
+    return (wall - offset).count();
+}
+} // namespace zones
+
 struct State {
     ProcessContext& context;
     std::mutex mutex;
     std::map<std::pair<std::uint64_t, bool>, std::uint64_t> error_buffers;
     std::map<std::uint64_t, std::uint64_t> tm_buffers;
     std::uint64_t utc_name{}, names{}, timezone{}, daylight{}, tz_key{};
-    std::array<std::uint64_t, 2> zone_names{};
+    std::map<std::string, std::uint64_t> zone_labels;
+    std::optional<std::string> last_tz;
+    zones::Selection selected;
     explicit State(ProcessContext& value) : context(value) {
         utc_name = string("UTC"); tz_key = string("TZ");
         names = context.allocate_guest(16); timezone = context.allocate_guest(8); daylight = context.allocate_guest(4);
-        zone_names = {utc_name, utc_name};
+        zone_labels.emplace("UTC", utc_name);
     }
     std::uint64_t string(std::string_view value) {
         const auto address = context.allocate_guest(value.size() + 1);
@@ -321,45 +412,77 @@ struct State {
         if (!exported) throw std::runtime_error("Darwin support requires service " + std::string(symbol));
         return context.calling_engine().invoke_callback(exported->address, arguments);
     }
-    bool utc() {
+    // Intern labels for the guest lifetime: a struct tm copied earlier can
+    // still reference its abbreviation after tzset or a change of season.
+    std::uint64_t label(const std::string& value) {
+        auto& address = zone_labels[value];
+        if (!address) address = string(value);
+        return address;
+    }
+    zones::Selection zone(bool force = false) {
+        // getenv may run guest code. Never enter it under the state mutex.
         const std::array arguments{tz_key};
         const auto address = call("_getenv", arguments);
-        if (!address) return false;
-        const auto name = text(context.calling_engine(), address);
-        if (name.empty()) return false;
-        if (name == "UTC" || name == "UTC0" || name == "GMT" || name == "GMT0" || name == "Etc/UTC") return true;
-        throw std::runtime_error("Darwin time: unsupported guest TZ setting " + name);
-    }
-    void zones() {
-        const bool universal = utc();
-        std::array<std::string, 2> labels{"UTC", "UTC"};
-        long offset = 0; int summer = 0;
+        std::optional<std::string> requested;
+        if (address) {
+            bool complete{};
+            requested = prefix(context.calling_engine(), address, 256, &complete);
+            if (!complete) requested->clear();
+        }
+        std::lock_guard lock(mutex);
+        if (!force && selected.names[0] && requested == last_tz) return selected;
+        zones::Selection next;
+        std::array<std::string, 2> labels{"GMT", "GMT"};
+        std::int64_t west = 0;
+        bool seasonal = false;
+        if (!requested) {
+            try { next.rules = std::chrono::current_zone(); }
+            catch (const std::runtime_error&) { next.native = true; }
+        } else if (*requested == "UTC" || *requested == "UTC0" || *requested == "Etc/UTC") {
+            labels.fill("UTC");
+        } else if (*requested != "GMT" && *requested != "GMT0") {
+            // Darwin falls back to GMT for empty or unrecognized settings.
+            next.rules = zones::named(*requested);
+        }
+        if (next.rules) {
+            const auto now = std::chrono::floor<std::chrono::seconds>(std::chrono::system_clock::now());
+            const auto current = zones::info(*next.rules, now);
+            const auto other = zones::alternate(*next.rules, current, now);
+            labels.fill(zones::abbreviation(*next.rules, current));
+            const bool dst = zones::summer(current);
+            if (other) labels[dst ? 0 : 1] = zones::abbreviation(*next.rules, *other);
+            seasonal = dst || other.has_value();
+            west = -(dst && other ? other->offset : current.offset).count();
+        } else if (next.native) {
+            // Unset TZ on a host without a discoverable IANA default.
+            const auto now = std::time(nullptr);
+            std::tm local{};
 #ifdef _WIN32
-        if (!universal) {
-            _tzset();
-            if (_get_timezone(&offset) || _get_daylight(&summer)) throw SupportError{einval};
+            long offset{}; int summer{};
+            if (localtime_s(&local, &now) || _get_timezone(&offset) || _get_daylight(&summer)) throw SupportError{einval};
+            west = offset;
+            seasonal = summer != 0;
             for (int index = 0; index != 2; ++index) {
                 std::array<char, 256> buffer{}; std::size_t needed{};
                 if (_get_tzname(&needed, buffer.data(), buffer.size(), index)) throw SupportError{einval};
                 labels[static_cast<std::size_t>(index)] = buffer.data();
             }
-        }
 #else
-        if (!universal) {
-            const auto now = std::time(nullptr); std::tm local{};
             if (!localtime_r(&now, &local)) throw SupportError{eoverflow};
-            offset = static_cast<long>(now - civil_seconds(local)); summer = local.tm_isdst > 0;
-            std::array<char, 128> label{}; std::strftime(label.data(), label.size(), "%Z", &local);
-            labels = {label.data(), label.data()};
-        }
+            west = ::timezone;
+            seasonal = ::daylight != 0;
+            labels = {::tzname[0], ::tzname[1]};
 #endif
-        std::lock_guard lock(mutex);
-        for (std::size_t index = 0; index < labels.size(); ++index) {
-            zone_names[index] = labels[index] == "UTC" ? utc_name : string(labels[index]);
-            context.calling_engine().write64(names + index * 8, zone_names[index]);
         }
-        context.calling_engine().write64(timezone, static_cast<std::uint64_t>(offset));
-        context.calling_engine().write32(daylight, static_cast<std::uint32_t>(summer));
+        for (std::size_t index = 0; index < labels.size(); ++index) {
+            next.names[index] = label(labels[index]);
+            context.calling_engine().write64(names + index * 8, next.names[index]);
+        }
+        context.calling_engine().write64(timezone, static_cast<std::uint64_t>(west));
+        context.calling_engine().write32(daylight, seasonal ? 1 : 0);
+        last_tz = std::move(requested);
+        selected = next;
+        return next;
     }
     std::uint64_t error_buffer(bool signal, std::string_view value) {
         std::uint64_t address;
@@ -377,13 +500,25 @@ struct State {
         if (!slot) slot = context.allocate_guest(56);
         return slot;
     }
-    std::uint64_t convert_time(transmute::GuestMemory& memory, std::uint64_t source, std::uint64_t destination, bool local) {
-        const auto seconds = std::bit_cast<std::int64_t>(memory.read64(source));
+    void write_local(transmute::GuestMemory& memory, std::uint64_t destination, std::int64_t seconds,
+                     const zones::Selection& choice) {
         std::tm value;
         std::int64_t offset = 0;
-        std::uint64_t name = utc_name;
-        if (!local || utc()) value = utc_tm(seconds);
-        else {
+        auto name = choice.names[0];
+        if (choice.rules) {
+            const auto rule = zones::info(*choice.rules, std::chrono::sys_seconds{std::chrono::seconds{seconds}});
+            offset = rule.offset.count();
+            value = utc_tm(seconds + offset);
+            value.tm_isdst = zones::summer(rule) ? 1 : 0;
+            const auto abbreviation = zones::abbreviation(*choice.rules, rule);
+            std::lock_guard lock(mutex);
+            name = label(abbreviation);
+            const auto index = static_cast<std::size_t>(value.tm_isdst);
+            if (selected.rules == choice.rules && selected.names[index] != name) {
+                selected.names[index] = name;
+                memory.write64(names + index * 8, name);
+            }
+        } else if (choice.native) {
             const auto host = static_cast<std::time_t>(seconds);
 #ifdef _WIN32
             if (localtime_s(&value, &host)) throw SupportError{eoverflow};
@@ -391,25 +526,29 @@ struct State {
             if (!localtime_r(&host, &value)) throw SupportError{eoverflow};
 #endif
             offset = civil_seconds(value) - seconds;
-            std::lock_guard lock(mutex);
-            name = zone_names[value.tm_isdst > 0 ? 1 : 0];
-        }
+            name = choice.names[value.tm_isdst > 0 ? 1 : 0];
+        } else value = utc_tm(seconds);
         write_tm(memory, destination, value, offset, name);
+    }
+    std::uint64_t convert_time(transmute::GuestMemory& memory, std::uint64_t source, std::uint64_t destination, bool local) {
+        const auto seconds = std::bit_cast<std::int64_t>(memory.read64(source));
+        if (local) write_local(memory, destination, seconds, zone());
+        else write_tm(memory, destination, utc_tm(seconds), 0, utc_name);
         return destination;
     }
     std::uint64_t make_time(transmute::GuestMemory& memory, std::uint64_t address, bool universal) {
         auto value = read_tm(memory, address);
+        const auto choice = universal ? zones::Selection{} : zone();
         std::int64_t result;
-        std::int64_t offset = 0; std::uint64_t name = utc_name;
-        if (universal || utc()) { result = civil_seconds(value); value = utc_tm(result); }
-        else {
+        if (choice.rules) result = zones::to_epoch(*choice.rules, value);
+        else if (choice.native) {
             errno = 0;
             const auto host = std::mktime(&value);
             if (host == static_cast<std::time_t>(-1) && errno) throw SupportError{eoverflow};
-            result = static_cast<std::int64_t>(host); offset = civil_seconds(value) - result;
-            std::lock_guard lock(mutex); name = zone_names[value.tm_isdst > 0 ? 1 : 0];
-        }
-        write_tm(memory, address, value, offset, name);
+            result = static_cast<std::int64_t>(host);
+        } else result = civil_seconds(value);
+        if (universal) write_tm(memory, address, utc_tm(result), 0, utc_name);
+        else write_local(memory, address, result, choice);
         return std::bit_cast<std::uint64_t>(result);
     }
 };
@@ -913,7 +1052,7 @@ void install_darwin_support(ProcessContext& context) {
     install(state, "_localtime", [state](auto& s, auto& m) { return state->convert_time(m, s.x[0], state->tm_buffer(), true); }, 0);
     install(state, "_mktime", [state](auto& s, auto& m) { return state->make_time(m, s.x[0], false); });
     install(state, "_timegm", [state](auto& s, auto& m) { return state->make_time(m, s.x[0], true); });
-    install(state, "_tzset", [state](auto& s, auto&) { state->zones(); return s.x[0]; });
+    install(state, "_tzset", [state](auto& s, auto&) { state->zone(true); return s.x[0]; });
     install(state, "_wcsftime", [](auto& s, auto& m) {
         if (!s.x[1]) return std::uint64_t{0};
         if (s.x[1] > string_limit) throw SupportError{einval};
@@ -958,7 +1097,7 @@ void install_darwin_support(ProcessContext& context) {
     context.install_export(std::string(system_library), "_tzname", {state->names, ExportKind::data});
     context.install_export(std::string(system_library), "_timezone", {state->timezone, ExportKind::data});
     context.install_export(std::string(system_library), "_daylight", {state->daylight, ExportKind::data});
-    state->zones();
+    state->zone();
     install(state, "_clock", [](auto&, auto&) { return cpu_nanoseconds(false) / 1000; });
     install(state, "_mach_absolute_time", [](auto&, auto&) { return uptime_nanoseconds(false); });
     install(state, "_mach_continuous_time", [](auto&, auto&) { return uptime_nanoseconds(true); });

@@ -82,6 +82,10 @@ def build(ctx):
     # The parent spawns ./subsystem_test_helper relative to its working
     # directory, which travels with the test tree to the native macOS job.
     for test in tests:
+        # This upstream case checks Pacific transitions in 2003. Set only
+        # this program's environment on both native and translated hosts.
+        if test.name == "libc_apple/stdtime/strptime_asctime":
+            test.env["TZ"] = "America/Los_Angeles"
         if not have_apfs and test.name == "libc_apple/dirstat/dirstat_flags" and not test.build_error:
             test.build_error = "dirstat_flags requires the private apfs/apfs_fsctl.h for APFS directory counters"
         if test.exe.stem == "subsystem_test" and not test.skip and not test.build_error:

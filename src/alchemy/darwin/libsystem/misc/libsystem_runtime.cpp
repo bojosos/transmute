@@ -1,4 +1,5 @@
 #include "alchemy/darwin/kit/export_fill/export_fill.hpp"
+#include "alchemy/darwin/libsystem/misc/thread_buffers.hpp"
 #include "alchemy/darwin_version.hpp"
 #include "alchemy/darwin/security/md4.hpp"
 
@@ -155,6 +156,7 @@ public:
     TimeParser(std::string_view input, Tm& tm, const std::array<std::string, 2>& zones)
         : in_(input), tm_(tm), zones_(zones) {}
     std::size_t position() const noexcept { return at_; }
+    bool convert_to_local() const noexcept { return absolute_; }
     bool parse(std::string_view format) {
         for (std::size_t index = 0; index < format.size(); ++index) {
             const char c = format[index];
@@ -328,6 +330,13 @@ private:
         }
         case 'Z': {
             skip_space();
+            if ((!width || width == 3) && in_.substr(at_).starts_with("GMT") &&
+                (width || at_ + 3 == in_.size() || !std::isupper(static_cast<unsigned char>(in_[at_ + 3])))) {
+                at_ += 3;
+                absolute_ = true;
+                tm_.gmtoff = 0;
+                return true;
+            }
             // A Windows time zone returned by localtime can contain spaces.
             // Consume only an exact local label, leaving subsequent fields alone.
             std::size_t matched = 0;
@@ -342,30 +351,20 @@ private:
                 at_ += matched;
                 return true;
             }
-            const auto start = at_;
-            while (at_ < in_.size() && (std::isalnum(static_cast<unsigned char>(in_[at_])) || in_[at_] == '+' || in_[at_] == '-' || in_[at_] == '_')) {
-                if (at_ - start >= 32) return false;
-                ++at_;
-            }
-            const auto zone = in_.substr(start, at_ - start);
-            if (zone == "GMT" || zone == "UTC" || zone == "Z") { tm_.isdst = 0; tm_.gmtoff = 0; return true; }
-            return !zone.empty();
+            return false;
         }
         case 'z': {
-            skip_space();
-            if (at_ < in_.size() && (in_[at_] == 'Z' || in_[at_] == 'z')) { ++at_; tm_.gmtoff = 0; return true; }
-            if (at_ >= in_.size() || (in_[at_] != '+' && in_[at_] != '-')) return false;
+            // Darwin consumes a signed, four-digit numerical offset.
+            if (in_.size() - at_ < 5 || (in_[at_] != '+' && in_[at_] != '-')) return false;
             const bool minus = in_[at_++] == '-';
-            int digits = 0, hours = 0, minutes = 0;
-            while (digits < 4 && at_ < in_.size()) {
-                if (in_[at_] == ':' && digits == 2) { ++at_; continue; }
-                if (!std::isdigit(static_cast<unsigned char>(in_[at_]))) break;
-                (digits < 2 ? hours : minutes) = (digits < 2 ? hours : minutes) * 10 + (in_[at_++] - '0');
-                ++digits;
+            int offset = 0;
+            for (int digit = 0; digit < 4; ++digit) {
+                const auto c = in_[at_++];
+                if (c < '0' || c > '9') return false;
+                offset = offset * 10 + c - '0';
             }
-            if (digits != 2 && digits != 4) return false;
-            if (hours > 14 || minutes > 59) return false;
-            tm_.gmtoff = (minus ? -1 : 1) * (hours * 3600 + minutes * 60);
+            tm_.gmtoff = (minus ? -60 : 60) * (offset / 100 * 60 + offset % 100);
+            absolute_ = true;
             return true;
         }
         case 's': {
@@ -388,6 +387,7 @@ private:
             year_part_ = 0;
             tm_.year = static_cast<std::int32_t>(y - 1900); tm_.mon = static_cast<std::int32_t>(m - 1); tm_.mday = static_cast<std::int32_t>(d);
             tm_.gmtoff = 0;
+            absolute_ = true;
             set_ |= kYear | kMon | kMday | kWday;
             return true;
         }
@@ -399,6 +399,7 @@ private:
     Tm& tm_;
     const std::array<std::string, 2>& zones_;
     std::uint32_t set_{};
+    bool absolute_{};
     char year_part_{};
     char week_kind_{};
     int week_value_{};
@@ -875,7 +876,8 @@ void install_libsystem_runtime(Provider& p) {
     }, 0);
 
     // char* strptime(const char* buf, const char* format, struct tm* tm) ("C" locale).
-    p.libsystem("_strptime", [&process](CpuState& s, GuestMemory& m) -> std::uint64_t {
+    const auto time_arg = std::make_shared<ThreadBuffers>(process, 8);
+    p.libsystem("_strptime", [p, &process, time_arg](CpuState& s, GuestMemory& m) -> std::uint64_t {
         const auto input = guest_string(m, s.x[0], 4096), format = guest_string(m, s.x[1], 1024);
         Tm tm{};
         std::array<std::int32_t, 9> fields{};
@@ -885,6 +887,7 @@ void install_libsystem_runtime(Provider& p) {
         tm.gmtoff = static_cast<std::int64_t>(m.read64(s.x[2] + 40));
         std::array<std::string, 2> zones;
         if (format.find('Z') != std::string::npos) {
+            static_cast<void>(p.call(libsystem_library, "_tzset", {}));
             if (const auto names = process.resolve(libsystem_library, "_tzname")) {
                 for (std::size_t i = 0; i < zones.size(); ++i)
                     if (const auto label = m.read64(names->address + 8 * i)) zones[i] = guest_string(m, label, 256);
@@ -896,31 +899,32 @@ void install_libsystem_runtime(Provider& p) {
         const std::array<std::int32_t, 9> out{tm.sec, tm.min, tm.hour, tm.mday, tm.mon, tm.year, tm.wday, tm.yday, tm.isdst};
         for (std::size_t index = 0; index < out.size(); ++index) m.write32(s.x[2] + index * 4, static_cast<std::uint32_t>(out[index]));
         m.write64(s.x[2] + 40, static_cast<std::uint64_t>(tm.gmtoff));
+        m.write64(s.x[2] + 48, 0);
+        if (parser.convert_to_local()) {
+            // Resolve the instant first. The destination zone's offset
+            // depends on that instant, especially in a repeated local hour.
+            const auto seconds = p.call(libsystem_library, "_timegm", {s.x[2]});
+            const auto source = time_arg->get();
+            m.write64(source, seconds - static_cast<std::uint64_t>(tm.gmtoff));
+            static_cast<void>(p.call(libsystem_library, "_localtime_r", {source, s.x[2]}));
+        }
         return s.x[0] + parser.position();
     }, 0);
 
     // char* basename(char*), char* dirname(char*): results in a per-thread buffer
     // (MAXPATHLEN), valid until the thread's next call.
-    auto buffers = std::make_shared<std::pair<std::mutex, std::map<std::uint64_t, std::uint64_t>>>();
-    const auto buffer = [&process, buffers] {
-        const auto thread = process.current_thread();
-        const auto identity = thread ? thread->identity : 0;
-        std::lock_guard lock(buffers->first);
-        auto& address = buffers->second[identity];
-        if (!address) address = process.allocate_guest(1024);
-        return address;
-    };
+    const auto buffer = std::make_shared<ThreadBuffers>(process, 1024);
     p.libsystem("_basename", [buffer](CpuState& s, GuestMemory& m) -> std::uint64_t {
         const auto value = base_name(s.x[0] ? guest_string(m, s.x[0], 4096) : std::string());
         if (value.size() >= 1024) throw Errno{enametoolong};
-        const auto out = buffer();
+        const auto out = buffer->get();
         put_string(m, out, value);
         return out;
     }, 0);
     p.libsystem("_dirname", [buffer](CpuState& s, GuestMemory& m) -> std::uint64_t {
         const auto value = directory_name(s.x[0] ? guest_string(m, s.x[0], 4096) : std::string());
         if (value.size() >= 1024) throw Errno{enametoolong};
-        const auto out = buffer();
+        const auto out = buffer->get();
         put_string(m, out, value);
         return out;
     }, 0);

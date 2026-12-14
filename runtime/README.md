@@ -99,7 +99,10 @@ The guest checks exercise these parts of the SDK.
   covers multibyte conversions, stream hooks, reopening files and the Darwin
   error list through `ENOTCAPABLE`.
 - [Calendar parsing](../tests/sdk/calendar.c) covers signed years, leap days,
-  timestamp overflow and round trips through the local time zone name.
+  timestamp overflow and conversion from numeric offsets into a guest time
+  zone. It distinguishes both occurrences of a repeated local hour.
+  Alchemy resolves guest `TZ` names through the host IANA database without
+  changing the host time zone. Full POSIX rule strings are unsupported.
 - Foundation collections, pointer identity and weak keys, Unicode and URL
   conversions, files, documents, XML and binary property lists, locks and
   operation dependencies. Calendar checks cover leap days, strict and lenient

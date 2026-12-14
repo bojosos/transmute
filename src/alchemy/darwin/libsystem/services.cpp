@@ -1056,7 +1056,8 @@ void DarwinServices::Impl::install_all() {
             // standard-time offset west of UTC and whether DST is in effect now,
             // from the guest's own localtime_r (so TZ=UTC gives 0/0).
             const auto local = context.resolve(system_library, "_localtime_r");
-            if (!local) throw ServiceError{enosys};
+            const auto standard = context.resolve(system_library, "_timezone");
+            if (!local || !standard) throw ServiceError{enosys};
             // Scratch from the guest heap (a guest mapping per call cost ~50 us).
             const auto scratch = allocate(64);
             std::int64_t offset; std::uint32_t summer;
@@ -1064,11 +1065,14 @@ void DarwinServices::Impl::install_all() {
                 m.write64(scratch, static_cast<std::uint64_t>(micros / 1000000));
                 const std::array<std::uint64_t, 2> arguments{scratch, scratch + 8};
                 if (EngineAdapter(context.calling_engine()).call(local->address, arguments) != scratch + 8) throw ServiceError{eoverflow};
-                summer = m.read32(scratch + 8 + 32); offset = std::bit_cast<std::int64_t>(m.read64(scratch + 8 + 40));
+                summer = m.read32(scratch + 8 + 32);
+                // localtime_r refreshes the guest's seconds west of UTC.
+                // A daylight transition can shift the clock by half an hour.
+                offset = std::bit_cast<std::int64_t>(m.read64(standard->address));
                 release(scratch);
             } catch (...) { release(scratch); throw; }
             const auto dst = std::bit_cast<std::int32_t>(summer) > 0;
-            m.write32(s.x[1], static_cast<std::uint32_t>(static_cast<std::int32_t>(-offset / 60 + (dst ? 60 : 0))));
+            m.write32(s.x[1], static_cast<std::uint32_t>(offset / 60));
             m.write32(s.x[1] + 4, dst ? 1U : 0U);
         }
         if (s.x[0]) { m.write64(s.x[0], static_cast<std::uint64_t>(micros / 1000000)); m.write32(s.x[0] + 8, static_cast<std::uint32_t>(micros % 1000000)); m.write32(s.x[0] + 12, 0); }

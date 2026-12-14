@@ -1,10 +1,13 @@
 #include <locale.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #include <time.h>
 #include <xlocale.h>
 
 int main(void) {
+    // The negative epoch and UTC locale checks use a known guest zone.
+    if (setenv("TZ", "UTC0", 1)) return 13;
     struct tm tm = {0};
     char *tail = strptime("+2010 tail", "%Y", &tm);
     if (!tail || strcmp(tail, "0 tail") || tm.tm_year != 201 - 1900) return 1;
@@ -34,6 +37,17 @@ int main(void) {
     tail = strptime(date, "%Z %Y", &tm);
     if (!tail || *tail || tm.tm_year != year) return 11;
     if (strptime("not a date", "%Q", &tm)) return 12;
+    if (setenv("TZ", "America/Los_Angeles", 1)) return 14;
+    // Two instants an hour apart share a wall-clock label in a fall fold.
+    tail = strptime("2003-10-26 03:30:00 -0500!", "%Y-%m-%d %T %z", &tm);
+    if (!tail || strcmp(tail, "!") || tm.tm_hour != 1 || tm.tm_min != 30 || tm.tm_isdst != 1 ||
+        tm.tm_gmtoff != -25200 || !tm.tm_zone || strcmp(tm.tm_zone, "PDT") || mktime(&tm) != 1067157000) return 15;
+    tail = strptime("2003-10-26 09:30:00 GMT", "%Y-%m-%d %T %Z", &tm);
+    if (!tail || *tail || tm.tm_hour != 1 || tm.tm_min != 30 || tm.tm_isdst ||
+        !strftime(date, sizeof date, "%Z %z", &tm) || strcmp(date, "PST -0800") ||
+        mktime(&tm) != 1067160600) return 16;
+    if (!strptime("1067157000", "%s", &tm) || tm.tm_hour != 1 || tm.tm_isdst != 1 ||
+        !tm.tm_zone || strcmp(tm.tm_zone, "PDT")) return 17;
     puts("SDK calendar passed");
     return 0;
 }

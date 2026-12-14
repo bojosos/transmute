@@ -196,10 +196,26 @@ void test_guest_libsystem(Fixture& f) {
     // strptime.
     const auto tm = f.process.allocate_guest(56);
     f.engine.fill_bytes(tm, 0, 56);
-    const auto date = f.text("Fri, 03 Oct 2026 14:05:09 GMT");
+    const auto tz = f.text("TZ");
+    require(!f.sys("_setenv", {tz, f.text("UTC0"), 1}), "set guest UTC for strptime");
+    const auto date = f.text("Fri, 02 Oct 2026 14:05:09 GMT");
     const auto end = f.sys("_strptime", {date, f.text("%a, %d %b %Y %H:%M:%S %Z"), tm});
-    require(end == date + 29 && f.engine.read32(tm + 20) == 126 && f.engine.read32(tm + 16) == 9 && f.engine.read32(tm + 12) == 3 &&
+    require(end == date + 29 && f.engine.read32(tm + 20) == 126 && f.engine.read32(tm + 16) == 9 && f.engine.read32(tm + 12) == 2 &&
             f.engine.read32(tm + 8) == 14 && f.engine.read32(tm) == 9 && f.engine.read32(tm + 24) == 5, "strptime fields");
+    const auto numeric = f.text("%Y-%m-%d %T %z");
+    const auto east = f.text("2024-03-01 01:05:00 +0530 left");
+    require(f.sys("_strptime", {east, numeric, tm}) == east + 25 && f.engine.read32(tm + 12) == 29 &&
+            f.engine.read32(tm + 16) == 1 && f.engine.read32(tm + 28) == 59 && f.engine.read32(tm + 24) == 4 &&
+            f.engine.read32(tm + 8) == 19 && f.engine.read32(tm + 4) == 35 && !f.engine.read64(tm + 40) &&
+            f.engine.read64(tm + 48), "strptime east of UTC crosses leap day");
+    const auto west = f.text("2023-12-31 23:30:00 -0330");
+    require(f.sys("_strptime", {west, numeric, tm}) == west + 25 && f.engine.read32(tm + 20) == 124 &&
+            !f.engine.read32(tm + 16) && f.engine.read32(tm + 12) == 1 && !f.engine.read32(tm + 28) &&
+            f.engine.read32(tm + 8) == 3 && !f.engine.read32(tm + 4), "strptime west of UTC crosses year");
+    require(!f.sys("_strptime", {f.text("+04"), f.text("%z"), tm}) &&
+            !f.sys("_strptime", {f.text("+01:45"), f.text("%z"), tm}) &&
+            !f.sys("_strptime", {f.text("NOZONE"), f.text("%Z"), tm}), "malformed Darwin time zones");
+    require(!f.sys("_unsetenv", {tz}), "restore guest time zone");
     // host_info(HOST_BASIC_INFO).
     const auto info = f.process.allocate_guest(64), info_count = f.process.allocate_guest(4);
     f.engine.write32(info_count, 12);

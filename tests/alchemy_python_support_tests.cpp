@@ -1,5 +1,6 @@
 #include "alchemy/darwin_numeric.hpp"
 #include "alchemy/darwin_services.hpp"
+#include "alchemy/host/process.hpp"
 #include "alchemy/host/time.hpp"
 
 #include <algorithm>
@@ -425,6 +426,66 @@ void calendar_clocks_and_errors() {
     require(f.call("_strerror_r", {2, output, 2}) == 34, "strerror_r short buffer");
 }
 
+void guest_time_zones() {
+    Fixture f;
+    const auto host_tz = alchemy::host::process::environment("TZ");
+    const auto key = f.string("TZ"), seconds = f.context.allocate_guest(8), tm = f.context.allocate_guest(56);
+    const auto names = f.symbol("_tzname"), west = f.symbol("_timezone"), seasonal = f.symbol("_daylight");
+    const auto set = [&](const char* zone) {
+        require(!(zone ? f.call("_setenv", {key, f.string(zone), 1}) : f.call("_unsetenv", {key})), "change guest TZ");
+    };
+    const auto local = [&](std::uint64_t time) {
+        f.memory().write64(seconds, time);
+        require(f.call("_localtime_r", {seconds, tm}) == tm, "localtime_r in guest zone");
+        return std::bit_cast<std::int64_t>(f.memory().read64(tm + 40));
+    };
+    f.call("_tzset");
+    const auto utc = f.memory().read64(names);
+    set(nullptr);
+    const auto host_offset = local(1705276800);
+    const auto host_label = f.memory().read64(tm + 48);
+    set("America/Los_Angeles");
+    f.call("_tzset");
+    const auto winter = f.memory().read64(names), summer = f.memory().read64(names + 8);
+    require(f.get(winter) == "PST" && f.get(summer) == "PDT" &&
+            f.memory().read64(west) == 28800 && f.memory().read32(seasonal) == 1, "Pacific tzset globals");
+    const auto pacific = [&](std::uint64_t time, unsigned hour, bool dst) {
+        require(local(time) == (dst ? -25200 : -28800) && f.memory().read32(tm + 8) == hour &&
+                f.memory().read32(tm + 4) == 30 && f.memory().read32(tm + 32) == (dst ? 1U : 0U) &&
+                f.memory().read64(tm + 48) == (dst ? summer : winter), "Pacific transition offset and abbreviation");
+        require(f.call("_mktime", {tm}) == time, "mktime selected the wrong occurrence of a local time");
+    };
+    // US transitions were in April/October before 2007. Both occurrences
+    // of 01:30 on October 26 must round-trip with their explicit DST bit.
+    pacific(1049621400, 1, false);
+    pacific(1049625000, 3, true);
+    pacific(1067157000, 1, true);
+    pacific(1067160600, 1, false);
+    pacific(1710063000, 1, false); // March 10, 2024
+    f.memory().write32(tm + 8, 2);
+    f.memory().write32(tm + 32, UINT32_MAX);
+    require(f.call("_mktime", {tm}) == 1710066600 && f.memory().read32(tm + 8) == 3 &&
+            f.memory().read32(tm + 4) == 30 && f.memory().read64(tm + 48) == summer, "normalize spring gap");
+    set("Australia/Lord_Howe");
+    require(local(1705276800) == 39600 && f.memory().read32(tm + 32) == 1 &&
+            std::bit_cast<std::int64_t>(f.memory().read64(west)) == -37800 &&
+            local(1718409600) == 37800 && !f.memory().read32(tm + 32), "southern half-hour DST");
+    const auto zone = f.context.allocate_guest(8);
+    require(!f.call("_gettimeofday", {0, zone}) && std::bit_cast<std::int32_t>(f.memory().read32(zone)) == -630,
+            "gettimeofday reports Lord Howe standard minutes west, independent of DST");
+    set("Unknown/Zone");
+    require(local(1705276800) == 0 && !f.memory().read32(seasonal), "invalid TZ uses GMT");
+    set(nullptr);
+    require(local(1705276800) == host_offset && f.memory().read64(tm + 48) == host_label, "unset TZ restores host zone");
+    set(":America/Los_Angeles");
+    pacific(1067157000, 1, true);
+    set("UTC");
+    require(!local(1705276800) && !f.memory().read32(seasonal) && !f.memory().read64(west) &&
+            f.memory().read64(tm + 48) == utc && f.get(winter) == "PST" && f.get(summer) == "PDT",
+            "returning to UTC preserves earlier guest abbreviations");
+    require(alchemy::host::process::environment("TZ") == host_tz, "guest TZ changed the host environment");
+}
+
 void redirected_perror() {
     Fixture f;
     const auto stream = f.memory().read64(f.symbol("___stderrp"));
@@ -547,6 +608,7 @@ void floating_guest_abi(bool jit) {
 int main() {
     try {
         checked_memory_and_format(); bounded_string_helpers(); sorting_and_wide_abi(); calendar_clocks_and_errors();
+        guest_time_zones();
         sort_callbacks(); clock_resolution_and_cpu_accounting(); redirected_perror();
         locale_environment_selection(); iso_calendar_formatting();
         floating_guest_abi(false); floating_guest_abi(true);

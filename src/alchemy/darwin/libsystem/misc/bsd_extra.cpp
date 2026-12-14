@@ -1,5 +1,6 @@
 #include "alchemy/darwin/kit/export_fill/export_fill.hpp"
 #include "alchemy/darwin/libsystem/install.hpp"
+#include "alchemy/darwin/libsystem/misc/thread_buffers.hpp"
 #include "alchemy/darwin_version.hpp"
 
 #include <algorithm>
@@ -53,26 +54,6 @@ namespace {
 constexpr std::uint32_t enotty_value = 25;
 
 [[noreturn]] void buffer_overflow() { throw std::runtime_error("Alchemy: detected buffer overflow (abort)"); }
-
-// A guest buffer per guest thread, kept for the process's life (the "static"
-// result buffers of the BSD interfaces, made per thread).
-class ThreadBuffers {
-public:
-    ThreadBuffers(ProcessContext& process, std::uint64_t size) : process_(process), size_(size) {}
-    std::uint64_t get() {
-        const auto thread = process_.current_thread();
-        const auto identity = thread ? thread->identity : 0;
-        std::lock_guard lock(mutex_);
-        auto& address = buffers_[identity];
-        if (!address) address = process_.allocate_guest(size_);
-        return address;
-    }
-private:
-    ProcessContext& process_;
-    std::uint64_t size_;
-    std::mutex mutex_;
-    std::map<std::uint64_t, std::uint64_t> buffers_;
-};
 
 std::string bounded_string(const GuestMemory& m, std::uint64_t address, std::size_t maximum) {
     if (!address) throw Errno{efault};
