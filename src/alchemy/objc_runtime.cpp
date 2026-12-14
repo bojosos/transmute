@@ -317,6 +317,12 @@ struct ObjcRuntime::Impl {
         // (generation << 2) | 1 for the root implementations, | 2 for overrides.
         std::atomic<std::uint64_t> default_rr{0}, default_alloc{0}, default_core{0};
         std::atomic<std::uint64_t> missing_weak_notification{0};
+        // Published method-cache words in which both weak IMPs were NSObject's.
+        std::atomic<Address> root_weak_store_cache{}, root_weak_load_cache{};
+        void forget_weak_methods() {
+            root_weak_store_cache.store(0, std::memory_order_release);
+            root_weak_load_cache.store(0, std::memory_order_release);
+        }
         unsigned reported_custom{}; // Last observed custom method groups, under mutex.
         // .cxx_construct IMPs root first and .cxx_destruct IMPs leaf first,
         // valid while hooks_generation matches (runtime lock).
@@ -583,7 +589,8 @@ struct ObjcRuntime::Impl {
 
     static bool cache_setting() {
         if (trace_filter().enabled) return false; // Every message must reach the tracer.
-        return host_environment("ALCHEMY_OBJC_CACHE") != "0";
+        // On Windows the CRT's environment can lag process-level changes.
+        return host::process::environment("ALCHEMY_OBJC_CACHE") != "0";
     }
     Impl(ProcessContext& context, IsaMode isa)
         : process(context), packed_capable(isa != IsaMode::raw),
@@ -1199,11 +1206,14 @@ struct ObjcRuntime::Impl {
         }
         return 0;
     }
+    static Address published_cache(const transmute::GuestMemory& memory, Address address) {
+        if (memory.read64(address + cache_check) != address) return 0;
+        return memory.read64(address + cache_word);
+    }
     Address cache_probe(Address address, Address sel) const {
         if (!cache_enabled) return 0;
-        const transmute::GuestMemory& memory = process.calling_engine();
-        if (memory.read64(address + cache_check) != address) return 0;
-        const auto packed = memory.read64(address + cache_word);
+        const auto& memory = process.calling_engine();
+        const auto packed = published_cache(memory, address);
         return probe_buckets(memory, packed & cache_buckets_mask, packed >> 48, sel);
     }
     Address bucket_allocate(std::uint32_t entries) {
@@ -1253,6 +1263,7 @@ struct ObjcRuntime::Impl {
             if (cache_insert(value.cache_buckets, value.cache_mask, sel, imp)) ++value.cache_occupied;
         } catch (const std::exception&) {
             value.cache_disabled = true;
+            value.forget_weak_methods();
             if (value.cache_buckets) {
                 try { memory.write64(value.address + cache_word, 0); } catch (const std::exception&) {}
             }
@@ -1283,6 +1294,7 @@ struct ObjcRuntime::Impl {
                 }
                 if (!affected) return false;
             }
+            value->forget_weak_methods();
             try { memory.write64(value->address + cache_word, 0); } catch (const std::exception&) {}
             retired_buckets.push_back(value->cache_buckets);
             value->cache_buckets = 0; value->cache_mask = 0; value->cache_occupied = 0;
@@ -2638,6 +2650,34 @@ struct ObjcRuntime::Impl {
         if (target.object) weak_referrers[target.object].add(location);
     }
     bool is_block(Address object) { return object && !immortal(object) && class_record(object_class(object)).block; }
+    struct WeakMethod { Address imp; bool direct; };
+    WeakMethod weak_method(Class& value, bool load) {
+        const auto sel = load ? sel_retain_weak : sel_allows_weak;
+        const auto root_imp = load ? root_retain_weak : root_allows_weak;
+        const auto delegate = load ? sel_try_retain : sel_is_deallocating;
+        const auto root_delegate = load ? root_try_retain : root_is_deallocating;
+        auto& cached = load ? value.root_weak_load_cache : value.root_weak_store_cache;
+        // Buckets are never reused. A flush, replacement or guest clearing
+        // the cache word ends the shortcut. Raw IMP writes alone do not.
+        const auto known = cached.load(std::memory_order_acquire);
+        if (known && published_cache(process.calling_engine(), value.address) == known) return {root_imp, true};
+        const auto imp = class_imp(value.address, sel);
+        if (!imp || imp != root_imp || class_imp(value.address, delegate) != root_delegate)
+            return {imp, false};
+
+        if (cache_enabled && value.initialized.load(std::memory_order_acquire) && !value.metaclass) {
+            // A swizzle may have replaced the table between the two lookups.
+            // Confirm both entries in one owned table before recording it.
+            std::lock_guard lock(mutex);
+            const auto& memory = process.calling_engine();
+            const auto packed = (Address{value.cache_mask} << 48) | value.cache_buckets;
+            if (!value.cache_disabled && value.cache_buckets && published_cache(memory, value.address) == packed &&
+                probe_buckets(memory, value.cache_buckets, value.cache_mask, sel) == root_imp &&
+                probe_buckets(memory, value.cache_buckets, value.cache_mask, delegate) == root_delegate)
+                cached.store(packed, std::memory_order_release);
+        }
+        return {imp, true};
+    }
     // Blocks keep their references in their flag word. For other objects the
     // store implements NSObject's default checks, unless the guest overrides
     // either the weak method or the lower-level method that it delegates to.
@@ -2649,9 +2689,8 @@ struct ObjcRuntime::Impl {
         const auto original = object;
         Address notify{}, external_retain{};
         if (cls && !block) {
-            const auto allows = class_imp(cls, sel_allows_weak);
-            if (allows && (allows != root_allows_weak || class_imp(cls, sel_is_deallocating) != root_is_deallocating)
-                && !(invoke_imp(allows, {object, sel_allows_weak}) & 0xff)) object = 0;
+            const auto [allows, direct] = weak_method(class_record(cls), false);
+            if (allows && !direct && !(invoke_imp(allows, {object, sel_allows_weak}) & 0xff)) object = 0;
             if (object) {
                 auto& value = class_record(cls);
                 if (!default_rr(value))
@@ -2712,9 +2751,9 @@ struct ObjcRuntime::Impl {
         Address result{};
         try {
             const auto address = object_class(object);
-            const auto retain_weak = class_imp(address, sel_retain_weak);
+            const auto [retain_weak, direct] = weak_method(class_record(address), true);
             // The pin is already the requested retain for the default path.
-            if (retain_weak == root_retain_weak && class_imp(address, sel_try_retain) == root_try_retain) return object;
+            if (direct) return object;
             if (retain_weak) {
                 if (invoke_imp(retain_weak, {object, sel_retain_weak}) & 0xff) result = object;
             } else if (default_rr(class_record(address))) return object;

@@ -21,6 +21,14 @@
 namespace {
 using Address = std::uint64_t;
 void require(bool condition, std::string_view message) { if (!condition) throw std::runtime_error(std::string(message)); }
+struct Option {
+    std::string_view key;
+    std::optional<std::string> saved = alchemy::host::process::environment(key);
+    void set(std::string_view value) const {
+        require(static_cast<bool>(alchemy::host::process::set_environment(key, value)), "cannot set Objective-C option");
+    }
+    ~Option() { static_cast<void>(alchemy::host::process::set_environment(key, saved)); }
+};
 struct Fixture {
     transmute::ReferenceEngine engine{transmute::ExecutionStart{0}};
     alchemy::ProcessContext process;
@@ -413,6 +421,66 @@ void test_weak_store_callbacks(bool rename) {
             "weak store after rejection failed");
     f.call("_objc_release", {object});
     require(!f.engine.read64(slot), "weak callback leaked the target or lost the registration");
+}
+void test_weak_method_cache(bool enabled) {
+    const Option cache{"ALCHEMY_OBJC_CACHE"};
+    cache.set(enabled ? "1" : "0");
+    Fixture f;
+    const auto root = f.runtime.find_class("NSObject");
+    const auto base = f.runtime.register_native_class("WeakMethodBase", root);
+    const auto child = f.runtime.register_native_class("WeakMethodChild", base);
+    const auto object = f.runtime.allocate(child), slot = f.process.allocate_guest(8);
+    const auto allows = f.runtime.selector("allowsWeakReference"), dying = f.runtime.selector("_isDeallocating");
+    const auto retain = f.runtime.selector("retainWeakReference"), attempt = f.runtime.selector("_tryRetain");
+    const auto other = f.runtime.selector("rejectWeak"), types = f.string("B@:");
+    Address active{};
+    unsigned calls{};
+    const auto reject = f.engine.register_guest_call([&](auto& s, auto&) {
+        require(s.x[0] == object && s.x[1] == active, "weak override received the wrong receiver or selector");
+        ++calls;
+        s.x[0] = active == dying;
+    });
+    require(f.call("_class_addMethod", {base, other, reject, types}), "add weak exchange method");
+    const auto alternate = f.call("_class_getInstanceMethod", {base, other});
+    const auto check = [&](bool rejected) {
+        calls = 0;
+        const auto stored = f.call("_objc_storeWeakOrNil", {slot, object});
+        require(stored == (rejected && (active == allows || active == dying) ? 0 : object) &&
+                f.engine.read64(slot) == stored, "wrong weak store after method change");
+        const auto loaded = f.call("_objc_loadWeakRetained", {slot});
+        require(loaded == (rejected ? 0 : object) && calls == static_cast<unsigned>(rejected),
+                "wrong weak hook or load result");
+        if (loaded) f.call("_objc_release", {loaded});
+        require(f.process.objects().require(object)->references == 1, "weak lookup leaked its pin");
+    };
+    const auto warm = [&] { check(false); check(false); };
+    for (const auto sel : {allows, dying, retain, attempt}) {
+        active = sel;
+        const auto original = f.call("_method_getImplementation", {f.call("_class_getInstanceMethod", {root, sel})});
+        warm();
+        require(f.call("_class_addMethod", {base, sel, reject, types}), "override inherited weak hook");
+        check(true);
+        const auto method = f.call("_class_getInstanceMethod", {base, sel});
+        require(f.call("_method_setImplementation", {method, original}) == reject, "restore NSObject weak hook");
+        warm();
+        f.call("_method_exchangeImplementations", {method, alternate});
+        check(true);
+        f.call("_method_exchangeImplementations", {method, alternate});
+        warm();
+        // Raw writes preserve existing cached dispatch, until the guest
+        // clears its own class cache header or the runtime flushes it.
+        const bool published = f.engine.read64(child + 16) != 0;
+        require(!published || enabled, "disabled weak cache populated a method table");
+        require(f.call("__method_setImplementationRawUnsafe", {method, reject}) == original, "raw weak replacement");
+        check(!published);
+        if (published) f.engine.write64(child + 16, 0);
+        check(true);
+        f.call("__objc_flush_caches", {0});
+        check(true);
+        f.call("_method_setImplementation", {method, original});
+    }
+    f.call("_objc_release", {object});
+    require(!f.engine.read64(slot), "weak hook changes lost the final registration");
 }
 void test_weak_referrers() {
     Fixture f;
@@ -1963,14 +2031,6 @@ void test_swift_class_copies(Address kind) {
             !f.runtime.find_class("SwiftLeaf"), "fixup published a subclass after losing its parent");
 }
 void test_custom_method_diagnostics() {
-    struct Option {
-        std::string_view key;
-        std::optional<std::string> saved = alchemy::host::process::environment(key);
-        void set(std::string_view value) const {
-            require(static_cast<bool>(alchemy::host::process::set_environment(key, value)), "cannot set Objective-C option");
-        }
-        ~Option() { static_cast<void>(alchemy::host::process::set_environment(key, saved)); }
-    };
     const Option rr{"OBJC_PRINT_CUSTOM_RR"}, awz{"OBJC_PRINT_CUSTOM_AWZ"}, core{"OBJC_PRINT_CUSTOM_CORE"};
     rr.set("YES"); awz.set("YES"); core.set("YES");
     {
@@ -2603,6 +2663,8 @@ int main() {
         test_weak_destination_reuse();
         test_weak_store_callbacks(false);
         test_weak_store_callbacks(true);
+        test_weak_method_cache(true);
+        test_weak_method_cache(false);
         test_weak_referrers();
         test_ownership_and_pools();
         test_registration_pool();
