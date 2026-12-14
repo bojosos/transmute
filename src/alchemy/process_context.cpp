@@ -228,7 +228,10 @@ std::shared_ptr<ThreadContext> ProcessContext::thread(transmute::ReferenceEngine
         std::lock_guard lock(mutex_);
         auto [position, fresh] = threads_.try_emplace(&engine, result);
         inserted = fresh;
-        if (fresh) result->identity = next_thread_++;
+        if (fresh) {
+            result->identity = next_thread_++;
+            ++threads_seen_;
+        }
         else result = position->second;
     }
     if (!inserted) release_guest(errno_address);
@@ -262,7 +265,7 @@ std::string ProcessContext::hang_dump_sections() const {
 
 std::uint64_t ProcessContext::threads_seen() const {
     std::lock_guard lock(mutex_);
-    return next_thread_ - 1;
+    return threads_seen_;
 }
 
 std::vector<std::uint64_t> ProcessContext::thread_identities() const {

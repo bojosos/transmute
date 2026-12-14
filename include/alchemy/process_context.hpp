@@ -459,7 +459,10 @@ private:
     std::vector<Finalizer> finalizers_;
     std::vector<std::uint64_t> quick_exit_functions_;
     std::uint64_t next_address_{0x600000000ULL};
+    // A fork child starts with one thread but must not reuse identities
+    // still visible in inherited guest memory (including lock owner words).
     std::uint64_t next_thread_{1};
+    std::uint64_t threads_seen_{};
     std::atomic<std::uint64_t> next_pool_token_{2};
     std::optional<std::uint32_t> exit_;
     std::atomic<bool> exiting_{false};   // exit_ is set (lock-free, for per-call checks)
