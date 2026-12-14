@@ -27,6 +27,7 @@
 #include <unistd.h>
 
 #include <algorithm>
+#include <array>
 #include <climits>
 #include <cstdio>
 #include <cstdlib>
@@ -189,9 +190,8 @@ Result<struct statx> stat_handle(Handle file) {
     return info;
 }
 
-Status set_times_at(std::string_view path, std::optional<std::int64_t> accessed_ns,
-                    std::optional<std::int64_t> modified_ns, int flags) {
-    timespec times[2];
+std::array<timespec, 2> file_times(std::optional<std::int64_t> accessed_ns, std::optional<std::int64_t> modified_ns) {
+    std::array<timespec, 2> times{};
     for (int i = 0; i < 2; ++i) {
         const auto& value = i == 0 ? accessed_ns : modified_ns;
         if (!value) {
@@ -205,8 +205,7 @@ Status set_times_at(std::string_view path, std::optional<std::int64_t> accessed_
             --times[i].tv_sec;
         }
     }
-    const auto name = zstring(path);
-    return status_of(utimensat(AT_FDCWD, name.c_str(), times, flags));
+    return times;
 }
 
 std::string attribute_name(std::string_view name) { return kAttributePrefix + std::string(name); }
@@ -634,11 +633,14 @@ Status unlock(Handle file, std::uint64_t offset, std::uint64_t length) {
 }
 
 Status set_times(std::string_view path, std::optional<std::int64_t> accessed_ns, std::optional<std::int64_t> modified_ns) {
-    return set_times_at(path, accessed_ns, modified_ns, 0);
+    return status_of(utimensat(AT_FDCWD, zstring(path).c_str(), file_times(accessed_ns, modified_ns).data(), 0));
+}
+Status set_times(Handle file, std::optional<std::int64_t> accessed_ns, std::optional<std::int64_t> modified_ns) {
+    return status_of(futimens(fd_of(file), file_times(accessed_ns, modified_ns).data()));
 }
 Status set_link_times(std::string_view path, std::optional<std::int64_t> accessed_ns,
                       std::optional<std::int64_t> modified_ns) {
-    return set_times_at(path, accessed_ns, modified_ns, AT_SYMLINK_NOFOLLOW);
+    return status_of(utimensat(AT_FDCWD, zstring(path).c_str(), file_times(accessed_ns, modified_ns).data(), AT_SYMLINK_NOFOLLOW));
 }
 Status set_creation_time(std::string_view path, std::int64_t created_ns, bool follow) {
     const auto name = zstring(path);

@@ -20,6 +20,11 @@ struct stat {
 #define st_atime st_atimespec.tv_sec
 #define st_mtime st_mtimespec.tv_sec
 #define st_ctime st_ctimespec.tv_sec
+#define st_birthtime st_birthtimespec.tv_sec
+#define UTIME_NOW (-1)
+#define UTIME_OMIT (-2)
+#define UF_NODUMP 0x00000001U
+#define UF_HIDDEN 0x00008000U
 #define S_IRWXU 0000700
 #define S_IRUSR 0000400
 #define S_IWUSR 0000200
@@ -57,6 +62,11 @@ int fstatat(int, const char*, struct stat*, int);
 int chmod(const char*, mode_t);
 int fchmod(int, mode_t);
 int fchmodat(int, const char*, mode_t, int);
+int chflags(const char*, unsigned int);
+int lchflags(const char*, unsigned int);
+int fchflags(int, unsigned int);
+int futimens(int, const struct timespec[2]);
+int utimensat(int, const char*, const struct timespec[2], int);
 int mkdir(const char*, mode_t);
 int mkdirat(int, const char*, mode_t);
 mode_t umask(mode_t);

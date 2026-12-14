@@ -42,6 +42,49 @@ static int check_temporary_flags(void) {
     return result;
 }
 
+static int check_descriptor_times(void) {
+    char name[] = "/tmp/alchemy-stamp-XXXXXX", moved[] = "/tmp/alchemy-moved-XXXXXX";
+    int file = mkstemp(name), target = mkstemp(moved), replacement = -1;
+    int own_name = file >= 0, own_moved = target >= 0;
+    int result = 132;
+    struct stat status;
+    if (file < 0 || target < 0) goto done;
+    close(target);
+    target = -1;
+    close(file);
+    file = open(name, O_RDONLY);
+    if (file < 0 || rename(name, moved)) goto done;
+    replacement = open(name, O_RDWR | O_CREAT | O_EXCL, 0600);
+    own_name = replacement >= 0;
+    const struct timespec fixed[2] = {{0, UTIME_OMIT}, {1500000000, 123456700}};
+    if (replacement < 0 || utimensat(AT_FDCWD, name, fixed, 0)) goto done;
+    result = 133;
+    const struct timeval micros[2] = {{1400000000, 0}, {1400000001, 123456}};
+    if (futimes(file, micros) || fstat(file, &status) || status.st_mtime != 1400000001 ||
+        status.st_mtimespec.tv_nsec != 123456000) goto done;
+    result = 134;
+    struct timespec nanos[2] = {{0, UTIME_OMIT}, {1600000000, 987654300}};
+    if (futimens(file, nanos) || stat(moved, &status) || status.st_mtime != 1600000000 ||
+        status.st_mtimespec.tv_nsec != 987654300 || fstat(replacement, &status) ||
+        status.st_mtime != 1500000000 || status.st_mtimespec.tv_nsec != 123456700) goto done;
+    result = 135;
+    nanos[1].tv_nsec = 1000000000;
+    if (futimens(file, nanos) != -1 || errno != EINVAL ||
+        fstat(file, &status) || status.st_mtime != 1600000000) goto done;
+    result = 136;
+    if (chflags(name, UF_NODUMP) || fstat(replacement, &status) || !(status.st_flags & UF_NODUMP) ||
+        fchflags(replacement, 0) || stat(name, &status) || (status.st_flags & UF_NODUMP) ||
+        lchflags(name, 0) || lutimes(name, micros)) goto done;
+    result = 0;
+done:
+    if (file >= 0) close(file);
+    if (target >= 0) close(target);
+    if (replacement >= 0) close(replacement);
+    if (own_name) unlink(name);
+    if (own_moved) unlink(moved);
+    return result;
+}
+
 static int check_copy(void) {
     char source[] = "/tmp/alchemy-src-XXXXXX", target[] = "/tmp/alchemy-dst-XXXXXX";
     int from = mkstemp(source), to = mkstemp(target), result = 40;
@@ -516,6 +559,7 @@ int main(void) {
     int status;
     if (waitpid(child, &status, 0) != child || !WIFSIGNALED(status) || WTERMSIG(status) != SIGSEGV) return 16;
     if ((result = check_temporary_flags())) return result;
+    if ((result = check_descriptor_times())) return result;
     if ((result = check_copy())) return result;
     puts("SDK directory passed");
     return 0;

@@ -580,28 +580,6 @@ void DarwinServices::Impl::install_extra() {
         m.write64(s.x[1] + 56, 255);   // f_namemax
         return std::uint64_t{0};
     });
-    // utimes(path, struct timeval[2]); lutimes sets a symbolic link's own times.
-    for (const auto& [utimes_name, follow] : std::array<std::pair<const char*, bool>, 2>{{{"_utimes", true}, {"_lutimes", false}}})
-        install(utimes_name, [this, follow = follow](auto& s, auto& m) {
-            const auto name = filesystem_path(m, s.x[0]);
-            std::optional<std::int64_t> access = host::time::realtime_ns(), modified = access;
-            if (s.x[1]) {
-                const auto convert = [&](std::uint64_t address) {
-                    const auto seconds = std::bit_cast<std::int64_t>(m.read64(address));
-                    const auto micros = m.read32(address + 8);
-                    if (micros >= 1000000 || seconds > INT64_MAX / 1'000'000'000 - 1 || seconds < INT64_MIN / 1'000'000'000 + 1) throw ServiceError{einval};
-                    return seconds * 1'000'000'000 + static_cast<std::int64_t>(micros) * 1000;
-                };
-                access = convert(s.x[1]); modified = convert(s.x[1] + 16);
-            }
-            // EACCES when the file cannot be opened for its attributes, EINVAL for
-            // an unrepresentable time, ENOENT for a missing path, and EIO when
-            // the times cannot be written to a file that exists (utimes(2)).
-            const auto set = follow ? host::files::set_times(path_text(name), access, modified)
-                                    : host::files::set_link_times(path_text(name), access, modified);
-            if (!set) throw ServiceError{file_failure(set.error())};
-            return std::uint64_t{0};
-        });
     install("_copyfile_state_alloc", [this](auto&, auto&) { const auto address = context.allocate_guest(8); std::lock_guard lock(mutex); copy_states.emplace(address, CopyState{}); return address; }, 0);
     install("_copyfile_state_free", [this](auto& s, auto&) {
         if (!s.x[0]) return std::uint64_t{0};
@@ -1376,7 +1354,6 @@ void DarwinServices::Impl::install_python_services() {
         return call_path(m, s.x[3] ? "_lstat" : "_stat", path_at(m, s.x[0], s.x[1]), s.x[2]);
     });
     install("_fstatvfs", [this, call_path](auto& s, auto& m) { return call_path(m, "_statvfs", file(static_cast<int>(s.x[0]))->path, s.x[1]); });
-    install("_futimes", [this, call_path](auto& s, auto& m) { return call_path(m, "_utimes", file(static_cast<int>(s.x[0]))->path, s.x[1]); });
 }
 
 void DarwinServices::Impl::install_file_services() {
@@ -1608,29 +1585,56 @@ void DarwinServices::Impl::install_libsystem_files() {
         if (!set) throw ServiceError{file_failure(set.error())};
     };
     const auto now = [] { return static_cast<std::int64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::system_clock::now().time_since_epoch()).count()); };
-    // timespec[2] with UTIME_NOW (-1) and UTIME_OMIT (-2) in tv_nsec.
-    const auto timespecs = [now](transmute::GuestMemory& m, std::uint64_t times) {
-        std::array<std::optional<std::int64_t>, 2> result{now(), now()};
+    // Both records occupy 16 bytes. Only timespec recognizes UTIME_NOW
+    // and UTIME_OMIT. The two UTIME_NOW fields use one clock sample.
+    const auto file_times = [now](transmute::GuestMemory& m, std::uint64_t times, bool micros) {
+        const auto current = now();
+        std::array<std::optional<std::int64_t>, 2> result{current, current};
         if (!times) return result;
         validate(m, times, 32, false);
         for (unsigned index = 0; index < 2; ++index) {
             const auto seconds = std::bit_cast<std::int64_t>(m.read64(times + index * 16));
-            const auto nanos = std::bit_cast<std::int64_t>(m.read64(times + index * 16 + 8));
-            if (nanos == -2) result[index] = std::nullopt;
-            else if (nanos == -1) result[index] = now();
-            else if (nanos < 0 || nanos >= 1'000'000'000 || seconds > INT64_MAX / 1'000'000'000 - 1 || seconds < INT64_MIN / 1'000'000'000 + 1) throw ServiceError{einval};
-            else result[index] = seconds * 1'000'000'000 + nanos;
+            const auto subsecond = times + index * 16 + 8;
+            const auto nanos = micros ? static_cast<std::int64_t>(m.read32(subsecond)) * 1000
+                                      : std::bit_cast<std::int64_t>(m.read64(subsecond));
+            if (!micros && nanos == -2) { result[index] = std::nullopt; continue; }
+            if (!micros && nanos == -1) continue;
+            constexpr std::int64_t billion = 1'000'000'000;
+            if (nanos < 0 || nanos >= billion || seconds > INT64_MAX / billion || seconds < INT64_MIN / billion - 1)
+                throw ServiceError{einval};
+            if (seconds == INT64_MIN / billion - 1) {
+                constexpr auto minimum = billion + INT64_MIN % billion;
+                if (nanos < minimum) throw ServiceError{einval};
+                result[index] = INT64_MIN + (nanos - minimum);
+            } else {
+                if (seconds == INT64_MAX / billion && nanos > INT64_MAX % billion) throw ServiceError{einval};
+                result[index] = seconds * billion + nanos;
+            }
         }
         return result;
     };
-    install("_futimens", [this, set_times, timespecs](auto& s, auto& m) {
-        const auto times = timespecs(m, s.x[1]);
-        set_times(file(static_cast<int>(s.x[0]))->path, times[0], times[1]);
+    for (bool follow : {true, false}) install(follow ? "_utimes" : "_lutimes", [this, follow, set_times, file_times](auto& s, auto& m) {
+        const auto name = filesystem_path(m, s.x[0]);
+        const auto times = file_times(m, s.x[1], true);
+        set_times(name, times[0], times[1], follow);
         return std::uint64_t{0};
     });
-    install("_utimensat", [this, set_times, timespecs](auto& s, auto& m) {
+    for (bool micros : {true, false}) install(micros ? "_futimes" : "_futimens", [this, micros, file_times](auto& s, auto& m) {
+        const auto times = file_times(m, s.x[1], micros);
+        const auto record = file(static_cast<int>(s.x[0]));
+        std::lock_guard lock(record->mutex);
+        if (record->closed) throw ServiceError{ebadf};
+        if (!record->native || record->pipe || record->socket || record->queue || record->path.empty()) throw ServiceError{45};
+        refuse_read_only(record->path);
+        if (times[0] || times[1]) {
+            const auto set = host::files::set_times(record->native, times[0], times[1]);
+            if (!set) throw ServiceError{file_failure(set.error())};
+        }
+        return std::uint64_t{0};
+    });
+    install("_utimensat", [this, set_times, file_times](auto& s, auto& m) {
         if (s.x[3] & ~0x20ULL) throw ServiceError{einval}; // AT_SYMLINK_NOFOLLOW only
-        const auto times = timespecs(m, s.x[2]);
+        const auto times = file_times(m, s.x[2], false);
         set_times(path_at(m, s.x[0], s.x[1]), times[0], times[1], (s.x[3] & 0x20) == 0);
         return std::uint64_t{0};
     });

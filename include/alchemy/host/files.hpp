@@ -115,6 +115,8 @@ struct Identity {
 // nanoseconds); an absent time is left as it is. A time the host cannot
 // represent fails with Error::invalid_argument.
 [[nodiscard]] Status set_times(std::string_view path, std::optional<std::int64_t> accessed_ns, std::optional<std::int64_t> modified_ns);
+// Update the opened object even after its original path is moved or reused.
+[[nodiscard]] Status set_times(Handle file, std::optional<std::int64_t> accessed_ns, std::optional<std::int64_t> modified_ns);
 // set_times on the path itself: a symbolic link's own times (lutimes, AT_SYMLINK_NOFOLLOW), not its target's.
 [[nodiscard]] Status set_link_times(std::string_view path, std::optional<std::int64_t> accessed_ns, std::optional<std::int64_t> modified_ns);
 // A path's creation (birth) time, Unix-epoch nanoseconds (setattrlist ATTR_CMN_CRTIME); with `follow` false, a

@@ -662,12 +662,12 @@ Status unlock(Handle file, std::uint64_t offset, std::uint64_t length) {
 }
 
 namespace {
-Status set_path_times(std::string_view path, std::optional<std::int64_t> accessed_ns, std::optional<std::int64_t> modified_ns, bool follow,
-                      std::optional<std::int64_t> created_ns = std::nullopt) {
+Status set_native_times(HANDLE file, std::optional<std::int64_t> accessed_ns, std::optional<std::int64_t> modified_ns,
+                        std::optional<std::int64_t> created_ns = std::nullopt) {
     // FILETIME counts 100 ns from 1601-01-01.
     constexpr std::int64_t epoch = 11644473600LL * 10'000'000LL;
     const auto convert = [](std::int64_t value, FILETIME& out) {
-        const auto hundreds = value / 100;
+        const auto hundreds = value / 100 - (value % 100 < 0);
         if (hundreds < -epoch || hundreds > INT64_MAX - epoch) return false;
         const auto ticks = static_cast<std::uint64_t>(hundreds + epoch);
         out = FILETIME{static_cast<DWORD>(ticks), static_cast<DWORD>(ticks >> 32)};
@@ -676,21 +676,40 @@ Status set_path_times(std::string_view path, std::optional<std::int64_t> accesse
     FILETIME accessed{}, modified{}, created{};
     if ((accessed_ns && !convert(*accessed_ns, accessed)) || (modified_ns && !convert(*modified_ns, modified)) ||
         (created_ns && !convert(*created_ns, created))) return Error::invalid_argument;
+    if (!SetFileTime(file, created_ns ? &created : nullptr, accessed_ns ? &accessed : nullptr,
+                     modified_ns ? &modified : nullptr)) return win32::last_error();
+    return {};
+}
+
+Status set_path_times(std::string_view path, std::optional<std::int64_t> accessed_ns, std::optional<std::int64_t> modified_ns, bool follow,
+                      std::optional<std::int64_t> created_ns = std::nullopt) {
     // FILE_FLAG_OPEN_REPARSE_POINT opens a symbolic link itself.
     const DWORD flags = FILE_FLAG_BACKUP_SEMANTICS | (follow ? 0 : FILE_FLAG_OPEN_REPARSE_POINT);
     const auto file = CreateFileW(win32::widen(path).c_str(), FILE_WRITE_ATTRIBUTES, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
                                   nullptr, OPEN_EXISTING, flags, nullptr);
     if (file == INVALID_HANDLE_VALUE) return win32::last_error();
-    const bool set = SetFileTime(file, created_ns ? &created : nullptr, accessed_ns ? &accessed : nullptr, modified_ns ? &modified : nullptr) != 0;
-    const auto code = GetLastError();
+    const auto result = set_native_times(file, accessed_ns, modified_ns, created_ns);
     CloseHandle(file);
-    if (!set) return win32::error(code);
-    return {};
+    return result;
 }
 } // namespace
 
 Status set_times(std::string_view path, std::optional<std::int64_t> accessed_ns, std::optional<std::int64_t> modified_ns) {
     return set_path_times(path, accessed_ns, modified_ns, true);
+}
+
+Status set_times(Handle file, std::optional<std::int64_t> accessed_ns, std::optional<std::int64_t> modified_ns) {
+    const auto original = win32::native(file);
+    auto result = set_native_times(original, accessed_ns, modified_ns);
+    if (result || result.error() != Error::access_denied) return result;
+    // A read-only descriptor may lack FILE_WRITE_ATTRIBUTES even when the
+    // current user can update attributes. Reopen the same object by handle.
+    const auto attributes = ReOpenFile(original, FILE_WRITE_ATTRIBUTES, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                                       FILE_FLAG_BACKUP_SEMANTICS);
+    if (attributes == INVALID_HANDLE_VALUE) return win32::last_error();
+    result = set_native_times(attributes, accessed_ns, modified_ns);
+    CloseHandle(attributes);
+    return result;
 }
 
 Status set_link_times(std::string_view path, std::optional<std::int64_t> accessed_ns, std::optional<std::int64_t> modified_ns) {
