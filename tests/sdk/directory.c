@@ -240,7 +240,7 @@ static int check_links_at(void) {
 }
 
 static int check_dirstat(void) {
-    struct dirstat result, sub, expected;
+    struct dirstat result, sub = {0}, expected = {0};
     struct { struct dirstat value; uint64_t guard; } extended = {{0, 0}, 123};
     struct stat item, back;
     char data[4096] = {1};
@@ -257,9 +257,22 @@ static int check_dirstat(void) {
         result.total_size != (item.st_blocks + back.st_blocks) * 512) return 111;
     if (dirstatat_np(fd, ".", DIRSTAT_FORCE_FALLBACK, &extended.value, sizeof extended) ||
         memcmp(&extended.value, &result, sizeof result) || extended.guard != 123) return 112;
-    if (dirstatat_np(fd, "child", 0, &sub, sizeof sub) || sub.descendants != 2 ||
-        sub.total_size != result.total_size || dirstat_np("alias", 0, &expected, sizeof expected) ||
-        memcmp(&sub, &expected, sizeof sub)) return 113;
+    int direct = dirstatat_np(fd, "child", 0, &sub, sizeof sub);
+    int direct_errno = direct ? errno : 0;
+    int alias = dirstat_np("alias", 0, &expected, sizeof expected);
+    int alias_errno = alias ? errno : 0;
+    if (direct || alias || sub.descendants != 2 || sub.total_size != result.total_size ||
+        memcmp(&sub, &expected, sizeof sub)) {
+        fprintf(stderr, "dirstat expected 2 names and %lld bytes, child rc=%d errno=%d names=%llu bytes=%lld, "
+                "alias rc=%d errno=%d names=%llu bytes=%lld\n", (long long)result.total_size,
+                direct, direct_errno, (unsigned long long)sub.descendants, (long long)sub.total_size,
+                alias, alias_errno, (unsigned long long)expected.descendants, (long long)expected.total_size);
+        return 113;
+    }
+    // The link is relative to child, independent of the caller's cwd. Follow
+    // it as the starting path but count it only once during the walk.
+    if (dirstatat_np(fd, "child/back", DIRSTAT_FORCE_FALLBACK, &sub, sizeof sub) ||
+        memcmp(&sub, &result, sizeof sub)) return 127;
     memset(&sub, 0x55, sizeof sub);
     expected = sub;
     memcpy(&expected, &result, 9);
@@ -286,6 +299,10 @@ static int check_dirstat(void) {
     if (dirstatat_np(-1, "/System/Library/Frameworks", 0, &sub, sizeof sub) ||
         dirstat_np("/System/Library/Frameworks", DIRSTAT_FORCE_FALLBACK, &expected, sizeof expected) ||
         memcmp(&sub, &expected, sizeof sub)) return 117;
+    // Darwin links do not fix the target type when created.
+    if (symlinkat("later", fd, "deferred") || mkdirat(fd, "later", 0700) ||
+        dirstatat_np(fd, "deferred", 0, &sub, sizeof sub) || sub.descendants || sub.total_size ||
+        unlinkat(fd, "deferred", 0) || unlinkat(fd, "later", AT_REMOVEDIR)) return 128;
     if (unlinkat(fd, "child/back", 0) || unlinkat(fd, "second", 0) || close(fd)) return 118;
     return 0;
 }

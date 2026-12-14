@@ -183,8 +183,23 @@ void DarwinServices::Impl::install_extra() {
             guest_root = record->guest_root;
         }
         // The starting path is followed, unlike links found inside the tree.
-        if (directory.has_relative_path() && !directory.has_filename()) directory = directory.parent_path();
-        for (unsigned depth = 0; const auto target = libsystem::symlink_record(directory); ++depth) {
+        for (unsigned depth = 0; ; ++depth) {
+            if (directory.has_relative_path() && !directory.has_filename()) directory = directory.parent_path();
+            auto target = libsystem::symlink_record(directory);
+#ifdef _WIN32
+            // A native link made before its target existed may still carry
+            // the file attribute after the target becomes a directory. Read
+            // its text just as realpath does, then walk the target itself.
+            if (!target && system_directory_at(directory) == SystemDirectory::none) {
+                std::error_code error;
+                if (std::filesystem::is_symlink(std::filesystem::symlink_status(directory, error))) {
+                    const auto native = std::filesystem::read_symlink(directory, error);
+                    if (error) throw ServiceError{host_error(error)};
+                    target = native.is_absolute() ? guest_path_string(native) : path_text(native);
+                }
+            }
+#endif
+            if (!target) break;
             if (depth == 32) throw ServiceError{62}; // ELOOP
             if (target->empty()) throw ServiceError{enoent};
             guest_root = *target == "/";
@@ -354,7 +369,17 @@ void DarwinServices::Impl::install_extra() {
         if (value.has_root_directory() || value.has_root_name()) value = translate_path(target);
         if (is_random_device(value)) throw ServiceError{enosys};
         if (libsystem::symlink_record(link)) throw ServiceError{eexist};
-        std::error_code error; std::filesystem::create_symlink(value, link, error);
+        std::error_code error;
+#ifdef _WIN32
+        // Windows encodes the target type in the reparse point. A file
+        // symlink can expose the right text to readlink yet fail directory
+        // opens. Probe relative to the link, keeping its original target.
+        const auto destination = value.is_absolute() ? value : link.parent_path() / value;
+        if (std::filesystem::is_directory(destination, error))
+            std::filesystem::create_directory_symlink(value, link, error);
+        else
+#endif
+            std::filesystem::create_symlink(value, link, error);
         if (!error) { invalidate_case_cache(link.parent_path()); return std::uint64_t{0}; }
         { std::error_code existing; if (std::filesystem::exists(std::filesystem::symlink_status(link, existing))) throw ServiceError{eexist}; }
         // Without host symlink privilege a link inside the Alchemy root is a
