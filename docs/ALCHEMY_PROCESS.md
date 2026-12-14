@@ -462,7 +462,21 @@ mappings, and the parent can collect status with `waitpid`.
   registrations and live guest instances prevent this fork. Both automatic
   and explicit process forks also refuse live dispatch objects that require
   host state, including private queues, groups and semaphores.
-* Multiple guest threads, an alternate execution stack,
+* In explicit process mode the main guest thread can fork with a stable set
+  of ordinary pthreads. FX pauses running threads at translated code
+  boundaries and pins suspended threads. Pointers to a peer's stack,
+  thread-local storage, errno and pthread data continue to point to private
+  bytes in the child. Only the caller survives as a pthread. New thread
+  identities skip the parent's previous identities. Peers resume before the
+  child launches. A parent descriptor may then close without invalidating
+  the handle retained for the child.
+* This path refuses borrowed stacks, live host-backed locks, active callbacks,
+  socket and PTY descriptors, and unsupported library state. A blocked worker
+  or changing thread list can give `EAGAIN`. The pause has a 250 ms budget
+  for reaching translated code. The existing 64 MiB snapshot limit includes
+  peer memory. Guest locks stored entirely in memory may still be owned by
+  vanished threads. The child must take the usual care after fork.
+* An alternate execution stack,
   unsupported VM aliases or protections and changed
   image layouts can make `fork` fail. A child image placement conflict gets one
   fresh launch before guest execution. Each launch has a 30-second readiness
@@ -490,6 +504,9 @@ The [static Objective-C guest](../tests/sdk/fork_objc.m) checks warm and
 cold message sends in a child handler, class initialization, independent
 monitors, repeated forks across method cache flushes and refusal after
 runtime class creation.
+The [pthread guest](../tests/sdk/fork_threads.c) checks one running and one
+suspended peer, private writes in the child, creation of a fresh thread,
+parent joins and the failure handlers for a caller-provided stack.
 
 ### Worker mode
 

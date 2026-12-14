@@ -3679,6 +3679,9 @@ public:
 
     LibcHooks libc_hooks{context};
     DarwinThreads* fork_threads{}; // installed together by DarwinProviders
+    // Private bytes of vanished pthreads. Keep them mapped across another
+    // process fork without creating live pthreads or registering malloc data.
+    std::vector<DarwinThreads::ForkRange> inherited_thread_ranges;
     ObjcRuntime* fork_objc{};
     struct AsyncIO;
     std::shared_ptr<AsyncIO> async_io;

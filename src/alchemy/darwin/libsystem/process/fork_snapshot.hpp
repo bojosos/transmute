@@ -10,7 +10,7 @@
 namespace alchemy {
 
 class ForkSnapshot {
-    static constexpr std::uint64_t version = 0x464b524f464d4c41ULL;
+    static constexpr std::uint64_t version = 0x474b524f464d4c41ULL;
     static constexpr std::uint64_t pty_tag = 0x31305954504d4c41ULL; // ALMPTY01
     static constexpr std::size_t max_ranges = 65536;
     using Memory = transmute::GuestMemory;
@@ -98,6 +98,50 @@ class ForkSnapshot {
     static void map_block(ProcessContext& context, std::uint64_t address, std::span<const std::uint8_t> bytes) {
         context.reserve_fork_guest(address, std::max<std::size_t>(1, bytes.size()));
         if (!bytes.empty()) context.main_engine().write_bytes(address, bytes);
+    }
+
+    // A vanished worker can have published a pointer to a stack variable,
+    // errno, TSD or TLS. Map those bytes privately. No scheduler records,
+    // provider locks, cleanup callbacks or runnable continuations cross over.
+    using PeerRange = DarwinThreads::ForkRange;
+    static bool valid_peer_range(const PeerRange& range) {
+        const auto mask = range.stack ? 4095ULL : 15ULL;
+        return range.address && !(range.address & mask) && range.size &&
+               range.size <= UINT64_MAX - range.address &&
+               (!range.stack || !(range.size & mask));
+    }
+    static void write_peers(Writer& out, ProcessContext& context, std::span<const PeerRange> inherited,
+                            std::span<const PeerRange> fresh) {
+        if (inherited.size() > max_ranges || fresh.size() > max_ranges - inherited.size())
+            throw ProcessError(12, "too many private thread ranges at fork");
+        {
+            std::lock_guard lock(context.mutex_);
+            if (context.next_thread_ > 0x7fffffff) throw ProcessError(45, "pthread identity space exhausted at fork");
+            out.word(context.next_thread_);
+        }
+        out.word(inherited.size() + fresh.size());
+        for (const auto ranges : {inherited, fresh}) for (const auto& range : ranges) {
+            if (!valid_peer_range(range)) throw ProcessError(45, "invalid pthread storage at fork");
+            out.word(range.address);
+            out.word(range.size);
+            out.word(range.stack);
+            out.bytes(context.main_engine(), range.address, range.size);
+        }
+    }
+    static void read_peers(Reader& in, ProcessContext& context, std::vector<PeerRange>& ranges) {
+        const auto next = in.count(0x7fffffff);
+        if (next < context.next_thread_ || !ranges.empty()) Reader::bad();
+        context.next_thread_ = next;
+        const auto count = in.count();
+        ranges.reserve(count);
+        for (std::uint32_t i = 0; i < count; ++i) {
+            const PeerRange range{in.word(), in.word(), in.count(1) != 0};
+            if (!valid_peer_range(range)) Reader::bad();
+            // reserve_fork_guest also rejects overlaps with previous ranges
+            // and the child's own stack, image and provider allocations.
+            map_block(context, range.address, in.take(range.size));
+            ranges.push_back(range);
+        }
     }
 
     // Guest pointers into the provider metadata must keep their addresses.
@@ -600,31 +644,32 @@ public:
     // memory. Recheck after prepare callbacks, before duplicating handles.
     // Never replay a child in a worker after refusing a process snapshot.
     template<class Services>
-    static void check_process_state(Services& services) {
+    static void check_process_state(Services& services, bool parked) {
         auto& context = services.context;
         if (dispatch_has_fork_state(context))
             throw ProcessError(45, "live dispatch state at process fork");
-        if (!context.auto_process_fork) return;
-        if (&context.calling_engine() != &context.main_engine() || context.threads_seen() != 1)
-            throw ProcessError(45, "automatic fork requires a single-threaded guest");
-        if (context.dynamic_fork_state)
-            throw ProcessError(45, "automatic fork after dynamic loading");
-        if (context.open_fts_handles)
-            throw ProcessError(45, "open file hierarchy at automatic fork");
-        if (context.open_named_semaphores)
-            throw ProcessError(45, "open POSIX named semaphore at automatic fork");
         // AIO can still write into guest memory without a guest thread.
         // Its completion path takes the AIO gate before the services lock.
         if (services.has_async_requests())
-            throw ProcessError(45, "outstanding asynchronous I/O at automatic fork");
+            throw ProcessError(45, "outstanding asynchronous I/O at process fork");
+        if (!context.auto_process_fork && !parked) return;
+        if (context.auto_process_fork &&
+            (&context.calling_engine() != &context.main_engine() || context.threads_seen() != 1))
+            throw ProcessError(45, "automatic fork requires a single-threaded guest");
+        if (context.dynamic_fork_state)
+            throw ProcessError(45, "process fork after dynamic loading");
+        if (context.open_fts_handles)
+            throw ProcessError(45, "open file hierarchy at process fork");
+        if (context.open_named_semaphores)
+            throw ProcessError(45, "open POSIX named semaphore at process fork");
         std::lock_guard lock(services.mutex);
         if (services.real_timer_thread || services.real_timer_due)
-            throw ProcessError(45, "active interval timer at automatic fork");
+            throw ProcessError(45, "active interval timer at process fork");
         if (services.pending_streams ||
             !services.copy_states.empty() || !services.network_results.empty() ||
             !services.network_interface_results.empty() || !services.spawn_actions.empty() ||
             !services.spawn_attributes.empty())
-            throw ProcessError(45, "live host library state at automatic fork");
+            throw ProcessError(45, "live host library state at process fork");
         // write_stdio checks each stream against the actual fork table,
         // after descriptors that cannot be inherited have been removed.
     }
@@ -632,12 +677,12 @@ public:
     template<class Services, class Table>
     static std::vector<std::uint8_t> capture(Services& services, const Table& table, const transmute::CpuState& s,
                                               std::vector<host::OwnedHandle>& sections, std::size_t active_handlers,
-                                              const typename Services::PtyPair* pty) {
+                                              const typename Services::PtyPair* pty, const DarwinThreads::ForkPeers& peers) {
         auto& context = services.context;
         auto& engine = context.main_engine();
         const auto thread = context.current_thread();
-        if (&engine != &context.calling_engine() || context.thread_identities().size() != 1)
-            throw ProcessError(45, "process fork requires a single guest main thread");
+        if (&engine != &context.calling_engine() || (!peers && context.thread_identities().size() != 1))
+            throw ProcessError(45, "process fork requires the main thread and quiescent peers");
         if (thread->objc_initializing_depth)
             throw ProcessError(45, "active Objective-C class initialization at fork");
         if (!thread->objc_exception_handlers.empty())
@@ -690,6 +735,7 @@ public:
             out.word(address); out.word(size); out.bytes(engine, address, size);
         }
         write_vm(out, services.vm_space);
+        write_peers(out, context, services.inherited_thread_ranges, peers.ranges());
         out.word(engine.read32(thread->errno_address));
         write_keys(out, engine, *thread, services.fork_threads, images, active_handlers);
         if (thread->tls_blocks.size() > max_ranges || thread->finalizers.size() > max_ranges)
@@ -793,6 +839,7 @@ public:
             services.allocations.insert(address, {size, 0});
         }
         read_vm(in, services.vm_space);
+        read_peers(in, context, services.inherited_thread_ranges);
         engine.write32(thread->errno_address, in.count(UINT32_MAX));
         read_keys(in, engine, *thread, services.fork_threads, images);
         for (auto count = in.count(); count; --count) {

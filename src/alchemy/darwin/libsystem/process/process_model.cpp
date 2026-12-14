@@ -1291,7 +1291,17 @@ void DarwinServices::Impl::install_process_services() {
         }
         if constexpr (!engine_can_stop<transmute::ReferenceEngine>) throw ServiceError{enosys};
         try {
-            ForkSnapshot::check_process_state(*this);
+            // Only explicit process mode parks other pthreads. Prepare
+            // handlers have finished, but no environment or descriptor state
+            // has been read yet. Every early return resumes the workers.
+            DarwinThreads::ForkPeers peers;
+            const bool multiple = !context.auto_process_fork && context.thread_identities().size() > 1;
+            if (multiple) {
+                if (!fork_threads || pty) throw ProcessError(enotsup_error, "unsupported multithreaded fork request");
+                peers = fork_threads->park_for_fork();
+                if (!peers) throw ProcessError(peers.error(), peers.reason());
+            }
+            ForkSnapshot::check_process_state(*this, multiple);
             if (pty) check_fork_pty(*pty);
             auto request = base_request(current_environment());
             const auto images = context.images();
@@ -1309,8 +1319,24 @@ void DarwinServices::Impl::install_process_services() {
             for (const auto& [fd, slot] : table.slots) { static_cast<void>(slot); inherited.insert(fd); }
             request.fds = child_descriptors(table, &inherited);
             if (request.fds.size() != table.slots.size()) throw ProcessError(enotsup_error, "non-inheritable descriptor at fork");
+            // A peer may close its descriptor immediately after release.
+            // Keep the underlying open description alive through launch.
+            std::vector<host::OwnedHandle> pinned;
+            if (multiple) {
+                pinned.reserve(request.fds.size());
+                for (auto& fd : request.fds) {
+                    if (fd.kind == ChildFdKind::socket)
+                        throw ProcessError(enotsup_error, "socket at multithreaded fork");
+                    if (fd.kind != ChildFdKind::handle) continue;
+                    const auto copy = host::duplicate(host::Handle{static_cast<std::uintptr_t>(fd.handle)});
+                    if (!copy) throw ProcessError(eagain_error, "could not retain descriptor at fork");
+                    pinned.emplace_back(*copy);
+                    fd.handle = copy->value;
+                }
+            }
             std::vector<host::OwnedHandle> sections;
-            request.fork_snapshot = ForkSnapshot::capture(*this, table, s, sections, handlers.size(), pty);
+            request.fork_snapshot = ForkSnapshot::capture(*this, table, s, sections, handlers.size(), pty, peers);
+            if (multiple && !peers.release()) throw ProcessError(peers.error(), peers.reason());
             const auto spawned = spawn_fork_child(request, sections);
             reservation.publish(spawned, pty ? spawned.pid : request.pgid, pty ? spawned.pid : request.sid,
                                 request.target.guest_program, true);

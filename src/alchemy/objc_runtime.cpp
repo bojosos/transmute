@@ -5854,7 +5854,7 @@ void ObjcRuntime::prepare_process_fork() {
 bool ObjcRuntime::capture_process_fork(ForkState& state) const {
     auto& runtime = *impl_;
     state = {};
-    // Called only for a quiescent, single-threaded guest. Never try to
+    // Called only with all other guest threads quiescent. Never try to
     // transport a callback frame, an active initializer or a host object.
     std::scoped_lock lock(runtime.mutex, runtime.weak_mutex, runtime.will_initialize_mutex);
     if (!runtime.future_classes.empty() || !runtime.future_remaps.empty()) return false;

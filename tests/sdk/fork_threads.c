@@ -1,0 +1,162 @@
+#include <errno.h>
+#include <mach/mach.h>
+#include <pthread.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/wait.h>
+#include <unistd.h>
+
+static pthread_t caller, live, suspended;
+static uint64_t caller_id, live_id, suspended_id;
+static pthread_key_t key;
+static int tokens[3];
+static _Thread_local volatile unsigned local = 17;
+static volatile unsigned *peer_stack, *peer_tls;
+static volatile unsigned char *heap;
+static _Atomic unsigned ready, phase, resumed;
+static volatile unsigned trace;
+
+static void prepare(void) { trace = trace * 10 + 1; }
+static void parent(void) { trace = trace * 10 + 2; }
+static void child(void) { trace = trace * 10 + 3; }
+
+static void *publish(void *token) {
+    volatile unsigned stack = 41;
+    if (local != 17 || pthread_getspecific(key) || pthread_setspecific(key, token)) {
+        ready = 2;
+        return NULL;
+    }
+    local = 42;
+    peer_stack = &stack;
+    peer_tls = &local;
+    heap[0] = 43;
+    heap[63] = 44;
+    ready = 1;
+    // Keep the worker in guest code throughout capture. Once fork returns,
+    // yield while the child checks its copies, then verify the parent's bytes.
+    while (!phase) {}
+    while (phase == 1) pthread_yield_np();
+    return stack == 41 && local == 42 && heap[0] == 43 && heap[63] == 44 &&
+           pthread_getspecific(key) == token ? token : NULL;
+}
+
+static void *resume_once(void *token) {
+    resumed = 1;
+    return token;
+}
+
+static void *fresh(void *token) {
+    uint64_t id;
+    if (pthread_main_np() || pthread_threadid_np(NULL, &id) || !id ||
+        id == caller_id || id == live_id || id == suspended_id ||
+        pthread_self() == live || pthread_self() == suspended ||
+        local != 17 || pthread_getspecific(key)) return NULL;
+    local = 99;
+    return token;
+}
+
+static int check_child(void) {
+    uint64_t id;
+    if (trace != 13 || !pthread_main_np() || pthread_is_threaded_np() ||
+        pthread_self() != caller || resumed || phase) return 31;
+    if (pthread_threadid_np(live, &id) != ESRCH || pthread_threadid_np(suspended, &id) != ESRCH) return 32;
+    if (pthread_getspecific(key) != &tokens[0] || local != 21 || peer_tls == &local) return 33;
+    if (*peer_stack != 41 || *peer_tls != 42 || heap[0] != 43 || heap[63] != 44) return 34;
+    *peer_stack = 51;
+    *peer_tls = 52;
+    heap[0] = 53;
+    heap[63] = 54;
+    local = 55;
+    if (pthread_setspecific(key, &tokens[2])) return 35;
+    pthread_t thread;
+    void *result;
+    if (pthread_create(&thread, NULL, fresh, &tokens[2]) || pthread_join(thread, &result) ||
+        result != &tokens[2] || !pthread_is_threaded_np()) return 36;
+    // Allocating a new stack and TLS must not recycle a vanished worker's storage.
+    if (*peer_stack != 51 || *peer_tls != 52 || heap[0] != 53 || heap[63] != 54 ||
+        local != 55 || pthread_getspecific(key) != &tokens[2]) return 37;
+    return 0;
+}
+
+static int fork_with_peers(void) {
+    if (pthread_create_suspended_np(&suspended, NULL, resume_once, &tokens[2]) ||
+        pthread_threadid_np(suspended, &suspended_id) || !suspended_id) return 4;
+    const mach_port_t port = pthread_mach_thread_np(suspended);
+    if (!port || pthread_create(&live, NULL, publish, &tokens[1])) return 5;
+    while (!ready) pthread_yield_np();
+    if (ready != 1 || pthread_threadid_np(live, &live_id) || !live_id ||
+        !pthread_is_threaded_np() || resumed) {
+        phase = 2;
+        return 6;
+    }
+
+    errno = 0;
+    const pid_t pid = fork();
+    if (!pid) _exit(check_child());
+    const int fork_error = errno;
+    phase = 1;
+    int status = -1;
+    const pid_t waited = pid > 0 ? waitpid(pid, &status, 0) : -1;
+    const int wait_error = errno;
+    phase = 2;
+    const int failed = pid < 0 || waited != pid || !WIFEXITED(status) || WEXITSTATUS(status) || trace != 12;
+    if (failed)
+        fprintf(stderr, "fork threads pid=%d fork_errno=%d wait=%d wait_errno=%d status=%#x handlers=%u\n",
+                pid, fork_error, waited, wait_error, status, trace);
+    void *result;
+    if (pthread_join(live, &result) || result != &tokens[1]) return 7;
+    if (resumed || thread_resume(port) != KERN_SUCCESS || pthread_join(suspended, &result) ||
+        result != &tokens[2] || !resumed) return 8;
+    if (failed) return 9;
+    if (pthread_self() != caller || pthread_getspecific(key) != &tokens[0] ||
+        local != 21 || heap[0] != 43 || heap[63] != 44) return 10;
+    return 0;
+}
+
+static int borrowed_stack(void) {
+    // A caller-supplied stack cannot be captured as a runtime-owned mapping.
+    // This refusal needs no race against a worker entering a host callback.
+    enum { capacity = 4 * PTHREAD_STACK_MIN };
+    void *storage, *result;
+    pthread_attr_t attr;
+    ready = phase = trace = 0;
+    if (posix_memalign(&storage, PTHREAD_STACK_MIN, capacity) || pthread_attr_init(&attr) ||
+        pthread_attr_setstack(&attr, storage, capacity) || pthread_create(&live, &attr, publish, &tokens[1]) ||
+        pthread_attr_destroy(&attr)) return 11;
+    while (!ready) pthread_yield_np();
+    if (ready != 1) return 12;
+    errno = 0;
+    const pid_t pid = fork();
+    if (!pid) _exit(38);
+    const int error = errno;
+    phase = 2;
+    if (pthread_join(live, &result) || result != &tokens[1]) return 13;
+    free(storage);
+    if (pid != -1 || error != ENOTSUP || trace != 12) {
+        int status = -1;
+        if (pid > 0) waitpid(pid, &status, 0);
+        fprintf(stderr, "borrowed stack fork pid=%d errno=%d status=%#x handlers=%u\n", pid, error, status, trace);
+        return 14;
+    }
+    return 0;
+}
+
+int main(void) {
+    const char *mode = getenv("ALCHEMY_FORK_MODE");
+    if (!mode || strcmp(mode, "process")) return 1;
+    caller = pthread_self();
+    local = 21;
+    heap = malloc(64);
+    if (!heap || !pthread_main_np() || pthread_threadid_np(caller, &caller_id) || !caller_id ||
+        pthread_key_create(&key, NULL) || pthread_setspecific(key, &tokens[0]) ||
+        pthread_atfork(prepare, parent, child)) return 2;
+    int error = fork_with_peers();
+    if (!error) error = borrowed_stack();
+    if (error) return error;
+    if (pthread_key_delete(key)) return 3;
+    free((void *)heap);
+    puts("SDK fork threads passed");
+    return 0;
+}
