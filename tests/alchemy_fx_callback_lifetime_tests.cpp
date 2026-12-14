@@ -94,6 +94,31 @@ void repeated_callbacks(FxEngine& engine) {
     engine.unregister_guest_call(nested);
 }
 
+void stop_in_nested_callback(FxEngine& engine) {
+    bool entered{}, ran_after_stop{};
+    const auto forbidden = engine.register_guest_call([&](CpuState&, GuestMemory&) { ran_after_stop = true; });
+    const auto stop = engine.register_guest_call([&](CpuState& s, GuestMemory&) {
+        require(s.x[0] == 41 && !engine.can_snapshot_fork(), "invalid nested callback frame");
+        entered = true;
+        engine.request_stop(57);
+        engine.invoke_callback(forbidden, 0);
+        throw std::runtime_error("nested callback did not unwind after stop");
+    });
+    const auto outer = engine.register_guest_call([&](CpuState& s, GuestMemory&) {
+        alchemy::CallRegs args;
+        args.x[0] = s.x[0] + 1;
+        static_cast<void>(engine.invoke_callback_regs(stop, args));
+        throw std::runtime_error("register callback swallowed thread unwind");
+    });
+    require(engine.invoke_callback(outer, 40) == 0 && entered && engine.stop_requested(),
+            "nested process stop failed to reach the outer frame");
+    require(engine.invoke_callback(forbidden, 1) == 0 && !ran_after_stop,
+            "a stopped engine entered a new callback");
+    engine.unregister_guest_call(outer);
+    engine.unregister_guest_call(stop);
+    engine.unregister_guest_call(forbidden);
+}
+
 void native_leaf(FxEngine& engine, bool expect_native) {
     unsigned hits = 0;
     const auto target = engine.register_guest_call([](CpuState& state, GuestMemory&) { ++state.x[0]; });
@@ -148,6 +173,7 @@ int main(int argc, char** argv) {
         self_unregister(engine);
         repeated_callbacks(engine);
         concurrent_unregister(engine);
+        stop_in_nested_callback(engine);
         std::puts("Alchemy fx callback lifetime passed");
     } catch (const std::exception& error) {
         std::fprintf(stderr, "%s\n", error.what());

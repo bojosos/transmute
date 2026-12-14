@@ -24,6 +24,8 @@ alchemy_dispatch
 alchemy_doctor_json
 alchemy_engine
 alchemy_foundation_services
+alchemy_fx_callback_lifetime
+alchemy_fx_callback_lifetime_svc
 alchemy_fx_crash_report
 alchemy_fx_exec_fault
 alchemy_fx_exec_fault_plain

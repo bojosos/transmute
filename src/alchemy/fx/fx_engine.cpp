@@ -518,6 +518,7 @@ std::optional<std::uint32_t> guarded_word(std::uint64_t address) {
 struct FxEngine::Stack {
     fx::GuestStack stack{};
     fx::GuestStack previous{};
+    fx::GuestContext* outer_context{};
     bool switched{};
     enum class ForkState { none, prepared, armed, resumed } fork_state{ForkState::none};
     void attach(FxEngine& owner, fx::GuestStack allocated);
@@ -1388,19 +1389,33 @@ std::pair<std::uint64_t, std::uint64_t> FxEngine::stack_bounds() const {
 
 bool FxEngine::enter_guest(void* guest_context) {
     auto* ctx = static_cast<fx::GuestContext*>(guest_context);
+    // The owning thread cannot leave the outer frame while a callback
+    // runs. Its registration already covers stop interrupts, including a
+    // stop racing this load. Every frame still blocks a fork at depth > 1.
+    if (depth_ && stack_->outer_context == ctx) {
+        if (shared_->stopping.load()) return false;
+        ++depth_;
+        return true;
+    }
     std::lock_guard lock(shared_->stop_lock);
     if (shared_->stopping.load()) return false;
     ++shared_->running[ctx];
+    if (!depth_) stack_->outer_context = ctx;
     ++depth_;
     return true;
 }
 
 void FxEngine::leave_guest(void* guest_context) noexcept {
     auto* ctx = static_cast<fx::GuestContext*>(guest_context);
+    if (depth_ > 1 && stack_->outer_context == ctx) {
+        --depth_;
+        return;
+    }
     std::lock_guard lock(shared_->stop_lock);
     if (const auto found = shared_->running.find(ctx); found != shared_->running.end() && --found->second == 0)
         shared_->running.erase(found);
     --depth_;
+    if (!depth_) stack_->outer_context = nullptr;
 }
 
 void FxEngine::request_stop(std::uint32_t status) {
@@ -1633,13 +1648,11 @@ FxEngine::RepeatedCallback::RepeatedCallback(FxEngine& engine, std::uint64_t add
 }
 
 std::uint64_t FxEngine::RepeatedCallback::operator()(std::span<const std::uint64_t> arguments) const {
-    if (!context_ || t_current != &engine_ || !engine_.depth_) return engine_.invoke_callback(address_, arguments);
+    if (!context_ || t_current != &engine_ || engine_.stack_->outer_context != context_)
+        return engine_.invoke_callback(address_, arguments);
     if (arguments.size() > 8) throw std::runtime_error("guest callback has too many register arguments");
-    // The enclosing frame already owns the stack and keeps this context in
-    // running for stop interrupts. Each nested call still blocks process fork.
-    if (engine_.shared_->stopping.load()) throw ThreadUnwind{};
-    ++engine_.depth_;
-    const ScopeExit leave{[&]() noexcept { --engine_.depth_; }};
+    if (!engine_.enter_guest(context_)) throw ThreadUnwind{};
+    const ScopeExit leave{[&]() noexcept { engine_.leave_guest(context_); }};
     return engine_.call_registers(*context_, address_, arguments, saved_, false);
 }
 
