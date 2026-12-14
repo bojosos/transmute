@@ -994,6 +994,22 @@ void test_protected_transaction_rollback() {
     invalid = false;
     try { f.call("_method_getImplementation", {f.engine.read64(copy + 8)}); } catch (const std::runtime_error&) { invalid = true; }
     require(invalid, "disposed class left its hidden method registered");
+    // Hide NSObject's -class with a category, then mutate the original
+    // Method through a saved descriptor while the category is active.
+    const auto root = f.runtime.find_class("NSObject"), class_sel = f.runtime.selector("class");
+    const auto original = f.call("_class_getInstanceMethod", {root, class_sel});
+    for (const bool raw : {true, false}) {
+        f.engine.set_memory_access(data, true, true, false);
+        f.engine.write64(data + 72, root);
+        bytes(288, std::string_view("class\0", 6)); bytes(320, "#@:");
+        f.runtime.prepare_images(std::span(&image, 1));
+        f.engine.set_memory_access(data, true, false, true);
+        const auto replacement = f.engine.register_guest_call([root](auto& s, auto&) { s.x[0] = root; });
+        f.call(raw ? "__method_setImplementationRawUnsafe" : "_method_setImplementation", {original, replacement});
+        f.runtime.rollback_images(ids);
+        require(f.call("_objc_msgSend", {object, class_sel}) == root &&
+                f.call("_objc_opt_class", {object}) == (raw ? cls : root), "hidden swizzle lost its Core state on rollback");
+    }
     f.call("_objc_release", {object});
 }
 void test_protocols() {
@@ -1399,6 +1415,90 @@ void test_swift_class_copies(Address kind) {
     require(!allocate(leaf, "Interrupted") && !f.runtime.find_class("Interrupted") &&
             !f.runtime.find_class("SwiftLeaf"), "fixup published a subclass after losing its parent");
 }
+void test_optimized_class_lookup() {
+    Fixture f;
+    const auto root = f.runtime.find_class("NSObject");
+    const auto base = f.runtime.register_native_class("CoreBase", root);
+    const auto child = f.runtime.register_native_class("CoreChild", base);
+    const auto object = f.runtime.allocate(child), sel = f.runtime.selector("class");
+    const auto class_method = f.call("_class_getClassMethod", {root, sel});
+    const auto instance_method = f.call("_class_getInstanceMethod", {root, sel});
+    const auto meta = f.engine.read64(child);
+    require(!f.call("_objc_opt_class", {0}) && f.call("_objc_opt_class", {child}) == child &&
+            f.call("_objc_opt_class", {object}) == child, "default class lookup failed");
+    unsigned calls{};
+    const auto replacement = f.engine.register_guest_call([&](auto& s, auto&) {
+        ++calls;
+        s.x[0] = root;
+    });
+    f.call("__method_setImplementationRawUnsafe", {class_method, replacement});
+    f.call("__method_setImplementationRawUnsafe", {instance_method, replacement});
+    f.call("__objc_flush_caches", {root});
+    require(f.call("_class_getMethodImplementation", {meta, sel}) == replacement &&
+            f.call("_objc_msgSend", {child, sel}) == root && f.call("_objc_msgSend", {object, sel}) == root &&
+            calls == 2, "explicit messages missed a raw class replacement");
+    require(f.call("_objc_opt_class", {child}) == child && f.call("_objc_opt_class", {object}) == child &&
+            calls == 2, "raw method writes disabled default Core behavior");
+    const auto fresh = f.runtime.register_native_class("CoreFresh", root);
+    require(f.call("_objc_opt_class", {fresh}) == root && f.call("_objc_opt_class", {fresh}) == fresh &&
+            calls == 3, "the first class query skipped initialization and dispatch");
+
+    // A real override of another Core method on the superclass changes
+    // instance dispatch without changing the metaclass's default behavior.
+    require(f.call("_class_addMethod", {base, f.runtime.selector("self"), replacement, f.string("@@:")}) &&
+            f.call("_objc_opt_class", {object}) == root && f.call("_objc_opt_class", {child}) == child &&
+            calls == 4, "inherited Core override did not invalidate the correct cache");
+    const auto custom = f.engine.register_guest_call([base](auto& s, auto&) { s.x[0] = base; });
+    require(f.call("_method_setImplementation", {class_method, custom}) == replacement &&
+            f.call("_objc_opt_class", {child}) == base, "normal class replacement bypassed");
+    require(f.call("_class_addMethod", {child, sel, custom, f.string("#@:")}) &&
+            f.call("_objc_opt_class", {object}) == base, "app override of -class bypassed");
+    f.call("_objc_release", {object});
+}
+void test_swift_class_lookup() {
+    Fixture f;
+    const auto root = f.runtime.find_class("NSObject");
+    const auto allocate = [&](std::string_view name) {
+        const auto cls = f.call("_objc_allocateClassPair", {root, f.string(name), 0});
+        require(cls != 0, "could not allocate class for Swift lookup");
+        return cls;
+    };
+    const auto literal = allocate("Orbit.Pane");
+    f.call("_objc_registerClassPair", {literal});
+    const auto encoded = allocate("_TtC5Orbit4Pane");
+    f.call("_objc_registerClassPair", {encoded});
+    const auto dotted = f.string("Orbit.Pane");
+    require(f.call("_objc_getClass", {dotted}) == literal && f.runtime.find_class("Orbit.Pane") == literal &&
+            f.call("_objc_getClass", {f.string("_TtC5Orbit4Pane")}) == encoded, "literal class name lost priority");
+    f.call("_objc_disposeClassPair", {literal});
+    require(f.runtime.find_class("Orbit.Pane") == encoded &&
+            f.call("_objc_getMetaClass", {dotted}) == f.engine.read64(encoded), "Swift class or metaclass fallback failed");
+    const auto standard = allocate("_TtCs5Frame");
+    const auto swift = f.string("Swift.Frame");
+    require(!f.call("_objc_getClass", {swift}) && !f.runtime.find_class("Swift.Frame"), "pending Swift name leaked");
+    f.call("_objc_registerClassPair", {standard});
+    const auto utf8 = allocate("_TtC5Caf\xc3\xa9" "4Pane");
+    f.call("_objc_registerClassPair", {utf8});
+    require(f.runtime.find_class("Caf\xc3\xa9.Pane") == utf8, "module length must count UTF-8 bytes");
+    const auto nested = allocate("_TtC5Orbit8Pane.Sub");
+    f.call("_objc_registerClassPair", {nested});
+    require(!f.call("_objc_getClass", {f.string("Orbit.Pane.Sub")}), "nested Swift type was guessed");
+    const auto missing = f.string("Orbit.Missing");
+    unsigned calls{};
+    const auto hook = f.engine.register_guest_call([&](auto& s, auto& m) {
+        require(s.x[0] == missing, "Swift hook ran before registered-name lookup or received a rewritten name");
+        ++calls;
+        m.write64(s.x[1], root);
+        s.x[0] = 1;
+    });
+    f.call("_objc_setHook_getClass", {hook, 0});
+    for (const auto* getter : {"_objc_getClass", "_objc_lookUpClass", "_objc_getRequiredClass"})
+        require(f.call(getter, {dotted}) == encoded && f.call(getter, {swift}) == standard, "Swift dotted class lookup failed");
+    require(f.call("_objc_getClass", {missing}) == root && calls == 1, "missing dotted class did not reach the Swift hook");
+    f.call("_objc_setHook_getClass", {0, 0});
+    f.call("_objc_disposeClassPair", {encoded});
+    require(!f.call("_objc_getClass", {dotted}) && !f.runtime.find_class("Orbit.Pane"), "stale Swift name after disposal");
+}
 void test_lazy_class_name() {
     Fixture f; constexpr Address data = 0x340000000ULL;
     f.engine.map_memory(data, 4096);
@@ -1758,6 +1858,8 @@ int main() {
         test_patch_class_root();
         test_ivar_sliding();
         test_swift_class_copies(1); test_swift_class_copies(2);
+        test_optimized_class_lookup();
+        test_swift_class_lookup();
         test_lazy_class_name();
         test_swift_classrefs();
         test_missing_root_dependencies();

@@ -281,7 +281,7 @@ struct ObjcRuntime::Impl {
         std::uint32_t cache_mask{}, cache_occupied{};
         bool cache_disabled{};
         // (generation << 2) | 1 for the root implementations, | 2 for overrides.
-        std::atomic<std::uint64_t> default_rr{0}, default_alloc{0};
+        std::atomic<std::uint64_t> default_rr{0}, default_alloc{0}, default_core{0};
         // .cxx_construct IMPs root first and .cxx_destruct IMPs leaf first,
         // valid while hooks_generation matches (runtime lock).
         struct Constructor { Address implementation, superclass; };
@@ -410,6 +410,7 @@ struct ObjcRuntime::Impl {
     std::vector<std::pair<Address, Address>> will_initialize;
     Address sel_retain{}, sel_release{}, sel_autorelease{}, sel_retain_count{}, sel_dealloc{}, sel_initiate_dealloc{},
         sel_initialize{}, sel_alloc{}, sel_alloc_zone{}, sel_init{},
+        sel_class{}, sel_self{}, sel_new{}, sel_is_kind{}, sel_responds{},
         sel_construct{}, sel_destruct{}, sel_resolve_instance{}, sel_resolve_class{}, sel_forwarding_target{},
         sel_set_weakly_referenced{}, sel_allows_weak{}, sel_retain_weak{}, sel_is_deallocating{}, sel_try_retain{};
     std::optional<Address> forward_handler;   // objc_setForwardHandler, including an explicit nil
@@ -623,6 +624,22 @@ struct ObjcRuntime::Impl {
         if (inserted) return 0;
         duplicate_names[value.name].push_back(value.address);
         return it->second;
+    }
+    // Called with mutex held. Look up the literal spelling before trying
+    // Swift's legacy encoding for Module.Class. Do not publish a second
+    // name: the original class entry controls visibility and unloading.
+    auto class_name_entry(std::string_view name) const {
+        const auto exact = names.find(name);
+        if (exact != names.end()) return exact;
+        const auto dot = name.find('.');
+        if (!dot || dot == name.npos || dot + 1 == name.size() || name.find('.', dot + 1) != name.npos) return exact;
+        const auto module = name.substr(0, dot), type = name.substr(dot + 1);
+        std::string encoded = "_TtC";
+        if (module == "Swift") encoded += 's';
+        else encoded.append(std::to_string(module.size())).append(module);
+        encoded.append(std::to_string(type.size())).append(type);
+        const auto fallback = names.find(encoded);
+        return fallback != names.end() && cls(fallback->second)->registered ? fallback : names.end();
     }
     void retire_name(const Class& value) {
         if (value.metaclass || value.name.empty()) return;
@@ -1046,14 +1063,14 @@ struct ObjcRuntime::Impl {
         return method(address, sel).has_value();
     }
     bool uses_root_methods(Class& value, std::atomic<std::uint64_t>& cache, std::initializer_list<Address> methods,
-                           bool allow_absent = false) {
+                           bool allow_absent = false, Address required = 0) {
         const auto known = cache.load(std::memory_order_acquire);
         if ((known >> 2) == generation.load(std::memory_order_acquire)) return (known & 3) == 1;
         std::lock_guard lock(mutex);
         bool plain = true;
         for (const auto sel : methods) {
             const auto entry = method(value.address, sel);
-            if (entry ? !entry->root_default : !allow_absent) { plain = false; break; }
+            if (entry ? !entry->root_default : (!allow_absent || (required && sel == required))) { plain = false; break; }
         }
         cache.store((generation.load(std::memory_order_relaxed) << 2) | (plain ? 1U : 2U), std::memory_order_release);
         return plain;
@@ -1065,6 +1082,12 @@ struct ObjcRuntime::Impl {
         auto& value = class_record(address);
         return value.initialized.load(std::memory_order_acquire) &&
             uses_root_methods(class_record(value.meta), value.default_alloc, {sel_alloc, sel_alloc_zone});
+    }
+    bool default_core(Class& value) {
+        // An override of any Core selector disables the shortcut. Some
+        // selectors (e.g. -new) can be absent, but class itself must exist.
+        return uses_root_methods(value, value.default_core,
+            {sel_class, sel_self, sel_new, sel_is_kind, sel_responds}, true, sel_class);
     }
     // .cxx_construct (construct) or .cxx_destruct IMPs of a class.
     template<bool construct> auto hooks(Class& value) {
@@ -1118,9 +1141,38 @@ struct ObjcRuntime::Impl {
         }
         return result;
     }
-    Method make_method(const ObjcMethodInfo& info) {
+    Method make_method(const ObjcMethodInfo& info, const ObjcClassInfo* owner = nullptr) {
         // The metadata decoder reserves an empty encoding for a NULL pointer.
-        return make_method(info.selector, info.implementation, info.types.empty() ? 0 : type_string(info.types));
+        auto entry = make_method(info.selector, info.implementation, info.types.empty() ? 0 : type_string(info.types));
+        // The native Swift root implements NSObject's Core contract. Only
+        // its original method list gets this treatment. Its retain/release
+        // and allocation methods belong to the guest Swift runtime.
+        if (owner && owner->root && owner->name == "_TtCs12_SwiftObject" &&
+            (owner->is_metaclass ? owner->metaclass == owner->address : !owner->superclass)) {
+            const auto sel = entry.selector;
+            entry.root_default = sel == sel_class || sel == sel_self || sel == sel_new ||
+                                 sel == sel_is_kind || sel == sel_responds;
+        }
+        return entry;
+    }
+    // The guest descriptor has already been updated under mutex. Preserve
+    // the same optimization state when a category hides this Method and
+    // rollback later restores it. Only raw IMP writes keep the defaults.
+    void update_implementation(Address owner, Address sel, Address descriptor, Address imp, bool raw) {
+        auto& current = cls(owner)->methods.at(sel);
+        if (current.descriptor == descriptor) {
+            current.implementation = imp;
+            if (!raw) current.root_default = false;
+            return;
+        }
+        if (raw) return;
+        for (auto& image : images) for (auto& change : image.second.replaced) {
+            auto& previous = std::get<2>(change);
+            if (previous && previous->descriptor == descriptor) {
+                previous->root_default = false;
+                return;
+            }
+        }
     }
     // Darwin LP64 Swift metadata may have a prefix before the objc_class
     // address point. classSize covers that prefix and the Swift suffix.
@@ -2836,7 +2888,7 @@ struct ObjcRuntime::Impl {
             value->forbids_associated_objects = source.forbids_associated_objects;
             value->flags_address = source.flags_address;
             for (const auto& method : source.methods) {
-                auto entry = make_method(method);
+                auto entry = make_method(method, &source);
                 value->methods[entry.selector] = entry; method_owners[entry.descriptor] = value->address;
             }
             return value;
@@ -3187,10 +3239,8 @@ struct ObjcRuntime::Impl {
             const auto a = m.read64(left + 16), b = m.read64(right + 16);
             m.write64(left + 16, b); m.write64(right + 16, a);
             const std::array<std::tuple<Address, Address, Address>, 2> updates{{{left, first->second, b}, {right, second->second, a}}};
-            for (const auto& [descriptor, owner, imp] : updates) {
-                auto& entry = cls(owner)->methods.at(m.read64(descriptor));
-                if (entry.descriptor == descriptor) { entry.implementation = imp; entry.root_default = false; }
-            }
+            for (const auto& [descriptor, owner, imp] : updates)
+                update_implementation(owner, m.read64(descriptor), descriptor, imp, false);
             flush_caches({{left_sel, left}, {right_sel, right}});
             lock.unlock();
             notify_method_change(MethodChange::exchange, 0, left, left_sel, b);
@@ -3859,6 +3909,8 @@ struct ObjcRuntime::Impl {
                 }, objc_library);
         };
         sel_retain = selector("retain"); sel_release = selector("release"); sel_autorelease = selector("autorelease");
+        sel_class = selector("class"); sel_self = selector("self"); sel_new = selector("new");
+        sel_is_kind = selector("isKindOfClass:"); sel_responds = selector("respondsToSelector:");
         sel_retain_count = selector("retainCount"); sel_initiate_dealloc = selector("_objc_initiateDealloc");
         sel_alloc_zone = selector("allocWithZone:");
         sel_dealloc = selector("dealloc"); sel_initialize = selector("initialize"); sel_alloc = selector("alloc");
@@ -3984,7 +4036,17 @@ struct ObjcRuntime::Impl {
             }
             optimized(s, m, "self");
         });
-        function("_objc_opt_class", [optimized](auto& s, auto& m) { optimized(s, m, "class"); });
+        function("_objc_opt_class", [this, optimized](auto& s, auto& m) {
+            if (!s.x[0]) return;
+            const auto actual = object_class(s.x[0]);
+            auto& target = class_record(actual);
+            const auto owner = target.metaclass ? s.x[0] : actual;
+            if (class_record(owner).initialized.load(std::memory_order_acquire) && default_core(target)) {
+                s.x[0] = owner;
+                return;
+            }
+            optimized(s, m, "class");
+        });
         function("_objc_opt_respondsToSelector", [optimized](auto& s, auto& m) { optimized(s, m, "respondsToSelector:", true); });
         function("_objc_opt_isKindOfClass", [optimized](auto& s, auto& m) { optimized(s, m, "isKindOfClass:", true); });
         function("_sel_registerName", [this](auto& s, auto& m) { s.x[0] = s.x[0] ? selector(text(m, s.x[0])) : 0; });
@@ -4007,7 +4069,7 @@ struct ObjcRuntime::Impl {
             const auto name = text(m, name_address);
             {
                 std::lock_guard lock(mutex);
-                const auto it = names.find(name);
+                const auto it = class_name_entry(name);
                 if (it != names.end()) {
                     const auto value = cls(it->second);
                     s.x[0] = value->registered ? it->second : 0;
@@ -4608,11 +4670,7 @@ struct ObjcRuntime::Impl {
             if (replacement) {
                 previous = m.read64(descriptor + 16);
                 m.write64(descriptor + 16, replacement);
-                auto& value = cls(owner->second)->methods.at(sel);
-                if (value.descriptor == descriptor) {
-                    value.implementation = replacement;
-                    if (!raw) value.root_default = false;
-                }
+                update_implementation(owner->second, sel, descriptor, replacement, raw);
                 if (!raw) flush_caches();
             }
             lock.unlock();
@@ -5340,7 +5398,7 @@ void ObjcRuntime::set_probe_messages(bool enabled) { impl_->probe_messages.store
 std::vector<std::string> ObjcRuntime::probed_messages() const { std::lock_guard lock(impl_->mutex); return impl_->probed_order; }
 std::string ObjcRuntime::dump_json() const { return impl_->dump_json(); }
 std::uint64_t ObjcRuntime::find_class(std::string_view name) const { std::lock_guard lock(impl_->mutex);
-    const auto found = impl_->names.find(name); return found == impl_->names.end() ? 0 : found->second; }
+    const auto found = impl_->class_name_entry(name); return found == impl_->names.end() ? 0 : found->second; }
 std::uint64_t ObjcRuntime::register_native_class(std::string name, Address superclass, std::uint32_t size,
     const std::source_location& where) {
     registration_audit::Site site(where);  // the class symbols it publishes belong to the caller
@@ -5559,7 +5617,7 @@ void ObjcRuntime::prepare_images(std::span<const ImageRuntimeInfo> runtime_image
                     if (const auto first = impl_->index_name(*value))
                         impl_->duplicate_class(value->name, first, value->address, runtime_images);
                 }
-                for (const auto& method : info.methods) { auto entry = impl_->make_method(method);
+                for (const auto& method : info.methods) { auto entry = impl_->make_method(method, &info);
                     value->methods[entry.selector] = entry; impl_->method_owners[entry.descriptor] = value->address; }
             }
         }
