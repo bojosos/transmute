@@ -18,7 +18,7 @@ libc_apple/arc4random/arc4random_stress	PASS	fw-system
 libc_apple/assumes_legacy/os_crash_sanity_legacy	PASS	fw-system
 libc_apple/backtrace/backtrace	PASS	fw-system
 libc_apple/backtrace/backtrace_async	PASS	fw-system
-libc_apple/backtrace/backtrace_from_fp	BUILD	fw-system	C:\dev\conformance\out\libc_apple\src\backtrace.c:5:10: fatal error: 'mach-o/dyld_priv.h' file not found
+libc_apple/backtrace/backtrace_from_fp	PASS	fw-system
 libc_apple/backtrace/backtrace_image_offsets	PASS	fw-system
 libc_apple/backtrace/backtrace_symbols	PASS	fw-system
 libc_apple/basename_r/basename_r_null	PASS	fw-system
@@ -77,8 +77,8 @@ libc_apple/dir/seekdir_basic	PASS	fw-system
 libc_apple/dir/tell_seek_tell	PASS	fw-system
 libc_apple/dirname_r/dirname_r_null	PASS	fw-system
 libc_apple/dirname_r/dirname_r_pathlen	PASS	fw-system
-libc_apple/dirstat/dirstat	BUILD	fw-system	C:\dev\conformance\out\libc_apple\src\dirstat.c:3:10: fatal error: 'dirstat.h' file not found
-libc_apple/dirstat/dirstat_fallback	BUILD	fw-system	C:\dev\conformance\out\libc_apple\src\dirstat.c:3:10: fatal error: 'dirstat.h' file not found
+libc_apple/dirstat/dirstat	PASS	fw-system
+libc_apple/dirstat/dirstat_fallback	PASS	fw-system
 libc_apple/dirstat/dirstat_flags	BUILD	fw-system	C:\dev\conformance\out\libc_apple\src\dirstat.c:3:10: fatal error: 'dirstat.h' file not found
 libc_apple/envbuf/envbuf_PR_38637477_full_all	PASS	fw-system
 libc_apple/envbuf/envbuf_PR_38637477_full_stdout	PASS	fw-system
@@ -211,7 +211,7 @@ libc_apple/netbsd_getenv_thread/setenv_thread	PASS	fw-system
 libc_apple/netbsd_getenv_thread/unsetenv_thread	PASS	fw-system	
 libc_apple/netbsd_glob/glob_star_not	PASS	fw-system
 libc_apple/netbsd_open_memstream/netbsd_open_memstream_test_open_memstream	PASS	fw-system	
-libc_apple/netbsd_printf/netbsd_snprintf_c99	XFAIL	fw-system	fails on real macOS too (FAIL); under Alchemy: exited 0 without finishing the case
+libc_apple/netbsd_printf/netbsd_snprintf_c99	PASS	fw-system
 libc_apple/netbsd_printf/netbsd_snprintf_dotzero	PASS	fw-system	
 libc_apple/netbsd_printf/netbsd_snprintf_float	PASS	fw-system	
 libc_apple/netbsd_printf/netbsd_sprintf_zeropad	PASS	fw-system	
@@ -237,12 +237,12 @@ libc_apple/os_boot_mode/os_boot_mode_basic	SKIP	fw-system	excluded upstream
 libc_apple/os_simple_hash/os_simple_hash	PASS	fw-system
 libc_apple/os_simple_hash/os_simple_hash_seeds	PASS	fw-system
 libc_apple/os_string_include/os_string_include_test	PASS	fw-system
-libc_apple/os_variant/os_status_cache	BUILD	fw-system	C:\dev\conformance\out\libc_apple\src\os_variant.c:1:10: fatal error: 'os/variant_private.h' file not found
-libc_apple/os_variant/os_variant_asciibetical	BUILD	fw-system	C:\dev\conformance\out\libc_apple\src\os_variant.c:1:10: fatal error: 'os/variant_private.h' file not found
-libc_apple/os_variant/os_variant_basic	BUILD	fw-system	C:\dev\conformance\out\libc_apple\src\os_variant.c:1:10: fatal error: 'os/variant_private.h' file not found
-libc_apple/os_variant/os_variant_copy_description	BUILD	fw-system	C:\dev\conformance\out\libc_apple\src\os_variant.c:1:10: fatal error: 'os/variant_private.h' file not found
-libc_apple/os_variant/os_variant_detailed	BUILD	fw-system	C:\dev\conformance\out\libc_apple\src\os_variant.c:1:10: fatal error: 'os/variant_private.h' file not found
-libc_apple/os_variant/os_variant_override_parse	BUILD	fw-system	C:\dev\conformance\out\libc_apple\src\os_variant.c:1:10: fatal error: 'os/variant_private.h' file not found
+libc_apple/os_variant/os_status_cache	PASS	fw-system
+libc_apple/os_variant/os_variant_asciibetical	PASS	fw-system
+libc_apple/os_variant/os_variant_basic	PASS	fw-system
+libc_apple/os_variant/os_variant_copy_description	PASS	fw-system
+libc_apple/os_variant/os_variant_detailed	PASS	fw-system
+libc_apple/os_variant/os_variant_override_parse	PASS	fw-system
 libc_apple/pclose/libc_libc_hooks_pclose	PASS	fw-system
 libc_apple/popen/libc_hooks_popen	PASS	fw-system
 libc_apple/printf/printf_PR_30663523	PASS	fw-system
@@ -302,7 +302,7 @@ libc_apple/strncat/strncat_nonempty_nonempty_zero	PASS	fw-system
 libc_apple/strptime/strptime_PR_27004626	PASS	fw-system
 libc_apple/strptime/strptime_PR_29381762	PASS	fw-system
 libc_apple/strptime/strptime_PR_42669744_1	PASS	fw-system
-libc_apple/strtod/strtod	FAIL	fw-system	[FAIL] C:\dev\conformance\out\libc_apple\src\strtod.c:43: T_FAIL: Parsed value mismatch: Input "NaN(11)", mode = TONEAREST, actual = nan nan (0x7fffffffffffffff), expected = nan nan (0x7ff8000000000000) 
+libc_apple/strtod/strtod	PASS	fw-system
 libc_apple/strtod/strtod_locale	PASS	fw-system	
 libc_apple/strtod/strtod_thread_locale	PASS	fw-system	
 libc_apple/strtof/strtof	PASS	fw-system

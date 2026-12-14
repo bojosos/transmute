@@ -316,14 +316,21 @@ milestone verification logs are preserved in
 ### Upstream regression requirements, 2026-12-14
 
 The [Apple libc baseline](../scripts/conformance/baseline/libc_apple.tsv)
-requires 271 of 330 recorded cases to pass. The
-[objc4 baseline](../scripts/conformance/baseline/objc4.tsv) requires 135 of
-202. We promoted 89 libc and 24 Objective-C cases after matching the same
+requires 282 of 330 recorded cases to pass. The
+[objc4 baseline](../scripts/conformance/baseline/objc4.tsv) requires 153 of
+202. We first promoted 89 libc and 24 Objective-C cases after matching the same
 names on [Apple Silicon](https://github.com/salatka23/transmute/actions/runs/49364390930),
 Windows and Linux in [two](https://github.com/salatka23/transmute/actions/runs/49351334729)
 [separate runs](https://github.com/salatka23/transmute/actions/runs/49357115890)
 and on Linux in [two](https://github.com/salatka23/transmute/actions/runs/49366038538)
 [follow-ups](https://github.com/salatka23/transmute/actions/runs/49368630109).
+Another 11 libc and 18 Objective-C cases passed on both Apple Silicon runs
+([first](https://github.com/salatka23/transmute/actions/runs/49364390930),
+[second](https://github.com/salatka23/transmute/actions/runs/49383536662))
+and on both hosts in [two](https://github.com/salatka23/transmute/actions/runs/49383531115)
+[more runs](https://github.com/salatka23/transmute/actions/runs/49393564347).
+The additions include directory statistics, floating-point parsing, custom
+reference counting, priority donation during class initialization and unwinding.
 These links document individual case results. Some runs also found unrelated
 regressions. A failure in a required case blocks the build.
 

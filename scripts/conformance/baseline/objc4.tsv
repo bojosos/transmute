@@ -39,7 +39,7 @@ objc4/badSuperclass2	PASS	fw-system
 objc4/badTagClass	PASS	fw-system
 objc4/badTagIndex	PASS	fw-system
 objc4/bigrc	FAIL	fw-system	timed out
-objc4/blocksAsImps	BUILD	fw-system	C:\dev\conformance\out\objc4\test\blocksAsImps.m:6:9: fatal error: 'Foundation/Foundation.h' file not found
+objc4/blocksAsImps	PASS	fw-system
 objc4/bool	PASS	fw-system	
 objc4/cache-sel-hash	PASS	fw-system
 objc4/cacheflush	PASS	fw-system	
@@ -48,12 +48,12 @@ objc4/category	PASS	fw-system
 objc4/cdtors	PASS	fw-system
 objc4/classgetclass	PASS	fw-system
 objc4/classname	PASS	fw-system
-objc4/classpair	BUILD	fw-system	ld64.lld: error: library not found for -lc++
+objc4/classpair	PASS	fw-system
 objc4/classpair-stress	PASS	fw-system	
 objc4/classpairAddMethod	PASS	fw-system
 objc4/classversion	PASS	fw-system
 objc4/consolidatePoolPointers	XFAIL	fw-system	fails on real macOS too (FAIL); under Alchemy: BAD: failed assertion 'gap != expectedGap * sizeof(id)' (0x0000000000000001 != 0x0000000000000010) at consolidatePoolPointers.m:103
-objc4/copyFixupHandler	BUILD	fw-system	ld64.lld: error: library not found for -lc++
+objc4/copyFixupHandler	PASS	fw-system
 objc4/copyIvarList	PASS	fw-system
 objc4/copyMethodList	PASS	fw-system
 objc4/copyPropertyList	PASS	fw-system
@@ -61,11 +61,11 @@ objc4/copyProtocolList	PASS	fw-system
 objc4/createInstance	PASS	fw-system
 objc4/customDeallocInitiation	PASS	fw-system
 objc4/customrr	PASS	fw-system
-objc4/customrr-nsobject-awz	XFAIL	fw-system	fails on real macOS too (FAIL); under Alchemy: alchemy: Mach-O: unresolved strong import __objc_flush_caches from library ordinal -2
-objc4/customrr-nsobject-core	XFAIL	fw-system	fails on real macOS too (FAIL); under Alchemy: alchemy: Mach-O: unresolved strong import __objc_flush_caches from library ordinal -2
+objc4/customrr-nsobject-awz	PASS	fw-system
+objc4/customrr-nsobject-core	PASS	fw-system
 objc4/customrr-nsobject-none	PASS	fw-system
-objc4/customrr-nsobject-rr	XFAIL	fw-system	fails on real macOS too (FAIL); under Alchemy: alchemy: Mach-O: unresolved strong import __objc_flush_caches from library ordinal -2
-objc4/customrr-nsobject-rrawz	XFAIL	fw-system	fails on real macOS too (FAIL); under Alchemy: alchemy: Mach-O: unresolved strong import __objc_flush_caches from library ordinal -2
+objc4/customrr-nsobject-rr	PASS	fw-system
+objc4/customrr-nsobject-rrawz	PASS	fw-system
 objc4/customrr2	PASS	fw-system
 objc4/debugScanWeakTables	XFAIL	fw-system	fails on real macOS too (CRASH); under Alchemy: BAD: Should have crashed scanning weakLoc
 objc4/definitions	PASS	fw-system	
@@ -101,12 +101,12 @@ objc4/imports	SKIP	fw-system	TEST_BUILD recipe needs the shell or test.pl intern
 objc4/include-warnings	SKIP	fw-system	TEST_BUILD recipe needs the shell or test.pl internals
 objc4/includes	PASS	fw-system
 objc4/includes-objc2	PASS	fw-system
-objc4/initialize	FAIL	fw-system	alchemy: Objective-C message forwarding does not end: +[Super4 resolveClassMethod:] during synthetic guest call 0x710000034190 during synthetic guest call 0x710000034190 during synthetic guest call 0x710000034190 during synthetic guest call 0x710000034190 during synthetic guest call 0x710000034190 d
+objc4/initialize	PASS	fw-system
 objc4/initialize-autorelease	PASS	fw-system
-objc4/initializePriorityDonation	FAIL	fw-system	alchemy: Darwin abort requested SIGABRT; signal delivery is unsupported during synthetic guest call 0x710000001350 [guest pc 0x710000001350, thread 1]
+objc4/initializePriorityDonation	PASS	fw-system
 objc4/initializeVersusWeak	PASS	fw-system
 objc4/instanceSize	PASS	fw-system
-objc4/isaValidation	BUILD	fw-system	ld64.lld: error: library not found for -lc++
+objc4/isaValidation	PASS	fw-system
 objc4/ismeta	PASS	fw-system	
 objc4/ivar	PASS	fw-system
 objc4/ivarSlide	PASS	fw-system	
@@ -121,20 +121,20 @@ objc4/load-reentrant	PASS	fw-system
 objc4/methodArgs	PASS	fw-system
 objc4/methodCacheLeaks	SKIP	fw-system	TEST_CONFIG ARCH=!arm64e,!arm64
 objc4/methodListSize	PASS	fw-system	
-objc4/methodListSmall	BUILD	fw-system	ld64.lld: error: library not found for -lc++
+objc4/methodListSmall	PASS	fw-system
 objc4/methodSetImplementationHook	XFAIL	fw-system	fails on real macOS too (CRASH); under Alchemy: alchemy: Mach-O: unresolved strong import _class_replaceMethodsBulk from library ordinal -2
-objc4/msgSend	BUILD	fw-system	C:/dev/conformance/out/objc4/test/msgSend.m:25:10: fatal error: 'simd/simd.h' file not found
+objc4/msgSend	PASS	fw-system
 objc4/msgSend-performance	SKIP	fw-system	TEST_CONFIG OS=!macosx
 objc4/msgSend-performance-macos	BUILD	fw-system	C:\dev\conformance\out\objc4\test\msgSend-performance.m:5:10: fatal error: 'simd/simd.h' file not found
 objc4/nilAPIArgs	PASS	fw-system	
 objc4/nonpointerisa	BUILD	fw-system	C:\dev\conformance\out\objc4\test\nonpointerisa.m:8:10: fatal error: 'Foundation/Foundation.h' file not found
 objc4/nopool	PASS	fw-system
-objc4/nscdtors	BUILD	fw-system	C:\dev\conformance\out\objc4\test\cdtors.mm:4:10: fatal error: 'Foundation/Foundation.h' file not found
+objc4/nscdtors	PASS	fw-system
 objc4/nsexc	PASS	fw-system
 objc4/nsobject	PASS	fw-system
 objc4/nsprotocol	PASS	fw-system	
 objc4/objectCopy	PASS	fw-system
-objc4/osVersion	BUILD	fw-system	C:\dev\conformance\out\objc4\test\osVersion.m:5:10: fatal error: 'mach-o/dyld_priv.h' file not found
+objc4/osVersion	PASS	fw-system
 objc4/partiallyRealizedClass	PASS	fw-system	
 objc4/patch-class-root	PASS	fw-system
 objc4/preAttachedCategories	PASS	fw-system
@@ -153,11 +153,11 @@ objc4/realizedClassGenerationCount	PASS	fw-system
 objc4/release-race	FAIL	fw-system	timed out
 objc4/release-workaround	SKIP	fw-system	TEST_CONFIG ARCH=x86_64
 objc4/resolve	PASS	fw-system	
-objc4/restartableRangesSynchronizeStress	FAIL	fw-system	alchemy: Mach-O: unresolved strong import _objc_msgLookup from library ordinal -2
+objc4/restartableRangesSynchronizeStress	PASS	fw-system
 objc4/restartableRangesSynchronizeStress2	PASS	fw-system
 objc4/retain-release-helpers	FAIL	fw-system	alchemy: unsupported Objective-C message -[OverriddenRetainReleaseChecker _isDeallocating] (doesNotRecognizeSelector:) during synthetic guest call 0x710000034190 during synthetic guest call 0x710000006650 [guest pc 0x710000006650, thread 1]
-objc4/rootMissingCategoryClass	FAIL	fw-system	alchemy: unknown Objective-C class address
-objc4/rootMissingSuperclass	FAIL	fw-system	alchemy: Objective-C metadata: null metadata pointer
+objc4/rootMissingCategoryClass	PASS	fw-system
+objc4/rootMissingSuperclass	PASS	fw-system
 objc4/rr-autorelease	PASS	fw-system
 objc4/rr-autorelease-fast	PASS	fw-system
 objc4/rr-autorelease-fastarc	SKIP	fw-system	TEST_DISABLED pending clang support for rdar://20530049
@@ -192,7 +192,7 @@ objc4/unexpectedBuildOutput	PASS	fw-system
 objc4/uniquelyref	PASS	fw-system	Shared immutable NSNumber values satisfy ownership checks without tagged storage
 objc4/unload	SKIP	fw-system	TEST_BUILD recipe needs the shell or test.pl internals
 objc4/unrealizedClassSafety	XFAIL	fw-system	fails on real macOS too (FAIL); under Alchemy: alchemy: Mach-O: unresolved strong import __class_getIvarMemoryManagement from library ordinal -2
-objc4/unwind	FAIL	fw-system	alchemy: Mach-O: unresolved strong import _objc_addExceptionHandler from library ordinal -2
+objc4/unwind	PASS	fw-system
 objc4/weak-not-registered	XFAIL	fw-system	fails on real macOS too (CRASH); under Alchemy: alchemy: invalid or destroyed compatibility object 0x25978a2dd42 (isa 0x83f100000006004c, not a registered class) during synthetic guest call 0x7100000062e0 [guest pc 0x7100000062e0, thread 1]
 objc4/weakReferenceHook	PASS	fw-system
 objc4/weakcopy	PASS	fw-system
