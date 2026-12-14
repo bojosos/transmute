@@ -685,6 +685,41 @@ void test_concurrent_initialization() {
             "initializer did not temporarily inherit the blocked caller's priority");
     f.process.release_thread(*first); f.process.release_thread(*second);
 }
+void test_class_pair_lifetime_and_imp_lookup() {
+    std::string log;
+    Fixture f(&log);
+    const auto root = f.runtime.find_class("NSObject");
+    const auto provider = f.runtime.register_native_class("ProviderClass", root, 16);
+    const auto sel = f.runtime.selector("probeMethod");
+    const auto imp = f.engine.register_guest_call([](auto& s, auto&) { s.x[0] = 123; });
+    const auto pending = f.call("_objc_allocateClassPair", {provider, f.string("PendingClass"), 0});
+    require(pending && f.call("_class_addMethod", {pending, sel, imp, f.string("Q@:")}),
+            "could not install method while constructing a class pair");
+    const auto object = f.runtime.allocate(root);
+    f.engine.write64(object, pending);
+    require(f.call("_object_getMethodImplementation", {object, sel}) == imp,
+            "IMP lookup must accept a known class under construction");
+    bool rejected{};
+    try { static_cast<void>(f.runtime.object_class(object)); }
+    catch (const std::runtime_error&) { rejected = true; }
+    require(rejected, "reflection allowed an incompatible class to own the receiver");
+    f.engine.write64(object, root);
+    f.call("_objc_release", {object});
+    f.call("_objc_disposeClassPair", {pending});
+    f.call("_objc_disposeClassPair", {provider});
+    require(f.runtime.find_class("ProviderClass") == provider, "guest disposal retired a provider class");
+    const auto duplicate = f.call("_objc_duplicateClass", {provider, f.string("ProviderCopy"), 0});
+    require(duplicate && duplicate != provider, "could not duplicate a provider class");
+    f.call("_objc_disposeClassPair", {duplicate});
+    require(!f.runtime.find_class("ProviderCopy") && f.runtime.find_class("ProviderClass") == provider,
+            "disposing a duplicate changed the original class");
+    const auto unknown = f.process.allocate_guest(40);
+    bool refused{};
+    try { f.call("_class_getInstanceMethod", {unknown, sel}); }
+    catch (const std::runtime_error&) { refused = true; }
+    require(refused && log.find("Attempt to use unknown class") != std::string::npos,
+            "guest reflection did not diagnose an unknown class");
+}
 void test_inherited_properties() {
     Fixture f;
     const auto parent = f.runtime.register_native_class("PropertyBase", f.runtime.find_class("NSObject"), 16);
@@ -1970,6 +2005,7 @@ int main() {
         test_main_queue_dealloc();
         test_initializing_thread_data();
         test_concurrent_initialization();
+        test_class_pair_lifetime_and_imp_lookup();
         test_inherited_properties(); test_method_reflection(); test_method_implementation_hooks(); test_dynamic_registration();
         test_protected_transaction_rollback();
         test_protocols();

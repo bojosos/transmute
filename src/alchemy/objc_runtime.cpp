@@ -257,6 +257,7 @@ struct ObjcRuntime::Impl {
         bool block{};           // A Blocks isa class: its objects live outside the object store.
         bool native{};          // Registered by a host provider (native_class).
         bool constructed{};     // Created with objc_allocateClassPair.
+        bool disposable{};      // A guest-owned runtime pair, including a duplicate.
         bool generation_pending{}; // A provider can preinstall a class long before guest realization.
         // Swift class metadata (class_t data bits FAST_IS_SWIFT_*). A class
         // with a Swift metadata initializer has no layout until that
@@ -532,9 +533,15 @@ struct ObjcRuntime::Impl {
         selector_addresses.insert(result);
         return result;
     }
+    struct UnknownClass : std::runtime_error { using std::runtime_error::runtime_error; };
+    [[noreturn]] static void unknown_class(Address address) {
+        std::ostringstream reason;
+        reason << "Attempt to use unknown class 0x" << std::hex << address << ".";
+        throw UnknownClass(reason.str());
+    }
     std::shared_ptr<Class> cls(Address address) const {
         const auto found = classes.find(address);
-        if (found == classes.end()) throw std::runtime_error("unknown Objective-C class address");
+        if (found == classes.end()) unknown_class(address);
         return found->second;
     }
     // Swift can publish a previously absent name after the class itself.
@@ -546,7 +553,7 @@ struct ObjcRuntime::Impl {
     // The class record of a class or metaclass address, without the runtime lock.
     Class& class_record(Address address) const {
         auto* value = class_table.find(address);
-        if (!value || value->protocol_marker) throw std::runtime_error("unknown Objective-C class address");
+        if (!value || value->protocol_marker) unknown_class(address);
         return *value;
     }
     bool is_class(Address address) const {
@@ -839,7 +846,8 @@ struct ObjcRuntime::Impl {
     }
     // object_getClass. Lock-free for classes, protocols and Blocks; one object
     // store shard lookup for instances.
-    Address object_class(Address object) {
+    enum class IsaUse { receiver, method_lookup };
+    Address object_class(Address object, IsaUse use = IsaUse::receiver) {
         if (!object) return 0;
         if (object & TaggedPointers::marker) {
             if (!tags.enabled) throw std::runtime_error("Objective-C tagged pointers are disabled");
@@ -881,6 +889,13 @@ struct ObjcRuntime::Impl {
             return view->class_address;
         }
         const auto actual = process.calling_engine().read64(object);
+        // Looking up an IMP does not dispatch it on this object. The caller
+        // can inspect a known class under construction without assigning
+        // ownership of the receiver's storage or payload to that class.
+        if (use == IsaUse::method_lookup) {
+            if (actual && !is_class(actual)) unknown_class(actual);
+            return actual;
+        }
         // Guest code can replace a raw isa without calling object_setClass.
         // Only accept a known guest class that fits the original allocation.
         // Host classes may carry a type-specific payload in the object store.
@@ -1348,6 +1363,7 @@ struct ObjcRuntime::Impl {
         meta->address = value->meta; meta->name = value->name; meta->name_address = value->name_address; meta->metaclass = true;
         value->native = meta->native = true;
         value->constructed = !publish;
+        value->disposable = !publish;
         value->registered = publish;
         if (!publish) value->instance_start = size;
         value->generation_pending = publish && superclass && realized_class_generation_slot;
@@ -2991,6 +3007,7 @@ struct ObjcRuntime::Impl {
         };
         auto value = make(info);
         value->shared_meta = shared_meta;
+        value->disposable = explicit_read;
         const auto meta = shared_meta ? nullptr : make(meta_info);
         publish_class(value);
         if (meta) publish_class(meta);
@@ -4014,6 +4031,11 @@ struct ObjcRuntime::Impl {
                         s.x[0] = error.primary;
                         redirect_to(s, error.resume);
                     }
+                    catch (const UnknownClass& error) {
+                        // Unwind the runtime's locks before reporting a fatal
+                        // class validation error to the guest.
+                        fatal_error(error.what(), true);
+                    }
                 }, objc_library);
         };
         sel_retain = selector("retain"); sel_release = selector("release"); sel_autorelease = selector("autorelease");
@@ -4706,7 +4728,7 @@ struct ObjcRuntime::Impl {
         function("_gdb_class_getClass", [](auto&, auto&) {});
         // IMP object_getMethodImplementation(id, SEL): its class's, NULL for nil.
         function("_object_getMethodImplementation", [this](auto& s, auto&) {
-            s.x[0] = s.x[0] ? implementation_or_forward(object_class(s.x[0]), s.x[1]) : 0;
+            s.x[0] = s.x[0] ? implementation_or_forward(object_class(s.x[0], IsaUse::method_lookup), s.x[1]) : 0;
         });
         // dispatch_async_f supplies the unretained object as its context.
         // The queue has already selected the thread. Send -dealloc directly
@@ -4822,6 +4844,7 @@ struct ObjcRuntime::Impl {
             target->flags_address = original->flags_address.load();
             target->native = original->native;
             target->constructed = original->constructed;
+            target->disposable = true;
             target->forbids_associated_objects = forbids_associations(*original, m);
             target->registered = true;
             target->ivars = original->ivars;
@@ -4866,7 +4889,8 @@ struct ObjcRuntime::Impl {
             if (!s.x[0]) return;
             std::unique_lock lock(mutex);
             const auto value = cls(s.x[0]);
-            if (value->metaclass) return;
+            // Image teardown and provider teardown own their original classes.
+            if (value->metaclass || !value->disposable) return;
             flush_caches();
             const bool dispose_meta = !value->shared_meta && value->meta && !transfer_metaclass(*value);
             if (dispose_meta) retire_class(value->meta);
