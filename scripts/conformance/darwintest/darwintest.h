@@ -306,11 +306,12 @@ int _t_current_result(void);
 #define T_EXPECT_NOTNULL(p, ...) _T_BOOL(0, (p) != NULL, #p " != NULL", __VA_ARGS__)
 #define T_ASSERT_NOTNULL(p, ...) _T_BOOL(1, (p) != NULL, #p " != NULL", __VA_ARGS__)
 
-/* POSIX conventions: ZERO for functions returning an error number (pthread_*), SUCCESS for
- * functions returning -1 with errno, FAILURE for an expected -1 with a given errno. */
+/* ZERO is used for pthread-style error codes and for calls such as
+ * clock_settime returning -1 with errno. Report the error from the call. */
 #define _T_POSIX_ZERO(assert, e, ...) do { \
         int _t_e = (int)(e); \
-        _t_result_errno(_t_e == 0, assert, __FILE__, __LINE__, #e " == 0", _t_e, __VA_ARGS__); \
+        int _t_err = _t_e == -1 ? errno : _t_e; \
+        _t_result_errno(_t_e == 0, assert, __FILE__, __LINE__, #e " == 0", _t_err, __VA_ARGS__); \
     } while (0)
 #define _T_POSIX_SUCCESS(assert, e, ...) do { \
         errno = 0; long long _t_v = (long long)(e); int _t_err = errno; \
