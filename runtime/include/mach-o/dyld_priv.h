@@ -8,6 +8,7 @@ typedef uint32_t dyld_platform_t;
 extern "C" {
 #endif
 const struct mach_header *dyld_image_header_containing_address(const void *);
+const struct mach_header *_dyld_get_dlopen_image_header(void *);
 bool _dyld_get_image_uuid(const struct mach_header *, uuid_t);
 dyld_platform_t dyld_get_active_platform(void);
 #if defined(__BLOCKS__)
