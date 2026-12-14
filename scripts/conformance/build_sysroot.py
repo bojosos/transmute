@@ -182,6 +182,10 @@ def main():
     for header in inc.rglob("*.h"):
         rewrite(header, lambda text: re.sub(r"(?m)^//Begin-Libc\n(?:.*\n)*?//End-Libc\n", "", text))
     copy_files(libc / "os", inc / "os", ["api.h", "assumes.h"])
+    copy_files(libc / "libdarwin" / "h", inc / "os", ["string.h"])
+    # libdarwin's stdlib umbrella pulls in private dispatch headers. Only
+    # declarations are needed to call the four public hash functions here.
+    copy_files(REPO / "runtime" / "include" / "os", inc / "os", ["stdlib.h"])
     copy_tree(libc / "collections" / "PublicHeader", inc / "os")
 
     copy_tree(src["libplatform"] / "include", inc, recursive=True, exclude=("exclavekit",))

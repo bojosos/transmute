@@ -423,6 +423,52 @@ void install(const std::shared_ptr<State>& owner, std::string symbol, Operation 
         catch (const std::bad_alloc&) { owner->context.set_errno(12); state.x[0] = failure; }
     }));
 }
+// Darwin LP64 uses Austin Appleby's public-domain MurmurHash64A. Read
+// little-endian guest words directly and never read past a partial word.
+std::uint64_t simple_hash(const transmute::GuestMemory& memory, std::uint64_t data,
+                          std::uint64_t size, std::uint64_t seed) {
+    constexpr std::uint64_t factor = 0xc6a4a7935bd1e995ULL;
+    constexpr auto mix = [](std::uint64_t word) { return word ^ (word >> 47); };
+    validate(memory, data, size, false);
+    auto hash = seed ^ (size * factor);
+    for (; size >= 8; data += 8, size -= 8) {
+        const auto block = mix(memory.read64(data) * factor) * factor;
+        hash = (hash ^ block) * factor;
+    }
+    if (size) {
+        for (unsigned i = 0; i < size; ++i)
+            hash ^= static_cast<std::uint64_t>(memory.read8(data + i)) << (8 * i);
+        hash *= factor;
+    }
+    return mix(mix(hash) * factor);
+}
+
+void install_os_support(const std::shared_ptr<State>& state) {
+    for (const bool string : {false, true}) for (const bool seeded : {false, true}) {
+        std::string symbol = "_os_simple_hash";
+        if (string) symbol += "_string";
+        if (seeded) symbol += "_with_seed";
+        install(state, std::move(symbol), [string, seeded](auto& s, auto& m) {
+            const auto length = string ? text(m, s.x[0]).size() : s.x[1];
+            return simple_hash(m, s.x[0], length, seeded ? s.x[string ? 1 : 2] : 0);
+        }, 0);
+    }
+    // The slot is an exported guest variable. Load it at each call because a
+    // constructor or a previous callback can replace it without using a setter.
+    auto& context = state->context;
+    const auto slot = context.allocate_guest(8);
+    context.calling_engine().write64(slot, 0);
+    context.install_export(std::string(system_library), "__os_crash_callback", {slot, ExportKind::data});
+    install(state, "__os_crash", [state, slot](auto& s, auto& m) {
+        if (const auto callback = m.read64(slot)) {
+            const std::array<std::uint64_t, 1> args{s.x[0]};
+            static_cast<void>(state->context.calling_engine().invoke_callback(callback, args));
+        }
+        // The public macro issues the trap after this function returns.
+        return std::uint64_t{0};
+    });
+}
+
 std::uint64_t cpu_nanoseconds(bool thread) {
     const auto value = thread ? host::time::thread_cpu_ns() : host::time::process_cpu_ns();
     if (!value) throw SupportError{5};   // EIO: the host has no CPU time for it
@@ -686,6 +732,23 @@ void install_darwin_support(ProcessContext& context) {
             at += messages[static_cast<std::size_t>(value)].size() + 1;
         }
         context.install_export(std::string(system_library), "_sys_errlist", {list, ExportKind::data});
+        install(state, "_strerror_np", [state, list](auto& s, auto& m) {
+            const auto code = static_cast<std::int32_t>(s.x[0]);
+            if (code >= 0 && code < libsystem::darwin::error_count)
+                return m.read64(list + static_cast<std::uint64_t>(code) * 8);
+            // The additional libdarwin errors start at EBASE_NP (200).
+            static constexpr std::array<std::string_view, 23> extra{
+                "Missing entitlement", "Platform binary required", "Operation restricted by system integrity protection",
+                "Untrusted process", "Operation restricted by quarantine", "Invalid user", "Invalid group",
+                "Incorrect ownership", "Operation out of order", "Expected a bundle", "Invalid bundle",
+                "Invalid path", "Invalid property list", "Unknown key", "Invalid value", "Unknown subsystem",
+                "Not implemented", "Deprecated operation", "Operation removed", "Request dropped",
+                "Request deferred", "Invalid command line", "Unknown subsystem error"
+            };
+            const auto index = static_cast<std::uint32_t>(code) - 200U;
+            if (index < extra.size()) return state->error_buffer(false, extra[index]);
+            return state->error_buffer(false, code < 0 ? "[return code instead of error]" : "[invalid]");
+        }, 0);
         install(state, "_strerror", [state, list](auto& s, auto& m) {
             const auto code = std::bit_cast<std::int32_t>(static_cast<std::uint32_t>(s.x[0]));
             if (code >= 0 && code < libsystem::darwin::error_count)
@@ -771,6 +834,7 @@ void install_darwin_support(ProcessContext& context) {
     install(state, "_clock_gettime", [](auto& s, auto& m) { const auto value = nanoseconds(s.x[0]); validate(m, s.x[1], 16, true); m.write64(s.x[1], value / 1000000000); m.write64(s.x[1] + 8, value % 1000000000); return std::uint64_t{0}; });
     install(state, "_clock_gettime_nsec_np", [](auto& s, auto&) { return nanoseconds(s.x[0]); }, 0);
     install(state, "_clock_getres", [](auto& s, auto& m) { static_cast<void>(nanoseconds(s.x[0])); if (s.x[1]) { validate(m, s.x[1], 16, true); m.write64(s.x[1], 0); m.write64(s.x[1] + 8, 100); } return std::uint64_t{0}; });
+    install_os_support(state);
     install_darwin_os_collections(context);
     install_darwin_libc_extra(context);
 }

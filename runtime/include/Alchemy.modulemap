@@ -24,12 +24,15 @@ module simd [system] {
   export *
 }
 module os [system] {
+  header "os/assumes.h"
   header "os/collections.h"
   header "os/collections_map.h"
   header "os/collections_set.h"
   header "os/object.h"
   header "os/log.h"
   header "os/signpost.h"
+  header "os/stdlib.h"
+  header "os/string.h"
   link "System"
   export *
 }

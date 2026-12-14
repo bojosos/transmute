@@ -1,5 +1,10 @@
+#include <os/assumes.h>
 #include <os/collections.h>
+#include <os/stdlib.h>
+#include <os/string.h>
+#include <errno.h>
 #include <stdio.h>
+#include <string.h>
 
 _Static_assert(sizeof(os_map_config_t) == 16 && offsetof(os_set_config_t, initial_size) == 8, "LP64 config ABI");
 _Static_assert(sizeof(os_map_128_key_t) == 16 && sizeof(os_map_str_t) == 24 && sizeof(os_set_64_ptr_t) == 24,
@@ -100,9 +105,32 @@ static int sets_and_strings(void) {
     return 0;
 }
 
+static const char *observed;
+static void observe_message(const char *text) {
+    observed = text;
+    os_set_crash_callback(NULL);
+}
+os_crash_redirect(observe_message)
+
+static int os_helpers(void) {
+    const char key[] = "xAlchemy-Darwin";
+    const char *text = key + 1;
+    if (os_simple_hash_string(text) != UINT64_C(0xc116582223bd10ff) ||
+        os_simple_hash(text, 14) != os_simple_hash_string(text) ||
+        os_simple_hash_string_with_seed(text, 42) != UINT64_C(0x4b4a797e578e1f3c) ||
+        os_simple_hash_with_seed("Alchemy\0Darwin", 14, 42) != UINT64_C(0xa1c99b4e069959ad)) return 14;
+    if (strcmp(strerror_np(EPERM), strerror(EPERM)) || strcmp(strerror_np(999), "[invalid]")) return 15;
+    if (os_get_crash_callback() != observe_message) return 16;
+    _os_crash(text);
+    _os_crash("ignored");
+    if (observed != text || os_get_crash_callback() != NULL) return 17;
+    return 0;
+}
+
 int main(void) {
     int status = maps();
     if (!status) status = sets_and_strings();
+    if (!status) status = os_helpers();
     if (status) return status;
     puts("SDK OS collections passed");
     return 0;
