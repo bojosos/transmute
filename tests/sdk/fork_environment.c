@@ -60,10 +60,13 @@ static int fork_terminal(int process_mode) {
     _Static_assert(sizeof(struct termios) == 72 && sizeof(struct winsize) == 8, "Darwin LP64 terminal layout");
     struct termios mode = {0};
     cfmakeraw(&mode);
+    mode.c_lflag |= ISIG;
+    mode.c_cc[VINTR] = 3;
     if (cfsetspeed(&mode, 38400)) return 0;
     struct winsize size = {37, 91, 0, 0};
     char name[128] = {0};
     int master = -1;
+    const pid_t parent_group = getpgrp();
     pid_t pid = forkpty(&master, name, &mode, &size);
     if (pid < 0) return 0;
     if (!pid) {
@@ -79,12 +82,26 @@ static int fork_terminal(int process_mode) {
             ioctl(1, TIOCGWINSZ, &window) || window.ws_row != 37 || window.ws_col != 91) _exit(83);
         const int tty = open("/dev/tty", O_RDWR);
         if (tty < 0 || tcgetpgrp(tty) != self || close(tty)) _exit(84);
-        if (write(1, "R", 1) != 1 || !read_byte(0, 'Q') || write(2, "A", 1) != 1) _exit(85);
-        _exit(0);
+        pid_t group = parent_group;
+        if (tcsetpgrp(0, group) != -1 || errno != EPERM ||
+            ioctl(0, TIOCSPGRP, &group) != -1 || errno != EPERM || tcgetpgrp(0) != self) _exit(86);
+        group = -1;
+        if (ioctl(0, TIOCSPGRP, &group) != -1 || errno != EINVAL || tcsetpgrp(0, self)) _exit(87);
+        // The child's signal mask governs VINTR. A blocked signal remains
+        // pending even while this process reads and replies on the slave.
+        sigset_t blocked, pending;
+        if (sigemptyset(&blocked) || sigaddset(&blocked, SIGINT) ||
+            sigprocmask(SIG_BLOCK, &blocked, NULL)) _exit(88);
+        if (write(1, "R", 1) != 1 || !read_byte(0, 'Q')) _exit(85);
+        if (sigpending(&pending) || sigismember(&pending, SIGINT) != 1) _exit(89);
+        char *replacement[] = {(*_NSGetArgv())[0], "--fork-terminal-exec", name, NULL};
+        execve(replacement[0], replacement, environ);
+        _exit(93);
     }
     const int ok = master >= 0 && isatty(master) && !strncmp(name, "/dev/ttys", 9) &&
-                   read_byte(master, 'R') && tcgetpgrp(master) == pid && getpgid(pid) == pid && getsid(pid) == pid &&
-                   write(master, "Q", 1) == 1 && read_byte(master, 'A');
+                   read_byte(master, 'R') && tcgetpgrp(master) == pid && tcgetsid(master) == pid &&
+                   getpgid(pid) == pid && getsid(pid) == pid &&
+                   write(master, "\003Q", 2) == 2 && read_byte(master, 'A');
     const int closed = !close(master);
     return reaped(pid) && closed && ok;
 }
@@ -462,6 +479,16 @@ int main(int argc, char **argv) {
     setprogname("/tmp/sdk-program");
     if (name != _NSGetProgname() || *name != getprogname() || strcmp(*name, "sdk-program")) return 14;
     setprogname(initial);
+    if (argc == 3 && !strcmp(argv[1], "--fork-terminal-exec")) {
+        // The guest PID and controlling session belong to the process,
+        // even when a different host process is executing its new image.
+        const pid_t self = getpid();
+        const int tty = open("/dev/tty", O_RDWR);
+        if (tty < 0 || tcgetsid(tty) != self || tcgetpgrp(0) != self || getsid(0) != self) return 94;
+        const char *path = ttyname(tty);
+        if (!path || strcmp(path, argv[2]) || close(tty)) return 95;
+        return write(2, "A", 1) == 1 ? 0 : 96;
+    }
     if (argc == 3 && !strcmp(argv[1], "--spawn-terminal")) {
         struct winsize size;
         if (!read_byte(0, 'G') || !isatty(1)) return 90;

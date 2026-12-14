@@ -10,12 +10,14 @@
 #include <stdlib.h>
 #include <string.h>
 #include <subsystem.h>
+#include <sys/ioctl.h>
 #include <sys/mman.h>
 #include <sys/resource.h>
 #include <sys/stat.h>
 #include <sys/sysctl.h>
 #include <sys/utsname.h>
 #include <sys/wait.h>
+#include <termios.h>
 #include <unistd.h>
 
 _Static_assert(sizeof(posix_spawnattr_t) == 8 && sizeof(posix_spawn_file_actions_t) == 8, "spawn handles");
@@ -24,6 +26,52 @@ _Static_assert(offsetof(struct rusage, ru_stime) == 16 && sizeof(siginfo_t) == 1
 _Static_assert(sizeof(struct utsname) == 1280 && offsetof(struct utsname, machine) == 1024, "uname ABI");
 _Static_assert(sizeof(struct loadavg) == 24 && offsetof(struct loadavg, fscale) == 16, "loadavg ABI");
 _Static_assert(sizeof(malloc_zone_malloc_options_t) == 8 && sizeof(malloc_type_id_t) == 8, "malloc options ABI");
+_Static_assert(offsetof(struct termios, c_ispeed) == 56 && offsetof(struct termios, c_ospeed) == 64, "termios speeds");
+
+static int terminal_errors(int fd, int expected) {
+    return tcgetsid(fd) == -1 && errno == expected &&
+           tcdrain(fd) == -1 && errno == expected &&
+           tcflush(fd, TCOFLUSH) == -1 && errno == expected &&
+           tcflow(fd, TCOON) == -1 && errno == expected &&
+           tcsendbreak(fd, 0) == -1 && errno == expected;
+}
+
+static int check_terminal(void) {
+    int channel[2];
+    if (pipe(channel) || !terminal_errors(channel[0], ENOTTY) || close(channel[0]) ||
+        !terminal_errors(channel[0], EBADF) || !terminal_errors(-1, EBADF) || close(channel[1])) return 100;
+
+    const int master = posix_openpt(O_RDWR | O_NOCTTY);
+    if (master < 0 || grantpt(master) || unlockpt(master)) return 101;
+    char name[128], actual[128];
+    const char *path = ptsname(master);
+    if (!path || ptsname_r(master, name, sizeof name) || strcmp(name, path) ||
+        ioctl(master, TIOCPTYGNAME, actual) || strcmp(name, actual)) return 102;
+    const int slave = open(name, O_RDWR | O_NOCTTY);
+    pid_t sid = -1;
+    if (slave < 0 || tcgetsid(slave) != -1 || errno != ENOTTY ||
+        ioctl(master, TIOCGSID, &sid) != -1 || errno != ENOTTY || sid != -1) return 103;
+
+    struct termios mode;
+    if (tcgetattr(slave, &mode) || cfsetspeed(&mode, B38400) ||
+        cfgetispeed(&mode) != EXTB || cfgetospeed(&mode) != EXTB) return 104;
+    if (cfsetispeed(&mode, B9600) || cfsetospeed(&mode, B115200)) return 105;
+    mode.c_iflag |= IXON | IXOFF | ICRNL;
+    mode.c_lflag |= ICANON | ECHO | ISIG;
+    cfmakeraw(&mode);
+    if ((mode.c_iflag & (IXON | IXOFF | ICRNL)) || (mode.c_lflag & (ICANON | ECHO | ISIG)) ||
+        mode.c_cc[VMIN] != 1 || mode.c_cc[VTIME] || tcsetattr(slave, TCSADRAIN, &mode)) return 106;
+    struct termios observed;
+    if (tcgetattr(master, &observed) || cfgetispeed(&observed) != B9600 ||
+        cfgetospeed(&observed) != B115200 || observed.c_lflag != mode.c_lflag) return 107;
+    if (tcdrain(slave) || tcflush(slave, TCOFLUSH) || tcflush(slave, TCIFLUSH) != -1 || errno != ENOTSUP ||
+        tcflow(slave, TCOOFF) != -1 || errno != ENOTSUP || tcflow(slave, 0) != -1 || errno != EINVAL ||
+        tcsendbreak(slave, 0) != -1 || errno != ENOTSUP) return 108;
+
+    if (ioctl(slave, TIOCSCTTY) || tcgetsid(slave) != getsid(0) ||
+        ioctl(master, TIOCGSID, &sid) || sid != getpid()) return 109;
+    return close(slave) || close(master) ? 110 : 0;
+}
 
 static int compare_ints(const void *p, const void *q) {
     const int a = *(const int *)p, b = *(const int *)q;
@@ -493,6 +541,8 @@ int main(int argc, char **argv) {
     if (zones) return zones;
     int sorts = check_sort_callbacks();
     if (sorts) return sorts;
+    int terminal = check_terminal();
+    if (terminal) return terminal;
     puts("SDK POSIX passed");
     return 0;
 }

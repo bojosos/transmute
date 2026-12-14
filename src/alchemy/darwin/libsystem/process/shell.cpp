@@ -491,7 +491,7 @@ public:
         exec_environment.map_path = [this](std::string_view value) { return map(value); };
         if (launch.tool == "sh") {
             process_tree::Record record;
-            record.pid = pid; record.ppid = ppid; record.pgid = pgid;
+            record.pid = pid; record.ppid = ppid; record.pgid = pgid; record.sid = sid;
             record.path = launch.guest_program;
             record.cwd = guest_path_string(cwd);
             set_variable("PWD", record.cwd);

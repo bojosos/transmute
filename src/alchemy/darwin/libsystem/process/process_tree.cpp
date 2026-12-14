@@ -22,7 +22,7 @@ struct Shared {
     static constexpr std::uint64_t expected_magic = 0x31656572'74636c61ULL;   // "alctree1"
     std::uint64_t magic;
     std::atomic<std::uint32_t> sequence;
-    std::uint32_t pid, ppid, pgid, uid, gid, pidversion, host_pid;
+    std::uint32_t pid, ppid, pgid, sid, uid, gid, pidversion, host_pid;
     std::uint64_t start_seconds, start_microseconds;
     char path[1024];
     char name[256];
@@ -60,7 +60,7 @@ std::mutex self_mutex;
 std::optional<Record> self_record;
 
 // The session-wide named section of a published record.
-std::string object_name(std::uint32_t pid) { return "alchemy-process-v3-" + std::to_string(pid); }
+std::string object_name(std::uint32_t pid) { return "alchemy-process-v4-" + std::to_string(pid); }
 
 Shared* self_view{};
 
@@ -95,7 +95,8 @@ std::optional<Record> read_shared(const Shared& shared) {
         const auto before = shared.sequence.load(std::memory_order_acquire);
         if (before & 1) { std::this_thread::yield(); continue; }
         Record record;
-        record.pid = shared.pid; record.ppid = shared.ppid; record.pgid = shared.pgid; record.uid = shared.uid; record.gid = shared.gid;
+        record.pid = shared.pid; record.ppid = shared.ppid; record.pgid = shared.pgid; record.sid = shared.sid;
+        record.uid = shared.uid; record.gid = shared.gid;
         record.pidversion = shared.pidversion; record.host_pid = shared.host_pid;
         record.start_seconds = shared.start_seconds; record.start_microseconds = shared.start_microseconds;
         char path[sizeof shared.path], name[sizeof shared.name], cwd[sizeof shared.cwd];
@@ -261,7 +262,8 @@ Record publish(Record record) {
         shared.sequence.fetch_add(1, std::memory_order_acq_rel);
         std::atomic_thread_fence(std::memory_order_release);
         shared.magic = Shared::expected_magic;
-        shared.pid = record.pid; shared.ppid = record.ppid; shared.pgid = record.pgid; shared.uid = record.uid; shared.gid = record.gid;
+        shared.pid = record.pid; shared.ppid = record.ppid; shared.pgid = record.pgid; shared.sid = record.sid;
+        shared.uid = record.uid; shared.gid = record.gid;
         shared.pidversion = record.pidversion; shared.host_pid = record.host_pid;
         shared.start_seconds = record.start_seconds; shared.start_microseconds = record.start_microseconds;
         copy_text(shared.path, record.path); copy_text(shared.name, record.name);
@@ -321,6 +323,15 @@ std::optional<Record> lookup(std::uint32_t pid) {
 std::uint32_t pidversion(std::uint32_t pid) {
     const auto record = lookup(pid);
     return record ? record->pidversion : 0;
+}
+
+std::uint32_t terminal_session_generation(std::uint32_t sid) {
+    const auto leader = lookup(sid);
+    if (!leader || leader->sid != sid) return 0;
+    // The guest's start time follows it into replacement host processes.
+    // Without a timestamp, keep the stricter image lifetime check.
+    const auto start = leader->start_seconds * 1'000'000ULL + leader->start_microseconds;
+    return start ? generation_of(start ^ (static_cast<std::uint64_t>(sid) << 32)) : leader->pidversion;
 }
 
 bool alive(std::uint32_t pid, std::uint32_t version) {

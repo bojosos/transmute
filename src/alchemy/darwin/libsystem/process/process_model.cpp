@@ -422,7 +422,7 @@ std::uint64_t DarwinServices::Impl::pipe_write(transmute::GuestMemory& memory, c
 // ---- the process_tree record (proc_pidinfo, sysctl and Mach IPC of other processes) ------------------
 void DarwinServices::Impl::publish_identity() {
     process_tree::Record record;
-    record.pid = process_id(); record.ppid = own_ppid; record.pgid = own_pgid;
+    record.pid = process_id(); record.ppid = own_ppid; record.pgid = own_pgid; record.sid = own_sid;
     const auto ids = current_credentials();
     record.uid = ids[1]; record.gid = ids[3];
     if (!context.executable.empty()) record.path = guest_path_string(context.executable);
@@ -434,6 +434,29 @@ void DarwinServices::Impl::publish_identity() {
     }
     static_cast<void>(process_tree::publish(std::move(record)));
     process_tree::accept_child_signals();
+}
+
+std::uint32_t DarwinServices::Impl::terminal_sid() const {
+    if (!fork_child) return own_sid;
+    return fork_child->new_session ? fork_child->pseudo_pid : fork_child->sid;
+}
+
+bool DarwinServices::Impl::terminal_group_in_session(std::uint32_t group) {
+    if (group == own_pgid) return true;
+    // The leader need not be our child. Check its published guest session,
+    // including any setsid performed since launch.
+    if (const auto leader = process_tree::lookup(group))
+        return leader->pgid == group && leader->sid == own_sid;
+    // A group can outlive its leader. Also cover a newly spawned child
+    // whose guest image has not yet published its inherited identity.
+    std::lock_guard lock(children_mutex);
+    for (const auto& [pid, child] : children) {
+        if (child.pgid != group || child.sid != own_sid || !child.process || child.reaped ||
+            child.killed_by || ended_child(child.process)) continue;
+        const auto member = process_tree::lookup(pid);
+        if (!member || (member->pgid == group && member->sid == own_sid)) return true;
+    }
+    return false;
 }
 
 // ---- inherited state of an Alchemy child --------------------------------------------------------
@@ -1835,20 +1858,6 @@ void DarwinServices::Impl::install_process_services() {
     const auto deliver_self = [generate](std::uint64_t signal) -> std::uint64_t { return generate(signal, true, std::nullopt, std::nullopt); };
     deliver_self_signal = [deliver_self](std::uint64_t signal) {
         try { static_cast<void>(deliver_self(signal)); } catch (const ServiceError&) {}
-    };
-    signal_foreground_group = [this, deliver_self, signal_child](std::uint32_t group, std::uint64_t signal) {
-        if (!group || !signal || signal > 31) return;
-        {
-            std::lock_guard lock(children_mutex);
-            for (auto& [identity, child] : children) {
-                static_cast<void>(identity);
-                if (child.pseudo_status || !child.waitable || child.pgid != group) continue;
-                try { static_cast<void>(signal_child(child, signal)); } catch (const ServiceError&) {}
-            }
-        }
-        if (group == own_pgid && !fork_child) {
-            try { static_cast<void>(deliver_self(signal)); } catch (const ServiceError&) {}
-        }
     };
     const auto kill = [this, deliver_self, signal_child](std::int64_t pid, std::uint64_t signal) -> std::uint64_t {
         if (signal > 31) throw ServiceError{einval};

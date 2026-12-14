@@ -14,6 +14,7 @@
 #define O_TRUNC 0x400
 #define O_EXCL 0x800
 #define O_NOFOLLOW 0x100
+#define O_NOCTTY 0x20000
 #define O_DIRECTORY 0x100000
 #define O_CLOEXEC 0x1000000
 #define F_DUPFD 0

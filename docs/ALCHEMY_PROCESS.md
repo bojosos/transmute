@@ -311,8 +311,14 @@ slave as its controlling terminal and redirects descriptors 0, 1 and 2.
 It closes the source descriptor if it was above 2. A session can own one
 terminal. While a slave is open, `/dev/tty` resolves to that session's
 slave. A transport hangup observed on the slave releases ownership.
-Other processes check the session leader's PID and generation to discard
-stale ownership after it exits.
+`tcgetsid` reports the controlling session. Other processes check the
+leader's guest PID and start time so ownership survives `exec` and can be
+discarded when the leader exits. `tcsetpgrp` checks session membership.
+
+The receiving foreground process applies its own signal mask and
+disposition to terminal events. Delivery between processes is cooperative
+at slave I/O. A control character alone cannot interrupt an already
+blocked host read, so delivery may wait for data or a hangup.
 
 For `posix_spawn` and `exec`, each inherited PTY socket carries a duplicate
 of its attributes section. This keeps the terminal number and window size

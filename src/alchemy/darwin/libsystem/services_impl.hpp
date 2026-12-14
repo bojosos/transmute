@@ -183,28 +183,30 @@ struct NetworkSession {
 struct NetworkSocket;
 // A pseudo-terminal, /dev/ttys<number> (fs/terminal.cpp): a connected stream
 // pair whose ends are the master and the slave. Its attributes are in the
-// named section "alchemy-pty-v2-<number>", which every process that has an end
+// named section "alchemy-pty-v3-<number>", which every process that has an end
 // maps, so a child's tcsetattr is what the master's writes see.
 struct TerminalShared {
     std::uint64_t iflag, oflag, cflag, lflag;   // struct termios (72 bytes)
     std::uint8_t cc[20], reserved[4];
     std::uint64_t ispeed, ospeed;
     std::uint16_t rows, columns, xpixel, ypixel;   // struct winsize
-    // The high halves carry the owning leader's pidversion. A foreground
+    // The high halves carry the owning session's generation. A foreground
     // group from a released session must not apply to a new owner.
     std::atomic<std::uint64_t> session, foreground;
     std::uint32_t unlocked;     // unlockpt
-    // Cross-process line discipline state: queued canonical VEOF pulses and
-    // pending foreground process-group signals (bitmask 1 << (sig - 1)).
+    // EOF consumes one read. A terminal signal, by contrast, belongs to
+    // every member of the foreground process group. Its high word records
+    // that group and the low word changes on each delivery.
     std::atomic<std::uint32_t> eof_pending;
-    std::atomic<std::uint32_t> pending_signals;
-    std::atomic<std::uint32_t> pending_pgrp;
+    static constexpr std::array<std::uint32_t, 4> signals{2, 3, 18, 28}; // INT, QUIT, TSTP, WINCH
+    std::array<std::atomic<std::uint64_t>, signals.size()> events;
 };
 struct Terminal {
     std::uint32_t number{};
     host::Handle section;
     TerminalShared* shared{};                  // the section's view, or `local`
     std::unique_ptr<TerminalShared> local;     // when the section is gone
+    std::array<std::atomic<std::uint64_t>, TerminalShared::signals.size()> observed{};
     std::mutex gate;
     // Master side: the slave end until this process first opens /dev/ttys<number>.
     std::shared_ptr<NetworkSocket> unopened;
@@ -1960,7 +1962,6 @@ public:
     std::map<std::uint64_t, AlternateStack> alternate_stacks;
     std::function<bool(std::uint32_t)> deliver_pending_signals;
     std::function<void(std::uint64_t)> deliver_self_signal;
-    std::function<void(std::uint32_t, std::uint64_t)> signal_foreground_group;
     // Discards a pending `signal` everywhere (its disposition became SIG_IGN). Caller holds `mutex`.
     void discard_pending_signal(std::uint64_t signal);
     std::uint32_t pending_for_thread(std::uint64_t identity);
@@ -3598,8 +3599,11 @@ public:
     void attach_terminal(const std::shared_ptr<NetworkSocket>& socket, std::uint32_t number, bool master);
     std::uint64_t terminal_write(transmute::GuestMemory& memory, const std::shared_ptr<File>& record, std::uint64_t address, std::uint64_t size);
     std::uint64_t terminal_read(transmute::GuestMemory& memory, const std::shared_ptr<File>& record, std::uint64_t address, std::uint64_t size);
-    void deliver_terminal_signal(TerminalShared& shared, std::uint64_t signal);
-    void check_terminal_signals(TerminalShared& shared);
+    bool terminal_group_in_session(std::uint32_t group);
+    std::uint32_t terminal_sid() const;
+    void set_foreground(TerminalShared& shared, std::uint32_t group);
+    void deliver_terminal_signal(Terminal& terminal, std::uint64_t signal);
+    void check_terminal_signals(Terminal& terminal);
     std::uint64_t terminal_stat(transmute::GuestMemory& memory, std::uint64_t result, const NetworkSocket& socket);
     std::optional<std::uint64_t> terminal_ioctl(transmute::GuestMemory& memory, const std::shared_ptr<File>& record, std::uint64_t request, std::uint64_t argument);
     std::shared_ptr<NetworkSocket> terminal_socket(int descriptor);   // the descriptor's terminal end, or null

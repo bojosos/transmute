@@ -2,7 +2,7 @@
 
 // The Alchemy process tree: what one Alchemy process can learn about another
 // (docs/ALCHEMY_CHROME_AUDIT.md stage 5). Each process publishes a record
-// (pid, parent, group, user, generation, start time, guest executable) in a
+// (pid, parent, group, session, user, generation, start time, guest executable) in a
 // named host object that lives exactly as long as the process. Any other
 // Alchemy process reads it by pid (proc_pidinfo, proc_pidpath, proc_name,
 // sysctl KERN_PROC_PID, kill(pid, 0), dispatch PROC sources), and Mach IPC
@@ -29,6 +29,7 @@ struct Record {
     std::uint32_t pid{};          // guest pid
     std::uint32_t ppid{};         // guest parent pid (1 for a process started from the host)
     std::uint32_t pgid{};
+    std::uint32_t sid{};          // guest session, used to validate terminal foreground groups
     std::uint32_t uid{};
     std::uint32_t gid{};
     std::uint32_t pidversion{};
@@ -55,6 +56,10 @@ std::optional<Record> lookup(std::uint32_t pid);
 
 // Generation of a live Alchemy process; 0 when `pid` is not one.
 std::uint32_t pidversion(std::uint32_t pid);
+
+// A terminal belongs to the session across exec, even though a replacement
+// image has a different pidversion. Zero if the session leader is gone.
+std::uint32_t terminal_session_generation(std::uint32_t sid);
 
 // Whether `pid` is a live Alchemy process (with that generation, when
 // `version` is nonzero).

@@ -22,6 +22,11 @@ int mkstemp(char *);
 int mkstemps(char *, int);
 int mkostemp(char *, int);
 int mkostemps(char *, int, int);
+int posix_openpt(int);
+int grantpt(int);
+int unlockpt(int);
+char *ptsname(int);
+int ptsname_r(int, char *, size_t);
 /* Darwin passes the context before the two records in _r comparators. */
 void qsort_r(void *, size_t, size_t, void *, int (*)(void *, const void *, const void *));
 void psort(void *, size_t, size_t, int (*)(const void *, const void *));

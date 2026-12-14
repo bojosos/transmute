@@ -57,7 +57,7 @@ constexpr std::int32_t kern_success = 0, kern_invalid_address = 1, kern_invalid_
     kern_not_supported = 46;
 constexpr std::int32_t mach_send_invalid_dest = 0x10000003, mach_rcv_invalid_name = 0x10004002;
 // <sys/errno.h>
-constexpr std::uint32_t e_perm = 1, e_srch = 3, e_badf = 9, e_inval = 22, e_notty = 25, e_notsock = 38, e_notsup = 45;
+constexpr std::uint32_t e_perm = 1, e_srch = 3, e_badf = 9, e_inval = 22, e_notsock = 38, e_notsup = 45;
 
 struct LaunchNode {
     std::uint32_t type{};
@@ -627,45 +627,6 @@ void Machsys::install_sandbox() {
 }
 
 void Machsys::install_libc() {
-    // termios: speed_t c_ispeed at 56, c_ospeed at 64 (tcflag_t is unsigned long, cc_t c_cc[20]).
-    raw(libsystem, "_cfgetispeed", [](CpuState& s, GuestMemory& m) { s.x[0] = m.read64(s.x[0] + 56); });
-    raw(libsystem, "_cfgetospeed", [](CpuState& s, GuestMemory& m) { s.x[0] = m.read64(s.x[0] + 64); });
-    raw(libsystem, "_cfsetispeed", [](CpuState& s, GuestMemory& m) { m.write64(s.x[0] + 56, s.x[1]); s.x[0] = 0; });
-    raw(libsystem, "_cfsetospeed", [](CpuState& s, GuestMemory& m) { m.write64(s.x[0] + 64, s.x[1]); s.x[0] = 0; });
-    // ttyname: libsystem/fs/terminal.cpp.
-    // tcdrain: console output is written synchronously, so nothing is pending.
-    raw(libsystem, "_tcdrain", [this](CpuState& s, GuestMemory&) {
-        if (call(libsystem, "_isatty", {s.x[0]}) == 0) { set_errno(e_notty); s.x[0] = status(-1); return; }
-        s.x[0] = 0;
-    });
-    // tcflush: output is never pending (TCOFLUSH succeeds); discarding unread
-    // console input is not supported.
-    raw(libsystem, "_tcflush", [this](CpuState& s, GuestMemory&) {
-        if (call(libsystem, "_isatty", {s.x[0]}) == 0) { set_errno(e_notty); s.x[0] = status(-1); return; }
-        const auto queue = static_cast<std::uint32_t>(s.x[1]);
-        if (queue == 2) { s.x[0] = 0; return; }
-        set_errno(queue == 1 || queue == 3 ? e_notsup : e_inval);
-        s.x[0] = status(-1);
-    });
-    // tcflow(fd, action): TCOOFF 1, TCOON 2, TCIOFF 3, TCION 4. The console has no flow
-    // control to suspend or restart, so a valid action is not supported.
-    raw(libsystem, "_tcflow", [this](CpuState& s, GuestMemory&) {
-        if (call(libsystem, "_isatty", {s.x[0]}) == 0) { set_errno(e_notty); s.x[0] = status(-1); return; }
-        const auto action = static_cast<std::uint32_t>(s.x[1]);
-        set_errno(action >= 1 && action <= 4 ? e_notsup : e_inval);
-        s.x[0] = status(-1);
-    });
-    // tcsendbreak(fd, duration): a console is not a serial line; there is no break to send.
-    raw(libsystem, "_tcsendbreak", [this](CpuState& s, GuestMemory&) {
-        if (call(libsystem, "_isatty", {s.x[0]}) == 0) { set_errno(e_notty); s.x[0] = status(-1); return; }
-        set_errno(e_notsup);
-        s.x[0] = status(-1);
-    });
-    // tcgetsid(fd): the session of the terminal, which is this process's controlling terminal.
-    raw(libsystem, "_tcgetsid", [this](CpuState& s, GuestMemory&) {
-        if (call(libsystem, "_isatty", {s.x[0]}) == 0) { set_errno(e_notty); s.x[0] = status(-1); return; }
-        s.x[0] = call(libsystem, "_getsid", {0});
-    });
     // creat(path, mode) = open(path, O_WRONLY | O_CREAT | O_TRUNC, mode) (mode is variadic).
     raw(libsystem, "_creat", [this](CpuState& s, GuestMemory&) {
         CallRegs registers{};

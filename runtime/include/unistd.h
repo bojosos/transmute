@@ -5,6 +5,9 @@
 #define STDIN_FILENO 0
 #define STDOUT_FILENO 1
 #define STDERR_FILENO 2
+#ifndef _POSIX_VDISABLE
+#define _POSIX_VDISABLE ((unsigned char)0xff)
+#endif
 #define F_OK 0
 #define X_OK 1
 #define W_OK 2

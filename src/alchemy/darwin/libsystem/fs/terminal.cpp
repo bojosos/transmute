@@ -5,7 +5,7 @@
 //
 // A terminal is a connected stream pair (connected_stream_pair): what the
 // master writes the slave reads, and the other way. Both ends carry the
-// Terminal, whose attributes are in the named section "alchemy-pty-<n>", so
+// Terminal, whose attributes are in a named section, so
 // every process with an end (a child's inherited slave, a reopened
 // /dev/ttys<n>) sees one termios and one window size. The master-side line
 // discipline implements input mapping (ICRNL/INLCR/IGNCR), output mapping
@@ -30,11 +30,11 @@ static_assert(offsetof(TerminalShared, cc) == 32 && offsetof(TerminalShared, isp
               offsetof(TerminalShared, rows) == 72, "TerminalShared starts with Darwin's struct termios and struct winsize");
 
 namespace {
-constexpr std::uint32_t enotty = 25, enxio = 6;
+constexpr std::uint32_t enotty = 25, enxio = 6, enotsup = 45;
 constexpr std::uint32_t terminal_limit = 512;   // ttys000-ttys511
 constexpr std::size_t termios_size = 72, winsize_size = 8;
 
-std::string section_name(std::uint32_t number) { return "alchemy-pty-v2-" + std::to_string(number); }
+std::string section_name(std::uint32_t number) { return "alchemy-pty-v3-" + std::to_string(number); }
 
 static_assert(std::atomic<std::uint64_t>::is_always_lock_free);
 constexpr std::uint64_t version_bits = 0xffffffff00000000ULL;
@@ -43,7 +43,8 @@ constexpr std::uint64_t version_bits = 0xffffffff00000000ULL;
 // Validate the published generation too, so PID reuse cannot inherit a tty.
 std::uint64_t terminal_session(TerminalShared& shared) {
     auto owner = shared.session.load();
-    while (owner && !process_tree::alive(static_cast<std::uint32_t>(owner), static_cast<std::uint32_t>(owner >> 32))) {
+    while (owner && process_tree::terminal_session_generation(static_cast<std::uint32_t>(owner)) !=
+                        static_cast<std::uint32_t>(owner >> 32)) {
         if (shared.session.compare_exchange_strong(owner, 0)) return 0;
     }
     return owner;
@@ -53,12 +54,6 @@ std::uint32_t foreground_group(TerminalShared& shared) {
     const auto owner = terminal_session(shared);
     const auto group = shared.foreground.load();
     return ((group ^ owner) & version_bits) ? 0 : static_cast<std::uint32_t>(group);
-}
-
-void set_foreground(TerminalShared& shared, std::uint32_t sid, std::uint32_t group) {
-    const auto owner = terminal_session(shared);
-    if (owner && static_cast<std::uint32_t>(owner) != sid) throw ServiceError{enotty};
-    shared.foreground.store((owner & version_bits) | group);
 }
 
 std::string device_name(std::uint32_t number) {
@@ -94,8 +89,7 @@ void initialize(TerminalShared& shared) {
     shared.foreground = 0;
     shared.unlocked = 0;
     shared.eof_pending.store(0, std::memory_order_relaxed);
-    shared.pending_signals.store(0, std::memory_order_relaxed);
-    shared.pending_pgrp.store(0, std::memory_order_relaxed);
+    for (auto& event : shared.events) event.store(0, std::memory_order_relaxed);
 }
 
 // TIOCSWINSZ, openpty: the struct winsize at `address`. Returns true when any field changed.
@@ -233,6 +227,10 @@ static std::shared_ptr<Terminal> open_terminal_section(std::uint32_t number) {
         initialize(*terminal->local);
         terminal->shared = terminal->local.get();
     }
+    // Signals sent before this process acquired the terminal are not pending
+    // in the new process. All of its descriptors share this observation.
+    for (std::size_t i = 0; i < terminal->observed.size(); ++i)
+        terminal->observed[i].store(terminal->shared->events[i].load());
     return terminal;
 }
 
@@ -279,7 +277,7 @@ std::optional<int> DarwinServices::Impl::open_pseudo_terminal(const std::filesys
         if (slave || !record || record->closed || !record->socket || record->socket->closed) return;
         const auto& socket = record->socket;
         if (!socket->terminal || socket->terminal_master) return;
-        if (controlling ? static_cast<std::uint32_t>(terminal_session(*socket->terminal->shared)) == own_sid
+        if (controlling ? static_cast<std::uint32_t>(terminal_session(*socket->terminal->shared)) == terminal_sid()
                         : socket->terminal->number == *number) slave = socket;
     };
     if (overlay) for (const auto& [descriptor, slot] : overlay->slots) consider(slot.file);
@@ -307,24 +305,45 @@ std::optional<int> DarwinServices::Impl::open_pseudo_terminal(const std::filesys
     return fd;
 }
 
-void DarwinServices::Impl::deliver_terminal_signal(TerminalShared& shared, std::uint64_t signal) {
-    const auto group = foreground_group(shared);
-    if (!group || !signal || signal > 31) return;
-    const auto bit = 1U << static_cast<unsigned>(signal - 1);
-    shared.pending_pgrp.store(group, std::memory_order_release);
-    shared.pending_signals.fetch_or(bit, std::memory_order_acq_rel);
-    if (group == own_pgid && !fork_child) {
-        shared.pending_signals.fetch_and(~bit, std::memory_order_acq_rel);
+void DarwinServices::Impl::set_foreground(TerminalShared& shared, std::uint32_t group) {
+    if (!group || group > INT32_MAX) throw ServiceError{einval};
+    // A worker's prospective session/group is private until exec. Never
+    // publish one of its temporary IDs in the parent's shared terminal.
+    if (fork_child) throw ServiceError{enotsup};
+    auto current = shared.foreground.load();
+    for (;;) {
+        const auto owner = terminal_session(shared);
+        if (owner && static_cast<std::uint32_t>(owner) != own_sid) throw ServiceError{enotty};
+        if (!terminal_group_in_session(group)) throw ServiceError{eperm};
+        if (shared.foreground.compare_exchange_strong(current, (owner & version_bits) | group)) return;
     }
-    if (signal_foreground_group) signal_foreground_group(group, signal);
 }
 
-void DarwinServices::Impl::check_terminal_signals(TerminalShared& shared) {
+void DarwinServices::Impl::deliver_terminal_signal(Terminal& terminal, std::uint64_t signal) {
+    const auto group = foreground_group(*terminal.shared);
+    if (!group) return;
+    for (std::size_t i = 0; i < TerminalShared::signals.size(); ++i) {
+        if (TerminalShared::signals[i] != signal) continue;
+        auto& event = terminal.shared->events[i];
+        auto old = event.load();
+        const auto target = static_cast<std::uint64_t>(group) << 32;
+        while (!event.compare_exchange_weak(old, target | static_cast<std::uint32_t>(old + 1))) {}
+        // The receiving process owns the disposition and mask, including
+        // when the sender is its parent and also owns the master descriptor.
+        check_terminal_signals(terminal);
+        return;
+    }
+}
+
+void DarwinServices::Impl::check_terminal_signals(Terminal& terminal) {
     if (!deliver_self_signal || fork_child) return;
-    if (shared.pending_pgrp.load(std::memory_order_acquire) != own_pgid) return;
-    const auto bits = shared.pending_signals.exchange(0, std::memory_order_acq_rel);
-    for (unsigned s = 1; s <= 31; ++s) {
-        if (bits & (1U << (s - 1))) deliver_self_signal(s);
+    for (std::size_t i = 0; i < terminal.observed.size(); ++i) {
+        auto seen = terminal.observed[i].load();
+        const auto event = terminal.shared->events[i].load();
+        if (seen == event || !terminal.observed[i].compare_exchange_strong(seen, event)) continue;
+        if ((event >> 32) != own_pgid) continue;
+        const auto sid = static_cast<std::uint32_t>(terminal.shared->session.load());
+        if (!sid || sid == own_sid) deliver_self_signal(TerminalShared::signals[i]);
     }
 }
 
@@ -351,7 +370,7 @@ std::uint64_t DarwinServices::Impl::terminal_read(transmute::GuestMemory& memory
         return network_io(memory, record, address, size, 0, false);
     }
     // Slave side: deliver cross-process terminal signals and honor queued VEOF pulses.
-    check_terminal_signals(*terminal.shared);
+    check_terminal_signals(terminal);
     if (terminal.shared->eof_pending.load(std::memory_order_acquire) > 0) {
         bool has_socket_bytes = false;
         {
@@ -368,6 +387,7 @@ std::uint64_t DarwinServices::Impl::terminal_read(transmute::GuestMemory& memory
         }
     }
     const auto received = network_io(memory, record, address, size, 0, false);
+    check_terminal_signals(terminal);
     // Transport EOF means the final master has hung up. A canonical VEOF
     // above is just a line-discipline event and leaves the session intact.
     if (!received) terminal.shared->session.store(0);
@@ -385,6 +405,7 @@ std::uint64_t DarwinServices::Impl::terminal_write(transmute::GuestMemory& memor
     memory.read_bytes(address, input);
 
     if (!socket.terminal_master) {
+        check_terminal_signals(terminal);
         const auto output = map_slave_output(input, shared);
         if (output == input) return network_io(memory, record, address, count, 0, true);
         const auto temporary = context.allocate_guest(std::max<std::size_t>(output.size(), 1));
@@ -504,6 +525,8 @@ std::uint64_t DarwinServices::Impl::terminal_write(transmute::GuestMemory& memor
         }
     }
 
+    // Publish control characters before a following byte wakes a slave.
+    for (const auto sig : signals) deliver_terminal_signal(terminal, sig);
     if (!to_slave.empty()) {
         const auto temporary = context.allocate_guest(to_slave.size());
         try {
@@ -512,7 +535,6 @@ std::uint64_t DarwinServices::Impl::terminal_write(transmute::GuestMemory& memor
         } catch (...) { context.release_guest(temporary); throw; }
         context.release_guest(temporary);
     }
-    for (const auto sig : signals) deliver_terminal_signal(shared, sig);
     return count;
 }
 
@@ -522,6 +544,14 @@ std::uint64_t DarwinServices::Impl::terminal_stat(transmute::GuestMemory& memory
     const DeviceNode node{"", 020620, false, ((socket.terminal_master ? 15U : 16U) << 24) | number,
                           (socket.terminal_master ? 0x50544300U : 0x54545900U) | number};
     return device_stat(memory, result, node, 0);
+}
+
+// Darwin's tcgetsid uses TIOCGSID. It reports the terminal's session
+// leader, independently of the caller's session and the foreground group.
+static std::uint32_t terminal_session_id(TerminalShared& shared) {
+    const auto sid = static_cast<std::uint32_t>(terminal_session(shared));
+    if (!sid) throw ServiceError{enotty};
+    return sid;
 }
 
 std::optional<std::uint64_t> DarwinServices::Impl::terminal_ioctl(transmute::GuestMemory& memory, const std::shared_ptr<File>& record,
@@ -570,7 +600,7 @@ std::optional<std::uint64_t> DarwinServices::Impl::terminal_ioctl(transmute::Gue
     }
     case 0x80087467: {   // TIOCSWINSZ
         if (set_window_size(memory, argument(winsize_size, false), shared)) {
-            deliver_terminal_signal(shared, 28);   // SIGWINCH
+            deliver_terminal_signal(*socket.terminal, 28);   // SIGWINCH
         }
         return 0;
     }
@@ -586,6 +616,11 @@ std::optional<std::uint64_t> DarwinServices::Impl::terminal_ioctl(transmute::Gue
     case 0x20007461:   // TIOCSCTTY
         claim_terminal(record->socket);
         return 0;
+    case 0x40047463: {   // TIOCGSID
+        const auto output = argument(4, true);
+        memory.write32(output, terminal_session_id(shared));
+        return 0;
+    }
     case 0x40047477: {   // TIOCGPGRP
         const auto group = foreground_group(shared);
         if (!group) throw ServiceError{enotty};
@@ -593,7 +628,7 @@ std::optional<std::uint64_t> DarwinServices::Impl::terminal_ioctl(transmute::Gue
         return 0;
     }
     case 0x80047476:   // TIOCSPGRP
-        set_foreground(shared, own_sid, memory.read32(argument(4, false)));
+        set_foreground(shared, memory.read32(argument(4, false)));
         return 0;
     case 0x40047473:   // TIOCOUTQ: written bytes are already sent
         memory.write32(argument(4, true), 0);
@@ -616,7 +651,7 @@ void DarwinServices::Impl::claim_terminal(const std::shared_ptr<NetworkSocket>& 
     if (!socket || !socket->terminal) throw ServiceError{enotty};
     if (socket->terminal_master) throw ServiceError{einval};
     if (overlay || own_sid != own_pid) throw ServiceError{eperm};
-    const auto generation = process_tree::pidversion(own_pid);
+    const auto generation = process_tree::terminal_session_generation(own_pid);
     if (!generation) throw ServiceError{eio};
     const auto owner = (static_cast<std::uint64_t>(generation) << 32) | own_pid;
     std::lock_guard lock(mutex);
@@ -815,8 +850,21 @@ void DarwinServices::Impl::install_terminals() {
     };
     // ---- termios ----
     // struct termios { tcflag_t c_iflag, c_oflag, c_cflag, c_lflag (8 bytes each); cc_t c_cc[20]; speed_t c_ispeed, c_ospeed; }
+    for (const bool input : {true, false}) {
+        const auto offset = input ? offsetof(TerminalShared, ispeed) : offsetof(TerminalShared, ospeed);
+        install(input ? "_cfgetispeed" : "_cfgetospeed", [offset](auto& s, auto& m) {
+            validate(m, s.x[0], termios_size, false);
+            return m.read64(s.x[0] + offset);
+        });
+        install(input ? "_cfsetispeed" : "_cfsetospeed", [offset](auto& s, auto& m) {
+            validate(m, s.x[0], termios_size, true);
+            m.write64(s.x[0] + offset, s.x[1]);
+            return std::uint64_t{0};
+        });
+    }
     install("_cfmakeraw", [](auto& s, auto& m) {
         const auto t = s.x[0];
+        validate(m, t, termios_size, true);
         auto iflag = m.read64(t), oflag = m.read64(t + 8), cflag = m.read64(t + 16), lflag = m.read64(t + 24);
         iflag &= ~std::uint64_t{0x2000 | 0x400 | 0x10 | 0x2 | 0x8 | 0x20 | 0x40 | 0x80 | 0x100 | 0x200 | 0x4};   // IMAXBEL IXOFF INPCK BRKINT PARMRK ISTRIP INLCR IGNCR ICRNL IXON IGNPAR
         iflag |= 0x1;   // IGNBRK
@@ -833,9 +881,38 @@ void DarwinServices::Impl::install_terminals() {
         return std::uint64_t{0};
     });
     install("_cfsetspeed", [](auto& s, auto& m) {
+        validate(m, s.x[0], termios_size, true);
         m.write64(s.x[0] + 56, s.x[1]);
         m.write64(s.x[0] + 64, s.x[1]);
         return std::uint64_t{0};
+    });
+    const auto require_tty = [this](std::uint64_t fd) {
+        if (fd > INT32_MAX) throw ServiceError{ebadf};
+        // is_terminal propagates EBADF for closed descriptors.
+        if (!is_terminal(static_cast<int>(fd))) throw ServiceError{enotty};
+    };
+    // Output is passed on synchronously. Discarding all queued input,
+    // serial flow control and transmitting a break are unsupported.
+    install("_tcdrain", [require_tty](auto& s, auto&) {
+        require_tty(s.x[0]);
+        return std::uint64_t{0};
+    });
+    install("_tcflush", [require_tty](auto& s, auto&) {
+        const auto queue = static_cast<std::uint32_t>(s.x[1]);
+        if (queue < 1 || queue > 3) throw ServiceError{einval};
+        require_tty(s.x[0]);
+        if (queue != 2) throw ServiceError{enotsup}; // TCOFLUSH
+        return std::uint64_t{0};
+    });
+    install("_tcflow", [require_tty](auto& s, auto&) -> std::uint64_t {
+        const auto action = static_cast<std::uint32_t>(s.x[1]);
+        if (action < 1 || action > 4) throw ServiceError{einval};
+        require_tty(s.x[0]);
+        throw ServiceError{enotsup};
+    });
+    install("_tcsendbreak", [require_tty](auto& s, auto&) -> std::uint64_t {
+        require_tty(s.x[0]);
+        throw ServiceError{enotsup};
     });
     install("_tcgetattr", [this, console_get](auto& s, auto& m) {
         if (s.x[0] > INT32_MAX) throw ServiceError{ebadf};
@@ -885,6 +962,12 @@ void DarwinServices::Impl::install_terminals() {
         }
         return std::uint64_t{0};
     });
+    install("_tcgetsid", [this](auto& s, auto&) {
+        if (s.x[0] > INT32_MAX) throw ServiceError{ebadf};
+        const auto socket = terminal_socket(static_cast<int>(s.x[0]));
+        if (!socket) throw ServiceError{enotty};
+        return static_cast<std::uint64_t>(terminal_session_id(*socket->terminal->shared));
+    });
     install("_tcgetpgrp", [this](auto& s, auto&) {
         if (s.x[0] > INT32_MAX) throw ServiceError{ebadf};
         const auto socket = terminal_socket(static_cast<int>(s.x[0]));
@@ -896,8 +979,7 @@ void DarwinServices::Impl::install_terminals() {
         if (s.x[0] > INT32_MAX) throw ServiceError{ebadf};
         const auto socket = terminal_socket(static_cast<int>(s.x[0]));
         if (!socket) throw ServiceError{enotty};
-        if (static_cast<std::int32_t>(s.x[1]) <= 0) throw ServiceError{einval};
-        set_foreground(*socket->terminal->shared, own_sid, static_cast<std::uint32_t>(s.x[1]));
+        set_foreground(*socket->terminal->shared, static_cast<std::uint32_t>(s.x[1]));
         return std::uint64_t{0};
     });
 }
