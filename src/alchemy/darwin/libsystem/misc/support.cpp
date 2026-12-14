@@ -498,6 +498,14 @@ std::uint64_t nanoseconds(std::uint64_t clock) {
     return clock_resolution(clock) == 1 ? value : value - value % 1000;
 }
 
+// Only the guest entry address is stable. A callback can change memory,
+// re-enter the sorter or unregister itself while it runs.
+template<class Engine>
+auto sort_callback(Engine& engine, std::uint64_t address) {
+    if constexpr (requires { engine.repeated_callback(address); }) return engine.repeated_callback(address);
+    else return [&engine, address](std::span<const std::uint64_t> args) { return engine.invoke_callback(address, args); };
+}
+
 // Keep records at their guest addresses for every qsort/psort comparison. Only
 // indices move until the last callback returns. The caller has validated
 // count * width against transfer_limit, so every index fits in 32 bits.
@@ -742,7 +750,7 @@ void install_darwin_support(ProcessContext& context) {
         catch (...) { state->context.release_guest(cell); throw; }
     });
     install(state, "_memset_pattern16", [](auto& s, auto& m) { if (s.x[2] > transfer_limit) throw SupportError{einval}; std::array<std::uint8_t, 16> pattern{}; m.read_bytes(s.x[1], pattern); for (std::uint64_t at = 0; at < s.x[2]; at += 16) m.write_bytes(add(s.x[0], at), std::span(pattern).first(static_cast<std::size_t>(std::min<std::uint64_t>(16, s.x[2] - at)))); return s.x[0]; });
-    // Both qsort and psort pay the full cost of a guest call per comparison.
+    // Both qsort and psort make a guest call per comparison.
     // Use the same bounded merge for both. The explicit heapsort API and
     // small or memory-constrained cases stay on the in-place heap path.
     enum class Comparator { plain, thunk, block };
@@ -758,12 +766,12 @@ void install_darwin_support(ProcessContext& context) {
             if (kind == Comparator::block) validate(m, add(comparator, 16), 8, false);
             const auto function = kind == Comparator::block ? m.read64(comparator + 16) : comparator;
             const auto argument = kind == Comparator::thunk ? s.x[3] : comparator;
-            auto& engine = state->context.calling_engine();
+            const auto callback = sort_callback(state->context.calling_engine(), function);
             const auto compare = [&](std::uint64_t left, std::uint64_t right) {
                 const auto a = base + left * width, b = base + right * width;
                 const auto value = kind == Comparator::plain
-                    ? engine.invoke_callback(function, std::array{a, b})
-                    : engine.invoke_callback(function, std::array{argument, a, b});
+                    ? callback(std::array{a, b})
+                    : callback(std::array{argument, a, b});
                 return std::bit_cast<std::int32_t>(static_cast<std::uint32_t>(value));
             };
             if (api != SortApi::heap && sort_by_index(m, base, static_cast<std::size_t>(count), static_cast<std::size_t>(width), compare))

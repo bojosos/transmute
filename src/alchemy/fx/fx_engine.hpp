@@ -167,6 +167,22 @@ public:
     [[nodiscard]] bool can_snapshot_fork() const noexcept { return main_ && in_main_run_ && depth_ == 1; }
     std::uint64_t invoke_callback(std::uint64_t address, std::uint64_t argument);
     std::uint64_t invoke_callback(std::uint64_t address, std::span<const std::uint64_t> arguments);
+    // For a synchronous loop inside one host handler whose outer CPU state
+    // stays constant between calls. Never retain this beyond the handler.
+    class RepeatedCallback {
+    public:
+        RepeatedCallback(const RepeatedCallback&) = delete;
+        RepeatedCallback& operator=(const RepeatedCallback&) = delete;
+        std::uint64_t operator()(std::span<const std::uint64_t> arguments) const;
+    private:
+        friend class FxEngine;
+        RepeatedCallback(FxEngine& engine, std::uint64_t address);
+        FxEngine& engine_;
+        std::uint64_t address_;
+        fx::GuestContext* context_{};
+        CpuState saved_;
+    };
+    [[nodiscard]] RepeatedCallback repeated_callback(std::uint64_t address) { return {*this, address}; }
     // Full-register host->guest call: x0..x7, x8 (indirect result), q0..q7
     // and stack arguments in, x0/x1 and q0..q3 out. Same stack placement,
     // nesting and process-stop rules as invoke_callback; the stack bytes are
@@ -263,6 +279,8 @@ private:
     bool enter_guest(void* guest_context);
     void leave_guest(void* guest_context) noexcept;
     void leave_thread() noexcept;
+    std::uint64_t call_registers(fx::GuestContext& context, std::uint64_t address,
+                                 std::span<const std::uint64_t> arguments, const CpuState& saved, bool outermost);
     void record_termination(int signal, std::uint32_t status, const std::string& reason);
 
     std::shared_ptr<Shared> shared_;

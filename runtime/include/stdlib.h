@@ -22,6 +22,16 @@ int mkstemp(char *);
 int mkstemps(char *, int);
 int mkostemp(char *, int);
 int mkostemps(char *, int, int);
+/* Darwin passes the context before the two records in _r comparators. */
+void qsort_r(void *, size_t, size_t, void *, int (*)(void *, const void *, const void *));
+void psort(void *, size_t, size_t, int (*)(const void *, const void *));
+void psort_r(void *, size_t, size_t, void *, int (*)(void *, const void *, const void *));
+int heapsort(void *, size_t, size_t, int (*)(const void *, const void *));
+#ifdef __BLOCKS__
+void qsort_b(void *, size_t, size_t, int (^)(const void *, const void *));
+void psort_b(void *, size_t, size_t, int (^)(const void *, const void *));
+int heapsort_b(void *, size_t, size_t, int (^)(const void *, const void *));
+#endif
 const char *getprogname(void);
 void setprogname(const char *);
 #ifdef __cplusplus

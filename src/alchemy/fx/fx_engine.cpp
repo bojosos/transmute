@@ -1621,6 +1621,30 @@ std::uint64_t FxEngine::invoke_callback(std::uint64_t address, std::span<const s
     }
     const ScopeExit leave{[&]() noexcept { leave_guest(&ctx); }};
     const auto saved = state_;
+    return call_registers(ctx, address, arguments, saved, outermost);
+}
+
+FxEngine::RepeatedCallback::RepeatedCallback(FxEngine& engine, std::uint64_t address)
+    : engine_(engine), address_(address) {
+    if (t_current == &engine && engine.depth_) {
+        context_ = &fx::ensure_thread_context();
+        saved_ = engine.state_;
+    }
+}
+
+std::uint64_t FxEngine::RepeatedCallback::operator()(std::span<const std::uint64_t> arguments) const {
+    if (!context_ || t_current != &engine_ || !engine_.depth_) return engine_.invoke_callback(address_, arguments);
+    if (arguments.size() > 8) throw std::runtime_error("guest callback has too many register arguments");
+    // The enclosing frame already owns the stack and keeps this context in
+    // running for stop interrupts. Each nested call still blocks process fork.
+    if (engine_.shared_->stopping.load()) throw ThreadUnwind{};
+    ++engine_.depth_;
+    const ScopeExit leave{[&]() noexcept { --engine_.depth_; }};
+    return engine_.call_registers(*context_, address_, arguments, saved_, false);
+}
+
+std::uint64_t FxEngine::call_registers(fx::GuestContext& ctx, std::uint64_t address,
+                                      std::span<const std::uint64_t> arguments, const CpuState& saved, bool outermost) {
     const auto outer_sp = ctx.x[31];
     // A restored child can run pthread_atfork handlers before run() has
     // loaded the inherited guest registers and floating-point environment.

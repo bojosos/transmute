@@ -1,5 +1,6 @@
 #include "alchemy/fx/fx_engine.hpp"
 
+#include <array>
 #include <chrono>
 #include <cstdio>
 #include <future>
@@ -41,6 +42,55 @@ void self_unregister(FxEngine& engine) {
     require(engine.invoke_callback(outer, 40) == 42, "nested callback failed after self-unregister");
     expect_unregistered([&] { engine.unregister_guest_call(outer); });
     expect_unregistered([&] { engine.invoke_callback(outer, 0); });
+    engine.unregister_guest_call(nested);
+}
+
+void repeated_callbacks(FxEngine& engine) {
+    unsigned calls = 0;
+    const auto nested = engine.register_guest_call([](CpuState& s, GuestMemory&) { ++s.x[0]; });
+    require(engine.repeated_callback(nested)(std::array<std::uint64_t, 1>{6}) == 7, "host callback fallback failed");
+    const auto target = engine.register_guest_call([&](CpuState& s, GuestMemory&) {
+        ++calls;
+        const auto value = engine.invoke_callback(nested, s.x[0]);
+        s.x[19] = 123;
+        s.v[6][0] = 456;
+        if (!s.x[1]) throw std::runtime_error("repeated callback failure");
+        if (s.x[1] == 3) FxEngine::unwind_current_thread(false);
+        s.x[0] = value + s.x[1];
+    });
+    const auto outer = engine.register_guest_call([&](CpuState& s, GuestMemory&) {
+        const auto before = s;
+        const auto restored = [&] {
+            require(s.x == before.x && s.sp == before.sp && s.pc == before.pc && s.v == before.v &&
+                    s.nzcv == before.nzcv && s.fpcr == before.fpcr && s.fpsr == before.fpsr,
+                    "repeated callback changed caller state");
+        };
+        const auto callback = engine.repeated_callback(target);
+        require(callback(std::array<std::uint64_t, 2>{40, 1}) == 42, "nested repeated callback failed");
+        restored();
+        bool propagated = false;
+        try {
+            callback(std::array<std::uint64_t, 2>{40, 0});
+        } catch (const std::runtime_error& error) {
+            propagated = std::string_view(error.what()).find("repeated callback failure") != std::string_view::npos;
+        }
+        require(propagated, "repeated callback lost exception");
+        restored();
+        try {
+            callback(std::array<std::uint64_t, 2>{40, 3});
+            throw std::runtime_error("repeated callback swallowed thread unwind");
+        } catch (const FxEngine::ThreadUnwind&) {
+            restored();
+        }
+        require(callback(std::array<std::uint64_t, 2>{12, 2}) == 15, "repeated callback did not recover");
+        restored();
+        engine.unregister_guest_call(target);
+        expect_unregistered([&] { callback(std::array<std::uint64_t, 2>{12, 2}); });
+        restored();
+        s.x[0] = calls;
+    });
+    require(engine.invoke_callback(outer, 0) == 4, "incorrect repeated callback count");
+    engine.unregister_guest_call(outer);
     engine.unregister_guest_call(nested);
 }
 
@@ -96,6 +146,7 @@ int main(int argc, char** argv) {
         FxEngine engine(transmute::ExecutionStart{0});
         native_leaf(engine, argc == 1 || std::string_view(argv[1]) != "--svc");
         self_unregister(engine);
+        repeated_callbacks(engine);
         concurrent_unregister(engine);
         std::puts("Alchemy fx callback lifetime passed");
     } catch (const std::exception& error) {

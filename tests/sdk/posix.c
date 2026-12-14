@@ -25,6 +25,43 @@ _Static_assert(sizeof(struct utsname) == 1280 && offsetof(struct utsname, machin
 _Static_assert(sizeof(struct loadavg) == 24 && offsetof(struct loadavg, fscale) == 16, "loadavg ABI");
 _Static_assert(sizeof(malloc_zone_malloc_options_t) == 8 && sizeof(malloc_type_id_t) == 8, "malloc options ABI");
 
+static int compare_ints(const void *p, const void *q) {
+    const int a = *(const int *)p, b = *(const int *)q;
+    return (a > b) - (a < b);
+}
+
+struct sort_context { unsigned calls; int nested; };
+
+static int compare_descending(void *arg, const void *a, const void *b) {
+    struct sort_context *state = arg;
+    if (++state->calls == 1) {
+        int inner[] = {7, -4, 3};
+        psort(inner, 3, sizeof *inner, compare_ints);
+        state->nested = inner[0] == -4 && inner[1] == 3 && inner[2] == 7;
+    }
+    return compare_ints(b, a);
+}
+
+static int check_sort_callbacks(void) {
+    int values[97];
+    for (int i = 0; i < 97; ++i) values[i] = (37 * i) % 97;
+    struct sort_context state = {0};
+    psort_r(values, 97, sizeof *values, &state, compare_descending);
+    if (!state.nested || state.calls < 2) return 91;
+    for (int i = 0; i < 97; ++i) if (values[i] != 96 - i) return 92;
+#ifdef __BLOCKS__
+    unsigned *calls = &state.calls;
+    *calls = 0;
+    qsort_b(values, 97, sizeof *values, ^int(const void *a, const void *b) {
+        ++*calls;
+        return compare_ints(a, b);
+    });
+    if (*calls < 2) return 93;
+    for (int i = 0; i < 97; ++i) if (values[i] != i) return 94;
+#endif
+    return 0;
+}
+
 static int check_zone_options(void) {
     malloc_zone_t *zone = malloc_default_zone();
     if (!zone || !malloc_get_zone_name(zone)) return 57;
@@ -454,6 +491,8 @@ int main(int argc, char **argv) {
     if (search) return search;
     int zones = check_zone_options();
     if (zones) return zones;
+    int sorts = check_sort_callbacks();
+    if (sorts) return sorts;
     puts("SDK POSIX passed");
     return 0;
 }
