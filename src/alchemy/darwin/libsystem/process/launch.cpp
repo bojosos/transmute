@@ -14,6 +14,7 @@
 #include "alchemy/host/vm.hpp"
 #include "alchemy/path.hpp"
 #include "alchemy/process_tree.hpp"
+#include "../fs/guest_metadata.hpp"
 
 #include <algorithm>
 #include <array>
@@ -32,7 +33,8 @@ namespace alchemy {
 namespace {
 
 constexpr std::uint32_t eperm = 1, enoent = 2, eio = 5, e2big = 7, enoexec = 8, enomem = 12,
-    eacces = 13, einval = 22;
+    eacces = 13, einval = 22, enametoolong = 63;
+constexpr std::size_t darwin_path_max = 1024;
 
 std::string lower(std::string value) {
     for (auto& c : value) if (c >= 'A' && c <= 'Z') c = static_cast<char>(c - 'A' + 'a');
@@ -254,17 +256,26 @@ bool is_python_path(std::string_view path) {
     return false;
 }
 
-enum class FileKind { missing, directory, bundle, macho, script, windows, other };
+enum class FileKind { missing, denied, directory, bundle, macho, script, text, windows, other };
 
-FileKind classify(const std::filesystem::path& host, std::string* first_line = nullptr) {
+FileKind classify(const std::filesystem::path& host, const ExecEnvironment& environment, std::string* first_line = nullptr) {
     std::error_code error;
     const auto status = std::filesystem::status(host, error);
+    if (error == std::errc::permission_denied) return FileKind::denied;
     if (error || !std::filesystem::exists(status)) return FileKind::missing;
     if (std::filesystem::is_directory(status)) {
         const auto name = lower(text_of(host.filename()));
         return name.ends_with(".app") ? FileKind::bundle : FileKind::directory;
     }
+    if (!std::filesystem::is_regular_file(status)) return FileKind::other;
+    // Stat projects host files onto guest uid and gid 1000. The superuser
+    // still needs at least one execute bit.
+    const auto mode = libsystem::explicit_mode(host);
+    const unsigned execute = environment.user_id == 0 ? 0111U : environment.user_id == 1000 ? 0100U :
+                             environment.group_id == 1000 ? 0010U : 0001U;
+    if (mode && !(*mode & execute)) return FileKind::denied;
     std::ifstream input(host, std::ios::binary);
+    if (!input) return FileKind::denied;
     std::array<char, 512> head{};
     input.read(head.data(), head.size());
     const auto count = static_cast<std::size_t>(input.gcount());
@@ -286,13 +297,18 @@ FileKind classify(const std::filesystem::path& host, std::string* first_line = n
         return FileKind::script;
     }
     if (count >= 2 && head[0] == 'M' && head[1] == 'Z') return FileKind::windows;
+    // A readable data file does not implicitly become a shell program.
+    // Imported Mach-O images and #! scripts retain their existing defaults.
+    if (mode && !input.bad() && std::all_of(head.begin(), head.begin() + count, [](unsigned char ch) {
+        return (ch >= 0x20 && ch != 0x7f) || ch == '\n' || ch == '\r' || ch == '\t';
+    })) return FileKind::text;
     return FileKind::other;
 }
 
 std::optional<std::filesystem::path> python_alias(const ExecEnvironment& environment) {
     if (const auto value = env_value(environment.host_environment, "ALCHEMY_GUEST_PYTHON"); value && !value->empty()) {
         const auto host = utf8_path(*value);
-        if (classify(host) == FileKind::macho) return host;
+        if (classify(host, environment) == FileKind::macho) return host;
     }
     const auto& main = environment.main_executable;
     if (main.empty()) return std::nullopt;
@@ -307,7 +323,7 @@ std::optional<std::filesystem::path> python_alias(const ExecEnvironment& environ
             std::error_code inner;
             for (std::filesystem::directory_iterator file(bin, inner), last; !inner && file != last; file.increment(inner)) {
                 const auto name = lower(text_of(file->path().filename()));
-                if (name.starts_with("python3") && classify(file->path()) == FileKind::macho) found.push_back(file->path());
+                if (name.starts_with("python3") && classify(file->path(), environment) == FileKind::macho) found.push_back(file->path());
             }
         }
         std::sort(found.begin(), found.end());
@@ -356,8 +372,8 @@ bool guest_executable(std::string_view guest_path, const ExecEnvironment& enviro
     if (is_shell_path(guest_path) || is_env_path(guest_path) || is_launchctl_path(guest_path) || !system_tool(guest_path).empty()) return true;
     if (is_python_path(guest_path)) return python_alias(environment).has_value();
     try {
-        const auto kind = classify(environment.map_path(guest_path));
-        return kind == FileKind::macho || kind == FileKind::script || kind == FileKind::bundle;
+        const auto kind = classify(environment.map_path(guest_path), environment);
+        return kind == FileKind::macho || kind == FileKind::script || kind == FileKind::bundle || kind == FileKind::text;
     } catch (...) { return false; }
 }
 
@@ -367,13 +383,14 @@ std::string search_path(std::string_view file, const std::vector<std::string>& e
     bool denied = false;
     for (const auto& directory : split_path(envp)) {
         const auto candidate = (directory.empty() ? std::string(".") : directory) + "/" + std::string(file);
+        if (candidate.size() >= darwin_path_max) continue;
         if (is_shell_path(candidate) || is_env_path(candidate) || is_launchctl_path(candidate) || !system_tool(candidate).empty()) return candidate;
         if (is_python_path(candidate)) { if (python_alias(environment)) return candidate; continue; }
         try {
             const auto host = environment.map_path(candidate);
-            const auto kind = classify(host);
+            const auto kind = classify(host, environment);
             if (kind == FileKind::missing) continue;
-            if (kind == FileKind::directory) { denied = true; continue; }
+            if (kind == FileKind::directory || kind == FileKind::denied) { denied = true; continue; }
             return candidate;
         } catch (const ProcessError&) { continue; } catch (const std::exception&) { continue; }
     }
@@ -381,10 +398,11 @@ std::string search_path(std::string_view file, const std::vector<std::string>& e
 }
 
 ExecTarget resolve_exec(std::string_view guest_path, std::vector<std::string> argv, std::vector<std::string>& envp,
-                        const ExecEnvironment& environment) {
+                        const ExecEnvironment& environment, ExecFallback fallback) {
     std::string path(guest_path);
     for (int depth = 0; depth < 6; ++depth) {
         if (path.empty()) throw ProcessError(enoent, "empty program path");
+        if (path.size() >= darwin_path_max) throw ProcessError(enametoolong, "program path is too long");
         if (is_shell_path(path)) return {"sh", {}, path, std::move(argv)};
         if (const auto tool = system_tool(path); !tool.empty()) return {std::string(tool), {}, path, std::move(argv)};
         if (is_env_path(path)) {
@@ -432,13 +450,22 @@ ExecTarget resolve_exec(std::string_view guest_path, std::vector<std::string> ar
         }
         const auto host = environment.map_path(path);
         std::string line;
-        switch (classify(host, &line)) {
+        switch (classify(host, environment, &line)) {
         case FileKind::missing: throw ProcessError(enoent, path + ": no such file");
+        case FileKind::denied: throw ProcessError(eacces, path + ": permission denied");
         case FileKind::directory: throw ProcessError(eacces, path + ": is a directory");
         case FileKind::bundle:
         case FileKind::macho: return {"", host, path, std::move(argv)};
         case FileKind::windows:
             throw ProcessError(enoexec, path + ": is a Windows executable; Alchemy never runs host programs from guest paths");
+        case FileKind::text:
+            if (depth == 0 && fallback == ExecFallback::shell) {
+                if (argv.empty()) argv.emplace_back("sh");
+                argv.insert(argv.begin() + 1, path);
+                if (path.starts_with('-')) argv.insert(argv.begin() + 1, "--");
+                return {"sh", {}, "/bin/sh", std::move(argv)};
+            }
+            [[fallthrough]];
         case FileKind::other: throw ProcessError(enoexec, path + ": not a Mach-O program or #! script");
         case FileKind::script: {
             std::size_t at = 0;

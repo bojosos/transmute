@@ -106,7 +106,9 @@ private:
 // What an exec of a guest path runs. Mach-O files and .app bundles become an
 // Alchemy child; "#!" scripts run their interpreter (sh is the built-in shell,
 // /usr/bin/env searches PATH, python3 maps to the configured guest Python);
-// Windows executables and other files fail with ENOEXEC.
+// The PATH-searching exec family can also hand executable text to the
+// guest shell. Direct exec and posix_spawn never use that fallback.
+// Windows executables and other binary formats fail with ENOEXEC.
 struct ExecTarget {
     std::string tool;                    // "" or "sh"
     std::filesystem::path host_program;
@@ -119,10 +121,13 @@ struct ExecEnvironment {
     std::filesystem::path main_executable;   // host path of the running program (Python alias)
     std::vector<std::string> host_environment;  // Alchemy's own environment (ALCHEMY_GUEST_PYTHON)
     std::uint32_t user_id{1000};             // the caller's effective uid (launchctl asuser)
+    std::uint32_t group_id{1000};            // the caller's effective gid
 };
+enum class ExecFallback { none, shell };
 // envp may be rewritten (env NAME=VALUE assignments).
 [[nodiscard]] ExecTarget resolve_exec(std::string_view guest_path, std::vector<std::string> argv,
-                                      std::vector<std::string>& envp, const ExecEnvironment& environment);
+                                      std::vector<std::string>& envp, const ExecEnvironment& environment,
+                                      ExecFallback fallback = ExecFallback::none);
 // PATH search as execvp/posix_spawnp do (PATH from envp, default /usr/bin:/bin).
 // Returns the first candidate that resolves, else throws ProcessError (ENOENT/EACCES).
 [[nodiscard]] std::string search_path(std::string_view file, const std::vector<std::string>& envp,

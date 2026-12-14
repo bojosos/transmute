@@ -306,7 +306,9 @@ ExecEnvironment DarwinServices::Impl::exec_environment() {
     };
     result.main_executable = context.executable;
     result.host_environment = host;
-    result.user_id = current_credentials()[1];
+    const auto ids = current_credentials();
+    result.user_id = ids[1];
+    result.group_id = ids[3];
     return result;
 }
 
@@ -799,9 +801,10 @@ void DarwinServices::Impl::install_process_services() {
         }
         return request;
     };
-    const auto resolve = [this](const std::string& path, std::vector<std::string> argv, std::vector<std::string>& envp) {
+    const auto resolve = [this](const std::string& path, std::vector<std::string> argv, std::vector<std::string>& envp,
+                                ExecFallback fallback = ExecFallback::none) {
         try {
-            auto target = resolve_exec(path, std::move(argv), envp, exec_environment());
+            auto target = resolve_exec(path, std::move(argv), envp, exec_environment(), fallback);
             if (target.tool == "env") {
                 // env with no utility prints the environment: the shell tool does it.
                 std::vector<std::string> argument_vector{"sh", "-c", "env"};
@@ -848,10 +851,11 @@ void DarwinServices::Impl::install_process_services() {
 
     // ---- exec ----
     const auto execute = [this, base_request, resolve, exec_in_place, start](transmute::GuestMemory& m,
-        const std::string& path, std::vector<std::string> argv, std::vector<std::string> envp) -> std::uint64_t {
+        const std::string& path, std::vector<std::string> argv, std::vector<std::string> envp,
+        ExecFallback fallback = ExecFallback::none) -> std::uint64_t {
         if (fork_child) fork_child->exec_attempted = true;   // a failed exec may end in _exit
         auto request = base_request(envp);
-        request.target = resolve(path, std::move(argv), request.envp);
+        request.target = resolve(path, std::move(argv), request.envp, fallback);
         if (fork_child) {
             // The child side of an emulated fork: the real child process starts here.
             request.ppid = fork_child->parent_pid;
@@ -879,36 +883,47 @@ void DarwinServices::Impl::install_process_services() {
     install("_execv", [execute, current_environment](auto& s, auto& m) -> std::uint64_t {
         return execute(m, text(m, s.x[0]), read_guest_strings(m, s.x[1]), current_environment());
     });
-    for (const auto name : {"_execvp", "_execvP"}) install(name, [this, execute, current_environment,
+    const auto find_program = [this](const std::string& file, const std::vector<std::string>& search) {
+        // PATH lookup is part of the exec attempt even when it fails before
+        // creating a child. The caller may report errno and then use _exit.
+        if (fork_child) fork_child->exec_attempted = true;
+        try { return search_path(file, search, exec_environment()); }
+        catch (const ProcessError& error) { throw ServiceError{error.error()}; }
+    };
+    for (const auto name : {"_execvp", "_execvP"}) install(name, [find_program, execute, current_environment,
         searched = std::string_view(name) == "_execvP"](auto& s, auto& m) -> std::uint64_t {
         auto envp = current_environment();
         const auto file = text(m, s.x[0]);
         auto search = envp;
         if (searched) { std::erase_if(search, [](const std::string& entry) { return entry.starts_with("PATH="); }); search.push_back("PATH=" + text(m, s.x[1])); }
-        std::string path;
-        try { path = search_path(file, search, exec_environment()); }
-        catch (const ProcessError& error) { throw ServiceError{error.error()}; }
-        return execute(m, path, read_guest_strings(m, s.x[searched ? 2 : 1]), std::move(envp));
+        const auto path = find_program(file, search);
+        return execute(m, path, read_guest_strings(m, s.x[searched ? 2 : 1]), std::move(envp), ExecFallback::shell);
     });
     // execl(path, arg0, ...), execle(path, arg0, ..., NULL, envp), execlp(file, arg0, ...):
     // Apple ARM64 passes the variadic arguments in 8-byte stack slots.
-    for (const auto name : {"_execl", "_execle", "_execlp"}) install(name, [this, execute, current_environment,
+    for (const auto name : {"_execl", "_execle", "_execlp"}) install(name, [find_program, execute, current_environment,
         kind = std::string_view(name)](auto& s, auto& m) -> std::uint64_t {
         std::vector<std::string> argv;
         if (s.x[1]) argv.push_back(text(m, s.x[1]));
         std::uint64_t slot = s.sp;
-        if (s.x[1]) for (unsigned index = 0; index < 4096; ++index, slot += 8) {
-            const auto item = m.read64(slot);
-            if (!item) break;
-            argv.push_back(text(m, item));
+        if (s.x[1]) {
+            for (;;) {
+                validate(m, slot, 8, false);
+                const auto item = m.read64(slot);
+                slot = add(slot, 8);
+                if (!item) break;
+                if (argv.size() >= 65535) throw ServiceError{7}; // E2BIG, same limit as read_guest_strings
+                argv.push_back(text(m, item));
+            }
         }
-        auto envp = kind == "_execle" ? read_guest_strings(m, m.read64(slot + 8)) : current_environment();
+        // A null arg0 is the terminator itself. In that case the first
+        // variadic slot is already the environment pointer.
+        if (kind == "_execle") validate(m, slot, 8, false);
+        auto envp = kind == "_execle" ? read_guest_strings(m, m.read64(slot)) : current_environment();
         auto path = text(m, s.x[0]);
-        if (kind == "_execlp") {
-            try { path = search_path(path, envp, exec_environment()); }
-            catch (const ProcessError& error) { throw ServiceError{error.error()}; }
-        }
-        return execute(m, path, std::move(argv), std::move(envp));
+        if (kind == "_execlp") path = find_program(path, envp);
+        return execute(m, path, std::move(argv), std::move(envp),
+                       kind == "_execlp" ? ExecFallback::shell : ExecFallback::none);
     });
 
     // ---- fork / vfork ----

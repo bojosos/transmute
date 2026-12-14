@@ -232,6 +232,12 @@ independently of its parent.
   - **`#!` scripts** run their interpreter with the usual argument order
     (interpreter, optional argument, script path, arguments). Up to five
     nested interpreters are followed.
+  - **Executable text without a shebang.** `execvp`, `execvP` and `execlp`
+    can run a regular text file through Alchemy's `/bin/sh` when the file
+    has explicit guest execute permission. The shell receives the selected
+    path and arguments after `argv[0]`. An empty argument list works too.
+    Direct `execv` and the spawn family return `ENOEXEC` for the same file.
+    The built-in shell supports a subset of shell syntax.
   - **`/bin/sh`, `/bin/bash`, `/bin/zsh`, `/bin/dash` and `/usr/bin/sh`** are
     the built-in shell.
   - **`/usr/bin/env`** is resolved by the spawner itself: `-i`, `-u NAME` and
@@ -251,10 +257,12 @@ independently of its parent.
     with ENOEXEC and a diagnostic. There is no mapping from guest paths to
     host programs.
   - Any other file fails with ENOEXEC.
-- **Execute bit.** `access(path, X_OK)` reports these targets executable:
-  Mach-O files, `#!` scripts, bundles, the built-in shell and env, and the
-  configured Python alias. A plain file is not executable (EACCES); Windows
-  has no execute bit.
+- **Execute bit.** `access(path, X_OK)` and exec honor explicit guest modes
+  for regular files on volumes that store guest metadata. With no saved mode,
+  Alchemy recognizes Mach-O files, `#!` scripts, bundles, built-in programs and
+  the configured Python alias. A PATH search skips a denied candidate and
+  reports `EACCES` if no later entry succeeds. An explicit path of 1,024
+  bytes or more fails with `ENAMETOOLONG` before host path normalization.
 - **Guest PATH.** A Windows-style `PATH` (drive letters, `;` or `\`) in a
   top-level guest's environment becomes `/usr/bin:/bin:/usr/sbin:/sbin`.
   `execvp`, `posix_spawnp`, Python's `shutil.which` and the shell then find

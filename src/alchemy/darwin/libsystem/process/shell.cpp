@@ -969,7 +969,7 @@ private:
         SpawnRequest request;
         try {
             const auto path = search_path(argv[0], command_env, exec_environment);
-            request.target = resolve_exec(path, argv, command_env, exec_environment);
+            request.target = resolve_exec(path, argv, command_env, exec_environment, ExecFallback::shell);
         } catch (const ProcessError& error) {
             write_to(table, 2, "sh: " + argv[0] + ": " + (error.error() == 2 ? std::string("command not found") : std::string(error.what())) + "\n");
             return error.error() == 2 ? 127 : 126;

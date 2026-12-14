@@ -1,4 +1,6 @@
 #include <errno.h>
+#include <fcntl.h>
+#include <limits.h>
 #include <signal.h>
 #include <spawn.h>
 #include <stddef.h>
@@ -7,6 +9,7 @@
 #include <string.h>
 #include <sys/mman.h>
 #include <sys/resource.h>
+#include <sys/stat.h>
 #include <sys/sysctl.h>
 #include <sys/utsname.h>
 #include <sys/wait.h>
@@ -49,6 +52,60 @@ static int check_limits(char *self) {
 
 static volatile sig_atomic_t caught;
 static void on_user(int sig) { caught = sig; }
+
+static int check_exec_search(void) {
+    char path[] = "./sdk-exec-XXXXXX";
+    char *name = path + 2;
+    char script[] = "test \"$#\" -eq 0 && exit 17\nexit \"$1\"\n";
+    char *args[] = { "different-argv-zero", "23", NULL };
+    char *empty[] = { NULL };
+    char long_path[PATH_MAX + 1];
+    memset(long_path, 'a', PATH_MAX);
+    long_path[0] = '/';
+    long_path[PATH_MAX] = 0;
+    if (execvP(long_path, ".", args) != -1 || errno != ENAMETOOLONG) return 48;
+
+    int fd = mkstemp(path);
+    if (fd < 0) return 49;
+    int result = 50;
+    int written = write(fd, script, sizeof script - 1) == (ssize_t)(sizeof script - 1);
+    if (close(fd) || !written || chmod(name, 0644)) goto cleanup;
+    // A denied candidate wins over later missing entries in PATH.
+    if (execvP(name, ".:./missing-sdk-directory", args) != -1 || errno != EACCES) goto cleanup;
+    result = 51;
+    if (chmod(name, 0755) || access(name, X_OK)) goto cleanup;
+    // Only the PATH-searching exec family falls back to the guest shell.
+    if (execv(name, args) != -1 || errno != ENOEXEC) goto cleanup;
+    if (execle(name, (char *)NULL, environ) != -1 || errno != ENOEXEC) goto cleanup;
+    pid_t pid;
+    int spawn_error = posix_spawnp(&pid, path, NULL, NULL, args, environ);
+    if (!spawn_error) waitpid(pid, NULL, 0);
+    if (spawn_error != ENOEXEC) goto cleanup;
+    for (int i = 0; i != 2; ++i) {
+        result = 52 + i;
+        pid = fork();
+        if (!pid) {
+            execvP(name, "./missing-sdk-directory:", i ? empty : args);
+            _exit(1);
+        }
+        int status;
+        if (pid < 0 || waitpid(pid, &status, 0) != pid || !WIFEXITED(status) ||
+            WEXITSTATUS(status) != (i ? 17 : 23)) goto cleanup;
+    }
+    // Neither a host image signature nor embedded NULs may reach /bin/sh.
+    const char data[2][4] = { { 'M', 'Z', '!', '!' }, { 'a', 0, 'b', 'c' } };
+    for (int i = 0; i != 2; ++i) {
+        result = 55 + i;
+        fd = open(name, O_WRONLY | O_TRUNC);
+        if (fd < 0) goto cleanup;
+        written = write(fd, data[i], 4) == 4;
+        if (close(fd) || !written || chmod(name, 0755)) goto cleanup;
+        if (execvP(name, ".", args) != -1 || errno != ENOEXEC) goto cleanup;
+    }
+    result = 0;
+cleanup:
+    return unlink(name) ? 54 : result;
+}
 
 static int spawn_chdir_error(const char *directory) {
     posix_spawn_file_actions_t actions;
@@ -224,6 +281,8 @@ int main(int argc, char **argv) {
     if (read_status) return read_status;
     int tools = check_system_tools();
     if (tools) return tools;
+    int search = check_exec_search();
+    if (search) return search;
     puts("SDK POSIX passed");
     return 0;
 }
