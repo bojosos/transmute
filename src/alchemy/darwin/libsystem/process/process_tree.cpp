@@ -62,8 +62,22 @@ std::optional<Record> self_record;
 // The session-wide named section of a published record.
 std::string object_name(std::uint32_t pid) { return "alchemy-process-v3-" + std::to_string(pid); }
 
-host::Handle self_object;
 Shared* self_view{};
+
+// Keep the publisher live through guest shutdown. At normal host exit,
+// release the mapping before its handle so a named section can be retired
+// immediately, without waiting for the host to recycle this PID.
+struct Publication {
+    host::OwnedHandle object;
+    void reset() {
+        if (self_view) {
+            static_cast<void>(host::sections::unmap(reinterpret_cast<std::uintptr_t>(self_view)));
+            self_view = nullptr;
+        }
+        object.reset();
+    }
+    ~Publication() { reset(); }
+};
 
 // Whether a process handle's process still runs (it is signalled once it ends).
 bool handle_running(host::Handle process) {
@@ -212,18 +226,19 @@ std::uint32_t child_change(std::uint32_t pid, std::uint32_t parent, bool stops, 
 
 Record publish(Record record) {
     std::lock_guard lock(self_mutex);
+    static Publication publication;
     if (!record.host_pid) record.host_pid = host::process::current_pid();
     if (!record.pid) record.pid = record.host_pid;
     const auto started = host::process::start_time().value_or(0);   // Unix nanoseconds
     if (!record.pidversion) record.pidversion = generation_of(started ^ (static_cast<std::uint64_t>(record.host_pid) << 40));
     if (!self_view || (self_record && self_record->pid != record.pid)) {
-        if (self_view) { static_cast<void>(host::sections::unmap(reinterpret_cast<std::uintptr_t>(self_view))); self_view = nullptr; }
-        if (self_object) { host::close(self_object); self_object = {}; }
+        publication.reset();
         const auto named = host::sections::open_named(object_name(record.pid), sizeof(Shared));
         const bool existed = named && !named->created;
         if (named) {
-            self_object = named->handle;
-            if (const auto view = host::sections::map(self_object, 0, sizeof(Shared), true)) self_view = reinterpret_cast<Shared*>(*view);
+            publication.object.reset(named->handle);
+            if (const auto view = host::sections::map(publication.object.get(), 0, sizeof(Shared), true))
+                self_view = reinterpret_cast<Shared*>(*view);
         }
         // exec in place: the new image keeps the start time of the pid.
         if (self_view) {

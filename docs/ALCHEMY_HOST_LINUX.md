@@ -335,7 +335,7 @@ branches on the host OS.
 | Area | Windows backend | Linux backend (`src/alchemy/host/linux/`) |
 | --- | --- | --- |
 | `vm` | VirtualQuery, VirtualLock, GetSystemInfo | `PROCMAP_QUERY` (Linux 6.11+) with `/proc/self/maps` fallback, `mlock`/`munlock`, `sysconf(_SC_PAGESIZE)`. |
-| `sections` | CreateFileMapping, MapViewOfFile, DuplicateHandle across processes | `memfd_create` + `ftruncate` + `mmap(MAP_SHARED)`; cross-process export via `fd_broker.cpp` (`SCM_RIGHTS`). |
+| `sections` | CreateFileMapping, MapViewOfFile, DuplicateHandle across processes | Anonymous sections use `memfd_create`. Named sections use `shm_open` and shared `flock` locks. Last close releases the name, and a later lookup reclaims names left by terminated processes. The descriptor broker exports handles with `SCM_RIGHTS`. |
 | `files` | CreateFileW, Get/SetFileInformationByHandle, LockFileEx, MoveFileExW, reparse points, NTFS streams for xattrs, SDDL for modes | `openat`, `pread`/`pwrite`, `statx`, `renameat2`, `linkat`/`symlinkat`, `getdents64`, `fcntl` record locks, `getxattr` (`user.` namespace), native modes/owners, `inotify` tree watch. |
 | `net` | WinSock (incl. AF_UNIX), WSAPoll, GetAdaptersAddresses | BSD sockets (AF_UNIX native), `poll`, `getaddrinfo`, `getifaddrs`; cross-process export via `fd_broker.cpp`. |
 | `dns_sd` | windns DNS-SD client (`DnsServiceBrowse`/`Resolve`/`Register`), `GetAddrInfoW` | `getaddrinfo` plus Avahi DNS-SD (`available`, `browse`, `browse_domains`, `resolve`, `register_service`) via runtime `dlopen("libavahi-client.so.3")`. |

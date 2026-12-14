@@ -32,6 +32,10 @@ void forget(int fd) noexcept;
 void forget_process(int fd) noexcept;
 // The ipc.cpp part: a pending listener closed before it accepted.
 void forget_listener(int fd) noexcept;
+// Closes a named section and removes its name if no process still holds it.
+// Returns false for every descriptor the normal close path should handle.
+[[nodiscard]] bool close_named_section(int fd) noexcept;
+void remember_section_duplicate(int source, int duplicate);
 
 // Descriptors for other processes (fd_broker.cpp): a duplicate of `fd` handed
 // to process `pid`'s descriptor broker, as its descriptor number there (the

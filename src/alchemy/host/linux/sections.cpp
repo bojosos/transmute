@@ -8,12 +8,14 @@
 #include "alchemy/host/sections.hpp"
 
 #include <fcntl.h>
+#include <sys/file.h>
 #include <sys/mman.h>
 #include <sys/stat.h>
 #include <unistd.h>
 
 #include <map>
 #include <mutex>
+#include <optional>
 
 namespace alchemy::host::sections {
 
@@ -33,6 +35,100 @@ std::string shm_name(std::string_view name) {
     std::string result = "/alchemy." + std::to_string(getuid()) + ".";
     for (const char c : name) result += c == '/' ? '_' : c;
     return result;
+}
+
+// Unlike a Windows section, a POSIX shared memory name survives the last
+// close. Each opener holds a shared flock for the life of its open file
+// description, including dup and inherited handles. Serialize name changes
+// and the first lock acquisition so nobody can mistake an opening or
+// partially sized section for a stale one. No process owns this registry
+// lock while using the section.
+struct Registry {
+    static const char* name() {
+        static const auto* path = new std::string("/alchemy.sections." + std::to_string(getuid()));
+        return path->c_str();
+    }
+    int fd = shm_open(name(), O_RDWR | O_CREAT | O_CLOEXEC, 0600);
+    bool locked{};
+    bool lock() {
+        if (fd < 0) return false;
+        while (flock(fd, LOCK_EX) != 0) if (errno != EINTR) return false;
+        locked = true;
+        return true;
+    }
+    ~Registry() {
+        // A concurrently spawned child can be suspended between fork and
+        // exec with a copy of this description. Do not leave it holding the
+        // registry lock while its parent prepares more handles for it.
+        if (locked) {
+            while (flock(fd, LOCK_UN) != 0 && errno == EINTR) {}
+        }
+        if (fd >= 0) ::close(fd);
+    }
+};
+
+std::map<int, std::string>& names() {
+    static auto* table = new std::map<int, std::string>;
+    return *table;
+}
+
+std::optional<std::string> name_of(Handle section) {
+    const int fd = fd_of(section);
+    {
+        std::lock_guard guard(g_lock);
+        const auto found = names().find(fd);
+        if (found != names().end()) return found->second;
+    }
+    // An fd received over SCM_RIGHTS or inherited at exec still holds its
+    // lock, but is absent from this process's table. Check inode identity
+    // before treating even a matching basename as a shared memory object.
+    const auto path = "/proc/self/fd/" + std::to_string(fd);
+    char buffer[512];
+    const auto count = readlink(path.c_str(), buffer, sizeof(buffer));
+    if (count <= 0 || static_cast<std::size_t>(count) == sizeof(buffer)) return std::nullopt;
+    const std::string_view target(buffer, static_cast<std::size_t>(count));
+    const auto slash = target.rfind('/');
+    if (slash == target.npos || !target.substr(slash).starts_with(shm_name(""))) return std::nullopt;
+    const std::string object(target.substr(slash));
+    const int probe = shm_open(object.c_str(), O_RDONLY | O_CLOEXEC, 0600);
+    if (probe < 0) return std::nullopt;
+    const bool match = same(handle_of(probe), section);
+    ::close(probe);
+    if (!match) return std::nullopt;
+    return object;
+}
+
+Result<Named> open_section(std::string_view name, std::optional<std::uint64_t> size, bool writable) {
+    const auto object = shm_name(name);
+    Registry registry;
+    if (!registry.lock()) return last_error();
+    int fd = shm_open(object.c_str(), (writable ? O_RDWR : O_RDONLY) | O_CLOEXEC, 0600);
+    OwnedHandle handle(handle_of(fd));
+    if (fd < 0) {
+        if (errno != ENOENT) return last_error();
+    } else if (flock(fd, LOCK_EX | LOCK_NB) == 0) {
+        // A killed process, an inherited descriptor or a view can outlive
+        // the tracked handles. Reclaim its name on the first later lookup.
+        if (shm_unlink(object.c_str()) != 0) return last_error();
+        handle.reset();
+    } else if (errno != EWOULDBLOCK) return last_error();
+
+    const bool created = !handle;
+    if (created) {
+        if (!size) return Error::not_found;
+        fd = shm_open(object.c_str(), O_RDWR | O_CREAT | O_EXCL | O_CLOEXEC, 0600);
+        if (fd < 0) return last_error();
+        handle.reset(handle_of(fd));
+        if (ftruncate(fd, static_cast<off_t>(*size)) != 0) {
+            const auto error = last_error();
+            shm_unlink(object.c_str());
+            return error;
+        }
+    }
+    if (flock(fd, LOCK_SH | LOCK_NB) != 0) return last_error();
+    std::lock_guard guard(g_lock);
+    names().emplace(fd, object);
+    return Named{handle.release(), created};
 }
 
 Result<int> reopen_or_dup(int src_fd, bool writable) {
@@ -112,12 +208,24 @@ bool same(Handle first, Handle second) noexcept {
 // writable there), for this process or handed to another one's descriptor
 // broker (fd_broker.cpp).
 Result<std::uint64_t> duplicate_into(Handle section, std::uint32_t target_pid, bool writable) {
+    // Identify an inherited name before the copy takes the last available fd.
+    const auto object = name_of(section);
     const auto opened = reopen_or_dup(fd_of(section), writable);
     if (!opened) return opened.error();
     const int fd = *opened;
-    if (target_pid == 0 || target_pid == static_cast<std::uint32_t>(getpid())) return handle_of(fd).value;
+    OwnedHandle copy(handle_of(fd));
+    const bool local = target_pid == 0 || target_pid == static_cast<std::uint32_t>(getpid());
+    if (object) {
+        // Reopening via /proc creates a new open file description.
+        // SCM_RIGHTS carries its lock with it into the receiving process.
+        if (flock(fd, LOCK_SH | LOCK_NB) != 0) return last_error();
+        if (local) {
+            std::lock_guard guard(g_lock);
+            names().emplace(fd, *object);
+        }
+    }
+    if (local) return copy.release().value;
     const auto remote = linux_backend::send_descriptor(fd, target_pid);
-    ::close(fd);
     if (!remote) return remote.error();
     return handle_of(*remote).value;
 }
@@ -129,27 +237,45 @@ Status flush(std::uintptr_t address, std::size_t size) {
 }
 
 Result<Named> open_named(std::string_view name, std::uint64_t size) {
-    const auto object = shm_name(name);
-    bool created = true;
-    int fd = shm_open(object.c_str(), O_RDWR | O_CREAT | O_EXCL | O_CLOEXEC, 0600);
-    if (fd < 0 && errno == EEXIST) {
-        created = false;
-        fd = shm_open(object.c_str(), O_RDWR | O_CLOEXEC, 0600);
-    }
-    if (fd < 0) return last_error();
-    if (created && ftruncate(fd, static_cast<off_t>(size)) != 0) {
-        const auto error = last_error();
-        ::close(fd);
-        shm_unlink(object.c_str());
-        return error;
-    }
-    return Named{handle_of(fd), created};
+    return open_section(name, size, true);
 }
 
 Result<Handle> open_existing(std::string_view name, bool writable) {
-    const int fd = shm_open(shm_name(name).c_str(), (writable ? O_RDWR : O_RDONLY) | O_CLOEXEC, 0600);
-    if (fd < 0) return last_error();
-    return handle_of(fd);
+    const auto section = open_section(name, std::nullopt, writable);
+    if (!section) return section.error();
+    return section->handle;
 }
 
 } // namespace alchemy::host::sections
+
+namespace alchemy::host::linux_backend {
+
+void remember_section_duplicate(int source, int duplicate) {
+    std::lock_guard guard(sections::g_lock);
+    const auto found = sections::names().find(source);
+    if (found != sections::names().end()) sections::names().emplace(duplicate, found->second);
+}
+
+bool close_named_section(int fd) noexcept {
+    std::string object;
+    {
+        std::lock_guard guard(sections::g_lock);
+        auto entry = sections::names().extract(fd);
+        if (!entry) return false;
+        object = std::move(entry.mapped());
+    }
+    sections::Registry registry;
+    const bool locked = registry.lock();
+    ::close(fd);
+    if (!locked) return true; // a later lookup will reclaim an abandoned name
+    // Probe with a separate open description. Converting our own lock to
+    // exclusive would succeed even if a child still held a dup of it.
+    const int probe = shm_open(object.c_str(), O_RDONLY | O_CLOEXEC, 0600);
+    if (probe >= 0) {
+        if (flock(probe, LOCK_EX | LOCK_NB) == 0) shm_unlink(object.c_str());
+        ::close(probe);
+    }
+    return true;
+}
+
+} // namespace alchemy::host::linux_backend

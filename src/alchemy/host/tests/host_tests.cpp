@@ -466,6 +466,20 @@ int section_child(char** argv) {
     return *reinterpret_cast<const unsigned char*>(*view);
 }
 
+// A recipient can narrow an inherited section to read-only and drop its
+// original handle. The second handle alone must keep the same name alive.
+int named_section_child(char** argv) {
+    host::OwnedHandle inherited(host::Handle{static_cast<std::uintptr_t>(std::stoull(argv[2]))});
+    const auto copy = host::sections::duplicate_into(inherited.get(), host::process::current_pid(), false);
+    if (!copy) return 101;
+    host::OwnedHandle reader(host::Handle{*copy});
+    inherited.reset();
+    const auto by_name = host::sections::open_existing(argv[3], false);
+    if (!by_name) return 102;
+    host::OwnedHandle other(*by_name);
+    return host::sections::same(reader.get(), other.get()) ? 0 : 103;
+}
+
 void spawn_general(const std::string& self) {
     auto section = host::sections::create_section(4096, true);
     require(static_cast<bool>(section), "an inheritable section");
@@ -494,6 +508,25 @@ void spawn_general(const std::string& self) {
     const auto copy = host::process::inheritable(owned_section.get());
     require(copy && copy->value != owned_section.get().value, "inheritable");
     host::close(*copy);
+    const auto name = "alchemy-section-child-" + std::to_string(host::process::current_pid());
+    const auto named = host::sections::open_named(name, 4096);
+    require(named && named->created, "new section for suspended child");
+    const auto inherited = host::process::inheritable(named->handle);
+    host::close(named->handle);
+    require(static_cast<bool>(inherited), "inheritable named section");
+    options.arguments = {"--named-section-child", std::to_string(inherited->value), name};
+    options.inherit = {*inherited};
+    const auto receiver = host::process::spawn(options);
+    host::close(*inherited);
+    require(receiver && receiver->process && receiver->thread, "spawn named section recipient");
+    host::OwnedHandle recipient(receiver->process), recipient_thread(receiver->thread);
+    require(static_cast<bool>(host::process::resume(recipient_thread.get())), "resume section recipient");
+    const std::array recipients{recipient.get()};
+    require(static_cast<bool>(host::sync::wait_any(recipients, 10'000'000'000ULL)) &&
+                host::process::exit_code(recipient.get()).value_or(104) == 0,
+            "child lost section name after narrowing inherited access");
+    require(host::sections::open_existing(name, false).error() == host::Error::not_found,
+            "section still present after child exit");
     host::process::Spawn missing;
     missing.program = self + ".missing";
     require(host::process::spawn(missing).error() == host::Error::not_found, "spawn of a missing program");
@@ -1358,6 +1391,36 @@ void real_backend() {
     *reinterpret_cast<volatile std::uint32_t*>(*writer) = 0x51ab;
     require(*reinterpret_cast<const volatile std::uint32_t*>(*reader) == 0x51ab, "views of a named section share memory");
     require(host::sections::unmap(*writer) && host::sections::unmap(*reader), "unmap named views");
+    // Darwin PTY numbers are allocated by trying the first unused section
+    // name. A duplicate must keep the number busy, then the last close must
+    // release it and its old contents, including after a read-only reopen.
+    {
+        const auto duplicate = host::duplicate(owned_named.get());
+        require(static_cast<bool>(duplicate), "duplicate named section");
+        host::OwnedHandle alias(*duplicate);
+        owned_named.reset();
+        owned_again.reset();
+        owned_existing.reset();
+        const auto held = host::sections::open_named(prefix + ".section", 4096);
+        require(held && !held->created && host::sections::same(alias.get(), held->handle), "duplicate keeps section alive");
+        host::close(held->handle);
+        const auto readonly = host::sections::duplicate_into(alias.get(), host::process::current_pid(), false);
+        require(readonly && *readonly, "reopen named section read-only");
+        host::OwnedHandle read_only(host::Handle{*readonly});
+        alias.reset();
+        const auto reopened_section = host::sections::open_existing(prefix + ".section", false);
+        require(reopened_section && host::sections::same(*reopened_section, read_only.get()), "read-only handle holds name");
+        host::close(*reopened_section);
+    }
+    require(host::sections::open_existing(prefix + ".section", false).error() == host::Error::not_found,
+            "last close retires named section");
+    const auto fresh_section = host::sections::open_named(prefix + ".section", 4096);
+    require(fresh_section && fresh_section->created, "reuse released section name");
+    host::OwnedHandle fresh_handle(fresh_section->handle);
+    const auto fresh_view = host::sections::map(fresh_handle.get(), 0, 4096, false);
+    require(fresh_view && *reinterpret_cast<const volatile std::uint32_t*>(*fresh_view) == 0,
+            "new section inherited contents from a previous owner");
+    require(static_cast<bool>(host::sections::unmap(*fresh_view)), "unmap reused section");
 
     // files
     const auto path = (std::filesystem::temp_directory_path() / ("alchemy-host-test-" + std::to_string(host::process::current_pid()))).string();
@@ -1770,6 +1833,7 @@ int main(int argc, char** argv) {
     }
     if (argc > 1 && std::string_view(argv[1]) == "--pipe-child") return pipe_child(argc, argv);
     if (argc > 2 && std::string_view(argv[1]) == "--section-child") return section_child(argv);
+    if (argc > 3 && std::string_view(argv[1]) == "--named-section-child") return named_section_child(argv);
     if (argc > 2 && std::string_view(argv[1]) == "--abandon-mutex") {
         const auto mutex = host::sync::create_mutex(argv[2]);
         if (!mutex || !host::sync::wait_any(std::array{*mutex}, 2'000'000'000ULL)) return 1;

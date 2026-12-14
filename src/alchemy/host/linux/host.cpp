@@ -10,14 +10,17 @@ std::string_view backend() noexcept { return "linux"; }
 
 void close(Handle handle) noexcept {
     if (!handle) return;
-    linux_backend::forget(linux_backend::fd_of(handle));
-    ::close(linux_backend::fd_of(handle));
+    const int fd = linux_backend::fd_of(handle);
+    linux_backend::forget(fd);
+    if (!linux_backend::close_named_section(fd)) ::close(fd);
 }
 
 Result<Handle> duplicate(Handle handle) {
     const int fd = fcntl(linux_backend::fd_of(handle), F_DUPFD_CLOEXEC, 0);
     if (fd < 0) return linux_backend::last_error();
-    return linux_backend::handle_of(fd);
+    OwnedHandle result(linux_backend::handle_of(fd));
+    linux_backend::remember_section_duplicate(linux_backend::fd_of(handle), fd);
+    return result.release();
 }
 
 namespace linux_backend {
