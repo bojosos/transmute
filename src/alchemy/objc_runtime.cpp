@@ -2963,8 +2963,8 @@ struct ObjcRuntime::Impl {
     enum class MethodChange : Address { set = 1, exchange = 2, replace = 3, replace_bulk = 4 };
     // Call after committing changes and dropping the method lock. Each notification
     // observes the current hook, even if an earlier callback installed another one.
-    void notify_method_change(MethodChange source, Address owner, Address method, Address selectors_or_sel,
-                              Address imps_or_imp, std::uint32_t count = 1) {
+    void notify_method_change(MethodChange source, Address owner, Address descriptor, Address sel_data,
+                              Address imp_data, std::uint32_t count = 1) {
         auto& engine = process.calling_engine();
         Address hook;
         {
@@ -2978,11 +2978,11 @@ struct ObjcRuntime::Impl {
         const auto temporary = source == MethodChange::replace_bulk ? Address{} : process.allocate_guest(16);
         try {
             if (temporary) {
-                engine.write64(temporary, selectors_or_sel);
-                engine.write64(temporary + 8, imps_or_imp);
+                engine.write64(temporary, sel_data);
+                engine.write64(temporary + 8, imp_data);
             }
-            const std::array<Address, 6> args{owner, method, count, temporary ? temporary : selectors_or_sel,
-                                              temporary ? temporary + 8 : imps_or_imp, static_cast<Address>(source)};
+            const std::array<Address, 6> args{owner, descriptor, count, temporary ? temporary : sel_data,
+                                              temporary ? temporary + 8 : imp_data, static_cast<Address>(source)};
             static_cast<void>(engine.invoke_callback(hook, args));
         } catch (...) { process.release_guest(temporary); throw; }
         process.release_guest(temporary);
@@ -4474,22 +4474,22 @@ struct ObjcRuntime::Impl {
         // _method_setImplementation; Qt's swizzling passes method_getImplementation of a method that may be missing).
         // A Method this runtime does not hold stays an error: its dispatch would not change.
         const auto set_imp = [this](auto& s, auto& m, bool raw) {
-            const auto method = s.x[0], replacement = s.x[1];
-            if (!method || (raw && !replacement)) { s.x[0] = 0; return; }
+            const auto descriptor = s.x[0], replacement = s.x[1];
+            if (!descriptor || (raw && !replacement)) { s.x[0] = 0; return; }
             std::unique_lock lock(mutex);
-            const auto owner = method_owners.find(method);
+            const auto owner = method_owners.find(descriptor);
             if (owner == method_owners.end()) {
                 std::ostringstream message;
                 message << "method_setImplementation: Method 0x" << std::hex << s.x[0] << " is not one of this runtime's";
                 throw std::runtime_error(message.str());
             }
-            const auto sel = m.read64(method);
+            const auto sel = m.read64(descriptor);
             Address previous{};
             if (replacement) {
-                previous = m.read64(method + 16);
-                m.write64(method + 16, replacement);
+                previous = m.read64(descriptor + 16);
+                m.write64(descriptor + 16, replacement);
                 auto& value = cls(owner->second)->methods.at(sel);
-                if (value.descriptor == method) {
+                if (value.descriptor == descriptor) {
                     value.implementation = replacement;
                     if (!raw) value.root_default = false;
                 }
@@ -4498,7 +4498,7 @@ struct ObjcRuntime::Impl {
             lock.unlock();
             // A nil IMP leaves dispatch unchanged, but the public API still
             // reports the call for a non-null Method. Raw writes never do.
-            if (!raw) notify_method_change(MethodChange::set, 0, method, sel, replacement);
+            if (!raw) notify_method_change(MethodChange::set, 0, descriptor, sel, replacement);
             s.x[0] = previous;
         };
         function("_method_setImplementation", [set_imp](auto& s, auto& m) { set_imp(s, m, false); });
