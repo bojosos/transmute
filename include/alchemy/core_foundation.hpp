@@ -9,6 +9,7 @@
 #include <utility>
 
 namespace alchemy {
+class ObjcRuntime;
 inline constexpr auto core_foundation_library = "/System/Library/Frameworks/CoreFoundation.framework/Versions/A/CoreFoundation";
 // Clang constant-literal records (@N, @[...], @{...}) in guest Mach-O storage.
 enum class LiteralClass { integer, floating, double_precision, array, dictionary };
@@ -84,6 +85,10 @@ public:
     [[nodiscard]] std::vector<std::uint64_t> array_values(std::uint64_t object);
     [[nodiscard]] std::vector<std::pair<std::uint64_t, std::uint64_t>> dictionary_entries(std::uint64_t object);
     [[nodiscard]] std::uint64_t integer(std::int64_t value, unsigned type = 4);
+    // Foundation's integer factories can return an immediate NSNumber.
+    // A zero result asks the caller to use its normal heap representation.
+    void install_tagged_numbers(ObjcRuntime& objc);
+    [[nodiscard]] static std::uint64_t tagged_integer(const ObjcRuntime& objc, std::int64_t value, unsigned type);
     [[nodiscard]] std::uint64_t real(double value);
     [[nodiscard]] std::uint64_t boolean(bool value) const;
     [[nodiscard]] std::optional<double> number_value(std::uint64_t object);

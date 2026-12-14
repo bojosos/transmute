@@ -38,6 +38,7 @@ struct FoundationBridge::Impl {
         const auto constant_class = process.resolve(core_foundation_library, "___CFConstantStringClassReference");
         const auto strings = make_class("NSString", root, ObjectKind::string, constant_class ? constant_class->address : 0);
         const auto numbers = make_class("NSNumber", root, ObjectKind::number);
+        cf.install_tagged_numbers(objc);
         cf.set_class(ObjectKind::boolean, numbers);
         const auto data = make_class("NSData", root, ObjectKind::data);
         const auto arrays = make_class("NSArray", root, ObjectKind::array);
@@ -476,8 +477,9 @@ struct FoundationBridge::Impl {
     std::uint64_t signed_number(std::uint64_t bits, unsigned type) {
         const auto value = type == 3 ? std::bit_cast<std::int32_t>(static_cast<std::uint32_t>(bits))
                                      : std::bit_cast<std::int64_t>(bits);
+        if (const auto tagged = CoreFoundation::tagged_integer(objc, value, type)) return tagged;
         if (value < -128 || value > 127) return cf.integer(value, type);
-        // Share immutable signed integers within this guest process. Keep a
+        // With tags unavailable, share small immutable signed integers. Keep a
         // normal CFNumber payload and separate identities for int and long
         // long so objCType and CFNumberGetType preserve the constructor.
         std::lock_guard lock(integer_mutex);

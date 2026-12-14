@@ -55,6 +55,12 @@ public:
         std::string types = "@@:", const std::source_location& where = std::source_location::current());
     [[nodiscard]] std::uint64_t allocate(std::uint64_t cls);
     [[nodiscard]] std::uint64_t object_class(std::uint64_t object) const;
+    // Framework installation only. A 60-bit tag's decoder validates its
+    // payload and optionally materializes a host view for CoreFoundation.
+    // An unavailable or unregistered tag makes tagged_pointer return nil.
+    using TaggedDecoder = bool (*)(std::uint64_t, std::shared_ptr<ObjectPayload>*);
+    void install_tagged_class(std::uint32_t tag, std::uint64_t cls, ObjectKind kind, TaggedDecoder decoder);
+    [[nodiscard]] std::uint64_t tagged_pointer(std::uint32_t tag, std::uint64_t payload) const;
     // The eagerly registered provider is a default for Foundation clients.
     // An explicit guest objc_setForwardHandler, even nil, takes precedence.
     void set_foundation_forward_handler(std::uint64_t handler);

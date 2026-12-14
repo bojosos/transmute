@@ -198,6 +198,84 @@ void logging() {
     f.clear_inputs(); f.send(pool, "drain");
     require(f.process.objects().live_count() == 0, "NSLog descriptions or rejected calls leaked objects");
 }
+void integer_objects() {
+    Fixture f;
+    const auto pool = f.pool(), numbers = f.objc.find_class("NSNumber");
+    const auto debug = [&](const char* name) {
+        const auto symbol = f.process.resolve(alchemy::objc_library, name);
+        require(symbol && symbol->kind == alchemy::ExportKind::data, "missing tag debugger data");
+        return f.engine.read64(symbol->address);
+    };
+    const auto cf = [&](const char* name, std::initializer_list<Address> arguments) {
+        return f.invoke(f.engine, name, arguments, alchemy::core_foundation_library);
+    };
+    const auto mask = debug("_objc_debug_taggedpointer_mask");
+    const auto registered = f.invoke(f.engine, "__objc_getClassForTag", {3});
+    require(registered == (mask ? numbers : 0), "NSNumber tag registration ignored the runtime setting");
+    const auto integer = f.send(numbers, "numberWithInt:", {50000});
+    const auto negative = f.send(numbers, "numberWithInt:", {static_cast<Address>(-513)});
+    require((integer >> 63) == (mask != 0) && f.send(integer, "class") == numbers &&
+            f.send(integer, "isKindOfClass:", {numbers}) && !f.send(integer, "isProxy"), "NSNumber class or representation");
+    if (mask) {
+        const auto key = debug("_objc_debug_taggedpointer_obfuscator");
+        const auto slot = (debug("_objc_debug_tag60_permutations") >> 24) & 255;
+        const auto payload = ((negative ^ key) & ~mask) >> 3;
+        require((negative & 7) == slot && (mask | ((payload << 3) ^ key) | slot) == negative &&
+                f.send(numbers, "numberWithInt:", {static_cast<Address>(-513)}) == negative, "split tag round trip");
+        const auto before = f.process.objects().live_count(true);
+        for (Address i = 0; i < 32; ++i) {
+            const auto next = f.send(numbers, "numberWithInt:", {60000 + i});
+            require(f.send(next, "intValue") == 60000 + i, "immediate integer value changed");
+        }
+        require(f.process.objects().live_count(true) == before, "immediate numbers accumulated permanent records");
+    }
+    const auto scratch = f.process.allocate_guest(32);
+    require(cf("_CFGetTypeID", {negative}) == cf("_CFNumberGetTypeID", {}) &&
+            cf("_CFNumberGetType", {negative}) == 3 && cf("_CFNumberGetValue", {negative, 9, scratch}) &&
+            std::bit_cast<std::int32_t>(f.engine.read32(scratch)) == -513, "signed tagged CFNumber bridge");
+    require(cf("_CFRetain", {integer}) == integer &&
+            f.send(integer, "performSelector:", {f.objc.selector("intValue")}) == 50000, "tagged ownership or dispatch");
+    cf("_CFRelease", {integer});
+    require(f.cf.utf8(f.send(negative, "description")) == "-513", "tagged number description");
+
+    constexpr std::int64_t boundary = 1LL << 55;
+    for (const auto value : {-boundary - 1, -boundary, boundary - 1, boundary}) {
+        const auto object = f.send(f.send(numbers, "alloc"), "initWithLongLong:", {static_cast<Address>(value)});
+        const bool immediate = mask && value >= -boundary && value < boundary;
+        require((object >> 63) == immediate && f.send(object, "longLongValue") == static_cast<Address>(value) &&
+                cf("_CFNumberGetType", {object}) == 4 &&
+                f.invoke(f.engine, "_objc_isUniquelyReferenced", {object}) == !immediate, "56-bit integer boundary");
+        f.send(object, "release");
+    }
+
+    const auto equivalent = f.cf.integer(50000), dictionary = f.send(f.objc.find_class("NSMutableDictionary"), "dictionary");
+    const auto key = f.string("value");
+    f.send(dictionary, "setObject:forKey:", {negative, integer});
+    f.send(dictionary, "setObject:forKey:", {integer, key});
+    require(f.cf.hash(equivalent) == f.cf.hash(integer) && f.send(dictionary, "objectForKey:", {equivalent}) == negative &&
+            f.send(dictionary, "objectForKey:", {key}) == integer, "mixed heap and immediate number keys and values");
+    f.engine.write64(scratch, negative); f.engine.write64(scratch + 8, integer); f.engine.write64(scratch + 16, equivalent);
+    const auto array = f.send(f.objc.find_class("NSArray"), "arrayWithObjects:count:", {scratch, 3});
+    const auto set = f.send(f.objc.find_class("NSSet"), "setWithArray:", {array});
+    require(f.send(array, "indexOfObject:", {equivalent}) == 1 && f.send(set, "count") == 2 &&
+            f.send(set, "containsObject:", {equivalent}), "mixed heap and immediate collection equality");
+    f.process.release_guest(scratch);
+    f.process.objects().release(equivalent);
+    f.clear_inputs();
+    f.send(pool, "drain");
+    if (mask) {
+        f.invoke(f.engine, "__objc_registerTaggedPointerClass", {3, 0});
+        require(!f.process.objects().peek(integer), "an unregistered tag still decoded as an NSNumber");
+        const auto heap = f.send(f.send(numbers, "alloc"), "initWithInt:", {50000});
+        require(!(heap >> 63) && f.engine.read64(heap) == numbers && f.send(heap, "intValue") == 50000,
+                "unregistered number tag did not fall back to a raw isa");
+        f.send(heap, "release");
+        f.invoke(f.engine, "__objc_registerTaggedPointerClass", {3, numbers});
+        require(f.send(integer, "intValue") == 50000, "restoring the tag lost its value decoder");
+    }
+    require(!f.process.objects().live_count(), "integer fixture leaked heap objects");
+}
+
 void strings_collections_and_sets() {
     Fixture f;
     const auto pool = f.pool();
@@ -355,7 +433,7 @@ int main() {
         process_information(true);
 #endif
         pool_lifecycle(); logging();
-        strings_collections_and_sets(); files_bundles_and_notifications();
+        integer_objects(); strings_collections_and_sets(); files_bundles_and_notifications();
         std::cout << "Alchemy Foundation service tests passed\n";
         return 0;
     } catch (const std::exception& error) { std::cerr << error.what() << '\n'; return 1; }

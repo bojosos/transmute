@@ -440,6 +440,18 @@ struct ObjcRuntime::Impl {
         Address obfuscator{}, guest_slots{};
         std::array<std::uint8_t, 8> permutation{0, 1, 2, 3, 4, 5, 6, 7};
         std::array<std::atomic<Address>, 8 + 256> slots{};
+        // Host decoders use the same permuted slots as guest dispatch.
+        // The atomic class check also observes guest removal/replacement.
+        struct Provider { Address cls{}; ObjectKind kind{}; TaggedDecoder decode{}; };
+        std::array<Provider, 7> providers{};
+        std::optional<ObjectStore::View> immediate(Address object, std::shared_ptr<ObjectPayload>* payload) const {
+            const auto slot = object & 7;
+            if (slot >= providers.size()) return std::nullopt;
+            const auto& provider = providers[slot];
+            if (!provider.cls || slots[slot].load(std::memory_order_acquire) != provider.cls ||
+                !provider.decode(((object ^ obfuscator) & ~marker) >> 3, payload)) return std::nullopt;
+            return ObjectStore::View{provider.cls, provider.kind, true, false};
+        }
         static std::size_t encoded_slot(Address object) {
             const auto low = object & 7;
             return low < 7 ? low : 8 + ((object >> 55) & 255);
@@ -3200,6 +3212,23 @@ struct ObjcRuntime::Impl {
         process.main_engine().write64(tags.guest_slots + 8 * slot, address);
         tags.slots[slot].store(address, std::memory_order_release);
     }
+    void register_tagged_class(std::uint32_t tag, Address address) {
+        if (!tags.enabled) fatal_error("tagged pointers are disabled");
+        if (tag == 7 || tag >= tags.slots.size()) fatal_error("tag index " + std::to_string(tag) + " is invalid");
+        const auto slot = tags.slot_for_tag(tag);
+        std::lock_guard lock(mutex);
+        if (address && (!is_class(address) || class_record(address).metaclass))
+            fatal_error("invalid Objective-C class for tag index " + std::to_string(tag));
+        const auto previous = tags.slots[slot].load();
+        if (address && previous && address != previous) {
+            std::ostringstream error;
+            error << "tag index " << tag << " used for two different classes (was 0x" << std::hex
+                  << previous << ' ' << class_record(previous).name << ", now 0x" << address << ' '
+                  << class_record(address).name << ')';
+            fatal_error(error.str());
+        }
+        publish_tagged_class(slot, address);
+    }
     void install_tagged_pointers(Address root) {
         tags.enabled = host_environment("OBJC_DISABLE_TAGGED_POINTERS") != "YES";
         if (tags.enabled && host_environment("OBJC_DISABLE_TAG_OBFUSCATION") != "YES") {
@@ -3245,23 +3274,7 @@ struct ObjcRuntime::Impl {
                 tags.slots[tags.slot_for_tag(tag)].load(std::memory_order_acquire);
         }, objc_library));
         static_cast<void>(process.install_function("__objc_registerTaggedPointerClass", [this](auto& s, auto&) {
-            if (!tags.enabled) fatal_error("tagged pointers are disabled");
-            const auto tag = static_cast<std::uint32_t>(s.x[0]);
-            if (tag == 7 || tag >= tags.slots.size()) fatal_error("tag index " + std::to_string(tag) + " is invalid");
-            const auto address = s.x[1];
-            const auto slot = tags.slot_for_tag(tag);
-            std::lock_guard lock(mutex);
-            if (address && (!is_class(address) || class_record(address).metaclass))
-                fatal_error("invalid Objective-C class for tag index " + std::to_string(tag));
-            const auto previous = tags.slots[slot].load();
-            if (address && previous && address != previous) {
-                std::ostringstream error;
-                error << "tag index " << tag << " used for two different classes (was 0x" << std::hex
-                      << previous << ' ' << class_record(previous).name << ", now 0x" << address << ' '
-                      << class_record(address).name << ')';
-                fatal_error(error.str());
-            }
-            publish_tagged_class(slot, address);
+            register_tagged_class(static_cast<std::uint32_t>(s.x[0]), s.x[1]);
         }, objc_library));
     }
     // A metadata-only header has no file or executable segments. Its section
@@ -4798,6 +4811,9 @@ struct ObjcRuntime::Impl {
 };
 
 ObjcRuntime::ObjcRuntime(ProcessContext& process) : impl_(std::make_unique<Impl>(process)) {
+    process.objects().set_immediate_resolver([this](Address object, std::shared_ptr<ObjectPayload>* payload) {
+        return impl_->tags.immediate(object, payload);
+    });
     process.prepare_images = [this](auto images) { prepare_images(images); };
     process.rollback_images = [this](auto ids) { rollback_images(ids); };
     process.initialize_image = [this](auto id) { initialize_image(id); };
@@ -4807,10 +4823,26 @@ ObjcRuntime::~ObjcRuntime() {
     try { impl_->write_dump(); } catch (const std::exception&) {}
     impl_->process.prepare_images = {}; impl_->process.rollback_images = {};
     impl_->process.initialize_image = {}; impl_->process.cleanup_objects = {};
+    impl_->process.objects().set_immediate_resolver({});
     impl_->process.objects().set_weak_clearer({});
     perf::retire_counter_source(perf::objc_send);   // its guest word goes away with the process
 }
 std::uint64_t ObjcRuntime::selector(std::string_view name) { return impl_->selector(name); }
+void ObjcRuntime::install_tagged_class(std::uint32_t tag, Address cls, ObjectKind kind, TaggedDecoder decoder) {
+    auto& tags = impl_->tags;
+    if (!tags.enabled) return;
+    if (tag >= tags.providers.size() || !cls || !decoder) throw std::invalid_argument("invalid framework tagged class");
+    impl_->register_tagged_class(tag, cls);
+    tags.providers[tags.slot_for_tag(tag)] = {cls, kind, decoder};
+}
+std::uint64_t ObjcRuntime::tagged_pointer(std::uint32_t tag, Address payload) const {
+    const auto& tags = impl_->tags;
+    if (!tags.enabled || tag >= tags.providers.size() || (payload >> 60)) return 0;
+    const auto slot = tags.slot_for_tag(tag);
+    const auto cls = tags.providers[slot].cls;
+    if (!cls || tags.slots[slot].load(std::memory_order_acquire) != cls) return 0;
+    return Impl::TaggedPointers::marker | ((payload << 3) ^ tags.obfuscator) | slot;
+}
 void ObjcRuntime::set_foundation_forward_handler(Address handler) {
     std::lock_guard lock(impl_->mutex);
     impl_->foundation_forward_handler = handler;

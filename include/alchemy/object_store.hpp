@@ -80,6 +80,11 @@ public:
     // ownership of its record (the Objective-C dispatch path).
     struct View { std::uint64_t class_address{}; ObjectKind kind{}; bool immortal{}, destroying{}; };
     [[nodiscard]] std::optional<View> peek(std::uint64_t address) const;
+    // Immediate values have no guest allocation or persistent record. The
+    // runtime installs their decoder before guest threads start. A null
+    // payload output asks for the view only (including retain and release).
+    using ImmediateResolver = std::function<std::optional<View>(std::uint64_t, std::shared_ptr<ObjectPayload>*)>;
+    void set_immediate_resolver(ImmediateResolver resolver);
     [[nodiscard]] std::uint64_t retain(std::uint64_t address);
     // retain unless the object is unknown or being destroyed (weak loads);
     // returns whether a reference was taken (always true for immortal objects).
@@ -128,6 +133,7 @@ private:
     void release_memory(std::uint64_t address, bool heap);
     ProcessContext& process_;
     mutable std::array<Shard, shard_count> shards_;
+    ImmediateResolver immediate_;
     std::function<void(std::uint64_t)> weak_clearer_;
     std::function<void(std::uint64_t)> association_clearer_;
 };

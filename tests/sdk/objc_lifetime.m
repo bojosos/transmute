@@ -1,6 +1,7 @@
 #import <objc/NSObject.h>
 #import <objc/runtime.h>
 #import <Foundation/Foundation.h>
+#include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -95,8 +96,16 @@ static int inspect_shared_numbers(void) {
     if (objc_loadWeak(&weak) != again || [again intValue] != -7 || objc_isUniquelyReferenced(again)) return 60;
     objc_destroyWeak(&weak);
     NSNumber *large = [[NSNumber alloc] initWithInt:50000];
-    if ([large intValue] != 50000 || !objc_isUniquelyReferenced(large)) return 61;
+    if ([large intValue] != 50000) return 61;
+    if ((uintptr_t)again >> 63) {
+        if (!((uintptr_t)large >> 63) || objc_isUniquelyReferenced(large)) return 62;
+    } else if (!objc_isUniquelyReferenced(large)) return 63;
     [large release];
+    // The integer payload has 56 signed bits. INT64_MAX requires a unique
+    // heap object even when the runtime can tag all 32-bit integers.
+    NSNumber *maximum = [[NSNumber alloc] initWithInteger:INT64_MAX];
+    if ([maximum integerValue] != INT64_MAX || !objc_isUniquelyReferenced(maximum)) return 64;
+    [maximum release];
     return 0;
 }
 

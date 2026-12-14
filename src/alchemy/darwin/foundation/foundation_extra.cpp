@@ -257,8 +257,8 @@ struct Extra {
     // The NSString selectors the Swift standard library's Cocoa string
     // bridging sends (StringBridge.swift's _StringSelectorHolder) beyond the
     // public ones: fast-path inner pointers (nil when not stored that way),
-    // bulk transcoding, and the tagged-string factory (no tagged pointers
-    // exist under Alchemy, so it always answers nil).
+    // bulk transcoding, and the tagged-string factory (tagged NSString
+    // payloads are not implemented, so it answers nil).
     void install_swift_string_bridging() {
         const auto s = string_class;
         method(s, "_fastCStringContents:", [this](auto& state, auto&) {
@@ -775,6 +775,7 @@ struct Extra {
                     value = std::bit_cast<std::int64_t>(raw);
                 } else if (is_signed) { const auto shift = 64 - width; value = std::bit_cast<std::int64_t>(raw << shift) >> shift; }
                 else value = static_cast<std::int64_t>(raw & ((1ULL << width) - 1));
+                if (const auto tagged = CoreFoundation::tagged_integer(objc, value, type)) return tagged;
                 return number(value, type);
             }, types);
         }

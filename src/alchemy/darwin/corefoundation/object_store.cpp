@@ -83,8 +83,23 @@ void ObjectStore::adopt_malloc(std::uint64_t address, std::uint64_t size, std::u
         throw std::runtime_error("conflicting malloc-backed compatibility object");
 }
 
+void ObjectStore::set_immediate_resolver(ImmediateResolver resolver) { immediate_ = std::move(resolver); }
+
 std::shared_ptr<ObjectRecord> ObjectStore::find(std::uint64_t address) const {
     perf::add(perf::objc_store_lookups);
+    if ((address >> 63) && immediate_) {
+        std::shared_ptr<ObjectPayload> payload;
+        if (const auto view = immediate_(address, &payload)) {
+            auto record = std::make_shared<ObjectRecord>();
+            record->address = address;
+            record->class_address = view->class_address;
+            record->kind = view->kind;
+            record->payload = std::move(payload);
+            record->immortal = true;
+            record->owned_memory = false;
+            return record;
+        }
+    }
     const auto& part = shard(address);
     std::lock_guard lock(part.mutex);
     const auto found = part.objects.find(address);
@@ -99,6 +114,9 @@ std::shared_ptr<ObjectRecord> ObjectStore::require(std::uint64_t address) const 
 
 std::optional<ObjectStore::View> ObjectStore::peek(std::uint64_t address) const {
     perf::add(perf::objc_store_lookups);
+    if ((address >> 63) && immediate_) {
+        if (const auto view = immediate_(address, nullptr)) return view;
+    }
     const auto& part = shard(address);
     std::lock_guard lock(part.mutex);
     const auto found = part.objects.find(address);
@@ -128,6 +146,7 @@ void ObjectStore::adopt_forwarding(std::uint64_t address, std::uint64_t size, st
 
 std::uint64_t ObjectStore::retain(std::uint64_t address) {
     if (address == 0) return 0;
+    if ((address >> 63) && immediate_ && immediate_(address, nullptr)) return address;
     perf::add(perf::objc_store_lookups);
     auto& part = shard(address);
     std::unique_lock lock(part.mutex);
@@ -152,6 +171,7 @@ std::uint64_t ObjectStore::retain(std::uint64_t address) {
 
 bool ObjectStore::try_retain(std::uint64_t address) {
     if (address == 0) return false;
+    if ((address >> 63) && immediate_ && immediate_(address, nullptr)) return true;
     auto& part = shard(address);
     std::lock_guard lock(part.mutex);
     const auto found = part.objects.find(address);
@@ -206,6 +226,7 @@ void ObjectStore::finish(const std::shared_ptr<ObjectRecord>& record, bool keep_
 
 void ObjectStore::release(std::uint64_t address) {
     if (address == 0) return;
+    if ((address >> 63) && immediate_ && immediate_(address, nullptr)) return;
     perf::add(perf::objc_store_lookups);
     std::shared_ptr<ObjectRecord> record;
     {

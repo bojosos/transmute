@@ -444,6 +444,12 @@ NumberFormat number_format(std::uint64_t type) {
     case 6: case 13: case 16: return {8, true}; default: invalid("unsupported CFNumber type");
     }
 }
+constexpr std::uint32_t number_tag = 3; // OBJC_TAG_NSNumber
+// Alchemy's 60-bit payload keeps a signed 56-bit integer and the 4-bit
+// CFNumberType, so equal int and long long values retain their own objCType.
+bool immediate_integer_type(unsigned type) {
+    return type && type < 16 && !number_format(type).floating;
+}
 std::uint64_t type_id(ObjectKind kind) { return static_cast<std::uint64_t>(kind) + 0x100; }
 }
 
@@ -1606,6 +1612,26 @@ std::vector<std::pair<std::uint64_t, std::uint64_t>> CoreFoundation::dictionary_
 std::uint64_t CoreFoundation::integer(std::int64_t value, unsigned type) {
     if (number_format(type).floating) invalid("integer CFNumber requires an integer type");
     auto p = std::make_shared<NumberPayload>(); p->type = type; p->integer = value; return impl_->create(ObjectKind::number, p);
+}
+void CoreFoundation::install_tagged_numbers(ObjcRuntime& objc) {
+    objc.install_tagged_class(number_tag, impl_->class_address(ObjectKind::number), ObjectKind::number,
+        [](std::uint64_t payload, std::shared_ptr<ObjectPayload>* out) {
+            const auto type = static_cast<unsigned>(payload & 15);
+            if (!immediate_integer_type(type)) return false;
+            if (out) {
+                auto p = std::make_shared<NumberPayload>();
+                p->type = type;
+                p->integer = std::bit_cast<std::int64_t>(payload << 4) >> 8;
+                *out = std::move(p);
+            }
+            return true;
+        });
+}
+std::uint64_t CoreFoundation::tagged_integer(const ObjcRuntime& objc, std::int64_t value, unsigned type) {
+    constexpr std::int64_t payload_limit = 1LL << 55;
+    if (value < -payload_limit || value >= payload_limit || !immediate_integer_type(type)) return 0;
+    const auto bits = static_cast<std::uint64_t>(value) & ((1ULL << 56) - 1);
+    return objc.tagged_pointer(number_tag, (bits << 4) | type);
 }
 std::uint64_t CoreFoundation::real(double value) { auto p = std::make_shared<NumberPayload>(); p->type = 13; p->is_float = true; p->floating = value; return impl_->create(ObjectKind::number, p); }
 std::uint64_t CoreFoundation::boolean(bool value) const { return value ? impl_->true_object : impl_->false_object; }
