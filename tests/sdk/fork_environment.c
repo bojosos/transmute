@@ -278,6 +278,26 @@ static int fork_objc_pools(int process_mode) {
 
 // Trigger +initialize only in the parent. A fork worker may inspect TSD,
 // but must not call into the Objective-C runtime before exec.
+static int fork_tagged_number(void) {
+    void *(*lookup)(const char *) = dlsym(RTLD_DEFAULT, "objc_getClass");
+    void *(*selector)(const char *) = dlsym(RTLD_DEFAULT, "sel_registerName");
+    void *(*make)(void *, void *, int) = dlsym(RTLD_DEFAULT, "objc_msgSend");
+    int (*value)(void *, void *) = dlsym(RTLD_DEFAULT, "objc_msgSend");
+    const uint64_t *mask = dlsym(RTLD_DEFAULT, "objc_debug_taggedpointer_mask");
+    if (!lookup || !selector || !make || !value || !mask) return 0;
+    if (!*mask) return 1; // Explicitly disabled by the runtime settings.
+    void *number = make(lookup("NSNumber"), selector("numberWithInt:"), -731);
+    if (!((uintptr_t)number & *mask) || value(number, selector("intValue")) != -731) return 0;
+    pid_t pid = fork();
+    if (!pid) {
+        // Exercise the new process's decoder on the inherited bits, and
+        // its encoder on an independent construction of the same value.
+        if (value(number, selector("intValue")) != -731) _exit(1);
+        _exit(make(lookup("NSNumber"), selector("numberWithInt:"), -731) == number ? 0 : 2);
+    }
+    return reaped(pid) && value(number, selector("intValue")) == -731;
+}
+
 static int fork_objc_data(int worker) {
     void *(*lookup)(const char *) = (void *(*)(const char *))dlsym(RTLD_DEFAULT, "objc_getClass");
     void *(*selector)(const char *) = (void *(*)(const char *))dlsym(RTLD_DEFAULT, "sel_registerName");
@@ -622,6 +642,7 @@ int main(int argc, char **argv) {
     }
     if (!fork_objc_data(worker_mode)) return 36;
     if (!fork_objc_pools(process_mode)) return 37;
+    if (process_mode && !fork_tagged_number()) return 47;
     puts("SDK fork environment passed");
     return 0;
 }

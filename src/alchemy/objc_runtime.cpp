@@ -482,11 +482,9 @@ struct ObjcRuntime::Impl {
     // Darwin arm64 split tags use bit 63 and the bottom three bits. A low
     // slot of seven selects an 8-bit extended slot in bits 55..62. The
     // debugger tables are guest-visible mirrors of the encoded slots.
-    struct TaggedPointers {
+    struct TaggedPointers : ProcessContext::ObjcTags {
         static constexpr Address marker = 1ULL << 63;
-        bool enabled{};
-        Address obfuscator{}, guest_slots{};
-        std::array<std::uint8_t, 8> permutation{0, 1, 2, 3, 4, 5, 6, 7};
+        Address guest_slots{};
         std::array<std::atomic<Address>, 8 + 256> slots{};
         // Host decoders use the same permuted slots as guest dispatch.
         // The atomic class check also observes guest removal/replacement.
@@ -3863,14 +3861,20 @@ struct ObjcRuntime::Impl {
         publish_tagged_class(slot, address);
     }
     void install_tagged_pointers(Address root) {
-        tags.enabled = host_environment("OBJC_DISABLE_TAGGED_POINTERS") != "YES";
-        if (tags.enabled && host_environment("OBJC_DISABLE_TAG_OBFUSCATION") != "YES") {
-            std::random_device random;
-            // Preserve the marker, the constant pointer discriminator, and
-            // the three bits encoded separately by the slot permutation.
-            tags.obfuscator = ((static_cast<Address>(random()) << 32) | random()) & 0x3ffffffffffffff8ULL;
-            if (!tags.obfuscator) tags.obfuscator = 8;
-            std::shuffle(tags.permutation.begin(), tags.permutation.begin() + 7, random);
+        auto& encoding = static_cast<ProcessContext::ObjcTags&>(tags);
+        if (process.objc_tags) {
+            encoding = *process.objc_tags;
+        } else {
+            tags.enabled = host_environment("OBJC_DISABLE_TAGGED_POINTERS") != "YES";
+            if (tags.enabled && host_environment("OBJC_DISABLE_TAG_OBFUSCATION") != "YES") {
+                std::random_device random;
+                // Preserve the marker, the constant pointer discriminator, and
+                // the three bits encoded separately by the slot permutation.
+                tags.obfuscator = ((static_cast<Address>(random()) << 32) | random()) & 0x3ffffffffffffff8ULL;
+                if (!tags.obfuscator) tags.obfuscator = 8;
+                std::shuffle(tags.permutation.begin(), tags.permutation.begin() + 7, random);
+            }
+            process.objc_tags = encoding;
         }
         const auto data = [this](const char* name, Address address) {
             process.install_export(objc_library, name, {address, ExportKind::data});

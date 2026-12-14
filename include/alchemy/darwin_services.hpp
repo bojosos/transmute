@@ -20,7 +20,11 @@ public:
     void install();
     // Called only for a fork continuation, before image loading and after
     // binding respectively. No guest code may run between these two steps.
-    static std::vector<std::uint64_t> prepare_fork(transmute::ReferenceEngine& engine, const ChildLaunch& launch);
+    struct ForkLayout {
+        std::vector<std::uint64_t> bases;
+        std::optional<ProcessContext::ObjcTags> tags;
+    };
+    static ForkLayout prepare_fork(transmute::ReferenceEngine& engine, const ChildLaunch& launch);
     void restore_fork(const ChildLaunch& launch);
     // A forkpty child takes control only after the guest's atfork callbacks.
     void attach_fork_terminal();

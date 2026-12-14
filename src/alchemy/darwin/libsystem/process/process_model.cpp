@@ -671,7 +671,7 @@ std::vector<ChildFd> child_descriptors(const Overlay& table, const std::set<int>
 }
 } // namespace
 
-std::vector<std::uint64_t> DarwinServices::prepare_fork(transmute::ReferenceEngine& engine, const ChildLaunch& launch) {
+DarwinServices::ForkLayout DarwinServices::prepare_fork(transmute::ReferenceEngine& engine, const ChildLaunch& launch) {
     return ForkSnapshot::prepare(engine, launch);
 }
 

@@ -8,7 +8,7 @@
 namespace alchemy {
 
 class ForkSnapshot {
-    static constexpr std::uint64_t version = 0x424b524f464d4c41ULL;
+    static constexpr std::uint64_t version = 0x434b524f464d4c41ULL;
     static constexpr std::uint64_t pty_tag = 0x31305954504d4c41ULL; // ALMPTY01
     static constexpr std::size_t max_ranges = 65536;
     using Memory = transmute::GuestMemory;
@@ -63,6 +63,33 @@ class ForkSnapshot {
             return {lower, upper};
         }
     };
+
+    static void write_tags(Writer& out, const ProcessContext& context) {
+        const auto& tags = context.objc_tags;
+        out.word(tags.has_value());
+        if (!tags) return;
+        out.word(tags->enabled);
+        out.word(tags->obfuscator);
+        std::ranges::copy(tags->permutation, out.append(tags->permutation.size()).begin());
+    }
+
+    static std::optional<ProcessContext::ObjcTags> read_tags(Reader& in) {
+        if (!in.count(1)) return std::nullopt;
+        ProcessContext::ObjcTags tags;
+        tags.enabled = in.count(1) != 0;
+        tags.obfuscator = in.word();
+        if ((tags.obfuscator & 0xc000000000000007ULL) || (!tags.enabled && tags.obfuscator)) Reader::bad();
+        const auto bytes = in.take(tags.permutation.size());
+        unsigned seen{};
+        for (std::size_t i = 0; i < bytes.size(); ++i) {
+            const auto slot = bytes[i];
+            if (slot > 7 || (seen & (1U << slot)) || (i == 7 && slot != 7) ||
+                (!tags.obfuscator && slot != i)) Reader::bad();
+            seen |= 1U << slot;
+            tags.permutation[i] = slot;
+        }
+        return tags;
+    }
 
     // A guest block inherited from malloc now owns a guest mapping. Register
     // it with the normal release path, never with the child's native heap.
@@ -422,7 +449,7 @@ private:
 
 public:
     template<class Engine>
-    static std::vector<std::uint64_t> prepare(Engine& engine, const ChildLaunch& launch) {
+    static DarwinServices::ForkLayout prepare(Engine& engine, const ChildLaunch& launch) {
         if constexpr (requires { engine.prepare_fork_stack(0, 0); }) {
             Reader in{launch.fork_snapshot};
             const auto [lower, upper] = in.stack();
@@ -432,7 +459,7 @@ public:
                 base = in.word();
                 if (base < 0x100000000ULL || (base & (darwin_arm64_page_size - 1))) Reader::bad();
             }
-            return bases;
+            return {std::move(bases), read_tags(in)};
         } else throw std::runtime_error("process fork requires alchemy-fx");
     }
 
@@ -569,6 +596,7 @@ public:
         const auto images = context.images();
         out.word(images.size());
         for (const auto& image : images) out.word(image.header);
+        write_tags(out, context);
         write_pools(out, context, *thread);
         out.word(s.sp);
         for (auto reg : s.x) out.word(reg);
@@ -651,6 +679,7 @@ public:
         const auto images = context.images();
         in.expect(images.size(), "image count");
         for (const auto& image : images) in.expect(image.header, "image base");
+        if (read_tags(in) != context.objc_tags) Reader::bad();
         read_pools(in, context, *thread);
         transmute::CpuState state{};
         state.sp = in.word();

@@ -265,6 +265,15 @@ public:
     // process. Their default forwarding handler belongs to Foundation,
     // and becomes active if the guest subsequently loads a framework.
     std::atomic<bool> objc_runtime_only{};
+    // Split tags are values, not allocations. A child needs the same
+    // encoding before any provider registers its decoder or creates a tag.
+    struct ObjcTags {
+        bool enabled{};
+        std::uint64_t obfuscator{};
+        std::array<std::uint8_t, 8> permutation{0, 1, 2, 3, 4, 5, 6, 7};
+        bool operator==(const ObjcTags&) const = default;
+    };
+    std::optional<ObjcTags> objc_tags;
     // Chosen before installing the CRT. Once the guest has used a dynamic
     // loader handle or expanded its providers, replaying only the launch
     // image would lose state, even after a later dlclose.
