@@ -1,13 +1,19 @@
 /* Declarations only. Alchemy provides the implementations at run time. */
 #pragma once
 #include <math.h>
+#include <stdio.h>
 #import <objc/NSObject.h>
 #import <CoreFoundation/CoreFoundation.h>
 
-@class NSData, NSError, NSEnumerator;
+@class NSData, NSError, NSEnumerator, NSDictionary;
 enum { NSNotFound = __LONG_MAX__, NSUTF8StringEncoding = 4 };
 
 @interface NSException : NSObject
+- (instancetype)initWithName:(NSString *)name reason:(NSString *)reason userInfo:(NSDictionary *)info;
+@end
+@interface NSObject (NSKeyValueObserverRegistration)
+- (void)addObserver:(NSObject *)observer forKeyPath:(NSString *)path options:(NSUInteger)options context:(void *)context;
+- (void)removeObserver:(NSObject *)observer forKeyPath:(NSString *)path;
 @end
 @interface NSAutoreleasePool : NSObject
 @end
@@ -50,6 +56,7 @@ typedef struct {
 + (instancetype)arrayWithArray:(NSArray *)source;
 + (instancetype)arrayWithObjects:(id)first, ...;
 + (instancetype)arrayWithObjects:(const __unsafe_unretained id *)values count:(NSUInteger)count;
+- (NSArray *)arrayByAddingObject:(id)object;
 - (NSUInteger)count;
 - (NSUInteger)indexOfObject:(id)object;
 - (id)objectAtIndex:(NSUInteger)index;

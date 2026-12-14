@@ -1,5 +1,6 @@
 /* Declarations used by the objc4 layout and reference-counting tests. */
 #pragma once
+#include <dispatch/dispatch.h>
 typedef const void *CFTypeRef;
 typedef long CFIndex;
 typedef unsigned long CFTypeID;
