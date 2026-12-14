@@ -1801,13 +1801,22 @@ public:
         int standard{-1};
         bool readable{}, writable{}, directory{}, cloexec{}, random_device{}, pipe{}, null_device{};
         bool popen_endpoint{}; // descriptor-local, set before publication and never copied by dup
-        // Pipe status flags (O_NONBLOCK), shared by every descriptor of the open pipe end.
-        std::shared_ptr<std::atomic<std::uint32_t>> pipe_status;
+        // A pipe end or an open PTY slave shares O_NONBLOCK with its dup
+        // aliases. Separate slave opens use the same transport independently.
+        std::shared_ptr<std::atomic<std::uint32_t>> stream_status;
         std::atomic<bool> closed{};
         std::uint64_t flags{};
         std::shared_ptr<std::uint64_t> random_flags;
         std::shared_ptr<FlockOwner> flock_owner;
         std::shared_ptr<NetworkSocket> socket;
+        std::uint32_t socket_flags() const {
+            return stream_status ? static_cast<std::uint32_t>(flags & 3) | stream_status->load()
+                                 : socket->status_flags.load();
+        }
+        void set_socket_nonblocking(bool enabled) {
+            if (stream_status) stream_status->store(enabled ? 4U : 0U);
+            else socket->status_flags = 2U | (enabled ? 4U : 0U);
+        }
         std::shared_ptr<NetworkQueue> queue;
         bool socket_alias_released{};
         bool guest_root{};   // opened as "/" (its host directory is also /Volumes/<drive>'s): path_at, F_GETPATH
@@ -2566,18 +2575,21 @@ public:
         throw ServiceError{emfile};
     }
     int add_file(std::shared_ptr<File> value) {
+        std::lock_guard lock(mutex);
+        return add_file_locked(value);
+    }
+    int add_file_locked(const std::shared_ptr<File>& value) {
         if (overlay) {
-            const int limit = nofile_limit();
+            const int limit = nofile_limit_locked();
             // POSIX: the lowest free descriptor (a closed standard stream included).
             int descriptor = 0; while (descriptor < limit && overlay->slots.contains(descriptor)) ++descriptor;
             if (descriptor >= limit) throw ServiceError{emfile};
             const bool cloexec = value->cloexec;
-            overlay->slots[descriptor] = OverlaySlot{std::move(value), cloexec};
+            overlay->slots[descriptor] = OverlaySlot{value, cloexec};
             return descriptor;
         }
-        std::lock_guard lock(mutex);
         const int descriptor = free_descriptor_locked(0);
-        files.emplace(descriptor, std::move(value));
+        files.emplace(descriptor, value);
         if (descriptor < 3) closed_standard[static_cast<std::size_t>(descriptor)] = false;
         return descriptor;
     }
@@ -2619,7 +2631,7 @@ public:
             }
             copy->standard = original->standard; copy->flags = original->flags;
             copy->random_device = original->random_device; copy->random_flags = original->random_flags;
-            copy->pipe = original->pipe; copy->pipe_status = original->pipe_status; copy->null_device = original->null_device;
+            copy->pipe = original->pipe; copy->stream_status = original->stream_status; copy->null_device = original->null_device;
             copy->flock_owner = original->flock_owner;
             if (copy->flock_owner) ++copy->flock_owner->aliases;
             copy->socket = original->socket;
@@ -3078,10 +3090,10 @@ public:
     std::uint64_t read(transmute::GuestMemory& memory, int descriptor, std::uint64_t address, std::uint64_t size) {
         if (size > INT64_MAX) throw ServiceError{einval};
         auto record = descriptor_file(descriptor);
-        if (record && record->socket)
-            return record->socket->terminal ? terminal_read(memory, record, address, size) : network_io(memory, record, address, size, 0, false);
         if (record) { if (record->directory) throw ServiceError{eisdir}; if (!record->readable) throw ServiceError{ebadf}; }
         else if (descriptor != 0) throw ServiceError{ebadf};
+        if (record && record->socket)
+            return record->socket->terminal ? terminal_read(memory, record, address, size) : network_io(memory, record, address, size, 0, false);
         if (record && record->pipe) return pipe_read(memory, record, address, size);
         validate(memory, address, size, true);
         std::array<std::uint8_t, 65536> buffer;   // only the received bytes are copied out (no zero fill)

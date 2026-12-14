@@ -95,6 +95,8 @@ static int fork_terminal(int process_mode) {
             sigprocmask(SIG_BLOCK, &blocked, NULL)) _exit(88);
         if (write(1, "R", 1) != 1 || !read_byte(0, 'Q')) _exit(85);
         if (sigpending(&pending) || sigismember(&pending, SIGINT) != 1) _exit(89);
+        const int input = open("/dev/tty", O_RDONLY | O_NONBLOCK);
+        if (input < 0 || dup2(input, 0) != 0 || close(input) || fcntl(1, F_GETFL) != O_RDWR) _exit(97);
         char *replacement[] = {(*_NSGetArgv())[0], "--fork-terminal-exec", name, NULL};
         execve(replacement[0], replacement, environ);
         _exit(93);
@@ -114,6 +116,8 @@ static int spawn_terminal(char *program) {
     int master, slave, signal_pipe[2];
     char name[128], next_name[128];
     if (openpty(&master, &slave, name, NULL, &size) || pipe(signal_pipe)) return 0;
+    const int output = open(name, O_WRONLY | O_NONBLOCK | O_NOCTTY);
+    if (output < 0) return 0;
     char *args[] = {program, "--spawn-terminal", name, NULL};
     posix_spawn_file_actions_t actions;
     pid_t pid;
@@ -121,12 +125,13 @@ static int spawn_terminal(char *program) {
     // cannot generate a hangup. The child reads its attributes on cue.
     if (posix_spawn_file_actions_init(&actions) ||
         posix_spawn_file_actions_adddup2(&actions, signal_pipe[0], 0) ||
-        posix_spawn_file_actions_adddup2(&actions, slave, 1) ||
+        posix_spawn_file_actions_adddup2(&actions, output, 1) ||
         posix_spawn_file_actions_addclose(&actions, signal_pipe[0]) ||
         posix_spawn_file_actions_addclose(&actions, signal_pipe[1]) ||
         posix_spawn_file_actions_addclose(&actions, slave) ||
+        posix_spawn_file_actions_addclose(&actions, output) ||
         posix_spawn(&pid, program, &actions, NULL, args, NULL)) return 0;
-    if (close(master) || close(slave) || close(signal_pipe[0]) || posix_spawn_file_actions_destroy(&actions)) return 0;
+    if (close(master) || close(slave) || close(output) || close(signal_pipe[0]) || posix_spawn_file_actions_destroy(&actions)) return 0;
     size.ws_row = 18;
     size.ws_col = 64;
     if (openpty(&master, &slave, next_name, NULL, &size)) return 0;
@@ -528,6 +533,8 @@ int main(int argc, char **argv) {
         const pid_t self = getpid();
         const int tty = open("/dev/tty", O_RDWR);
         if (tty < 0 || tcgetsid(tty) != self || tcgetpgrp(0) != self || getsid(0) != self) return 94;
+        if (fcntl(0, F_GETFL) != (O_RDONLY | O_NONBLOCK) || fcntl(tty, F_GETFL) != O_RDWR ||
+            write(0, "x", 1) != -1 || errno != EBADF) return 98;
         const char *path = ttyname(tty);
         if (!path || strcmp(path, argv[2]) || close(tty)) return 95;
         return write(2, "A", 1) == 1 ? 0 : 96;
@@ -535,6 +542,8 @@ int main(int argc, char **argv) {
     if (argc == 3 && !strcmp(argv[1], "--spawn-terminal")) {
         struct winsize size;
         if (!read_byte(0, 'G') || !isatty(1)) return 90;
+        char byte;
+        if (fcntl(1, F_GETFL) != (O_WRONLY | O_NONBLOCK) || read(1, &byte, 1) != -1 || errno != EBADF) return 99;
         const char *path = ttyname(1);
         if (!path || strcmp(path, argv[2])) return 91;
         return !ioctl(1, TIOCGWINSZ, &size) && size.ws_row == 39 && size.ws_col == 93 ? 0 : 92;

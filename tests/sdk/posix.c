@@ -36,6 +36,18 @@ static int terminal_errors(int fd, int expected) {
            tcsendbreak(fd, 0) == -1 && errno == expected;
 }
 
+static int terminal_full_table(const char *name, int last) {
+    struct rlimit saved;
+    if (getrlimit(RLIMIT_NOFILE, &saved)) return 0;
+    // The most recent open filled the lowest available slot.
+    const struct rlimit limit = {(rlim_t)(last + 1), saved.rlim_max};
+    if (setrlimit(RLIMIT_NOFILE, &limit)) return 0;
+    const int fd = open(name, O_RDWR | O_NOCTTY | O_NONBLOCK);
+    const int full = fd == -1 && errno == EMFILE;
+    if (fd >= 0) close(fd);
+    return !setrlimit(RLIMIT_NOFILE, &saved) && full;
+}
+
 static int check_terminal(void) {
     int channel[2];
     if (pipe(channel) || !terminal_errors(channel[0], ENOTTY) || close(channel[0]) ||
@@ -47,10 +59,30 @@ static int check_terminal(void) {
     const char *path = ptsname(master);
     if (!path || ptsname_r(master, name, sizeof name) || strcmp(name, path) ||
         ioctl(master, TIOCPTYGNAME, actual) || strcmp(name, actual)) return 102;
+    // Failed opens must neither consume the unopened slave nor alter an
+    // existing descriptor's status flags.
+    if (!terminal_full_table(name, master)) return 111;
     const int slave = open(name, O_RDWR | O_NOCTTY);
     pid_t sid = -1;
     if (slave < 0 || tcgetsid(slave) != -1 || errno != ENOTTY ||
         ioctl(master, TIOCGSID, &sid) != -1 || errno != ENOTTY || sid != -1) return 103;
+    if (!terminal_full_table(name, slave) || fcntl(slave, F_GETFL) != O_RDWR) return 112;
+    const int reader = open(name, O_RDONLY | O_NOCTTY | O_NONBLOCK);
+    const int writer = open(name, O_WRONLY | O_NOCTTY | O_NONBLOCK);
+    const int alias = dup(writer);
+    char byte;
+    if (reader < 0 || writer < 0 || alias < 0 ||
+        fcntl(reader, F_GETFL) != (O_RDONLY | O_NONBLOCK) ||
+        fcntl(alias, F_GETFL) != (O_WRONLY | O_NONBLOCK) ||
+        fcntl(slave, F_GETFL) != O_RDWR ||
+        read(alias, &byte, 1) != -1 || errno != EBADF ||
+        write(reader, "x", 1) != -1 || errno != EBADF) return 113;
+    int blocking = 0;
+    if (ioctl(alias, FIONBIO, &blocking) || fcntl(writer, F_GETFL) != O_WRONLY ||
+        fcntl(reader, F_GETFL) != (O_RDONLY | O_NONBLOCK) ||
+        fcntl(writer, F_SETFL, O_WRONLY | O_NONBLOCK) ||
+        fcntl(alias, F_GETFL) != (O_WRONLY | O_NONBLOCK) ||
+        close(alias) || close(reader) || close(writer)) return 114;
 
     struct termios mode;
     if (tcgetattr(slave, &mode) || cfsetspeed(&mode, B38400) ||

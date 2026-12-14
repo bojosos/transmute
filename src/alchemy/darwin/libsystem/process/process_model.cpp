@@ -338,7 +338,7 @@ std::array<int, 2> DarwinServices::Impl::create_pipe(bool cloexec, PopenEnd pare
         record->readable = reading; record->writable = !reading; record->flags = reading ? 0 : 1;
         record->cloexec = cloexec;
         record->popen_endpoint = parent_end == (reading ? PopenEnd::reader : PopenEnd::writer);
-        record->pipe_status = std::make_shared<std::atomic<std::uint32_t>>(0);
+        record->stream_status = std::make_shared<std::atomic<std::uint32_t>>(0);
         return record;
     };
     auto reader = make(read_native, true), writer = make(write_native, false);
@@ -388,7 +388,7 @@ std::uint64_t DarwinServices::Impl::pipe_read(transmute::GuestMemory& memory, co
                 return *received;
             }
         }
-        if (record->pipe_status->load() & 4) throw ServiceError{eagain_error};
+        if (record->stream_status->load() & 4) throw ServiceError{eagain_error};
         if (process_exiting(context)) throw ServiceError{89};
         if (delay.count()) std::this_thread::sleep_for(delay); else std::this_thread::yield();
         delay = std::min<std::chrono::microseconds>(delay * 2 + std::chrono::microseconds(100), std::chrono::milliseconds(10));
@@ -510,7 +510,7 @@ bool DarwinServices::Impl::install_descriptor(const ChildFd& fd) {
         record->native = handle;   // O_APPEND is in record->flags
         if (type == host::files::Kind::pipe) {
             record->pipe = true;
-            record->pipe_status = std::make_shared<std::atomic<std::uint32_t>>(static_cast<std::uint32_t>(fd.flags & 4));
+            record->stream_status = std::make_shared<std::atomic<std::uint32_t>>(static_cast<std::uint32_t>(fd.flags & 4));
         } else if (type == host::files::Kind::character) {
             record->null_device = true;
             // Both virtual devices use a host null handle.
@@ -539,7 +539,12 @@ bool DarwinServices::Impl::install_descriptor(const ChildFd& fd) {
             if (socket->terminal->local || !host::sections::same(attributes.get(), socket->terminal->section))
                 throw std::runtime_error("inherited PTY attributes do not match the terminal");
         }
-        record->socket = std::move(socket); record->readable = record->writable = true; record->flags = 2;
+        if (fd.terminal && !fd.terminal_master) {
+            record->stream_status = std::make_shared<std::atomic<std::uint32_t>>(static_cast<std::uint32_t>(fd.flags & 4));
+        } else {
+            record->readable = record->writable = true; record->flags = 2;
+        }
+        record->socket = std::move(socket);
     } else return false;
     std::lock_guard lock(mutex);
     files[fd.fd] = std::move(record);
@@ -649,8 +654,9 @@ std::vector<ChildFd> child_descriptors(const Overlay& table, const std::set<int>
         else if (record.socket) {
             entry.kind = ChildFdKind::socket; entry.handle = static_cast<std::uint64_t>(record.socket->handle.value);
             entry.socket_domain = record.socket->domain; entry.socket_type = record.socket->type; entry.socket_protocol = record.socket->protocol;
-            entry.flags = record.socket->status_flags.load() & 4;
+            entry.flags = record.socket_flags() & 4;
             if (record.socket->terminal) {
+                entry.flags |= record.flags & 3;
                 entry.terminal = record.socket->terminal->number + 1;
                 entry.terminal_master = record.socket->terminal_master;
                 entry.terminal_section = record.socket->terminal->section.value;
@@ -662,7 +668,7 @@ std::vector<ChildFd> child_descriptors(const Overlay& table, const std::set<int>
             entry.kind = ChildFdKind::handle;
             entry.handle = static_cast<std::uint64_t>(record.native.value);
             entry.flags = (record.readable && record.writable ? 2 : record.writable ? 1 : 0) | (record.flags & 8) |
-                (record.pipe ? (record.pipe_status->load() & 4) : 0);
+                (record.pipe ? (record.stream_status->load() & 4) : 0);
             entry.path = path_text(record.path);
         } else continue;
         result.push_back(std::move(entry));
@@ -727,7 +733,7 @@ void DarwinServices::Impl::install_process_services() {
         out.kind = 1;
         out.handle = *copy;
         out.flags = (record->readable && record->writable ? 2 : record->writable ? 1 : 0) | (record->flags & 8) |
-            (record->pipe && record->pipe_status ? (record->pipe_status->load() & 4) : 0);
+            (record->pipe && record->stream_status ? (record->stream_status->load() & 4) : 0);
         out.path = path_text(record->path);
         return out;
     };
@@ -746,7 +752,7 @@ void DarwinServices::Impl::install_process_services() {
             record->native = handle;   // O_APPEND is in record->flags
             if (type == host::files::Kind::pipe) {
                 record->pipe = true;
-                record->pipe_status = std::make_shared<std::atomic<std::uint32_t>>(static_cast<std::uint32_t>(in.flags & 4));
+                record->stream_status = std::make_shared<std::atomic<std::uint32_t>>(static_cast<std::uint32_t>(in.flags & 4));
             } else if (type == host::files::Kind::character) {
                 record->null_device = true;
                 record->path = in.path == "/dev/zero" ? "/dev/zero" : "/dev/null";

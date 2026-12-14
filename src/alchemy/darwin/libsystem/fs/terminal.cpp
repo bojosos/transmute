@@ -207,10 +207,14 @@ int DarwinServices::Impl::open_master_terminal(std::uint64_t flags) {
     terminal->master_socket = master;
     if (flags & 4) master->status_flags |= 4U;   // O_NONBLOCK
     terminal->unopened = std::move(slave);
-    { std::lock_guard lock(mutex); terminals[terminal->number] = terminal; }
-    const auto descriptor = add_socket(std::move(master));
-    if (flags & 0x1000000) set_descriptor_cloexec(descriptor, true);   // O_CLOEXEC
-    return descriptor;
+    auto record = std::make_shared<File>();
+    record->socket = std::move(master);
+    record->readable = record->writable = true;
+    record->flags = 2;
+    record->cloexec = (flags & 0x1000000) != 0;
+    std::lock_guard lock(mutex);
+    terminals[terminal->number] = terminal;
+    return add_file_locked(record);
 }
 
 static std::shared_ptr<Terminal> open_terminal_section(std::uint32_t number) {
@@ -270,6 +274,7 @@ std::optional<int> DarwinServices::Impl::open_pseudo_terminal(const std::filesys
     const bool controlling = path == "/dev/tty";
     if (!number && !controlling) return std::nullopt;
     if (flags & 0x100000) throw ServiceError{enotdir};   // O_DIRECTORY
+    if ((flags & 3) == 3) throw ServiceError{einval};
     // A slave end this process already has (one it inherited), else the
     // master's slave end on its first open here.
     std::shared_ptr<NetworkSocket> slave;
@@ -280,24 +285,31 @@ std::optional<int> DarwinServices::Impl::open_pseudo_terminal(const std::filesys
         if (controlling ? static_cast<std::uint32_t>(terminal_session(*socket->terminal->shared)) == terminal_sid()
                         : socket->terminal->number == *number) slave = socket;
     };
-    if (overlay) for (const auto& [descriptor, slot] : overlay->slots) consider(slot.file);
-    else { std::lock_guard lock(mutex); for (const auto& [descriptor, record] : files) consider(record); }
-    if (slave) ++slave->aliases;
-    else if (controlling) throw ServiceError{enxio};
-    else if (const auto terminal = terminal_for(*number)) {
-        std::lock_guard lock(terminal->gate);
-        if (terminal->unopened) {
-            slave = std::move(terminal->unopened);
-            slave->terminal = terminal; slave->terminal_master = false;
-        }
-    }
-    if (!slave) throw ServiceError{enxio};
-    if (flags & 4) slave->status_flags |= 4U;   // O_NONBLOCK
     auto record = std::make_shared<File>();
-    record->socket = slave;
     record->readable = (flags & 3) != 1; record->writable = (flags & 3) != 0;
     record->flags = flags & 3; record->cloexec = (flags & 0x1000000) != 0;
-    const auto fd = add_file(std::move(record));
+    record->stream_status = std::make_shared<std::atomic<std::uint32_t>>(static_cast<std::uint32_t>(flags & 4));
+    int fd;
+    {
+        std::lock_guard lock(mutex);
+        if (overlay) for (const auto& [descriptor, slot] : overlay->slots) consider(slot.file);
+        else for (const auto& [descriptor, entry] : files) consider(entry);
+        std::shared_ptr<Terminal> first;
+        if (!slave) {
+            if (controlling) throw ServiceError{enxio};
+            const auto found = terminals.find(*number);
+            if (found != terminals.end()) first = found->second.lock();
+            if (!first || !first->unopened) throw ServiceError{enxio};
+        }
+        // Publish under the same lock as the lookup. An EMFILE or allocation
+        // failure must leave the master's unopened peer available for retry.
+        fd = add_file_locked(record);
+        if (first) {
+            slave = std::move(first->unopened);
+            slave->terminal = std::move(first);
+        } else ++slave->aliases;
+        record->socket = slave;
+    }
     if (!controlling && !overlay && !(flags & 0x20000) && own_sid == own_pid) {
         // A terminal already owned by another session may still be opened.
         try { claim_terminal(slave); } catch (const ServiceError&) {}

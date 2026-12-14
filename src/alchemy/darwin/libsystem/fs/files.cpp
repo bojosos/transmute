@@ -1126,8 +1126,8 @@ void DarwinServices::Impl::install_python_services() {
         if (command == 0 || command == 67)
             return static_cast<std::uint64_t>(duplicate(descriptor, static_cast<std::int32_t>(m.read32(s.sp)), {}, command == 67));
         if (command == 1) return static_cast<std::uint64_t>(descriptor_cloexec(descriptor));
-        if (command == 3) { if (!record) return std::uint64_t{descriptor == 0 ? 0ULL : 1ULL}; std::lock_guard lock(record->mutex); if (record->closed) throw ServiceError{ebadf}; if (record->socket) return static_cast<std::uint64_t>(record->socket->status_flags.load());
-            if (record->pipe) return (record->flags & 3) | record->pipe_status->load();
+        if (command == 3) { if (!record) return std::uint64_t{descriptor == 0 ? 0ULL : 1ULL}; std::lock_guard lock(record->mutex); if (record->closed) throw ServiceError{ebadf}; if (record->socket) return static_cast<std::uint64_t>(record->socket_flags());
+            if (record->pipe) return (record->flags & 3) | record->stream_status->load();
             // As xnu's F_GETFL: the access mode and the status flags (O_NONBLOCK, O_APPEND, O_ASYNC,
             // O_FSYNC, O_DSYNC), never the open-time flags (O_CREAT, O_EXCL, O_TRUNC, O_CLOEXEC...).
             return record->random_device ? *record->random_flags : record->flags & std::uint64_t{3 | 4 | 8 | 0x40 | 0x80 | 0x400000}; }
@@ -1142,8 +1142,9 @@ void DarwinServices::Impl::install_python_services() {
         if (command == 4) {
             if (record && record->socket) {
                 std::lock_guard lock(record->mutex); if (record->closed) throw ServiceError{ebadf};
-                if (argument & ~(2ULL | 4ULL | 0x1000000ULL)) throw ServiceError{einval};
-                record->socket->status_flags = 2U | static_cast<std::uint32_t>(argument & 4); return std::uint64_t{0};
+                const auto access = record->socket->terminal ? 3ULL : 2ULL;
+                if (argument & ~(access | 4ULL | 0x1000000ULL)) throw ServiceError{einval};
+                record->set_socket_nonblocking((argument & 4) != 0); return std::uint64_t{0};
             }
             if (record && record->random_device) {
                 std::lock_guard lock(record->mutex);
@@ -1153,7 +1154,7 @@ void DarwinServices::Impl::install_python_services() {
             if (record && record->pipe) {
                 // O_NONBLOCK is honoured by pipe reads (PeekNamedPipe); O_APPEND has no meaning.
                 std::lock_guard lock(record->mutex); if (record->closed) throw ServiceError{ebadf};
-                record->pipe_status->store(static_cast<std::uint32_t>(argument & 4)); return std::uint64_t{0};
+                record->stream_status->store(static_cast<std::uint32_t>(argument & 4)); return std::uint64_t{0};
             }
             if (record && record->null_device) {
                 std::lock_guard lock(record->mutex);

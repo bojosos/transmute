@@ -717,11 +717,11 @@ std::uint64_t DarwinServices::Impl::network_io(transmute::GuestMemory& memory, c
                 std::span(bytes.data() + static_cast<std::size_t>(transferred), static_cast<std::size_t>(count)));
             transferred += static_cast<std::uint64_t>(count);
             if (!sending && peer) write_network_address(memory, peer, peer_length, source, socket->domain);
-            if (!sending && socket->type == 1 && (flags & 0x40) && count && transferred < size && !(socket->status_flags & 4)) continue;
+            if (!sending && socket->type == 1 && (flags & 0x40) && count && transferred < size && !(record->socket_flags() & 4)) continue;
             return transferred;
         }
         if (error != 35) { if (transferred) return transferred; throw ServiceError{error}; }
-        if ((socket->status_flags & 4) || (flags & 0x80)) { if (transferred) return transferred; throw ServiceError{35}; }
+        if ((record->socket_flags() & 4) || (flags & 0x80)) { if (transferred) return transferred; throw ServiceError{35}; }
         if (std::chrono::steady_clock::now() >= deadline) { if (transferred) return transferred; throw ServiceError{35}; }
         std::this_thread::sleep_for(std::chrono::milliseconds(1));
     }

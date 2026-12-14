@@ -307,7 +307,7 @@ void DarwinServices::Impl::install_process_identity() {
             std::lock_guard lock(record->mutex); if (record->closed) throw ServiceError{ebadf};
             if (s.x[1] == 0x8004667e) {
                 validate(m, argument, 4, false);
-                record->socket->status_flags = 2U | (m.read32(argument) ? 4U : 0U);
+                record->set_socket_nonblocking(m.read32(argument) != 0);
             } else {
                 validate(m, argument, 4, true); std::lock_guard gate(record->socket->gate);
                 const auto count = host::net::readable_bytes(record->socket->handle);
@@ -322,7 +322,7 @@ void DarwinServices::Impl::install_process_identity() {
             validate(m, argument, 4, false);
             const auto nonblocking = m.read32(argument) ? 4U : 0U;
             std::lock_guard lock(record->mutex); if (record->closed) throw ServiceError{ebadf};
-            if (record->pipe) record->pipe_status->store(nonblocking);
+            if (record->pipe) record->stream_status->store(nonblocking);
             else if (record->random_device) *record->random_flags = nonblocking;
             else record->flags = (record->flags & ~4ULL) | nonblocking;
             return 0;
