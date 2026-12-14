@@ -80,6 +80,35 @@ void ordinary_and_small_methods() {
     f.relative(base + 1032, base + 8);
     require(f.parse()[0].classes[0].methods[0].implementation == code, "indirect small method mismatch");
 }
+void nullable_method_types() {
+    Fixture f;
+    f.engine.write32(base + 1024, 0x8000000c);
+    f.relative(base + 1032, base + 8); f.relative(base + 1040, code);
+    f.relative(base + 1036, base + 600);
+    rejects([&] { static_cast<void>(f.parse()); }, "empty name or type string");
+    f.engine.write32(base + 1036, 0);
+    alchemy::ObjcRuntime runtime(f.process);
+    runtime.prepare_images(std::span(&f.image, 1));
+    const auto call = [&](std::string_view name, std::initializer_list<std::uint64_t> arguments) {
+        const auto symbol = f.process.resolve(alchemy::objc_library, name);
+        require(symbol.has_value(), "missing method reflection API");
+        return f.engine.invoke_callback(symbol->address, std::span(arguments.begin(), arguments.size()));
+    };
+    const auto cls = runtime.find_class("Fixture"), sel = runtime.selector("value");
+    f.text(base + 600, "Mirror");
+    const auto copy = call("_objc_duplicateClass", {cls, base + 600, 0});
+    const auto original = call("_class_getInstanceMethod", {cls, sel});
+    const auto duplicate = call("_class_getInstanceMethod", {copy, sel});
+    require(original && duplicate && original != duplicate, "duplicate did not get its own method");
+    for (const auto method : {original, duplicate}) {
+        const auto description = call("_method_getDescription", {method});
+        require(call("_method_getName", {method}) == sel && call("_method_getImplementation", {method}) == code &&
+                !call("_method_getTypeEncoding", {method}) && !call("_method_getNumberOfArguments", {method}) &&
+                description && !f.engine.read64(description + 8), "NULL encoding lost during method realization");
+    }
+    require(call("_method_setImplementation", {original, code + 4}) == code &&
+            call("_method_getImplementation", {duplicate}) == code, "replacement mutated another class's method");
+}
 void supplied_class_lists() {
     Fixture f;
     alchemy::ObjcRuntime runtime(f.process);
@@ -443,7 +472,7 @@ void forbids_associated_objects() {
 
 int main() {
     try {
-        ordinary_and_small_methods(); supplied_class_lists(); duplicate_class_lifetimes();
+        ordinary_and_small_methods(); nullable_method_types(); supplied_class_lists(); duplicate_class_lifetimes();
         ivars_categories_and_nonlazy_lists(); malformed_metadata_is_transactional();
         weak_class_lifetimes(); absent_category_payload();
         static_classes_cannot_impersonate_realized_classes(); protocols_and_references(); forbids_associated_objects();

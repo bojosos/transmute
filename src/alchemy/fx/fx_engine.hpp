@@ -162,6 +162,9 @@ public:
     // and arm the next run() to continue from the caller's saved registers.
     void prepare_fork_stack(std::uint64_t lower, std::uint64_t upper);
     void resume_fork(const CpuState& state);
+    // On the owning thread, only run()'s main guest frame can be restored.
+    // invoke_callback() also runs at depth one during startup and teardown.
+    [[nodiscard]] bool can_snapshot_fork() const noexcept { return main_ && in_main_run_ && depth_ == 1; }
     std::uint64_t invoke_callback(std::uint64_t address, std::uint64_t argument);
     std::uint64_t invoke_callback(std::uint64_t address, std::span<const std::uint64_t> arguments);
     // Full-register host->guest call: x0..x7, x8 (indirect result), q0..q7
@@ -268,6 +271,7 @@ private:
     bool main_{};
     bool stack_ready_{};
     bool initial_sp_set_{};
+    bool in_main_run_{};
     unsigned depth_{};          // run/invoke_callback frames active on the owning thread
     std::mutex stack_lock_;     // stack_bounds() may run on another thread
     struct Stack;

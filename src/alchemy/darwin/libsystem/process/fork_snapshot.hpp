@@ -8,7 +8,7 @@
 namespace alchemy {
 
 class ForkSnapshot {
-    static constexpr std::uint64_t version = 0x364b524f464d4c41ULL;
+    static constexpr std::uint64_t version = 0x374b524f464d4c41ULL;
     static constexpr std::size_t max_ranges = 65536;
     using Memory = transmute::GuestMemory;
     using Range = std::pair<std::uint64_t, std::uint64_t>;
@@ -73,6 +73,38 @@ class ForkSnapshot {
         engine.map_memory(address, size);
         if (!context.allocations_.emplace(address, size).second) Reader::bad();
         if (!bytes.empty()) engine.write_bytes(address, bytes);
+    }
+
+    // Guest stack frames keep opaque pool tokens, including the first
+    // placeholder (1). Preserve the issuer too: a recently popped token
+    // can be newer than every token left on the stack.
+    static void write_pools(Writer& out, const ProcessContext& context, const ThreadContext& thread) {
+        if (thread.autorelease_pools.size() > max_ranges) throw ProcessError(12, "too many autorelease pools at fork");
+        if (!thread.unpooled_autoreleases.empty()) throw ProcessError(45, "unpooled autoreleases at fork");
+        out.word(context.next_pool_token_.load(std::memory_order_relaxed));
+        out.word(thread.autorelease_storage);
+        out.word(thread.autorelease_pools.size());
+        for (const auto& pool : thread.autorelease_pools) {
+            if (!pool.objects.empty()) throw ProcessError(45, "pending autoreleases at fork");
+            out.word(pool.token);
+        }
+    }
+
+    static void read_pools(Reader& in, ProcessContext& context, ThreadContext& thread) {
+        const auto next = in.word();
+        if (next < context.next_pool_token_.load(std::memory_order_relaxed) || next == UINT64_MAX ||
+            !thread.autorelease_pools.empty() || !thread.unpooled_autoreleases.empty()) Reader::bad();
+        thread.autorelease_storage = in.count(1) != 0;
+        const auto count = in.count();
+        thread.autorelease_pools.reserve(count);
+        std::uint64_t previous{};
+        for (std::uint32_t i = 0; i < count; ++i) {
+            const auto token = in.word();
+            if (token <= previous || token >= next || (token != 1 && !thread.autorelease_storage)) Reader::bad();
+            thread.autorelease_pools.push_back({token, {}});
+            previous = token;
+        }
+        context.next_pool_token_.store(next, std::memory_order_relaxed);
     }
 
     // Darwin places the pthread handle in slot 0 and the owner token after
@@ -351,10 +383,14 @@ public:
         const auto thread = context.current_thread();
         if (&engine != &context.calling_engine() || context.thread_identities().size() != 1)
             throw ProcessError(45, "process fork requires a single guest main thread");
-        if (!thread->autorelease_pools.empty())
-            throw ProcessError(45, "active autorelease pools at fork");
         if (thread->objc_initializing_depth)
             throw ProcessError(45, "active Objective-C class initialization at fork");
+        if constexpr (requires { engine.can_snapshot_fork(); }) {
+            // A callback's saved outer registers and pending host work are
+            // C++ state, even when its guest pool holds no objects.
+            if (!engine.can_snapshot_fork()) throw ProcessError(45, "fork inside a host callback");
+        }
+        if (thread->exiting_process) throw ProcessError(45, "fork during process cleanup");
         const auto [lower, upper] = engine.stack_bounds();
         if (s.sp < lower || s.sp > upper || (s.sp & 15)) throw ProcessError(45, "fork on an alternate guest stack");
         Writer out;
@@ -362,6 +398,7 @@ public:
         const auto images = context.images();
         out.word(images.size());
         for (const auto& image : images) out.word(image.header);
+        write_pools(out, context, *thread);
         out.word(s.sp);
         for (auto reg : s.x) out.word(reg);
         for (const auto& reg : s.v) { out.word(reg[0]); out.word(reg[1]); }
@@ -430,6 +467,7 @@ public:
         const auto images = context.images();
         in.expect(images.size(), "image count");
         for (const auto& image : images) in.expect(image.header, "image base");
+        read_pools(in, context, *thread);
         transmute::CpuState state{};
         state.sp = in.word();
         if (state.sp < bounds.first || state.sp > bounds.second || (state.sp & 15)) Reader::bad();

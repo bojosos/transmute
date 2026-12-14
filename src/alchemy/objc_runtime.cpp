@@ -367,6 +367,9 @@ struct ObjcRuntime::Impl {
     // objc_duplicateClass shares property_t records with its source. Retiring
     // either class must leave the other class's descriptors usable.
     std::unordered_map<Address, std::size_t> property_records;
+    // Keep an objc_property_t stable even when its original property_t lives
+    // in read-only image data or is shared by a duplicate class.
+    std::unordered_map<Address, Address> replaced_attributes;
     std::map<Address, std::shared_ptr<Protocol>> protocols;
     std::map<std::string, Address, std::less<>> protocol_names;
     std::set<Address> constructing_protocols;   // objc_allocateProtocol'd, not yet registered
@@ -379,7 +382,6 @@ struct ObjcRuntime::Impl {
     std::atomic<bool> has_custom_dealloc_initiation{};
     Address root_allows_weak{}, root_retain_weak{}, root_is_deallocating{}, root_try_retain{};
     const bool debug_pool_allocation = host_environment("OBJC_DEBUG_POOL_ALLOCATION") == "YES";
-    Address next_pool{2}; // 1 is the per-thread empty-pool placeholder.
     // Lock-free views for the dispatch path: classes (and protocol objects,
     // through protocol_marker) and the host handlers of native IMPs.
     AddressMap<Class> class_table;
@@ -422,7 +424,9 @@ struct ObjcRuntime::Impl {
     std::mutex monitor_mutex;
     std::unordered_map<Address, std::shared_ptr<Monitor>> monitors;
     // Hooks the Swift runtime installs (objc_setHook_*); guest functions.
-    std::atomic<Address> get_class_hook{0}, image_name_hook{0}, lazy_namer_hook{0}, copy_fixup_handler{0};
+    std::atomic<Address> get_class_hook{0}, image_name_hook{0}, lazy_namer_hook{0};
+    struct CopyFixup { Address function, module; };
+    std::vector<CopyFixup> copy_fixups;
     // _objc_debug_realized_class_generation_count (guest uint64 data symbol).
     Address realized_class_generation_slot{};
     std::atomic<std::uint64_t> realized_class_generation{0};
@@ -529,7 +533,28 @@ struct ObjcRuntime::Impl {
     }
     void forget_property(Address address) {
         const auto it = property_records.find(address);
-        if (it != property_records.end() && --it->second == 0) property_records.erase(it);
+        if (it != property_records.end() && --it->second == 0) {
+            replaced_attributes.erase(address);
+            property_records.erase(it);
+        }
+    }
+    // Caller holds the runtime mutex. Property mutation and lookup use the
+    // same inherited descriptor, including a category ahead of the base list.
+    Address find_property(Address address, std::string_view name) const {
+        for (auto remaining = classes.size(); address && remaining; --remaining) {
+            const auto value = cls(address);
+            for (const auto& property : value->properties)
+                if (property.name == name) return property.address;
+            address = value->super;
+        }
+        return 0;
+    }
+    Address property_attributes(const transmute::GuestMemory& memory, Address address, bool check = false) {
+        if (!address) return 0;
+        std::lock_guard lock(mutex);
+        if (check && !property_records.contains(address)) throw std::runtime_error("invalid Objective-C property");
+        if (const auto it = replaced_attributes.find(address); it != replaced_attributes.end()) return it->second;
+        return memory.read64(address + 8);
     }
     void advance_class_generation() {
         if (!realized_class_generation_slot) return;
@@ -1067,9 +1092,9 @@ struct ObjcRuntime::Impl {
     }
     // Caller holds the runtime mutex. Encodings are immutable C strings, like
     // those returned by protocol reflection. Only the Method itself is mutable.
-    Method make_method(std::string_view name, Address implementation, const std::string& types) {
+    Method make_method(std::string_view name, Address implementation, Address types) {
         if (!implementation) throw std::runtime_error("Objective-C method has null implementation");
-        Method result{arena_allocate(24), selector(name), implementation, type_string(types)};
+        Method result{arena_allocate(24), selector(name), implementation, types};
         auto& memory = process.main_engine();
         if constexpr (std::endian::native == std::endian::little) {
             const std::array<Address, 3> words{result.selector, result.types, implementation};
@@ -1081,21 +1106,103 @@ struct ObjcRuntime::Impl {
         }
         return result;
     }
+    Method make_method(const ObjcMethodInfo& info) {
+        // The metadata decoder reserves an empty encoding for a NULL pointer.
+        return make_method(info.selector, info.implementation, info.types.empty() ? 0 : type_string(info.types));
+    }
+    // Darwin LP64 Swift metadata may have a prefix before the objc_class
+    // address point. classSize covers that prefix and the Swift suffix.
+    struct SwiftExtent { Address base, size, offset; };
+    static SwiftExtent swift_extent(const transmute::GuestMemory& memory, Address address) {
+        const Address size = memory.read32(address + 56), offset = memory.read32(address + 60);
+        if (offset > address || (offset & 7) || size > (1U << 26) || size < offset + 72)
+            throw std::runtime_error("invalid Swift class metadata extent");
+        return {address - offset, size, offset};
+    }
+    struct SwiftRecords { Address ordinary{}, meta{}, kind{}; };
+    SwiftRecords copy_swift_records(std::unique_lock<std::recursive_mutex>& lock,
+                                    const std::shared_ptr<Class>& source, Address extra, bool pair) {
+        const auto live = [&] {
+            const auto found = classes.find(source->address);
+            return found != classes.end() && found->second == source;
+        };
+        if (source->swift_pending) {
+            lock.unlock();
+            realize_swift(*source);
+            lock.lock();
+            if (!live() || source->swift_pending) return {};
+        }
+        auto& memory = process.main_engine();
+        const auto extent = swift_extent(memory, source->address);
+        const auto kind = memory.read64(source->address + 32) & 3;
+        const auto copy = [&] {
+            const auto aligned = (extent.size + 7ULL) & ~7ULL;
+            const auto storage = arena_allocate(aligned + extra, 16);
+            const auto record = storage + extent.offset;
+            memory.copy_bytes(storage, extent.base, extent.size);
+            memory.fill_bytes(record, 0, 40);   // isa, superclass, cache and Objective-C data
+            memory.write64(record + 64, 0);    // Swift class description
+            if (extra) memory.fill_bytes(storage + aligned, 0, extra);
+            return record;
+        };
+        // Both records inherit the ordinary superclass's Swift fields.
+        // Handlers can call into the runtime before this pair is published.
+        const SwiftRecords records{copy(), pair ? copy() : 0, kind};
+        const auto fixups = copy_fixups;
+        for (const auto record : {records.ordinary, records.meta}) {
+            if (!record) continue;
+            for (const auto& handler : fixups) {
+                if (handler.module && !images.contains(handler.module)) continue;
+                lock.unlock();
+                static_cast<void>(invoke_imp(handler.function, {source->address, record}));
+                lock.lock();
+                if (!live()) return {};
+            }
+        }
+        return records;
+    }
+    void finish_swift_record(Class& value, Address kind) {
+        auto& memory = process.main_engine();
+        // Each class needs its own name and layout. The superclass's Swift
+        // initializer has already run, so don't propagate its trailing slot.
+        const auto ro = arena_allocate(72);
+        if (const auto original = value.flags_address.load()) {
+            memory.copy_bytes(ro, original, 72);
+            value.flags_address = ro;
+        } else memory.fill_bytes(ro, 0, 72);
+        memory.write32(ro, (memory.read32(ro) & ~0x40U) | 0x80000000U | (value.metaclass ? 1U : 0U));
+        memory.write32(ro + 4, value.metaclass ? 40U : value.instance_start);
+        memory.write32(ro + 8, value.size.load());
+        memory.write64(ro + 24, value.name_address);
+        memory.write64(value.address + 32, ro | kind);
+        value.swift = true;
+    }
     // `storage` (at least 40 bytes) holds the class record when another
     // provider already exported its address (the Blocks isa symbols).
     // `extra` zeroed bytes follow the class and the metaclass structures (objc_allocateClassPair's
     // extraBytes: object_getIndexedIvars of the class or metaclass).
     Address native_class(std::string name, Address superclass, std::uint32_t size, bool publish = true, Address storage = 0,
                          std::uint64_t extra = 0) {
-        std::lock_guard lock(mutex);
-        if (names.contains(name) || size < 8 || size > (1U << 26) || extra > (1U << 26) || (storage && extra))
+        std::unique_lock lock(mutex);
+        const bool duplicate = names.contains(name);
+        if (!publish && (name.empty() || duplicate)) return 0;
+        if (duplicate || size < 8 || size > (1U << 26) || extra > (1U << 26) || (storage && extra))
             throw std::runtime_error("invalid or duplicate Objective-C class " + name);
-        if (superclass && cls(superclass)->metaclass) throw std::runtime_error("metaclass cannot be an instance superclass");
-        if (superclass) size = std::max(size, cls(superclass)->size.load());
+        const auto parent = superclass ? cls(superclass) : nullptr;
+        if (!publish && parent && (!parent->registered || parent->metaclass)) return 0;
+        if (parent && parent->metaclass) throw std::runtime_error("metaclass cannot be an instance superclass");
+        SwiftRecords records;
+        if (!publish && parent && parent->swift) {
+            records = copy_swift_records(lock, parent, extra, true);
+            if (!records.ordinary || names.contains(name)) return 0;
+        }
+        if (parent) size = std::max(size, parent->size.load());
         auto value = std::make_shared<Class>();
         auto meta = std::make_shared<Class>();
-        value->address = storage ? storage : arena_allocate(40 + extra, 16); value->meta = arena_allocate(40 + extra, 16);
-        if (extra) for (const auto address : {value->address, value->meta}) process.main_engine().fill_bytes(address + 40, 0, extra);
+        value->address = records.ordinary ? records.ordinary : storage ? storage : arena_allocate(40 + extra, 16);
+        value->meta = records.meta ? records.meta : arena_allocate(40 + extra, 16);
+        if (extra && !records.ordinary)
+            for (const auto address : {value->address, value->meta}) process.main_engine().fill_bytes(address + 40, 0, extra);
         value->super = superclass; value->name = std::move(name); value->name_address = string(value->name); value->size = size;
         meta->address = value->meta; meta->name = value->name; meta->name_address = value->name_address; meta->metaclass = true;
         value->native = meta->native = true;
@@ -1105,11 +1212,15 @@ struct ObjcRuntime::Impl {
         meta->size = 40;
         meta->meta = superclass ? cls(cls(superclass)->meta)->meta : meta->address;
         meta->super = superclass ? cls(superclass)->meta : value->address;
-        publish_class(value); publish_class(meta); names.emplace(value->name, value->address);
+        if (records.ordinary) {
+            finish_swift_record(*value, records.kind);
+            finish_swift_record(*meta, records.kind);
+        }
         process.main_engine().write64(value->address, value->meta);
         process.main_engine().write64(value->address + 8, superclass);
         process.main_engine().write64(meta->address, meta->meta);
         process.main_engine().write64(meta->address + 8, meta->super);
+        publish_class(value); publish_class(meta); names.emplace(value->name, value->address);
         if (publish) {
             process.install_export(objc_library, "_OBJC_CLASS_$_" + value->name, {value->address, ExportKind::data});
             process.install_export(objc_library, "_OBJC_METACLASS_$_" + value->name, {meta->address, ExportKind::data});
@@ -1259,7 +1370,7 @@ struct ObjcRuntime::Impl {
         const auto imp = process.install_function(std::move(symbol),
             [shared](transmute::CpuState& state, transmute::GuestMemory& memory) { (*shared)(state, memory); }, objc_library);
         std::lock_guard lock(mutex);
-        const auto record = make_method(name, imp, types);
+        const auto record = make_method(name, imp, type_string(types));
         if (perf::enabled()) perf::name_address(imp, std::string(class_method ? "+[" : "-[") + cls(address)->name + " " + name + "]");
         handlers.push_back(shared);
         handler_table.insert(imp, shared.get());
@@ -1274,8 +1385,7 @@ struct ObjcRuntime::Impl {
         Address token = 1;
         if (debug_pool_allocation || thread.autorelease_storage || !thread.autorelease_pools.empty()) {
             thread.autorelease_storage = true;
-            std::lock_guard lock(mutex);
-            token = next_pool++;
+            token = process.allocate_pool_token();
         }
         thread.autorelease_pools.push_back({token, {}});
         return token;
@@ -2615,7 +2725,8 @@ struct ObjcRuntime::Impl {
             return address;
         }
         if (info.name != meta_info.name) return 0;
-        if (info.superclass && (!is_class(info.superclass) || cls(info.superclass)->metaclass)) return 0;
+        if (info.superclass && (!is_class(info.superclass) || cls(info.superclass)->metaclass ||
+                                !cls(info.superclass)->registered)) return 0;
         const auto duplicate = names.find(info.name);
         const bool shared_meta = classes.contains(info.metaclass);
         if (shared_meta && (duplicate == names.end() || cls(duplicate->second)->meta != info.metaclass)) return 0;
@@ -2635,7 +2746,7 @@ struct ObjcRuntime::Impl {
             value->forbids_associated_objects = source.forbids_associated_objects;
             value->flags_address = source.flags_address;
             for (const auto& method : source.methods) {
-                auto entry = make_method(method.selector, method.implementation, method.types);
+                auto entry = make_method(method);
                 value->methods[entry.selector] = entry; method_owners[entry.descriptor] = value->address;
             }
             return value;
@@ -2742,7 +2853,7 @@ struct ObjcRuntime::Impl {
         if (value->metaclass) throw std::runtime_error("Objective-C category target is a metaclass");
         const auto append = [&](const std::shared_ptr<Class>& owner, const auto& methods, const auto& properties) {
             for (const auto& info : methods) {
-                auto entry = make_method(info.selector, info.implementation, info.types);
+                auto entry = make_method(info);
                 const auto previous = method(owner->address, entry.selector, true);
                 image.replaced.emplace_back(owner->address, entry.selector, previous);
                 if (previous) owner->shadowed_methods.push_back(previous->descriptor);
@@ -2872,7 +2983,16 @@ struct ObjcRuntime::Impl {
         hook_setter("_objc_setHook_getClass", &Impl::get_class_hook);
         hook_setter("_objc_setHook_getImageName", &Impl::image_name_hook);
         hook_setter("_objc_setHook_lazyClassNamer", &Impl::lazy_namer_hook);
-        function("__objc_setClassCopyFixupHandler", [this](auto& s, auto&) { copy_fixup_handler = s.x[0]; });
+        function("__objc_setClassCopyFixupHandler", [this](auto& s, auto&) {
+            if (!s.x[0]) return;
+            std::lock_guard lock(mutex);
+            Address owner{};
+            for (const auto& image : process.images())
+                if (image.begin <= s.x[0] && s.x[0] < image.end && images.contains(image.module_id)) {
+                    owner = image.module_id; break;
+                }
+            copy_fixups.push_back({s.x[0], owner});
+        });
         function("__objc_rootAutorelease", [this](auto& s, auto&) { s.x[0] = queue_autorelease(s.x[0]); });
         // The root class's own implementations (objc-internal.h), for classes that override
         // retain/release/alloc and still want NSObject's behaviour underneath.
@@ -3810,11 +3930,8 @@ struct ObjcRuntime::Impl {
         // without @property declarations does on macOS.
         function("_class_getProperty", [this](auto& s, auto& m) {
             if (!s.x[0] || !s.x[1]) { s.x[0] = 0; return; }
-            const auto name = text(m, s.x[1]); std::lock_guard lock(mutex); auto address = s.x[0]; s.x[0] = 0;
-            for (std::set<Address> seen; address && seen.insert(address).second;) { const auto value = cls(address);
-                for (const auto& property : value->properties) if (property.name == name) { s.x[0] = property.address; return; }
-                address = value->super;
-            }
+            const auto name = text(m, s.x[1]); std::lock_guard lock(mutex);
+            s.x[0] = find_property(s.x[0], name);
         });
         function("_class_copyPropertyList", [this](auto& s, auto& m) {
             std::vector<Address> values;
@@ -3823,8 +3940,7 @@ struct ObjcRuntime::Impl {
         });
         function("_property_getName", [this](auto& s, auto& m) { std::lock_guard lock(mutex);
             if (!property_records.contains(s.x[0])) throw std::runtime_error("invalid Objective-C property"); s.x[0] = m.read64(s.x[0]); });
-        function("_property_getAttributes", [this](auto& s, auto& m) { std::lock_guard lock(mutex);
-            if (!property_records.contains(s.x[0])) throw std::runtime_error("invalid Objective-C property"); s.x[0] = m.read64(s.x[0] + 8); });
+        function("_property_getAttributes", [this](auto& s, auto& m) { s.x[0] = property_attributes(m, s.x[0], true); });
         // ---- runtime API (objc/runtime.h) beyond the dispatch core ----
         // int class_getVersion(Class) / void class_setVersion(Class, int): 0 until set
         // for ordinary classes, 7 (OBJC_META_VERSION) for metaclasses.
@@ -4024,9 +4140,14 @@ struct ObjcRuntime::Impl {
         function("_object_copy", [this](auto& s, auto& m) {
             s.x[0] = copy_instance(m, s.x[0], s.x[1]); });
         // void* object_getIndexedIvars(id): the extra bytes after the instance (class_createInstance).
-        function("_object_getIndexedIvars", [this](auto& s, auto&) {
-            if (!s.x[0]) return;
+        function("_object_getIndexedIvars", [this](auto& s, auto& m) {
+            if (!s.x[0] || tagged(s.x[0])) { s.x[0] = 0; return; }
             std::lock_guard lock(mutex);
+            if (is_class(s.x[0]) && cls(s.x[0])->swift) {
+                const auto extent = swift_extent(m, s.x[0]);
+                s.x[0] = extent.base + ((extent.size + 7ULL) & ~7ULL);
+                return;
+            }
             s.x[0] += std::max<std::uint64_t>((static_cast<std::uint64_t>(cls(object_class(s.x[0]))->size) + 7ULL) & ~7ULL, 8ULL);
         });
         // Class variables are the metaclass's instance variables.
@@ -4047,33 +4168,33 @@ struct ObjcRuntime::Impl {
         }
         // BOOL sel_isMapped(SEL)
         function("_sel_isMapped", [this](auto& s, auto&) { std::lock_guard lock(mutex); s.x[0] = s.x[0] && selector_addresses.contains(s.x[0]); });
-        // Declared properties added at run time: class_addProperty (fails when the class already
-        // declares the name) and class_replaceProperty (adds or replaces). The attribute string is
+        // class_addProperty refuses inherited names too. class_replaceProperty
+        // updates the visible declaration or adds one. The attribute string is
         // the attributes joined by commas, each its name then its value (T@"NSString",&,N,V_name).
         for (const bool replace : {false, true})
             function(replace ? "_class_replaceProperty" : "_class_addProperty", [this, replace](auto& s, auto& m) {
                 if (!s.x[0] || !s.x[1]) { s.x[0] = 0; return; }
                 const auto name = text(m, s.x[1]);
-                const auto attributes = encode_attributes(m, s.x[2], static_cast<std::uint32_t>(s.x[3]));
                 std::lock_guard lock(mutex);
-                auto& list = cls(s.x[0])->properties;
-                const auto existing = std::find_if(list.begin(), list.end(), [&](const ObjcPropertyInfo& entry) { return entry.name == name; });
-                if (existing != list.end() && !replace) { s.x[0] = 0; return; }
+                const auto existing = find_property(s.x[0], name);
+                if (existing && !replace) { s.x[0] = 0; return; }
+                const auto attributes = encode_attributes(m, s.x[2], static_cast<std::uint32_t>(s.x[3]));
+                if (existing) {
+                    replaced_attributes[existing] = string(attributes);
+                    s.x[0] = 1; return;
+                }
                 const auto record = arena_allocate(16, 8);
                 auto& memory = process.main_engine();
                 memory.write64(record, string(name)); memory.write64(record + 8, string(attributes));
                 ++property_records[record];
-                if (existing != list.end()) {
-                    forget_property(existing->address);
-                    *existing = ObjcPropertyInfo{name, attributes, record};
-                } else list.push_back(ObjcPropertyInfo{name, attributes, record});
+                cls(s.x[0])->properties.push_back(ObjcPropertyInfo{name, attributes, record});
                 s.x[0] = 1; });
         // objc_property_attribute_t* property_copyAttributeList(objc_property_t, unsigned* count):
         // one malloc'd block, the {name, value} pairs followed by their strings.
         function("_property_copyAttributeList", [this](auto& s, auto& m) {
             // These utilities also accept caller-owned {name, attributes}
             // records. GuestMemory validates both the record and its string.
-            const auto attributes = s.x[0] ? m.read64(s.x[0] + 8) : 0;
+            const auto attributes = property_attributes(m, s.x[0]);
             const auto parts = split_attributes(attributes ? text(m, attributes) : std::string());
             if (s.x[1]) m.write32(s.x[1], static_cast<std::uint32_t>(parts.size()));
             if (parts.empty()) { s.x[0] = 0; return; }
@@ -4094,7 +4215,7 @@ struct ObjcRuntime::Impl {
         // char* property_copyAttributeValue(objc_property_t, const char* name): malloc'd, or NULL.
         function("_property_copyAttributeValue", [this](auto& s, auto& m) {
             if (!s.x[0] || !s.x[1]) { s.x[0] = 0; return; }
-            const auto attributes = m.read64(s.x[0] + 8);
+            const auto attributes = property_attributes(m, s.x[0]);
             const auto wanted = text(m, s.x[1]);
             s.x[0] = 0;
             for (const auto& [key, value] : split_attributes(attributes ? text(m, attributes) : std::string()))
@@ -4113,7 +4234,7 @@ struct ObjcRuntime::Impl {
         function("_class_addIvar", [this](auto& s, auto& m) {
             const auto name = text(m, s.x[1]), types = text(m, s.x[4]); std::lock_guard lock(mutex); const auto value = cls(s.x[0]);
             if (value->registered || value->metaclass) { s.x[0] = 0; return; }
-            if (!s.x[2] || s.x[2] > (1U << 26) || s.x[3] > 20 || types.find("@?") != std::string::npos)
+            if (!s.x[2] || s.x[2] > (1U << 26) || s.x[3] > 20)
                 throw std::runtime_error("invalid or unsupported dynamic Objective-C ivar");
             for (const auto& ivar : value->ivars) if (ivar.name == name) { s.x[0] = 0; return; }
             const auto alignment = 1U << static_cast<unsigned>(s.x[3]);
@@ -4121,7 +4242,9 @@ struct ObjcRuntime::Impl {
             if (offset + s.x[2] > (1U << 26)) throw std::runtime_error("dynamic Objective-C instance exceeds limit");
             const auto slot = arena_allocate(4, 4); m.write32(slot, static_cast<std::uint32_t>(offset));
             value->ivars.push_back({name, types, slot, static_cast<std::uint32_t>(offset), static_cast<std::uint32_t>(s.x[2]), alignment});
-            value->size = static_cast<std::uint32_t>(offset + s.x[2]); s.x[0] = 1;
+            value->size = static_cast<std::uint32_t>(offset + s.x[2]);
+            if (value->swift) m.write32((m.read64(value->address + 32) & ~7ULL) + 8, value->size.load());
+            s.x[0] = 1;
         });
         function("_class_getInstanceMethod", [this](auto& s, auto&) { const auto result = method(s.x[0], s.x[1]); s.x[0] = result ? result->descriptor : 0; });
         function("_class_getClassMethod", [this](auto& s, auto&) { Address meta{}; { std::lock_guard lock(mutex); meta = s.x[0] ? cls(s.x[0])->meta : 0; }
@@ -4164,7 +4287,7 @@ struct ObjcRuntime::Impl {
                 existing->second.root_default = false;
                 return std::exchange(existing->second.implementation, imp);
             }
-            auto value = make_method(text(m, sel), imp, types ? text(m, types) : std::string());
+            auto value = make_method(text(m, sel), imp, type_string(types ? text(m, types) : std::string()));
             value.dynamic = true;
             target.has_dynamic_methods = true;
             target.methods.emplace(sel, value);
@@ -4281,7 +4404,6 @@ struct ObjcRuntime::Impl {
         // objc_allocateClassPair(superclass, name, extraBytes): NULL for a name in use, as Apple's runtime.
         function("_objc_allocateClassPair", [this](auto& s, auto& m) {
             const auto name = s.x[1] ? text(m, s.x[1]) : std::string();
-            { std::lock_guard lock(mutex); if (name.empty() || names.contains(name)) { s.x[0] = 0; return; } }
             s.x[0] = native_class(name, s.x[0], 8, false, 0, s.x[2]); });
         function("_objc_registerClassPair", [this](auto& s, auto&) {
             std::lock_guard lock(mutex);
@@ -4295,14 +4417,19 @@ struct ObjcRuntime::Impl {
         function("_objc_duplicateClass", [this](auto& s, auto& m) {
             const auto name = s.x[0] && s.x[1] ? text(m, s.x[1]) : std::string();
             const auto extra = s.x[2];
-            std::lock_guard lock(mutex);
+            std::unique_lock lock(mutex);
             if (name.empty() || names.contains(name) || extra > (1U << 26)) { s.x[0] = 0; return; }
             const auto original = cls(s.x[0]);
             if (original->metaclass) throw std::runtime_error("objc_duplicateClass of a metaclass");
+            SwiftRecords records;
+            if (original->swift) {
+                records = copy_swift_records(lock, original, extra, false);
+                if (!records.ordinary || names.contains(name)) { s.x[0] = 0; return; }
+            }
             auto target = std::make_shared<Class>();
-            target->address = arena_allocate(40 + extra, 16);
+            target->address = records.ordinary ? records.ordinary : arena_allocate(40 + extra, 16);
             auto& memory = process.main_engine();
-            if (extra) memory.fill_bytes(target->address + 40, 0, extra);
+            if (extra && !records.ordinary) memory.fill_bytes(target->address + 40, 0, extra);
             target->meta = original->meta;
             target->shared_meta = true;
             target->super = original->super.load();
@@ -4315,6 +4442,7 @@ struct ObjcRuntime::Impl {
             target->forbids_associated_objects = forbids_associations(*original, m);
             target->registered = true;
             target->ivars = original->ivars;
+            if (records.ordinary) finish_swift_record(*target, records.kind);
             // Ivars describe a shared layout. The existing descriptors must
             // compare equal even if neither class has been queried yet.
             for (const auto& ivar : original->ivars) {
@@ -5190,7 +5318,7 @@ void ObjcRuntime::prepare_images(std::span<const ImageRuntimeInfo> runtime_image
                     if (const auto first = impl_->index_name(*value))
                         impl_->duplicate_class(value->name, first, value->address, runtime_images);
                 }
-                for (const auto& method : info.methods) { auto entry = impl_->make_method(method.selector, method.implementation, method.types);
+                for (const auto& method : info.methods) { auto entry = impl_->make_method(method);
                     value->methods[entry.selector] = entry; impl_->method_owners[entry.descriptor] = value->address; }
             }
         }
@@ -5344,6 +5472,7 @@ void ObjcRuntime::rollback_images(std::span<const Address> ids) {
             auto& list = owner->second->properties;
             std::erase_if(list, [&](const ObjcPropertyInfo& property) { return property.address == it->second; });
         }
+        std::erase_if(impl_->copy_fixups, [&](const auto& handler) { return handler.module == *index; });
         for (const auto address : image.ignored) impl_->ignored_classes.erase(address);
         for (const auto address : image.protocol_aliases) impl_->remove_protocol_alias(address);
         for (const auto address : image.protocols) {

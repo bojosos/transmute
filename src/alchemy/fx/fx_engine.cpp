@@ -1544,7 +1544,11 @@ RunResult FxEngine::run(std::uint64_t) {
         if (!outermost) throw ThreadUnwind{};
         return {shared_->stop_status.load(), 0};
     }
-    const ScopeExit leave{[&]() noexcept { leave_guest(&ctx); }};
+    if (outermost) in_main_run_ = true;
+    const ScopeExit leave{[&]() noexcept {
+        if (outermost) in_main_run_ = false;
+        leave_guest(&ctx);
+    }};
     store_state(state_, ctx);
     std::uint32_t exit_code = 0;
     try {

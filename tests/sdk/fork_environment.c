@@ -31,6 +31,74 @@ static int reaped_as(pid_t pid, int expected) {
 
 static int reaped(pid_t pid) { return reaped_as(pid, 0); }
 
+static int fork_refused(void) {
+    pid_t pid = fork();
+    if (!pid) _exit(1);
+    if (pid > 0) { (void)reaped(pid); return 0; }
+    return pid == -1 && errno == ENOTSUP;
+}
+
+// A loader callback has guest depth one, just like main, but still needs
+// the host's pending constructor loop to return to the entry point.
+static int startup_refused;
+__attribute__((constructor)) static void fork_during_startup(void) {
+    const char *mode = getenv("ALCHEMY_FORK_MODE");
+    if (mode && !strcmp(mode, "process") && *_NSGetArgc() == 1) startup_refused = fork_refused();
+}
+
+static int callback_result;
+static int compare_with_fork(const void *left, const void *right) {
+    if (!callback_result) callback_result = fork_refused() ? 1 : -1;
+    return *(const int *)left - *(const int *)right;
+}
+
+static int fork_objc_pools(int process_mode) {
+    void *(*push)(void) = (void *(*)(void))dlsym(RTLD_DEFAULT, "objc_autoreleasePoolPush");
+    void (*pop)(void *) = (void (*)(void *))dlsym(RTLD_DEFAULT, "objc_autoreleasePoolPop");
+    if (!push || !pop) return 0;
+    void *outer = push(), *inner = push(), *retired = push();
+    if (!outer || !inner || !retired || outer == inner || inner == retired || outer == retired) return 0;
+    pop(retired);
+    pid_t pid = fork();
+    if (!pid) {
+        // Only a process has independent ObjC state. The worker's restriction
+        // against calling libobjc before exec remains in force.
+        if (!process_mode) _exit(0);
+        pop(inner);
+        pop(outer);
+        void *fresh = push();
+        if (!fresh || fresh == outer || fresh == inner || fresh == retired) _exit(1);
+        pop(fresh);
+        _exit(0);
+    }
+    if (!reaped(pid)) return 0;
+    pop(inner);
+    pop(outer);
+    if (!process_mode) return 1;
+
+    // A guest comparator has a pending host continuation, even with no pool.
+    int pair[] = {2, 1};
+    qsort(pair, 2, sizeof *pair, compare_with_fork);
+    if (callback_result != 1 || pair[0] != 1 || pair[1] != 2) return 0;
+
+    void *(*lookup)(const char *) = (void *(*)(const char *))dlsym(RTLD_DEFAULT, "objc_getClass");
+    void *(*alloc)(void *) = (void *(*)(void *))dlsym(RTLD_DEFAULT, "objc_alloc");
+    void *(*release_later)(void *) = (void *(*)(void *))dlsym(RTLD_DEFAULT, "objc_autorelease");
+    if (!lookup || !alloc || !release_later) return 0;
+    void *root = lookup("NSObject");
+    if (!root) return 0;
+    outer = push();
+    void *object = alloc(root);
+    if (!object || release_later(object) != object) return 0;
+    inner = push(); // An empty top pool cannot hide pending releases below it.
+    if (!fork_refused()) return 0;
+    pop(inner);
+    pop(outer);
+    // Keep this last. Normal thread cleanup owns the unpooled release.
+    object = alloc(root);
+    return object && release_later(object) == object && fork_refused();
+}
+
 // Trigger +initialize only in the parent. A fork worker may inspect TSD,
 // but must not call into the Objective-C runtime before exec.
 static int fork_objc_data(int worker) {
@@ -193,6 +261,7 @@ int main(int argc, char **argv) {
     const int process_mode = mode && !strcmp(mode, "process");
     const int worker_mode = mode && !strcmp(mode, "worker");
     if (!process_mode && !worker_mode) return 27;
+    if (process_mode && !startup_refused) return 38;
     pid_t pid = fork();
     if (!pid) {
         char ***slot = _NSGetEnviron();
@@ -256,6 +325,7 @@ int main(int argc, char **argv) {
         if (!fork_quick_exit(1) || !fork_quick_exit(0)) return 30;
     }
     if (!fork_objc_data(worker_mode)) return 36;
+    if (!fork_objc_pools(process_mode)) return 37;
     puts("SDK fork environment passed");
     return 0;
 }

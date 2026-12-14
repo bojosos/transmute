@@ -646,6 +646,42 @@ void test_concurrent_initialization() {
     require(results[0] == 27 && results[1] == 27 && count == 1, "concurrent class initialization ran twice");
     f.process.release_thread(*first); f.process.release_thread(*second);
 }
+void test_inherited_properties() {
+    Fixture f;
+    const auto parent = f.runtime.register_native_class("PropertyBase", f.runtime.find_class("NSObject"));
+    const auto child = f.call("_objc_allocateClassPair", {parent, f.string("PropertyChild"), 0});
+    const auto name = f.string("answer"), attribute = f.string("T"), attrs = f.process.allocate_guest(16);
+    f.engine.write64(attrs, attribute); f.engine.write64(attrs + 8, f.string("i"));
+    require(f.call("_class_addProperty", {parent, name, attrs, 1}) &&
+            !f.call("_class_addProperty", {child, name, attrs, 1}), "inherited property shadowed during construction");
+    const auto property = f.call("_class_getProperty", {parent, name});
+    const auto block = f.string("callback");
+    require(f.call("_class_addIvar", {child, block, 8, 3, f.string("@?")}) == 1, "block ivar rejected");
+    f.call("_objc_registerClassPair", {child});
+    const auto ivar = f.call("_class_getInstanceVariable", {child, block});
+    require(ivar && f.call("_ivar_getOffset", {ivar}) == 8 &&
+            f.engine.read_string(f.call("_ivar_getTypeEncoding", {ivar}), 1, 8) == std::vector<std::uint8_t>{'@', '?'},
+            "block ivar lost its layout or encoding");
+    require(property && !f.call("_class_addProperty", {child, name, attrs, 1}) &&
+            f.call("_class_getProperty", {child, name}) == property, "registered subclass shadowed inherited property");
+    f.engine.write64(attrs + 8, f.string("q"));
+    f.call("_class_replaceProperty", {child, name, attrs, 1});
+    f.engine.fill_bytes(attrs, 0, 16);
+    require(f.call("_class_getProperty", {parent, name}) == property &&
+            f.call("_class_getProperty", {child, name}) == property &&
+            f.engine.read_string(f.call("_property_getAttributes", {property}), 1, 8) == std::vector<std::uint8_t>{'T', 'q'},
+            "inherited property replacement lost descriptor identity or attributes");
+    static_cast<void>(f.process.install_function("_malloc", [&f](auto& s, auto&) { s.x[0] = f.process.allocate_guest(s.x[0]); }));
+    const auto copied = f.call("_property_copyAttributeValue", {property, attribute});
+    require(copied && f.engine.read_string(copied, 1, 8) == std::vector<std::uint8_t>{'q'},
+            "copied attribute returned the original value");
+    f.process.release_guest(copied);
+    const auto count = f.process.allocate_guest(4);
+    require(!f.call("_class_copyPropertyList", {child, count}) && !f.engine.read32(count),
+            "inherited property appeared in the local list");
+    f.call("_objc_disposeClassPair", {child});
+    require(f.call("_class_getProperty", {parent, name}) == property, "subclass disposal removed a parent declaration");
+}
 void test_dynamic_registration() {
     Fixture f; const auto name = f.string("Dynamic"), root = f.runtime.find_class("NSObject");
     require(f.call("_class_getInstanceSize", {f.call("_object_getClass", {root})}) == 40,
@@ -1093,6 +1129,90 @@ void test_ivar_sliding() {
     f.call("_objc_disposeClassPair", {duplicate});
     require(!f.runtime.find_class("SlideChild"), "disposed duplicate remained registered");
 }
+void test_swift_class_copies(Address kind) {
+    Fixture f;
+    constexpr Address data = 0x360000000ULL, code = data + 4096;
+    constexpr Address parent = data + 128, meta = data + 256, ro = data + 384, meta_ro = data + 512;
+    const auto root = f.runtime.find_class("NSObject"), root_meta = f.engine.read64(root);
+    f.engine.map_memory(data, 4096);
+    f.engine.write64(data, parent);
+    f.engine.write64(parent, meta); f.engine.write64(parent + 8, root); f.engine.write64(parent + 32, ro | kind);
+    f.engine.write64(meta, root_meta); f.engine.write64(meta + 8, root_meta); f.engine.write64(meta + 32, meta_ro);
+    f.engine.write32(ro + 4, 8); f.engine.write32(ro + 8, 16);
+    f.engine.write32(meta_ro, 1); f.engine.write32(meta_ro + 4, 40); f.engine.write32(meta_ro + 8, 40);
+    f.engine.write64(ro + 24, data + 640); f.engine.write64(meta_ro + 24, data + 640);
+    constexpr char name[] = "SwiftParent";
+    f.engine.write_bytes(data + 640, {reinterpret_cast<const std::uint8_t*>(name), sizeof(name)});
+    // The address point is 16 bytes into the Swift allocation. Preserve a
+    // prefix word and a suffix word but clear the nominal type descriptor.
+    f.engine.write64(parent - 8, 0x1234); f.engine.write64(parent + 72, 0x5678);
+    f.engine.write32(parent + 56, 112); f.engine.write32(parent + 60, 16); f.engine.write64(parent + 64, 0x99);
+    alchemy::ImageRuntimeInfo image;
+    image.module_id = 71; image.begin = data; image.end = code;
+    image.sections = {{"__DATA", "__objc_classlist", data, 8, 0}};
+    f.runtime.prepare_images(std::span(&image, 1));
+    const auto allocate = [&](Address base, const char* title) {
+        return f.call("_objc_allocateClassPair", {base, f.string(title), 16});
+    };
+    const auto child = allocate(parent, "SwiftChild");
+    require(child && !f.engine.read64(child + 64) && f.engine.read64(child - 8) == 0x1234 &&
+            f.engine.read64(child + 72) == 0x5678 && (f.engine.read64(child + 32) & 3) == kind,
+            "Swift metadata was not inherited without a handler");
+    require(!allocate(child, "Premature"), "used an unregistered superclass");
+    f.call("_objc_registerClassPair", {child});
+    // The first handler belongs to a separately unloadable image. It writes
+    // the old class into the new class's Swift suffix for the next handler.
+    f.engine.map_memory(code, 4096);
+    f.engine.write32(code, 0xf9002820U); // str x0, [x1, #80]
+    f.engine.write32(code + 4, 0xd65f03c0U); // ret
+    f.engine.set_memory_access(code, true, false, true);
+    alchemy::ImageRuntimeInfo plugin;
+    plugin.module_id = 72; plugin.header = code; plugin.begin = code; plugin.end = code + 4096;
+    plugin.code_ranges = {{code, code + 8}};
+    f.runtime.prepare_images(std::span(&plugin, 1)); f.process.publish_image(plugin);
+    f.call("__objc_setClassCopyFixupHandler", {code});
+    std::vector<Address> seen;
+    Address expected = child;
+    const auto hook = f.engine.register_guest_call([&](auto& s, auto& m) {
+        const auto copy = s.x[1];
+        require(s.x[0] == expected && !m.read64(copy) && !m.read64(copy + 32) &&
+                m.read64(copy + 80) == child && m.read64(copy - 8) == 0x1234,
+                "wrong fixup order, source or unpublished class layout");
+        require(f.call("_class_getSuperclass", {expected}) != 0, "could not reenter class lookup");
+        seen.push_back(copy);
+    });
+    f.call("__objc_setClassCopyFixupHandler", {hook});
+    const auto ordinary = allocate(root, "Ordinary");
+    require(ordinary && seen.empty(), "ordinary Objective-C class invoked Swift handlers");
+    const auto leaf = allocate(child, "SwiftLeaf"), leaf_meta = f.engine.read64(leaf);
+    require(seen == std::vector<Address>{leaf, leaf_meta}, "fixups missed or reordered a class pair");
+    for (const auto record : {leaf, leaf_meta}) {
+        const auto indexed = f.call("_object_getIndexedIvars", {record});
+        require(indexed == record + 96 && !f.engine.read64(indexed) && !f.engine.read64(indexed + 8),
+                "indexed bytes overlap the Swift suffix");
+    }
+    f.call("_objc_registerClassPair", {leaf});
+    f.runtime.rollback_images(std::span(&plugin.module_id, 1));
+    f.engine.unmap_memory(code);
+    expected = leaf;
+    const auto duplicate = f.call("_objc_duplicateClass", {leaf, f.string("SwiftMirror"), 16});
+    require(duplicate && seen == std::vector<Address>{leaf, leaf_meta, duplicate} &&
+            f.engine.read64(duplicate) == leaf_meta && f.call("_object_getIndexedIvars", {duplicate}) == duplicate + 96,
+            "duplicate must copy only the class and share its metaclass");
+    f.engine.write32(leaf + 56, 64);
+    bool malformed = false;
+    try { static_cast<void>(allocate(leaf, "InvalidCopy")); }
+    catch (const std::runtime_error&) { malformed = true; }
+    require(malformed && seen.size() == 3 && !f.runtime.find_class("InvalidCopy"), "invalid Swift extent was copied");
+    f.engine.write32(leaf + 56, 112);
+    f.call("_objc_disposeClassPair", {duplicate});
+    const auto dispose = f.engine.register_guest_call([&](auto& s, auto&) {
+        f.call("_objc_disposeClassPair", {s.x[0]});
+    });
+    f.call("__objc_setClassCopyFixupHandler", {dispose});
+    require(!allocate(leaf, "Interrupted") && !f.runtime.find_class("Interrupted") &&
+            !f.runtime.find_class("SwiftLeaf"), "fixup published a subclass after losing its parent");
+}
 void test_lazy_class_name() {
     Fixture f; constexpr Address data = 0x340000000ULL;
     f.engine.map_memory(data, 4096);
@@ -1432,11 +1552,12 @@ int main() {
         test_main_queue_dealloc();
         test_initializing_thread_data();
         test_concurrent_initialization();
-        test_dynamic_registration();
+        test_inherited_properties(); test_dynamic_registration();
         test_protected_transaction_rollback();
         test_protocols();
         test_patch_class_root();
         test_ivar_sliding();
+        test_swift_class_copies(1); test_swift_class_copies(2);
         test_lazy_class_name();
         test_swift_classrefs();
         test_missing_root_dependencies();

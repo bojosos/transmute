@@ -5,6 +5,7 @@
 #include "alchemy/hash_map.hpp"
 
 #include <atomic>
+#include <cstdint>
 #include <filesystem>
 #include <map>
 #include <memory>
@@ -12,6 +13,7 @@
 #include <optional>
 #include <source_location>
 #include <span>
+#include <stdexcept>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -227,6 +229,15 @@ public:
     // process. Their default forwarding handler belongs to Foundation,
     // and becomes active if the guest subsequently loads a framework.
     std::atomic<bool> objc_runtime_only{};
+    // 1 is objc4's per-thread empty-pool placeholder. All other tokens stay
+    // unique across threads and must not be reissued after a process fork.
+    [[nodiscard]] std::uint64_t allocate_pool_token() {
+        auto token = next_pool_token_.load(std::memory_order_relaxed);
+        while (token != UINT64_MAX) {
+            if (next_pool_token_.compare_exchange_weak(token, token + 1, std::memory_order_relaxed)) return token;
+        }
+        throw std::overflow_error("Objective-C autorelease pool token space exhausted");
+    }
     void register_finalizer(std::uint64_t function, std::uint64_t argument, std::uint64_t dso);
     // quick_exit takes its own list once, independently of exit and DSO cleanup.
     [[nodiscard]] bool register_quick_exit_function(std::uint64_t function) {
@@ -368,6 +379,7 @@ private:
     std::vector<std::uint64_t> quick_exit_functions_;
     std::uint64_t next_address_{0x600000000ULL};
     std::uint64_t next_thread_{1};
+    std::atomic<std::uint64_t> next_pool_token_{2};
     std::optional<std::uint32_t> exit_;
     std::atomic<bool> exiting_{false};   // exit_ is set (lock-free, for per-call checks)
     ExecutionTotals worker_totals_;

@@ -305,8 +305,13 @@ mappings, and the parent can collect status with `waitpid`.
   allocations and 4,096 shared mappings. There is no copy-on-write. Host-side
   framework objects, GUI and GPU resources and arbitrary JIT state are outside
   the snapshot. Do not rely on this mode for Cocoa apps or general worker pools.
-* Multiple guest threads, active autorelease pools, an
-  alternate execution stack, unsupported VM aliases or protections and changed
+* Empty Objective-C autorelease pools keep their tokens in both processes.
+  Each process can pop them independently. Pending releases, including those
+  outside a pool, and active class initialization prevent a process fork.
+  A guest callback such as a sort comparator also depends on a host call frame
+  that the child cannot resume. These cases return `ENOTSUP`.
+* Multiple guest threads, an alternate execution stack,
+  unsupported VM aliases or protections and changed
   image layouts can make `fork` fail. A child image placement conflict gets one
   fresh launch before guest execution. Each launch has a 30-second readiness
   timeout. A failed restore returns an error to the parent without running the

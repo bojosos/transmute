@@ -284,7 +284,10 @@ private:
             if (small) {
                 name = relative(entry, memory_.read32(entry));
                 if (!direct) { range(name, 8); name = memory_.read64(name); }
-                types = relative(add(entry, 4), memory_.read32(add(entry, 4)));
+                // In a compact list the type encoding is a nullable relative
+                // pointer. Zero denotes NULL, not a string at the offset word.
+                const auto displacement = memory_.read32(add(entry, 4));
+                if (displacement) types = relative(add(entry, 4), displacement);
                 if (!description) imp = relative(add(entry, 8), memory_.read32(add(entry, 8)));
             } else {
                 name = memory_.read64(entry);
@@ -296,7 +299,8 @@ private:
             // A list naming a selector twice resolves to its first entry, as
             // objc4's linear and sorted method-list searches do.
             if (!selectors.insert(selector).second) continue;
-            auto type_string = string(types);
+            // Non-null encodings still have to name a nonempty string.
+            auto type_string = !types && !description ? std::string{} : string(types);
             // Block parameters ("@?") are object pointers at the call ABI;
             // the Blocks runtime (_Block_copy/_Block_release) handles them.
             result.push_back({std::move(selector), std::move(type_string), imp, description && !small ? entry : 0});
