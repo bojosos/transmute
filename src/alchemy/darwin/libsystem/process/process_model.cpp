@@ -1151,7 +1151,10 @@ void DarwinServices::Impl::install_process_services() {
             request.target.argv = context.arguments;
             request.launch_options.push_back("--load-base");
             request.launch_options.push_back(std::to_string(images.front().header));
-            const auto table = snapshot_table<Impl, FdOverlay>(*this, request.cwd, request.umask);
+            auto table = snapshot_table<Impl, FdOverlay>(*this, request.cwd, request.umask);
+            // Darwin kqueues and their aliases stay in the parent. Exclude
+            // them from both the launch list and the saved descriptor flags.
+            std::erase_if(table.slots, [](const auto& entry) { return entry.second.file->queue != nullptr; });
             std::set<int> inherited;
             for (const auto& [fd, slot] : table.slots) { static_cast<void>(slot); inherited.insert(fd); }
             request.fds = child_descriptors(table, &inherited);

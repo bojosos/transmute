@@ -2,6 +2,7 @@
 #include <dispatch/dispatch.h>
 #include <dlfcn.h>
 #include <errno.h>
+#include <fcntl.h>
 #include <locale.h>
 #include <pthread.h>
 #include <signal.h>
@@ -10,6 +11,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/event.h>
 #include <sys/mman.h>
 #include <sys/wait.h>
 #include <unistd.h>
@@ -170,6 +172,27 @@ static int pipe_equals(int fd, const char *expected) {
         used += (size_t)got;
     }
     return !close(fd) && used == strlen(expected) && !memcmp(data, expected, used);
+}
+
+// kqueues disappear at fork, whereas FD_CLOEXEC takes effect only at exec.
+static int fork_kqueue(void) {
+    int kq = kqueue(), p[2];
+    if (kq < 0) return 0;
+    int alias = dup(kq);
+    if (alias < 0 || pipe(p) || fcntl(p[1], F_SETFD, FD_CLOEXEC)) return 0;
+    struct kevent64_s change, event;
+    EV_SET64(&change, 7, EVFILT_USER, EV_ADD | EV_CLEAR, NOTE_TRIGGER, 0, NULL, 0, 0);
+    if (kevent64(kq, &change, 1, NULL, 0, 0, NULL)) return 0;
+    pid_t pid = fork();
+    if (!pid) {
+        if (fcntl(kq, F_GETFD) != -1 || errno != EBADF ||
+            fcntl(alias, F_GETFD) != -1 || errno != EBADF) _exit(1);
+        if (fcntl(p[1], F_GETFD) != FD_CLOEXEC || write(p[1], "k", 1) != 1) _exit(2);
+        _exit(0);
+    }
+    return !close(p[1]) && reaped(pid) && pipe_equals(p[0], "k") &&
+           kevent64(alias, NULL, 0, &event, 1, KEVENT_FLAG_IMMEDIATE, NULL) == 1 &&
+           event.filter == EVFILT_USER && event.ident == 7 && !close(alias) && !close(kq);
 }
 
 // Both fork modes must give the child its own copy of any pending output.
@@ -388,6 +411,7 @@ int main(int argc, char **argv) {
     if (!fork_abort(stack_check)) return 32;
     if (process_mode) {
         if (!fork_crt_cells()) return 40;
+        if (!fork_kqueue()) return 41;
         if (!fork_stdio_input()) return 39;
         if (!fork_abort(caught)) return 33;
         if (!fork_abort(thread)) return 34;
