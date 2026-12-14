@@ -242,7 +242,11 @@ class Context:
                 proc.wait(timeout=test.timeout)
                 status = None
             except subprocess.TimeoutExpired:
+                # Record the wait sites before terminating the guest. The
+                # ordered results below may be blocked on a different case.
+                waits = linux_wait_sites(proc.pid)
                 kill_tree(proc)
+                print(f"Guest exceeded {test.timeout:g}s: {test.name}{waits}", flush=True)
                 try:
                     proc.wait(timeout=30)
                 except subprocess.TimeoutExpired:
@@ -326,6 +330,30 @@ def set_main_stack_size(path, size):
 def run_tool(cmd):
     proc = subprocess.run(cmd, stdin=subprocess.DEVNULL, capture_output=True, text=True, errors="replace")
     return "" if proc.returncode == 0 else (proc.stderr or proc.stdout or f"exit {proc.returncode}").strip()
+
+
+def linux_wait_sites(pid):
+    """Best-effort, bounded diagnostics for the process this runner launched."""
+    if sys.platform != "linux":
+        return ""
+    tasks = pathlib.Path("/proc") / str(pid) / "task"
+    try:
+        main = (tasks / str(pid) / "wchan").read_text().strip()
+        sites = {}
+        for index, task in enumerate(tasks.iterdir()):
+            if index >= 32:
+                break
+            if task.name == str(pid):
+                continue
+            try:
+                site = (task / "wchan").read_text().strip()
+            except OSError:
+                continue  # a worker may already have exited
+            sites[site] = sites.get(site, 0) + 1
+    except OSError:
+        return ""
+    workers = ", ".join(f"{site} x{count}" for site, count in sorted(sites.items()))
+    return f" (main {main}, workers {workers or 'none'})"
 
 
 def kill_tree(proc):
@@ -572,6 +600,7 @@ def cmd_gate(ctx, suite, module, args):
     pass (or to build) that fails TRIES times in a row is a regression. Everything else is reported.
     --quick leaves out the tests the baseline expects to fail: they cannot regress, so the verdict is the
     same, but a quick run does not see them start passing (the full run does)."""
+    print(f"Checking {suite} on {ctx.jobs} workers", flush=True)
     start = time.monotonic()
     rules, baseline = ci_rules(suite), load_baseline(suite)
     tests = load_tests(ctx, suite)
