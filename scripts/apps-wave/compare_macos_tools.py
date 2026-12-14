@@ -197,7 +197,10 @@ def stage_tools(args, stage, cases):
 
 def launch_command(args, binary):
     if args.alchemy:
-        return [str(args.launcher), "--runtime-dir", str(args.runtime.resolve()), str(binary)]
+        command = [str(args.launcher)]
+        for directory in args.runtime:
+            command.extend(["--runtime-dir", str(directory.resolve())])
+        return [*command, str(binary)]
     if args.darling:
         return [str(args.launcher), "shell", "/Volumes/SystemRoot" + str(binary)]
     if args.scion:
@@ -248,6 +251,11 @@ def measure(args, work, files, name, options, tool):
 def run(args):
     if args.alchemy and not args.runtime:
         raise ValueError("--alchemy requires --runtime")
+    if args.runtime and not args.alchemy:
+        raise ValueError("--runtime is only used with --alchemy")
+    for path in args.runtime:
+        if not path.is_dir():
+            raise ValueError(f"Missing guest runtime directory: {path}")
     if "ninja" in args.cases and not args.ninja:
         raise ValueError("The ninja case requires --ninja")
     if set(args.cases) - {"ninja"} and not args.cmake_bin:
@@ -282,6 +290,11 @@ def run(args):
                   "header_sha256": digest(json.dumps(files, sort_keys=True).encode()),
                   "companions": {name: meta for name, (_, meta) in tools.items() if name not in cases},
                   "inputs": digest(json.dumps([files, fixtures, cases], sort_keys=True).encode()), "cases": {}}
+        if args.alchemy:
+            # Preserve lookup order and hash the guest libraries outside the timed interval.
+            report["runtime_dylibs"] = [
+                {p.name: digest(p.read_bytes()) for p in sorted(directory.glob("*.dylib")) if p.is_file()}
+                for directory in args.runtime]
         print(f'{engine} on {host["os"]}/{host["arch"]}, guest {report["guest_arch"]}, {len(files)} headers')
         for name, options in cases.items():
             result = measure(args, work, files, name, options, tools[name])
@@ -311,6 +324,8 @@ def compare(paths, allow_cross_isa=False):
             raise ValueError("Comparing builds requires both launcher SHA-256 hashes")
         if hashes[0] == hashes[1]:
             raise ValueError("Both reports used the same launcher binary")
+        if a.get("runtime_dylibs") != b.get("runtime_dylibs"):
+            raise ValueError("Guest runtime libraries or lookup order differ")
     if not controlled and not allow_cross_isa:
         raise ValueError(f"Different or unverified guest architectures ({arches[0]}, {arches[1]}). "
                          "Run both with the same --arch, or use --allow-cross-isa for an application-level comparison")
@@ -360,7 +375,8 @@ def main(argv=None):
     bench.add_argument("--label", help="short build label displayed in comparisons")
     bench.add_argument("--cases", choices=TOOLS, nargs="+", default=TOOLS)
     bench.add_argument("--max-headers", type=int, help="use the first N headers in relative-path order")
-    bench.add_argument("--runtime", type=Path)
+    bench.add_argument("--runtime", type=Path, action="append", default=[],
+                       help="explicit Alchemy guest runtime directory, repeat in lookup order")
     bench.add_argument("--ninja", type=Path)
     bench.add_argument("--cmake-bin", type=Path)
     for option in ("headers", "out"):

@@ -69,6 +69,47 @@ python.exe -I scripts/apps-wave/verify_go_tools.py `
 This covers two local packages and the compiler driver. It does not exercise
 linking a complete Go executable or building the standard library.
 
+The [Rust check](../scripts/apps-wave/verify_rust_tools.py) runs macOS ARM64
+`rustc` with its standard library, Clang and `ld64.lld`. It passed on Windows
+x64 with Rust 1.99.1, LLVM 23.1.5 and a [staged Alchemy SDK](ALCHEMY_TOOLCHAIN_PLAN.md).
+The check expects a type error for an invalid crate, compares the emitted
+object with the compiler's saved code generation unit and verifies that the
+guest Clang driver launches LLD. It runs a threaded binary at two load addresses.
+
+```powershell
+python.exe -I scripts/apps-wave/verify_rust_tools.py `
+  --alchemy build-fx/Release/alchemy-fx.exe --sdk artifacts/AlchemySDK-arm64 `
+  --llvm-bin C:/tools/LLVM-23.1.5-macOS-ARM64/bin `
+  --rustc C:/tools/mac/rust-1.99.1-aarch64-apple-darwin/rustc/bin/rustc `
+  --cargo C:/tools/mac/rust-1.99.1-aarch64-apple-darwin/cargo/bin/cargo
+```
+
+The optional `--cargo` check builds a [local package](../scripts/apps-wave/fixtures/cargo-offline)
+offline with one job. Its build script generates Rust source from a text
+file. Five builds cover a clean build, a cache hit, a changed `env!` value,
+a changed input file and another cache hit. The check inspects Cargo's JSON
+artifact reports and child launches, compares the generated source and runs
+each resulting binary at both load addresses. It uses no registry dependencies.
+The default guest libraries are under `artifacts/alchemy-llvm-arm64` and
+`artifacts/alchemy-libxml2-arm64`. Cargo also uses `artifacts/alchemy-libcurl-arm64`.
+Override these directories with `--runtime`, `--libxml2` and `--libcurl`.
+
+The [CMake check](../scripts/apps-wave/verify_cmake_sdk.py) uses a local
+macOS CMake.app, Ninja, LLVM and an Alchemy SDK. CMake discovers the Darwin
+host and runs a configure-time test. The [project](../scripts/apps-wave/fixtures/cmake-sdk)
+builds a static library and links an executable through the guest tools.
+The host verifies child launches, the Mach-O image, CTest discovery and
+program output with a spaced argument at two load addresses. It also checks
+that an unchanged Ninja build skips the compiler and linker, then changes
+a header and verifies the rebuilt program returns the new value.
+
+```powershell
+python.exe -I scripts/apps-wave/verify_cmake_sdk.py `
+  --engine build-fx/Release/alchemy-fx.exe --sdk artifacts/AlchemySDK-arm64 `
+  --llvm-bin C:/tools/LLVM-23.1.5-macOS-ARM64/bin `
+  --cmake-bin C:/tools/CMake.app/Contents/bin --ninja C:/tools/ninja
+```
+
 The [media check](../scripts/apps-wave/verify_ffmpeg.py) uses the macOS ARM64
 FFmpeg and ffprobe command-line tools. The 9.0.2 binaries passed at the default
 load address and with `--load-base 0x120000000`. The test generates two
@@ -94,7 +135,10 @@ The runner constructs those guest paths from the absolute Linux paths.
 
 Use `--arch arm64` on Windows with Alchemy FX. The Alchemy runner disables
 automatic runtime discovery and clears the inherited `ALCHEMY_RUNTIME_DIR`
-so only the supplied runtime path contributes packs. For Alchemy, Scion and Darling,
+so only the supplied runtime directories contribute packs. Repeat `--runtime`
+in lookup order. The runner records the SHA-256 of each top-level dylib
+outside the timed interval. Two Alchemy builds must use matching libraries
+and directory order. For Alchemy, Scion and Darling,
 an explicit architecture selects a private copy of that Mach-O slice, preserving
 its exact bytes. The harness verifies the thin executable header and rejects
 missing, duplicate or malformed slices. The temporary tools retain CMake's
@@ -105,6 +149,8 @@ The original bundle remains untouched.
 python.exe -I C:/dev/transmute/scripts/apps-wave/compare_macos_tools.py run `
   --alchemy C:/dev/transmute/build-fx/Release/alchemy-fx.exe `
   --runtime C:/dev/transmute/artifacts/alchemy-llvm-arm64 `
+  --runtime C:/dev/transmute/artifacts/alchemy-libxml2-arm64 `
+  --runtime C:/dev/transmute/artifacts/alchemy-libcurl-arm64 `
   --ninja C:/bench/ninja --cmake-bin C:/bench/CMake.app/Contents/bin `
   --headers C:/bench/include --arch arm64 --runs 3 --out alchemy-arm64.json
 ```

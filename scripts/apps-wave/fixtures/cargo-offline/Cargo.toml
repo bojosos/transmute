@@ -1,0 +1,10 @@
+[package]
+name = "alchemy_local"
+version = "0.1.0"
+edition = "2021"
+
+[profile.dev]
+debug = 0
+codegen-units = 1
+incremental = false
+panic = "abort"

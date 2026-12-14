@@ -77,7 +77,9 @@ class ToolComparisonTests(unittest.TestCase):
                 self.assertEqual(cmd[:3], [str(launcher), "-arm64", str(self.ninja)])
             else:
                 if engine == "alchemy":
-                    self.assertEqual(cmd[:3], [str(launcher), "--runtime-dir", str(self.root)])
+                    packs = [command[i + 1] for i, flag in enumerate(command) if flag == "--runtime"]
+                    self.assertEqual(cmd[:-4], [str(launcher), *(arg for pack in packs
+                                                             for arg in ("--runtime-dir", pack))])
                     self.assertEqual(env.get("ALCHEMY_NO_AUTO_RUNTIME"), "1")
                     self.assertNotIn("ALCHEMY_RUNTIME_DIR", env)
                 if engine == "scion":
@@ -99,6 +101,20 @@ class ToolComparisonTests(unittest.TestCase):
             self.assertEqual(launch.call_count, 1 if error else 3)
         self.assertEqual(self.ninja.read_bytes(), universal())
         return output
+
+    def test_explicit_runtime_packs_keep_load_order_and_match_across_builds(self):
+        extra = self.root / "curl pack"
+        extra.mkdir()
+        lib = extra / "libcurl.4.dylib"
+        lib.write_bytes(b"first build")
+        flags = ("--arch", "arm64", "--runtime", str(extra))
+        old = self.report("alchemy", *flags, build="old")
+        self.assertEqual(json.loads(old.read_bytes())["runtime_dylibs"],
+                         [{}, {lib.name: bench.digest(lib.read_bytes())}])
+        lib.write_bytes(b"different build")
+        new = self.report("alchemy", *flags, build="new")
+        with self.assertRaisesRegex(ValueError, "runtime"):
+            bench.compare([old, new])
 
     def test_scion_compares_exact_slice_and_records_failure(self):
         fx = self.report("alchemy", "--arch", "arm64")
