@@ -55,7 +55,10 @@ def build(ctx):
                               "execvp": ["-include", "fcntl.h", "-include", "sys/stat.h", "-include", "spawn.h"],
                               "fts_fd_leak": ["-include", "sys/stat.h"],
                               "fts_simple": ["-include", "sys/param.h"],
-                              "os_variant": ["-DOS_CRASH_ENABLE_EXPERIMENTAL_LIBTRACE=1",
+                              # Omit Libc's experimental libtrace flag. XNU's os/log_private.h
+                              # lacks the userspace log pack API. The standard os/assumes.h
+                              # path preserves variant.c's one-argument crashes and assertions.
+                              "os_variant": ["-iquote", str(libc / "tests"),
                                              "-include", str(c.HERE / "shims" / "libdarwin" / "variant_internal.h")],
                               "realpath_edge": ["-iquote", str(libc / "fbsdcompat")],
                               "subsystem_test": ["-include", "limits.h", "-include", "sys/stat.h"],

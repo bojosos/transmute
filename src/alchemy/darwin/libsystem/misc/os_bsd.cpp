@@ -270,6 +270,34 @@ void install_darwin_os_bsd(ProcessContext& context) {
         add(named ? "_sysctlbyname_get_data_np" : "_sysctl_get_data_np",
             [&context, named](auto& s, auto& m) { return sysctl_data(context, m, s, named); }, true);
     }
+    // The guest desktop profile is a normal installation, outside an XBS
+    // build root and with no internal configuration flags. These queries
+    // describe the same profile as kern.osvariant_status, never the host.
+    const auto xbs_chrooted = context.allocate_guest(1);
+    context.main_engine().write8(xbs_chrooted, 0);
+    context.install_export(std::string(system_library), "__os_xbs_chrooted", {xbs_chrooted, ExportKind::data});
+    static_cast<void>(context.install_function("_csr_check", [&context](auto& state, auto&) {
+        if (static_cast<std::uint32_t>(state.x[0])) {
+            context.set_errno(eperm);
+            state.x[0] = UINT64_MAX;
+        } else state.x[0] = 0;
+    }));
+    static_cast<void>(context.install_function("_csr_get_active_config", [&context](auto& state, auto& memory) {
+        try {
+            validate(memory, state.x[0], 4, true);
+            memory.write32(state.x[0], 0);
+            state.x[0] = 0;
+        } catch (const ServiceError& failure) {
+            context.set_errno(failure.value);
+            state.x[0] = UINT64_MAX;
+        }
+    }));
+    // The single-argument os_assert macro passes ownership of this text
+    // to the caller, which can report it via the usual crash callback.
+    add("__os_assert_log", [&context](auto& s, auto& m) {
+        const auto message = "assertion failed (code " + std::to_string(s.x[0]) + ")";
+        return malloc_output(context, message.size() + 1, [&](Word address) { put_text(m, address, message); });
+    });
     for (const auto& variant : variants) {
         if (variant.symbol) add(variant.symbol, [variant](auto&, auto&) { return variant.enabled(os_variant_status()); });
     }

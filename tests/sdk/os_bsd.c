@@ -1,10 +1,12 @@
 #include <os/bsd.h>
+#include <os/assumes.h>
 #include <os/boot_mode_private.h>
 #include <os/variant_private.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/sysctl.h>
+#include <sys/csr.h>
 #include <xpc/private.h>
 
 static int inspect_xpc_plist(void) {
@@ -31,6 +33,14 @@ static int inspect_xpc_plist(void) {
 }
 
 static int inspect_variants(void) {
+    csr_config_t config = UINT32_MAX;
+    if (csr_get_active_config(&config) || config || csr_check(0) ||
+        csr_check(CSR_ALLOW_APPLE_INTERNAL) != -1 || errno != EPERM) return 30;
+    int evaluations = 0;
+    os_assert(++evaluations == 1);
+    char *message = _os_assert_log(123);
+    if (evaluations != 1 || !message || !strstr(message, "123")) return 31;
+    free(message);
     const char *caller = "org.transmute.guest";
     const char *boot = "unchanged";
     uint64_t status = 0, replacement = 0;
