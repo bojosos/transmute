@@ -1,6 +1,7 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <limits.h>
+#include <malloc/malloc.h>
 #include <signal.h>
 #include <spawn.h>
 #include <stddef.h>
@@ -20,6 +21,27 @@ _Static_assert(sizeof(struct rlimit) == 16 && sizeof(struct rusage) == 144, "res
 _Static_assert(offsetof(struct rusage, ru_stime) == 16 && sizeof(siginfo_t) == 104, "wait ABI");
 _Static_assert(sizeof(struct utsname) == 1280 && offsetof(struct utsname, machine) == 1024, "uname ABI");
 _Static_assert(sizeof(struct loadavg) == 24 && offsetof(struct loadavg, fscale) == 16, "loadavg ABI");
+_Static_assert(sizeof(malloc_zone_malloc_options_t) == 8 && sizeof(malloc_type_id_t) == 8, "malloc options ABI");
+
+static int check_zone_options(void) {
+    malloc_zone_t *zone = malloc_default_zone();
+    if (!zone || !malloc_get_zone_name(zone)) return 57;
+    for (size_t size = 0; size <= 32; ++size) {
+        unsigned char *p = malloc_zone_malloc_with_options(NULL, MALLOC_ZONE_MALLOC_DEFAULT_ALIGN,
+                                                           size, MALLOC_ZONE_MALLOC_OPTION_CLEAR);
+        if (!p || malloc_zone_from_ptr(p) != zone || malloc_size(p) < size) return 58;
+        for (size_t i = 0; i < size; ++i) if (p[i]) return 59;
+        memset(p, 0xab, size);
+        free(p);
+    }
+    malloc_zone_malloc_options_t options = MALLOC_ZONE_MALLOC_OPTION_CLEAR | MALLOC_ZONE_MALLOC_OPTION_CANONICAL_TAG;
+    unsigned char *aligned = malloc_type_zone_malloc_with_options(zone, 64, 128, 0x123456789abcdef0ULL, options);
+    if (!aligned || (uintptr_t)aligned % 64 || malloc_size(aligned) < 128) return 60;
+    for (size_t i = 0; i < 128; ++i) if (aligned[i]) return 61;
+    malloc_zone_free(zone, aligned);
+    if (malloc_zone_malloc_with_options(zone, 16, 23, MALLOC_ZONE_MALLOC_OPTION_NONE)) return 62;
+    return 0;
+}
 
 static int file_limit(rlim_t expected) {
     struct rlimit files;
@@ -283,6 +305,8 @@ int main(int argc, char **argv) {
     if (tools) return tools;
     int search = check_exec_search();
     if (search) return search;
+    int zones = check_zone_options();
+    if (zones) return zones;
     puts("SDK POSIX passed");
     return 0;
 }

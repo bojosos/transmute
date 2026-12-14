@@ -52,7 +52,8 @@ void install_malloc_zones(ProcessContext& context, HostHeap heap, std::uint64_t 
 namespace zone_layout {
 inline constexpr std::uint64_t size = 16, malloc = 24, calloc = 32, valloc = 40, free = 48, realloc = 56,
     destroy = 64, zone_name = 72, batch_malloc = 80, batch_free = 88, introspect = 96, version = 104,
-    memalign = 112, free_definite_size = 120, pressure_relief = 128, claimed_address = 136;
+    memalign = 112, free_definite_size = 120, pressure_relief = 128, claimed_address = 136,
+    malloc_with_options = 152, malloc_type_malloc_with_options = 192;
 // malloc_introspection_t: one pointer per member, then zone_type (unsigned).
 namespace introspection {
 inline constexpr std::uint64_t enumerator = 0, good_size = 8, check = 16, print = 24, log = 32, force_lock = 40,

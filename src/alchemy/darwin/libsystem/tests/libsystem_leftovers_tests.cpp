@@ -49,7 +49,7 @@ GuestZone& make_zone(Fixture& f) {
             s.x[0] = body(s);
         }, "alchemy.test.zone");
     };
-    z->zone = f.block(160);
+    z->zone = f.block(200);
     z->introspect = f.block(17 * 8);
     const auto put = [&](Address offset, Address value) { f.engine.write64(z->zone + offset, value); };
     put(16, function("size", [z](auto& s) { const auto found = z->blocks.find(s.x[1]); return found == z->blocks.end() ? 0 : std::max<Address>(found->second, 1); }));
@@ -68,8 +68,22 @@ GuestZone& make_zone(Fixture& f) {
     put(72, f.text("TestZone"));
     put(96, z->introspect);
     f.engine.write32(z->zone + 104, 9);
-    put(112, function("memalign", [&f, z](auto& s) { return z->allocate(f, s.x[2], s.x[1]); }));
+    put(112, function("memalign", [&f, z](auto& s) {
+        const auto address = z->allocate(f, s.x[2] + 8, s.x[1]);
+        static_cast<transmute::GuestMemory&>(f.engine).fill_bytes(address, 0xab, s.x[2] + 8);
+        return address;
+    }));
     put(128, function("pressure_relief", [](auto& s) { return s.x[1] / 2; }));
+    put(152, function("options", [&f, z](auto& s) {
+        require(s.x[0] == z->zone && s.x[1] == 32 && s.x[2] == 64 && s.x[3] == 2, "zone options ABI");
+        return z->allocate(f, s.x[2], s.x[1]);
+    }));
+    put(192, function("typed_options", [&f, z](auto& s) -> Address {
+        require(s.x[0] == z->zone && s.x[1] == 32 && s.x[2] == 64 && s.x[3] == 2, "typed zone options ABI");
+        if (s.x[4] == 0x123456789abcdef0ULL) return 0;
+        require(s.x[4] <= UINT32_MAX, "untyped callsite ID");
+        return z->allocate(f, s.x[2], s.x[1]);
+    }));
     f.engine.write64(z->introspect + 7 * 8, function("statistics", [&f, z](auto& s) {
         Address bytes = 0;
         for (const auto& [address, size] : z->blocks) bytes += size;
@@ -143,6 +157,14 @@ void system_zone(Fixture& f) {
     require(f.status(sys, "_posix_memalign", {aligned, 4096, 100}) == 0 && f.engine.read64(aligned) % 4096 == 0, "posix_memalign");
     require(f.status(sys, "_posix_memalign", {aligned, 12, 100}) == 22, "posix_memalign EINVAL");
     f.call(sys, "_free", {f.engine.read64(aligned)});
+    const auto odd = f.call(sys, "_malloc_zone_malloc_with_options", {0, 8, 23, 1});
+    require(odd && f.engine.read64(odd) == 0 && f.call(sys, "_malloc_zone_from_ptr", {odd}) == system,
+            "default alignment permits an odd size");
+    f.call(sys, "_free", {odd});
+    require(!f.call(sys, "_malloc_zone_malloc_with_options", {system, 12, 24, 0}) &&
+            !f.call(sys, "_malloc_zone_malloc_with_options", {0, 16, 23, 1}) &&
+            !f.call(sys, "_malloc_zone_malloc_with_options", {0, 1ULL << 40, 0, 0}),
+            "invalid alignment or non-multiple size");
     const auto live = f.call(sys, "_malloc", {64});
     const auto stats = f.block(32);
     f.call(sys, "_malloc_zone_statistics", {system, stats});
@@ -198,6 +220,25 @@ void guest_default_zone(Fixture& f) {
     require(f.engine.read32(stats) == 1 && f.engine.read64(stats + 8) == 8, "guest zone statistics through introspect");
     f.call(sys, "_malloc_zone_free", {0, direct});
     require(z.blocks.empty(), "malloc_zone_free(NULL) is the default zone");
+    const auto legacy = f.call(sys, "_malloc_zone_malloc_with_options_np", {0, 0, 13, 1});
+    require(legacy && z.calls.back() == "calloc", "old zone clears default-aligned memory via calloc");
+    f.call(sys, "_malloc_zone_free", {0, legacy});
+    const auto cleared = f.call(sys, "_malloc_zone_malloc_with_options", {0, 32, 64, 1});
+    require(cleared && !(cleared % 32) && z.calls.back() == "memalign" &&
+            !f.engine.read64(cleared) && !f.engine.read64(cleared + 56) &&
+            f.engine.read64(cleared + 64) == 0xababababababababULL, "clear exactly the requested bytes");
+    f.call(sys, "_malloc_zone_free", {0, cleared});
+    f.engine.write32(z.zone + 104, 15);
+    const auto options = f.call(sys, "_malloc_type_zone_malloc_with_options_internal", {0, 32, 64, 77, 2});
+    require(options && z.calls.back() == "options", "v15 option callback");
+    f.call(sys, "_malloc_zone_free", {0, options});
+    f.engine.write32(z.zone + 104, 16);
+    const auto typed = f.call(sys, "_malloc_zone_malloc_with_options", {0, 32, 64, 2});
+    require(typed && z.calls.back() == "typed_options", "v16 typed callback preferred");
+    f.call(sys, "_malloc_zone_free", {0, typed});
+    z.calls.clear();
+    require(!f.call(sys, "_malloc_type_zone_malloc_with_options", {z.zone, 32, 64, 0x123456789abcdef0ULL, 2}) &&
+            z.calls == std::vector<std::string>{"typed_options"} && z.blocks.empty(), "typed callback failure is final");
     require(f.call(sys, "_malloc_zone_pressure_relief", {z.zone, 64}) == 32, "pressure relief calls the zone");
     require(f.read_text(f.call(sys, "_malloc_get_zone_name", {z.zone})) == "TestZone", "guest zone name");
     const auto system_block = f.call(sys, "_malloc_zone_malloc", {system, 16});

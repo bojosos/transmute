@@ -111,10 +111,40 @@ public:
     }
     std::uint64_t zone_memalign(std::uint64_t zone, std::uint64_t alignment, std::uint64_t size) {
         if (alignment < 8 || (alignment & (alignment - 1))) { context_.set_errno(einval); return 0; }
+        if (zone == system_ && alignment > (1ULL << 30)) { context_.set_errno(enomem); return 0; }
         if (zone == system_) return heap_.allocate(size, alignment);
         // memalign exists from version 5 on; an older zone cannot align.
         if (version(zone) < 5) { context_.set_errno(enomem); return 0; }
         return guest(zone, layout::memalign, {zone, alignment, size});
+    }
+    std::uint64_t zone_options(std::uint64_t zone, std::uint64_t alignment, std::uint64_t size,
+                               std::uint64_t options, std::uint64_t type_id) {
+        // The legacy entry points also accept zero for default alignment.
+        constexpr std::uint64_t default_align = 8, clear = 1, canonical_tag = 2;
+        if (alignment && alignment != default_align &&
+            (alignment < default_align || (alignment & (alignment - 1)) || size % alignment)) return 0;
+        if (zone != system_) {
+            const auto v = version(zone);
+            // The zone member takes the type ID last, unlike the exported function.
+            if (v >= 16) {
+                if (const auto fn = slot(zone, layout::malloc_type_malloc_with_options))
+                    return call(fn, std::array{zone, alignment, size, options, type_id});
+            }
+            if (v >= 15) {
+                if (const auto fn = slot(zone, layout::malloc_with_options))
+                    return call(fn, std::array{zone, alignment, size, options});
+            }
+        }
+        // Guest pointers are already untagged. Older zones have no options hook.
+        if (options & ~(clear | canonical_tag)) return 0;
+        if (alignment <= default_align)
+            return options & clear ? zone_calloc(zone, 1, size) : zone_malloc(zone, size);
+        const auto address = zone_memalign(zone, alignment, size);
+        if (address && (options & clear) && zone != system_) {
+            if (size > UINT64_MAX - address) throw std::runtime_error("Darwin malloc zone returned a wrapping range");
+            context_.calling_engine().fill_bytes(address, 0, size);
+        }
+        return address;
     }
     void zone_free(std::uint64_t zone, std::uint64_t address) {
         if (!address) return;
@@ -489,6 +519,18 @@ void install_malloc_zones(ProcessContext& context, HostHeap heap, std::uint64_t 
     install("_malloc_zone_memalign", [zones](auto& s, auto&) {
         return zones->zone_memalign(zone_argument(*zones, s.x[0]), s.x[1], s.x[2]);
     });
+    const Operation with_options = [zones](auto& s, auto&) {
+        // Untyped ARM64 callers identify the allocation site by its return PC in words.
+        const auto callsite = static_cast<std::uint32_t>(s.x[30] >> 2);
+        return zones->zone_options(zone_argument(*zones, s.x[0]), s.x[1], s.x[2], s.x[3], callsite);
+    };
+    const Operation typed_options = [zones](auto& s, auto&) {
+        return zones->zone_options(zone_argument(*zones, s.x[0]), s.x[1], s.x[2], s.x[4], s.x[3]);
+    };
+    install("_malloc_zone_malloc_with_options", with_options);
+    install("_malloc_zone_malloc_with_options_np", with_options);
+    install("_malloc_type_zone_malloc_with_options", typed_options);
+    install("_malloc_type_zone_malloc_with_options_internal", typed_options);
     install("_malloc_zone_free", [zones](auto& s, auto&) {
         zones->zone_free(zone_argument(*zones, s.x[0]), s.x[1]);
         return std::uint64_t{0};
