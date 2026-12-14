@@ -16,7 +16,9 @@ void close(Handle handle) noexcept {
 }
 
 Result<Handle> duplicate(Handle handle) {
-    const int fd = fcntl(linux_backend::fd_of(handle), F_DUPFD_CLOEXEC, 0);
+    // process::inheritable serializes the duplicate's number before spawn.
+    // A vacant host standard slot will be replaced in the child.
+    const int fd = fcntl(linux_backend::fd_of(handle), F_DUPFD_CLOEXEC, 3);
     if (fd < 0) return linux_backend::last_error();
     OwnedHandle result(linux_backend::handle_of(fd));
     linux_backend::remember_section_duplicate(linux_backend::fd_of(handle), fd);

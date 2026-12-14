@@ -39,10 +39,13 @@ can exit before starting a separate process.
 - **Environments.** The guest environment of a child is exactly the envp that
   exec received. The host environment of the Alchemy process (`ALCHEMY_*`,
   `PATH` for host DLLs, `SystemRoot`) is inherited separately.
-- **Descriptors.** Descriptors travel as inheritable duplicates of their
-  Windows handles. `PROC_THREAD_ATTRIBUTE_HANDLE_LIST` restricts inheritance
-  to exactly those handles. Guest descriptors 0, 1 and 2 also become the
-  child's host standard handles. Kinds:
+- **Descriptors.** Alchemy passes its guest descriptor table separately.
+  Windows uses `PROC_THREAD_ATTRIBUTE_HANDLE_LIST` to restrict inheritance.
+  Linux preserves the transferred descriptor numbers above 2 during setup.
+  Unchanged standard streams also become the child's host standard streams.
+  A redirected guest stream has one owner so closing the last writer can
+  deliver EOF while the child is still running. Host diagnostics retain
+  the original stderr when guest descriptor 2 is redirected.
   - Files, pipes and `/dev/null` (the host `NUL` device): inherited handles.
   - Directories: reopened by path.
   - `/dev/urandom`: recreated.

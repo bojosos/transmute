@@ -1228,6 +1228,20 @@ void real_backend() {
         "start_time");
     spawn_piped(*image);
     spawn_general(*image);
+    if (host::backend() == "linux") {
+        // Isolate closing 0..2 from the test driver's streams. Reuse the
+        // full section and pipe checks with those slots available to dup.
+        host::process::Spawn options;
+        options.program = *image;
+        options.arguments = {"--closed-stdio"};
+        const auto child = host::process::spawn(options);
+        require(static_cast<bool>(child), "start closed-stdio test");
+        host::OwnedHandle process(child->process), thread(child->thread);
+        const auto ended = host::sync::wait_any(std::array{process.get()}, 30'000'000'000ULL);
+        if (!ended) static_cast<void>(host::process::terminate(process.get(), 42));
+        require(ended && host::process::exit_code(process.get()).value_or(1) == 0,
+                "inheritance and pipe remapping with closed host standard descriptors");
+    }
     exit_codes(*image);
     const auto pipe = host::files::create_pipe();
     require(static_cast<bool>(pipe), "a pipe for duplicate_into");
@@ -1832,6 +1846,25 @@ int main(int argc, char** argv) {
         argv += 2;
     }
     if (argc > 1 && std::string_view(argv[1]) == "--pipe-child") return pipe_child(argc, argv);
+    if (argc == 2 && std::string_view(argv[1]) == "--closed-stdio" && host::backend() == "linux") {
+        using host::process::Standard;
+        for (const auto stream : {Standard::input, Standard::output, Standard::error})
+            host::close(host::process::standard_handle(stream));
+        {
+            const auto pipe = host::files::create_pipe();
+            if (!pipe) return 2;
+            host::OwnedHandle reader(pipe->read), writer(pipe->write);
+            if (host::process::standard_handle(Standard::input) ||
+                host::process::standard_handle(Standard::output)) return 3;
+        }
+        try {
+            spawn_general(argv[0]);
+            spawn_piped(argv[0]);
+        } catch (const std::exception&) {
+            return 1;
+        }
+        return 0;
+    }
     if (argc > 2 && std::string_view(argv[1]) == "--section-child") return section_child(argv);
     if (argc > 3 && std::string_view(argv[1]) == "--named-section-child") return named_section_child(argv);
     if (argc > 2 && std::string_view(argv[1]) == "--abandon-mutex") {

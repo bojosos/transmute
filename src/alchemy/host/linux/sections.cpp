@@ -152,8 +152,15 @@ Result<int> reopen_or_dup(int src_fd, bool writable) {
 } // namespace
 
 Result<Handle> create_section(std::uint64_t size, bool inheritable) {
-    const int fd = memfd_create("alchemy-section", inheritable ? 0 : MFD_CLOEXEC);
+    int fd = memfd_create("alchemy-section", MFD_CLOEXEC);
     if (fd < 0) return last_error();
+    // An inheritable section's number is embedded in the command line.
+    // It must survive the child's standard-stream remap unchanged.
+    if (inheritable && fd < 3) {
+        const OwnedHandle original(handle_of(fd));
+        fd = fcntl(fd, F_DUPFD_CLOEXEC, 3);
+        if (fd < 0) return last_error();
+    }
     if (ftruncate(fd, static_cast<off_t>(size)) != 0) {
         const auto error = last_error();
         ::close(fd);

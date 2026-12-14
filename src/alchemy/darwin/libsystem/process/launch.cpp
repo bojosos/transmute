@@ -531,12 +531,17 @@ static SpawnedProcess spawn_once(const SpawnRequest& request, std::span<const ho
         std::vector<host::Handle> handles;
         ~Owned() { for (const auto handle : handles) host::close(handle); }
     } owned;
-    const auto inheritable = [&](host::Handle source) -> host::Handle {
+    owned.handles.reserve(request.fds.size() + 2); // descriptors, readiness event, launch section
+    const auto duplicate_for_child = [](host::Handle source) -> host::Handle {
         if (!source) return {};
         const auto copy = host::process::inheritable(source);
         if (!copy) throw ProcessError(darwin_spawn_errno(copy.error()), "cannot pass a descriptor to the child (DuplicateHandle)");
-        owned.handles.push_back(*copy);
         return *copy;
+    };
+    const auto inheritable = [&](host::Handle source) -> host::Handle {
+        const auto copy = duplicate_for_child(source);
+        if (copy) owned.handles.push_back(copy);
+        return copy;
     };
     host::Handle ready;
     if (snapshot_size) {
@@ -559,6 +564,7 @@ static SpawnedProcess spawn_once(const SpawnRequest& request, std::span<const ho
     launch.resource_limits = request.resource_limits;
     launch.subsystem_root_path = request.subsystem_root_path;
     std::array<host::Handle, 3> standard{};
+    host::OwnedHandle diagnostics;
     std::vector<std::pair<std::size_t, host::Handle>> sockets;
     for (const auto& fd : request.fds) {
         ChildFd entry = fd;
@@ -579,8 +585,17 @@ static SpawnedProcess spawn_once(const SpawnRequest& request, std::span<const ho
                 throw ProcessError(eio, "cannot pass a private terminal to a child");
             entry.handle = fd.terminal ? inheritable(host::Handle{static_cast<std::uintptr_t>(fd.terminal_section)}).value : 0;
         }
-        if (entry.kind == ChildFdKind::handle && entry.fd >= 0 && entry.fd < 3)
+        // Only unchanged host streams serve both the runtime and the guest.
+        // A guest redirection must have a single owner: keeping its pipe as
+        // a host stream too would delay EOF until the whole child exits.
+        if (fd.kind == ChildFdKind::standard && fd.fd == fd.standard && fd.fd >= 0 && fd.fd < 3)
             standard[static_cast<std::size_t>(entry.fd)] = host::Handle{static_cast<std::uintptr_t>(entry.handle)};
+        else if (fd.fd == 2) {
+            // Host diagnostics stay on the original stderr, outside the
+            // guest descriptor table and its close/dup2 lifetime.
+            diagnostics.reset(duplicate_for_child(host::process::standard_handle(host::process::Standard::error)));
+            standard[2] = diagnostics.get();
+        }
         launch.fds.push_back(std::move(entry));
     }
     // Room for the socket records written once the child's id is known (a

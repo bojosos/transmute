@@ -460,6 +460,12 @@ bool DarwinServices::Impl::terminal_group_in_session(std::uint32_t group) {
 }
 
 // ---- inherited state of an Alchemy child --------------------------------------------------------
+static host::Handle inherited_host_stream(const ChildFd& fd) {
+    if (fd.fd < 0 || fd.fd >= 3 || fd.standard != fd.fd) return {};
+    using host::process::Standard;
+    return host::process::standard_handle(fd.fd == 0 ? Standard::input : fd.fd == 1 ? Standard::output : Standard::error);
+}
+
 void DarwinServices::Impl::install_inherited_descriptors() {
     const auto* launch = context.child_launch.get();
     own_pid = launch && launch->pid ? launch->pid : host::process::current_pid();
@@ -476,13 +482,19 @@ void DarwinServices::Impl::install_inherited_descriptors() {
         std::array<bool, 3> present{};
         for (const auto& fd : launch->fds) {
             if (fd.fd < 0 || fd.fd >= 4096) continue;
-            if (fd.kind == ChildFdKind::handle && fd.fd < 3 && fd.standard >= 0 &&
+            if (fd.kind == ChildFdKind::handle && fd.fd < 3 && fd.standard == fd.fd &&
                 fd.flags == (fd.fd == 0 ? 0U : 1U)) {
                 // Only an inherited host stream with the usual access can be
                 // implicit. Guest redirections retain the open file's mode,
                 // offset, status flags and device identity even on fd 0..2.
-                const auto type = host::files::kind(host::Handle{static_cast<std::uintptr_t>(fd.handle)});
-                if (type != host::files::Kind::pipe) { present[static_cast<std::size_t>(fd.fd)] = true; continue; }
+                const host::Handle handle{static_cast<std::uintptr_t>(fd.handle)};
+                if (host::files::kind(handle) != host::files::Kind::pipe) {
+                    // dup2 installs a second reference on Linux. Windows
+                    // generally uses the inherited handle itself.
+                    if (handle != inherited_host_stream(fd)) host::close(handle);
+                    present[static_cast<std::size_t>(fd.fd)] = true;
+                    continue;
+                }
             }
             if (install_descriptor(fd) && fd.fd < 3) present[static_cast<std::size_t>(fd.fd)] = true;
         }
@@ -500,9 +512,9 @@ bool DarwinServices::Impl::install_descriptor(const ChildFd& fd) {
     if (fd.kind == ChildFdKind::handle) {
         auto handle = host::Handle{static_cast<std::uintptr_t>(fd.handle)};
         const auto type = host::files::kind(handle);
-        // The host may still need a standard handle for diagnostics after
-        // the guest closes its descriptor, so the guest owns a duplicate.
-        if (fd.fd < 3) {
+        // Duplicate only if closing the guest file would actually close
+        // a host stream. Redirects already own their inherited handle.
+        if (handle && handle == inherited_host_stream(fd)) {
             const auto duplicated = host::duplicate(handle);
             if (!duplicated) return false;
             handle = *duplicated;

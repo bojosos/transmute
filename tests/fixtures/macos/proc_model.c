@@ -155,6 +155,12 @@ static int child(int argc, char** argv) {
     if (same(mode, "cwd")) { out(1, getcwd(text, sizeof text) ? text : "(error)"); out(1, "\n"); return 0; }
     if (same(mode, "exit")) return (int)parse(argv[3]);
     if (same(mode, "cat")) { char b[256]; ssize_t n; while ((n = read(0, b, sizeof b)) > 0) write(1, b, (size_t)n); return 0; }
+    if (same(mode, "close-stdout")) {
+        if (close(1)) return 3;
+        struct pollfd ready = {0, 1, 0};
+        char reply;
+        return poll(&ready, 1, 20000) == 1 && read(0, &reply, 1) == 1 && reply == 'R' ? 0 : 4;
+    }
     if (same(mode, "fds")) {   /* lists open descriptors 0..31 */
         for (int fd = 0; fd < 32; ++fd) if (fcntl(fd, F_GETFD) != -1) { out(1, number(text, fd)); out(1, " "); }
         out(1, "\n"); return 0;
@@ -219,6 +225,43 @@ static void test_pipe(void) {
     done(t, before);
 }
 
+/* The last writer closes while the child is alive. Neither side may have
+ * to wait for the other process to exit before its read can complete. */
+static void test_spawn_eof(const char* t) {
+    int data[2], reply[2];
+    if (pipe(data)) { check(0, t, "stdout pipe", errno); return; }
+    if (pipe(reply)) { check(0, t, "reply pipe", errno); close(data[0]); close(data[1]); return; }
+    pid_t pid = 0;
+    posix_spawn_file_actions_t actions;
+    int result = posix_spawn_file_actions_init(&actions);
+    if (!result) {
+        posix_spawn_file_actions_adddup2(&actions, reply[0], 0);
+        posix_spawn_file_actions_adddup2(&actions, data[1], 1);
+        for (int i = 0; i < 2; ++i) {
+            posix_spawn_file_actions_addclose(&actions, data[i]);
+            posix_spawn_file_actions_addclose(&actions, reply[i]);
+        }
+        char* argv[] = {(char*)"proc-child", (char*)"child", (char*)"close-stdout", 0};
+        result = posix_spawn(&pid, self, &actions, 0, argv, environ);
+        posix_spawn_file_actions_destroy(&actions);
+    }
+    close(data[1]); close(reply[0]);
+    check(result == 0 && pid > 0, t, "spawn close-stdout", result);
+    if (!result && pid > 0) {
+        struct pollfd ready = {data[0], 1, 0};
+        int status = -1;
+        char byte;
+        int eof = poll(&ready, 1, 10000) == 1 && (ready.revents & 16) &&
+                  fcntl(data[0], F_SETFL, O_NONBLOCK) == 0 && read(data[0], &byte, 1) == 0;
+        check(eof, t, "expected stdout EOF before reply", ready.revents);
+        if (eof) check(write(reply[1], "R", 1) == 1, t, "reply to live child", errno);
+        close(reply[1]);
+        check(waitpid(pid, &status, 0) == pid && WIFEXITED(status) && WEXITSTATUS(status) == 0,
+              t, "child received reply after closing stdout", status);
+    } else close(reply[1]);
+    close(data[0]);
+}
+
 static void test_spawn(void) {
     const int before = failures; const char* t = "posix_spawn_dup2";
     int p[2]; pid_t pid = 0; int status = -1; char b[256];
@@ -237,6 +280,7 @@ static void test_spawn(void) {
     close(p[0]);
     check(same(b, "spawned with space\n"), t, "captured stdout", (long)length(b));
     check(waitpid(pid, &status, 0) == pid && WIFEXITED(status) && WEXITSTATUS(status) == 0, t, "waitpid", status);
+    test_spawn_eof(t);
     /* argv[0] reaches the child as given; posix_spawnp finds the built-in sh on PATH. */
     pipe(p);
     posix_spawn_file_actions_init(&actions);

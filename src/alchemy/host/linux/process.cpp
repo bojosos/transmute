@@ -162,7 +162,10 @@ std::uint64_t current_thread_id() noexcept { return static_cast<std::uint64_t>(s
 
 Handle standard_handle(Standard which) noexcept {
     const int fd = which == Standard::input ? 0 : which == Standard::output ? 1 : 2;
-    return fcntl(fd, F_GETFD) < 0 ? Handle{} : handle_of(fd);
+    // A standard stream inherited across exec has CLOEXEC clear. A private
+    // pipe or file can occupy a missing slot before we launch a child.
+    const int flags = fcntl(fd, F_GETFD);
+    return flags < 0 || (flags & FD_CLOEXEC) ? Handle{} : handle_of(fd);
 }
 
 Result<Usage> usage(std::uint32_t host_pid) {
@@ -435,9 +438,25 @@ Result<Child> spawn(const Spawn& options) {
     argv.push_back(nullptr);
     std::vector<int> inherit;
     for (const auto handle : options.inherit) inherit.push_back(fd_of(handle));
-    const int standard[3] = {options.standard_input ? fd_of(options.standard_input) : -1,
-                             options.standard_output ? fd_of(options.standard_output) : -1,
-                             options.standard_error ? fd_of(options.standard_error) : -1};
+    int standard[3] = {options.standard_input ? fd_of(options.standard_input) : -1,
+                       options.standard_output ? fd_of(options.standard_output) : -1,
+                       options.standard_error ? fd_of(options.standard_error) : -1};
+    // Inherit preserves descriptor numbers, whereas standard streams are
+    // remapped. Never silently replace an explicitly inherited handle.
+    for (const int fd : inherit) {
+        if (fd < 0) return Error::bad_handle;
+        if (fd < 3 && standard[fd] != fd) return Error::invalid_argument;
+    }
+    // A pipe can reuse a closed standard descriptor. Save low sources before
+    // the first dup2, including identity maps (dup2(fd, fd) keeps CLOEXEC).
+    OwnedHandle staged[3];
+    for (int index = 0; index < 3; ++index) {
+        if (standard[index] < 0 || standard[index] >= 3) continue;
+        const int moved = fcntl(standard[index], F_DUPFD_CLOEXEC, 3);
+        if (moved < 0) return last_error();
+        staged[index].reset(handle_of(moved));
+        standard[index] = moved;
+    }
     // A suspended start returns to the caller before exec, so it only
     // needs the gate. Other starts use a pipe to report exec errors.
     int gate[2] = {-1, -1}, report[2] = {-1, -1};
@@ -487,13 +506,17 @@ Result<Child> spawn(const Spawn& options) {
         for (int fd = 0; fd < 3; ++fd) {
             if (standard[fd] < 0) {
                 const int null_fd = ::open("/dev/null", fd == 0 ? O_RDONLY : O_WRONLY);
-                if (null_fd >= 0 && null_fd != fd) { dup2(null_fd, fd); ::close(null_fd); }
+                if (null_fd < 0) fail(errno);
+                if (null_fd != fd) {
+                    if (dup2(null_fd, fd) < 0) fail(errno);
+                    ::close(null_fd);
+                }
             } else if (dup2(standard[fd], fd) < 0) {
                 fail(errno);
             }
         }
         syscall(SYS_close_range, 3u, ~0u, 4u /* CLOSE_RANGE_CLOEXEC */);
-        for (const int fd : inherit) fcntl(fd, F_SETFD, 0);
+        for (const int fd : inherit) if (fcntl(fd, F_SETFD, 0) < 0) fail(errno);
         if (!options.working_directory.empty() && chdir(options.working_directory.c_str()) != 0) fail(errno);
         if (gate[0] >= 0) {
             // Waits for the go (one byte) or the parent's end closing. Until
