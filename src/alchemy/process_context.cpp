@@ -701,7 +701,7 @@ std::uint64_t ProcessContext::install_function(std::string symbol,
     // SIMD/FP register: their entries copy only the integer state. A callee
     // that runs guest code (objc_release -> dealloc) is fine: the vector
     // registers it leaves behind are caller-saved or restored by the callee.
-    static constexpr RegistrationNames<37> integer_only{{
+    static constexpr RegistrationNames<46> integer_only{{
         "___tlv_bootstrap", "__tlv_bootstrap", "__alchemy_tlv_bootstrap_slow_path",
         "__alchemy_pthread_self_slow", "__alchemy_pthread_getspecific_slow",
         "__alchemy_os_unfair_lock_lock_slow", "__alchemy_os_unfair_lock_trylock_slow", "__alchemy_os_unfair_lock_unlock_slow",
@@ -710,7 +710,9 @@ std::uint64_t ProcessContext::install_function(std::string symbol,
         "_memcpy", "_memmove", "_memset", "_bzero", "_memcmp", "_memchr", "_strlen", "_strcmp", "_strncmp", "_strchr",
         "_strcpy", "_pthread_self", "_pthread_equal", "_pthread_mutex_lock", "_pthread_mutex_unlock",
         "_pthread_mutex_trylock", "_pthread_getspecific", "_pthread_setspecific", "___error", "_objc_retain",
-        "_objc_release", "_objc_autoreleasePoolPush"}};
+        "_objc_release", "_objc_autoreleasePoolPush",
+        "_objc_initWeak", "_objc_storeWeak", "_objc_initWeakOrNil", "_objc_storeWeakOrNil",
+        "_objc_loadWeakRetained", "_objc_loadWeak", "_objc_destroyWeak", "_objc_copyWeak", "_objc_moveWeak"}};
     // (__tlv_bootstrap's slow path is libSystem's under an internal name.)
     if (registered_library == libsystem || registered_library == "/usr/lib/libobjc.A.dylib" || registered_library == "alchemy.internal")
         if (integer_only.contains(registered_symbol))
