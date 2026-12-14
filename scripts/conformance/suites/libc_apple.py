@@ -1,5 +1,6 @@
 """Apple Libc's own unit tests (Libc-1752.120.2 tests/, APSL-2.0) on the darwintest harness."""
 import re
+import shutil
 
 import _darwintest as dt
 import conformance as c
@@ -57,6 +58,14 @@ def build(ctx):
                               "realpath_edge": ["-iquote", str(libc / "fbsdcompat")],
                               "subsystem_test": ["-include", "limits.h", "-include", "sys/stat.h"],
                           })
+    # Darwin tests look up data relative to the installed test directory.
+    # Keep those inputs with their individual run directories when the test
+    # tree moves to the Apple Silicon runner.
+    for stem, asset in (("ftell_ungetc", "assets/ftell_ungetc.txt"),
+                        ("collate", "locales/legacy.subst/LC_COLLATE")):
+        destination = ctx.out / "libc_apple" / "run" / stem / asset
+        destination.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(libc / "tests" / asset, destination)
     # This binary has its own main, so the T_DECL driver does not build it.
     # The parent spawns ./subsystem_test_helper relative to its working
     # directory, which travels with the test tree to the native macOS job.

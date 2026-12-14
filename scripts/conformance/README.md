@@ -183,7 +183,9 @@ Gaps and substitutes:
   records that missing symbol as a failure. Tests outside that list do not see these headers.
 - `libc_apple` and `libpthread` use `darwintest/`, a darwintest-compatible harness. darwintest is not
   open source; the harness implements the macros the way the open-source tests use them. Each
-  `T_DECL` is one test, run as `<program> <case>`.
+  `T_DECL` is one test, run as `<program> <case>`. The Libc driver stages
+  the pinned input for `ftell_ungetc`, the legacy collation table and the
+  compiled subsystem helper in the respective programs' working directories.
 - `dispatch` copies the pinned swift-corelibs-libdispatch tests from the
   conformance source directory. [The suite](suites/dispatch.py) lists its
   portability patches and uses private headers from Apple's libdispatch release.

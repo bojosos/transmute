@@ -94,12 +94,15 @@ def build_suite(ctx, suite, source_dir, owner_of, excluded=(), extra_flags=(), e
 
 
 def classify(result, ctx):
+    # Helpers inherit the case log. Their verdicts cannot stand in for the
+    # parent's finish() if it exits early or skips its own checks.
+    case = result.name.rsplit("/", 1)[-1]
     lines = result.output.splitlines()
     fails = [l for l in lines if l.startswith("[FAIL]")]
-    skip = [l for l in lines if l.startswith("[SKIP]")]
+    skip = [l for l in lines if l.startswith(f"[SKIP] {case}:")]
     if skip and result.exit_code == 0:
         result.status, result.detail = "SKIP", skip[0][7:300]
-    elif result.status == "PASS" and not any(l.startswith("[PASS]") for l in lines):
+    elif result.status == "PASS" and f"[PASS] {case}" not in lines:
         result.status, result.detail = "FAIL", "exited 0 without finishing the case"
     elif fails:
         result.detail = fails[0][:300]

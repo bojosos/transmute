@@ -1,4 +1,4 @@
-"""Check objc4 recipes and classification, plus guest exceptions when configured."""
+"""Check conformance recipes and classification, plus guest exceptions when configured."""
 import os
 from pathlib import Path
 import sys
@@ -8,7 +8,21 @@ import unittest
 from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts" / "conformance"))
-from suites import objc4
+from suites import _darwintest, objc4
+
+
+class DarwinTestVerdicts(unittest.TestCase):
+    def test_require_the_selected_case_to_finish(self):
+        for output, expected in (
+                ("[PASS] helper\n", "FAIL"),
+                ("[PASS] main_extra\n", "FAIL"),
+                ("printf = 0[PASS] main\n", "FAIL"),
+                ("printf = 0\n[PASS] main\n", "PASS"),
+                ("[SKIP] helper: unavailable\n[PASS] main\n", "PASS"),
+                ("[PASS] helper\n[SKIP] main: unavailable\n", "SKIP")):
+            with self.subTest(output=output):
+                result = objc4.c.Result("libc_apple/file/main", "PASS", 0, 0, "", output)
+                self.assertEqual(_darwintest.classify(result, None).status, expected)
 
 
 class RecipeTests(unittest.TestCase):

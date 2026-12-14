@@ -44,6 +44,9 @@ static void vmessage(const char *prefix, const char *fmt, va_list ap) {
 static void finish(void) __attribute__((noreturn));
 static void finish(void) {
     while (atend_count > 0) atend[--atend_count]();
+    /* A printf case may deliberately leave stdout mid-line. Keep the
+     * harness verdict on its own line so the driver can recognize it. */
+    fputc('\n', stdout);
     if (failures) {
         printf("[FAIL] %s: %d failure(s)\n", _t_name(), failures);
         fflush(stdout);
@@ -127,7 +130,7 @@ void _t_fail(int end, const char *file, int line, const char *fmt, ...) {
 }
 
 void _t_skip(const char *fmt, ...) {
-    printf("[SKIP] %s: ", _t_name());
+    printf("\n[SKIP] %s: ", _t_name());
     va_list ap;
     va_start(ap, fmt);
     if (fmt) vfprintf(stdout, fmt, ap);
