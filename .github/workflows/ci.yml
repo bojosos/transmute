@@ -229,9 +229,9 @@ jobs:
     uses: ./.github/workflows/guest-llvm.yml
 
   # Six open-source suites, built as SDK-free arm64 macOS programs the way conformance-macos.yml
-  # builds them, run under the fx job's alchemy-fx. `conformance.py gate` fails the job only when a
-  # test the baseline expects to pass fails three times in a row. Expected failures, XFAILs and
-  # Alchemy-only failures do not; newly passing tests ask for a baseline update. Known-flaky tests
+  # builds them, run under the fx job's alchemy-fx. The gate retries required runtime failures
+  # up to three total attempts. A missing, unexpectedly skipped or unbuildable required test
+  # fails immediately. Newly passing tests ask for a baseline update. Known-flaky tests
   # and tests a hosted runner cannot run honestly (GPU, network, timing) are listed in
   # scripts/conformance/ci.tsv and reported as flaky or skipped, never as passes.
   conformance:

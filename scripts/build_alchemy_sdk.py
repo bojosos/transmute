@@ -65,23 +65,33 @@ def verify(sdk, temp, engine, compiler, linker, env, blender_source, llvm_source
     obj = temp / "customer.o"
     app = temp / "customer"
     flags = [compiler, "--target=" + TARGET, "-isysroot", sdk, "-Werror"]
+    failures = []
+
+    def failed(name, reason):
+        failures.append(name)
+        print(f"SDK failure in {name}: {reason}", flush=True)
+
+    def compile_source(name, *args, source=None):
+        result = subprocess.run([*flags, *args], input=source, text=True, env=env)
+        if result.returncode:
+            failed(name, f"compiler exited with status {result.returncode}")
+        return result.returncode == 0
+
     include = sdk / "usr/include"
     headers = sorted(include.rglob("*.h"))
     for path in headers:
         # A combined translation unit can mask missing includes.
-        source = f"#import <{path.relative_to(include).as_posix()}>\n"
-        subprocess.run([*flags, "-x", "objective-c", "-fsyntax-only", "-"], input=source, text=True,
-                       check=True, env=env)
-    print(f"Checked {len(headers)} standalone headers.")
+        name = path.relative_to(include).as_posix()
+        compile_source(name, "-x", "objective-c", "-fsyntax-only", "-", source=f"#import <{name}>\n")
+    print(f"Checked {len(headers)} standalone headers ({len(failures)} failed).")
     modules = re.findall(r"^module (\w+) ", (include / "module.modulemap").read_text(encoding="utf-8"), re.M)
     imports = "".join(f"@import {name};\n" for name in modules)
     module_flags = ["-fmodules", f"-fmodules-cache-path={temp / 'module-cache'}", "-fblocks", "-fobjc-arc"]
     for language in ("objective-c", "objective-c++"):
-        subprocess.run([*flags, *module_flags, "-x", language, "-fsyntax-only", "-"], input=imports,
-                       text=True, check=True, env=env)
-    print(f"Imported {len(modules)} modules in Objective-C and Objective-C++.")
+        if compile_source(f"module imports ({language})", *module_flags, "-x", language, "-fsyntax-only", "-", source=imports):
+            print(f"Imported {len(modules)} modules in {language}.")
     sample = ROOT / "tests/fixtures/macos/sdk_customer.m"
-    subprocess.run([*flags, "-x", "objective-c++", "-fsyntax-only", sample], check=True, env=env)
+    compile_source(f"{sample.name} (objective-c++)", "-x", "objective-c++", "-fsyntax-only", sample)
     tests = ROOT / "tests/sdk"
     cocoa = ["AppKit", "Foundation"]
     process_fork = ((os.name == "nt" and engine.name.lower() == "alchemy-fx.exe") or
@@ -155,12 +165,6 @@ def verify(sdk, temp, engine, compiler, linker, env, blender_source, llvm_source
          "SDK Vision passed"),
     ]
 
-    failures = []
-
-    def failed(name, reason):
-        failures.append(name)
-        print(f"SDK failure in {name}: {reason}", flush=True)
-
     def run_at_both_addresses(name, marker, guest_env):
         outputs = []
         for args in ([], ["--load-base", "0x120000000"]):
@@ -199,9 +203,7 @@ def verify(sdk, temp, engine, compiler, linker, env, blender_source, llvm_source
             run_at_both_addresses(f"{name} ({mode})", marker, dict(env, ALCHEMY_FORK_MODE=mode))
 
     for source, options, frameworks, marker, *modes in cases:
-        build = subprocess.run([*flags, "-O1", "-fno-exceptions", *options, "-c", source, "-o", obj], env=env)
-        if build.returncode:
-            failed(source.name, f"compiler exited with status {build.returncode}")
+        if not compile_source(source.name, "-O1", "-fno-exceptions", *options, "-c", source, "-o", obj):
             continue
         libraries = [arg for framework in frameworks for arg in ("-framework", framework)]
         # modules.m relies on Clang's autolink entries for libobjc and all frameworks.
@@ -220,11 +222,14 @@ def verify(sdk, temp, engine, compiler, linker, env, blender_source, llvm_source
                    "-I", ghost, "-I", ghost / "intern", "-I", blender_source / "intern/guardedalloc",
                    "-I", blender_source / "source/blender/blenlib"]
         objects = []
-        for source in (paths, tests / "blender_paths.mm"):
-            objects.append(temp / (source.stem + ".o"))
-            subprocess.run([*flags, *options, "-c", source, "-o", objects[-1]], check=True, env=env)
-        link_and_run(paths.name, objects, ["-dead_strip", "-framework", "AppKit", "-framework", "Foundation",
-                                         "-lobjc"], "SDK Blender paths passed")
+        sources = (paths, tests / "blender_paths.mm")
+        for source in sources:
+            output = temp / (source.stem + ".o")
+            if compile_source(source.name, *options, "-c", source, "-o", output):
+                objects.append(output)
+        if len(objects) == len(sources):
+            link_and_run(paths.name, objects, ["-dead_strip", "-framework", "AppKit", "-framework", "Foundation",
+                                             "-lobjc"], "SDK Blender paths passed")
 
     if failures:
         raise RuntimeError("SDK verification failed for " + ", ".join(dict.fromkeys(failures)))
