@@ -15,6 +15,11 @@ libproc, SysV IPC), for `/usr/lib/libSystem.B.dylib` and its re-exports.
   `misc/locale.cpp` supplies `querylocale`, `nl_langinfo` and `rpmatch`.
   German message locales accept “j” and “y” for yes. Other message
   locales currently use the C locale's yes and no responses.
+  Custom `LC_COLLATE` names can load a Darwin 1.1A file from the guest's
+  `PATH_LOCALE`. The reader supports two forward levels with separate
+  substitutions and chains. Files over 1 MiB, other formats and unsupported
+  directives fail without replacing the active locale. Built-in locale
+  names keep their normal host-backed or bytewise ordering.
 * **GUI** (alchemy-fx): in-process and cross-process Mach IPC (`mach/`), and
   the pieces first written for a renderer plug-in (`*/libsystem_*.cpp`), Qt WebEngine
   (`mach/machsys.cpp`), Chrome (`misc/leftovers.cpp`) and QLab

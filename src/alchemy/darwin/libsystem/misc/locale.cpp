@@ -4,6 +4,7 @@
 #include "alchemy/darwin_locale.hpp"
 #include "alchemy/host/icu.hpp"
 #include "alchemy/host/locale.hpp"
+#include "legacy_collation.hpp"
 #include "numeric_internal.hpp"
 
 #include <algorithm>
@@ -294,6 +295,7 @@ constexpr std::array<unsigned, 6> category_for_bit{0, 1, 5, 2, 3, 4};
 struct LocaleData {
     // 0: COLLATE, 1: CTYPE, 2: MONETARY, 3: NUMERIC, 4: TIME, 5: MESSAGES
     std::array<std::string, 6> categories{"C", "C", "C", "C", "C", "C"};
+    std::shared_ptr<const libsystem::LegacyCollation> legacy;
     std::uint64_t lconv_addr{};
     bool utf8_ctype() const noexcept { return is_utf8_name(categories[1]); }
     bool latin1_ctype() const noexcept { return categories[1].ends_with(".ISO8859-1"); }
@@ -339,11 +341,20 @@ std::string sort_key(const LocaleData& data, std::u16string_view text) {
 
 std::string collating_key(transmute::GuestMemory& m, std::uint64_t address, bool wide, const LocaleData& data) {
     std::u16string text;
+    std::u32string scalars;
     for (std::uint64_t pos = 0; pos < 1024 * 1024;) {
         std::uint32_t scalar{};
         const auto count = collating_scalar(m, checked(address, pos * (wide ? 4 : 1)), wide, data, scalar);
-        if (!count) return sort_key(data, text);
-        append_scalar(text, scalar);
+        if (!count) {
+            if (!data.legacy) return sort_key(data, text);
+            auto key = data.legacy->sort_key(scalars);
+            if (!key) throw LocaleError{84};
+            return std::move(*key);
+        }
+        if (data.legacy) {
+            if (scalar > 0x10ffff || (scalar >= 0xd800 && scalar <= 0xdfff)) throw LocaleError{eilseq};
+            scalars.push_back(static_cast<char32_t>(scalar));
+        } else append_scalar(text, scalar);
         pos += count;
     }
     throw LocaleError{84}; // EOVERFLOW
@@ -389,7 +400,7 @@ public:
     std::uint64_t locale_name{}, utf8_codeset{}, latin1_codeset{}, conventions{}, mb_cur_max{};
     std::uint64_t empty_str{}, point_str{}, comma_str{};
     std::array<std::uint64_t, 7> environment_keys{};
-    std::uint64_t language_key{};
+    std::uint64_t language_key{}, path_locale_key{};
     std::array<std::uint64_t, 58> language_info{};
 
     std::uint64_t intern_name_locked(const std::string& name) {
@@ -408,40 +419,52 @@ public:
         return value ? string(context.calling_engine(), value) : std::string{};
     }
 
-    std::string resolve_env_category(unsigned category) {
-        // category is 1..6 (COLLATE..MESSAGES)
-        auto selected = environment(environment_keys[0]); // LC_ALL
-        if (selected.empty()) selected = environment(environment_keys[category]);
-        if (selected.empty()) selected = environment(language_key); // LANG
-        if (selected.empty()) selected = "C";
-        const auto canonical = canonical_locale_name(selected);
-        if (!canonical) throw LocaleError{enoent};
-        return *canonical;
+    // Resolve before acquiring the locale lock. Guest getenv callbacks and
+    // file reads must leave the current locale intact on any failure.
+    void select_category(LocaleData& data, unsigned index, std::string name) {
+        if (name.empty()) {
+            name = environment(environment_keys[0]); // LC_ALL
+            if (name.empty()) name = environment(environment_keys[index + 1]);
+            if (name.empty()) name = environment(language_key); // LANG
+            if (name.empty()) name = "C";
+        }
+        if (const auto canonical = canonical_locale_name(name)) {
+            data.categories[index] = *canonical;
+            if (!index) data.legacy.reset();
+            return;
+        }
+        // A custom name is a single component under the guest's PATH_LOCALE.
+        // Other categories still require a recognized built-in locale.
+        if (index || !context.map_guest_path || name.size() > 255 || name == "." || name == ".." ||
+            name.find_first_not_of("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-_.") != std::string::npos)
+            throw LocaleError{enoent};
+        const auto root = environment(path_locale_key);
+        if (root.empty() || root.size() > 4096) throw LocaleError{enoent};
+        std::filesystem::path path;
+        try { path = context.map_guest_path(root + "/" + name + "/LC_COLLATE"); }
+        catch (const std::runtime_error&) { throw LocaleError{enoent}; }
+        auto table = libsystem::LegacyCollation::load(path);
+        if (!table) throw LocaleError{enoent};
+        data.categories[0] = std::move(name);
+        data.legacy = std::move(table);
     }
 
     std::string set_global(unsigned category, const std::optional<std::string>& requested) {
         // Validate every affected category BEFORE mutating global_locale.
-        std::array<std::string, 6> next;
-        {
-            std::lock_guard lock(mutex);
-            next = global_locale.categories;
-        }
+        LocaleData resolved;
         if (requested) {
-            if (requested->empty()) {
-                if (category == 0) {
-                    for (unsigned cur = 1; cur <= 6; ++cur) next[cur - 1] = resolve_env_category(cur);
-                } else {
-                    next[category - 1] = resolve_env_category(category);
-                }
-            } else {
-                const auto canonical = canonical_locale_name(*requested);
-                if (!canonical) throw LocaleError{enoent};
-                if (category == 0) next.fill(*canonical);
-                else next[category - 1] = *canonical;
+            if (category) select_category(resolved, category - 1, *requested);
+            else {
+                for (unsigned i = 0; i < 6; ++i) select_category(resolved, i, *requested);
             }
-            std::lock_guard lock(mutex);
+        }
+        std::lock_guard lock(mutex);
+        auto& next = global_locale.categories;
+        if (requested) {
             const bool numeric_changed = (category == 0 || category == 4);
-            global_locale.categories = next;
+            if (!category) next = std::move(resolved.categories);
+            else next[category - 1] = std::move(resolved.categories[category - 1]);
+            if (category <= 1) global_locale.legacy = std::move(resolved.legacy);
             if (category == 0 || category == 2)
                 context.calling_engine().write32(mb_cur_max, global_locale.utf8_ctype() ? 4U : 1U);
             if (numeric_changed && conventions) {
@@ -647,6 +670,7 @@ DarwinLocaleServices install_darwin_locale(ProcessContext& context) {
         write_string(memory, state->environment_keys[index], category_keys[index]);
     }
     state->language_key = context.allocate_guest(5); write_string(memory, state->language_key, "LANG");
+    state->path_locale_key = context.allocate_guest(12); write_string(memory, state->path_locale_key, "PATH_LOCALE");
     state->conventions = context.allocate_guest(96);
     memory.write64(state->conventions, point);
     for (unsigned at = 1; at < 10; ++at) memory.write64(state->conventions + at * 8, empty);
@@ -723,18 +747,8 @@ DarwinLocaleServices install_darwin_locale(ProcessContext& context) {
         const std::string raw_name = s.x[1] ? string(m, s.x[1]) : std::string("C");
         LocaleData base_data;
         if (s.x[2] != 0) base_data = state->snapshot_locale(s.x[2], true);
-        if (raw_name.empty()) {
-            for (unsigned bit = 0; bit < 6; ++bit) {
-                const auto category = category_for_bit[bit];
-                if (mask & (1U << bit)) base_data.categories[category] = state->resolve_env_category(category + 1);
-            }
-        } else {
-            const auto canonical = canonical_locale_name(raw_name);
-            if (!canonical) throw LocaleError{enoent};
-            for (unsigned bit = 0; bit < 6; ++bit) {
-                if (mask & (1U << bit)) base_data.categories[category_for_bit[bit]] = *canonical;
-            }
-        }
+        for (unsigned bit = 0; bit < 6; ++bit)
+            if (mask & (1U << bit)) state->select_category(base_data, category_for_bit[bit], raw_name);
         if (s.x[2] != 0 && s.x[2] != UINT64_MAX) {
             std::lock_guard lock(state->mutex);
             if (const auto it = state->locales.find(s.x[2]); it != state->locales.end()) {
@@ -860,6 +874,20 @@ DarwinLocaleServices install_darwin_locale(ProcessContext& context) {
         try {
             count = static_cast<std::uint32_t>(collating_scalar(m, s.x[0], wide, data, scalar));
             if (!count || data.binary_collation()) return store(count, scalar, 0);
+            if (data.legacy) {
+                std::u32string input(1, static_cast<char32_t>(scalar));
+                std::array<std::uint32_t, 11> consumed{0, count};
+                while (input.size() < data.legacy->longest()) {
+                    const auto address = checked(s.x[0], count * (wide ? 4ULL : 1ULL));
+                    const auto length = collating_scalar(m, address, wide, data, scalar);
+                    if (!length) break;
+                    input.push_back(static_cast<char32_t>(scalar));
+                    count += static_cast<std::uint32_t>(length);
+                    consumed[input.size()] = count;
+                }
+                const auto [used, primary, secondary] = data.legacy->lookup(input);
+                return store(consumed[used], primary, secondary);
+            }
             std::u16string text;
             append_scalar(text, scalar);
             const auto key = sort_key(data, text);

@@ -6,6 +6,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <unistd.h>
 #include <vis.h>
 #include <wchar.h>
 #include <xlocale.h>
@@ -94,6 +95,65 @@ static int check_vis(void) {
     return 0;
 }
 
+static void put32(unsigned char *p, unsigned value) {
+    p[0] = (unsigned char)(value >> 24);
+    p[1] = (unsigned char)(value >> 16);
+    p[2] = (unsigned char)(value >> 8);
+    p[3] = (unsigned char)value;
+}
+
+static int save_table(const char *path, const unsigned char *table, size_t size) {
+    FILE *f = fopen(path, "wb");
+    if (!f) return 0;
+    size_t written = fwrite(table, 1, size, f);
+    return fclose(f) == 0 && written == size;
+}
+
+static int check_legacy_collation(void) {
+    char directory[] = "/tmp/alchemy-collate-XXXXXX", path[96], left[64], right[64];
+    if (!mkdtemp(directory)) return 83;
+    snprintf(path, sizeof path, "%s/LC_COLLATE", directory);
+    const char *name = directory + 5;
+    // Two forward levels. 'x' expands to "ab", and the chain "ch" sorts
+    // before 'a' while an ordinary 'c' sorts after it.
+    enum { fixed = 38 + 256 * 8 };
+    unsigned char table[fixed + 2 * 44 + 48] = "1.1A\n";
+    table[10] = table[11] = 1;
+    table[13] = 0x22;
+    put32(table + 30, 1);
+    for (unsigned level = 0; level < 2; ++level) {
+        put32(table + 22 + level * 4, 1);
+        for (unsigned i = 1; i < 256; ++i) put32(table + 38 + i * 8 + level * 4, i);
+        unsigned char *subst = table + fixed + level * 44;
+        put32(subst, 'x');
+        put32(subst + 4, 'a');
+        put32(subst + 8, 'b');
+    }
+    unsigned char *chain = table + fixed + 88;
+    put32(chain, 'c'); put32(chain + 4, 'h');
+    put32(chain + 40, 3); put32(chain + 44, 4);
+    if (!save_table(path, table, sizeof table) || setenv("PATH_LOCALE", "/tmp", 1) ||
+        !setlocale(LC_COLLATE, name) || strcmp(setlocale(LC_COLLATE, NULL), name)) return 84;
+    if (strcoll("ch", "a") >= 0 || strcoll("c", "a") <= 0 || strcoll("ax", "aab") ||
+        wcscoll(L"x", L"ab") || strxfrm(left, "x", sizeof left) >= sizeof left ||
+        strxfrm(right, "ab", sizeof right) >= sizeof right || !left[0] || strcmp(left, right)) return 85;
+    locale_t local = newlocale(LC_COLLATE_MASK, name, NULL);
+    if (!local || strcmp(querylocale(LC_COLLATE_MASK, local), name)) return 86;
+    locale_t copy = duplocale(local);
+    freelocale(local);
+    // Do not partially install a truncated or oversized table. A live locale
+    // must keep its immutable data after the file has been replaced or removed.
+    if (!save_table(path, table, sizeof table - 1) || setlocale(LC_COLLATE, name) ||
+        strcmp(setlocale(LC_COLLATE, NULL), name) || strcoll("x", "ab")) return 87;
+    put32(table + 30, ~0u);
+    if (!save_table(path, table, sizeof table) || newlocale(LC_COLLATE_MASK, name, NULL) ||
+        unlink(path) || rmdir(directory) || unsetenv("PATH_LOCALE") || !setlocale(LC_COLLATE, "C")) return 88;
+    if (!copy || !strcoll("x", "ab") || strcoll_l("x", "ab", copy) || wcscoll_l(L"ch", L"a", copy) >= 0)
+        return 89;
+    freelocale(copy);
+    return 0;
+}
+
 int main(void) {
     if (!setlocale(LC_CTYPE, "C") || wcwidth(0x754c) != -1 || wcwidth(0) || wcwidth(9) != -1) return 1;
     if (digittoint('7') != 7 || digittoint('A') != 10 || digittoint('f') != 15 || digittoint('z')) return 2;
@@ -135,6 +195,8 @@ int main(void) {
     freelocale(local);
     if (status) return status;
     status = check_vis();
+    if (status) return status;
+    status = check_legacy_collation();
     if (status) return status;
     puts("SDK text passed");
     return 0;
