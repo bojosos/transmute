@@ -24,6 +24,7 @@
 #include <mutex>
 #include <random>
 #include <set>
+#include <shared_mutex>
 #include <sstream>
 #include <thread>
 #include <unordered_map>
@@ -228,9 +229,15 @@ struct ObjcRuntime::Impl {
         bool dynamic{};
     };
     struct Class {
-        Address address{}, meta{}, super{}, name_address{}, module{};
+        Address address{}, meta{}, name_address{}, module{};
+        std::atomic<Address> super{};
         std::string name;
-        std::uint32_t size{16}, instance_start{};
+        std::atomic<std::uint32_t> size{16};
+        std::uint32_t instance_start{};
+        // A root patch must not slide ivars between reading the size and
+        // publishing the new object. No guest callbacks under this lock.
+        mutable std::shared_mutex allocation_mutex;
+        bool root_expanded{}; // protected by allocation_mutex
         bool metaclass{};
         bool shared_meta{};     // objc_duplicateClass shares the original's metaclass
         std::atomic<bool> registered{true};
@@ -297,6 +304,11 @@ struct ObjcRuntime::Impl {
         ImageRuntimeInfo info;
     };
     struct Image {
+        Address header{};
+        // A replacement in another image can disappear before a subclass
+        // whose original parent belongs to the subclass's own image.
+        struct Redirect { Class* owner; Address previous, replacement; };
+        std::vector<Redirect> redirects;
         struct Stub { Address initializer{}, target{}; };
         struct DeferredCategory { ObjcCategoryInfo category; std::vector<Address> protocols; };
         std::map<Address, Stub> stubs;
@@ -813,6 +825,11 @@ struct ObjcRuntime::Impl {
         const auto record = process.objects().find(object);
         // A recycled instance may be cleared before its class is restored.
         const auto previous = record && record->kind == ObjectKind::instance && !memory.read64(object) ? 0 : object_class(object);
+        const auto& target = class_record(replacement);
+        std::shared_lock allocation(target.allocation_mutex, std::defer_lock);
+        if (target.module) allocation.lock();
+        if (target.root_expanded && (!record || record->size < target.size))
+            throw std::runtime_error("object_setClass storage cannot hold expanded Objective-C layout");
         memory.write64(object, replacement);
         if (record) record->class_address = replacement;
         return previous;
@@ -1057,7 +1074,7 @@ struct ObjcRuntime::Impl {
         if (names.contains(name) || size < 8 || size > (1U << 26) || extra > (1U << 26) || (storage && extra))
             throw std::runtime_error("invalid or duplicate Objective-C class " + name);
         if (superclass && cls(superclass)->metaclass) throw std::runtime_error("metaclass cannot be an instance superclass");
-        if (superclass) size = std::max(size, cls(superclass)->size);
+        if (superclass) size = std::max(size, cls(superclass)->size.load());
         auto value = std::make_shared<Class>();
         auto meta = std::make_shared<Class>();
         value->address = storage ? storage : arena_allocate(40 + extra, 16); value->meta = arena_allocate(40 + extra, 16);
@@ -1605,6 +1622,7 @@ struct ObjcRuntime::Impl {
         if (!size || !free_block) return false;
         const std::array<Address, 1> args{object};
         const auto bytes = process.calling_engine().invoke_callback(size->address, args);
+        std::shared_lock allocation(value->allocation_mutex);
         const auto required = (static_cast<Address>(value->size) + 7) & ~Address{7};
         if (bytes < 8 || bytes < required) return false;
         process.objects().adopt_malloc(object, bytes, isa, free_block->address,
@@ -1645,9 +1663,14 @@ struct ObjcRuntime::Impl {
         if (value.metaclass || !value.registered) throw std::runtime_error("cannot allocate an unregistered class or metaclass");
         if (extra > (1ULL << 30)) throw std::runtime_error("Objective-C extra instance bytes exceed limit");
         if (send_initialize) initialize(address);
-        const auto aligned_size = std::max<std::uint64_t>((static_cast<std::uint64_t>(value.size) + 7ULL) & ~7ULL, 8ULL);
-        const auto object = process.objects().create(aligned_size + extra, address, ObjectKind::instance, {},
-            [this](Address self) { deallocate(self); });
+        Address object{};
+        {
+            std::shared_lock allocation(value.allocation_mutex, std::defer_lock);
+            if (value.module) allocation.lock();
+            const auto aligned_size = std::max<std::uint64_t>((static_cast<std::uint64_t>(value.size) + 7ULL) & ~7ULL, 8ULL);
+            object = process.objects().create(aligned_size + extra, address, ObjectKind::instance, {},
+                [this](Address self) { deallocate(self); });
+        }
         try {
             for (const auto imp : hooks(value, true))
                 if (!invoke_imp(imp, {object, sel_construct})) throw std::runtime_error("Objective-C instance construction failed");
@@ -2094,18 +2117,22 @@ struct ObjcRuntime::Impl {
         static_cast<void>(invoke_imp(value.swift_initializer, {value.address, 0}));
         if (value.swift_pending.load(std::memory_order_acquire)) publish_swift_layout(value.address);
     }
-    // Image metadata stays read-only. Track the effective layout separately
-    // so a later objc_readClassPair can reconcile a changed superclass again.
-    // Caller holds mutex and has already reconciled the superclass.
-    void reconcile_layout(Class& value, Image& image) {
-        if (!value.super || value.swift_pending) return;
-        const auto super_size = cls(value.super)->size;
-        if (value.instance_start >= super_size) return;
+    static std::uint32_t layout_delta(const Class& value, std::uint32_t super_size) {
+        if (value.instance_start >= super_size) return 0;
         std::uint64_t alignment = 1;
         for (const auto& ivar : value.ivars) alignment = std::max<std::uint64_t>(alignment, ivar.alignment);
         const auto diff = (super_size - value.instance_start + alignment - 1) & ~(alignment - 1);
         if (value.size + diff > (1U << 26))
             throw std::runtime_error("Objective-C instance of " + value.name + " exceeds limit after ivar sliding");
+        return static_cast<std::uint32_t>(diff);
+    }
+    // Image metadata stays read-only. Track the effective layout separately
+    // so a later objc_readClassPair can reconcile a changed superclass again.
+    // Caller holds mutex and has already reconciled the superclass.
+    void reconcile_layout(Class& value, Image& image) {
+        if (!value.super || value.swift_pending) return;
+        const auto diff = layout_delta(value, cls(value.super)->size);
+        if (!diff) return;
         auto& memory = process.main_engine();
         for (auto& ivar : value.ivars) {
             const auto offset = static_cast<std::uint32_t>(ivar.offset + diff);
@@ -2119,6 +2146,148 @@ struct ObjcRuntime::Impl {
         }
         value.size = static_cast<std::uint32_t>(value.size + diff);
         value.instance_start = static_cast<std::uint32_t>(value.instance_start + diff);
+    }
+    // Redirect one side of the hierarchy at a time. In particular, replacing
+    // an instance superclass must leave class-method lookup alone. Method
+    // descriptors, properties and ivars remain owned by their defining class.
+    void patch_class_root(Address old_header, Address original, Address new_header, Address replacement) {
+        std::lock_guard lock(mutex);
+        const auto from = cls(original), to = cls(replacement);
+        const auto eligible = [](const Class& value) {
+            return value.module && value.registered && !value.native && !value.swift && !value.shared_meta;
+        };
+        if (!old_header || !new_header || !eligible(*from) || !eligible(*to) ||
+            images.at(from->module).header != old_header || images.at(to->module).header != new_header ||
+            from->metaclass != to->metaclass || (from->metaclass && from->meta != to->meta))
+            throw std::runtime_error("invalid Objective-C class root or image");
+        if (original == replacement) return;
+        std::size_t depth{};
+        for (auto current = replacement; current; current = cls(current)->super) {
+            if (current == original || ++depth > classes.size())
+                throw std::runtime_error("cyclic Objective-C class root patch");
+        }
+
+        auto& memory = process.main_engine();
+        const auto writable = [&](Address slot, Address width) {
+            const auto region = memory.query_region(slot);
+            if (!region || !region->readable || !region->writable || slot < region->base ||
+                width > region->size || slot - region->base > region->size - width)
+                throw std::runtime_error("Objective-C class root patch needs writable metadata");
+        };
+        struct Write { Image* image; Image::Patch before; Address after; };
+        std::vector<Write> writes;
+        std::set<Address> words;
+        std::map<Image*, std::size_t> counts;
+        const auto stage = [&](Class& owner, Address slot, Address before, Address after, Address width) {
+            writable(slot, width);
+            if ((slot & 3) || !words.insert(slot).second || (width == 8 && !words.insert(slot + 4).second))
+                throw std::runtime_error("overlapping Objective-C class root metadata");
+            if ((width == 4 ? memory.read32(slot) : memory.read64(slot)) != before)
+                throw std::runtime_error("Objective-C class root patch found inconsistent guest metadata");
+            auto* image = &images.at(owner.module);
+            writes.push_back({image, {slot, before, width}, after});
+            ++counts[image];
+        };
+
+        // Plan the entire subtree, parent first, before writing even one
+        // guest cell. A larger parent can move grandchildren's ivars too.
+        std::map<Address, std::vector<Class*>> children;
+        for (const auto& entry : classes) {
+            auto& value = *entry.second;
+            if (value.metaclass == from->metaclass) children[value.super.load()].push_back(&value);
+        }
+        struct Move { Class* owner; std::uint32_t delta; };
+        std::vector<Move> moves;
+        std::vector<std::pair<ObjcIvarInfo*, std::uint32_t>> offsets;
+        std::vector<Image::Redirect> redirects;
+        std::vector<Address> affected;
+        const auto append_children = [&](Address parent, std::uint32_t size) {
+            const auto found = children.find(parent);
+            if (found == children.end()) return;
+            for (auto* child : found->second) {
+                if (!eligible(*child)) throw std::runtime_error("unsupported Objective-C class root descendant");
+                moves.push_back({child, child->metaclass ? 0U : layout_delta(*child, size)});
+            }
+        };
+        append_children(original, to->size);
+        if (moves.empty()) return;
+        for (std::size_t i = 0; i < moves.size(); ++i) {
+            if (moves.size() > classes.size()) throw std::runtime_error("cyclic Objective-C class root descendants");
+            const auto [owner, delta] = moves[i];
+            affected.push_back(owner->address);
+            if (owner->cache_buckets) writable(owner->address + cache_word, 8);
+            if (owner->super == original) {
+                stage(*owner, owner->address + 8, original, replacement, 8);
+                if (from->module != to->module && owner->module != to->module) {
+                    if (owner->module != from->module)
+                        throw std::runtime_error("Objective-C class root patch has no stable parent on unload");
+                    redirects.push_back({owner, original, replacement});
+                }
+            }
+            if (delta) for (auto& ivar : owner->ivars) {
+                const auto offset = ivar.offset + delta;
+                if (ivar.offset_address) stage(*owner, ivar.offset_address, ivar.offset, offset, 4);
+                offsets.emplace_back(&ivar, offset);
+                const auto descriptor = ivar_descriptors.find({owner->address, ivar.name});
+                if (descriptor != ivar_descriptors.end()) {
+                    if (extra_ivar_owners.contains(descriptor->second))
+                        throw std::runtime_error("Objective-C root patch cannot slide a shared ivar");
+                    offsets.emplace_back(&ivar_records.at(descriptor->second), offset);
+                }
+            }
+            append_children(owner->address, owner->size + delta);
+        }
+
+        std::sort(affected.begin(), affected.end());
+        // A temporary cross-image redirect needs its original parent to
+        // remain compatible until the replacement image is unloaded.
+        for (const auto& entry : images) for (const auto& link : entry.second.redirects) {
+            if (class_table.find(link.owner->address) == link.owner && link.owner->super == link.replacement &&
+                std::binary_search(affected.begin(), affected.end(), link.previous))
+                throw std::runtime_error("Objective-C class root patch would change a pending unload parent");
+        }
+        // Lock order is runtime, class allocation locks by address, then
+        // individual store shards. Creation never calls guest code or takes
+        // the runtime lock while holding an allocation lock.
+        std::vector<std::unique_lock<std::shared_mutex>> allocations;
+        if (!from->metaclass) {
+            allocations.reserve(affected.size());
+            for (const auto address : affected) allocations.emplace_back(cls(address)->allocation_mutex);
+            if (process.objects().has_instances(affected))
+                throw std::runtime_error("Objective-C class root patch would change a live instance layout");
+        }
+        for (const auto& [image, count] : counts) image->slots.reserve(image->slots.size() + count);
+        auto& outgoing = images.at(to->module).redirects;
+        outgoing.reserve(outgoing.size() + redirects.size());
+        retired_buckets.reserve(retired_buckets.size() + cached_classes.size());
+        const auto write = [&](const Image::Patch& cell, Address value) {
+            if (cell.width == 4) memory.write32(cell.slot, static_cast<std::uint32_t>(value));
+            else memory.write64(cell.slot, value);
+        };
+        std::size_t applied{};
+        try {
+            for (const auto& change : writes) { write(change.before, change.after); ++applied; }
+        } catch (...) {
+            bool failed{};
+            while (applied) {
+                const auto& cell = writes[--applied].before;
+                try { write(cell, cell.original); } catch (...) { failed = true; }
+            }
+            if (failed) throw std::runtime_error("Objective-C class root rollback lost access to guest metadata");
+            throw;
+        }
+        for (const auto& change : writes) change.image->slots.push_back(change.before);
+        for (const auto& redirect : redirects) outgoing.push_back(redirect);
+        for (const auto& [ivar, offset] : offsets) ivar->offset = offset;
+        for (const auto& [owner, delta] : moves) {
+            if (delta) {
+                owner->instance_start += delta;
+                owner->size += delta;
+                owner->root_expanded = true;
+            }
+            if (owner->super == original) owner->super = replacement;
+        }
+        flush_caches();
     }
     // Slides a class's ivars past a larger superclass, as objc4's reconcileInstanceVariables does when it
     // realizes a class. The Swift runtime lays out a class with an Objective-C superclass from the class's
@@ -2599,7 +2768,7 @@ struct ObjcRuntime::Impl {
         const auto set_superclass = [this](Address address, Address superclass, transmute::GuestMemory& m) {
             std::lock_guard lock(mutex);
             const auto value = cls(address);
-            const auto previous = value->super;
+            const auto previous = value->super.load();
             if (superclass && cls(superclass)->metaclass) throw std::runtime_error("class_setSuperclass to a metaclass");
             value->super = superclass;
             m.write64(address + 8, superclass);
@@ -2611,6 +2780,8 @@ struct ObjcRuntime::Impl {
         };
         function("_class_setSuperclass", [set_superclass](auto& s, auto& m) { s.x[0] = set_superclass(s.x[0], s.x[1], m); });
         function("_objc_setSuperclass", [set_superclass](auto& s, auto& m) { static_cast<void>(set_superclass(s.x[0], s.x[1], m)); });
+        function("__objc_patch_root_of_class", [this](auto& s, auto&) {
+            patch_class_root(s.x[0], s.x[1], s.x[2], s.x[3]); });
         function("_method_exchangeImplementations", [this](auto& s, auto& m) {
             if (!s.x[0] || !s.x[1]) return;   // objc4: nothing happens
             std::lock_guard lock(mutex);
@@ -3443,7 +3614,7 @@ struct ObjcRuntime::Impl {
             std::lock_guard lock(mutex);
             // Unregistered class metadata (Swift completing a class before
             // objc_readClassPair) reports its superclass word.
-            s.x[0] = !s.x[0] ? 0 : is_class(s.x[0]) ? cls(s.x[0])->super : m.read64(s.x[0] + 8);
+            s.x[0] = !s.x[0] ? 0 : is_class(s.x[0]) ? cls(s.x[0])->super.load() : m.read64(s.x[0] + 8);
         });
         function("_class_isMetaClass", [this](auto& s, auto&) { std::lock_guard lock(mutex); s.x[0] = s.x[0] && cls(s.x[0])->metaclass; });
         function("_class_getInstanceSize", [this](auto& s, auto&) {
@@ -3959,10 +4130,10 @@ struct ObjcRuntime::Impl {
             if (extra) memory.fill_bytes(target->address + 40, 0, extra);
             target->meta = original->meta;
             target->shared_meta = true;
-            target->super = original->super;
+            target->super = original->super.load();
             target->name = name;
             target->name_address = string(name);
-            target->size = original->size;
+            target->size = original->size.load();
             target->instance_start = original->instance_start;
             target->flags_address = original->flags_address.load();
             target->native = original->native;
@@ -4653,7 +4824,7 @@ std::uint64_t ObjcRuntime::lookup_imp(Address receiver, Address sel) {
     return impl_->resolve(receiver, 0, sel, impl_->process.calling_engine(), 0);
 }
 std::uint64_t ObjcRuntime::lookup_super_imp(Address receiver, Address cls, Address sel) {
-    const auto start = impl_->class_record(cls).super;
+    const auto start = impl_->class_record(cls).super.load();
     if (!start) throw std::runtime_error("Objective-C super message from a root class");
     return impl_->resolve(receiver, start, sel, impl_->process.calling_engine(), 0);
 }
@@ -4710,9 +4881,11 @@ void ObjcRuntime::prepare_images(std::span<const ImageRuntimeInfo> runtime_image
     std::vector<Address> added;
     try {
         std::lock_guard lock(impl_->mutex);
-        for (const auto& image : decoded) {
+        for (std::size_t i = 0; i < decoded.size(); ++i) {
+            const auto& image = decoded[i];
             if (impl_->images.contains(image.module_id)) continue;
             auto& transaction = impl_->images.try_emplace(image.module_id).first->second;
+            transaction.header = runtime_images[i].header;
             added.push_back(image.module_id);
             for (const auto& entry : image.swift_stubs) {
                 const auto* previous = impl_->swift_stub(entry.address);
@@ -4934,6 +5107,15 @@ void ObjcRuntime::rollback_images(std::span<const Address> ids) {
     for (auto index = retiring.rbegin(); index != retiring.rend(); ++index) {
         const auto found = impl_->images.find(*index); if (found == impl_->images.end()) continue;
         auto& image = found->second;
+        // Restore a surviving subclass's original parent before retiring
+        // the replacement. Keep any extra padding and slid offsets so that
+        // objects allocated while the replacement was active still fit.
+        for (auto it = image.redirects.rbegin(); it != image.redirects.rend(); ++it) {
+            auto& owner = *it->owner;
+            if (impl_->class_table.find(owner.address) != &owner || owner.super != it->replacement) continue;
+            image.slots.push_back({owner.address + 8, it->previous});
+            owner.super = it->previous;
+        }
         for (auto it = image.replaced.rbegin(); it != image.replaced.rend(); ++it) {
             const auto& [owner, sel, previous] = *it;
             const auto target = impl_->cls(owner);

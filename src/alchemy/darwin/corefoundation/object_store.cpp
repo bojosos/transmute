@@ -321,6 +321,23 @@ bool ObjectStore::mark_weakly_referenced(std::uint64_t address) {
 void ObjectStore::set_weak_clearer(std::function<void(std::uint64_t)> clearer) { weak_clearer_ = std::move(clearer); }
 void ObjectStore::set_association_clearer(std::function<void(std::uint64_t)> clearer) { association_clearer_ = std::move(clearer); }
 
+bool ObjectStore::has_instances(std::span<const std::uint64_t> sorted_classes) const {
+    for (const auto& part : shards_) {
+        std::lock_guard lock(part.mutex);
+        for (const auto& entry : part.objects) {
+            const auto& record = *entry.second;
+            if (std::binary_search(sorted_classes.begin(), sorted_classes.end(),
+                                   record.class_address.load(std::memory_order_relaxed))) return true;
+            // Guest code can have replaced the isa directly, leaving the
+            // allocation's original class in its ownership record.
+            if (record.kind == ObjectKind::instance && record.owned_memory &&
+                std::binary_search(sorted_classes.begin(), sorted_classes.end(),
+                                   process_.main_engine().read64(record.address))) return true;
+        }
+    }
+    return false;
+}
+
 std::size_t ObjectStore::live_count(bool include_immortal) const {
     std::size_t count = 0;
     for (const auto& part : shards_) {

@@ -623,6 +623,110 @@ void test_protocols() {
     require(seen == object, "enumeration mutation handler was not called");
     f.call("_objc_release", {object});
 }
+void test_patch_class_root() {
+    Fixture f;
+    constexpr Address local = 0x330000000ULL, remote = local + 0x10000, last_cell = local + 0x2000;
+    for (const auto page : {local, remote, last_cell}) f.engine.map_memory(page, 4096);
+    const auto root = f.runtime.find_class("NSObject"), root_meta = f.engine.read64(root);
+    const auto text = [&](Address where, std::string_view value) {
+        f.engine.write_bytes(where, {reinterpret_cast<const std::uint8_t*>(value.data()), value.size() + 1});
+    };
+    const auto make = [&](Address image, unsigned index, std::string_view name, Address parent,
+                          std::uint32_t start, std::uint32_t size, std::string_view field, Address cell = 0) {
+        const auto cls = image + 256 + index * 640, meta = cls + 64, ro = cls + 128, mro = cls + 208;
+        const auto ivars = cls + 304;
+        if (!cell) cell = cls + 560;
+        text(cls + 400, name); text(cls + 456, field); text(cls + 520, "q");
+        f.engine.write64(image + 64 + index * 8, cls);
+        f.engine.write64(cls, meta); f.engine.write64(cls + 8, parent); f.engine.write64(cls + 32, ro);
+        f.engine.write64(meta, root_meta); f.engine.write64(meta + 8, f.engine.read64(parent)); f.engine.write64(meta + 32, mro);
+        f.engine.write32(ro + 4, start); f.engine.write32(ro + 8, size); f.engine.write64(ro + 24, cls + 400);
+        f.engine.write64(ro + 48, ivars);
+        f.engine.write32(mro, 1); f.engine.write32(mro + 4, 40); f.engine.write32(mro + 8, 40);
+        f.engine.write64(mro + 24, cls + 400);
+        f.engine.write32(ivars, 32); f.engine.write32(ivars + 4, 1); f.engine.write64(ivars + 8, cell);
+        f.engine.write64(ivars + 16, cls + 456); f.engine.write64(ivars + 24, cls + 520);
+        f.engine.write32(ivars + 32, 3); f.engine.write32(ivars + 36, 8); f.engine.write32(cell, start);
+        return cls;
+    };
+    const auto base = make(local, 0, "PatchBase", root, 8, 16, "oldField");
+    const auto peer = make(local, 1, "PatchPeer", root, 8, 24, "peerField");
+    const auto child = make(local, 2, "PatchChild", base, 16, 24, "childField");
+    const auto leaf = make(local, 3, "PatchLeaf", child, 24, 32, "leafField", last_cell);
+    const auto replacement = make(remote, 0, "PatchOther", root, 8, 40, "otherField");
+    std::array<alchemy::ImageRuntimeInfo, 2> images{};
+    images[0].module_id = 61; images[0].header = images[0].begin = local; images[0].end = last_cell + 4096;
+    images[0].sections = {{"__DATA", "__objc_classlist", local + 64, 32, 0}};
+    images[1].module_id = 62; images[1].header = images[1].begin = remote; images[1].end = remote + 4096;
+    images[1].sections = {{"__DATA", "__objc_classlist", remote + 64, 8, 0}};
+    f.runtime.prepare_images(images);
+    const auto marker = [&](Address cls, Address number) {
+        static_cast<void>(f.runtime.add_native_method(cls, "marker", [number](auto& s, auto&) { s.x[0] = number; }, false, "Q@:"));
+        static_cast<void>(f.runtime.add_native_method(cls, "marker", [number](auto& s, auto&) { s.x[0] = number + 10; }, true, "Q@:"));
+    };
+    marker(base, 1); marker(peer, 2); marker(replacement, 3);
+    const auto legacy = f.runtime.selector("legacy");
+    static_cast<void>(f.runtime.add_native_method(base, "legacy", [](auto&, auto&) {}));
+    unsigned retained{};
+    static_cast<void>(f.runtime.add_native_method(peer, "retain", [&](auto& s, auto&) {
+        ++retained;
+        s.x[0] = f.process.objects().retain(s.x[0]);
+    }));
+    const auto ivar = [&](std::string_view name) { return f.call("_class_getInstanceVariable", {leaf, f.string(name)}); };
+    const auto field = ivar("leafField"), child_field = ivar("childField");
+    const auto old = f.runtime.allocate(leaf);
+    require(f.runtime.send(old, "marker").x0 == 1 && f.runtime.send(leaf, "marker").x0 == 11 &&
+            f.runtime.responds(old, legacy) && ivar("oldField"), "could not prime original superclass dispatch");
+    f.call("_objc_retain", {old}); f.call("_objc_release", {old});
+    const auto rejected = [&](Address header, Address target) {
+        bool failed{};
+        try { f.call("__objc_patch_root_of_class", {local, base, header, target}); }
+        catch (const std::runtime_error&) { failed = true; }
+        require(failed && f.engine.read64(child + 8) == base && f.call("_class_getSuperclass", {child}) == base &&
+                f.engine.read32(child + 560) == 16 && f.call("_ivar_getOffset", {field}) == 24,
+                "rejected root patch changed a superclass or ivar");
+    };
+    rejected(local, peer); // live instance
+    f.call("_objc_release", {old});
+    rejected(remote, peer); rejected(local, leaf); rejected(local, f.engine.read64(peer));
+    f.engine.set_memory_access(last_cell, true, false, false);
+    rejected(local, peer); // the last ivar cell cannot be changed
+    f.engine.set_memory_access(last_cell, true, true, false);
+    const auto child_meta = f.engine.read64(child), base_meta = f.engine.read64(base), peer_meta = f.engine.read64(peer);
+    f.call("__objc_patch_root_of_class", {local, base, local, peer});
+    require(f.engine.read64(child + 8) == peer && f.runtime.send(child, "superclass").x0 == peer &&
+            f.engine.read64(child_meta + 8) == base_meta && f.runtime.send(leaf, "marker").x0 == 11,
+            "instance patch changed the metaclass chain");
+    require(!ivar("oldField") && ivar("peerField") && f.call("_ivar_getOffset", {child_field}) == 24 &&
+            f.call("_ivar_getOffset", {field}) == 32 && f.engine.read32(last_cell) == 32 &&
+            f.call("_class_getInstanceSize", {leaf}) == 40, "descendant layouts did not move together");
+    const auto small = f.runtime.allocate(base);
+    bool too_small{};
+    try { f.call("_object_setClass", {small, leaf}); } catch (const std::runtime_error&) { too_small = true; }
+    require(too_small && f.engine.read64(small) == base, "expanded layout accepted an undersized existing instance");
+    f.call("_objc_release", {small});
+    const auto object = f.runtime.allocate(leaf);
+    require(f.runtime.send(object, "marker").x0 == 2 && !f.runtime.responds(object, legacy) &&
+            f.runtime.send_super(object, child, f.runtime.selector("marker")).x0 == 2 &&
+            f.call("_class_getInstanceMethod", {leaf, f.runtime.selector("marker")}) ==
+                f.call("_class_getInstanceMethod", {peer, f.runtime.selector("marker")}),
+            "root patch retained an old IMP or copied the defining Method");
+    f.call("_objc_retain", {object});
+    require(retained == 1, "root patch left optimized ownership cached");
+    f.call("__objc_patch_root_of_class", {local, base_meta, local, peer_meta});
+    require(f.engine.read64(child_meta + 8) == peer_meta && f.runtime.send(leaf, "marker").x0 == 12,
+            "metaclass patch left a stale class method");
+    f.call("_objc_release", {object}); f.call("_objc_release", {object});
+    f.call("__objc_patch_root_of_class", {local, peer, remote, replacement});
+    require(f.engine.read64(child + 8) == replacement && ivar("otherField"), "cross-image patch did not resolve");
+    const std::array<Address, 1> remote_id{62}, local_id{61};
+    f.runtime.rollback_images(remote_id);
+    require(f.engine.read64(child + 8) == peer && f.call("_class_getSuperclass", {child}) == peer &&
+            ivar("peerField") && !ivar("otherField"), "unload left a dangling superclass");
+    f.runtime.rollback_images(local_id);
+    require(f.engine.read64(child + 8) == base && f.engine.read64(child_meta + 8) == base_meta &&
+            f.engine.read32(last_cell) == 24, "unload did not restore class metadata");
+}
 // Non-fragile ivars: a guest class compiled against an 8-byte superclass whose
 // real instance size is 64 has its ivar slid past the superclass.
 void test_ivar_sliding() {
@@ -949,7 +1053,7 @@ void test_objc4_conformance_fixes() {
 }
 }
 int main() {
-    try { test_dispatch(false); test_dispatch(true); test_native_registration(); test_tagged_pointers(); test_exchange_cache(); test_ownership_and_pools(); test_autorelease_lifetime(); test_raw_ownership(); test_concurrent_initialization(); test_dynamic_registration(); test_protected_transaction_rollback(); test_protocols(); test_ivar_sliding(); test_lazy_class_name(); test_swift_classrefs(); test_probe_messages(); test_objc4_conformance_fixes(); }
+    try { test_dispatch(false); test_dispatch(true); test_native_registration(); test_tagged_pointers(); test_exchange_cache(); test_ownership_and_pools(); test_autorelease_lifetime(); test_raw_ownership(); test_concurrent_initialization(); test_dynamic_registration(); test_protected_transaction_rollback(); test_protocols(); test_patch_class_root(); test_ivar_sliding(); test_lazy_class_name(); test_swift_classrefs(); test_probe_messages(); test_objc4_conformance_fixes(); }
     catch (const std::exception& error) { std::cerr << error.what() << '\n'; return 1; }
     std::cout << "Alchemy Objective-C tests passed\n";
 }

@@ -10,6 +10,7 @@
 #include <memory>
 #include <mutex>
 #include <optional>
+#include <span>
 #include <unordered_map>
 
 namespace alchemy {
@@ -96,6 +97,9 @@ public:
     [[nodiscard]] bool destructed(std::uint64_t address) const;
     void set_class(ObjectKind kind, std::uint64_t class_address);
     [[nodiscard]] std::size_t live_count(bool include_immortal = false) const;
+    // Caller excludes publication of new instances for these sorted classes.
+    // Dying objects still occupy their original layout until retirement.
+    [[nodiscard]] bool has_instances(std::span<const std::uint64_t> sorted_classes) const;
     // Objective-C weak references (objc_storeWeak): marks a live object, false
     // when it is unknown or being destroyed. When a marked object is
     // destructed, the clearer runs once with its address (outside the store
