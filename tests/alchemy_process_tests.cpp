@@ -32,6 +32,8 @@ std::vector<std::uint8_t> fork_payload() {
     return bytes;
 }
 
+constexpr std::uint32_t fork_signal_exit = alchemy::child_signal_exit_marker | 9u;
+
 int fork_test_child(std::string_view handle) {
     const auto launch = alchemy::read_child_launch(handle);
     require(launch.fork_snapshot == fork_payload(), "fork snapshot damaged in transit");
@@ -42,6 +44,10 @@ int fork_test_child(std::string_view handle) {
         return alchemy::fork_image_conflict_exit;
     alchemy::acknowledge_fork(launch);
     require(launch.fork_snapshot.empty() && launch.fork_ready && !*launch.fork_ready, "fork resources still held");
+    if (launch.argv.front() == "signal") {
+        alchemy::host::process::report_exit(fork_signal_exit);
+        return static_cast<int>(fork_signal_exit);
+    }
     // The same exit status after acknowledgement is an ordinary guest exit.
     return alchemy::fork_image_conflict_exit;
 }
@@ -64,8 +70,9 @@ void test_fork_transport(const char* program, const std::string& scenario) {
         const auto child = alchemy::spawn_child(request);
         const alchemy::host::OwnedHandle process(alchemy::host::Handle{reinterpret_cast<std::uintptr_t>(child.process)});
         const auto status = alchemy::host::process::wait_exit(process.get());
-        require(scenario == "restore" || scenario == "retry", "fork succeeded without child acknowledgement");
-        require(status && *status == alchemy::fork_image_conflict_exit, "acknowledged fork exit status lost");
+        require(scenario == "restore" || scenario == "retry" || scenario == "signal", "fork succeeded without child acknowledgement");
+        const auto expected = scenario == "signal" ? fork_signal_exit : alchemy::fork_image_conflict_exit;
+        require(status && *status == expected, "acknowledged fork exit status lost");
     } catch (const alchemy::ProcessError& error) {
         if (!(scenario == "fail" && error.error() == 5) && !(scenario == "conflict" && error.error() == 12)) throw;
     }
@@ -98,12 +105,22 @@ void run_fixture(const std::filesystem::path& path, std::string_view expected,
 
 int main(int argc, char** argv) {
     try {
-        if (argc == 6 && std::string_view(argv[1]) == "--fork-test-child" &&
-            std::string_view(argv[2]) == "--alchemy-child-spec") return fork_test_child(argv[3]);
+        // spawn_child re-executes this test binary in place of alchemy. Hosts
+        // with narrow exit codes prepend the same status channel as the CLI.
+        const int first = argc == 8 && std::string_view(argv[1]) == "--alchemy-child-status" ? 3 : 1;
+        if (argc == first + 5 && std::string_view(argv[first]) == "--fork-test-child" &&
+            std::string_view(argv[first + 1]) == "--alchemy-child-spec") {
+            if (first == 3) {
+                const alchemy::host::Handle channel{static_cast<std::uintptr_t>(std::stoull(argv[2]))};
+                require(static_cast<bool>(alchemy::host::process::adopt_exit_channel(channel)), "invalid fork exit channel");
+            }
+            return fork_test_child(argv[first + 2]);
+        }
         transmute::test_detail::TestRunner runner;
         runner.configure(argc, argv);
         if (argc != 9 && argc != 10) throw std::runtime_error("expected eight fixture paths and optional external binary");
         runner.run("fork_restore_ack", [&] { test_fork_transport(argv[1], "restore"); });
+        runner.run("fork_restore_signal", [&] { test_fork_transport(argv[1], "signal"); });
         runner.run("fork_restore_failure", [&] { test_fork_transport(argv[1], "fail"); });
         runner.run("fork_image_retry", [&] { test_fork_transport(argv[1], "retry"); });
         runner.run("fork_image_conflict", [&] { test_fork_transport(argv[1], "conflict"); });
