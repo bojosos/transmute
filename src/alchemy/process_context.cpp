@@ -312,6 +312,19 @@ const ProcessContext::ProviderExports& ProcessContext::provider_exports_locked()
         // True aliases share storage. Never let iteration order choose the name.
         if (!inserted && rank(name) < rank(it->second)) mapped(it) = name;
     }
+    // Category-only frameworks own an IMP but export no classes or functions.
+    // Use add_native's hidden key for the actual NSBundle method, leaving the
+    // class with Foundation and the public symbol table untouched.
+    const auto bundle = exports_.find(export_key(foundation_library, "_OBJC_CLASS_$_NSBundle"));
+    if (bundle != exports_.end()) {
+        const auto key = "___alchemy_objc_method_" + std::to_string(bundle->second.address) + "_loadAppleScriptObjectiveCScripts";
+        const auto imp = exports_.find(export_key(objc_library, key));
+        if (imp != exports_.end() && imp->second.address) {
+            index.libraries.insert(applescript_objc_library);
+            index.addresses.insert_or_assign(imp->second.address,
+                ProviderExports::Name{applescript_objc_library, "-[NSBundle loadAppleScriptObjectiveCScripts]"});
+        }
+    }
     return provider_exports_.emplace(std::move(index));
 }
 

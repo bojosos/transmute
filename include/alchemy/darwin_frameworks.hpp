@@ -9,12 +9,16 @@
 
 namespace alchemy {
 
+// AppleScriptObjC contributes a category to NSBundle, with no public C symbols.
+inline constexpr std::string_view applescript_objc_library =
+    "/System/Library/Frameworks/AppleScriptObjC.framework/Versions/A/AppleScriptObjC";
+
 // Apple framework and /usr/lib identities that Alchemy provides for a headless
 // process. Every symbol a provider exports has headless semantics: no display,
 // GPU, audio device, input source or IOKit registry exists, so queries answer
 // "none" and operations that would need a device return the framework's
 // documented failure code. Absent symbols stay unresolved and fail at bind.
-inline constexpr std::array<std::string_view, 56> darwin_framework_libraries{
+inline constexpr std::array<std::string_view, 57> darwin_framework_libraries{
     "/System/Library/Frameworks/AppKit.framework/Versions/C/AppKit",
     "/System/Library/Frameworks/Cocoa.framework/Versions/A/Cocoa",
     "/System/Library/Frameworks/Metal.framework/Versions/A/Metal",
@@ -110,7 +114,8 @@ inline constexpr std::array<std::string_view, 56> darwin_framework_libraries{
     // unreadable (src/alchemy/darwin/coregraphics/graphics_gaps.cpp).
     "/usr/lib/libhvf.dylib",
     // An always-empty address book (Firefox, VLC, LibreOffice; src/alchemy/darwin/addressbook).
-    "/System/Library/Frameworks/AddressBook.framework/Versions/A/AddressBook"};
+    "/System/Library/Frameworks/AddressBook.framework/Versions/A/AddressBook",
+    applescript_objc_library};
 
 [[nodiscard]] inline bool darwin_framework_library(std::string_view library) {
     return std::find(darwin_framework_libraries.begin(), darwin_framework_libraries.end(), library) !=

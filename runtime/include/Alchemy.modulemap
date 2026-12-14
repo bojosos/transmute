@@ -182,6 +182,12 @@ module Foundation [system] {
   link framework "Foundation"
   export *
 }
+module AppleScriptObjC [system] {
+  requires objc
+  header "AppleScriptObjC/AppleScriptObjC.h"
+  link framework "AppleScriptObjC"
+  export *
+}
 module AppKit [system] {
   header "AppKit/AppKit.h"
   header "AppKit/NSArrayController.h"

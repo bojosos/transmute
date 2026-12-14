@@ -39,13 +39,14 @@ def tbd(install_name, symbols):
         "tbd-version:     4",
         "targets:         [ arm64-macos ]",
         f"install-name:    '{install_name}'",
-        "exports:",
-        "  - targets:     [ arm64-macos ]",
-        "    symbols:     [ " + ",\n                   ".join(f"'{name}'" for name in sorted(symbols)) + " ]",
-        "...",
-        "",
     ]
-    return "\n".join(lines)
+    if symbols:
+        lines += [
+            "exports:",
+            "  - targets:     [ arm64-macos ]",
+            "    symbols:     [ " + ",\n                   ".join(f"'{name}'" for name in sorted(symbols)) + " ]",
+        ]
+    return "\n".join([*lines, "...", ""])
 
 
 def stub_path(out_dir, install_name):
@@ -63,6 +64,10 @@ def main(inventory, out_dir):
     with open(inventory, encoding="utf-8") as handle:
         for line in handle:
             fields = line.rstrip("\n").split("\t")
+            # AppleScriptObjC contributes a category only. Its link interface
+            # exists when the method is registered and exports no symbols.
+            if fields[:2] == ["method", "-[NSBundle loadAppleScriptObjectiveCScripts]"]:
+                exports.setdefault("/System/Library/Frameworks/AppleScriptObjC.framework/Versions/A/AppleScriptObjC", set())
             if len(fields) < 2 or fields[0] != "export":
                 continue
             library, _, symbol = fields[1].partition(" ")

@@ -43,7 +43,7 @@ python -I scripts/build_alchemy_sdk.py --build build-fx --out artifacts/AlchemyS
 The builder stages project headers and derives text-based link stubs from
 the engine's registered providers. It checks each public header on its own
 and imports all Clang modules together in Objective-C and Objective-C++.
-The [module guest](../tests/sdk/modules.m) imports Cocoa, ObjectiveC, Dispatch,
+The [module guest](../tests/sdk/modules.m) imports Cocoa, AppleScriptObjC, ObjectiveC, Dispatch,
 Mach, Accelerate, CoreMedia, CoreVideo, CoreServices, CommonCrypto and
 Security and calls each module. Clang
 autolinking supplies the framework names for this test.

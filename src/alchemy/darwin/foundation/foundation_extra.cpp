@@ -1711,9 +1711,8 @@ struct Extra {
         }
         return std::nullopt;
     }
-    // The paths of the files with `extension` (any, when empty) in the unlocalized directory and the first
-    // localization directory that exists, in name order.
-    std::vector<std::string> resource_paths(Address object, const std::string& extension, Address directory, const std::optional<std::string>& localization) {
+    // Enumerate the unlocalized directory and the first localization that exists.
+    std::vector<std::string> resource_folders(Address object, Address directory, const std::optional<std::string>& localization) {
         const auto bundle = bundle_of(object);
         if (bundle->path.empty()) return {};
         const auto base = resources(*bundle);
@@ -1727,6 +1726,35 @@ struct Extra {
             folders.push_back(sub.empty() ? folder : append_component(folder, sub));
             break;
         }
+        return folders;
+    }
+    // AppleScriptObjC's NSBundle category has a void result. No scripts means
+    // no work. Never pass a script to the host or claim it registered classes.
+    void load_apple_script_resources(Address object) {
+        for (const auto& base : resource_folders(object, 0, std::nullopt)) {
+            for (const auto& folder : {base, append_component(base, "Scripts")}) {
+                std::error_code error;
+                for (std::filesystem::directory_iterator entry(host_path(folder), error), end; !error && entry != end; entry.increment(error)) {
+                    const auto extension = path_utf8(entry->path().extension());
+                    const auto matches = [&](std::string_view type) {
+                        return extension.size() == type.size() && path_detail::same_ascii_ci(extension, type);
+                    };
+                    const bool package = matches(".scptd");
+                    if (!package && !matches(".scpt") && !matches(".applescript")) continue;
+                    if (package ? entry->is_directory(error) : entry->is_regular_file(error))
+                        fail("unsupported: -[NSBundle loadAppleScriptObjectiveCScripts] cannot load " +
+                             append_component(folder, path_utf8(entry->path().filename())) + " (no AppleScript interpreter)");
+                    if (error && error != std::errc::no_such_file_or_directory) break;
+                }
+                if (error && error != std::errc::no_such_file_or_directory && error != std::errc::not_a_directory)
+                    fail("-[NSBundle loadAppleScriptObjectiveCScripts] cannot inspect " + folder + ": " + error.message());
+            }
+        }
+    }
+    // The paths of the files with `extension` (any, when empty), in name order.
+    std::vector<std::string> resource_paths(Address object, const std::string& extension, Address directory, const std::optional<std::string>& localization) {
+        const auto folders = resource_folders(object, directory, localization);
+        std::error_code error;
         auto wanted = extension;
         if (wanted.starts_with('.')) wanted.erase(0, 1);
         std::vector<std::string> paths;
@@ -1959,6 +1987,9 @@ struct Extra {
             const auto path = resource_path(cached_bundle(directory), state.x[2], state.x[3], 0);
             state.x[0] = path ? auto_string(*path) : 0;
         }, true, "@@:@@@");
+        method(b, "loadAppleScriptObjectiveCScripts", [this](auto& state, auto&) {
+            load_apple_script_resources(state.x[0]);
+        }, false, "v@:");
         method(b, "pathsForResourcesOfType:inDirectory:", [this](auto& state, auto&) {
             std::vector<Address> items;
             for (const auto& path : resource_paths(state.x[0], state.x[2] ? text(state.x[2]) : std::string{}, state.x[3], std::nullopt)) items.push_back(cf.string(path));

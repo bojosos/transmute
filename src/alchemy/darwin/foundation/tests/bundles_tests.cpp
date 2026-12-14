@@ -9,6 +9,7 @@
 #include <chrono>
 #include <filesystem>
 #include <fstream>
+#include <stdexcept>
 #include <string>
 #include <vector>
 
@@ -173,6 +174,35 @@ void pathless_main_bundle(Fixture& f) {
     require(text(f, f.send(main, "localizedStringForKey:value:table:", {str(f, "key"), 0, 0})) == "key", "the key as its own string");
 }
 
+void apple_script_resources(Fixture& f) {
+    const auto root = scratch();
+    const auto app = root / "Scripting.app";
+    const auto resources = app / "Contents/Resources";
+    write(app / "Contents/Info.plist", info_plist("org.alchemy.scripting"));
+    write(resources / "Scripts/Readme.scpt.txt", "documentation");
+    const auto bundle = f.send(f.cls("NSBundle"), "bundleWithPath:", {str(f, app.generic_string())});
+    require(bundle != 0, "scripting bundle");
+    const auto imp = f.objc.lookup_imp(bundle, f.objc.selector("loadAppleScriptObjectiveCScripts"));
+    const auto image = f.process.provider_image_at(imp);
+    require(image && f.read_text(image->path) == alchemy::applescript_objc_library &&
+            !f.process.resolve(alchemy::applescript_objc_library, "_OBJC_CLASS_$_NSBundle"),
+            "AppleScriptObjC owns the category method but does not publish the NSBundle class");
+    const auto load = [&] { f.send(bundle, "loadAppleScriptObjectiveCScripts"); };
+    load(); // No scripts and no interpreter needed.
+    for (const auto* resource : {"Main.applescript", "Scripts/Helper.SCPT", "en.lproj/Local.scptd"}) {
+        const auto path = resources / resource;
+        if (path.extension() == ".scptd") write(path / "Contents/Resources/Scripts/main.scpt", "script");
+        else write(path, "return 42");
+        std::string message;
+        try { load(); } catch (const std::runtime_error& error) { message = error.what(); }
+        require(message.find("no AppleScript interpreter") != std::string::npos &&
+                message.find(resource) != std::string::npos, "bundle script load must report the unsupported resource");
+        fs::remove_all(path);
+    }
+    load();
+    fs::remove_all(root);
+}
+
 void binary_info(Fixture& f) {
     const auto root = scratch();
     alchemy::export_fill::Plist info;
@@ -190,5 +220,6 @@ void binary_info(Fixture& f) {
 
 int main() {
     return run("foundation bundles", {{"OpenStep property lists", openstep}, {"localizations and strings", localization}, {"binary Info.plist", binary_info},
-                                        {"a main bundle without a path", pathless_main_bundle}});
+                                        {"a main bundle without a path", pathless_main_bundle},
+                                        {"AppleScriptObjC resources", apple_script_resources}});
 }

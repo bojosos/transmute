@@ -2,6 +2,10 @@
 
 - **Covers:** the Foundation bridge and its extra classes, headless in
   alchemy.exe and alchemy-fx (foundation_bridge.cpp, foundation_extra.cpp).
+  Both builds support linking AppleScriptObjC and calling its `NSBundle`
+  category on script-free bundles. Discovery checks the selected resource
+  directories and their `Scripts` subdirectories. A `.scpt`, `.scptd` or
+  `.applescript` resource produces an explicit error. There is no AppleScript interpreter.
   In alchemy-fx only: value classes, collections, strings, scanners,
   predicates, regular expressions, decimal numbers, calendars, formatters,
   JSON, property lists, keyed archives and coding, XML, KVC, KVO (kvo.cpp,
