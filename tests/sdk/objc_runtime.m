@@ -1,5 +1,6 @@
 #import <objc/runtime.h>
 #import <objc/objc-abi.h>
+#import <objc/objc-gdb.h>
 #import <objc/message.h>
 #import <objc/objc-sync.h>
 #import <objc/NSObject.h>
@@ -35,6 +36,44 @@ static int released, initialized;
 @implementation RawObject @end
 @interface LookupObject : FirstMessage @end
 @implementation LookupObject @end
+
+static int inspect_realized_classes(void) {
+    NXMapTable *table = gdb_objc_realized_classes;
+    const char name[] = "AlchemyDebuggerProbe";
+    Class owner = objc_getClass("FirstMessage");
+    if (!table || table->prototype != &NXStrValueMapPrototype || !table->buckets ||
+        (objc_debug_class_rw_data_mask & 7) || strcmp(objc_debug_class_getNameRaw(owner), "FirstMessage")) return 51;
+    unsigned original = NXCountMapTable(table);
+    uintptr_t generation = objc_debug_realized_class_generation_count;
+    Class pending = objc_allocateClassPair(owner, name, 0);
+    if (!pending || NXMapGet(table, name) || objc_debug_realized_class_generation_count <= generation) return 52;
+    generation = objc_debug_realized_class_generation_count;
+    objc_registerClassPair(pending);
+    if (objc_debug_realized_class_generation_count != generation || NXCountMapTable(table) != original + 1 ||
+        NXMapGet(table, name) != pending || table->count != original + 1) return 53;
+    void *mapped = NULL;
+    const char *key = NXMapMember(table, name, &mapped);
+    if (key == NX_MAPNOTAKEY || mapped != pending || strcmp(key, name) ||
+        !table->prototype->isEqual(table, key, name) || table->prototype->hash(table, key) != table->prototype->hash(table, name)) return 54;
+    NXMapState cursor = NXInitMapState(table);
+    const void *k = NULL, *v = NULL;
+    unsigned entries = 0, found = 0;
+    while (NXNextMapState(table, &cursor, &k, &v)) {
+        if (++entries > table->count) return 55;
+        if (v == pending && !strcmp(k, name)) ++found;
+    }
+    if (entries != table->count || found != 1) return 56;
+    unsigned count = 0;
+    Class *classes = objc_copyRealizedClassList(&count);
+    if (!classes || !count || classes[count]) return 57;
+    found = 0;
+    for (unsigned i = 0; i < count; ++i) found += classes[i] == pending;
+    free(classes);
+    objc_disposeClassPair(pending);
+    if (found != 1 || initialized || NXMapGet(table, name) || NXCountMapTable(table) != original ||
+        objc_debug_realized_class_generation_count <= generation || NXMapMember(table, name, &mapped) != NX_MAPNOTAKEY) return 58;
+    return 0;
+}
 
 static int inspect_initialization(void) {
     if (released != 2 || initialized) return 16;
@@ -204,6 +243,8 @@ static int inspect_accessors(void) {
 
 int main(void) {
     @autoreleasepool {
+        int realized = inspect_realized_classes();
+        if (realized) return realized;
         int first = inspect_initialization();
         if (first) return first;
         int identity = inspect_class_identity();

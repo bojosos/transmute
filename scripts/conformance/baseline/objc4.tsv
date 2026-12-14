@@ -60,7 +60,7 @@ objc4/copyPropertyList	PASS	fw-system
 objc4/copyProtocolList	PASS	fw-system
 objc4/createInstance	PASS	fw-system
 objc4/customDeallocInitiation	PASS	fw-system
-objc4/customrr	FAIL	fw-system	alchemy: Mach-O: unresolved strong import __objc_flush_caches from library ordinal -2
+objc4/customrr	PASS	fw-system
 objc4/customrr-nsobject-awz	XFAIL	fw-system	fails on real macOS too (FAIL); under Alchemy: alchemy: Mach-O: unresolved strong import __objc_flush_caches from library ordinal -2
 objc4/customrr-nsobject-core	XFAIL	fw-system	fails on real macOS too (FAIL); under Alchemy: alchemy: Mach-O: unresolved strong import __objc_flush_caches from library ordinal -2
 objc4/customrr-nsobject-none	PASS	fw-system
@@ -91,7 +91,7 @@ objc4/forward	PASS	fw-system
 objc4/forwardDefault	FAIL	fw-system	alchemy: unsupported Objective-C message +[NSObject fakeorama] (doesNotRecognizeSelector:) during synthetic guest call 0x710000034190 [guest pc 0x710000034190, thread 1]
 objc4/forwardDefaultStret	FAIL	fw-system	alchemy: unsupported Objective-C message +[NSObject fakeorama] (doesNotRecognizeSelector:) during synthetic guest call 0x710000034190 [guest pc 0x710000034190, thread 1]
 objc4/future	BUILD	fw-system	ld64.lld: error: library not found for -ld_classic
-objc4/gdb	FAIL	fw-system	alchemy: Mach-O: unresolved strong import _gdb_objc_realized_classes from library ordinal -2
+objc4/gdb	PASS	fw-system
 objc4/getClassHook	PASS	fw-system
 objc4/getImageNameHook	PASS	fw-system
 objc4/getMethod	PASS	fw-system
@@ -115,9 +115,9 @@ objc4/lazyClassNameRace	SKIP	fw-system	Swift test
 objc4/libraryPath	PASS	fw-system	
 objc4/literals	PASS	fw-system
 objc4/load	PASS	fw-system
-objc4/load-map-images	FAIL	fw-system	  #0 0x7fffffff0000
+objc4/load-map-images	PASS	fw-system
 objc4/load-order	PASS	fw-system
-objc4/load-reentrant	FAIL	fw-system	alchemy: Objective-C instance layout of One (start 0, size 0) overlaps its superclass or isa
+objc4/load-reentrant	PASS	fw-system
 objc4/methodArgs	PASS	fw-system
 objc4/methodCacheLeaks	SKIP	fw-system	TEST_CONFIG ARCH=!arm64e,!arm64
 objc4/methodListSize	PASS	fw-system	

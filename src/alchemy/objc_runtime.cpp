@@ -290,6 +290,12 @@ struct ObjcRuntime::Impl {
         // Declared (required) properties: instance, class.
         std::array<std::vector<ObjcPropertyInfo>, 2> properties;
     };
+    // A runtime can describe additional Objective-C metadata using an
+    // in-memory Mach header. The classes still belong to a real loaded image.
+    struct SuppliedImage {
+        Address owner_module{};
+        ImageRuntimeInfo info;
+    };
     struct Image {
         struct Stub { Address initializer{}, target{}; };
         struct DeferredCategory { ObjcCategoryInfo category; std::vector<Address> protocols; };
@@ -306,6 +312,7 @@ struct ObjcRuntime::Impl {
         std::vector<std::pair<Address, Address>> loads;
         std::vector<Address> ignored;   // classes with a missing weak-linked superclass
         Address section_locations{};
+        std::shared_ptr<SuppliedImage> supplied;
         bool initialized{}, initializing{};
         std::thread::id owner;
         std::exception_ptr error;
@@ -325,6 +332,10 @@ struct ObjcRuntime::Impl {
     // `names` stays ordered (objc_copyClassList enumerates it).
     string_hash_map<Address> selectors;
     std::map<std::string, Address, std::less<>> names;
+    // Only names defined more than once need a queue. Image identifiers
+    // and class addresses need not follow registration order.
+    std::map<std::string, std::vector<Address>, std::less<>> duplicate_names;
+    std::map<Address, std::set<Address>> metaclass_borrowers;
     // Classes (and their metaclasses) ignored because their superclass is a
     // missing weak-linked class, as objc4's missingWeakSuperclass: they are
     // never realized and every class reference to them reads nil.
@@ -332,11 +343,13 @@ struct ObjcRuntime::Impl {
     hash_set<Address, address_hash> selector_addresses;
     std::map<Address, std::shared_ptr<Class>> classes;
     std::map<Address, Image> images;
+    Address next_supplied_module{UINT64_MAX};
     // A +load method may dlopen another image. Its C constructors run as
     // usual, but the nested +load methods wait for the caller to return.
     std::map<std::thread::id, std::vector<Address>> load_queues;
     hash_map<Address, Address, address_hash> method_owners;
     std::map<Address, ObjcIvarInfo> ivar_records;
+    std::map<Address, std::size_t> extra_ivar_owners;
     // objc_duplicateClass shares property_t records with its source. Retiring
     // either class must leave the other class's descriptors usable.
     std::unordered_map<Address, std::size_t> property_records;
@@ -397,6 +410,13 @@ struct ObjcRuntime::Impl {
     // _objc_debug_realized_class_generation_count (guest uint64 data symbol).
     Address realized_class_generation_slot{};
     std::atomic<std::uint64_t> realized_class_generation{0};
+    // The debugger's read-only NXMapTable. Both the table and its buckets
+    // contain guest pointers. Live entries are maintained under mutex.
+    struct DebuggerClasses {
+        Address table{}, buckets{};
+        std::vector<Class*> slots;
+        std::uint32_t count{};
+    } debugger;
     // Darwin arm64 split tags use bit 63 and the bottom three bits. A low
     // slot of seven selects an 8-bit extended slot in bits 55..62. The
     // debugger tables are guest-visible mirrors of the encoded slots.
@@ -488,27 +508,153 @@ struct ObjcRuntime::Impl {
         const auto next = realized_class_generation.fetch_add(1, std::memory_order_acq_rel) + 1;
         process.main_engine().write64(realized_class_generation_slot, next);
     }
+    static bool realized(const Class& value) {
+        return !value.metaclass && !value.generation_pending && !value.swift_pending;
+    }
+    static std::uint32_t debugger_hash(std::string_view key) {
+        std::uint32_t hash = 2166136261U;
+        for (const char c : key) hash = (hash ^ static_cast<unsigned char>(c)) * 16777619U;
+        return hash;
+    }
+    std::size_t debugger_slot(std::string_view key) const {
+        const auto mask = debugger.slots.size() - 1;
+        auto index = debugger_hash(key) & mask;
+        while (debugger.slots[index] && debugger.slots[index]->name != key) index = (index + 1) & mask;
+        return index;
+    }
+    void debugger_write(std::size_t index, Class* entry) {
+        debugger.slots[index] = entry;
+        const auto bucket = debugger.buckets + index * 16;
+        process.main_engine().write64(bucket, entry ? entry->name_address : UINT64_MAX);
+        process.main_engine().write64(bucket + 8, entry ? entry->address : 0);
+    }
+    void grow_debugger_table() {
+        // Keep old storage live for debuggers inspecting a previous generation.
+        const auto size = std::max<std::size_t>(16, debugger.slots.size() * 2);
+        const auto buckets = arena_allocate(size * 16);
+        auto& memory = process.main_engine();
+        memory.fill_bytes(buckets, 0xff, size * 16); // NX_MAPNOTAKEY
+        auto old = std::move(debugger.slots);
+        debugger.slots.assign(size, nullptr);
+        debugger.buckets = buckets;
+        for (auto* entry : old) if (entry) debugger_write(debugger_slot(entry->name), entry);
+        memory.write64(debugger.table + 16, buckets);
+        memory.write32(debugger.table + 12, static_cast<std::uint32_t>(size - 1));
+    }
+    void publish_debugger_name(Class& value) {
+        if (!realized(value) || !debugger.table || !value.registered || value.name.empty() || !value.name_address) return;
+        // A later definition cannot displace the class objc_getClass returns.
+        if (const auto primary = names.find(value.name); primary != names.end() && primary->second != value.address) return;
+        if (debugger.count * 2 >= debugger.slots.size()) grow_debugger_table();
+        const auto index = debugger_slot(value.name);
+        if (!debugger.slots[index]) {
+            debugger_write(index, &value);
+            process.main_engine().write32(debugger.table + 8, ++debugger.count);
+        }
+    }
+    void publish_realized(Class& value) {
+        if (!realized(value)) return;
+        // objc_allocateClassPair realizes the pair. Registration exposes its
+        // name later, without counting the same class a second time.
+        publish_debugger_name(value);
+        advance_class_generation();
+    }
+    Address index_name(const Class& value) {
+        const auto [it, inserted] = names.emplace(value.name, value.address);
+        if (inserted) return 0;
+        duplicate_names[value.name].push_back(value.address);
+        return it->second;
+    }
+    void retire_name(const Class& value) {
+        if (value.metaclass || value.name.empty()) return;
+        const auto primary = names.find(value.name);
+        if (primary == names.end()) return;
+        const auto others = duplicate_names.find(value.name);
+        if (others == duplicate_names.end()) {
+            if (primary->second == value.address) names.erase(primary);
+            return;
+        }
+        auto& remaining = others->second;
+        if (primary->second == value.address) {
+            primary->second = remaining.front();
+            remaining.erase(remaining.begin());
+            publish_debugger_name(*cls(primary->second));
+        } else {
+            std::erase(remaining, value.address);
+        }
+        if (remaining.empty()) duplicate_names.erase(others);
+    }
+    void retire_realized(Class& value) {
+        if (!realized(value) || !debugger.table) return;
+        auto index = debugger_slot(value.name);
+        if (debugger.slots[index] == &value) {
+            debugger_write(index, nullptr);
+            // Close the hole in the linear probe chain after a disposal or unload.
+            const auto mask = debugger.slots.size() - 1;
+            while (auto* next = debugger.slots[index = (index + 1) & mask]) {
+                debugger_write(index, nullptr);
+                debugger_write(debugger_slot(next->name), next);
+            }
+            process.main_engine().write32(debugger.table + 8, --debugger.count);
+        }
+        advance_class_generation();
+    }
     void publish_class(const std::shared_ptr<Class>& value) {
         if (value->metaclass) value->initialized = true;
+        if (value->shared_meta) metaclass_borrowers[value->meta].insert(value->address);
         for (const auto& property : value->properties) ++property_records[property.address];
         classes.emplace(value->address, value);
         class_table.insert(value->address, value.get());
-        if (!value->metaclass && !value->generation_pending) advance_class_generation();
+        publish_realized(*value);
     }
     void observe_class(Class& value) {
         if (value.generation_pending) {
             value.generation_pending = false;
-            advance_class_generation();
+            publish_realized(value);
         }
+    }
+    // A runtime-created metaclass can outlive its first class. An image's
+    // metaclass, in contrast, is valid only while its image is loaded.
+    bool transfer_metaclass(const Class& owner) {
+        const auto borrowers = metaclass_borrowers.find(owner.meta);
+        if (borrowers == metaclass_borrowers.end()) return false;
+        const auto successor = *borrowers->second.begin();
+        cls(successor)->shared_meta = false;
+        auto& meta = *cls(owner.meta);
+        if (meta.super == owner.address) meta.super = successor;
+        borrowers->second.erase(successor);
+        if (borrowers->second.empty()) metaclass_borrowers.erase(borrowers);
+        return true;
     }
     void retire_class(Address address) {
         const auto found = classes.find(address);
         if (found == classes.end()) return;
+        const auto& value = *found->second;
+        if (value.shared_meta) {
+            const auto borrowers = metaclass_borrowers.find(value.meta);
+            if (borrowers != metaclass_borrowers.end()) {
+                borrowers->second.erase(address);
+                if (borrowers->second.empty()) metaclass_borrowers.erase(borrowers);
+            }
+        }
+        for (const auto& entry : value.methods) method_owners.erase(entry.second.descriptor);
+        for (const auto descriptor : value.shadowed_methods) method_owners.erase(descriptor);
+        class_versions.erase(address);
+        for (const bool weak : {false, true}) ivar_layouts.erase({address, weak});
+        auto it = ivar_descriptors.lower_bound({address, {}});
+        while (it != ivar_descriptors.end() && it->first.first == address) {
+            const auto extra = extra_ivar_owners.find(it->second);
+            if (extra == extra_ivar_owners.end()) ivar_records.erase(it->second);
+            else if (!--extra->second) extra_ivar_owners.erase(extra);
+            it = ivar_descriptors.erase(it);
+        }
         if (tags.enabled && !found->second->metaclass) {
             for (std::size_t slot = 0; slot < tags.slots.size(); ++slot)
                 if (tags.slots[slot].load() == address) publish_tagged_class(slot, 0);
         }
         class_table.erase(address);
+        retire_realized(*found->second);
+        retire_name(*found->second);
         for (const auto& property : found->second->properties) forget_property(property.address);
         retired_classes.push_back(found->second);
         classes.erase(found);
@@ -917,6 +1063,8 @@ struct ObjcRuntime::Impl {
         value->super = superclass; value->name = std::move(name); value->name_address = string(value->name); value->size = size;
         meta->address = value->meta; meta->name = value->name; meta->name_address = value->name_address; meta->metaclass = true;
         value->native = meta->native = true;
+        value->registered = publish;
+        if (!publish) value->instance_start = size;
         value->generation_pending = publish && superclass && realized_class_generation_slot;
         meta->size = 40;
         meta->meta = superclass ? cls(cls(superclass)->meta)->meta : meta->address;
@@ -2001,7 +2149,7 @@ struct ObjcRuntime::Impl {
             else memory.write64(address + 32, copy | (data & 7));
             value->flags_address = copy;
         }
-        value->swift_pending = false;
+        if (value->swift_pending.exchange(false)) publish_realized(*value);
         flush_caches();
     }
     // Keep the first class by name, even when both definitions are usable
@@ -2109,7 +2257,7 @@ struct ObjcRuntime::Impl {
         const auto meta = shared_meta ? nullptr : make(meta_info);
         publish_class(value);
         if (meta) publish_class(meta);
-        names.emplace(value->name, value->address);
+        index_name(*value);
         return address;
     }
     // Registers the class pair at `address` when it lies in a loaded image's
@@ -2165,9 +2313,10 @@ struct ObjcRuntime::Impl {
         if (!target->name_address) {
             const auto meta = cls(target->meta);
             const auto storage = string(name);
-            names.emplace(name, target->address);
             target->name = meta->name = name;
             target->name_address = meta->name_address = storage;
+            index_name(*target);
+            publish_debugger_name(*target);
         }
         return target->name_address;
     }
@@ -2544,16 +2693,22 @@ struct ObjcRuntime::Impl {
     void add_image_callback(ImageCallback callback) {
         if (!callback.function) return;
         std::set<Address> modules;
+        std::vector<std::shared_ptr<SuppliedImage>> supplied;
         {
             std::lock_guard lock(mutex);
             load_image_functions.push_back(callback);
             // initialize_image snapshots the preceding callbacks before it
             // marks an image initializing, so replay that image exactly once.
-            for (const auto& [module, image] : images)
-                if (image.initialized || image.initializing) modules.insert(module);
+            for (const auto& [module, image] : images) {
+                if (!image.initialized && !image.initializing) continue;
+                if (image.supplied) supplied.push_back(image.supplied);
+                else modules.insert(module);
+            }
         }
         for (const auto& info : process.images())
             if (modules.contains(info.module_id) && info.header) notify_image(callback, info);
+        // Supplied module IDs count down from UINT64_MAX.
+        for (auto it = supplied.rbegin(); it != supplied.rend(); ++it) notify_image(callback, (*it)->info);
     }
     // A malloc'd block the guest frees (method_copyReturnType, property_copyAttributeList).
     Address malloc_block(std::uint64_t size) {
@@ -2858,6 +3013,184 @@ struct ObjcRuntime::Impl {
             publish_tagged_class(slot, address);
         }, objc_library));
     }
+    // A metadata-only header has no file or executable segments. Its section
+    // addresses are displacements from the header and can point backwards
+    // (for example, from a stack header to a static class list).
+    std::shared_ptr<SuppliedImage> supplied_class_list(Address header, transmute::GuestMemory& memory,
+                                                      std::span<const ImageRuntimeInfo> loaded) {
+        if (!header || (header & 7) || header > UINT64_MAX - 32 - 72 - 2 * 80 ||
+            memory.read32(header) != 0xfeedfacf || memory.read32(header + 12) != 0 ||
+            memory.read32(header + 16) != 1 || memory.read64(header + 24))
+            throw std::runtime_error("_objc_map_images: unsupported in-memory Mach header");
+        const auto cpu = memory.read32(header + 4);
+        if (cpu && cpu != 0x0100000c) throw std::runtime_error("_objc_map_images: expected arm64 metadata");
+        const auto name_at = [&](Address field) {
+            std::array<std::uint8_t, 16> bytes{};
+            memory.read_bytes(field, bytes);
+            return std::string(bytes.begin(), std::find(bytes.begin(), bytes.end(), 0));
+        };
+        const auto command = header + 32;
+        const auto section_count = memory.read32(command + 64);
+        if (!section_count || section_count > 2 || memory.read32(header + 20) != 72 + section_count * 80 ||
+            memory.read32(command) != 0x19 || memory.read32(command + 4) != memory.read32(header + 20) ||
+            name_at(command + 8) != "__DATA" || memory.read64(command + 24) || memory.read64(command + 32) ||
+            memory.read64(command + 40) || memory.read64(command + 48) || (memory.read32(command + 56) & 4) ||
+            (memory.read32(command + 60) & 4) || memory.read32(command + 68))
+            throw std::runtime_error("_objc_map_images: expected a metadata-only __DATA segment");
+        auto result = std::make_shared<SuppliedImage>();
+        auto& info = result->info;
+        info.header = header;
+        for (std::uint32_t index = 0; index < section_count; ++index) {
+            const auto section = command + 72 + index * 80;
+            const auto name = name_at(section);
+            const auto offset = memory.read64(section + 32), size = memory.read64(section + 40);
+            const auto address = header + offset;
+            if (name_at(section + 16) != "__DATA" || memory.read32(section + 48) ||
+                memory.read64(section + 56) || memory.read32(section + 64) || !address ||
+                (offset >> 63 ? address > header : address < header) || size > UINT64_MAX - address ||
+                (!info.sections.empty() && info.sections.front().name == name))
+                throw std::runtime_error("_objc_map_images: invalid in-memory section");
+            if (name == "__objc_imageinfo") {
+                if (size != 8 || memory.read64(address) != 0)
+                    throw std::runtime_error("_objc_map_images: unsupported in-memory image flags");
+            } else if (name == "__objc_classlist") {
+                if ((address & 7) || !size || (size & 7) || size > 4096 * 8)
+                    throw std::runtime_error("_objc_map_images: invalid in-memory class list");
+                info.begin = address;
+                info.end = address + size;
+                for (Address slot = info.begin; slot < info.end; slot += 8) {
+                    const auto address_of_class = memory.read64(slot);
+                    const auto owner = std::find_if(loaded.begin(), loaded.end(), [&](const auto& image) {
+                        return address_of_class >= image.begin && address_of_class < image.end && image.end - address_of_class >= 40;
+                    });
+                    if (owner == loaded.end() || (result->owner_module && result->owner_module != owner->module_id))
+                        throw std::runtime_error("_objc_map_images: class outside its loaded image");
+                    const auto meta = memory.read64(address_of_class);
+                    if (meta < owner->begin || meta >= owner->end || owner->end - meta < 40)
+                        throw std::runtime_error("_objc_map_images: metaclass outside its loaded image");
+                    result->owner_module = owner->module_id;
+                }
+            } else throw std::runtime_error("_objc_map_images: unsupported in-memory section " + name);
+            info.sections.push_back({"__DATA", name, address, size});
+        }
+        if (!info.begin) throw std::runtime_error("_objc_map_images: no class list");
+        return result;
+    }
+
+    void map_images(std::uint32_t count, Address paths, Address headers, transmute::GuestMemory& memory) {
+        if (count > 4096 || (count && !headers) || headers > UINT64_MAX - 8ULL * count || paths > UINT64_MAX - 8ULL * count)
+            throw std::runtime_error("_objc_map_images: invalid image list");
+        const auto loaded = process.images();
+        std::set<Address> seen;
+        std::vector<std::shared_ptr<SuppliedImage>> pending;
+        for (std::uint32_t index = 0; index < count; ++index) {
+            const auto header = memory.read64(headers + index * 8ULL);
+            if (header && std::any_of(loaded.begin(), loaded.end(), [&](const auto& image) { return image.header == header; })) continue;
+            if (paths && memory.read64(paths + index * 8ULL))
+                throw std::runtime_error("_objc_map_images: a named image the loader did not map");
+            if (!seen.insert(header).second) throw std::runtime_error("_objc_map_images: duplicate in-memory header");
+            pending.push_back(supplied_class_list(header, memory, loaded));
+        }
+        if (pending.empty()) return;
+        std::lock_guard lock(mutex);
+        std::vector<ImageRuntimeInfo> batch;
+        for (const auto& image : pending) {
+            if (!images.contains(image->owner_module)) throw std::runtime_error("_objc_map_images: class owner was unloaded");
+            for (const auto& [id, current] : images)
+                if (current.supplied && current.supplied->info.header == image->info.header && !current.initialized)
+                    throw std::runtime_error("_objc_map_images: header already awaiting load");
+            while (images.contains(next_supplied_module)) --next_supplied_module;
+            image->info.module_id = next_supplied_module--;
+            batch.push_back(image->info);
+            // The image-info word was checked above. Authorize only the list's
+            // exact extent, never the gap between two disjoint guest sections.
+            std::erase_if(batch.back().sections, [](const auto& section) { return section.name == "__objc_imageinfo"; });
+        }
+        // The ordinary image decoder checks class metadata and executable IMP
+        // ranges, then commits the whole batch or rolls back every new class.
+        process.prepare_images(batch);
+        for (const auto& image : pending) images.at(image->info.module_id).supplied = image;
+    }
+
+    void install_debugger_classes() {
+        const auto function = [this](std::string name, transmute::GuestCallHandler handler) {
+            return process.install_function(std::move(name), std::move(handler), objc_library);
+        };
+        auto& memory = process.main_engine();
+        const auto prototype = arena_allocate(32);
+        memory.write64(prototype, function("__alchemy_debug_class_hash", [](auto& s, auto& m) {
+            s.x[0] = s.x[1] ? debugger_hash(text(m, s.x[1])) : 0;
+        }));
+        memory.write64(prototype + 8, function("__alchemy_debug_class_equal", [](auto& s, auto& m) {
+            s.x[0] = s.x[1] == s.x[2] || (s.x[1] && s.x[2] && text(m, s.x[1]) == text(m, s.x[2]));
+        }));
+        // NXStrValueMapPrototype borrows both keys and values.
+        memory.write64(prototype + 16, function("__alchemy_debug_class_free", [](auto&, auto&) {}));
+        memory.write64(prototype + 24, 0);
+        process.install_export(objc_library, "_NXStrValueMapPrototype", {prototype, ExportKind::data});
+        debugger.table = arena_allocate(24);
+        memory.write64(debugger.table, prototype);
+        memory.write32(debugger.table + 8, 0);
+        grow_debugger_table();
+        const auto slot = arena_allocate(8);
+        memory.write64(slot, debugger.table);
+        process.install_export(objc_library, "_gdb_objc_realized_classes", {slot, ExportKind::data});
+        const auto mask = arena_allocate(8);
+        memory.write64(mask, ~((1ULL << 63) | 7ULL)); // class_data_bits_t flags and the rw pointer tag
+        process.install_export(objc_library, "_objc_debug_class_rw_data_mask", {mask, ExportKind::data});
+        for (const auto& [address, value] : classes) { static_cast<void>(address); publish_realized(*value); }
+
+        // Only the runtime's string-keyed class map is supported. Never interpret
+        // an arbitrary guest table as one of our own.
+        const auto require_table = [this](Address table) {
+            if (table != debugger.table) throw std::runtime_error("unsupported Objective-C NXMapTable");
+        };
+        const auto lookup = [this, require_table](auto& s, auto& m, bool member) {
+            require_table(s.x[0]);
+            const auto key = s.x[1] ? text(m, s.x[1]) : std::string();
+            std::lock_guard lock(mutex);
+            const auto* entry = debugger.slots[debugger_slot(key)];
+            if (member && entry && s.x[2]) m.write64(s.x[2], entry->address);
+            s.x[0] = member ? (entry ? entry->name_address : UINT64_MAX) : (entry ? entry->address : 0);
+        };
+        function("_NXMapGet", [lookup](auto& s, auto& m) { lookup(s, m, false); });
+        function("_NXMapMember", [lookup](auto& s, auto& m) { lookup(s, m, true); });
+        function("_NXCountMapTable", [this, require_table](auto& s, auto&) {
+            require_table(s.x[0]);
+            std::lock_guard lock(mutex);
+            s.x[0] = debugger.count;
+        });
+        function("_NXInitMapState", [require_table](auto& s, auto&) { require_table(s.x[0]); s.x[0] = 0; });
+        function("_NXNextMapState", [this, require_table](auto& s, auto& m) {
+            require_table(s.x[0]);
+            std::lock_guard lock(mutex);
+            auto index = m.read32(s.x[1]);
+            while (index < debugger.slots.size() && !debugger.slots[index]) ++index;
+            if (index >= debugger.slots.size()) { s.x[0] = 0; return; }
+            const auto* entry = debugger.slots[index];
+            m.write32(s.x[1], index + 1);
+            if (s.x[2]) m.write64(s.x[2], entry->name_address);
+            if (s.x[3]) m.write64(s.x[3], entry->address);
+            s.x[0] = 1;
+        });
+        // Unlike objc_copyClassList this does not realize stubs, run a Swift
+        // metadata initializer or ask the lazy class-naming hook for a name.
+        function("_objc_copyRealizedClassList", [this](auto& s, auto& m) {
+            std::vector<Address> result;
+            {
+                std::lock_guard lock(mutex);
+                for (const auto& [address, value] : classes)
+                    if (value->registered && realized(*value)) result.push_back(address);
+            }
+            s.x[0] = copy_words(result, s.x[0], m);
+        });
+        function("_objc_debug_class_getNameRaw", [this, nil_name = string("nil")](auto& s, auto&) {
+            // Return the mangled name, asking Swift for it only if the
+            // class record had no name. This must not run +initialize.
+            s.x[0] = s.x[0] ? class_name_address(s.x[0]) : nil_name;
+        });
+    }
+
     void install() {
         const auto function = [this](std::string name, transmute::GuestCallHandler handler) {
             return process.install_function(std::move(name), std::move(handler), objc_library);
@@ -2937,6 +3270,7 @@ struct ObjcRuntime::Impl {
             {realized_class_generation_slot, ExportKind::data});
         process.install_export(objc_library, "__objc_debug_realized_class_generation_count",
             {realized_class_generation_slot, ExportKind::data});
+        install_debugger_classes();
         process.objects().set_weak_clearer([this](Address object) { clear_weak(object); });
         const auto optimized_alloc = [this](Address address, bool zone) -> Address {
             if (!address) return 0;
@@ -3161,6 +3495,11 @@ struct ObjcRuntime::Impl {
                 const auto caller = s.x[30] & 0x0000ffffffffffffULL;
                 for (const auto& info : process.images())
                     if (image ? info.header == image : (caller >= info.begin && caller < info.end)) { module = info.module_id; break; }
+                if (!module && image) {
+                    std::lock_guard lock(mutex);
+                    for (const auto& [id, entry] : images)
+                        if (entry.supplied && entry.supplied->info.header == image) { module = id; break; }
+                }
                 if (!module) return;
             }
             const auto prefix = s.x[1] ? text(m, s.x[1]) : std::string();
@@ -3490,19 +3829,21 @@ struct ObjcRuntime::Impl {
             for (const auto address : done) static_cast<void>(invoke_imp(function_address, {context, address}));
         });
         // _objc_map_images(count, paths, headers) and _objc_load_image(path, header): dyld's notifications. The
-        // loader registers every image it maps; an image it did not map stops here.
-        const auto known_image = [this](Address header) {
-            for (const auto& image : process.images()) if (image.header == header) return true;
-            return false;
-        };
-        function("__objc_map_images", [known_image](auto& s, auto& m) {
-            for (std::uint32_t index = 0; index < static_cast<std::uint32_t>(s.x[0]); ++index) {
-                const auto header = m.read64(s.x[2] + index * 8ULL);
-                if (!known_image(header)) throw std::runtime_error("_objc_map_images: an image the loader did not map");
-            }
+        // loader handles ordinary images. A guest may also submit a class list for already mapped code.
+        function("__objc_map_images", [this](auto& s, auto& m) {
+            map_images(static_cast<std::uint32_t>(s.x[0]), s.x[1], s.x[2], m);
         });
-        function("__objc_load_image", [known_image](auto& s, auto&) {
-            if (!known_image(s.x[1])) throw std::runtime_error("_objc_load_image: an image the loader did not map");
+        function("__objc_load_image", [this](auto& s, auto&) {
+            const auto header = s.x[1];
+            for (const auto& image : process.images()) if (header && image.header == header) return;
+            Address module{};
+            if (!s.x[0] && header) {
+                std::lock_guard lock(mutex);
+                for (const auto& [id, image] : images)
+                    if (image.supplied && image.supplied->info.header == header) { module = id; break; }
+            }
+            if (!module) throw std::runtime_error("_objc_load_image: unknown image header");
+            process.initialize_image(module);
         });
         // IMP method_setImplementation(Method, IMP): nil, changing nothing, for a NULL Method or IMP (objc4's
         // _method_setImplementation; Qt's swizzling passes method_getImplementation of a method that may be missing).
@@ -3529,13 +3870,12 @@ struct ObjcRuntime::Impl {
         function("_objc_allocateClassPair", [this](auto& s, auto& m) {
             const auto name = s.x[1] ? text(m, s.x[1]) : std::string();
             { std::lock_guard lock(mutex); if (name.empty() || names.contains(name)) { s.x[0] = 0; return; } }
-            const auto result = native_class(name, s.x[0], 8, false, 0, s.x[2]);
+            s.x[0] = native_class(name, s.x[0], 8, false, 0, s.x[2]); });
+        function("_objc_registerClassPair", [this](auto& s, auto&) {
             std::lock_guard lock(mutex);
-            const auto value = cls(result);
-            value->registered = false;
-            value->instance_start = value->size;
-            s.x[0] = result; });
-        function("_objc_registerClassPair", [this](auto& s, auto&) { std::lock_guard lock(mutex); cls(s.x[0])->registered = true; });
+            const auto value = cls(s.x[0]);
+            if (!value->registered.exchange(true)) publish_debugger_name(*value);
+        });
         // Class objc_duplicateClass(Class original, const char* name, size_t extraBytes): a registered copy under
         // a new name sharing original's metaclass (as objc4 does), with the original's superclass, instance
         // layout and variables, protocols, properties and methods (each its own Method, so
@@ -3565,8 +3905,11 @@ struct ObjcRuntime::Impl {
             target->ivars = original->ivars;
             // Ivars describe a shared layout. The existing descriptors must
             // compare equal even if neither class has been queried yet.
-            for (const auto& ivar : original->ivars)
-                ivar_descriptors[{target->address, ivar.name}] = ivar_descriptor(original->address, ivar);
+            for (const auto& ivar : original->ivars) {
+                const auto descriptor = ivar_descriptor(original->address, ivar);
+                ivar_descriptors[{target->address, ivar.name}] = descriptor;
+                ++extra_ivar_owners[descriptor];
+            }
             if (const auto version = class_versions.find(original->address); version != class_versions.end())
                 class_versions[target->address] = version->second;
             for (const bool weak : {false, true}) {
@@ -3602,21 +3945,13 @@ struct ObjcRuntime::Impl {
             const auto value = cls(s.x[0]);
             if (value->metaclass) return;
             flush_caches();
-            if (const auto found = names.find(value->name); found != names.end() && found->second == value->address)
-                names.erase(found);
-            for (const auto& [sel, entry] : value->methods) { static_cast<void>(sel); method_owners.erase(entry.descriptor); }
-            for (const auto descriptor : value->shadowed_methods) method_owners.erase(descriptor);
-            if (!value->shared_meta && value->meta) {
-                if (const auto meta_it = classes.find(value->meta); meta_it != classes.end()) {
-                    for (const auto& [sel, entry] : meta_it->second->methods) { static_cast<void>(sel); method_owners.erase(entry.descriptor); }
-                }
-                retire_class(value->meta);
-            }
+            const bool dispose_meta = !value->shared_meta && value->meta && !transfer_metaclass(*value);
+            if (dispose_meta) retire_class(value->meta);
             retire_class(value->address);
             // Releasing associated values can enter the guest runtime again.
             lock.unlock();
             process.objects().clear_untracked_references(value->address);
-            if (!value->shared_meta && value->meta) process.objects().clear_untracked_references(value->meta);
+            if (dispose_meta) process.objects().clear_untracked_references(value->meta);
         });
         function("_class_createInstance", [this](auto& s, auto&) { s.x[0] = s.x[0] ? allocate(s.x[0], s.x[1], false) : 0; });
         function("_objc_alloc", [optimized_alloc](auto& s, auto&) { s.x[0] = optimized_alloc(s.x[0], false); });
@@ -4417,8 +4752,8 @@ void ObjcRuntime::prepare_images(std::span<const ImageRuntimeInfo> runtime_image
                 impl_->publish_class(value);
                 // Duplicate class names across images keep the first registered class in `names` (as objc4 does).
                 if (!value->metaclass && !value->name.empty()) {
-                    const auto [it, inserted] = impl_->names.emplace(value->name, value->address);
-                    if (!inserted) impl_->duplicate_class(value->name, it->second, value->address, runtime_images);
+                    if (const auto first = impl_->index_name(*value))
+                        impl_->duplicate_class(value->name, first, value->address, runtime_images);
                 }
                 for (const auto& method : info.methods) { auto entry = impl_->make_method(method.selector, method.implementation, method.types);
                     value->methods[entry.selector] = entry; impl_->method_owners[entry.descriptor] = value->address; }
@@ -4528,10 +4863,16 @@ void ObjcRuntime::prepare_images(std::span<const ImageRuntimeInfo> runtime_image
     } catch (...) { rollback_images(added); throw; }
 }
 void ObjcRuntime::rollback_images(std::span<const Address> ids) {
-    std::lock_guard lock(impl_->mutex);
+    std::unique_lock lock(impl_->mutex);
+    // Supplied class lists borrow their defining module's static records.
+    // Retire them first, while their owner is still available.
+    std::vector<Address> retiring(ids.begin(), ids.end()), cleared;
+    for (const auto& [id, image] : impl_->images)
+        if (image.supplied && std::find(ids.begin(), ids.end(), image.supplied->owner_module) != ids.end())
+            retiring.push_back(id);
     impl_->flush_caches();
     std::exception_ptr failure;
-    for (auto index = ids.rbegin(); index != ids.rend(); ++index) {
+    for (auto index = retiring.rbegin(); index != retiring.rend(); ++index) {
         const auto found = impl_->images.find(*index); if (found == impl_->images.end()) continue;
         auto& image = found->second;
         for (auto it = image.replaced.rbegin(); it != image.replaced.rend(); ++it) {
@@ -4592,24 +4933,37 @@ void ObjcRuntime::rollback_images(std::span<const Address> ids) {
                 catch (...) { if (!failure) failure = std::current_exception(); }
             }
         }
+        // A runtime duplicate may borrow a metaclass from this image.
+        // Remove it before another definition can take over the same name.
         for (const auto address : image.classes) {
-            const auto position = impl_->classes.find(address); if (position == impl_->classes.end()) continue;
-            const auto value = position->second;
-            if (!value->metaclass) {
-                if (const auto named = impl_->names.find(value->name); named != impl_->names.end() && named->second == address)
-                    impl_->names.erase(named);
+            const auto borrowers = impl_->metaclass_borrowers.find(address);
+            if (borrowers == impl_->metaclass_borrowers.end()) continue;
+            const auto copies = borrowers->second;
+            for (const auto copy : copies) {
+                impl_->retire_class(copy);
+                cleared.push_back(copy);
             }
-            for (const auto& [sel, entry] : value->methods) { static_cast<void>(sel); impl_->method_owners.erase(entry.descriptor); }
-            impl_->retire_class(address);
         }
+        for (const auto address : image.classes) {
+            if (!impl_->classes.contains(address)) continue;
+            impl_->retire_class(address);
+            cleared.push_back(address);
+        }
+        impl_->image_names.erase(*index);
         impl_->images.erase(found);
     }
     impl_->image_changed.notify_all();
+    lock.unlock();
+    for (const auto address : cleared) {
+        try { impl_->process.objects().clear_untracked_references(address); }
+        catch (...) { if (!failure) failure = std::current_exception(); }
+    }
     if (failure) std::rethrow_exception(failure);
 }
 void ObjcRuntime::initialize_image(Address id) {
     const auto owner = std::this_thread::get_id();
     std::vector<Impl::ImageCallback> load_image_functions;
+    std::shared_ptr<Impl::SuppliedImage> supplied;
     bool has_loads{};
     {
         std::unique_lock lock(impl_->mutex);
@@ -4623,6 +4977,7 @@ void ObjcRuntime::initialize_image(Address id) {
         if (image.error) std::rethrow_exception(image.error);
         if (image.initialized || image.initializing) return;
         load_image_functions = impl_->load_image_functions;
+        supplied = image.supplied;
         has_loads = !image.loads.empty();
         image.initializing = true;
         image.owner = owner;
@@ -4647,7 +5002,9 @@ void ObjcRuntime::initialize_image(Address id) {
     };
     try {
         // objc_addLoadImageFunc's functions see the image before its +load methods run.
-        if (!load_image_functions.empty())
+        if (supplied) {
+            for (const auto callback : load_image_functions) impl_->notify_image(callback, supplied->info);
+        } else if (!load_image_functions.empty())
             for (const auto& info : impl_->process.images())
                 if (info.module_id == id && info.header) {
                     for (const auto callback : load_image_functions) impl_->notify_image(callback, info);

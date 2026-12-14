@@ -577,6 +577,12 @@ void test_ivar_sliding() {
     require(f.call("_objc_readClassPair", {duplicate, 0}) == duplicate && f.runtime.find_class("SlideChild") == cls &&
             f.call("_object_getClass", {duplicate}) == meta && f.call("_class_getSuperclass", {duplicate}) == base,
             "duplicate class pair replaced its original class or metaclass");
+    f.call("_objc_disposeClassPair", {cls});
+    require(f.runtime.find_class("SlideChild") == duplicate &&
+            f.call("_objc_getMetaClass", {f.string("SlideChild")}) == meta &&
+            f.call("_class_isMetaClass", {meta}), "disposal invalidated the surviving class's metaclass");
+    f.call("_objc_disposeClassPair", {duplicate});
+    require(!f.runtime.find_class("SlideChild"), "disposed duplicate remained registered");
 }
 void test_lazy_class_name() {
     Fixture f; constexpr Address data = 0x340000000ULL;

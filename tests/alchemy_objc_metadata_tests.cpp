@@ -1,4 +1,5 @@
 #include "alchemy/objc_metadata.hpp"
+#include "alchemy/objc_runtime.hpp"
 
 #include <array>
 #include <functional>
@@ -14,11 +15,11 @@ void require(bool condition, std::string_view message) {
 void rejects(const std::function<void()>& operation, std::string_view expected) {
     try { operation(); }
     catch (const std::runtime_error& error) {
-        require(std::string_view(error.what()).find(expected) != std::string_view::npos,
-            "metadata failure did not identify its unsupported requirement");
+        if (std::string_view(error.what()).find(expected) == std::string_view::npos)
+            throw std::runtime_error("expected " + std::string(expected) + ", got " + error.what());
         return;
     }
-    throw std::runtime_error("malformed Objective-C metadata was accepted");
+    throw std::runtime_error("malformed Objective-C metadata was accepted, expected " + std::string(expected));
 }
 struct Fixture {
     transmute::ReferenceEngine engine{transmute::ExecutionStart{code}};
@@ -78,6 +79,146 @@ void ordinary_and_small_methods() {
     f.engine.write32(base + 1024, 0x8000000c);
     f.relative(base + 1032, base + 8);
     require(f.parse()[0].classes[0].methods[0].implementation == code, "indirect small method mismatch");
+}
+void supplied_class_lists() {
+    Fixture f;
+    alchemy::ObjcRuntime runtime(f.process);
+    // The executable owns the class records and code, but its original image
+    // didn't list the class. A guest supplies a header pointing back to it.
+    f.image.sections.clear();
+    f.image.header = base + 2048;
+    runtime.prepare_images(std::span(&f.image, 1));
+    f.process.publish_image(f.image);
+    const auto headers = f.process.allocate_guest(512);
+    f.engine.fill_bytes(headers, 0, 512);
+    const auto first = headers + 32, second = headers + 256;
+    for (const auto header : {first, second}) {
+        f.engine.write32(header, 0xfeedfacf);
+        f.engine.write32(header + 16, 1);
+        f.engine.write32(header + 20, 152);
+        const auto segment = header + 32;
+        f.engine.write32(segment, 0x19);
+        f.engine.write32(segment + 4, 152);
+        f.text(segment + 8, "__DATA");
+        f.engine.write32(segment + 64, 1);
+        const auto section = segment + 72;
+        f.text(section, "__objc_classlist");
+        f.text(section + 16, "__DATA");
+        f.engine.write64(section + 32, base - header);
+        f.engine.write64(section + 40, 8);
+    }
+    f.engine.write64(headers, first);
+    f.engine.write64(headers + 8, second);
+    const auto call = [&](std::string_view name, std::initializer_list<std::uint64_t> arguments) {
+        const auto symbol = f.process.resolve(alchemy::objc_library, name);
+        require(symbol.has_value(), "missing image registration API");
+        return f.engine.invoke_callback(symbol->address, std::span(arguments.begin(), arguments.size()));
+    };
+    const auto map = [&](std::uint64_t count) { call("__objc_map_images", {count, 0, headers}); };
+    const auto load = [&] { call("__objc_load_image", {0, first}); };
+    unsigned notifications = 0;
+    const auto callback = f.process.install_function("__test_objc_image", [&](auto& state, auto& memory) {
+        require(state.x[0] == first && state.x[1] && memory.read64(state.x[1] + 8) == 1 &&
+                memory.read64(state.x[1] + 16) == base && memory.read64(state.x[1] + 24) == 8,
+                "in-memory load notification lost its class section");
+        ++notifications;
+    });
+    call("_objc_addLoadImageFunc2", {callback});
+    rejects(load, "unknown image header");
+    rejects([&] { call("_NXMapGet", {headers, base + 560}); }, "unsupported Objective-C NXMapTable");
+    rejects([&] { call("__objc_map_images", {1, base + 8, headers}); }, "named image");
+    f.engine.write32(second + 36, 0);
+    rejects([&] { map(2); }, "metadata-only");
+    f.engine.write32(second + 36, 152);
+    f.text(second + 104, "__objc_catlist");
+    rejects([&] { map(2); }, "unsupported in-memory section");
+    f.text(second + 104, "__objc_classlist");
+    f.text(second + 120, "__DATA");
+    f.engine.write64(base, headers);
+    rejects([&] { map(1); }, "class outside its loaded image");
+    f.engine.write64(base, base + 64);
+    f.engine.write64(base + 1048, base + 32);
+    rejects([&] { map(1); }, "outside executable image code");
+    f.engine.write64(base + 1048, code);
+    // Each header is valid individually. The duplicate in the second image
+    // must roll back the first registration and its pending load notification.
+    rejects([&] { map(2); }, "duplicate Objective-C class");
+    require(!runtime.find_class("Fixture"), "partial in-memory class registration");
+    rejects(load, "unknown image header");
+    map(1);
+    rejects([&] { map(1); }, "already awaiting load");
+    require(notifications == 0, "mapping ran a load notification");
+    load();
+    load();
+    require(notifications == 1, "in-memory load notification did not run exactly once");
+    const auto cls = runtime.find_class("Fixture");
+    require(cls == base + 64, "in-memory class was not registered");
+    call("_objc_addLoadImageFunc2", {callback});
+    require(notifications == 2, "late callback missed a loaded in-memory class list");
+    unsigned enumerated = 0;
+    const auto visit = f.process.install_function("__test_objc_visit", [&](auto& state, auto&) {
+        require(state.x[1] == cls, "wrong class enumerated for supplied image");
+        ++enumerated;
+    });
+    const auto block = f.process.allocate_guest(32);
+    f.engine.write64(block + 16, visit);
+    call("_objc_enumerateClasses", {first, 0, 0, 0, block});
+    require(enumerated == 1, "supplied image lost its registered class");
+    const auto method = call("_class_getInstanceMethod", {cls, runtime.selector("value")});
+    require(method && call("_method_getImplementation", {method}) == code, "in-memory method lost its IMP");
+    f.text(base + 608, "BorrowedMeta");
+    const auto copy = call("_objc_duplicateClass", {cls, base + 608, 0});
+    require(copy && call("_object_getClass", {copy}) == base + 104, "duplicate did not share the metaclass");
+    runtime.rollback_images(std::span(&f.image.module_id, 1));
+    require(!runtime.find_class("Fixture"), "in-memory class survived unloading its owner");
+    require(!runtime.find_class("BorrowedMeta"), "class retained an unloaded metaclass");
+    call("_objc_addLoadImageFunc2", {callback});
+    call("_objc_enumerateClasses", {first, 0, 0, 0, block});
+    require(notifications == 2 && enumerated == 1, "rolled-back header remained visible");
+    rejects(load, "unknown image header");
+}
+void duplicate_class_lifetimes() {
+    Fixture f;
+    alchemy::ObjcRuntime runtime(f.process);
+    const auto call = [&](std::string_view name, std::initializer_list<std::uint64_t> arguments) {
+        const auto symbol = f.process.resolve(alchemy::objc_library, name);
+        require(symbol.has_value(), "missing class API");
+        return f.engine.invoke_callback(symbol->address, std::span(arguments.begin(), arguments.size()));
+    };
+    const auto slot = f.process.resolve(alchemy::objc_library, "_gdb_objc_realized_classes");
+    require(slot.has_value(), "missing debugger map");
+    const auto map = f.engine.read64(slot->address);
+    const auto initial = call("_NXCountMapTable", {map});
+    const auto check = [&](std::uint64_t expected) {
+        require(call("_objc_getClass", {base + 560}) == expected, "class lookup lost the surviving definition");
+        require(call("_NXMapGet", {map, base + 560}) == expected, "debugger map lost the surviving definition");
+        require(call("_NXCountMapTable", {map}) == initial + (expected != 0), "duplicate changed debugger count");
+    };
+    const auto dynamic = call("_objc_allocateClassPair", {0, base + 560, 0});
+    require(dynamic != 0, "could not allocate primary class");
+    call("_objc_registerClassPair", {dynamic});
+    runtime.prepare_images(std::span(&f.image, 1));
+    auto other = f.image;
+    other.module_id = 2;
+    other.sections = {{"__DATA", "__objc_classlist", base + 2048, 8, 0}};
+    constexpr auto cls = base + 2064, meta = cls + 40;
+    f.engine.write64(base + 2048, cls);
+    f.engine.write64(cls, meta); f.engine.write64(cls + 32, base + 2200);
+    f.engine.write64(meta, meta); f.engine.write64(meta + 8, cls); f.engine.write64(meta + 32, base + 2280);
+    f.ro(base + 2200, 2, 8, 16); f.ro(base + 2280, 3, 40, 40);
+    runtime.prepare_images(std::span(&other, 1));
+    check(dynamic);
+    call("_objc_disposeClassPair", {dynamic});
+    check(base + 64);
+    runtime.rollback_images(std::span(&f.image.module_id, 1));
+    check(cls);
+    call("_class_setVersion", {cls, 42});
+    require(call("_class_getVersion", {cls}) == 42, "failed to set class version");
+    runtime.rollback_images(std::span(&other.module_id, 1));
+    check(0);
+    runtime.prepare_images(std::span(&other, 1));
+    check(cls);
+    require(!call("_class_getVersion", {cls}), "version leaked through address reuse");
 }
 void ivars_categories_and_nonlazy_lists() {
     Fixture f;
@@ -234,7 +375,8 @@ void forbids_associated_objects() {
 
 int main() {
     try {
-        ordinary_and_small_methods(); ivars_categories_and_nonlazy_lists(); malformed_metadata_is_transactional();
+        ordinary_and_small_methods(); supplied_class_lists(); duplicate_class_lifetimes();
+        ivars_categories_and_nonlazy_lists(); malformed_metadata_is_transactional();
         static_classes_cannot_impersonate_realized_classes(); protocols_and_references(); forbids_associated_objects();
         std::cout << "Objective-C metadata tests passed\n";
         return 0;
