@@ -59,10 +59,15 @@ libproc, SysV IPC), for `/usr/lib/libSystem.B.dylib` and its re-exports.
   accept every mode: the owner write bit sets or clears read-only, and group, other,
   execute, set-id and sticky bits are ignored, so stat shows what the attribute implies,
   not the requested bits.
+* **Temporary files** (both builds, `fs/files.cpp`, `services.cpp`): mktemp, mkstemp(s),
+  mkostemp(s) and mkdtemp(s) share suffix handling and reject occupied names,
+  including dangling links. The mkostemp variants apply append, close-on-exec
+  and advisory lock flags. The naming functions tempnam and tmpnam notify
+  guest libc introspection hooks and use the guest's `/var/tmp/` by default.
 * **Core libc additions** (both builds, `misc/libc_extra.cpp`, installed last by
   `install_darwin_support`): string and wide-string helpers, `<search.h>`,
   stdlib (putenv, strtonum, reallocarray, getsubopt, heapsort/mergesort/radixsort,
-  quick_exit, a64l/l64a, mkdtemps), time (timelocal,
+  quick_exit, a64l/l64a), time (timelocal,
   timespec_get; setting the clock is EPERM), ctype extensions, the BSD and
   System V signal calls over sigaction/sigprocmask, dprintf, the `_unlocked` stdio forms, dirname_r/basename_r,
   mkpath_np, ftw/nftw and ether_ntoa/aton.

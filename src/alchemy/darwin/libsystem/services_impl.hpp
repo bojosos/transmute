@@ -2585,8 +2585,9 @@ public:
             throw;
         }
     }
+    enum class TemporaryKind { file, directory, name_only };
     std::uint64_t create_temporary(transmute::GuestMemory& memory, std::uint64_t address,
-        std::uint64_t suffix_length, bool directory, std::uint32_t flags = 0) {
+        std::uint64_t suffix_length, TemporaryKind kind, std::uint32_t flags = 0) {
         // Darwin mkostemp(s) accepts O_APPEND, O_SHLOCK, O_EXLOCK and O_CLOEXEC.
         if (flags & ~(0x8U | 0x10U | 0x20U | 0x1000000U)) throw ServiceError{einval};
         const auto specification = text(memory, address);
@@ -2602,7 +2603,8 @@ public:
         const auto count = end - offset;
         // The directory part is checked first, as find_temp_path does: ENOTDIR when it is
         // not a directory (a template under /dev/null), ENOENT when it is missing.
-        if (const auto slash = specification.rfind('/', offset ? offset - 1 : 0); slash != std::string::npos && slash > 0) {
+        if (const auto slash = specification.rfind('/', offset ? offset - 1 : 0);
+            kind != TemporaryKind::name_only && slash != std::string::npos && slash > 0) {
             const auto parent = translate_path(specification.substr(0, slash));
             if (device_node(parent) || is_pseudo_terminal_path(parent)) throw ServiceError{enotdir};
             refuse_read_only(parent);
@@ -2615,7 +2617,20 @@ public:
         for (unsigned attempt = 0; attempt < (count ? 128U : 1U); ++attempt) {
             auto candidate = specification; candidate.replace(offset, count, temporary_suffix(count));
             const auto name = translate_path(candidate);
-            if (directory) {
+            // A dangling link occupies the name even if it is only recorded
+            // in the guest filesystem. Do not follow it or shadow it.
+            if (libsystem::symlink_record(name) || installed_link(name) || is_host_link(name)) continue;
+            if (kind == TemporaryKind::name_only) {
+                // mktemp probes the name with lstat. ENOENT is a vacant
+                // name, including when a parent directory does not exist.
+                std::error_code error;
+                const auto status = std::filesystem::symlink_status(name, error);
+                if (error && error != std::errc::no_such_file_or_directory) throw ServiceError{host_error(error)};
+                if (std::filesystem::exists(status) || device_node(name) || is_pseudo_terminal_path(name)) continue;
+                put_text(memory, address, candidate);
+                return address;
+            }
+            if (kind == TemporaryKind::directory) {
                 if (const auto created = host::files::create_directory(path_text(name), true); !created) {
                     const auto error = file_failure(created.error()); if (error == eexist) continue; throw ServiceError{error};
                 }

@@ -6,6 +6,8 @@ extern "C" {
 #endif
 extern const int sys_nerr;
 extern const char* const sys_errlist[];
+#define P_tmpdir "/var/tmp/"
+char *tempnam(const char *, const char *);
 FILE* fmemopen(void*, size_t, const char*);
 FILE* open_memstream(char**, size_t*);
 FILE* funopen(const void*, int (*)(void*, char*, int), int (*)(void*, const char*, int),

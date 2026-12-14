@@ -331,6 +331,10 @@ void temporary_files_and_directory_descriptors() {
     const auto first_name = f.read_string(first_template);
     require(first_name != f.read_string(second_template) && first_name.find("XXXXXX") == std::string::npos,
         "mkstemp did not replace templates uniquely");
+    const auto probe = directory.guest("missing/sub-XXXXXX");
+    require(f.call("_mktemp", {probe}) == probe && f.read_string(probe).find("XXXXXX") == std::string::npos &&
+        f.call("_access", {probe, 0}) == UINT64_MAX && f.error() == 2, "mktemp should only probe the final name");
+    require(f.call("_issetugid") == 0, "guest privileges unexpectedly changed");
     const auto payload = f.string("temporary payload"), buffer = f.context.allocate_guest(32);
     const auto permissions = f.context.allocate_guest(144);
     require(f.call("_fstat", {first, permissions}) == 0 &&
@@ -344,6 +348,7 @@ void temporary_files_and_directory_descriptors() {
     const auto suffix_template = directory.guest("suffix-XXXXXX.dat");
     const auto suffix = f.call("_mkstemps", {suffix_template, 4});
     require(suffix != UINT64_MAX && f.read_string(suffix_template).ends_with(".dat"), "mkstemps changed suffix");
+    require(f.call("_mktemp", {suffix_template}) == 0 && f.error() == 17, "mktemp reused an existing file");
     require(f.call("_mkstemps", {directory.guest("bad-XXXXXX"), UINT32_MAX}) == UINT64_MAX && f.error() == 22,
         "negative mkstemps suffix accepted");
     require(f.call("_mkstemps", {directory.guest("bad-XXXXXX.dat"), 1000}) == UINT64_MAX && f.error() == 22,

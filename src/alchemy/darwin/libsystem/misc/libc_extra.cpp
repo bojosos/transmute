@@ -11,7 +11,6 @@
 #include <memory>
 #include <mutex>
 #include <optional>
-#include <random>
 #include <stdexcept>
 #include <string>
 #include <string_view>
@@ -21,7 +20,7 @@
 // strnstr, index/rindex, ffs/fls, bcmp, timingsafe_bcmp, memset_s, strmode, swab, ...),
 // <wchar.h> (wcscat, wcsdup, wcsspn, wcwidth, wcslcpy, ...), <search.h> (hsearch, tsearch,
 // lsearch, insque), <stdlib.h> (putenv, strtonum, reallocarray, getsubopt, heapsort,
-// mergesort, radixsort, quick_exit, a64l/l64a, mkdtemps), <time.h> (timelocal,
+// mergesort, radixsort, quick_exit, a64l/l64a), <time.h> (timelocal,
 // timespec_get, posix2time), <ctype.h> (digittoint, ishexnumber, isnumber, ...) and the BSD
 // and System V signal calls over sigaction/sigprocmask (sigset, sighold, sigblock,
 // siginterrupt, psignal, sys_siglist; sigpause is process/process_model.cpp's), dprintf, the
@@ -653,26 +652,6 @@ void install_stdlib(const std::shared_ptr<State>& state) {
             for (std::uint32_t index = 0; index < count; ++index) m.write64(base + index * 8ULL, keys[index].second);
             return 0;
         });
-    // char* mkdtemps(char* template, int suffixlen): the X's before the suffix replaced until
-    // mkdir(0700) succeeds.
-    install(state, "_mkdtemps", [state](auto& s, auto& m) -> std::uint64_t {
-        const auto pattern = text(m, s.x[0], 1024);
-        const auto suffix = static_cast<std::size_t>(static_cast<std::int32_t>(s.x[1]));
-        if (suffix > pattern.size()) throw LibcError{einval};
-        auto end = pattern.size() - suffix, start = end;
-        while (start > 0 && pattern[start - 1] == 'X') --start;
-        if (start == end) throw LibcError{einval};
-        std::random_device source;
-        static constexpr std::string_view alphabet = "0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ";
-        for (unsigned attempt = 0; attempt < 1000; ++attempt) {
-            auto candidate = pattern;
-            for (auto at = start; at < end; ++at) candidate[at] = alphabet[source() % alphabet.size()];
-            put(m, s.x[0], candidate);
-            if (static_cast<std::int32_t>(state->call("_mkdir", {s.x[0], 0700})) == 0) return s.x[0];
-            if (state->guest_errno() != eexist) throw LibcError{state->guest_errno()};
-        }
-        throw LibcError{eexist};
-    }, 0);
 }
 
 void install_time_and_ctype(const std::shared_ptr<State>& state) {

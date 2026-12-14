@@ -11,6 +11,7 @@ extern "C" {
 #endif
 extern int __mb_cur_max;
 int ___mb_cur_max(void);
+char *mktemp(char *);
 char *mkdtemp(char *);
 char *mkdtemps(char *, int);
 int mkstemp(char *);

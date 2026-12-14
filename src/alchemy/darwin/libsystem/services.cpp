@@ -456,6 +456,8 @@ void DarwinServices::Impl::install_all() {
         }
         return std::uint64_t{0};
     });
+    // Guest execution has no set-user-ID or set-group-ID transitions.
+    install("_issetugid", [](auto&, auto&) { return std::uint64_t{0}; });
     // Darwin LP64 tempnam and tmpnam use snprintf followed by mktemp. Their
     // format strings, default arguments and tmpnam(NULL) buffer belong to the
     // guest process. Never give a guest introspection hook a host pointer.

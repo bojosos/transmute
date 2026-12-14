@@ -165,6 +165,9 @@ static int check_walk_links(void) {
     if (!getcwd(start, sizeof start) || !realpath("level/child", nested) ||
         symlink("child", "level/link") || symlink("absent", "level/missing") ||
         symlink("..", "level/child/up")) return 63;
+    char occupied[] = "level/missing";
+    if (mktemp(occupied) || errno != EEXIST || mkstemp(occupied) != -1 || errno != EEXIST ||
+        mkdtemp(occupied) || errno != EEXIST) return 108;
     char *roots[] = {"level", NULL};
     FTS *tree = fts_open(roots, FTS_PHYSICAL, by_name);
     FTSENT *root = tree ? fts_read(tree) : NULL;

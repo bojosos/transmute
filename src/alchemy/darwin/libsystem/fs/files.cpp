@@ -1173,21 +1173,22 @@ void DarwinServices::Impl::install_python_services() {
 }
 
 void DarwinServices::Impl::install_file_services() {
-    install("_mkstemp", [this](auto& s, auto& m) { return create_temporary(m, s.x[0], 0, false); });
+    install("_mktemp", [this](auto& s, auto& m) { return create_temporary(m, s.x[0], 0, TemporaryKind::name_only); }, 0);
+    context.install_export(std::string(system_library), "__mktemp", *context.resolve(system_library, "_mktemp"));
+    install("_mkstemp", [this](auto& s, auto& m) { return create_temporary(m, s.x[0], 0, TemporaryKind::file); });
     install("_mkstemps", [this](auto& s, auto& m) {
-        const auto suffix = static_cast<std::int32_t>(s.x[1]);
-        if (suffix < 0) throw ServiceError{einval};
-        return create_temporary(m, s.x[0], static_cast<std::uint64_t>(suffix), false);
+        return create_temporary(m, s.x[0], static_cast<std::uint32_t>(s.x[1]), TemporaryKind::file);
     });
     install("_mkostemp", [this](auto& s, auto& m) {
-        return create_temporary(m, s.x[0], 0, false, static_cast<std::uint32_t>(s.x[1]));
+        return create_temporary(m, s.x[0], 0, TemporaryKind::file, static_cast<std::uint32_t>(s.x[1]));
     });
     install("_mkostemps", [this](auto& s, auto& m) {
-        const auto suffix = static_cast<std::int32_t>(s.x[1]);
-        if (suffix < 0) throw ServiceError{einval};
-        return create_temporary(m, s.x[0], static_cast<std::uint64_t>(suffix), false, static_cast<std::uint32_t>(s.x[2]));
+        return create_temporary(m, s.x[0], static_cast<std::uint32_t>(s.x[1]), TemporaryKind::file, static_cast<std::uint32_t>(s.x[2]));
     });
-    install("_mkdtemp", [this](auto& s, auto& m) { return create_temporary(m, s.x[0], 0, true); }, 0);
+    install("_mkdtemp", [this](auto& s, auto& m) { return create_temporary(m, s.x[0], 0, TemporaryKind::directory); }, 0);
+    install("_mkdtemps", [this](auto& s, auto& m) {
+        return create_temporary(m, s.x[0], static_cast<std::uint32_t>(s.x[1]), TemporaryKind::directory);
+    }, 0);
     install("_tmpfile", [this](auto&, auto&) {
         const auto directory = translate_path(temporary_directory());
         for (unsigned attempt = 0; attempt < 128; ++attempt) {

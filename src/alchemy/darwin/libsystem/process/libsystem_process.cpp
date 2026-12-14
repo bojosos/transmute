@@ -10,19 +10,17 @@
 #include <array>
 #include <cmath>
 #include <cstring>
-#include <filesystem>
 #include <optional>
 #include <map>
 #include <memory>
 #include <mutex>
-#include <random>
 #include <thread>
 #include <vector>
 
 // Process, Mach host and dyld queries a renderer plug-in imports: libproc (proc_listpids),
 // host_statistics,
 // vm_page_size, dyld image lookups by address, plus small POSIX leftovers
-// (issetugid, getlogin_r, mktemp, clonefile, pthread
+// (getlogin_r, clonefile, pthread
 // scheduling/QoS attributes, __ulock_wait2). _NSGetArgc/_NSGetArgv, host_info
 // and termios are misc/crt_and_host_info.cpp's; proc_pidpath and
 // execvp are DarwinServices'.
@@ -268,9 +266,6 @@ void install_libsystem_process(Provider& p) {
         return 0;
     }, 0);
 
-    // A process that is never set-user-ID or set-group-ID.
-    p.libsystem("_issetugid", [](CpuState&, GuestMemory&) -> std::uint64_t { return 0; });
-
     // int getlogin_r(char* name, size_t size): the getlogin() name.
     p.libsystem("_getlogin_r", [p](CpuState& s, GuestMemory& m) -> std::uint64_t {
         const auto name = p.call(libsystem_library, "_getlogin", {});
@@ -280,26 +275,6 @@ void install_libsystem_process(Provider& p) {
         put_string(m, s.x[0], text);
         return 0;
     });
-
-    // char* mktemp(char* template): trailing X characters become a name that does not exist.
-    p.libsystem("_mktemp", [&process](CpuState& s, GuestMemory& m) -> std::uint64_t {
-        auto text = guest_string(m, s.x[0], 1024);
-        const auto end = text.size();
-        auto start = end;
-        while (start > 0 && text[start - 1] == 'X') --start;
-        static constexpr char alphabet[] = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789";
-        std::random_device device;
-        for (int attempt = 0; attempt < 1000; ++attempt) {
-            for (auto index = start; index < end; ++index) text[index] = alphabet[device() % (sizeof(alphabet) - 1)];
-            std::error_code error;
-            if (!std::filesystem::exists(process.map_guest_path(text), error) && !error) {
-                put_string(m, s.x[0], text);
-                return s.x[0];
-            }
-            if (start == end) break;
-        }
-        throw Errno{eexist};
-    }, 0);
 
     // int clonefile(const char*, const char*, int): host volumes (NTFS/ReFS
     // through Alchemy) are not APFS, so cloning is not supported (ENOTSUP),

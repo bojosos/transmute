@@ -96,6 +96,7 @@ size_t confstr(int, char *, size_t);
 long pathconf(const char *, int);
 long fpathconf(int, int);
 int access(const char *, int);
+int issetugid(void);
 int faccessat(int, const char *, int, int);
 int fchdir(int);
 int chown(const char *, uid_t, gid_t);
