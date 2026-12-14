@@ -154,26 +154,43 @@ def verify(sdk, temp, engine, compiler, linker, env, blender_source, llvm_source
          "SDK Vision passed"),
     ]
 
+    failures = []
+
+    def failed(name, reason):
+        failures.append(name)
+        print(f"SDK failure in {name}: {reason}", flush=True)
+
     def run_at_both_addresses(name, marker, guest_env):
         outputs = []
         for args in ([], ["--load-base", "0x120000000"]):
-            run = subprocess.run([engine, *args, app], env=guest_env, text=True, stdout=subprocess.PIPE,
-                                 timeout=60)
+            address = args[-1] if args else "default"
+            try:
+                run = subprocess.run([engine, *args, app], env=guest_env, text=True, stdout=subprocess.PIPE,
+                                     timeout=60)
+            except subprocess.TimeoutExpired as error:
+                failed(name, f"timed out at load base {address} after {error.timeout}s")
+                continue
             if run.returncode:
-                address = args[-1] if args else "default"
-                raise RuntimeError(f"{name} exited with status {run.returncode} at load base {address}")
+                failed(name, f"exit {run.returncode} at load base {address}, stdout {run.stdout!r}")
+                continue
             outputs.append(run.stdout)
+        if len(outputs) != 2:
+            return
         if name == "metal_texture.m" and outputs == ["SDK Metal texture skipped (no device)\n"] * 2:
             print(f"Skipped {name} at both load addresses (no Metal device).")
             return
         if outputs != [marker + "\n"] * 2:
-            raise RuntimeError(f"{name}: unexpected SDK probe outputs {outputs!r}")
+            failed(name, f"expected {marker!r} at both load addresses, got {outputs!r}")
+            return
         print(f"Linked and ran {name} at both load addresses.")
 
     def link_and_run(name, objects, libraries, marker, *modes):
-        subprocess.run([linker, "-arch", "arm64", "-platform_version", "macos", "11.0", "11.0",
-                        "-syslibroot", sdk, "-e", "_main", "-fixup_chains", *objects, *libraries,
-                        "-lSystem", "-o", app], check=True, env=env)
+        link = subprocess.run([linker, "-arch", "arm64", "-platform_version", "macos", "11.0", "11.0",
+                               "-syslibroot", sdk, "-e", "_main", "-fixup_chains", *objects, *libraries,
+                               "-lSystem", "-o", app], env=env)
+        if link.returncode:
+            failed(name, f"linker exited with status {link.returncode}")
+            return
         if not modes:
             run_at_both_addresses(name, marker, env)
             return
@@ -181,8 +198,10 @@ def verify(sdk, temp, engine, compiler, linker, env, blender_source, llvm_source
             run_at_both_addresses(f"{name} ({mode})", marker, dict(env, ALCHEMY_FORK_MODE=mode))
 
     for source, options, frameworks, marker, *modes in cases:
-        subprocess.run([*flags, "-O1", "-fno-exceptions", *options, "-c", source, "-o", obj],
-                       check=True, env=env)
+        build = subprocess.run([*flags, "-O1", "-fno-exceptions", *options, "-c", source, "-o", obj], env=env)
+        if build.returncode:
+            failed(source.name, f"compiler exited with status {build.returncode}")
+            continue
         libraries = [arg for framework in frameworks for arg in ("-framework", framework)]
         # modules.m relies on Clang's autolink entries for libobjc and all frameworks.
         if source.suffix in (".m", ".mm") and "-fmodules" not in options:
@@ -205,6 +224,9 @@ def verify(sdk, temp, engine, compiler, linker, env, blender_source, llvm_source
             subprocess.run([*flags, *options, "-c", source, "-o", objects[-1]], check=True, env=env)
         link_and_run(paths.name, objects, ["-dead_strip", "-framework", "AppKit", "-framework", "Foundation",
                                          "-lobjc"], "SDK Blender paths passed")
+
+    if failures:
+        raise RuntimeError("SDK verification failed for " + ", ".join(dict.fromkeys(failures)))
 
 
 def main():
