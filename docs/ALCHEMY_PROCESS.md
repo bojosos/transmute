@@ -21,8 +21,8 @@ sections below describe the shared Darwin model and the Windows host mechanics
 
 ## Children are Alchemy processes
 
-Spawn, exec and the experimental process mode of `fork` start a new instance
-of the running Alchemy executable. The default [fork worker](#fork-and-vfork)
+Spawn, exec and the process mode of `fork` start a new instance
+of the running Alchemy executable. The [fork worker](#fork-and-vfork)
 can exit before starting a separate process.
 
 - **Launch specification.** The parent writes the child's settings into a
@@ -310,20 +310,26 @@ independently of its parent.
 
 ## fork and vfork
 
-On FX, `fork` and `vfork` default to a temporary worker for the common
-fork–prepare–exec sequence. For a single-threaded ARM64 guest on `alchemy-fx`,
-set the host environment variable `ALCHEMY_FORK_MODE=process` to try a separate
-process for `fork`. The SDK runs this mode on Windows and Linux x64. `vfork` and
-nested calls inside a temporary worker continue to use the worker path.
-The reference engine cannot resume a child on the caller's stack and
-returns `ENOSYS` for this operation.
+With the host variable `ALCHEMY_FORK_MODE` unset, FX prepares process fork
+for ARM64 executables that directly import `fork` or `forkpty` and link only
+libSystem or no dylibs. Flat-namespace images and images with Objective-C or
+Swift metadata or runtime imports use the worker. Selecting early lets
+Alchemy give shared mappings a backing section and preserve the addresses
+of environment strings before the program calls `fork`.
 
-`ALCHEMY_FORK_MODE=auto` opts into selection at startup. FX prepares process
-fork for ARM64 command-line executables whose only linked library is libSystem
-or which have no dylib dependencies. Flat-namespace images and images with
-Objective-C or Swift metadata or runtime imports use the worker. Selecting
-early lets Alchemy give shared mappings a backing section and preserve the
-addresses of environment strings before the program calls `fork`.
+The default selects the worker before prepare handlers if the guest has
+already started another thread, even if it has since joined that thread.
+`vfork` and nested calls inside a temporary worker also use the worker.
+The worker cannot service `forkpty` and returns `ENOTSUP` for it.
+
+- Set `ALCHEMY_FORK_MODE=worker` to request the temporary worker.
+- Set `ALCHEMY_FORK_MODE=auto` to use the same startup checks without
+  requiring a direct import. This includes lookup through `dlsym`. In this
+  mode a process candidate with previous threads gets `ENOTSUP`.
+- Set `ALCHEMY_FORK_MODE=process` to try process fork beyond the automatic
+  selection. The SDK exercises this mode on Windows and Linux x64. The
+  reference engine cannot resume a child on the caller's stack and returns
+  `ENOSYS` for this operation.
 
 For the process route, automatic mode rechecks the guest after prepare
 handlers. It returns `ENOTSUP` for a guest that has already started another
@@ -485,7 +491,7 @@ cold message sends in a child handler, class initialization, independent
 monitors, repeated forks across method cache flushes and refusal after
 runtime class creation.
 
-### Default worker mode
+### Worker mode
 
 1. **The temporary child.** `fork()` saves the caller's stack, from SP to the
    top of its stack region. It then starts a temporary guest thread, the child
@@ -494,8 +500,9 @@ runtime class creation.
    It shares the parent's memory and runs on the parent's stack, as with
    vfork; the parent thread waits.
 2. **The child's private table.** The child works on a private copy of the
-   descriptor table: `close`, `dup2`, `open`, `fcntl` and `pipe` change only
-   that copy. It also has its own copies of the signal dispositions,
+   descriptor table. Changes to descriptor ownership and `FD_CLOEXEC`
+   affect only that copy. The open file descriptions still share positions
+   and status flags. It also has its own copies of the signal dispositions,
    calling thread's signal mask and alternate stack, working directory, umask,
    resource limits, pthread-specific values and
    process group and session requests (`setpgid`, `setpgrp`, `setsid`).
@@ -789,7 +796,7 @@ reference engine keeps private copies and reports that explicitly.
 - **`unlink` of a mapped file** removes the name with POSIX semantics. The
   pages stay mapped, and the name can be created again at once.
 - **`MAP_SHARED | MAP_ANON`** uses a shared section in FX process mode.
-  The default worker shares the parent's address space directly. Exec starts
+  The worker shares the parent's address space directly. Exec starts
   a fresh address space in either mode.
 - **Not supported**:
   - `MAP_SHARED | MAP_FIXED` (EINVAL and a diagnostic).
@@ -1008,6 +1015,8 @@ job object that must be empty once the top-level process has exited:
 | `violation` | A forbidden worker call makes `fork()` fail with ENOSYS |
 | `childexit` | FX collects a worker's bare `_exit` and restores the parent's global data |
 | `forkprocess` | A separate child resumes after `fork`, exchanges pipe data with the parent and keeps stack, globals and heap private |
+| `forkjoined`, `forkjoinedauto`, `forkjoinedprocess` | After joining a pthread, the default keeps the worker, explicit auto refuses, and explicit process checks live threads |
+| `forkpty` | A direct `forkpty` import alone selects a separate child with a controlling terminal |
 | `forktls` | First and inherited thread-local access, cached TLV pointers, independent record locks, close and `dup2` cleanup |
 | `forkmap` | Private mappings diverge while shared file and anonymous writes remain visible |
 | `forklimit` | A snapshot over the size limit fails without creating a worker |

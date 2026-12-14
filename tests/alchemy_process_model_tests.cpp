@@ -6,6 +6,7 @@
 //
 // Usage: alchemy_process_model_tests <alchemy(.exe|-fx.exe)> <proc_model> [options] [tests...]
 //
+// --empty-fork-mode passes an explicitly empty ALCHEMY_FORK_MODE at both bases.
 // Options for alchemy-fx (rebased runs only, docs/ALCHEMY_REFACTOR_FOLLOWUPS.md, item 1):
 //   --hold-check    the executable's load range is held from process start: a
 //                   host reservation in it after the engine starts
@@ -199,6 +200,13 @@ int main(int argc, char** argv) {
     for (; index < argc && std::string_view(argv[index]).starts_with("--"); ++index) {
         const std::string_view option(argv[index]);
         if (option == "--hold-check") check_hold = true;
+        else if (option == "--empty-fork-mode") {
+            // A CRT assignment of NAME= deletes the variable on Windows.
+            if (!SetEnvironmentVariableW(L"ALCHEMY_FORK_MODE", L"")) {
+                std::cerr << "cannot set an empty ALCHEMY_FORK_MODE\n";
+                return 2;
+            }
+        }
         else if (option.starts_with("--loop=") && std::sscanf(argv[index] + 7, "%u,%u", &rounds, &parallel) == 2 && rounds && parallel) {}
         else { std::cerr << "unknown option " << option << "\n"; return 2; }
     }
@@ -223,8 +231,10 @@ int main(int argc, char** argv) {
             command.push_back(test);
             // "superuser" runs as the sudo-equivalent root identity.
             if (test == "superuser") SetEnvironmentVariableW(L"ALCHEMY_SUPERUSER", L"1");
-            const bool process_fork = test == "forkprocess" || test == "forkmap";
-            const bool refused_fork = test == "forkcallback" || test == "forklimit";
+            const bool process_fork = test == "forkprocess" || test == "forkmap" || test == "forkpty" ||
+                                      test == "forkjoinedprocess";
+            const bool parent_only = test == "forkcallback" || test == "forklimit" ||
+                                     test == "forkjoined" || test == "forkjoinedauto";
             const auto outcome = run(command, process_fork ? 45'000 : default_timeout_ms);
             if (test == "superuser") SetEnvironmentVariableW(L"ALCHEMY_SUPERUSER", nullptr);
             const auto name = test == "exec" ? std::string("exec_in_place") : test;
@@ -234,16 +244,16 @@ int main(int argc, char** argv) {
             constexpr auto marker = "fork constructor";
             const bool resumed = !process_fork || (outcome.launched >= 2 && contains(outcome.output, marker) &&
                 outcome.output.find(marker) == outcome.output.rfind(marker) && contains(outcome.output, "ok " + test));
-            // Both refusals happen before a child launch. A failed restore
-            // after spawning is a different failure, even with the same errno.
-            const bool refused = !refused_fork || (outcome.launched == 1 && contains(outcome.output, "ok " + test));
-            const bool passed = outcome.status == expected_status && outcome.leftover == 0 && resumed && refused &&
+            // Neither a worker nor a pre-launch refusal can create a new host
+            // process, even if a failed restore would give the same errno.
+            const bool single = !parent_only || (outcome.launched == 1 && contains(outcome.output, "ok " + test));
+            const bool passed = outcome.status == expected_status && outcome.leftover == 0 && resumed && single &&
                 (contains(outcome.output, "ok ") && !contains(outcome.output, "FAIL"));
             std::cout << (passed ? "  ok   " : "  FAIL ") << test << (rebased ? " (rebased)" : "") << " (" << outcome.seconds << " s)\n";
             if (!passed) {
                 ++failures;
                 if (process_fork) std::cout << "    processes in job: " << outcome.launched << " (expected at least 2, one constructor)\n";
-                if (refused_fork) std::cout << "    processes in job: " << outcome.launched << " (expected only the parent)\n";
+                if (parent_only) std::cout << "    processes in job: " << outcome.launched << " (expected only the parent)\n";
                 std::cout << "    status " << outcome.status << ", leftover processes " << outcome.leftover << "\n" << outcome.output << "\n";
             }
         }

@@ -57,10 +57,11 @@ execution engine on x64 Windows and x64 Linux.
   libxslt/libexslt, libcurl, libffi, SQLite, and ICU
   ([runtime/README.md](runtime/README.md),
   [docs/ALCHEMY_OSS_RUNTIMES.md](docs/ALCHEMY_OSS_RUNTIMES.md)).
-* **Guest processes** support spawn, exec and a default fork–exec worker.
-  [Process-mode fork](docs/ALCHEMY_PROCESS.md#fork-and-vfork) can resume a
-  single-threaded FX guest in a separate process with private copies and
-  shared mappings. It has a bounded snapshot and requires matching addresses.
+* **Guest processes** support spawn, exec and a fork–exec worker. FX selects
+  [process-mode fork](docs/ALCHEMY_PROCESS.md#fork-and-vfork) by default for
+  eligible single-threaded ARM64 programs with a direct fork import. It
+  preserves private and shared mappings within a bounded snapshot and
+  requires matching addresses.
 * **Development tools** include a [staged ARM64 SDK](docs/ALCHEMY.md#alchemy-sdk)
   with generated `.tbd` files and a separate [Intel Mach-O interpreter](docs/ALCHEMY.md#intel-mac-executables)
   for small x86_64 programs.

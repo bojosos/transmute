@@ -27,7 +27,6 @@ extern int stat(const char*, void*);
 extern int lstat(const char*, void*);
 extern int unlink(const char*);
 extern int poll(struct pollfd*, unsigned, int);
-extern pid_t fork(void);
 extern pid_t vfork(void);
 extern int execve(const char*, char* const[], char* const[]);
 extern int execv(const char*, char* const[]);
@@ -85,6 +84,8 @@ extern int sigaction(int, const struct action*, struct action*);
 extern int sigprocmask(int, const unsigned*, unsigned*);
 extern int sigpending(unsigned*);
 extern void* pthread_self(void);
+extern int pthread_create(void**, const void*, void* (*)(void*), void*);
+extern int pthread_join(void*, void**);
 extern int pthread_key_create(unsigned long*, void (*)(void*));
 extern int pthread_key_delete(unsigned long);
 extern int pthread_setspecific(unsigned long, const void*);
@@ -115,6 +116,40 @@ enum { EAGAIN = 35, ENOENT = 2, ECHILD = 10, ENOSYS = 78, EBADF = 9, ENOMEM = 12
 #define WEXITSTATUS(s) (((s) >> 8) & 0xff)
 #define WIFSIGNALED(s) (((s) & 0x7f) != 0x7f && ((s) & 0x7f) != 0)
 #define WTERMSIG(s) ((s) & 0x7f)
+
+#if defined(PROC_MODEL_PTY)
+/* Keep this image free of _fork imports. The terminal must be sufficient
+ * to select a separate child, with the slave as its controlling terminal. */
+extern pid_t forkpty(int*, char*, const struct termios*, const struct winsize*);
+__attribute__((constructor)) static void fork_initialize(void) {
+    static const char message[] = "fork constructor\n";
+    write(1, message, sizeof(message) - 1);
+}
+int main(void) {
+    int master = -1, status = -1;
+    const pid_t pid = forkpty(&master, 0, 0, 0);
+    if (!pid) _exit(master == -1 && isatty(0) && tcgetpgrp(0) == getpid() && write(1, "Z", 1) == 1 ? 17 : 18);
+    if (pid < 0 || master < 0) return 1;
+    struct pollfd ready = {master, 1, 0};
+    char byte;
+    const int ok = poll(&ready, 1, 5000) == 1 && read(master, &byte, 1) == 1 && byte == 'Z';
+    if (waitpid(pid, &status, 0) != pid || status != (17 << 8) || close(master) || !ok) return 2;
+    static const char message[] = "ok forkpty\n";
+    return write(1, message, sizeof(message) - 1) == sizeof(message) - 1 ? 0 : 3;
+}
+#else
+#if defined(PROC_MODEL_LOOKUP)
+/* Use a real RTLD_DEFAULT lookup. Neither the name string nor an imported
+ * vfork should enable automatic process snapshots for an unconfigured guest. */
+extern void* dlsym(void*, const char*);
+static pid_t fork(void) {
+    pid_t (*call)(void) = (pid_t (*)(void))dlsym((void*)-2L, "fork");
+    if (!call) { errno = ENOENT; return -1; }
+    return call();
+}
+#else
+extern pid_t fork(void);
+#endif
 
 static const char* self;   /* argv[0]: this program's guest path */
 static int failures;
@@ -872,6 +907,32 @@ static void test_child_exit(void) {
     done(t, before);
 }
 
+static void* echo_argument(void* arg) { return arg; }
+
+/* The driver counts host processes. A successful child after a joined
+ * pthread must stay on the worker when no fork mode was requested. */
+static void test_fork_joined(const char* t) {
+    const int before = failures;
+    const int strict_auto = same(t, "forkjoinedauto");
+    void *thread, *result = 0;
+    int status = -1;
+    int error = pthread_create(&thread, 0, echo_argument, &status);
+    if (!error) error = pthread_join(thread, &result);
+    check(!error && result == &status, t, "create and join thread", error);
+    if (failures != before) return;
+    static volatile int data = 7;
+    errno = 0;
+    const pid_t pid = fork();
+    if (!pid) { data = 99; _exit(42); }
+    if (strict_auto) check(pid == -1 && errno == ENOTSUP, t, "automatic process fork refused", errno);
+    if (pid > 0) {
+        const pid_t waited = waitpid(pid, &status, 0);
+        check(waited == pid && status == (42 << 8), t, "child exit", status);
+    } else if (!strict_auto) check(0, t, "fork after pthread_join", errno);
+    check(data == 7, t, "child wrote parent data", data);
+    done(t, before);
+}
+
 /* Process fork must resume the caller without replaying constructors. The
  * driver counts the output as well, since restoring globals could hide a
  * second call. Only these cases should affect the fixture's stdout. */
@@ -881,7 +942,7 @@ static volatile int fork_data = 11;
 static volatile int *volatile stack_alias, *volatile heap_alias;
 
 __attribute__((constructor)) static void fork_initialize(int argc, char** argv) {
-    if (argc == 2 && (same(argv[1], "forkprocess") || same(argv[1], "forkmap"))) {
+    if (argc == 2 && (same(argv[1], "forkprocess") || same(argv[1], "forkmap") || same(argv[1], "forkjoinedprocess"))) {
         ++fork_initializations;
         out(1, "fork constructor\n");
     } else if (argc == 2 && same(argv[1], "forkcallback")) {
@@ -1214,6 +1275,7 @@ int main(int argc, char** argv) {
     else if (same(test, "kill")) test_kill();
     else if (same(test, "violation")) test_violation();
     else if (same(test, "childexit")) test_child_exit();
+    else if (same(test, "forkjoined") || same(test, "forkjoinedauto") || same(test, "forkjoinedprocess")) test_fork_joined(test);
     else if (same(test, "forkcallback")) test_fork_callback();
     else if (same(test, "forklimit")) test_fork_limit();
     else if (same(test, "forkprocess") || same(test, "forkmap")) test_fork_process(test, same(test, "forkmap"));
@@ -1227,3 +1289,4 @@ int main(int argc, char** argv) {
     } else { out(2, "unknown test\n"); return 2; }
     return failures;
 }
+#endif

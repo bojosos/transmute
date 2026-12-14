@@ -1974,6 +1974,7 @@ public:
     std::array<std::uint64_t, 3> standard_streams{};
     bool installed{};
     const bool process_fork = context.auto_process_fork || host::process::environment("ALCHEMY_FORK_MODE") == "process";
+    const bool implicit_process_fork = context.auto_process_fork && !host::process::environment("ALCHEMY_FORK_MODE");
     struct SignalAction { std::uint64_t handler{}; std::uint32_t mask{}, flags{}; };
     std::array<SignalAction, 32> signal_actions{};
     std::map<std::uint64_t, std::uint32_t> signal_masks;

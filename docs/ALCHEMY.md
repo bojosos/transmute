@@ -214,10 +214,11 @@ program run in its command-line mode), which installs headless as root
 - **Child processes.** The [Darwin process model](ALCHEMY_PROCESS.md) supports
   pipes, `posix_spawn`, `exec*`, `wait*`, `kill`, `popen` and `system` with a
   built-in POSIX shell subset. Spawn and exec pass the runtime options and
-  `--root` to a new Alchemy process. By default `fork` and `vfork` use a
-  temporary worker until exec or exit. For single-threaded FX guests,
-  [`ALCHEMY_FORK_MODE=process`](ALCHEMY_PROCESS.md#fork-and-vfork) gives
-  `fork` a separate host process with a bounded snapshot of guest state.
+  `--root` to a new Alchemy process. FX selects a
+  [separate process](ALCHEMY_PROCESS.md#fork-and-vfork) by default for
+  eligible single-threaded ARM64 executables that import `fork` or `forkpty`
+  directly. Each child restores a bounded snapshot of guest state. Other
+  guests and `vfork` use a temporary worker until exec or exit.
   A fork child's `setenv` and credential changes
   are its own and reach its exec'd image. A child of a root process is root.
   `socketfilterfw` is a built-in tool: no application firewall exists under

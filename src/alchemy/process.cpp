@@ -49,17 +49,24 @@ namespace {
 
 bool auto_fork_executable(const MachOImage& image) {
     if (!engine_can_stop<transmute::ReferenceEngine> || image.architecture() != MachOArchitecture::arm64 ||
-        host::process::environment("ALCHEMY_FORK_MODE") != "auto" || image.flat_namespace()) return false;
+        image.flat_namespace()) return false;
+    const auto mode = host::process::environment("ALCHEMY_FORK_MODE");
+    if (mode && *mode != "auto") return false;
     for (const auto& dependency : image.dependencies())
         if (dependency.install_name != "/usr/lib/libSystem.B.dylib") return false;
     for (const auto& segment : image.segments())
         for (const auto& section : segment.sections)
             if (section.name.starts_with("__objc_") || section.name.starts_with("__swift")) return false;
-    for (const auto& item : image.imports())
+    // Explicit auto also covers lookup through dlsym. Without an override,
+    // require a real import, including a bind from -undefined dynamic_lookup.
+    bool imports_fork = false;
+    for (const auto& item : image.imports()) {
         if (item.symbol.starts_with("_OBJC_") || item.symbol.starts_with("_objc_") ||
             item.symbol.starts_with("__objc_") || item.symbol.starts_with("_swift_") ||
             item.symbol.starts_with("_$s")) return false;
-    return true;
+        if (item.symbol == "_fork" || item.symbol == "_forkpty") imports_fork = true;
+    }
+    return mode.has_value() || imports_fork;
 }
 
 ObjcRuntime::IsaMode main_isa_mode(const MachOImage& image) {

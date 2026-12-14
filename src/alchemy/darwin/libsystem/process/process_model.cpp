@@ -1281,9 +1281,10 @@ void DarwinServices::Impl::install_process_services() {
     // continuation in a fresh FX process and never executes guest code on
     // the parent's behalf. A failed restore must not silently retry in-place.
     const auto fork = [this, worker_fork, base_request, current_environment]
-            (transmute::CpuState& s, transmute::GuestMemory& m, ForkHandlers handlers, const PtyPair* pty) -> std::uint64_t {
+            (transmute::CpuState& s, transmute::GuestMemory& m, ForkHandlers handlers, const PtyPair* pty,
+             bool use_worker) -> std::uint64_t {
         ChildSlot reservation(*this);
-        if (!process_fork || fork_child) {
+        if (use_worker) {
             // The synchronous parent cannot service a child's terminal read.
             if (pty) throw ServiceError{enotsup_error};
             return worker_fork(s, m, handlers, reservation);
@@ -1322,16 +1323,20 @@ void DarwinServices::Impl::install_process_services() {
         }
     };
     const auto fork_with_handlers = [this, fork](auto& s, auto& m, const PtyPair* pty) -> std::uint64_t {
-        if (!fork_threads) return fork(s, m, {}, pty);
+        // Choose before prepare handlers run. A previously multithreaded
+        // guest keeps the worker by default, even after every join. Explicit
+        // auto still checks its single-thread requirement after prepare.
+        const bool use_worker = !process_fork || fork_child || (implicit_process_fork && context.threads_seen() != 1);
+        if (!fork_threads) return fork(s, m, {}, pty, use_worker);
         if (DarwinThreads::in_fork_handler()) throw ServiceError{enotsup_error};
         const auto handlers = fork_threads->fork_handlers();
-        if (handlers.empty()) return fork(s, m, {}, pty);
+        if (handlers.empty()) return fork(s, m, {}, pty, use_worker);
         if (fork_child) throw ServiceError{enotsup_error};
         auto& engine = context.calling_engine();
         fork_threads->run_fork_handlers(engine, handlers, ForkPhase::prepare);
         std::uint64_t pid;
         try {
-            pid = fork(s, m, handlers, pty);
+            pid = fork(s, m, handlers, pty, use_worker);
         } catch (const ServiceError& failure) {
             context.set_errno(failure.value);
             fork_threads->run_fork_handlers(engine, handlers, ForkPhase::parent);

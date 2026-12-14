@@ -14,7 +14,24 @@ if(BUILD_TESTING AND ALCHEMY_CLANG AND ALCHEMY_LD64_LLD AND macos_dir)
         COMMAND "${ALCHEMY_LD64_LLD}" ${macos_link_options} -e _main
             "${macos_dir}/proc_model.o" "${macos_dir}/proc_link_system.dylib" -o "${macos_dir}/proc_model"
         DEPENDS "${macos_dir}/proc_model.o" "${macos_dir}/proc_link_system.dylib" VERBATIM)
-    add_custom_target(alchemy_process_fixtures DEPENDS "${macos_dir}/proc_model")
+    set(process_fixtures "${macos_dir}/proc_model")
+    if(TARGET alchemy-fx)
+        # Selection happens before main and depends on all imported symbols.
+        # Build separate executables for the dlsym and forkpty cases.
+        foreach(variant IN ITEMS lookup pty)
+            string(TOUPPER "${variant}" fork_define)
+            set(fork_image "${macos_dir}/proc_model_${variant}")
+            add_custom_command(OUTPUT "${fork_image}" BYPRODUCTS "${fork_image}.o"
+                COMMAND "${ALCHEMY_CLANG}" --target=arm64-apple-macos11
+                    -ffreestanding -fno-builtin -fno-stack-protector -O1 -c "-DPROC_MODEL_${fork_define}"
+                    "${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures/macos/proc_model.c" -o "${fork_image}.o"
+                COMMAND "${ALCHEMY_LD64_LLD}" ${macos_link_options} -e _main
+                    "${fork_image}.o" "${macos_dir}/proc_link_system.dylib" -o "${fork_image}"
+                DEPENDS tests/fixtures/macos/proc_model.c "${macos_dir}/proc_link_system.dylib" VERBATIM)
+            list(APPEND process_fixtures "${fork_image}")
+        endforeach()
+    endif()
+    add_custom_target(alchemy_process_fixtures DEPENDS ${process_fixtures})
     add_executable(alchemy_process_model_tests tests/alchemy_process_model_tests.cpp)
     add_dependencies(alchemy_process_model_tests alchemy_process_fixtures alchemy)
     # The reference engine runs every thread on its own stack: no fork emulation
@@ -36,24 +53,41 @@ if(BUILD_TESTING AND ALCHEMY_CLANG AND ALCHEMY_LD64_LLD AND macos_dir)
     set_tests_properties(alchemy_process_root_fds PROPERTIES TIMEOUT 600)
     if(TARGET alchemy-fx)
         add_dependencies(alchemy_process_model_tests alchemy-fx)
+        set(fork_ui "ALCHEMY_GUI_CLOAK=1;ALCHEMY_GUI_NO_ACTIVATE=1;ALCHEMY_GUI_NO_CRASH_DIALOG=1")
         add_test(NAME alchemy_process_model_fx COMMAND alchemy_process_model_tests "$<TARGET_FILE:alchemy-fx>" "${macos_dir}/proc_model")
         # The violation case expects the worker's pre-exec call guard.
         set_tests_properties(alchemy_process_model_fx PROPERTIES TIMEOUT 900
-            ENVIRONMENT "ALCHEMY_FORK_MODE=worker;ALCHEMY_GUI_CLOAK=1;ALCHEMY_GUI_NO_ACTIVATE=1;ALCHEMY_GUI_NO_CRASH_DIALOG=1")
+            ENVIRONMENT "ALCHEMY_FORK_MODE=worker;${fork_ui}")
         # The driver runs both load addresses, counts actual host processes,
         # and requires a single constructor invocation across parent and child.
         add_test(NAME alchemy_fork_process_fx COMMAND alchemy_process_model_tests "$<TARGET_FILE:alchemy-fx>"
-            "${macos_dir}/proc_model" forkprocess forktls boost)
+            "${macos_dir}/proc_model" forkprocess forktls boost forkjoinedprocess)
         add_test(NAME alchemy_fork_private_map_fx COMMAND alchemy_process_model_tests "$<TARGET_FILE:alchemy-fx>"
             "${macos_dir}/proc_model" forkmap forkcallback forklimit)
         set_tests_properties(alchemy_fork_process_fx alchemy_fork_private_map_fx PROPERTIES TIMEOUT 120
-            ENVIRONMENT "ALCHEMY_FORK_MODE=process;ALCHEMY_GUI_CLOAK=1;ALCHEMY_GUI_NO_ACTIVATE=1;ALCHEMY_GUI_NO_CRASH_DIALOG=1")
+            ENVIRONMENT "ALCHEMY_FORK_MODE=process;${fork_ui}")
         # An eligible CLI must run an independent child even without mappings.
         # A refused snapshot must not fall through to a synchronous worker.
         add_test(NAME alchemy_fork_auto_fx COMMAND alchemy_process_model_tests "$<TARGET_FILE:alchemy-fx>"
-            "${macos_dir}/proc_model" forkprocess forkmap forkcallback forklimit)
-        set_tests_properties(alchemy_fork_auto_fx PROPERTIES TIMEOUT 240
-            ENVIRONMENT "ALCHEMY_FORK_MODE=auto;ALCHEMY_GUI_CLOAK=1;ALCHEMY_GUI_NO_ACTIVATE=1;ALCHEMY_GUI_NO_CRASH_DIALOG=1")
+            "${macos_dir}/proc_model" forkprocess forkmap forkcallback forklimit forkjoinedauto)
+        add_test(NAME alchemy_fork_auto_lookup_fx COMMAND alchemy_process_model_tests "$<TARGET_FILE:alchemy-fx>"
+            "${macos_dir}/proc_model_lookup" forkprocess)
+        set_tests_properties(alchemy_fork_auto_fx alchemy_fork_auto_lookup_fx PROPERTIES TIMEOUT 240
+            ENVIRONMENT "ALCHEMY_FORK_MODE=auto;${fork_ui}")
+        add_test(NAME alchemy_fork_default_fx COMMAND alchemy_process_model_tests "$<TARGET_FILE:alchemy-fx>"
+            "${macos_dir}/proc_model" forkprocess forkmap forkcallback forkjoined)
+        add_test(NAME alchemy_fork_default_lookup_fx COMMAND alchemy_process_model_tests "$<TARGET_FILE:alchemy-fx>"
+            "${macos_dir}/proc_model_lookup" childexit violation)
+        add_test(NAME alchemy_fork_default_pty_fx COMMAND alchemy_process_model_tests "$<TARGET_FILE:alchemy-fx>"
+            "${macos_dir}/proc_model_pty" forkpty)
+        set_tests_properties(alchemy_fork_default_fx alchemy_fork_default_lookup_fx alchemy_fork_default_pty_fx
+            PROPERTIES TIMEOUT 240 ENVIRONMENT "${fork_ui}" ENVIRONMENT_MODIFICATION "ALCHEMY_FORK_MODE=unset:")
+        add_test(NAME alchemy_fork_empty_fx COMMAND alchemy_process_model_tests "$<TARGET_FILE:alchemy-fx>"
+            "${macos_dir}/proc_model" --empty-fork-mode violation)
+        add_test(NAME alchemy_fork_unknown_fx COMMAND alchemy_process_model_tests "$<TARGET_FILE:alchemy-fx>"
+            "${macos_dir}/proc_model" violation)
+        set_tests_properties(alchemy_fork_empty_fx alchemy_fork_unknown_fx PROPERTIES TIMEOUT 120
+            ENVIRONMENT "ALCHEMY_FORK_MODE=unknown;${fork_ui}")
         add_dependencies(alchemy_root_descriptor_tests alchemy-fx)
         add_test(NAME alchemy_process_root_fds_fx COMMAND alchemy_root_descriptor_tests "$<TARGET_FILE:alchemy-fx>" "${macos_dir}/root_fds")
         set_tests_properties(alchemy_process_root_fds_fx PROPERTIES TIMEOUT 600 ENVIRONMENT "ALCHEMY_GUI_NO_ACTIVATE=1")

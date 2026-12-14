@@ -36,9 +36,9 @@ and desktop integration. See the [Linux host notes](docs/ALCHEMY_HOST_LINUX.md).
 * **QLab 5** reaches its welcome window on Windows and Linux, **LLVM/clang**
   compiles objects, and **CPython 3.11** with NumPy runs scripts.
 
-Alchemy supports spawn and exec. By default, `fork` uses a temporary worker.
-An [opt-in FX process mode](docs/ALCHEMY_PROCESS.md#fork-and-vfork) isolates
-private memory for a limited set of single-threaded guests.
+Alchemy supports spawn and exec. FX uses a [separate process for fork](docs/ALCHEMY_PROCESS.md#fork-and-vfork)
+by default for eligible single-threaded ARM64 programs that directly import
+`fork` or `forkpty`. Other guests use a limited temporary worker.
 
 The [conformance jobs](scripts/conformance/README.md) check regressions in
 six upstream suites against recorded baselines. Pushes run the expected-pass

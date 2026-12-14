@@ -409,6 +409,9 @@ std::optional<std::string> environment(std::string_view name) {
     const auto size = GetEnvironmentVariableW(wide.c_str(), nullptr, 0);
     if (size == 0) return std::nullopt;
     std::wstring value(size, L'\0');
+    // An existing empty value returns zero characters. Discard any error
+    // left by an earlier lookup before checking for concurrent removal.
+    SetLastError(ERROR_SUCCESS);
     const auto written = GetEnvironmentVariableW(wide.c_str(), value.data(), size);
     if (written == 0 && GetLastError() == ERROR_ENVVAR_NOT_FOUND) return std::nullopt;
     value.resize(written);
