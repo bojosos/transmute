@@ -264,6 +264,12 @@ void file_table(const std::string& directory) {
     std::filesystem::remove(folder);
     require(files::error(std::make_error_code(std::errc::no_such_file_or_directory)) == host::Error::not_found, "files::error");
     // times, rename, access, attributes
+    if (host::backend() == "win32") {
+        require(files::set_times(path, std::nullopt, INT64_MIN).error() == host::Error::invalid_argument,
+                "FILETIME flooring must not underflow the signed nanosecond range");
+        require(files::set_times(path, std::nullopt, -1) && files::metadata(path)->modified_ns == -100 &&
+                    files::times(path)->modified_ns == -100, "round pre-epoch FILETIME down to a complete tick");
+    }
     require(files::set_times(path, 1'000'000'000LL * 1'500'000'000, 1'000'000'000LL * 1'600'000'000) &&
                 files::metadata(path)->modified_ns == 1'000'000'000LL * 1'600'000'000 &&
                 files::metadata(path)->accessed_ns == 1'000'000'000LL * 1'500'000'000,

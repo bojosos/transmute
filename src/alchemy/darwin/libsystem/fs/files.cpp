@@ -1611,11 +1611,17 @@ void DarwinServices::Impl::install_libsystem_files() {
         set_times(name, times[0], times[1], follow);
         return std::uint64_t{0};
     });
-    for (bool micros : {true, false}) install(micros ? "_futimes" : "_futimens", [this, micros, file_times](auto& s, auto& m) {
+    for (bool micros : {true, false}) install(micros ? "_futimes" : "_futimens", [this, micros, file_times, set_times](auto& s, auto& m) {
         const auto times = file_times(m, s.x[1], micros);
         const auto record = file(static_cast<int>(s.x[0]));
         std::lock_guard lock(record->mutex);
         if (record->closed) throw ServiceError{ebadf};
+        // Directory descriptors currently store the directory path only.
+        // Keep their metadata operations available through that path.
+        if (record->directory && !record->native) {
+            set_times(record->path, times[0], times[1]);
+            return std::uint64_t{0};
+        }
         if (!record->native || record->pipe || record->socket || record->queue || record->path.empty()) throw ServiceError{45};
         refuse_read_only(record->path);
         if (times[0] || times[1]) {

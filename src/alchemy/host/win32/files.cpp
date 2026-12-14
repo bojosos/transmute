@@ -15,6 +15,23 @@
 namespace alchemy::host::files {
 
 namespace {
+// Convert 100 ns from 1601 to ns from 1970 before scaling to the narrower
+// signed range. NTFS can also return dates outside that range.
+constexpr std::int64_t unix_epoch_ticks = 116444736000000000LL;
+constexpr std::int64_t unix_ns_from_ticks(std::int64_t ticks) {
+    if (ticks < unix_epoch_ticks + INT64_MIN / 100) return INT64_MIN;
+    if (ticks > unix_epoch_ticks + INT64_MAX / 100) return INT64_MAX;
+    return (ticks - unix_epoch_ticks) * 100;
+}
+static_assert(unix_ns_from_ticks(0) == INT64_MIN);
+static_assert(unix_ns_from_ticks(unix_epoch_ticks - 1) == -100);
+static_assert(unix_ns_from_ticks(INT64_MAX) == INT64_MAX);
+std::int64_t unix_ns(const LARGE_INTEGER& time) { return unix_ns_from_ticks(time.QuadPart); }
+std::int64_t unix_ns(const FILETIME& time) {
+    const auto ticks = (static_cast<std::uint64_t>(time.dwHighDateTime) << 32) | time.dwLowDateTime;
+    return ticks > static_cast<std::uint64_t>(INT64_MAX) ? INT64_MAX : unix_ns_from_ticks(static_cast<std::int64_t>(ticks));
+}
+
 // The protected owner-rights ACL of an owner-only file or directory: exclusive
 // creation must never expose a new private file through an inherited public
 // directory ACL.
@@ -146,11 +163,6 @@ Result<Times> times(std::string_view path) {
     const auto error = GetLastError();
     CloseHandle(file);
     if (!ok) return win32::error(error);
-    // FILETIME counts 100 ns from 1601-01-01.
-    constexpr std::int64_t unix_epoch = 116444736000000000LL;
-    const auto unix_ns = [](const FILETIME& time) {
-        return (static_cast<std::int64_t>(win32::nanoseconds(time) / 100) - unix_epoch) * 100;
-    };
     return Times{unix_ns(details.ftCreationTime), unix_ns(details.ftLastWriteTime), unix_ns(details.ftLastAccessTime)};
 }
 
@@ -241,9 +253,6 @@ Result<Info> info(Handle file) {
     if (!GetFileInformationByHandleEx(win32::native(file), FileBasicInfo, &basic, sizeof(basic)) ||
         !GetFileInformationByHandleEx(win32::native(file), FileStandardInfo, &standard, sizeof(standard)))
         return win32::last_error();
-    // FILETIME-style times count 100 ns from 1601-01-01.
-    constexpr std::int64_t unix_epoch = 116444736000000000LL;
-    const auto unix_ns = [](const LARGE_INTEGER& time) { return (time.QuadPart - unix_epoch) * 100; };
     Info result;
     result.modified_ns = unix_ns(basic.LastWriteTime);
     result.changed_ns = unix_ns(basic.ChangeTime);
@@ -487,8 +496,6 @@ Result<std::size_t> pipe_available(Handle pipe) {
 }
 
 namespace {
-// FILETIME-style times count 100 ns from 1601-01-01.
-std::int64_t unix_ns(const LARGE_INTEGER& time) { return (time.QuadPart - 116444736000000000LL) * 100; }
 // Whether the file's DACL is exactly the protected owner-rights ACL of OwnerOnly.
 bool owner_only_acl(HANDLE file) {
     bool result = false;
@@ -684,12 +691,10 @@ Status unlock(Handle file, std::uint64_t offset, std::uint64_t length) {
 namespace {
 Status set_native_times(HANDLE file, std::optional<std::int64_t> accessed_ns, std::optional<std::int64_t> modified_ns,
                         std::optional<std::int64_t> created_ns = std::nullopt) {
-    // FILETIME counts 100 ns from 1601-01-01.
-    constexpr std::int64_t epoch = 11644473600LL * 10'000'000LL;
     const auto convert = [](std::int64_t value, FILETIME& out) {
         const auto hundreds = value / 100 - (value % 100 < 0);
-        if (hundreds < -epoch || hundreds > INT64_MAX - epoch) return false;
-        const auto ticks = static_cast<std::uint64_t>(hundreds + epoch);
+        if (hundreds < INT64_MIN / 100) return false;
+        const auto ticks = static_cast<std::uint64_t>(hundreds + unix_epoch_ticks);
         out = FILETIME{static_cast<DWORD>(ticks), static_cast<DWORD>(ticks >> 32)};
         return true;
     };

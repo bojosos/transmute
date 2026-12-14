@@ -90,11 +90,24 @@ void apply_extras(Metadata& m, const Extras& extras) {
     m.recorded = extras.recorded;
 }
 
-std::int64_t nanoseconds(const timespec& t) {
-    return static_cast<std::int64_t>(t.tv_sec) * 1000000000 + t.tv_nsec;
+// Host files can predate or outlive the signed nanosecond range. In the
+// earliest representable second even the intermediate product overflows.
+constexpr std::int64_t unix_ns(std::int64_t seconds, std::int64_t fraction) {
+    constexpr std::int64_t billion = 1'000'000'000;
+    if (seconds > INT64_MAX / billion ||
+        (seconds == INT64_MAX / billion && fraction > INT64_MAX % billion)) return INT64_MAX;
+    if (seconds < INT64_MIN / billion) {
+        constexpr auto minimum = billion + INT64_MIN % billion;
+        if (seconds < INT64_MIN / billion - 1 || fraction < minimum) return INT64_MIN;
+        return INT64_MIN + (fraction - minimum);
+    }
+    return seconds * billion + fraction;
 }
-std::int64_t nanoseconds(const statx_timestamp& t) {
-    return static_cast<std::int64_t>(t.tv_sec) * 1000000000 + t.tv_nsec;
+static_assert(unix_ns(-9'223'372'037, 145'224'193) == INT64_MIN + 1);
+static_assert(unix_ns(9'223'372'036, 854'775'808) == INT64_MAX);
+template<typename Timestamp>
+std::int64_t nanoseconds(const Timestamp& t) {
+    return unix_ns(t.tv_sec, t.tv_nsec);
 }
 
 Status status_of(int result) {

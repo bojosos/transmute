@@ -98,6 +98,11 @@ static int check_descriptor_times(void) {
     nanos[1].tv_nsec = 1000000000;
     if (futimens(file, nanos) != -1 || errno != EINVAL ||
         fstat(file, &status) || status.st_mtime != 1600000000) goto done;
+    nanos[1] = (struct timespec){-9223372037LL, 145224191};
+    if (futimens(file, nanos) != -1 || errno != EINVAL) goto done;
+    nanos[1] = (struct timespec){9223372036LL, 854775808};
+    if (futimens(file, nanos) != -1 || errno != EINVAL ||
+        fstat(file, &status) || status.st_mtime != 1600000000) goto done;
     result = 136;
     if (chflags(name, UF_NODUMP) || fstat(replacement, &status) || !(status.st_flags & UF_NODUMP) ||
         fchflags(replacement, 0) || stat(name, &status) || (status.st_flags & UF_NODUMP) ||
@@ -556,6 +561,16 @@ int main(void) {
     if (copyfile(path, NULL, NULL, COPYFILE_CHECK | COPYFILE_METADATA | COPYFILE_NOFOLLOW_SRC) != 0) return 17;
     int result = 3, fd = open(path, O_RDONLY | O_DIRECTORY);
     if (fd >= 0) {
+        const struct timeval micros[2] = {{1400000000, 0}, {1400000001, 123456}};
+        const struct timespec nanos[2] = {{0, UTIME_OMIT}, {1500000000, 987654300}};
+        if (futimes(fd, micros) || fstat(fd, &directory) || directory.st_mtime != 1400000001 ||
+            directory.st_mtimespec.tv_nsec != 123456000 || futimens(fd, nanos) ||
+            stat(path, &directory) || directory.st_mtime != 1500000000 ||
+            directory.st_mtimespec.tv_nsec != 987654300) {
+            close(fd);
+            rmdir(path);
+            return 145;
+        }
         int file = openat(fd, "item", O_WRONLY | O_CREAT | O_EXCL, 0600);
         if (file >= 0 && !close(file)) {
             DIR *stream = fdopendir(fd);
