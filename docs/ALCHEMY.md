@@ -271,13 +271,20 @@ compilation checks declarations. A successful link checks symbol availability.
 Each guest run checks only the behavior exercised by that program. These counts
 have no denominator for the whole Apple SDK.
 
-On 2026-12-14 the source tree contains 386 headers in `runtime/include`,
+On 2026-12-14 the source tree contains 388 headers in `runtime/include`,
 35 top-level modules in [Alchemy.modulemap](../runtime/include/Alchemy.modulemap)
 and 56 standard guest programs in the SDK builder. The Blender source check
 adds one program. Windows and Linux FX run the fork environment and
 `pthread_atfork` programs in both worker and process modes. The Metal texture check can skip on hosts without
 a device. These are inventory counts. The [Mac tool checks](ALCHEMY_TOOL_COMPARISON.md#check-real-mac-programs-without-collecting-timings)
 separately exercise guest CMake, Ninja, Cargo and compiler workflows.
+
+The availability headers follow Clang's deployment target. The SDK ceiling
+defaults to macOS 11.0 or a later deployment target, and callers can set it
+explicitly. The runtime reports macOS 14.0 to `@available` and
+`__builtin_available`. The SDK verifier checks direct availability and
+deprecation annotations at two deployment targets. Scoped annotation
+pragmas remain unsupported.
 
 ## Fixtures and verification
 

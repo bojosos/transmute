@@ -1,5 +1,6 @@
 #ifndef ALCHEMY_NSOBJCRUNTIME_H
 #define ALCHEMY_NSOBJCRUNTIME_H
+#include "../os/availability.h"
 #include "../objc/objc.h"
 #include <stddef.h>
 #include <stdint.h>

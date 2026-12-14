@@ -26,6 +26,7 @@ module simd [system] {
 }
 module os [system] {
   header "os/assumes.h"
+  header "os/availability.h"
   header "os/collections.h"
   header "os/collections_map.h"
   header "os/collections_set.h"

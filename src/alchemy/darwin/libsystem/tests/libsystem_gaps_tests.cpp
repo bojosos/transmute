@@ -509,6 +509,17 @@ void test_compiler_rt(Fixture& f) {
     const auto quotient = call("___divdc3", {}, {real(-5), real(10), real(3), real(4)});
     require(std::fabs(quotient.d(0) - 1.0) < 1e-12 && std::fabs(quotient.d(1) - 2.0) < 1e-12, "__divdc3");
     require(f.sys("___isOSVersionAtLeast", {11, 0, 0}) == 1 && f.sys("___isOSVersionAtLeast", {999, 0, 0}) == 0, "__isOSVersionAtLeast");
+    require(f.sys("___isOSVersionAtLeast", {14, 0, 0xffffffffU}) == 1 &&
+            f.sys("___isOSVersionAtLeast", {14, 0, 256}) == 0, "legacy availability compares signed 32-bit components");
+    constexpr Address high = 0xabcdef0100000000ULL;
+    require(f.sys("___isPlatformVersionAtLeast", {high | 1, high | 14, high, high}) == 1 &&
+            f.sys("___isPlatformVersionAtLeast", {0x10001, 14, 0, 0}) == 0, "availability uses the full W register only");
+    require(f.sys("___isPlatformVersionAtLeast", {1, 0x1000e, 0x100, 0x100}) == 1 &&
+            f.sys("___isPlatformVersionAtLeast", {1, 14, 0, 0x101}) == 0, "availability packs a dyld 16.8.8 version");
+    require(f.sys("___isPlatformOrVariantPlatformVersionAtLeast", {2, 1, 0, 0, high | 1, 14, 256, 0}) == 1 &&
+            f.sys("___isPlatformOrVariantPlatformVersionAtLeast", {1, 14, 0, 1, 2, 1, 0, 0}) == 0 &&
+            f.sys("___isPlatformOrVariantPlatformVersionAtLeast", {1, 14, 0, 0, 2, 99, 0, 0}) == 1,
+            "either platform slot can describe macOS");
 }
 
 // Blocks introspection (misc/libsystem_extra.cpp).

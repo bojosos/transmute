@@ -12,7 +12,6 @@
 #include <cmath>
 #include <cstdio>
 #include <ctime>
-#include <tuple>
 #include <limits>
 #include <map>
 #include <mutex>
@@ -562,6 +561,16 @@ bool sort_by_index(transmute::GuestMemory& memory, std::uint64_t base, std::size
     }
     return true;
 }
+
+// Clang's platform checks take four uint32_t arguments per platform. The
+// compiler runtime converts the version to dyld's 16.8.8 representation.
+bool platform_version_at_least(const transmute::CpuState& s, std::size_t base) {
+    if (static_cast<std::uint32_t>(s.x[base]) != 1) return false; // PLATFORM_MACOS
+    const auto major = static_cast<std::uint32_t>(s.x[base + 1]) & 0xffffU;
+    const auto minor = static_cast<std::uint32_t>(s.x[base + 2]) & 0xffU;
+    const auto patch = static_cast<std::uint32_t>(s.x[base + 3]) & 0xffU;
+    return (major << 16 | minor << 8 | patch) <= macos_packed_version;
+}
 } // namespace
 
 void install_darwin_support(ProcessContext& context) {
@@ -599,23 +608,10 @@ void install_darwin_support(ProcessContext& context) {
         context.install_export(std::string(system_library), name, *context.resolve(system_library, "___chkstk_darwin"));
     // libm (double, float and long double): install_darwin_numeric (numeric_math.cpp).
     install(state, "___isPlatformVersionAtLeast", [](auto& s, auto&) {
-        // Platform 1 is macOS. This is Alchemy's supported API profile, not image SDK metadata.
-        const auto at_least = [&](std::uint64_t major, std::uint64_t minor, std::uint64_t patch) {
-            return std::tuple{major, minor, patch} <= std::tuple{std::uint64_t{macos_major}, std::uint64_t{macos_minor},
-                                                                 std::uint64_t{macos_patch}};
-        };
-        return static_cast<std::uint64_t>(s.x[0] == 1 && at_least(s.x[1], s.x[2], s.x[3]));
+        return static_cast<std::uint64_t>(platform_version_at_least(s, 0));
     });
     install(state, "___isPlatformOrVariantPlatformVersionAtLeast", [](auto& s, auto&) {
-        // (platform, major, minor, subminor, variant platform, major, minor,
-        // subminor): true when either check holds. Alchemy is macOS only.
-        const auto at_least = [&](std::uint64_t major, std::uint64_t minor, std::uint64_t patch) {
-            return std::tuple{major, minor, patch} <= std::tuple{std::uint64_t{macos_major}, std::uint64_t{macos_minor},
-                                                                 std::uint64_t{macos_patch}};
-        };
-        const bool first = (s.x[0] & 0xffffffffU) == 1 && at_least(s.x[1] & 0xffffffffU, s.x[2] & 0xffffffffU, s.x[3] & 0xffffffffU);
-        const bool second = (s.x[4] & 0xffffffffU) == 1 && at_least(s.x[5] & 0xffffffffU, s.x[6] & 0xffffffffU, s.x[7] & 0xffffffffU);
-        return static_cast<std::uint64_t>(first || second);
+        return static_cast<std::uint64_t>(platform_version_at_least(s, 0) || platform_version_at_least(s, 4));
     });
     for (const auto move : {false, true}) install(state, move ? "___memmove_chk" : "___memcpy_chk", [move](auto& s, auto& m) {
         if (s.x[2] > s.x[3]) throw std::runtime_error("Darwin fortified memory copy exceeds destination bound");

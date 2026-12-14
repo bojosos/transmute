@@ -6,6 +6,11 @@
 #include <stdio.h>
 #include <string.h>
 
+static int current_major(void) API_AVAILABLE(ios(17.0), macos(14.0));
+static int current_major(void) {
+    return (int)[[NSProcessInfo processInfo] operatingSystemVersion].majorVersion;
+}
+
 static int provider_version(void) {
     const void *data = &objc_debug_realized_class_generation_count;
     const struct mach_header *header = dyld_image_header_containing_address(data);
@@ -19,6 +24,11 @@ static int provider_version(void) {
     uuid_t uuid;
     if (_dyld_get_image_uuid(header, uuid)) return 26;
     NSOperatingSystemVersion os = [[NSProcessInfo processInfo] operatingSystemVersion];
+    if (@available(macOS 14.0, *)) {
+        if (current_major() != 14) return 29;
+    } else return 30;
+    if (__builtin_available(macOS 14.0.1, *)) return 31;
+    if (@available(macOS 15.0, *)) return 32;
     const uint32_t version = (uint32_t)(os.majorVersion << 16 | os.minorVersion << 8 | os.patchVersion);
     __block unsigned calls = 0;
     void (^unexpected)(dyld_platform_t, uint32_t, uint32_t) = ^(dyld_platform_t p, uint32_t s, uint32_t v) {

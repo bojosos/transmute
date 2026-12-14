@@ -64,14 +64,14 @@ def verify(sdk, temp, engine, compiler, linker, env, blender_source, llvm_source
     # Test the normal -isysroot / -framework search paths, including a space.
     obj = temp / "customer.o"
     app = temp / "customer"
-    flags = [compiler, "--target=" + TARGET, "-isysroot", sdk, "-Werror"]
     failures = []
 
     def failed(name, reason):
         failures.append(name)
         print(f"SDK failure in {name}: {reason}", flush=True)
 
-    def compile_source(name, *args, source=None):
+    def compile_source(name, *args, source=None, target=TARGET):
+        flags = [compiler, "--target=" + target, "-isysroot", sdk, "-Werror"]
         result = subprocess.run([*flags, *args], input=source, text=True, env=env)
         if result.returncode:
             failed(name, f"compiler exited with status {result.returncode}")
@@ -93,6 +93,15 @@ def verify(sdk, temp, engine, compiler, linker, env, blender_source, llvm_source
     sample = ROOT / "tests/fixtures/macos/sdk_customer.m"
     compile_source(f"{sample.name} (objective-c++)", "-x", "objective-c++", "-fsyntax-only", sample)
     tests = ROOT / "tests/sdk"
+    # Check annotation diagnostics at two deployment targets, including a
+    # caller-selected SDK ceiling. Clang -verify also rejects unexpected warnings.
+    diagnostics = ["-fsyntax-only", "-Wno-error", "-Wunguarded-availability",
+                   "-Xclang", "-verify", "-Xclang", "-verify-ignore-unexpected=note"]
+    compile_source("availability.c", *diagnostics, "-DEXPECTED_MIN=110000", "-DEXPECTED_SDK=110000",
+                   tests / "availability.c")
+    compile_source("availability.c (override)", *diagnostics, "-D__MAC_OS_X_VERSION_MAX_ALLOWED=130400",
+                   "-DEXPECTED_MIN=130100", "-DEXPECTED_SDK=130400", tests / "availability.c",
+                   target="arm64-apple-macos13.1")
     cocoa = ["AppKit", "Foundation"]
     process_fork = ((os.name == "nt" and engine.name.lower() == "alchemy-fx.exe") or
                     (sys.platform.startswith("linux") and engine.name == "alchemy-fx"))

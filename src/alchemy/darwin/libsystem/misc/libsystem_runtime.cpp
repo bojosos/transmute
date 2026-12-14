@@ -826,12 +826,7 @@ void install_libsystem_runtime(Provider& p) {
     // int32_t __isOSVersionAtLeast(major, minor, subminor): against the macOS version Alchemy reports.
     ti("___isOSVersionAtLeast", [](CpuState& s) {
         const std::array<std::int32_t, 3> wanted{static_cast<std::int32_t>(s.x[0]), static_cast<std::int32_t>(s.x[1]), static_cast<std::int32_t>(s.x[2])};
-        std::array<std::int32_t, 3> have{};
-        std::size_t index = 0;
-        for (const auto c : macos_product_version) {
-            if (c == '.') { if (++index == have.size()) break; continue; }
-            have[index] = have[index] * 10 + (c - '0');
-        }
+        constexpr std::array<std::int32_t, 3> have{macos_major, macos_minor, macos_patch};
         s.x[0] = have >= wanted ? 1 : 0;
     });
     // void __enable_execute_stack(void*): guest stacks need no change for trampolines here.
