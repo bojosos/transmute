@@ -12,6 +12,7 @@
 #include <algorithm>
 #include <array>
 #include <condition_variable>
+#include <cstring>
 #include <filesystem>
 #include <iostream>
 #include <map>
@@ -155,6 +156,8 @@ struct ModuleLoader::Implementation {
         MachOImage image;
         // Names point into image.exports() (never resized after parsing).
         string_view_hash_map<std::size_t> export_index;
+        // Lazily indexed for dladdr only. Locals must never enter the export namespace.
+        std::optional<std::vector<std::pair<std::uint64_t, std::uint32_t>>> local_symbols;
         std::uint64_t id{};
         std::uint64_t base{};
         std::vector<Module*> dependencies;
@@ -923,9 +926,84 @@ struct ModuleLoader::Implementation {
         }
     }
 
+    Module* image_at(std::uint64_t address) const {
+        for (const auto& module : modules) {
+            if (address < module->base || address - module->base >= module->image.image_size()) continue;
+            const auto unslid = address - module->base + module->image.preferred_base();
+            for (const auto& segment : module->image.segments()) {
+                if (segment.name != "__PAGEZERO" && unslid >= segment.address && unslid - segment.address < segment.size)
+                    return module.get();
+            }
+        }
+        return nullptr;
+    }
+
     Module* containing(std::uint64_t address) const {
-        for (const auto& module : modules) if (address >= module->base && address - module->base < module->image.image_size()) return module.get();
-        return main;
+        auto* module = image_at(address);
+        return module ? module : main;
+    }
+
+    // Translate a slice-relative file range into its mapped guest segment.
+    // The original file is normally released long before a backtrace.
+    static std::uint64_t mapped_file_range(const Module& module, std::uint64_t offset, std::uint64_t size) {
+        const auto preferred = module.image.preferred_base();
+        for (const auto& segment : module.image.segments()) {
+            if (!(segment.initial_permissions & 1U) || segment.address < preferred || offset < segment.file_offset) continue;
+            const auto delta = offset - segment.file_offset;
+            const auto backed = std::min(segment.file_size, segment.size);
+            if (delta <= backed && size <= backed - delta) return module.base + (segment.address - preferred) + delta;
+        }
+        return 0;
+    }
+
+    static void local_symbol(Module& module, const transmute::GuestMemory& memory, std::uint64_t address,
+                             std::optional<RuntimeExport>& best, std::string& name) {
+        const auto& table = module.image.symbol_table();
+        if (!table.count || !table.string_bytes || module.image.omitted_bytes()) return;
+        const auto strings = mapped_file_range(module, table.strings, table.string_bytes);
+        if (!strings) return;
+        try {
+            if (!module.local_symbols) {
+                // Bound the optional diagnostic index even for very large debug images.
+                auto& index = module.local_symbols.emplace();
+                if (table.count > 4U * 1024 * 1024) return;
+                const auto records = mapped_file_range(module, table.symbols, 16ULL * table.count);
+                if (!records) return;
+                const auto preferred = module.image.preferred_base();
+                std::array<std::uint8_t, 4096> batch;
+                for (std::uint32_t i = 0; i < table.count; i += 256) {
+                    const auto n = std::min<std::uint32_t>(table.count - i, 256);
+                    memory.read_bytes(records + i * 16ULL, std::span(batch).first(n * 16));
+                    for (std::uint32_t j = 0; j < n; ++j) {
+                        const auto* entry = batch.data() + j * 16;
+                        if ((entry[4] & 0xeeU) != 0x0eU || !entry[5]) continue; // N_SECT, no stabs
+                        std::uint32_t strx;
+                        std::uint64_t value;
+                        std::memcpy(&strx, entry, sizeof(strx));
+                        std::memcpy(&value, entry + 8, sizeof(value));
+                        if (!strx || strx >= table.string_bytes || value < preferred ||
+                            value - preferred >= module.image.image_size()) continue;
+                        index.emplace_back(module.base + (value - preferred), strx);
+                    }
+                }
+                std::sort(index.begin(), index.end());
+            }
+            const auto& index = *module.local_symbols;
+            auto it = std::upper_bound(index.begin(), index.end(), address,
+                [](std::uint64_t pc, const auto& entry) { return pc < entry.first; });
+            if (it == index.begin()) return;
+            --it;
+            if (best && best->address >= it->first) return;
+            bool terminated{};
+            const auto bytes = memory.read_string(strings + it->second, 1,
+                std::min<std::uint32_t>(table.string_bytes - it->second, 65536), &terminated);
+            if (!terminated || bytes.empty()) return;
+            name.assign(bytes.begin() + (bytes.front() == '_' ? 1 : 0), bytes.end());
+            best = RuntimeExport{it->first};
+        } catch (const std::runtime_error&) {
+            // Guest code can unmap __LINKEDIT. Discard any partially built index.
+            module.local_symbols.emplace();
+        }
     }
 
     std::uint64_t string_pointer(std::string_view value) {
@@ -976,8 +1054,7 @@ struct ModuleLoader::Implementation {
         static_cast<void>(context.install_function("_dladdr", [this](auto& state, auto& memory) {
             std::lock_guard lock(mutex);
             const auto address = state.x[0], destination = state.x[1];
-            Module* selected = nullptr;
-            for (const auto& module : modules) if (address >= module->base && address - module->base < module->image.image_size()) selected = module.get();
+            auto* selected = image_at(address);
             if (!selected || destination == 0) { state.x[0] = 0; return; }
             std::optional<RuntimeExport> best;
             std::string symbol_name;
@@ -988,11 +1065,36 @@ struct ModuleLoader::Implementation {
                     best = value; symbol_name = item.name.starts_with('_') ? item.name.substr(1) : item.name;
                 }
             }
+            local_symbol(*selected, memory, address, best, symbol_name);
             memory.write64(destination, string_pointer(guest_path_string(selected->image.source())));
             memory.write64(destination + 8, selected->base);
             memory.write64(destination + 16, best ? string_pointer(symbol_name) : 0);
             memory.write64(destination + 24, best ? best->address : 0);
             state.x[0] = 1;
+        }));
+        static_cast<void>(context.install_function("_dyld_image_header_containing_address", [this](auto& state, auto&) {
+            std::lock_guard lock(mutex);
+            const auto* selected = image_at(state.x[0]);
+            state.x[0] = selected ? selected->base : 0;
+        }));
+        static_cast<void>(context.install_function("_dyld_get_active_platform", [](auto& state, auto&) {
+            state.x[0] = 1; // PLATFORM_MACOS
+        }));
+        static_cast<void>(context.install_function("_dyld_get_image_versions", [this](auto& state, auto& memory) {
+            const auto block = state.x[1];
+            if (!block) return;
+            std::uint32_t sdk{}, minimum{};
+            {
+                std::lock_guard lock(mutex);
+                const auto* selected = image_at(state.x[0]);
+                if (!selected || selected->base != state.x[0]) return;
+                sdk = selected->image.sdk_version();
+                minimum = selected->image.minimum_os();
+            }
+            if (!sdk && !minimum) return;
+            const auto invoke = memory.read64(checked_add(block, 16));
+            const std::array<std::uint64_t, 4> arguments{block, 1, sdk, minimum};
+            if (invoke) static_cast<void>(EngineAdapter(context.calling_engine()).call(invoke, arguments));
         }));
         static_cast<void>(context.install_function("__dyld_image_count", [this](auto& state, auto&) {
             std::lock_guard lock(mutex); state.x[0] = modules.size();

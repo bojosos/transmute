@@ -293,7 +293,19 @@ void persistent_loader_tests() {
         output.write(reinterpret_cast<const char*>(bytes.data()), static_cast<std::streamsize>(bytes.size()));
         expect(static_cast<bool>(output), "cannot write authored test image"); return path;
     };
-    const auto main = write("main", image());
+    auto executable = image();
+    const auto symbols = command(executable, 0x2, 24);
+    put32(executable, symbols + 8, 0x2600); put32(executable, symbols + 12, 4);
+    put32(executable, symbols + 16, 0x2700); put32(executable, symbols + 20, 32);
+    text(executable, 0x2701, "_internal");
+    for (unsigned index = 0; index < 4; ++index) {
+        const auto at = 0x2600 + index * 16;
+        // A regular section symbol, an undefined reference, a stab and a bad string index.
+        put32(executable, at, index == 3 ? 32 : 1);
+        put32(executable, at + 4, index == 1 ? 1 : index == 2 ? 0x1ee : 0x10e);
+        put64(executable, at + 8, preferred + 0x500 + index);
+    }
+    const auto main = write("main", executable);
     auto plugin = image(8); exports(plugin, "_answer", 0, 0x500); const auto source = write("plugin.bundle", plugin);
     auto broken = image(8); dependency(broken, "@loader_path/missing.dylib"); const auto broken_source = write("broken.bundle", broken);
     transmute::ReferenceEngine engine(transmute::ExecutionStart{preferred + 0x500});
@@ -302,6 +314,19 @@ void persistent_loader_tests() {
     alchemy::ModuleLoader loader(context, main);
     expect(loader.load_main() == preferred + 0x500, "persistent loader entry incorrect");
     loader.initialize({});
+    const auto dladdr = context.resolve("/usr/lib/libSystem.B.dylib", "_dladdr");
+    const auto image_at = context.resolve("/usr/lib/libSystem.B.dylib", "_dyld_image_header_containing_address");
+    const auto info = context.allocate_guest(32);
+    const std::array<std::uint64_t, 2> location{preferred + 0x504, info};
+    expect(dladdr && engine.invoke_callback(dladdr->address, location) == 1 &&
+           engine.read64(info + 8) == preferred && engine.read64(info + 24) == preferred + 0x500,
+           "dladdr missed a local symbol or selected an invalid nlist entry");
+    const auto local_name = static_cast<transmute::GuestMemory&>(engine).read_string(engine.read64(info + 16), 1, 16);
+    expect(std::string(local_name.begin(), local_name.end()) == "internal" &&
+           !loader.symbol(UINT64_MAX - 1, "internal"), "debug symbols must be named but never exported");
+    expect(image_at && engine.invoke_callback(image_at->address, location) == preferred &&
+           engine.invoke_callback(image_at->address, std::array<std::uint64_t, 1>{info}) == 0,
+           "dyld image lookup returned a fallback image for a heap address");
     const auto before = context.images().size();
     fails([&] { static_cast<void>(loader.open(broken_source.string(), 2)); }, "missing guest dylib");
     expect(context.images().size() == before, "failed load published image metadata");

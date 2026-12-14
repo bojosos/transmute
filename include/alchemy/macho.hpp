@@ -45,6 +45,10 @@ struct MachODependency {
     bool reexport{};
 };
 
+struct MachOSymbolTable {
+    std::uint32_t symbols{}, count{}, strings{}, string_bytes{};
+};
+
 struct MachOExport {
     std::string name;
     std::uint64_t offset{};
@@ -112,6 +116,7 @@ public:
     [[nodiscard]] const std::vector<MachODependency>& dependencies() const noexcept { return dependencies_; }
     [[nodiscard]] const std::vector<MachOImport>& imports() const noexcept { return imports_; }
     [[nodiscard]] const std::vector<MachOExport>& exports() const noexcept { return exports_; }
+    [[nodiscard]] const MachOSymbolTable& symbol_table() const noexcept { return symbol_table_; }
     [[nodiscard]] const std::vector<std::string>& runpaths() const noexcept { return runpaths_; }
     // LC_DYLD_ENVIRONMENT strings ("DYLD_..._PATH=value"), in command order.
     [[nodiscard]] const std::vector<std::string>& dyld_environment() const noexcept { return dyld_environment_; }
@@ -192,6 +197,7 @@ private:
     std::vector<MachODependency> dependencies_;
     std::vector<MachOImport> imports_;
     std::vector<MachOExport> exports_;
+    MachOSymbolTable symbol_table_;
     std::vector<std::string> runpaths_;
     std::vector<std::string> dyld_environment_;
     mutable std::vector<Fixup> fixups_;

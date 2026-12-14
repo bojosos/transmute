@@ -743,6 +743,7 @@ MachOImage MachOImage::parse_omitting(std::span<const std::uint8_t> bytes,
             exact_size(24);
             file.require(command.u32(8), static_cast<std::uint64_t>(command.u32(12)) * 16);
             file.require(command.u32(16), command.u32(20));
+            image.symbol_table_ = {command.u32(8), command.u32(12), command.u32(16), command.u32(20)};
             break;
         case 0xb: // LC_DYSYMTAB
             exact_size(80);
