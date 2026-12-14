@@ -32,6 +32,61 @@ std::shared_ptr<alchemy::gui::security::Bridge> bridge() { return alchemy::gui::
 
 std::vector<std::tuple<Address, Address, Address>> applied;
 
+void block_imps(Fixture& f) {
+    const auto block = f.block(32);
+    const auto invoke = f.process.install_function("__test_imp_invoke", [block](auto& s, auto&) {
+        require(s.x[0] == block && s.x[1] == 41 && s.x[2] == 1, "block IMP argument forwarding");
+        s.x[0] = s.x[1] + s.x[2];
+    }, "chrome.test");
+    f.engine.write64(block, f.symbol(sys, "__NSConcreteGlobalBlock"));
+    f.engine.write32(block + 8, 1U << 28); // BLOCK_IS_GLOBAL
+    f.engine.write64(block + 16, invoke);
+    std::array<Address, 700> entries{}; // crosses the first 16 KiB page
+    for (auto& imp : entries) {
+        imp = f.call(objc_lib, "_imp_implementationWithBlock", {block});
+        require(imp && f.call(objc_lib, "_imp_getBlock", {imp}) == block, "published block IMP");
+    }
+    const auto first = entries.front();
+    const auto page = f.memory().query_region(first);
+    require(page && page->readable && page->executable && !page->writable &&
+            entries.back() >= page->base + page->size, "separate immutable IMP pages");
+    // Inspect the dispatch slot instead of executing a deliberately retired IMP.
+    const auto table = f.engine.read64(page->base + page->size - 8);
+    const auto data = f.memory().query_region(table);
+    const auto slot = table + ((first - page->base) / 24) * 8;
+    require(data && data->writable && !data->executable && f.engine.read64(slot) == block, "live IMP table");
+    require(!f.call(objc_lib, "_imp_removeBlock", {first + 4}) &&
+            f.call(objc_lib, "_imp_removeBlock", {first}) && !f.call(objc_lib, "_imp_removeBlock", {first}),
+            "interior or repeated IMP removal");
+    entries.front() = f.call(objc_lib, "_imp_implementationWithBlock", {block});
+    require(!f.engine.read64(slot) && !f.call(objc_lib, "_imp_getBlock", {first}), "retired IMP reused");
+    for (const auto imp : entries) {
+        require(f.engine.invoke_callback(imp, std::array<Address, 3>{41, 0x55, 1}) == 42, "block IMP call");
+        require(f.call(objc_lib, "_imp_removeBlock", {imp}) == 1, "remaining IMP removal");
+    }
+
+    // Both helpers may reenter the IMP API. The dispose helper must see
+    // the association already gone while its copied block is still alive.
+    const auto descriptor = f.block(32), events = f.block(16);
+    const auto helper = f.process.install_function("__test_imp_lifetime", [&f, events](auto& s, auto& m) {
+        require(!f.call(objc_lib, "_imp_getBlock", {m.read64(events)}), "block visible during copy/dispose");
+        m.write64(events + 8, s.x[0]);
+    }, "chrome.test");
+    f.engine.write64(descriptor + 8, 32);
+    f.engine.write64(descriptor + 16, helper);
+    f.engine.write64(descriptor + 24, helper);
+    f.engine.write64(block, f.symbol(sys, "__NSConcreteStackBlock"));
+    f.engine.write32(block + 8, 1U << 25); // BLOCK_HAS_COPY_DISPOSE
+    f.engine.write64(block + 24, descriptor);
+    const auto owned = f.call(objc_lib, "_imp_implementationWithBlock", {block});
+    const auto copy = f.call(objc_lib, "_imp_getBlock", {owned});
+    require(copy && copy != block && f.engine.read64(events + 8) == copy, "IMP did not copy stack block");
+    f.engine.write64(events, owned);
+    f.engine.write64(events + 8, 0);
+    require(f.call(objc_lib, "_imp_removeBlock", {owned}) == 1 && f.engine.read64(events + 8) == copy &&
+            f.engine.is_range_available(copy, 32), "IMP did not dispose its copied block");
+}
+
 void core_foundation(Fixture& f) {
     const auto applier = f.process.install_function("__chrome_test_applier", [](transmute::CpuState& s, transmute::GuestMemory&) {
         applied.emplace_back(s.x[0], s.x[1], s.x[2]);
@@ -75,5 +130,5 @@ void core_foundation(Fixture& f) {
 } // namespace
 
 int main() {
-    return run("corefoundation string clusters", {{"core_foundation", core_foundation}});
+    return run("corefoundation string clusters", {{"core_foundation", core_foundation}, {"block_imps", block_imps}});
 }

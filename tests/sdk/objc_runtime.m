@@ -33,7 +33,24 @@ static int inspect_blocks(id receiver, int increment) {
     if (!imp || imp_getBlock(imp) != (id)answer) return 75;
     Block_release(answer);
     if (((int (*)(id, SEL, int))imp)(receiver, sel_registerName("answer:"), 41) != 42 ||
-        !imp_removeBlock(imp) || imp_getBlock(imp)) return 76;
+        !imp_removeBlock(imp) || imp_getBlock(imp) || imp_removeBlock(imp)) return 76;
+
+    // The seventh integer arrives on the stack, scale in d0, and the
+    // 24-byte result via the caller's indirect result pointer in x8.
+    typedef struct { long sum, last; double scale; } Mixed;
+    typedef Mixed (*MixedMethod)(id, SEL, long, long, long, long, long, long, long, double);
+    IMP wide = imp_implementationWithBlock((id)^Mixed(id object, long a, long b, long c, long d,
+                                                     long e, long f, long g, double scale) {
+        return (Mixed){object == receiver ? a + b + c + d + e + f + g : 0, g + increment, scale * 2};
+    });
+    if (!wide || imp_getBlock(imp)) return 77;
+    Mixed result = ((MixedMethod)wide)(receiver, NULL, 1, 2, 3, 4, 5, 6, 7, 0.25);
+    if (result.sum != 28 || result.last != 8 || result.scale != 0.5 || !imp_removeBlock(wide)) return 78;
+    IMP floating = imp_implementationWithBlock((id)^double(id object, double n) {
+        return object == receiver ? n + increment : 0;
+    });
+    if (!floating || ((double (*)(id, SEL, double))floating)(receiver, NULL, 1.5) != 2.5 ||
+        !imp_removeBlock(floating)) return 79;
     return 0;
 }
 

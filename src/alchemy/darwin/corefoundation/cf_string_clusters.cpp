@@ -3,6 +3,11 @@
 
 #include <algorithm>
 #include <array>
+#include <cstdint>
+#include <map>
+#include <memory>
+#include <mutex>
+#include <span>
 #include <tuple>
 #include <vector>
 
@@ -32,6 +37,86 @@ namespace {
 using fill::core_foundation;
 using fill::foundation;
 using fill::libobjc;
+
+// A page of immutable ARM64 entries and a separate table of block pointers.
+// Each IMP keeps its address for the process lifetime, including after removal.
+// The host tracks ownership independently of the guest-writable pointer table.
+class BlockImps {
+    static constexpr std::uint32_t page_size = 16384, stride = 24;
+    static constexpr std::uint32_t trap = page_size - 16, literal = page_size - 8, slots = trap / stride;
+    struct Page {
+        Address code{}, table{};
+        std::uint32_t used{};
+        std::array<Address, slots> blocks{};
+    };
+    std::mutex mutex_;
+    std::map<Address, Page> pages_;
+    Page* current_{};
+
+    Page& new_page(ProcessContext& process, GuestMemory& memory) {
+        // Change only self and the implicit block argument. The tail branch
+        // preserves the guest caller's LR, stack arguments, x8 and SIMD ABI.
+        static const auto instructions = [] {
+            std::array<std::uint32_t, literal / 4> words{};
+            for (std::uint32_t i = 0; i < slots; ++i) {
+                const auto pc = i * stride;
+                words[pc / 4]     = 0xaa0003e1; // mov x1, x0
+                words[pc / 4 + 1] = 0x58000010 | ((literal - pc - 4) / 4 << 5); // ldr x16, table
+                words[pc / 4 + 2] = 0xf9400200 | (i << 10); // ldr x0, [x16, #i*8]
+                words[pc / 4 + 3] = 0xb4000000 | ((trap - pc - 12) / 4 << 5); // cbz x0, retired
+                words[pc / 4 + 4] = 0xf9400810; // ldr x16, [x0, #16] (Block_layout.invoke)
+                words[pc / 4 + 5] = 0xd61f0200; // br x16
+            }
+            words[trap / 4] = 0xd4200000; // brk #0: removed or unpublished IMP
+            return words;
+        }();
+        const auto code = process.allocate_guest(page_size, page_size);
+        Address table{};
+        try {
+            table = process.allocate_guest(slots * 8, 8);
+            memory.fill_bytes(table, 0, slots * 8);
+            memory.write_bytes(code, std::span(reinterpret_cast<const std::uint8_t*>(instructions.data()), literal));
+            memory.write64(code + literal, table);
+            memory.set_memory_access(code, true, false, true);
+            auto& page = pages_.try_emplace(code).first->second;
+            page.code = code;
+            page.table = table;
+            return page;
+        } catch (...) {
+            if (table) process.release_guest(table);
+            process.release_guest(code);
+            throw;
+        }
+    }
+
+public:
+    Address publish(ProcessContext& process, GuestMemory& memory, Address block) {
+        std::lock_guard lock(mutex_);
+        if (!current_ || current_->used == slots) current_ = &new_page(process, memory);
+        const auto index = current_->used;
+        memory.write64(current_->table + index * 8, block);
+        current_->blocks[index] = block;
+        ++current_->used;
+        return current_->code + index * stride;
+    }
+
+    // imp_getBlock borrows its result. Callers must quiesce in-flight calls
+    // and uses of that result before imp_removeBlock releases the copy. A
+    // cleared slot stops later dispatches, including cached method pointers.
+    Address lookup(Address imp, GuestMemory* revoke = nullptr) {
+        std::lock_guard lock(mutex_);
+        const auto offset = imp % page_size;
+        const auto page = pages_.find(imp - offset);
+        if (page == pages_.end() || offset % stride || offset / stride >= page->second.used) return 0;
+        const auto index = static_cast<std::size_t>(offset / stride);
+        const auto block = page->second.blocks[index];
+        if (block && revoke) {
+            revoke->write64(page->second.table + index * 8, 0);
+            page->second.blocks[index] = 0;
+        }
+        return block;
+    }
+};
 
 // Grapheme cluster continuation (an approximation of UAX #29).
 bool extends_cluster(std::uint32_t c) {
@@ -430,47 +515,21 @@ void KitProvider::install_foundation() {
     float_constant(cf_network, "_NSURLSessionTaskPriorityHigh", 0.75f);
 
     // ---------------------------------------------------------------- libobjc
-    // IMP imp_implementationWithBlock(id block): a 24-byte trampoline per block:
-    //   mov x1, x0 ; ldr x0, block ; ldr x16, [x0, #16] ; br x16 ; .quad block
-    struct Trampolines { Address page{}; std::size_t used{}; std::map<Address, Address> blocks; };
-    auto trampolines = std::make_shared<Trampolines>();
+    // Block copy/dispose helpers can reenter libobjc. Run both outside the
+    // table lock, including the release on a failed publication.
+    auto trampolines = std::make_shared<BlockImps>();
     raw(libobjc, "_imp_implementationWithBlock", [this, trampolines](CpuState& s, GuestMemory& m) {
-        if (!s.x[0]) { s.x[0] = 0; return; }
         const auto block = bridge->block_copy(s.x[0]);
-        constexpr std::size_t page_size = 16384, size = 24;
-        std::lock_guard lock(mutex);
-        if (!trampolines->page || trampolines->used + size > page_size) {
-            // mmap(NULL, 16K, PROT_READ|PROT_WRITE|PROT_EXEC, MAP_PRIVATE|MAP_ANON, -1, 0)
-            const auto page = call(fill::libsystem, "_mmap", {0, page_size, 7, 0x1002, ~std::uint64_t{0}, 0});
-            if (!page || page == ~std::uint64_t{0}) throw std::runtime_error("Alchemy: imp_implementationWithBlock could not map trampoline memory");
-            trampolines->page = page;
-            trampolines->used = 0;
-        }
-        const auto code = trampolines->page + trampolines->used;
-        trampolines->used += size;
-        m.write32(code, 0xAA0003E1);        // mov x1, x0
-        m.write32(code + 4, 0x58000060);    // ldr x0, #12 (the literal at +16)
-        m.write32(code + 8, 0xF9400810);    // ldr x16, [x0, #16]  (Block_layout.invoke)
-        m.write32(code + 12, 0xD61F0200);   // br x16
-        m.write64(code + 16, block);
-        static_cast<void>(call(fill::libsystem, "_sys_icache_invalidate", {code, size}));
-        trampolines->blocks[code] = block;
-        s.x[0] = code;
+        if (!block) { s.x[0] = 0; return; }
+        try { s.x[0] = trampolines->publish(process, m, block); }
+        catch (...) { bridge->block_release(block); throw; }
     });
-    raw(libobjc, "_imp_getBlock", [this, trampolines](CpuState& s, GuestMemory&) {
-        std::lock_guard lock(mutex);
-        const auto found = trampolines->blocks.find(s.x[0]);
-        s.x[0] = found == trampolines->blocks.end() ? 0 : found->second;
+    raw(libobjc, "_imp_getBlock", [trampolines](CpuState& s, GuestMemory&) {
+        s.x[0] = trampolines->lookup(s.x[0]);
     });
-    raw(libobjc, "_imp_removeBlock", [this, trampolines](CpuState& s, GuestMemory&) {
-        Address block{};
-        {
-            std::lock_guard lock(mutex);
-            const auto found = trampolines->blocks.find(s.x[0]);
-            if (found == trampolines->blocks.end()) { s.x[0] = 0; return; }
-            block = found->second;
-            trampolines->blocks.erase(found);   // the trampoline slot is not reused
-        }
+    raw(libobjc, "_imp_removeBlock", [this, trampolines](CpuState& s, GuestMemory& m) {
+        const auto block = trampolines->lookup(s.x[0], &m);
+        if (!block) { s.x[0] = 0; return; }
         bridge->block_release(block);
         s.x[0] = 1;
     });
