@@ -273,6 +273,19 @@ static int check_dirstat(void) {
     // it as the starting path but count it only once during the walk.
     if (dirstatat_np(fd, "child/back", DIRSTAT_FORCE_FALLBACK, &sub, sizeof sub) ||
         memcmp(&sub, &result, sizeof sub)) return 127;
+    // Resolve links before processing "..", both from cwd and from an open
+    // directory. A missing component, file or link loop cannot be cancelled.
+    if (dirstat_np("alias/../child", 0, &sub, sizeof sub) || memcmp(&sub, &expected, sizeof sub) ||
+        dirstatat_np(fd, "child/back/child", DIRSTAT_FORCE_FALLBACK, &sub, sizeof sub) ||
+        memcmp(&sub, &expected, sizeof sub)) return 129;
+    if (dirstatat_np(fd, "child/item/..", 0, &sub, sizeof sub) != -1 || errno != ENOTDIR ||
+        dirstatat_np(fd, "absent/..", 0, &sub, sizeof sub) != -1 || errno != ENOENT ||
+        dirstat_np("cycle/..", 0, &sub, sizeof sub) != -1 || errno != ELOOP ||
+        dirstat_np("/usr/bin/uname", 0, &sub, sizeof sub) != -1 || errno != ENOTDIR ||
+        memcmp(&sub, &expected, sizeof sub)) return 130;
+    file = openat(fd, "child/item", O_RDONLY);
+    if (file < 0 || dirstatat_np(file, ".", 0, &sub, sizeof sub) != -1 || errno != ENOTDIR ||
+        close(file)) return 131;
     memset(&sub, 0x55, sizeof sub);
     expected = sub;
     memcpy(&expected, &result, 9);

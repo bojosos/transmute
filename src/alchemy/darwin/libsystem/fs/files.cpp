@@ -167,53 +167,6 @@ void DarwinServices::Impl::install_extra() {
         if (!record->directory) throw ServiceError{enotdir};
         return new_directory(m, record->path, record->guest_root, descriptor);
     }, 0);
-    for (bool at : {false, true}) install(at ? "_dirstatat_np" : "_dirstat_np", [this, at](auto& s, auto& m) {
-        const auto arg = at ? 1U : 0U;
-        // Alchemy has no filesystem-maintained APFS counters. FAST_ONLY
-        // forbids the walk even if the caller also asks for FORCE_FALLBACK.
-        if (s.x[arg + 1] & 1) throw ServiceError{45}; // ENOTSUP
-        const auto fd = at ? s.x[0] : static_cast<std::uint64_t>(-2);
-        const auto name = bounded_path(m, s.x[arg]);
-        auto directory = path_at(fd, name);
-        const auto spelling = path_text(utf8_path(name).lexically_normal());
-        bool guest_root = spelling == "/";
-        if (spelling == "." && static_cast<std::int32_t>(fd) != -2) {
-            const auto record = file(static_cast<int>(fd));
-            std::lock_guard lock(record->mutex);
-            guest_root = record->guest_root;
-        }
-        // The starting path is followed, unlike links found inside the tree.
-        for (unsigned depth = 0; ; ++depth) {
-            if (directory.has_relative_path() && !directory.has_filename()) directory = directory.parent_path();
-            auto target = libsystem::symlink_record(directory);
-#ifdef _WIN32
-            // A native link made before its target existed may still carry
-            // the file attribute after the target becomes a directory. Read
-            // its text just as realpath does, then walk the target itself.
-            if (!target && system_directory_at(directory) == SystemDirectory::none) {
-                std::error_code error;
-                if (std::filesystem::is_symlink(std::filesystem::symlink_status(directory, error))) {
-                    const auto native = std::filesystem::read_symlink(directory, error);
-                    if (error) throw ServiceError{host_error(error)};
-                    target = native.is_absolute() ? guest_path_string(native) : path_text(native);
-                }
-            }
-#endif
-            if (!target) break;
-            if (depth == 32) throw ServiceError{62}; // ELOOP
-            if (target->empty()) throw ServiceError{enoent};
-            guest_root = *target == "/";
-            directory = target->front() == '/' ? translate_path(*target)
-                : resolve_alchemy_root_case((directory.parent_path() / utf8_path(*target)).lexically_normal());
-        }
-        if (system_directory_at(directory) == SystemDirectory::none) directory = installed_real_path(directory);
-        const auto output = s.x[arg + 2], size = std::min<std::uint64_t>(s.x[arg + 3], 16);
-        validate(m, output, size, true);
-        const auto result = directory_statistics(directory, guest_root);
-        // The caller supplies its structure size for versioned prefix copies.
-        if (size) m.write_bytes(output, std::span(reinterpret_cast<const std::uint8_t*>(result.data()), static_cast<std::size_t>(size)));
-        return std::uint64_t{0};
-    });
     install("_lstat", [this](auto& s, auto& m) {
         const auto name = path(m, s.x[0]);
         if (system_directory_at(name) != SystemDirectory::none) return stat(m, s.x[0], s.x[1], false);
@@ -436,15 +389,14 @@ void DarwinServices::Impl::install_extra() {
     install("_readlinkat", [this, read_link](auto& s, auto& m) {
         return read_link(m, path_at(m, s.x[0], s.x[1]), s.x[2], s.x[3]);
     });
-    install("_realpath", [this](auto& s, auto& m) {
-        if (!s.x[0]) throw ServiceError{einval};
+    const auto resolve_components = [this](std::string pending, int fd, bool directory) {
         constexpr std::uint32_t eloop = 62, enametoolong = 63;
         constexpr auto path_limit = darwin_path_max;
-        auto pending = bounded_path(m, s.x[0]);
         if (pending.empty()) throw ServiceError{enoent};
 #ifdef _WIN32
         if (pending.size() >= 3 && pending[1] == ':' && (pending[2] == '/' || pending[2] == '\\'))
             pending = guest_path_string(utf8_path(pending));
+        else if (directory && utf8_path(pending).has_root_name()) throw ServiceError{einval};
 #endif
         // Guest '/' and '/Volumes' straddle multiple mounts. Resolve each
         // component in guest space, including links followed by '..', before
@@ -453,7 +405,23 @@ void DarwinServices::Impl::install_extra() {
             return path == "/" || (path == "/Volumes" && !guest_root_mapping().host_generic.empty()) ||
                 system_directory(path) != SystemDirectory::none;
         };
-        std::string value = pending.front() == '/' ? "/" : guest_path_string(translate_path("."));
+        std::string value;
+        if (pending.front() == '/') value = "/";
+        else if (fd == -2) value = guest_path_string(translate_path("."));
+        else {
+            std::filesystem::path base;
+            bool guest_root;
+            {
+                const auto record = file(fd);
+                std::lock_guard lock(record->mutex);
+                if (record->closed) throw ServiceError{ebadf};
+                if (!record->directory) throw ServiceError{enotdir};
+                base = record->path;
+                guest_root = record->guest_root;
+            }
+            if (const auto guest = virtual_directory(base, guest_root)) value = *guest;
+            else value = guest_path_string(installed_real_path(base));
+        }
         if (value.size() > 1 && value.back() == '/') value.pop_back();
         bool virtual_executable = false;
         unsigned links = 0;
@@ -481,7 +449,9 @@ void DarwinServices::Impl::install_extra() {
                 throw ServiceError{enoent};
 #endif
             auto candidate = (value == "/" ? "/" : value + "/") + part;
-            if (candidate.size() >= path_limit) throw ServiceError{enametoolong};
+            // Only realpath needs the whole absolute result in a PATH_MAX
+            // buffer. An *at lookup can start from an already deep directory.
+            if (!directory && candidate.size() >= path_limit) throw ServiceError{enametoolong};
             if (!virtual_root(candidate)) {
                 const auto host = translate_path(candidate);
                 if (device_node(host)) {
@@ -503,7 +473,7 @@ void DarwinServices::Impl::install_extra() {
                                    is_virtual_program(candidate)) {
                             // stat and access also expose the guest tools that
                             // exec resolves without a corresponding host file.
-                            if (more) throw ServiceError{enotdir};
+                            if (more || directory) throw ServiceError{enotdir};
                             virtual_executable = true;
                         } else if (more && std::filesystem::exists(status) && !std::filesystem::is_directory(status)) {
                             throw ServiceError{enotdir};
@@ -525,6 +495,7 @@ void DarwinServices::Impl::install_extra() {
             }
             value = std::move(candidate);
         }
+        if (directory) return value;
         if (!virtual_executable && !virtual_root(value)) {
             const auto host = translate_path(value);
             if (!device_node(host)) {
@@ -536,10 +507,32 @@ void DarwinServices::Impl::install_extra() {
             }
         }
         if (value.size() >= path_limit) throw ServiceError{enametoolong};
+        return value;
+    };
+    install("_realpath", [this, resolve_components](auto& s, auto& m) {
+        if (!s.x[0]) throw ServiceError{einval};
+        const auto value = resolve_components(bounded_path(m, s.x[0]), -2, false);
         const auto address = s.x[1] ? s.x[1] : allocate(value.size() + 1);
         put_text(m, address, value);
         return address;
     }, 0);
+    for (bool at : {false, true}) install(at ? "_dirstatat_np" : "_dirstat_np", [this, at, resolve_components](auto& s, auto& m) {
+        const auto arg = at ? 1U : 0U;
+        // Alchemy has no filesystem-maintained APFS counters. FAST_ONLY
+        // forbids the walk even if the caller also asks for FORCE_FALLBACK.
+        if (s.x[arg + 1] & 1) throw ServiceError{45}; // ENOTSUP
+        // Follow links in the starting path, including any before "..".
+        // Links discovered inside the tree count as entries and are not followed.
+        const auto name = resolve_components(bounded_path(m, s.x[arg]), at ? static_cast<int>(s.x[0]) : -2, true);
+        auto directory = translate_path(name);
+        if (system_directory_at(directory) == SystemDirectory::none) directory = installed_real_path(directory);
+        const auto output = s.x[arg + 2], size = std::min<std::uint64_t>(s.x[arg + 3], 16);
+        validate(m, output, size, true);
+        const auto result = directory_statistics(directory, name == "/");
+        // The caller supplies its structure size for versioned prefix copies.
+        if (size) m.write_bytes(output, std::span(reinterpret_cast<const std::uint8_t*>(result.data()), static_cast<std::size_t>(size)));
+        return std::uint64_t{0};
+    });
     // chflags follows a final symbolic link, lchflags does not.
     for (const auto& [chflags_name, follow] : std::array<std::pair<const char*, bool>, 2>{{{"_chflags", true}, {"_lchflags", false}}})
         install(chflags_name, [this, follow = follow](auto& s, auto& m) {
