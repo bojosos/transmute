@@ -36,14 +36,14 @@ void network_monitor(Fixture& f) {
     std::atomic<int> updates{0};
     std::atomic<std::uint64_t> status{0}, interfaces{0};
     const auto enumerate = b->make_block([&](transmute::CpuState& s, transmute::GuestMemory&) {
-        const auto type = f.call(network, "_nw_interface_get_type", {s.x[1]});
+        const auto type = b->call(network, "_nw_interface_get_type", {s.x[1]});
         require(type <= 4, "interface type");
         ++interfaces;
         s.x[0] = 1;
     });
     const auto update = b->make_block([&](transmute::CpuState& s, transmute::GuestMemory&) {
-        status = f.call(network, "_nw_path_get_status", {s.x[1]});
-        static_cast<void>(f.call(network, "_nw_path_enumerate_interfaces", {s.x[1], enumerate}));
+        status = b->call(network, "_nw_path_get_status", {s.x[1]});
+        static_cast<void>(b->call(network, "_nw_path_enumerate_interfaces", {s.x[1], enumerate}));
         ++updates;
     });
     const auto monitor = f.call(network, "_nw_path_monitor_create");
@@ -61,7 +61,7 @@ void network_monitor(Fixture& f) {
     std::atomic<std::uint64_t> state{0};
     std::atomic<std::int64_t> code{0};
     const auto state_handler = b->make_block([&](transmute::CpuState& s, transmute::GuestMemory&) {
-        if (s.x[2]) code = static_cast<std::int32_t>(f.call(network, "_nw_error_get_error_code", {s.x[2]}));
+        if (s.x[2]) code = static_cast<std::int32_t>(b->call(network, "_nw_error_get_error_code", {s.x[2]}));
         state = s.x[1];
     });
     const auto descriptor = f.call(network, "_nw_browse_descriptor_create_bonjour_service", {f.text("_googlecast._tcp"), 0});
@@ -87,10 +87,16 @@ void network_monitor(Fixture& f) {
 void connections(Fixture& f) {
     auto b = bridge();
     const auto queue = b->create_serial_queue("alchemy.test.nw.connections");
-    const auto wait_for = [](auto condition, const char* what) {
+    const auto wait_for = [&f](auto condition, const char* what) {
         const auto until = std::chrono::steady_clock::now() + std::chrono::seconds(10);
         while (!condition() && std::chrono::steady_clock::now() < until) std::this_thread::sleep_for(std::chrono::milliseconds(10));
-        require(condition(), what);
+        if (!condition()) {
+            // Surface any worker exception before fixture teardown discards
+            // it, and quiesce callbacks while their captures are still live.
+            f.process.request_exit(0);
+            f.threads.join_workers();
+            require(false, what);
+        }
     };
     const auto read64 = [&](std::string_view name) { return f.engine.read64(f.symbol(network, name)); };
     const auto disable = read64("__nw_parameters_configure_protocol_disable");
@@ -112,7 +118,7 @@ void connections(Fixture& f) {
     std::atomic<Address> accepted{0};
     const auto listener_handler = b->make_block([&](transmute::CpuState& s, transmute::GuestMemory&) { listener_state = s.x[1]; });
     const auto accept_handler = b->make_block([&](transmute::CpuState& s, transmute::GuestMemory&) {
-        accepted = f.call(objc_lib, "_objc_retain", {s.x[1]});
+        accepted = b->call(objc_lib, "_objc_retain", {s.x[1]});
     });
     const auto tcp = f.call(network, "_nw_parameters_create_secure_tcp", {disable, defaults});
     const auto listener = f.call(network, "_nw_listener_create", {tcp});
@@ -148,12 +154,17 @@ void connections(Fixture& f) {
         return f.call(sys, "_dispatch_data_create", {bytes, text.size(), 0, 0});
     };
     const auto text_of = [&](Address data) {
-        const auto slots = f.block(16);
-        const auto map = f.call(sys, "_dispatch_data_create_map", {data, slots, slots + 8});
-        const auto size = f.engine.read64(slots + 8);
+        // A completion can run before the submitting thread returns from
+        // nw_connection_receive. Nested calls must use the dispatch worker's
+        // registers and stack, leaving the fixture's main engine untouched.
+        const auto slots = f.process.allocate_guest(16);
+        const auto map = b->call(sys, "_dispatch_data_create_map", {data, slots, slots + 8});
+        const auto bytes = b->memory().read64(slots);
+        const auto size = b->memory().read64(slots + 8);
+        f.process.release_guest(slots);
         std::string value(static_cast<std::size_t>(size), '\0');
-        for (std::size_t index = 0; index < value.size(); ++index) value[index] = static_cast<char>(f.memory().read8(f.engine.read64(slots) + index));
-        static_cast<void>(f.call(sys, "_dispatch_release", {map}));
+        for (std::size_t index = 0; index < value.size(); ++index) value[index] = static_cast<char>(b->memory().read8(bytes + index));
+        static_cast<void>(b->call(sys, "_dispatch_release", {map}));
         return value;
     };
     // Client -> server.
@@ -204,7 +215,7 @@ void connections(Fixture& f) {
     // TLS is unavailable: the connection fails with a TLS-domain error.
     std::atomic<std::uint64_t> tls_state{0}, tls_domain{0};
     const auto tls_handler = b->make_block([&](transmute::CpuState& s, transmute::GuestMemory&) {
-        if (s.x[2]) tls_domain = f.call(network, "_nw_error_get_error_domain", {s.x[2]});
+        if (s.x[2]) tls_domain = b->call(network, "_nw_error_get_error_domain", {s.x[2]});
         tls_state = s.x[1];
     });
     const auto secure = f.call(network, "_nw_parameters_create_secure_tcp", {defaults, defaults});
