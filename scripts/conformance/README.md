@@ -183,9 +183,12 @@ Gaps and substitutes:
   behaviour, while the `__*_chk` entry points that optimized builds call are a separate finding.
 - `objc4` follows `test.pl`. A test's output must be exactly `OK: <name>` or match `TEST_RUN_OUTPUT`,
   with no `BAD:` line. The configuration is MEM=arc unless the test allows only mrc
-  or the test is `future`. In that case the ARC branch would skip every assertion.
-  The driver uses manual reference counting and requires a real `objc_getFutureClass`
-  import and a local class reference to `Sub1` in the helper library. Swift tests are
+  or the test is `future` or `unload`. Their ARC branches skip the assertions.
+  The driver checks the MRC `future` executable for an `objc_getFutureClass`
+  import and the helper for a local class reference to `Sub1`. For `unload` it
+  verifies the executable, bundle, three helper libraries and the missing
+  weak superclass import. The macOS 11 MRC bundle link omits the upstream
+  force-load of the legacy ARC compatibility archive. Swift tests are
   skipped, and so are `TEST_BUILD` recipes that need the shell. Tests run in test.pl's environment:
   `OBJC_DEBUG_DONT_CRASH=YES` for `TEST_CRASHES` tests (the runtime prints `objc[pid]: HALTED` and
   exits) and `MallocScribble=1`. Output checks remove upstream `VERBOSE:`
@@ -229,6 +232,10 @@ Gaps and substitutes:
   When the private APFS header is absent, a file-specific shim uses the
   upstream `HAS_APFS` guard to compile the two directory walk cases.
   `dirstat_flags` remains a build gap because it needs the APFS setup.
+  The `fflush` driver builds six cases independently of the disk image helper.
+  Only `fclose_enospc` still needs `hdiutil` and is skipped. The
+  `strptime_asctime` case requires Pacific time. It runs with
+  `TZ=America/Los_Angeles` on both native and translated hosts.
 - `dispatch` copies the pinned swift-corelibs-libdispatch tests from the
   conformance source directory. [The suite](suites/dispatch.py) lists its
   portability patches and uses private headers from Apple's libdispatch release.
