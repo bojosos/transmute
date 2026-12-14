@@ -127,6 +127,14 @@ the `$s10Foundation...` symbols that QLab imports.
    from the published interfaces, following the existing convention of
    `runtime/include/` (project headers) plus `link_*.dylib` (link-only
    identities).
+   * Swift's binary compatibility checks use the executable's SDK and
+     deployment target. Alchemy reads them from the guest Mach-O load
+     commands. It accepts both packed macOS versions and the seasonal
+     release sets used by Swift on Apple Silicon. The loader also answers
+     image-specific queries for loaded headers. See Apple's
+     [dyld interfaces](https://github.com/apple-oss-distributions/dyld/blob/main/include/mach-o/dyld_priv.h),
+     [platform release mapping](https://github.com/apple-oss-distributions/dyld/blob/main/mach_o/Platform.cpp)
+     and the [guest ABI checks](../tests/sdk/stack_walk.c).
    * The same sysroot gets `module.modulemap` files.
    * Later, the Darwin overlay (`libswiftDarwin`, built from the Swift repo's
      `stdlib/public/Platform`) and project-authored overlays can import a

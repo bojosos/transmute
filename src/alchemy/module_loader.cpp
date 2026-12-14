@@ -121,6 +121,32 @@ bool apple_system_path(std::string_view identity) {
     return identity.starts_with("/usr/lib/") || identity.starts_with("/System/Library/");
 }
 
+// Apple Silicon macOS releases use a fall SDK and a following spring
+// update. Swift's compatibility checks pass a release set in place of
+// a specific platform, with the year, month and day packed into 32 bits.
+constexpr std::uint32_t macos_version_set(std::uint32_t packed) {
+    const auto major = packed >> 16;
+    const auto minor = (packed >> 8) & 255U;
+    if (major < 11 || (major > 15 && major < 26)) return 0;
+    const auto fall = major + (major >= 26 ? 1999U : 2009U);
+    const bool spring = minor >= (major <= 13 ? 3U : 4U);
+    const auto year = fall + (spring ? 1U : 0U);
+    return year > 65535 ? 0 : (year << 16) | (spring ? 0x0301U : 0x0901U);
+}
+
+constexpr bool matches_build_version(std::uint32_t actual, std::uint64_t query) {
+    const auto platform = static_cast<std::uint32_t>(query);
+    const auto required = static_cast<std::uint32_t>(query >> 32);
+    if (platform == UINT32_MAX) actual = macos_version_set(actual);
+    else if (platform != 1) return false;
+    return actual && actual >= required;
+}
+
+static_assert(macos_version_set(0x0b0200) == 0x07e40901);
+static_assert(macos_version_set(0x0b0300) == 0x07e50301);
+static_assert(macos_version_set(0x0e0300) == 0x07e70901);
+static_assert(macos_version_set(0x0e0400) == 0x07e80301);
+
 // The provider identity an unversioned framework path names: "X.framework/X" and "X.framework/Versions/Current/X"
 // are the framework's current version, which a provider is registered under as "X.framework/Versions/<V>/X"
 // (dlopen of the short path, as the Swift concurrency runtime opens CoreFoundation). Other paths as given.
@@ -1116,22 +1142,42 @@ struct ModuleLoader::Implementation {
         static_cast<void>(context.install_function("_dyld_get_active_platform", [](auto& state, auto&) {
             state.x[0] = 1; // PLATFORM_MACOS
         }));
-        static_cast<void>(context.install_function("_dyld_get_image_versions", [this](auto& state, auto& memory) {
+        struct ImageVersions { std::uint32_t sdk{}, minimum{}; };
+        const auto versions = [this](bool program, std::uint64_t header) -> ImageVersions {
+            std::lock_guard lock(mutex);
+            if (program) {
+                if (modules.empty()) return {};
+                header = modules.front()->base;
+            }
+            if (!header) return {};
+            if (const auto* selected = image_at(header)) {
+                if (selected->base != header) return {};
+                return {selected->image.sdk_version(), selected->image.minimum_os()};
+            }
+            if (context.provider_header_at(header) == header) return {0, macos_packed_version};
+            return {};
+        };
+        // dyld_build_version_t is an 8-byte integer aggregate, in x0 for
+        // the program APIs or x1 following the image header. Read the load
+        // commands of the requested image, independent of the host profile.
+        const auto version_query = [this, versions](const char* getter, const char* check, bool program,
+                                                     std::uint32_t ImageVersions::* field) {
+            static_cast<void>(context.install_function(getter, [=](auto& state, auto&) {
+                state.x[0] = versions(program, state.x[0]).*field;
+            }));
+            static_cast<void>(context.install_function(check, [=](auto& state, auto&) {
+                const auto actual = versions(program, state.x[0]).*field;
+                state.x[0] = matches_build_version(actual, state.x[program ? 0 : 1]);
+            }));
+        };
+        version_query("_dyld_get_sdk_version", "_dyld_sdk_at_least", false, &ImageVersions::sdk);
+        version_query("_dyld_get_min_os_version", "_dyld_minos_at_least", false, &ImageVersions::minimum);
+        version_query("_dyld_get_program_sdk_version", "_dyld_program_sdk_at_least", true, &ImageVersions::sdk);
+        version_query("_dyld_get_program_min_os_version", "_dyld_program_minos_at_least", true, &ImageVersions::minimum);
+        static_cast<void>(context.install_function("_dyld_get_image_versions", [this, versions](auto& state, auto& memory) {
             const auto block = state.x[1];
             if (!block) return;
-            std::uint32_t sdk{}, minimum{};
-            {
-                std::lock_guard lock(mutex);
-                const auto* selected = image_at(state.x[0]);
-                if (selected) {
-                    if (selected->base != state.x[0]) return;
-                    sdk = selected->image.sdk_version();
-                    minimum = selected->image.minimum_os();
-                } else {
-                    if (!state.x[0] || context.provider_header_at(state.x[0]) != state.x[0]) return;
-                    minimum = macos_packed_version;
-                }
-            }
+            const auto [sdk, minimum] = versions(false, state.x[0]);
             if (!sdk && !minimum) return;
             const auto invoke = memory.read64(checked_add(block, 16));
             const std::array<std::uint64_t, 4> arguments{block, 1, sdk, minimum};

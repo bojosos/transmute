@@ -8,6 +8,7 @@
 #include <thread_stack_pcs.h>
 
 _Static_assert(sizeof(struct image_offset) == 20, "Darwin compact image offset");
+_Static_assert(sizeof(dyld_build_version_t) == 8, "Darwin version queries take one register");
 static unsigned versions;
 
 __attribute__((noinline, disable_tail_calls))
@@ -42,6 +43,23 @@ static int inspect_frames(void) {
         if (platform == 1 && minimum == (11U << 16) && (!sdk || sdk >= minimum)) ++versions;
     });
     if (versions != 1) return 4;
+    // Both the SDK and minimum version passed to ld64.lld are 11.0.
+    // Neither query should report the running system's version instead.
+    const dyld_build_version_t current = {1, 11U << 16}, later = {1, (11U << 16) + 1};
+    const dyld_build_version_t other = {2, 1}, fall2020 = {UINT32_MAX, 0x07e40901};
+    const dyld_build_version_t spring2021 = {UINT32_MAX, 0x07e50301};
+    if (mh != _dyld_get_prog_image_header() ||
+        dyld_get_program_sdk_version() != current.version || dyld_get_sdk_version(mh) != current.version ||
+        dyld_get_program_min_os_version() != current.version || dyld_get_min_os_version(mh) != current.version)
+        return 15;
+    if (!dyld_program_sdk_at_least(current) || !dyld_program_minos_at_least(current) ||
+        dyld_program_sdk_at_least(later) || dyld_program_minos_at_least(other) ||
+        !dyld_program_sdk_at_least(fall2020) || dyld_program_sdk_at_least(spring2021)) return 16;
+    if (!dyld_sdk_at_least(mh, current) || !dyld_minos_at_least(mh, fall2020) ||
+        dyld_sdk_at_least(mh, other) || dyld_minos_at_least(mh, later) ||
+        dyld_sdk_at_least((const struct mach_header *)pcs[0], current) || dyld_get_sdk_version(NULL)) return 17;
+    const char *path = dyld_image_path_containing_address(pcs[0]);
+    if (!path || !info.dli_fname || strcmp(path, info.dli_fname) || dyld_image_path_containing_address(pcs)) return 18;
     struct image_offset offset;
     uuid_t uuid;
     if (!_dyld_get_image_uuid(mh, uuid) || uuid_is_null(uuid)) return 5;

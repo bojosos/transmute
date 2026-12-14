@@ -27,6 +27,9 @@ UNWIND = ["__Unwind_Resume", "__Unwind_RaiseException", "__Unwind_DeleteExceptio
 DYLD = ["_dlopen", "_dlsym", "_dlclose", "_dlerror", "_dladdr",
         "__dyld_image_count", "__dyld_get_image_header", "__dyld_get_image_name", "__dyld_get_image_vmaddr_slide",
         "_dyld_image_header_containing_address", "_dyld_get_active_platform", "_dyld_get_image_versions",
+        "_dyld_get_sdk_version", "_dyld_get_min_os_version", "_dyld_get_program_sdk_version",
+        "_dyld_get_program_min_os_version", "_dyld_sdk_at_least", "_dyld_minos_at_least",
+        "_dyld_program_sdk_at_least", "_dyld_program_minos_at_least",
         "__dyld_get_dlopen_image_header",
         "__dyld_register_func_for_add_image", "__dyld_register_func_for_remove_image", "__NSGetExecutablePath",
         "__NSGetArgc", "__NSGetArgv", "__NSGetEnviron", "__NSGetProgname", "__NSGetMachExecuteHeader"]
