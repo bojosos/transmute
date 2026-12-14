@@ -427,6 +427,8 @@ struct ObjcRuntime::Impl {
     std::unordered_map<Address, std::shared_ptr<Monitor>> monitors;
     // Hooks the Swift runtime installs (objc_setHook_*); guest functions.
     std::atomic<Address> get_class_hook{0}, image_name_hook{0}, lazy_namer_hook{0};
+    // Both hook publication and updates to the guest debugger word use mutex.
+    Address method_change_hook{}, method_change_counter{};
     struct CopyFixup { Address function, module; };
     std::vector<CopyFixup> copy_fixups;
     // _objc_debug_realized_class_generation_count (guest uint64 data symbol).
@@ -2958,6 +2960,33 @@ struct ObjcRuntime::Impl {
         }
         for (const auto stub : pending) static_cast<void>(load_classref(0, stub));
     }
+    enum class MethodChange : Address { set = 1, exchange = 2, replace = 3, replace_bulk = 4 };
+    // Call after committing changes and dropping the method lock. Each notification
+    // observes the current hook, even if an earlier callback installed another one.
+    void notify_method_change(MethodChange source, Address owner, Address method, Address selectors_or_sel,
+                              Address imps_or_imp, std::uint32_t count = 1) {
+        auto& engine = process.calling_engine();
+        Address hook;
+        {
+            std::lock_guard lock(mutex);
+            engine.write64(method_change_counter, engine.read64(method_change_counter) + count);
+            hook = method_change_hook;
+        }
+        if (!hook) return;
+        // Bulk calls lend their arrays. Other callers need independent storage
+        // for the single pair, including when a hook performs another swizzle.
+        const auto temporary = source == MethodChange::replace_bulk ? Address{} : process.allocate_guest(16);
+        try {
+            if (temporary) {
+                engine.write64(temporary, selectors_or_sel);
+                engine.write64(temporary + 8, imps_or_imp);
+            }
+            const std::array<Address, 6> args{owner, method, count, temporary ? temporary : selectors_or_sel,
+                                              temporary ? temporary + 8 : imps_or_imp, static_cast<Address>(source)};
+            static_cast<void>(engine.invoke_callback(hook, args));
+        } catch (...) { process.release_guest(temporary); throw; }
+        process.release_guest(temporary);
+    }
     void install_swift_support() {
         const auto function = [this](std::string name, transmute::GuestCallHandler handler) {
             return process.install_function(std::move(name), std::move(handler), objc_library);
@@ -3062,19 +3091,31 @@ struct ObjcRuntime::Impl {
         function("_objc_setSuperclass", [set_superclass](auto& s, auto& m) { static_cast<void>(set_superclass(s.x[0], s.x[1], m)); });
         function("__objc_patch_root_of_class", [this](auto& s, auto&) {
             patch_class_root(s.x[0], s.x[1], s.x[2], s.x[3]); });
+        function("__objc_setHook_methodSetImplementation", [this](auto& s, auto& m) {
+            std::lock_guard lock(mutex);
+            // This chain starts with NULL. The installer must see its predecessor
+            // before a concurrent swizzle can enter the new hook.
+            if (s.x[1]) m.write64(s.x[1], method_change_hook);
+            method_change_hook = s.x[0];
+        });
         function("_method_exchangeImplementations", [this](auto& s, auto& m) {
             if (!s.x[0] || !s.x[1]) return;   // objc4: nothing happens
-            std::lock_guard lock(mutex);
-            const auto first = method_owners.find(s.x[0]), second = method_owners.find(s.x[1]);
+            const auto left = s.x[0], right = s.x[1];
+            std::unique_lock lock(mutex);
+            const auto first = method_owners.find(left), second = method_owners.find(right);
             if (first == method_owners.end() || second == method_owners.end()) throw std::runtime_error("invalid Objective-C Method exchange");
-            const auto a = m.read64(s.x[0] + 16), b = m.read64(s.x[1] + 16);
-            m.write64(s.x[0] + 16, b); m.write64(s.x[1] + 16, a);
-            const std::array<std::tuple<Address, Address, Address>, 2> updates{{{s.x[0], first->second, b}, {s.x[1], second->second, a}}};
+            const auto left_sel = m.read64(left), right_sel = m.read64(right);
+            const auto a = m.read64(left + 16), b = m.read64(right + 16);
+            m.write64(left + 16, b); m.write64(right + 16, a);
+            const std::array<std::tuple<Address, Address, Address>, 2> updates{{{left, first->second, b}, {right, second->second, a}}};
             for (const auto& [descriptor, owner, imp] : updates) {
                 auto& entry = cls(owner)->methods.at(m.read64(descriptor));
                 if (entry.descriptor == descriptor) { entry.implementation = imp; entry.root_default = false; }
             }
-            flush_caches({{m.read64(s.x[0]), s.x[0]}, {m.read64(s.x[1]), s.x[1]}});
+            flush_caches({{left_sel, left}, {right_sel, right}});
+            lock.unlock();
+            notify_method_change(MethodChange::exchange, 0, left, left_sel, b);
+            notify_method_change(MethodChange::exchange, 0, right, right_sel, a);
         });
         // A caller-owned snapshot of the occupied (selector, IMP) pairs.
         // Release the cache lock before invoking the guest allocator.
@@ -3653,7 +3694,9 @@ struct ObjcRuntime::Impl {
             const auto cell = arena_allocate(sizeof(Address));
             memory.write64(cell, value);
             process.install_export(objc_library, name, {cell, ExportKind::data});
+            return cell;
         };
+        method_change_counter = debugger_word("_objc_debug_methodSetImplementationCallCount", 0);
         debugger_word("_gdb_objc_realized_classes", debugger.table);
         debugger_word("_objc_debug_class_rw_data_mask", class_data_pointer_mask);
         // objc_headeropt_rw_t belongs to the dyld shared cache. Alchemy
@@ -4340,19 +4383,22 @@ struct ObjcRuntime::Impl {
         for (const bool replace : {false, true}) {
             function(replace ? "_class_replaceMethod" : "_class_addMethod", [this, replace, change_method](auto& s, auto& m) {
                 if (!s.x[0] || !s.x[1]) { s.x[0] = 0; return; }
-                std::lock_guard lock(mutex);
+                std::unique_lock lock(mutex);
                 bool changed = false;
                 const auto old = change_method(m, *cls(s.x[0]), s.x[1], s.x[2], s.x[3], replace, changed);
+                lock.unlock();
+                if (replace && old) notify_method_change(MethodChange::replace, s.x[0], 0, s.x[1], s.x[2]);
                 s.x[0] = replace ? old : changed;
             });
             function(replace ? "_class_replaceMethodsBulk" : "_class_addMethodsBulk", [this, replace, change_method](auto& s, auto& m) {
-                if (replace && !s.x[0]) return;
+                const auto count = static_cast<std::uint32_t>(s.x[4]);
+                if (replace && (!s.x[0] || !count)) return;
                 std::vector<Address> failed;
                 {
                     std::lock_guard lock(mutex);
                     const auto target = s.x[0] ? cls(s.x[0]) : nullptr;
                     bool changed = false;
-                    for (std::uint32_t i = 0; i < static_cast<std::uint32_t>(s.x[4]); ++i) {
+                    for (std::uint32_t i = 0; i < count; ++i) {
                         const auto offset = 8ULL * i;
                         const auto name = m.read64(s.x[1] + offset);
                         if (!target || !name) { if (!replace) failed.push_back(name); continue; }
@@ -4361,7 +4407,8 @@ struct ObjcRuntime::Impl {
                         if (old && !replace) failed.push_back(name);
                     }
                 }
-                if (!replace) s.x[0] = copy_words(failed, s.x[5], m);
+                if (replace) notify_method_change(MethodChange::replace_bulk, s.x[0], 0, s.x[1], s.x[2], count);
+                else s.x[0] = copy_words(failed, s.x[5], m);
             });
         }
         // objc4 SPI the conformance suite links:
@@ -4426,20 +4473,32 @@ struct ObjcRuntime::Impl {
         // IMP method_setImplementation(Method, IMP): nil, changing nothing, for a NULL Method or IMP (objc4's
         // _method_setImplementation; Qt's swizzling passes method_getImplementation of a method that may be missing).
         // A Method this runtime does not hold stays an error: its dispatch would not change.
-        const auto set_imp = [this](auto& s, auto& m, bool raw) { if (!s.x[0] || !s.x[1]) { s.x[0] = 0; return; }
-            std::lock_guard lock(mutex); const auto owner = method_owners.find(s.x[0]);
+        const auto set_imp = [this](auto& s, auto& m, bool raw) {
+            const auto method = s.x[0], replacement = s.x[1];
+            if (!method || (raw && !replacement)) { s.x[0] = 0; return; }
+            std::unique_lock lock(mutex);
+            const auto owner = method_owners.find(method);
             if (owner == method_owners.end()) {
                 std::ostringstream message;
                 message << "method_setImplementation: Method 0x" << std::hex << s.x[0] << " is not one of this runtime's";
                 throw std::runtime_error(message.str());
             }
-            const auto previous = m.read64(s.x[0] + 16); m.write64(s.x[0] + 16, s.x[1]);
-            auto& value = cls(owner->second)->methods.at(m.read64(s.x[0]));
-            if (value.descriptor == s.x[0]) {
-                value.implementation = s.x[1];
-                if (!raw) value.root_default = false;
+            const auto sel = m.read64(method);
+            Address previous{};
+            if (replacement) {
+                previous = m.read64(method + 16);
+                m.write64(method + 16, replacement);
+                auto& value = cls(owner->second)->methods.at(sel);
+                if (value.descriptor == method) {
+                    value.implementation = replacement;
+                    if (!raw) value.root_default = false;
+                }
+                if (!raw) flush_caches();
             }
-            if (!raw) flush_caches();
+            lock.unlock();
+            // A nil IMP leaves dispatch unchanged, but the public API still
+            // reports the call for a non-null Method. Raw writes never do.
+            if (!raw) notify_method_change(MethodChange::set, 0, method, sel, replacement);
             s.x[0] = previous;
         };
         function("_method_setImplementation", [set_imp](auto& s, auto& m) { set_imp(s, m, false); });

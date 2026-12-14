@@ -682,6 +682,71 @@ void test_inherited_properties() {
     f.call("_objc_disposeClassPair", {child});
     require(f.call("_class_getProperty", {parent, name}) == property, "subclass disposal removed a parent declaration");
 }
+void test_method_implementation_hooks() {
+    Fixture f;
+    const auto counter = f.process.resolve(alchemy::objc_library, "_objc_debug_methodSetImplementationCallCount");
+    require(counter && counter->kind == alchemy::ExportKind::data, "missing method change debugger word");
+    const auto total = [&] { return f.engine.read64(counter->address); };
+    const auto cls = f.runtime.register_native_class("HookOwner", f.runtime.find_class("NSObject"));
+    const auto a = f.runtime.selector("alpha"), b = f.runtime.selector("beta");
+    const auto c = f.runtime.selector("gamma"), d = f.runtime.selector("delta");
+    const auto one = f.engine.register_guest_call([](auto& s, auto&) { s.x[0] = 1; });
+    const auto two = f.engine.register_guest_call([](auto& s, auto&) { s.x[0] = 2; });
+    const auto three = f.engine.register_guest_call([](auto& s, auto&) { s.x[0] = 3; });
+    const auto types = f.string("Q@:");
+    require(f.call("_class_addMethod", {cls, a, one, types}) &&
+            f.call("_class_addMethod", {cls, b, two, types}) && !total(), "initial additions counted as replacements");
+    const auto first = f.call("_class_getInstanceMethod", {cls, a}), second = f.call("_class_getInstanceMethod", {cls, b});
+    f.call("__method_setImplementationRawUnsafe", {first, two});
+    require(!total() && f.call("_method_setImplementation", {first, one}) == two && total() == 1,
+            "counter depended on a hook or included raw writes");
+
+    // The guest chains its predecessor. Capture the six hook arguments and
+    // the debugger word as seen during each notification.
+    using Event = std::array<Address, 7>;
+    std::vector<Event> events;
+    const auto previous = f.process.allocate_guest(16);
+    const auto names = f.process.allocate_guest(16), imps = f.process.allocate_guest(16);
+    f.engine.write64(previous, UINT64_MAX);
+    const auto record = f.engine.register_guest_call([&](auto& s, auto& m) {
+        require(s.x[2] == 1 || s.x[2] == 2, "wrong method hook array size");
+        if (s.x[5] == 4) require(s.x[3] == names && s.x[4] == imps, "bulk hook lost the caller's arrays");
+        for (Address i = 0; i < s.x[2]; ++i) {
+            const auto sel = m.read64(s.x[3] + 8 * i), imp = m.read64(s.x[4] + 8 * i);
+            const auto method = s.x[1] ? s.x[1] : f.call("_class_getInstanceMethod", {s.x[0], sel});
+            require(method && (!imp || f.call("_method_getImplementation", {method}) == imp),
+                    "hook could not observe a committed replacement");
+            events.push_back({s.x[0], s.x[1], s.x[2], sel, imp, s.x[5], total()});
+        }
+    });
+    f.call("__objc_setHook_methodSetImplementation", {record, previous});
+    require(!f.engine.read64(previous), "first method hook had a predecessor");
+    unsigned calls{};
+    const auto head = f.engine.register_guest_call([&](auto& s, auto& m) {
+        ++calls;
+        const std::array<Address, 6> args{s.x[0], s.x[1], s.x[2], s.x[3], s.x[4], s.x[5]};
+        static_cast<void>(f.engine.invoke_callback(m.read64(previous + 8), args));
+    });
+    f.call("__objc_setHook_methodSetImplementation", {head, previous + 8});
+    require(f.engine.read64(previous + 8) == record, "method hook did not receive its predecessor");
+    require(f.call("_method_setImplementation", {first, three}) == one, "hook changed the old IMP result");
+    f.call("_method_exchangeImplementations", {first, second});
+    require(f.call("_class_replaceMethod", {cls, a, one, 0}) == two &&
+            !f.call("_class_replaceMethod", {cls, c, two, types}), "wrong previous IMP after exchange");
+    f.engine.write64(names, b); f.engine.write64(names + 8, d);
+    f.engine.write64(imps, one); f.engine.write64(imps + 8, three);
+    f.call("_class_replaceMethodsBulk", {cls, names, imps, 0, 2});
+    f.call("_class_replaceMethodsBulk", {cls, names, imps, 0, 0});
+    f.call("_method_exchangeImplementations", {first, 0});
+    f.call("_method_setImplementation", {0, two});
+    f.call("__method_setImplementationRawUnsafe", {first, three});
+    require(!f.call("_method_setImplementation", {first, 0}) && f.call("_method_getImplementation", {first}) == three,
+            "null IMP must leave dispatch unchanged");
+    require(calls == 6 && total() == 8 && events == std::vector<Event>{
+        {0, first, 1, a, three, 1, 2}, {0, first, 1, a, two, 2, 3}, {0, second, 1, b, three, 2, 4},
+        {cls, 0, 1, a, one, 3, 5}, {cls, 0, 2, b, one, 4, 7}, {cls, 0, 2, d, three, 4, 7},
+        {0, first, 1, a, 0, 1, 8}}, "wrong method change notifications, order or counter");
+}
 void test_dynamic_registration() {
     Fixture f; const auto name = f.string("Dynamic"), root = f.runtime.find_class("NSObject");
     require(f.call("_class_getInstanceSize", {f.call("_object_getClass", {root})}) == 40,
@@ -1603,7 +1668,7 @@ int main() {
         test_main_queue_dealloc();
         test_initializing_thread_data();
         test_concurrent_initialization();
-        test_inherited_properties(); test_dynamic_registration();
+        test_inherited_properties(); test_method_implementation_hooks(); test_dynamic_registration();
         test_protected_transaction_rollback();
         test_protocols();
         test_patch_class_root();
