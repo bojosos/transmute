@@ -139,7 +139,11 @@ public:
     void bind(transmute::GuestMemory& memory, std::uint64_t load_base,
               const SymbolResolver& resolver) const;
     [[nodiscard]] std::size_t fixup_count() const noexcept { return fixups_.size(); }
-    void protect(transmute::GuestMemory& memory, std::uint64_t load_base) const;
+    // A loader that publishes methods during registration must finish code
+    // protection first, but still needs to patch non-executable metadata.
+    enum class Protection { all, executable, non_executable };
+    void protect(transmute::GuestMemory& memory, std::uint64_t load_base,
+                 Protection selection = Protection::all) const;
     [[nodiscard]] std::optional<std::uint64_t> exported_symbol(
         std::string_view name, std::uint64_t load_base) const;
     [[nodiscard]] std::vector<std::uint64_t> initializers(

@@ -1442,7 +1442,7 @@ void MachOImage::bind(transmute::GuestMemory& memory, std::uint64_t load_base,
     std::vector<Fixup>().swap(fixups_);
 }
 
-void MachOImage::protect(transmute::GuestMemory& memory, std::uint64_t load_base) const {
+void MachOImage::protect(transmute::GuestMemory& memory, std::uint64_t load_base, Protection selection) const {
     valid_load_base(load_base, image_size_);
     for (std::size_t index = 0; index < segments_.size(); ++index) {
         const auto& segment = segments_[index];
@@ -1450,8 +1450,10 @@ void MachOImage::protect(transmute::GuestMemory& memory, std::uint64_t load_base
         if (index == reserved_tail_segment_ && reserved_tail_mapped_ == 0) continue;
         const auto permissions = (segment.flags & 0x10U) != 0
             ? segment.initial_permissions & ~2U : segment.initial_permissions;
+        const bool executable = (permissions & 4U) != 0;
+        if (selection != Protection::all && executable != (selection == Protection::executable)) continue;
         memory.set_memory_access(relocated(segment, preferred_base_, load_base),
-            (permissions & 1U) != 0, (permissions & 2U) != 0, (permissions & 4U) != 0);
+            (permissions & 1U) != 0, (permissions & 2U) != 0, executable);
     }
 }
 

@@ -742,8 +742,8 @@ struct ModuleLoader::Implementation {
             if (type == 0xa) for (std::uint64_t offset = 0; offset < section.size; offset += 8) {
                 const auto function = memory.read64(address + offset);
                 const auto target = memory.query_region(function);
-                // Executable permissions are installed after this metadata pass.
                 if (!target || (function & 3U) != 0) throw std::runtime_error("invalid module finalizer address");
+                if (!target->executable) throw std::runtime_error("module finalizer is not executable code");
             }
         }
         if (tls_begin != UINT64_MAX || !tls.descriptors.empty()) {
@@ -828,29 +828,26 @@ struct ModuleLoader::Implementation {
 #endif
                     return address;
                 });
+            // prepare_images may attach a category to a class already in use.
+            // Another thread can dispatch to its new IMP as soon as the runtime
+            // drops its lock. Finish binding and register code for the entire
+            // batch before exposing any of those methods.
+            module.image.protect(context.main_engine(), module.base, MachOImage::Protection::executable);
+            added.push_back(&module);
             if (perf::enabled() && utf8(module.image.source()).find("cpython-") != std::string::npos)
                 perf::phase("first Python extension module (dlopen)");
         }
         perf::phase("loader: bound");
-        for (auto* module : preparation_order(first)) images.push_back(metadata(*module));
+        for (auto* module : preparation_order(first)) {
+            images.push_back(metadata(*module));
+            static_cast<void>(module->image.initializers(context.main_engine(), module->base));
+        }
         perf::phase("loader: image metadata read");
         if (context.prepare_images) context.prepare_images(images);
         perf::phase("loader: Objective-C/CF images prepared");
-        for (std::size_t index = first; index < modules.size(); ++index) {
-            auto& module = *modules[index];
-            module.image.protect(context.main_engine(), module.base);
-            // Validate constructor addresses before publishing any module.
-            static_cast<void>(module.image.initializers(context.main_engine(), module.base));
-            for (const auto& segment : module.image.segments()) for (const auto& section : segment.sections) {
-                if ((section.flags & 0xffU) != 0xa) continue;
-                const auto address = module.base + section.address - module.image.preferred_base();
-                for (std::uint64_t offset = 0; offset < section.size; offset += 8) {
-                    const auto target = context.main_engine().query_region(context.main_engine().read64(address + offset));
-                    if (!target || !target->executable) throw std::runtime_error("module finalizer is not executable code");
-                }
-            }
-            added.push_back(&module);
-        }
+        // Selector and protocol fixups can still target __DATA_CONST until here.
+        for (auto* module : added)
+            module->image.protect(context.main_engine(), module->base, MachOImage::Protection::non_executable);
         perf::phase("loader: protected and validated");
         // Keep dyld's public image list in discovery order (main at index 0).
         std::ranges::sort(images, {}, &ImageRuntimeInfo::module_id);

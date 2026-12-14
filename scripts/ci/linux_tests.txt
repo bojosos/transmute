@@ -41,6 +41,7 @@ alchemy_fx_table_shadow
 alchemy_fx_table_shadow_off
 alchemy_fx_tlv
 alchemy_fx_vm_ranges
+alchemy_fx_loader_registration
 alchemy_gui_accelerate
 alchemy_gui_accessibility
 alchemy_gui_appkit_api

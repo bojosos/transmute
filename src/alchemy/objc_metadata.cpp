@@ -257,8 +257,8 @@ private:
             });
         })) malformed("method implementation outside executable image code");
         const auto region = memory_.query_region(address);
-        // Loader preparation precedes final permissions. The published code ranges
-        // carry the checked executable segment permissions; current mappings are writable.
+        // The image ranges above check the declared executable segments.
+        // Decoding also requires a readable mapping, including for supplied images.
         if (!region || !region->readable)
             malformed("method implementation is not readable mapped code");
     }

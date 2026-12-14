@@ -16,8 +16,8 @@
 namespace {
 
 constexpr std::uint64_t preferred = 0x100000000ULL;
-// This suite links the reference engine. Its optional x64 JIT is
-// Windows-only. Exercise the loader through the interpreter everywhere.
+// The full suite uses the reference engine, whose optional x64 JIT is
+// Windows-only. The registration check also runs in its own FX process.
 #if defined(_WIN32) && (defined(_M_X64) || defined(__x86_64__))
 constexpr bool reference_jit = true;
 #else
@@ -282,17 +282,74 @@ void parser_tests() {
     fails([&] { static_cast<void>(alchemy::MachOImage::parse(fat)); }, "overlapping");
 }
 
-void persistent_loader_tests() {
-    const auto directory = std::filesystem::temp_directory_path() /
+struct LoaderFiles {
+    const std::filesystem::path directory = std::filesystem::temp_directory_path() /
         ("alchemy-loader-" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
-    std::filesystem::create_directory(directory);
-    struct Cleanup { std::filesystem::path path; ~Cleanup() { std::error_code error; std::filesystem::remove_all(path, error); } } cleanup{directory};
-    const auto write = [&](std::string_view name, const std::vector<std::uint8_t>& bytes) {
+    LoaderFiles() { expect(std::filesystem::create_directory(directory), "cannot create loader test directory"); }
+    ~LoaderFiles() { std::error_code error; std::filesystem::remove_all(directory, error); }
+    std::filesystem::path write(std::string_view name, const std::vector<std::uint8_t>& bytes) const {
         const auto path = directory / name;
         std::ofstream output(path, std::ios::binary);
         output.write(reinterpret_cast<const char*>(bytes.data()), static_cast<std::streamsize>(bytes.size()));
         expect(static_cast<bool>(output), "cannot write authored test image"); return path;
+    }
+};
+
+void registration_order_tests() {
+    const LoaderFiles files;
+    transmute::ReferenceEngine engine(transmute::ExecutionStart{preferred + 0x500});
+    alchemy::ProcessContext context(engine, [](unsigned, std::span<const std::uint8_t> bytes) { return alchemy::OutputResult{bytes.size(), 0}; });
+    context.working_directory = files.directory;
+    alchemy::ModuleLoader loader(context, files.write("main", image()));
+    static_cast<void>(loader.load_main());
+    loader.initialize({});
+
+    // At the instant a category becomes visible, a running thread can jump
+    // directly to its IMP. Exercise this window without relying on scheduling.
+    std::uint64_t base{};
+    const auto verify = [&](bool registering) {
+        const auto code = engine.query_region(base + 0x500);
+        const auto data = engine.query_region(base + 0x1000);
+        expect(code && code->readable && code->executable && !code->writable, "bundle code was not RX at registration");
+        expect(data && data->readable && !data->executable && data->writable == registering,
+               "bundle constants must be writable only for registration fixups");
     };
+    context.prepare_images = [&](std::span<const alchemy::ImageRuntimeInfo> images) {
+        expect(images.size() == 1 && !base, "unexpected bundle registration");
+        base = images.front().begin;
+        verify(true);
+        engine.write64(base + 0x1000, base + 0x500);
+        expect(engine.invoke_callback(engine.read64(base + 0x1000), std::span<const std::uint64_t>{}) == 7,
+               "bundle code was not callable during registration");
+    };
+
+    // Reuse the two-section data layout for an invalid terminator list.
+    // A mapped data pointer must be rejected before the runtime sees the image.
+    constexpr auto data_segment = 32 + 72;
+    auto invalid = image(8, true);
+    constexpr auto section = data_segment + 72;
+    text(invalid, section, "__mod_term_func");
+    put32(invalid, section + 64, 0xa);
+    put32(invalid, section + 80 + 64, 0);
+    put64(invalid, 0x1000, preferred + 0x1000);
+    const auto rejected = files.write("invalid.bundle", invalid);
+    fails([&] { static_cast<void>(loader.open(rejected.string(), 2)); }, "module finalizer is not executable");
+    expect(!base && context.images().size() == 1, "invalid bundle was exposed to the runtime");
+
+    auto plugin = image(8);
+    put32(plugin, data_segment + 68, 0x10); // SG_READ_ONLY
+    const auto source = files.write("category.bundle", plugin);
+    static_cast<void>(loader.open(source.string(), 2));
+    expect(base && context.images().back().begin == base, "registered bundle was not published");
+    verify(false);
+    expect(engine.read64(base + 0x1000) == base + 0x500, "registration fixup was lost");
+    context.prepare_images = {};
+}
+
+void persistent_loader_tests() {
+    const LoaderFiles files;
+    const auto& directory = files.directory;
+    const auto write = [&](std::string_view name, const auto& bytes) { return files.write(name, bytes); };
     auto executable = image();
     const auto symbols = command(executable, 0x2, 24);
     put32(executable, symbols + 8, 0x2600); put32(executable, symbols + 12, 4);
@@ -630,6 +687,10 @@ void fixture_tests(const std::filesystem::path& main, const std::string& plugin)
 
 int main(int argc, char** argv) {
     try {
+        registration_order_tests();
+#ifdef ALCHEMY_FX_LOADER_REGISTRATION_ONLY
+        std::cout << "Alchemy FX loader registration tests passed\n";
+#else
         parser_tests();
         persistent_loader_tests();
         libsystem_unwinder_reexport_tests();
@@ -640,6 +701,7 @@ int main(int argc, char** argv) {
             std::cout << "Parsed " << inspected.imports().size() << " imports, " << inspected.exports().size() << " exports\n";
         } else expect(argc == 1, "expected executable and plugin fixture paths");
         std::cout << "Alchemy loader expansion tests passed\n";
+#endif
         return 0;
     } catch (const std::exception& error) { std::cerr << error.what() << '\n'; return 1; }
 }
