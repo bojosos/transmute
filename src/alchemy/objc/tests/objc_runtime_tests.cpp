@@ -564,6 +564,28 @@ void test_zone_copy_and_weak_cleanup() {
     require(!f.engine.read64(weak), "new weak referent must clear the slot");
 }
 
+void test_weak_load_during_association_cleanup() {
+    Fixture f;
+    auto& objects = f.process.objects();
+    // A provider-owned instance can reach final cleanup without sending
+    // NSObject's -dealloc. Dropping its associations can reenter libobjc.
+    const auto object = objects.create(8, f.runtime.find_class("NSObject"));
+    const auto slots = f.process.allocate_guest(16);
+    require(f.call("_objc_initWeak", {slots, object}) == object, "register provider weak reference");
+    f.call("_objc_moveWeak", {slots + 8, slots});
+    unsigned cleared = 0;
+    objects.set_association_clearer([&](Address owner) {
+        ++cleared;
+        require(owner == object && f.engine.read64(slots + 8) == owner, "weak slot missing during cleanup");
+        require(!f.call("_objc_loadWeakRetained", {slots + 8}), "weak load revived a retired instance");
+    });
+    objects.require(object)->has_associations = true;
+    objects.release(object);
+    objects.set_association_clearer({});
+    require(cleared == 1 && !f.engine.read64(slots) && !f.engine.read64(slots + 8),
+            "association or moved weak slot survived cleanup");
+}
+
 // The runtime API beyond dispatch: versions, method type queries, ivars by Ivar and by name,
 // indexed ivars, object_copy, run-time properties, sel_isMapped, outlined ARC calls.
 void test_runtime_api() {
@@ -1011,6 +1033,7 @@ int main(int argc, char** argv) {
         }
         if (!bench_only) test_runtime_api();
         if (!bench_only) test_zone_copy_and_weak_cleanup();
+        if (!bench_only) test_weak_load_during_association_cleanup();
         if (!bench_only) test_ownership_dispatch();
         if (!bench_only) test_protocol_selector_binding();
         if (!bench_only) test_concurrent_flush();

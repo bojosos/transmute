@@ -439,6 +439,7 @@ struct ObjcRuntime::Impl {
     struct WeakTarget {
         Address object;
         Address external_retain;  // retainWeakReference for guest-managed storage
+        bool block;               // uses the Blocks runtime's reference count
     };
     std::unordered_map<Address, WeakTarget> weak_targets;
     std::unordered_map<Address, std::vector<Address>> weak_referrers;
@@ -2366,9 +2367,9 @@ struct ObjcRuntime::Impl {
         }
         weak_targets.erase(found);
     }
-    void weak_register(Address location, Address object, Address external_retain) {
-        weak_targets[location] = {object, external_retain};
-        weak_referrers[object].push_back(location);
+    void weak_register(Address location, WeakTarget target) {
+        weak_targets[location] = target;
+        weak_referrers[target.object].push_back(location);
     }
     bool is_block(Address object) { return object && !immortal(object) && class_record(object_class(object)).block; }
     // Blocks keep their references in their flag word. For other objects the
@@ -2405,7 +2406,7 @@ struct ObjcRuntime::Impl {
             if (block) { if (!blocks_call("___alchemy_block_weak", object)) object = 0; }
             else if (tracked && object && !process.objects().mark_weakly_referenced(object) && !external_retain) object = 0;
             process.calling_engine().write64(location, object);
-            if (tracked && object) weak_register(location, object, external_retain);
+            if (tracked && object) weak_register(location, {object, external_retain, block});
         }
         if (tracked && !block && !object && !or_nil) {
             std::ostringstream error;
@@ -2429,10 +2430,14 @@ struct ObjcRuntime::Impl {
             // object until its own atomic try-retain completes. The callback
             // may reenter the weak API. Do not retain or release it twice.
             const auto target = weak_targets.find(location);
-            if (target != weak_targets.end() && target->second.object == object && target->second.external_retain)
+            const bool registered = target != weak_targets.end() && target->second.object == object;
+            if (registered && target->second.external_retain)
                 return (invoke_imp(target->second.external_retain, {object, sel_retain_weak}) & 0xff) ? object : 0;
-            // A weakly referenced block is cleared before its memory is freed, so it is readable here.
-            if (is_block(object)) return blocks_call("__Block_tryRetain", object) ? object : 0;
+            // Association cleanup can reenter here after the store has retired
+            // an instance, but before zeroing its weak slots. Use the registered
+            // ownership route so ordinary objects are pinned before any isa lookup.
+            if (registered ? target->second.block : is_block(object))
+                return blocks_call("__Block_tryRetain", object) ? object : 0;
             // A store reference pins the object until a custom retain has run.
             if (!process.objects().try_retain(object)) return 0;
         }
@@ -2462,12 +2467,11 @@ struct ObjcRuntime::Impl {
         auto& memory = process.calling_engine();
         const auto object = memory.read64(source);
         const auto found = weak_targets.find(source);
-        const bool tracked = found != weak_targets.end();
-        const auto external_retain = tracked ? found->second.external_retain : 0;
-        if (tracked) weak_unregister(source);
+        const auto target = found != weak_targets.end() ? found->second : WeakTarget{};
+        if (found != weak_targets.end()) weak_unregister(source);
         weak_targets.erase(destination);
         memory.write64(destination, object);
-        if (tracked && object) weak_register(destination, object, external_retain);
+        if (object && target.object == object) weak_register(destination, target);
         memory.write64(source, 0);
     }
     std::string diagnostic_prefix() {
