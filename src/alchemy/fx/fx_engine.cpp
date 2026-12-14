@@ -656,7 +656,16 @@ struct FxEngine::Shared {
     struct Registration {
         FxEngine* engine{};
         unsigned count{};
+        bool outer_run{};
         std::uint64_t probe{};   // at most one queued pause request per registration
+
+        void request_pause(fx::GuestContext& ctx, const std::shared_ptr<Shared>& shared) {
+            const auto id = shared->pause_id.load();
+            fx::request_interrupt(ctx, [weak = std::weak_ptr<Shared>(shared), id](fx::GuestContext& target) {
+                if (const auto owner = weak.lock()) owner->pause_interrupt(target, id);
+            });
+            probe = id;
+        }
     };
     std::map<fx::GuestContext*, Registration> running;
     std::atomic<bool> stopping{false};
@@ -670,6 +679,7 @@ struct FxEngine::Shared {
     // pause state and guest registration changes are under stop_lock.
     std::atomic<std::uint64_t> pause_id{};
     std::uint64_t next_pause{};
+    std::set<FxEngine*> starting;   // pinned by the caller until acquisition finishes
     std::size_t remaining{};
     bool held{}, cancelled{};
     std::condition_variable pause_changed;
@@ -1465,6 +1475,7 @@ bool FxEngine::ForkPause::release() noexcept {
     if (shared->pause_id != id_) return false;
     const bool success = shared->held && !shared->cancelled;
     shared->pause_id = 0;
+    shared->starting.clear();
     shared->pause_changed.notify_all();
     return success;
 }
@@ -1486,11 +1497,15 @@ FxEngine::ForkPause FxEngine::try_pause_for_fork(std::span<FxEngine* const> work
     // allocation failure after only some of the interrupts were queued.
     ForkPause pause;
     std::unique_lock lock(shared_->stop_lock);
-    if (shared_->stopping || shared_->pause_id || shared_->running.size() != expected.size()) return {};
+    if (shared_->stopping || shared_->pause_id || shared_->running.size() > expected.size()) return {};
     for (const auto& [ctx, entry] : shared_->running) {
-        if (entry.count != 1 || entry.probe || !expected.erase(entry.engine) ||
+        if (!entry.outer_run || entry.count != 1 || entry.probe || !expected.erase(entry.engine) ||
             (ctx == caller) != (entry.engine == this)) return {};
     }
+    if (expected.contains(this)) return {};
+    // pthread_create can return before the worker enters run(). Account for
+    // those workers now. Only their first outer runs may join this roster.
+    shared_->starting = std::move(expected);
     pause.shared_ = shared_;
     pause.id_ = ++shared_->next_pause;
     shared_->remaining = workers.size();
@@ -1499,10 +1514,7 @@ FxEngine::ForkPause FxEngine::try_pause_for_fork(std::span<FxEngine* const> work
     for (auto& [ctx, entry] : shared_->running) {
         if (ctx == caller) continue;
         if (Clock::now() >= deadline) return {};
-        fx::request_interrupt(*ctx, [weak = std::weak_ptr<Shared>(shared_), id = pause.id_](fx::GuestContext& target) {
-            if (const auto shared = weak.lock()) shared->pause_interrupt(target, id);
-        });
-        entry.probe = pause.id_;
+        entry.request_pause(*ctx, shared_);
     }
     shared_->pause_changed.wait_until(lock, deadline, [&] {
         return shared_->cancelled || shared_->remaining == 0;
@@ -1512,7 +1524,7 @@ FxEngine::ForkPause FxEngine::try_pause_for_fork(std::span<FxEngine* const> work
     return pause;
 }
 
-bool FxEngine::enter_guest(void* guest_context) {
+bool FxEngine::enter_guest(void* guest_context, bool from_run) {
     auto* ctx = static_cast<fx::GuestContext*>(guest_context);
     // The owning thread cannot leave the outer frame while a callback
     // runs. Its registration already covers stop interrupts, including a
@@ -1529,12 +1541,25 @@ bool FxEngine::enter_guest(void* guest_context) {
     }
     std::lock_guard lock(shared_->stop_lock);
     if (shared_->stopping.load()) return false;
-    shared_->check_pause_entry();
+    const bool outer_run = from_run && !depth_ && !ctx->nesting;
+    const bool joining = shared_->pause_id && outer_run && !main_ && !shared_->cancelled &&
+                         !shared_->running.contains(ctx) && shared_->starting.contains(this);
+    if (!joining) shared_->check_pause_entry();
     auto& entry = shared_->running[ctx];
-    if (!entry.count) entry.engine = this;
+    if (!entry.count) {
+        entry.engine = this;
+        entry.outer_run = outer_run;
+    }
     ++entry.count;
     if (!depth_) stack_->outer_context = ctx;
     ++depth_;
+    if (joining) {
+        shared_->starting.erase(this);
+        // The dispatcher handles this after stack setup and before the
+        // first guest instruction. A failed enqueue cancels the fork only.
+        try { entry.request_pause(*ctx, shared_); }
+        catch (...) { shared_->cancel_pause(); }
+    }
     return true;
 }
 
@@ -1687,7 +1712,7 @@ RunResult FxEngine::run(std::uint64_t) {
     ActiveEngine active(this);
     const bool outermost = depth_ == 0;
     auto& ctx = fx::ensure_thread_context();
-    if (!enter_guest(&ctx)) {
+    if (!enter_guest(&ctx, true)) {
         // The process is stopping: this thread runs no guest code.
         if (!outermost) throw ThreadUnwind{};
         return {shared_->stop_status.load(), 0};

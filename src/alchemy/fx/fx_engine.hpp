@@ -185,9 +185,10 @@ public:
         std::shared_ptr<Shared> shared_;
         std::uint64_t id_{};
     };
-    // Supply every other active run, with its lifetime pinned. No provider
-    // locks may be held while collecting safe points. Keep the guard entirely
-    // inside this handler and do not call back into the guest while holding it.
+    // Supply every other scheduled run, with its lifetime pinned. Workers
+    // still starting must register and park within the same timeout. Do not
+    // hold provider locks while collecting safe points or call back into the
+    // guest while holding the guard. Keep it entirely inside this handler.
     [[nodiscard]] ForkPause try_pause_for_fork(std::span<FxEngine* const> workers,
                                                std::chrono::milliseconds timeout);
     std::uint64_t invoke_callback(std::uint64_t address, std::uint64_t argument);
@@ -298,7 +299,7 @@ private:
              std::uint64_t stack_size);
     void ensure_stack();
     void enter_thread();
-    bool enter_guest(void* guest_context);
+    bool enter_guest(void* guest_context, bool from_run = false);
     void leave_guest(void* guest_context) noexcept;
     void leave_thread() noexcept;
     std::uint64_t call_registers(fx::GuestContext& context, std::uint64_t address,

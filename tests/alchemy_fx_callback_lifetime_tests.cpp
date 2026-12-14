@@ -270,7 +270,11 @@ void fork_pause(FxEngine& host) {
         auto& parent = static_cast<FxEngine&>(memory);
         auto inactive = parent.fork_thread(loop, 0);
         require(!inactive->materialized_stack_bounds().first, "stack query allocated a suspended stack");
-        require(!parent.try_pause_for_fork(std::array{inactive.get()}, 1s), "paused an inactive pthread");
+        // A scheduled worker that never shows up must consume the registration
+        // deadline, not fail the instant the caller inspects the active list.
+        const auto deadline = std::chrono::steady_clock::now() + 20ms;
+        require(!parent.try_pause_for_fork(std::array{inactive.get()}, 20ms), "paused an inactive pthread");
+        require(std::chrono::steady_clock::now() >= deadline, "did not wait for expected worker registration");
         require(parent.try_pause_for_fork({}, 1s).release(), "empty pause failed");
         reject_unsafe_workers(parent, loop);
 
@@ -279,6 +283,19 @@ void fork_pause(FxEngine& host) {
         const std::array workers{spinner.engine.get()};
         require(!parent.try_pause_for_fork({}, 1s), "omitted a running guest thread");
         require(!parent.try_pause_for_fork(std::array{inactive.get()}, 1s), "accepted the wrong worker");
+        {
+            // As with pthread_create immediately followed by fork, either
+            // thread may win the race to register. Both must end up parked.
+            LoopWorker starting(parent, loop);
+            auto pause = parent.try_pause_for_fork(std::array{spinner.engine.get(), starting.engine.get()}, 5s);
+            require(pause && starting.engine->materialized_stack_bounds().first, "missed a starting worker");
+            spinner.control = 2;
+            require(pause.release(), "lost a worker while collecting the starting pthread");
+            spinner.await_ack();
+            starting.await_ack();
+            starting.control = 0;
+            require(starting.exit_code() == 42, "starting worker did not resume after release");
+        }
         struct CaptureFailure {};
         try {
             auto pause = parent.try_pause_for_fork(workers, 5s);
