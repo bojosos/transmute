@@ -310,6 +310,14 @@ void files_bundles_and_notifications() {
     const auto url = f.send(cls("NSURL"), "fileURLWithPath:", {f.string(guest + "/made")});
     require(f.cf.utf8(f.send(url, "path")) == guest + "/made" && f.send(url, "hasDirectoryPath") == 1, "fileURLWithPath: did not detect the directory");
     const auto directory_key = f.engine.read64(f.process.resolve(alchemy::foundation_library, "_NSURLIsDirectoryKey")->address);
+    const auto system_url = f.send(cls("NSURL"), "fileURLWithPath:", {system_library});
+    const auto system_properties = f.send(system_url, "resourceValuesForKeys:error:", {f.send(cls("NSArray"), "arrayWithObject:", {directory_key}), 0});
+    require(f.send(system_url, "hasDirectoryPath") && f.send(f.send(system_properties, "objectForKey:", {directory_key}), "boolValue") &&
+        f.send(manager, "isReadableFileAtPath:", {system_library}) && !f.send(manager, "isWritableFileAtPath:", {system_library}),
+        "NSURL and NSFileManager disagree about the guest System library");
+    const auto fonts = f.string("/System/Library/Fonts");
+    if (f.send(manager, "fileExistsAtPath:", {fonts}))
+        require(!f.send(manager, "isWritableFileAtPath:", {fonts}), "the guest font view is read-only");
     const auto properties = f.send(url, "resourceValuesForKeys:error:", {f.send(cls("NSArray"), "arrayWithObject:", {directory_key}), 0});
     require(f.send(f.send(properties, "objectForKey:", {directory_key}), "boolValue") == 1, "resourceValuesForKeys: wrong");
     const auto bundle = f.send(cls("NSBundle"), "mainBundle");

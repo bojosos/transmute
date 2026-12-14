@@ -258,6 +258,27 @@ void url_resources_and_volumes() {
     require(property(file, "VolumeIsLocalKey").second == truth, "temporary directory volume is not local");
     require(f.engine.read64(f.exported("_kCFURLVolumeIsEjectableKey")) == key("VolumeIsEjectableKey"), "CF and NS URL keys differ");
     require(property(missing, "IsDirectoryKey") == std::pair{std::uint64_t{0}, std::uint64_t{0}}, "unreachable item reported a property");
+    const auto system_url = f.cf.file_url("/System", true);
+    const auto absent = f.cf.file_url("/System/Library/Frameworks/Absent.framework", true);
+    require(property(system_url, "IsDirectoryKey").second == truth && property(system_url, "IsReadableKey").second == truth &&
+        property(system_url, "IsWritableKey").second == falsity && property(system_url, "IsVolumeKey").second == falsity,
+        "provider directory URL properties disagree with stat and access");
+    require(property(absent, "IsDirectoryKey").first == 0, "an absent framework acquired URL properties");
+    const auto children = f.call("CFURLEnumeratorCreateForDirectoryURL", {0, system_url, 0, 0});
+    const auto child = f.context.allocate_guest(8);
+    std::vector<std::string> paths;
+    for (std::uint64_t result; (result = f.call("CFURLEnumeratorGetNextURL", {children, child, 0})) != 2;) {
+        require(result == 1, "provider directory URL enumeration failed");
+        const auto url = f.engine.read64(child);
+        require(f.call("CFURLHasDirectoryPath", {url}) && property(url, "IsDirectoryKey").second == truth,
+            "provider URL lost its directory type");
+        paths.push_back(f.cf.url_path(url));
+    }
+    std::sort(paths.begin(), paths.end());
+    require(paths == std::vector<std::string>{"/System/Applications", "/System/Library"}, "provider URL entries differ from readdir");
+    f.release(children);
+    f.release(absent);
+    f.release(system_url);
     const auto unknown = f.cf.string("NSURLNoSuchPropertyKey");
     f.engine.write64(value, 1); require(f.call("CFURLCopyResourcePropertyForKey", {file, unknown, value, 0}) == 1 && f.engine.read64(value) == 0, "unavailable property was not NULL");
     const auto enumerator = f.call("CFURLEnumeratorCreateForMountedVolumes", {0, 2, 0});

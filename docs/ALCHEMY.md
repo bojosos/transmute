@@ -190,7 +190,8 @@ program run in its command-line mode), which installs headless as root
   with EROFS (`refuse_read_only`). The guest can traverse `/System`,
   `/System/Applications`, `/System/Library` and `/System/Library/Frameworks`
   without creating directories in the writable app root. `NSFileManager`
-  uses the guest directory listing. System applications are absent, and
+  and `CFURLEnumerator` use the same list of system directories. File URLs
+  report these directories as readable and read-only. System applications are absent, and
   framework providers can supply bundle URLs without installing files in
   that listing. The Fonts entry appears only when the host
   supplies a system font directory. The view omits per-user fonts and

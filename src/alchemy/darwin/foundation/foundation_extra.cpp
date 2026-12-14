@@ -6,6 +6,7 @@
 #include "alchemy/foundation_bridge.hpp"
 #include "alchemy/darwin/corefoundation/cf_plist.hpp"
 #include "alchemy/darwin/foundation/headless_shells.hpp"
+#include "alchemy/darwin/libsystem/system_directories.hpp"
 #include "alchemy/host/locale.hpp"
 #include "alchemy/host/system.hpp"
 #include "alchemy/path.hpp"
@@ -1185,7 +1186,9 @@ struct Extra {
         if (path.empty()) fail("empty file URL path");
         const auto absolute = path.starts_with('/') ? path : append_component(guest_path_string(process.working_directory), path);
         bool is_directory = directory.value_or(false);
-        if (!directory) {
+        if (!directory && libsystem::system_directory(absolute) != libsystem::SystemDirectory::none) {
+            is_directory = true;
+        } else if (!directory) {
             try { std::error_code error; is_directory = std::filesystem::is_directory(process.map_guest_path ? process.map_guest_path(absolute) : utf8_path(absolute), error); }
             catch (const std::runtime_error&) { is_directory = false; }
         }
@@ -1405,6 +1408,12 @@ struct Extra {
         return result;
     }
     std::filesystem::path host_path(const std::string& guest) { return process.map_guest_path ? process.map_guest_path(guest) : utf8_path(guest); }
+    // The font view has a host path for reads but is read-only to guests.
+    std::filesystem::path writable_path(const std::string& guest) {
+        auto host = host_path(guest);
+        if (libsystem::in_fonts_view(host)) host.clear();
+        return host;
+    }
     // Guest-only directories and executables have no host path. Use the same
     // stat and directory interfaces that a caller of libSystem sees.
     bool file_exists(Address string, Address directory_flag) {
@@ -1463,7 +1472,7 @@ struct Extra {
         method(f, "isExecutableFileAtPath:", [access](auto& state, auto&) { state.x[0] = access(state.x[2], 1); }, false, "B@:@");
         method(f, "isDeletableFileAtPath:", [this, access](auto& state, auto&) { state.x[0] = access(auto_string(delete_last_component(text(state.x[2]))), 2); }, false, "B@:@");
         const auto create_directory = [this](const std::string& guest, bool intermediate, Address error_out) {
-            std::error_code error; const auto host = host_path(guest);
+            std::error_code error; const auto host = writable_path(guest);
             const bool created = !host.empty() && (intermediate ? (std::filesystem::create_directories(host, error), !error && std::filesystem::is_directory(host)) : std::filesystem::create_directory(host, error));
             if (!created && error_out) memory().write64(error_out, 0);
             return created;
@@ -1475,7 +1484,7 @@ struct Extra {
             state.x[0] = create_directory(cf.url_path(state.x[2]), (state.x[3] & 0xff) != 0, state.x[5]);
         }, false, "B@:@B@^@");
         const auto remove = [this](const std::string& guest, Address error_out) {
-            std::error_code error; const auto host = host_path(guest);
+            std::error_code error; const auto host = writable_path(guest);
             const auto removed = host.empty() ? 0 : std::filesystem::remove_all(host, error);
             const bool ok = !error && removed > 0;
             if (!ok && error_out) memory().write64(error_out, 0);
@@ -1484,7 +1493,9 @@ struct Extra {
         method(f, "removeItemAtPath:error:", [this, remove](auto& state, auto&) { state.x[0] = remove(text(state.x[2]), state.x[3]); }, false, "B@:@^@");
         method(f, "removeItemAtURL:error:", [this, remove](auto& state, auto&) { state.x[0] = remove(cf.url_path(state.x[2]), state.x[3]); }, false, "B@:@^@");
         for (const auto move : {false, true}) method(f, move ? "moveItemAtPath:toPath:error:" : "copyItemAtPath:toPath:error:", [this, move](auto& state, auto& memory) {
-            std::error_code error; const auto from = host_path(text(state.x[2])), to = host_path(text(state.x[3]));
+            std::error_code error;
+            const auto from = move ? writable_path(text(state.x[2])) : host_path(text(state.x[2]));
+            const auto to = writable_path(text(state.x[3]));
             if (from.empty() || to.empty()) error = std::make_error_code(std::errc::no_such_file_or_directory);
             else if (std::filesystem::exists(to, error)) error = std::make_error_code(std::errc::file_exists);
             else if (move) std::filesystem::rename(from, to, error);

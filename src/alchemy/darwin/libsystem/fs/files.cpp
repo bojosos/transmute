@@ -1080,10 +1080,8 @@ void DarwinServices::Impl::install_python_services() {
     }
     const auto check_access = [this](const std::filesystem::path& name, std::uint64_t mode) {
         if (mode & ~7ULL) throw ServiceError{einval};
-        if (system_directory_at(name) != SystemDirectory::none) {
-            if (mode & 2) throw ServiceError{30}; // EROFS
-            return;
-        }
+        if (mode & 2) refuse_read_only(name);
+        if (system_directory_at(name) != SystemDirectory::none) return;
         if (is_random_device(name)) { if (mode & 3) throw ServiceError{eacces}; return; }
         if (is_null_device(name)) { if (mode & 1) throw ServiceError{eacces}; return; }
         if (const auto* node = device_node(name)) {

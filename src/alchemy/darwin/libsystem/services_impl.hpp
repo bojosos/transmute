@@ -15,7 +15,7 @@
 #include "alchemy/darwin/libsystem/malloc/malloc_zones.hpp"
 #include "alchemy/darwin/libsystem/fs/symlink_records.hpp"
 #include "alchemy/darwin/libsystem/errno.hpp"
-#include "alchemy/darwin/libsystem/fonts_view.hpp"
+#include "alchemy/darwin/libsystem/system_directories.hpp"
 #include "alchemy/host/crypto.hpp"
 #include "alchemy/host/files.hpp"
 #include "alchemy/host/net.hpp"
@@ -601,14 +601,8 @@ inline std::string path_text(const std::filesystem::path& path) {
 
 // Provider directories live in guest space. Neither an installer-created
 // <root>/System nor a drive's System directory supplies their contents.
-enum class SystemDirectory { none, system, library, frameworks, applications };
-inline SystemDirectory system_directory(std::string_view name) {
-    if (name == "/System") return SystemDirectory::system;
-    if (name == "/System/Applications") return SystemDirectory::applications;
-    if (name == "/System/Library") return SystemDirectory::library;
-    if (name == "/System/Library/Frameworks") return SystemDirectory::frameworks;
-    return SystemDirectory::none;
-}
+using libsystem::SystemDirectory;
+using libsystem::system_directory;
 inline SystemDirectory system_directory_at(const std::filesystem::path& path) {
     // Exclude drive-qualified names and ordinary paths without allocating.
     const auto& value = path.native();
@@ -917,9 +911,7 @@ inline HostMetadata host_metadata(const std::filesystem::path& path, bool nofoll
         result.device = 0x414c43;
         result.inode = 0x5359530000000000ULL | static_cast<std::uint64_t>(directory);
         result.directory = result.read_only = true;
-        result.links = 2;
-        if (directory == SystemDirectory::system) result.links += 2;
-        if (directory == SystemDirectory::library) result.links += libsystem::host_fonts_directory() ? 2 : 1;
+        result.links = 2 + libsystem::system_children(directory).size();
         return result;
     }
     return host_metadata(host::files::metadata(name, !nofollow));

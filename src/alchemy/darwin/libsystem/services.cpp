@@ -54,19 +54,9 @@ void DarwinServices::Impl::Directory::snapshot(const std::filesystem::path& dire
         inode_seed ^= static_cast<std::uint8_t>(c);
         inode_seed *= 1099511628211ULL;
     }
-    switch (system_directory_at(directory)) {
-    case SystemDirectory::system:
-        entries.push_back({"Applications", 4});
-        entries.push_back({"Library", 4});
+    if (const auto provider = system_directory_at(directory); provider != SystemDirectory::none) {
+        for (const auto name : libsystem::system_children(provider)) entries.push_back({name, 4});
         return;
-    case SystemDirectory::library:
-        entries.push_back({"Frameworks", 4});
-        if (libsystem::host_fonts_directory()) entries.push_back({"Fonts", 4});
-        return;
-    case SystemDirectory::applications:
-    case SystemDirectory::frameworks:
-        return; // Providers do not install framework bundles on disk.
-    case SystemDirectory::none: break;
     }
     // Keep virtual links in the same snapshot as host entries so telldir,
     // seekdir, rewinddir and FTS all see a consistent list and d_type.
