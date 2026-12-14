@@ -37,6 +37,10 @@ libproc, SysV IPC), for `/usr/lib/libSystem.B.dylib` and its re-exports.
   funopen). Output supports unbuffered, line-buffered and fully buffered writes.
   The STDBUF environment settings select automatic buffering for descriptors.
   Explicit setvbuf, setbuf, setbuffer and setlinebuf settings take precedence.
+  The ordinary fopen, fdopen and popen entry points count streams against
+  the guest limit. Their Darwin extension variants still enforce descriptor
+  limits. popen reserves a stream before starting the shell and excludes
+  earlier command endpoints from it. Bidirectional popen is unsupported.
   fpurge discards pending output and a pushed-back input byte.
   fscanf/vfscanf/scanf/vscanf read the stream (`misc/native.cpp`), sscanf/vsscanf a string;
   the wide forms (fwscanf, wscanf, swscanf and their va_list forms, wprintf/vwprintf/vfwprintf,
@@ -150,11 +154,19 @@ libproc, SysV IPC), for `/usr/lib/libSystem.B.dylib` and its re-exports.
   PRIO_DARWIN_THREAD/PROCESS are the host's background modes; another process, PRIO_PGRP and
   PRIO_USER are ENOTSUP), getrusage and times with the children's CPU time (read when wait*
   reaps them, as wait4's rusage), getpwent/setpwent/endpwent over the one account,
-  getgrouplist, lockf over fcntl locks, ctermid_r. lutimes and utimensat(AT_SYMLINK_NOFOLLOW)
-  set a symbolic link's own times (`fs/files.cpp`). chflags/lchflags/fchflags keep UF_HIDDEN as the
-  host's hidden attribute, which stat reports in st_flags; other flags are ENOTSUP. Network
-  interfaces have one set of names (`net/interface_names.hpp`: lo0, en<n>, utun<n>) for getifaddrs
-  and the if_* calls.
+  getgrouplist, lockf over fcntl locks, ctermid_r. Network interfaces share
+  names across getifaddrs and the if_* calls (`net/interface_names.hpp`).
+* **Thread information.** thread_info reports basic accounting and timeshare
+  priority for the calling thread. The priority reflects pthread and dispatch
+  QoS and donations from threads waiting on Objective-C class initialization.
+  This does not change the host scheduler. Real-time policies are unsupported.
+* **File attributes** (`fs/files.cpp`). lutimes and utimensat with
+  AT_SYMLINK_NOFOLLOW update the link itself. futimes and futimens use
+  the open file handle. Directory descriptors still use their stored path.
+  chflags, lchflags and fchflags support UF_HIDDEN and UF_NODUMP.
+  Linux uses the open descriptor for extended attributes even after unlink.
+  Windows checks file identity before accessing a named stream, so an
+  unavailable name can fail and a concurrent rename can still race the check.
 * **Fork and exec.** FX normally runs the pre-exec child on a restricted
   worker while the caller waits. With `ALCHEMY_FORK_MODE=process`, an
   eligible single-threaded guest can fork an independent process. The

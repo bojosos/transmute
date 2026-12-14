@@ -71,13 +71,21 @@ The guest checks exercise these parts of the SDK.
   and exec, shell arguments, Darwin system queries and signals between a
   child and its guest parent. The [fork environment check](../tests/sdk/fork_environment.c)
   also replaces the environment vector and exercises successful and failed
-  exec calls. On Windows FX it covers both worker and process fork modes.
+  exec calls. It and the [atfork check](../tests/sdk/fork_atfork.c) run
+  in both worker and process fork modes on Windows and Linux FX.
+  [Stream tests](../tests/sdk/wide_stdio.c) distinguish Darwin's counted
+  and unlimited stdio entry points. The process checks also verify that
+  a later `popen` shell inherits a duplicate but excludes the original pipe.
 - [Directory checks](../tests/sdk/directory.c) cover file tree traversal,
   descriptor-relative operations, sorting callbacks and symlink handling.
+  They rename an open file and reuse its old name to catch timestamps or
+  extended attributes applied to the wrong file.
   The [CFURL](../tests/sdk/cf_urls.c) and [Foundation](../tests/sdk/text_pipeline.m)
   programs exercise relative URLs, escaping and query round trips.
 - [Thread checks](../tests/sdk/threads.c) cover suspended creation, resume,
   introspection, stack bounds, QoS and pthread-specific values in a fork child.
+  [Mach checks](../tests/sdk/mach.c) cover the calling thread's basic and
+  timeshare records, including buffer sizes and invalid policy errors.
   [Signal checks](../tests/sdk/signals.c) exercise a full-width ARM64 stack
   probe and alternate stack delivery without allocating a large stack.
 - [Math](../tests/sdk/math.c) exercises arm64 floating-point flags and

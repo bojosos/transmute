@@ -271,11 +271,11 @@ compilation checks declarations. A successful link checks symbol availability.
 Each guest run checks only the behavior exercised by that program. These counts
 have no denominator for the whole Apple SDK.
 
-On 2026-12-14 the source tree contains 353 headers in `runtime/include`,
-34 top-level modules in [Alchemy.modulemap](../runtime/include/Alchemy.modulemap)
-and 52 standard guest programs in the SDK builder. The Blender source check
-adds one program. Windows FX runs the fork environment program in both
-worker and process modes. The Metal texture check can skip on hosts without
+On 2026-12-14 the source tree contains 384 headers in `runtime/include`,
+35 top-level modules in [Alchemy.modulemap](../runtime/include/Alchemy.modulemap)
+and 56 standard guest programs in the SDK builder. The Blender source check
+adds one program. Windows and Linux FX run the fork environment and
+`pthread_atfork` programs in both worker and process modes. The Metal texture check can skip on hosts without
 a device. These are inventory counts. The [Mac tool checks](ALCHEMY_TOOL_COMPARISON.md#check-real-mac-programs-without-collecting-timings)
 separately exercise guest CMake, Ninja, Cargo and compiler workflows.
 
@@ -328,8 +328,10 @@ The selections stayed fixed between runs. Neither selection lost a passing case.
   passes in [objc4](../scripts/conformance/baseline/macos/objc4.tsv) except
   `bigrc`, `forkSync` and `release-race`. The gains were `exc`,
   `fakeRealizedClass`, `fakeRealizedClass2`, `imageorder` and
-  `rr-autorelease-fast`. Throwing through `+initialize`, alternate exception
-  handlers and several fork and runtime metadata cases still fail.
+  `rr-autorelease-fast`. At the time of this run, throwing through
+  `+initialize`, alternate exception handlers and several fork and runtime
+  metadata cases failed. See the [guest exception support](../runtime/README.md)
+  for the newer runtime and the required guest libraries.
 
 See the [translated LLVM check](ALCHEMY_TOOLCHAIN_PLAN.md#compile-and-link-with-translated-macos-llvm)
 for a separate end-to-end test of SDK headers, linker inputs and guest execution.
