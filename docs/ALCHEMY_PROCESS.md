@@ -74,6 +74,20 @@ can exit before starting a separate process.
   the parent sets or removes `ALCHEMY_SUPERUSER=1` in the child's environment,
   whatever environment `exec` or `posix_spawn` passes.
 
+### Guest process limits
+
+`getrlimit(RLIMIT_NPROC)` starts at 2,666 for both limits.
+`sysconf(_SC_CHILD_MAX)` follows the soft limit. Alchemy counts the guest
+itself, pending launches and unreaped children charged to the same real UID
+in that parent's child table. Each separately running guest maintains its
+own table. This accounting does not aggregate siblings or unrelated guest
+trees across host processes, and never changes the host's limits.
+
+`fork`, `vfork`, `posix_spawn`, `popen` and `system` report `EAGAIN` when
+a new child would exceed the limit. Real UID 0 is exempt. A failed launch
+returns its slot immediately. An `exec` keeps the child's slot, and observing
+an exit with `waitid(..., WNOWAIT)` keeps it until a consuming wait.
+
 ### Exit status and signals
 
 `waitpid`, `wait`, `wait3`, `wait4` and `waitid` translate host exits and

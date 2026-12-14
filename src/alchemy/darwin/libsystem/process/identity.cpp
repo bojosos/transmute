@@ -82,7 +82,7 @@ void DarwinServices::Impl::install_process_identity() {
             return {bounds.second - bounds.first, bounds.second - bounds.first};
         }
         if (resource == 4) return {0, 0};
-        if (resource == 7) return {1, 1};
+        if (resource == 7) return {default_nproc, default_nproc};
         if (resource == 8) return {4096, INT64_MAX};
         return {INT64_MAX, INT64_MAX};
     };

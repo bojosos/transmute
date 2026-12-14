@@ -181,9 +181,17 @@ void test_curses(Fixture& f) {
 
 void test_pty_line_discipline(Fixture& f) {
     const auto ends = f.process.allocate_guest(8);
+    const auto first = f.call(sys, "_dup", {0});
+    const auto second = f.call(sys, "_dup", {0});
+    require(first != UINT64_MAX && second != UINT64_MAX && !f.call(sys, "_close", {second}) &&
+            !f.call(sys, "_close", {first}), "reserve two descriptor numbers");
+    const auto error = f.call(sys, "___error");
+    require(f.status(sys, "_openpty", {ends, ends + 4, UINT64_MAX, 0, 0}) == -1 &&
+            f.engine.read32(error) == 14, "openpty rejects inaccessible name storage with EFAULT");
     require(f.call(sys, "_openpty", {ends, ends + 4, 0, 0, 0}) == 0, "openpty");
     const auto master = static_cast<Address>(f.engine.read32(ends));
     const auto slave = static_cast<Address>(f.engine.read32(ends + 4));
+    require(master == first && slave == second, "failed openpty must release both descriptor numbers");
     const auto buf = f.process.allocate_guest(512);
     const auto poll_fd = f.process.allocate_guest(8);
 

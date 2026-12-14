@@ -1089,7 +1089,12 @@ void DarwinServices::Impl::install_all() {
         std::int64_t value{};
         switch (static_cast<std::int32_t>(s.x[0])) {
         case 1: value = 1048576; break;                     // _SC_ARG_MAX
-        case 2: value = 2666; break;                        // _SC_CHILD_MAX
+        case 2: { // _SC_CHILD_MAX
+            std::lock_guard lock(mutex);
+            const auto soft = nproc_soft_limit_locked();
+            if (soft > INT64_MAX) throw ServiceError{eoverflow};
+            return soft == INT64_MAX ? UINT64_MAX : soft;
+        }
         case 3: value = 100; break;                         // _SC_CLK_TCK
         case 4: value = 16; break;                          // _SC_NGROUPS_MAX
         case 5: case 26: { // LP64 sysconf reports the soft limit, even RLIM_INFINITY.

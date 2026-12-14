@@ -609,6 +609,7 @@ void DarwinServices::Impl::install_terminals() {
     install("_openpty", [this](auto& s, auto& m) {
         validate(m, s.x[0], 4, true); validate(m, s.x[1], 4, true);
         const auto first = open_master_terminal(2);
+        std::optional<int> second;
         try {
             const auto socket = terminal_socket(first);
             const auto name = device_name(socket->terminal->number);
@@ -620,10 +621,16 @@ void DarwinServices::Impl::install_terminals() {
                 std::memcpy(&shared, value.data(), value.size());
             }
             if (s.x[4]) { validate(m, s.x[4], winsize_size, false); set_window_size(m, s.x[4], shared); }
-            const auto second = *open_pseudo_terminal(std::filesystem::path(name), 2 | 0x20000);   // O_RDWR | O_NOCTTY
-            if (s.x[2]) { validate(m, s.x[2], name.size() + 1, true); put_text(m, s.x[2], name); }
-            m.write32(s.x[0], static_cast<std::uint32_t>(first)); m.write32(s.x[1], static_cast<std::uint32_t>(second));
-        } catch (...) { static_cast<void>(close(first)); throw; }
+            if (s.x[2]) validate(m, s.x[2], name.size() + 1, true);
+            second = open_pseudo_terminal(std::filesystem::path(name), 2 | 0x20000);   // O_RDWR | O_NOCTTY
+            if (!second) throw ServiceError{enoent};
+            if (s.x[2]) put_text(m, s.x[2], name);
+            m.write32(s.x[0], static_cast<std::uint32_t>(first)); m.write32(s.x[1], static_cast<std::uint32_t>(*second));
+        } catch (...) {
+            if (second) try { static_cast<void>(close(*second)); } catch (...) {}
+            try { static_cast<void>(close(first)); } catch (...) {}
+            throw;
+        }
         return std::uint64_t{0};
     });
     // ttyname: a pseudo-terminal end is /dev/ttys<n>; the console is /dev/tty.

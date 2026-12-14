@@ -779,11 +779,56 @@ void DarwinServices::Impl::install_process_services() {
     });
 
     // ---- child table helpers ----
-    const auto register_child = [this](const SpawnedProcess& spawned, std::uint32_t pgid, std::string program, bool waitable) {
-        std::lock_guard lock(children_mutex);
-        Child child; child.process = spawned.process; child.pid = spawned.pid; child.pgid = pgid ? pgid : spawned.pid;
-        child.program = std::move(program); child.waitable = waitable;
-        children[spawned.pid] = std::move(child);
+    // Account within this guest's child table, never against unrelated host
+    // processes. A launch owns a slot before any spawn file actions or guest
+    // execution. Publishing transfers it atomically to the wait table.
+    struct ChildSlot {
+        Impl& owner;
+        std::multiset<std::uint32_t>::iterator pending;
+        bool published{};
+
+        explicit ChildSlot(Impl& process) : owner(process) {
+            std::scoped_lock lock(owner.mutex, owner.children_mutex);
+            const auto uid = owner.current_credentials()[0];
+            const auto limit = owner.nproc_soft_limit_locked();
+            if (uid && limit <= 1 + owner.children.size() + owner.pending_child_uids.size()) {
+                // SIG_IGN and SA_NOCLDWAIT leave no zombie. A caller that
+                // never waits must still regain capacity when the child ends.
+                const auto& action = owner.signal_actions[20];
+                const bool discard = action.handler == 1 || (action.flags & 0x20U);
+                std::erase_if(owner.children, [discard](const auto& entry) {
+                    const auto& child = entry.second;
+                    if (child.waitable && !discard) return false;
+                    if (!child.process) return child.pseudo_status.has_value();
+                    if (!ended_child(child.process)) return false;
+                    host::close(child_process(child.process));
+                    return true;
+                });
+                auto used = 1 + owner.pending_child_uids.count(uid); // this guest and launches in flight
+                for (const auto& entry : owner.children) if (entry.second.creator_uid == uid) ++used;
+                if (used >= limit) throw ServiceError{eagain_error};
+            }
+            pending = owner.pending_child_uids.insert(uid);
+        }
+        ChildSlot(const ChildSlot&) = delete;
+        ChildSlot& operator=(const ChildSlot&) = delete;
+        ~ChildSlot() {
+            if (published) return;
+            std::lock_guard lock(owner.children_mutex);
+            owner.pending_child_uids.erase(pending);
+        }
+        void publish(Child child) {
+            std::lock_guard lock(owner.children_mutex);
+            child.creator_uid = *pending;
+            owner.children[child.pid] = std::move(child);
+            owner.pending_child_uids.erase(pending);
+            published = true;
+        }
+        void publish(const SpawnedProcess& spawned, std::uint32_t pgid, std::string program, bool waitable) {
+            Child child; child.process = spawned.process; child.pid = spawned.pid; child.pgid = pgid ? pgid : spawned.pid;
+            child.program = std::move(program); child.waitable = waitable;
+            publish(std::move(child));
+        }
     };
     const auto current_environment = [this] {
         std::lock_guard lock(mutex);
@@ -854,9 +899,9 @@ void DarwinServices::Impl::install_process_services() {
         // Ends as soon as the new image has ended, not once the host has torn it down.
         host::process::terminate_self(host::process::wait_exit(child_process(spawned.process)).value_or(0));
     };
-    // Spawns `request` from the current table (process or fork child) and
-    // returns the pid; registers it. In a fork child it is the exec.
-    const auto start = [this, register_child](SpawnRequest& request, const std::string& program) {
+    // An exec replacing a synchronous fork worker already has the fork's
+    // reservation. Its waiting parent publishes the real pid after handoff.
+    const auto start = [this](SpawnRequest& request, const std::string& program, ChildSlot* slot) {
         // Every child: services children reach (the Mach bootstrap broker) start listening first.
         if (context.spawn_starting) context.spawn_starting(0);
         SpawnedProcess spawned;
@@ -866,7 +911,7 @@ void DarwinServices::Impl::install_process_services() {
             throw ServiceError{error.error()};
         }
         const auto pgid = request.new_group ? spawned.pid : request.pgid;
-        register_child(spawned, pgid, program, fork_child == nullptr);
+        if (slot) slot->publish(spawned, pgid, program, fork_child == nullptr);
         if (fork_child) fork_child->spawned_any = true;
         return spawned;
     };
@@ -885,9 +930,7 @@ void DarwinServices::Impl::install_process_services() {
             request.new_group = fork_child->new_group; request.new_session = fork_child->new_session;
             if (fork_child->new_group) request.pgid = 0;
             if (fork_child->new_session) request.sid = 0;
-            auto spawned = start(request, path);
-            // start() registered it as a grandchild; the fork parent owns it.
-            { std::lock_guard lock(children_mutex); children.erase(spawned.pid); }
+            auto spawned = start(request, path, nullptr);
             fork_child->exec_process = spawned;
             fork_child->exec_program = path;
             throw ForkChildEnd{};
@@ -956,8 +999,9 @@ void DarwinServices::Impl::install_process_services() {
     };
     using ForkHandlers = std::span<const DarwinThreads::ForkHandler>;
     using ForkPhase = DarwinThreads::ForkPhase;
-    const auto worker_fork = [this, register_child, discard_child_exit, current_environment]
+    const auto worker_fork = [this, discard_child_exit, current_environment]
             (transmute::CpuState& s, transmute::GuestMemory& m, ForkHandlers handlers) -> std::uint64_t {
+        ChildSlot slot(*this);
         auto& parent_engine = context.calling_engine();
         // The stack above the caller's SP is restored after the child: the
         // child's writes to the frames it shares with the parent stay private.
@@ -1134,26 +1178,26 @@ void DarwinServices::Impl::install_process_services() {
         }
         if (child->exec_process) {
             const auto& spawned = *child->exec_process;
-            register_child(spawned, child->new_group ? spawned.pid : child->pgid, child->exec_program, true);
+            slot.publish(spawned, child->new_group ? spawned.pid : child->pgid, child->exec_program, true);
             if (fork_child) fork_child->spawned_any = true;
             return spawned.pid;
         }
         // A fault, signal, or child exit without a running process.
         if (discard_child_exit()) return child->pseudo_pid;
-        std::lock_guard lock(children_mutex);
         Child pseudo; pseudo.pid = child->pseudo_pid; pseudo.pgid = child->pgid;
         pseudo.pseudo_status = child->fault_signal ? child->fault_signal : (*child->exit_status & 0xff) << 8;
-        children[pseudo.pid] = std::move(pseudo);
+        slot.publish(std::move(pseudo));
         return child->pseudo_pid;
     };
     // Keep vfork on its synchronous path. Process fork resumes the caller's
     // continuation in a fresh FX process and never executes guest code on
     // the parent's behalf. A failed restore must not silently retry in-place.
-    const auto fork = [this, worker_fork, base_request, current_environment, register_child]
+    const auto fork = [this, worker_fork, base_request, current_environment]
             (transmute::CpuState& s, transmute::GuestMemory& m, ForkHandlers handlers) -> std::uint64_t {
         if (!process_fork || fork_child) return worker_fork(s, m, handlers);
         if constexpr (!engine_can_stop<transmute::ReferenceEngine>) throw ServiceError{enosys};
         try {
+            ChildSlot reservation(*this);
             auto request = base_request(current_environment());
             const auto images = context.images();
             if (context.executable.empty() || images.empty()) throw ProcessError(enotsup_error, "missing fork executable");
@@ -1173,7 +1217,7 @@ void DarwinServices::Impl::install_process_services() {
             std::vector<host::OwnedHandle> sections;
             request.fork_snapshot = ForkSnapshot::capture(*this, table, s, sections, handlers.size());
             const auto spawned = spawn_fork_child(request, sections);
-            register_child(spawned, request.pgid, request.target.guest_program, true);
+            reservation.publish(spawned, request.pgid, request.target.guest_program, true);
             return spawned.pid;
         } catch (const ProcessError& error) {
             std::cerr << "alchemy: process fork: " << error.what() << std::endl;
@@ -1345,6 +1389,8 @@ void DarwinServices::Impl::install_process_services() {
                 try { path = search_path(path, current_environment(), exec_environment()); }
                 catch (const ProcessError& error) { return error.error(); }
             }
+            std::optional<ChildSlot> reservation;
+            if (!(attributes.flags & 0x40)) reservation.emplace(*this); // SETEXEC keeps the caller's slot
             auto request = base_request(envp);
             if (attributes.subsystem_root_path) request.subsystem_root_path = *attributes.subsystem_root_path;
             // File actions run, in order, on a copy of the caller's table.
@@ -1399,7 +1445,7 @@ void DarwinServices::Impl::install_process_services() {
                     handed_over = true;
                     return context.spawn_special_ports(attributes_token, pid);
                 };
-            const auto spawned = start(request, path);
+            const auto spawned = start(request, path, &*reservation);
             if (context.spawn_started && !handed_over) context.spawn_started(attributes_token, spawned.pid);
             if (s.x[0]) { validate(m, s.x[0], 4, true); m.write32(s.x[0], spawned.pid); }
             return 0;
@@ -2078,6 +2124,7 @@ void DarwinServices::Impl::install_process_services() {
         const bool reading = !mode.empty() && mode[0] == 'r';
         if (mode.empty() || (mode[0] != 'r' && mode[0] != 'w') || mode.find_first_not_of("rwe", 1) != std::string::npos ||
             mode.find_first_of("rw", 1) != std::string::npos) throw ServiceError{einval};
+        ChildSlot reservation(*this);
         const auto ends = create_pipe(true, reading ? PopenEnd::reader : PopenEnd::writer);
         const int ours = reading ? ends[0] : ends[1], theirs = reading ? ends[1] : ends[0];
         std::uint64_t address{};
@@ -2105,7 +2152,7 @@ void DarwinServices::Impl::install_process_services() {
             std::vector<std::string> argv{"sh", "-c", command};
             request.target = ExecTarget{"sh", context.executable, "/bin/sh", std::move(argv)};
             if (mode.find('e') == std::string::npos) set_descriptor_cloexec(ours, false);
-            const auto spawned = start(request, "/bin/sh");
+            const auto spawned = start(request, "/bin/sh", &reservation);
             std::lock_guard lock(mutex);
             streams.at(address).popen_pid = spawned.pid;
         } catch (...) {
@@ -2144,13 +2191,14 @@ void DarwinServices::Impl::install_process_services() {
     });
     install("_system", [this, base_request, start, wait_child, current_environment](auto& s, auto& m) -> std::uint64_t {
         if (!s.x[0]) return 1;   // a command processor is available (the built-in shell)
+        ChildSlot reservation(*this);
         auto request = base_request(current_environment());
         FdOverlay table = snapshot_table<Impl, FdOverlay>(*this, request.cwd, request.umask);
         request.fds = child_descriptors(table);
         std::vector<std::string> argv{"sh", "-c", text(m, s.x[0])};
         request.target = ExecTarget{"sh", context.executable, "/bin/sh", std::move(argv)};
         try {
-            const auto spawned = start(request, "/bin/sh");
+            const auto spawned = start(request, "/bin/sh", &reservation);
             return wait_child(spawned.pid, 4).second;
         } catch (const ServiceError&) { return 127U << 8; }
     }, UINT32_MAX);

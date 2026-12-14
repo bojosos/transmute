@@ -14,6 +14,7 @@
 #include <string.h>
 #include <sys/event.h>
 #include <sys/mman.h>
+#include <sys/resource.h>
 #include <sys/wait.h>
 #include <unistd.h>
 #include <wchar.h>
@@ -35,6 +36,44 @@ static int reaped_as(pid_t pid, int expected) {
 }
 
 static int reaped(pid_t pid) { return reaped_as(pid, 0); }
+
+static int fork_limits(char **args) {
+    struct rlimit saved;
+    if (getrlimit(RLIMIT_NPROC, &saved) || saved.rlim_cur < 2 ||
+        sysconf(_SC_CHILD_MAX) != (long)saved.rlim_cur) return 0;
+    struct rlimit limit = {1, saved.rlim_max};
+    if (setrlimit(RLIMIT_NPROC, &limit) || sysconf(_SC_CHILD_MAX) != 1) return 0;
+    if (!getuid()) return system("exit 0") == 0 && !setrlimit(RLIMIT_NPROC, &saved);
+
+    pid_t pid = fork();
+    if (!pid) _exit(70);
+    if (pid != -1 || errno != EAGAIN) return 0;
+    pid = vfork();
+    if (!pid) _exit(71);
+    if (pid != -1 || errno != EAGAIN) return 0;
+    pid_t untouched = 123;
+    if (posix_spawn(&untouched, args[0], NULL, NULL, args, NULL) != EAGAIN || untouched != 123 ||
+        popen("exit 0", "r") || errno != EAGAIN || system("exit 0") != -1 || errno != EAGAIN) return 0;
+
+    limit.rlim_cur = 2;
+    if (setrlimit(RLIMIT_NPROC, &limit)) return 0;
+    // A failed launch must immediately give the last slot back. Replacing
+    // the fork child with exec must not consume a second slot.
+    const char *missing = "/missing-sdk-process-quota";
+    if (posix_spawn(&untouched, missing, NULL, NULL, args, NULL) != ENOENT || untouched != 123) return 0;
+    pid = fork();
+    if (!pid) {
+        struct rlimit inherited;
+        if (getrlimit(RLIMIT_NPROC, &inherited) || inherited.rlim_cur != 2 || sysconf(_SC_CHILD_MAX) != 2) _exit(72);
+        execv(args[0], args);
+        _exit(73);
+    }
+    siginfo_t info = {0};
+    if (pid < 0 || waitid(P_PID, pid, &info, WEXITED | WNOWAIT) || info.si_pid != pid || info.si_status) return 0;
+    if (posix_spawn(&untouched, args[0], NULL, NULL, args, NULL) != EAGAIN || untouched != 123 || !reaped(pid)) return 0;
+    if (posix_spawn(&untouched, missing, NULL, NULL, args, NULL) != ENOENT || untouched != 123) return 0;
+    return !setrlimit(RLIMIT_NPROC, &saved) && sysconf(_SC_CHILD_MAX) == (long)saved.rlim_cur;
+}
 
 static int fork_crt_cells(void) {
     int *count = _NSGetArgc(), original_count = *count;
@@ -423,6 +462,7 @@ int main(int argc, char **argv) {
     if (setenv("SDK_OVERLAY", "value", 1) || !getenv("SDK_OVERLAY")) return 22;
     *original = saved;
     if (!matches("parent") || getenv("SDK_OVERLAY")) return 23;
+    if (!fork_limits(args)) return 44;
     if (posix_spawn(&pid, argv[0], NULL, NULL, args, NULL) || !reaped(pid)) return 9;
     if (!fork_stdio()) return 25;
     if (!fork_abort(direct)) return 31;

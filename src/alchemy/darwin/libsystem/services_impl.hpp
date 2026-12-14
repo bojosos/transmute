@@ -1994,6 +1994,7 @@ public:
     struct Child {
         void* process{};                 // Windows process handle (null: pseudo child)
         std::uint32_t pid{}, pgid{};
+        std::uint32_t creator_uid{};     // real uid charged at creation until this child is reaped
         std::string program;             // guest path
         bool reaped{}, waitable{true};
         std::optional<std::uint32_t> pseudo_status;   // exit status word of a pseudo child
@@ -2004,6 +2005,7 @@ public:
         bool kill_certain{};
     };
     std::map<std::uint32_t, Child> children;
+    std::multiset<std::uint32_t> pending_child_uids;  // reserved before launch, under children_mutex
     std::mutex children_mutex;
     // CPU time of the children this process reaped (getrusage RUSAGE_CHILDREN, times), and of the last child
     // each thread reaped (wait4's rusage): read while the child's handle still names it. Under children_mutex.
@@ -2532,6 +2534,12 @@ public:
         std::lock_guard lock(record->mutex);
         if (record->closed) throw ServiceError{ebadf};
         record->cloexec = value;
+    }
+    static constexpr std::uint64_t default_nproc = 2666;
+    std::uint64_t nproc_soft_limit_locked() const {
+        const auto& limits = overlay ? overlay->resource_limits : resource_limits;
+        if (const auto found = limits.find(7); found != limits.end()) return found->second[0];
+        return default_nproc;
     }
     std::uint64_t nofile_soft_limit_locked() const {
         const auto& limits = overlay ? overlay->resource_limits : resource_limits;
