@@ -2109,7 +2109,8 @@ void DarwinServices::Impl::install_process_services() {
     // the process. Blocking calls on other threads are not interrupted (no EINTR there).
     // ITIMER_VIRTUAL and ITIMER_PROF (CPU-time timers) are ENOSYS.
     using microseconds = std::chrono::microseconds;
-    const auto timer_thread = context.install_function("___alchemy_itimer_thread", [this, generate](transmute::CpuState& s, transmute::GuestMemory&) {
+    const bool parkable_timer = process_fork && !context.auto_process_fork;
+    const auto timer_step = context.install_function("___alchemy_itimer_thread", [this, generate, parkable_timer](transmute::CpuState& s, transmute::GuestMemory&) {
         while (true) {
             std::uint64_t owner{};
             {
@@ -2117,20 +2118,42 @@ void DarwinServices::Impl::install_process_services() {
                 while (!context.requested_exit() && (!real_timer_due || std::chrono::steady_clock::now() < *real_timer_due)) {
                     const auto poll = std::chrono::steady_clock::now() + std::chrono::milliseconds(50);
                     real_timer_changed.wait_until(lock, real_timer_due ? std::min(*real_timer_due, poll) : poll);
+                    // Return to an interruptible guest backedge even when
+                    // disarmed. Recheck the deadline after rearm or a wake.
+                    if (parkable_timer) break;
                 }
                 if (context.requested_exit()) break;
+                const auto now = std::chrono::steady_clock::now();
+                if (!real_timer_due || now < *real_timer_due) { s.x[0] = 1; return; }
                 if (real_timer_period.count() > 0) {
-                    const auto now = std::chrono::steady_clock::now();
-                    do *real_timer_due += real_timer_period; while (*real_timer_due <= now);
+                    // Coalesce missed ticks without spinning after a long pause.
+                    *real_timer_due += real_timer_period * (1 + (now - *real_timer_due) / real_timer_period);
                 } else real_timer_due.reset();
                 owner = real_timer_owner;
             }
             // SIGALRM for the process: pending while the arming thread blocks it (sigwait takes it), else its handler
             // runs here.
             static_cast<void>(generate(14, true, std::nullopt, owner));
+            if (parkable_timer) { s.x[0] = context.requested_exit() ? 0 : 1; return; }
         }
         s.x[0] = 0;
     });
+    // Install this with the other providers in both parent and child. An
+    // allocation made only on the first alarm would shift later guest pointers.
+    // No services lock or in-flight signal delivery crosses the backedge.
+    constexpr std::array<std::uint32_t, 6> timer_code{
+        0xa9bf7bfdU,   // stp x29, x30, [sp, #-16]!
+        0x580000b0U,   // loop: ldr x16, literal at +24
+        0xd63f0200U,   // blr x16
+        0xb5ffffc0U,   // cbnz x0, loop
+        0xa8c17bfdU,   // ldp x29, x30, [sp], #16
+        0xd65f03c0U};  // ret
+    const auto timer_loop = context.allocate_guest(32);
+    for (std::size_t index = 0; index < timer_code.size(); ++index)
+        context.calling_engine().write32(timer_loop + index * 4, timer_code[index]);
+    context.calling_engine().write64(timer_loop + 24, timer_step);
+    context.calling_engine().set_memory_access(timer_loop, true, false, true);
+    const auto timer_thread = parkable_timer ? timer_loop : timer_step;
     // The time left and the period (caller holds `mutex`); a running timer has at least 1 us left.
     const auto real_timer_state = [this]() -> std::pair<microseconds, microseconds> {
         if (!real_timer_due) return {};
@@ -2138,7 +2161,7 @@ void DarwinServices::Impl::install_process_services() {
         return {left.count() > 0 ? left : microseconds{1}, real_timer_period};
     };
     // Arms (a zero value disarms) and returns the previous {left, period}; starts the thread once.
-    const auto arm_real_timer = [this, timer_thread, real_timer_state](microseconds value, microseconds period) {
+    const auto arm_real_timer = [this, timer_thread, real_timer_state, parkable_timer](microseconds value, microseconds period) {
         std::pair<microseconds, microseconds> previous;
         bool start = false;
         {
@@ -2159,9 +2182,21 @@ void DarwinServices::Impl::install_process_services() {
             const auto cell = context.allocate_guest(8);
             const std::array<std::uint64_t, 4> arguments{cell, 0, timer_thread, 0};
             const auto failed = !create || EngineAdapter(context.calling_engine()).call(create->address, arguments) != 0;
-            if (!failed && detach) {
+            if (!failed) {
                 const std::array<std::uint64_t, 1> thread{context.calling_engine().read64(cell)};
-                static_cast<void>(EngineAdapter(context.calling_engine()).call(detach->address, thread));
+                // Record the actual helper before returning from alarm. An
+                // immediate fork may park it before its first timer step.
+                if (parkable_timer) {
+                    if (const auto identify = context.resolve(system_library, "_pthread_threadid_np")) {
+                        const std::array<std::uint64_t, 2> lookup{thread[0], cell};
+                        if (!EngineAdapter(context.calling_engine()).call(identify->address, lookup)) {
+                            const auto identity = context.calling_engine().read64(cell);
+                            std::lock_guard lock(mutex);
+                            real_timer_helper = identity;
+                        }
+                    }
+                }
+                if (detach) static_cast<void>(EngineAdapter(context.calling_engine()).call(detach->address, thread));
             }
             context.release_guest(cell);
             if (failed) {

@@ -2000,12 +2000,13 @@ public:
     std::uint32_t pending_for_thread(std::uint64_t identity);
     // struct termios last set on the console (fs/terminal.cpp), under `mutex`.
     std::optional<std::array<std::uint8_t, 72>> console_attributes;
-    // ITIMER_REAL (process/process_model.cpp): the next expiry and the period, under `mutex`;
-    // `real_timer_thread` once the guest thread that raises SIGALRM runs.
+    // ITIMER_REAL (process/process_model.cpp), under `mutex`. The start flag
+    // is set before pthread_create and remains set when the timer is disarmed.
     std::condition_variable real_timer_changed;
     std::optional<std::chrono::steady_clock::time_point> real_timer_due;
     std::chrono::microseconds real_timer_period{};
     bool real_timer_thread{};
+    std::uint64_t real_timer_helper{};  // registered, parkable pthread in explicit process mode only
     std::uint64_t real_timer_owner{};   // the thread that armed it: its mask decides whether SIGALRM is pending
     DarwinResourceLimits resource_limits;
     std::mutex vnode_watchers_mutex;

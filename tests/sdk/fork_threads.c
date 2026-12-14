@@ -1,6 +1,7 @@
 #include <errno.h>
 #include <mach/mach.h>
 #include <pthread.h>
+#include <signal.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -17,19 +18,23 @@ static volatile unsigned *peer_stack, *peer_tls;
 static volatile unsigned char *heap;
 static _Atomic unsigned ready, phase, resumed;
 static volatile unsigned trace;
+enum { middle = 2048, last = 4095 };
 
 static void prepare(void) { trace = trace * 10 + 1; }
 static void parent(void) { trace = trace * 10 + 2; }
 static void child(void) { trace = trace * 10 + 3; }
 
 static void *publish(void *token) {
-    volatile unsigned stack = 41;
+    // Keep an untouched page between two live values. Its address remains
+    // usable in the child even if the snapshot omitted the zero page.
+    volatile unsigned stack[last + 1] = {41};
+    stack[last] = 45;
     if (local != 17 || pthread_getspecific(key) || pthread_setspecific(key, token)) {
         ready = 2;
         return NULL;
     }
     local = 42;
-    peer_stack = &stack;
+    peer_stack = stack;
     peer_tls = &local;
     heap[0] = 43;
     heap[63] = 44;
@@ -38,7 +43,8 @@ static void *publish(void *token) {
     // yield while the child checks its copies, then verify the parent's bytes.
     while (!phase) {}
     while (phase == 1) pthread_yield_np();
-    return stack == 41 && local == 42 && heap[0] == 43 && heap[63] == 44 &&
+    return stack[0] == 41 && !stack[middle] && stack[last] == 45 &&
+           local == 42 && heap[0] == 43 && heap[63] == 44 &&
            pthread_getspecific(key) == token ? token : NULL;
 }
 
@@ -63,8 +69,11 @@ static int check_child(void) {
         pthread_self() != caller || resumed || phase) return 31;
     if (pthread_threadid_np(live, &id) != ESRCH || pthread_threadid_np(suspended, &id) != ESRCH) return 32;
     if (pthread_getspecific(key) != &tokens[0] || local != 21 || peer_tls == &local) return 33;
-    if (*peer_stack != 41 || *peer_tls != 42 || heap[0] != 43 || heap[63] != 44) return 34;
+    if (*peer_stack != 41 || peer_stack[middle] || peer_stack[last] != 45 ||
+        *peer_tls != 42 || heap[0] != 43 || heap[63] != 44) return 34;
     *peer_stack = 51;
+    peer_stack[middle] = 56;
+    peer_stack[last] = 57;
     *peer_tls = 52;
     heap[0] = 53;
     heap[63] = 54;
@@ -75,8 +84,21 @@ static int check_child(void) {
     if (pthread_create(&thread, NULL, fresh, &tokens[2]) || pthread_join(thread, &result) ||
         result != &tokens[2] || !pthread_is_threaded_np()) return 36;
     // Allocating a new stack and TLS must not recycle a vanished worker's storage.
-    if (*peer_stack != 51 || *peer_tls != 52 || heap[0] != 53 || heap[63] != 54 ||
+    if (*peer_stack != 51 || peer_stack[middle] != 56 || peer_stack[last] != 57 ||
+        *peer_tls != 52 || heap[0] != 53 || heap[63] != 54 ||
         local != 55 || pthread_getspecific(key) != &tokens[2]) return 37;
+    // The vanished thread is absent from both rosters. A second fork must
+    // preserve its dormant storage and the child's write to the empty page.
+    const pid_t next = fork();
+    if (!next) {
+        if (trace != 1313 || *peer_stack != 51 || peer_stack[middle] != 56 ||
+            peer_stack[last] != 57 || *peer_tls != 52 || local != 55) _exit(39);
+        peer_stack[middle] = 99;
+        _exit(0);
+    }
+    int status;
+    if (next < 0 || waitpid(next, &status, 0) != next || status || trace != 1312 ||
+        peer_stack[middle] != 56) return 40;
     return 0;
 }
 
@@ -143,6 +165,51 @@ static int borrowed_stack(void) {
     return 0;
 }
 
+// SIGALRM stays blocked. Wait for a real expiry without relying on a
+// particular scheduling delay or blocking indefinitely in sigwait.
+static int alarm_arrives(void) {
+    sigset_t pending;
+    for (unsigned attempt = 0; attempt < 500; ++attempt) {
+        if (sigpending(&pending)) return 0;
+        if (sigismember(&pending, SIGALRM) == 1) return 1;
+        usleep(10000);
+    }
+    return 0;
+}
+
+static int fork_with_alarm(void) {
+    sigset_t alarms, saved, pending;
+    if (sigemptyset(&alarms) || sigaddset(&alarms, SIGALRM) ||
+        sigprocmask(SIG_BLOCK, &alarms, &saved) || kill(getpid(), SIGALRM) || alarm(120)) return 15;
+    // Fork immediately after the first arm, then again with the same helper
+    // waiting on a disarmed timer. Both children start without a timer.
+    for (unsigned pass = 0; pass < 2; ++pass) {
+        trace = 0;
+        const pid_t pid = fork();
+        if (!pid) {
+            sigset_t mask;
+            if (trace != 13 || pthread_is_threaded_np() ||
+                sigprocmask(SIG_SETMASK, NULL, &mask) || sigismember(&mask, SIGALRM) != 1 ||
+                sigpending(&pending) || sigismember(&pending, SIGALRM) != 0 || alarm(0)) _exit(41);
+            if (!pass && (alarm(10) || !alarm(0) || ualarm(1000, 0) || !alarm_arrives())) _exit(42);
+            _exit(0);
+        }
+        int status = -1;
+        if (pid < 0 || waitpid(pid, &status, 0) != pid || !WIFEXITED(status) || WEXITSTATUS(status) ||
+            trace != 12 || (alarm(0) != 0) != (pass == 0) ||
+            sigpending(&pending) || sigismember(&pending, SIGALRM) != 1) {
+            fprintf(stderr, "alarm fork pass=%u pid=%d errno=%d status=%#x handlers=%u\n", pass, pid, errno, status, trace);
+            return 16;
+        }
+    }
+    // The parent's pending signal survives both forks. Its original helper
+    // can still deliver a newly armed one-shot timer afterwards.
+    int number;
+    if (sigwait(&alarms, &number) || number != SIGALRM || ualarm(1000, 0) || !alarm_arrives() ||
+        sigwait(&alarms, &number) || number != SIGALRM || sigprocmask(SIG_SETMASK, &saved, NULL)) return 17;
+    return 0;
+}
+
 int main(void) {
     const char *mode = getenv("ALCHEMY_FORK_MODE");
     if (!mode || strcmp(mode, "process")) return 1;
@@ -154,6 +221,7 @@ int main(void) {
         pthread_atfork(prepare, parent, child)) return 2;
     int error = fork_with_peers();
     if (!error) error = borrowed_stack();
+    if (!error) error = fork_with_alarm();
     if (error) return error;
     if (pthread_key_delete(key)) return 3;
     free((void *)heap);

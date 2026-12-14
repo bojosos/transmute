@@ -470,11 +470,18 @@ mappings, and the parent can collect status with `waitpid`.
   identities skip the parent's previous identities. Peers resume before the
   child launches. A parent descriptor may then close without invalidating
   the handle retained for the child.
+* In this mode an armed or disarmed `ITIMER_REAL` helper can pause between
+  waits and signal deliveries. The parent keeps its alarm and pending
+  signals. The child inherits the caller's signal mask and dispositions
+  and can arm a new timer. A signal handler in a host callback can still
+  prevent the pause. Automatic mode continues to reject live timers.
 * This path refuses borrowed stacks, live host-backed locks, active callbacks,
   socket and PTY descriptors, and unsupported library state. A blocked worker
   or changing thread list can give `EAGAIN`. The pause has a 250 ms budget
-  for reaching translated code. The existing 64 MiB snapshot limit includes
-  peer memory. Guest locks stored entirely in memory may still be owned by
+  for reaching translated code. The 64 MiB snapshot limit includes peer
+  memory. The snapshot omits zero pages from peer stacks and reserves the
+  original addresses in the child, up to 1 GiB of expanded stacks in total.
+  Guest locks stored entirely in memory may still be owned by
   vanished threads. The child must take the usual care after fork.
 * An alternate execution stack,
   unsupported VM aliases or protections and changed
@@ -505,8 +512,9 @@ cold message sends in a child handler, class initialization, independent
 monitors, repeated forks across method cache flushes and refusal after
 runtime class creation.
 The [pthread guest](../tests/sdk/fork_threads.c) checks one running and one
-suspended peer, private writes in the child, creation of a fresh thread,
-parent joins and the failure handlers for a caller-provided stack.
+suspended peer, private writes across two generations, creation of a fresh
+thread, parent joins, independent alarms and the failure handlers for a
+caller-provided stack.
 
 ### Worker mode
 

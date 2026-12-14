@@ -10,7 +10,7 @@
 namespace alchemy {
 
 class ForkSnapshot {
-    static constexpr std::uint64_t version = 0x474b524f464d4c41ULL;
+    static constexpr std::uint64_t version = 0x484b524f464d4c41ULL;
     static constexpr std::uint64_t pty_tag = 0x31305954504d4c41ULL; // ALMPTY01
     static constexpr std::size_t max_ranges = 65536;
     using Memory = transmute::GuestMemory;
@@ -104,11 +104,40 @@ class ForkSnapshot {
     // errno, TSD or TLS. Map those bytes privately. No scheduler records,
     // provider locks, cleanup callbacks or runnable continuations cross over.
     using PeerRange = DarwinThreads::ForkRange;
+    static constexpr std::size_t stack_page = 4096;
+    // Cover a full roster of default Darwin pthread stacks while bounding
+    // both work in the parent and zero-page expansion in a fresh child.
+    static constexpr std::uint64_t max_peer_stacks = 1ULL << 30;
     static bool valid_peer_range(const PeerRange& range) {
-        const auto mask = range.stack ? 4095ULL : 15ULL;
+        const auto mask = range.stack ? stack_page - 1 : 15ULL;
         return range.address && !(range.address & mask) && range.size &&
                range.size <= UINT64_MAX - range.address &&
                (!range.stack || !(range.size & mask));
+    }
+    // Copy every nonzero page, including stale data below the current SP.
+    // A guest may still hold a pointer to any byte of the mapping. Reserve
+    // the whole stack at restore so even empty pages retain their address.
+    static void write_peer_stack(Writer& out, Memory& memory, const PeerRange& range) {
+        const auto pages = static_cast<std::size_t>(range.size / stack_page);
+        const auto bitmap = out.data.size();
+        out.append((pages + 7) / 8);
+        static constexpr std::array<std::uint8_t, stack_page> zero{};
+        std::array<std::uint8_t, stack_page> bytes;
+        for (std::size_t i = 0; i < pages; ++i) {
+            memory.read_bytes(range.address + i * stack_page, bytes);
+            if (bytes == zero) continue;
+            out.data[bitmap + i / 8] |= static_cast<std::uint8_t>(1U << (i % 8));
+            std::ranges::copy(bytes, out.append(stack_page).begin());
+        }
+    }
+    static void read_peer_stack(Reader& in, ProcessContext& context, const PeerRange& range) {
+        const auto pages = static_cast<std::size_t>(range.size / stack_page);
+        const auto bitmap = in.take((pages + 7) / 8);
+        if (pages % 8 && (bitmap.back() >> (pages % 8))) Reader::bad();
+        context.reserve_fork_guest(range.address, static_cast<std::size_t>(range.size));
+        for (std::size_t i = 0; i < pages; ++i)
+            if (bitmap[i / 8] & (1U << (i % 8)))
+                context.main_engine().write_bytes(range.address + i * stack_page, in.take(stack_page));
     }
     static void write_peers(Writer& out, ProcessContext& context, std::span<const PeerRange> inherited,
                             std::span<const PeerRange> fresh) {
@@ -120,12 +149,17 @@ class ForkSnapshot {
             out.word(context.next_thread_);
         }
         out.word(inherited.size() + fresh.size());
+        auto remaining = max_peer_stacks;
         for (const auto ranges : {inherited, fresh}) for (const auto& range : ranges) {
             if (!valid_peer_range(range)) throw ProcessError(45, "invalid pthread storage at fork");
             out.word(range.address);
             out.word(range.size);
             out.word(range.stack);
-            out.bytes(context.main_engine(), range.address, range.size);
+            if (range.stack) {
+                if (range.size > remaining) throw ProcessError(12, "too much peer stack memory at fork");
+                remaining -= range.size;
+                write_peer_stack(out, context.main_engine(), range);
+            } else out.bytes(context.main_engine(), range.address, range.size);
         }
     }
     static void read_peers(Reader& in, ProcessContext& context, std::vector<PeerRange>& ranges) {
@@ -134,12 +168,17 @@ class ForkSnapshot {
         context.next_thread_ = next;
         const auto count = in.count();
         ranges.reserve(count);
+        auto remaining = max_peer_stacks;
         for (std::uint32_t i = 0; i < count; ++i) {
             const PeerRange range{in.word(), in.word(), in.count(1) != 0};
             if (!valid_peer_range(range)) Reader::bad();
             // reserve_fork_guest also rejects overlaps with previous ranges
             // and the child's own stack, image and provider allocations.
-            map_block(context, range.address, in.take(range.size));
+            if (range.stack) {
+                if (range.size > remaining) Reader::bad();
+                remaining -= range.size;
+                read_peer_stack(in, context, range);
+            } else map_block(context, range.address, in.take(range.size));
             ranges.push_back(range);
         }
     }
@@ -652,6 +691,19 @@ public:
         // Its completion path takes the AIO gate before the services lock.
         if (services.has_async_requests())
             throw ProcessError(45, "outstanding asynchronous I/O at process fork");
+        // ITIMER_REAL and pending signals stay in the parent. Its helper,
+        // including a disarmed one, must be one of the parked siblings.
+        // The arming thread's signal mask belongs to a separate identity.
+        const auto siblings = parked ? context.thread_identities() : std::vector<std::uint64_t>{};
+        const auto caller = parked ? context.current_thread()->identity : 0;
+        {
+            std::lock_guard lock(services.mutex);
+            const auto helper = services.real_timer_helper;
+            if ((services.real_timer_thread || services.real_timer_due) &&
+                (!parked || !services.real_timer_thread || !helper || helper == caller ||
+                 !std::binary_search(siblings.begin(), siblings.end(), helper)))
+                throw ProcessError(45, "unparked interval timer at process fork");
+        }
         if (!context.auto_process_fork && !parked) return;
         if (context.auto_process_fork &&
             (&context.calling_engine() != &context.main_engine() || context.threads_seen() != 1))
@@ -663,8 +715,6 @@ public:
         if (context.open_named_semaphores)
             throw ProcessError(45, "open POSIX named semaphore at process fork");
         std::lock_guard lock(services.mutex);
-        if (services.real_timer_thread || services.real_timer_due)
-            throw ProcessError(45, "active interval timer at process fork");
         if (services.pending_streams ||
             !services.copy_states.empty() || !services.network_results.empty() ||
             !services.network_interface_results.empty() || !services.spawn_actions.empty() ||
