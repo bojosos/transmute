@@ -178,11 +178,11 @@ def main():
     # (Libc-internal includes); its unifdef step runs below with the xnu one.
     copy_tree(libc / "include", inc, recursive=True, exclude=("FreeBSD", "NetBSD", "sys/cdefs.h"))
     copy_files(libc, inc, ["include/FreeBSD/nl_types.h", "include/NetBSD/utmpx.h", "stdtime/FreeBSD/tzfile.h",
-                           "gen/execinfo.h", "gen/get_compat.h"])
+                           "gen/execinfo.h", "gen/get_compat.h", "gen/thread_stack_pcs.h", "libdarwin/h/dirstat.h"])
     for header in inc.rglob("*.h"):
         rewrite(header, lambda text: re.sub(r"(?m)^//Begin-Libc\n(?:.*\n)*?//End-Libc\n", "", text))
-    copy_files(libc / "os", inc / "os", ["api.h", "assumes.h"])
-    copy_files(libc / "libdarwin" / "h", inc / "os", ["string.h"])
+    copy_files(libc / "os", inc / "os", ["api.h", "assumes.h", "variant_private.h", "boot_mode_private.h"])
+    copy_files(libc / "libdarwin" / "h", inc / "os", ["string.h", "bsd.h"])
     # libdarwin's stdlib umbrella pulls in private dispatch headers. Only
     # declarations are needed to call the four public hash functions here.
     copy_files(REPO / "runtime" / "include" / "os", inc / "os", ["stdlib.h"])
@@ -225,6 +225,7 @@ def main():
     # the downloaded projects; Alchemy's own (MIT) declare the same arm64 macOS interface (RTLD_* values
     # as in dlopen(3)).
     copy_files(REPO / "runtime" / "include", inc, ["TargetConditionals.h", "dlfcn.h"])
+    copy_files(REPO / "runtime" / "include" / "mach-o", inc / "mach-o", ["dyld.h", "dyld_priv.h"])
     # Clang's native vector types and mask reductions for objc4's message ABI checks.
     copy_files(REPO / "runtime" / "include" / "simd", inc / "simd", ["simd.h"])
 

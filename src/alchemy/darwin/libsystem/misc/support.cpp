@@ -917,6 +917,7 @@ void install_darwin_support(ProcessContext& context) {
         return std::uint64_t{0};
     });
     install_os_support(state);
+    install_darwin_os_bsd(context);
     install_darwin_os_collections(context);
     install_darwin_libc_extra(context);
 }

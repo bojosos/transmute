@@ -77,6 +77,14 @@ class OutputTests(unittest.TestCase):
         self.assertEqual(self.classify("marker", 0, True), "FAIL")
         self.assertEqual(self.classify("marker\nBAD: continued", 1, True), "FAIL")
 
+    def test_guest_fault_detail_before_stack_dump(self):
+        test = objc4.c.Result("objc4/example", "FAIL", 138, 0, "",
+                              "alchemy: guest signal 10 at 0x1234\n  #0 0x1234\n  #1 0x7fffffff0000\n")
+        with patch.object(objc4, "expectation", return_value={}):
+            result = objc4.classify(test, None)
+        self.assertEqual(result.status, "FAIL")
+        self.assertEqual(result.detail, "exit 138: alchemy: guest signal 10 at 0x1234")
+
 
 if __name__ == "__main__":
     unittest.main()

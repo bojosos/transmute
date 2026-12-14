@@ -36,11 +36,19 @@ def build(ctx):
         if error:
             raise SystemExit(f"cannot build guest /usr/bin/true: {error}")
     # Libc's tests use a few Libc-internal headers (libc_private.h and friends) from the sources.
+    # Only the backtrace sources need the private Swift task TSD slot.
+    # Scope our declaration to those files without shadowing the other upstream
+    # pthread headers used by this suite and libpthread.
+    stack_flags = ["-I", str(c.HERE / "shims" / "stack")]
     return dt.build_suite(ctx, "libc_apple", libc / "tests", owner, excluded=EXCLUDED,
                           extra_includes=[libc / "darwin"],
                           # Upstream relies on transitive includes for these
                           # declarations. Keep implicit-function errors enabled.
                           file_flags={
+                              "abort_tests": ["-fstack-check"],  # Libc tests/Makefile
+                              "backtrace": stack_flags,
+                              "darwin_bsd": ["-include", str(c.HERE / "shims" / "libdarwin" / "bsd_internal.h")],
+                              "thread_stack_pcs": stack_flags,
                               "execvp": ["-include", "fcntl.h", "-include", "sys/stat.h", "-include", "spawn.h"],
                               "fts_fd_leak": ["-include", "sys/stat.h"],
                               "fts_simple": ["-include", "sys/param.h"],

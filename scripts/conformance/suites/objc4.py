@@ -264,6 +264,10 @@ def classify(result, ctx):
             result.status = "FAIL"
         detail = bad[0] if bad else (lines[-1] if lines else "no output")
         if not info.get("crashes") and result.exit_code and not bad:
+            # A fault often ends with the sentinel return PC. Keep the
+            # diagnostic that led to the stack dump in the short CI summary.
+            detail = next((line for line in reversed(lines)
+                           if re.match(r"^alchemy(-fx)?: ", line)), detail)
             detail = f"exit {result.exit_code}: {detail}"
         result.detail = detail[:300]
     return result
