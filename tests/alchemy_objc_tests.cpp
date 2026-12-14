@@ -898,9 +898,39 @@ void test_initializing_thread_data() {
     f.process.release_guest(thread->pthread_storage);
     thread->pthread_storage = 0;
 }
+void test_initialization_observers() {
+    Fixture f;
+    const auto root = f.runtime.find_class("NSObject");
+    const auto active = f.runtime.register_native_class("ObservedDuringInit", root);
+    const auto next = f.runtime.register_native_class("ObservedAfterInit", root);
+    std::vector<Address> current, future;
+    Address observer{};
+    observer = f.engine.register_guest_call([&](auto& s, auto&) {
+        const auto context = s.x[0], cls = s.x[1];
+        if (cls == next) future.push_back(context);
+        if (cls != active) return;
+        current.push_back(context);
+        // A replay can register another observer without waiting on itself.
+        if (context == 2) f.call("__objc_addWillInitializeClassFunc", {observer, 3});
+    });
+    static_cast<void>(f.runtime.add_native_method(active, "initialize", [&](auto&, auto&) {
+        require(current == std::vector<Address>{1}, "observer did not precede +initialize");
+        f.call("__objc_addWillInitializeClassFunc", {observer, 2});
+        require(current == std::vector<Address>{1, 2, 3} && future.empty(),
+                "registration must immediately replay the initializing class and skip fresh classes");
+    }, true, "v@:"));
+    f.call("__objc_addWillInitializeClassFunc", {observer, 1});
+    require(f.runtime.send(active, "class").x0 == active && f.runtime.send(next, "class").x0 == next &&
+            current == std::vector<Address>{1, 2, 3} && future == current,
+            "reentrant registration lost or duplicated a class notification");
+}
 void test_concurrent_initialization() {
     Fixture f; std::atomic<unsigned> count{};
     const auto cls = f.runtime.register_native_class("Initialized", f.runtime.find_class("NSObject"));
+    std::atomic<unsigned> observed{};
+    const auto observer = f.engine.register_guest_call([&](auto& s, auto&) {
+        if (s.x[0] == 0x77 && s.x[1] == cls) ++observed;
+    });
     std::int32_t initial{}, donated{};
     std::atomic<bool> ready{};
     const auto signal = [&] { ready.store(true); ready.notify_one(); };
@@ -942,8 +972,14 @@ void test_concurrent_initialization() {
         signal(); // also unblock the test if +initialize was incorrectly skipped
     });
     ready.wait(false);
+    std::exception_ptr registration_error;
+    try { f.call("__objc_addWillInitializeClassFunc", {observer, 0x77}); }
+    catch (...) { registration_error = std::current_exception(); }
+    const auto immediate = observed.load();
     std::thread b([&] { const std::array<Address, 2> args{cls, sel}; results[1] = second->invoke_callback(send, args); });
     a.join(); b.join();
+    if (registration_error) std::rethrow_exception(registration_error);
+    require(immediate == 1 && observed == 1, "concurrent registration missed or repeated the active initializer");
     require(results[0] == 27 && results[1] == 27 && count == 1, "concurrent class initialization ran twice");
     require(initial == 4 && donated == 37 && background->effective_priority() == 4,
             "initializer did not temporarily inherit the blocked caller's priority");
@@ -2475,6 +2511,7 @@ int main() {
         test_raw_ownership();
         test_main_queue_dealloc();
         test_initializing_thread_data();
+        test_initialization_observers();
         test_concurrent_initialization();
         test_class_pair_lifetime_and_imp_lookup();
         test_inherited_properties(); test_method_reflection(); test_method_implementation_hooks(); test_dynamic_registration();

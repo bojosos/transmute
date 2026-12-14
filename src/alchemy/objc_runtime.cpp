@@ -461,8 +461,8 @@ struct ObjcRuntime::Impl {
     // class records) packed into shared guest pages.
     struct Arena { std::mutex mutex; Address cursor{}, end{}; } arena;
     static constexpr std::uint64_t arena_chunk = 64 * 1024;
-    // _objc_addWillInitializeClassFunc's functions, void (*)(void* context, Class): called for each class
-    // before its +initialize (and, when added, for each class already initialized).
+    // Serialize registration with the start of +initialize. Acquire this
+    // mutex before a class's initialize_mutex, never across a callback or wait.
     std::mutex will_initialize_mutex;
     std::vector<std::pair<Address, Address>> will_initialize;
     Address sel_retain{}, sel_release{}, sel_autorelease{}, sel_retain_count{}, sel_dealloc{}, sel_initiate_dealloc{},
@@ -1893,17 +1893,25 @@ struct ObjcRuntime::Impl {
         if (value.super) initialize(value.super);
         const auto thread = process.current_thread();
         ThreadContext::PriorityScope priority(*thread);
+        decltype(will_initialize) observers;
         {
+            std::unique_lock registration(will_initialize_mutex);
             std::unique_lock lock(value.initialize_mutex);
-            if (value.state == Class::State::running && value.owner != std::this_thread::get_id()) {
-                // A higher-priority caller cannot make progress until this
-                // +initialize returns. Scope the donation to this class,
-                // including when its owner initializes another class inside.
-                value.initializer_priority->donate(thread->effective_priority());
-                value.initialize_changed.wait(lock, [&] { return value.state != Class::State::running; });
+            if (value.state != Class::State::fresh) {
+                registration.unlock();
+                if (value.state == Class::State::running && value.owner != std::this_thread::get_id()) {
+                    // A higher-priority caller cannot make progress until this
+                    // +initialize returns. Scope the donation to this class,
+                    // including when its owner initializes another class inside.
+                    value.initializer_priority->donate(thread->effective_priority());
+                    value.initialize_changed.wait(lock, [&] { return value.state != Class::State::running; });
+                }
+                if (value.state == Class::State::failed) std::rethrow_exception(value.initialize_error);
+                return;
             }
-            if (value.state == Class::State::failed) std::rethrow_exception(value.initialize_error);
-            if (value.state != Class::State::fresh) return;
+            // A later registration sees this class running and replays it
+            // directly. Only earlier observers belong to this snapshot.
+            observers = will_initialize;
             value.initializer_priority = &priority;
             value.state = Class::State::running; value.owner = std::this_thread::get_id();
         }
@@ -1920,8 +1928,6 @@ struct ObjcRuntime::Impl {
         };
         try {
             with_initializing_class(value.meta, [&] {
-                std::vector<std::pair<Address, Address>> observers;
-                { std::lock_guard lock(will_initialize_mutex); observers = will_initialize; }
                 for (const auto& [function, context] : observers) static_cast<void>(invoke_imp(function, {context, address}));
                 if (const auto entry = method(value.meta, sel_initialize)) {
                     with_autorelease_pool([&] { invoke_runtime_method(entry->implementation, address, sel_initialize); });
@@ -5008,21 +5014,22 @@ struct ObjcRuntime::Impl {
             note_fork_mutation();
             has_custom_dealloc_initiation.store(true, std::memory_order_release);
         });
-        // _objc_addWillInitializeClassFunc(func, context): func(context, cls) now for every class already
-        // initialized, then before each class's +initialize.
+        // Replay every realized class that has begun or completed +initialize.
+        // Different images can own distinct classes with the same name.
         function("__objc_addWillInitializeClassFunc", [this](auto& s, auto&) {
             const auto function_address = s.x[0], context = s.x[1];
-            std::vector<Address> done;
+            std::vector<Address> replay;
             {
-                std::lock_guard lock(mutex);
-                for (const auto& [name, address] : names) {
-                    static_cast<void>(name);
-                    const auto record = cls(address);
-                    if (!record->metaclass && record->initialized.load(std::memory_order_acquire)) done.push_back(address);
+                std::scoped_lock lock(mutex, will_initialize_mutex);
+                for (const auto& [address, record] : classes) {
+                    if (!record->registered || !realized(*record)) continue;
+                    std::lock_guard guard(record->initialize_mutex);
+                    if (record->state == Class::State::running || record->state == Class::State::complete)
+                        replay.push_back(address);
                 }
+                will_initialize.emplace_back(function_address, context);
             }
-            { std::lock_guard lock(will_initialize_mutex); will_initialize.emplace_back(function_address, context); }
-            for (const auto address : done) static_cast<void>(invoke_imp(function_address, {context, address}));
+            for (const auto address : replay) static_cast<void>(invoke_imp(function_address, {context, address}));
         });
         // _objc_map_images(count, paths, headers) and _objc_load_image(path, header): dyld's notifications. The
         // loader handles ordinary images. A guest may also submit a class list for already mapped code.
