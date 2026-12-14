@@ -165,7 +165,9 @@ Gaps and substitutes:
   with no `BAD:` line. The configuration is MEM=arc unless the test allows only mrc. Swift tests are
   skipped, and so are `TEST_BUILD` recipes that need the shell. Tests run in test.pl's environment:
   `OBJC_DEBUG_DONT_CRASH=YES` for `TEST_CRASHES` tests (the runtime prints `objc[pid]: HALTED` and
-  exits) and `MallocScribble=1`. The cases in [`FOUNDATION_TESTS`](suites/objc4.py) use
+  exits) and `MallocScribble=1`. Output checks remove upstream `VERBOSE:`
+  and `WARN:` lines and honor each case's `TEST_RUN_OUTPUT_FILTER`. A filter
+  cannot discard an explicit success or failure marker. The cases in [`FOUNDATION_TESTS`](suites/objc4.py) use
   [declaration-only Foundation and CoreFoundation headers](shims/objc4_arc/)
   and the sysroot's link stubs. The test sources and Objective-C runtime
   declarations still come from the pinned objc4 release. The two `ARCLayouts`

@@ -209,6 +209,7 @@ def build(ctx):
                 break
         # A TEST_RUN_OUTPUT block may list alternatives separated by a line holding only OR.
         expected = [alt for block in multiline("TEST_RUN_OUTPUT", text) for alt in re.split(r"\nOR\n", block)]
+        output_filter = re.search(r"(?m)^[ \t]*TEST_RUN_OUTPUT_FILTER[ \t]+(.+)$", text)
         crashes = bool(re.search(r"\bTEST_CRASHES\b", text))
         # test.pl's run environment: the runtime prints "objc[pid]: HALTED" and exits instead of
         # crashing, and freed memory is scribbled.
@@ -216,7 +217,8 @@ def build(ctx):
             test.env["OBJC_DEBUG_DONT_CRASH"] = "YES"
         if not re.search(r"\bTEST_NO_MALLOC_SCRIBBLE\b", text):
             test.env["MallocScribble"] = "1"
-        return test, None, {"expected": expected, "crashes": crashes}
+        return test, None, {"expected": expected, "crashes": crashes,
+                            "output_filter": output_filter[1].strip() if output_filter else ""}
 
     # test.pl gettests(): a file is a test when a line starts with TEST_ (after comment characters);
     # the other sources are helpers that TEST_BUILD recipes compile.
@@ -245,10 +247,19 @@ def expectation(ctx, name):
 
 def classify(result, ctx):
     info = expectation(ctx, result.name)
-    # test.pl filter_warn: WARN: lines are the test's own notes and do not fail it.
-    lines = [l.rstrip() for l in result.output.splitlines()
-             if l.strip() and not l.startswith("WARN:") and not re.match(r"^alchemy(-fx)?: (warning|note|info)", l)]
-    text = "\n".join(lines) + "\n"
+    # Match test.pl's per-test filters and verbose/warning passes. Keep
+    # deliberate blank lines for multiline patterns, and never let a filter
+    # swallow a BAD verdict or manufacture success from a helper's output.
+    omit = re.compile(info["output_filter"]) if info.get("output_filter") else None
+    filtered = []
+    for line in result.output.splitlines():
+        if line.startswith(("VERBOSE: ", "WARN:")) or re.match(r"^alchemy(-fx)?: (warning|note|info)", line):
+            continue
+        if omit and not line.startswith(("BAD:", "OK:")) and omit.search(line):
+            continue
+        filtered.append(line.rstrip())
+    text = "\n".join(filtered) + "\n"
+    lines = [line for line in filtered if line]
     name = result.name.split("/", 1)[1]
     bad = [l for l in lines if l.startswith("BAD:")]
     patterns = [re.sub(r"CRASHED: SIG\w+\n?", "", p) for p in info.get("expected", [])]

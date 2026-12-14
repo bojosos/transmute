@@ -154,6 +154,19 @@ class OutputTests(unittest.TestCase):
         for code in (1, -11, 0xc0000005):
             self.assertEqual(self.classify("marker", code), "FAIL")
 
+    def test_upstream_line_filters_preserve_failures_and_pattern_spacing(self):
+        test = objc4.c.Result("objc4/example", "PASS", 0, 0, "", "OK: example.m\nVERBOSE: 200\n")
+        with patch.object(objc4, "expectation", return_value={}):
+            self.assertEqual(objc4.classify(test, None).status, "PASS")
+        info = {"expected": [r"original\n\nOK: example"], "output_filter": r".*inherited.*"}
+        with patch.object(objc4, "expectation", return_value=info):
+            test.output = "original\nignored (inherited)\n\nOK: example\n"
+            self.assertEqual(objc4.classify(test, None).status, "PASS")
+            test.output += "BAD: inherited marker missing\n"
+            self.assertEqual(objc4.classify(test, None).status, "FAIL")
+            test.output, test.status = "original\nother output\n\nOK: example\n", "PASS"
+            self.assertEqual(objc4.classify(test, None).status, "FAIL")
+
     def test_fatal_diagnostic_followed_by_test_failure(self):
         self.assertEqual(self.classify("marker", 1, True), "PASS")
         self.assertEqual(self.classify("marker", 0, True), "FAIL")
