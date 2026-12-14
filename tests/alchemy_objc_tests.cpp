@@ -593,6 +593,7 @@ void test_initializing_thread_data() {
     std::array<Address, 6> classes{}, metas{};
     Address temporary{};
     unsigned visits{};
+    bool caught{};
     for (std::size_t i = 0; i < classes.size(); ++i) {
         classes[i] = make("NestedInitializer" + std::to_string(i));
         metas[i] = f.call("_object_getClass", {classes[i]});
@@ -609,13 +610,18 @@ void test_initializing_thread_data() {
             try {
                 require(f.call("_objc_msgSend", {classes[i + 1], touch}) == 27, "nested message failed");
             } catch (const std::runtime_error& error) {
-                if (i != 3 || std::string_view(error.what()) != "throwing initializer") throw;
+                // Each engine callback boundary may append its guest call site.
+                const std::string_view message(error.what());
+                if (i != 3 || (message != "throwing initializer" &&
+                               !message.starts_with("throwing initializer during synthetic guest call "))) throw;
+                caught = true;
             }
             require(m.read64(key) == data && m.read64(list + 8) == entries && m.read64(entries + i * 8) == metas[i],
                     "nested initialization lost the parent");
         }, true));
     }
-    require(f.call("_objc_msgSend", {classes.front(), touch}) == 27 && visits == classes.size(), "nested +initialize");
+    require(f.call("_objc_msgSend", {classes.front(), touch}) == 27 && visits == classes.size() && caught,
+            "nested +initialize must propagate the inner exception");
     const auto list = f.engine.read64(f.engine.read64(key)), entries = f.engine.read64(list + 8);
     require(f.engine.read32(list) == 4 && temporary && f.engine.is_range_available(temporary, 64),
             "exception leaked temporary metaclass storage");

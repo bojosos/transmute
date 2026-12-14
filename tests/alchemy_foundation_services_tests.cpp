@@ -242,9 +242,10 @@ void integer_objects() {
     for (const auto value : {-boundary - 1, -boundary, boundary - 1, boundary}) {
         const auto object = f.send(f.send(numbers, "alloc"), "initWithLongLong:", {static_cast<Address>(value)});
         const bool immediate = mask && value >= -boundary && value < boundary;
-        require((object >> 63) == immediate && f.send(object, "longLongValue") == static_cast<Address>(value) &&
+        require((object >> 63) == static_cast<Address>(immediate) && f.send(object, "longLongValue") == static_cast<Address>(value) &&
                 cf("_CFNumberGetType", {object}) == 4 &&
-                f.invoke(f.engine, "_objc_isUniquelyReferenced", {object}) == !immediate, "56-bit integer boundary");
+                f.invoke(f.engine, "_objc_isUniquelyReferenced", {object}) == static_cast<Address>(!immediate),
+                "56-bit integer boundary");
         f.send(object, "release");
     }
 
