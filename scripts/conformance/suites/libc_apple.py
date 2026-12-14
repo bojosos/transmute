@@ -40,7 +40,7 @@ def build(ctx):
     # Scope our declaration to those files without shadowing the other upstream
     # pthread headers used by this suite and libpthread.
     stack_flags = ["-I", str(c.HERE / "shims" / "stack")]
-    return dt.build_suite(ctx, "libc_apple", libc / "tests", owner, excluded=EXCLUDED,
+    tests = dt.build_suite(ctx, "libc_apple", libc / "tests", owner, excluded=EXCLUDED,
                           extra_includes=[libc / "darwin"],
                           # Upstream relies on transitive includes for these
                           # declarations. Keep implicit-function errors enabled.
@@ -52,8 +52,21 @@ def build(ctx):
                               "execvp": ["-include", "fcntl.h", "-include", "sys/stat.h", "-include", "spawn.h"],
                               "fts_fd_leak": ["-include", "sys/stat.h"],
                               "fts_simple": ["-include", "sys/param.h"],
+                              "os_variant": ["-DOS_CRASH_ENABLE_EXPERIMENTAL_LIBTRACE=1",
+                                             "-include", str(c.HERE / "shims" / "libdarwin" / "variant_internal.h")],
                               "realpath_edge": ["-iquote", str(libc / "fbsdcompat")],
+                              "subsystem_test": ["-include", "limits.h", "-include", "sys/stat.h"],
                           })
+    # This binary has its own main, so the T_DECL driver does not build it.
+    # The parent spawns ./subsystem_test_helper relative to its working
+    # directory, which travels with the test tree to the native macOS job.
+    for test in tests:
+        if test.exe.stem == "subsystem_test" and not test.skip and not test.build_error:
+            obj = ctx.out / "libc_apple" / "obj" / "subsystem_test_helper.o"
+            test.build_error = ctx.compile(libc / "tests" / "subsystem_test_helper.c", obj,
+                                           [*dt.FLAGS, "-I", str(libc / "darwin")]) or \
+                ctx.link([obj], test.cwd / "subsystem_test_helper")
+    return tests
 
 
 classify = dt.classify

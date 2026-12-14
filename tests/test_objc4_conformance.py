@@ -12,6 +12,17 @@ from suites import objc4
 
 
 class RecipeTests(unittest.TestCase):
+    def test_guest_paths_survive_changing_to_the_case_directory(self):
+        ctx = objc4.c.Context(SimpleNamespace(command="run", sources="sources", out="out", native=False,
+                                              jobs=1, alchemy="bin/alchemy-fx", llvm_source="llvm",
+                                              runtime_dir=["guest-libs"]))
+        guest = objc4.c.Test("objc4/example", ctx.out / "build/example.exe")
+        with patch.object(ctx, "guest_root", return_value=ctx.out / "root"):
+            self.assertEqual(ctx.guest_command(guest), [
+                str(Path.cwd() / "bin/alchemy-fx"), "--runtime-dir", str(Path.cwd() / "guest-libs"),
+                "--root", str(Path.cwd() / "out/root"), str(Path.cwd() / "out/build/example.exe")])
+        self.assertEqual(ctx.cxx_link_flags(), [str(ctx.sysroot / "usr/lib/libc++.tbd")])
+
     def test_explicit_cxx_library_precedes_source_language(self):
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp)
@@ -20,13 +31,13 @@ class RecipeTests(unittest.TestCase):
             (root / "test" / "example.mm").write_text("// TEST_CONFIG MEM=mrc\n")
             ctx = SimpleNamespace(out=root / "out", source=lambda _: root,
                                   clangxx="clang++", cflags=lambda **_: ["-O1"],
-                                  cxx_link_flags=lambda: ["-Lpack", "pack/libc++.1.dylib"])
+                                  cxx_link_flags=lambda: ["sysroot/usr/lib/libc++.tbd"])
             with patch.object(objc4, "run_in", return_value="") as run:
                 objc4.build(ctx)
             command, _ = run.call_args.args
             self.assertEqual(command[0], "clang++")
             self.assertIn("-nostdlib++", command)
-            self.assertLess(command.index("pack/libc++.1.dylib"), command.index("-x"))
+            self.assertLess(command.index("sysroot/usr/lib/libc++.tbd"), command.index("-x"))
 
     def test_foundation_header_scope_preserves_test_flags(self):
         names = {"04-load-image-notification", "05-load-image-notification2",
@@ -78,6 +89,18 @@ class RecipeTests(unittest.TestCase):
 
 
 class OutputTests(unittest.TestCase):
+    def test_classify_before_abbreviating_the_artifact(self):
+        output = "objc[22]: RAW ISA: first\n" + "objc[22]: RAW ISA: more\n" * 400 + "OK: example\n"
+        info = {"expected": [r"objc\[22\]: RAW ISA: first\n(.* RAW ISA: .*\n)*OK: example"]}
+        for prefix, status in (("", "PASS"), ("BAD: earlier failure\n", "FAIL")):
+            result = objc4.c.Result("objc4/example", "PASS", 0, 0, "", prefix + output)
+            ctx = SimpleNamespace(run_test=lambda _: result)
+            with patch.object(objc4, "expectation", return_value=info):
+                verdict = objc4.c.run_one(ctx, objc4, None)
+            self.assertEqual(verdict.status, status)
+            self.assertEqual(verdict.output, prefix + output)
+            self.assertFalse(verdict.output_truncated)
+
     def test_abort_before_main_requires_the_exact_runtime_diagnostic(self):
         body = "Superclass of Widget at 0x10 in demo.exe is missing"
         line = "objc[17]: " + body

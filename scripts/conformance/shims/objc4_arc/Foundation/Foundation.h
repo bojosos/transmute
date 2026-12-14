@@ -9,6 +9,8 @@
 typedef NSUInteger NSStringEncoding;
 enum { NSNotFound = __LONG_MAX__, NSUTF8StringEncoding = 4 };
 
+@interface NSBundle : NSObject
+@end
 @interface NSException : NSObject
 - (instancetype)initWithName:(NSString *)name reason:(NSString *)reason userInfo:(NSDictionary *)info;
 @end

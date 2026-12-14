@@ -88,9 +88,11 @@ python -I scripts/conformance/conformance.py gate all --alchemy build\Release\al
 - Both hosts use one cached set of arm64 guest libraries built from pinned
   LLVM 19.1.5 with Alchemy's headers. The CI job builds libunwind, libc++abi,
   compiler builtins and libc++, and supplies libc++ headers for Objective-C++
-  and dispatch. A linker error counts as a build failure. For a separate local
-  check without these libraries, pass the same empty `--runtime-dir` to
-  `build` and `gate`. Cases missing the explicitly omitted libc++ are skipped.
+  and dispatch. The link-only libc++ interface names `/usr/lib/libc++.1.dylib`.
+  This keeps the Alchemy pack's private re-exports out of native executables.
+  A linker error counts as a build failure. Passing an empty `--runtime-dir`
+  to `gate` exercises the providers alone. Missing guest imports then count as
+  run failures.
 - Pushes and pull requests run `gate --quick`. It omits baseline `FAIL`,
   `XFAIL`, `BUILD` and `SKIP` cases unless they have build errors or a flaky rule.
   Wednesday and manual runs include the full selection, still applying CI rules.

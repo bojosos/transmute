@@ -109,13 +109,16 @@ class Result:
     exit_code: int | None
     seconds: float
     detail: str               # one line: why it failed (first failing assertion or error)
-    output: str               # stdout+stderr tail
+    output: str               # complete stdout+stderr until classification
+    output_truncated: bool = False
 
 
 class Context:
     def __init__(self, args):
-        self.sources = pathlib.Path(args.sources)
-        self.out = pathlib.Path(args.out)
+        # Compilers and guests run in per-case working directories. Resolve
+        # caller-relative paths before handing them to those subprocesses.
+        self.sources = pathlib.Path(args.sources).absolute()
+        self.out = pathlib.Path(args.out).absolute()
         self.sysroot = self.out / "sysroot"
         self.manifest = json.loads((HERE / "sources.json").read_text())
         # Building needs LLVM (find_llvm); running does not (the macOS ground-truth job only runs).
@@ -135,9 +138,9 @@ class Context:
             else [REPO / "build" / "alchemy-fx", REPO / "build-linux" / "alchemy-fx"]
         )
         default_alchemy = next((p for p in candidates if p.is_file()), candidates[0])
-        self.alchemy = pathlib.Path(args.alchemy) if args.alchemy else default_alchemy
-        self.llvm_source = pathlib.Path(args.llvm_source)
-        self.runtime_dirs = [pathlib.Path(p) for p in (args.runtime_dir or [REPO / "artifacts" / "alchemy-llvm-arm64"])]
+        self.alchemy = pathlib.Path(args.alchemy).absolute() if args.alchemy else default_alchemy
+        self.llvm_source = pathlib.Path(args.llvm_source).absolute()
+        self.runtime_dirs = [pathlib.Path(p).absolute() for p in (args.runtime_dir or [REPO / "artifacts" / "alchemy-llvm-arm64"])]
         self.jobs = args.jobs
         self.gate = []  # (suite, rows, seconds) per suite the gate ran
         self._lock = threading.Lock()
@@ -169,8 +172,10 @@ class Context:
         return flags
 
     def cxx_link_flags(self):
-        # -L lets lld find libc++'s re-exported libc++abi and libunwind.
-        return [f"-L{self.runtime_dirs[0]}", str(self.runtime_dirs[0] / "libc++.1.dylib")]
+        # Bind through the public install name. Linking the Alchemy library
+        # itself makes lld add its private re-exports to the executable,
+        # including /usr/lib/libunwind.dylib which native macOS cannot load.
+        return [str(self.sysroot / "usr/lib/libc++.tbd")]
 
     def compile(self, src, obj, flags=(), cxx=False):
         obj.parent.mkdir(parents=True, exist_ok=True)
@@ -255,7 +260,7 @@ class Context:
         seconds = time.monotonic() - start
         text = log.read_bytes().decode("utf-8", "replace")
         code = proc.returncode
-        return Result(test.name, status or exit_status(code, text), code, round(seconds, 2), "", output_excerpt(text))
+        return Result(test.name, status or exit_status(code, text), code, round(seconds, 2), "", text)
 
 
 def output_excerpt(text):
@@ -523,6 +528,13 @@ def run_one(ctx, module, test):
         r = module.classify(r, ctx)
     if not r.detail and r.status != "PASS":
         r.detail = first_line(r.output) if r.output else ""
+    # objc4's TEST_RUN_OUTPUT can span the whole log (including lists of
+    # registered classes). Never cut off a required prefix or an early BAD
+    # line before deciding the verdict. Bound retained artifact data only.
+    limit = 65536 if r.name.startswith("objc4/") else 4000
+    if len(r.output) > limit:
+        r.output = output_excerpt(r.output)
+        r.output_truncated = True
     return r
 
 
@@ -630,13 +642,6 @@ def cmd_gate(ctx, suite, module, args):
         if kind == "flaky" and timeout:
             t.timeout = timeout
     results = {r.name: r for r in run_tests(ctx, module, tests, args)}
-    # An explicitly empty runtime directory is useful for a standalone
-    # provider audit. Never mask a link failure when the library is present.
-    if args.runtime_dir and not (ctx.runtime_dirs[0] / "libc++.1.dylib").is_file():
-        for r in results.values():
-            if r.status == "BUILD" and re.search(r"libc\+\+\.1\.dylib", r.output):
-                r.status, r.detail = "SKIP", "requested runtime directory lacks guest libc++"
-
     def decides(r):
         expected = baseline.get(r.name, {}).get("expected")
         return r.status != "PASS" and (expected == "PASS" or (expected == "FAIL" and r.status == "BUILD"))
@@ -767,7 +772,7 @@ def cmd_compare(ctx, suite, module, args):
 def reclassify(r, module, ctx):
     """Classifies a stored result again from its exit code and output with the current harness, so a
     macOS run made before a harness fix is read the way a new run would be."""
-    if r["status"] in ("TIMEOUT", "SKIP", "BUILD") or r["exit_code"] is None or not hasattr(module, "classify"):
+    if r.get("output_truncated") or r["status"] in ("TIMEOUT", "SKIP", "BUILD") or r["exit_code"] is None or not hasattr(module, "classify"):
         return r
     res = module.classify(Result(**dict(r, status=exit_status(r["exit_code"], r["output"]), detail="")), ctx)
     if not res.detail and res.status != "PASS":

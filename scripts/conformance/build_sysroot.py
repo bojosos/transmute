@@ -137,7 +137,7 @@ def main():
     copy_tree(xnu / "bsd" / "sys", inc / "sys", recursive=True)
     # Libc's mktemp test includes the System path even on macOS, where
     # the iOS-only data-protection case is compiled out.
-    copy_files(xnu / "bsd" / "sys", inc / "System" / "sys", ["content_protection.h"])
+    copy_files(xnu / "bsd" / "sys", inc / "System" / "sys", ["content_protection.h", "csr.h"])
     for sub in ("net", "netinet", "netinet6", "uuid", "vfs", "miscfs", "bsm"):
         copy_tree(xnu / "bsd" / sub, inc / sub, recursive=True)
     copy_tree(xnu / "osfmk" / "mach", inc / "mach", recursive=True)
@@ -146,7 +146,7 @@ def main():
     copy_tree(xnu / "libkern" / "os", inc / "os")
     copy_files(xnu / "libsyscall" / "os", inc / "os", ["tsd.h"])
     copy_tree(xnu / "libsyscall" / "mach" / "mach", inc / "mach")
-    copy_files(xnu / "libsyscall" / "wrappers" / "spawn", inc, ["spawn.h"])
+    copy_files(xnu / "libsyscall" / "wrappers" / "spawn", inc, ["spawn.h", "spawn_private.h"])
     copy_files(xnu / "libsyscall" / "wrappers" / "libproc", inc, ["libproc.h"])
     copy_files(xnu / "libsyscall" / "wrappers" / "string", inc, ["strings.h"])
     copy_files(xnu / "libsyscall" / "wrappers", inc, ["gethostuuid.h"])
@@ -234,6 +234,7 @@ def main():
     copy_files(REPO / "runtime" / "include" / "mach-o", inc / "mach-o", ["dyld.h", "dyld_priv.h"])
     # Clang's native vector types and mask reductions for objc4's message ABI checks.
     copy_files(REPO / "runtime" / "include" / "simd", inc / "simd", ["simd.h"])
+    copy_files(REPO / "runtime" / "include" / "xpc", inc / "xpc", ["xpc.h", "private.h"])
 
     # The installs' unifdef passes: xnu's DATA_UNIFDEF for macOS (selects the MacOSX branches and drops
     # kernel and private sections) and Libc's generate_features.pl set. Their macros are disjoint, and
@@ -248,6 +249,7 @@ def main():
             rewrite(header, lambda text: unifdef.unifdef(text, {**defined, "PRIVATE": 1}, undefined - {"PRIVATE"}))
         else:
             rewrite(header, lambda text: unifdef.unifdef(text, defined, undefined))
+    copy_files(inc / "machine", inc / "System" / "machine", ["cpu_capabilities.h"])
 
     # Link-only interfaces with the real install names and no exports: test programs link with
     # -undefined dynamic_lookup and Alchemy's providers supply every name at run time.
@@ -257,8 +259,11 @@ def main():
     for path, install_name in (
             (lib / "libSystem.tbd", "/usr/lib/libSystem.B.dylib"),
             (lib / "libobjc.tbd", "/usr/lib/libobjc.A.dylib"),
+            (lib / "libc++.tbd", "/usr/lib/libc++.1.dylib"),
             (lib / "libm.tbd", "/usr/lib/libSystem.B.dylib"),
             (lib / "libpthread.tbd", "/usr/lib/libSystem.B.dylib"),
+            (frameworks / "AppleScriptObjC.framework" / "AppleScriptObjC.tbd",
+             "/System/Library/Frameworks/AppleScriptObjC.framework/Versions/A/AppleScriptObjC"),
             (frameworks / "Foundation.framework" / "Foundation.tbd",
              "/System/Library/Frameworks/Foundation.framework/Versions/C/Foundation"),
             (frameworks / "CoreFoundation.framework" / "CoreFoundation.tbd",
