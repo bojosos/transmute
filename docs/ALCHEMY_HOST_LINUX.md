@@ -43,8 +43,8 @@ For a reproducible build and both test lists, see the
   leaves, the enter and abort stubs. `host_call_bridge` takes the System V
   convention on Linux, because system libraries call it.
 * **Alchemy** has a Linux host backend (`src/alchemy/host/linux/`). These areas
-  are written: files, process (fork + execve spawns, pidfds), sync (eventfds;
-  named mutexes and semaphores as FIFOs), time, vm, sections (memfd, POSIX
+  include files, process (fork + execve spawns, pidfds), sync (eventfds,
+  robust pthread mutexes, named semaphores over FIFOs), time, vm, sections (memfd, POSIX
   shared memory), net (BSD sockets), ipc (abstract UNIX sockets), system
   (power requests and sleep/wake notifications through logind), debug, locale and icu (the distribution's
   ICU), crypto and http (OpenSSL 3, libcurl, GSettings `org.gnome.system.proxy`
@@ -342,7 +342,7 @@ branches on the host OS.
 | `http` | WinHTTP (NSURLSession, CFNetwork, PAC) | `libcurl` over OpenSSL 3; proxy settings from environment and GSettings (`org.gnome.system.proxy`) plus built-in PAC `auto_proxy` evaluation. |
 | `process` | CreateProcessW + handle lists, job objects, Toolhelp, LoadLibrary | `fork` + `execve` with spawn gate, `pidfd_open`, `/proc` inspection, `dlopen`/`dlsym`. |
 | `ipc` | Named pipes (Mach transport), DuplicateHandle, WSADuplicateSocket | Abstract UNIX domain sockets with `SCM_RIGHTS` descriptor passing (`fd_broker.cpp`). |
-| `sync` | Events, named semaphores, WaitForMultipleObjects, thread-pool timers | `eventfd`, `timerfd`, `poll`, named mutexes/semaphores over FIFOs. |
+| `sync` | Events, named semaphores, WaitForMultipleObjects, thread-pool timers | `eventfd`, `timerfd`, `poll`, robust pthread mutexes with shared mappings for named locks, and FIFOs for named semaphores. |
 | `time` | QueryUnbiasedInterruptTimePrecise, GetSystemTimePreciseAsFileTime | `clock_gettime(CLOCK_MONOTONIC)` / `CLOCK_REALTIME`, `clock_nanosleep`. |
 | `locale` / `icu` | NLS (`LCMapStringEx`, `CompareStringEx`, `NormalizeString`), Windows `icu.dll` | Distribution `libicu` for collation, normalization, case mapping, encodings and time zones; `/etc/localtime` and `TZ`. |
 | `crypto` | BCrypt, NCrypt, Cert*, DPAPI, SChannel | `getrandom`, OpenSSL 3 (`libcrypto`/`libssl`) for digests, ciphers, keys, X.509 and TLS; `protect`/`unprotect` via AES-256-GCM with per-user key in Secret Service (`libsecret`, dlopen'd, never prompts). |

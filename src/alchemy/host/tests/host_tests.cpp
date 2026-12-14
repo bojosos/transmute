@@ -1258,6 +1258,61 @@ void real_backend() {
     const std::array mutexes{owned_mutex.get()};
     require(host::sync::wait_any(mutexes, std::nullopt) && host::sync::unlock_mutex(owned_mutex.get()), "lock and unlock a mutex");
     require(host::sync::unlock_mutex(owned_mutex.get()).error() != host::Error::none, "unlocking an unowned mutex fails");
+    // Keep an independent handle open across the owner's exit. A replacement
+    // lock created only when the last handle closes would strand this waiter.
+    {
+        host::process::Spawn options;
+        options.program = *image;
+        options.arguments = {"--abandon-mutex", prefix + ".mutex"};
+        const auto abandoned = host::process::spawn(options);
+        require(abandoned && abandoned->process, "spawn a named mutex owner");
+        host::OwnedHandle owner(abandoned->process), owner_thread(abandoned->thread);
+        require(host::sync::wait_any(std::array{owner.get()}, 10'000'000'000ULL) &&
+                host::process::exit_code(owner.get()).value_or(1) == 0, "child acquired the named mutex");
+        require(static_cast<bool>(host::sync::wait_any(mutexes, 2'000'000'000ULL)), "recover a mutex after process exit");
+        const auto alias = host::sync::create_mutex(prefix + ".mutex");
+        require(static_cast<bool>(alias), "reopen a recovered mutex");
+        host::OwnedHandle second(*alias);
+        const std::array aliases{second.get()};
+        require(host::sync::wait_any(aliases, 0) && host::sync::unlock_mutex(second.get()), "recursive wait through a second handle");
+        bool excluded = false;
+        std::thread waiter([&] {
+            excluded = host::sync::wait_any(aliases, 0).error() == host::Error::timed_out &&
+                       host::sync::unlock_mutex(second.get()).error() != host::Error::none;
+        });
+        waiter.join();
+        require(excluded && host::sync::unlock_mutex(owned_mutex.get()), "only the mutex owner may unlock");
+        bool acquired = false;
+        std::thread exiting([&] { acquired = static_cast<bool>(host::sync::wait_any(aliases, 0)); });
+        exiting.join();
+        require(acquired && host::sync::wait_any(mutexes, 2'000'000'000ULL) &&
+                host::sync::unlock_mutex(owned_mutex.get()), "recover a mutex after thread exit");
+        const auto signalled = host::sync::create_event(false, true);
+        require(static_cast<bool>(signalled), "create an event for a mixed wait");
+        host::OwnedHandle event_for_wait(*signalled);
+        const std::array mixed{event_for_wait.get(), owned_mutex.get()};
+        require(host::sync::wait_any(mixed, 0).value_or(99) == 0 &&
+                host::sync::wait_any(mixed, 0).value_or(99) == 1 &&
+                host::sync::unlock_mutex(owned_mutex.get()), "a mixed wait honors handle order and consumes one signal");
+    }
+    {
+        std::array<host::OwnedHandle, 4> opened;
+        std::array<std::thread, 4> creators;
+        for (std::size_t i = 0; i < creators.size(); ++i) {
+            creators[i] = std::thread([&, i] {
+                const auto created = host::sync::create_semaphore(prefix + ".race", 1, 2);
+                if (created) opened[i].reset(*created);
+            });
+        }
+        for (auto& creator : creators) creator.join();
+        for (const auto& entry : opened) require(static_cast<bool>(entry.get()), "concurrent named semaphore open");
+        require(static_cast<bool>(host::sync::wait_any(std::array{opened.front().get()}, 0)), "first semaphore count");
+        for (const auto& entry : opened)
+            require(host::sync::wait_any(std::array{entry.get()}, 0).error() == host::Error::timed_out,
+                    "concurrent creation must publish only one initial count");
+    }
+    require(host::sync::open_semaphore(prefix + ".race").error() == host::Error::not_found,
+            "last close removes the named semaphore");
     auto semaphore = host::sync::create_semaphore(prefix + ".semaphore", 1, 2);
     auto same = host::sync::create_semaphore(prefix + ".semaphore", 0, 2);
     require(semaphore && same, "create_semaphore");
@@ -1699,6 +1754,11 @@ int main(int argc, char** argv) {
     }
     if (argc > 1 && std::string_view(argv[1]) == "--pipe-child") return pipe_child(argc, argv);
     if (argc > 2 && std::string_view(argv[1]) == "--section-child") return section_child(argv);
+    if (argc > 2 && std::string_view(argv[1]) == "--abandon-mutex") {
+        const auto mutex = host::sync::create_mutex(argv[2]);
+        if (!mutex || !host::sync::wait_any(std::array{*mutex}, 2'000'000'000ULL)) return 1;
+        host::process::terminate_self(0); // deliberately exit without releasing the mutex
+    }
     if (argc > 2 && std::string_view(argv[1]) == "--exit-child") {
         const auto code = static_cast<std::uint32_t>(std::stoul(argv[2]));
         if (code == 0x41430009U) host::process::terminate_self(code);
