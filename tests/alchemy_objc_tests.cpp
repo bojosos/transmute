@@ -379,6 +379,35 @@ void test_ownership_and_pools() {
     f.runtime.cleanup_thread(*f.process.thread(f.engine));
     require(reentrant_destroyed == 2 && f.process.objects().live_count() == 0, "cleanup leaked destructor-created autoreleased object");
 }
+void test_registration_pool() {
+    Fixture f;
+    const auto root = f.runtime.find_class("NSObject");
+    Address temporary{};
+    const auto registration = [&] {
+        temporary = f.runtime.allocate(root);
+        f.call("_objc_autorelease", {temporary});
+    };
+    f.runtime.with_registration_pool(registration);
+    require(temporary && !f.process.objects().peek(temporary), "provider startup leaked a temporary");
+    const auto pool = f.call("_objc_autoreleasePoolPush", {});
+    require(pool == 1, "provider registration consumed the guest's first empty pool");
+    const auto outer = f.runtime.allocate(root);
+    f.call("_objc_autorelease", {outer});
+    bool failed{};
+    try {
+        f.runtime.with_registration_pool([&] {
+            registration();
+            throw std::logic_error("failed provider");
+        });
+    } catch (const std::logic_error&) { failed = true; }
+    const auto thread = f.process.current_thread();
+    require(failed && !f.process.objects().peek(temporary) && f.process.objects().peek(outer) &&
+            thread->autorelease_pools.size() == 1 && thread->autorelease_pools.front().token == pool &&
+            thread->autorelease_pools.front().objects == std::vector<Address>{outer},
+            "failed registration changed the guest's pending releases");
+    f.call("_objc_autoreleasePoolPop", {pool});
+    require(!f.process.objects().peek(outer), "outer pool lost an autorelease");
+}
 void test_autorelease_lifetime() {
     Fixture f;
     const auto empty = f.call("_objc_autoreleasePoolPush", {});
@@ -2105,6 +2134,7 @@ int main() {
         test_tagged_pointers();
         test_exchange_cache();
         test_ownership_and_pools();
+        test_registration_pool();
         test_autorelease_lifetime();
         test_in_place_construction();
         test_raw_ownership();

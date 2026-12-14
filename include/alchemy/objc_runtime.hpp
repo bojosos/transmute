@@ -31,6 +31,9 @@ public:
     void rollback_images(std::span<const std::uint64_t> ids);
     void initialize_image(std::uint64_t id);
     void cleanup_thread(ThreadContext& thread);
+    // Framework registration may also run during a guest dlsym call.
+    // Its temporaries and ARC handoffs belong to the installer alone.
+    void with_registration_pool(const std::function<void()>& install);
     [[nodiscard]] std::uint64_t selector(std::string_view name);
     [[nodiscard]] std::uint64_t find_class(std::string_view name) const;
     // `where` attributes the registration for the registration audit

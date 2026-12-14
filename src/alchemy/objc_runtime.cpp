@@ -5711,6 +5711,22 @@ void ObjcRuntime::cleanup_thread(ThreadContext& thread) {
     if (!thread.engine) throw std::runtime_error("Objective-C cleanup requires a thread engine");
     static_cast<void>(thread.engine->invoke_callback(impl_->cleanup, std::span<const Address>{}));
 }
+void ObjcRuntime::with_registration_pool(const std::function<void()>& install) {
+    const auto thread = impl_->process.current_thread();
+    // The guest may be entitled to its first empty-pool placeholder or
+    // still have a return value to claim. Pool operations normally change
+    // both, even if the installer throws. Never rewind allocated tokens.
+    struct Restore {
+        ThreadContext& thread;
+        bool storage;
+        Impl::ReturnSlot handoff;
+        ~Restore() {
+            thread.autorelease_storage = storage;
+            Impl::return_slot() = std::move(handoff);
+        }
+    } restore{*thread, thread->autorelease_storage, Impl::return_slot()};
+    impl_->with_autorelease_pool(std::cref(install));
+}
 void ObjcRuntime::prepare_images(std::span<const ImageRuntimeInfo> runtime_images) {
     std::vector<ObjcImageInfo> decoded;
     try { decoded = parse_objc_images(impl_->process, impl_->process.main_engine(), runtime_images); }
