@@ -278,7 +278,10 @@ independently of its parent.
   for regular files on volumes that store guest metadata. With no saved mode,
   Alchemy recognizes Mach-O files, `#!` scripts, bundles, built-in programs and
   the configured Python alias. A PATH search skips a denied candidate and
-  reports `EACCES` if no later entry succeeds. An explicit path of 1,024
+  reports `EACCES` if no later entry succeeds. It also skips ELF and Windows
+  executables exposed by the host in `/usr/bin`, `/bin`, `/usr/sbin` and
+  `/sbin`. An explicit path to such a binary still fails with `ENOEXEC`.
+  An explicit path of 1,024
   bytes or more fails with `ENAMETOOLONG` before host path normalization.
 - **Guest PATH.** A Windows-style `PATH` (drive letters, `;` or `\`) in a
   top-level guest's environment becomes `/usr/bin:/bin:/usr/sbin:/sbin`.

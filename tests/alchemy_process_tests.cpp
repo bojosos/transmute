@@ -124,6 +124,31 @@ int main(int argc, char** argv) {
         runner.run("fork_restore_failure", [&] { test_fork_transport(argv[1], "fail"); });
         runner.run("fork_image_retry", [&] { test_fork_transport(argv[1], "retry"); });
         runner.run("fork_image_conflict", [&] { test_fork_transport(argv[1], "conflict"); });
+#if defined(__linux__) || defined(_WIN32)
+        runner.run("guest_path_host_shadow", [&] {
+            // The driver is a real host image, the fixture a guest Mach-O.
+            alchemy::ExecEnvironment environment;
+            bool guest_first = false;
+            environment.map_path = [&](std::string_view path) -> std::filesystem::path {
+                if (guest_first && path == "/usr/bin/echo") return argv[1];
+                return argv[0];
+            };
+            std::vector<std::string> envp{"PATH=/usr/bin:/bin"};
+            require(alchemy::search_path("echo", envp, environment) == "/bin/echo",
+                    "a host system binary shadowed the guest utility");
+            require(alchemy::search_path("echo", {"PATH=/usr/bin/:/bin/"}, environment) == "/bin/echo",
+                    "a trailing slash hid a guest utility");
+            bool refused = false;
+            try { static_cast<void>(alchemy::resolve_exec("/usr/bin/echo", {"echo"}, envp, environment)); }
+            catch (const alchemy::ProcessError& error) { refused = error.error() == 8; }
+            require(refused, "an explicit host executable did not fail with ENOEXEC");
+            require(alchemy::search_path("echo", {"PATH=.:/bin"}, environment) == "./echo",
+                    "a caller-supplied executable lost its normal format check");
+            guest_first = true;
+            require(alchemy::search_path("echo", envp, environment) == "/usr/bin/echo",
+                    "a genuine guest executable lost PATH precedence");
+        });
+#endif
         // Children of a multi-process app do not preload their app's translation cache unless asked to.
         runner.run("child_preload_setting", [] {
             require(alchemy::child_preload_setting(true, std::nullopt) == "0", "a child turns preloading off");

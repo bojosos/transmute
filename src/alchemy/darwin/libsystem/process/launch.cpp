@@ -273,7 +273,7 @@ bool is_python_path(std::string_view path) {
     return false;
 }
 
-enum class FileKind { missing, denied, directory, bundle, macho, script, text, windows, other };
+enum class FileKind { missing, denied, directory, bundle, macho, script, text, windows, elf, other };
 
 FileKind classify(const std::filesystem::path& host, const ExecEnvironment& environment, std::string* first_line = nullptr) {
     std::error_code error;
@@ -300,6 +300,7 @@ FileKind classify(const std::filesystem::path& host, const ExecEnvironment& envi
         const auto b = reinterpret_cast<const unsigned char*>(head.data());
         const std::uint32_t le = b[0] | (b[1] << 8) | (b[2] << 16) | (static_cast<std::uint32_t>(b[3]) << 24);
         if (le == 0xfeedfacfU || le == 0xfeedfaceU || le == 0xbebafecaU || le == 0xbfbafecaU) return FileKind::macho;
+        if (le == 0x464c457fU) return FileKind::elf;
     }
     if (count >= 2 && head[0] == '#' && head[1] == '!') {
         if (first_line) {
@@ -399,7 +400,9 @@ std::string search_path(std::string_view file, const std::vector<std::string>& e
     if (file.find('/') != std::string_view::npos) return std::string(file);
     bool denied = false;
     for (const auto& directory : split_path(envp)) {
-        const auto candidate = (directory.empty() ? std::string(".") : directory) + "/" + std::string(file);
+        std::string_view dir = directory.empty() ? std::string_view(".") : std::string_view(directory);
+        while (dir.size() > 1 && dir.back() == '/') dir.remove_suffix(1);
+        const auto candidate = std::string(dir) + (dir == "/" ? "" : "/") + std::string(file);
         if (candidate.size() >= darwin_path_max) continue;
         if (is_shell_path(candidate) || is_env_path(candidate) || is_launchctl_path(candidate) || !system_tool(candidate).empty()) return candidate;
         if (is_python_path(candidate)) { if (python_alias(environment)) return candidate; continue; }
@@ -408,6 +411,11 @@ std::string search_path(std::string_view file, const std::vector<std::string>& e
             const auto kind = classify(host, environment);
             if (kind == FileKind::missing) continue;
             if (kind == FileKind::directory || kind == FileKind::denied) { denied = true; continue; }
+            // System directories may also expose the host's commands (for
+            // example /usr/bin/echo on Linux). Keep looking for the Darwin
+            // program. Explicit paths and app directories retain ENOEXEC.
+            if ((kind == FileKind::elf || kind == FileKind::windows) &&
+                (dir == "/usr/bin" || dir == "/bin" || dir == "/usr/sbin" || dir == "/sbin")) continue;
             return candidate;
         } catch (const ProcessError&) { continue; } catch (const std::exception&) { continue; }
     }
@@ -475,6 +483,8 @@ ExecTarget resolve_exec(std::string_view guest_path, std::vector<std::string> ar
         case FileKind::macho: return {"", host, path, std::move(argv)};
         case FileKind::windows:
             throw ProcessError(enoexec, path + ": is a Windows executable; Alchemy never runs host programs from guest paths");
+        case FileKind::elf:
+            throw ProcessError(enoexec, path + ": is an ELF executable; Alchemy never runs host programs from guest paths");
         case FileKind::text:
             if (depth == 0 && fallback == ExecFallback::shell) {
                 if (argv.empty()) argv.emplace_back("sh");
