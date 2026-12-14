@@ -73,6 +73,69 @@ void test_blocks(Fixture& f) {
     f.libsystem("_dispatch_release", {queue});
 }
 
+void test_failed_work(Fixture& f) {
+    // The main queue gives us explicit control of both drains. The serial
+    // target must restart too, before the concurrent queue can run again.
+    const auto main_queue = f.symbol(sys, "__dispatch_main_q");
+    const auto serial = f.libsystem("_dispatch_queue_create_with_target$V2", {0, 0, main_queue});
+    const auto concurrent = f.symbol(sys, "__dispatch_queue_attr_concurrent");
+    const auto queue = f.libsystem("_dispatch_queue_create_with_target$V2", {0, concurrent, serial});
+    f.libsystem("_dispatch_queue_set_width", {queue, 2});
+    static int notes{};
+    static Address order{};
+    const auto fail = f.process.install_function("_dispatch_api_fail", [](CpuState&, GuestMemory&) {
+        throw std::runtime_error("dispatch callback failed");
+    });
+    const auto note = f.process.install_function("_dispatch_api_failed_note", [](CpuState& s, GuestMemory&) {
+        ++notes; s.x[0] = 0;
+    });
+    const auto append = f.process.install_function("_dispatch_api_append", [](CpuState& s, GuestMemory&) {
+        order = order * 10 + s.x[0]; s.x[0] = 0;
+    });
+    const auto group = f.libsystem("_dispatch_group_create");
+    const auto block = f.libsystem("_dispatch_block_create", {1, f.block(fail)});
+    f.libsystem("_dispatch_block_notify", {block, main_queue, f.block(note)});
+    f.libsystem("_dispatch_group_async", {group, queue, block});
+    f.libsystem("_dispatch_group_notify_f", {group, main_queue, 0, note});
+    f.libsystem("_dispatch_async_f", {queue, 1, append});
+    f.libsystem("_dispatch_async_f", {queue, 2, append});
+    f.libsystem("_dispatch_barrier_async_f", {queue, 3, append});
+    const auto failed_drain = [&] {
+        const auto error = failure_of([&] { f.libsystem("__dispatch_main_queue_callback_4CF"); });
+        require(error.find("dispatch callback failed") != std::string::npos, "lost the original callback error");
+    };
+    failed_drain();
+    require(!order && !notes, "work ran past an unwinding barrier");
+    require(!f.libsystem("_dispatch_group_wait", {group, 0}) && !f.libsystem("_dispatch_block_wait", {block, 0}),
+            "failed work left a group or block waiter pending");
+    f.libsystem("__Block_release", {block});
+    require(!f.libsystem("_malloc_size", {block}), "failed work leaked the queue's block reference");
+    f.libsystem("__dispatch_main_queue_callback_4CF");
+    require(order == 123 && notes == 2, "pending work or notifications stranded after a failed barrier");
+    f.libsystem("_dispatch_async_f", {queue, 4, append});
+    f.libsystem("__dispatch_main_queue_callback_4CF");
+    require(order == 1234, "failed barrier left a phantom drainer");
+
+    // A caller waiting for work run by a different thread must observe the
+    // error too. Exercise the main queue directly and through a target.
+    static std::atomic<int> result{};
+    const auto waiter = f.process.install_function("_dispatch_api_failed_waiter", [&f, fail](CpuState& s, GuestMemory&) {
+        const auto error = failure_of([&] { here(f, "_dispatch_sync_f", {s.x[0], 0, fail}); });
+        result = error.find("dispatch callback failed") != std::string::npos ? 1 : -1;
+        s.x[0] = 0;
+    });
+    const auto worker = f.libsystem("_dispatch_queue_create", {0, 0});
+    for (const auto target : {main_queue, queue}) {
+        result = 0;
+        f.libsystem("_dispatch_async_f", {worker, target, waiter});
+        eventually([&] { return alchemy::dispatch_main_queue_length(f.process) != 0; }, "sync submitted to main");
+        failed_drain();
+        eventually([] { return result.load() != 0; }, "failed sync wakes its caller");
+        require(result == 1, "failed dispatch_sync reported success");
+    }
+    for (const auto object : {worker, group, queue, serial}) f.libsystem("_dispatch_release", {object});
+}
+
 void test_assertions(Fixture& f) {
     const auto queue = f.libsystem("_dispatch_queue_create", {f.c_string("api.assert"), 0});
     require(stops([&] { f.libsystem("_dispatch_assert_queue", {queue}); }), "dispatch_assert_queue off the queue stops");
@@ -358,6 +421,7 @@ int main() {
         }
         const auto stage = [](std::string_view name) { std::cout << "[stage] " << name << std::endl; };
         stage("blocks"); test_blocks(fixture);
+        stage("callback failures"); test_failed_work(fixture);
         stage("assertions"); test_assertions(fixture);
         stage("attributes"); test_attributes(fixture);
         stage("queue priority"); test_queue_priority(fixture);

@@ -139,6 +139,39 @@ void test_concurrent_waiters() {
     static_cast<void>(f.call("_dispatch_release", {semaphore}));
 }
 
+void test_worker_start_failure() {
+    Fixture f;
+    // Fail worker creation deterministically, then retry the same queue on
+    // the main target. No real pthread or timing dependency is needed.
+    unsigned attempts{}, calls{};
+    static_cast<void>(f.process.install_function("_pthread_create", [&](auto& s, auto&) {
+        ++attempts; s.x[0] = 35; // Darwin EAGAIN
+    }));
+    const auto body = f.process.install_function("test_dispatch_retry", [&](auto& s, auto&) {
+        ++calls; s.x[0] = 0;
+    });
+    const auto queue = f.call("_dispatch_queue_create", {0, f.symbol("__dispatch_queue_attr_concurrent")});
+    const auto group = f.call("_dispatch_group_create");
+    f.call("_dispatch_queue_set_width", {queue, 2});
+    const auto submit = [&] { f.call("_dispatch_group_async_f", {group, queue, 0, body}); };
+    f.rejected(submit, "worker creation failure was swallowed");
+    require(attempts == 1 && f.call("_dispatch_group_wait", {group, 0}) != 0,
+            "group was left while work was still queued");
+    f.call("_dispatch_suspend", {queue});
+    submit();
+    f.rejected([&] { f.call("_dispatch_resume", {queue}); }, "batch worker creation failure was swallowed");
+    f.call("_dispatch_suspend", {queue});
+    f.call("_dispatch_set_target_queue", {queue, f.symbol("__dispatch_main_q")});
+    f.call("_dispatch_resume", {queue});
+    require(attempts == 2 && alchemy::dispatch_main_queue_length(f.process) == 2,
+            "a failed worker batch retained a drainer reservation");
+    f.call("__dispatch_main_queue_callback_4CF");
+    require(calls == 2 && f.call("_dispatch_group_wait", {group, 0}) == 0,
+            "worker retry lost or duplicated group work");
+    f.call("_dispatch_release", {group});
+    f.call("_dispatch_release", {queue});
+}
+
 void test_shutdown() {
     Fixture f;
     const auto semaphore = f.call("_dispatch_semaphore_create", {0});
@@ -322,7 +355,8 @@ void test_object_semantics() {
 
 int main() {
     try {
-        test_counting_and_ownership(); test_deadlines(); test_concurrent_waiters(); test_queues(); test_object_semantics(); test_shutdown();
+        test_counting_and_ownership(); test_deadlines(); test_concurrent_waiters(); test_queues(); test_object_semantics();
+        test_worker_start_failure(); test_shutdown();
         std::cout << "Alchemy dispatch tests passed\n"; return 0;
     } catch (const std::exception& error) { std::cerr << error.what() << '\n'; return 1; }
 }
