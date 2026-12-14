@@ -44,7 +44,7 @@ void test_blocks(Fixture& f) {
     const auto noop = f.process.install_function("_dispatch_api_noop", [](CpuState& s, GuestMemory&) { s.x[0] = 0; });
     const auto queue = f.libsystem("_dispatch_queue_create", {f.c_string("api.blocks"), 0});
     const auto block = f.libsystem("_dispatch_block_create", {0, f.block(body)});
-    require(block != 0, "dispatch_block_create");
+    require(block && f.libsystem("_malloc_size", {block}) == 32, "dispatch_block_create heap ownership");
     require(f.libsystem("_dispatch_block_wait", {block, 0}) != 0, "a block not yet run has not finished");
     f.libsystem("_dispatch_block_notify", {block, queue, f.block(note)});
     f.libsystem("_dispatch_async", {queue, block});
@@ -64,8 +64,12 @@ void test_blocks(Fixture& f) {
     f.libsystem("_dispatch_block_perform", {0, f.block(body)});
     require(runs == 2, "dispatch_block_perform runs the block");
     require(f.libsystem("_dispatch_block_create", {0x400, f.block(body)}) == 0, "unknown flags make no block");
-    require(f.libsystem("_dispatch_block_create_with_qos_class", {0, 0x19, 0, f.block(body)}) != 0, "dispatch_block_create_with_qos_class");
-    for (const auto made : {block, cancelled}) f.libsystem("__Block_release", {made});
+    const auto qos = f.libsystem("_dispatch_block_create_with_qos_class", {0, 0x19, 0, f.block(body)});
+    require(qos != 0, "dispatch_block_create_with_qos_class");
+    for (const auto made : {block, cancelled, qos}) {
+        f.libsystem("__Block_release", {made});
+        require(!f.libsystem("_malloc_size", {made}), "released dispatch block retained its heap allocation");
+    }
     f.libsystem("_dispatch_release", {queue});
 }
 

@@ -120,16 +120,22 @@ struct Blocks {
     std::uint64_t next{1};
 
     Address make(std::function<void(CpuState&)> body, std::function<void()> dispose = {}) {
-        std::uint64_t id;
-        { std::lock_guard lock(mutex); id = next++; entries[id] = {std::move(body), std::move(dispose)}; }
-        const auto block = support.process.allocate_guest(48);
-        auto& m = support.memory();
-        m.write64(block, isa);
-        m.write32(block + 8, (1u << 24) | (1u << 25) | 2);   // BLOCK_NEEDS_FREE, BLOCK_HAS_COPY_DISPOSE, one reference
-        m.write32(block + 12, 0);
-        m.write64(block + 16, entry);
-        m.write64(block + 24, descriptor);
-        m.write64(block + 32, id);
+        const auto block = support.call(libsystem, "_calloc", {1, 48});
+        if (!block) fail("NSXPC block allocation failed");
+        try {
+            auto& m = support.memory();
+            m.write64(block, isa);
+            m.write32(block + 8, (1u << 24) | (1u << 25) | 2);   // BLOCK_NEEDS_FREE, BLOCK_HAS_COPY_DISPOSE, one reference
+            m.write64(block + 16, entry);
+            m.write64(block + 24, descriptor);
+            std::lock_guard lock(mutex);
+            const auto id = next++;
+            m.write64(block + 32, id);
+            entries.emplace(id, Entry{std::move(body), std::move(dispose)});
+        } catch (...) {
+            support.call(libsystem, "_free", {block});
+            throw;
+        }
         return block;
     }
     void release(Address block) { block_release(support, block); }

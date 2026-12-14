@@ -80,11 +80,12 @@ void block_imps(Fixture& f) {
     f.engine.write64(block + 24, descriptor);
     const auto owned = f.call(objc_lib, "_imp_implementationWithBlock", {block});
     const auto copy = f.call(objc_lib, "_imp_getBlock", {owned});
-    require(copy && copy != block && f.engine.read64(events + 8) == copy, "IMP did not copy stack block");
+    require(copy && copy != block && f.engine.read64(events + 8) == copy &&
+            f.call(sys, "_malloc_size", {copy}) == 32, "IMP did not copy stack block to the guest heap");
     f.engine.write64(events, owned);
     f.engine.write64(events + 8, 0);
     require(f.call(objc_lib, "_imp_removeBlock", {owned}) == 1 && f.engine.read64(events + 8) == copy &&
-            f.engine.is_range_available(copy, 32), "IMP did not dispose its copied block");
+            !f.call(sys, "_malloc_size", {copy}), "IMP did not dispose its copied block");
 }
 
 void core_foundation(Fixture& f) {

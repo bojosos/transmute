@@ -1869,16 +1869,25 @@ struct Dispatch : std::enable_shared_from_this<Dispatch> {
         if (!block || (flags & ~block_flags_mask)) return 0;
         auto state = std::make_shared<BlockState>();
         state->flags = flags;
-        state->original = call("__Block_copy", {block});
-        auto& memory = process.calling_engine();
-        const auto wrapper = process.allocate_guest(32, 16);
-        memory.write64(wrapper, symbol("__NSConcreteMallocBlock"));
-        memory.write32(wrapper + 8, (1U << 24) | (1U << 25) | 2);   // BLOCK_NEEDS_FREE | BLOCK_HAS_COPY_DISPOSE, one reference
-        memory.write32(wrapper + 12, 0);
-        memory.write64(wrapper + 16, block_invoke);
-        memory.write64(wrapper + 24, block_descriptor);
-        std::lock_guard lock(metadata);
-        dispatch_blocks.emplace(wrapper, std::move(state));
+        // BLOCK_NEEDS_FREE transfers ownership to libSystem's Block_release.
+        const auto wrapper = call("_malloc", {32});
+        if (!wrapper) return 0;
+        try {
+            state->original = call("__Block_copy", {block});
+            if (!state->original) throw std::runtime_error("dispatch block copy failed");
+            auto& memory = process.calling_engine();
+            memory.write64(wrapper, symbol("__NSConcreteMallocBlock"));
+            memory.write32(wrapper + 8, (1U << 24) | (1U << 25) | 2);   // needs free, copy/dispose, one reference
+            memory.write32(wrapper + 12, 0);
+            memory.write64(wrapper + 16, block_invoke);
+            memory.write64(wrapper + 24, block_descriptor);
+            std::lock_guard lock(metadata);
+            dispatch_blocks.emplace(wrapper, state);
+        } catch (...) {
+            static_cast<void>(call("_free", {wrapper}));
+            if (state->original) static_cast<void>(call("__Block_release", {state->original}));
+            throw;
+        }
         return wrapper;
     }
     std::shared_ptr<BlockState> block_state(std::uint64_t block) {
