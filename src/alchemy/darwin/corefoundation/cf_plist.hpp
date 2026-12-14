@@ -53,6 +53,9 @@ inline constexpr std::uint64_t plist_openstep_format = 1, plist_xml_format = 100
 // Parses any of the three (OpenStep text includes the braceless strings-file
 // form); std::nullopt for malformed input. `format` receives the format read.
 [[nodiscard]] std::optional<Plist> plist_parse(std::span<const std::uint8_t> bytes, std::uint64_t* format = nullptr);
+// XPC reads complete XML or binary documents. Limit decoded nodes and
+// repeated binary payloads, which can far exceed the input byte count.
+[[nodiscard]] std::optional<Plist> plist_parse_xpc(std::span<const std::uint8_t> bytes, std::uint64_t budget);
 
 // Guest objects. from_guest fails (runtime_error) for objects that are not
 // property-list types; to_guest returns a +1 object.

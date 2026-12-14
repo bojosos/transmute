@@ -1,4 +1,5 @@
 #include "alchemy/darwin/libsystem/misc/xpc_internal.hpp"
+#include "alchemy/darwin/corefoundation/cf_plist.hpp"
 #include "alchemy/engine_adapter.hpp"
 #include "alchemy/darwin/kit/export_fill/export_fill.hpp"
 #include "alchemy/darwin/libsystem/install.hpp"
@@ -8,6 +9,7 @@
 #include <algorithm>
 #include <array>
 #include <chrono>
+#include <cmath>
 #include <cstdio>
 #include <cstring>
 #include <functional>
@@ -34,6 +36,54 @@ namespace alchemy::export_fill {
 
 using namespace xpc_detail;
 
+namespace {
+
+struct UnsupportedPlist {};
+
+// Each return value owns one XPC reference. A container takes ownership of
+// its children as they are decoded so its destructor handles partial trees.
+std::uint64_t xpc_from_plist(Xpc& xpc, const Plist& node, std::size_t& remaining, unsigned depth) {
+    if (!remaining || depth > 128) throw UnsupportedPlist{};
+    --remaining;
+    switch (node.kind) {
+    case Plist::Kind::boolean: return xpc.retain(node.boolean ? xpc.bool_true : xpc.bool_false);
+    case Plist::Kind::integer: return xpc.make(Type::int64, [&](Value& value) { value.integer = node.integer; });
+    case Plist::Kind::real: return xpc.make(Type::double_value, [&](Value& value) { value.real = node.real; });
+    case Plist::Kind::string:
+        if (node.text.find('\0') != std::string::npos) throw UnsupportedPlist{};
+        return xpc.string_object(node.text);
+    case Plist::Kind::data: return xpc.make(Type::data, [&](Value& value) { value.bytes = node.bytes; });
+    case Plist::Kind::date: {
+        // CF absolute seconds from 2001 to signed Unix nanoseconds.
+        const auto nanos = std::round((node.real + 978307200.0) * 1.0e9);
+        if (!std::isfinite(nanos) || nanos < -0x1p63 || nanos >= 0x1p63) throw UnsupportedPlist{};
+        return xpc.make(Type::date, [&](Value& value) { value.integer = static_cast<std::int64_t>(nanos); });
+    }
+    case Plist::Kind::uid: throw UnsupportedPlist{}; // keyed archive reference, no XPC scalar
+    case Plist::Kind::dictionary:
+    case Plist::Kind::array: break;
+    }
+    if (node.entries.size() > remaining || node.items.size() > remaining) throw UnsupportedPlist{};
+    const auto object = xpc.make(node.kind == Plist::Kind::array ? Type::array : Type::dictionary);
+    try {
+        const auto container = xpc.value(object);
+        container->items.reserve(node.items.size());
+        for (const auto& item : node.items)
+            container->items.push_back(xpc_from_plist(xpc, item, remaining, depth + 1));
+        container->entries.reserve(node.entries.size());
+        for (const auto& [key, item] : node.entries) {
+            if (key.find('\0') != std::string::npos) throw UnsupportedPlist{};
+            auto& entry = container->entries.emplace_back(key, 0);
+            entry.second = xpc_from_plist(xpc, item, remaining, depth + 1);
+        }
+    } catch (...) {
+        xpc.release(object);
+        throw;
+    }
+    return object;
+}
+
+} // namespace
 
 void install_libsystem_xpc(Provider& p, ObjcRuntime& objc) {
     const auto xpc = std::make_shared<Xpc>(p, objc);
@@ -87,6 +137,18 @@ void install_libsystem_xpc(Provider& p, ObjcRuntime& objc) {
     }, "alchemy.internal");
 
     // ---- objects ----
+    p.libsystem("_xpc_create_from_plist", [xpc](CpuState& s, GuestMemory& m) -> std::uint64_t {
+        if (!s.x[0] || !s.x[1] || s.x[1] > 4 * 1024 * 1024 || s.x[1] > UINT64_MAX - s.x[0]) return 0;
+        try {
+            std::vector<std::uint8_t> bytes(static_cast<std::size_t>(s.x[1]));
+            m.read_bytes(s.x[0], bytes);
+            const auto root = plist_parse_xpc(bytes, 16 * 1024 * 1024);
+            if (!root) return 0;
+            std::size_t remaining = 65536;
+            return xpc_from_plist(*xpc, *root, remaining, 0);
+        } catch (const UnsupportedPlist&) { return 0; }
+        catch (const std::bad_alloc&) { throw Errno{12}; }
+    }, 0);
     p.libsystem("_xpc_retain", [xpc](CpuState& s, GuestMemory&) -> std::uint64_t { return xpc->retain(s.x[0]); }, 0);
     p.libsystem("_xpc_release", [xpc](CpuState& s, GuestMemory&) -> std::uint64_t { xpc->release(s.x[0]); return 0; });
     p.libsystem("_xpc_get_type", [xpc](CpuState& s, GuestMemory&) -> std::uint64_t {

@@ -35,7 +35,8 @@ public:
     // arguments includes argv[0]. All strings and pointer arrays reside in guest memory.
     void initialize_startup(std::span<const std::string> arguments,
                             std::span<const std::string> environment,
-                            std::string_view executable_path);
+                            std::string_view executable_path,
+                            std::string_view subsystem_root_path = {});
     [[nodiscard]] std::optional<std::uint32_t> supervisor_call(
         const transmute::SupervisorCall& call, transmute::CpuState& state,
         transmute::GuestMemory& memory);

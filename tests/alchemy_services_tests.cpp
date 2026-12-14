@@ -51,6 +51,45 @@ struct Fixture {
     void slot(unsigned index, std::uint64_t value) { engine.write64(((engine.state().sp - 256) & ~15ULL) + index * 8, value); }
 };
 
+void variant_profiles() {
+    namespace fs = std::filesystem;
+    const auto base = fs::temp_directory_path() /
+        ("alchemy-variant-" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
+    struct Cleanup {
+        fs::path path;
+        ~Cleanup() { alchemy::clear_alchemy_root(); std::error_code error; fs::remove_all(path, error); }
+    } cleanup{base};
+    const auto probe = [&](const char* name, const char* overrides, unsigned disabled) {
+        const auto root = alchemy::create_alchemy_root(base / name);
+        const auto config = root / "var" / "db" / "ConfigurationProfiles" / "Settings";
+        fs::create_directories(config);
+        std::ofstream(config / "com.apple.InternalDiagnostics.plist", std::ios::binary)
+            << "<plist version=\"1.0\"><dict><key>AppleInternal</key><true/></dict></plist>";
+        const auto file = root / "var" / "db" / "os_variant_override";
+        std::ofstream(file, std::ios::binary) << overrides;
+        alchemy::configure_alchemy_root(root);
+        Fixture f;
+        const auto status = f.context.allocate_guest(8), length = f.context.allocate_guest(8);
+        f.engine.write64(length, 8);
+        require(!f.call("_sysctlbyname", {f.string("kern.osvariant_status"), status, length, 0, 0}) &&
+                ((f.engine.read64(status) >> 6) & 3) == 3 && ((f.engine.read64(status) >> 32) & 15) == disabled,
+                "variant status lost the raw diagnostics profile or override mask");
+        const auto active = !(disabled & 2);
+        require(f.call("_os_variant_has_internal_diagnostics", {0}) == active &&
+                !f.call("_os_variant_has_internal_content", {0}), "profile granted unrelated internal content");
+        std::ofstream(file, std::ios::binary) << (active ? "diagnostics" : "ui");
+        require(f.call("_os_variant_check", {0, f.string("hasinternaldiagnostics")}) == active,
+                "guest variant changed after the boot profile was cached");
+        const auto description = f.call("_os_variant_copy_description", {0});
+        require(description && get(f.engine, description) == (active ? "HasFullLogging HasInternalDiagnostics" : "HasFullLogging"),
+                "incorrect guest variant description");
+        f.call("_free", {description});
+    };
+    probe("diagnostics", "content,ui\n", 5);
+    probe("overridden", "diagnostics\nsecurity", 10);
+    probe("disabled", "", 15);
+}
+
 void provider_registration() {
     using Context = alchemy::ProcessContext;
     transmute::ReferenceEngine engine{transmute::ExecutionStart{0}};
@@ -566,6 +605,11 @@ void locale_and_scanning() {
         };
         require(lookup(high_byte) == std::array{1U, 255U, 0U}, "C lookup read beyond the first unsigned byte");
         require(lookup(f.string("")) == std::array{0U, 0U, 0U}, "empty lookup returned a weight");
+        require(f.call("_setlocale", {6, f.string("de_DE.ISO8859-1")}) &&
+                f.call("_rpmatch", {f.string("ja")}) == 1 && f.call("_rpmatch", {f.string("No")}) == 0 &&
+                get(f.engine, f.call("_nl_langinfo", {54})) == "ja", "German LC_MESSAGES response");
+        require(f.call("_setlocale", {6, f.string("C")}) && f.call("_rpmatch", {f.string("j")}) == UINT64_MAX &&
+                get(f.engine, f.call("_nl_langinfo", {54})) == "yes", "restoring LC_MESSAGES");
         const auto latin = f.call("_newlocale", {63, f.string("fr_FR.ISO8859-1"), 0});
         require(latin && f.call("_uselocale", {latin}) == UINT64_MAX, "Latin-1 thread locale");
         require(get(f.engine, f.call("_nl_langinfo", {0})) == "ISO8859-1" && f.call("_isalpha", {0xe9}) == 1 &&
@@ -1271,6 +1315,7 @@ int main(int argc, char** argv) {
         jumps_and_contexts(); blocks_runtime(); mach_and_identity(); patterns_and_directories(); libc_leftovers();
         runtime_link_renames(); volumes_lookups(); freed_large_blocks(); libc_conformance_fixes();
         if (argc == 2) compiled_fixture(argv[1]);
+        variant_profiles();
         provider_registration();
         std::cout << "Alchemy Darwin services tests passed\n";
         return 0;

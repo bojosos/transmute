@@ -588,6 +588,17 @@ inline std::string text(const transmute::GuestMemory& memory, std::uint64_t addr
     return std::string(bytes.begin(), bytes.end());
 }
 
+// Do not scan beyond Darwin PATH_MAX for a terminator. An unreadable byte
+// before that boundary is EFAULT, and a full unterminated path is ENAMETOOLONG.
+inline std::string bounded_path(const transmute::GuestMemory& memory, std::uint64_t address) {
+    bool terminated{};
+    std::vector<std::uint8_t> bytes;
+    try { bytes = memory.read_string(address, 1, darwin_path_max, &terminated); }
+    catch (const std::runtime_error&) { throw ServiceError{efault}; }
+    if (!terminated) throw ServiceError{63};
+    return {bytes.begin(), bytes.end()};
+}
+
 inline void put_text(transmute::GuestMemory& memory, std::uint64_t address,
               std::string_view value) {
     memory.write_bytes(address, std::span(
@@ -678,6 +689,9 @@ inline std::string host_cpu_brand() {
 #endif
     return "Alchemy virtual arm64 processor";
 }
+// The same boot profile backs os_variant_check and the kernel status word.
+std::uint64_t os_variant_status();
+
 inline std::optional<SysctlValue> sysctl_named(std::string_view name) {
     const auto cpus = static_cast<std::uint64_t>(std::max(1U, std::thread::hardware_concurrency()));
     if (name == "hw.pagesize" || name == "vm.pagesize") return sysctl_integer(darwin_arm64_page_size, name == "vm.pagesize" ? 4 : 8);
@@ -699,6 +713,7 @@ inline std::optional<SysctlValue> sysctl_named(std::string_view name) {
     if (name == "hw.cpu64bit_capable") return sysctl_integer(1, 4);
     if (name == "hw.machine") return sysctl_string("arm64");
     if (name == "hw.model") return sysctl_string("AlchemyVirtual1,1");
+    if (name == "hw.ephemeral_storage") return sysctl_integer(0, 4); // persistent guest root
     if (name == "machdep.cpu.brand_string") return sysctl_string(host_cpu_brand());
     if (name == "hw.optional.neon" || name == "hw.optional.AdvSIMD" || name == "hw.optional.floatingpoint" ||
         name == "hw.optional.arm64") return sysctl_integer(1, 4);
@@ -728,6 +743,7 @@ inline std::optional<SysctlValue> sysctl_named(std::string_view name) {
     if (name == "kern.ostype") return sysctl_string("Darwin");
     if (name == "kern.osrelease") return sysctl_string(darwin_release);
     if (name == "kern.osversion") return sysctl_string(darwin_build);
+    if (name == "kern.osvariant_status") return sysctl_integer(os_variant_status(), 8);
     if (name == "kern.osproductversion") return sysctl_string(macos_product_version);
     if (name == "kern.version") return sysctl_string(darwin_kernel_version);
     if (name == "kern.hostname") return sysctl_string("alchemy");
@@ -761,7 +777,7 @@ inline constexpr std::array<SysctlMib, 21> sysctl_mibs{{
     {2, 2, "vm.loadavg", 0}}};
 // Names without fixed numbers get private MIBs {sysctl_private, index}.
 inline constexpr int sysctl_private = 0x414c;
-inline constexpr std::array<std::string_view, 41> sysctl_private_names{
+inline constexpr std::array<std::string_view, 43> sysctl_private_names{
     "hw.physicalcpu", "hw.physicalcpu_max", "hw.logicalcpu", "hw.logicalcpu_max", "hw.perflevel0.physicalcpu",
     "hw.perflevel0.logicalcpu", "hw.nperflevels", "hw.cputype", "hw.cpusubtype", "hw.optional.neon",
     "hw.optional.AdvSIMD", "hw.optional.floatingpoint", "hw.optional.arm64", "hw.optional.armv8_crc32", "machdep.cpu.brand_string",
@@ -772,7 +788,7 @@ inline constexpr std::array<std::string_view, 41> sysctl_private_names{
     "hw.optional.arm.FEAT_LRCPC", "hw.optional.arm.FEAT_FRINTTS", "hw.optional.arm.FEAT_PMULL",
     "hw.optional.arm.FEAT_JSCVT", "hw.optional.arm.FEAT_I8MM", "hw.optional.armv8_2_fhm",
     "hw.optional.arm.FEAT_FHM", "hw.optional.armv8_2_sha3", "hw.optional.arm.FEAT_SHA3",
-    "hw.optional.armv8_2_sha512", "hw.optional.arm.FEAT_SHA512"};
+    "hw.optional.armv8_2_sha512", "hw.optional.arm.FEAT_SHA512", "hw.ephemeral_storage", "kern.osvariant_status"};
 
 inline std::uint64_t sysctl_output(transmute::GuestMemory& memory, const SysctlValue& value, std::uint64_t output,
     std::uint64_t length, std::uint64_t replacement, std::uint64_t replacement_size) {
@@ -2642,13 +2658,16 @@ public:
     std::array<std::uint64_t, 2> directory_statistics(const std::filesystem::path& start, bool guest_root);
     std::filesystem::path path_at(transmute::GuestMemory& memory, std::uint64_t descriptor, std::uint64_t address,
                                   CaseResolveMode mode = CaseResolveMode::full) {
-        const auto value = text(memory, address);
+        return path_at(descriptor, text(memory, address), mode);
+    }
+    std::filesystem::path path_at(std::uint64_t descriptor, const std::string& value,
+                                  CaseResolveMode mode = CaseResolveMode::full) {
         // Joining an empty name to a directory descriptor would operate on
         // the directory itself. Darwin's *at calls require a nonempty path.
         if (value.empty()) throw ServiceError{enoent};
         const auto candidate = std::filesystem::path(std::u8string(reinterpret_cast<const char8_t*>(value.data()), value.size()));
         if (candidate.is_absolute() || candidate.has_root_directory() || candidate.has_root_name() || static_cast<std::int32_t>(descriptor) == -2)
-            return path(memory, address, mode);
+            return translate_path(value, mode);
         const auto record = file(static_cast<int>(descriptor));
         std::lock_guard lock(record->mutex);
         if (record->closed) throw ServiceError{ebadf};
@@ -2855,8 +2874,11 @@ public:
         return (flags & 3) == 0 ? host::files::Access::read : (flags & 3) == 1 ? host::files::Access::write : host::files::Access::read_write;
     }
     int open(const transmute::GuestMemory& memory, std::uint64_t address, std::uint64_t flags, std::uint64_t mode) {
-        const auto descriptor = open_path(path(memory, address), flags, mode);
-        if (descriptor >= 0 && path_text(utf8_path(text(memory, address)).lexically_normal()) == "/") {
+        return open_guest(text(memory, address), flags, mode);
+    }
+    int open_guest(std::string_view value, std::uint64_t flags, std::uint64_t mode) {
+        const auto descriptor = open_path(translate_path(value), flags, mode);
+        if (descriptor >= 0 && path_text(utf8_path(value).lexically_normal()) == "/") {
             const auto record = file(descriptor);
             std::lock_guard lock(record->mutex);
             record->guest_root = true;
@@ -3355,8 +3377,10 @@ public:
         memory.write64(environment_array + values.size() * 8, 0);
         memory.write64(environment_cell, environment_array);
     }
-    std::uint64_t stat(transmute::GuestMemory& memory, std::uint64_t pathname, std::uint64_t result, bool descriptor) {
+    std::uint64_t stat(transmute::GuestMemory& memory, std::uint64_t pathname, std::uint64_t result, bool descriptor,
+                       std::optional<std::string_view> guest_name = {}) {
         validate(memory, result, 144, true);
+        std::filesystem::path host;
         if (descriptor) {
             const auto record = descriptor_file(static_cast<int>(pathname));
             if (record && record->random_device) {
@@ -3388,10 +3412,13 @@ public:
                 const auto* node = device_node(record->path);
                 return device_stat(memory, result, node ? *node : device_nodes[0], 0);
             }
-        } else if (const auto name = path(memory, pathname); is_random_device(name)) return random_device_stat(memory, result, name);
-        else if (const auto* node = device_node(path(memory, pathname))) return device_stat(memory, result, *node, current_credentials()[0]);
+        } else {
+            host = guest_name ? translate_path(*guest_name) : path(memory, pathname);
+            if (is_random_device(host)) return random_device_stat(memory, result, host);
+            if (const auto* node = device_node(host)) return device_stat(memory, result, *node, current_credentials()[0]);
+        }
         const bool null_device = descriptor ? [&] { const auto record = descriptor_file(static_cast<int>(pathname));
-            return record && (record->null_device || record->standard >= 0); }() : is_null_device(path(memory, pathname));
+            return record && (record->null_device || record->standard >= 0); }() : is_null_device(host);
         if (null_device || (descriptor && !descriptor_file(static_cast<int>(pathname)))) {
             // Alchemy owns its standard streams; no native Windows FILE or
             // handle is exposed. They are guest character devices.
@@ -3405,7 +3432,6 @@ public:
         // startup. The permission bits and st_rdev follow what the Windows C
         // runtime's stat reports, so earlier guests see the same values.
         HostMetadata details;
-        std::filesystem::path host;
         bool by_path = true;   // fstat of an open file knows no name: no execute bits from it, st_rdev 0
         if (descriptor) {
             const auto record = file(static_cast<int>(pathname));
@@ -3415,7 +3441,6 @@ public:
             by_path = record->directory || !record->native;
             details = by_path ? host_metadata(record->path) : host_metadata(record->native);
         } else {
-            host = path(memory, pathname);
             details = host_metadata(host);
         }
         // Read always, write unless read-only, execute for directories and

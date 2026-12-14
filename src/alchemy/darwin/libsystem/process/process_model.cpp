@@ -102,6 +102,7 @@ bool fork_child_may_call(std::string_view symbol) {
         "__tlv_bootstrap", "_pthread_self", "_pthread_main_np", "_pthread_getspecific", "_pthread_setspecific",
         "_mach_absolute_time", "_mach_timebase_info",
         "_close", "_close$NOCANCEL", "_dup", "_dup2", "_fcntl", "_fcntl$NOCANCEL", "_open", "_open$NOCANCEL", "_openat",
+        "_open_with_subsystem", "_stat_with_subsystem",
         "_read", "_read$NOCANCEL", "_write", "_write$NOCANCEL", "_ioctl", "_pipe", "_isatty", "_lseek",
         "_fstat", "_fstat$INODE64", "_fstat64", "_stat", "_stat$INODE64", "_stat64", "_lstat", "_lstat$INODE64",
         "_access", "_faccessat", "_readlink", "_getdtablesize", "_sysconf", "_getrlimit", "_setrlimit",
@@ -131,6 +132,7 @@ struct DarwinServices::Impl::SpawnFileActions {
 struct DarwinServices::Impl::SpawnAttributes {
     std::uint16_t flags{};
     std::uint32_t pgroup{}, sigmask{}, sigdefault{}, qos{};
+    std::optional<std::string> subsystem_root_path;
 };
 
 struct DarwinServices::Impl::ForkChild : ForkChildGuard {
@@ -789,6 +791,7 @@ void DarwinServices::Impl::install_process_services() {
     const auto base_request = [this](const std::vector<std::string>& envp) {
         SpawnRequest request;
         request.envp = envp;
+        if (context.child_launch) request.subsystem_root_path = context.child_launch->subsystem_root_path;
         request.cwd = overlay ? overlay->cwd : [&] { std::lock_guard lock(mutex); return context.working_directory; }();
         request.ppid = process_id();
         request.pgid = fork_child ? fork_child->pgid : own_pgid;
@@ -1224,6 +1227,7 @@ void DarwinServices::Impl::install_process_services() {
         context.release_guest(token); m.write64(s.x[0], 0); return 0;
     }, einval);
     const auto attributes_of = [this](transmute::GuestMemory& m, std::uint64_t address) {
+        if (!address) throw ServiceError{einval};
         validate(m, address, 8, false);
         std::lock_guard lock(mutex);
         const auto found = spawn_attributes.find(m.read64(address));
@@ -1232,11 +1236,21 @@ void DarwinServices::Impl::install_process_services() {
     };
     // posix_spawnattr_{set,get}{flags,pgroup,sigmask,sigdefault} and the Darwin extensions.
     const auto attribute = [this, attributes_of](const char* name, auto operation) {
-        install(name, [attributes_of, operation](auto& s, auto& m) -> std::uint64_t {
-            try { return operation(*attributes_of(m, s.x[0]), s, m); }
+        install(name, [this, attributes_of, operation](auto& s, auto& m) -> std::uint64_t {
+            try {
+                const auto attributes = attributes_of(m, s.x[0]);
+                std::lock_guard lock(mutex);
+                return operation(*attributes, s, m);
+            }
             catch (const ServiceError& error) { return error.value; }
+            catch (const std::bad_alloc&) { return enomem; }
         }, einval);
     };
+    attribute("_posix_spawnattr_set_subsystem_root_path_np", [](SpawnAttributes& a, auto& s, auto& m) -> std::uint64_t {
+        if (s.x[1]) a.subsystem_root_path = bounded_path(m, s.x[1]);
+        else a.subsystem_root_path.reset();
+        return 0;
+    });
     attribute("_posix_spawnattr_setflags", [](SpawnAttributes& a, auto& s, auto&) -> std::uint64_t {
         constexpr std::uint32_t known = 0x1 | 0x2 | 0x4 | 0x8 | 0x40 | 0x80 | 0x100 | 0x400 | 0x4000;
         if (static_cast<std::uint16_t>(s.x[1]) & ~known) return einval;
@@ -1280,7 +1294,7 @@ void DarwinServices::Impl::install_process_services() {
         try {
             SpawnFileActions actions; SpawnAttributes attributes;
             if (s.x[2]) { const auto value = actions_of(m, s.x[2]); std::lock_guard lock(mutex); actions = *value; }
-            if (s.x[3]) attributes = *attributes_of(m, s.x[3]);
+            if (s.x[3]) { const auto value = attributes_of(m, s.x[3]); std::lock_guard lock(mutex); attributes = *value; }
             if (attributes.flags & 0x80) {   // POSIX_SPAWN_START_SUSPENDED
                 std::cerr << "alchemy: posix_spawn: POSIX_SPAWN_START_SUSPENDED is unsupported" << std::endl;
                 return enotsup_error;
@@ -1292,6 +1306,7 @@ void DarwinServices::Impl::install_process_services() {
                 catch (const ProcessError& error) { return error.error(); }
             }
             auto request = base_request(envp);
+            if (attributes.subsystem_root_path) request.subsystem_root_path = *attributes.subsystem_root_path;
             // File actions run, in order, on a copy of the caller's table.
             FdOverlay table = snapshot_table<Impl, FdOverlay>(*this, request.cwd, request.umask);
             std::set<int> inherited;

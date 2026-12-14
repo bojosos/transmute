@@ -490,7 +490,8 @@ ProcessResult run_program(const std::filesystem::path& executable,
     static_cast<void>(loader.load_main(std::move(image)));   // parsed once, above
     perf::phase("load main image and dependencies: done (mapped, bound, fixed up, ObjC prepared)");
     // The environment as the guest sees it (DarwinServices normalized PATH and temporary paths).
-    runtime.initialize_startup(context.arguments, context.environment, guest_path_string(source));
+    runtime.initialize_startup(context.arguments, context.environment, guest_path_string(source),
+                               context.child_launch ? std::string_view(context.child_launch->subsystem_root_path) : std::string_view{});
     const std::array<std::uint64_t, 4> startup{
         engine.state().x[0], engine.state().x[1], engine.state().x[2], engine.state().x[3]};
     context.startup_argc = startup[0];

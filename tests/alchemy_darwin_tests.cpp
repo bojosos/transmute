@@ -190,6 +190,12 @@ void test_startup() {
     const std::array<std::string, 1> simple{"program"};
     runtime.initialize_startup(simple, {}, "program");
     require(engine.read64(engine.state().x[2]) == 0, "empty environment has no terminator");
+    runtime.initialize_startup(simple, {}, "program", "/first:/second");
+    const auto apple = engine.state().x[3];
+    require(engine.read64(engine.state().x[2]) == 0 &&
+                read_string(engine, engine.read64(apple)) == "executable_path=program" &&
+                read_string(engine, engine.read64(apple + 8)) == "subsystem_root_path=/first:/second" &&
+                engine.read64(apple + 16) == 0, "subsystem roots belong in apple[] after the executable");
 }
 
 transmute::CpuState write_state(std::uint64_t address, std::uint64_t size,

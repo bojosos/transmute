@@ -173,8 +173,9 @@ void DarwinServices::Impl::install_extra() {
         // forbids the walk even if the caller also asks for FORCE_FALLBACK.
         if (s.x[arg + 1] & 1) throw ServiceError{45}; // ENOTSUP
         const auto fd = at ? s.x[0] : static_cast<std::uint64_t>(-2);
-        auto directory = path_at(m, fd, s.x[arg]);
-        const auto spelling = path_text(utf8_path(text(m, s.x[arg])).lexically_normal());
+        const auto name = bounded_path(m, s.x[arg]);
+        auto directory = path_at(fd, name);
+        const auto spelling = path_text(utf8_path(name).lexically_normal());
         bool guest_root = spelling == "/";
         if (spelling == "." && static_cast<std::int32_t>(fd) != -2) {
             const auto record = file(static_cast<int>(fd));
@@ -413,15 +414,8 @@ void DarwinServices::Impl::install_extra() {
     install("_realpath", [this](auto& s, auto& m) {
         if (!s.x[0]) throw ServiceError{einval};
         constexpr std::uint32_t eloop = 62, enametoolong = 63;
-        constexpr std::size_t path_limit = 1024; // Darwin PATH_MAX includes the terminator.
-        // Once PATH_MAX bytes have been seen the input cannot fit. Do not
-        // scan for a later terminator or hit the generic string reader's cap.
-        bool terminated{};
-        std::vector<std::uint8_t> input;
-        try { input = m.read_string(s.x[0], 1, path_limit, &terminated); }
-        catch (const std::runtime_error&) { throw ServiceError{efault}; }
-        if (!terminated) throw ServiceError{enametoolong};
-        std::string pending(input.begin(), input.end());
+        constexpr auto path_limit = darwin_path_max;
+        auto pending = bounded_path(m, s.x[0]);
         if (pending.empty()) throw ServiceError{enoent};
 #ifdef _WIN32
         if (pending.size() >= 3 && pending[1] == ':' && (pending[2] == '/' || pending[2] == '\\'))

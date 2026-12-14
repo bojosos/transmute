@@ -56,6 +56,14 @@ void test_plist() {
     const auto parsed = vd::plist_parse(reference);
     require(parsed && parsed->find("b") && parsed->find("b")->boolean && parsed->find("a") && parsed->find("a")->items.size() == 2 &&
             parsed->find("a")->items[0].integer == 1 && parsed->find("a")->items[1].text == "x", "reference binary plist");
+    // Both array entries now refer to object 4. Each materialized copy
+    // counts against the bound, despite the input still having one integer.
+    std::vector<std::uint8_t> shared(reference, reference + sizeof reference);
+    shared[19] = shared[18];
+    const auto expanded = vd::plist_parse_xpc(shared, 7 * sizeof(vd::Plist) + 4);
+    require(expanded && expanded->find("a") && expanded->find("a")->items.size() == 2 &&
+            expanded->find("a")->items[1].integer == 1 &&
+            !vd::plist_parse_xpc(shared, 6 * sizeof(vd::Plist) + 4), "binary plist decoded tree budget");
     const std::string broken = "<plist><dict><key>a</key></plist>";
     require(!vd::plist_parse(std::span(reinterpret_cast<const std::uint8_t*>(broken.data()), broken.size())), "malformed XML accepted");
 }

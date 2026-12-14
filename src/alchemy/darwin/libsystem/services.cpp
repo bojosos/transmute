@@ -522,16 +522,45 @@ void DarwinServices::Impl::install_all() {
     for (const auto target : {"_read", "_write", "_open", "_close", "_lseek"})
         context.install_export(std::string(system_library), std::string(target) + "$NOCANCEL", *context.resolve(system_library, target));
     install("_fstat", [this](auto& s, auto& m) { return stat(m, s.x[0], s.x[1], true); });
-    install("_stat", [this](auto& s, auto& m) {
-        try { return stat(m, s.x[0], s.x[1], false); }
+    const auto stat_by_name = [this](auto& m, std::uint64_t address, std::uint64_t result, std::string_view value) {
+        try { return stat(m, address, result, false, value); }
         catch (const ServiceError& error) {
             if (error.value != enoent) throw;
-            const auto value = text(m, s.x[0]);
             if ((!value.starts_with("/bin/") && !value.starts_with("/usr/") && !value.starts_with("/opt/")) ||
                 !is_virtual_program(value)) throw;
-            return program_stat(m, s.x[1], value);
+            return program_stat(m, result, value);
         }
+    };
+    install("_stat", [stat_by_name](auto& s, auto& m) {
+        return stat_by_name(m, s.x[0], s.x[1], text(m, s.x[0]));
     });
+    // Subsystem roots are guest prefixes, never replacements for Alchemy's
+    // host mount table. Only ENOENT permits trying the next candidate.
+    for (bool opening : {false, true}) install(opening ? "_open_with_subsystem" : "_stat_with_subsystem",
+        [this, stat_by_name, opening](auto& s, auto& m) -> std::uint64_t {
+            if (opening && (s.x[1] & 0x200)) throw ServiceError{einval}; // O_CREAT
+            const auto original = bounded_path(m, s.x[0]);
+            if (original.empty()) throw ServiceError{enoent};
+            std::string_view roots;
+            if (context.child_launch) roots = context.child_launch->subsystem_root_path;
+            std::string candidate;
+            std::string_view name = original;
+            for (;;) {
+                try {
+                    if (opening) return static_cast<std::uint64_t>(open_guest(name, s.x[1], 0));
+                    return stat_by_name(m, s.x[0], s.x[1], name);
+                } catch (const ServiceError& error) {
+                    if (error.value != enoent) throw;
+                    while (roots.starts_with(':')) roots.remove_prefix(1);
+                    if (roots.empty()) throw;
+                }
+                const auto prefix = roots.substr(0, roots.find(':'));
+                roots.remove_prefix(prefix.size());
+                if (prefix.size() + original.size() >= darwin_path_max) throw ServiceError{63}; // ENAMETOOLONG
+                candidate.assign(prefix).append(original);
+                name = candidate;
+            }
+        });
     for (const auto target : {"stat", "fstat"}) for (const auto suffix : {"64", "$INODE64"}) {
         const auto original = std::string("_") + target;
         context.install_export(std::string(system_library), original + suffix, *context.resolve(system_library, original));

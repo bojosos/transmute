@@ -38,6 +38,7 @@ namespace host { class OwnedHandle; }
 // report WIFSIGNALED. Top-level processes keep the shell status 128 + signal.
 inline constexpr std::uint32_t child_signal_exit_marker = 0x41430000U;
 inline constexpr std::size_t max_fork_snapshot_size = 64U * 1024 * 1024;
+inline constexpr std::size_t darwin_path_max = 1024; // Includes the terminating NUL.
 // Only meaningful before the fork acknowledgement, when no guest code has
 // run. A new host process may have a different set of occupied addresses.
 struct ForkImageConflict {};
@@ -91,6 +92,7 @@ struct ChildLaunch {
     mutable std::vector<std::uint8_t> fork_snapshot;
     std::shared_ptr<host::OwnedHandle> fork_ready;
     DarwinResourceLimits resource_limits;
+    std::string subsystem_root_path;     // Guest search roots in apple[], separate from envp
 };
 
 // Error from process creation: a Darwin errno and a diagnostic.
@@ -155,6 +157,7 @@ struct SpawnRequest {
     std::function<std::vector<std::pair<std::uint32_t, std::vector<std::uint8_t>>>(std::uint32_t pid)> special_ports;
     std::vector<std::uint8_t> fork_snapshot;  // empty for spawn and exec
     DarwinResourceLimits resource_limits;
+    std::string subsystem_root_path;
 };
 struct SpawnedProcess {
     void* process{};       // Windows process HANDLE owned by the caller

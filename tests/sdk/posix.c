@@ -4,10 +4,12 @@
 #include <malloc/malloc.h>
 #include <signal.h>
 #include <spawn.h>
+#include <spawn_private.h>
 #include <stddef.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <subsystem.h>
 #include <sys/mman.h>
 #include <sys/resource.h>
 #include <sys/stat.h>
@@ -70,6 +72,76 @@ static int check_limits(char *self) {
     if (pid < 0 || waitpid(pid, &status, 0) != pid || !WIFEXITED(status) || WEXITSTATUS(status)) return 18;
     if (!file_limit(64) || setrlimit(RLIMIT_NOFILE, &original) || !file_limit(original.rlim_cur)) return 19;
     return 0;
+}
+
+static int subsystem_child(const char *name, const char *alternate) {
+    struct stat expected, actual;
+    if (getenv("subsystem_root_path") || stat(name, &actual) != -1 || errno != ENOENT ||
+        stat(alternate, &expected) || stat_with_subsystem(name, &actual) ||
+        expected.st_ino != actual.st_ino) return 70;
+    if (open_with_subsystem(name, O_CREAT | O_WRONLY) != -1 || errno != EINVAL) return 71;
+    int fd = open_with_subsystem(name, O_WRONLY);
+    if (fd < 0 || write(fd, "item", 4) != 4 || close(fd) || stat(alternate, &actual) || actual.st_size != 4)
+        return 72;
+    // The primary file shadows its alternate for both reads and metadata.
+    fd = open(name, O_CREAT | O_EXCL | O_RDWR, 0600);
+    if (fd < 0 || close(fd) || stat_with_subsystem(name, &actual) || actual.st_size) return 73;
+    char byte;
+    fd = open_with_subsystem(name, O_RDONLY);
+    if (fd < 0 || read(fd, &byte, 1) != 0 || close(fd)) return 74;
+    // Permission denial must not select the readable alternate.
+    if (geteuid() && (chmod(name, 0) || open_with_subsystem(name, O_RDONLY) != -1 ||
+                      errno != EACCES || chmod(name, 0600))) return 75;
+    return unlink(name) ? 76 : 0;
+}
+
+static int check_subsystem(char *self) {
+    char root[] = "/tmp/alchemy-sub-XXXXXX";
+    char tmp[64], nested[96], name[64], alternate[112], roots[PATH_MAX + 1];
+    posix_spawnattr_t attr = NULL;
+    if (!mkdtemp(root)) return 63;
+    snprintf(tmp, sizeof tmp, "%s/tmp", root);
+    snprintf(nested, sizeof nested, "%s%s", root, root);
+    snprintf(name, sizeof name, "%s/item", root);
+    snprintf(alternate, sizeof alternate, "%s/item", nested);
+    snprintf(roots, sizeof roots, "%s/missing:%s", root, root);
+    int result = 64;
+    if (mkdir(tmp, 0700) || mkdir(nested, 0700)) goto done;
+    int fd = open(alternate, O_CREAT | O_EXCL | O_WRONLY, 0600);
+    if (fd < 0 || close(fd) || posix_spawnattr_init(&attr) ||
+        posix_spawnattr_set_subsystem_root_path_np(&attr, roots)) goto done;
+    // The attribute owns its copy. A failed replacement must leave it intact.
+    result = 65;
+    memset(roots, 'x', PATH_MAX);
+    roots[PATH_MAX] = 0;
+    if (posix_spawnattr_set_subsystem_root_path_np(&attr, roots) != ENAMETOOLONG) goto done;
+    char *args[] = {self, "subsystem", name, alternate, NULL};
+    char *empty[] = {NULL};
+    pid_t pid;
+    int status;
+    result = 66;
+    if (posix_spawn(&pid, self, NULL, &attr, args, empty) || waitpid(pid, &status, 0) != pid ||
+        !WIFEXITED(status)) goto done;
+    result = WEXITSTATUS(status);
+    if (result) goto done;
+    result = 67;
+    if (posix_spawnattr_set_subsystem_root_path_np(&attr, NULL)) goto done;
+    // An ordinary environment entry cannot reinstate the cleared attribute.
+    snprintf(roots, sizeof roots, "subsystem_root_path=%s", root);
+    char *env[] = {roots, NULL};
+    args[3] = NULL;
+    if (posix_spawn(&pid, self, NULL, &attr, args, env) || waitpid(pid, &status, 0) != pid ||
+        !WIFEXITED(status) || WEXITSTATUS(status)) goto done;
+    struct stat st;
+    result = stat_with_subsystem(name, &st) == -1 && errno == ENOENT ? 0 : 68;
+done:
+    if (attr) posix_spawnattr_destroy(&attr);
+    unlink(name);
+    unlink(alternate);
+    rmdir(nested);
+    rmdir(tmp);
+    rmdir(root);
+    return result;
 }
 
 static volatile sig_atomic_t caught;
@@ -242,8 +314,15 @@ static int check_shell(void) {
 
 int main(int argc, char **argv) {
     if (argc == 2 && !strcmp(argv[1], "check-limit")) return file_limit(48) ? 0 : 4;
+    if (argc == 4 && !strcmp(argv[1], "subsystem")) return subsystem_child(argv[2], argv[3]);
+    if (argc == 3 && !strcmp(argv[1], "subsystem")) {
+        struct stat st;
+        return getenv("subsystem_root_path") && stat_with_subsystem(argv[2], &st) == -1 && errno == ENOENT ? 0 : 69;
+    }
     int limits = check_limits(argv[0]);
     if (limits) return limits;
+    int subsystem = check_subsystem(argv[0]);
+    if (subsystem) return subsystem;
     long page = sysconf(_SC_PAGESIZE);
     if (page != 16384 || getpagesize() != page) return 1;
     void *mapping = mmap(NULL, page, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);

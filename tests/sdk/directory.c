@@ -271,6 +271,17 @@ static int check_dirstat(void) {
     if (dirstatat_np(-1, "child", 0, &sub, sizeof sub) != -1 || errno != EBADF ||
         dirstatat_np(fd, "child/item", 0, &sub, sizeof sub) != -1 || errno != ENOTDIR ||
         dirstatat_np(fd, "absent", 0, &sub, sizeof sub) != -1 || errno != ENOENT) return 116;
+    // Both spellings normalize to ".". PATH_MAX applies before resolution,
+    // even when a directory descriptor supplies the starting point.
+    char spelling[PATH_MAX + 1];
+    memset(spelling, '/', PATH_MAX);
+    spelling[0] = '.';
+    spelling[PATH_MAX] = 0;
+    if (dirstat_np(spelling, 0, &sub, sizeof sub) != -1 || errno != ENAMETOOLONG ||
+        dirstatat_np(fd, spelling, DIRSTAT_FORCE_FALLBACK, &sub, sizeof sub) != -1 ||
+        errno != ENAMETOOLONG) return 125;
+    spelling[PATH_MAX - 1] = 0;
+    if (dirstatat_np(fd, spelling, 0, &sub, sizeof sub) || memcmp(&sub, &result, sizeof sub)) return 126;
     // Absolute guest paths ignore the descriptor and work on virtual mounts.
     if (dirstatat_np(-1, "/System/Library/Frameworks", 0, &sub, sizeof sub) ||
         dirstat_np("/System/Library/Frameworks", DIRSTAT_FORCE_FALLBACK, &expected, sizeof expected) ||

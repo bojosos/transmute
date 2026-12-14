@@ -189,7 +189,19 @@ struct XmlError {};
 
 class XmlReader {
 public:
-    explicit XmlReader(std::string_view text) : text_(text) {}
+    XmlReader(std::string_view text, std::uint64_t budget) : text_(text), remaining_(budget) {}
+    void charge_node() {
+        if (remaining_ < sizeof(Plist)) throw XmlError{};
+        remaining_ -= sizeof(Plist);
+    }
+    bool at_end() {
+        for (;;) {
+            skip_space();
+            if (text_.substr(at_, 4) == "<!--") skip_past("-->");
+            else if (text_.substr(at_, 2) == "<?") skip_past("?>");
+            else return at_ == text_.size();
+        }
+    }
     struct Tag { std::string name; bool closing{}, empty{}; };
     Tag tag() {
         for (;;) {
@@ -249,11 +261,13 @@ private:
         at_ = end + marker.size();
     }
     std::string_view text_;
+    std::uint64_t remaining_;
     std::size_t at_{};
 };
 
 Plist read_xml_value(XmlReader& reader, const XmlReader::Tag& tag, int depth) {
     if (tag.closing || depth > 512) throw XmlError{};
+    reader.charge_node();
     Plist value;
     if (tag.name == "string") { value.kind = Plist::Kind::string; if (!tag.empty) value.text = reader.content("string"); return value; }
     if (tag.name == "integer") {
@@ -325,7 +339,7 @@ struct BinaryError {};
 
 class BinaryReader {
 public:
-    explicit BinaryReader(std::span<const std::uint8_t> bytes) : bytes_(bytes) {
+    BinaryReader(std::span<const std::uint8_t> bytes, std::uint64_t budget) : bytes_(bytes), remaining_(budget) {
         if (bytes.size() < 8 + 32 || std::memcmp(bytes.data(), "bplist00", 8) != 0) throw BinaryError{};
         const auto trailer = bytes.subspan(bytes.size() - 32);
         offset_size_ = trailer[6];
@@ -334,7 +348,7 @@ public:
         top_ = big(trailer.subspan(16, 8));
         table_ = big(trailer.subspan(24, 8));
         if (offset_size_ < 1 || offset_size_ > 8 || reference_size_ < 1 || reference_size_ > 8 || top_ >= count_ ||
-            count_ > bytes.size() || table_ + count_ * offset_size_ > bytes.size() - 32) throw BinaryError{};
+            table_ < 8 || table_ > bytes.size() - 32 || count_ > (bytes.size() - 32 - table_) / offset_size_) throw BinaryError{};
     }
     Plist top() { return object(top_, 0); }
 
@@ -359,8 +373,13 @@ private:
         at += 1 + size;
         return value;
     }
+    void charge(std::uint64_t units, unsigned width = 1) {
+        if (units > remaining_ / width) throw BinaryError{};
+        remaining_ -= units * width;
+    }
     Plist object(std::uint64_t index, int depth) {
         if (index >= count_ || depth > 512) throw BinaryError{};
+        charge(sizeof(Plist));
         auto at = offset(index);
         const auto marker = range(at, 1)[0];
         ++at;
@@ -400,6 +419,7 @@ private:
         }
         case 4: {
             const auto size = count(at, marker);
+            charge(size);
             const auto bytes = range(at, size);
             value.kind = Plist::Kind::data;
             value.bytes.assign(bytes.begin(), bytes.end());
@@ -407,6 +427,7 @@ private:
         }
         case 5: {
             const auto size = count(at, marker);
+            charge(size, 2); // a high byte may expand to two UTF-8 bytes
             const auto bytes = range(at, size);
             value.kind = Plist::Kind::string;
             for (const auto byte : bytes) append_utf8(value.text, byte);
@@ -414,6 +435,7 @@ private:
         }
         case 6: {
             const auto size = count(at, marker);
+            charge(size, 3); // maximum UTF-8 expansion per UTF-16 code unit
             const auto bytes = range(at, size * 2);
             value.kind = Plist::Kind::string;
             for (std::size_t i = 0; i < bytes.size(); i += 2) {
@@ -447,6 +469,7 @@ private:
     }
 
     std::span<const std::uint8_t> bytes_;
+    std::uint64_t remaining_;
     unsigned offset_size_{}, reference_size_{};
     std::uint64_t count_{}, top_{}, table_{};
 };
@@ -829,10 +852,11 @@ std::string plist_to_xml(const Plist& value) {
 
 std::vector<std::uint8_t> plist_to_binary(const Plist& value) { return BinaryWriter{}.write(value); }
 
-std::optional<Plist> plist_parse(std::span<const std::uint8_t> bytes, std::uint64_t* format) {
+static std::optional<Plist> parse_document(std::span<const std::uint8_t> bytes, std::uint64_t* format,
+                                            std::optional<std::uint64_t> xpc_budget) {
     try {
         if (bytes.size() >= 8 && std::memcmp(bytes.data(), "bplist00", 8) == 0) {
-            BinaryReader reader(bytes);
+            BinaryReader reader(bytes, xpc_budget.value_or(UINT64_MAX));
             auto value = reader.top();
             if (format) *format = plist_binary_format;
             return value;
@@ -844,16 +868,22 @@ std::optional<Plist> plist_parse(std::span<const std::uint8_t> bytes, std::uint6
         const bool utf16 = bytes.size() >= 2 && ((bytes[0] == 0xff && bytes[1] == 0xfe) || (bytes[0] == 0xfe && bytes[1] == 0xff));
         const bool xml = !utf16 && first + 1 < bytes.size() && bytes[first] == '<' && (bytes[first + 1] == '?' || bytes[first + 1] == '!' || bytes[first + 1] == 'p');
         if (!xml) {
+            if (xpc_budget) return std::nullopt;
             const auto text = openstep_text(bytes);
             if (!text) return std::nullopt;
             auto value = OpenStepReader(*text).top();
             if (format) *format = plist_openstep_format;
             return value;
         }
-        XmlReader reader(std::string_view(reinterpret_cast<const char*>(bytes.data()), bytes.size()));
+        XmlReader reader(std::string_view(reinterpret_cast<const char*>(bytes.data() + first), bytes.size() - first),
+                         xpc_budget.value_or(UINT64_MAX));
         auto root = reader.tag();
-        if (root.name != "plist" || root.closing) return std::nullopt;
+        if (root.name != "plist" || root.closing || (xpc_budget && root.empty)) return std::nullopt;
         auto value = read_xml_value(reader, reader.tag(), 0);
+        if (xpc_budget) {
+            const auto end = reader.tag();
+            if (end.name != "plist" || !end.closing || end.empty || !reader.at_end()) return std::nullopt;
+        }
         if (format) *format = plist_xml_format;
         return value;
     } catch (const XmlError&) {
@@ -863,6 +893,14 @@ std::optional<Plist> plist_parse(std::span<const std::uint8_t> bytes, std::uint6
     } catch (const OpenStepError&) {
         return std::nullopt;
     }
+}
+
+std::optional<Plist> plist_parse(std::span<const std::uint8_t> bytes, std::uint64_t* format) {
+    return parse_document(bytes, format, std::nullopt);
+}
+
+std::optional<Plist> plist_parse_xpc(std::span<const std::uint8_t> bytes, std::uint64_t budget) {
+    return parse_document(bytes, nullptr, budget);
 }
 
 Plist plist_from_guest(ProcessContext& process, CoreFoundation& cf, std::uint64_t object) {

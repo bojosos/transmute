@@ -270,7 +270,8 @@ std::optional<std::uint64_t> DarwinRuntime::resolve(
 
 void DarwinRuntime::initialize_startup(std::span<const std::string> arguments,
                                        std::span<const std::string> environment,
-                                       std::string_view executable_path) {
+                                       std::string_view executable_path,
+                                       std::string_view subsystem_root_path) {
     if (arguments.empty() || arguments.size() > static_cast<std::size_t>(INT32_MAX)) {
         throw std::runtime_error("Darwin startup requires argv[0] and a valid argument count");
     }
@@ -278,6 +279,7 @@ void DarwinRuntime::initialize_startup(std::span<const std::string> arguments,
         throw std::runtime_error("Darwin executable path contains a NUL byte");
     }
     const std::string apple = "executable_path=" + std::string(executable_path);
+    const auto subsystem = subsystem_root_path.empty() ? std::string{} : "subsystem_root_path=" + std::string(subsystem_root_path);
     const auto [base, top] = engine_.stack_bounds();
     std::uint64_t needed = 16 + 256;
     const auto account_string = [&needed](std::string_view value) {
@@ -289,11 +291,13 @@ void DarwinRuntime::initialize_startup(std::span<const std::string> arguments,
     for (const auto& argument : arguments) account_string(argument);
     for (const auto& variable : environment) account_string(variable);
     account_string(apple);
-    // Both pointer vectors have trailing nulls, as does the apple vector.
-    if (environment.size() > (UINT64_MAX / 8) - arguments.size() - 4) {
+    if (!subsystem.empty()) account_string(subsystem);
+    // Three terminating null pointers, plus the apple[] entries.
+    const auto extra_pointers = subsystem.empty() ? 4U : 5U;
+    if (environment.size() > (UINT64_MAX / 8) - arguments.size() - extra_pointers) {
         throw std::runtime_error("Darwin startup pointer count overflows");
     }
-    needed = checked_add(needed, (arguments.size() + environment.size() + 4) * 8ULL);
+    needed = checked_add(needed, (arguments.size() + environment.size() + extra_pointers) * 8ULL);
     if (needed > top - base) {
         throw std::runtime_error("Darwin startup data does not fit in the guest stack");
     }
@@ -305,6 +309,7 @@ void DarwinRuntime::initialize_startup(std::span<const std::string> arguments,
     for (const auto& argument : arguments) strings += argument.size() + 1;
     for (const auto& variable : environment) strings += variable.size() + 1;
     strings += apple.size() + 1;
+    if (!subsystem.empty()) strings += subsystem.size() + 1;
     auto cursor = top - strings;
     auto next = cursor;
     transmute::GuestMemory& memory = engine_;
@@ -323,7 +328,8 @@ void DarwinRuntime::initialize_startup(std::span<const std::string> arguments,
     envp.reserve(environment.size());
     for (const auto& argument : arguments) argv.push_back(push_string(argument));
     for (const auto& variable : environment) envp.push_back(push_string(variable));
-    const std::array apple_entries{push_string(apple)};
+    std::array<std::uint64_t, 2> apple_entries{push_string(apple)};
+    if (!subsystem.empty()) apple_entries[1] = push_string(subsystem);
     cursor &= ~7ULL;
     const auto push_pointers = [&cursor, &memory](std::span<const std::uint64_t> values) {
         cursor -= (values.size() + 1) * 8ULL;
@@ -333,7 +339,7 @@ void DarwinRuntime::initialize_startup(std::span<const std::string> arguments,
         memory.write64(cursor + values.size() * 8, 0);
         return cursor;
     };
-    const auto apple_pointer = push_pointers(apple_entries);
+    const auto apple_pointer = push_pointers(std::span(apple_entries).first(subsystem.empty() ? 1U : 2U));
     const auto envp_pointer = push_pointers(envp);
     const auto argv_pointer = push_pointers(argv);
     engine_.set_initial_register(0, arguments.size());

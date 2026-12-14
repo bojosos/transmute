@@ -3,6 +3,7 @@
 // connections whose service is not there.
 #include "alchemy/darwin/kit/completion/runtime/tests/runtime_test_kit.hpp"
 
+#include "alchemy/darwin/corefoundation/cf_plist.hpp"
 #include "alchemy/darwin/kit/export_fill/export_fill.hpp"
 #include "alchemy/darwin/libsystem/install.hpp"
 
@@ -46,6 +47,39 @@ void test_types(Fixture& f) {
     require(f.libsystem("_xpc_get_type", {invalid}) == f.symbol(sys, "__xpc_type_error"), "XPC_ERROR_CONNECTION_INVALID is an error");
     require(read(f, f.libsystem("_xpc_dictionary_get_string", {invalid, f.c_string("XPCErrorDescription")})) == "Connection invalid", "an error's description");
     f.libsystem("_xpc_release", {dictionary});
+}
+
+void test_binary_plist(Fixture& f) {
+    using alchemy::export_fill::Plist;
+    const auto decode = [&](const Plist& node) {
+        const auto bytes = alchemy::export_fill::plist_to_binary(node);
+        const auto storage = f.process.allocate_guest(bytes.size());
+        f.engine.write_bytes(storage, bytes);
+        const auto result = f.libsystem("_xpc_create_from_plist", {storage, bytes.size()});
+        f.process.release_guest(storage);
+        return result;
+    };
+    Plist root{Plist::Kind::dictionary};
+    Plist active{Plist::Kind::boolean}; active.boolean = true;
+    Plist blob{Plist::Kind::data}; blob.bytes = {0, 0x80, 0xff};
+    Plist when{Plist::Kind::date}; when.real = -978307199.5;
+    root.set("active", active);
+    root.set("bytes", blob);
+    root.set("when", when);
+    const auto object = decode(root);
+    require(object && f.libsystem("_xpc_dictionary_get_bool", {object, f.c_string("active")}) &&
+            f.libsystem("_xpc_dictionary_get_date", {object, f.c_string("when")}) == 500000000, "binary XPC scalar values");
+    const auto length = f.process.allocate_guest(8);
+    const auto data = f.libsystem("_xpc_dictionary_get_data", {object, f.c_string("bytes"), length});
+    std::vector<std::uint8_t> bytes(3);
+    require(data && f.engine.read64(length) == 3, "binary XPC data length");
+    f.engine.read_bytes(data, bytes);
+    require(bytes == blob.bytes, "binary XPC data outlives the source");
+    f.libsystem("_xpc_release", {object});
+    require(f.engine.is_range_available(data, 3), "released XPC dictionary retained its data");
+    f.process.release_guest(length);
+    root.set("reference", Plist{Plist::Kind::uid});
+    require(!decode(root), "keyed archive reference silently converted to XPC");
 }
 
 void test_scalars(Fixture& f) {
@@ -194,6 +228,7 @@ int main() {
         alchemy::export_fill::install_libsystem_xpc(provider, fixture.objc);
         const auto stage = [](std::string_view name) { std::cout << "[stage] " << name << std::endl; };
         stage("types"); test_types(fixture);
+        stage("property lists"); test_binary_plist(fixture);
         stage("scalars"); test_scalars(fixture);
         stage("dictionaries"); test_dictionaries(fixture);
         stage("arrays"); test_arrays(fixture);
