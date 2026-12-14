@@ -51,12 +51,15 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
+        # A clean build writes about 32 MiB for core and 194 MiB for FX.
+        # Keep room for a second build. Per-commit archives share the
+        # repository's storage budget across branches and configurations.
         include:
           - name: core
-            cache_size: 1G
+            cache_size: 96M
             cmake_options: ""
           - name: fx
-            cache_size: 2G
+            cache_size: 480M
             cmake_options: "-DTRANSMUTE_WITH_FX=ON"
     defaults:
       run:
@@ -155,7 +158,7 @@ jobs:
       #   service account does not have (it passes in a desktop session).
       ALCHEMY_HOST_TEST_SKIP_AREAS: power
       CCACHE_DIR: ${{ github.workspace }}/.ccache
-      CCACHE_MAXSIZE: 2G
+      CCACHE_MAXSIZE: ${{ matrix.host == 'null' && '32M' || '192M' }}
     steps:
       - uses: actions/checkout@v5
 
@@ -176,11 +179,15 @@ jobs:
             fonts-dejavu-core fonts-liberation fonts-wqy-zenhei
 
       - name: Restore the compiler cache
-        uses: actions/cache@v4
+        id: compiler_cache
+        uses: actions/cache/restore@v4
         with:
           path: .ccache
           key: ccache-linux-${{ matrix.host }}-${{ github.sha }}
           restore-keys: ccache-linux-${{ matrix.host }}-
+
+      - name: Reset compiler statistics for this build
+        run: ccache --zero-stats
 
       - name: Configure
         run: |
@@ -201,6 +208,19 @@ jobs:
           cmake --build build --target alchemy-fx
           python3 scripts/ci/linux_ctest.py build build scripts/ci/linux_tests.txt
           python3 scripts/ci/linux_ctest.py build build scripts/ci/linux_xvfb_tests.txt
+
+      # Trim old, larger archives after the build has used its working set.
+      # Save before testing so even a failed test leaves useful compiler output.
+      - name: Trim the compiler cache
+        if: steps.compiler_cache.outputs.cache-hit != 'true'
+        run: ccache --cleanup
+
+      - name: Save the compiler cache
+        if: steps.compiler_cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: .ccache
+          key: ${{ steps.compiler_cache.outputs.cache-primary-key }}
 
       - name: Upload alchemy-fx for the Linux conformance job
         id: upload_fx
