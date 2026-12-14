@@ -169,28 +169,33 @@ void ObjectStore::adopt_forwarding(std::uint64_t address, std::uint64_t size, st
 }
 
 std::uint64_t ObjectStore::retain(std::uint64_t address) {
-    if (address == 0) return 0;
-    if ((address >> 63) && immediate_ && immediate_(address, nullptr)) return address;
+    if (!retain_if_present(address)) throw std::runtime_error("retain of an invalid compatibility object");
+    return address;
+}
+
+bool ObjectStore::retain_if_present(std::uint64_t address) {
+    if (address == 0) return true;
+    if ((address >> 63) && immediate_ && immediate_(address, nullptr)) return true;
     perf::add(perf::objc_store_lookups);
     auto& part = shard(address);
     std::unique_lock lock(part.mutex);
     const auto found = part.objects.find(address);
-    if (found == part.objects.end()) throw std::runtime_error("retain of an invalid compatibility object");
+    if (found == part.objects.end()) return false;
     auto& record = *found->second;
-    if (record.immortal) return address;
+    if (record.immortal) return true;
     if (record.forward_retain) {
         const auto hook = record.forward_retain;
         lock.unlock();
         hook(address);
-        return address;
+        return true;
     }
     // A retain during the object's own destruction (Swift's -dealloc thunk retains self before its deinit
     // consumes it) changes nothing, as objc4's rootRetain answers for a deallocating object.
-    if (record.destroying) return address;
+    if (record.destroying) return true;
     if (record.references == 0) throw std::runtime_error("retain during object destruction");
     if (record.references == std::numeric_limits<std::uint64_t>::max()) throw std::runtime_error("object retain count overflow");
     ++record.references;
-    return address;
+    return true;
 }
 
 bool ObjectStore::try_retain(std::uint64_t address) {
@@ -249,40 +254,48 @@ void ObjectStore::finish(const std::shared_ptr<ObjectRecord>& record, bool keep_
 }
 
 void ObjectStore::release(std::uint64_t address) {
-    if (address == 0) return;
-    if ((address >> 63) && immediate_ && immediate_(address, nullptr)) return;
+    if (!release_if_present(address)) throw std::runtime_error("release of an invalid compatibility object");
+}
+
+bool ObjectStore::release_if_present(std::uint64_t address) {
+    if (address == 0) return true;
+    if ((address >> 63) && immediate_ && immediate_(address, nullptr)) return true;
     perf::add(perf::objc_store_lookups);
     std::shared_ptr<ObjectRecord> record;
     {
         auto& part = shard(address);
         std::lock_guard lock(part.mutex);
         const auto found = part.objects.find(address);
-        if (found == part.objects.end()) throw std::runtime_error("release of an invalid compatibility object");
-        record = found->second;
-        if (record->immortal) return;
-        if (!record->forward_release) {
-            if (record->destroying) return;   // its own destruction's balancing release (see retain)
-            if (record->references == 0) throw std::runtime_error("release during object destruction");
-            if (--record->references != 0) return;
-            record->destroying = true;
+        if (found == part.objects.end()) return false;
+        auto& current = *found->second;
+        if (current.immortal) return true;
+        if (!current.forward_release) {
+            if (current.destroying) return true;   // its own destruction's balancing release (see retain)
+            if (current.references == 0) throw std::runtime_error("release during object destruction");
+            if (--current.references != 0) return true;
+            current.destroying = true;
         }
+        // Only forwarding and last-release callbacks need to keep the record
+        // alive after unlocking. The shard owns it throughout the decrement.
+        record = found->second;
     }
     if (record->forward_release) {
         if (record->forward_release(address)) finish(record);
-        return;
+        return true;
     }
     try { if (record->destroy) record->destroy(address); }
     catch (...) { finish(record); throw; }
     // A custom initiator can still be waiting for its target queue. It
     // ends the lifetime with object_dispose or the root -dealloc itself.
-    if (record->custom_deallocation) return;
+    if (record->custom_deallocation) return true;
     if (record->destructed && !record->disposed) {
         // The dealloc destructed the object and kept its memory (objc_destructInstance without
         // object_dispose): the address stays taken until object_dispose.
         record->destroying = false;
-        return;
+        return true;
     }
     finish(record);
+    return true;
 }
 
 bool ObjectStore::destructed(std::uint64_t address) const {

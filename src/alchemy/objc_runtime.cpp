@@ -2077,19 +2077,16 @@ struct ObjcRuntime::Impl {
         return true;
     }
     // A cached send or a custom -release calling [super release] can reach
-    // NSObject without object_class having looked up this instance.
-    void prepare_root_ownership(Address object) {
-        if (!process.objects().peek(object))
-            static_cast<void>(adopt_raw_instance(object, process.calling_engine().read64(object)));
-    }
+    // NSObject without object_class having looked up this instance. Only
+    // inspect the guest malloc allocation when the store has no record.
     Address root_retain(Address object) {
-        if (!object || immortal(object)) return object;
-        prepare_root_ownership(object);
+        if (!object || immortal(object) || process.objects().retain_if_present(object)) return object;
+        static_cast<void>(adopt_raw_instance(object, process.calling_engine().read64(object)));
         return process.objects().retain(object);
     }
     void root_release(Address object) {
-        if (!object || immortal(object)) return;
-        prepare_root_ownership(object);
+        if (!object || immortal(object) || process.objects().release_if_present(object)) return;
+        static_cast<void>(adopt_raw_instance(object, process.calling_engine().read64(object)));
         process.objects().release(object);
     }
     Address root_retain_count(Address object) {

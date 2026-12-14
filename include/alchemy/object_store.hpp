@@ -92,6 +92,11 @@ public:
     // payload output asks for the view only (including retain and release).
     using ImmediateResolver = std::function<std::optional<View>(std::uint64_t, std::shared_ptr<ObjectPayload>*)>;
     void set_immediate_resolver(ImmediateResolver resolver);
+    // Apply normal root ownership, including forwarding and balanced calls
+    // during destruction. Only an unknown address returns false, allowing
+    // NSObject to validate and adopt raw guest storage outside the shard lock.
+    [[nodiscard]] bool retain_if_present(std::uint64_t address);
+    [[nodiscard]] bool release_if_present(std::uint64_t address);
     [[nodiscard]] std::uint64_t retain(std::uint64_t address);
     // retain unless the object is unknown or being destroyed (weak loads);
     // returns whether a reference was taken (always true for immortal objects).
