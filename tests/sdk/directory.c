@@ -279,6 +279,39 @@ static int check_dirstat(void) {
     return 0;
 }
 
+static int check_realpath_bounds(void) {
+    char input[PATH_MAX], expected[PATH_MAX];
+    struct { char path[PATH_MAX]; char guard; } output;
+    output.guard = '!';
+    if (!realpath("level/child/item", expected)) return 119;
+    // The last permitted input byte holds NUL. Redundant separators
+    // collapse, leaving a short physical path.
+    memset(input, '/', sizeof input);
+    memcpy(input, "level", 5);
+    memcpy(input + sizeof input - sizeof "child/item", "child/item", sizeof "child/item");
+    if (realpath(input, output.path) != output.path || strcmp(output.path, expected) || output.guard != '!') return 120;
+    // The target already includes the separator after the link's name.
+    memcpy(input, "short", 5);
+    if (symlink("level/", "short") || !realpath(input, output.path) ||
+        strcmp(output.path, expected) || output.guard != '!' || unlink("short")) return 124;
+    // Expanding the short alias to "level/child" overflows the pending path.
+    memset(input, '/', sizeof input);
+    memcpy(input, "alias", 5);
+    memcpy(input + sizeof input - sizeof "item", "item", sizeof "item");
+    if (realpath(input, output.path) || errno != ENAMETOOLONG || output.guard != '!') return 121;
+
+    // An unusually long but terminated string must still get a filesystem
+    // error, even when it exceeds the general guest string reader's limit.
+    const size_t size = 1024 * 1024;
+    char *large = malloc(size + 1);
+    if (!large) return 122;
+    memset(large, 'a', size);
+    large[size] = '\0';
+    const int failed = realpath(large, output.path) || errno != ENAMETOOLONG || output.guard != '!';
+    free(large);
+    return failed ? 123 : 0;
+}
+
 static int check_walk_roots(void) {
     char *roots[] = {"level/child/item", "level/", "level/child", NULL};
     FTS *tree = fts_open(roots, FTS_PHYSICAL | FTS_NOCHDIR, by_name);
@@ -368,6 +401,8 @@ static int check_walk(const char *directory) {
     if (!realpath("/usr/sbin/sysctl", actual) || strcmp(actual, "/usr/sbin/sysctl")) return 36;
     if (realpath("/usr/bin/uname/", actual) || errno != ENOTDIR) return 37;
     if (realpath("/usr/bin/uname/..", actual) || errno != ENOTDIR) return 38;
+    int bounds = check_realpath_bounds();
+    if (bounds) return bounds;
     int cwd = check_walk_cwd();
     if (cwd) return cwd;
     int links = check_walk_links();

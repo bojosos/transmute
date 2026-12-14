@@ -413,9 +413,16 @@ void DarwinServices::Impl::install_extra() {
     install("_realpath", [this](auto& s, auto& m) {
         if (!s.x[0]) throw ServiceError{einval};
         constexpr std::uint32_t eloop = 62, enametoolong = 63;
-        auto pending = text(m, s.x[0]);
+        constexpr std::size_t path_limit = 1024; // Darwin PATH_MAX includes the terminator.
+        // Once PATH_MAX bytes have been seen the input cannot fit. Do not
+        // scan for a later terminator or hit the generic string reader's cap.
+        bool terminated{};
+        std::vector<std::uint8_t> input;
+        try { input = m.read_string(s.x[0], 1, path_limit, &terminated); }
+        catch (const std::runtime_error&) { throw ServiceError{efault}; }
+        if (!terminated) throw ServiceError{enametoolong};
+        std::string pending(input.begin(), input.end());
         if (pending.empty()) throw ServiceError{enoent};
-        if (pending.size() >= 1024) throw ServiceError{enametoolong};
 #ifdef _WIN32
         if (pending.size() >= 3 && pending[1] == ':' && (pending[2] == '/' || pending[2] == '\\'))
             pending = guest_path_string(utf8_path(pending));
@@ -455,7 +462,7 @@ void DarwinServices::Impl::install_extra() {
                 throw ServiceError{enoent};
 #endif
             auto candidate = (value == "/" ? "/" : value + "/") + part;
-            if (candidate.size() >= 1024) throw ServiceError{enametoolong};
+            if (candidate.size() >= path_limit) throw ServiceError{enametoolong};
             if (!virtual_root(candidate)) {
                 const auto host = translate_path(candidate);
                 if (device_node(host)) {
@@ -487,8 +494,11 @@ void DarwinServices::Impl::install_extra() {
                         if (++links > 32) throw ServiceError{eloop};
                         if (link->empty()) throw ServiceError{enoent};
                         if (link->front() == '/') value = "/";
-                        pending.replace(0, slash, *link);
-                        if (pending.size() >= 1024) throw ServiceError{enametoolong};
+                        // A target ending in '/' already supplies the separator
+                        // before the remaining components. Counting it twice
+                        // can spuriously reject a path exactly at the limit.
+                        pending.replace(0, more && link->back() == '/' ? slash + 1 : slash, *link);
+                        if (pending.size() >= path_limit) throw ServiceError{enametoolong};
                         next = 0;
                         continue;
                     }
@@ -506,7 +516,7 @@ void DarwinServices::Impl::install_extra() {
                 if (value.size() > 1 && value.back() == '/') value.pop_back();
             }
         }
-        if (value.size() >= 1024) throw ServiceError{enametoolong};
+        if (value.size() >= path_limit) throw ServiceError{enametoolong};
         const auto address = s.x[1] ? s.x[1] : allocate(value.size() + 1);
         put_text(m, address, value);
         return address;
