@@ -1,6 +1,7 @@
 #define _CRT_SECURE_NO_WARNINGS
 #include "alchemy/darwin_libsystem_extra.hpp"
 #include "alchemy/darwin/libsystem/errno.hpp"
+#include "alchemy/host/locale.hpp"
 #include "alchemy/host/system.hpp"
 #include "alchemy/host/time.hpp"
 #include "alchemy/darwin/libsystem/mach/task_shell.hpp"
@@ -32,6 +33,7 @@
 #include <set>
 #include <stdexcept>
 #include <string>
+#include <string_view>
 #include <thread>
 #include <vector>
 
@@ -252,7 +254,59 @@ std::size_t regex_bracket_end(std::string_view pattern, std::size_t at) {
     return at;
 }
 
-std::uint32_t prepare_regex(std::string& pattern, bool extended) {
+// The byte-oriented POSIX engine uses the host C locale. Expand Darwin
+// Latin-1 equivalence classes at compile time so regexec never consults a
+// different thread's locale. Canonical decomposition preserves case and
+// compatibility variants. REG_ICASE also folds compatibility letters.
+using ByteEquivalence = std::array<char16_t, 256>;
+std::optional<ByteEquivalence> latin1_equivalence(bool insensitive) {
+    ByteEquivalence table{};
+    for (std::size_t i = 0; i < table.size(); ++i) {
+        auto value = static_cast<char16_t>(i);
+        if (i >= 128) {
+            const auto decomposed = host::locale::normalize({&value, 1},
+                insensitive ? host::locale::Form::kd : host::locale::Form::d);
+            if (!decomposed) return std::nullopt;
+            if (!decomposed->empty() && std::all_of(decomposed->begin() + 1, decomposed->end(),
+                    [](char16_t c) { return c >= 0x300 && c <= 0x36f; })) value = decomposed->front();
+        }
+        if (insensitive && value >= 'A' && value <= 'Z') value = static_cast<char16_t>(value + 'a' - 'A');
+        else if (insensitive && value >= 128) {
+            const auto lower = host::locale::map("und", {&value, 1}, host::locale::Mapping::lower);
+            if (lower && lower->size() == 1) value = lower->front();
+        }
+        table[i] = value;
+    }
+    return table;
+}
+
+std::uint32_t append_bracket(std::string& result, std::string_view bracket, bool latin1, bool insensitive) {
+    std::size_t copied = 0;
+    for (auto at = bracket.find("[=", 1); at != std::string_view::npos; at = bracket.find("[=", copied)) {
+        const auto end = bracket.find("=]", at + 2);
+        if (end == std::string_view::npos) return reg_ebrack;
+        if (end != at + 3) return reg_ecollate; // No multi-byte or multi-character elements.
+        const auto byte = static_cast<unsigned char>(bracket[at + 2]);
+        result.append(bracket.substr(copied, at - copied));
+        copied = end + 2;
+        if (std::string_view("]-^[\\").find(static_cast<char>(byte)) != std::string_view::npos) {
+            // Preserve the host grammar's quoting of bracket metacharacters.
+            result.append(bracket.substr(at, copied - at));
+        } else if (latin1) {
+            static const auto exact = latin1_equivalence(false);
+            static const auto folded = latin1_equivalence(true);
+            const auto& table = insensitive ? folded : exact;
+            if (!table) return reg_ecollate;
+            for (std::size_t i = 0; i < table->size(); ++i)
+                if ((*table)[i] == (*table)[byte]) result.push_back(static_cast<char>(i));
+        } else result.push_back(static_cast<char>(byte));
+        if (result.size() > regex_pattern_limit) return reg_espace;
+    }
+    result.append(bracket.substr(copied));
+    return result.size() > regex_pattern_limit ? reg_espace : 0;
+}
+
+std::uint32_t prepare_regex(std::string& pattern, bool extended, bool latin1, bool insensitive) {
     std::string result;
     result.reserve(pattern.size());
     for (std::size_t i = 0; i < pattern.size();) {
@@ -260,7 +314,8 @@ std::uint32_t prepare_regex(std::string& pattern, bool extended) {
         char ch = pattern[i++];
         if (ch == '[') {
             i = regex_bracket_end(pattern, i);
-            result.append(pattern, start, i - start);
+            const auto bracket = std::string_view(pattern).substr(start, i - start);
+            if (const auto code = append_bracket(result, bracket, latin1, insensitive)) return code;
             continue;
         }
         const bool escaped = ch == '\\';
@@ -287,6 +342,7 @@ std::uint32_t prepare_regex(std::string& pattern, bool extended) {
         }
         result += ch;
     }
+    if (result.size() > regex_pattern_limit) return reg_espace;
     pattern = std::move(result);
     return 0;
 }
@@ -1175,7 +1231,9 @@ void install_patterns(const std::shared_ptr<State>& state) {
             if (flags & reg_icase) std::transform(pattern.begin(), pattern.end(), pattern.begin(), fold);
             program->literal = std::move(pattern);
         } else {
-            if (const auto code = prepare_regex(pattern, extended)) return code;
+            const bool latin1 = pattern.find("[=") != std::string::npos &&
+                text(m, state->call("_querylocale", {1, 0})).ends_with(".ISO8859-1");
+            if (const auto code = prepare_regex(pattern, extended, latin1, (flags & reg_icase) != 0)) return code;
             auto options = extended ? std::regex::extended : std::regex::basic;
             if (flags & reg_icase) options |= std::regex::icase;
             // REG_NOSUB suppresses output only. BRE backreferences still use captures.
