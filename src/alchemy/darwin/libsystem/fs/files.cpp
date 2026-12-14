@@ -1136,7 +1136,7 @@ void DarwinServices::Impl::install_python_services() {
             if (!record->directory) throw ServiceError{enotdir};
             directory = record->path;
         }
-        return change_directory(std::move(directory));
+        return change_directory(std::move(directory), true);
     });
     install("_mkdirat", [this](auto& s, auto& m) {
         const auto dir = filesystem_path_at(m, s.x[0], s.x[1]);

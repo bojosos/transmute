@@ -59,6 +59,8 @@ struct Tree {
     std::optional<std::size_t> last;     // the node fts_read returned last
     std::vector<Address> allocations;    // guest memory freed by fts_close
     Address root_parent{};
+    Address path_buffer{};
+    std::size_t path_capacity{1024};
     std::string origin;
     std::int64_t root_fd{-1};
     bool stopped{};
@@ -80,10 +82,21 @@ struct Fts {
         tree.allocations.push_back(address);
         return address;
     }
-    Address guest_string(Tree& tree, const std::string& text) {
-        const auto address = guest_alloc(tree, text.size() + 1);
-        if (!text.empty()) support.memory().write_bytes(address, std::span(reinterpret_cast<const std::uint8_t*>(text.data()), text.size()));
-        return address;
+    // Darwin's FTSENTs share one path buffer. While visiting a child,
+    // parent->fts_pathlen identifies the parent's prefix of that buffer.
+    void publish_path(Tree& tree) {
+        auto& m = support.memory();
+        const auto& path = tree.nodes[*tree.last].path;
+        if (path.size() >= tree.path_capacity) {
+            const auto previous = tree.path_buffer;
+            tree.path_capacity = std::max(tree.path_capacity * 2, path.size() + 1);
+            tree.path_buffer = guest_alloc(tree, tree.path_capacity);
+            for (const auto& node : tree.nodes) {
+                m.write64(node.entry + 48, tree.path_buffer);
+                if (m.read64(node.entry + 40) == previous) m.write64(node.entry + 40, tree.path_buffer);
+            }
+        }
+        m.write_bytes(tree.path_buffer, std::span(reinterpret_cast<const std::uint8_t*>(path.c_str()), path.size() + 1));
     }
     // Physical walks expose the containing directory through the guest's
     // process-local cwd. Keep internal lookups relative to the original cwd
@@ -111,9 +124,8 @@ struct Fts {
         // preserve the linked list, fts_number and fts_pointer set by the caller.
         if (!node.entry) {
             const auto entry = node.entry = guest_alloc(tree, 104 + node.name.size() + 1);
-            const auto path = guest_string(tree, node.path);
-            m.write64(entry + 40, node.parent == SIZE_MAX || tree.root_fd >= 0 ? entry + 104 : path);
-            m.write64(entry + 48, path);
+            m.write64(entry + 40, node.parent == SIZE_MAX || tree.root_fd >= 0 ? entry + 104 : tree.path_buffer);
+            m.write64(entry + 48, tree.path_buffer);
             m.write32(entry + 64, static_cast<std::uint32_t>(std::min<std::size_t>(node.path.size(), 0xffff)) |
                                   (static_cast<std::uint32_t>(std::min<std::size_t>(node.name.size(), 0xffff)) << 16));
             m.write32(entry + 60, static_cast<std::uint32_t>(-1));
@@ -254,12 +266,11 @@ struct Fts {
     Address visit_root(Tree& tree, std::size_t index) {
         auto& m = support.memory();
         const auto& root = tree.nodes[index];
-        const auto path = m.read64(root.entry + 48);
-        m.write64(root.entry + 40, path);
+        m.write64(root.entry + 40, tree.path_buffer);
         const auto slash = root.path.rfind('/');
         if (slash != std::string::npos && root.path != "/") {
             const auto length = root.path.size() - slash - 1;
-            m.copy_bytes(root.entry + 104, path + slash + 1, length + 1);
+            m.write_bytes(root.entry + 104, std::span(reinterpret_cast<const std::uint8_t*>(root.path.c_str() + slash + 1), length + 1));
             m.write32(root.entry + 64, static_cast<std::uint32_t>(root.path.size() | (length << 16)));
         }
         tree.last = index;
@@ -363,6 +374,7 @@ void install_fts_err(Support& support) {
         tree->compar_block = block && s.x[2];
         tree->compar = tree->compar_block ? self->support.call(libsystem, "__Block_copy", {s.x[2]}) : s.x[2];
         tree->root_parent = self->guest_alloc(*tree, 112);
+        tree->path_buffer = self->guest_alloc(*tree, tree->path_capacity);
         m.write32(tree->root_parent + 84, static_cast<std::uint32_t>(static_cast<std::uint16_t>(-1)) << 16);   // fts_level -1
         for (Address at = s.x[0];; at += 8) {
             const auto pointer = m.read64(at);
@@ -386,6 +398,8 @@ void install_fts_err(Support& support) {
         m.write32(initial + 88, fts_init);
         if (!tree->roots.empty()) m.write64(initial + 16, tree->nodes[tree->roots.front()].entry);
         m.write64(handle, initial);
+        m.write64(handle + 32, tree->path_buffer);
+        m.write32(handle + 44, static_cast<std::uint32_t>(tree->path_capacity));
         if (!(tree->options & fts_nochdir)) {
             GuestBlock cwd(self->support, 4096);
             if (self->sys("_getcwd", {cwd, 4096})) {
@@ -413,10 +427,11 @@ void install_fts_err(Support& support) {
         const auto tree = tree_of(handle);
         self->support.process.set_errno(0);
         const auto entry = self->read(*tree);
+        if (entry) self->publish_path(*tree);
         m.write64(handle, entry);
         m.write64(handle + 8, 0);
-        m.write64(handle + 32, entry ? m.read64(entry + 48) : 0);
-        m.write32(handle + 44, entry ? (m.read32(entry + 64) & 0xffff) + 1 : 0);
+        m.write64(handle + 32, tree->path_buffer);
+        m.write32(handle + 44, static_cast<std::uint32_t>(tree->path_capacity));
         if (entry && (m.read32(entry + 84) >> 16) == 0) m.write32(handle + 24, m.read32(entry + 80));
         s.x[0] = entry;
     });

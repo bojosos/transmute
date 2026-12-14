@@ -30,11 +30,12 @@ void DarwinServices::Impl::remove_path(const std::filesystem::path& name, bool d
     notify_vnode_path(name, 0x1);
 }
 
-std::uint64_t DarwinServices::Impl::change_directory(std::filesystem::path directory) {
+std::uint64_t DarwinServices::Impl::change_directory(std::filesystem::path directory, bool open_directory) {
     if (is_random_device(directory)) throw ServiceError{enotdir};
     if (system_directory_at(directory) == SystemDirectory::none) {
-        std::error_code error;
-        if (!std::filesystem::is_directory(directory, error)) throw ServiceError{error ? host_error(error) : enotdir};
+        // fchdir already has a verified directory. In particular openat can
+        // reach a directory deeper than a single host pathname can express.
+        if (!open_directory && !host_metadata(directory).directory) throw ServiceError{enotdir};
         // getcwd reports a physical path. Use realpath's spelling even for
         // host junctions, short Windows temp paths and recorded bundle links.
         directory = installed_real_path(directory);

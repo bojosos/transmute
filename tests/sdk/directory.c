@@ -230,6 +230,19 @@ static int check_walk_roots(void) {
     FTSENT *item = fts_read(tree);
     if (!item || strcmp(item->fts_name, "item") || item->fts_info != FTS_F ||
         strcmp(item->fts_accpath, "level/child/item") || fts_read(tree) || errno || fts_close(tree)) return 83;
+
+    // A long spelling of the same root grows the shared buffer on descent.
+    char spelling[1024];
+    for (size_t i = 0; i < 1018; i += 2) { spelling[i] = '.'; spelling[i + 1] = '/'; }
+    memcpy(spelling + 1018, "level", 6);
+    char *long_roots[] = {spelling, NULL};
+    tree = fts_open(long_roots, FTS_PHYSICAL | FTS_NOCHDIR, NULL);
+    first = tree ? fts_read(tree) : NULL;
+    child = first ? fts_read(tree) : NULL;
+    if (!child || first->fts_path != tree->fts_path || child->fts_path != first->fts_path ||
+        first->fts_pathlen != 1023 || child->fts_pathlen != 1029 || strcmp(child->fts_accpath + 1018, "level/child") ||
+        fts_set(tree, child, FTS_SKIP) || fts_read(tree) != child || fts_read(tree) != first ||
+        strcmp(first->fts_accpath, spelling) || fts_close(tree)) return 93;
     return 0;
 }
 
@@ -249,12 +262,18 @@ static int check_walk(const char *directory) {
         if (!e || e->fts_info != FTS_D || e->fts_level || e->fts_statp || strcmp(e->fts_name, "level")) return 22;
         e = fts_read(tree);
         if (!e || e->fts_info != FTS_D || e->fts_level != 1 || strcmp(e->fts_path, "level/child")) return 23;
+        // Darwin shares the current path buffer. Each ancestor retains its
+        // own prefix length and its own name, including during post-order.
+        if (e->fts_path != tree->fts_path || e->fts_parent->fts_path != e->fts_path ||
+            e->fts_parent->fts_pathlen != 5 || strcmp(e->fts_parent->fts_name, "level")) return 91;
         e = fts_read(tree);
         if (!e || e->fts_info != (typed ? FTS_F : FTS_NSOK) || e->fts_statp || e->fts_level != 2 ||
             strcmp(e->fts_name, "item") || strcmp(e->fts_parent->fts_name, "child")) return 24;
         for (int depth = 1; depth >= 0; --depth) {
             e = fts_read(tree);
             if (!e || e->fts_info != FTS_DP || e->fts_level != depth) return 25;
+            if (strcmp(e->fts_path, depth ? "level/child" : "level") ||
+                (depth && e->fts_parent->fts_path != e->fts_path)) return 92;
         }
         if (fts_read(tree) || errno || fts_close(tree)) return 26;
     }
