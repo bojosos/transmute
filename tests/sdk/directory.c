@@ -42,6 +42,33 @@ static int check_temporary_flags(void) {
     return result;
 }
 
+static int check_descriptor_attributes(int file, const char *moved, const char *replacement) {
+    const char key[] = "org.alchemy.renamed";
+    char names[512], bytes[8];
+    if (setxattr(moved, key, "old", 3, 0, XATTR_CREATE) ||
+        fgetxattr(file, key, bytes, sizeof bytes, 0, 0) != 3 || memcmp(bytes, "old", 3)) return 137;
+    const ssize_t length = flistxattr(file, names, sizeof names, 0);
+    int found = 0;
+    for (ssize_t at = 0; at < length; ) {
+        const char *end = memchr(names + at, 0, (size_t)(length - at));
+        if (!end) return 138;
+        if (!strcmp(names + at, key)) found = 1;
+        at = end - names + 1;
+    }
+    if (!found) return 138;
+    if (setxattr(replacement, key, "keep", 4, 0, XATTR_CREATE) ||
+        fsetxattr(file, key, "new", 3, 0, XATTR_REPLACE) ||
+        getxattr(moved, key, bytes, sizeof bytes, 0, 0) != 3 || memcmp(bytes, "new", 3)) return 139;
+    if (fremovexattr(file, key, 0) || getxattr(moved, key, NULL, 0, 0, 0) != -1 || errno != ENOATTR ||
+        getxattr(replacement, key, bytes, sizeof bytes, 0, 0) != 4 || memcmp(bytes, "keep", 4)) return 140;
+    struct stat status;
+    if (fchflags(file, UF_NODUMP) || fchmod(file, 0710) ||
+        fstat(file, &status) || !(status.st_flags & UF_NODUMP) || (status.st_mode & 0777) != 0710 ||
+        stat(moved, &status) || !(status.st_flags & UF_NODUMP) || (status.st_mode & 0777) != 0710 ||
+        stat(replacement, &status) || (status.st_flags & UF_NODUMP) || (status.st_mode & S_IXUSR)) return 141;
+    return 0;
+}
+
 static int check_descriptor_times(void) {
     char name[] = "/tmp/alchemy-stamp-XXXXXX", moved[] = "/tmp/alchemy-moved-XXXXXX";
     int file = mkstemp(name), target = mkstemp(moved), replacement = -1;
@@ -75,7 +102,7 @@ static int check_descriptor_times(void) {
     if (chflags(name, UF_NODUMP) || fstat(replacement, &status) || !(status.st_flags & UF_NODUMP) ||
         fchflags(replacement, 0) || stat(name, &status) || (status.st_flags & UF_NODUMP) ||
         lchflags(name, 0) || lutimes(name, micros)) goto done;
-    result = 0;
+    result = check_descriptor_attributes(file, moved, name);
 done:
     if (file >= 0) close(file);
     if (target >= 0) close(target);

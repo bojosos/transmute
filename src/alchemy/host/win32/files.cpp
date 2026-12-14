@@ -264,6 +264,21 @@ Result<std::string> final_path(Handle file) {
     return win32::narrow(buffer);
 }
 
+Result<std::string> attribute_path(Handle file) {
+    // NTFS stream APIs need a name. After POSIX deletion even the handle's
+    // last name can point at a replacement, so check the opened file ID.
+    auto path = final_path(file);
+    if (!path) return path.error();
+    const auto opened = open_metadata(*path);
+    if (!opened) return opened.error();
+    const OwnedHandle current(*opened);
+    const auto expected = identity(file), found = identity(current.get());
+    if (!expected) return expected.error();
+    if (!found) return found.error();
+    if (expected->volume != found->volume || expected->id != found->id) return Error::not_found;
+    return path;
+}
+
 Result<Handle> watch_directory(std::string_view path) {
     const auto watch = FindFirstChangeNotificationW(win32::widen(path).c_str(), FALSE, FILE_NOTIFY_CHANGE_FILE_NAME | FILE_NOTIFY_CHANGE_DIR_NAME);
     if (watch == INVALID_HANDLE_VALUE) return win32::last_error();
@@ -500,16 +515,21 @@ bool owner_only_acl(HANDLE file) {
 // A reserved NTFS stream belongs to the file, surviving hard links and
 // renames without leaving sidecar names in guest directory listings.
 constexpr std::string_view recorded_name = "alchemy.attributes";
-RecordedAttributes read_recorded(std::wstring name) {
+RecordedAttributes read_recorded(std::wstring name, const Metadata* expected = nullptr) {
     while (name.size() > 3 && (name.back() == L'/' || name.back() == L'\\')) name.pop_back();
     name += L":alchemy.attributes";
     const auto stream = CreateFileW(name.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
                                     nullptr, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, nullptr);
     if (stream == INVALID_HANDLE_VALUE) return {};
+    const OwnedHandle owned(win32::wrap(stream));
+    if (expected) {
+        BY_HANDLE_FILE_INFORMATION info{};
+        if (!GetFileInformationByHandle(stream, &info) || info.dwVolumeSerialNumber != expected->device ||
+            ((static_cast<std::uint64_t>(info.nFileIndexHigh) << 32) | info.nFileIndexLow) != expected->inode) return {};
+    }
     std::array<std::uint8_t, 8> bytes{};
     DWORD read{};
     const auto ok = ReadFile(stream, bytes.data(), static_cast<DWORD>(bytes.size()), &read, nullptr);
-    CloseHandle(stream);
     if (!ok || read != bytes.size() || std::memcmp(bytes.data(), "ALC\x01", 4)) return {};
     RecordedAttributes attributes;
     if (bytes[4] & 1) attributes.permissions = (bytes[5] | (bytes[6] << 8)) & 0777U;
@@ -571,7 +591,7 @@ Result<Metadata> metadata(Handle file) {
     }
     if (length && length < name.size()) {
         name.resize(length);
-        result->recorded = read_recorded(std::move(name));
+        result->recorded = read_recorded(std::move(name), &*result);
     }
     return result;
 }

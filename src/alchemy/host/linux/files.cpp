@@ -902,6 +902,16 @@ Result<Info> info(Handle file) {
     return result;
 }
 
+Result<std::string> attribute_path(Handle file) {
+    // Let the kernel follow the descriptor itself. Reading the link text
+    // would lose an unlinked inode and could select a reused filename.
+    const auto fd = fd_of(file);
+    if (fd < 0) return Error::bad_handle;
+    const auto path = "/proc/self/fd/" + std::to_string(fd);
+    if (::access(path.c_str(), F_OK) != 0) return last_error();
+    return path;
+}
+
 Result<std::string> final_path(Handle file) {
     char link[64];
     std::snprintf(link, sizeof(link), "/proc/self/fd/%d", fd_of(file));

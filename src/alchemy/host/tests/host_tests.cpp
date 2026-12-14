@@ -374,6 +374,16 @@ void file_table(const std::string& directory) {
     // unlink while open
     require(files::remove_open(file.get()) && files::open(path, files::Access::read, files::Create::open_existing).error() != host::Error::none,
         "remove_open: the name can no longer be opened");
+    if (host::backend() == "linux") {
+        const auto held = files::attribute_path(file.get());
+        const files::RecordedAttributes recorded{0710U, true};
+        require(held && files::set_recorded_attributes(*held, recorded) && files::set_hidden(*held, true) &&
+                files::set_attribute(*held, "com.example.open", std::as_bytes(std::span(value, 15))),
+                "attribute updates on an unlinked file");
+        const auto after = files::metadata(file.get());
+        require(after && !after->links && after->recorded == recorded && after->hidden &&
+                files::remove_attribute(*held, "com.example.open"), "unlinked descriptor retains its own metadata");
+    }
     host::close(second.release());
     host::close(file.release());
     require(files::attributes(path).error() == host::Error::not_found, "remove_open: the name is gone once the handles close");

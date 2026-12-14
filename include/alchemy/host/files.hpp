@@ -98,6 +98,9 @@ struct Metadata {
 };
 [[nodiscard]] Result<Metadata> metadata(std::string_view path, bool follow = true);
 [[nodiscard]] Result<Metadata> metadata(Handle file);
+// A host-only name for attribute calls that follow links. Keep the handle
+// open throughout the operation and never cache or expose this name.
+[[nodiscard]] Result<std::string> attribute_path(Handle file);
 // The file's identity: the same for every handle to one file, on any process.
 struct Identity {
     std::uint64_t volume{};

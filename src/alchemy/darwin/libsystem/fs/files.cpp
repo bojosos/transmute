@@ -12,6 +12,12 @@ std::optional<std::uint32_t> libsystem::explicit_mode(const std::filesystem::pat
 
 namespace {
 
+std::string descriptor_attribute_path(host::Handle handle) {
+    auto name = host::files::attribute_path(handle);
+    if (!name) throw ServiceError{file_failure(name.error())};
+    return std::move(*name);
+}
+
 // Host attributes are inode-local, so hard links and other Alchemy processes
 // see the same flags and mode. Serialize updates of the shared record.
 void change_attributes(const std::filesystem::path& path, std::optional<std::uint32_t> mode,
@@ -20,22 +26,8 @@ void change_attributes(const std::filesystem::path& path, std::optional<std::uin
     if (flags && (*flags & ~(no_dump | hidden))) throw ServiceError{45}; // ENOTSUP
     static std::mutex changes;
     std::lock_guard lock(changes);
-    auto name = path_text(path);
-    auto before = host::files::metadata(name, follow);
-    if (handle) {
-        const auto opened = host::files::metadata(handle);
-        if (!opened) throw ServiceError{file_failure(opened.error())};
-        const auto matches = [&] { return before && opened->device == before->device && opened->inode == before->inode; };
-        // The descriptor survives rename. Its original path can already
-        // refer to another file by the time fchmod or fchflags is called.
-        if (!matches()) {
-            const auto current = host::files::final_path(handle);
-            if (!current) throw ServiceError{file_failure(current.error())};
-            name = *current;
-            before = host::files::metadata(name, follow);
-            if (before && !matches()) throw ServiceError{enoent};
-        }
-    }
+    const auto name = handle ? descriptor_attribute_path(handle) : path_text(path);
+    const auto before = handle ? host::files::metadata(handle) : host::files::metadata(name, follow);
     if (!before) throw ServiceError{file_failure(before.error())};
     auto next = before->recorded;
     if (mode) next.permissions = *mode & 0777U; // The guest does not grant set-ID privileges.
@@ -1752,34 +1744,50 @@ void DarwinServices::Impl::install_libsystem_files() {
     // a missing attribute is ENOATTR (93). Only position 0 exists (no
     // resource fork); XATTR_NOFOLLOW is accepted (the host link
     // representations carry no attributes of their own), and XATTR_CREATE /
-    // XATTR_REPLACE are honoured. Descriptor variants use the file's path;
-    // sockets, pipes and queues have none (EPERM). A host without attributes
-    // fails with ENOTSUP.
+    // XATTR_REPLACE are honoured. Sockets, pipes and queues have no attributes
+    // (EPERM). A host without attributes fails with ENOTSUP.
     constexpr std::uint32_t enoattr = 93;
-    const auto xattr_file = [this](auto& m, bool descriptor, std::uint64_t argument) -> std::filesystem::path {
-        if (!descriptor) return filesystem_path(m, argument, false);
-        const auto record = file(static_cast<int>(argument));
+    struct AttributeFile {
+        std::shared_ptr<File> record;
+        std::unique_lock<std::mutex> lock;
+        std::string name;
+    };
+    const auto xattr_file = [this](auto& m, bool descriptor, std::uint64_t argument, bool write = false) {
+        AttributeFile target;
+        if (!descriptor) {
+            target.name = path_text(filesystem_path(m, argument, write));
+            return target;
+        }
+        // Keep close/dup2 from recycling the handle during the attribute call.
+        auto& record = target.record;
+        record = file(static_cast<int>(argument));
+        target.lock = std::unique_lock(record->mutex);
+        if (record->closed) throw ServiceError{ebadf};
         if (record->socket || record->pipe || record->queue || record->standard >= 0 || record->random_device || record->path.empty()) throw ServiceError{eperm};
-        return record->path;
+        if (write) refuse_read_only(record->path);
+        target.name = record->native ? descriptor_attribute_path(record->native) : path_text(record->path);
+        return target;
     };
     // The attribute name, checked; the file must exist.
-    const auto xattr_name = [](auto& m, const std::filesystem::path& host, std::uint64_t name_address) {
+    const auto xattr_name = [](auto& m, const AttributeFile& target, std::uint64_t name_address) {
         const auto name = text(m, name_address);
         if (name.empty() || name.find_first_of("/\\") != std::string::npos) throw ServiceError{einval};
         constexpr std::string_view reserved = "alchemy.attributes";
         if (name.size() == reserved.size() && path_detail::same_ascii_ci(name, reserved)) throw ServiceError{eperm};
         if (name.size() > 127) throw ServiceError{63};
-        std::error_code error;
-        if (!std::filesystem::exists(host, error)) throw ServiceError{enoent};
+        if (!target.record || !target.record->native) {
+            std::error_code error;
+            if (!std::filesystem::exists(utf8_path(target.name), error)) throw ServiceError{enoent};
+        }
         return name;
     };
     const auto attribute_failure = [](host::Error error) { return error == host::Error::not_found ? enoattr : file_failure(error); };
     for (const auto descriptor : {false, true}) {
         // getxattr(path, name, value, size, position, options)
-        install(descriptor ? "_fgetxattr" : "_getxattr", [this, descriptor, xattr_file, xattr_name, attribute_failure](auto& s, auto& m) {
+        install(descriptor ? "_fgetxattr" : "_getxattr", [descriptor, xattr_file, xattr_name, attribute_failure](auto& s, auto& m) {
             if (static_cast<std::uint32_t>(s.x[4])) throw ServiceError{einval};
             const auto host = xattr_file(m, descriptor, s.x[0]);
-            const auto value = host::files::get_attribute(path_text(host), xattr_name(m, host, s.x[1]));
+            const auto value = host::files::get_attribute(host.name, xattr_name(m, host, s.x[1]));
             if (!value) throw ServiceError{attribute_failure(value.error())};
             const auto bytes = static_cast<std::uint64_t>(value->size());
             if (!s.x[2]) return bytes;
@@ -1789,36 +1797,34 @@ void DarwinServices::Impl::install_libsystem_files() {
             return bytes;
         });
         // setxattr(path, name, value, size, position, options)
-        install(descriptor ? "_fsetxattr" : "_setxattr", [this, descriptor, xattr_file, xattr_name](auto& s, auto& m) {
+        install(descriptor ? "_fsetxattr" : "_setxattr", [descriptor, xattr_file, xattr_name](auto& s, auto& m) {
             if (static_cast<std::uint32_t>(s.x[4])) throw ServiceError{einval};
             const auto options = static_cast<std::uint32_t>(s.x[5]);
             if (options & ~(1U | 2U | 4U | 0x20U)) throw ServiceError{einval};
             if ((options & 2) && (options & 4)) throw ServiceError{einval};
-            const auto host = xattr_file(m, descriptor, s.x[0]);
-            refuse_read_only(host);
+            const auto host = xattr_file(m, descriptor, s.x[0], true);
             const auto name = xattr_name(m, host, s.x[1]);
             // An attribute the host cannot query counts as absent, as before.
-            const auto exists = host::files::has_attribute(path_text(host), name).value_or(false);
+            const auto exists = host::files::has_attribute(host.name, name).value_or(false);
             if ((options & 2) && exists) throw ServiceError{eexist};
             if ((options & 4) && !exists) throw ServiceError{enoattr};
             if (s.x[3] > transfer_limit) throw ServiceError{7};   // E2BIG
             std::vector<std::uint8_t> value(static_cast<std::size_t>(s.x[3]));
             if (!value.empty()) { validate(m, s.x[2], s.x[3], false); m.read_bytes(s.x[2], value); }
-            if (const auto set = host::files::set_attribute(path_text(host), name, std::as_bytes(std::span(value.data(), value.size()))); !set)
+            if (const auto set = host::files::set_attribute(host.name, name, std::as_bytes(std::span(value.data(), value.size()))); !set)
                 throw ServiceError{file_failure(set.error())};
             return std::uint64_t{0};
         });
-        install(descriptor ? "_fremovexattr" : "_removexattr", [this, descriptor, xattr_file, xattr_name, attribute_failure](auto& s, auto& m) {
-            const auto host = xattr_file(m, descriptor, s.x[0]);
-            refuse_read_only(host);
-            if (const auto removed = host::files::remove_attribute(path_text(host), xattr_name(m, host, s.x[1])); !removed)
+        install(descriptor ? "_fremovexattr" : "_removexattr", [descriptor, xattr_file, xattr_name, attribute_failure](auto& s, auto& m) {
+            const auto host = xattr_file(m, descriptor, s.x[0], true);
+            if (const auto removed = host::files::remove_attribute(host.name, xattr_name(m, host, s.x[1])); !removed)
                 throw ServiceError{attribute_failure(removed.error())};
             return std::uint64_t{0};
         });
         // listxattr(path, namebuf, size, options): NUL-separated names.
-        install(descriptor ? "_flistxattr" : "_listxattr", [this, descriptor, xattr_file](auto& s, auto& m) {
+        install(descriptor ? "_flistxattr" : "_listxattr", [descriptor, xattr_file](auto& s, auto& m) {
             const auto host = xattr_file(m, descriptor, s.x[0]);
-            const auto listed = host::files::list_attributes(path_text(host));
+            const auto listed = host::files::list_attributes(host.name);
             if (!listed) throw ServiceError{file_failure(listed.error())};
             std::string names;
             for (const auto& name : *listed) { names += name; names.push_back('\0'); }
