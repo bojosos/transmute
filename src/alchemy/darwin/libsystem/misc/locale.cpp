@@ -554,33 +554,69 @@ public:
     }
 };
 
-// Called only for a zero or subnormal result. Exact hexadecimal subnormals
-// have no set bit below the target's least representable binary exponent.
-bool underflow_range(std::string_view token, int least_exponent) {
-    if (!token.starts_with("0x") && !token.starts_with("0X"))
-        return token.substr(0, token.find_first_of("eE")).find_first_of("123456789") != std::string_view::npos;
+struct HexFloat {
+    std::uint64_t magnitude;
+    std::size_t consumed;
+    std::uint32_t status;
+};
 
-    int scale = 0, trailing = -1;
-    bool fractional = false;
+// Keep the leading significand bits and a sticky bit for the rest. Round
+// once at the guest precision, including the normal/subnormal boundary.
+HexFloat parse_hex_float(std::string_view token, bool single, bool nearest, bool away) {
+    int scale = 0;
+    bool fractional = false, digit_seen = false, sticky = false;
+    std::uint64_t significand = 0;
     std::size_t i = 2;
-    for (; i < token.size() && token[i] != 'p' && token[i] != 'P'; ++i) {
-        if (token[i] == '.') { fractional = true; continue; }
-        if (fractional) scale -= 4;
+    for (; i < token.size(); ++i) {
+        if (token[i] == '.' && !fractional) { fractional = true; continue; }
         const auto digit = numeric_detail::hex_digit(token[i]);
-        if (digit) trailing = std::countr_zero(digit);
-        else if (trailing >= 0) trailing += 4;
+        if (digit >= 16) break;
+        digit_seen = true;
+        if (fractional) scale -= 4;
+        if (significand < (1ULL << 60)) significand = (significand << 4) | digit;
+        else { scale += 4; sticky = sticky || digit != 0; }
     }
-    if (trailing < 0) return false;
-    if (i < token.size()) {
-        ++i;
+    if (!digit_seen) return {0, 1, 0}; // only the leading zero of "0x" matched
+    if (i < token.size() && (token[i] == 'p' || token[i] == 'P')) {
+        const auto marker = i++;
         const bool negative = i < token.size() && token[i] == '-';
         if (i < token.size() && (negative || token[i] == '+')) ++i;
-        // Beyond the maximum length of a guest significand, only the sign matters.
+        const auto first = i;
         int exponent = 0;
-        for (; i < token.size() && exponent < 10'000'000; ++i) exponent = exponent * 10 + (token[i] - '0');
+        // Consume every digit. The guest input limit bounds any cancelling
+        // significand scale to less than 4 * 1024 * 1024.
+        for (; i < token.size() && token[i] >= '0' && token[i] <= '9'; ++i)
+            if (exponent < 10'000'000) exponent = exponent * 10 + (token[i] - '0');
+        if (i == first) i = marker;
         scale += negative ? -exponent : exponent;
     }
-    return scale + trailing < least_exponent;
+    if (!significand) return {0, i, 0};
+
+    const int fraction = single ? 23 : 52;
+    const int bias = single ? 127 : 1023;
+    const auto infinity = single ? 0x7f800000ULL : 0x7ff0000000000000ULL;
+    const int exponent = scale + 63 - std::countl_zero(significand);
+    if (exponent > bias) return {(nearest || away) ? infinity : infinity - 1, i, 4U | 16U};
+    const int effective = std::max(exponent, 1 - bias);
+    const int shift = effective - fraction - scale;
+    bool guard = false;
+    if (shift <= 0) significand <<= -shift;
+    else if (shift > 64) { sticky = true; significand = 0; }
+    else {
+        const auto halfway = 1ULL << (shift - 1);
+        guard = (significand & halfway) != 0;
+        sticky = sticky || (significand & (halfway - 1)) != 0;
+        significand = shift == 64 ? 0 : significand >> shift;
+    }
+    const bool inexact = guard || sticky;
+    if (nearest ? guard && (sticky || (significand & 1)) : away && inexact) ++significand;
+    // The implicit leading bit adds one to the biased exponent. A carry can
+    // produce the smallest normal or infinity without another rounding.
+    const auto bits = (static_cast<std::uint64_t>(effective + bias - 1) << fraction) + significand;
+    std::uint32_t status = inexact ? 16U : 0U;
+    if (bits == infinity) status |= 4U;
+    if (inexact && bits < (1ULL << fraction)) status |= 8U;
+    return {bits, i, status};
 }
 
 using Operation = std::function<std::uint64_t(transmute::CpuState&, transmute::GuestMemory&)>;
@@ -1098,6 +1134,15 @@ DarwinLocaleServices install_darwin_locale(ProcessContext& context) {
                 } else if (pos < input.size() && input[pos] == '.') input.resize(pos);
             }
 
+            const auto mode = (s.fpcr >> 22) & 3U;
+            const bool away = mode == (negative ? 2U : 1U);
+            if (starts("0x")) {
+                const auto parsed = parse_hex_float(std::string_view(input).substr(start), single, !mode, away);
+                if (parsed.status & (4U | 8U)) state->context.set_errno(erange);
+                numeric_detail::merge_status(s, parsed.status);
+                const auto consumed = start + parsed.consumed;
+                return finish(parsed.magnitude, consumed + (consumed > dp_pos ? dp.size() - 1 : 0));
+            }
             char* end = nullptr;
             std::uint64_t bits;
             bool host_range;
@@ -1117,12 +1162,11 @@ DarwinLocaleServices install_darwin_locale(ProcessContext& context) {
             auto consumed = static_cast<std::size_t>(end - input.c_str());
             if (!consumed) return finish(0, 0);
             auto magnitude = bits & ~sign;
-            const auto mode = (s.fpcr >> 22) & 3U;
-            const bool away = mode == (negative ? 2U : 1U);
             // Darwin tests tininess after rounding. Some hosts report ERANGE
             // even when a tiny value rounded to the smallest normal instead.
             if (magnitude < (single ? 0x00800000ULL : 0x0010000000000000ULL)) {
-                if (underflow_range(std::string_view(input).substr(start, consumed - start), single ? -149 : -1074)) {
+                const auto token = std::string_view(input).substr(start, consumed - start);
+                if (token.substr(0, token.find_first_of("eE")).find_first_of("123456789") != std::string_view::npos) {
                     if (!magnitude && away) magnitude = 1;
                     state->context.set_errno(erange);
                     status |= 8U | 16U;

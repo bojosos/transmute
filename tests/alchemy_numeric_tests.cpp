@@ -318,7 +318,8 @@ void locale_parse(bool jit) {
         f.context.set_errno(77);
         const auto parsed = f.call(symbol, {address, end}, {}, {}, mode << 22);
         const auto detail = std::string(symbol) + "(" + std::string(token) + ") mode " + std::to_string(mode);
-        require(parsed.d0 == expected, detail + " value");
+        require(parsed.d0 == expected, detail + " result bits " + std::to_string(parsed.d0) +
+                ", expected " + std::to_string(expected));
         require(f.engine.read64(end) == address + token.size(), detail + " end pointer");
         require(f.engine.read32(f.context.thread(f.engine)->errno_address) == (range ? 34U : 77U), detail + " errno");
     };
@@ -342,6 +343,19 @@ void locale_parse(bool jit) {
     parse("_strtold", "-1e7000", 1, 0xffefffffffffffffULL, true);
     parse("_strtod", "0x1.00000000000008p0", 1, 0x3ff0000000000001ULL, false);
     parse("_strtof", "0x1.ffffffp127", 3, 0x7f7fffffU, false);
+    parse("_strtof", "0x1.ffffffp127", 0, 0x7f800000U, true);
+    parse("_strtod", "0x1.00000000000008p0", 0, 0x3ff0000000000000ULL, false);
+    parse("_strtod", "-0X1.000000000000080000000000001P0", 0, 0xbff0000000000001ULL, false);
+    parse("_strtod", "0x1.00000000000018p0", 0, 0x3ff0000000000002ULL, false);
+    parse("_strtof", "-0x1p-150", 0, 0x80000000U, true);
+    parse("_strtof", "-0x1p-150", 2, 0x80000001U, true);
+    parse("_strtod", "0x8000000000000000p-1138", 0, 0, true);
+    parse("_strtod", "0x8000000000000001p-1138", 0, 1, true);
+    parse("_strtod", "-0xfp-99999999999999999999999", 2, 0x8000000000000001ULL, true);
+    parse("_strtof", "0x1p99999999999999999999999", 3, 0x7f7fffffU, true);
+    parse("_strtod", "-0x0p99999999999999999999999", 0, 0x8000000000000000ULL, false);
+    parse("_strtod", "0x.8", 0, 0x3fe0000000000000ULL, false, "p-?");
+    parse("_strtod", "0", 0, 0, false, "x.p7");
     const auto wide = f.allocation();
     constexpr char32_t wide_nan[] = U"-nan(0x15)x";
     for (std::size_t i = 0; i < std::size(wide_nan); ++i) f.engine.write32(wide + i * 4, wide_nan[i]);
