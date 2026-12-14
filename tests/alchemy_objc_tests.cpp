@@ -873,6 +873,16 @@ void test_protocols() {
     f.engine.write64(first + 264, first + 528); f.engine.write64(first + 272, first + 544);
     // Its extendedMethodTypes: one entry for the one method.
     bytes(first + 656, "@\"NSString\"16@0:8"); f.engine.write64(first + 640, first + 656); f.engine.write64(first + 64 + 72, first + 640);
+    // This image owns a subclass. A separate image adds a category to its superclass.
+    constexpr Address image_cls = first + 1024, image_meta = image_cls + 40, ro = first + 1152, meta_ro = first + 1232;
+    bytes(first + 1376, "AdopterImageChild");
+    f.engine.write64(first + 8, image_cls);
+    f.engine.write64(image_cls, image_meta); f.engine.write64(image_cls + 8, adopter); f.engine.write64(image_cls + 32, ro);
+    f.engine.write64(image_meta, f.engine.read64(root)); f.engine.write64(image_meta + 8, f.engine.read64(adopter));
+    f.engine.write64(image_meta + 32, meta_ro);
+    f.engine.write32(ro + 4, 16); f.engine.write32(ro + 8, 16); f.engine.write64(ro + 24, first + 1376);
+    f.engine.write32(meta_ro, 1); f.engine.write32(meta_ro + 4, 40); f.engine.write32(meta_ro + 8, 40);
+    f.engine.write64(meta_ro + 24, first + 1376);
     bytes(second + 512, "Shared"); bytes(second + 528, "Child"); bytes(second + 544, "Adopt");
     f.engine.write64(second, second + 64); f.engine.write64(second + 8, second + 192);
     f.engine.write64(second + 16, second + 64); f.engine.write64(second + 24, second + 320);
@@ -881,8 +891,8 @@ void test_protocols() {
     f.engine.write64(second + 320, second + 544); f.engine.write64(second + 328, adopter); f.engine.write64(second + 352, second + 432);
     f.engine.write64(second + 432, 1); f.engine.write64(second + 440, second + 192);
     std::array<alchemy::ImageRuntimeInfo, 2> images;
-    images[0].module_id = 31; images[0].begin = first; images[0].end = first + 4096;
-    images[0].sections = {{"__DATA", "__objc_protolist", first, 8, 0}};
+    images[0].module_id = 31; images[0].header = first; images[0].begin = first; images[0].end = first + 4096;
+    images[0].sections = {{"__DATA", "__objc_protolist", first, 8, 0}, {"__DATA", "__objc_classlist", first + 8, 8, 0}};
     images[1].module_id = 32; images[1].begin = second; images[1].end = second + 4096;
     images[1].sections = {{"__DATA", "__objc_protolist", second, 16, 0}, {"__DATA", "__objc_protorefs", second + 16, 8, 0},
         {"__DATA", "__objc_catlist", second + 24, 8, 0}};
@@ -901,6 +911,28 @@ void test_protocols() {
         f.call("_protocol_isEqual", {second + 64, shared}) == 1, "protocol inheritance or duplicate identity failed");
     require(f.call("_class_conformsToProtocol", {adopter, second + 64}) == 1 && f.call("_class_conformsToProtocol", {child, shared}) == 0,
         "category protocol adoption or own-list semantics failed");
+    unsigned initialized{};
+    static_cast<void>(f.runtime.add_native_method(adopter, "initialize", [&](auto&, auto&) { ++initialized; }, true, "v@:"));
+    const auto runtime_cls = f.call("_objc_allocateClassPair", {adopter, f.string("AdopterDynamic"), 0});
+    std::vector<Address> visited;
+    const auto block = f.process.allocate_guest(32);
+    f.engine.write64(block + 16, f.engine.register_guest_call([&](auto& s, auto&) { visited.push_back(s.x[1]); }));
+    const auto enumerate = [&](Address image, Address proto, Address superclass) {
+        visited.clear();
+        f.call("_objc_enumerateClasses", {image, f.string("Adopter"), proto, superclass, block});
+        return visited;
+    };
+    require(runtime_cls && enumerate(~0ULL, 0, 0).empty(), "enumerated a provider class or unfinished class pair");
+    f.call("_objc_registerClassPair", {runtime_cls});
+    const auto token = f.process.allocate_guest(8);
+    static_cast<void>(f.process.install_function("__dyld_get_dlopen_image_header", [token](auto& s, auto&) {
+        s.x[0] = s.x[0] == token ? first : 0;
+    }));
+    require(enumerate(first, second + 64, adopter) == std::vector<Address>{image_cls} &&
+            enumerate(token, derived, root) == std::vector<Address>{image_cls} &&
+            enumerate(~0ULL, derived, root) == std::vector<Address>{runtime_cls} &&
+            !f.call("_class_conformsToProtocol", {image_cls, shared}) && !initialized,
+            "enumeration lost inherited category protocols, crossed images, or initialized classes");
     const auto conforms = f.runtime.selector("conformsToProtocol:");
     const auto object = f.runtime.allocate(child);
     require(f.call("_objc_msgSend", {child, conforms, derived}) == 1 && f.call("_objc_msgSend", {object, conforms, shared}) == 1 &&
@@ -935,6 +967,9 @@ void test_protocols() {
         f.engine.read64(second + 16) == second + 64 && f.engine.read64(second + 440) == second + 192 && f.engine.read64(derived) == 0,
         "protocol rollback did not restore metadata");
     require(f.call("_objc_getProtocol", {f.string("Shared")}) == shared, "rollback removed an earlier image's protocol");
+    require(enumerate(first, shared, adopter).empty() && enumerate(~0ULL, shared, adopter).empty(),
+            "unloaded category still contributed to protocol enumeration");
+    f.call("_objc_disposeClassPair", {runtime_cls});
     bool mutated{}; try { f.call("_objc_enumerationMutation", {object}); } catch (const std::runtime_error& error) {
         mutated = std::string_view(error.what()).find("AdopterChild was mutated while being enumerated") != std::string_view::npos; }
     require(mutated, "enumeration mutation was not reported");
@@ -1158,6 +1193,8 @@ void test_swift_class_copies(Address kind) {
     require(child && !f.engine.read64(child + 64) && f.engine.read64(child - 8) == 0x1234 &&
             f.engine.read64(child + 72) == 0x5678 && (f.engine.read64(child + 32) & 3) == kind,
             "Swift metadata was not inherited without a handler");
+    require(f.call("__class_isSwift", {parent}) == (kind == 2) && f.call("__class_isSwift", {child}) == (kind == 2) &&
+            !f.call("__class_isFutureClass", {child}), "stable and legacy Swift class flags were confused");
     require(!allocate(child, "Premature"), "used an unregistered superclass");
     f.call("_objc_registerClassPair", {child});
     // The first handler belongs to a separately unloadable image. It writes
@@ -1239,11 +1276,22 @@ void test_lazy_class_name() {
         ++calls; s.x[0] = name;
     });
     f.call("_objc_setHook_lazyClassNamer", {hook, 0});
+    require(f.call("__class_isSwift", {cls}) && !f.call("__class_isSwift", {meta}) &&
+            !f.call("__class_isFutureClass", {cls}) && !f.call("__class_isFutureClass", {meta}) && !calls,
+            "class flag queries invoked the lazy namer or mixed class and metaclass metadata");
     const auto resolved = f.call("_class_getName", {meta});
     require(resolved && f.call("_class_getName", {cls}) == resolved && f.call("_object_getClassName", {cls}) == resolved &&
             calls == 1 && f.runtime.find_class("LazyNamed") == cls, "lazy class name not cached across class and metaclass");
     const std::array<Address, 1> ids{67}; f.runtime.rollback_images(ids);
     require(!f.runtime.find_class("LazyNamed"), "unloading image leaked a lazy class name");
+    // Future class storage can precede both image registration and a valid isa.
+    constexpr Address future = data + 1024, rw = data + 1088;
+    f.engine.write64(future + 32, rw | (1ULL << 63));
+    f.engine.write32(rw, 1U << 30);
+    require(f.call("__class_isFutureClass", {future}) && !f.call("__class_isFutureClass", {0}) &&
+            !f.call("__class_isSwift", {0}), "future class flag missing on unregistered metadata");
+    f.engine.write32(rw, 1U << 31);
+    require(!f.call("__class_isFutureClass", {future}), "realized class still reported as a future class");
 }
 void test_swift_classrefs() {
     Fixture f;
@@ -1274,6 +1322,9 @@ void test_swift_classrefs() {
     require(rejected, "Swift stub in non-executable data accepted");
     f.engine.write64(stub + 8, code);
     f.runtime.prepare_images(std::span(&image, 1));
+    f.engine.write64(stub + 32, 0x1002); // Not a class data word on a stub.
+    require(!f.call("__class_isFutureClass", {stub}) && !f.call("__class_isSwift", {stub}),
+            "treated a short Swift stub as a class record");
     require(!f.engine.read64(stub + 24), "Swift stub ran during image preparation");
     require(f.call("_objc_getClassList", {0, 0}) && f.call("_objc_getClassList", {0, 0}) &&
             f.engine.read64(stub + 24) == 1, "class enumeration did not resolve each stub once");

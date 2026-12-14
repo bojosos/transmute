@@ -34,6 +34,7 @@
 namespace alchemy {
 namespace {
 using Address = std::uint64_t;
+constexpr Address class_data_pointer_mask = ~((1ULL << 63) | 7ULL); // class_data_bits_t flags and the rw pointer tag
 // Legacy Swift Objective-C protocol names contain two byte-counted
 // identifiers, or the Swift standard library substitution for the module.
 // Leave unsupported and malformed names available under their original spelling.
@@ -244,6 +245,7 @@ struct ObjcRuntime::Impl {
         bool protocol_marker{}; // The shared class-map entry of protocol objects; not a class.
         bool block{};           // A Blocks isa class: its objects live outside the object store.
         bool native{};          // Registered by a host provider (native_class).
+        bool constructed{};     // Created with objc_allocateClassPair.
         bool generation_pending{}; // A provider can preinstall a class long before guest realization.
         // Swift class metadata (class_t data bits FAST_IS_SWIFT_*). A class
         // with a Swift metadata initializer has no layout until that
@@ -757,15 +759,21 @@ struct ObjcRuntime::Impl {
         }
         return false;
     }
-    bool conforms(Address address, Address proto) {
-        if (!proto) return false;
-        std::lock_guard lock(mutex); const auto target = canonical_protocol(proto);
-        std::set<Address> visited;
+    // Enumeration and NSObject's conformsToProtocol: include protocols
+    // adopted by superclasses. No messages or class realization during lookup.
+    bool hierarchy_conforms(Address address, Address target) const {
+        auto remaining = classes.size();
         for (; address; address = cls(address)->super) {
-            if (!visited.insert(address).second) throw std::runtime_error("cyclic Objective-C inheritance");
+            if (!remaining) throw std::runtime_error("cyclic Objective-C inheritance");
+            --remaining;
             if (class_conforms(address, target)) return true;
         }
         return false;
+    }
+    bool conforms(Address address, Address proto) {
+        if (!proto) return false;
+        std::lock_guard lock(mutex);
+        return hierarchy_conforms(address, canonical_protocol(proto));
     }
     Address type_string(const std::string& value) {
         if (const auto found = type_strings.find(value); found != type_strings.end()) return found->second;
@@ -1206,6 +1214,7 @@ struct ObjcRuntime::Impl {
         value->super = superclass; value->name = std::move(name); value->name_address = string(value->name); value->size = size;
         meta->address = value->meta; meta->name = value->name; meta->name_address = value->name_address; meta->metaclass = true;
         value->native = meta->native = true;
+        value->constructed = !publish;
         value->registered = publish;
         if (!publish) value->instance_start = size;
         value->generation_pending = publish && superclass && realized_class_generation_slot;
@@ -3646,7 +3655,7 @@ struct ObjcRuntime::Impl {
             process.install_export(objc_library, name, {cell, ExportKind::data});
         };
         debugger_word("_gdb_objc_realized_classes", debugger.table);
-        debugger_word("_objc_debug_class_rw_data_mask", ~((1ULL << 63) | 7ULL)); // class_data_bits_t flags and the rw pointer tag
+        debugger_word("_objc_debug_class_rw_data_mask", class_data_pointer_mask);
         // objc_headeropt_rw_t belongs to the dyld shared cache. Alchemy
         // maps each Mach-O independently, so the debugger pointer is null.
         debugger_word("_objc_debug_headerInfoRWs", 0);
@@ -3906,6 +3915,22 @@ struct ObjcRuntime::Impl {
             s.x[0] = !s.x[0] ? 0 : is_class(s.x[0]) ? cls(s.x[0])->super.load() : m.read64(s.x[0] + 8);
         });
         function("_class_isMetaClass", [this](auto& s, auto&) { std::lock_guard lock(mutex); s.x[0] = s.x[0] && cls(s.x[0])->metaclass; });
+        // These metadata predicates must also work before registration. A
+        // Swift stub has only a kind and a callback, no class data word.
+        const auto class_data = [](const transmute::GuestMemory& memory, Address address) -> Address {
+            if (!address) return 0;
+            const auto isa = memory.read64(address);
+            return isa && isa < 16 ? 0 : memory.read64(address + 32);
+        };
+        function("__class_isFutureClass", [this, class_data](auto& s, auto& m) {
+            std::lock_guard lock(mutex);
+            const auto data = class_data(m, s.x[0]) & class_data_pointer_mask;
+            s.x[0] = data && (m.read32(data) & (1U << 30)); // RW_FUTURE
+        });
+        function("__class_isSwift", [this, class_data](auto& s, auto& m) {
+            std::lock_guard lock(mutex);
+            s.x[0] = (class_data(m, s.x[0]) & 2) != 0; // FAST_IS_SWIFT_STABLE
+        });
         function("_class_getInstanceSize", [this](auto& s, auto&) {
             std::lock_guard lock(mutex);
             s.x[0] = s.x[0] ? ((static_cast<std::uint64_t>(cls(s.x[0])->size) + 7ULL) & ~7ULL) : 0;
@@ -4007,51 +4032,69 @@ struct ObjcRuntime::Impl {
         });
         // void objc_enumerateClasses(const void* image, const char* prefix, Protocol* conforming,
         //     Class subclassing, void (^block)(Class, BOOL* stop)): the image's registered classes (NULL: the
-        // caller's image; OBJC_DYNAMIC_CLASSES, -1: classes made at run time) whose name starts with
-        // prefix, that conform to the protocol and are the class or a subclass of it, until *stop.
+        // caller's image; OBJC_DYNAMIC_CLASSES, -1: classes made at run time).
+        // A non-null superclass filter selects only its descendants.
         function("_objc_enumerateClasses", [this](auto& s, auto& m) {
             const auto image = s.x[0], block = s.x[4];
             if (!block) return;
             std::optional<Address> module;
             if (image != ~0ULL) {
                 const auto caller = s.x[30] & 0x0000ffffffffffffULL;
-                for (const auto& info : process.images())
-                    if (image ? info.header == image : (caller >= info.begin && caller < info.end)) { module = info.module_id; break; }
+                auto header = image;
+                if (image) {
+                    // A dlopen token and a Mach header are both valid inputs.
+                    // Resolve the token outside the class-map lock.
+                    const ProcessContext::RuntimeLookup lookup;
+                    if (const auto dyld = process.resolve(system_library, "__dyld_get_dlopen_image_header")) {
+                        const std::array<Address, 1> args{image};
+                        if (const auto found = process.calling_engine().invoke_callback(dyld->address, args)) header = found;
+                    }
+                }
+                const auto published = process.images();
+                std::lock_guard lock(mutex);
+                for (const auto& info : published)
+                    if (images.contains(info.module_id) && (image ? info.header == header : (caller >= info.begin && caller < info.end))) {
+                        module = info.module_id;
+                        break;
+                    }
                 if (!module && image) {
-                    std::lock_guard lock(mutex);
                     for (const auto& [id, entry] : images)
-                        if (entry.supplied && entry.supplied->info.header == image) { module = id; break; }
+                        if (entry.supplied && entry.supplied->info.header == header) { module = id; break; }
                 }
                 if (!module) return;
             }
             const auto prefix = s.x[1] ? text(m, s.x[1]) : std::string();
-            std::vector<Address> classes;
+            std::vector<Address> matches;
             {
                 std::lock_guard lock(mutex);
                 const auto proto = s.x[2] ? canonical_protocol(s.x[2]) : Address{};
                 std::vector<Address> candidates;
                 if (module) { if (const auto found = images.find(*module); found != images.end()) candidates = found->second.classes; }
-                else for (const auto& [name, address] : names) { static_cast<void>(name); if (!cls(address)->module) candidates.push_back(address); }
+                else for (const auto& [name, address] : names) { static_cast<void>(name); if (cls(address)->constructed) candidates.push_back(address); }
                 for (const auto address : candidates) {
                     const auto value = cls(address);
                     if (value->metaclass || !value->registered || !value->name.starts_with(prefix)) continue;
-                    if (proto && !class_conforms(address, proto)) continue;
+                    if (proto && !hierarchy_conforms(address, proto)) continue;
                     if (s.x[3]) {
-                        bool inherits = false;
-                        for (auto current = address; current && !inherits; current = cls(current)->super) inherits = current == s.x[3];
-                        if (!inherits) continue;
+                        auto current = value->super.load();
+                        for (auto remaining = classes.size(); remaining && current && current != s.x[3]; --remaining)
+                            current = cls(current)->super;
+                        if (current != s.x[3]) continue;
                     }
-                    classes.push_back(address);
+                    matches.push_back(address);
                 }
             }
-            const auto stop = process.allocate_guest(8);
+            if (matches.empty()) return;
             const auto invoke = m.read64(block + 16);
-            for (const auto address : classes) {
-                m.write8(stop, 0);
-                const std::array<Address, 3> arguments{block, address, stop};
-                static_cast<void>(process.calling_engine().invoke_callback(invoke, arguments));
-                if (m.read8(stop)) break;
-            }
+            const auto stop = process.allocate_guest(8);
+            try {
+                for (const auto address : matches) {
+                    m.write8(stop, 0);
+                    const std::array<Address, 3> arguments{block, address, stop};
+                    static_cast<void>(process.calling_engine().invoke_callback(invoke, arguments));
+                    if (m.read8(stop)) break;
+                }
+            } catch (...) { process.release_guest(stop); throw; }
             process.release_guest(stop); });
         // Class* objc_copyClassesForImage(const char* image, unsigned* count): the image's registered classes.
         function("_objc_copyClassesForImage", [this](auto& s, auto& m) {
@@ -4439,6 +4482,7 @@ struct ObjcRuntime::Impl {
             target->instance_start = original->instance_start;
             target->flags_address = original->flags_address.load();
             target->native = original->native;
+            target->constructed = original->constructed;
             target->forbids_associated_objects = forbids_associations(*original, m);
             target->registered = true;
             target->ivars = original->ivars;

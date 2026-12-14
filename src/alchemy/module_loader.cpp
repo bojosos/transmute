@@ -1078,6 +1078,12 @@ struct ModuleLoader::Implementation {
             const auto* selected = image_at(state.x[0]);
             state.x[0] = selected ? selected->base : 0;
         }));
+        static_cast<void>(context.install_function("__dyld_get_dlopen_image_header", [this](auto& state, auto&) {
+            std::lock_guard lock(mutex);
+            const auto found = handles.find(state.x[0]);
+            state.x[0] = found != handles.end() && found->second.references && found->second.module
+                ? found->second.module->base : 0;
+        }));
         static_cast<void>(context.install_function("_dyld_get_active_platform", [](auto& state, auto&) {
             state.x[0] = 1; // PLATFORM_MACOS
         }));

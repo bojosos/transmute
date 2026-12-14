@@ -680,8 +680,8 @@ void test_runtime_api() {
         return enumerated;
     };
     require(enumerate(~0ULL, 0).size() == 2, "both classes made at run time");
-    require(enumerate(~0ULL, second) == std::vector<Address>{second}, "subclasses of AlchemyEnumB");
-    require(enumerate(~0ULL, first).size() == 2, "AlchemyEnumA and its subclass");
+    require(enumerate(~0ULL, second).empty(), "a class is not its own subclass");
+    require(enumerate(~0ULL, first) == std::vector<Address>{second}, "only the subclass of AlchemyEnumA");
     stop_early = true;
     require(enumerate(~0ULL, 0).size() == 1, "*stop ends the enumeration");
     stop_early = false;

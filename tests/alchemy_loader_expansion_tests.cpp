@@ -398,6 +398,14 @@ void persistent_loader_tests() {
     const auto handle = loader.open(source.string(), 2 | 4);
     const auto answer = loader.symbol(handle, "answer");
     expect(answer && answer->kind == alchemy::ExportKind::function, "plugin function resolution failed");
+    const auto header_for = context.resolve("/usr/lib/libSystem.B.dylib", "__dyld_get_dlopen_image_header");
+    const auto header = [&](std::uint64_t token) {
+        expect(header_for.has_value(), "missing dyld handle lookup");
+        return engine.invoke_callback(header_for->address, std::array<std::uint64_t, 1>{token});
+    };
+    const auto plugin_header = context.images().back().header;
+    expect(plugin_header && header(handle) == plugin_header && !header(plugin_header),
+           "dyld confused a dlopen handle with a Mach header");
     if (reference_jit) {
         engine.set_jit_enabled(true);
         engine.set_jit_profiling(true);
@@ -406,8 +414,10 @@ void persistent_loader_tests() {
     if (reference_jit) expect(engine.jit_stats().native_guest_instructions > 0, "plugin's translated blocks did not execute");
     expect(!loader.symbol(UINT64_MAX - 1, "answer"), "RTLD_LOCAL symbol leaked globally");
     expect(loader.close(handle) && !loader.close(handle), "dynamic handle references incorrect");
+    expect(!header(handle), "closed handle still resolved to an image");
     fails([&] { static_cast<void>(loader.symbol(handle, "answer")); }, "closed");
     const auto again = loader.open(source.string(), 2 | 0x10);
+    expect(header(again) == plugin_header, "RTLD_NOLOAD handle lost the resident image");
     expect(again != 0 && context.images().size() == before + 1, "resident module reopen duplicated image");
     expect(loader.symbol(UINT64_MAX - 1, "answer").has_value(), "RTLD_GLOBAL promotion failed");
     fails([&] { static_cast<void>(loader.open(source.string(), 0x80000000)); }, "flags");
