@@ -303,6 +303,31 @@ also run after a failed fork attempt. A handler can register another handler
 for the next fork. The registry holds up to 1,024 entries. Calling `fork`
 recursively from a handler returns `ENOTSUP`. `vfork` bypasses these handlers.
 
+### Pseudo-terminal children
+
+The SDK exposes `openpty`, `login_tty` and `forkpty` through `<util.h>`.
+`login_tty` makes the guest a session leader when needed, attaches the
+slave as its controlling terminal and redirects descriptors 0, 1 and 2.
+It closes the source descriptor if it was above 2. A session can own one
+terminal. While a slave is open, `/dev/tty` resolves to that session's
+slave. A transport hangup observed on the slave releases ownership.
+Other processes check the session leader's PID and generation to discard
+stale ownership after it exits.
+
+Interactive `forkpty` requires `ALCHEMY_FORK_MODE=process` and the same
+FX capabilities as process `fork`. It opens both ends before calling the
+fork handlers. The child restores the pair, runs its child handlers and
+attaches the slave before returning 0 to guest code. The parent keeps the
+master and receives a waitable child PID. Only `forkpty` snapshots add
+the tagged terminal number and descriptor pair. Both endpoints must
+refer to the same shared terminal. If a child handler replaces an endpoint
+after acknowledgement, child setup fails before the caller resumes.
+
+The synchronous worker returns `ENOTSUP` because it would block the
+parent during a child's terminal read. An exhausted guest process limit
+returns `EAGAIN` in either mode. A failed fork closes both ends and leaves
+the caller's master descriptor output unchanged.
+
 ### Experimental process mode
 
 The child starts a new FX instance, reloads the executable and its dependencies
@@ -378,8 +403,10 @@ The Windows `alchemy_sdk_staged` test also builds
 fork modes at two load addresses. It checks cached environment pointers in
 process mode, replacing and restoring a vector after a failed `execvp`,
 passing an explicit environment to `execve`, and the parent's subsequent
-`posix_spawn`. Both modes check buffered standard output. Process mode also
-checks EOF, stream errors, byte and wide pushback and a reopened standard stream.
+`posix_spawn`. Both modes check buffered standard output, process limits
+and descriptor cleanup after a failed `forkpty`. Process mode also checks
+EOF, stream errors, byte and wide pushback, a reopened standard stream
+and a two-way PTY exchange with a guest-selected window size and raw mode.
 
 ### Default worker mode
 

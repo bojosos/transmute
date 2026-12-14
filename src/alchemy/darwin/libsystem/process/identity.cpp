@@ -339,11 +339,11 @@ void DarwinServices::Impl::install_process_identity() {
     });
     // Process creation, waiting and signals to processes: process/process_model.cpp
     // (install_process_services) replaces fork, exec*, wait*, pipe, raise,
-    // killpg, setpgid, setsid, posix_spawn and system.
-    // openpty, tcgetpgrp, tcsetpgrp: fs/terminal.cpp.
+    // killpg, setpgid, setsid, posix_spawn, forkpty and system.
+    // openpty, login_tty, tcgetpgrp, tcsetpgrp: fs/terminal.cpp.
     // chflags, lchflags, fchflags: fs/files.cpp.
     // sigaltstack: process/process_model.cpp.
-    for (const auto name : {"_forkpty", "_login_tty", "_mkfifo", "_mknod", "_lchmod"})
+    for (const auto name : {"_mkfifo", "_mknod", "_lchmod"})
         install(name, [](auto&, auto&) -> std::uint64_t { throw ServiceError{enosys}; });
     for (const auto name : {"_chown", "_lchown", "_fchown", "_fchownat", "_chroot"})
         install(name, [](auto&, auto&) -> std::uint64_t { throw ServiceError{eperm}; });

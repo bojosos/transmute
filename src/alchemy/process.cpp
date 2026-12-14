@@ -514,6 +514,8 @@ ProcessResult run_program(const std::filesystem::path& executable,
             // Release the parent once restoration succeeds, before callbacks.
             acknowledge_fork(*options.child);
             threads.resume_fork_child();
+            if (!context.requested_exit() && !context.thread(engine)->exit_value)
+                services.attach_fork_terminal();
         } else {
             services.initialize_environment();
             loader.initialize(startup);

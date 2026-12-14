@@ -183,14 +183,16 @@ struct NetworkSession {
 struct NetworkSocket;
 // A pseudo-terminal, /dev/ttys<number> (fs/terminal.cpp): a connected stream
 // pair whose ends are the master and the slave. Its attributes are in the
-// named section "alchemy-pty-<number>", which every process that has an end
+// named section "alchemy-pty-v2-<number>", which every process that has an end
 // maps, so a child's tcsetattr is what the master's writes see.
 struct TerminalShared {
     std::uint64_t iflag, oflag, cflag, lflag;   // struct termios (72 bytes)
     std::uint8_t cc[20], reserved[4];
     std::uint64_t ispeed, ospeed;
     std::uint16_t rows, columns, xpixel, ypixel;   // struct winsize
-    std::uint32_t foreground;   // tcsetpgrp (0: none)
+    // The high halves carry the owning leader's pidversion. A foreground
+    // group from a released session must not apply to a new owner.
+    std::atomic<std::uint64_t> session, foreground;
     std::uint32_t unlocked;     // unlockpt
     // Cross-process line discipline state: queued canonical VEOF pulses and
     // pending foreground process-group signals (bitmask 1 << (sig - 1)).
@@ -410,9 +412,8 @@ inline bool is_null_device(const std::filesystem::path& path) {
 
 // Character devices of the guest devfs that stat, lstat and access know
 // (macOS modes, owners and device numbers). /dev/console belongs to the
-// console user: this process's real user. /dev/console and /dev/tty have no
-// host counterpart to open (ENXIO, as for a process without a controlling
-// terminal). The random devices stay read-only (writes are refused).
+// console user: this process's real user. /dev/tty opens the controlling
+// guest PTY when present. The random devices stay read-only.
 struct DeviceNode { std::string_view path; std::uint16_t mode; bool console; std::uint32_t rdev, inode; };
 inline constexpr std::array<DeviceNode, 6> device_nodes{{
     {"/dev/null", 020666, false, (3U << 24) | 2U, 0x4e554c4c},
@@ -1993,7 +1994,7 @@ public:
     static inline thread_local ForkChild* fork_child = nullptr;
     struct Child {
         void* process{};                 // Windows process handle (null: pseudo child)
-        std::uint32_t pid{}, pgid{};
+        std::uint32_t pid{}, pgid{}, sid{};
         std::uint32_t creator_uid{};     // real uid charged at creation until this child is reaped
         std::string program;             // guest path
         bool reaped{}, waitable{true};
@@ -3580,6 +3581,16 @@ public:
     void install_terminals();
     void install_network_services();
     // Pseudo-terminals (fs/terminal.cpp).
+    struct PtyPair {
+        int master{-1}, slave{-1};
+        std::shared_ptr<Terminal> terminal;
+    };
+    std::optional<PtyPair> pending_fork_pty;
+    PtyPair open_pty(transmute::GuestMemory& memory, std::uint64_t name, std::uint64_t termios, std::uint64_t winsize);
+    void close_pty(const PtyPair& pair, bool keep_master = false) noexcept;
+    void check_fork_pty(const PtyPair& pair);
+    void claim_terminal(const std::shared_ptr<NetworkSocket>& socket);
+    void login_tty(int descriptor);
     std::pair<std::shared_ptr<NetworkSocket>, std::shared_ptr<NetworkSocket>> connected_stream_pair();
     int open_master_terminal(std::uint64_t flags);
     std::optional<int> open_pseudo_terminal(const std::filesystem::path& name, std::uint64_t flags);

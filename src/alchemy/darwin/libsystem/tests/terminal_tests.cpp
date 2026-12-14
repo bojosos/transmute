@@ -4,6 +4,7 @@
 #include "alchemy/call_regs.hpp"
 #include "alchemy/path.hpp"
 
+#include <array>
 #include <filesystem>
 #include <string>
 
@@ -323,8 +324,45 @@ void test_pty_line_discipline(Fixture& f) {
     static_cast<void>(f.call(sys, "_close", {master}));
 }
 
+void test_login_tty(Fixture& f) {
+    std::array<Address, 3> saved{};
+    for (Address fd = 0; fd < 3; ++fd) {
+        saved[fd] = f.call(sys, "_dup", {fd});
+        require(saved[fd] != UINT64_MAX, "save standard descriptor");
+    }
+    const auto ends = f.process.allocate_guest(16);
+    require(!f.call(sys, "_openpty", {ends, ends + 4, 0, 0, 0}) &&
+            !f.call(sys, "_openpty", {ends + 8, ends + 12, 0, 0, 0}), "two independent PTYs");
+    const Address master = f.engine.read32(ends), slave = f.engine.read32(ends + 4);
+    const Address other = f.engine.read32(ends + 8), other_slave = f.engine.read32(ends + 12);
+    const auto error = f.call(sys, "___error");
+    require(f.status(sys, "_login_tty", {master}) == -1 && f.engine.read32(error) == 22,
+            "a master cannot become the controlling slave");
+    require(!f.call(sys, "_dup2", {slave, 0}) && !f.call(sys, "_close", {slave}) &&
+            !f.call(sys, "_login_tty", {0}), "login_tty preserves a slave already on fd 0");
+    const auto pid = f.call(sys, "_getpid");
+    for (Address fd = 0; fd < 3; ++fd)
+        require(f.call(sys, "_isatty", {fd}) == 1 && f.call(sys, "_tcgetpgrp", {fd}) == pid,
+                "all standard descriptors name the controlling PTY");
+    require(f.status(sys, "_login_tty", {other_slave}) == -1 && f.engine.read32(error) == 1,
+            "a session cannot own a second controlling terminal");
+    f.engine.write32(ends, 0);
+    f.engine.write32(ends + 4, 1); // poll stdin for input or hangup before the EOF read
+    require(!f.call(sys, "_close", {master}) && f.call(sys, "_poll", {ends, 1, 5000}) == 1 &&
+            !f.call(sys, "_read", {0, ends, 1}) &&
+            f.status(sys, "_tcgetpgrp", {0}) == -1 && f.engine.read32(error) == 25,
+            "master hangup detaches the session");
+    require(!f.call(sys, "_login_tty", {other_slave}) && f.status(sys, "_close", {other_slave}) == -1 &&
+            f.engine.read32(error) == 9, "login_tty consumes a nonstandard source after redirecting it");
+    for (Address fd = 0; fd < 3; ++fd)
+        require(f.call(sys, "_dup2", {saved[fd], fd}) == fd && !f.call(sys, "_close", {saved[fd]}),
+                "restore standard descriptor");
+    require(!f.call(sys, "_close", {other}), "close second PTY");
+}
+
 } // namespace
 
 int main() {
-    return run("terminal", {{"readline", test_readline}, {"terminfo", test_terminfo}, {"curses", test_curses}, {"pty_line_discipline", test_pty_line_discipline}});
+    return run("terminal", {{"readline", test_readline}, {"terminfo", test_terminfo}, {"curses", test_curses},
+                            {"pty_line_discipline", test_pty_line_discipline}, {"login_tty", test_login_tty}});
 }

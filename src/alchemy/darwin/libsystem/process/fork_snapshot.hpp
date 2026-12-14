@@ -9,6 +9,7 @@ namespace alchemy {
 
 class ForkSnapshot {
     static constexpr std::uint64_t version = 0x424b524f464d4c41ULL;
+    static constexpr std::uint64_t pty_tag = 0x31305954504d4c41ULL; // ALMPTY01
     static constexpr std::size_t max_ranges = 65536;
     using Memory = transmute::GuestMemory;
     using Range = std::pair<std::uint64_t, std::uint64_t>;
@@ -509,7 +510,8 @@ public:
 
     template<class Services, class Table>
     static std::vector<std::uint8_t> capture(Services& services, const Table& table, const transmute::CpuState& s,
-                                              std::vector<host::OwnedHandle>& sections, std::size_t active_handlers) {
+                                              std::vector<host::OwnedHandle>& sections, std::size_t active_handlers,
+                                              const typename Services::PtyPair* pty) {
         auto& context = services.context;
         auto& engine = context.main_engine();
         const auto thread = context.current_thread();
@@ -593,6 +595,14 @@ public:
             for (const auto& id : services.credential_ids) out.word(id.load());
         }
         write_crt(out, engine, context.crt_cells);
+        // Ordinary fork snapshots have no suffix. A forkpty child must first
+        // restore both original descriptors for any atfork child handlers.
+        if (pty) {
+            out.word(pty_tag);
+            out.word(static_cast<unsigned>(pty->master));
+            out.word(static_cast<unsigned>(pty->slave));
+            out.word(pty->terminal->number);
+        }
         return std::move(out.data);
     }
 
@@ -670,6 +680,16 @@ public:
         alt.base = in.word(); alt.size = in.word(); alt.disabled = in.count(1) != 0;
         for (auto& id : services.credential_ids) id = in.count(UINT32_MAX);
         read_crt(in, engine, context);
+        if (!in.data.empty()) {
+            in.expect(pty_tag, "forkpty continuation");
+            const auto master = in.count(4095), slave = in.count(4095);
+            const auto number = in.count(UINT32_MAX);
+            if (master == slave) Reader::bad();
+            typename Services::PtyPair pair{static_cast<int>(master), static_cast<int>(slave), services.terminal_for(number)};
+            try { services.check_fork_pty(pair); }
+            catch (const ServiceError&) { Reader::bad(); }
+            services.pending_fork_pty = std::move(pair);
+        }
         if (!in.data.empty()) Reader::bad();
         // The vector and its strings live in the restored private heap or
         // in guest memory supplied by a caller through *_NSGetEnviron().

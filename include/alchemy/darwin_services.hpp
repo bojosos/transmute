@@ -22,6 +22,8 @@ public:
     // binding respectively. No guest code may run between these two steps.
     static std::vector<std::uint64_t> prepare_fork(transmute::ReferenceEngine& engine, const ChildLaunch& launch);
     void restore_fork(const ChildLaunch& launch);
+    // A forkpty child takes control only after the guest's atfork callbacks.
+    void attach_fork_terminal();
     // Materialize the mutable environment after binding fixed guest addresses,
     // before guest initializers. A process fork restores its own copy instead.
     void initialize_environment();

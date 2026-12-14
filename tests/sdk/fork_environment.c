@@ -5,6 +5,7 @@
 #include <fcntl.h>
 #include <locale.h>
 #include <mach-o/dyld_priv.h>
+#include <poll.h>
 #include <pthread.h>
 #include <signal.h>
 #include <spawn.h>
@@ -17,6 +18,7 @@
 #include <sys/resource.h>
 #include <sys/wait.h>
 #include <unistd.h>
+#include <util.h>
 #include <wchar.h>
 
 extern char **environ;
@@ -37,6 +39,56 @@ static int reaped_as(pid_t pid, int expected) {
 
 static int reaped(pid_t pid) { return reaped_as(pid, 0); }
 
+static int pty_refused(int expected) {
+    int first = dup(0), second = dup(0);
+    if (first < 0 || second < 0 || close(first) || close(second)) return 0;
+    int master = -7;
+    pid_t pid = forkpty(&master, NULL, NULL, NULL);
+    if (!pid) _exit(80);
+    if (pid != -1 || errno != expected || master != -7) return 0;
+    return dup(0) == first && dup(0) == second && !close(first) && !close(second);
+}
+
+static int read_byte(int descriptor, char expected) {
+    struct pollfd ready = {descriptor, POLLIN, 0};
+    char value;
+    return poll(&ready, 1, 5000) == 1 && read(descriptor, &value, 1) == 1 && value == expected;
+}
+
+static int fork_terminal(int process_mode) {
+    if (!process_mode) return pty_refused(ENOTSUP);
+    _Static_assert(sizeof(struct termios) == 72 && sizeof(struct winsize) == 8, "Darwin LP64 terminal layout");
+    struct termios mode = {0};
+    cfmakeraw(&mode);
+    if (cfsetspeed(&mode, 38400)) return 0;
+    struct winsize size = {37, 91, 0, 0};
+    char name[128] = {0};
+    int master = -1;
+    pid_t pid = forkpty(&master, name, &mode, &size);
+    if (pid < 0) return 0;
+    if (!pid) {
+        const pid_t self = getpid();
+        if (master != -1 || getpgrp() != self || getsid(0) != self || tcgetpgrp(0) != self) _exit(81);
+        for (int fd = 0; fd < 3; ++fd) {
+            const char *path = ttyname(fd);
+            if (!isatty(fd) || !path || strcmp(path, name)) _exit(82);
+        }
+        struct termios actual;
+        struct winsize window;
+        if (tcgetattr(0, &actual) || (actual.c_lflag & (ICANON | ECHO)) || actual.c_ispeed != 38400 ||
+            ioctl(1, TIOCGWINSZ, &window) || window.ws_row != 37 || window.ws_col != 91) _exit(83);
+        const int tty = open("/dev/tty", O_RDWR);
+        if (tty < 0 || tcgetpgrp(tty) != self || close(tty)) _exit(84);
+        if (write(1, "R", 1) != 1 || !read_byte(0, 'Q') || write(2, "A", 1) != 1) _exit(85);
+        _exit(0);
+    }
+    const int ok = master >= 0 && isatty(master) && !strncmp(name, "/dev/ttys", 9) &&
+                   read_byte(master, 'R') && tcgetpgrp(master) == pid && getpgid(pid) == pid && getsid(pid) == pid &&
+                   write(master, "Q", 1) == 1 && read_byte(master, 'A');
+    const int closed = !close(master);
+    return reaped(pid) && closed && ok;
+}
+
 static int fork_limits(char **args) {
     struct rlimit saved;
     if (getrlimit(RLIMIT_NPROC, &saved) || saved.rlim_cur < 2 ||
@@ -44,6 +96,7 @@ static int fork_limits(char **args) {
     struct rlimit limit = {1, saved.rlim_max};
     if (setrlimit(RLIMIT_NPROC, &limit) || sysconf(_SC_CHILD_MAX) != 1) return 0;
     if (!getuid()) return system("exit 0") == 0 && !setrlimit(RLIMIT_NPROC, &saved);
+    if (!pty_refused(EAGAIN)) return 0;
 
     pid_t pid = fork();
     if (!pid) _exit(70);
@@ -463,6 +516,7 @@ int main(int argc, char **argv) {
     *original = saved;
     if (!matches("parent") || getenv("SDK_OVERLAY")) return 23;
     if (!fork_limits(args)) return 44;
+    if (!fork_terminal(process_mode)) return 45;
     if (posix_spawn(&pid, argv[0], NULL, NULL, args, NULL) || !reaped(pid)) return 9;
     if (!fork_stdio()) return 25;
     if (!fork_abort(direct)) return 31;

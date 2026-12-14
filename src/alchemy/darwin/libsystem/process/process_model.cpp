@@ -647,6 +647,21 @@ void DarwinServices::restore_fork(const ChildLaunch& launch) {
     ForkSnapshot::restore(*impl_, impl_->context.main_engine(), launch);
 }
 
+void DarwinServices::attach_fork_terminal() {
+    if (!impl_->pending_fork_pty) return;
+    const auto pair = std::move(*impl_->pending_fork_pty);
+    impl_->pending_fork_pty.reset();
+    try {
+        // A guest child handler may have changed the descriptor table since
+        // validation. Never redirect a replacement descriptor onto stdio.
+        impl_->check_fork_pty(pair);
+        static_cast<void>(impl_->close(pair.master));
+        impl_->login_tty(pair.slave);
+    } catch (const ServiceError& failure) {
+        throw std::runtime_error("forkpty child terminal setup failed, Darwin errno " + std::to_string(failure.value));
+    }
+}
+
 void DarwinServices::bind_fork_threads(DarwinThreads& threads) {
     impl_->fork_threads = &threads;
 }
@@ -736,8 +751,9 @@ void DarwinServices::Impl::install_process_services() {
         const auto pid = static_cast<std::uint32_t>(s.x[0]);
         if (!pid || pid == process_id()) return static_cast<std::uint64_t>(fork_child ? fork_child->sid : own_sid);
         std::lock_guard lock(children_mutex);
-        if (!children.contains(pid)) throw ServiceError{esrch_error};
-        return static_cast<std::uint64_t>(own_sid);
+        const auto found = children.find(pid);
+        if (found == children.end()) throw ServiceError{esrch_error};
+        return static_cast<std::uint64_t>(found->second.sid);
     });
     install("_setpgid", [this](auto& s, auto&) {
         const auto pid = static_cast<std::uint32_t>(s.x[0]), group = static_cast<std::uint32_t>(s.x[1]);
@@ -824,8 +840,9 @@ void DarwinServices::Impl::install_process_services() {
             owner.pending_child_uids.erase(pending);
             published = true;
         }
-        void publish(const SpawnedProcess& spawned, std::uint32_t pgid, std::string program, bool waitable) {
+        void publish(const SpawnedProcess& spawned, std::uint32_t pgid, std::uint32_t sid, std::string program, bool waitable) {
             Child child; child.process = spawned.process; child.pid = spawned.pid; child.pgid = pgid ? pgid : spawned.pid;
+            child.sid = sid ? sid : spawned.pid;
             child.program = std::move(program); child.waitable = waitable;
             publish(std::move(child));
         }
@@ -911,7 +928,7 @@ void DarwinServices::Impl::install_process_services() {
             throw ServiceError{error.error()};
         }
         const auto pgid = request.new_group ? spawned.pid : request.pgid;
-        if (slot) slot->publish(spawned, pgid, program, fork_child == nullptr);
+        if (slot) slot->publish(spawned, pgid, request.sid, program, fork_child == nullptr);
         if (fork_child) fork_child->spawned_any = true;
         return spawned;
     };
@@ -1000,8 +1017,7 @@ void DarwinServices::Impl::install_process_services() {
     using ForkHandlers = std::span<const DarwinThreads::ForkHandler>;
     using ForkPhase = DarwinThreads::ForkPhase;
     const auto worker_fork = [this, discard_child_exit, current_environment]
-            (transmute::CpuState& s, transmute::GuestMemory& m, ForkHandlers handlers) -> std::uint64_t {
-        ChildSlot slot(*this);
+            (transmute::CpuState& s, transmute::GuestMemory& m, ForkHandlers handlers, ChildSlot& slot) -> std::uint64_t {
         auto& parent_engine = context.calling_engine();
         // The stack above the caller's SP is restored after the child: the
         // child's writes to the frames it shares with the parent stay private.
@@ -1178,13 +1194,14 @@ void DarwinServices::Impl::install_process_services() {
         }
         if (child->exec_process) {
             const auto& spawned = *child->exec_process;
-            slot.publish(spawned, child->new_group ? spawned.pid : child->pgid, child->exec_program, true);
+            slot.publish(spawned, child->new_group ? spawned.pid : child->pgid,
+                         child->new_session ? spawned.pid : child->sid, child->exec_program, true);
             if (fork_child) fork_child->spawned_any = true;
             return spawned.pid;
         }
         // A fault, signal, or child exit without a running process.
         if (discard_child_exit()) return child->pseudo_pid;
-        Child pseudo; pseudo.pid = child->pseudo_pid; pseudo.pgid = child->pgid;
+        Child pseudo; pseudo.pid = child->pseudo_pid; pseudo.pgid = child->pgid; pseudo.sid = child->sid;
         pseudo.pseudo_status = child->fault_signal ? child->fault_signal : (*child->exit_status & 0xff) << 8;
         slot.publish(std::move(pseudo));
         return child->pseudo_pid;
@@ -1193,11 +1210,16 @@ void DarwinServices::Impl::install_process_services() {
     // continuation in a fresh FX process and never executes guest code on
     // the parent's behalf. A failed restore must not silently retry in-place.
     const auto fork = [this, worker_fork, base_request, current_environment]
-            (transmute::CpuState& s, transmute::GuestMemory& m, ForkHandlers handlers) -> std::uint64_t {
-        if (!process_fork || fork_child) return worker_fork(s, m, handlers);
+            (transmute::CpuState& s, transmute::GuestMemory& m, ForkHandlers handlers, const PtyPair* pty) -> std::uint64_t {
+        ChildSlot reservation(*this);
+        if (!process_fork || fork_child) {
+            // The synchronous parent cannot service a child's terminal read.
+            if (pty) throw ServiceError{enotsup_error};
+            return worker_fork(s, m, handlers, reservation);
+        }
         if constexpr (!engine_can_stop<transmute::ReferenceEngine>) throw ServiceError{enosys};
         try {
-            ChildSlot reservation(*this);
+            if (pty) check_fork_pty(*pty);
             auto request = base_request(current_environment());
             const auto images = context.images();
             if (context.executable.empty() || images.empty()) throw ProcessError(enotsup_error, "missing fork executable");
@@ -1215,9 +1237,10 @@ void DarwinServices::Impl::install_process_services() {
             request.fds = child_descriptors(table, &inherited);
             if (request.fds.size() != table.slots.size()) throw ProcessError(enotsup_error, "non-inheritable descriptor at fork");
             std::vector<host::OwnedHandle> sections;
-            request.fork_snapshot = ForkSnapshot::capture(*this, table, s, sections, handlers.size());
+            request.fork_snapshot = ForkSnapshot::capture(*this, table, s, sections, handlers.size(), pty);
             const auto spawned = spawn_fork_child(request, sections);
-            reservation.publish(spawned, request.pgid, request.target.guest_program, true);
+            reservation.publish(spawned, pty ? spawned.pid : request.pgid, pty ? spawned.pid : request.sid,
+                                request.target.guest_program, true);
             return spawned.pid;
         } catch (const ProcessError& error) {
             std::cerr << "alchemy: process fork: " << error.what() << std::endl;
@@ -1226,17 +1249,17 @@ void DarwinServices::Impl::install_process_services() {
             throw ServiceError{enomem};
         }
     };
-    install("_fork", [this, fork](auto& s, auto& m) -> std::uint64_t {
-        if (!fork_threads) return fork(s, m, {});
+    const auto fork_with_handlers = [this, fork](auto& s, auto& m, const PtyPair* pty) -> std::uint64_t {
+        if (!fork_threads) return fork(s, m, {}, pty);
         if (DarwinThreads::in_fork_handler()) throw ServiceError{enotsup_error};
         const auto handlers = fork_threads->fork_handlers();
-        if (handlers.empty()) return fork(s, m, {});
+        if (handlers.empty()) return fork(s, m, {}, pty);
         if (fork_child) throw ServiceError{enotsup_error};
         auto& engine = context.calling_engine();
         fork_threads->run_fork_handlers(engine, handlers, ForkPhase::prepare);
         std::uint64_t pid;
         try {
-            pid = fork(s, m, handlers);
+            pid = fork(s, m, handlers, pty);
         } catch (const ServiceError& failure) {
             context.set_errno(failure.value);
             fork_threads->run_fork_handlers(engine, handlers, ForkPhase::parent);
@@ -1248,8 +1271,26 @@ void DarwinServices::Impl::install_process_services() {
         }
         fork_threads->run_fork_handlers(engine, handlers, ForkPhase::parent);
         return pid;
+    };
+    install("_fork", [fork_with_handlers](auto& s, auto& m) { return fork_with_handlers(s, m, nullptr); });
+    install("_forkpty", [this, fork_with_handlers](auto& s, auto& m) {
+        const auto result = s.x[0];
+        validate(m, result, 4, true);
+        const auto pair = open_pty(m, s.x[1], s.x[2], s.x[3]);
+        try {
+            const auto pid = fork_with_handlers(s, m, &pair);
+            m.write32(result, static_cast<std::uint32_t>(pair.master));
+            close_pty(pair, true);
+            return pid;
+        } catch (...) {
+            close_pty(pair);
+            throw;
+        }
     });
-    install("_vfork", [worker_fork](auto& s, auto& m) { return worker_fork(s, m, {}); });
+    install("_vfork", [this, worker_fork](auto& s, auto& m) {
+        ChildSlot reservation(*this);
+        return worker_fork(s, m, {}, reservation);
+    });
     // daemon(3) keeps running the program in a forked child, which fork
     // emulation cannot do (its child runs only up to exec or _exit).
     install("_daemon", [](auto&, auto&) -> std::uint64_t {
