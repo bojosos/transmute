@@ -24,12 +24,13 @@ void require(bool condition, std::string_view message) { if (!condition) throw s
 struct Fixture {
     transmute::ReferenceEngine engine{transmute::ExecutionStart{0}};
     alchemy::ProcessContext process;
-    alchemy::ObjcRuntime runtime{process};
-    explicit Fixture(std::string* diagnostics = nullptr)
+    alchemy::ObjcRuntime runtime;
+    explicit Fixture(std::string* diagnostics = nullptr,
+                     alchemy::ObjcRuntime::IsaMode mode = alchemy::ObjcRuntime::IsaMode::raw)
         : process(engine, [diagnostics](unsigned descriptor, auto bytes) -> alchemy::OutputResult {
             if (diagnostics && descriptor == 2) diagnostics->append(reinterpret_cast<const char*>(bytes.data()), bytes.size());
             return {bytes.size(), 0};
-        }) {}
+        }), runtime(process, mode) {}
     Address call(std::string_view name, std::initializer_list<Address> args) {
         const auto symbol = process.resolve(alchemy::objc_library, name);
         require(symbol.has_value(), "missing Objective-C export");
@@ -74,6 +75,45 @@ void test_dispatch(bool jit) {
         "dispatch did not preserve return ABI");
     f.call("_objc_release", {object});
     if (jit) require(f.engine.jit_stats().native_guest_instructions != 0, "Objective-C dispatcher did not execute translated code");
+}
+void test_dispatch_isa() {
+    Fixture f;
+    const auto send = f.process.resolve(alchemy::objc_library, "_objc_msgSend");
+    const auto lookup = f.process.resolve(alchemy::objc_library, "___alchemy_objc_lookup");
+    require(send && lookup, "missing dispatcher or lookup helper");
+    const auto object = f.process.allocate_guest(8), sel = f.runtime.selector("isaProbe");
+    // Two cache fixtures share the class bits. The high raw pointer even
+    // contains the magic, but its low bit is clear.
+    constexpr Address magic = 26ULL << 36, low = 0xf00000008ULL, high = low | magic;
+    for (const auto cls : {low, high}) {
+        f.engine.map_memory(cls - 8, 4096);
+        const auto buckets = cls + 64, slot = buckets + 16 * (((sel >> 3) ^ (sel >> 13)) & 7);
+        f.engine.write64(cls + 16, (7ULL << 48) | buckets);
+        f.engine.write64(cls + 24, cls);
+        f.engine.write64(slot, sel);
+        f.engine.write64(slot + 8, cls + 256);
+    }
+    // Stop at the branch target. Running the lookup helper could conceal a
+    // broken fast path by resolving the same method again on the host.
+    const auto target = [&](Address isa) {
+        f.engine.write64(object, isa);
+        auto state = f.engine.state();
+        state.pc = send->address;
+        state.x[0] = object;
+        state.x[1] = sel;
+        for (unsigned step = 0; step < 64; ++step) {
+            if (state.pc == low + 256 || state.pc == high + 256 || state.pc == lookup->address) return state.pc;
+            require(!f.engine.step_external(state, f.engine.read32(state.pc)), "dispatcher exited before lookup");
+        }
+        throw std::runtime_error("dispatcher did not reach a cache hit or lookup");
+    };
+    constexpr Address packed = low | magic | 7 | (1ULL << 42) | (1ULL << 63);
+    require(target(high) == high + 256 && target(packed) == low + 256, "raw and packed isa cache hits");
+    for (unsigned bit = 36; bit <= 41; ++bit)
+        require(target(packed ^ (1ULL << bit)) == lookup->address, "bad isa magic reached the cache");
+    require(target(0) == lookup->address && target(magic | 1) == lookup->address, "null isa reached the cache");
+    f.engine.write64(low + 24, high);
+    require(target(packed) == lookup->address, "packed isa bypassed the cache check word");
 }
 void test_native_registration() {
     Fixture f;
@@ -132,6 +172,68 @@ void test_debugger_data() {
     f.call("_objc_release", {object});
     require(f.engine.read64(object) == before, "release modified the raw class pointer");
     f.call("_objc_release", {object});
+}
+void test_arm64_instance_layout(alchemy::ObjcRuntime::IsaMode mode) {
+    Fixture f(nullptr, mode);
+    const auto symbol = f.process.resolve(alchemy::objc_library, "_objc_absolute_packed_isa_class_mask");
+    constexpr Address mask = 0x0000000ffffffff8ULL, magic = 0x000001a000000001ULL, one = 1ULL << 45;
+    require(symbol && symbol->address == mask, "packed isa mask is not absolute");
+    const auto debug = [&](const char* name) {
+        const auto data = f.process.resolve(alchemy::objc_library, name);
+        require(data && data->kind == alchemy::ExportKind::data, "missing isa debugger data");
+        return f.engine.read64(data->address);
+    };
+    require(debug("_objc_debug_isa_class_mask") == mask && debug("_objc_debug_isa_magic_value") == magic &&
+            debug("_objc_debug_isa_magic_mask") == 0x000003f000000001ULL, "arm64 debugger masks");
+    const auto root = f.runtime.find_class("NSObject");
+    const auto object = f.runtime.allocate(root);
+    const auto initial = f.engine.read64(object);
+    if (mode != alchemy::ObjcRuntime::IsaMode::packed) {
+        f.call("_objc_retain", {object});
+        require(initial == root && f.engine.read64(object) == root, "raw executable acquired packed objects");
+        f.call("_objc_release", {object});
+        f.call("_objc_release", {object});
+        return;
+    }
+    require(initial == (root | magic | one) && f.call("_object_getClass", {object}) == root &&
+            !(f.engine.read64(root) & 1), "ordinary instance or class isa");
+    const auto retain = f.runtime.selector("retain"), release = f.runtime.selector("release");
+    f.call("_objc_msgSend", {object, retain});
+    f.call("_objc_retain", {object});
+    require(f.engine.read64(object) == initial + 2 * one && f.call("__objc_rootRetainCount", {object}) == 3,
+            "message and ARC paths did not share the packed count");
+    f.call("_objc_msgSend", {object, release});
+    f.call("_objc_release", {object});
+    const auto weak = f.process.allocate_guest(8);
+    require(f.call("_objc_initWeak", {weak, object}) == object && f.engine.read64(object) == (initial | (1ULL << 42)),
+            "packed weak reference lost the class or the count");
+    const auto copy = f.call("_object_copy", {object, 0});
+    require(copy && f.engine.read64(copy) == initial, "copied the source weak state");
+    f.call("_objc_release", {copy});
+    f.call("_objc_release", {object});
+    require(!f.engine.read64(weak), "packed deallocation left a weak reference");
+
+    const auto raw = f.runtime.register_native_class("OS_object", root);
+    const auto sub = f.runtime.register_native_class("PackedChild", root);
+    const auto buf = f.process.allocate_guest(64);
+    require(!f.call("_object_setClass", {buf, root}) && f.engine.read64(buf) == initial,
+            "could not initialize a borrowed instance");
+    f.call("__objc_rootRetain", {buf});
+    require(f.call("_object_setClass", {buf, sub}) == root && f.engine.read64(buf) == (sub | magic | (2 * one)),
+            "packed class change lost a retain");
+    require(f.call("_object_setClass", {buf, raw}) == sub && f.engine.read64(buf) == raw &&
+            f.call("__objc_rootRetainCount", {buf}) == 2, "raw conversion lost a retain");
+    require(f.call("_object_setClass", {buf, root}) == raw && f.engine.read64(buf) == root,
+            "nonzero raw storage was repacked");
+    f.call("__objc_rootRelease", {buf});
+    f.engine.write64(buf, 0);
+    require(!f.call("_object_setClass", {buf, root}) && f.engine.read64(buf) == initial, "zeroed isa was not restored");
+    f.call("_object_dispose", {buf});
+    f.engine.write64(buf, 42);
+    require(f.call("_class_setSuperclass", {sub, raw}) == root, "reparenting a packed class");
+    const auto child = f.runtime.allocate(sub);
+    require(f.engine.read64(child) == sub, "OS_object subclass used a packed isa after reparenting");
+    f.call("_objc_release", {child});
 }
 void test_tagged_pointers() {
     Fixture f;
@@ -1994,8 +2096,12 @@ int main() {
     try {
         test_dispatch(false);
         test_dispatch(true);
+        test_dispatch_isa();
         test_native_registration();
         test_debugger_data();
+        test_arm64_instance_layout(alchemy::ObjcRuntime::IsaMode::packed);
+        test_arm64_instance_layout(alchemy::ObjcRuntime::IsaMode::raw_section);
+        test_arm64_instance_layout(alchemy::ObjcRuntime::IsaMode::legacy_sdk);
         test_tagged_pointers();
         test_exchange_cache();
         test_ownership_and_pools();

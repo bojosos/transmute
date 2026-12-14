@@ -21,6 +21,9 @@ struct ObjectPayload { virtual ~ObjectPayload() = default; };
 struct ObjectRecord {
     std::uint64_t address{}, size{};
     std::atomic<std::uint64_t> class_address{0}, references{1};
+    // Last packed isa published by the store, or zero for raw storage.
+    // Only the owning shard accesses this, including when a guest replaces it.
+    std::uint64_t packed_word{};
     ObjectKind kind{ObjectKind::instance};
     // _objc_initiateDealloc, possibly on a different queue, owns the
     // eventual disposal. The object stays at +0 and rejects weak loads.
@@ -58,19 +61,26 @@ public:
     // at offset 0.
     [[nodiscard]] std::uint64_t create(std::uint64_t size, std::uint64_t class_address,
         ObjectKind kind = ObjectKind::instance, std::shared_ptr<ObjectPayload> payload = {},
-        std::function<void(std::uint64_t)> destroy = {}, bool immortal = false);
+        std::function<void(std::uint64_t)> destroy = {}, bool immortal = false,
+        bool packed_isa = false, bool has_cxx_dtor = false);
     void adopt(std::uint64_t address, std::uint64_t size, std::uint64_t class_address,
         ObjectKind kind, std::shared_ptr<ObjectPayload> payload, bool immortal = true);
     // A guest allocated a raw-isa instance with malloc. Keep its original
     // storage and initial +1, and dispose through libSystem after dealloc.
     void adopt_malloc(std::uint64_t address, std::uint64_t size, std::uint64_t class_address,
         std::uint64_t guest_free, std::function<void(std::uint64_t)> destroy);
-    // Reserve a new lifetime before writing the isa or entering constructors.
+    // Reserve a new lifetime and publish its initial isa before constructors.
     // Only storage positively identified as a malloc block has a guest_free.
     // A live object at the same address makes construction fail.
     [[nodiscard]] std::shared_ptr<ObjectRecord> begin_in_place(std::uint64_t address, std::uint64_t size,
-        std::uint64_t class_address, std::uint64_t guest_free, std::function<void(std::uint64_t)> destroy);
+        std::uint64_t class_address, std::uint64_t guest_free, std::function<void(std::uint64_t)> destroy,
+        bool packed_isa = false, bool has_cxx_dtor = false);
     void cancel_in_place(const std::shared_ptr<ObjectRecord>& record);
+    [[nodiscard]] std::uint64_t load_isa(std::uint64_t address) const;
+    // Return the previous class. A nonzero raw isa stays raw, even when
+    // the new class supports packing. Cleared storage may start packed.
+    [[nodiscard]] std::uint64_t change_class(const std::shared_ptr<ObjectRecord>& record,
+        std::uint64_t replacement, bool packed_isa = false, bool has_cxx_dtor = false);
     // An object whose reference count another runtime keeps (a heap Block, a
     // guest-implemented string): retain/release forward to the hooks, and the
     // record goes away when `release` reports the object gone or that runtime
@@ -86,7 +96,9 @@ public:
     // The registered class and kind of a live object without taking shared
     // ownership of its record (the Objective-C dispatch path).
     struct View { std::uint64_t class_address{}; ObjectKind kind{}; bool immortal{}, destroying{}; };
-    [[nodiscard]] std::optional<View> peek(std::uint64_t address) const;
+    // An optional isa output captures a tracked instance's actual word
+    // under the same shard as its class. Other objects have no such word.
+    [[nodiscard]] std::optional<View> peek(std::uint64_t address, std::uint64_t* isa = nullptr) const;
     // Immediate values have no guest allocation or persistent record. The
     // runtime installs their decoder before guest threads start. A null
     // payload output asks for the view only (including retain and release).
@@ -126,6 +138,7 @@ public:
     // locks, before the memory is released). Set by the Objective-C runtime
     // while no guest thread runs; an empty function removes it.
     [[nodiscard]] bool mark_weakly_referenced(std::uint64_t address);
+    void mark_associated(std::uint64_t address);
     void set_weak_clearer(std::function<void(std::uint64_t)> clearer);
     // The Foundation provider installs this during startup. Heap blocks may
     // have associations even when the Blocks runtime owns all their storage.
@@ -140,6 +153,9 @@ private:
     };
     static constexpr std::size_t shard_count = 64;
     [[nodiscard]] Shard& shard(std::uint64_t address) const noexcept;
+    bool write_isa(std::uint64_t address, std::uint64_t word, std::optional<std::uint64_t> expected = {});
+    void update_packed(ObjectRecord& record, std::uint64_t word);
+    void set_references(ObjectRecord& record, std::uint64_t count);
     void finish(const std::shared_ptr<ObjectRecord>& record, bool keep_memory = false);
     void clear_references(ObjectRecord& record);
     void release_memory(std::uint64_t address, bool heap);

@@ -47,6 +47,19 @@
 namespace alchemy {
 namespace {
 
+ObjcRuntime::IsaMode main_isa_mode(const MachOImage& image) {
+    using Mode = ObjcRuntime::IsaMode;
+    if (image.architecture() != MachOArchitecture::arm64) return Mode::raw;
+    if (image.sdk_version() && image.sdk_version() < 0x000a0b00U) return Mode::legacy_sdk;
+    // Presence is the opt-out. The section can be empty, and a later
+    // dlopen must never switch the layout for already allocated objects.
+    for (const auto& segment : image.segments())
+        if (segment.name == "__DATA")
+            for (const auto& section : segment.sections)
+                if (section.name == "__objc_rawisa") return Mode::raw_section;
+    return Mode::packed;
+}
+
 // "0x<address> <image>+0x<offset>" for diagnostics.
 std::string describe_guest_address(std::span<const ImageRuntimeInfo> images, std::uint64_t address) {
     std::ostringstream text;
@@ -396,7 +409,7 @@ ProcessResult run_program(const std::filesystem::path& executable,
 #ifdef ALCHEMY_WITH_GUI
     DeferredFrameworks deferred(context, image);
 #endif
-    DarwinProviders providers(context);
+    DarwinProviders providers(context, main_isa_mode(image));
     HangDump hang_dump(context, engine);   // ALCHEMY_HANG_DUMP (destroyed before the providers)
     auto& services = providers.services;
     auto& threads = providers.threads;

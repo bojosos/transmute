@@ -1,4 +1,5 @@
 #include "alchemy/objc_runtime.hpp"
+#include "alchemy/objc_isa.hpp"
 #include "alchemy/objc_metadata.hpp"
 #include "alchemy/engine_adapter.hpp"
 #include "alchemy/hash_map.hpp"
@@ -72,8 +73,10 @@ std::string text(const transmute::GuestMemory& memory, Address address) {
 // Encoded from the independently authored runtime/objc/dispatch.S: objc_msgSend
 // at offset 0, objc_msgSendSuper2 and objc_msgSendSuper at the offsets below,
 // then the lookup helper's address as a literal.
-constexpr std::array<std::uint32_t, 72> dispatcher{
-    0xd280000f, 0xf100001f, 0x540002ed, 0xaa0003ee, 0xf940000d, 0xa9412daa, 0xeb0d017f, 0x54000481,
+constexpr std::array<std::uint32_t, 78> dispatcher{
+    0xd280000f, 0xf100001f, 0x540003ad, 0xaa0003ee, 0xf940000d,
+    0x360000ad, 0xd364a5ac, 0xf100699f, 0x54000521, 0x927d81ad, 0xb40004ed,
+    0xa9412daa, 0xeb0d017f, 0x54000481,
     0xd370fd4b, 0xf240bd4a, 0x54000420, 0xd343fc2c, 0xca41358c, 0x8a0b018c, 0x8b0c1149, 0xf9400131,
     0xeb01023f, 0x540000a1, 0xf9400530, 0xb4000310, 0xaa0e03e0, 0xd61f0200, 0xb40002b1, 0x9100058c,
     0x17fffff5, 0x5400024b, 0xd2800001, 0x4f00e400, 0x4f00e401, 0x4f00e402, 0x4f00e403, 0xd65f03c0,
@@ -82,8 +85,10 @@ constexpr std::array<std::uint32_t, 72> dispatcher{
     0xa9047be8, 0xad0287e0, 0xad038fe2, 0xad0497e4, 0xad059fe6, 0xf9006bef, 0xaa0f03e2, 0x58000230,
     0xd63f0200, 0xaa0003f0, 0xf9406bef, 0xad4287e0, 0xad438fe2, 0xad4497e4, 0xad459fe6, 0xa94007e0,
     0xa9410fe2, 0xa94217e4, 0xa9431fe6, 0xa9447be8, 0x910383ff, 0xb400004f, 0xf9400000, 0xd61f0200};
-constexpr std::uint64_t dispatcher_super2 = 0x80, dispatcher_super = 0x98, dispatcher_literal = 0x120;
-static_assert(dispatcher.size() * 4 == dispatcher_literal);
+constexpr std::uint64_t dispatcher_super2 = 0x98, dispatcher_super = 0xb0, dispatcher_literal = 0x138;
+constexpr std::size_t dispatcher_slow = 49;
+static_assert(dispatcher.size() * 4 == dispatcher_literal && dispatcher_literal % 8 == 0);
+static_assert(dispatcher[dispatcher_super2 / 4] == 0xd280002f && dispatcher[dispatcher_super / 4] == 0xd280004f);
 constexpr std::array<std::uint32_t, 7> nil_code{
     0xd2800000, 0xd2800001, 0x4f00e400, 0x4f00e401, 0x4f00e402, 0x4f00e403, 0xd65f03c0};
 // The dispatcher's frame: stp x8, x30, [sp, #64] stores the caller's LR here,
@@ -118,13 +123,23 @@ std::string host_environment(const char* name) {
     return value;
 }
 
+bool enabled_option(std::string value) {
+    for (auto& ch : value) ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+    return value == "yes" || value == "true" || value == "on" || value == "warn" ||
+           value == "1" || value == "y" || value == "fault" || value == "fatal" ||
+           value == "halt" || value == "stochastic-fault" || value == "stochasticfault";
+}
+
 bool print_option(std::string_view name) {
-    auto option = host::process::environment(name);
-    if (!option) return false;
-    for (auto& ch : *option) ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
-    return *option == "yes" || *option == "true" || *option == "on" || *option == "warn" ||
-           *option == "1" || *option == "y" || *option == "fault" || *option == "fatal" ||
-           *option == "halt" || *option == "stochastic-fault" || *option == "stochasticfault";
+    const auto value = host::process::environment(name);
+    return value && enabled_option(*value);
+}
+
+bool isa_option(const ProcessContext& process, std::string_view name) {
+    for (const auto& entry : process.environment)
+        if (entry.size() > name.size() && entry[name.size()] == '=' && entry.starts_with(name))
+            return enabled_option(entry.substr(name.size() + 1));
+    return !process.child_launch && print_option(name);
 }
 
 // ALCHEMY_TRACE_OBJC=<comma-separated class-name prefixes>, "*" for all.
@@ -299,6 +314,7 @@ struct ObjcRuntime::Impl {
         struct Constructor { Address implementation, superclass; };
         std::vector<Constructor> constructors;
         std::vector<Address> destructors;
+        bool permits_packing{}; // cached along with the class hierarchy
         std::uint64_t hooks_generation{};
     };
     // Canonical protocol_t: first definition by name across images wins.
@@ -355,6 +371,7 @@ struct ObjcRuntime::Impl {
         std::uint64_t depth{};
     };
     ProcessContext& process;
+    const bool packed_capable, packed_instances;
     std::recursive_mutex mutex;
     std::condition_variable_any image_changed;
     std::map<Address, std::thread::id> resolving_classrefs;
@@ -507,7 +524,19 @@ struct ObjcRuntime::Impl {
         if (trace_filter().enabled) return false; // Every message must reach the tracer.
         return host_environment("ALCHEMY_OBJC_CACHE") != "0";
     }
-    explicit Impl(ProcessContext& context) : process(context), cache_enabled(cache_setting()) { install(); }
+    Impl(ProcessContext& context, IsaMode isa)
+        : process(context), packed_capable(isa != IsaMode::raw),
+          packed_instances(isa == IsaMode::packed && !isa_option(context, "OBJC_DISABLE_NONPOINTER_ISA")),
+          cache_enabled(cache_setting()) {
+        install();
+        if (packed_capable && !packed_instances && isa_option(context, "OBJC_PRINT_RAW_ISA")) {
+            if (isa == IsaMode::raw_section)
+                diagnostic("RAW ISA: disabling non-pointer isa because the app has a __DATA,__objc_rawisa section");
+            else if (isa == IsaMode::legacy_sdk)
+                diagnostic("RAW ISA: disabling non-pointer isa because the app is too old.");
+            else diagnostic("RAW ISA: disabling non-pointer isa by request");
+        }
+    }
     Address arena_allocate(std::uint64_t size, std::uint64_t alignment = 8) {
         if (size > arena_chunk / 16) return process.allocate_guest(size, std::max<std::uint64_t>(alignment, 16));
         std::lock_guard lock(arena.mutex);
@@ -857,7 +886,10 @@ struct ObjcRuntime::Impl {
             return address;
         }
         if (const auto* known = class_table.find(object)) return known->meta; // Protocol objects: Protocol.
-        auto view = process.objects().peek(object);
+        // Take the word and record from the same observation. A concurrent
+        // object_setClass may legitimately change both between two probes.
+        Address word{};
+        auto view = process.objects().peek(object, &word);
         if (!view) {
             // A class in a loaded image that no class list names (Swift's
             // prespecialized generic class metadata) is realized on first use,
@@ -865,7 +897,7 @@ struct ObjcRuntime::Impl {
             last_registration_failure.clear();
             if (register_image_class(object)) return class_record(object).meta;
             // Blocks keep the Blocks runtime's isa and never enter the object store.
-            const auto isa = process.calling_engine().read64(object);
+            const auto isa = process.objects().load_isa(object);
             static_cast<void>(register_image_class(isa));
             if (const auto* value = class_table.find(isa); value && value->block) return isa;
             // Swift-allocated instances (swift_allocObject) of classes that
@@ -875,7 +907,7 @@ struct ObjcRuntime::Impl {
                 return isa;
             if (adopt_raw_instance(object, isa)) return isa;
             if (process.adopt_object) static_cast<void>(process.adopt_object(object));
-            view = process.objects().peek(object);
+            view = process.objects().peek(object, &word);
             if (!view) {
                 std::ostringstream detail;
                 detail << "invalid or destroyed compatibility object 0x" << std::hex << object << " (isa 0x" << isa;
@@ -889,7 +921,7 @@ struct ObjcRuntime::Impl {
             if (!is_class(view->class_address)) throw std::runtime_error("CoreFoundation object has no Objective-C bridge class");
             return view->class_address;
         }
-        const auto actual = process.calling_engine().read64(object);
+        const auto actual = objc_isa::decode(word);
         // Looking up an IMP does not dispatch it on this object. The caller
         // can inspect a known class under construction without assigning
         // ownership of the receiver's storage or payload to that class.
@@ -922,14 +954,27 @@ struct ObjcRuntime::Impl {
         if (!object) return 0;
         if (!replacement || !is_class(replacement)) throw std::runtime_error("object_setClass with an unknown class");
         if (tagged(object)) throw std::runtime_error("object_setClass on an immediate value");
-        const auto record = process.objects().find(object);
-        // A recycled instance may be cleared before its class is restored.
-        const auto previous = record && record->kind == ObjectKind::instance && !memory.read64(object) ? 0 : object_class(object);
-        const auto& target = class_record(replacement);
+        auto& objects = process.objects();
+        const auto record = objects.find(object);
+        const auto cleared = !objects.load_isa(object);
+        // A caller can put an isa into zeroed storage without invoking
+        // constructors. Stack storage is borrowed, never freed by the store.
+        if (cleared && !record && !immortal(object)) {
+            if (!construct_in_place(replacement, object, memory, false))
+                throw std::runtime_error("object_setClass requires writable instance storage");
+            return 0;
+        }
+        // Validate an existing isa before allowing the storage to change
+        // class. A recycled instance may have been cleared by the guest.
+        const auto previous = record && record->kind == ObjectKind::instance && cleared ? 0 : object_class(object);
+        auto& target = class_record(replacement);
+        const auto layout = instance_isa(target);
         std::shared_lock allocation(target.allocation_mutex, std::defer_lock);
         if (target.module) allocation.lock();
         if (target.root_expanded && (!record || record->size < target.size))
             throw std::runtime_error("object_setClass storage cannot hold expanded Objective-C layout");
+        if (record && record->kind == ObjectKind::instance)
+            return objects.change_class(record, replacement, layout.packed, layout.has_dtor);
         memory.write64(object, replacement);
         if (record) record->class_address = replacement;
         return previous;
@@ -1183,13 +1228,18 @@ struct ObjcRuntime::Impl {
         for (const auto& message : messages) diagnostic(message);
     }
     // .cxx_construct (construct) or .cxx_destruct IMPs of a class.
-    template<bool construct> auto hooks(Class& value) {
-        std::lock_guard lock(mutex);
+    void refresh_hooks(Class& value) {
         const auto now = generation.load(std::memory_order_relaxed);
         if (value.hooks_generation != now) {
             std::vector<Address> ancestors;
+            value.permits_packing = objc_isa::can_encode(value.address);
             for (auto current = value.address; current; current = cls(current)->super) {
                 if (ancestors.size() > 4096) throw std::runtime_error("cyclic Objective-C inheritance");
+                const auto ancestor = cls(current);
+                // Swift, Blocks, and libdispatch have independent ownership
+                // layouts, including when a class acquires a new superclass.
+                if (ancestor->swift || ancestor->block || ancestor->metaclass || ancestor->name == "OS_object")
+                    value.permits_packing = false;
                 ancestors.push_back(current);
             }
             value.constructors.clear(); value.destructors.clear();
@@ -1200,6 +1250,17 @@ struct ObjcRuntime::Impl {
                 if (const auto entry = method(address, sel_destruct, true)) value.destructors.push_back(entry->implementation);
             value.hooks_generation = now;
         }
+    }
+    struct InstanceIsa { bool packed{}, has_dtor{}; };
+    InstanceIsa instance_isa(Class& value) {
+        if (!packed_instances) return {};
+        std::lock_guard lock(mutex);
+        refresh_hooks(value);
+        return {value.permits_packing, !value.destructors.empty()};
+    }
+    template<bool construct> auto hooks(Class& value) {
+        std::lock_guard lock(mutex);
+        refresh_hooks(value);
         if constexpr (construct) return value.constructors;
         else return value.destructors;
     }
@@ -1765,7 +1826,7 @@ struct ObjcRuntime::Impl {
         }
         // Immediates reach this lookup directly and have no isa word to read.
         if (cache_enabled && initialize_class->initialized.load(std::memory_order_acquire) &&
-            (start || tagged(receiver) || memory.read64(receiver) == actual)) {
+            (start || tagged(receiver) || objc_isa::decode(process.objects().load_isa(receiver)) == actual)) {
             cache_fill(class_record(from), sel, entry->implementation);
             perf::add(perf::objc_slow_filled);
         }
@@ -2081,19 +2142,19 @@ struct ObjcRuntime::Impl {
     // inspect the guest malloc allocation when the store has no record.
     Address root_retain(Address object) {
         if (!object || immortal(object) || process.objects().retain_if_present(object)) return object;
-        static_cast<void>(adopt_raw_instance(object, process.calling_engine().read64(object)));
+        static_cast<void>(adopt_raw_instance(object, process.objects().load_isa(object)));
         return process.objects().retain(object);
     }
     void root_release(Address object) {
         if (!object || immortal(object) || process.objects().release_if_present(object)) return;
-        static_cast<void>(adopt_raw_instance(object, process.calling_engine().read64(object)));
+        static_cast<void>(adopt_raw_instance(object, process.objects().load_isa(object)));
         process.objects().release(object);
     }
     Address root_retain_count(Address object) {
         if (!object || immortal(object)) return object ? UINT64_MAX : 0;
         auto record = process.objects().find(object);
         if (!record) {
-            static_cast<void>(adopt_raw_instance(object, process.calling_engine().read64(object)));
+            static_cast<void>(adopt_raw_instance(object, process.objects().load_isa(object)));
             record = process.objects().require(object);
         }
         return record->immortal ? UINT64_MAX : record->references.load();
@@ -2107,13 +2168,14 @@ struct ObjcRuntime::Impl {
         if (value.metaclass || !value.registered) throw std::runtime_error("cannot allocate an unregistered class or metaclass");
         if (extra > (1ULL << 30)) throw std::runtime_error("Objective-C extra instance bytes exceed limit");
         if (mode == Allocation::ordinary) initialize(address);
+        const auto layout = instance_isa(value);
         Address object{};
         {
             std::shared_lock allocation(value.allocation_mutex, std::defer_lock);
             if (value.module) allocation.lock();
             const auto aligned_size = std::max<std::uint64_t>((static_cast<std::uint64_t>(value.size) + 7ULL) & ~7ULL, 8ULL);
             object = process.objects().create(aligned_size + extra, address, ObjectKind::instance, {},
-                [this](Address self) { deallocate(self); });
+                [this](Address self) { deallocate(self); }, false, layout.packed, layout.has_dtor);
         }
         // object_copy fills the storage itself, bypassing .cxx_construct.
         if (mode == Allocation::copy) return object;
@@ -2146,7 +2208,7 @@ struct ObjcRuntime::Impl {
         }
         return true;
     }
-    Address construct_in_place(Address address, Address bytes, transmute::GuestMemory& memory) {
+    Address construct_in_place(Address address, Address bytes, transmute::GuestMemory& memory, bool run_constructors = true) {
         if (!address || !bytes || (bytes & 7)) return 0;
         auto& value = class_record(address);
         auto& objects = process.objects();
@@ -2163,6 +2225,7 @@ struct ObjcRuntime::Impl {
                 if (const auto release = process.resolve(system_library, "_free")) guest_free = release->address;
             }
         }
+        const auto layout = instance_isa(value);
         std::shared_ptr<ObjectRecord> record;
         {
             std::shared_lock allocation(value.allocation_mutex, std::defer_lock);
@@ -2174,14 +2237,13 @@ struct ObjcRuntime::Impl {
                 (extent && extent < required)) return 0;
             const auto capacity = extent ? std::min(extent, region->size - (bytes - region->base)) : required;
             record = objects.begin_in_place(bytes, capacity, address, guest_free,
-                [this](Address self) { deallocate(self); });
+                [this](Address self) { deallocate(self); }, layout.packed, layout.has_dtor);
         }
         if (!record) return 0;
         // Like class_createInstance, constructing storage does not send
         // +initialize. Constructors can already send messages to self.
         try {
-            memory.write64(bytes, address);
-            if (construct(value, bytes)) return bytes;
+            if (!run_constructors || construct(value, bytes)) return bytes;
         } catch (...) { objects.cancel_in_place(record); throw; }
         objects.cancel_in_place(record);
         return 0;
@@ -3958,12 +4020,14 @@ struct ObjcRuntime::Impl {
         // objc_headeropt_rw_t belongs to the dyld shared cache. Alchemy
         // maps each Mach-O independently, so the debugger pointer is null.
         debugger_word("_objc_debug_headerInfoRWs", 0);
-        // Instance isa is a full class pointer. Reference counts live in
-        // ObjectStore, and there is no packed cookie or indexed class table.
-        // These are readable uintptr_t globals, not absolute mask symbols.
-        debugger_word("_objc_debug_isa_class_mask", UINT64_MAX);
-        debugger_word("_objc_debug_isa_magic_mask", 0);
-        debugger_word("_objc_debug_isa_magic_value", 0);
+        // Debugger data describes the runtime's capabilities even when the
+        // main image requests raw instances. The absolute symbol's address
+        // is the mask itself, unlike the three readable uintptr_t globals.
+        debugger_word("_objc_debug_isa_class_mask", packed_capable ? objc_isa::class_mask : UINT64_MAX);
+        debugger_word("_objc_debug_isa_magic_mask", packed_capable ? objc_isa::magic_mask : 0);
+        debugger_word("_objc_debug_isa_magic_value", packed_capable ? objc_isa::magic_value : 0);
+        if (packed_capable)
+            process.install_export(objc_library, "_objc_absolute_packed_isa_class_mask", {objc_isa::class_mask, ExportKind::data});
         debugger_word("_objc_debug_indexed_isa_magic_mask", 0);
         debugger_word("_objc_debug_indexed_isa_magic_value", 0);
         debugger_word("_objc_debug_indexed_isa_index_mask", 0);
@@ -4092,8 +4156,8 @@ struct ObjcRuntime::Impl {
         });
         send = install_dispatcher(helper); send_super2 = send + dispatcher_super2; send_super = send + dispatcher_super;
         {
-            constexpr std::size_t slow_path = 43;
-            static_assert(dispatcher[slow_path] == 0xd10383ff && dispatcher.size() == 72);   // sub sp, sp, #224 ... br x16
+            constexpr auto slow_path = dispatcher_slow;
+            static_assert(dispatcher[slow_path] == 0xd10383ff && dispatcher.size() - slow_path == 29); // sub sp, sp, #224 ... br x16
             const auto words = dispatcher.size() - slow_path;
             message_forward = process.allocate_guest(4 + words * 4 + 8, 16);
             auto& code = process.main_engine();
@@ -4217,14 +4281,16 @@ struct ObjcRuntime::Impl {
             }
             s.x[0] = result.size();
         });
-        function("_object_getClass", [this](auto& s, auto& m) {
-            // object_getClass is the isa word. The Swift runtime reads it from
-            // class metadata it is still completing, before registering the
-            // class (objc_readClassPair), so an unknown object's isa is
-            // returned as is rather than realized.
+        function("_object_getClass", [this](auto& s, auto&) {
+            // Swift can inspect unfinished class metadata before registration.
+            // Do not realize a foreign class just to read the isa.
             const auto object = s.x[0];
             if (!object || immortal(object) || process.objects().peek(object)) { s.x[0] = object_class(object); return; }
-            const auto isa = m.read64(object);
+            const auto isa = process.objects().load_isa(object);
+            if (objc_isa::is_packed(isa) && is_class(objc_isa::decode(isa))) {
+                s.x[0] = objc_isa::decode(isa);
+                return;
+            }
             s.x[0] = is_class(isa) ? object_class(object) : isa;
         });
         const auto nil_name = string("nil");
@@ -5503,7 +5569,7 @@ struct ObjcRuntime::Impl {
     }
 };
 
-ObjcRuntime::ObjcRuntime(ProcessContext& process) : impl_(std::make_unique<Impl>(process)) {
+ObjcRuntime::ObjcRuntime(ProcessContext& process, IsaMode isa) : impl_(std::make_unique<Impl>(process, isa)) {
     process.objects().set_immediate_resolver([this](Address object, std::shared_ptr<ObjectPayload>* payload) {
         return impl_->tags.immediate(object, payload);
     });

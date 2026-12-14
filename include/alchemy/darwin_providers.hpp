@@ -33,7 +33,7 @@ class ProcessContext;
 
 class DarwinProviders {
 public:
-    explicit DarwinProviders(ProcessContext& context);
+    explicit DarwinProviders(ProcessContext& context, ObjcRuntime::IsaMode isa = ObjcRuntime::IsaMode::raw);
     DarwinProviders(const DarwinProviders&) = delete;
     DarwinProviders& operator=(const DarwinProviders&) = delete;
 

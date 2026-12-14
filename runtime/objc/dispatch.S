@@ -28,6 +28,15 @@ alchemy_objc_dispatch:
     b.le Lnil_or_tagged
     mov x14, x0
     ldr x13, [x0]
+    // Raw class pointers keep all their address bits. A packed isa carries
+    // the class in bits 35:3 and must have the six-bit magic in 41:36.
+    tbz x13, #0, Lclass
+    ubfx x12, x13, #36, #6
+    cmp x12, #26
+    b.ne Lslow
+    and x13, x13, #0x0000000ffffffff8
+Lclass:
+    cbz x13, Lslow
 Lprobe:
     ldp x10, x11, [x13, #16]
     cmp x11, x13

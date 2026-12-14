@@ -41,11 +41,11 @@ bool install_frameworks(ProcessContext& context, ObjcRuntime& objc, CoreFoundati
 
 } // namespace
 
-DarwinProviders::DarwinProviders(ProcessContext& context)
+DarwinProviders::DarwinProviders(ProcessContext& context, ObjcRuntime::IsaMode isa)
     : services(context),
       core_installed_(install_core(context)),
       threads(context),
-      objc(context),
+      objc(context, isa),
       cf(context),
       foundation(context, objc, cf),
       frameworks_installed_(install_frameworks(context, objc, cf)) {

@@ -329,15 +329,17 @@ void test_dispatch_encoding(const char* object_path) {
             text_offset = read32(header + 48); text_size = static_cast<std::size_t>(size);
         }
     }
-    constexpr std::size_t literal = 0x120;
+    constexpr std::size_t literal = 0x138;
     require(text_size >= literal + 8, "dispatcher object has no __text");
     Fixture f;
     const auto installed = f.export_address("_objc_msgSend");
     for (std::size_t offset = 0; offset < literal; offset += 4)
         require(f.engine.read32(installed + offset) == read32(text_offset + offset),
             "objc_runtime.cpp's dispatcher encoding differs from runtime/objc/dispatch.S at +" + std::to_string(offset));
-    require(f.export_address("_objc_msgSendSuper2") == installed + 0x80 && f.export_address("_objc_msgSendSuper") == installed + 0x98,
+    require(f.export_address("_objc_msgSendSuper2") == installed + 0x98 && f.export_address("_objc_msgSendSuper") == installed + 0xb0,
         "dispatcher entry offsets differ from dispatch.S");
+    require(f.engine.read64(installed + literal) == f.export_address("___alchemy_objc_lookup"),
+        "dispatcher lookup literal does not point to the slow helper");
 }
 // Resolve a selector on demand, then send the same selector to super from
 // the newly installed IMP. The second resolution belongs to the parent.

@@ -28,6 +28,17 @@ implementation therefore receives its original calling convention. Nil
 messages return zero in integer and floating-point return registers. An
 indirect structure result from a nil receiver is not promised by this profile.
 
+For modern ARM64 executables, ordinary instances can store the class pointer,
+inline retain count, weak reference, association and C++ destructor flags in
+the first word. The runtime keeps the full count across overflow and class
+changes. Both the ARM64 messenger and host lookup recognize the packed format.
+Class objects, Blocks, Swift metadata, `OS_object` subclasses and classes
+outside the encodable address range keep raw pointers. The main executable
+can opt out with a `__DATA,__objc_rawisa` section or
+`OBJC_DISABLE_NONPOINTER_ISA=YES`. An SDK version before macOS 10.11 also
+selects raw pointers. `OBJC_PRINT_RAW_ISA=YES` reports the reason. This
+layout covers ordinary arm64, without arm64e pointer authentication.
+
 The subset includes class, selector, method and ivar queries; dynamic class
 registration; method addition and replacement; instance allocation; strong
 ARC helpers; retain/release; and per-thread autorelease pools. `NSObject`

@@ -72,12 +72,17 @@ void install_objc_associations(Support& support) {
             entry.value = s->send(value, "copy").x0;
         Entry old{};
         bool first = false;
-        {
+        try {
             std::lock_guard lock(table->mutex);
             if (entry.value) {
                 auto [owner, inserted] = table->objects.try_emplace(object);
                 first = inserted;
-                old = std::exchange(owner->second[key], entry);
+                if (first) {
+                    try {
+                        owner->second.emplace(key, entry);
+                        s->process.objects().mark_associated(object);
+                    } catch (...) { table->objects.erase(owner); throw; }
+                } else old = std::exchange(owner->second[key], entry);
             } else if (const auto owner = table->objects.find(object); owner != table->objects.end()) {
                 if (const auto found = owner->second.find(key); found != owner->second.end()) {
                     old = found->second;
@@ -85,9 +90,11 @@ void install_objc_associations(Support& support) {
                     if (owner->second.empty()) table->objects.erase(owner);
                 }
             }
+        } catch (...) {
+            drop(*s, entry); // release/copy cleanup can call back into the table
+            throw;
         }
         if (first) {
-            if (const auto record = s->process.objects().find(object)) record->has_associations = true;
             static_cast<void>(s->objc.send_if_responds(object, s->objc.selector("_noteAssociatedObjects")));
         }
         drop(*s, old);

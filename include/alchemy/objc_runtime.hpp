@@ -19,7 +19,11 @@ inline constexpr auto objc_library = "/usr/lib/libobjc.A.dylib";
 inline constexpr auto foundation_library = "/System/Library/Frameworks/Foundation.framework/Versions/C/Foundation";
 class ObjcRuntime {
 public:
-    explicit ObjcRuntime(ProcessContext& process);
+    // Bare runtime clients may supply raw class pointers anywhere in their
+    // address space. A Darwin executable selects its ABI before providers
+    // instantiate the first object.
+    enum class IsaMode { raw, packed, legacy_sdk, raw_section };
+    explicit ObjcRuntime(ProcessContext& process, IsaMode isa = IsaMode::raw);
     ~ObjcRuntime();
     ObjcRuntime(const ObjcRuntime&) = delete;
     ObjcRuntime& operator=(const ObjcRuntime&) = delete;
