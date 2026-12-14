@@ -205,7 +205,11 @@ Gaps and substitutes:
   records that missing symbol as a failure. Tests outside that list do not see these headers.
 - `libc_apple` and `libpthread` use `darwintest/`, a darwintest-compatible harness. darwintest is not
   open source; the harness implements the macros the way the open-source tests use them. Each
-  `T_DECL` is one test, run as `<program> <case>`. The Libc driver stages
+  `T_DECL` is one test, run as `<program> <case>`. Both suites use the upstream
+  GNU C11 mode. Defining `_DARWIN_C_SOURCE` globally here would select the
+  unlimited-stream ABI for `fdopen`, invalidating Libc's stream-limit checks
+  even on macOS. Individual sources can still request that ABI.
+  The Libc driver stages
   the pinned input for `ftell_ungetc`, the legacy collation table and the
   compiled subsystem helper in the respective programs' working directories.
   When the private APFS header is absent, a file-specific shim uses the

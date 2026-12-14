@@ -16,7 +16,10 @@ DECL = re.compile(r"\bT_DECL\s*\(\s*(\w+)\s*,(.*?)\)\s*\{", re.S)
 GLOBAL_META = re.compile(r"\bT_GLOBAL_META\s*\((.*?)\)\s*;", re.S)
 # Warnings off (the tests are written for -Weverything with Apple's headers), but an undeclared
 # function stays an error: an implicit declaration would link to a wrong or missing name.
-FLAGS = ["-DDARWINTEST", "-std=gnu11", "-D_DARWIN_C_SOURCE", "-Wno-everything",
+# Match the upstream makefiles. With no POSIX restriction, gnu11 already
+# exposes Darwin declarations. _DARWIN_C_SOURCE also changes the ABI,
+# selecting the unlimited-stream fdopen$DARWIN_EXTSN in Libc's _stdio.h.
+FLAGS = ["-DDARWINTEST", "-std=gnu11", "-Wno-everything",
          "-Werror=implicit-function-declaration"]
 REGISTERED = re.compile(r"_t_register\s*\(\s*\"(\w+)\"\s*,\s*_t_decl_\w+\s*,\s*0\s*\)")
 
