@@ -373,10 +373,42 @@ void test_guest_misc(Fixture& f) {
         require(f.engine.read32(f.engine.read64(info) + 8) > 0, "idle ticks");
         static_cast<void>(f.sys("_vm_deallocate", {f.engine.read32(f.symbol(system, "_mach_task_self_")), f.engine.read64(info), cpus * 16ULL}));
         const auto basic = f.process.allocate_guest(64), basic_count = f.process.allocate_guest(4);
+        const auto caller = f.sys("_mach_thread_self");
         f.engine.write32(basic_count, 10);
-        require(f.sys("_thread_info", {f.sys("_mach_thread_self"), 3, basic, basic_count}) == 0 && f.engine.read32(basic_count) == 10,
+        require(f.sys("_thread_info", {caller, 3, basic, basic_count}) == 0 && f.engine.read32(basic_count) == 10 &&
+                f.engine.read32(basic + 20) == 1 && f.engine.read32(basic + 24) == 1,
                 "thread_info THREAD_BASIC_INFO");
-        require(f.sys("_thread_info", {f.sys("_mach_thread_self") + 1000, 3, basic, basic_count}) == 4, "thread_info of another thread");
+        require(f.sys("_thread_info", {caller + 1000, 3, basic, basic_count}) == 4, "thread_info of another thread");
+        const auto priority = [&](std::uint32_t expected) {
+            f.engine.fill_bytes(basic, 0x55, 24);
+            f.engine.write32(basic_count, 32);
+            require(f.sys("_thread_info", {caller, 10, basic, basic_count}) == 0 && f.engine.read32(basic_count) == 5 &&
+                    f.engine.read32(basic) == 63 && f.engine.read32(basic + 4) == expected &&
+                    f.engine.read32(basic + 8) == expected && !f.engine.read32(basic + 12) &&
+                    f.engine.read32(basic + 16) == UINT32_MAX && f.engine.read32(basic + 20) == 0x55555555,
+                    "thread_info timeshare priority, depression or output bounds");
+        };
+        priority(31);
+        {
+            alchemy::ThreadContext::PriorityScope scope(*f.process.current_thread());
+            scope.donate(37);
+            priority(37);
+        }
+        priority(31);
+        f.engine.write32(basic_count, 4);
+        require(f.sys("_thread_info", {caller, 10, basic, basic_count}) == 4 &&
+                f.sys("_thread_info", {caller, 11, basic, basic_count}) == 4 &&
+                f.sys("_thread_info", {caller, 12, basic, basic_count}) == 28 &&
+                f.engine.read32(basic_count) == 4, "thread_info count takes precedence over policy mismatch");
+        f.engine.write32(basic_count, 5);
+        require(f.sys("_thread_info", {caller, 11, basic, basic_count}) == 28 &&
+                f.sys("_thread_info", {caller + 1000, 10, basic, basic_count}) == 4 &&
+                f.sys("_thread_info", {caller, 99, basic, basic_count}) == 4 &&
+                f.sys("_thread_info", {caller, 10, 0, basic_count}) == 4 &&
+                f.sys("_thread_info", {caller, 10, basic, 0}) == 4 &&
+                f.sys("_thread_info", {caller, 10, UINT64_MAX - 3, basic_count}) == 4 &&
+                f.engine.read32(basic_count) == 5 && f.engine.read32(basic + 4) == 31,
+                "thread_info accepted invalid storage, flavor or thread");
     }
     // os_activity objects. os_log objects and os_retain/os_release are
     // misc/oslog.cpp's (QLab runtime tests); these activities are released
@@ -1810,6 +1842,17 @@ void test_threads_extra(Fixture& f) {
     require(f.sys("_pthread_attr_set_qos_class_np", {attr, 0x19, static_cast<Address>(-3)}) == 0 &&
             f.sys("_pthread_attr_get_qos_class_np", {attr, qos, qos + 4}) == 0 && f.engine.read32(qos) == 0x19 &&
             static_cast<std::int32_t>(f.engine.read32(qos + 4)) == -3, "QoS class round trip");
+    static Fixture* fixture = &f;
+    const auto inspect = f.process.install_function("_gaps_thread_qos", [](transmute::CpuState& s, transmute::GuestMemory& m) {
+        const auto thread = fixture->process.current_thread();
+        m.write32(s.x[0], thread->requested_qos);
+        m.write32(s.x[0] + 4, static_cast<std::uint32_t>(thread->requested_relative));
+        s.x[0] = 0;
+    });
+    f.engine.write64(qos, 0);
+    require(f.sys("_pthread_create", {out, attr, inspect, qos}) == 0 && f.sys("_pthread_join", {f.engine.read64(out), 0}) == 0 &&
+            f.engine.read32(qos) == 0x19 && static_cast<std::int32_t>(f.engine.read32(qos + 4)) == -3,
+            "new worker starts with its attribute's QoS class and relative priority");
     require(f.sys("_pthread_attr_getguardsize", {attr, out}) == 0 && f.engine.read64(out) == 16384, "one guard page by default");
     require(f.sys("_pthread_attr_setguardsize", {attr, 20000}) == 0 && f.sys("_pthread_attr_getguardsize", {attr, out}) == 0 &&
             f.engine.read64(out) == 32768, "guard sizes round up to whole pages");

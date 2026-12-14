@@ -295,8 +295,8 @@ void install_libsystem_process(Provider& p) {
 
 
     // pthread attributes and scheduling (error-number return convention).
-    // QoS classes and guard sizes are scheduling hints Alchemy's workers do not model; they are
-    // kept inside the zero-filled 64-byte pthread_attr_t (after misc/libsystem_misc.cpp's
+    // threads.cpp applies QoS when starting a guest worker. Guard size remains a hint.
+    // Both are kept inside the zero-filled 64-byte pthread_attr_t (after misc/libsystem_misc.cpp's
     // scheduling fields at 40..51) so the getters read them back: the QoS class at 52, its
     // relative priority at 56, the guard size at 60 (16 KB pages plus one; 0 is the default page).
     constexpr std::uint64_t attr_qos = 52, attr_relative = 56, attr_guard = 60;

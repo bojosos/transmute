@@ -24,5 +24,6 @@ typedef int kern_return_t;
 #define KERN_INVALID_CAPABILITY 20
 #define KERN_RIGHT_EXISTS 21
 #define KERN_INVALID_HOST 22
+#define KERN_INVALID_POLICY 28
 #define KERN_NOT_SUPPORTED 46
 #endif

@@ -143,6 +143,56 @@ void test_attributes(Fixture& f) {
     for (const auto object : {queue, typed, workloop}) f.libsystem("_dispatch_release", {object});
 }
 
+void test_queue_priority(Fixture& f) {
+    static Fixture* fixture = &f;
+    static Address typed, probe;
+    static std::atomic<int> matched{};
+    const auto background = f.libsystem("_dispatch_get_global_queue", {0x09, 0});
+    const auto concurrent = f.symbol(sys, "__dispatch_queue_attr_concurrent");
+    const auto attr = f.libsystem("_dispatch_queue_attr_make_with_qos_class", {concurrent, 0x19, static_cast<Address>(-5)});
+    typed = f.libsystem("_dispatch_queue_create", {f.c_string("api.priority"), attr});
+    const auto child = f.libsystem("_dispatch_queue_create_with_target$V2", {f.c_string("api.inherit"), 0, typed});
+    const auto inherited = f.libsystem("_dispatch_queue_create_with_target$V2", {f.c_string("api.background"), 0, background});
+    require(f.libsystem("_dispatch_queue_get_qos_class", {inherited, 0}) == 0, "a global target does not set a declared QoS");
+    probe = f.process.install_function("_dispatch_api_priority_probe", [](CpuState& s, GuestMemory&) {
+        const auto thread = fixture->process.current_thread();
+        if (thread->dispatch_qos == s.x[0] && thread->dispatch_relative == (s.x[0] == 0x19 ? -5 : 0)) ++matched;
+        s.x[0] = 0;
+    });
+    const auto nested = f.process.install_function("_dispatch_api_priority_nested", [](CpuState& s, GuestMemory&) {
+        const auto thread = fixture->process.current_thread();
+        const auto initial = thread->effective_priority();
+        const bool lower = initial < static_cast<std::int32_t>(s.x[0]);
+        here(*fixture, "_dispatch_sync_f", {typed, 0x09, probe});
+        here(*fixture, "_dispatch_async_and_wait_f", {typed, 0x19, probe});
+        if (lower && thread->dispatch_qos == 0x09 && thread->dispatch_relative == 0 && thread->effective_priority() == initial) ++matched;
+        s.x[0] = 0;
+    });
+    const auto caller = f.process.current_thread();
+    const auto original = caller->effective_priority();
+    const auto group = f.libsystem("_dispatch_group_create");
+    f.libsystem("_dispatch_group_async_f", {group, background, static_cast<Address>(original), nested});
+    f.libsystem("_dispatch_group_async_f", {group, child, 0x19, probe});
+    f.libsystem("_dispatch_group_async_f", {group, inherited, 0x09, probe});
+    const auto deadline = f.libsystem("_dispatch_time", {0, 5'000'000'000ULL});
+    require(f.libsystem("_dispatch_group_wait", {group, deadline}) == 0 && matched.exchange(0) == 5,
+            "background work preserves caller priority across sync, adopts async-and-wait QoS and inherits private targets");
+    f.libsystem("_dispatch_apply_f", {1, 0, caller->requested_qos, probe});
+    require(matched.exchange(0) == 1, "DISPATCH_APPLY_AUTO follows the caller's QoS");
+    f.libsystem("_dispatch_apply_f", {4, typed, 0x19, probe});
+    require(matched == 4 && caller->dispatch_qos == 0 && caller->dispatch_relative == 0 && caller->effective_priority() == original,
+            "dispatch_apply supplies queue QoS to every iteration and restores the caller");
+    static bool invoked{};
+    const auto fail = f.process.install_function("_dispatch_api_priority_failure", [](CpuState&, GuestMemory&) {
+        invoked = fixture->process.current_thread()->dispatch_relative == -5;
+        throw std::runtime_error("priority scope unwind");
+    });
+    require(stops([&] { f.libsystem("_dispatch_barrier_async_and_wait_f", {typed, 0, fail}); }) && invoked &&
+            caller->dispatch_qos == 0 && caller->dispatch_relative == 0 && caller->effective_priority() == original,
+            "failed work restores both priority fields");
+    for (const auto object : {group, inherited, child, typed}) f.libsystem("_dispatch_release", {object});
+}
+
 void test_targets(Fixture& f) {
     static std::atomic<int> inside{0}, widest{0}, done{0};
     static Address seen{}, key{};
@@ -310,6 +360,7 @@ int main() {
         stage("blocks"); test_blocks(fixture);
         stage("assertions"); test_assertions(fixture);
         stage("attributes"); test_attributes(fixture);
+        stage("queue priority"); test_queue_priority(fixture);
         stage("targets"); test_targets(fixture);
         stage("finalizers"); test_finalizers(fixture);
         stage("signal sources"); test_signal_sources(fixture);

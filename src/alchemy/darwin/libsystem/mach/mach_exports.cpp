@@ -1579,7 +1579,7 @@ void MachProvider::install_task_policies() {
 
     // thread_policy_set(thread, flavor, policy_info, count) and
     // thread_policy_get(thread, flavor, policy_info, *count, *get_default) on
-    // this task's threads: STANDARD 0, EXTENDED 1, TIME_CONSTRAINT 2,
+    // this task's threads: STANDARD and EXTENDED 1, TIME_CONSTRAINT 2,
     // PRECEDENCE 3, BACKGROUND 5, LATENCY_QOS 7, THROUGHPUT_QOS 8 are stored
     // and read back (scheduling hints the host does not take); AFFINITY 4 is
     // not supported (as on arm64 macOS).
@@ -1601,16 +1601,20 @@ void MachProvider::install_task_policies() {
         if (!thread) { s.x[0] = mr::send_invalid_dest; return; }
         if (!thread_known(thread)) { s.x[0] = kern::invalid_argument; return; }
         if (flavor == 4) { s.x[0] = kern::not_supported; return; }
-        const auto needed = policy_words(flavor);
+        // THREAD_STANDARD_POLICY is the zero-word form of EXTENDED.
+        // It selects timesharing without changing unrelated hints.
+        const bool standard = flavor == 1 && count == 0;
+        const auto needed = standard ? 0U : policy_words(flavor);
         if (needed == 0xffffffffU || count < needed || (needed && !s.x[2])) { s.x[0] = kern::invalid_argument; return; }
         std::vector<std::uint32_t> words(needed);
         for (std::uint32_t index = 0; index < needed; ++index) words[index] = m.read32(s.x[2] + index * 4ULL);
+        if (standard) words.push_back(1);
         if (flavor == 2 && words[2] < words[1]) { s.x[0] = kern::invalid_argument; return; }   // constraint >= computation
         if (flavor == 5 && words[0] != 0 && words[0] != 0x1000) { s.x[0] = kern::invalid_argument; return; }   // THREAD_BACKGROUND_POLICY_DARWIN_BG
         if ((flavor == 7 && !latency_tier(words[0])) || (flavor == 8 && !throughput_tier(words[0]))) { s.x[0] = kern::invalid_argument; return; }
         std::lock_guard lock(mutex);
         auto& policies = thread_policies[thread];
-        if (flavor == 0) policies.clear();   // back to the standard policy
+        if (flavor == 0) policies.clear();   // legacy Alchemy reset
         else {
             if (flavor == 1) policies.erase(2);   // timeshare and real time exclude each other
             if (flavor == 2) policies.erase(1);

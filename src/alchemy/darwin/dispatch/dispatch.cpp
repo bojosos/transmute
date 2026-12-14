@@ -24,6 +24,7 @@
 #include <stdexcept>
 #include <string>
 #include <thread>
+#include <utility>
 #include <vector>
 
 
@@ -116,6 +117,8 @@ struct Dispatch : std::enable_shared_from_this<Dispatch> {
     // that must first wait for a barrier: a marker item a drainer grants, after
     // which the caller runs its work inline.
     struct Gate { bool granted{}; };
+    using Priority = std::pair<std::uint32_t, std::int32_t>; // QoS class then relative priority
+    static constexpr Priority default_priority{0x15, 0};
     // A queued function call. Block work owns one _Block_copy reference.
     struct Work {
         std::uint64_t function{}, context{}, block{};
@@ -124,6 +127,7 @@ struct Dispatch : std::enable_shared_from_this<Dispatch> {
         std::function<void()> action;   // host work (source handlers) instead of function/context
         std::shared_ptr<Gate> gate;     // sync marker, see Gate
         bool barrier{};
+        Priority priority{};           // filled at dequeue or carried across a queue handoff
     };
     enum class Kind { serial, concurrent, main };
     struct Queue {
@@ -181,7 +185,7 @@ struct Dispatch : std::enable_shared_from_this<Dispatch> {
         bool known_child{};              // PROC: the pid was a child of this process at creation
     };
     struct TimerTask { std::uint64_t when{}; std::function<void()> fire, drop; };
-    struct Task { std::uint64_t id{}; int priority{2}; std::function<void()> run; };
+    struct Task { std::uint64_t id{}; Priority priority{default_priority}; std::function<void()> run; };
 
     explicit Dispatch(ProcessContext& context) : process(context) {}
     ProcessContext& process;
@@ -542,15 +546,21 @@ struct Dispatch : std::enable_shared_from_this<Dispatch> {
         tasks.erase(found);
         return true;
     }
-    int queue_priority_locked(const Queue& value) const {
-        if (value.qos >= 0x19) return 3;
-        if (value.qos == 0x11) return 1;
-        if (value.qos == 0x09) return 0;
-        return 2;
+    // A private target can raise the priority of a queue. Global targets have
+    // already been folded into the attributes by set_queue_target_locked().
+    Priority queue_priority_locked(const Queue& value) const {
+        Priority priority{value.qos, value.relative_priority};
+        for (auto target = value.target; target;) {
+            const auto& parent = *queues.at(target);
+            priority = std::max(priority, Priority{parent.qos, parent.relative_priority});
+            target = parent.target;
+        }
+        return priority.first ? priority : default_priority;
     }
-    // Hands `run` to an idle worker or a new one, ordered by priority (HIGH > DEFAULT > LOW > BACKGROUND).
+    // Only pending activations are prioritized. Items on a queue keep their
+    // FIFO and barrier ordering, and equal-priority tasks retain arrival order.
     // False when the task will not run (the process is exiting).
-    bool start_task(std::function<void()> run, int priority = 2) {
+    bool start_task(std::function<void()> run, Priority priority = default_priority) {
         std::uint64_t id;
         bool spawn_worker;
         {
@@ -719,7 +729,28 @@ struct Dispatch : std::enable_shared_from_this<Dispatch> {
         return work;
     }
     void discard(const Work& work) { if (work.block) static_cast<void>(call("__Block_release", {work.block})); }
+    // The guest work item can nest other dispatch calls or unwind through a
+    // guest exception. Never leak its priority into the caller or a reused worker.
+    struct ActivePriority {
+        std::shared_ptr<ThreadContext> thread;
+        Priority previous{};
+        ActivePriority(ProcessContext& process, Priority priority) {
+            if (!priority.first) return; // inline dispatch_sync retains the caller's context
+            thread = process.current_thread();
+            previous = {thread->dispatch_qos, thread->dispatch_relative};
+            thread->dispatch_qos = priority.first;
+            thread->dispatch_relative = priority.second;
+        }
+        ~ActivePriority() {
+            if (!thread) return;
+            thread->dispatch_qos = previous.first;
+            thread->dispatch_relative = previous.second;
+        }
+        ActivePriority(const ActivePriority&) = delete;
+        ActivePriority& operator=(const ActivePriority&) = delete;
+    };
     void execute(const Work& work) {
+        const ActivePriority scope(process, work.priority);
         if (work.action) work.action();
         else static_cast<void>(call_address(work.function, {work.context}));
         discard(work);
@@ -751,18 +782,25 @@ struct Dispatch : std::enable_shared_from_this<Dispatch> {
     void activate(std::uint64_t address, unsigned count) {
         if (!count) return;
         std::uint64_t target{};
-        int priority = 2;
+        Priority priority = default_priority;
         {
             std::lock_guard lock(metadata);
             if (const auto found = queues.find(address); found != queues.end()) {
                 target = found->second->target;
                 priority = queue_priority_locked(*found->second);
+                // A drainer submitted through a private target carries the
+                // submitting queue's priority to the shared worker pool.
+                if (!found->second->items.empty()) {
+                    const auto& next = found->second->items.front();
+                    if (!next.done && next.priority.first) priority = next.priority;
+                }
             }
         }
         if (target) {
             // The queue drains as work items of its target (dispatch_set_target_queue).
             for (unsigned index = 0; index < count; ++index) {
                 Work work;
+                work.priority = priority;
                 work.action = [self = shared_from_this(), address] { self->drain(address); self->run_destructors(); };
                 async(target, std::move(work));
             }
@@ -848,6 +886,7 @@ struct Dispatch : std::enable_shared_from_this<Dispatch> {
                     work = std::move(value->items.front()); value->items.pop_front();
                     value->owner = self;
                 }
+                if (!work.priority.first) work.priority = queue_priority_locked(*value);
                 draining[self] = address;
             }
             try { execute(work); }
@@ -869,12 +908,23 @@ struct Dispatch : std::enable_shared_from_this<Dispatch> {
         }
     }
 
-    void sync(std::uint64_t address, Work work, bool barrier = false) {
+    enum class WaitMode { sync, async_and_wait };
+    void sync(std::uint64_t address, Work work, bool barrier = false, WaitMode mode = WaitMode::sync) {
         barrier = barrier || work.barrier;
         const auto value = queue(address);
-        const auto self = identity();
+        const auto caller = process.current_thread();
+        const auto self = caller->identity;
         bool targeted{};
-        { std::lock_guard lock(metadata); targeted = value->target != 0; }
+        {
+            std::lock_guard lock(metadata);
+            targeted = value->target != 0;
+            // Only async-and-wait adopts the queue's attributes. A plain sync
+            // that must cross to a target thread carries the caller's QoS.
+            if (mode == WaitMode::async_and_wait) work.priority = queue_priority_locked(*value);
+            else if (targeted || value->kind == Kind::main)
+                work.priority = caller->dispatch_qos ? Priority{caller->dispatch_qos, caller->dispatch_relative}
+                                                     : Priority{caller->requested_qos, caller->requested_relative};
+        }
         if (targeted) {
             // The work must run inside the target hierarchy: queue it and wait.
             if (on_queue(address)) throw std::runtime_error("dispatch_sync onto a queue the current thread already runs deadlocks");
@@ -982,7 +1032,7 @@ struct Dispatch : std::enable_shared_from_this<Dispatch> {
         if (&process.calling_engine() != &process.main_engine())
             throw std::runtime_error("the dispatch main queue drains only on the main thread");
         const auto value = queue(main_queue);
-        const auto self = identity();
+        std::optional<Entered> entered;
         std::size_t count{};
         while (count < limit) {
             Work work;
@@ -990,17 +1040,15 @@ struct Dispatch : std::enable_shared_from_this<Dispatch> {
                 std::lock_guard lock(metadata);
                 if (value->items.empty() || value->suspended) break;
                 work = std::move(value->items.front()); value->items.pop_front();
-                draining[self] = main_queue;
+                if (!work.priority.first) work.priority = queue_priority_locked(*value);
             }
-            try { execute(work); }
-            catch (...) { std::lock_guard lock(metadata); draining.erase(self); throw; }
+            if (!entered) entered.emplace(*this, main_queue);
+            execute(work);
             ++count;
             std::lock_guard lock(metadata);
             if (work.done) *work.done = true;
             value->changed.notify_all();
         }
-        std::lock_guard lock(metadata);
-        draining.erase(self);
         return count;
     }
     std::size_t main_length() {
@@ -1233,10 +1281,8 @@ struct Dispatch : std::enable_shared_from_this<Dispatch> {
         if (!address) {
             // DISPATCH_APPLY_AUTO selects a global queue. In particular it must
             // not inherit a serial caller's queue-specific data or exclusion.
-            const auto current = current_queue();
-            std::lock_guard lock(metadata);
-            const auto found = queues.find(current);
-            address = found == queues.end() ? global[1] : global_queue(found->second->qos, 0);
+            const auto caller = process.current_thread();
+            address = global_queue(caller->dispatch_qos ? caller->dispatch_qos : caller->requested_qos, 0);
         }
         // Enter through sync so an apply respects suspension, earlier barriers
         // and serial work on the queue or any of its targets. Hold this slot
@@ -1245,7 +1291,7 @@ struct Dispatch : std::enable_shared_from_this<Dispatch> {
         batch.action = [this, iterations, address, function, context, block] {
             apply_on_queue(iterations, address, function, context, block);
         };
-        sync(address, std::move(batch));
+        sync(address, std::move(batch), false, WaitMode::async_and_wait);
     }
     void apply_on_queue(std::uint64_t iterations, std::uint64_t address, std::uint64_t function,
                         std::uint64_t context, std::uint64_t block) {
@@ -1260,14 +1306,14 @@ struct Dispatch : std::enable_shared_from_this<Dispatch> {
         // iterations started over a thousand workers.
         thread_local std::uint64_t enclosing = 1;   // product of the enclosing applies' iterations on this thread
         auto share = std::max<std::uint64_t>(1, concurrency() / enclosing);
-        int priority = 2;
+        const auto caller = process.current_thread();
+        const Priority priority{caller->dispatch_qos, caller->dispatch_relative};
         {
             std::lock_guard lock(metadata);
             for (auto current = address; current;) {
                 const auto& value = *queues.at(current);
                 if (value.kind != Kind::concurrent) share = 1;
                 else if (value.width) share = std::min<std::uint64_t>(share, value.width);
-                priority = queue_priority_locked(value);
                 current = value.target;
             }
         }
@@ -1294,8 +1340,9 @@ struct Dispatch : std::enable_shared_from_this<Dispatch> {
         };
         auto state = std::make_shared<Apply>();
         state->total = iterations;
-        const auto run = [this, state, invoke, nested, address] {
+        const auto run = [this, state, invoke, nested, address, priority] {
             const Nesting scope(nested);
+            const ActivePriority active(process, priority);
             ++state->running;
             std::optional<Entered> entered;
             for (;;) {
@@ -2032,9 +2079,9 @@ void Dispatch::install_queues() {
     });
     for (const auto name : {"_dispatch_queue_create_with_target", "_dispatch_queue_create_with_target$V2"})
         install(name, [create_queue](auto& self, auto& s, auto& m) { return create_queue(self, s, m, s.x[2]); });
-    // Attributes: QoS is a scheduling hint for host threads (dispatch_queue_get_qos_class reports
-    // it); the autorelease frequency is kept (Alchemy's work items each run in a pool anyway); an
-    // initially-inactive queue holds its work until dispatch_activate.
+    // QoS orders pending guest tasks without changing the host thread scheduler.
+    // The autorelease frequency is kept (Alchemy runs each item in a pool).
+    // An initially-inactive queue holds its work until dispatch_activate.
     install("_dispatch_queue_attr_make_with_qos_class", [](auto& self, auto& s, auto&) {
         auto attribute = self.attribute_of(s.x[0]);
         attribute.qos = static_cast<std::uint32_t>(s.x[1]);
@@ -2067,8 +2114,10 @@ void Dispatch::install_queues() {
     install("_dispatch_queue_get_qos_class", [](auto& self, auto& s, auto& m) {
         const auto value = self.queue(s.x[0]);
         std::lock_guard lock(self.metadata);
-        if (s.x[1]) m.write32(s.x[1], static_cast<std::uint32_t>(value->relative_priority));
-        return value->qos;
+        // A queue can inherit scheduling from a target without acquiring a
+        // declared attribute. Global queues and the main queue are explicit.
+        if (s.x[1]) m.write32(s.x[1], value->explicit_qos ? static_cast<std::uint32_t>(value->relative_priority) : 0U);
+        return value->explicit_qos ? value->qos : 0U;
     });
     // QoS floors and overrides are scheduling hints: accepted for queues and sources.
     for (const auto name : {"_dispatch_set_qos_class_floor", "_dispatch_set_qos_class", "_dispatch_set_qos_class_fallback"})
@@ -2148,15 +2197,18 @@ void Dispatch::install_queues() {
         self.async(s.x[0], std::move(work)); return std::uint64_t{0};
     });
     install("_dispatch_barrier_sync", [](auto& self, auto& s, auto&) { self.sync(s.x[0], self.block_work(s.x[1]), true); return std::uint64_t{0}; });
-    // dispatch_async_and_wait(_f) and the barrier forms: submit and wait for the work, which
-    // runs as dispatch_sync runs it (Alchemy does not move it to the queue's own thread).
-    install("_dispatch_async_and_wait", [](auto& self, auto& s, auto&) { self.sync(s.x[0], self.block_work(s.x[1])); return std::uint64_t{0}; });
-    install("_dispatch_async_and_wait_f", [](auto& self, auto& s, auto&) {
-        self.sync(s.x[0], function_work(s.x[1], s.x[2], "dispatch_async_and_wait_f")); return std::uint64_t{0};
+    // Async-and-wait observes queue attributes even when the caller can execute inline.
+    install("_dispatch_async_and_wait", [](auto& self, auto& s, auto&) {
+        self.sync(s.x[0], self.block_work(s.x[1]), false, WaitMode::async_and_wait); return std::uint64_t{0};
     });
-    install("_dispatch_barrier_async_and_wait", [](auto& self, auto& s, auto&) { self.sync(s.x[0], self.block_work(s.x[1]), true); return std::uint64_t{0}; });
+    install("_dispatch_async_and_wait_f", [](auto& self, auto& s, auto&) {
+        self.sync(s.x[0], function_work(s.x[1], s.x[2], "dispatch_async_and_wait_f"), false, WaitMode::async_and_wait); return std::uint64_t{0};
+    });
+    install("_dispatch_barrier_async_and_wait", [](auto& self, auto& s, auto&) {
+        self.sync(s.x[0], self.block_work(s.x[1]), true, WaitMode::async_and_wait); return std::uint64_t{0};
+    });
     install("_dispatch_barrier_async_and_wait_f", [](auto& self, auto& s, auto&) {
-        self.sync(s.x[0], function_work(s.x[1], s.x[2], "dispatch_barrier_async_and_wait_f"), true); return std::uint64_t{0};
+        self.sync(s.x[0], function_work(s.x[1], s.x[2], "dispatch_barrier_async_and_wait_f"), true, WaitMode::async_and_wait); return std::uint64_t{0};
     });
     install("_dispatch_barrier_sync_f", [](auto& self, auto& s, auto&) {
         self.sync(s.x[0], function_work(s.x[1], s.x[2], "dispatch_barrier_sync_f"), true); return std::uint64_t{0};

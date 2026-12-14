@@ -19,6 +19,13 @@ submission. Its helpers see the queue's specific data, and a serial queue
 anywhere in the target chain keeps the iterations serial. Replaced and retired
 keys run their destructors on the default global queue.
 
+The guest worker pool orders pending tasks by QoS class and relative priority,
+preserving FIFO order within a queue and honoring its barriers. Asynchronous
+work, `dispatch_async_and_wait` and `dispatch_apply` use the queue's QoS for
+guest timeshare priority. A private target can raise that priority. Plain
+`dispatch_sync` preserves the caller's QoS. Nested callbacks restore the
+previous priority on return or unwind. Host thread priorities are unchanged.
+
 An outstanding group enter keeps the group alive through the matching leave.
 A waiter observes completion of its batch even when another batch starts
 before it wakes. Groups and semaphores send their finalizers to an explicitly
@@ -36,9 +43,9 @@ the source's finalizer may run.
 * **Host dependencies:** host threads and condition variables (through the
   guest thread pool), and the steady and system clocks.
 * **Unsupported:** other source types (`dispatch_source_create` returns
-  NULL). QoS classes, autorelease frequencies, workloop workgroups and QoS
-  floors are accepted as scheduling hints only. `dispatch_async_and_wait` runs
-  its work as `dispatch_sync` does. Signal sources see the signals libSystem
+  NULL). Per-block QoS, autorelease frequencies, workloop workgroups and QoS
+  floors are accepted as hints only. `dispatch_async_and_wait` uses the same
+  thread selection as `dispatch_sync`. Signal sources see the signals libSystem
   delivers to the process (kill/raise to itself). Process sources report child
   exit only. The SDK also declares Darwin's fork, exec and signal masks.
   I/O channels hand data over as it is read (`dispatch_io_set_interval` does

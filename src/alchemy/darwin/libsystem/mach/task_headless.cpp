@@ -84,8 +84,14 @@ void install_mach_task_shell(ProcessContext& context) {
         m.write32(s.x[3], count);
         return kern_success;
     });
-    install_code(context, "_thread_policy_set", [](auto& s, auto& m) {
+    install_code(context, "_thread_policy_set", [&context](auto& s, auto& m) {
         const auto flavor = static_cast<std::uint32_t>(s.x[1]);
+        if (flavor == 1 && !static_cast<std::uint32_t>(s.x[3])) {
+            // The default timeshare policy has no data words.
+            const auto identities = context.thread_identities();
+            const auto port = static_cast<std::uint32_t>(s.x[0]);
+            return std::find(identities.begin(), identities.end(), port) != identities.end() ? kern_success : kern_invalid_argument;
+        }
         if (flavor == 1 || flavor == 3) { // extended (timeshare) and precedence: host scheduling hints
             if (static_cast<std::uint32_t>(s.x[3]) < 1 || !accessible(m, s.x[2], 4, false)) return kern_invalid_argument;
             return kern_success;

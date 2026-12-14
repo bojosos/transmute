@@ -26,12 +26,13 @@
 // pthread_cond_timedwait_relative_np, proc_name, ftok, getgrgid_r,
 // mlock/munlock, the anonymous-memory vm_map behind mach_exports.cpp's,
 // dispatch_once and atexit_b (blocks), host_processor_info and thread_info
-// (CPU accounting), and os_activity (libsystem_trace; os_log is oslog.cpp's).
+// (CPU accounting and scheduling), and os_activity (libsystem_trace; os_log is oslog.cpp's).
 namespace alchemy::export_fill {
 namespace {
 
 // <mach/kern_return.h>
 constexpr std::uint64_t kern_success = 0, kern_invalid_argument = 4, kern_no_space = 3, kern_failure = 5;
+constexpr std::uint64_t kern_invalid_policy = 28;
 constexpr std::uint32_t echild = 10;
 constexpr std::uint64_t pthread_attr_magic = 0x5448524441545452ULL;   // darwin_threads' initialized attribute
 // Scheduling fields kept inside the 64-byte pthread_attr_t, which
@@ -107,6 +108,20 @@ void put_text(GuestMemory& memory, std::uint64_t address, std::string_view text)
 void time_value(GuestMemory& memory, std::uint64_t address, std::uint64_t nanoseconds) {
     memory.write32(address, static_cast<std::uint32_t>(nanoseconds / 1'000'000'000));
     memory.write32(address + 4, static_cast<std::uint32_t>((nanoseconds / 1'000) % 1'000'000));
+}
+
+// Validate the full result and in/out count before publishing either.
+bool thread_info_buffer(const GuestMemory& memory, std::uint64_t address, std::uint64_t bytes, bool input = false) {
+    if (!address || bytes > UINT64_MAX - address) return false;
+    while (bytes) {
+        const auto region = memory.query_region(address);
+        if (!region || !region->writable || (input && !region->readable) ||
+            address < region->base || address - region->base >= region->size) return false;
+        const auto chunk = std::min(bytes, region->size - (address - region->base));
+        address += chunk;
+        bytes -= chunk;
+    }
+    return true;
 }
 
 } // namespace
@@ -383,22 +398,44 @@ void install_libsystem_misc(Provider& p) {
         return kern_success;
     }, kern_failure);
 
-    // kern_return_t thread_info(thread_act_t, THREAD_BASIC_INFO (3), thread_info_t, count*)
-    // for the calling thread (its host thread's CPU times); other threads'
-    // accounting is not available (KERN_INVALID_ARGUMENT).
+    // Only the calling guest owns the current host thread's accounting and
+    // its active priority scopes. Counts are in 32-bit Mach words.
     p.libsystem("_thread_info", [&process](CpuState& s, GuestMemory& m) -> std::uint64_t {
-        const auto own = static_cast<std::uint32_t>(process.current_thread()->identity);
-        if (static_cast<std::uint32_t>(s.x[0]) != own) return kern_invalid_argument;
-        if (static_cast<std::uint32_t>(s.x[1]) != 3 || !s.x[2] || !s.x[3]) return kern_invalid_argument;
-        if (m.read32(s.x[3]) < 10) return kern_invalid_argument;
-        const auto usage = host::process::thread_usage();
-        if (!usage) return kern_failure;
-        m.fill_bytes(s.x[2], 0, 40);
-        time_value(m, s.x[2], usage->user_ns);
-        time_value(m, s.x[2] + 8, usage->system_ns);
-        m.write32(s.x[2] + 20, 1);    // policy POLICY_TIMESHARE
-        m.write32(s.x[2] + 24, 1);    // run_state TH_STATE_RUNNING (it is running this call)
-        m.write32(s.x[3], 10);
+        const auto caller = process.current_thread();
+        const auto port = static_cast<std::uint32_t>(s.x[0]), flavor = static_cast<std::uint32_t>(s.x[1]);
+        const auto output = s.x[2], count = s.x[3];
+        if (!port || port != static_cast<std::uint32_t>(caller->identity) || !output ||
+            !thread_info_buffer(m, count, 4, true)) return kern_invalid_argument;
+        constexpr std::uint32_t basic = 3, timeshare = 10, rr = 11, fifo = 12;
+        std::uint32_t words;
+        switch (flavor) {
+        case basic: words = 10; break;
+        case timeshare: case rr: words = 5; break;
+        case fifo: words = 4; break;
+        default: return kern_invalid_argument;
+        }
+        if (m.read32(count) < words) return kern_invalid_argument;
+        if (flavor == rr || flavor == fifo) return kern_invalid_policy;
+        if (!thread_info_buffer(m, output, words * 4ULL)) return kern_invalid_argument;
+        if (flavor == timeshare) {
+            // Guest timeshare priorities include active donations. Alchemy
+            // has no separate scheduler decay or depressed-priority state.
+            const auto priority = static_cast<std::uint32_t>(caller->effective_priority());
+            m.write32(output, 63); // Darwin MAXPRI_USER
+            m.write32(output + 4, priority);
+            m.write32(output + 8, priority);
+            m.write32(output + 12, 0);
+            m.write32(output + 16, UINT32_MAX);
+        } else {
+            const auto usage = host::process::thread_usage();
+            if (!usage) return kern_failure;
+            m.fill_bytes(output, 0, 40);
+            time_value(m, output, usage->user_ns);
+            time_value(m, output + 8, usage->system_ns);
+            m.write32(output + 20, 1); // POLICY_TIMESHARE
+            m.write32(output + 24, 1); // TH_STATE_RUNNING
+        }
+        m.write32(count, words);
         return kern_success;
     }, kern_failure);
 

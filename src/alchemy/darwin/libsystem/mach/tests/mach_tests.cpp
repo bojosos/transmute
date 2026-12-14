@@ -821,8 +821,17 @@ void exports_task_policies(Fixture& f) {
     require(f.status(sys, "_thread_policy_set", {thread, 2, info, 4}) == 0, "time constraint");
     require(thread_get(2, 4) == 0 && f.engine.read32(info + 4) == 500000 && f.engine.read32(count) == 4, "time constraint read back");
     require(thread_get(1, 1) == 0 && f.engine.read32(info) == 0, "real time is not timeshare");
+    require(f.status(sys, "_thread_policy_set", {thread, 1, 0, 0}) == 0 && thread_get(1, 1) == 0 &&
+            f.engine.read32(info) == 1 && f.engine.read32(count) == 1 && thread_get(3, 1) == 0 && f.engine.read32(info) == 37,
+            "zero-word standard policy restores timesharing and preserves precedence");
+    require(f.status(sys, "_thread_policy_set", {thread, 1, 0, 1}) == static_cast<std::int32_t>(kern::invalid_argument) &&
+            f.status(sys, "_thread_policy_set", {thread, 3, 0, 0}) == static_cast<std::int32_t>(kern::invalid_argument),
+            "missing extended or precedence policy data");
+    f.engine.write32(info, 0);
+    require(f.status(sys, "_thread_policy_set", {thread, 1, info, 1}) == 0 && thread_get(1, 1) == 0 &&
+            f.engine.read32(info) == 0, "one-word extended policy preserves the supplied hint");
     require(f.status(sys, "_thread_policy_set", {thread, 0, info, 0}) == 0 && thread_get(3, 1) == 0 && f.engine.read32(info) == 0,
-            "THREAD_STANDARD_POLICY resets");
+            "legacy policy reset clears all hints");
     require(f.status(sys, "_thread_policy_set", {thread, 4, info, 1}) == static_cast<std::int32_t>(kern::not_supported), "affinity: not supported");
     require(f.status(sys, "_thread_policy_set", {0x7777, 3, info, 1}) == static_cast<std::int32_t>(kern::invalid_argument), "unknown thread");
     // task_info: TASK_POWER_INFO and TASK_BASIC_INFO_64.

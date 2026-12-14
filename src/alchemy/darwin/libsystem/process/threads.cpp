@@ -158,6 +158,17 @@ struct DarwinThreads::Impl : std::enable_shared_from_this<Impl> {
     std::map<std::uint64_t, std::string> names;
     using QoS = std::pair<std::uint32_t, std::int32_t>;
     std::map<std::uint64_t, QoS> thread_qos;
+    static bool valid_qos(std::uint32_t qos, std::int32_t relative) {
+        const bool known = qos == 0x21 || qos == 0x19 || qos == 0x15 || qos == 0x11 || qos == 0x09;
+        return known && relative >= -15 && relative <= 0;
+    }
+    // The executing thread uses its own context for priority calculations.
+    // Other pthreads read the requested values under metadata, never a live override.
+    void set_qos_locked(ThreadContext& thread, std::uint32_t qos, std::int32_t relative) {
+        thread_qos[thread.identity] = {qos, relative};
+        thread.requested_qos = qos;
+        thread.requested_relative = relative;
+    }
     QoS qos_locked(std::uint64_t identity) const {
         const auto found = thread_qos.find(identity);
         return found == thread_qos.end() ? QoS{0x15U, 0} : found->second;
@@ -611,6 +622,7 @@ struct DarwinThreads::Impl : std::enable_shared_from_this<Impl> {
             if (accessible(memory, state.x[1], 60, false)) {
                 attr_qos = memory.read32(state.x[1] + 52);
                 attr_relative = static_cast<std::int32_t>(memory.read32(state.x[1] + 56));
+                if (attr_qos && !valid_qos(attr_qos, attr_relative)) { state.x[0] = einval; return; }
             }
         }
         const auto output = state.x[0];
@@ -649,7 +661,7 @@ struct DarwinThreads::Impl : std::enable_shared_from_this<Impl> {
             }
             workers.emplace(worker->handle, worker);
             handles.emplace(worker->context->identity, worker->handle);
-            if (attr_qos != 0) thread_qos[worker->context->identity] = {attr_qos, attr_relative};
+            if (attr_qos) set_qos_locked(*worker->context, attr_qos, attr_relative);
             ++worker_generation;
         }
         memory.write64(output, worker->handle);
@@ -1245,20 +1257,16 @@ struct DarwinThreads::Impl : std::enable_shared_from_this<Impl> {
             m.write8(s.x[1] + count, 0); s.x[0] = 0;
         });
         add("_pthread_set_qos_class_self_np", [](auto& self, auto& s, auto&) {
-            // QoS is a scheduling hint; valid classes are accepted, the host scheduler is unchanged.
             const auto qos = static_cast<std::uint32_t>(s.x[0]);
             const auto relative = static_cast<std::int32_t>(static_cast<std::uint32_t>(s.x[1]));
-            const bool known = qos == 0x21 || qos == 0x19 || qos == 0x15 || qos == 0x11 || qos == 0x09;
-            if (!known || relative > 0 || relative < -15) { s.x[0] = einval; return; }
-            const auto identity = self.process.current_thread()->identity;
+            if (!valid_qos(qos, relative)) { s.x[0] = einval; return; }
+            const auto thread = self.process.current_thread();
             std::lock_guard lock(self.metadata);
-            self.thread_qos[identity] = {qos, relative};
+            self.set_qos_locked(*thread, qos, relative);
             s.x[0] = 0;
         });
         add("_qos_class_self", [](auto& self, auto& s, auto&) {
-            const auto identity = self.process.current_thread()->identity;
-            std::lock_guard lock(self.metadata);
-            s.x[0] = self.qos_locked(identity).first;
+            s.x[0] = self.process.current_thread()->requested_qos;
         });
         add("_pthread_get_qos_class_np", [](auto& self, auto& s, auto& m) {
             if ((s.x[1] && !accessible(m, s.x[1], 4)) || (s.x[2] && !accessible(m, s.x[2], 4))) { s.x[0] = einval; return; }

@@ -434,6 +434,21 @@ void test_attributes_names_and_stop() {
     require(f.call("_pthread_getname_np", {f.call("_pthread_self", {}), buffer, 64}) == 0 &&
         f.engine.read64(buffer) == 0x00007265'6b726f77ULL, "getname");
     require(f.call("_pthread_set_qos_class_self_np", {0x19, 0}) == 0 && f.call("_pthread_set_qos_class_self_np", {0x77, 0}) == 22, "qos classes");
+    const auto current = f.process.current_thread();
+    const auto high = current->effective_priority();
+    require(f.call("_pthread_set_qos_class_self_np", {0x11, static_cast<std::uint64_t>(-6)}) == 0 &&
+            f.call("_pthread_set_qos_class_self_np", {0x21, static_cast<std::uint64_t>(-16)}) == 22 &&
+            current->requested_relative == -6 && current->effective_priority() < high, "requested QoS and relative priority");
+    const auto low = current->effective_priority();
+    {
+        alchemy::ThreadContext::PriorityScope boost(*current);
+        boost.donate(high);
+        require(current->effective_priority() == high && f.call("_qos_class_self", {}) == 0x11 &&
+                f.call("_pthread_get_qos_class_np", {f.call("_pthread_self", {}), value, value + 4}) == 0 &&
+                f.engine.read32(value) == 0x11 && static_cast<std::int32_t>(f.engine.read32(value + 4)) == -6,
+                "a temporary boost must not change requested pthread QoS");
+    }
+    require(current->effective_priority() == low, "ending a boost restores the requested priority");
     require(f.call("_pthread_setcancelstate", {0, value}) == 0 && f.engine.read32(value) == 1 &&
         f.call("_pthread_setcancelstate", {1, value}) == 0 && f.engine.read32(value) == 0, "cancel state round trip");
     // With cancellation disabled a request waits: testcancel and join return normally.
