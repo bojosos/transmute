@@ -613,12 +613,16 @@ void test_memory_streams(Fixture& f) {
     f.sys("_fclose", {source});
     require(f.sys("_funopen", {0, 0, 0, 0, 0}) == 0 && errno_value() == 22, "funopen needs a read or write function");
     require(f.read(f.sys("_ctermid", {0})) == "/dev/tty", "ctermid");
-    // tempnam: a name under TMPDIR from the prefix.
+    // Darwin accepts the whole prefix in an explicit writable directory.
     const auto temporary = alchemy::guest_path_string(std::filesystem::temp_directory_path());
     f.sys("_setenv", {f.text("TMPDIR"), f.text(temporary), 1});
-    const auto name = f.sys("_tempnam", {0, f.text("abcdefg")});
-    require(name && f.read(name).starts_with(temporary) && f.read(name).find("/abcde") != std::string::npos, "tempnam");
+    const auto name = f.sys("_tempnam", {f.text(temporary), f.text("abcdefg")});
+    const auto expected = temporary + (temporary.ends_with('/') ? "" : "/") + "abcdefg";
+    require(name && f.read(name).starts_with(expected) && f.read(name).size() == expected.size() + 6, "tempnam");
     f.sys("_free", {name});
+    const auto fallback = f.sys("_tempnam", {0, 0});
+    require(fallback && f.read(fallback).starts_with("/var/tmp/tmp."), "tempnam prefers P_tmpdir over TMPDIR");
+    f.sys("_free", {fallback});
     f.sys("_unsetenv", {f.text("TMPDIR")});
 }
 
@@ -2072,6 +2076,68 @@ void test_b39(Fixture& f) {
     require(f.sys("_rmdir", {child}) == 0 && f.sys("_rmdir", {directory}) == 0, "remove scandir fixture");
 }
 
+void test_temporary_name_hooks(Fixture& f) {
+    struct Event {
+        char kind;
+        Address pointer, size;
+        bool operator==(const Event&) const = default;
+    };
+    std::vector<Event> log;
+    const auto hook = [&](char kind) {
+        return f.engine.register_guest_call([&f, &log, kind](auto& state, auto&) {
+            const auto pointer = state.x[0];
+            const auto size = kind == 's' ? f.read(pointer).size() + 1 : state.x[1];
+            log.push_back({kind, pointer, size});
+        });
+    };
+    const auto table = f.process.allocate_guest(40), saved = f.process.allocate_guest(40);
+    f.engine.write64(table, 1);
+    f.engine.write64(table + 8, hook('r'));
+    f.engine.write64(table + 16, hook('s'));
+    f.engine.write64(table + 24, 0);
+    f.engine.write64(table + 32, hook('w'));
+    const auto traced = [&](std::string_view function, std::initializer_list<Address> args) {
+        log.clear();
+        f.sys("_libc_set_introspection_hooks", {table, saved, 40});
+        const auto result = f.sys(function, args);
+        f.sys("_libc_set_introspection_hooks", {saved, 0, 40});
+        return result;
+    };
+
+    // Create and remove a private file to obtain a known missing directory
+    // argument and check that P_tmpdir is writable on the host.
+    const auto missing = f.text("/var/tmp/alchemy-name-XXXXXX");
+    const auto fd = f.sys("_mkstemp", {missing});
+    require(fd != UINT64_MAX && f.sys("_close", {fd}) == 0 && f.sys("_unlink", {missing}) == 0, "writable P_tmpdir");
+    const auto prefix = f.text("abcdefg");
+    const auto path = traced("_tempnam", {missing, prefix});
+    require(path && f.read(path).starts_with("/var/tmp/abcdefg") && f.sys("_access", {path, 0}) == UINT64_MAX,
+            "tempnam names an uncreated file");
+    require(log.size() == 6 && log[0] == Event{'s', missing, f.read(missing).size() + 1} &&
+            log[1] == Event{'s', prefix, 8} && log[2].kind == 'r' && log[2].size == 1472 &&
+            log[3].kind == 's' && f.read(log[3].pointer) == "%s%sXXXXXX" &&
+            log[4] == Event{'r', log[4].pointer, 9} && f.read(log[4].pointer) == "/var/tmp/" &&
+            log[5] == Event{'r', prefix, 7}, "tempnam reports caller strings then the actual formatter reads");
+    const auto global = log[2].pointer, directory = log[4].pointer;
+    require(global && global != UINT64_MAX && f.sys("_querylocale", {0x3f, global}), "readable global locale object");
+    f.sys("_free", {path});
+
+    const auto locale = f.sys("_duplocale", {0});
+    const auto previous = f.sys("_uselocale", {locale});
+    const auto buffer = f.process.allocate_guest(1024);
+    require(locale && previous && traced("_tmpnam", {buffer}) == buffer && f.read(buffer).starts_with("/var/tmp/tmp.0."),
+            "tmpnam returns the supplied buffer");
+    require(log.size() == 4 && log[0] == Event{'w', buffer, 1024} && log[1] == Event{'r', locale, 1472} &&
+            log[2].kind == 's' && f.read(log[2].pointer) == "%stmp.%lu.XXXXXX" &&
+            log[3] == Event{'r', directory, 9}, "tmpnam reports the active locale and the shared P_tmpdir string");
+    require(f.sys("_uselocale", {previous}) == locale, "restore locale");
+    f.sys("_freelocale", {locale});
+    const auto shared = traced("_tmpnam", {0});
+    require(shared && shared != buffer && log.size() == 4 && log[0] == Event{'w', shared, 1024} &&
+            log[1] == Event{'r', global, 1472} && f.read(shared).starts_with("/var/tmp/tmp.1."),
+            "tmpnam(NULL) reports the process buffer and restored global locale");
+}
+
 } // namespace
 
 int main() {
@@ -2107,6 +2173,7 @@ int main() {
         stage("b31"); test_b31(f);
         stage("b33"); test_b33(f);
         stage("b39"); test_b39(f);
+        stage("temporary name hooks"); test_temporary_name_hooks(f);
         stage("fonts view"); test_fonts_view(f);
     } catch (const std::exception& error) {
         std::cerr << "FAILED: " << error.what() << '\n';

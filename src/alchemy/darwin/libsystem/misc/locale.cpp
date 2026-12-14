@@ -310,6 +310,7 @@ public:
 #endif
     std::mutex mutex;
     LocaleData global_locale;
+    std::uint64_t global_handle{};
     std::map<std::uint64_t, LocaleData> locales;
     std::map<std::uint64_t, std::uint64_t> current_locales;
     std::map<std::uint64_t, Utf8State> internal_mbrtowc_state;
@@ -390,7 +391,7 @@ public:
     void check_locale(std::uint64_t handle) {
         if (handle == 0 || handle == UINT64_MAX) return;
         std::lock_guard lock(mutex);
-        if (!locales.contains(handle)) throw LocaleError{einval};
+        if (handle != global_handle && !locales.contains(handle)) throw LocaleError{einval};
     }
 
     LocaleData snapshot_locale(std::uint64_t handle, bool localized) {
@@ -403,7 +404,7 @@ public:
                 }
                 return global_locale;
             }
-            if (handle == UINT64_MAX) return global_locale;
+            if (handle == UINT64_MAX || handle == global_handle) return global_locale;
             const auto it = locales.find(handle);
             if (it == locales.end()) throw LocaleError{einval};
             return it->second;
@@ -431,7 +432,7 @@ public:
             return data.lconv_addr;
         };
         if (localized) {
-            if (handle == UINT64_MAX) return conventions;
+            if (handle == UINT64_MAX || (handle && handle == global_handle)) return conventions;
             if (handle != 0) {
                 const auto it = locales.find(handle);
                 if (it == locales.end()) throw LocaleError{einval};
@@ -449,10 +450,26 @@ public:
         return snapshot_locale(handle, localized).utf8_ctype();
     }
 
-    std::uint64_t create_locale(const LocaleData& data) {
+    std::uint64_t allocate_locale() {
         const auto address = context.allocate_guest(DarwinLocaleServices::guest_size);
         context.calling_engine().fill_bytes(address, 0, DarwinLocaleServices::guest_size);
         context.calling_engine().write64(address, 0x434c4f43414c4521ULL);
+        return address;
+    }
+
+    std::uint64_t current_handle() {
+        const auto id = context.current_thread()->identity;
+        std::lock_guard lock(mutex);
+        const auto selected = current_locales.find(id);
+        if (selected != current_locales.end() && locales.contains(selected->second)) return selected->second;
+        // The global locale has process lifetime and reflects later setlocale
+        // changes. It never enters the table of caller-owned locale objects.
+        if (!global_handle) global_handle = allocate_locale();
+        return global_handle;
+    }
+
+    std::uint64_t create_locale(const LocaleData& data) {
+        const auto address = allocate_locale();
         std::lock_guard lock(mutex);
         locales.emplace(address, data);
         return address;
@@ -983,7 +1000,7 @@ DarwinLocaleServices install_darwin_locale(ProcessContext& context) {
     return {[state](std::uint64_t handle) {
         try { state->check_locale(handle); return true; }
         catch (const LocaleError&) { return false; }
-    }, [state] { return state->is_utf8(0, false); }};
+    }, [state] { return state->is_utf8(0, false); }, [state] { return state->current_handle(); }};
 }
 
 } // namespace alchemy

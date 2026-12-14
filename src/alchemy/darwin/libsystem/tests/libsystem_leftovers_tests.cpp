@@ -510,7 +510,10 @@ void misc(Fixture& f) {
     const auto qos = f.block(4);
     require(f.call(sys, "_pthread_get_qos_class_np", {f.call(sys, "_pthread_self"), qos, 0}) == 0 && f.engine.read32(qos) == 0x15, "QoS class");
     require(f.call(sys, "_dispatch_queue_create_with_target$V2", {f.text("org.chromium.test"), 0, 0}) != 0, "dispatch_queue_create_with_target");
-    require(f.read_text(f.call(sys, "_tmpnam", {0})).starts_with("/tmp/tmp."), "tmpnam");
+    const auto tmp = f.call(sys, "_tmpnam", {0});
+    require(tmp && f.read_text(tmp).starts_with("/var/tmp/tmp.0."), "tmpnam uses Darwin P_tmpdir");
+    require(f.call(sys, "_tmpnam", {0}) == tmp && f.read_text(tmp).starts_with("/var/tmp/tmp.1."),
+            "tmpnam reuses this process's buffer and increments its counter");
 }
 
 std::uint32_t guest_errno(Fixture& f) { return f.engine.read32(f.call(sys, "___error")); }

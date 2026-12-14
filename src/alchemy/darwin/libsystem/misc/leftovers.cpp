@@ -25,7 +25,7 @@
 // - getprogname/setprogname (over __progname),
 //   nan/nanf/fmaf/nearbyintf, __math_errhandling (MATH_ERREXCEPT: Darwin's
 //   libm does not set errno) and
-//   __maskrune_l (over the locale provider), tmpnam, _dirhelper (over
+//   __maskrune_l (over the locale provider), _dirhelper (over
 //   confstr's _CS_DARWIN_USER_* names), the Mach-O byte-swap helpers of
 //   libmacho (swap_*), mbr_uid_to_uuid (Open Directory's compatibility UUID
 //   FFFFEEEE-DDDD-CCCC-BBBB-AAAA<uid>), audit_token_to_* (libbsm), QoS
@@ -329,15 +329,6 @@ void Leftovers::install() {
     fn(libsystem, "___maskrune_l", [this](CpuState& s, GuestMemory&) { return call(libsystem, "___maskrune", {s.x[0], s.x[1]}); });
 
     // ---- files ----
-    // char *tmpnam(char *s): "/tmp/tmp.XXXXXX" names that do not exist yet (L_tmpnam 1024).
-    fn(libsystem, "_tmpnam", [this](CpuState& s, GuestMemory& m) -> Address {
-        static Address shared{};
-        auto target = s.x[0];
-        if (!target) { if (!shared) shared = process.allocate_guest(1024); target = shared; }
-        const auto pattern = std::string("/tmp/tmp.XXXXXX");
-        m.write_bytes(target, std::span(reinterpret_cast<const std::uint8_t*>(pattern.c_str()), pattern.size() + 1));
-        return call(libsystem, "_mktemp", {target});
-    });
     // char *_dirhelper(which, char *path, size_t length): DIRHELPER_USER_LOCAL (0),
     // _TEMP (1), _CACHE (2) are confstr's _CS_DARWIN_USER_DIR/_TEMP_DIR/_CACHE_DIR.
     // (Private interface: the enum values are from the open-source Libc, unverified.)

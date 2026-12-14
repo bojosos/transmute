@@ -456,6 +456,105 @@ void DarwinServices::Impl::install_all() {
         }
         return std::uint64_t{0};
     });
+    // Darwin LP64 tempnam and tmpnam use snprintf followed by mktemp. Their
+    // format strings, default arguments and tmpnam(NULL) buffer belong to the
+    // guest process. Never give a guest introspection hook a host pointer.
+    struct TemporaryNames {
+        std::once_flag literals, buffer;
+        std::uint64_t directory{}, fallback{}, key{}, prefix{}, slash{}, empty{};
+        std::uint64_t fixed{}, custom{}, numbered{}, shared{};
+        std::atomic<std::uint64_t> count{};
+    };
+    static constexpr std::uint64_t name_capacity = 1024; // L_tmpnam and MAXPATHLEN
+    const auto names = std::make_shared<TemporaryNames>();
+    const auto ensure_names = [this, names](auto& m) {
+        std::call_once(names->literals, [&] {
+            const auto literal = [&](std::string_view value) {
+                const auto address = context.allocate_guest(value.size() + 1);
+                put_text(m, address, value);
+                return address;
+            };
+            names->directory = literal("/var/tmp/");
+            names->fallback = literal("/tmp/");
+            names->key = literal("TMPDIR");
+            names->prefix = literal("tmp.");
+            names->slash = literal("/");
+            names->empty = names->slash + 1;
+            names->fixed = literal("%s%sXXXXXX");
+            names->custom = literal("%s%s%sXXXXXX");
+            names->numbered = literal("%stmp.%lu.XXXXXX");
+        });
+    };
+    const auto name_call = [this](std::string_view symbol, std::initializer_list<std::uint64_t> args) {
+        const auto function = context.resolve(system_library, symbol);
+        if (!function) throw ServiceError{enosys};
+        return EngineAdapter(context.calling_engine()).call(function->address, std::span(args.begin(), args.size()));
+    };
+    const auto make_name = [this, name_call](auto& m, std::uint64_t target, std::uint64_t pattern,
+                                              std::initializer_list<std::uint64_t> args, std::size_t strings) {
+        // The format is a C string. Each %s conversion consumes a byte range
+        // excluding the terminator. The final %lu in tmpnam is a value.
+        if (libc_hooks.slots[LibcHooks::read].load(std::memory_order_relaxed))
+            libc_hooks.locale(LibcHooks::read, locale_services.current());
+        libc_hooks.notify(LibcHooks::cstring, pattern);
+        if (libc_hooks.slots[LibcHooks::read].load(std::memory_order_relaxed)) {
+            for (const auto address : std::span(args.begin(), strings))
+                libc_hooks.notify(LibcHooks::read, address, text(m, address).size());
+        }
+        // The existing Darwin formatter takes one 8-byte guest slot per
+        // argument, including unsigned long on Windows LLP64 hosts.
+        std::string path_template;
+        const auto slots = allocate(args.size() * 8);
+        try {
+            auto slot = slots;
+            for (const auto value : args) { m.write64(slot, value); slot += 8; }
+            path_template = format(m, pattern, slots);
+        } catch (...) { release(slots); throw; }
+        release(slots);
+        if (path_template.size() >= name_capacity) {
+            context.set_errno(63); // ENAMETOOLONG
+            return std::uint64_t{0};
+        }
+        put_text(m, target, path_template);
+        return name_call("_mktemp", {target});
+    };
+    install("_tmpnam", [this, names, ensure_names, make_name](auto& s, auto& m) {
+        ensure_names(m);
+        auto target = s.x[0];
+        if (!target) {
+            std::call_once(names->buffer, [&] { names->shared = context.allocate_guest(name_capacity); });
+            target = names->shared;
+        }
+        libc_hooks.notify(LibcHooks::write, target, name_capacity);
+        validate(m, target, name_capacity, true);
+        return make_name(m, target, names->numbered, {names->directory, names->count.fetch_add(1)}, 1);
+    }, 0);
+    install("_tempnam", [this, names, ensure_names, name_call, make_name](auto& s, auto& m) -> std::uint64_t {
+        libc_hooks.notify(LibcHooks::cstring, s.x[0]);
+        libc_hooks.notify(LibcHooks::cstring, s.x[1]);
+        ensure_names(m);
+        const auto prefix = s.x[1] ? s.x[1] : names->prefix;
+        const auto target = name_call("_malloc", {name_capacity});
+        if (!target) return 0;
+        try {
+            const auto custom = [&](std::uint64_t directory) {
+                if (!directory || name_call("_access", {directory, 2})) return false;
+                const auto separator = text(m, directory).ends_with('/') ? names->empty : names->slash;
+                return make_name(m, target, names->custom, {directory, separator, prefix}, 3) != 0;
+            };
+            // UNIX03 checks the caller's directory before P_tmpdir. TMPDIR
+            // and _PATH_TMP are fallbacks if neither yields a usable name.
+            if (custom(s.x[0])) return target;
+            if (!name_call("_access", {names->directory, 2}) &&
+                make_name(m, target, names->fixed, {names->directory, prefix}, 2)) return target;
+            if (!name_call("_issetugid", {}) && custom(name_call("_getenv", {names->key}))) return target;
+            if (make_name(m, target, names->fixed, {names->fallback, prefix}, 2)) return target;
+            throw ServiceError{m.read32(context.current_thread()->errno_address)};
+        } catch (...) {
+            static_cast<void>(name_call("_free", {target}));
+            throw;
+        }
+    }, 0);
     const auto fopen_flags = [](std::string_view mode) {
         if (mode.empty() || std::string_view("rwa").find(mode[0]) == std::string_view::npos) throw ServiceError{einval};
         bool plus = false, exclusive = false, cloexec = false;
