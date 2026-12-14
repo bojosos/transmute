@@ -15,7 +15,7 @@ namespace alchemy::libsystem {
 // (net/, process/ and misc/libsystem_*.cpp; fill-only), at the position of
 // the former gap-fill group.
 void install_libsystem_gaps(gui::InstallContext& context);
-// ptrace, __getdirentries64, fsctl, mach_vm_region (misc/libsystem_services.cpp)
+// ptrace, fsctl, mach_vm_region (misc/libsystem_services.cpp)
 // and the XPC C API (misc/xpc_objects.cpp); fill-only, later in that position.
 void install_libsystem_services(gui::InstallContext& context);
 // In-process and cross-process Mach IPC (mach/mach_exports.cpp) and notify(3)

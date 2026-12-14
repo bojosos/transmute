@@ -1659,6 +1659,11 @@ public:
         }
     };
     struct NetworkQueue;
+    struct Directory;
+    struct DirectoryCursor {
+        std::uint64_t position{};
+        std::shared_ptr<Directory> listing;
+    };
     struct File {
         explicit File(std::shared_ptr<std::mutex> gate = std::make_shared<std::mutex>())
             : io_gate(std::move(gate)), mutex(*io_gate) {}
@@ -1676,8 +1681,9 @@ public:
         bool socket_alias_released{};
         bool guest_root{};   // opened as "/" (its host directory is also /Volumes/<drive>'s): path_at, F_GETPATH
         std::filesystem::path path;
-        // A directory's position (lseek, getattrlistbulk: the entries read so far), shared by its duplicates.
-        std::shared_ptr<std::atomic<std::uint64_t>> directory_position;
+        // Duplicates share the directory cursor and its io_gate. A fresh open
+        // starts at zero even if it reuses a closed descriptor number.
+        std::shared_ptr<DirectoryCursor> directory_cursor;
         std::shared_ptr<std::mutex> io_gate;
         std::mutex& mutex;
         void release_flock() noexcept {
@@ -1724,11 +1730,18 @@ public:
     struct Directory {
         struct Entry { std::string name; std::uint8_t type; };
         std::vector<Entry> entries;
+        std::uint64_t inode_seed{1469598103934665603ULL};
         std::size_t at{};
         std::uint64_t buffer{};
         std::optional<int> descriptor;
         void snapshot(const std::filesystem::path& directory);
         std::size_t size() const { return entries.size() + 2; }   // include "." and ".."
+        std::pair<std::string_view, std::uint8_t> entry_at(std::size_t index) const {
+            if (index < 2) return {index ? ".." : ".", 4};
+            const auto& item = entries[index - 2];
+            return {item.name, item.type};
+        }
+        void write_entry(transmute::GuestMemory& memory, std::uint64_t address, std::size_t index, std::uint32_t length) const;
         std::uint64_t read(transmute::GuestMemory& memory, std::uint64_t address);
     };
     // A guest mmap: a private copy, an engine reservation, or (MAP_SHARED) a
@@ -2448,8 +2461,9 @@ public:
             copy->readable = original->readable; copy->writable = original->writable;
             copy->directory = original->directory; copy->path = original->path;
             if (original->directory) {
-                if (!original->directory_position) original->directory_position = std::make_shared<std::atomic<std::uint64_t>>(0);
-                copy->directory_position = original->directory_position;
+                if (!original->directory_cursor) original->directory_cursor = std::make_shared<DirectoryCursor>();
+                copy->directory_cursor = original->directory_cursor;
+                copy->guest_root = original->guest_root;
             }
             copy->standard = original->standard; copy->flags = original->flags;
             copy->random_device = original->random_device; copy->random_flags = original->random_flags;
@@ -2905,12 +2919,14 @@ public:
             // A directory's position counts the entries read (getattrlistbulk); SEEK_END has no meaning there.
             std::lock_guard lock(record->mutex);
             if (record->closed) throw ServiceError{ebadf};
-            if (!record->directory_position) record->directory_position = std::make_shared<std::atomic<std::uint64_t>>(0);
+            if (!record->directory_cursor) record->directory_cursor = std::make_shared<DirectoryCursor>();
+            auto& cursor = *record->directory_cursor;
             const auto delta = std::bit_cast<std::int64_t>(offset);
-            const auto start = whence == 0 ? 0 : whence == 1 ? static_cast<std::int64_t>(record->directory_position->load()) : -1;
-            if (start < 0 || (delta < 0 && -delta > start) || (delta > 0 && delta > INT64_MAX - start)) throw ServiceError{einval};
-            record->directory_position->store(static_cast<std::uint64_t>(start + delta));
-            return static_cast<std::uint64_t>(start + delta);
+            const auto start = whence == 0 ? 0 : whence == 1 ? static_cast<std::int64_t>(cursor.position) : -1;
+            if (start < 0 || delta < -start || delta > INT64_MAX - start) throw ServiceError{einval};
+            cursor.position = static_cast<std::uint64_t>(start + delta);
+            if (whence == 0 && !cursor.position) cursor.listing.reset();
+            return cursor.position;
         }
         if (record->random_device || record->standard >= 0 || record->socket || record->pipe) throw ServiceError{29};
         std::lock_guard lock(record->mutex);

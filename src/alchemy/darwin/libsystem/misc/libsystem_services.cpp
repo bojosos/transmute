@@ -7,9 +7,6 @@
 #include <chrono>
 #include <cstdint>
 #include <filesystem>
-#include <map>
-#include <memory>
-#include <mutex>
 #include <optional>
 #include <span>
 #include <string>
@@ -19,8 +16,6 @@
 // token library import beyond the ones in the other export-fill files:
 //   ptrace            PT_DENY_ATTACH succeeds (no Darwin debugger can attach to
 //                     an Alchemy process); every other request is ENOTSUP.
-//   __getdirentries64 directory entries of an open directory descriptor in the
-//                     kernel's struct direntry layout.
 //   fsctl             ENOTTY: no file-system control requests exist.
 //   mach_vm_region    VM_REGION_BASIC_INFO(_64) for the guest region at or
 //                     above an address (mapped regions, loaded images).
@@ -29,16 +24,6 @@ namespace alchemy::export_fill {
 namespace {
 
 constexpr std::uint64_t kern_success = 0, kern_invalid_address = 1, kern_invalid_argument = 4;
-
-std::uint64_t name_inode(const std::string& directory, const std::string& name) {
-    std::uint64_t hash = 1469598103934665603ULL;               // FNV-1a over "<dir>/<name>"
-    for (const auto c : directory + "/" + name) { hash ^= static_cast<std::uint8_t>(c); hash *= 1099511628211ULL; }
-    return hash ? hash : 1;
-}
-
-// One open directory stream of __getdirentries64: the listing taken at the
-// first call and the position reached.
-struct DirectoryStream { std::string path; std::vector<std::pair<std::string, std::uint8_t>> entries; std::size_t next{}; };
 
 } // namespace
 
@@ -56,67 +41,6 @@ void install_libsystem_services(Provider& p, ObjcRuntime&) {
         std::error_code error;
         if (!std::filesystem::exists(process.map_guest_path(guest_string(m, s.x[0], 1024)), error)) throw Errno{enoent};
         throw Errno{enotty};
-    });
-
-    // ssize_t __getdirentries64(int fd, char* buffer, size_t size, off_t* basep):
-    // struct direntry {u64 d_ino; u64 d_seekoff; u16 d_reclen; u16 d_namlen;
-    // u8 d_type; char d_name[]} records, 8-byte aligned; 0 at the end.
-    // The descriptor's guest path comes from fcntl(F_GETPATH); the stream
-    // position is kept per descriptor and restarts when it names another path.
-    auto streams = std::make_shared<std::pair<std::mutex, std::map<std::uint64_t, DirectoryStream>>>();
-    p.libsystem("___getdirentries64", [p, &process, streams](CpuState& s, GuestMemory& m) -> std::uint64_t {
-        const auto descriptor = static_cast<std::uint32_t>(s.x[0]);
-        const auto path_buffer = process.allocate_guest(1024);
-        // fcntl is variadic: the F_GETPATH buffer is the first stack slot.
-        CallRegs registers{};
-        registers.x[0] = descriptor; registers.x[1] = 50;
-        registers.push_variadic(path_buffer);
-        const auto result = p.call_regs(libsystem_library, "_fcntl", registers);
-        std::string path;
-        if (static_cast<std::int32_t>(result) != -1) path = guest_string(m, path_buffer, 1024);
-        process.release_guest(path_buffer);
-        if (path.empty()) throw Errno{p.guest_errno() ? p.guest_errno() : ebadf};
-        std::lock_guard lock(streams->first);
-        auto& stream = streams->second[descriptor];
-        if (stream.path != path) {
-            stream = DirectoryStream{path, {}, 0};
-            const auto host = process.map_guest_path(path);
-            std::error_code error;
-            if (!std::filesystem::is_directory(host, error)) throw Errno{20}; // ENOTDIR
-            stream.entries = {{".", 4}, {"..", 4}};
-            for (std::filesystem::directory_iterator it(host, error), end; !error && it != end; it.increment(error)) {
-                std::uint8_t type = 8; // DT_REG
-                std::error_code kind;
-                if (it->is_symlink(kind)) type = 10;
-                else if (it->is_directory(kind)) type = 4;
-                const auto name = it->path().filename().u8string();
-                stream.entries.emplace_back(std::string(name.begin(), name.end()), type);
-            }
-            if (error) throw Errno{eio};
-        }
-        if (s.x[3]) m.write64(s.x[3], stream.next);
-        std::vector<std::uint8_t> out;
-        while (stream.next < stream.entries.size()) {
-            const auto& [name, type] = stream.entries[stream.next];
-            const auto length = (21 + name.size() + 1 + 7) & ~std::size_t{7};
-            if (out.size() + length > s.x[2]) break;
-            const auto base = out.size();
-            out.resize(base + length, 0);
-            const auto inode = name_inode(path, name);
-            const auto seek = static_cast<std::uint64_t>(stream.next + 1);
-            for (int index = 0; index < 8; ++index) {
-                out[base + index] = static_cast<std::uint8_t>(inode >> (index * 8));
-                out[base + 8 + index] = static_cast<std::uint8_t>(seek >> (index * 8));
-            }
-            out[base + 16] = static_cast<std::uint8_t>(length); out[base + 17] = static_cast<std::uint8_t>(length >> 8);
-            out[base + 18] = static_cast<std::uint8_t>(name.size()); out[base + 19] = static_cast<std::uint8_t>(name.size() >> 8);
-            out[base + 20] = type;
-            std::copy(name.begin(), name.end(), out.begin() + static_cast<std::ptrdiff_t>(base + 21));
-            ++stream.next;
-        }
-        if (out.empty() && stream.next < stream.entries.size()) throw Errno{einval}; // buffer too small for one entry
-        if (!out.empty()) m.write_bytes(s.x[1], out);
-        return out.size();
     });
 
     // kern_return_t mach_vm_region(vm_map_t, mach_vm_address_t* address, mach_vm_size_t* size,

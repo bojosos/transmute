@@ -877,6 +877,28 @@ void volumes_lookups() {
             static_cast<transmute::GuestMemory&>(f.engine).read8(entry + 20) == 4) listed = true;
     }
     require(f.call("_closedir", {library}) == 0 && listed, "System/Library lists the Frameworks directory");
+    const auto stream_fd = f.call("_open", {system_library, 0x100000});
+    const auto alias_fd = f.call("_dup", {stream_fd});
+    const auto basep = f.context.allocate_guest(8);
+    const auto entries = [&](std::uint64_t descriptor, std::uint64_t bytes) {
+        return f.call("___getdirentries64", {descriptor, resolved, bytes, basep});
+    };
+    require(stream_fd < 1024 && alias_fd < 1024 && entries(stream_fd, 1) == UINT64_MAX &&
+        f.engine.read32(f.call("___error", {})) == 22 &&
+        entries(stream_fd, 24) == 24 && get(f.engine, resolved + 21) == "." && !f.engine.read64(basep) &&
+        entries(alias_fd, 24) == 24 && get(f.engine, resolved + 21) == ".." && f.engine.read64(basep) == 1,
+        "raw directory reads share a cursor across dup and keep it on a short buffer");
+    require(f.call("___getdirentries64", {alias_fd, 0, 1024, basep}) == UINT64_MAX &&
+        f.engine.read32(f.call("___error", {})) == 14 &&
+        entries(stream_fd, 1024) >= 32 && f.engine.read64(basep) == 2 && get(f.engine, resolved + 21) == "Frameworks" &&
+        !entries(alias_fd, 1024) && f.call("_lseek", {alias_fd, 0, 0}) == 0 &&
+        entries(stream_fd, 24) == 24 && get(f.engine, resolved + 21) == ".",
+        "raw directory reads see virtual entries, preserve the cursor on EFAULT and honor rewind");
+    require(f.call("_close", {alias_fd}) == 0 && f.call("_close", {stream_fd}) == 0, "close directory duplicates");
+    const auto reopened = f.call("_open", {system_library, 0x100000});
+    require(reopened < 1024 && entries(reopened, 24) == 24 && !f.engine.read64(basep) &&
+        get(f.engine, resolved + 21) == "." && f.call("_close", {reopened}) == 0,
+        "a new directory open has its own cursor");
     const auto users = f.string("/Users/");
     const auto dir_fd = f.call("_open", {users, 0});
     require(dir_fd < 1024 && f.call("_chdir", {users}) == 0 &&

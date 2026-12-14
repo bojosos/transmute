@@ -48,6 +48,11 @@ std::uint64_t DarwinServices::Impl::change_directory(std::filesystem::path direc
 }
 
 void DarwinServices::Impl::Directory::snapshot(const std::filesystem::path& directory) {
+    // Keep the raw directory stream's stable name hash in both interfaces.
+    for (const auto c : guest_path_string(directory) + "/") {
+        inode_seed ^= static_cast<std::uint8_t>(c);
+        inode_seed *= 1099511628211ULL;
+    }
     switch (system_directory_at(directory)) {
     case SystemDirectory::system:
         entries.push_back({"Library", 4});
@@ -88,26 +93,24 @@ void DarwinServices::Impl::Directory::snapshot(const std::filesystem::path& dire
     for (auto& name : links) entries.push_back({std::move(name), 10});
 }
 
-std::uint64_t DarwinServices::Impl::Directory::read(transmute::GuestMemory& memory, std::uint64_t address) {
-    if (at >= size()) return 0;
-    // std::filesystem skips dot entries. They are part of Darwin's stream,
-    // including its seek positions, regardless of the host filesystem.
-    std::string_view name;
-    std::uint8_t type = 4;   // DT_DIR
-    if (at < 2) name = at ? ".." : ".";
-    else {
-        const auto& entry = entries[at - 2];
-        name = entry.name;
-        type = entry.type;
-    }
-    if (name.size() > 1023) throw ServiceError{erange};
-    memory.fill_bytes(address, 0, 1048);
-    memory.write64(address, at + 1);
-    memory.write64(address + 8, at + 1);
-    const auto record_size = static_cast<std::uint32_t>((22 + name.size() + 3) & ~3ULL);
-    memory.write32(address + 16, record_size | (static_cast<std::uint32_t>(name.size()) << 16));
+void DarwinServices::Impl::Directory::write_entry(transmute::GuestMemory& memory, std::uint64_t address,
+                                                 std::size_t index, std::uint32_t length) const {
+    const auto [name, type] = entry_at(index);
+    auto inode = inode_seed;
+    for (const auto c : name) { inode ^= static_cast<std::uint8_t>(c); inode *= 1099511628211ULL; }
+    memory.write64(address, inode ? inode : 1);
+    memory.write64(address + 8, index + 1);
+    memory.write32(address + 16, length | (static_cast<std::uint32_t>(name.size()) << 16));
     memory.write8(address + 20, type);
     put_text(memory, address + 21, name);
+}
+
+std::uint64_t DarwinServices::Impl::Directory::read(transmute::GuestMemory& memory, std::uint64_t address) {
+    if (at >= size()) return 0;
+    const auto length = entry_at(at).first.size();
+    if (length > 1023) throw ServiceError{erange};
+    memory.fill_bytes(address, 0, 1048);
+    write_entry(memory, address, at, static_cast<std::uint32_t>((22 + length + 3) & ~3ULL));
     ++at;
     return address;
 }
@@ -759,6 +762,50 @@ void DarwinServices::Impl::install_all() {
         return std::uint64_t{0};
     });
     install("_opendir", [this](auto& s, auto& m) { return new_directory(m, path(m, s.x[0])); }, 0);
+    // __getdirentries64 uses 8-byte records and a descriptor-owned cursor.
+    // Validate the complete result before writing it or advancing the cursor.
+    install("___getdirentries64", [this](auto& s, auto& m) -> std::uint64_t {
+        const auto record = file(static_cast<int>(s.x[0]));
+        std::lock_guard lock(record->mutex);
+        if (record->closed) throw ServiceError{ebadf};
+        if (!record->directory) throw ServiceError{enotdir};
+        if (!record->directory_cursor) record->directory_cursor = std::make_shared<DirectoryCursor>();
+        auto& cursor = *record->directory_cursor;
+        if (!cursor.listing) {
+            auto listing = std::make_shared<Directory>();
+            listing->snapshot(record->path);
+            cursor.listing = std::move(listing);
+        }
+        const auto& listing = *cursor.listing;
+        const auto record_size = [&](std::size_t index) {
+            const auto length = listing.entry_at(index).first.size();
+            if (length > 1023) throw ServiceError{erange};
+            return static_cast<std::uint32_t>((22 + length + 7) & ~7ULL);
+        };
+        auto next = cursor.position;
+        std::uint64_t bytes = 0;
+        while (next < listing.size()) {
+            const auto length = record_size(next);
+            if (length > s.x[2] - bytes) break;
+            bytes += length;
+            ++next;
+        }
+        if (!bytes && next < listing.size()) throw ServiceError{einval};
+        validate(m, s.x[1], bytes, true);
+        if (s.x[3]) {
+            validate(m, s.x[3], 8, true);
+            m.write64(s.x[3], cursor.position);
+        }
+        if (bytes) m.fill_bytes(s.x[1], 0, bytes);
+        auto address = s.x[1];
+        for (auto index = cursor.position; index < next; ++index) {
+            const auto length = record_size(index);
+            listing.write_entry(m, address, index, length);
+            address += length;
+        }
+        cursor.position = next;
+        return bytes;
+    });
     install("_readdir", [this](auto& s, auto& m) {
         std::lock_guard lock(mutex);
         const auto found = directories.find(s.x[0]);
