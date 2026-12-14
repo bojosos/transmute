@@ -4,6 +4,7 @@
 #include "alchemy/hash_map.hpp"
 #include "alchemy/perf.hpp"
 #include "alchemy/registration_audit.hpp"
+#include "objc/exception_handlers.hpp"
 
 #include <algorithm>
 #include <array>
@@ -1474,21 +1475,36 @@ struct ObjcRuntime::Impl {
         GuestMethodException(Address value, Address target) : primary(value), resume(target) {}
         const char* what() const noexcept override { return "Objective-C method threw outside a guest call"; }
     };
-    void invoke_runtime_method(Address implementation, Address receiver, Address selector, Address missing = 0) {
+    void invoke_runtime_method(Address implementation, Address receiver, Address sel, Address missing = 0) {
         // Keep host handlers and clients without an exception runtime on
         // the direct path. Never load a dylib just to guard a callback.
         if (!handler_table.find(implementation) && process.has_image_named("libc++abi.dylib")) {
             const auto run = cxx_runtime(missing ? "___alchemy_objc_run_resolver" : "___alchemy_objc_run_initializer");
             const auto resume = run ? cxx_runtime("___alchemy_objc_resume_initializer") : 0;
             if (resume) {
-                const auto primary = missing ? invoke_imp(run, {implementation, receiver, selector, missing})
-                                             : invoke_imp(run, {implementation, receiver, selector});
-                if (primary) throw GuestMethodException(primary, resume);
+                const auto thread = process.current_thread();
+                const auto& handlers = thread->objc_exception_handlers;
+                const auto previous = handlers.empty() ? 0 : handlers.back().token;
+                const auto primary = missing ? invoke_imp(run, {implementation, receiver, sel, missing})
+                                             : invoke_imp(run, {implementation, receiver, sel});
+                if (primary) {
+                    // This boundary catches in C++, so no ObjC personality
+                    // necessarily visited the escaping callback's frames.
+                    try {
+                        unwind_objc_handlers(*thread, [previous](const auto& entry) { return entry.token > previous; },
+                            [this](Address fn, Address context) { static_cast<void>(invoke_imp(fn, {0, context})); });
+                    } catch (...) {
+                        if (const auto drop = cxx_runtime("___cxa_decrement_exception_refcount"))
+                            static_cast<void>(invoke_imp(drop, {primary}));
+                        throw;
+                    }
+                    throw GuestMethodException(primary, resume);
+                }
                 return;
             }
         }
-        if (missing) static_cast<void>(invoke_imp(implementation, {receiver, selector, missing}));
-        else static_cast<void>(invoke_imp(implementation, {receiver, selector}));
+        if (missing) static_cast<void>(invoke_imp(implementation, {receiver, sel, missing}));
+        else static_cast<void>(invoke_imp(implementation, {receiver, sel}));
     }
     void initialize(Address address) {
         auto& value = class_record(address);
@@ -3411,6 +3427,7 @@ struct ObjcRuntime::Impl {
     Address uncaught_handler{}, exception_preprocessor{}, default_preprocessor{};
     // objc_setExceptionMatcher's matcher (none: the default) and the default's guest address.
     Address exception_matcher{}, default_matcher{};
+    std::atomic<Address> next_exception_token{1};
     std::atomic<bool> terminate_installed{false};
     // A libc++abi function, or 0 before it is loaded: a provider export, else the loaded guest
     // LLVM runtime's, found as dlsym(RTLD_DEFAULT) finds it (provider resolution sees provider
@@ -4805,6 +4822,21 @@ struct ObjcRuntime::Impl {
         // terminate handler below: the uncaught-exception handler, then an explicit stop with
         // the exception's name and reason.
         install_exceptions(function);
+        function("_objc_addExceptionHandler", [this](auto& s, auto&) {
+            if (!s.x[0]) throw std::runtime_error("objc_addExceptionHandler: null callback");
+            auto& handlers = process.current_thread()->objc_exception_handlers;
+            const auto token = next_exception_token.fetch_add(1, std::memory_order_relaxed);
+            handlers.push_back({token, s.sp, s.x[30], s.x[0], s.x[1]});
+            s.x[0] = token;
+        });
+        function("_objc_removeExceptionHandler", [this](auto& s, auto&) {
+            if (!s.x[0]) return;
+            auto& handlers = process.current_thread()->objc_exception_handlers;
+            const auto it = std::find_if(handlers.begin(), handlers.end(),
+                [&](const auto& entry) { return entry.token == s.x[0]; });
+            if (it == handlers.end()) throw std::runtime_error("objc_removeExceptionHandler: inactive token on this thread");
+            handlers.erase(it);
+        });
         function("_objc_exception_throw", [this](auto& s, auto& m) { throw_exception(s, m, s.x[0]); });
         function("_objc_exception_rethrow", [this](auto& s, auto&) {
             const auto rethrow = cxx_runtime("___cxa_rethrow");

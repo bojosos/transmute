@@ -455,6 +455,8 @@ public:
             throw ProcessError(45, "process fork requires a single guest main thread");
         if (thread->objc_initializing_depth)
             throw ProcessError(45, "active Objective-C class initialization at fork");
+        if (!thread->objc_exception_handlers.empty())
+            throw ProcessError(45, "active Objective-C exception handlers at fork");
         if constexpr (requires { engine.can_snapshot_fork(); }) {
             // A callback's saved outer registers and pending host work are
             // C++ state, even when its guest pool holds no objects.

@@ -116,6 +116,12 @@ struct ThreadContext {
     std::uint64_t pthread_storage{};
     std::uint64_t objc_initializing_array{};
     std::uint32_t objc_initializing_depth{};
+    // Alternate exception handlers belong to the registering guest thread
+    // and scope. The return PC distinguishes nested catches in one frame.
+    struct ObjcExceptionHandler {
+        std::uint64_t token, sp, return_pc, function, context;
+    };
+    std::vector<ObjcExceptionHandler> objc_exception_handlers;
 
     // Rebuild only runtime-owned links. A client may supply its own value
     // for the reserved pthread key. Never follow or overwrite that value.
