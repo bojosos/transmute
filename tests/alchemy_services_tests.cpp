@@ -1,6 +1,7 @@
 #include "alchemy/alchemy_root.hpp"
 #include "alchemy/darwin_services.hpp"
 #include "alchemy/engine_adapter.hpp"
+#include "alchemy/object_store.hpp"
 #include "alchemy/process.hpp"
 #include "alchemy/path.hpp"
 #include "alchemy/released_ranges.hpp"
@@ -839,10 +840,24 @@ void blocks_runtime() {
     auto& m = static_cast<transmute::GuestMemory&>(f.engine);
     const auto stack_isa = symbol(f, "__NSConcreteStackBlock"), global_isa = symbol(f, "__NSConcreteGlobalBlock");
     unsigned copies{}, disposals{};
+    bool fail_copy{}, fail_dispose{};
+    std::uint64_t rejected{};
     const auto copy_helper = f.context.install_function("test_block_copy", [&](auto& s, auto& memory) {
+        if (fail_copy) {
+            rejected = s.x[0];
+            throw std::runtime_error("test block copy failure");
+        }
         ++copies; memory.write64(s.x[0] + 32, memory.read64(s.x[1] + 32) + 1); s.x[0] = 0;
     });
-    const auto dispose_helper = f.context.install_function("test_block_dispose", [&](auto& s, auto&) { ++disposals; s.x[0] = 0; });
+    const auto dispose_helper = f.context.install_function("test_block_dispose", [&](auto& s, auto&) {
+        const auto address = s.x[0];
+        require(f.call("_malloc_size", {address}) == 40 && f.call("__Block_isDeallocating", {address}) &&
+                !f.call("__Block_tryRetain", {address}) && !f.call("__Block_copy", {address}),
+                "dispose helper saw freed storage or resurrected its block");
+        ++disposals;
+        if (fail_dispose) throw std::runtime_error("test block dispose failure");
+        s.x[0] = 0;
+    });
     const auto descriptor = f.context.allocate_guest(32);
     f.engine.write64(descriptor, 0); f.engine.write64(descriptor + 8, 40);
     f.engine.write64(descriptor + 16, copy_helper); f.engine.write64(descriptor + 24, dispose_helper);
@@ -851,13 +866,47 @@ void blocks_runtime() {
     f.engine.write64(block + 16, 0x1234); f.engine.write64(block + 24, descriptor); f.engine.write64(block + 32, 41);
     const auto heap = f.call("__Block_copy", {block});
     require(heap && heap != block && f.engine.read64(heap) == symbol(f, "__NSConcreteMallocBlock"), "Block_copy did not move the block to the heap");
+    require(f.call("_malloc_size", {heap}) == 40 && !f.call("_malloc_size", {block}), "promoted block has no malloc ownership");
     require(f.engine.read64(heap + 32) == 42 && copies == 1, "Block_copy did not run the copy helper");
     require((f.engine.read32(heap + 8) & 0xfffe) == 2 && (f.engine.read32(heap + 8) & (1U << 24)), "heap block reference count");
     require(f.call("__Block_copy", {heap}) == heap && (f.engine.read32(heap + 8) & 0xfffe) == 4, "Block_copy of a heap block retains it");
+    // A collection relinquishes one reference. The remaining owner releases through libSystem.
+    f.context.objects().adopt_forwarding(heap, 32, m.read64(heap),
+        [&](auto address) { f.call("__Block_copy", {address}); },
+        [&](auto address) {
+            const auto last = (m.read32(address + 8) & 0xfffe) == 2;
+            f.call("__Block_release", {address});
+            return last;
+        });
+    f.context.objects().release(heap);
+    require(f.engine.query_region(heap) && f.call("_malloc_size", {heap}) == 40 && f.context.objects().find(heap) &&
+            disposals == 0 && copies == 1, "first release freed or recopied the retained block");
     static_cast<void>(f.call("__Block_release", {heap}));
-    require(f.engine.query_region(heap).has_value() && disposals == 0, "first release freed the block");
-    static_cast<void>(f.call("__Block_release", {heap}));
-    require(!f.engine.query_region(heap) && disposals == 1, "last release did not dispose the block");
+    require(!f.engine.query_region(heap) && !f.call("_malloc_size", {heap}) && !f.context.objects().find(heap) &&
+            disposals == 1, "last release left block storage or forwarding state alive");
+
+    fail_copy = true;
+    try { f.call("__Block_copy", {block}); }
+    catch (const std::runtime_error& error) {
+        if (std::string_view(error.what()).find("test block copy failure") == std::string_view::npos) throw;
+        fail_copy = false;
+    }
+    require(!fail_copy && rejected && !f.call("_malloc_size", {rejected}) && !f.engine.query_region(rejected) &&
+            disposals == 1 && m.read64(block + 32) == 41, "failed copy leaked storage or disposed incomplete captures");
+    const auto retry = f.call("__Block_copy", {block});
+    bool cleared_associations{};
+    f.context.objects().set_association_clearer([&](auto address) {
+        cleared_associations = address == retry && f.call("_malloc_size", {address}) == 40;
+    });
+    fail_dispose = true;
+    try { f.call("__Block_release", {retry}); }
+    catch (const std::runtime_error& error) {
+        if (std::string_view(error.what()).find("test block dispose failure") == std::string_view::npos) throw;
+        fail_dispose = false;
+    }
+    f.context.objects().set_association_clearer({});
+    require(!fail_dispose && cleared_associations && copies == 2 && disposals == 2 && !f.call("_malloc_size", {retry}) &&
+            !f.engine.query_region(retry), "failed dispose left block ownership or associations alive");
     const auto global = f.context.allocate_guest(32);
     f.engine.write64(global, global_isa); f.engine.write32(global + 8, 1U << 28); f.engine.write64(global + 24, descriptor);
     require(f.call("__Block_copy", {global}) == global, "global blocks are not copied");
@@ -877,7 +926,6 @@ void blocks_runtime() {
     require(f.engine.query_region(moved).has_value(), "__block copy freed while the stack frame still references it");
     static_cast<void>(f.call("__Block_object_dispose", {byref, 8}));
     require(!f.engine.query_region(moved), "__block copy outlived its last reference");
-    static_cast<void>(m);
 }
 
 void mach_and_identity() {

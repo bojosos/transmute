@@ -10,6 +10,7 @@
 #include "alchemy/darwin_version.hpp"
 #include "alchemy/darwin_threads.hpp"
 #include "alchemy/engine_adapter.hpp"
+#include "alchemy/object_store.hpp"
 #include "alchemy/path.hpp"
 
 #include <algorithm>
@@ -21,6 +22,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <exception>
 #include <filesystem>
 #include <functional>
 #include <limits>
@@ -465,6 +467,41 @@ struct State : std::enable_shared_from_this<State> {
         if (!object) return;
         if (const auto release = find(objc_library, "_objc_release")) static_cast<void>(invoke(*release, {object}));
     }
+    // Guest helpers, libobjc and malloc zones can all reenter the Blocks runtime.
+    // Keep storage live until they are done and propagate the first failure.
+    void finish_block(transmute::GuestMemory& m, std::uint64_t block, std::uint32_t flags, bool weak,
+                      std::exception_ptr failure = {}) {
+        const auto cleanup = [&](auto action) {
+            try { action(); }
+            catch (...) { if (!failure) failure = std::current_exception(); }
+        };
+        if (flags & has_copy_dispose) {
+            // A failed copy helper unwinds its own partially constructed captures,
+            // but it may already have registered weak references to the new block.
+            if (failure) cleanup([&] {
+                std::lock_guard lock(block_mutex);
+                weak = weak_blocks.erase(block) != 0;
+                m.write32(block + 8, flags | deallocating);
+            });
+            else cleanup([&] { static_cast<void>(invoke(m.read64(m.read64(block + 24) + 24), {block})); });
+        }
+        cleanup([&] {
+            if (weak) {
+                if (const auto destruct = find(objc_library, "_objc_destructInstance")) {
+                    static_cast<void>(invoke(*destruct, {block}));
+                    return;
+                }
+            }
+            // A block can own Objective-C associations without having a weak
+            // reference or ever entering the object store as a CF value.
+            context.objects().clear_untracked_references(block);
+        });
+        // CF may have adopted the block even when the last release came directly
+        // through libSystem. Drop its forwarding record before malloc can reuse the address.
+        cleanup([&] { context.objects().retire_forwarding(context.objects().find(block)); });
+        cleanup([&] { guest_free(block); });
+        if (failure) std::rethrow_exception(failure);
+    }
     std::uint64_t block_copy(transmute::GuestMemory& m, std::uint64_t block) {
         if (!block) return 0;
         if (!accessible(m, block, 32, false)) throw std::runtime_error("_Block_copy received an invalid block");
@@ -472,7 +509,11 @@ struct State : std::enable_shared_from_this<State> {
         {
             std::lock_guard lock(block_mutex);
             flags = m.read32(block + 8);
-            if (flags & needs_free) { m.write32(block + 8, increment(flags)); return block; }
+            if (flags & needs_free) {
+                if (flags & deallocating) return 0;
+                m.write32(block + 8, increment(flags));
+                return block;
+            }
             if (flags & is_global) return block;
         }
         const auto descriptor = m.read64(block + 24);
@@ -480,14 +521,20 @@ struct State : std::enable_shared_from_this<State> {
             throw std::runtime_error("_Block_copy received a block with an invalid descriptor");
         const auto size = m.read64(descriptor + 8);
         if (size < 32 || size > string_limit) throw std::runtime_error("_Block_copy received an invalid block size");
-        const auto copy = context.allocate_guest(size, 16);
-        m.copy_bytes(copy, block, size);
-        m.write32(copy + 8, (flags & ~(refcount_mask | deallocating)) | needs_free | 2);
-        m.write64(copy, malloc_block_isa);
-        if (flags & has_copy_dispose) {
-            try { static_cast<void>(invoke(m.read64(descriptor + 16), {copy, block})); }
-            catch (...) { context.release_guest(copy); throw; }
-        }
+        // Give promoted blocks ordinary heap ownership. A separate mapping per
+        // small capture exhausts host mapping limits when many IMPs stay live.
+        const auto copy = guest_malloc(size);
+        const auto heap_flags = (flags & ~(refcount_mask | deallocating)) | needs_free;
+        bool helper_started{};
+        try {
+            m.copy_bytes(copy, block, size);
+            m.write32(copy + 8, heap_flags | 2);
+            m.write64(copy, malloc_block_isa);
+            if (flags & has_copy_dispose) {
+                helper_started = true;
+                static_cast<void>(invoke(m.read64(descriptor + 16), {copy, block}));
+            }
+        } catch (...) { finish_block(m, copy, helper_started ? heap_flags : 0, false, std::current_exception()); }
         return copy;
     }
     void block_release(transmute::GuestMemory& m, std::uint64_t block) {
@@ -506,12 +553,7 @@ struct State : std::enable_shared_from_this<State> {
             m.write32(block + 8, flags | deallocating);
             weak = weak_blocks.erase(block) != 0;
         }
-        if (flags & has_copy_dispose) static_cast<void>(invoke(m.read64(m.read64(block + 24) + 24), {block}));
-        // libobjc's destructInstance hook (_Block_use_RR2) clears the weak references to the block; only
-        // blocks that had one need it.
-        if (weak)
-            if (const auto destruct = find(objc_library, "_objc_destructInstance")) static_cast<void>(invoke(*destruct, {block}));
-        context.release_guest(block);
+        finish_block(m, block, flags, weak);
     }
     // __block variables: {isa, forwarding, flags, size, [keep, destroy], [layout], payload}.
     std::uint64_t byref_copy(transmute::GuestMemory& m, std::uint64_t source) {
