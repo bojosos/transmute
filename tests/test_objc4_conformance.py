@@ -11,7 +11,50 @@ import unittest
 from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts" / "conformance"))
+import fetch_sources
 from suites import _darwintest, objc4
+
+
+class ConformanceSources(unittest.TestCase):
+    def test_retry_uses_fresh_staging_and_publishes_only_verified_commit(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            target = root / "pinned"
+            entry = dict(git="unused", commit="a" * 40, tree_sha256=fetch_sources.tree_digest(root))
+            attempts = []
+
+            def git(command, **kwargs):
+                self.assertFalse(target.exists())
+                if "clone" in command:
+                    staging = Path(command[-1])
+                    staging.mkdir()
+                    (staging / ".git").mkdir()
+                    attempts.append(staging)
+                    if len(attempts) == 1:
+                        (staging / "partial").touch()
+                        return SimpleNamespace(returncode=128, stderr="Failed to connect to upstream")
+                    self.assertFalse(attempts[0].exists())
+                return SimpleNamespace(returncode=0, stdout=entry["commit"])
+
+            with patch.object(fetch_sources.subprocess, "run", side_effect=git), \
+                    patch.object(fetch_sources.time, "sleep") as pause:
+                self.assertIsNone(fetch_sources.fetch("test", entry, target))
+                pause.assert_called_once()
+            self.assertEqual(len(attempts), 2)
+            self.assertEqual(list(root.iterdir()), [target])
+            self.assertTrue((target / "src").is_dir())
+            self.assertIn(entry["commit"], (target / "SHA256").read_text())
+
+    def test_pin_mismatch_is_final_and_leaves_no_source_directory(self):
+        with tempfile.TemporaryDirectory() as directory:
+            target = Path(directory) / "pinned"
+            response = io.BytesIO(b"unexpected archive")
+            response.headers = {}
+            with patch.object(fetch_sources.urllib.request, "urlopen", return_value=response) as download:
+                error = fetch_sources.fetch("test", dict(url="unused/archive.tar.gz", sha256="0" * 64), target)
+            self.assertIn("SHA-256 mismatch", error)
+            download.assert_called_once()
+            self.assertFalse(target.exists())
 
 
 class ConformanceInventory(unittest.TestCase):

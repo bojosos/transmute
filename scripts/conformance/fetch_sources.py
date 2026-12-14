@@ -19,6 +19,7 @@ Usage:
 """
 import argparse
 import hashlib
+import http.client
 import json
 import os
 import pathlib
@@ -27,6 +28,8 @@ import subprocess
 import sys
 import tarfile
 import tempfile
+import time
+import urllib.error
 import urllib.request
 
 HERE = pathlib.Path(__file__).resolve().parent
@@ -98,11 +101,16 @@ def fetch_git(name, entry, target):
     staging = target / "src.staging"
     target.mkdir(parents=True)
     git = ["git", "-c", "core.autocrlf=false", "-c", "core.symlinks=false"]
-    for cmd in ([*git, "clone", "-q", "--no-checkout", entry["git"], str(staging)],
-                [*git, "-C", str(staging), "checkout", "-q", "--detach", entry["commit"]]):
-        proc = subprocess.run(cmd, capture_output=True, text=True)
+    for action, cmd in (("clone", [*git, "clone", "-q", "--no-checkout", entry["git"], str(staging)]),
+                        ("checkout", [*git, "-C", str(staging), "checkout", "-q", "--detach", entry["commit"]])):
+        proc = subprocess.run(cmd, capture_output=True, text=True, timeout=180)
         if proc.returncode != 0:
-            return f"{name}: {' '.join(cmd[3:5])} failed: {proc.stderr.strip()}"
+            error = f"git {action} failed: {proc.stderr.strip()}"
+            if action == "clone" and any(reason in proc.stderr.lower() for reason in (
+                    "failed to connect", "could not resolve host", "timed out", "connection reset",
+                    "early eof", "http 502", "http 503", "http 504")):
+                raise ConnectionError(error)
+            return f"{name}: {error}"
     head = subprocess.run([*git, "-C", str(staging), "rev-parse", "HEAD"], capture_output=True,
                           text=True).stdout.strip()
     if head != entry["commit"]:
@@ -119,7 +127,29 @@ def fetch_git(name, entry, target):
 
 
 def fetch(name, entry, target):
-    """Returns an error message, or None."""
+    """Publish only a complete verified source. Never reuse a partial clone or download."""
+    target.parent.mkdir(parents=True, exist_ok=True)
+    for attempt in range(3):
+        try:
+            # Siblings share a volume, so publishing the entire directory is a rename.
+            with tempfile.TemporaryDirectory(dir=target.parent, prefix=".fetch-") as directory:
+                staged = pathlib.Path(directory) / "source"
+                error = fetch_once(name, entry, staged)
+                if error:
+                    return error
+                staged.rename(target)
+                return None
+        except (urllib.error.URLError, ConnectionError, TimeoutError, http.client.IncompleteRead,
+                subprocess.TimeoutExpired) as exc:
+            retry = not isinstance(exc, urllib.error.HTTPError) or exc.code in (408, 429, 500, 502, 503, 504)
+            if not retry or attempt == 2:
+                return f"{name}: {exc}"
+            delay = 2 ** (attempt + 1)
+            print(f"{name}: {exc}, retrying in {delay}s", file=sys.stderr)
+            time.sleep(delay)
+
+
+def fetch_once(name, entry, target):
     if "git" in entry:
         return fetch_git(name, entry, target)
     url = entry["url"]
@@ -127,6 +157,9 @@ def fetch(name, entry, target):
     target.mkdir(parents=True)
     with urllib.request.urlopen(url, timeout=120) as response, open(archive, "wb") as f:
         shutil.copyfileobj(response, f)
+        length = response.headers.get("Content-Length")
+        if length and f.tell() != int(length):
+            raise ConnectionError(f"short download ({f.tell()} of {length} bytes)")
     got = hashlib.sha256(archive.read_bytes()).hexdigest()
     if "sha256" in entry and got != entry["sha256"]:
         return f"{name}: archive SHA-256 mismatch ({got}, pinned {entry['sha256']}); not extracted"
@@ -179,6 +212,10 @@ def main():
             continue
         target = args.sources / entry["dir"]
         if target.exists():
+            if not (target / "src").is_dir():
+                print(f"{name}: incomplete source directory {target} (missing src)", file=sys.stderr)
+                failed = True
+                continue
             print(f"{name}: {target} exists")
             continue
         error = fetch(name, entry, target)

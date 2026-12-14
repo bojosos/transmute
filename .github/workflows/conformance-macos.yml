@@ -44,14 +44,22 @@ jobs:
     steps:
       - uses: actions/checkout@v5
 
+      # Use the same Windows source cache and key as the translated jobs.
+      # Keep the built sysroot, tests and corresponding source outside it.
+      - name: Cache sources
+        uses: actions/cache@v4
+        with:
+          path: ${{ runner.temp }}/conformance-sources
+          key: conformance-sources-${{ hashFiles('scripts/conformance/sources.json') }}
+
       - name: Fetch sources (official upstreams, pinned content)
         run: |
-          python -I scripts/conformance/fetch_sources.py --sources "$env:RUNNER_TEMP\conformance"
+          python -I scripts/conformance/fetch_sources.py --sources "$env:RUNNER_TEMP\conformance-sources"
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
       - name: Build sysroot (Apple open-source headers)
         run: |
-          python -I scripts/conformance/build_sysroot.py --sources "$env:RUNNER_TEMP\conformance" --out "$env:RUNNER_TEMP\conformance\out\sysroot"
+          python -I scripts/conformance/build_sysroot.py --sources "$env:RUNNER_TEMP\conformance-sources" --out "$env:RUNNER_TEMP\conformance\out\sysroot"
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
       - uses: actions/download-artifact@v4
@@ -66,7 +74,7 @@ jobs:
           New-Item -ItemType Directory -Force artifacts | Out-Null
           tar.exe -xf "$env:RUNNER_TEMP\guest-llvm.tar" -C artifacts
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
-          python -I scripts/conformance/conformance.py build all --sources "$env:RUNNER_TEMP\conformance" --out "$env:RUNNER_TEMP\conformance\out"
+          python -I scripts/conformance/conformance.py build all --sources "$env:RUNNER_TEMP\conformance-sources" --out "$env:RUNNER_TEMP\conformance\out"
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
       # The repository is public, so this artifact is public too: any signed-in GitHub user can
@@ -77,7 +85,7 @@ jobs:
       # ship as programs only.
       - name: Add corresponding source for copyleft suites
         run: |
-          python -I scripts/conformance/fetch_sources.py --sources "$env:RUNNER_TEMP\conformance" --copy-copyleft "$env:RUNNER_TEMP\conformance\out\corresponding-source"
+          python -I scripts/conformance/fetch_sources.py --sources "$env:RUNNER_TEMP\conformance-sources" --copy-copyleft "$env:RUNNER_TEMP\conformance\out\corresponding-source"
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
       # Built programs, their test lists and the corresponding source above: no sysroot, no objects.
