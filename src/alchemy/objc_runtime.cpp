@@ -28,11 +28,13 @@
 #include <random>
 #include <set>
 #include <shared_mutex>
+#include <span>
 #include <sstream>
 #include <thread>
 #include <unordered_map>
 #include <unordered_set>
 #include <utility>
+#include <variant>
 
 namespace alchemy {
 namespace {
@@ -480,8 +482,42 @@ struct ObjcRuntime::Impl {
         Address external_retain;  // retainWeakReference for guest-managed storage
         bool block;               // uses the Blocks runtime's reference count
     };
+    // Most objects have only a few weak slots. Keep them in the map node
+    // until the first spill, then reuse the vector until the last removal.
+    struct WeakReferrers {
+        struct Inline { std::array<Address, 3> slots; std::size_t count; };
+        std::variant<Inline, std::vector<Address>> storage{Inline{}};
+
+        void add(Address location) {
+            if (auto* local = std::get_if<Inline>(&storage)) {
+                if (local->count < local->slots.size()) {
+                    local->slots[local->count++] = location;
+                    return;
+                }
+                std::vector<Address> grown;
+                grown.reserve(local->count * 2);
+                grown.assign(local->slots.begin(), local->slots.end());
+                storage = std::move(grown);
+            }
+            std::get<std::vector<Address>>(storage).push_back(location);
+        }
+        bool remove_and_test_empty(Address location) {
+            if (auto* local = std::get_if<Inline>(&storage)) {
+                auto* first = local->slots.data();
+                local->count = static_cast<std::size_t>(std::remove(first, first + local->count, location) - first);
+                return !local->count;
+            }
+            auto& grown = std::get<std::vector<Address>>(storage);
+            std::erase(grown, location);
+            return grown.empty();
+        }
+        std::span<const Address> locations() const {
+            if (const auto* local = std::get_if<Inline>(&storage)) return {local->slots.data(), local->count};
+            return std::get<std::vector<Address>>(storage);
+        }
+    };
     std::unordered_map<Address, WeakTarget> weak_targets;
-    std::unordered_map<Address, std::vector<Address>> weak_referrers;
+    std::unordered_map<Address, WeakReferrers> weak_referrers;
     std::mutex monitor_mutex;
     std::unordered_map<Address, std::shared_ptr<Monitor>> monitors;
     // Hooks the Swift runtime installs (objc_setHook_*); guest functions.
@@ -2548,17 +2584,15 @@ struct ObjcRuntime::Impl {
                 found->second = target;
                 return;
             }
-            if (const auto referrers = weak_referrers.find(found->second.object); referrers != weak_referrers.end()) {
-                auto& list = referrers->second;
-                std::erase(list, location);
-                if (list.empty()) weak_referrers.erase(referrers);
-            }
+            if (const auto referrers = weak_referrers.find(found->second.object);
+                referrers != weak_referrers.end() && referrers->second.remove_and_test_empty(location))
+                weak_referrers.erase(referrers);
             if (target.object) found->second = target;
             else weak_targets.erase(found);
         } else if (target.object) {
             weak_targets.emplace(location, target);
         }
-        if (target.object) weak_referrers[target.object].push_back(location);
+        if (target.object) weak_referrers[target.object].add(location);
     }
     bool is_block(Address object) { return object && !immortal(object) && class_record(object_class(object)).block; }
     // Blocks keep their references in their flag word. For other objects the
@@ -2695,7 +2729,7 @@ struct ObjcRuntime::Impl {
         const auto found = weak_referrers.find(object);
         if (found == weak_referrers.end()) return;
         Address mismatch{}, actual{};
-        for (const auto location : found->second) {
+        for (const auto location : found->second.locations()) {
             const auto target = weak_targets.find(location);
             if (target == weak_targets.end() || target->second.object != object) continue;
             try {

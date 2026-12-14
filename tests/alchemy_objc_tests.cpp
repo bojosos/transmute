@@ -414,6 +414,47 @@ void test_weak_store_callbacks(bool rename) {
     f.call("_objc_release", {object});
     require(!f.engine.read64(slot), "weak callback leaked the target or lost the registration");
 }
+void test_weak_referrers() {
+    Fixture f;
+    const auto root = f.runtime.find_class("NSObject");
+    const auto cls = f.runtime.register_native_class("WeakListOwner", root);
+    const auto other = f.runtime.allocate(root), storage = f.process.allocate_guest(13 * sizeof(Address));
+    f.engine.fill_bytes(storage, 0, 13 * sizeof(Address));
+    const auto slot = [storage](unsigned i) { return storage + i * sizeof(Address); };
+    unsigned notifications{};
+    static_cast<void>(f.runtime.add_native_method(cls, "allowsWeakReference", [](auto& s, auto&) {
+        s.x[0] = 1;
+    }, false, "B@:"));
+    static_cast<void>(f.runtime.add_native_method(cls, "_setWeaklyReferenced", [&](auto& s, auto& memory) {
+        if (++notifications == 3) {
+            require(memory.read64(slot(2)) == s.x[0], "weak notification ran before publication");
+            // Grow this object's list and reassign an earlier slot before
+            // returning to the outer store. The next store repeats slot 3.
+            f.call("_objc_initWeak", {slot(3), s.x[0]});
+            f.call("_objc_storeWeak", {slot(1), other});
+        }
+    }, false, "v@:"));
+    const auto object = f.runtime.allocate(cls);
+    for (unsigned i = 0; i < 12; ++i) f.call("_objc_storeWeak", {slot(i), object});
+    f.call("_objc_storeWeak", {slot(0), object});
+    f.call("_objc_destroyWeak", {slot(0)});
+    f.call("_objc_storeWeak", {slot(6), 0});
+    f.call("_objc_moveWeak", {slot(2), slot(11)});
+    f.call("_objc_copyWeak", {slot(12), slot(9)});
+    const auto pin = f.call("_objc_loadWeakRetained", {slot(12)});
+    require(notifications == 15 && pin == object && f.process.objects().require(object)->references == 2,
+            "weak registration growth changed callback or pin counts");
+    f.call("_objc_release", {object});
+    require(f.engine.read64(slot(2)) == pin && !f.engine.read64(slot(6)) && !f.engine.read64(slot(11)),
+            "weak move, removal or pin lost across registration growth");
+    f.call("_objc_release", {pin});
+    require(f.engine.read64(slot(0)) == object && f.engine.read64(slot(1)) == other,
+            "weak teardown cleared a destroyed or reassigned slot");
+    for (unsigned i = 2; i < 13; ++i)
+        require(!f.engine.read64(slot(i)), "weak teardown missed a registration");
+    f.call("_objc_release", {other});
+    require(!f.engine.read64(slot(1)), "reentrant weak store lost its new registration");
+}
 void test_ownership_and_pools() {
     Fixture f; unsigned destroyed{};
     const auto cls = f.runtime.register_native_class("Ownership", f.runtime.find_class("NSObject"));
@@ -2426,6 +2467,7 @@ int main() {
         test_weak_destination_reuse();
         test_weak_store_callbacks(false);
         test_weak_store_callbacks(true);
+        test_weak_referrers();
         test_ownership_and_pools();
         test_registration_pool();
         test_autorelease_lifetime();
