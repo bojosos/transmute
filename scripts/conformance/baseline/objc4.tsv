@@ -3,8 +3,8 @@
 # on Darwin; the note says which), BUILD (does not build yet), SKIP.
 objc4/00-defines	SKIP	fw-system	TEST_BUILD recipe needs the shell or test.pl internals
 objc4/01-headers	SKIP	fw-system	TEST_BUILD recipe needs the shell or test.pl internals
-objc4/02-concurrentcat	BUILD	fw-system	C:/dev/conformance/out/objc4/test/02-concurrentcat.m:31:10: fatal error: 'Foundation/Foundation.h' file not found
-objc4/03-load-parallel	FAIL	fw-system	BAD: dlopen failed: Objective-C instance layout of C_a_6 (start 0, size 0) overlaps its superclass or isa
+objc4/02-concurrentcat	PASS	fw-system
+objc4/03-load-parallel	PASS	fw-system
 objc4/04-load-image-notification	PASS	fw-system
 objc4/05-load-image-notification2	PASS	fw-system
 objc4/06-ARCLayoutsWithoutWeak	PASS	fw-system
@@ -23,7 +23,7 @@ objc4/associationForbidden	PASS	fw-system
 objc4/associationForbidden2	PASS	fw-system
 objc4/associationForbidden3	PASS	fw-system
 objc4/associationForbidden4	PASS	fw-system
-objc4/atomicProperty	BUILD	fw-system	ld64.lld: error: library not found for -lc++
+objc4/atomicProperty	PASS	fw-system
 objc4/badAltHandler	SKIP	fw-system	TEST_CONFIG ARCH=x86_64
 objc4/badCache	BUILD	fw-system	C:\dev\conformance\out\objc4\test\badCache.m:18:10: fatal error: 'malloc_private.h' file not found
 objc4/badPool	PASS	fw-system
@@ -43,9 +43,9 @@ objc4/blocksAsImps	BUILD	fw-system	C:\dev\conformance\out\objc4\test\blocksAsImp
 objc4/bool	PASS	fw-system	
 objc4/cache-sel-hash	PASS	fw-system
 objc4/cacheflush	PASS	fw-system	
-objc4/cacheflush-constant	BUILD	fw-system	C:\dev\conformance\out\objc4\test\cacheflush-constant.m:16:10: fatal error: 'Foundation/Foundation.h' file not found
+objc4/cacheflush-constant	PASS	fw-system
 objc4/category	PASS	fw-system
-objc4/cdtors	BUILD	fw-system	ld64.lld: error: library not found for -lc++
+objc4/cdtors	PASS	fw-system
 objc4/classgetclass	PASS	fw-system
 objc4/classname	PASS	fw-system
 objc4/classpair	BUILD	fw-system	ld64.lld: error: library not found for -lc++
@@ -76,7 +76,7 @@ objc4/duplicatedClasses2	PASS	fw-system
 objc4/duplicatedClasses3	PASS	fw-system
 objc4/enumClasses	XFAIL	fw-system	fails on real macOS too (FAIL); under Alchemy: BAD: failed assertion 'hasClaws != 3' (0x00000000 != 0x00000003) at enumClasses.m:250
 objc4/enumDynamicClasses	SKIP	fw-system	Swift test
-objc4/exc	FAIL	fw-system	alchemy: Mach-O: unresolved strong import __objc_flush_caches from library ordinal -2
+objc4/exc	PASS	fw-system
 objc4/exchangeImp	PASS	fw-system
 objc4/fakeRealizedClass	PASS	fw-system
 objc4/fakeRealizedClass2	PASS	fw-system
@@ -88,8 +88,8 @@ objc4/forkInitializeDisabled	SKIP	fw-system	TEST_CONFIG ARCH=x86_64
 objc4/forkInitializeSingleThreaded	FAIL	fw-system	alchemy: Objective-C instance layout of BlockingRootClass (start 0, size 0) overlaps its superclass or isa
 objc4/forkSync	FAIL	fw-system	BAD: fork failed (errno 78 Function not implemented)
 objc4/forward	PASS	fw-system
-objc4/forwardDefault	FAIL	fw-system	alchemy: unsupported Objective-C message +[NSObject fakeorama] (doesNotRecognizeSelector:) during synthetic guest call 0x710000034190 [guest pc 0x710000034190, thread 1]
-objc4/forwardDefaultStret	FAIL	fw-system	alchemy: unsupported Objective-C message +[NSObject fakeorama] (doesNotRecognizeSelector:) during synthetic guest call 0x710000034190 [guest pc 0x710000034190, thread 1]
+objc4/forwardDefault	PASS	fw-system
+objc4/forwardDefaultStret	PASS	fw-system
 objc4/future	BUILD	fw-system	ld64.lld: error: library not found for -ld_classic
 objc4/gdb	PASS	fw-system
 objc4/getClassHook	PASS	fw-system
@@ -99,12 +99,12 @@ objc4/imageAPIs	PASS	fw-system
 objc4/imageorder	PASS	fw-system
 objc4/imports	SKIP	fw-system	TEST_BUILD recipe needs the shell or test.pl internals
 objc4/include-warnings	SKIP	fw-system	TEST_BUILD recipe needs the shell or test.pl internals
-objc4/includes	BUILD	fw-system	C:\dev\conformance\out\objc4\test\includes.c:14:10: fatal error: 'objc/List.h' file not found
-objc4/includes-objc2	BUILD	fw-system	C:\dev\conformance\out\objc4\test\includes.c:14:10: fatal error: 'objc/List.h' file not found
+objc4/includes	PASS	fw-system
+objc4/includes-objc2	PASS	fw-system
 objc4/initialize	FAIL	fw-system	alchemy: Objective-C message forwarding does not end: +[Super4 resolveClassMethod:] during synthetic guest call 0x710000034190 during synthetic guest call 0x710000034190 during synthetic guest call 0x710000034190 during synthetic guest call 0x710000034190 during synthetic guest call 0x710000034190 d
 objc4/initialize-autorelease	PASS	fw-system
 objc4/initializePriorityDonation	FAIL	fw-system	alchemy: Darwin abort requested SIGABRT; signal delivery is unsupported during synthetic guest call 0x710000001350 [guest pc 0x710000001350, thread 1]
-objc4/initializeVersusWeak	BUILD	fw-system	C:\dev\conformance\out\objc4\test\initializeVersusWeak.m:11:10: fatal error: 'Foundation/Foundation.h' file not found
+objc4/initializeVersusWeak	PASS	fw-system
 objc4/instanceSize	PASS	fw-system
 objc4/isaValidation	BUILD	fw-system	ld64.lld: error: library not found for -lc++
 objc4/ismeta	PASS	fw-system	
@@ -130,14 +130,14 @@ objc4/nilAPIArgs	PASS	fw-system
 objc4/nonpointerisa	BUILD	fw-system	C:\dev\conformance\out\objc4\test\nonpointerisa.m:8:10: fatal error: 'Foundation/Foundation.h' file not found
 objc4/nopool	PASS	fw-system
 objc4/nscdtors	BUILD	fw-system	C:\dev\conformance\out\objc4\test\cdtors.mm:4:10: fatal error: 'Foundation/Foundation.h' file not found
-objc4/nsexc	BUILD	fw-system	C:\dev\conformance\out\objc4\test\exc.m:18:10: fatal error: 'Foundation/Foundation.h' file not found
+objc4/nsexc	PASS	fw-system
 objc4/nsobject	PASS	fw-system
 objc4/nsprotocol	PASS	fw-system	
 objc4/objectCopy	PASS	fw-system
 objc4/osVersion	BUILD	fw-system	C:\dev\conformance\out\objc4\test\osVersion.m:5:10: fatal error: 'mach-o/dyld_priv.h' file not found
 objc4/partiallyRealizedClass	PASS	fw-system	
-objc4/patch-class-root	FAIL	fw-system	alchemy: Mach-O: unresolved strong import __objc_patch_root_of_class from library ordinal -2
-objc4/preAttachedCategories	BUILD	fw-system	C:\dev\conformance\out\objc4\test\preAttachedCategories.mm:6:10: fatal error: 'Foundation/Foundation.h' file not found
+objc4/patch-class-root	PASS	fw-system
+objc4/preAttachedCategories	PASS	fw-system
 objc4/preopt-caches	SKIP	fw-system	TEST_CONFIG OS=iphoneos
 objc4/property	PASS	fw-system	
 objc4/propertyDesc	PASS	fw-system
@@ -154,24 +154,24 @@ objc4/release-race	FAIL	fw-system	timed out
 objc4/release-workaround	SKIP	fw-system	TEST_CONFIG ARCH=x86_64
 objc4/resolve	PASS	fw-system	
 objc4/restartableRangesSynchronizeStress	FAIL	fw-system	alchemy: Mach-O: unresolved strong import _objc_msgLookup from library ordinal -2
-objc4/restartableRangesSynchronizeStress2	FAIL	fw-system	alchemy: Mach-O: unresolved strong import __objc_flush_caches from library ordinal -2
+objc4/restartableRangesSynchronizeStress2	PASS	fw-system
 objc4/retain-release-helpers	FAIL	fw-system	alchemy: unsupported Objective-C message -[OverriddenRetainReleaseChecker _isDeallocating] (doesNotRecognizeSelector:) during synthetic guest call 0x710000034190 during synthetic guest call 0x710000006650 [guest pc 0x710000006650, thread 1]
 objc4/rootMissingCategoryClass	FAIL	fw-system	alchemy: unknown Objective-C class address
 objc4/rootMissingSuperclass	FAIL	fw-system	alchemy: Objective-C metadata: null metadata pointer
-objc4/rr-autorelease	BUILD	fw-system	C:\dev\conformance\out\objc4\test\rr-autorelease2.m:23:10: fatal error: 'Foundation/Foundation.h' file not found
+objc4/rr-autorelease	PASS	fw-system
 objc4/rr-autorelease-fast	PASS	fw-system
 objc4/rr-autorelease-fastarc	SKIP	fw-system	TEST_DISABLED pending clang support for rdar://20530049
-objc4/rr-autorelease-stacklogging	BUILD	fw-system	C:\dev\conformance\out\objc4\test\rr-autorelease2.m:23:10: fatal error: 'Foundation/Foundation.h' file not found
-objc4/rr-nsautorelease	BUILD	fw-system	C:\dev\conformance\out\objc4\test\rr-autorelease2.m:23:10: fatal error: 'Foundation/Foundation.h' file not found
+objc4/rr-autorelease-stacklogging	PASS	fw-system
+objc4/rr-nsautorelease	PASS	fw-system
 objc4/rr-sidetable	SKIP	fw-system	TEST_CONFIG ARCH=x86_64
-objc4/runtime	BUILD	fw-system	C:\dev\conformance\out\objc4\test\runtime.m:20:10: fatal error: 'mach-o/ldsyms.h' file not found
+objc4/runtime	PASS	fw-system
 objc4/sel	PASS	fw-system
 objc4/setAssociatedObjectHook	PASS	fw-system
 objc4/setSuper	PASS	fw-system	
 objc4/signedMethodSelectors	PASS	fw-system	
-objc4/subscripting	FAIL	fw-system	Unresolved __Unwind_Resume without the guest LLVM runtime (passes with the runtime)
+objc4/subscripting	PASS	fw-system
 objc4/super	PASS	fw-system	
-objc4/supported-inline-refcnt	BUILD	fw-system	C:\dev\conformance\out\objc4\test\supported-inline-refcnt.m:10:10: fatal error: 'CoreFoundation/CoreFoundation.h' file not found
+objc4/supported-inline-refcnt	PASS	fw-system
 objc4/swift-allocateClassPair	SKIP	fw-system	Swift test
 objc4/swiftMetaMeta	SKIP	fw-system	TEST_CONFIG ARCH=arm64e
 objc4/swiftMetadataInitializer	PASS	fw-system
@@ -180,15 +180,15 @@ objc4/swiftStubClassList	PASS	fw-system
 objc4/swiftobject-no-custom-core	BUILD	fw-system	ld64.lld: error: library not found for -lc++
 objc4/sync-error-checking	PASS	fw-system
 objc4/synchronized	PASS	fw-system	
-objc4/synchronized-counter	BUILD	fw-system	C:\dev\conformance\out\objc4\test\synchronized-counter.m:11:10: fatal error: 'System/pthread_machdep.h' file not found
+objc4/synchronized-counter	PASS	fw-system
 objc4/synchronized-grid	PASS	fw-system	
-objc4/taggedNSPointers	BUILD	fw-system	C:\dev\conformance\out\objc4\test\taggedNSPointers.m:6:9: fatal error: 'Foundation/Foundation.h' file not found
+objc4/taggedNSPointers	PASS	fw-system
 objc4/taggedPointers	PASS	fw-system
 objc4/taggedPointersAllClasses	PASS	fw-system
 objc4/taggedPointersDisabled	PASS	fw-system
 objc4/taggedPointersTagObfuscationDisabled	PASS	fw-system
 objc4/tbi	SKIP	fw-system	TEST_CONFIG OS=iphoneos
-objc4/unexpectedBuildOutput	BUILD	fw-system	C:\dev\conformance\out\objc4\test\unexpectedBuildOutput.mm:5:10: fatal error: 'Foundation/Foundation.h' file not found
+objc4/unexpectedBuildOutput	PASS	fw-system
 objc4/uniquelyref	PASS	fw-system	Shared immutable NSNumber values satisfy ownership checks without tagged storage
 objc4/unload	SKIP	fw-system	TEST_BUILD recipe needs the shell or test.pl internals
 objc4/unrealizedClassSafety	XFAIL	fw-system	fails on real macOS too (FAIL); under Alchemy: alchemy: Mach-O: unresolved strong import __class_getIvarMemoryManagement from library ordinal -2

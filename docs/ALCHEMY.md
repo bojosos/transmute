@@ -307,12 +307,23 @@ milestone verification logs are preserved in
 ### Upstream regression requirements, 2026-12-14
 
 The [Apple libc baseline](../scripts/conformance/baseline/libc_apple.tsv)
-now requires 182 of 330 entries to pass, up from 169. The
-[objc4 baseline](../scripts/conformance/baseline/objc4.tsv) requires 111 of
-202, up from 107. These changes cover directory traversal, path handling
-and Objective-C runtime metadata. The totals include cases with separate
-build, skip and expected-failure statuses. Push CI checks passing entries
-with `--quick`. The two inventories differ from the filtered runs below.
+requires 271 of 330 recorded cases to pass. The
+[objc4 baseline](../scripts/conformance/baseline/objc4.tsv) requires 135 of
+202. We promoted 89 libc and 24 Objective-C cases after matching the same
+names on [Apple Silicon](https://github.com/salatka23/transmute/actions/runs/49364390930),
+Windows and Linux in [two](https://github.com/salatka23/transmute/actions/runs/49351334729)
+[separate runs](https://github.com/salatka23/transmute/actions/runs/49357115890)
+and on Linux in [two](https://github.com/salatka23/transmute/actions/runs/49366038538)
+[follow-ups](https://github.com/salatka23/transmute/actions/runs/49368630109).
+These links document individual case results. Some runs also found unrelated
+regressions. A failure in a required case blocks the build.
+
+The totals include build failures, skips and expected failures. Two recorded
+libc cases target iOS or arm64e and drop out of the compiled macOS arm64
+inventory after preprocessing. Push CI uses `--quick`, which omits most
+cases outside the required set. A full run can pass more than the baseline
+requires. See the [conformance guide](../scripts/conformance/README.md)
+for the comparison by test name.
 
 ### Selected upstream checks on Windows x64, 2026-12-13
 

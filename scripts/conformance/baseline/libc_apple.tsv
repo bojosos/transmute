@@ -11,16 +11,16 @@ libc_apple/abort_tests/abort_workqueue_corrupt_test_full	BUILD	fw-system	C:\dev\
 libc_apple/abort_tests/abort_workqueue_corrupt_test_sig	BUILD	fw-system	C:\dev\conformance\out\libc_apple\src\abort_tests.c:9:10: fatal error: 'platform/string.h' file not found
 libc_apple/abort_tests/abort_workqueue_handler_test_full	BUILD	fw-system	C:\dev\conformance\out\libc_apple\src\abort_tests.c:9:10: fatal error: 'platform/string.h' file not found
 libc_apple/abort_tests/abort_workqueue_test	BUILD	fw-system	C:\dev\conformance\out\libc_apple\src\abort_tests.c:9:10: fatal error: 'platform/string.h' file not found
-libc_apple/acl_tests/acl_bad_test	FAIL	fw-system	alchemy: Mach-O: unresolved strong import _acl_from_text from library ordinal -2
+libc_apple/acl_tests/acl_bad_test	PASS	fw-system
 libc_apple/arc4random/arc4random_fork	FAIL	fw-system	[FAIL] C:\dev\conformance\out\libc_apple\src\arc4random.c:98: T_FAIL: fork() failed
 libc_apple/arc4random/arc4random_stats	PASS	fw-system	
 libc_apple/arc4random/arc4random_stress	PASS	fw-system	
-libc_apple/assumes_legacy/os_crash_sanity_legacy	FAIL	fw-system	alchemy: Mach-O: unresolved strong import __os_crash_callback from library ordinal -2
-libc_apple/backtrace/backtrace	BUILD	fw-system	C:\dev\conformance\out\libc_apple\src\backtrace.c:5:10: fatal error: 'mach-o/dyld_priv.h' file not found
-libc_apple/backtrace/backtrace_async	BUILD	fw-system	C:\dev\conformance\out\libc_apple\src\backtrace.c:5:10: fatal error: 'mach-o/dyld_priv.h' file not found
+libc_apple/assumes_legacy/os_crash_sanity_legacy	PASS	fw-system
+libc_apple/backtrace/backtrace	PASS	fw-system
+libc_apple/backtrace/backtrace_async	PASS	fw-system
 libc_apple/backtrace/backtrace_from_fp	BUILD	fw-system	C:\dev\conformance\out\libc_apple\src\backtrace.c:5:10: fatal error: 'mach-o/dyld_priv.h' file not found
-libc_apple/backtrace/backtrace_image_offsets	BUILD	fw-system	C:\dev\conformance\out\libc_apple\src\backtrace.c:5:10: fatal error: 'mach-o/dyld_priv.h' file not found
-libc_apple/backtrace/backtrace_symbols	BUILD	fw-system	C:\dev\conformance\out\libc_apple\src\backtrace.c:5:10: fatal error: 'mach-o/dyld_priv.h' file not found
+libc_apple/backtrace/backtrace_image_offsets	PASS	fw-system
+libc_apple/backtrace/backtrace_symbols	PASS	fw-system
 libc_apple/basename_r/basename_r_null	PASS	fw-system
 libc_apple/basename_r/basename_r_pathlen	PASS	fw-system
 libc_apple/clock/clock_getres	PASS	fw-system	
@@ -32,42 +32,42 @@ libc_apple/clock/clock_gettime_nsec_np	PASS	fw-system
 libc_apple/clock/clock_gettime_realtime	PASS	fw-system	
 libc_apple/clock/clock_gettime_uptime_raw	PASS	fw-system	
 libc_apple/clock/clock_settime_negative	XFAIL	fw-system	fails on real macOS too (FAIL); under Alchemy: [FAIL] C:\dev\conformance\out\libc_apple\src\clock.c:268: clock_settime(_CLOCK_REALTIME, &old) == 0 (errno -1: Unknown error: -1)
-libc_apple/clock/clock_settime_other	FAIL	fw-system	[FAIL] C:\dev\conformance\out\libc_apple\src\clock.c:234: (*__error()) == 22 (1 vs 22)
+libc_apple/clock/clock_settime_other	PASS	fw-system
 libc_apple/clock/clock_settime_realtime	XFAIL	fw-system	fails on real macOS too (FAIL); under Alchemy: [FAIL] C:\dev\conformance\out\libc_apple\src\clock.c:222: clock_settime(_CLOCK_REALTIME, &ts) == 0 (errno -1: Unknown error: -1)
-libc_apple/collate/collate_equivalence	FAIL	fw-system	alchemy: Mach-O: unresolved strong import ___collate_lookup from library ordinal -2
-libc_apple/collate/collate_lookup	FAIL	fw-system	alchemy: Mach-O: unresolved strong import ___collate_lookup from library ordinal -2
-libc_apple/collate/collate_lookup_l	FAIL	fw-system	alchemy: Mach-O: unresolved strong import ___collate_lookup from library ordinal -2
+libc_apple/collate/collate_equivalence	PASS	fw-system
+libc_apple/collate/collate_lookup	PASS	fw-system
+libc_apple/collate/collate_lookup_l	PASS	fw-system
 libc_apple/collate/collate_subst_legacy	XFAIL	fw-system	fails on real macOS too (FAIL); under Alchemy: alchemy: Mach-O: unresolved strong import ___collate_lookup from library ordinal -2
-libc_apple/collections_basic/map_basic_128	BUILD	fw-system	C:\dev\conformance\out\libc_apple\src\collections_basic.c:25:10: fatal error: 'os/collections.h' file not found
-libc_apple/collections_basic/map_basic_32	BUILD	fw-system	C:\dev\conformance\out\libc_apple\src\collections_basic.c:25:10: fatal error: 'os/collections.h' file not found
-libc_apple/collections_basic/map_basic_64	BUILD	fw-system	C:\dev\conformance\out\libc_apple\src\collections_basic.c:25:10: fatal error: 'os/collections.h' file not found
-libc_apple/collections_basic/map_basic_string	BUILD	fw-system	C:\dev\conformance\out\libc_apple\src\collections_basic.c:25:10: fatal error: 'os/collections.h' file not found
-libc_apple/collections_basic/map_entry_string	BUILD	fw-system	C:\dev\conformance\out\libc_apple\src\collections_basic.c:25:10: fatal error: 'os/collections.h' file not found
-libc_apple/collections_basic/set_basic_32_ptr	BUILD	fw-system	C:\dev\conformance\out\libc_apple\src\collections_basic.c:25:10: fatal error: 'os/collections.h' file not found
-libc_apple/collections_basic/set_basic_64_ptr	BUILD	fw-system	C:\dev\conformance\out\libc_apple\src\collections_basic.c:25:10: fatal error: 'os/collections.h' file not found
-libc_apple/collections_basic/set_basic_str_ptr	BUILD	fw-system	C:\dev\conformance\out\libc_apple\src\collections_basic.c:25:10: fatal error: 'os/collections.h' file not found
-libc_apple/collections_edgecases/map_edge_32	BUILD	fw-system	C:\dev\conformance\out\libc_apple\src\collections_edgecases.c:25:10: fatal error: 'os/collections.h' file not found
-libc_apple/collections_edgecases/map_edge_64	BUILD	fw-system	C:\dev\conformance\out\libc_apple\src\collections_edgecases.c:25:10: fatal error: 'os/collections.h' file not found
+libc_apple/collections_basic/map_basic_128	PASS	fw-system
+libc_apple/collections_basic/map_basic_32	PASS	fw-system
+libc_apple/collections_basic/map_basic_64	PASS	fw-system
+libc_apple/collections_basic/map_basic_string	PASS	fw-system
+libc_apple/collections_basic/map_entry_string	PASS	fw-system
+libc_apple/collections_basic/set_basic_32_ptr	PASS	fw-system
+libc_apple/collections_basic/set_basic_64_ptr	PASS	fw-system
+libc_apple/collections_basic/set_basic_str_ptr	PASS	fw-system
+libc_apple/collections_edgecases/map_edge_32	PASS	fw-system
+libc_apple/collections_edgecases/map_edge_64	PASS	fw-system
 libc_apple/collections_perf/map_perf	SKIP	fw-system	performance test
 libc_apple/collections_perf/set_perf	SKIP	fw-system	performance test
-libc_apple/collections_random/map_random_32	BUILD	fw-system	C:\dev\conformance\out\libc_apple\src\collections_random.c:24:10: fatal error: 'os/collections.h' file not found
-libc_apple/collections_random/map_random_64	BUILD	fw-system	C:\dev\conformance\out\libc_apple\src\collections_random.c:24:10: fatal error: 'os/collections.h' file not found
-libc_apple/collections_random/map_random_string	BUILD	fw-system	C:\dev\conformance\out\libc_apple\src\collections_random.c:24:10: fatal error: 'os/collections.h' file not found
-libc_apple/collections_random/set_random_32_ptr	BUILD	fw-system	C:\dev\conformance\out\libc_apple\src\collections_random.c:24:10: fatal error: 'os/collections.h' file not found
-libc_apple/collections_random/set_random_64_ptr	BUILD	fw-system	C:\dev\conformance\out\libc_apple\src\collections_random.c:24:10: fatal error: 'os/collections.h' file not found
-libc_apple/collections_random/set_random_str_ptr	BUILD	fw-system	C:\dev\conformance\out\libc_apple\src\collections_random.c:24:10: fatal error: 'os/collections.h' file not found
+libc_apple/collections_random/map_random_32	PASS	fw-system
+libc_apple/collections_random/map_random_64	PASS	fw-system
+libc_apple/collections_random/map_random_string	PASS	fw-system
+libc_apple/collections_random/set_random_32_ptr	PASS	fw-system
+libc_apple/collections_random/set_random_64_ptr	PASS	fw-system
+libc_apple/collections_random/set_random_str_ptr	PASS	fw-system
 libc_apple/ctermid/ctermid	PASS	fw-system	
 libc_apple/ctermid/ctermid_null	PASS	fw-system	
-libc_apple/ctype/ctype_digittoint	FAIL	fw-system	[FAIL] C:\dev\conformance\out\libc_apple\src\ctype.c:41: loc == "C.UTF-8" ("(null)" vs "C.UTF-8")
+libc_apple/ctype/ctype_digittoint	PASS	fw-system
 libc_apple/ctype/ctype_loadall	SKIP	fw-system	T_META_ASROOT(true): needs root
-libc_apple/ctype/ctype_maplower	FAIL	fw-system	[FAIL] C:\dev\conformance\out\libc_apple\src\ctype.c:208: "en_US.UTF-8" == setlocale(2, "en_US.UTF-8") ("en_US.UTF-8" vs "(null)")
-libc_apple/ctype/ctype_mapupper	FAIL	fw-system	[FAIL] C:\dev\conformance\out\libc_apple\src\ctype.c:232: "en_US.UTF-8" == setlocale(2, "en_US.UTF-8") ("en_US.UTF-8" vs "(null)")
-libc_apple/ctype/ctype_runetype	FAIL	fw-system	[FAIL] C:\dev\conformance\out\libc_apple\src\ctype.c:121: "en_US.UTF-8" == setlocale(2, "en_US.UTF-8") ("en_US.UTF-8" vs "(null)")
+libc_apple/ctype/ctype_maplower	PASS	fw-system
+libc_apple/ctype/ctype_mapupper	PASS	fw-system
+libc_apple/ctype/ctype_runetype	PASS	fw-system
 libc_apple/custom_pcs_func/custom_pcs_func	PASS	fw-system	
 libc_apple/darwin_bsd/os_parse_boot_arg	BUILD	fw-system	C:\dev\conformance\Libc-1752.120.2\src\darwin\../libdarwin\internal.h:49:10: fatal error: 'sys/syscall.h' file not found
-libc_apple/darwin_bsd/os_parse_boot_arg_from_buffer_int	BUILD	fw-system	C:\dev\conformance\Libc-1752.120.2\src\darwin\../libdarwin\internal.h:49:10: fatal error: 'sys/syscall.h' file not found
-libc_apple/darwin_bsd/os_parse_boot_arg_from_buffer_string	BUILD	fw-system	C:\dev\conformance\Libc-1752.120.2\src\darwin\../libdarwin\internal.h:49:10: fatal error: 'sys/syscall.h' file not found
-libc_apple/darwin_bsd/parse_boot_arg_value	BUILD	fw-system	C:\dev\conformance\Libc-1752.120.2\src\darwin\../libdarwin\internal.h:49:10: fatal error: 'sys/syscall.h' file not found
+libc_apple/darwin_bsd/os_parse_boot_arg_from_buffer_int	PASS	fw-system
+libc_apple/darwin_bsd/os_parse_boot_arg_from_buffer_string	PASS	fw-system
+libc_apple/darwin_bsd/parse_boot_arg_value	PASS	fw-system
 libc_apple/dir/readdir	PASS	fw-system
 libc_apple/dir/rewinddir	PASS	fw-system	
 libc_apple/dir/rewinddir_dup	PASS	fw-system	
@@ -80,30 +80,30 @@ libc_apple/dirname_r/dirname_r_pathlen	PASS	fw-system
 libc_apple/dirstat/dirstat	BUILD	fw-system	C:\dev\conformance\out\libc_apple\src\dirstat.c:3:10: fatal error: 'dirstat.h' file not found
 libc_apple/dirstat/dirstat_fallback	BUILD	fw-system	C:\dev\conformance\out\libc_apple\src\dirstat.c:3:10: fatal error: 'dirstat.h' file not found
 libc_apple/dirstat/dirstat_flags	BUILD	fw-system	C:\dev\conformance\out\libc_apple\src\dirstat.c:3:10: fatal error: 'dirstat.h' file not found
-libc_apple/envbuf/envbuf_PR_38637477_full_all	FAIL	fw-system	[FAIL] C:\dev\conformance\out\libc_apple\src\envbuf.c:52: !(IS_FLAG_SET(fp, __SNBF)): not unbuffered
-libc_apple/envbuf/envbuf_PR_38637477_full_stdout	XFAIL	fw-system	fails on real macOS too (FAIL); under Alchemy: [FAIL] C:\dev\conformance\out\libc_apple\src\envbuf.c:82: !(IS_FLAG_SET(stdout, __SNBF)): not unbuffered
-libc_apple/envbuf/envbuf_PR_38637477_line_all	FAIL	fw-system	[FAIL] C:\dev\conformance\out\libc_apple\src\envbuf.c:43: !(IS_FLAG_SET(fp, __SNBF)): not unbuffered
-libc_apple/envbuf/envbuf_PR_38637477_line_stdout	XFAIL	fw-system	fails on real macOS too (FAIL); under Alchemy: [FAIL] C:\dev\conformance\out\libc_apple\src\envbuf.c:72: !(IS_FLAG_SET(stdout, __SNBF)): not unbuffered
+libc_apple/envbuf/envbuf_PR_38637477_full_all	PASS	fw-system
+libc_apple/envbuf/envbuf_PR_38637477_full_stdout	PASS	fw-system
+libc_apple/envbuf/envbuf_PR_38637477_line_all	PASS	fw-system
+libc_apple/envbuf/envbuf_PR_38637477_line_stdout	PASS	fw-system
 libc_apple/envbuf/envbuf_PR_38637477_unbuf_all	PASS	fw-system	
 libc_apple/envbuf/envbuf_PR_38637477_unbuf_stdout	PASS	fw-system	
 libc_apple/err/err_multiple_exit	PASS	fw-system	
 libc_apple/err/err_multiple_exit_b	PASS	fw-system	
-libc_apple/execvp/execvp_failure_EACCES	BUILD	fw-system	C:\dev\conformance\out\libc_apple\src\execvp.c:3:10: fatal error: 'copyfile.h' file not found
-libc_apple/execvp/execvp_failure_ENAMETOOLONG_absolute	BUILD	fw-system	C:\dev\conformance\out\libc_apple\src\execvp.c:3:10: fatal error: 'copyfile.h' file not found
-libc_apple/execvp/execvp_failure_ENAMETOOLONG_relative	BUILD	fw-system	C:\dev\conformance\out\libc_apple\src\execvp.c:3:10: fatal error: 'copyfile.h' file not found
-libc_apple/execvp/execvp_failure_ENOENT_absolute	BUILD	fw-system	C:\dev\conformance\out\libc_apple\src\execvp.c:3:10: fatal error: 'copyfile.h' file not found
-libc_apple/execvp/execvp_failure_ENOENT_relative	BUILD	fw-system	C:\dev\conformance\out\libc_apple\src\execvp.c:3:10: fatal error: 'copyfile.h' file not found
-libc_apple/execvp/execvp_failure_EPERM	BUILD	fw-system	C:\dev\conformance\out\libc_apple\src\execvp.c:3:10: fatal error: 'copyfile.h' file not found
-libc_apple/execvp/execvp_failure_ETXTBSY	BUILD	fw-system	C:\dev\conformance\out\libc_apple\src\execvp.c:3:10: fatal error: 'copyfile.h' file not found
-libc_apple/execvp/execvp_rdar_107951804	BUILD	fw-system	C:\dev\conformance\out\libc_apple\src\execvp.c:3:10: fatal error: 'copyfile.h' file not found
-libc_apple/execvp/execvp_success_ENOEXEC	BUILD	fw-system	C:\dev\conformance\out\libc_apple\src\execvp.c:3:10: fatal error: 'copyfile.h' file not found
-libc_apple/execvp/execvp_success_absolute	BUILD	fw-system	C:\dev\conformance\out\libc_apple\src\execvp.c:3:10: fatal error: 'copyfile.h' file not found
-libc_apple/execvp/execvp_success_relative	BUILD	fw-system	C:\dev\conformance\out\libc_apple\src\execvp.c:3:10: fatal error: 'copyfile.h' file not found
-libc_apple/execvp/execvp_success_searching	BUILD	fw-system	C:\dev\conformance\out\libc_apple\src\execvp.c:3:10: fatal error: 'copyfile.h' file not found
-libc_apple/execvp/spawnp_success_absolute	BUILD	fw-system	C:\dev\conformance\out\libc_apple\src\execvp.c:3:10: fatal error: 'copyfile.h' file not found
-libc_apple/execvp/spawnp_success_relative	BUILD	fw-system	C:\dev\conformance\out\libc_apple\src\execvp.c:3:10: fatal error: 'copyfile.h' file not found
-libc_apple/execvp/spawnp_success_searching	BUILD	fw-system	C:\dev\conformance\out\libc_apple\src\execvp.c:3:10: fatal error: 'copyfile.h' file not found
-libc_apple/fbounds_safety_includes/fbounds_safety_includes	BUILD	fw-system	C:\dev\conformance\out\libc_apple\src\fbounds_safety_includes.c:121:10: fatal error: 'os/debug_private.h' file not found
+libc_apple/execvp/execvp_failure_EACCES	PASS	fw-system
+libc_apple/execvp/execvp_failure_ENAMETOOLONG_absolute	PASS	fw-system
+libc_apple/execvp/execvp_failure_ENAMETOOLONG_relative	PASS	fw-system
+libc_apple/execvp/execvp_failure_ENOENT_absolute	PASS	fw-system
+libc_apple/execvp/execvp_failure_ENOENT_relative	PASS	fw-system
+libc_apple/execvp/execvp_failure_EPERM	PASS	fw-system
+libc_apple/execvp/execvp_failure_ETXTBSY	PASS	fw-system
+libc_apple/execvp/execvp_rdar_107951804	PASS	fw-system
+libc_apple/execvp/execvp_success_ENOEXEC	PASS	fw-system
+libc_apple/execvp/execvp_success_absolute	PASS	fw-system
+libc_apple/execvp/execvp_success_relative	PASS	fw-system
+libc_apple/execvp/execvp_success_searching	PASS	fw-system
+libc_apple/execvp/spawnp_success_absolute	PASS	fw-system
+libc_apple/execvp/spawnp_success_relative	PASS	fw-system
+libc_apple/execvp/spawnp_success_searching	PASS	fw-system
+libc_apple/fbounds_safety_includes/fbounds_safety_includes	PASS	fw-system
 libc_apple/fclose/libc_hooks_fclose	PASS	fw-system
 libc_apple/fflush/fclose_enospc	SKIP	fw-system	drives hdiutil (disk images)
 libc_apple/fflush/fflush_input	SKIP	fw-system	drives hdiutil (disk images)
@@ -138,13 +138,13 @@ libc_apple/freebsd_qsort/qsort	PASS	fw-system
 libc_apple/freebsd_qsort/qsort_b	PASS	fw-system	
 libc_apple/freopen/libc_hooks_freopen	PASS	fw-system
 libc_apple/ftell_ungetc/ftell_ungetc	XFAIL	fw-system	fails on real macOS too (FAIL); under Alchemy: [FAIL] C:\dev\conformance\out\libc_apple\src\ftell_ungetc.c:16: fp != (FILE*)((void*)0) (0 vs 0): Open the file
-libc_apple/fts_fd_leak/fts_fd_leak_symlink	BUILD	fw-system	C:\dev\conformance\out\libc_apple\src\fts_fd_leak.c:153:25: error: call to undeclared function 'mkdir'; ISO C99 and later do not support implicit function declarations [-Wimplicit-function-declaration]
-libc_apple/fts_fd_leak/fts_fd_leak_xdev	BUILD	fw-system	C:\dev\conformance\out\libc_apple\src\fts_fd_leak.c:153:25: error: call to undeclared function 'mkdir'; ISO C99 and later do not support implicit function declarations [-Wimplicit-function-declaration]
+libc_apple/fts_fd_leak/fts_fd_leak_symlink	PASS	fw-system
+libc_apple/fts_fd_leak/fts_fd_leak_xdev	PASS	fw-system
 libc_apple/fts_find/fts_find	PASS	fw-system	
 libc_apple/fts_find/fts_find_empty_path	PASS	fw-system
 libc_apple/fts_nappend/fts_emptydir	PASS	fw-system	
-libc_apple/fts_nappend/fts_nappend	FAIL	fw-system	[FAIL] C:\dev\conformance\out\libc_apple\src\fts_nappend.c:31: ent->fts_path == *expect ("/usr/bin" vs "/bin"): /bin
-libc_apple/fts_read_eperm/fts_read_eperm_directory	FAIL	fw-system	[FAIL] C:\dev\conformance\out\libc_apple\src\fts_read_eperm.c:29: fts_close(fts) == -1 && errno == 13: fts_close
+libc_apple/fts_nappend/fts_nappend	PASS	fw-system
+libc_apple/fts_read_eperm/fts_read_eperm_directory	PASS	fw-system
 libc_apple/fts_simple/fts_simple	PASS	fw-system
 libc_apple/fwide/fwide_fgets	PASS	fw-system
 libc_apple/fwide/fwide_fgetwc	PASS	fw-system
@@ -174,18 +174,18 @@ libc_apple/locale/locale_PR_24165555	SKIP	fw-system	excluded upstream
 libc_apple/locale/locale_PR_28774201	SKIP	fw-system	excluded upstream
 libc_apple/locale/locale_PR_91564505	SKIP	fw-system	excluded upstream
 libc_apple/locale/locale_cjk	SKIP	fw-system	excluded upstream
-libc_apple/mktemp/mkdtemp	BUILD	fw-system	C:\dev\conformance\out\libc_apple\src\mktemp.c:6:10: fatal error: 'System/sys/content_protection.h' file not found
-libc_apple/mktemp/mkostemp_all_flags	BUILD	fw-system	C:\dev\conformance\out\libc_apple\src\mktemp.c:6:10: fatal error: 'System/sys/content_protection.h' file not found
-libc_apple/mktemp/mkostemp_append	BUILD	fw-system	C:\dev\conformance\out\libc_apple\src\mktemp.c:6:10: fatal error: 'System/sys/content_protection.h' file not found
-libc_apple/mktemp/mkostemp_bad_flags	BUILD	fw-system	C:\dev\conformance\out\libc_apple\src\mktemp.c:6:10: fatal error: 'System/sys/content_protection.h' file not found
-libc_apple/mktemp/mkostemp_cloexec	BUILD	fw-system	C:\dev\conformance\out\libc_apple\src\mktemp.c:6:10: fatal error: 'System/sys/content_protection.h' file not found
-libc_apple/mktemp/mkostemp_no_flags	BUILD	fw-system	C:\dev\conformance\out\libc_apple\src\mktemp.c:6:10: fatal error: 'System/sys/content_protection.h' file not found
-libc_apple/mktemp/mkstemp	BUILD	fw-system	C:\dev\conformance\out\libc_apple\src\mktemp.c:6:10: fatal error: 'System/sys/content_protection.h' file not found
+libc_apple/mktemp/mkdtemp	PASS	fw-system
+libc_apple/mktemp/mkostemp_all_flags	PASS	fw-system
+libc_apple/mktemp/mkostemp_append	PASS	fw-system
+libc_apple/mktemp/mkostemp_bad_flags	PASS	fw-system
+libc_apple/mktemp/mkostemp_cloexec	PASS	fw-system
+libc_apple/mktemp/mkostemp_no_flags	PASS	fw-system
+libc_apple/mktemp/mkstemp	PASS	fw-system
 libc_apple/mktemp/mkstemp_dprotected_np	BUILD	fw-system	C:\dev\conformance\out\libc_apple\src\mktemp.c:6:10: fatal error: 'System/sys/content_protection.h' file not found
-libc_apple/mktemp/mktemp	BUILD	fw-system	C:\dev\conformance\out\libc_apple\src\mktemp.c:6:10: fatal error: 'System/sys/content_protection.h' file not found
-libc_apple/mktemp/two_mkstemp_calls	BUILD	fw-system	C:\dev\conformance\out\libc_apple\src\mktemp.c:6:10: fatal error: 'System/sys/content_protection.h' file not found
+libc_apple/mktemp/mktemp	PASS	fw-system
+libc_apple/mktemp/two_mkstemp_calls	PASS	fw-system
 libc_apple/net/inet_ntop	PASS	fw-system	
-libc_apple/net/inet_ntop_PR46867324	FAIL	fw-system	alchemy: Mach-O: unresolved strong import _link_ntoa from library ordinal -2
+libc_apple/net/inet_ntop_PR46867324	PASS	fw-system
 libc_apple/net/inet_ntop_resolve_zeroes	PASS	fw-system	
 libc_apple/net/link_ntoa_basic	PASS	fw-system	
 libc_apple/net/link_ntoa_overflow	PASS	fw-system	
@@ -209,13 +209,13 @@ libc_apple/netbsd_getcwd/getcwd_nested	PASS	fw-system
 libc_apple/netbsd_getenv_thread/putenv_thread	PASS	fw-system	
 libc_apple/netbsd_getenv_thread/setenv_thread	PASS	fw-system	
 libc_apple/netbsd_getenv_thread/unsetenv_thread	PASS	fw-system	
-libc_apple/netbsd_glob/glob_star_not	FAIL	fw-system	[FAIL] C:\dev\conformance\out\libc_apple\src\netbsd_glob.c:208: glob(p, 0x0040 | flags, ((void*)0), &gl) == 0 (errno -4: Unknown error: -4)
+libc_apple/netbsd_glob/glob_star_not	PASS	fw-system
 libc_apple/netbsd_open_memstream/netbsd_open_memstream_test_open_memstream	PASS	fw-system	
 libc_apple/netbsd_printf/netbsd_snprintf_c99	XFAIL	fw-system	fails on real macOS too (FAIL); under Alchemy: exited 0 without finishing the case
 libc_apple/netbsd_printf/netbsd_snprintf_dotzero	PASS	fw-system	
 libc_apple/netbsd_printf/netbsd_snprintf_float	PASS	fw-system	
 libc_apple/netbsd_printf/netbsd_sprintf_zeropad	PASS	fw-system	
-libc_apple/netbsd_stat/stat_chflags	FAIL	fw-system	[FAIL] C:\dev\conformance\out\libc_apple\src\netbsd_stat.c:67: chflags(path, 0x00000001) == 0 (errno -1: Unknown error: -1)
+libc_apple/netbsd_stat/stat_chflags	PASS	fw-system
 libc_apple/netbsd_stat/stat_dir	PASS	fw-system	
 libc_apple/netbsd_strerror/netbsd_strerror_basic	PASS	fw-system
 libc_apple/netbsd_strerror/netbsd_strerror_err	PASS	fw-system
@@ -234,9 +234,9 @@ libc_apple/netbsd_vis/strvis_overflow_mb	PASS	fw-system
 libc_apple/nxheap/nxheap	SKIP	fw-system	T_META_ASROOT(true): needs root
 libc_apple/open_memstream/perf_open_memstream	SKIP	fw-system	performance test (darwintest_perf.h)
 libc_apple/os_boot_mode/os_boot_mode_basic	SKIP	fw-system	excluded upstream
-libc_apple/os_simple_hash/os_simple_hash	BUILD	fw-system	C:\dev\conformance\out\libc_apple\src\os_simple_hash.c:3:10: fatal error: 'os/stdlib.h' file not found
-libc_apple/os_simple_hash/os_simple_hash_seeds	BUILD	fw-system	C:\dev\conformance\out\libc_apple\src\os_simple_hash.c:3:10: fatal error: 'os/stdlib.h' file not found
-libc_apple/os_string_include/os_string_include_test	BUILD	fw-system	C:\dev\conformance\out\libc_apple\src\os_string_include.c:1:10: fatal error: 'os/string.h' file not found
+libc_apple/os_simple_hash/os_simple_hash	PASS	fw-system
+libc_apple/os_simple_hash/os_simple_hash_seeds	PASS	fw-system
+libc_apple/os_string_include/os_string_include_test	PASS	fw-system
 libc_apple/os_variant/os_status_cache	BUILD	fw-system	C:\dev\conformance\out\libc_apple\src\os_variant.c:1:10: fatal error: 'os/variant_private.h' file not found
 libc_apple/os_variant/os_variant_asciibetical	BUILD	fw-system	C:\dev\conformance\out\libc_apple\src\os_variant.c:1:10: fatal error: 'os/variant_private.h' file not found
 libc_apple/os_variant/os_variant_basic	BUILD	fw-system	C:\dev\conformance\out\libc_apple\src\os_variant.c:1:10: fatal error: 'os/variant_private.h' file not found
@@ -245,8 +245,8 @@ libc_apple/os_variant/os_variant_detailed	BUILD	fw-system	C:\dev\conformance\out
 libc_apple/os_variant/os_variant_override_parse	BUILD	fw-system	C:\dev\conformance\out\libc_apple\src\os_variant.c:1:10: fatal error: 'os/variant_private.h' file not found
 libc_apple/pclose/libc_libc_hooks_pclose	PASS	fw-system
 libc_apple/popen/libc_hooks_popen	PASS	fw-system
-libc_apple/printf/printf_PR_30663523	FAIL	fw-system	alchemy: Mach-O: unresolved strong import __os_crash_callback from library ordinal -2
-libc_apple/printf/sprintf_percent_n	FAIL	fw-system	alchemy: Mach-O: unresolved strong import __os_crash_callback from library ordinal -2
+libc_apple/printf/printf_PR_30663523	PASS	fw-system
+libc_apple/printf/sprintf_percent_n	PASS	fw-system
 libc_apple/psort/psort	FAIL	fw-system	
 libc_apple/qsort/qsort_random	PASS	fw-system	
 libc_apple/qsort_perf/qsort_perf	SKIP	fw-system	excluded upstream
@@ -259,7 +259,7 @@ libc_apple/realpath/realpath_basic	PASS	fw-system
 libc_apple/realpath/realpath_huge	PASS	fw-system	
 libc_apple/realpath/realpath_symlink	PASS	fw-system
 libc_apple/realpath/realpath_trailing	PASS	fw-system
-libc_apple/realpath_edge/realpath_buffer_overflow	BUILD	fw-system	C:\dev\conformance\Libc-1752.120.2\src\darwin\../stdlib/FreeBSD/realpath.c:35:10: fatal error: 'namespace.h' file not found
+libc_apple/realpath_edge/realpath_buffer_overflow	PASS	fw-system
 libc_apple/regex_limits/regex_limits	XFAIL	fw-system	fails on real macOS too (TIMEOUT); under Alchemy: [FAIL] C:\dev\conformance\out\libc_apple\src\regex_limits.c:34: buf = malloc(size + 1) != NULL
 libc_apple/rpmatch/rpmatch	PASS	fw-system	
 libc_apple/scanf/scanf_character	PASS	fw-system	
@@ -305,29 +305,29 @@ libc_apple/strptime/strptime_PR_42669744_1	PASS	fw-system
 libc_apple/strtod/strtod	FAIL	fw-system	[FAIL] C:\dev\conformance\out\libc_apple\src\strtod.c:43: T_FAIL: Parsed value mismatch: Input "NaN(11)", mode = TONEAREST, actual = nan nan (0x7fffffffffffffff), expected = nan nan (0x7ff8000000000000) 
 libc_apple/strtod/strtod_locale	PASS	fw-system	
 libc_apple/strtod/strtod_thread_locale	PASS	fw-system	
-libc_apple/strtof/strtof	FAIL	fw-system	[FAIL] C:\dev\conformance\out\libc_apple\src\strtof.c:39: T_FAIL: Parsed value mismatch: Input "NaN(0x11)", mode = UPWARD, actual = nan nan (0x7fffffff), expected = nan nan (x7fc00000)
+libc_apple/strtof/strtof	PASS	fw-system
 libc_apple/strtof/strtof_locale	PASS	fw-system	
-libc_apple/strtold/strtold_common	FAIL	fw-system	[FAIL] C:\dev\conformance\out\libc_apple\src\strtold.c:108: T_FAIL: Parsed value mismatch: Input "nan(0x1fffffffffffffff9)", mode = TONEAREST, actual = nan nan (0x7fffffffffffffff), expected = nan nan (0x7ff8000000000000) (s(ld)=8) 
+libc_apple/strtold/strtold_common	PASS	fw-system
 libc_apple/strtold/strtold_locale	PASS	fw-system	
 libc_apple/strtold/strtold_sanity	PASS	fw-system	
 libc_apple/subsystem_test/subsystem	BUILD	fw-system	C:\dev\conformance\out\libc_apple\src\subsystem_test.c:33:10: fatal error: 'spawn_private.h' file not found
 libc_apple/swscanf/swscanf	PASS	fw-system	
 libc_apple/swscanf/swscanf_53347577	PASS	fw-system	
-libc_apple/tempnam/libc_hooks_tempnam	FAIL	fw-system	alchemy: Mach-O: unresolved strong import _libc_set_introspection_hooks from library ordinal -2
-libc_apple/thread_stack_pcs/thread_stack_async_pcs	BUILD	fw-system	C:\dev\conformance\out\libc_apple\src\thread_stack_pcs.c:2:10: fatal error: 'mach-o/dyld_priv.h' file not found
-libc_apple/thread_stack_pcs/thread_stack_pcs	BUILD	fw-system	C:\dev\conformance\out\libc_apple\src\thread_stack_pcs.c:2:10: fatal error: 'mach-o/dyld_priv.h' file not found
-libc_apple/thread_stack_pcs/thread_stack_pcs_alt_broken_fp_chain	BUILD	fw-system	C:\dev\conformance\out\libc_apple\src\thread_stack_pcs.c:2:10: fatal error: 'mach-o/dyld_priv.h' file not found
-libc_apple/thread_stack_pcs/thread_stack_pcs_alt_exact_frames	BUILD	fw-system	C:\dev\conformance\out\libc_apple\src\thread_stack_pcs.c:2:10: fatal error: 'mach-o/dyld_priv.h' file not found
-libc_apple/thread_stack_pcs/thread_stack_pcs_alt_stack	BUILD	fw-system	C:\dev\conformance\out\libc_apple\src\thread_stack_pcs.c:2:10: fatal error: 'mach-o/dyld_priv.h' file not found
-libc_apple/thread_stack_pcs/thread_stack_pcs_alt_stack_few_frames	BUILD	fw-system	C:\dev\conformance\out\libc_apple\src\thread_stack_pcs.c:2:10: fatal error: 'mach-o/dyld_priv.h' file not found
-libc_apple/thread_stack_pcs/thread_stack_pcs_alt_stack_with_backtrace	BUILD	fw-system	C:\dev\conformance\out\libc_apple\src\thread_stack_pcs.c:2:10: fatal error: 'mach-o/dyld_priv.h' file not found
+libc_apple/tempnam/libc_hooks_tempnam	PASS	fw-system
+libc_apple/thread_stack_pcs/thread_stack_async_pcs	PASS	fw-system
+libc_apple/thread_stack_pcs/thread_stack_pcs	PASS	fw-system
+libc_apple/thread_stack_pcs/thread_stack_pcs_alt_broken_fp_chain	PASS	fw-system
+libc_apple/thread_stack_pcs/thread_stack_pcs_alt_exact_frames	PASS	fw-system
+libc_apple/thread_stack_pcs/thread_stack_pcs_alt_stack	PASS	fw-system
+libc_apple/thread_stack_pcs/thread_stack_pcs_alt_stack_few_frames	PASS	fw-system
+libc_apple/thread_stack_pcs/thread_stack_pcs_alt_stack_with_backtrace	PASS	fw-system
 libc_apple/thread_stack_pcs/thread_stack_pcs_dyld_stack	BUILD	fw-system	C:\dev\conformance\out\libc_apple\src\thread_stack_pcs.c:2:10: fatal error: 'mach-o/dyld_priv.h' file not found
-libc_apple/thread_stack_pcs/thread_stack_pcs_non_default_many_frames	BUILD	fw-system	C:\dev\conformance\out\libc_apple\src\thread_stack_pcs.c:2:10: fatal error: 'mach-o/dyld_priv.h' file not found
+libc_apple/thread_stack_pcs/thread_stack_pcs_non_default_many_frames	PASS	fw-system
 libc_apple/timespec_get/timespec_get	PASS	fw-system	
 libc_apple/timingsafe_bcmp/timingsafe_bcmp	PASS	fw-system	
-libc_apple/tmpnam/libc_hooks_tmpnam	FAIL	fw-system	alchemy: Mach-O: unresolved strong import _libc_set_introspection_hooks from library ordinal -2
+libc_apple/tmpnam/libc_hooks_tmpnam	PASS	fw-system
 libc_apple/vsscanf/test_vsscanf	PASS	fw-system
-libc_apple/wchar/wchar_PR_26556792	FAIL	fw-system	[FAIL] C:\dev\conformance\out\libc_apple\src\wchar.c:20: (long)(inptr - in) == (long)7 (0 vs 7)
+libc_apple/wchar/wchar_PR_26556792	PASS	fw-system
 libc_apple/wchar/wchar_PR_26828480	PASS	fw-system	
 libc_apple/wcscoll/wcscoll_PR_142386677	PASS	fw-system	
-libc_apple/wordexp/wordexp_backtick	FAIL	fw-system	[FAIL] C:\dev\conformance\out\libc_apple\src\wordexp.c:38: res == expected_res (6 vs 3): unquoted backtick: error code | input: ` |
+libc_apple/wordexp/wordexp_backtick	PASS	fw-system
