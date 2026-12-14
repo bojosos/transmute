@@ -276,7 +276,7 @@ void link_list_install() {
 void runtime_links_and_system_directories() {
     Scratch scratch;
     const auto root = alchemy::create_alchemy_root(scratch.base / "root");
-    for (const auto* directory : {"Users", "etc", "usr/local", "var/log", ".alchemy/Volumes"})
+    for (const auto* directory : {"Users", "etc", "usr/local", "var/log", "var/tmp", ".alchemy/Volumes"})
         require(std::filesystem::is_directory(root / directory), std::string("root layout lacks ") + directory);
     alchemy::configure_alchemy_root(root);
     require(alchemy::guest_root_host_path("/Users/alchemy/Library") == alchemy::utf8_path(generic(root) + "/Users/alchemy/Library"),

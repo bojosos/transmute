@@ -164,7 +164,7 @@ std::filesystem::path create_alchemy_root(const std::filesystem::path& root) {
     }
     // Built-in tools need discoverable parent directories but no placeholder files.
     for (const auto* directory : {"Applications", "Library", ".alchemy/links", ".alchemy/Volumes",
-                                  "Users", "etc", "usr/bin", "usr/lib", "usr/libexec", "usr/local", "usr/sbin", "var/log"}) {
+                                  "Users", "etc", "usr/bin", "usr/lib", "usr/libexec", "usr/local", "usr/sbin", "var/log", "var/tmp"}) {
         std::filesystem::create_directories(canonical / std::filesystem::path(directory));
     }
     return canonical;

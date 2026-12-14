@@ -1982,10 +1982,13 @@ public:
             if (value.find('\\') != std::string::npos) throw ServiceError{einval};
             const auto normalized = path_text(result);
             if (guest_system_path(normalized)) return system_path(normalized);
-            if (normalized == "/tmp" || normalized.starts_with("/tmp/")) {
+            // P_tmpdir is /var/tmp. With a guest root it belongs to that root,
+            // otherwise use the same host temporary directory as guest /tmp.
+            const auto temporary = guest_root_mapping().host_generic.empty() && normalized.starts_with("/var/")
+                ? std::string_view(normalized).substr(4) : std::string_view(normalized);
+            if (temporary == "/tmp" || temporary.starts_with("/tmp/")) {
                 result = std::filesystem::temp_directory_path();
-                if (normalized.size() > 5) result /= std::filesystem::path(std::u8string(
-                    reinterpret_cast<const char8_t*>(normalized.data() + 5), normalized.size() - 5));
+                if (temporary.size() > 5) result /= utf8_path(temporary.substr(5));
             } else if ((normalized == "/Volumes" || normalized == "/Volumes/") && !guest_root_mapping().host_generic.empty()) {
                 // The directory above the host drives (/Volumes/C, ...): a
                 // directory of the Alchemy root, so that walking a path from
