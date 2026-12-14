@@ -2561,6 +2561,9 @@ struct ObjcRuntime::Impl {
         bool known{};
         {
             std::lock_guard lock(mutex);
+            // A class disabled by a missing weak dependency must stay
+            // disabled even when the guest retained its raw class address.
+            if (ignored_classes.contains(address)) return 0;
             known = classes.contains(address);
             if (known && explicit_read && cls(address)->module && !cls(address)->swift) {
                 // Image ivar cells may have been slid at load time while
@@ -2580,6 +2583,9 @@ struct ObjcRuntime::Impl {
         }
         if (!known) slide_ivars(address);
         auto info = parse_objc_runtime_class(process, memory, address, false);
+        // Both objc_readClassPair and a new pair supplied by Swift must
+        // respect RO_ROOT, just like a pair from the image class list.
+        if (!info.superclass && !info.root) return 0;
         auto meta_info = parse_objc_runtime_class(process, memory, info.metaclass, true);
         if (info.name.empty() || meta_info.name.empty()) {
             // objc_hook_lazyClassNamer: the Swift runtime names generic classes.
@@ -2591,6 +2597,8 @@ struct ObjcRuntime::Impl {
             info.name = meta_info.name = text(memory, name);
         }
         std::lock_guard lock(mutex);
+        // Decoding and the lazy class namer run outside the runtime lock.
+        if (ignored_classes.contains(address) || ignored_classes.contains(info.superclass)) return 0;
         if (classes.contains(address)) {
             // Realized earlier (first use): adopt the completed superclass links.
             const auto value = cls(address), meta = cls(value->meta);
@@ -5150,6 +5158,11 @@ void ObjcRuntime::prepare_images(std::span<const ImageRuntimeInfo> runtime_image
         for (const auto& image : decoded) {
             if (!fresh(image)) continue;
             auto& transaction = impl_->images.at(image.module_id);
+            // Break the superclass chain of skipped descendants as well as
+            // their references. Rollback must restore the original topology.
+            for (const auto& info : image.classes)
+                if (!info.is_metaclass && info.superclass && ignored(info.address))
+                    impl_->patch(transaction, info.address + 8, 0);
             for (const auto reference : image.class_references)
                 if (ignored(impl_->process.main_engine().read64(reference))) impl_->patch(transaction, reference, 0);
         }

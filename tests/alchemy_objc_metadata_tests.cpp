@@ -283,6 +283,74 @@ void malformed_metadata_is_transactional() {
     const std::array overflow{invalid};
     rejects([&] { static_cast<void>(alchemy::parse_objc_images(f.process, f.engine, overflow)); }, "overflow");
 }
+void weak_class_lifetimes() {
+    Fixture f;
+    alchemy::ObjcRuntime runtime(f.process);
+    const auto call = [&](std::string_view name, std::initializer_list<std::uint64_t> arguments) {
+        const auto symbol = f.process.resolve(alchemy::objc_library, name);
+        require(symbol.has_value(), "missing class registration API");
+        return f.engine.invoke_callback(symbol->address, std::span(arguments.begin(), arguments.size()));
+    };
+    // Both the weak-linked superclass and its metaclass resolved to nil.
+    // A non-lazy subclass still points to the local, unusable class.
+    constexpr auto parent = base + 64, parent_meta = base + 104;
+    constexpr auto child = base + 1440, child_meta = child + 40;
+    constexpr auto ro = base + 1536, meta_ro = base + 1616;
+    f.engine.write32(base + 160, 0); f.engine.write32(base + 240, 1);
+    f.engine.write64(base + 192, 0);
+    f.engine.write64(parent_meta, 0); f.engine.write64(parent_meta + 8, 0);
+    f.ro(ro, 0, 16, 24); f.ro(meta_ro, 1, 40, 40);
+    f.text(base + 1720, "OptionalLeaf");
+    f.engine.write64(ro + 24, base + 1720); f.engine.write64(meta_ro + 24, base + 1720);
+    f.engine.write64(child, child_meta); f.engine.write64(child + 8, parent); f.engine.write64(child + 32, ro);
+    f.engine.write64(child_meta + 8, parent_meta); f.engine.write64(child_meta + 32, meta_ro);
+    f.image.sections.push_back({"__DATA", "__objc_nlclslist", base + 24, 8, 0});
+    f.image.sections.push_back({"__DATA", "__objc_classrefs", base + 32, 16, 0});
+    f.image.sections.push_back({"__DATA", "__objc_superrefs", base + 48, 8, 0});
+    f.engine.write64(base + 24, child); f.engine.write64(base + 32, parent);
+    f.engine.write64(base + 40, child); f.engine.write64(base + 48, parent_meta);
+    require(!call("_objc_readClassPair", {parent, 0}) && !call("__objc_realizeClassFromSwift", {parent, 0}),
+            "registered a non-root class with no superclass");
+    runtime.prepare_images(std::span(&f.image, 1));
+    require(!call("_class_getSuperclass", {child}) && !f.engine.read64(child + 8) && !f.engine.read64(base + 32) &&
+            !f.engine.read64(base + 40) && !f.engine.read64(base + 48), "missing weak dependency left dangling links");
+    // Completing a raw pair while the image remains mapped cannot revive it.
+    const auto root = runtime.find_class("NSObject"), root_meta = f.engine.read64(root);
+    f.engine.write64(parent + 8, root); f.engine.write64(parent_meta, root_meta);
+    f.engine.write64(parent_meta + 8, root_meta); f.engine.write64(child_meta, root_meta);
+    require(!call("_objc_readClassPair", {child, 0}) && !call("__objc_realizeClassFromSwift", {parent, 0}) &&
+            !runtime.find_class("Fixture") && !runtime.find_class("OptionalLeaf"), "revived a skipped weak class");
+    runtime.rollback_images(std::span(&f.image.module_id, 1));
+    require(f.engine.read64(child + 8) == parent && f.engine.read64(base + 32) == parent &&
+            f.engine.read64(base + 40) == child && f.engine.read64(base + 48) == parent_meta,
+            "rollback lost weak class links");
+    // A real reload of the same metadata with its dependency present succeeds.
+    runtime.prepare_images(std::span(&f.image, 1));
+    require(runtime.find_class("Fixture") == parent && runtime.find_class("OptionalLeaf") == child &&
+            call("_class_getSuperclass", {child}) == parent, "reloading retained a stale weak class exclusion");
+}
+void absent_category_payload() {
+    Fixture f;
+    constexpr auto category = base + 1536, list = base + 1616, protocol = base + 1648;
+    f.image.sections.push_back({"__DATA", "__objc_catlist", base + 24, 8, 0});
+    f.engine.write64(base + 24, category);
+    f.text(base + 1800, "OptionalCategory"); f.engine.write64(category, base + 1800);
+    f.engine.write64(category + 32, list); f.engine.write64(list, 1);
+    // A missing target makes this category dormant, including its protocol list.
+    const auto dormant = f.parse();
+    require(dormant[0].categories.size() == 1 && dormant[0].categories[0].protocols.empty(),
+            "traversed a category on a missing weak class");
+    f.engine.write64(category + 8, base + 64);
+    rejects([&] { static_cast<void>(f.parse()); }, "invalid protocol reference");
+    f.engine.write64(list + 8, protocol); f.engine.write32(protocol + 64, 96);
+    f.text(base + 1832, "ConditionalProtocol"); f.engine.write64(protocol + 8, base + 1832);
+    require(f.parse()[0].protocols.size() == 1, "live category lost its protocol");
+    f.engine.write64(category + 8, 0);
+    require(f.parse()[0].protocols.empty(), "missing category target still contributed a protocol");
+    f.image.sections.push_back({"__DATA", "__objc_protolist", base + 32, 8, 0});
+    f.engine.write64(base + 32, protocol);
+    require(f.parse()[0].protocols.size() == 1, "independently listed protocol was dropped");
+}
 void static_classes_cannot_impersonate_realized_classes() {
     Fixture f;
     constexpr auto parent = base + 2048, data = base + 2112;
@@ -377,6 +445,7 @@ int main() {
     try {
         ordinary_and_small_methods(); supplied_class_lists(); duplicate_class_lifetimes();
         ivars_categories_and_nonlazy_lists(); malformed_metadata_is_transactional();
+        weak_class_lifetimes(); absent_category_payload();
         static_classes_cannot_impersonate_realized_classes(); protocols_and_references(); forbids_associated_objects();
         std::cout << "Objective-C metadata tests passed\n";
         return 0;

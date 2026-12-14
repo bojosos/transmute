@@ -657,7 +657,11 @@ struct ModuleLoader::Implementation {
     }
 
     std::optional<std::uint64_t> binding(Module& module, std::int32_t ordinal,
-                                        std::string_view name) {
+                                        std::string_view name, bool weak) {
+        // A missing weak import is itself a feature test. Let real exports
+        // resolve, but never manufacture a diagnostic stub or ObjC class.
+        std::optional<ProcessContext::RuntimeLookup> weak_lookup;
+        if (weak) weak_lookup.emplace();
         std::optional<Found> found;
         if (module.image.flat_namespace() && ordinal >= 0) {
             {
@@ -816,14 +820,14 @@ struct ModuleLoader::Implementation {
         for (std::size_t index = first; index < modules.size(); ++index) {
             auto& module = *modules[index];
             module.image.bind(context.main_engine(), module.base,
-                [&](std::int32_t ordinal, std::string_view symbol_name, bool) {
-                    auto address = binding(module, ordinal, symbol_name);
+                [&](std::int32_t ordinal, std::string_view symbol_name, bool weak) {
+                    auto address = binding(module, ordinal, symbol_name, weak);
 #ifdef ALCHEMY_WITH_GUI
                     // A C symbol may be supplied by a later provider even
                     // under a libSystem identity. Retry weak imports too.
                     if (!address && DeferredFrameworks::complete(context, "providers: unresolved binding")) {
                         if (perf::enabled()) perf::phase("providers: requested " + std::string(symbol_name));
-                        address = binding(module, ordinal, symbol_name);
+                        address = binding(module, ordinal, symbol_name, weak);
                     }
 #endif
                     return address;

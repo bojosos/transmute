@@ -567,13 +567,17 @@ void provider_companion_tests() {
         provenance << "{\"source\":\"https://github.com/swiftlang/swift\",\"outputs\":[{\"name\":\"libswiftFoundation.dylib\",\"sha256\":\""
                    << alchemy::sha256_file(directory / "runtime" / "libswiftFoundation.dylib") << "\"}]}";
     }
-    // Only provider names, plus a weak import of a C name the provider lacks (a feature probe): no companion.
+    // Optional C and Objective-C imports don't need the Swift companion.
     auto plain = image(8); dependency(plain, foundation);
+    exports(plain, "_feature_slots", 0, 0x1000);
     std::vector<std::uint8_t> probe = binds({"_provided"});
     probe.pop_back();
-    probe.push_back(0x41);   // BIND_OPCODE_SET_SYMBOL_TRAILING_FLAGS_IMM | BIND_SYMBOL_FLAGS_WEAK_IMPORT
-    for (const auto byte : std::string_view("_NSNewerFeature")) probe.push_back(static_cast<std::uint8_t>(byte));
-    probe.insert(probe.end(), {0, 0x90, 0});
+    for (const std::string_view name : {"_NSNewerFeature", "_OBJC_CLASS_$_OptionalFeature", "_NSAvailable"}) {
+        probe.push_back(0x41);   // BIND_OPCODE_SET_SYMBOL_TRAILING_FLAGS_IMM | BIND_SYMBOL_FLAGS_WEAK_IMPORT
+        for (const auto byte : name) probe.push_back(static_cast<std::uint8_t>(byte));
+        probe.insert(probe.end(), {0, 0x90});
+    }
+    probe.push_back(0);
     classic(plain, {{{}, probe, {}, {}}});
     const auto plain_source = write(directory / "plain.bundle", plain);
     auto user = image(8); dependency(user, foundation);
@@ -590,6 +594,27 @@ void provider_companion_tests() {
         };
         static_cast<void>(engine);
     };
+    {   // Model the diagnostic resolver without changing process-wide probe settings.
+        transmute::ReferenceEngine engine(transmute::ExecutionStart{preferred + 0x500});
+        alchemy::ProcessContext context(engine, [](unsigned, auto bytes) { return alchemy::OutputResult{bytes.size(), 0}; });
+        context.working_directory = directory;
+        context.base_resolver = [foundation, provided](std::string_view library, std::string_view name)
+                -> std::optional<std::uint64_t> {
+            if (library != foundation) return std::nullopt;
+            if (name == "_NSAvailable") return provided;
+            if (alchemy::ProcessContext::in_runtime_lookup()) return std::nullopt;
+            return 0xcafe;
+        };
+        alchemy::ModuleLoader loader(context, main);
+        static_cast<void>(loader.load_main());
+        loader.initialize({});
+        const auto slots = loader.symbol(loader.open(plain_source.string(), 2 | 4), "feature_slots");
+        expect(slots && engine.read64(slots->address) == 0xcafe, "diagnostic fallback lost a strong binding");
+        expect(!engine.read64(slots->address + 8) && !engine.read64(slots->address + 16),
+               "diagnostic resolver invented an absent weak import");
+        expect(engine.read64(slots->address + 24) == provided && !alchemy::ProcessContext::in_runtime_lookup(),
+               "weak lookup suppressed a real export or leaked its scope");
+    }
     // Foundation can be installed as a provider before the guest links it.
     // Its default forwarding is inactive only for a known bare libobjc client.
     enum class Client { bare, linked, implicit, flat };

@@ -499,6 +499,9 @@ private:
         result.target_class = memory_.read64(add(address, 8));
         if (missing_root(result.target_class))
             report_missing_root(image, "Class of category ", result.name, address, result.target_class);
+        // A category on an absent weak import contributes no methods,
+        // properties or protocols. A separate __objc_protolist still stands.
+        if (!result.target_class) return result;
         result.instance_methods = methods(memory_.read64(add(address, 16)));
         result.class_methods = methods(memory_.read64(add(address, 24)));
         result.protocols = protocol_list(memory_.read64(add(address, 32)));
