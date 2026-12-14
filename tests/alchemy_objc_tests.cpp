@@ -25,12 +25,16 @@ struct Fixture {
     transmute::ReferenceEngine engine{transmute::ExecutionStart{0}};
     alchemy::ProcessContext process;
     alchemy::ObjcRuntime runtime;
+    static alchemy::ProcessContext& configure_isa(alchemy::ProcessContext& context, bool disabled) {
+        context.environment.emplace_back(disabled ? "OBJC_DISABLE_NONPOINTER_ISA=YES" : "OBJC_DISABLE_NONPOINTER_ISA=NO");
+        return context;
+    }
     explicit Fixture(std::string* diagnostics = nullptr,
-                     alchemy::ObjcRuntime::IsaMode mode = alchemy::ObjcRuntime::IsaMode::raw)
+                     alchemy::ObjcRuntime::IsaMode mode = alchemy::ObjcRuntime::IsaMode::raw, bool disable_isa = false)
         : process(engine, [diagnostics](unsigned descriptor, auto bytes) -> alchemy::OutputResult {
             if (diagnostics && descriptor == 2) diagnostics->append(reinterpret_cast<const char*>(bytes.data()), bytes.size());
             return {bytes.size(), 0};
-        }), runtime(process, mode) {}
+        }), runtime(configure_isa(process, disable_isa), mode) {}
     Address call(std::string_view name, std::initializer_list<Address> args) {
         const auto symbol = process.resolve(alchemy::objc_library, name);
         require(symbol.has_value(), "missing Objective-C export");
@@ -173,8 +177,8 @@ void test_debugger_data() {
     require(f.engine.read64(object) == before, "release modified the raw class pointer");
     f.call("_objc_release", {object});
 }
-void test_arm64_instance_layout(alchemy::ObjcRuntime::IsaMode mode) {
-    Fixture f(nullptr, mode);
+void test_arm64_instance_layout(alchemy::ObjcRuntime::IsaMode mode, bool disabled = false) {
+    Fixture f(nullptr, mode, disabled);
     const auto symbol = f.process.resolve(alchemy::objc_library, "_objc_absolute_packed_isa_class_mask");
     constexpr Address mask = 0x0000000ffffffff8ULL, magic = 0x000001a000000001ULL, one = 1ULL << 45;
     require(symbol && symbol->address == mask, "packed isa mask is not absolute");
@@ -188,7 +192,7 @@ void test_arm64_instance_layout(alchemy::ObjcRuntime::IsaMode mode) {
     const auto root = f.runtime.find_class("NSObject");
     const auto object = f.runtime.allocate(root);
     const auto initial = f.engine.read64(object);
-    if (mode != alchemy::ObjcRuntime::IsaMode::packed) {
+    if (disabled || mode != alchemy::ObjcRuntime::IsaMode::packed) {
         f.call("_objc_retain", {object});
         require(initial == root && f.engine.read64(object) == root, "raw executable acquired packed objects");
         f.call("_objc_release", {object});
@@ -584,6 +588,14 @@ void test_raw_ownership() {
     f.call("_objc_release", {live});
     require(!live && frees == 1 && destroyed == 1, "raw instance did not deallocate exactly once");
 
+    // A class change can itself be the first observation of raw storage.
+    live = f.process.allocate_guest(size);
+    f.engine.write64(live, cls);
+    require(f.call("_object_setClass", {live, root}) == cls && f.process.objects().require(live)->class_address == root &&
+            f.call("_object_getClass", {live}) == root, "first class change left the adopted record stale");
+    f.call("_objc_release", {live});
+    require(!live && frees == 2 && destroyed == 1, "adopted instance retained its old deallocator");
+
     // Explicit destruction returns the storage to the caller, which can
     // initialize another instance at the very same address.
     live = f.process.allocate_guest(size);
@@ -606,19 +618,19 @@ void test_raw_ownership() {
     f.engine.write64(live, cls);
     f.call("_objc_release_x3", {0, 0, 0, live});
     f.call("_objc_autoreleasePoolPop", {pool});
-    require(!live && overrides == 1 && initiated == 1 && frees == 2 && destroyed == 2, "raw [super release] lost its owner");
+    require(!live && overrides == 1 && initiated == 1 && frees == 3 && destroyed == 2, "raw [super release] lost its owner");
 
     // Explicit construction in a malloc block hands storage back unchanged
     // on destruction, while object_dispose still uses the original allocator.
     live = f.process.allocate_guest(size);
     const auto block = live;
     require(f.call("_objc_constructInstance", {cls, block}) == block &&
-            f.call("_objc_destructInstance", {block}) == block && live == block && !f.process.objects().find(block) && frees == 2,
+            f.call("_objc_destructInstance", {block}) == block && live == block && !f.process.objects().find(block) && frees == 3,
             "in-place destruction freed a malloc block");
     f.engine.fill_bytes(live, 0, size);
     require(f.call("_objc_constructInstance", {cls, live}) == live, "in-place malloc reuse failed");
     f.call("_object_dispose", {live});
-    require(!live && frees == 3, "in-place disposal did not return malloc storage exactly once");
+    require(!live && frees == 4, "in-place disposal did not return malloc storage exactly once");
 }
 void test_main_queue_dealloc() {
     Fixture f;
@@ -2129,6 +2141,7 @@ int main() {
         test_native_registration();
         test_debugger_data();
         test_arm64_instance_layout(alchemy::ObjcRuntime::IsaMode::packed);
+        test_arm64_instance_layout(alchemy::ObjcRuntime::IsaMode::packed, true);
         test_arm64_instance_layout(alchemy::ObjcRuntime::IsaMode::raw_section);
         test_arm64_instance_layout(alchemy::ObjcRuntime::IsaMode::legacy_sdk);
         test_tagged_pointers();

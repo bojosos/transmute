@@ -955,7 +955,7 @@ struct ObjcRuntime::Impl {
         if (!replacement || !is_class(replacement)) throw std::runtime_error("object_setClass with an unknown class");
         if (tagged(object)) throw std::runtime_error("object_setClass on an immediate value");
         auto& objects = process.objects();
-        const auto record = objects.find(object);
+        auto record = objects.find(object);
         const auto cleared = !objects.load_isa(object);
         // A caller can put an isa into zeroed storage without invoking
         // constructors. Stack storage is borrowed, never freed by the store.
@@ -967,6 +967,9 @@ struct ObjcRuntime::Impl {
         // Validate an existing isa before allowing the storage to change
         // class. A recycled instance may have been cleared by the guest.
         const auto previous = record && record->kind == ObjectKind::instance && cleared ? 0 : object_class(object);
+        // Inspecting a raw guest instance can register a malloc-backed
+        // object for the first time. Change that record along with its word.
+        if (!record) record = objects.find(object);
         auto& target = class_record(replacement);
         const auto layout = instance_isa(target);
         std::shared_lock allocation(target.allocation_mutex, std::defer_lock);
