@@ -64,6 +64,12 @@ libproc, SysV IPC), for `/usr/lib/libSystem.B.dylib` and its re-exports.
   including dangling links. The mkostemp variants apply append, close-on-exec
   and advisory lock flags. The naming functions tempnam and tmpnam notify
   guest libc introspection hooks and use the guest's `/var/tmp/` by default.
+* **Sorting and clocks** (both builds, `misc/support.cpp`). The qsort and
+  psort families support plain functions, thunks and blocks. psort merges
+  indices using up to 128 MiB of scratch space, then reorders the records.
+  Small inputs and allocation failures use qsort's heap algorithm. The
+  guest callbacks run serially. Process and thread CPU clocks use host
+  accounting, which can advance in steps larger than the Darwin clock unit.
 * **Core libc additions** (both builds, `misc/libc_extra.cpp`, installed last by
   `install_darwin_support`): string and wide-string helpers, `<search.h>`,
   stdlib (putenv, strtonum, reallocarray, getsubopt, heapsort/mergesort/radixsort,
@@ -117,7 +123,7 @@ libproc, SysV IPC), for `/usr/lib/libSystem.B.dylib` and its re-exports.
   rand48 generators), `misc/ndbm.cpp` (ndbm(3) over an append-only record file `<name>.db`, in
   Alchemy's own format, through the guest's open/read/write) and `net/rpc_nis.cpp`.
 * **BSD leftovers** (alchemy-fx, `install_libsystem_gaps`): `misc/bsd_extra.cpp` (memrchr,
-  strchrnul, explicit_bzero, wcstoimax/wcstoumax, wctrans/towctrans, psort, sranddev, devname_r,
+  strchrnul, explicit_bzero, wcstoimax/wcstoumax, wctrans/towctrans, sranddev, devname_r,
   getbsize, rpmatch, timeoff, strptime_l, getpass/readpassphrase, the pwcache lookups
   user_from_uid and friends, backtrace_symbols_fd, get/setiopolicy_np (kept, no host hint),
   pthread_is_threaded_np, the `__stpcpy_chk` family, fmtcheck and the out-of-line ctype helpers)

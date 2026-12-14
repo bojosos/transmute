@@ -3,12 +3,12 @@
 #include "alchemy/darwin/libsystem/errno.hpp"
 #include "alchemy/darwin_version.hpp"
 #include "alchemy/engine_adapter.hpp"
+#include "alchemy/host/time.hpp"
 
 #include <algorithm>
 #include <array>
 #include <bit>
 #include <cerrno>
-#include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <ctime>
@@ -19,7 +19,6 @@
 #include <stdexcept>
 #include <string>
 #include <vector>
-#include "alchemy/host/time.hpp"
 
 namespace alchemy {
 namespace {
@@ -471,18 +470,89 @@ void install_os_support(const std::shared_ptr<State>& state) {
 
 std::uint64_t cpu_nanoseconds(bool thread) {
     const auto value = thread ? host::time::thread_cpu_ns() : host::time::process_cpu_ns();
-    if (!value) throw SupportError{5};   // EIO: the host has no CPU time for it
+    if (!value) throw SupportError{libsystem::darwin_errno(value.error())};
     return *value;
 }
 std::uint64_t uptime_nanoseconds(bool continuous) {
     return continuous ? host::time::continuous_ns() : host::time::monotonic_ns();
 }
+// Darwin's realtime, monotonic and process CPU clocks convert timeval
+// samples to nanoseconds. The other clocks use the guest Mach timebase
+// (1/1). A host can account for CPU use in coarser steps than either unit.
+std::uint64_t clock_resolution(std::uint64_t clock) {
+    switch (clock) {
+    case 0: case 6: case 12: return 1000;
+    case 4: case 5: case 8: case 9: case 16: return 1;
+    default: throw SupportError{einval};
+    }
+}
 std::uint64_t nanoseconds(std::uint64_t clock) {
-    if (clock == 0) return static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::system_clock::now().time_since_epoch()).count());
-    if (clock == 4 || clock == 5 || clock == 6) return uptime_nanoseconds(true);
-    if (clock == 8 || clock == 9) return uptime_nanoseconds(false);
-    if (clock == 12 || clock == 16) return cpu_nanoseconds(clock == 16);
-    throw SupportError{einval};
+    std::uint64_t value;
+    switch (clock) {
+    case 0: value = static_cast<std::uint64_t>(host::time::realtime_ns()); break;
+    case 4: case 5: case 6: value = uptime_nanoseconds(true); break;
+    case 8: case 9: value = uptime_nanoseconds(false); break;
+    case 12: case 16: value = cpu_nanoseconds(clock == 16); break;
+    default: throw SupportError{einval};
+    }
+    return clock_resolution(clock) == 1 ? value : value - value % 1000;
+}
+
+// Keep records at their guest addresses for every psort comparison. Only
+// indices move until the last callback returns. The caller has validated
+// count * width against transfer_limit, so every index fits in 32 bits.
+template<class Compare>
+bool sort_by_index(transmute::GuestMemory& memory, std::uint64_t base, std::size_t count,
+                   std::size_t width, const Compare& compare) {
+    constexpr std::size_t budget = 128U * 1024 * 1024;
+    const auto slots = count + count / 2;
+    if (count < 32 || width > budget || slots > (budget - width) / sizeof(std::uint32_t)) return false;
+    std::vector<std::uint32_t> indices;
+    std::vector<std::uint8_t> saved;
+    // Fall back only before any callbacks. Never retry a guest comparator
+    // which itself failed or which may have side effects.
+    try { indices.resize(slots); saved.resize(width); }
+    catch (const std::bad_alloc&) { return false; }
+    auto* const order = indices.data();
+    auto* const left = order + count;
+    for (std::size_t i = 0; i < count; ++i) order[i] = static_cast<std::uint32_t>(i);
+    const auto merge = [&](const auto& self, std::size_t begin, std::size_t end) -> void {
+        if (end - begin < 2) return;
+        if (end - begin == 2) {
+            if (compare(order[begin], order[begin + 1]) > 0) std::swap(order[begin], order[begin + 1]);
+            return;
+        }
+        const auto middle = begin + (end - begin) / 2;
+        self(self, begin, middle);
+        self(self, middle, end);
+        if (compare(order[middle - 1], order[middle]) <= 0) return;
+        // Copy the shorter (left) half. As long as any of it remains,
+        // the destination is strictly before the next unread right item.
+        const auto length = middle - begin;
+        std::copy_n(order + begin, length, left);
+        std::size_t i = 0, right = middle;
+        for (auto dest = begin; i < length; ++dest) {
+            if (right < end && compare(order[right], left[i]) < 0) order[dest] = order[right++];
+            else order[dest] = left[i++];
+        }
+    };
+    merge(merge, 0, count);
+    // Apply each permutation cycle once, marking completed slots in place.
+    const auto address = [=](std::size_t index) { return base + index * width; };
+    for (std::size_t start = 0; start < count; ++start) {
+        if (order[start] == start) continue;
+        memory.read_bytes(address(start), saved);
+        auto dest = start;
+        while (order[dest] != start) {
+            const auto source = order[dest];
+            memory.copy_bytes(address(dest), address(source), width);
+            order[dest] = static_cast<std::uint32_t>(dest);
+            dest = source;
+        }
+        memory.write_bytes(address(dest), saved);
+        order[dest] = static_cast<std::uint32_t>(dest);
+    }
+    return true;
 }
 } // namespace
 
@@ -672,25 +742,30 @@ void install_darwin_support(ProcessContext& context) {
         catch (...) { state->context.release_guest(cell); throw; }
     });
     install(state, "_memset_pattern16", [](auto& s, auto& m) { if (s.x[2] > transfer_limit) throw SupportError{einval}; std::array<std::uint8_t, 16> pattern{}; m.read_bytes(s.x[1], pattern); for (std::uint64_t at = 0; at < s.x[2]; at += 16) m.write_bytes(add(s.x[0], at), std::span(pattern).first(static_cast<std::size_t>(std::min<std::uint64_t>(16, s.x[2] - at)))); return s.x[0]; });
-    // qsort, qsort_r (a thunk before the two elements) and qsort_b (a block:
-    // its invoke function gets the block, then the two elements). A heap sort,
-    // so the comparator sees only elements of the array.
+    // qsort and psort share the plain, thunk-first and block-invoke ABIs.
+    // qsort and psort's small or memory-constrained cases use heap sort.
     enum class Comparator { plain, thunk, block };
-    const auto sorter = [state](Comparator kind) {
-        return [state, kind](auto& s, auto& m) {
+    const auto sorter = [state](Comparator kind, bool indexed = false) {
+        return [state, kind, indexed](auto& s, auto& m) {
             const auto base = s.x[0], count = s.x[1], width = s.x[2];
             const auto comparator = kind == Comparator::thunk ? s.x[4] : s.x[3];
-            if (count < 2) return base;
+            const auto result = indexed ? std::uint64_t{0} : base;
+            if (count < 2) return result;
             if (!width || count > transfer_limit / width) throw SupportError{einval};
             validate(m, base, count * width, true);
+            if (indexed && kind == Comparator::block) validate(m, add(comparator, 16), 8, false);
             const auto function = kind == Comparator::block ? m.read64(comparator + 16) : comparator;
+            const auto argument = kind == Comparator::thunk ? s.x[3] : comparator;
+            auto& engine = state->context.calling_engine();
             const auto compare = [&](std::uint64_t left, std::uint64_t right) {
                 const auto a = base + left * width, b = base + right * width;
                 const auto value = kind == Comparator::plain
-                    ? state->context.calling_engine().invoke_callback(function, std::array{a, b})
-                    : state->context.calling_engine().invoke_callback(function, std::array{kind == Comparator::thunk ? s.x[3] : comparator, a, b});
+                    ? engine.invoke_callback(function, std::array{a, b})
+                    : engine.invoke_callback(function, std::array{argument, a, b});
                 return std::bit_cast<std::int32_t>(static_cast<std::uint32_t>(value));
             };
+            if (indexed && sort_by_index(m, base, static_cast<std::size_t>(count), static_cast<std::size_t>(width), compare))
+                return result;
             std::vector<std::uint8_t> left(static_cast<std::size_t>(width)), right(left.size());
             const auto swap = [&](std::uint64_t first, std::uint64_t second) {
                 if (first == second) return;
@@ -707,12 +782,15 @@ void install_darwin_support(ProcessContext& context) {
             };
             for (auto root = count / 2; root != 0;) sift(--root, count);
             for (auto end = count; end > 1;) { swap(0, --end); sift(0, end); }
-            return base;
+            return result;
         };
     };
     install(state, "_qsort", sorter(Comparator::plain));
     install(state, "_qsort_r", sorter(Comparator::thunk));
     install(state, "_qsort_b", sorter(Comparator::block));
+    missing("_psort", sorter(Comparator::plain, true), 0);
+    missing("_psort_r", sorter(Comparator::thunk, true), 0);
+    missing("_psort_b", sorter(Comparator::block, true), 0);
     {
         // Darwin returns the stable sys_errlist entry for known errors. Only
         // an unknown error needs the thread's writable formatting buffer.
@@ -833,7 +911,11 @@ void install_darwin_support(ProcessContext& context) {
     install(state, "_mach_timebase_info", [](auto& s, auto& m) { validate(m, s.x[0], 8, true); m.write32(s.x[0], 1); m.write32(s.x[0] + 4, 1); return std::uint64_t{0}; });
     install(state, "_clock_gettime", [](auto& s, auto& m) { const auto value = nanoseconds(s.x[0]); validate(m, s.x[1], 16, true); m.write64(s.x[1], value / 1000000000); m.write64(s.x[1] + 8, value % 1000000000); return std::uint64_t{0}; });
     install(state, "_clock_gettime_nsec_np", [](auto& s, auto&) { return nanoseconds(s.x[0]); }, 0);
-    install(state, "_clock_getres", [](auto& s, auto& m) { static_cast<void>(nanoseconds(s.x[0])); if (s.x[1]) { validate(m, s.x[1], 16, true); m.write64(s.x[1], 0); m.write64(s.x[1] + 8, 100); } return std::uint64_t{0}; });
+    install(state, "_clock_getres", [](auto& s, auto& m) {
+        const auto resolution = clock_resolution(s.x[0]);
+        if (s.x[1]) { validate(m, s.x[1], 16, true); m.write64(s.x[1], 0); m.write64(s.x[1] + 8, resolution); }
+        return std::uint64_t{0};
+    });
     install_os_support(state);
     install_darwin_os_collections(context);
     install_darwin_libc_extra(context);

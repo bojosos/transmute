@@ -16,18 +16,18 @@ namespace alchemy::host::time {
 
 namespace {
 
-std::uint64_t read(clockid_t clock) noexcept {
+Result<std::uint64_t> read(clockid_t clock) noexcept {
     timespec now{};
-    clock_gettime(clock, &now);
+    if (clock_gettime(clock, &now) != 0) return linux_backend::last_error();
     return static_cast<std::uint64_t>(now.tv_sec) * 1000000000u + static_cast<std::uint64_t>(now.tv_nsec);
 }
 
 } // namespace
 
-std::uint64_t monotonic_ns() noexcept { return read(CLOCK_MONOTONIC); }
-std::uint32_t tick_ms() noexcept { return static_cast<std::uint32_t>(read(CLOCK_MONOTONIC) / 1000000u); }
-std::int64_t realtime_ns() noexcept { return static_cast<std::int64_t>(read(CLOCK_REALTIME)); }
-std::uint64_t continuous_ns() noexcept { return read(CLOCK_BOOTTIME); }
+std::uint64_t monotonic_ns() noexcept { return read(CLOCK_MONOTONIC).value_or(0); }
+std::uint32_t tick_ms() noexcept { return static_cast<std::uint32_t>(monotonic_ns() / 1000000u); }
+std::int64_t realtime_ns() noexcept { return static_cast<std::int64_t>(read(CLOCK_REALTIME).value_or(0)); }
+std::uint64_t continuous_ns() noexcept { return read(CLOCK_BOOTTIME).value_or(0); }
 Result<std::uint64_t> process_cpu_ns() { return read(CLOCK_PROCESS_CPUTIME_ID); }
 Result<std::uint64_t> thread_cpu_ns() { return read(CLOCK_THREAD_CPUTIME_ID); }
 

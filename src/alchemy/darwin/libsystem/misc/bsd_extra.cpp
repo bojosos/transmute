@@ -22,7 +22,7 @@
 // BSD libc leftovers (fill-only):
 //   <string.h>    memrchr, strchrnul, explicit_bzero
 //   <inttypes.h>  wcstoimax, wcstoumax; <wctype.h> wctrans, towctrans
-//   <stdlib.h>    psort, psort_r, psort_b (the qsort forms), sranddev, devname_r, getbsize,
+//   <stdlib.h>    sranddev, devname_r, getbsize,
 //                 rpmatch; arc4random_stir and arc4random_addrandom do nothing (arc4random
 //                 reads the host's random source on every call, there is no pool to stir)
 //   <stdio.h>     fgetwln (over fgetln)
@@ -307,15 +307,6 @@ void install_libsystem_bsd_extra(Provider& p) {
     });
 
     // ---- <stdlib.h> ----
-    // psort, psort_r, psort_b: the sorts qsort, qsort_r and qsort_b do (same arguments).
-    for (const auto& [name, sort] : std::array<std::pair<const char*, const char*>, 3>{{
-             {"_psort", "_qsort"}, {"_psort_r", "_qsort_r"}, {"_psort_b", "_qsort_b"}}}) {
-        const std::string target = sort;
-        p.libsystem(name, [p, target](CpuState& s, GuestMemory&) -> std::uint64_t {
-            static_cast<void>(p.call(libsystem_library, target, {s.x[0], s.x[1], s.x[2], s.x[3], s.x[4]}));
-            return 0;
-        });
-    }
     p.libsystem("_sranddev", [p](CpuState&, GuestMemory&) -> std::uint64_t {
         static_cast<void>(p.call(libsystem_library, "_srand", {p.call(libsystem_library, "_arc4random", {}) & 0xffffffffULL}));
         return 0;

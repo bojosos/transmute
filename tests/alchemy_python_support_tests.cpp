@@ -1,5 +1,6 @@
 #include "alchemy/darwin_numeric.hpp"
 #include "alchemy/darwin_services.hpp"
+#include "alchemy/host/time.hpp"
 
 #include <algorithm>
 #include <array>
@@ -251,6 +252,111 @@ void sorting_and_wide_abi() {
         f.get(f.call("_nl_langinfo", {50})) == "." && f.get(f.call("_nl_langinfo", {UINT64_MAX})).empty(), "Darwin nl_item numbering and invalid item");
 }
 
+void psort_callbacks() {
+    Fixture f;
+    constexpr std::size_t width = 5;
+    const auto block = f.context.allocate_guest(24);
+    for (const std::string_view name : {"_psort", "_psort_r", "_psort_b"}) {
+        const auto first = name == "_psort" ? 0U : 1U;
+        const auto argument = name == "_psort_b" ? block : 0x1234ULL;
+        // A small heap-sort fallback, two already sorted overlapping runs,
+        // and interleaved duplicate keys. All records have odd widths.
+        for (const std::size_t count : {7U, 65U, 67U}) {
+            const auto base = f.context.allocate_guest(count * width + 2) + 1;
+            f.memory().write8(base - 1, 0x55);
+            f.memory().write8(base + count * width, 0xaa);
+            const auto key = [count](std::size_t i) {
+                if (count == 65) return (i < count / 2 ? i : i - count / 2) / 3;
+                return (i * 13 + i / 7) % 11;
+            };
+            for (std::size_t i = 0; i < count; ++i) {
+                f.memory().write8(base + i * width, static_cast<std::uint8_t>(key(i)));
+                f.memory().write32(base + i * width + 1, static_cast<std::uint32_t>(i));
+            }
+            unsigned calls = 0;
+            const auto comparator = f.engine.register_guest_call([&](auto& state, auto& memory) {
+                if (first) require(state.x[0] == argument, "psort thunk or block precedes the compared records");
+                const auto read = [&](std::uint64_t address) {
+                    require(address >= base && address < base + count * width && (address - base) % width == 0,
+                            "psort comparator must receive an actual array element");
+                    if (count >= 32) require(memory.read32(address + 1) == (address - base) / width,
+                                             "psort moved a record before finishing comparisons");
+                    return memory.read8(address);
+                };
+                const auto a = read(state.x[first]), b = read(state.x[first + 1]);
+                ++calls;
+                const auto order = (a > b) - (a < b);
+                state.x[0] = static_cast<std::uint32_t>(first ? -order : order);
+            });
+            f.memory().write64(block + 16, comparator);
+            f.call(name, {base, count, width, first ? argument : comparator, comparator});
+            f.engine.unregister_guest_call(comparator);
+            require(calls && f.memory().read8(base - 1) == 0x55 && f.memory().read8(base + count * width) == 0xaa,
+                    "psort comparison count or record boundaries");
+            std::vector<bool> seen(count);
+            std::size_t previous = 0;
+            for (std::size_t i = 0; i < count; ++i) {
+                const auto index = f.memory().read32(base + i * width + 1);
+                require(index < count && !seen[index] && key(index) == f.memory().read8(base + i * width),
+                        "psort must preserve every complete record exactly once");
+                seen[index] = true;
+                require(!i || (first ? key(previous) >= key(index) : key(previous) <= key(index)), "psort order");
+                if (count >= 32 && i && key(previous) == key(index)) require(previous < index, "index merge stability");
+                previous = index;
+            }
+        }
+    }
+    const auto error = f.context.current_thread()->errno_address;
+    f.call("_psort", {0, UINT64_MAX, width, 0});
+    require(f.memory().read32(error) == 22, "psort rejects oversized input before invoking the comparator");
+    f.call("_psort", {UINT64_MAX - 2, 65, width, 0});
+    require(f.memory().read32(error) == 14, "psort rejects an overflowing guest range");
+    const auto records = f.context.allocate_guest(65 * width);
+    f.memory().write32(error, 0);
+    f.call("_psort_b", {records, 65, width, UINT64_MAX});
+    require(f.memory().read32(error) == 14, "psort_b rejects an overflowing block pointer");
+    unsigned attempts = 0;
+    const auto failing = f.engine.register_guest_call([&](auto&, auto&) {
+        ++attempts;
+        throw std::runtime_error("comparator failed");
+    });
+    bool propagated = false;
+    try { f.call("_psort", {records, 65, width, failing}); }
+    catch (const std::runtime_error& failure) {
+        propagated = std::string_view(failure.what()).find("comparator failed") != std::string_view::npos;
+    }
+    f.engine.unregister_guest_call(failing);
+    require(attempts == 1 && propagated, "comparator failure must propagate without restarting the sort");
+}
+
+void clock_resolution_and_cpu_accounting() {
+    Fixture f;
+    const auto ts = f.context.allocate_guest(16);
+    for (const std::uint64_t id : {0U, 4U, 5U, 6U, 8U, 9U, 12U, 16U}) {
+        const auto quantum = (id == 0 || id == 6 || id == 12) ? 1000U : 1U;
+        require(f.call("_clock_getres", {id, ts}) == 0 && !f.memory().read64(ts) &&
+                f.memory().read64(ts + 8) == quantum, "Darwin timeval or Mach clock resolution");
+        require(f.call("_clock_gettime", {id, ts}) == 0 && f.memory().read64(ts + 8) < 1'000'000'000 &&
+                f.memory().read64(ts + 8) % quantum == 0 && f.call("_clock_gettime_nsec_np", {id}) % quantum == 0,
+                "timespec and nanosecond clock units");
+    }
+    require(f.call("_clock_getres", {99, 0}) == UINT64_MAX && f.memory().read32(f.context.current_thread()->errno_address) == 22,
+            "clock_getres must validate the ID even without an output pointer");
+    // Sample both clocks independently. A short interval can legitimately
+    // consume less than one host accounting tick, particularly on Windows.
+    for (const std::uint64_t id : {12U, 16U}) {
+        const auto read_host = id == 12 ? alchemy::host::time::process_cpu_ns : alchemy::host::time::thread_cpu_ns;
+        const auto start = read_host();
+        require(f.call("_clock_gettime", {id, ts}) == 0, "guest CPU clock");
+        const auto sample = f.memory().read64(ts) * 1'000'000'000 + f.memory().read64(ts + 8);
+        const auto next = f.call("_clock_gettime_nsec_np", {id});
+        const auto finish = read_host();
+        const auto quantum = id == 12 ? 1000U : 1U;
+        require(start && finish && *start / quantum * quantum <= sample && sample <= next && next <= *finish,
+                "guest CPU clock must be bounded by its corresponding host CPU counter");
+    }
+}
+
 void calendar_clocks_and_errors() {
     Fixture f;
     const auto seconds = f.context.allocate_guest(8), calendar = f.context.allocate_guest(56);
@@ -370,6 +476,7 @@ void floating_guest_abi(bool jit) {
 int main() {
     try {
         checked_memory_and_format(); bounded_string_helpers(); sorting_and_wide_abi(); calendar_clocks_and_errors();
+        psort_callbacks(); clock_resolution_and_cpu_accounting();
         locale_environment_selection(); iso_calendar_formatting();
         floating_guest_abi(false); floating_guest_abi(true);
         std::cout << "Alchemy Python support tests passed\n"; return 0;
