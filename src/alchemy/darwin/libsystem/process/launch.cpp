@@ -940,10 +940,11 @@ ChildFd open_root_descriptor(std::string_view spec) {
     }
     // A host path: a file or a named pipe. Pipes and devices open as they
     // are; a file opened for w is truncated, w/a/rw create a missing file.
-    const auto append = (flags & 8) ? host::files::open_append : 0U;
-    auto opened = host::files::open(target, access, host::files::Create::open_existing, append);
+    // The guest can clear O_APPEND with F_SETFL or use pwrite. Keep the
+    // handle positionable and request append placement on sequential writes.
+    auto opened = host::files::open(target, access, host::files::Create::open_existing);
     if (!opened && opened.error() == host::Error::not_found && mode != "r")
-        opened = host::files::open(target, access, host::files::Create::open_or_create, append);
+        opened = host::files::open(target, access, host::files::Create::open_or_create);
     if (!opened) throw fail("cannot open (" + std::string(host::name(opened.error())) + ")");
     host::OwnedHandle owned(*opened);
     if (host::files::kind(owned.get()) == host::files::Kind::file) {

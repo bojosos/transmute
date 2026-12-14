@@ -338,7 +338,6 @@ std::array<int, 2> DarwinServices::Impl::create_pipe(bool cloexec, PopenEnd pare
         record->readable = reading; record->writable = !reading; record->flags = reading ? 0 : 1;
         record->cloexec = cloexec;
         record->popen_endpoint = parent_end == (reading ? PopenEnd::reader : PopenEnd::writer);
-        record->stream_status = std::make_shared<std::atomic<std::uint32_t>>(0);
         return record;
     };
     auto reader = make(read_native, true), writer = make(write_native, false);
@@ -507,7 +506,7 @@ void DarwinServices::Impl::install_inherited_descriptors() {
 
 bool DarwinServices::Impl::install_descriptor(const ChildFd& fd) {
     auto record = std::make_shared<File>();
-    record->flags = fd.flags & (3 | 8);
+    record->flags = fd.flags & (3 | File::status_mask);
     record->readable = (fd.flags & 3) != 1; record->writable = (fd.flags & 3) != 0;
     if (fd.kind == ChildFdKind::handle) {
         auto handle = host::Handle{static_cast<std::uintptr_t>(fd.handle)};
@@ -519,10 +518,9 @@ bool DarwinServices::Impl::install_descriptor(const ChildFd& fd) {
             if (!duplicated) return false;
             handle = *duplicated;
         }
-        record->native = handle;   // O_APPEND is in record->flags
+        record->native = handle;
         if (type == host::files::Kind::pipe) {
             record->pipe = true;
-            record->stream_status = std::make_shared<std::atomic<std::uint32_t>>(static_cast<std::uint32_t>(fd.flags & 4));
         } else if (type == host::files::Kind::character) {
             record->null_device = true;
             // Both virtual devices use a host null handle.
@@ -539,7 +537,6 @@ bool DarwinServices::Impl::install_descriptor(const ChildFd& fd) {
             record->remember_directory(*info);
     } else if (fd.kind == ChildFdKind::random) {
         record->random_device = true; record->path = "/dev/urandom"; record->readable = true; record->writable = false;
-        record->random_flags = std::make_shared<std::uint64_t>(fd.flags & 4);
     } else if (fd.kind == ChildFdKind::socket) {
         const host::OwnedHandle attributes(host::Handle{static_cast<std::uintptr_t>(fd.terminal_section)});
         const auto imported = host::net::import_socket(fd.blob);
@@ -556,12 +553,16 @@ bool DarwinServices::Impl::install_descriptor(const ChildFd& fd) {
                 throw std::runtime_error("inherited PTY attributes do not match the terminal");
         }
         if (fd.terminal && !fd.terminal_master) {
-            record->stream_status = std::make_shared<std::atomic<std::uint32_t>>(static_cast<std::uint32_t>(fd.flags & 4));
+            record->stream_status = std::make_shared<OpenFileStatus>(static_cast<std::uint32_t>(fd.flags & 4));
         } else {
             record->readable = record->writable = true; record->flags = 2;
         }
         record->socket = std::move(socket);
     } else return false;
+    // The parent could already have changed F_SETFL since writing fd.flags.
+    // Take ownership once, and use the snapshot only for legacy launches.
+    if (!record->socket) record->stream_status = std::move(fd.status);
+    record->initialize_status();
     std::lock_guard lock(mutex);
     files[fd.fd] = std::move(record);
     return true;
@@ -643,6 +644,7 @@ Overlay snapshot_table(Impl& impl, std::filesystem::path cwd, std::uint64_t umas
         auto standard = std::make_shared<typename Impl::File>();
         standard->standard = index; standard->readable = index == 0; standard->writable = index != 0;
         standard->flags = index == 0 ? 0 : 1;
+        standard->initialize_status();
         result.slots[index] = {std::move(standard), impl.standard_cloexec[static_cast<std::size_t>(index)]};
     }
     for (const auto& [descriptor, record] : impl.files) {
@@ -680,16 +682,17 @@ std::vector<ChildFd> child_descriptors(const Overlay& table, const std::set<int>
         } else if (record.directory) {
             entry.kind = ChildFdKind::directory;
             entry.path = path_text(record.path);
-            entry.flags = record.flags & record.directory_flags;
-        } else if (record.random_device) { entry.kind = ChildFdKind::random; entry.flags = *record.random_flags & 4; }
+            entry.flags = record.open_flags() & record.directory_flags;
+        } else if (record.random_device) { entry.kind = ChildFdKind::random; entry.flags = record.open_flags() & 4; }
         else if (record.queue) continue;   // kqueues are not inherited (as on Darwin)
         else if (record.native) {
             entry.kind = ChildFdKind::handle;
             entry.handle = static_cast<std::uint64_t>(record.native.value);
-            entry.flags = (record.readable && record.writable ? 2 : record.writable ? 1 : 0) | (record.flags & 8) |
-                (record.pipe ? (record.stream_status->load() & 4) : 0);
+            entry.flags = (record.readable && record.writable ? 2 : record.writable ? 1 : 0) |
+                          (record.open_flags() & record.status_mask);
             entry.path = path_text(record.path);
         } else continue;
+        if (record.standard < 0 && !record.socket) entry.status = record.stream_status;
         result.push_back(std::move(entry));
     }
     return result;
@@ -731,8 +734,12 @@ void DarwinServices::Impl::install_process_services() {
         try { record = descriptor_file(fd); } catch (const ServiceError&) { return std::nullopt; }
         if (!record || record->closed || record->queue) return std::nullopt;
         PortableDescriptor out;
-        if (record->directory) { out.kind = 2; out.path = path_text(record->path); return out; }
-        if (record->random_device) { out.kind = 3; out.flags = *record->random_flags & 4; return out; }
+        if (record->directory) {
+            out.kind = 2; out.path = path_text(record->path);
+            out.flags = record->open_flags() & File::directory_flags;
+            return out;
+        }
+        if (record->random_device) { out.kind = 3; out.flags = record->open_flags() & 4; return out; }
         if (record->socket) {
             auto blob = host::net::export_socket(record->socket->handle, target);
             if (!blob) return std::nullopt;
@@ -752,27 +759,29 @@ void DarwinServices::Impl::install_process_services() {
         if (!copy) return std::nullopt;
         out.kind = 1;
         out.handle = *copy;
-        out.flags = (record->readable && record->writable ? 2 : record->writable ? 1 : 0) | (record->flags & 8) |
-            (record->pipe && record->stream_status ? (record->stream_status->load() & 4) : 0);
+        out.flags = (record->readable && record->writable ? 2 : record->writable ? 1 : 0) |
+                    (record->open_flags() & File::status_mask);
         out.path = path_text(record->path);
         return out;
     };
     context.import_descriptor = [this](const PortableDescriptor& in) -> int {
         auto record = std::make_shared<File>();
-        record->flags = in.flags & (3 | 8);
+        record->flags = in.flags & (3 | File::status_mask);
         record->readable = (in.flags & 3) != 1; record->writable = (in.flags & 3) != 0;
-        if (in.kind == 2) { record->directory = true; record->path = utf8_path(in.path); record->flags = 0x100000; record->readable = true; record->writable = false; }
+        if (in.kind == 2) {
+            record->directory = true; record->path = utf8_path(in.path);
+            record->flags = in.flags & File::directory_flags;
+            record->readable = true; record->writable = false;
+        }
         else if (in.kind == 3) {
             record->random_device = true; record->path = "/dev/urandom"; record->readable = true; record->writable = false;
-            record->random_flags = std::make_shared<std::uint64_t>(in.flags & 4);
         }
         else if (in.kind == 1) {
             const auto handle = host::Handle{static_cast<std::uintptr_t>(in.handle)};
             const auto type = host::files::kind(handle);
-            record->native = handle;   // O_APPEND is in record->flags
+            record->native = handle;
             if (type == host::files::Kind::pipe) {
                 record->pipe = true;
-                record->stream_status = std::make_shared<std::atomic<std::uint32_t>>(static_cast<std::uint32_t>(in.flags & 4));
             } else if (type == host::files::Kind::character) {
                 record->null_device = true;
                 record->path = in.path == "/dev/zero" ? "/dev/zero" : "/dev/null";

@@ -92,8 +92,14 @@ void descriptor_io_and_stdio() {
     require(f.call("_pread", {descriptor, buffer + 16, 3, 3}) == 3 && f.memory().read8(buffer + 16) == 4,
         "pread content incorrect");
     require(f.call("_lseek", {copy, 0, 1}) == 2, "pread changed shared offset");
+    f.slot(8);
+    require(!f.call("_fcntl", {copy, 4}) && f.call("_fcntl", {descriptor, 3}) == (2 | 8),
+        "O_APPEND was not shared across dup2");
     require(f.call("_pwrite", {copy, buffer, 1, 4}) == 1 && f.call("_lseek", {descriptor, 0, 1}) == 2,
-        "pwrite changed shared offset");
+        "pwrite on O_APPEND must use its explicit offset without changing the shared position");
+    f.slot(0);
+    require(!f.call("_fcntl", {descriptor, 4}) && f.call("_fcntl", {copy, 3}) == 2,
+        "clearing O_APPEND through the original was not visible through dup2");
     f.engine.write64(vectors, buffer + 16); f.engine.write64(vectors + 8, 2);
     f.engine.write64(vectors + 16, buffer + 32); f.engine.write64(vectors + 24, 4);
     require(f.call("_preadv", {descriptor, vectors, 2, 2}) == 4 && f.memory().read8(buffer + 16) == 3 &&

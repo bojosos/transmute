@@ -29,6 +29,7 @@
 #include "alchemy/process_tree.hpp"
 #include "alchemy/record_locks.hpp"
 #include "alchemy/darwin_process.hpp"
+#include "alchemy/darwin/libsystem/process/open_file_status.hpp"
 #include "alchemy/darwin_support.hpp"
 #include "alchemy/darwin_threads.hpp"
 #include "alchemy/darwin_vm_space.hpp"
@@ -1801,12 +1802,21 @@ public:
         int standard{-1};
         bool readable{}, writable{}, directory{}, cloexec{}, random_device{}, pipe{}, null_device{};
         bool popen_endpoint{}; // descriptor-local, set before publication and never copied by dup
-        // A pipe end or an open PTY slave shares O_NONBLOCK with its dup
-        // aliases. Separate slave opens use the same transport independently.
-        std::shared_ptr<std::atomic<std::uint32_t>> stream_status;
+        // O_NONBLOCK and O_APPEND follow the open description through dup
+        // and child launch. Only the descriptor owns its close-on-exec bit.
+        // Separate PTY slave opens have independent status on one transport.
+        std::shared_ptr<OpenFileStatus> stream_status;
         std::atomic<bool> closed{};
         std::uint64_t flags{};
-        std::shared_ptr<std::uint64_t> random_flags;
+        static constexpr std::uint64_t status_mask = 4 | 8 | 0x40 | 0x80 | 0x400000;
+        void initialize_status() {
+            if (socket || stream_status) return;
+            const auto mask = pipe || random_device || null_device ? 4U : 12U;
+            stream_status = std::make_shared<OpenFileStatus>(static_cast<std::uint32_t>(flags) & mask);
+        }
+        std::uint64_t open_flags() const {
+            return stream_status ? (flags & ~std::uint64_t{4 | 8}) | stream_status->load() : flags;
+        }
         std::shared_ptr<FlockOwner> flock_owner;
         std::shared_ptr<NetworkSocket> socket;
         std::uint32_t socket_flags() const {
@@ -1823,7 +1833,7 @@ public:
         std::filesystem::path path;
         // Directory descriptors are path-backed. Retain the identity seen at
         // open so a process fork cannot silently bind a replacement directory.
-        static constexpr std::uint64_t directory_flags = 4 | 8 | 0x40 | 0x80 | 0x8000 | 0x100000 | 0x400000;
+        static constexpr std::uint64_t directory_flags = status_mask | 0x8000 | 0x100000;
         static std::array<std::uint64_t, 3> directory_id(const host::files::Metadata& info) {
             return {info.device, info.inode, static_cast<std::uint64_t>(info.created_ns)};
         }
@@ -2589,6 +2599,7 @@ public:
         return add_file_locked(value);
     }
     int add_file_locked(const std::shared_ptr<File>& value) {
+        value->initialize_status();
         if (overlay) {
             const int limit = nofile_limit_locked();
             // POSIX: the lowest free descriptor (a closed standard stream included).
@@ -2641,7 +2652,7 @@ public:
                 copy->guest_root = original->guest_root;
             }
             copy->standard = original->standard; copy->flags = original->flags;
-            copy->random_device = original->random_device; copy->random_flags = original->random_flags;
+            copy->random_device = original->random_device;
             copy->pipe = original->pipe; copy->stream_status = original->stream_status; copy->null_device = original->null_device;
             copy->flock_owner = original->flock_owner;
             if (copy->flock_owner) ++copy->flock_owner->aliases;
@@ -2657,6 +2668,7 @@ public:
         } else {
             copy->standard = descriptor; copy->readable = descriptor == 0;
             copy->writable = descriptor != 0; copy->flags = descriptor == 0 ? 0 : 1;
+            copy->initialize_status();
         }
         copy->cloexec = cloexec;
         std::shared_ptr<File> replaced;
@@ -2942,7 +2954,6 @@ public:
             if ((flags & 0xa00) == 0xa00) throw ServiceError{eexist};
             auto record = std::make_shared<File>(); record->random_device = true; record->readable = true;
             record->path = name; record->flags = flags; record->cloexec = (flags & 0x1000000) != 0;
-            record->random_flags = std::make_shared<std::uint64_t>(flags & 4);
             return add_file(std::move(record));
         }
         // O_NONBLOCK and O_NOCTTY have no effect on files and devices here.
@@ -3088,8 +3099,9 @@ public:
                 std::lock_guard lock(record->mutex);
                 if (record->closed) { if (total) break; throw ServiceError{ebadf}; }
                 // fdopen("a") can request append for one stream without changing O_APPEND on the fd.
-                const auto at_end = (append || (record->flags & 8)) ? host::files::seek(record->native, 0, host::files::Whence::end) : host::Result<std::uint64_t>(0);
-                const auto result = at_end ? host::files::write(record->native, std::as_bytes(std::span(buffer.data(), count))) : host::Result<std::size_t>(at_end.error());
+                const auto bytes = std::as_bytes(std::span(buffer.data(), count));
+                const auto result = !record->null_device && (append || (record->open_flags() & 8))
+                    ? host::files::write_append(record->native, bytes) : host::files::write(record->native, bytes);
                 if (!result) error = crt_failure(result.error()); else written = static_cast<std::uint64_t>(*result);
             }
             total += written;
@@ -3183,17 +3195,16 @@ public:
         if (writing) memory.read_bytes(address, bytes);
         std::lock_guard lock(record->mutex);
         if (record->closed) throw ServiceError{ebadf};
-        const bool append = writing && (record->flags & 8);
-        if (append && !allow_append) throw ServiceError{enosys};
+        // Darwin pwrite/pwritev ignore O_APPEND. The asynchronous write
+        // service separately requests append semantics on such descriptors.
+        const bool append = writing && allow_append && (record->open_flags() & 8);
         // Duplicated handles share the position. The shared gate also covers
         // ordinary read/write/seek, so save/restore cannot race another alias.
         const auto previous = host::files::seek(record->native, 0, host::files::Whence::current);
         if (!previous) throw ServiceError{crt_failure(previous.error())};
-        if (const auto moved = host::files::seek(record->native, append ? 0 : static_cast<std::int64_t>(offset),
-                append ? host::files::Whence::end : host::files::Whence::set); !moved)
-            throw ServiceError{crt_failure(moved.error())};
-        const auto result = writing ? host::files::write(record->native, std::as_bytes(std::span(bytes.data(), count)))
-                                    : host::files::read(record->native, std::as_writable_bytes(std::span(bytes.data(), count)));
+        const auto data = std::as_bytes(std::span(bytes.data(), count));
+        const auto result = !writing ? host::files::read_at(record->native, std::as_writable_bytes(std::span(bytes)), offset)
+            : append ? host::files::write_append(record->native, data) : host::files::write_at(record->native, data, offset);
         if (const auto restored = host::files::seek(record->native, static_cast<std::int64_t>(*previous), host::files::Whence::set); !restored)
             throw ServiceError{crt_failure(restored.error())};
         if (!result) throw ServiceError{crt_failure(result.error())};
@@ -3369,7 +3380,7 @@ public:
         bool append = mode && (*mode & 8);
         if (record && append) {
             std::lock_guard lock(record->mutex);
-            append = !(record->flags & 8);
+            append = !(record->open_flags() & 8);
         }
         StreamSlot slot(*this, counted);
         return new_stream(descriptor, slot, access, append);

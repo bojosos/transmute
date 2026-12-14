@@ -183,6 +183,15 @@ independently of its parent.
   - Children inherit the parent's host standard handles. Guest files redirected
     onto descriptors 0 through 2 keep their access mode, append flag and shared
     position, including when a standard output descriptor is open for reading.
+  - Duplicated regular file descriptors share changes to `O_APPEND` and
+    `O_NONBLOCK`, including across process fork, spawn and shell redirection.
+    Separate opens keep independent flags. `FD_CLOEXEC` belongs to each
+    descriptor. Pipe readers also share `O_NONBLOCK` with their aliases.
+    Sockets and PTY endpoints still pass an initial status across processes.
+  - Regular writes in append mode request end-of-file placement for each
+    host write. A large guest write can span multiple host writes. Darwin
+    `pwrite` and `pwritev` use the supplied offset even with `O_APPEND`.
+    Position restoration is serialized for aliases in one guest process.
 - **Descriptors of the top-level process.** `alchemy(-fx) --fd N=MODE:TARGET`
   starts the guest with descriptor N (3 to 4095) open on a host object, like a
   shell's `N<`, `N>`, `N>>` and `N<>` redirections. MODE is `r`, `w` (a file

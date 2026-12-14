@@ -221,6 +221,48 @@ static int fork_refused(void) {
     return pid == -1 && errno == ENOTSUP;
 }
 
+static int fork_status_flags(char *self) {
+    char name[] = "/tmp/sdk-fork-flags-XXXXXX";
+    int file = mkstemp(name);
+    if (file < 0) return 0;
+    int independent = open(name, O_RDWR);
+    int alias = dup(file), signal_pipe[2];
+    if (unlink(name) || independent < 0 || alias < 0 || pipe(signal_pipe) ||
+        fcntl(alias, F_SETFD, FD_CLOEXEC) || fcntl(file, F_GETFD) ||
+        write(file, "a", 1) != 1 || lseek(alias, 0, SEEK_SET)) return 0;
+    int reader = dup(signal_pipe[0]);
+    if (reader < 0) return 0;
+    pid_t pid = fork();
+    if (!pid) {
+        // The parent changes the status only after fork has returned.
+        if (!read_byte(reader, 'G') || fcntl(file, F_GETFL) != (O_RDWR | O_NONBLOCK) ||
+            fcntl(independent, F_GETFL) != O_RDWR || fcntl(alias, F_GETFD) != FD_CLOEXEC) _exit(70);
+        if (fcntl(file, F_SETFL, O_APPEND) || fcntl(alias, F_GETFL) != (O_RDWR | O_APPEND) ||
+            fcntl(alias, F_SETFD, 0) || fcntl(reader, F_SETFL, O_NONBLOCK)) _exit(71);
+        _exit(0);
+    }
+    if (pid < 0 || fcntl(alias, F_SETFL, O_NONBLOCK) || write(signal_pipe[1], "G", 1) != 1 ||
+        !reaped(pid) || fcntl(file, F_GETFL) != (O_RDWR | O_APPEND) ||
+        fcntl(alias, F_GETFD) != FD_CLOEXEC || fcntl(independent, F_GETFL) != O_RDWR ||
+        fcntl(signal_pipe[0], F_GETFL) != O_NONBLOCK) return 0;
+    char data[5];
+    if (read(signal_pipe[0], data, 1) != -1 || errno != EAGAIN ||
+        close(signal_pipe[0]) || close(signal_pipe[1]) || close(reader) ||
+        write(alias, "b", 1) != 1 || pwrite(file, "X", 1, 0) != 1 ||
+        lseek(file, 0, SEEK_CUR) != 2 || lseek(file, 0, SEEK_SET)) return 0;
+
+    // A shell builtin must append at EOF. The exec'd guest clears the same
+    // open description's flag through a descriptor made by the shell.
+    posix_spawn_file_actions_t actions;
+    char *args[] = {"sh", "-c", "echo c >&8 && exec \"$1\" --shared-file 9>&8", "sh", self, NULL};
+    if (posix_spawn_file_actions_init(&actions) || posix_spawn_file_actions_adddup2(&actions, file, 8)) return 0;
+    int error = posix_spawn(&pid, "/bin/sh", &actions, NULL, args, environ);
+    posix_spawn_file_actions_destroy(&actions);
+    return !error && reaped(pid) && fcntl(alias, F_GETFL) == O_RDWR &&
+           read(independent, data, sizeof data) == 4 && !memcmp(data, "Xbc\n", 4) &&
+           !close(file) && !close(alias) && !close(independent);
+}
+
 static int fork_directory_fds(void) {
     char root[] = "/tmp/sdk-fork-dir-XXXXXX", path[64], moved[64];
     if (!mkdtemp(root)) return 0;
@@ -681,6 +723,9 @@ int main(int argc, char **argv) {
         if (!path || strcmp(path, argv[2])) return 91;
         return !ioctl(1, TIOCGWINSZ, &size) && size.ws_row == 39 && size.ws_col == 93 ? 0 : 92;
     }
+    if (argc == 2 && !strcmp(argv[1], "--shared-file"))
+        return fcntl(9, F_GETFL) == (O_RDWR | O_APPEND) &&
+               !fcntl(9, F_SETFL, 0) && fcntl(8, F_GETFL) == O_RDWR ? 0 : 72;
     if (argc == 2) return matches(argv[1]) ? 0 : 1;
     // Both the vector length and the number of large strings change after
     // provider startup. Neither may shift the child's bound addresses.
@@ -701,6 +746,7 @@ int main(int argc, char **argv) {
         if (!fork_stream_refusals()) return 64;
         if (!fork_file_streams()) return 65;
         if (!fork_directory_fds()) return 66;
+        if (!fork_status_flags(argv[0])) return 67;
         if (!strcmp(mode, "auto")) return fork_automatic();
     }
     const int process_mode = mode && !strcmp(mode, "process");

@@ -289,7 +289,7 @@ std::optional<int> DarwinServices::Impl::open_pseudo_terminal(const std::filesys
     auto record = std::make_shared<File>();
     record->readable = (flags & 3) != 1; record->writable = (flags & 3) != 0;
     record->flags = flags & 3; record->cloexec = (flags & 0x1000000) != 0;
-    record->stream_status = std::make_shared<std::atomic<std::uint32_t>>(static_cast<std::uint32_t>(flags & 4));
+    record->stream_status = std::make_shared<OpenFileStatus>(static_cast<std::uint32_t>(flags & 4));
     int fd;
     {
         std::lock_guard lock(mutex);

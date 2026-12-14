@@ -8,6 +8,7 @@
 #include "alchemy/darwin_version.hpp"
 #include "alchemy/darwin/libsystem/fs/shell_terminal.hpp"
 #include "alchemy/darwin/libsystem/mach/host_vm.hpp"
+#include "open_file_status.hpp"
 #include "alchemy/darwin/launchd/launchctl.hpp"
 #include "alchemy/host/files.hpp"
 #include "alchemy/host/net.hpp"
@@ -332,9 +333,13 @@ struct Slot {
     // was handed over; `handle` is the socket imported here.
     std::shared_ptr<const ChildFd> socket;
     std::shared_ptr<ShellTerminal> terminal{};
+    std::shared_ptr<OpenFileStatus> status{};
 
     bool readable() const { return (flags & 3) == 0 || (flags & 3) == 2; }
     bool writable() const { return (flags & 3) == 1 || (flags & 3) == 2; }
+    std::uint64_t open_flags() const {
+        return status ? (flags & ~std::uint64_t{4 | 8}) | status->load() : flags;
+    }
 };
 using FdTable = std::map<int, Slot>;
 
@@ -344,11 +349,17 @@ std::shared_ptr<void> own(host::Handle handle) {
     });
 }
 
+Slot opened_slot(host::Handle handle, std::uint64_t flags) {
+    return Slot{handle, flags, own(handle), {}, {},
+                std::make_shared<OpenFileStatus>(static_cast<std::uint32_t>(flags))};
+}
+
 // A descriptor handed over in the launch specification: a host handle
 // value, or a socket opened here from its export (the handle is closed with
 // the slot's owner).
 std::optional<Slot> launch_slot(const ChildFd& fd) {
-    if (fd.kind == ChildFdKind::handle) return Slot{host::Handle{static_cast<std::uintptr_t>(fd.handle)}, fd.flags, {}, {}};
+    if (fd.kind == ChildFdKind::handle)
+        return Slot{host::Handle{static_cast<std::uintptr_t>(fd.handle)}, fd.flags, {}, {}, {}, std::move(fd.status)};
     host::OwnedHandle attributes(host::Handle{static_cast<std::uintptr_t>(fd.terminal_section)});
     if (fd.kind != ChildFdKind::socket || !host::net::initialize()) return std::nullopt;
     const auto imported = host::net::import_socket(fd.blob);
@@ -376,6 +387,20 @@ bool socket_ready(const Slot& slot, std::uint16_t events) {
     return ready && !(*ready & (host::net::ready_error | host::net::ready_invalid));
 }
 
+host::Result<std::size_t> read_slot(const Slot& slot, host::Bytes buffer) {
+    if (slot.socket) return host::net::receive(slot.handle, buffer);
+    if ((slot.open_flags() & 4) && host::files::kind(slot.handle) == host::files::Kind::pipe) {
+        const auto available = host::files::pipe_available(slot.handle);
+        if (!available) {
+            if (available.error() == host::Error::broken_pipe) return std::size_t{0};
+            return available.error();
+        }
+        if (!*available) return host::Error::would_block;
+        buffer = buffer.first(std::min(buffer.size(), *available));
+    }
+    return host::files::read(slot.handle, buffer);
+}
+
 bool write_all(const Slot& slot, std::string_view text) {
     if (!slot.writable()) return false;
     // Built-in tools use the transported socket directly, outside the
@@ -390,7 +415,9 @@ bool write_all(const Slot& slot, std::string_view text) {
     }
     while (!text.empty()) {
         const auto chunk = std::as_bytes(std::span(text.data(), std::min<std::size_t>(text.size(), 1U << 20)));
-        const auto written = slot.socket ? host::net::send(slot.handle, chunk) : host::files::write(slot.handle, chunk);
+        const auto written = slot.socket ? host::net::send(slot.handle, chunk) :
+            (slot.open_flags() & 8) && host::files::kind(slot.handle) == host::files::Kind::file
+                ? host::files::write_append(slot.handle, chunk) : host::files::write(slot.handle, chunk);
         if (slot.socket && !written && written.error() == host::Error::would_block) {
             if (!socket_ready(slot, host::net::ready_writable)) return false;
             continue;
@@ -471,7 +498,7 @@ bool read_chunks(const Slot& slot, Consumer consume) {
     if (!slot.readable()) return false;
     std::array<std::byte, 65536> buffer{};
     for (;;) {
-        const auto count = slot.socket ? host::net::receive(slot.handle, buffer) : host::files::read(slot.handle, buffer);
+        const auto count = read_slot(slot, buffer);
         if (slot.socket && !count && count.error() == host::Error::would_block) {
             if (!socket_ready(slot, host::net::ready_readable)) return false;
             continue;
@@ -536,7 +563,7 @@ public:
             }
             std::byte byte{};
             const std::span buffer(&byte, 1);
-            const auto count = slot.socket ? host::net::receive(slot.handle, buffer) : host::files::read(slot.handle, buffer);
+            const auto count = read_slot(slot, buffer);
             if (slot.socket && !count && count.error() == host::Error::would_block) {
                 if (!socket_ready(slot, host::net::ready_readable)) return 1;
                 continue;
@@ -720,8 +747,8 @@ private:
             for (std::size_t i = 0; i + 1 < pipeline.commands.size(); ++i) {
                 const auto pipe = host::files::create_pipe();
                 if (!pipe) throw ProcessError(5, "pipe creation failed");
-                tables[i][1] = Slot{pipe->write, 1, own(pipe->write), {}};
-                tables[i + 1][0] = Slot{pipe->read, 0, own(pipe->read), {}};
+                tables[i][1] = opened_slot(pipe->write, 1);
+                tables[i + 1][0] = opened_slot(pipe->read, 0);
             }
             std::vector<std::thread> threads;
             std::vector<int> results(pipeline.commands.size());
@@ -765,15 +792,14 @@ private:
             using host::files::Create;
             auto access = Access::read;
             auto create = Create::open_existing;
-            std::uint32_t options = 0;
             std::uint64_t flags = 0;
             if (redirect.op == ">" || redirect.op == ">|") { access = Access::write; create = Create::create_or_truncate; flags = 1; }
-            else if (redirect.op == ">>") { access = Access::write; create = Create::open_or_create; options = host::files::open_append; flags = 1 | 8; }
+            else if (redirect.op == ">>") { access = Access::write; create = Create::open_or_create; flags = 1 | 8; }
             else if (redirect.op == "<>") { access = Access::read_write; create = Create::open_or_create; flags = 2; }
             if (target == "/dev/null") {
                 const auto handle = host::files::open_null(access);
                 if (!handle) throw ProcessError(5, target + ": cannot open");
-                table[redirect.fd] = Slot{*handle, flags, own(*handle), {}};
+                table[redirect.fd] = opened_slot(*handle, flags & ~std::uint64_t{8});
                 continue;
             }
             // A directory is not a redirection target (the host could open one).
@@ -781,9 +807,9 @@ private:
             std::error_code status_error;
             if (std::filesystem::is_directory(host, status_error)) throw ProcessError(2, target + ": cannot open");
             const auto native = host.u8string();
-            const auto handle = host::files::open(std::string(reinterpret_cast<const char*>(native.data()), native.size()), access, create, options);
+            const auto handle = host::files::open(std::string(reinterpret_cast<const char*>(native.data()), native.size()), access, create);
             if (!handle) throw ProcessError(2, target + ": cannot open");
-            table[redirect.fd] = Slot{*handle, flags, own(*handle), {}};
+            table[redirect.fd] = opened_slot(*handle, flags);
         }
     }
 
@@ -817,7 +843,7 @@ private:
         for (;;) {
             std::byte byte{};
             const auto buffer = std::span(&byte, 1);
-            const auto count = slot.socket ? host::net::receive(slot.handle, buffer) : host::files::read(slot.handle, buffer);
+            const auto count = read_slot(slot, buffer);
             if (slot.socket && !count && count.error() == host::Error::would_block) {
                 if (!socket_ready(slot, host::net::ready_readable)) return 1;
                 continue;
@@ -1021,7 +1047,8 @@ private:
             entry.handle = static_cast<std::uint64_t>(slot.handle.value);
             // Socket transport metadata belongs to the source, including
             // when a redirect made another descriptor refer to that slot.
-            if (!slot.socket || slot.terminal) entry.flags = slot.flags;
+            if (!slot.socket || slot.terminal) entry.flags = slot.open_flags();
+            if (!slot.socket) entry.status = slot.status;
             request.fds.push_back(std::move(entry));
         }
         if (request.target.tool == "sh") request.target.host_program = exec_environment.main_executable;

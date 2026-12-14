@@ -322,9 +322,7 @@ void DarwinServices::Impl::install_process_identity() {
             validate(m, argument, 4, false);
             const auto nonblocking = m.read32(argument) ? 4U : 0U;
             std::lock_guard lock(record->mutex); if (record->closed) throw ServiceError{ebadf};
-            if (record->pipe) record->stream_status->store(nonblocking);
-            else if (record->random_device) *record->random_flags = nonblocking;
-            else record->flags = (record->flags & ~4ULL) | nonblocking;
+            record->stream_status->set_nonblocking(nonblocking != 0);
             return 0;
         }
         if (record && record->pipe && s.x[1] == 0x4004667f) {   // FIONREAD

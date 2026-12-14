@@ -429,7 +429,16 @@ private:
         auto& engine = services.context.main_engine();
         std::set<std::uint64_t> handles;
         if (launch.fork_ready) handles.insert(launch.fork_ready->get().value);
-        for (const auto& fd : launch.fds) handles.insert(fd.handle);
+        for (const auto& fd : launch.fds) {
+            handles.insert(fd.handle);
+            if (fd.terminal_section) handles.insert(fd.terminal_section);
+        }
+        // Status pages have already moved from the launch to the descriptor
+        // table. They are host resources, never inherited guest mappings.
+        for (const auto& entry : services.files) {
+            const auto& status = entry.second->stream_status;
+            if (const auto section = status ? status->section_handle() : 0) handles.insert(section);
+        }
         for (auto count = in.count(4096); count; --count) {
             const auto handle = in.word(), address = in.word(), size = in.word();
             if (!handle || !handles.insert(handle).second) Reader::bad();
