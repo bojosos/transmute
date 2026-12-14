@@ -52,6 +52,7 @@ def build(ctx):
                               "execvp": ["-include", "fcntl.h", "-include", "sys/stat.h", "-include", "spawn.h"],
                               "fts_fd_leak": ["-include", "sys/stat.h"],
                               "fts_simple": ["-include", "sys/param.h"],
+                              "realpath_edge": ["-iquote", str(libc / "fbsdcompat")],
                           })
 
 

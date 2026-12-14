@@ -86,6 +86,9 @@ def build(ctx):
     inc.mkdir(parents=True)
     for h in (upstream / "runtime").glob("*.h"):
         shutil.copyfile(h, inc / h.name)  # objc4's private headers (objc-internal.h, objc-abi.h)
+    legacy_list = upstream / "runtime" / "OldClasses.subproj" / "List.h"
+    if legacy_list.is_file():
+        shutil.copyfile(legacy_list, inc / legacy_list.name)
     # The tests use objc's pointer-authentication qualifiers, which a newer <ptrauth.h> than xnu's
     # defines. arm64 (not arm64e) has no pointer authentication, so they are empty.
     (out / "inc" / "ptrauth.h").write_text(

@@ -133,6 +133,7 @@ def main():
     copy_tree(xnu / "osfmk" / "arm", inc / "arm")
     copy_tree(xnu / "bsd" / "arm", inc / "arm")
     copy_tree(xnu / "bsd" / "machine", inc / "machine")
+    copy_files(xnu / "osfmk" / "machine", inc / "machine", ["cpu_capabilities.h"])
     copy_tree(xnu / "bsd" / "sys", inc / "sys", recursive=True)
     # Libc's mktemp test includes the System path even on macOS, where
     # the iOS-only data-protection case is compiled out.
@@ -143,6 +144,7 @@ def main():
     copy_tree(xnu / "osfmk" / "mach_debug", inc / "mach_debug")
     copy_tree(xnu / "libkern" / "libkern", inc / "libkern", recursive=True, exclude=("c++",))
     copy_tree(xnu / "libkern" / "os", inc / "os")
+    copy_files(xnu / "libsyscall" / "os", inc / "os", ["tsd.h"])
     copy_tree(xnu / "libsyscall" / "mach" / "mach", inc / "mach")
     copy_files(xnu / "libsyscall" / "wrappers" / "spawn", inc, ["spawn.h"])
     copy_files(xnu / "libsyscall" / "wrappers" / "libproc", inc, ["libproc.h"])
@@ -181,7 +183,8 @@ def main():
                            "gen/execinfo.h", "gen/get_compat.h", "gen/thread_stack_pcs.h", "libdarwin/h/dirstat.h"])
     for header in inc.rglob("*.h"):
         rewrite(header, lambda text: re.sub(r"(?m)^//Begin-Libc\n(?:.*\n)*?//End-Libc\n", "", text))
-    copy_files(libc / "os", inc / "os", ["api.h", "assumes.h", "variant_private.h", "boot_mode_private.h"])
+    copy_files(libc / "os", inc / "os", ["api.h", "assumes.h", "variant_private.h", "boot_mode_private.h",
+                                        "debug_private.h"])
     copy_files(libc / "libdarwin" / "h", inc / "os", ["string.h", "bsd.h"])
     # libdarwin's stdlib umbrella pulls in private dispatch headers. Only
     # declarations are needed to call the four public hash functions here.
@@ -193,7 +196,10 @@ def main():
     pthread = src["libpthread"] / "include"
     copy_tree(pthread, inc, recursive=True)
     copy_files(pthread / "pthread", inc, ["pthread.h", "pthread_impl.h", "pthread_spis.h", "sched.h"])
+    # libpthread installs this historical spelling as a link to tsd_private.h.
+    shutil.copyfile(src["libpthread"] / "private" / "pthread" / "tsd_private.h", inc / "System" / "pthread_machdep.h")
     copy_tree(src["libmalloc"] / "include" / "malloc", inc / "malloc")
+    copy_files(src["libmalloc"] / "private", inc, ["malloc_private.h"])
 
     info = src["Libinfo"]
     copy_files(info / "lookup.subproj", inc, ["aliasdb.h", "bootparams.h", "grp.h", "netdb.h", "netdb_async.h", "printerdb.h", "pwd.h"])
