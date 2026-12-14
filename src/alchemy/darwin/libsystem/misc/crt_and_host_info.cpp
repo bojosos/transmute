@@ -19,7 +19,6 @@ class CrtAndHostInfo final : public Provider {
 public:
     using Provider::Provider;
     std::mutex mutex;
-    Address argc_cell{}, argv_cell{};
 
     void install() {
         // _NSGetArgc/_NSGetArgv (crt_externs.h): cells holding the argc/argv
@@ -28,15 +27,25 @@ public:
         // is published, not a copy.
         const auto vector = [this] {
             std::lock_guard lock(mutex);
-            if (argv_cell) return;
+            auto& cells = context.crt_cells;
+            if (cells.argv) return;
             if (!context.startup_argv) throw std::runtime_error("Alchemy libSystem: _NSGetArgv before process startup");
-            argc_cell = context.allocate_guest(8);
-            memory().write64(argc_cell, context.startup_argc);
-            argv_cell = context.allocate_guest(8);
-            memory().write64(argv_cell, context.startup_argv);
+            const auto argc_cell = context.allocate_guest(8);
+            Address argv_cell{};
+            try {
+                memory().write64(argc_cell, context.startup_argc);
+                argv_cell = context.allocate_guest(8);
+                memory().write64(argv_cell, context.startup_argv);
+            } catch (...) {
+                if (argv_cell) context.release_guest(argv_cell);
+                context.release_guest(argc_cell);
+                throw;
+            }
+            cells.argc = argc_cell;
+            cells.argv = argv_cell;
         };
-        function(libsystem, "__NSGetArgc", [this, vector](CpuState& s, GuestMemory&) { vector(); s.x[0] = argc_cell; });
-        function(libsystem, "__NSGetArgv", [this, vector](CpuState& s, GuestMemory&) { vector(); s.x[0] = argv_cell; });
+        function(libsystem, "__NSGetArgc", [this, vector](CpuState& s, GuestMemory&) { vector(); s.x[0] = context.crt_cells.argc; });
+        function(libsystem, "__NSGetArgv", [this, vector](CpuState& s, GuestMemory&) { vector(); s.x[0] = context.crt_cells.argv; });
         function(libsystem, "_getchar", [this](CpuState& s, GuestMemory& m) {
             const auto stdin_cell = context.resolve(libsystem, "___stdinp");
             if (!stdin_cell) throw std::runtime_error("Alchemy libSystem: getchar needs ___stdinp");

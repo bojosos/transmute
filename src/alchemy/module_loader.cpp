@@ -1131,7 +1131,12 @@ struct ModuleLoader::Implementation {
             const auto cell = context.allocate_guest(8);
             const auto name = guest_path_string(executable);
             const auto slash = name.find_last_of('/');
-            context.main_engine().write64(cell, string_pointer(slash == std::string::npos ? name : name.substr(slash + 1)));
+            const auto leaf = std::string_view(name).substr(slash == std::string::npos ? 0 : slash + 1);
+            auto& cells = context.crt_cells;
+            cells.progname = cell;
+            cells.initial_name = string_pointer(leaf);
+            cells.initial_name_size = leaf.size() + 1;
+            context.main_engine().write64(cell, cells.initial_name);
             context.install_export("/usr/lib/libSystem.B.dylib", "___progname", {cell, ExportKind::data});
         }
         static_cast<void>(context.install_function("__dyld_get_image_vmaddr_slide", [this](auto& state, auto&) {

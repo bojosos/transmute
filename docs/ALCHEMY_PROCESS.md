@@ -300,6 +300,9 @@ mappings, and the parent can collect status with `waitpid`.
   child. The snapshot also preserves a caller-supplied `*_NSGetEnviron()`
   vector in the saved stack, heap or writable image data. Changing the
   number or size of entries no longer moves the child's pthread handle.
+  The child also retains the addresses and contents of the argument count,
+  argument vector and program name cells, including caller replacements
+  pointing into restored guest memory.
 * The child inherits descriptors including their `FD_CLOEXEC` flags, signal
   dispositions and mask, the inactive alternate stack and guest credentials.
   Pending signals start empty. Shared file and anonymous mappings use inherited

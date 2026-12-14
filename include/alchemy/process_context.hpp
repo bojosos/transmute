@@ -353,6 +353,11 @@ public:
     // The argc/argv main receives (guest stack; argv is followed by envp and
     // the apple[] vector as on Darwin). Zero until startup is initialized.
     std::uint64_t startup_argc{}, startup_argv{};
+    // crt_externs exposes mutable cells independently of main's arguments.
+    // The first pair is allocated lazily, the name and its buffer by dyld.
+    struct CrtCells {
+        std::uint64_t argc{}, argv{}, progname{}, initial_name{}, initial_name_size{};
+    } crt_cells;
     // The main thread's stack size the executable asks for (LC_MAIN stacksize;
     // 0 when it names none), set by the module loader. The engine may round
     // the stack it allocates up; pthread_get_stacksize_np reports this.

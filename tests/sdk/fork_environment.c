@@ -33,6 +33,38 @@ static int reaped_as(pid_t pid, int expected) {
 
 static int reaped(pid_t pid) { return reaped_as(pid, 0); }
 
+static int fork_crt_cells(void) {
+    int *count = _NSGetArgc(), original_count = *count;
+    char ***vector = _NSGetArgv(), **original_vector = *vector;
+    char **name = _NSGetProgname(), *original_name = *name;
+    if (!original_name || !*original_name) return 0;
+    const char first = *original_name, marker = first == 'X' ? 'Y' : 'X';
+    char path[] = "/tmp/parent-name";
+    char *args[] = {path, "custom", NULL};
+    *count = 2;
+    *vector = args;
+    *original_name = marker;
+    setprogname(path);
+    pid_t pid = fork();
+    if (!pid) {
+        if (_NSGetArgc() != count || _NSGetArgv() != vector || _NSGetProgname() != name) _exit(1);
+        if (*count != 2 || *vector != args || strcmp((*vector)[1], "custom") ||
+            *name != path + 5 || strcmp(getprogname(), "parent-name") || *original_name != marker) _exit(2);
+        *count = 3;
+        *vector = original_vector;
+        *original_name = first;
+        setprogname("/tmp/child-name");
+        _exit(strcmp(getprogname(), "child-name") ? 3 : 0);
+    }
+    const int ok = reaped(pid) && *count == 2 && *vector == args &&
+                   *name == path + 5 && *original_name == marker && !strcmp(getprogname(), "parent-name");
+    *count = original_count;
+    *vector = original_vector;
+    *original_name = first;
+    *name = original_name;
+    return ok;
+}
+
 static int fork_refused(void) {
     pid_t pid = fork();
     if (!pid) _exit(1);
@@ -355,6 +387,7 @@ int main(int argc, char **argv) {
     if (!fork_abort(direct)) return 31;
     if (!fork_abort(stack_check)) return 32;
     if (process_mode) {
+        if (!fork_crt_cells()) return 40;
         if (!fork_stdio_input()) return 39;
         if (!fork_abort(caught)) return 33;
         if (!fork_abort(thread)) return 34;

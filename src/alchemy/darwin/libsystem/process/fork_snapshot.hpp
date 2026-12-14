@@ -8,7 +8,7 @@
 namespace alchemy {
 
 class ForkSnapshot {
-    static constexpr std::uint64_t version = 0x384b524f464d4c41ULL;
+    static constexpr std::uint64_t version = 0x394b524f464d4c41ULL;
     static constexpr std::size_t max_ranges = 65536;
     using Memory = transmute::GuestMemory;
     using Range = std::pair<std::uint64_t, std::uint64_t>;
@@ -105,6 +105,55 @@ class ForkSnapshot {
             previous = token;
         }
         context.next_pool_token_.store(next, std::memory_order_relaxed);
+    }
+
+    // The guest may have kept the addresses of these cells, replaced their
+    // values or edited the loader's original program name in place.
+    static bool valid_crt(const ProcessContext::CrtCells& cells) {
+        const bool pair = (cells.argc && cells.argv) || (!cells.argc && !cells.argv);
+        return pair && cells.progname && cells.initial_name && cells.initial_name_size;
+    }
+
+    static void write_crt(Writer& out, Memory& memory, const ProcessContext::CrtCells& cells) {
+        if (!valid_crt(cells)) throw ProcessError(45, "incomplete CRT globals at fork");
+        for (const auto cell : {cells.argc, cells.argv}) {
+            out.word(cell);
+            if (cell) out.bytes(memory, cell, 8);
+        }
+        out.word(cells.progname);
+        out.word(cells.initial_name);
+        out.word(cells.initial_name_size);
+        out.word(memory.read64(cells.progname));
+        out.bytes(memory, cells.initial_name, cells.initial_name_size);
+    }
+
+    static void read_crt(Reader& in, Memory& memory, ProcessContext& context) {
+        auto& cells = context.crt_cells;
+        // Lazy cells normally have no child allocation yet. Never overwrite
+        // a different allocation that happens to occupy a parent's address.
+        for (auto* cell : {&cells.argc, &cells.argv}) {
+            const auto address = in.word();
+            if ((address & 7) || (*cell && address != *cell)) Reader::bad();
+            if (!address) continue;
+            const auto bytes = in.take(8);
+            if (*cell) memory.write_bytes(*cell, bytes);
+            else map_block(context, address, bytes);
+            *cell = address;
+        }
+        if (!valid_crt(cells)) Reader::bad();
+        in.expect(cells.progname, "program name cell");
+        in.expect(cells.initial_name, "program name buffer");
+        in.expect(cells.initial_name_size, "program name size");
+        const auto name = in.word();
+        memory.write_bytes(cells.initial_name, in.take(cells.initial_name_size));
+        // The target may be a stack, image, heap, TLS or shared-memory
+        // address. All these mappings are restored before the CRT cells.
+        const auto argv = cells.argv ? memory.read64(cells.argv) : 0;
+        try {
+            if (argv) validate(memory, argv, 8, false);
+            if (name) validate(memory, name, 1, false);
+        } catch (const ServiceError&) { Reader::bad(); }
+        memory.write64(cells.progname, name);
     }
 
     // Darwin places the pthread handle in slot 0 and the owner token after
@@ -447,6 +496,8 @@ public:
         write_vm(out, services.vm_space);
         out.word(engine.read32(thread->errno_address));
         write_keys(out, engine, *thread, services.fork_threads);
+        if (thread->tls_blocks.size() > max_ranges || thread->finalizers.size() > max_ranges)
+            throw ProcessError(12, "too many thread-local blocks or finalizers for fork");
         out.word(thread->tls_blocks.size());
         for (const auto& [module, base] : thread->tls_blocks) {
             out.word(module); out.word(base); out.bytes(engine, base, tls_size(images, module));
@@ -455,6 +506,7 @@ public:
         for (const auto& [function, argument] : thread->finalizers) { out.word(function); out.word(argument); }
         {
             std::lock_guard lock(context.mutex_);
+            if (context.finalizers_.size() > max_ranges) throw ProcessError(12, "too many exit handlers for fork");
             out.word(context.finalizers_.size());
             for (const auto& item : context.finalizers_) { out.word(item.function); out.word(item.argument); out.word(item.dso); }
             if (context.quick_exit_functions_.size() > max_ranges) throw ProcessError(12, "too many quick-exit handlers for fork");
@@ -475,6 +527,7 @@ public:
             out.word(alt.base); out.word(alt.size); out.word(alt.disabled);
             for (const auto& id : services.credential_ids) out.word(id.load());
         }
+        write_crt(out, engine, context.crt_cells);
         return std::move(out.data);
     }
 
@@ -550,6 +603,7 @@ public:
         auto& alt = services.alternate_stacks[thread->identity];
         alt.base = in.word(); alt.size = in.word(); alt.disabled = in.count(1) != 0;
         for (auto& id : services.credential_ids) id = in.count(UINT32_MAX);
+        read_crt(in, engine, context);
         if (!in.data.empty()) Reader::bad();
         // The vector and its strings live in the restored private heap or
         // in guest memory supplied by a caller through *_NSGetEnviron().
