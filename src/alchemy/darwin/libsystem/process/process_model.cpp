@@ -452,8 +452,11 @@ void DarwinServices::Impl::install_inherited_descriptors() {
         std::array<bool, 3> present{};
         for (const auto& fd : launch->fds) {
             if (fd.fd < 0 || fd.fd >= 4096) continue;
-            if (fd.kind == ChildFdKind::handle && fd.fd < 3) {
-                // Standard streams that are not pipes stay the host standard handles.
+            if (fd.kind == ChildFdKind::handle && fd.fd < 3 && fd.standard >= 0 &&
+                fd.flags == (fd.fd == 0 ? 0U : 1U)) {
+                // Only an inherited host stream with the usual access can be
+                // implicit. Guest redirections retain the open file's mode,
+                // offset, status flags and device identity even on fd 0..2.
                 const auto type = host::files::kind(host::Handle{static_cast<std::uintptr_t>(fd.handle)});
                 if (type != host::files::Kind::pipe) { present[static_cast<std::size_t>(fd.fd)] = true; continue; }
             }
@@ -473,9 +476,8 @@ bool DarwinServices::Impl::install_descriptor(const ChildFd& fd) {
     if (fd.kind == ChildFdKind::handle) {
         auto handle = host::Handle{static_cast<std::uintptr_t>(fd.handle)};
         const auto type = host::files::kind(handle);
-        // A standard pipe stays the host standard handle too (Alchemy's own
-        // diagnostics use it after the guest's descriptor table is gone):
-        // the guest descriptor owns a duplicate.
+        // The host may still need a standard handle for diagnostics after
+        // the guest closes its descriptor, so the guest owns a duplicate.
         if (fd.fd < 3) {
             const auto duplicated = host::duplicate(handle);
             if (!duplicated) return false;
@@ -487,7 +489,8 @@ bool DarwinServices::Impl::install_descriptor(const ChildFd& fd) {
             record->pipe_status = std::make_shared<std::atomic<std::uint32_t>>(static_cast<std::uint32_t>(fd.flags & 4));
         } else if (type == host::files::Kind::character) {
             record->null_device = true;
-            record->path = "/dev/null";
+            // Both virtual devices use a host null handle.
+            record->path = fd.path == "/dev/zero" ? "/dev/zero" : "/dev/null";
         } else {
             record->path = utf8_path(fd.path);
             record->flock_owner = std::make_shared<FlockOwner>();
@@ -696,7 +699,7 @@ void DarwinServices::Impl::install_process_services() {
                 record->pipe_status = std::make_shared<std::atomic<std::uint32_t>>(static_cast<std::uint32_t>(in.flags & 4));
             } else if (type == host::files::Kind::character) {
                 record->null_device = true;
-                record->path = "/dev/null";
+                record->path = in.path == "/dev/zero" ? "/dev/zero" : "/dev/null";
             } else {
                 record->path = utf8_path(in.path);
                 record->flock_owner = std::make_shared<FlockOwner>();

@@ -161,8 +161,11 @@ independently of its parent.
 - **Other descriptors.**
   - `socketpair` stays the existing TCP loopback pair; its descriptors are
     inherited as sockets.
-  - `/dev/null` opens the host `NUL` device. Descriptors of the parent's own
-    standard streams are inherited as the parent's host standard handles.
+  - `/dev/null` and `/dev/zero` use a host null handle. The guest device name
+    determines whether reads return EOF or fill the caller's buffer with zeros.
+  - Children inherit the parent's host standard handles. Guest files redirected
+    onto descriptors 0 through 2 keep their access mode, append flag and shared
+    position, including when a standard output descriptor is open for reading.
 - **Descriptors of the top-level process.** `alchemy(-fx) --fd N=MODE:TARGET`
   starts the guest with descriptor N (3 to 4095) open on a host object, like a
   shell's `N<`, `N>`, `N>>` and `N<>` redirections. MODE is `r`, `w` (a file

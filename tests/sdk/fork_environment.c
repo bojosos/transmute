@@ -174,17 +174,19 @@ static int fork_stdio_input(void) {
     // A pushed NUL clears EOF only. Reopen stdout for reading to check that
     // the child retains its new access mode and its bound wide encoding.
     if (ungetc(0, stdin) != 0 || feof(stdin) || !ferror(stdin) ||
-        freopen("/dev/null", "r", stdout) != stdout || !setlocale(LC_CTYPE, "en_US.UTF-8") ||
+        freopen("/dev/zero", "r", stdout) != stdout || !setlocale(LC_CTYPE, "en_US.UTF-8") ||
         ungetwc(0x1f642, stdout) != 0x1f642 || !setlocale(LC_CTYPE, "C")) return 0;
     pid = fork();
     if (!pid) {
         if (feof(stdin) || !ferror(stdin) || (stdin->_flags & 0x60) != 0x40 ||
             fgetc(stdin) != 0 || ungetc('c', stdin) != 'c') _exit(42);
+        // The second getwc must read the inherited descriptor itself.
         if ((stdout->_flags & 0x1c) != 4 || fwide(stdout, 0) <= 0 ||
-            getwc(stdout) != 0x1f642 || ungetwc(0x20ac, stdout) != 0x20ac) _exit(43);
+            getwc(stdout) != 0x1f642 || getwc(stdout) != 0 || ferror(stdout) ||
+            ungetwc(0x20ac, stdout) != 0x20ac) _exit(43);
         _exit(0);
     }
-    if (!reaped(pid) || fgetc(stdin) != 0 || getwc(stdout) != 0x1f642) return 0;
+    if (!reaped(pid) || fgetc(stdin) != 0 || getwc(stdout) != 0x1f642 || getwc(stdout) != 0) return 0;
     clearerr(stdin);
     return freopen("/dev/null", "w", stdout) == stdout &&
            dup2(saved_in, 0) == 0 && dup2(saved_out, 1) == 1 && !close(saved_in) && !close(saved_out);
