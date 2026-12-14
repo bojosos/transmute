@@ -693,18 +693,24 @@ struct FxEngine::Shared {
     std::uint64_t next_pause{};
     std::set<FxEngine*> starting;   // pinned by the caller until acquisition finishes
     std::size_t remaining{};
-    bool held{}, cancelled{};
-    std::condition_variable pause_changed;
+    bool held{};
+    const char* cancelled{};  // first refusal, always a string literal
+    // The last arrival wakes only the collector. Parked workers must not
+    // all contend for stop_lock with it just before the deadline.
+    std::condition_variable pause_ready, pause_released;
 
-    void cancel_pause() noexcept {
-        if (!pause_id) return;
-        cancelled = true;
-        pause_changed.notify_all();
+    void cancel_pause(const char* reason) noexcept {
+        if (!pause_id || cancelled) return;
+        cancelled = reason;
+        if (!held) {
+            pause_ready.notify_one();
+            pause_released.notify_all();
+        }
     }
 
     void check_pause_entry() {
         if (!pause_id) return;
-        cancel_pause();
+        cancel_pause("unexpected guest entry during collection");
         // Never block a new callback here. Its caller may hold a provider
         // lock needed by the thread taking the snapshot.
         if (held) throw std::runtime_error("alchemy-fx: guest entry during fork snapshot");
@@ -722,13 +728,13 @@ struct FxEngine::Shared {
         auto* engine = found->second.engine;
         if (engine != t_current || engine->main_ || !engine->in_main_run_ || engine->depth_ != 1 ||
             engine->stack_->outer_context != &ctx || ctx.nesting != 1 || found->second.count != 1) {
-            cancel_pause();
+            cancel_pause("worker reached a nested or non-run guest frame");
             return;
         }
-        if (--remaining == 0) pause_changed.notify_all();
+        if (--remaining == 0) pause_ready.notify_one();
         // Only the collecting owner times out. Once copying has started,
         // cancellation invalidates the snapshot without resuming writers.
-        pause_changed.wait(lock, [&] { return pause_id != id || (cancelled && !held); });
+        pause_released.wait(lock, [&] { return pause_id != id || (cancelled && !held); });
     }
 
     Shared() {
@@ -1513,7 +1519,7 @@ bool FxEngine::ForkPause::release() noexcept {
     const bool success = shared->held && !shared->cancelled;
     shared->pause_id = 0;
     shared->starting.clear();
-    shared->pause_changed.notify_all();
+    shared->pause_released.notify_all();
     return success;
 }
 
@@ -1521,42 +1527,70 @@ FxEngine::ForkPause FxEngine::try_pause_for_fork(std::span<FxEngine* const> work
                                                  std::chrono::milliseconds timeout) {
     using Clock = std::chrono::steady_clock;
     const auto now = Clock::now();
+    // Sample only registration state protected by stop_lock. Inspecting a
+    // running worker's registers or callback depth from here would race it.
+    // Print after the lock and any partially acquired pause are released.
+    const char* refusal = nullptr;
+    std::size_t starting{}, parked{};
+    const ScopeExit trace{[&]() noexcept {
+        if (!refusal) return;
+        char setting[32]{};
+        if (!fx::host::get_env("ALCHEMY_TRACE_PROCESS", setting, sizeof(setting)) || setting[0] != '1') return;
+        std::fprintf(stderr, "[alchemy process] FX fork pause refused: %s (requested=%zu, starting=%zu, parked=%zu)\n",
+                     refusal, workers.size(), starting, parked);
+    }};
+    const auto refuse = [&](const char* reason) {
+        refusal = reason;
+        return ForkPause{};
+    };
     if (timeout <= std::chrono::milliseconds::zero() ||
-        timeout > std::chrono::duration_cast<std::chrono::milliseconds>(Clock::time_point::max() - now)) return {};
+        timeout > std::chrono::duration_cast<std::chrono::milliseconds>(Clock::time_point::max() - now))
+        return refuse("invalid deadline");
     const auto deadline = now + timeout;
     const auto* caller = fx::current_context();
     if (t_current != this || !can_snapshot_fork() || !caller || caller != stack_->outer_context ||
-        caller->nesting != 1) return {};
+        caller->nesting != 1) return refuse("caller is outside the main run or inside a callback");
     std::set<FxEngine*> expected(workers.begin(), workers.end());
-    if (expected.size() != workers.size() || expected.contains(nullptr) || !expected.insert(this).second) return {};
+    if (expected.size() != workers.size() || expected.contains(nullptr) || !expected.insert(this).second)
+        return refuse("invalid or duplicate worker in roster");
 
     // Destroy the lock before the guard on every failed return, including
     // allocation failure after only some of the interrupts were queued.
     ForkPause pause;
     std::unique_lock lock(shared_->stop_lock);
-    if (shared_->stopping || shared_->pause_id || shared_->running.size() > expected.size()) return {};
+    if (shared_->stopping || shared_->pause_id) return refuse("process stopping or another pause active");
+    if (shared_->running.size() > expected.size()) return refuse("extra guest contexts running");
     for (const auto& [ctx, entry] : shared_->running) {
-        if (!entry.outer_run || entry.count != 1 || entry.probe || !expected.erase(entry.engine) ||
-            (ctx == caller) != (entry.engine == this)) return {};
+        if (!entry.outer_run || entry.count != 1) return refuse("registered callback or nested run");
+        if (entry.probe) return refuse("worker has not drained an expired pause request");
+        if (!expected.erase(entry.engine) || (ctx == caller) != (entry.engine == this))
+            return refuse("registered guest does not match roster");
     }
-    if (expected.contains(this)) return {};
+    if (expected.contains(this)) return refuse("main run not registered");
     // pthread_create can return before the worker enters run(). Account for
     // those workers now. Only their first outer runs may join this roster.
     shared_->starting = std::move(expected);
     pause.shared_ = shared_;
     pause.id_ = ++shared_->next_pause;
     shared_->remaining = workers.size();
-    shared_->held = shared_->cancelled = false;
+    shared_->held = false;
+    shared_->cancelled = nullptr;
     shared_->pause_id = pause.id_;
+    starting = shared_->starting.size();
     for (auto& [ctx, entry] : shared_->running) {
         if (ctx == caller) continue;
-        if (Clock::now() >= deadline) return {};
+        if (Clock::now() >= deadline) return refuse("deadline while queueing worker requests");
         entry.request_pause(*ctx, shared_);
     }
-    shared_->pause_changed.wait_until(lock, deadline, [&] {
+    shared_->pause_ready.wait_until(lock, deadline, [&] {
         return shared_->cancelled || shared_->remaining == 0;
     });
-    if (shared_->cancelled || shared_->remaining || Clock::now() >= deadline) return {};
+    starting = shared_->starting.size();
+    parked = workers.size() - shared_->remaining;
+    if (shared_->cancelled) return refuse(shared_->cancelled);
+    if (shared_->remaining) return refuse(starting ? "deadline waiting for worker registration" :
+                                                   "deadline waiting for worker safe points");
+    if (Clock::now() >= deadline) return refuse("collector missed deadline after all workers parked");
     shared_->held = true;
     return pause;
 }
@@ -1595,7 +1629,7 @@ bool FxEngine::enter_guest(void* guest_context, bool from_run) {
         // The dispatcher handles this after stack setup and before the
         // first guest instruction. A failed enqueue cancels the fork only.
         try { entry.request_pause(*ctx, shared_); }
-        catch (...) { shared_->cancel_pause(); }
+        catch (...) { shared_->cancel_pause("failed to queue a starting worker's pause"); }
     }
     return true;
 }
@@ -1607,7 +1641,7 @@ void FxEngine::leave_guest(void* guest_context) noexcept {
         return;
     }
     std::lock_guard lock(shared_->stop_lock);
-    shared_->cancel_pause();
+    shared_->cancel_pause("guest run ended during collection");
     if (const auto found = shared_->running.find(ctx); found != shared_->running.end() && --found->second.count == 0)
         shared_->running.erase(found);
     --depth_;
@@ -1619,7 +1653,7 @@ void FxEngine::request_stop(std::uint32_t status) {
     {
         std::lock_guard lock(shared_->stop_lock);
         if (shared_->stopping.exchange(true)) return;
-        shared_->cancel_pause();
+        shared_->cancel_pause("process stopping");
         shared_->stop_status = status;
         observer = shared_->stop_observer;
     }

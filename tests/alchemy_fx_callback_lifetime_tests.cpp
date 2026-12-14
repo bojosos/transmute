@@ -217,8 +217,8 @@ struct LoopWorker {
     std::unique_ptr<FxEngine> engine;
     std::future<transmute::RunResult> result;
 
-    LoopWorker(FxEngine& parent, std::uint64_t entry)
-        : engine(parent.fork_thread(entry, reinterpret_cast<std::uint64_t>(&control))),
+    LoopWorker(FxEngine& parent, std::uint64_t entry, std::uint64_t initial = 0)
+        : control(initial), engine(parent.fork_thread(entry, reinterpret_cast<std::uint64_t>(&control))),
           result(std::async(std::launch::async, [this] { return engine->run(); })) {}
 
     ~LoopWorker() {
@@ -329,6 +329,53 @@ void reject_unsafe_workers(FxEngine& parent, std::uint64_t loop) {
     parent.unregister_guest_call(blocked);
 }
 
+// Short provider calls in a guest loop must make progress between pauses.
+// Only the provider can acknowledge a command. No host code polls for a
+// pause, and no worker may acknowledge while the snapshot is held.
+void pause_provider_loops(FxEngine& parent) {
+    const auto provider = parent.register_guest_call([](CpuState& state, GuestMemory&) {
+        if (!state.x[0]) return;
+        auto& control = *reinterpret_cast<std::atomic<std::uint64_t>*>(state.x[0]);
+        std::uint64_t expected = 2;
+        if (!control.compare_exchange_strong(expected, 1) && !expected) state.x[0] = 0;
+    });
+    parent.invoke_callback(provider, 0); // warm the native callback entry
+    constexpr std::array<std::uint32_t, 7> words{
+        0xa9bf7bfd, // stp x29, x30, [sp, #-16]!
+        0x580000f0, // loop: ldr x16, literal at +32
+        0xd63f0200, // blr x16
+        0xb5ffffc0, // cbnz x0, loop
+        0xd2800540, // mov x0, #42
+        0xa8c17bfd, // ldp x29, x30, [sp], #16
+        0xd65f03c0, // ret
+    };
+    const auto code = parent.reserve_anywhere(0x10000, 0x10000, true, true);
+    for (std::size_t i = 0; i < words.size(); ++i) parent.write32(code + i * 4, words[i]);
+    parent.write64(code + 32, provider);
+    parent.set_memory_access(code, true, false, true);
+    std::array<LoopWorker, 4> workers{{
+        {parent, code, 2}, {parent, code, 2}, {parent, code, 2}, {parent, code, 2}
+    }};
+    std::array<FxEngine*, 4> roster{};
+    for (std::size_t i = 0; i < workers.size(); ++i) {
+        workers[i].await_ack();
+        roster[i] = workers[i].engine.get();
+    }
+    for (int round = 0; round < 8; ++round) {
+        auto pause = parent.try_pause_for_fork(roster, 5s);
+        require(static_cast<bool>(pause), "could not park workers making short provider calls");
+        for (auto& worker : workers) worker.control = 2;
+        std::this_thread::yield();
+        for (const auto& worker : workers) require(worker.control == 2, "provider ran during a held pause");
+        require(pause.release(), "lost a provider worker during capture");
+        for (const auto& worker : workers) worker.await_ack();
+    }
+    for (auto& worker : workers) worker.control = 0;
+    for (auto& worker : workers) require(worker.exit_code() == 42, "provider worker failed to resume");
+    parent.unmap_memory(code);
+    parent.unregister_guest_call(provider);
+}
+
 void fork_pause(FxEngine& host) {
     const auto loop = map_loop(host);
     const auto unrelated = host.register_guest_call([](CpuState&, GuestMemory&) {
@@ -346,6 +393,7 @@ void fork_pause(FxEngine& host) {
         require(std::chrono::steady_clock::now() >= deadline, "did not wait for expected worker registration");
         require(parent.try_pause_for_fork({}, 1s).release(), "empty pause failed");
         reject_unsafe_workers(parent, loop);
+        pause_provider_loops(parent);
 
         LoopWorker spinner(parent, loop);
         spinner.await_ack();
