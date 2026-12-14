@@ -18,6 +18,12 @@ namespace {
 
 constexpr std::uint32_t enospc = 28, espipe = 29, eilseq = 92;
 
+// A pushed-back wide character occupies its encoded width in the file.
+std::uint64_t pushback_bytes(int c, bool utf8) {
+    if (c < 0) return 0;
+    return !utf8 || c < 0x80 ? 1 : c < 0x800 ? 2 : c < 0x10000 ? 3 : 4;
+}
+
 // Darwin accepts the NetBSD mode letters, GNU numeric sizes, and the BSD
 // aliases. The environment limit applies only to automatic buffer selection.
 struct BufferChoice { std::uint8_t mode; std::uint32_t size; };
@@ -344,6 +350,37 @@ void DarwinServices::Impl::flush_output(transmute::GuestMemory& memory, const St
 void DarwinServices::Impl::flush_stream(transmute::GuestMemory& memory, const Stream& value) {
     flush_output(memory, value);
     if (value.backend) value.backend->flush(memory);
+    if (fork_child) return; // the worker cannot discard the parent's input
+
+    // Reads fetch exactly the requested bytes. The only read-ahead to
+    // reconcile with the underlying offset is ungetc/ungetwc pushback.
+    // Detach it first so a funopen seek callback may itself call fflush.
+    int pushed;
+    bool utf8;
+    {
+        std::lock_guard lock(mutex);
+        const auto found = streams.find(value.address);
+        if (found == streams.end() || found->second.lock != value.lock || found->second.pushed < 0) return;
+        pushed = std::exchange(found->second.pushed, -1);
+        utf8 = found->second.utf8;
+    }
+    const auto restore = [&] {
+        std::lock_guard lock(mutex);
+        const auto found = streams.find(value.address);
+        if (found != streams.end() && found->second.lock == value.lock && found->second.pushed < 0)
+            found->second.pushed = pushed;
+    };
+    const auto offset = -static_cast<std::int64_t>(pushback_bytes(pushed, utf8));
+    try {
+        if (value.backend) value.backend->seek(memory, offset, 1);
+        else seek(value.descriptor, std::bit_cast<std::uint64_t>(offset), 1);
+    } catch (const ServiceError& error) {
+        restore();
+        if (error.value != espipe) throw;
+    } catch (...) {
+        restore();
+        throw;
+    }
 }
 
 void DarwinServices::Impl::flush_streams(transmute::GuestMemory& memory, bool exiting) {
@@ -354,7 +391,8 @@ void DarwinServices::Impl::flush_streams(transmute::GuestMemory& memory, bool ex
         // stdin while the last exit handler tries to flush stdout.
         for (const auto& entry : streams) {
             const auto& value = entry.second;
-            if (value.buffered_output || (!exiting && value.backend)) snapshot.push_back(value);
+            if (value.buffered_output || (!exiting && (value.backend || (!fork_child && value.pushed >= 0))))
+                snapshot.push_back(value);
         }
     }
     std::optional<ServiceError> failure;
@@ -388,7 +426,18 @@ std::uint64_t DarwinServices::Impl::close_stream(transmute::GuestMemory& memory,
 
 std::uint64_t DarwinServices::Impl::stream_write(transmute::GuestMemory& memory, const Stream& value,
                                                  std::uint64_t address, std::uint64_t size) {
-    if (!(memory.read8(value.address + 16) & 0x18U)) throw ServiceError{ebadf};
+    const auto flags = memory.read8(value.address + 16);
+    if (!(flags & 0x18U)) throw ServiceError{ebadf};
+    if ((flags & 0x10U) && !fork_child) {
+        // Switching an update stream to output ends the read phase.
+        std::lock_guard lock(mutex);
+        auto& current = streams.at(value.address);
+        current.pushed = -1;
+        if (current.eof) {
+            current.eof = false;
+            memory.write8(value.address + 16, static_cast<std::uint8_t>(flags & ~0x20U));
+        }
+    }
     prepare_stream_buffer(memory, value);
     auto& buffer = stream_buffer(memory, value);
     if (buffer.mode == 2)
@@ -428,10 +477,7 @@ std::uint64_t DarwinServices::Impl::stream_seek(transmute::GuestMemory& memory, 
     if (whence == 1) {
         std::lock_guard lock(mutex);
         const auto& current = streams.at(value.address);
-        if (current.pushed >= 0) {
-            const auto c = current.pushed;
-            unread = !current.utf8 || c < 0x80 ? 1 : c < 0x800 ? 2 : c < 0x10000 ? 3 : 4;
-        }
+        unread = pushback_bytes(current.pushed, current.utf8);
     }
     if (!tell && unread) {
         if (std::bit_cast<std::int64_t>(offset) < INT64_MIN + static_cast<std::int64_t>(unread))

@@ -68,13 +68,12 @@ std::uint64_t DarwinServices::Impl::change_directory(std::filesystem::path direc
 }
 
 void DarwinServices::Impl::Directory::snapshot(const std::filesystem::path& directory, bool guest_root) {
+    if (system_file_at(directory)) throw ServiceError{enotdir};
     // Keep the raw directory stream's stable name hash in both interfaces.
-    for (const auto c : guest_path_string(directory) + "/") {
-        inode_seed ^= static_cast<std::uint8_t>(c);
-        inode_seed *= 1099511628211ULL;
-    }
+    inode_seed = dirent_hash(guest_path_string(directory) + "/");
     if (const auto provider = system_directory_at(directory); provider != SystemDirectory::none) {
-        for (const auto name : libsystem::system_children(provider)) entries.push_back({name, 4});
+        for (const auto& entry : libsystem::system_children(provider))
+            entries.push_back({entry.name, static_cast<std::uint8_t>(entry.directory ? 4 : 8)});
         return;
     }
     // Keep virtual links in the same snapshot as host entries so telldir,
@@ -131,8 +130,7 @@ void DarwinServices::Impl::Directory::snapshot(const std::filesystem::path& dire
 void DarwinServices::Impl::Directory::write_entry(transmute::GuestMemory& memory, std::uint64_t address,
                                                  std::size_t index, std::uint32_t length) const {
     const auto [name, type] = entry_at(index);
-    auto inode = inode_seed;
-    for (const auto c : name) { inode ^= static_cast<std::uint8_t>(c); inode *= 1099511628211ULL; }
+    const auto inode = dirent_hash(name, inode_seed);
     memory.write64(address, inode ? inode : 1);
     memory.write64(address + 8, index + 1);
     memory.write32(address + 16, length | (static_cast<std::uint32_t>(name.size()) << 16));
@@ -217,7 +215,7 @@ void DarwinServices::Impl::install_all() {
             // A provider can have an install name and a guest URL without
             // any corresponding host file. Do not expose a drive-relative
             // /System path to filesystem calls made by framework providers.
-            if (system_directory_at(path) != SystemDirectory::none) return {};
+            if (virtual_system_node(path)) return {};
             return path;
         }
         catch (const ServiceError& error) {

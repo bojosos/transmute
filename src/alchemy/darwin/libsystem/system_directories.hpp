@@ -1,15 +1,17 @@
 #pragma once
 
 #include "alchemy/darwin/libsystem/fonts_view.hpp"
+#include "alchemy/darwin_version.hpp"
 
 #include <span>
+#include <string>
 #include <string_view>
 
 namespace alchemy::libsystem {
 
 // These guest directories have no host backing. Keep their inode suffixes,
 // link counts and children consistent across stat, readdir and URL queries.
-enum class SystemDirectory { none, system, library, frameworks, applications };
+enum class SystemDirectory { none, system, library, frameworks, applications, core_services };
 
 inline SystemDirectory system_directory(std::string_view name) {
     while (name.ends_with('/')) name.remove_suffix(1);
@@ -17,15 +19,34 @@ inline SystemDirectory system_directory(std::string_view name) {
     if (name == "/System/Applications") return SystemDirectory::applications;
     if (name == "/System/Library") return SystemDirectory::library;
     if (name == "/System/Library/Frameworks") return SystemDirectory::frameworks;
+    if (name == "/System/Library/CoreServices") return SystemDirectory::core_services;
     return SystemDirectory::none;
 }
 
-inline std::span<const char* const> system_children(SystemDirectory directory) {
-    static constexpr const char* root_entries[] = {"Applications", "Library"};
-    static constexpr const char* library_entries[] = {"Frameworks", "Fonts"};
+struct SystemEntry { const char* name; bool directory{true}; };
+
+inline std::span<const SystemEntry> system_children(SystemDirectory directory) {
+    static constexpr SystemEntry root_entries[] = {{"Applications"}, {"Library"}};
+    static constexpr SystemEntry library_entries[] = {{"Frameworks"}, {"CoreServices"}, {"Fonts"}};
+    static constexpr SystemEntry core_entries[] = {{"SystemVersion.plist", false}};
     if (directory == SystemDirectory::system) return root_entries;
-    if (directory == SystemDirectory::library) return std::span{library_entries}.first(host_fonts_directory() ? 2 : 1);
+    if (directory == SystemDirectory::library) return std::span{library_entries}.first(host_fonts_directory() ? 3 : 2);
+    if (directory == SystemDirectory::core_services) return core_entries;
     return {};
+}
+
+inline constexpr std::string_view system_version_path = "/System/Library/CoreServices/SystemVersion.plist";
+
+inline std::string_view system_version_plist() {
+    static const std::string xml = [] {
+        std::string result = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<plist version=\"1.0\">\n<dict>\n";
+        for (const auto& [key, value] : system_version_fields) {
+            result.append("  <key>").append(key).append("</key><string>").append(value).append("</string>\n");
+        }
+        result += "</dict>\n</plist>\n";
+        return result;
+    }();
+    return xml;
 }
 
 } // namespace alchemy::libsystem

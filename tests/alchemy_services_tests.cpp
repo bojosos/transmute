@@ -495,6 +495,89 @@ void stdio_buffering() {
             "retry must not duplicate bytes already written");
 }
 
+void stdio_input_flush() {
+    Fixture f;
+    const auto error = f.call("___error", {});
+    const auto data = f.context.allocate_guest(8);
+    const auto file = f.call("_tmpfile", {}), fd = f.call("_fileno", {file});
+    require(file && !f.call("_setvbuf", {file, 0, 0, 8}) && !f.call("_fputs", {f.string("abc"), file}) &&
+            !f.call("_fseek", {file, 0, 0}), "prepare shared input descriptor");
+    const auto input = f.call("_fdopen", {f.call("_dup", {fd}), f.string("r")});
+    require(input && f.call("_fread", {data, 1, 1, input}) == 1 && !f.call("_fflush", {input}) &&
+            f.call("_lseek", {fd, 0, 1}) == 1 && f.call("_fgetc", {input}) == 'b' &&
+            f.call("_ungetc", {'X', input}) == 'X' && !f.call("_fflush", {input}) &&
+            f.call("_lseek", {fd, 0, 1}) == 1 && f.call("_fgetc", {input}) == 'b',
+            "fflush discards input pushback and synchronizes the shared offset");
+    require(f.call("_ungetc", {'Q', input}) == 'Q' && !f.call("_fflush", {0}) &&
+            f.call("_lseek", {fd, 0, 1}) == 1 && f.call("_fgetc", {input}) == 'b' &&
+            f.call("_ungetc", {'Y', input}) == 'Y' && !f.call("_fclose", {input}) &&
+            f.call("_lseek", {fd, 0, 1}) == 1, "fflush(NULL) and fclose synchronize read-only streams");
+
+    require(f.call("_fputc", {'B', file}) == 'B' && f.call("_lseek", {fd, 0, 1}) == 1 &&
+            f.call("_ungetc", {'Q', file}) == 'Q' && f.call("_lseek", {fd, 0, 1}) == 2 &&
+            !f.call("_fflush", {file}) && f.call("_fgetc", {file}) == 'B',
+            "ungetc flushes pending update-stream output before entering read mode");
+    require(f.call("_fread", {data, 1, 8, file}) == 1 && f.call("_feof", {file}) &&
+            !f.call("_fflush", {file}) && f.call("_ftell", {file}) == 3 && f.call("_feof", {file}) &&
+            f.call("_fputc", {'!', file}) == '!' && !f.call("_feof", {file}) &&
+            f.call("_fgetc", {file}) == UINT64_MAX && f.call("_lseek", {fd, 0, 1}) == 4 &&
+            !f.call("_fclose", {file}), "fflush and ftell preserve EOF until an update stream switches to writing");
+
+    const auto ends = f.context.allocate_guest(8);
+    require(!f.call("_pipe", {ends}), "create input pipe");
+    const auto writer = f.engine.read32(ends + 4);
+    const auto pipe = f.call("_fdopen", {f.engine.read32(ends), f.string("r")});
+    require(pipe && f.call("_write", {writer, f.string("abc"), 3}) == 3 && !f.call("_close", {writer}) &&
+            !f.call("_setbuffer", {pipe, data, 8}) && f.call("_fgetc", {pipe}) == 'a' &&
+            f.call("_ungetc", {'Q', pipe}) == 'Q' && !f.call("_fflush", {pipe}) && !f.call("_ferror", {pipe}) &&
+            f.call("_ftell", {pipe}) == UINT64_MAX && f.engine.read32(error) == 29 &&
+            f.call("_fgetc", {pipe}) == 'Q' && f.call("_fgetc", {pipe}) == 'b' && f.call("_fgetc", {pipe}) == 'c' &&
+            !f.call("_fclose", {pipe}), "ESPIPE leaves pushback and unread pipe bytes intact");
+
+    const auto out = f.engine.read64(f.context.resolve(system_library, "___stdoutp")->address);
+    require(!f.call("_setvbuf", {out, 0, 0, 8}) && !f.call("_fputs", {f.string("ok"), out}) && f.output.empty(),
+            "queue independent output for fflush(NULL)");
+    const auto mem = f.call("_fmemopen", {f.string("abc"), 3, f.string("r+")});
+    require(mem && !f.call("_setvbuf", {mem, 0, 0, 8}) && f.call("_ungetc", {'X', mem}) == 'X' &&
+            f.call("_fflush", {0}) == UINT64_MAX && f.engine.read32(error) == 22 && f.output == "ok" &&
+            f.call("_fflush", {mem}) == UINT64_MAX && f.engine.read32(error) == 22 && !f.call("_ferror", {mem}) &&
+            f.call("_fgetc", {mem}) == 'X' && f.call("_fgetc", {mem}) == 'a',
+            "failed input flush reports EINVAL, preserves pushback and allows other streams to flush");
+    require(f.call("_ungetc", {'Y', mem}) == 'Y' && !f.call("_fflush", {mem}) &&
+            !f.call("_fgetpos", {mem, data}) && !f.engine.read64(data) && f.call("_fgetc", {mem}) == 'a',
+            "fmemopen synchronizes pushback relative to its own cursor");
+    require(f.call("_ungetc", {'Z', mem}) == 'Z' && f.call("_fputc", {'B', mem}) == 'B' &&
+            !f.call("_fflush", {mem}) && f.call("_ftell", {mem}) == 2 && f.call("_fgetc", {mem}) == 'c',
+            "switching to output drops stale input pushback");
+    require(!f.call("_fseek", {mem, 0, 2}) && f.call("_fputc", {'!', mem}) == '!' &&
+            f.call("_ungetc", {'Z', mem}) == UINT64_MAX && f.engine.read32(error) == 28 && f.call("_ferror", {mem}) &&
+            f.call("_fclose", {mem}) == UINT64_MAX && f.engine.read32(error) == 28,
+            "fmemopen reports pending-output ENOSPC at ungetc and fclose");
+
+    require(f.call("_setlocale", {0, f.string("fr_FR.UTF-8")}) != 0, "wide input locale");
+    const auto wide = f.call("_tmpfile", {}), wide_fd = f.call("_fileno", {wide});
+    require(wide && !f.call("_setvbuf", {wide, 0, 0, 8}) && f.call("_fputwc", {0x20ac, wide}) == 0x20ac &&
+            f.call("_ungetwc", {0x2603, wide}) == 0x2603 && f.call("_lseek", {wide_fd, 0, 1}) == 3 &&
+            !f.call("_ftell", {wide}) && !f.call("_fflush", {wide}) && !f.call("_lseek", {wide_fd, 0, 1}) &&
+            f.call("_fgetwc", {wide}) == 0x20ac && !f.call("_fclose", {wide}),
+            "wide pushback synchronizes the encoded byte count");
+
+    unsigned seeks = 0;
+    const auto reader = f.context.install_function("_test_reader", [](auto& state, auto& memory) {
+        memory.write8(state.x[1], 'a');
+        state.x[0] = 1;
+    });
+    const auto seeker = f.context.install_function("_test_seeker", [&](auto& state, auto&) {
+        require(++seeks == 1 && state.x[1] == UINT64_MAX && state.x[2] == 1 && !f.call("_fflush", {0}),
+                "reentrant fflush must not rewind the same pushback twice");
+        state.x[0] = 0;
+    });
+    const auto custom = f.call("_funopen", {0, reader, 0, seeker, 0});
+    require(custom && f.call("_fgetc", {custom}) == 'a' && f.call("_ungetc", {'X', custom}) == 'X' &&
+            !f.call("_fflush", {custom}) && seeks == 1 && f.call("_fgetc", {custom}) == 'a' &&
+            !f.call("_fclose", {custom}), "funopen input flush uses the guest seek callback once");
+}
+
 void environment_clock_mapping() {
     Fixture f;
     const auto name = f.string("ALCHEMY_TEST"), value = f.string("value");
@@ -1448,7 +1531,7 @@ void libc_conformance_fixes() {
 int main(int argc, char** argv) {
     try {
         memory_and_format(); printf_limits_and_callbacks(); files_stdio_syscalls();
-        stdio_descriptor_modes(); stdio_file_modes(); stdio_buffering(); environment_clock_mapping();
+        stdio_descriptor_modes(); stdio_file_modes(); stdio_buffering(); stdio_input_flush(); environment_clock_mapping();
         termination_wrappers(); locale_and_scanning(); guest_path_roundtrips();
         jumps_and_contexts(); blocks_runtime(); mach_and_identity(); patterns_and_directories(); libc_leftovers();
         runtime_link_renames(); volumes_lookups(); freed_large_blocks(); libc_conformance_fixes();

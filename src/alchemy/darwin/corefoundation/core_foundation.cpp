@@ -1035,15 +1035,18 @@ struct CoreFoundation::Impl {
         const auto p = payload<UrlPayload>(url, ObjectKind::url);
         auto name = utf8(key);
         if (name.starts_with("NSURL")) name.erase(0, 5);
-        const bool provider = libsystem::system_directory(p->path) != libsystem::SystemDirectory::none;
+        const bool profile = p->path == libsystem::system_version_path;
+        const bool provider = profile || libsystem::system_directory(p->path) != libsystem::SystemDirectory::none;
         std::filesystem::path host;
         if (!provider) {
             try { host = host_path(*p); } catch (const std::runtime_error&) { return std::nullopt; }
             if (host.empty()) return std::nullopt;
         }
         std::error_code error;
-        const auto status = provider ? std::filesystem::file_status(std::filesystem::file_type::directory,
-            std::filesystem::perms::owner_read | std::filesystem::perms::owner_exec) : std::filesystem::symlink_status(host, error);
+        const auto status = provider ? std::filesystem::file_status(
+            profile ? std::filesystem::file_type::regular : std::filesystem::file_type::directory,
+            std::filesystem::perms::owner_read | (profile ? std::filesystem::perms::none : std::filesystem::perms::owner_exec))
+            : std::filesystem::symlink_status(host, error);
         if (error || !std::filesystem::exists(status)) return std::nullopt;
         if (name == "PathKey") return utf8_string(p->path);
         const auto boolean = [this](bool value) { return value ? true_object : false_object; };
@@ -1078,14 +1081,14 @@ struct CoreFoundation::Impl {
         if (name == "IsReadableKey") return boolean(error ? false : (permissions & std::filesystem::perms::owner_read) != std::filesystem::perms::none);
         if (name == "IsWritableKey") return boolean(!read_only_item && !(volume && volume->read_only) && !libsystem::in_fonts_view(host));
         if (name == "IsExecutableKey") return boolean(directory || (!error && (permissions & std::filesystem::perms::owner_exec) != std::filesystem::perms::none));
-        if (provider) return std::uint64_t{0}; // No backing file dates, sizes or volume.
         if (name == "FileSizeKey") {
             if (!std::filesystem::is_regular_file(status)) return std::uint64_t{0};
-            const auto size = std::filesystem::file_size(host, error);
+            const auto size = profile ? libsystem::system_version_plist().size() : std::filesystem::file_size(host, error);
             if (error) return std::uint64_t{0};
             auto number = std::make_shared<NumberPayload>(); number->type = 4; number->integer = static_cast<std::int64_t>(size);
             return create(ObjectKind::number, number);
         }
+        if (provider) return std::uint64_t{0}; // No backing file dates or volume.
         if (name == "ContentModificationDateKey") {
             const auto written = std::filesystem::last_write_time(host, error);
             if (error) return std::uint64_t{0};
@@ -1131,7 +1134,8 @@ struct CoreFoundation::Impl {
             auto path = directory->path;
             if (path.empty() || path.back() != '/') path.push_back('/');
             if (const auto provider = libsystem::system_directory(directory->path); provider != libsystem::SystemDirectory::none) {
-                for (const auto name : libsystem::system_children(provider)) p->urls.push_back(make_url(path + name, true));
+                for (const auto& entry : libsystem::system_children(provider))
+                    p->urls.push_back(make_url(path + entry.name, entry.directory));
             } else {
                 std::error_code error;
                 std::filesystem::directory_iterator items(host_path(*directory), error);

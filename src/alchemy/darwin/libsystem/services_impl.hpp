@@ -625,7 +625,18 @@ inline SystemDirectory system_directory_at(const std::filesystem::path& path) {
     if (value.size() < 7 || value[1] != 'S' || !path.has_root_directory() || path.has_root_name()) return SystemDirectory::none;
     return system_directory(path_text(path));
 }
+inline bool system_file_at(const std::filesystem::path& path) {
+    if (path.native().size() != libsystem::system_version_path.size()) return false;
+    static const auto version = utf8_path(libsystem::system_version_path);
+    return path == version;
+}
+inline bool virtual_system_node(const std::filesystem::path& path) {
+    return system_directory_at(path) != SystemDirectory::none || system_file_at(path);
+}
 inline std::filesystem::path system_path(std::string_view name) {
+    if (name == libsystem::system_version_path) return utf8_path(name);
+    if (name.starts_with(libsystem::system_version_path) &&
+        name[libsystem::system_version_path.size()] == '/') throw ServiceError{enotdir};
     if (name.back() == '/') name.remove_suffix(1);
     if (system_directory(name) != SystemDirectory::none) return utf8_path(name);
     constexpr std::string_view fonts = "/System/Library/Fonts";
@@ -926,6 +937,12 @@ inline HostMetadata host_metadata(const host::Result<host::files::Metadata>& fou
     result.times = {darwin_time(value.accessed_ns), darwin_time(value.modified_ns), darwin_time(value.changed_ns), darwin_time(value.created_ns)};
     return result;
 }
+// Directory streams hash the full guest name in two parts. A virtual file
+// has no native identity, so use the same value for its stat inode.
+inline std::uint64_t dirent_hash(std::string_view text, std::uint64_t seed = 1469598103934665603ULL) {
+    for (const auto c : text) { seed ^= static_cast<std::uint8_t>(c); seed *= 1099511628211ULL; }
+    return seed;
+}
 // A path's metadata (nofollow: a final symbolic link's own), or an open file's.
 inline HostMetadata host_metadata(const std::filesystem::path& path, bool nofollow = false) {
     const auto name = path_text(path);
@@ -934,7 +951,17 @@ inline HostMetadata host_metadata(const std::filesystem::path& path, bool nofoll
         result.device = 0x414c43;
         result.inode = 0x5359530000000000ULL | static_cast<std::uint64_t>(directory);
         result.directory = result.read_only = true;
-        result.links = 2 + libsystem::system_children(directory).size();
+        result.links = 2;
+        for (const auto& entry : libsystem::system_children(directory)) if (entry.directory) ++result.links;
+        return result;
+    }
+    if (name == libsystem::system_version_path) {
+        HostMetadata result;
+        result.device = 0x414c43;
+        result.inode = dirent_hash(name);
+        result.read_only = true;
+        result.links = 1;
+        result.size = result.allocated = libsystem::system_version_plist().size();
         return result;
     }
     return host_metadata(host::files::metadata(name, !nofollow));
@@ -1798,6 +1825,20 @@ public:
         std::uint64_t position{};
         std::shared_ptr<Directory> listing;
     };
+    // The bytes belong to the immutable system profile. As for native files,
+    // dup shares a position and the open description's I/O gate.
+    struct SystemFile {
+        explicit SystemFile(std::string_view data) : bytes(data) {}
+        std::string_view bytes;
+        std::uint64_t position{};
+        std::uint64_t read_at(transmute::GuestMemory& memory, std::uint64_t address,
+                              std::uint64_t size, std::uint64_t offset) const {
+            if (!size || offset >= bytes.size()) return 0;
+            const auto part = bytes.substr(static_cast<std::size_t>(offset), static_cast<std::size_t>(size));
+            memory.write_bytes(address, std::span(reinterpret_cast<const std::uint8_t*>(part.data()), part.size()));
+            return part.size();
+        }
+    };
     struct File {
         explicit File(std::shared_ptr<std::mutex> gate = std::make_shared<std::mutex>())
             : io_gate(std::move(gate)), mutex(*io_gate) {}
@@ -1847,6 +1888,7 @@ public:
         // Duplicates share the directory cursor and its io_gate. A fresh open
         // starts at zero even if it reuses a closed descriptor number.
         std::shared_ptr<DirectoryCursor> directory_cursor;
+        std::shared_ptr<SystemFile> system_file;
         std::shared_ptr<std::mutex> io_gate;
         std::mutex& mutex;
         void release_flock() noexcept {
@@ -1904,7 +1946,7 @@ public:
     struct Directory {
         struct Entry { std::string name; std::uint8_t type; };
         std::vector<Entry> entries;
-        std::uint64_t inode_seed{1469598103934665603ULL};
+        std::uint64_t inode_seed{};
         std::size_t at{};
         std::uint64_t buffer{};
         std::optional<int> descriptor;
@@ -2113,7 +2155,7 @@ public:
                                CaseResolveMode mode = CaseResolveMode::full) {
         return translate_path(text(memory, address), mode);
     }
-    // A path the call changes (`write`): the fonts view refuses it (EROFS).
+    // A path the call changes (`write`): the system views refuse it (EROFS).
     std::filesystem::path filesystem_path(const transmute::GuestMemory& memory, std::uint64_t address, bool write = true,
                                           CaseResolveMode mode = CaseResolveMode::full) {
         const auto result = path(memory, address, mode);
@@ -2121,9 +2163,9 @@ public:
         if (write) refuse_read_only(result);
         return result;
     }
-    // EROFS for the guest system directories and the host fonts view.
+    // EROFS for the guest system files, directories and host fonts view.
     static void refuse_read_only(const std::filesystem::path& host) {
-        if (system_directory_at(host) != SystemDirectory::none || libsystem::in_fonts_view(host)) throw ServiceError{30};
+        if (virtual_system_node(host) || libsystem::in_fonts_view(host)) throw ServiceError{30};
     }
     // <root>/.alchemy/Volumes, created with one empty directory per host drive letter (C, D, ...) the first time.
     std::filesystem::path volumes_directory() {
@@ -2650,6 +2692,7 @@ public:
             if (original->closed) throw ServiceError{ebadf};
             copy->readable = original->readable; copy->writable = original->writable;
             copy->directory = original->directory; copy->path = original->path;
+            copy->system_file = original->system_file;
             if (original->directory) {
                 if (!original->directory_cursor) original->directory_cursor = std::make_shared<DirectoryCursor>();
                 copy->directory_cursor = original->directory_cursor;
@@ -2966,6 +3009,16 @@ public:
         // EVFILT_VNODE); it opens like O_RDONLY and never blocks deletion.
         constexpr std::uint64_t supported = 3 | 4 | 8 | 0x100 | 0x200 | 0x400 | 0x800 | 0x1000000 | 0x100000 | 0x20000 | 0x8000;
         if ((flags & ~supported) || (flags & 3) == 3) throw ServiceError{einval};
+        if (system_file_at(name)) {
+            if (flags & 0x100000) throw ServiceError{enotdir};
+            auto record = std::make_shared<File>();
+            record->path = name;
+            record->system_file = std::make_shared<SystemFile>(libsystem::system_version_plist());
+            record->readable = true;
+            record->flags = flags & ~0x100ULL;
+            record->cloexec = (flags & 0x1000000) != 0;
+            return add_file(std::move(record));
+        }
         // A dangling link also occupies its name, including when it exists
         // only in the guest link table. O_EXCL|O_CREAT takes precedence over
         // O_NOFOLLOW so the host cannot create a file shadowing that link.
@@ -3064,7 +3117,7 @@ public:
         drain_async_io(*record);
         std::lock_guard file_lock(record->mutex);
         if (record->closed) throw ServiceError{ebadf};
-        if (record->directory || record->standard >= 0 || record->random_device || record->queue) {
+        if (record->directory || record->system_file || record->standard >= 0 || record->random_device || record->queue) {
             record->closed = true; return 0;
         }
         if (record->socket) { record->closed = true; record->release_socket(); return 0; }
@@ -3125,6 +3178,14 @@ public:
             return record->socket->terminal ? terminal_read(memory, record, address, size) : network_io(memory, record, address, size, 0, false);
         if (record && record->pipe) return pipe_read(memory, record, address, size);
         validate(memory, address, size, true);
+        if (record && record->system_file) {
+            std::lock_guard lock(record->mutex);
+            if (record->closed) throw ServiceError{ebadf};
+            auto& data = *record->system_file;
+            const auto count = data.read_at(memory, address, size, data.position);
+            data.position += count;
+            return count;
+        }
         std::array<std::uint8_t, 65536> buffer;   // only the received bytes are copied out (no zero fill)
         std::uint64_t total = 0;
         while (total < size) {
@@ -3178,6 +3239,14 @@ public:
         if (record->random_device || record->standard >= 0 || record->socket || record->pipe) throw ServiceError{29};
         std::lock_guard lock(record->mutex);
         if (record->closed) throw ServiceError{ebadf};
+        if (record->system_file) {
+            auto& data = *record->system_file;
+            const auto delta = std::bit_cast<std::int64_t>(offset);
+            const auto start = whence == 0 ? 0 : static_cast<std::int64_t>(whence == 1 ? data.position : data.bytes.size());
+            if (delta < -start || delta > INT64_MAX - start) throw ServiceError{einval};
+            data.position = static_cast<std::uint64_t>(start + delta);
+            return data.position;
+        }
         const auto result = host::files::seek(record->native, std::bit_cast<std::int64_t>(offset),
             whence == 0 ? host::files::Whence::set : whence == 1 ? host::files::Whence::current : host::files::Whence::end);
         if (!result) throw ServiceError{crt_failure(result.error())};
@@ -3195,6 +3264,11 @@ public:
         if (record->standard >= 0 || record->random_device || record->socket || record->pipe) throw ServiceError{29};
         if (writing ? !record->writable : !record->readable) throw ServiceError{ebadf};
         validate(memory, address, size, !writing);
+        if (record->system_file) {
+            std::lock_guard lock(record->mutex);
+            if (record->closed) throw ServiceError{ebadf};
+            return record->system_file->read_at(memory, address, size, offset);
+        }
         std::vector<std::uint8_t> bytes(count);
         if (writing) memory.read_bytes(address, bytes);
         std::lock_guard lock(record->mutex);

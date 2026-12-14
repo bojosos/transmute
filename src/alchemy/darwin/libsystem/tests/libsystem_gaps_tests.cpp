@@ -1,6 +1,7 @@
 // The libSystem pieces first written for a renderer plug-in (net/, process/ and misc/libsystem_*.cpp):
 // pure helpers and the guest-visible exports (split from the export-fill tests).
 #include "alchemy/darwin/kit/export_fill/tests/export_fill_test_kit.hpp"
+#include "alchemy/darwin_version.hpp"
 #include "alchemy/host/process.hpp"
 
 #include <array>
@@ -2152,6 +2153,65 @@ void test_b33(Fixture& f) {
     require(mixed, "mixed numbered and unnumbered arguments were accepted");
 }
 
+void test_system_version_file(Fixture& f) {
+    const auto path = f.text("/System/Library/CoreServices/SystemVersion.plist");
+    const auto directory = f.text("/System/Library/CoreServices");
+    const auto status = f.process.allocate_guest(144);
+    require(!f.sys("_stat", {path, status}) && (f.engine.read32(status + 4) & 0xffff) == 0100444,
+            "SystemVersion.plist must be a read-only regular file");
+    const auto size = f.engine.read64(status + 96), inode = f.engine.read64(status + 8);
+    require(size && size < 4096 && inode && !f.sys("_access", {path, 4}) && !f.sys("_lstat", {path, status}) &&
+            f.engine.read64(status + 8) == inode, "inconsistent version file metadata");
+    const auto buffer = f.process.allocate_guest(2 * size);
+    const auto stream = f.sys("_fopen", {path, f.text("rb")});
+    require(stream && !f.sys("_fstat", {f.sys("_fileno", {stream}), status}) &&
+            f.engine.read64(status + 96) == size && f.engine.read64(status + 8) == inode, "stat and fstat differ");
+    // Darwin libc ftell_feof. An incomplete item consumes all the bytes,
+    // and asking for the position must leave the EOF indicator alone.
+    require(!f.sys("_fseek", {stream, 0, 0}) && !f.sys("_fread", {buffer, 2 * size, 1, stream}) &&
+            f.sys("_ftell", {stream}) == size && f.sys("_feof", {stream}) && !f.sys("_ferror", {stream}),
+            "ftell lost EOF after a short final item");
+    require(!f.sys("_fseek", {stream, 0, 0}) && !f.sys("_feof", {stream}) &&
+            f.sys("_fgetc", {stream}) == '<' && !f.sys("_fclose", {stream}), "rewind did not clear EOF");
+
+    const auto cf = alchemy::core_foundation_library;
+    const auto data = f.call(cf, "_CFDataCreate", {0, buffer, size});
+    const auto plist = f.call(cf, "_CFPropertyListCreateWithData", {0, data, 0, 0, 0});
+    require(plist != 0, "system version bytes are not a property list");
+    for (const auto& [key, value] : alchemy::system_version_fields)
+        require(f.cf.utf8(f.cf.dictionary_value(plist, f.cf.string(key))) == value, "wrong system profile field");
+    f.call(cf, "_CFRelease", {plist});
+    f.call(cf, "_CFRelease", {data});
+
+    const auto dir = f.sys("_opendir", {directory});
+    require(dir && !f.sys("_stat", {directory, status}) && f.byte(status + 6) == 2, "wrong CoreServices link count");
+    require(!f.sys("_dirstat_np", {directory, 0, status, 16}) && f.engine.read64(status + 8) == 1 &&
+            f.engine.read64(status) == ((size + 511) & ~511ULL), "wrong CoreServices allocation or entry count");
+    unsigned files = 0;
+    while (const auto item = f.sys("_readdir", {dir})) {
+        if (f.read(item + 21) != "SystemVersion.plist") continue;
+        require(f.byte(item + 20) == 8 && f.engine.read64(item) == inode, "wrong version file type or inode");
+        ++files;
+    }
+    const auto fd = f.sys("_openat", {f.sys("_dirfd", {dir}), f.text("SystemVersion.plist"), 0});
+    require(files == 1 && fd < 1024 && !f.sys("_closedir", {dir}), "missing CoreServices version file");
+    const auto other = f.sys("_open", {path, 0}), alias = f.sys("_dup", {fd});
+    require(!f.sys("_flistxattr", {fd, 0, 0, 0}) &&
+            f.sys("_getxattr", {path, f.text("test"), 0, 0, 0, 0}) == UINT64_MAX && f.engine.read32(f.sys("___error")) == 93,
+            "unexpected system version extended attributes");
+    require(other < 1024 && alias < 1024 && f.sys("_read", {fd, buffer, 1}) == 1 && f.byte(buffer) == '<' &&
+            f.sys("_read", {alias, buffer, 1}) == 1 && f.byte(buffer) == '?' &&
+            f.sys("_read", {other, buffer, 1}) == 1 && f.byte(buffer) == '<', "open/dup positions differ");
+    require(f.sys("_pread", {alias, buffer, 1, 0}) == 1 && f.byte(buffer) == '<' &&
+            f.sys("_lseek", {fd, 0, 1}) == 2 && f.sys("_lseek", {alias, UINT64_MAX, 2}) == size - 1 &&
+            f.sys("_read", {fd, buffer, 2}) == 1 && !f.sys("_read", {fd, buffer, 1}), "version file seek or EOF");
+    require(f.sys("_write", {alias, buffer, 1}) == UINT64_MAX && f.engine.read32(f.sys("___error")) == 9 &&
+            !f.sys("_close", {fd}) && !f.sys("_close", {other}) && !f.sys("_close", {alias}), "read-only descriptor");
+    require(f.sys("_open", {path, 2}) == UINT64_MAX && f.engine.read32(f.sys("___error")) == 30 &&
+            f.sys("_unlink", {path}) == UINT64_MAX && f.engine.read32(f.sys("___error")) == 30,
+            "version file mutation was not refused with EROFS");
+}
+
 // /System/Library/Fonts: a read-only view of the host's system fonts (fw-ui's
 // design; fontconfig apps look there). Skipped on a host without Arial.
 void test_fonts_view(Fixture& f) {
@@ -2366,6 +2426,7 @@ int main() {
         stage("b33"); test_b33(f);
         stage("b39"); test_b39(f);
         stage("temporary name hooks"); test_temporary_name_hooks(f);
+        stage("system version file"); test_system_version_file(f);
         stage("fonts view"); test_fonts_view(f);
     } catch (const std::exception& error) {
         std::cerr << "FAILED: " << error.what() << '\n';

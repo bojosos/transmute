@@ -3,6 +3,7 @@
 #include <array>
 #include <cstdint>
 #include <string_view>
+#include <utility>
 
 namespace alchemy {
 
@@ -23,6 +24,12 @@ inline constexpr std::string_view macos_version_string = "Alchemy macOS 14.0.0 c
 inline constexpr std::string_view darwin_release = "23.0.0";
 inline constexpr std::string_view darwin_build = "23A344";
 inline constexpr std::string_view darwin_kernel_version = "Darwin Kernel Version 23.0.0: Alchemy compatibility profile";
+// The guest's SystemVersion.plist and _CFCopySystemVersionDictionary share
+// these fields. No host OS information is used to populate them.
+inline constexpr std::array<std::pair<std::string_view, std::string_view>, 5> system_version_fields{{
+    {"ProductName", "macOS"}, {"ProductVersion", macos_product_version},
+    {"ProductUserVisibleVersion", macos_product_version}, {"ProductBuildVersion", darwin_build},
+    {"ProductCopyright", "Alchemy compatibility profile"}}};
 // struct utsname order, shared by uname(3) and /usr/bin/uname.
 inline constexpr std::array<std::string_view, 5> darwin_utsname{
     "Darwin", "alchemy", darwin_release, darwin_kernel_version, "arm64"};

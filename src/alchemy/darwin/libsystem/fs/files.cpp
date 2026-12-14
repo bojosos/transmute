@@ -161,7 +161,7 @@ void DarwinServices::Impl::install_extra() {
     }, 0);
     install("_lstat", [this](auto& s, auto& m) {
         const auto name = path(m, s.x[0]);
-        if (system_directory_at(name) != SystemDirectory::none) return stat(m, s.x[0], s.x[1], false);
+        if (virtual_system_node(name)) return stat(m, s.x[0], s.x[1], false);
         if (is_random_device(name)) return random_device_stat(m, s.x[1], name);
         if (const auto* node = device_node(name)) return device_stat(m, s.x[1], *node, current_credentials()[0]);
         if (const auto record = libsystem::symlink_record(name)) {
@@ -312,7 +312,7 @@ void DarwinServices::Impl::install_extra() {
         if (target.empty()) throw ServiceError{enoent};
         auto value = std::filesystem::path(std::u8string(reinterpret_cast<const char8_t*>(target.data()), target.size()));
         if (value.has_root_directory() || value.has_root_name()) value = translate_path(target);
-        if (is_random_device(value)) throw ServiceError{enosys};
+        if (is_random_device(value) || virtual_system_node(value)) throw ServiceError{enosys};
         if (libsystem::symlink_record(link)) throw ServiceError{eexist};
         std::error_code error;
 #ifdef _WIN32
@@ -361,7 +361,7 @@ void DarwinServices::Impl::install_extra() {
         return make_link(text(m, s.x[0]), filesystem_path_at(m, s.x[1], s.x[2]));
     });
     const auto read_link = [](auto& m, const std::filesystem::path& name, std::uint64_t buffer, std::uint64_t size) {
-        if (!size || is_random_device(name)) throw ServiceError{einval};
+        if (!size || is_random_device(name) || virtual_system_node(name)) throw ServiceError{einval};
         std::string value;
         if (const auto record = libsystem::symlink_record(name)) value = *record;
         else if (const auto recorded = installed_link(name)) value = recorded->target;
@@ -444,6 +444,10 @@ void DarwinServices::Impl::install_extra() {
             // Only realpath needs the whole absolute result in a PATH_MAX
             // buffer. An *at lookup can start from an already deep directory.
             if (!directory && candidate.size() >= path_limit) throw ServiceError{enametoolong};
+            if (candidate == libsystem::system_version_path) {
+                if (more || directory) throw ServiceError{enotdir};
+                return candidate;
+            }
             if (!virtual_root(candidate)) {
                 const auto host = translate_path(candidate);
                 if (device_node(host)) {
@@ -551,8 +555,9 @@ void DarwinServices::Impl::install_extra() {
         return std::uint64_t{0};
     });
     install("_statvfs", [this](auto& s, auto& m) {
-        if (is_random_device(path(m, s.x[0]))) throw ServiceError{enosys};
-        std::error_code error; const auto information = std::filesystem::space(path(m, s.x[0]), error);
+        const auto name = path(m, s.x[0]);
+        if (is_random_device(name) || virtual_system_node(name)) throw ServiceError{enosys};
+        std::error_code error; const auto information = std::filesystem::space(name, error);
         if (error) throw ServiceError{host_error(error)};
         // Darwin arm64 struct statvfs (<sys/statvfs.h>, 64 bytes): unsigned long
         // f_bsize, f_frsize; fsblkcnt_t (uint32) f_blocks, f_bfree, f_bavail;
@@ -765,6 +770,7 @@ void DarwinServices::Impl::install_extra() {
     install("_ungetc", [this](auto& s, auto& m) {
         const auto record = stream(s.x[1]); std::lock_guard stream_lock(*record.lock);
         if (static_cast<std::uint32_t>(s.x[0]) == UINT32_MAX || !(m.read8(s.x[1] + 16) & 0x14U)) return UINT64_MAX;
+        flush_output(m, record);
         std::lock_guard lock(mutex); auto& current = streams.at(s.x[1]);
         if (current.pushed != -1) return UINT64_MAX;
         current.pushed = static_cast<int>(s.x[0] & 255); current.eof = false;
@@ -832,6 +838,7 @@ void DarwinServices::Impl::install_extra() {
         const auto record = stream(s.x[1], 1);
         std::lock_guard stream_lock(*record.lock);
         if ((!record.utf8 && c > 255) || !(m.read8(s.x[1] + 16) & 0x14U)) return UINT32_MAX;
+        flush_output(m, record);
         std::lock_guard lock(mutex);
         auto& current = streams.at(s.x[1]);
         if (current.pushed != -1) return UINT32_MAX;
@@ -1258,6 +1265,7 @@ void DarwinServices::Impl::install_python_services() {
         if (mode & ~7ULL) throw ServiceError{einval};
         if (mode & 2) refuse_read_only(name);
         if (system_directory_at(name) != SystemDirectory::none) return;
+        if (system_file_at(name)) { if (mode & 1) throw ServiceError{eacces}; return; }
         if (is_random_device(name)) { if (mode & 3) throw ServiceError{eacces}; return; }
         if (is_null_device(name)) { if (mode & 1) throw ServiceError{eacces}; return; }
         if (const auto* node = device_node(name)) {
@@ -1296,7 +1304,8 @@ void DarwinServices::Impl::install_python_services() {
     install("_faccessat", [this, check_access](auto& s, auto& m) {
         if ((s.x[2] & ~7ULL) || (s.x[3] & ~0x30ULL)) throw ServiceError{einval};
         const auto name = path_at(m, s.x[0], s.x[1]);
-        if ((s.x[3] & 0x20) && (libsystem::symlink_record(name) || installed_link(name) || is_host_link(name)))
+        if ((s.x[3] & 0x20) && !virtual_system_node(name) &&
+            (libsystem::symlink_record(name) || installed_link(name) || is_host_link(name)))
             return std::uint64_t{0};
         check_access(name, s.x[2], !(s.x[3] & 0x10)); return std::uint64_t{0};
     });
@@ -1458,7 +1467,7 @@ void DarwinServices::Impl::install_libsystem_files() {
     // f_files @32, f_ffree @40, f_fsid @48, f_owner @56, f_type @60, f_flags @64, f_fssubtype @68,
     // f_fstypename[16] @72, f_mntonname[1024] @88, f_mntfromname[1024] @1112, f_flags_ext @2136; 2168 bytes.
     const auto statfs = [this](transmute::GuestMemory& m, const std::filesystem::path& name, std::uint64_t output) {
-        if (is_random_device(name)) throw ServiceError{enosys};
+        if (is_random_device(name) || virtual_system_node(name)) throw ServiceError{enosys};
         validate(m, output, 2168, true);
         std::error_code error;
         const auto space = std::filesystem::space(name, error);
@@ -1674,6 +1683,11 @@ void DarwinServices::Impl::install_libsystem_files() {
         if (s.x[2]) { std::lock_guard lock(mutex); if (!copy_states.contains(s.x[2])) throw ServiceError{einval}; }
         if (!s.x[0]) throw ServiceError{einval};
         const auto from = filesystem_path(m, s.x[0], false);
+        if (virtual_system_node(from)) {
+            if (flags & check) return std::uint64_t{0}; // No extended metadata.
+            if (flags & move) refuse_read_only(from);
+            throw ServiceError{45}; // No host source for copy_file or recursive copy.
+        }
         if (flags & check) {
             // Metadata discovery is read-only. libarchive asks about the
             // source with a null destination, including for directories.
@@ -1760,11 +1774,14 @@ void DarwinServices::Impl::install_libsystem_files() {
         std::shared_ptr<File> record;
         std::unique_lock<std::mutex> lock;
         std::string name;
+        bool virtual_node{};
     };
     const auto xattr_file = [this](auto& m, bool descriptor, std::uint64_t argument, bool write = false) {
         AttributeFile target;
         if (!descriptor) {
-            target.name = path_text(filesystem_path(m, argument, write));
+            const auto path = filesystem_path(m, argument, write);
+            target.virtual_node = virtual_system_node(path);
+            target.name = path_text(path);
             return target;
         }
         // Keep close/dup2 from recycling the handle during the attribute call.
@@ -1774,6 +1791,7 @@ void DarwinServices::Impl::install_libsystem_files() {
         if (record->closed) throw ServiceError{ebadf};
         if (record->socket || record->pipe || record->queue || record->standard >= 0 || record->random_device || record->path.empty()) throw ServiceError{eperm};
         if (write) refuse_read_only(record->path);
+        target.virtual_node = virtual_system_node(record->path);
         target.name = record->native ? descriptor_attribute_path(record->native) : path_text(record->path);
         return target;
     };
@@ -1784,6 +1802,7 @@ void DarwinServices::Impl::install_libsystem_files() {
         constexpr std::string_view reserved = "alchemy.attributes";
         if (name.size() == reserved.size() && path_detail::same_ascii_ci(name, reserved)) throw ServiceError{eperm};
         if (name.size() > 127) throw ServiceError{63};
+        if (target.virtual_node) throw ServiceError{enoattr};
         if (!target.record || !target.record->native) {
             std::error_code error;
             if (!std::filesystem::exists(utf8_path(target.name), error)) throw ServiceError{enoent};
@@ -1833,6 +1852,7 @@ void DarwinServices::Impl::install_libsystem_files() {
         // listxattr(path, namebuf, size, options): NUL-separated names.
         install(descriptor ? "_flistxattr" : "_listxattr", [descriptor, xattr_file](auto& s, auto& m) {
             const auto host = xattr_file(m, descriptor, s.x[0]);
+            if (host.virtual_node) return std::uint64_t{0};
             const auto listed = host::files::list_attributes(host.name);
             if (!listed) throw ServiceError{file_failure(listed.error())};
             std::string names;

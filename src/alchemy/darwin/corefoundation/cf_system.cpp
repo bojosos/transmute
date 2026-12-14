@@ -113,12 +113,8 @@ void install_cf_system(Provider& p, CoreFoundation& cf) {
     }
     // CFDictionaryRef _CFCopySystemVersionDictionary(void) (+1)
     p.function(cf_library, "__CFCopySystemVersionDictionary", [&cf, p](CpuState&, GuestMemory&) -> std::uint64_t {
-        const std::string version(macos_product_version), build(darwin_build);
-        const std::array<std::pair<std::string_view, std::string_view>, 5> values{{
-            {"ProductName", "macOS"}, {"ProductVersion", version}, {"ProductUserVisibleVersion", version},
-            {"ProductBuildVersion", build}, {"ProductCopyright", "Alchemy compatibility profile"}}};
         std::vector<std::pair<std::uint64_t, std::uint64_t>> entries;
-        for (const auto& [key, value] : values) entries.emplace_back(cf.string(key), cf.string(value));
+        for (const auto& [key, value] : system_version_fields) entries.emplace_back(cf.string(key), cf.string(value));
         const auto dictionary = cf.dictionary(entries);
         for (const auto& [key, value] : entries) for (const auto object : {key, value}) static_cast<void>(p.call(core_foundation_library, "_CFRelease", {object}));
         return dictionary;
