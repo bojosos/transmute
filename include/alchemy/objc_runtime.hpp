@@ -55,6 +55,9 @@ public:
         std::string types = "@@:", const std::source_location& where = std::source_location::current());
     [[nodiscard]] std::uint64_t allocate(std::uint64_t cls);
     [[nodiscard]] std::uint64_t object_class(std::uint64_t object) const;
+    // The eagerly registered provider is a default for Foundation clients.
+    // An explicit guest objc_setForwardHandler, even nil, takes precedence.
+    void set_foundation_forward_handler(std::uint64_t handler);
 
     // ---- host -> guest messaging (GUI contract, wave 0) ---------------------
     // Host providers that call a method a guest subclass may override, or a
@@ -66,10 +69,8 @@ public:
     // Threading: callable on any guest thread from inside a synthetic call
     // handler (the call runs on the calling thread's engine). Not callable
     // from a host thread that has no guest engine.
-    // Errors: a missing method fails with the same explicit
-    // "unsupported Objective-C message -[Class selector]" error objc_msgSend
-    // raises (no forwarding exists); C++ exceptions thrown by the callee
-    // propagate to the caller.
+    // Errors: a message that cannot be resolved or forwarded fails as
+    // objc_msgSend does. C++ exceptions from the callee propagate to the caller.
 
     // The IMP objc_msgSend would call for [receiver sel], running +initialize
     // first like objc_msgSend. Returns the nil-message IMP for a nil receiver.

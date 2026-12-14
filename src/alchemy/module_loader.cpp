@@ -87,6 +87,34 @@ bool runtime_provider_fallback(std::string_view identity) {
     return found && found->provider_fallback;
 }
 
+// Eager provider registration does not imply a +load from Foundation.
+// Only select libobjc's bare forwarding policy for a known runtime-only
+// executable. Keep the framework default for mixed and ambiguous clients.
+bool libobjc_only(const MachOImage& image) {
+    if (image.flat_namespace()) return false;
+    bool linked = false;
+    for (const auto& dependency : image.dependencies()) {
+        if (dependency.install_name == "/usr/lib/libobjc.A.dylib") linked = true;
+        else if (dependency.install_name != "/usr/lib/libSystem.B.dylib") return false;
+    }
+    if (!linked) return false;
+    // Dynamic lookup and re-exported classes can bind Cocoa without a
+    // direct framework load command. Only the runtime's own classes are
+    // unambiguous in the absence of a framework dependency.
+    for (const auto& item : image.imports()) {
+        const std::string_view symbol = item.symbol;
+        if (symbol.starts_with("_OBJC_")) {
+            const auto marker = symbol.find("_$_");
+            if (marker == std::string_view::npos) return false;
+            const auto name = symbol.substr(marker + 3);
+            if (name != "NSObject" && name != "Object" && name != "Protocol") return false;
+        }
+        if (symbol.starts_with("_NS") || symbol.starts_with("_CF") ||
+            symbol == "___CFConstantStringClassReference" || swift_mangled_symbol(symbol)) return false;
+    }
+    return true;
+}
+
 bool apple_system_path(std::string_view identity) {
     return identity.starts_with("/usr/lib/") || identity.starts_with("/System/Library/");
 }
@@ -1093,6 +1121,7 @@ std::uint64_t ModuleLoader::load_main() {
             }
             added = loader.finish(first);
             entry = module->image.entry(module->base);
+            loader.context.objc_runtime_only = first == 0 && loader.handles.empty() && libobjc_only(module->image);
         } catch (...) { loader.rollback(first); loader.next_base = previous_base; loader.next_id = previous_id; throw; }
     }
     loader.announce(added);
@@ -1175,6 +1204,11 @@ std::uint64_t ModuleLoader::open(std::string_view path, unsigned flags, std::uin
             std::find(loader.global_providers.begin(), loader.global_providers.end(), provider) == loader.global_providers.end()) {
             loader.global_providers.push_back(provider);
         }
+        // A successful local load can install the process-wide forwarding
+        // handler too. Like the mappings, it survives the last dlclose.
+        if (!added.empty() || (!provider.empty() && provider != "/usr/lib/libobjc.A.dylib" &&
+                                provider != "/usr/lib/libSystem.B.dylib"))
+            loader.context.objc_runtime_only = false;
     }
     loader.announce(added);
     if (selected) loader.initialize_module(*selected);

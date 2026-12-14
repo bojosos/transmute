@@ -19,7 +19,7 @@
 // keeps them until the invocation is deallocated or they are replaced.
 // Unsupported type encodings (bitfields, vectors) fail explicitly.
 //
-// Message forwarding: Foundation's forward handler (objc_setForwardHandler)
+// Message forwarding: Foundation's default forward handler
 // receives a message no method answers, after +resolveInstanceMethod: and
 // -forwardingTargetForSelector: declined. With a signature from
 // -methodSignatureForSelector: the message becomes an NSInvocation for
@@ -383,7 +383,7 @@ void install_invocations(Support& support) {
     }
     support.function(foundation_library, "__alchemy_foundation_forward", [self](CpuState& s, GuestMemory&) { self->forward(s); });
     if (const auto handler = support.process.resolve(foundation_library, "__alchemy_foundation_forward"))
-        static_cast<void>(support.call(libobjc, "_objc_setForwardHandler", {handler->address, handler->address}));
+        support.objc.set_foundation_forward_handler(handler->address);
 
     // ---- NSInvocation ----
     support.method(cls, "invocationWithMethodSignature:", [self](CpuState& s, GuestMemory&) {

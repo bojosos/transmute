@@ -28,6 +28,18 @@ std::string hex64(std::uint64_t value) {
 [[noreturn]] void malformed(std::string_view detail) {
     throw std::runtime_error("Objective-C metadata: " + std::string(detail));
 }
+// dyld marks a dependency absent from an installed root with this poison
+// pointer. A signed arm64e reference can carry authentication bits above
+// the address. Do not mask actual class pointers or treat weak nil as poison.
+bool missing_root(std::uint64_t reference) {
+    return (reference & 0x0000ffffffffffffULL) == 0xbad4007;
+}
+[[noreturn]] void report_missing_root(const ImageRuntimeInfo& image, const char* relation,
+                                    const std::string& name, std::uint64_t address, std::uint64_t reference) {
+    throw FatalObjcMetadata(std::string(relation) + name + " at 0x" + hex64(address) + " in " +
+        (image.name.empty() ? "an unnamed image" : image.name) + " is set to 0x" + hex64(reference) +
+        ", indicating it is missing from an installed root");
+}
 std::uint64_t add(std::uint64_t address, std::uint64_t size) {
     if (size > UINT64_MAX - address) malformed("address arithmetic overflow");
     return address + size;
@@ -85,12 +97,15 @@ public:
             if (address % 8) malformed("unaligned class pointer");
             range(address, 40);
             const auto parent = memory_.read64(add(address, 8));
-            if (parent && parent >= image.begin && parent < image.end && !classes.contains(parent)) {
+            if (parent && !missing_root(parent) && parent >= image.begin && parent < image.end && !classes.contains(parent)) {
                 if (parent % 8) malformed("unaligned superclass pointer");
                 range(parent, 40);
                 check_static_data(parent, memory_.read64(add(parent, 32)));
             }
             auto ordinary = klass(address, false);
+            // The metaclass may itself be incomplete when its parent is missing.
+            if (missing_root(ordinary.superclass))
+                report_missing_root(image, "Superclass of ", ordinary.name, address, ordinary.superclass);
             auto meta = klass(ordinary.metaclass, true, ordinary.swift && ordinary.name.empty());
             if (ordinary.name != meta.name) malformed("class and metaclass names differ");
             result.classes.push_back(std::move(ordinary));
@@ -116,7 +131,7 @@ public:
                 pointers(section, [&](auto address) {
                     if (!address) return;
                     if (!categories.insert(address).second) malformed("duplicate category-list entry");
-                    result.categories.push_back(category(address, class_properties));
+                    result.categories.push_back(category(image, address, class_properties));
                 });
             } else if (section.name == "__objc_selrefs") {
                 if (section.size % 8 != 0) malformed("selector-reference section is not pointer sized");
@@ -159,7 +174,7 @@ public:
         for (const auto address : result.nonlazy_categories) {
             if (!categories.contains(address)) {
                 categories.insert(address);
-                result.categories.push_back(category(address, class_properties));
+                result.categories.push_back(category(image, address, class_properties));
             }
         }
         const auto queue = [&](const std::vector<ObjcProtocolReference>& references) {
@@ -473,7 +488,7 @@ private:
         }
         return result;
     }
-    ObjcCategoryInfo category(std::uint64_t address, bool class_properties) const {
+    ObjcCategoryInfo category(const ImageRuntimeInfo& image, std::uint64_t address, bool class_properties) const {
         if (address % 8) malformed("unaligned category pointer");
         range(address, class_properties ? 56 : 48);
         ObjcCategoryInfo result;
@@ -482,6 +497,8 @@ private:
         // A weak-linked target class resolves to 0 when absent; the runtime drops
         // the category cleanly instead of rejecting the image.
         result.target_class = memory_.read64(add(address, 8));
+        if (missing_root(result.target_class))
+            report_missing_root(image, "Class of category ", result.name, address, result.target_class);
         result.instance_methods = methods(memory_.read64(add(address, 16)));
         result.class_methods = methods(memory_.read64(add(address, 24)));
         result.protocols = protocol_list(memory_.read64(add(address, 32)));
@@ -508,7 +525,7 @@ std::vector<ObjcImageInfo> parse_objc_images(const ProcessContext& process,
         if (!ids.insert(image.module_id).second) malformed("duplicate image identity in batch");
         // A failure names the image it is in.
         try { result.push_back(decoder.image(image)); }
-        catch (const InvalidRealizedClassData&) { throw; }
+        catch (const FatalObjcMetadata&) { throw; }
         catch (const std::runtime_error& error) {
             throw std::runtime_error(std::string(error.what()) + " (in " + (image.name.empty() ? "an unnamed image" : image.name) + ")");
         }

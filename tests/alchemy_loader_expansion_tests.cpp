@@ -508,6 +508,32 @@ void provider_companion_tests() {
         };
         static_cast<void>(engine);
     };
+    // Foundation can be installed as a provider before the guest links it.
+    // Its default forwarding is inactive only for a known bare libobjc client.
+    enum class Client { bare, linked, implicit, flat };
+    for (const auto client : {Client::bare, Client::linked, Client::implicit, Client::flat}) {
+        constexpr auto objc = "/usr/lib/libobjc.A.dylib";
+        auto executable = image();
+        dependency(executable, objc);
+        dependency(executable, "/usr/lib/libSystem.B.dylib");
+        if (client == Client::linked) dependency(executable, foundation);
+        if (client == Client::flat) put32(executable, 24, 5);
+        const auto symbol = client == Client::implicit ? "_OBJC_CLASS_$_NSString" : "_OBJC_CLASS_$_NSObject";
+        classic(executable, {{{}, binds({symbol}), {}, {}}});
+        transmute::ReferenceEngine engine(transmute::ExecutionStart{preferred + 0x500});
+        alchemy::ProcessContext context(engine, [](unsigned, auto bytes) { return alchemy::OutputResult{bytes.size(), 0}; });
+        setup(engine, context);
+        context.install_export(objc, symbol, {provided, alchemy::ExportKind::data});
+        alchemy::ModuleLoader loader(context, write(directory / "objc-main", executable));
+        static_cast<void>(loader.load_main());
+        expect(context.objc_runtime_only == (client == Client::bare), "incorrect Objective-C forwarding policy at launch");
+        if (client != Client::bare) continue;
+        fails([&] { static_cast<void>(loader.open(user_source.string(), 2 | 4)); }, "unresolved strong import");
+        expect(context.objc_runtime_only, "a failed framework dependency load changed forwarding");
+        const auto handle = loader.open(foundation, 2 | 4);
+        expect(!context.objc_runtime_only && loader.close(handle) && !context.objc_runtime_only,
+               "local Foundation dlopen did not activate resident forwarding");
+    }
     {   // Binding: the provider first, then the companion; only an image that misses loads it.
         transmute::ReferenceEngine engine(transmute::ExecutionStart{preferred + 0x500});
         alchemy::ProcessContext context(engine, [](unsigned, std::span<const std::uint8_t> bytes) { return alchemy::OutputResult{bytes.size(), 0}; });

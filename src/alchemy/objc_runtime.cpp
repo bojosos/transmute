@@ -404,7 +404,8 @@ struct ObjcRuntime::Impl {
         sel_initialize{}, sel_alloc{}, sel_alloc_zone{}, sel_init{},
         sel_construct{}, sel_destruct{}, sel_resolve_instance{}, sel_resolve_class{}, sel_forwarding_target{},
         sel_set_weakly_referenced{}, sel_allows_weak{}, sel_retain_weak{}, sel_is_deallocating{}, sel_try_retain{};
-    Address forward_handler{};   // objc_setForwardHandler
+    std::optional<Address> forward_handler;   // objc_setForwardHandler, including an explicit nil
+    Address foundation_forward_handler{};
     Address message_forward{};   // _objc_msgForward: the dispatcher's slow path in mode 3
     std::mutex payload_mutex; // host_state creation
     // Weak references: location -> object and object -> locations (weak_mutex).
@@ -1361,8 +1362,8 @@ struct ObjcRuntime::Impl {
     // Message forwarding for a message no method answers, in objc4's order:
     // +resolveInstanceMethod: (+resolveClassMethod: for a class receiver) may add the method;
     // -forwardingTargetForSelector: may name another receiver (where the caller can replace
-    // it, and not for super sends); then the forward handler objc_setForwardHandler installed
-    // (Foundation's -forwardInvocation: path) receives the original message registers. With
+    // it, and not for super sends); then the explicit handler or Foundation's default
+    // -forwardInvocation: path receives the original message registers. With
     // none of these, the message stops explicitly. `skip_resolve`: _objc_msgForward, which
     // forwards without resolving.
     Address forward(Address receiver, Address actual, Address start, Address sel, const transmute::GuestMemory& memory,
@@ -1393,15 +1394,24 @@ struct ObjcRuntime::Impl {
             }
         }
         Address handler{};
-        { std::lock_guard lock(mutex); handler = forward_handler; }
+        {
+            std::lock_guard lock(mutex);
+            if (forward_handler) handler = *forward_handler;
+            else if (!process.objc_runtime_only) handler = foundation_forward_handler;
+        }
         if (handler) return handler;
         if (probe_messages.load(std::memory_order_relaxed)) return probe_missing(receiver, actual, sel, memory);
-        if (skip_resolve)
-            throw std::runtime_error("unsupported Objective-C message forwarding (_objc_msgForward) of " +
-                (sel ? text(memory, sel) : std::string("a null selector")) + " to " + message_name(receiver, actual, sel, memory) +
-                " (nothing forwards it)");
-        throw std::runtime_error("unsupported Objective-C message " + message_name(receiver, actual, sel, memory) +
-            " (no method, and nothing resolves or forwards it)");
+        std::ostringstream reason;
+        reason << message_name(receiver, actual, sel, memory) << ": unrecognized selector sent to instance 0x"
+               << std::hex << receiver << " (no message forward handler is installed)";
+        if (!process.executable.empty()) fatal_error(reason.str(), true);
+        // A standalone host lookup has no guest process to terminate.
+        // Keep its catchable API error and the explicit forwarding context.
+        diagnostic(reason.str());
+        std::string context = "unsupported Objective-C message ";
+        if (skip_resolve) context += "forwarding (_objc_msgForward) of " +
+            (sel ? text(memory, sel) : std::string("a null selector")) + " to ";
+        throw std::runtime_error(context + reason.str());
     }
     // class_getMethodImplementation's answer: the method's IMP after resolution, else
     // _objc_msgForward (which forwards when called).
@@ -1977,14 +1987,14 @@ struct ObjcRuntime::Impl {
         const auto bytes = diagnostic_prefix() + message + "\n";
         static_cast<void>(process.output(2, std::span(reinterpret_cast<const std::uint8_t*>(bytes.data()), bytes.size())));
     }
-    [[noreturn]] void fatal_error(const std::string& reason) {
+    [[noreturn]] void fatal_error(const std::string& reason, bool report = false) {
         // Darwin's debugging mode reports a fatal runtime error before
         // stopping the guest. Never raise a signal in the host process.
         if (host_environment("OBJC_DEBUG_DONT_CRASH") == "YES") {
             const auto prefix = diagnostic_prefix();
             const auto bytes = prefix + reason + "\n" + prefix + "HALTED\n";
             static_cast<void>(process.output(2, std::span(reinterpret_cast<const std::uint8_t*>(bytes.data()), bytes.size())));
-        }
+        } else if (report) diagnostic(reason);
         // A recoverable boundary such as dlopen can catch the exception
         // below and report an ordinary load failure. A fatal ObjC error
         // must still prevent the guest from resuming after that boundary.
@@ -4801,6 +4811,10 @@ ObjcRuntime::~ObjcRuntime() {
     perf::retire_counter_source(perf::objc_send);   // its guest word goes away with the process
 }
 std::uint64_t ObjcRuntime::selector(std::string_view name) { return impl_->selector(name); }
+void ObjcRuntime::set_foundation_forward_handler(Address handler) {
+    std::lock_guard lock(impl_->mutex);
+    impl_->foundation_forward_handler = handler;
+}
 void ObjcRuntime::set_probe_messages(bool enabled) { impl_->probe_messages.store(enabled); }
 std::vector<std::string> ObjcRuntime::probed_messages() const { std::lock_guard lock(impl_->mutex); return impl_->probed_order; }
 std::string ObjcRuntime::dump_json() const { return impl_->dump_json(); }
@@ -4906,7 +4920,7 @@ void ObjcRuntime::cleanup_thread(ThreadContext& thread) {
 void ObjcRuntime::prepare_images(std::span<const ImageRuntimeInfo> runtime_images) {
     std::vector<ObjcImageInfo> decoded;
     try { decoded = parse_objc_images(impl_->process, impl_->process.main_engine(), runtime_images); }
-    catch (const InvalidRealizedClassData& error) { impl_->fatal_error(error.what()); }
+    catch (const FatalObjcMetadata& error) { impl_->fatal_error(error.what(), true); }
     std::vector<Address> added;
     try {
         std::lock_guard lock(impl_->mutex);

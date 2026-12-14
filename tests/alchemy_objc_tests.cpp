@@ -9,6 +9,7 @@
 #include <exception>
 #include <iostream>
 #include <set>
+#include <sstream>
 #include <stdexcept>
 #include <thread>
 #include <vector>
@@ -18,8 +19,13 @@ using Address = std::uint64_t;
 void require(bool condition, std::string_view message) { if (!condition) throw std::runtime_error(std::string(message)); }
 struct Fixture {
     transmute::ReferenceEngine engine{transmute::ExecutionStart{0}};
-    alchemy::ProcessContext process{engine, [](auto, auto bytes) -> alchemy::OutputResult { return {bytes.size(), 0}; }};
+    alchemy::ProcessContext process;
     alchemy::ObjcRuntime runtime{process};
+    explicit Fixture(std::string* diagnostics = nullptr)
+        : process(engine, [diagnostics](unsigned descriptor, auto bytes) -> alchemy::OutputResult {
+            if (diagnostics && descriptor == 2) diagnostics->append(reinterpret_cast<const char*>(bytes.data()), bytes.size());
+            return {bytes.size(), 0};
+        }) {}
     Address call(std::string_view name, std::initializer_list<Address> args) {
         const auto symbol = process.resolve(alchemy::objc_library, name);
         require(symbol.has_value(), "missing Objective-C export");
@@ -1007,6 +1013,87 @@ void test_swift_classrefs() {
     catch (const std::runtime_error&) { rejected = true; }
     require(rejected && f.engine.read64(stub + 24) == 3, "unloaded Swift stub remained callable");
 }
+void test_missing_root_dependencies() {
+    // Both the ordinary and non-lazy lists go through the same image decoder.
+    // A poisoned superclass takes priority over an unfinished metaclass.
+    for (const bool category : {true, false}) {
+        std::string diagnostics;
+        Fixture f(&diagnostics);
+        constexpr Address data = 0x300000000ULL, entry = data + 64, ro = data + 144, name = data + 256;
+        f.engine.map_memory(data, 4096);
+        constexpr char label[] = "RasterLayer";
+        f.engine.write_bytes(name, {reinterpret_cast<const std::uint8_t*>(label), sizeof(label)});
+        f.engine.write64(data, entry);
+        f.engine.write64(entry, category ? name : data + 512);
+        f.engine.write64(entry + 8, category ? 0xbad4007ULL : 0x004000000bad4007ULL);
+        if (!category) {
+            f.engine.write64(entry + 32, ro);
+            f.engine.write64(ro + 24, name);
+        }
+        alchemy::ImageRuntimeInfo image;
+        image.name = "/plugins/Drawing.dylib";
+        image.module_id = 71; image.begin = data; image.end = data + 4096;
+        image.sections = {{"__DATA", category ? "__objc_nlcatlist" : "__objc_classlist", data, 8, 0}};
+        const auto expected = std::string(category ? "Class of category " : "Superclass of ") +
+            "RasterLayer at 0x300000040 in /plugins/Drawing.dylib is set to " +
+            (category ? "0xbad4007" : "0x4000000bad4007") + ", indicating it is missing from an installed root";
+        bool rejected = false;
+        try { f.runtime.prepare_images(std::span(&image, 1)); }
+        catch (const std::runtime_error& error) { rejected = error.what() == expected; }
+        require(rejected && diagnostics.starts_with("objc[") && diagnostics.find("]: " + expected + "\n") != std::string::npos,
+                "missing-root diagnostic lacks the dependency, source image or original reference");
+        require(!f.runtime.find_class(label), "published a class with a missing root dependency");
+    }
+}
+void test_default_forwarding() {
+    // ARM64 uses the same messenger for direct and indirect returns.
+    for (const bool class_message : {false, true}) {
+        std::string diagnostics;
+        Fixture f(&diagnostics);
+        f.process.executable = "Drawing";
+        f.process.objc_runtime_only = true;
+        const auto cls = f.runtime.register_native_class("Canvas", f.runtime.find_class("NSObject"));
+        const auto receiver = class_message ? cls : f.runtime.allocate(cls);
+        const auto sel = f.runtime.selector("missingExtent:");
+        const auto out = f.process.allocate_guest(32);
+        f.engine.write64(out, 0x11223344);
+        f.runtime.set_foundation_forward_handler(f.engine.register_guest_call([](auto& s, auto&) { s.x[0] = 77; }));
+        if (class_message) f.engine.set_initial_register(8, out);
+        std::ostringstream reason;
+        reason << (class_message ? '+' : '-') << "[Canvas missingExtent:]: unrecognized selector sent to instance 0x"
+               << std::hex << receiver << " (no message forward handler is installed)";
+        bool rejected = false;
+        try { f.call("_objc_msgSend", {receiver, sel, 12}); }
+        // The reference engine appends the synthetic call site to the exception.
+        catch (const std::runtime_error& error) { rejected = std::string_view(error.what()).starts_with(reason.str()); }
+        require(rejected && diagnostics.starts_with("objc[") && diagnostics.find("]: " + reason.str() + "\n") != std::string::npos,
+                "libobjc-only message did not report the actual receiver and selector");
+        require(f.engine.read64(out) == 0x11223344, "failed forwarding wrote to the indirect return buffer");
+    }
+
+    Fixture f;
+    const auto cls = f.runtime.find_class("NSObject"), sel = f.runtime.selector("drawLayer:");
+    const auto foundation = f.engine.register_guest_call([](auto& s, auto&) { s.x[0] = s.x[2] + 1; });
+    const auto custom = f.engine.register_guest_call([cls, sel](auto& s, auto&) {
+        require(s.x[0] == cls && s.x[1] == sel, "custom forward lost receiver or selector");
+        s.x[0] = s.x[2] + 2;
+    });
+    f.runtime.set_foundation_forward_handler(foundation);
+    require(f.call("_objc_msgSend", {cls, sel, 40}) == 41, "Foundation forwarding inactive for a framework client");
+    f.process.objc_runtime_only = true;
+    f.call("_objc_setForwardHandler", {custom, 0});
+    require(f.call("_objc_msgSend", {cls, sel, 40}) == 42, "guest forwarding inactive in libobjc-only process");
+    f.process.objc_runtime_only = false;
+    f.runtime.set_foundation_forward_handler(foundation);
+    require(f.call("_objc_msgSend", {cls, sel, 40}) == 42, "late Foundation registration superseded guest handler");
+    f.call("_objc_setForwardHandler", {0, 0});
+    bool cleared = false;
+    try { f.call("_objc_msgSend", {cls, sel, 40}); }
+    catch (const std::runtime_error& error) {
+        cleared = std::string_view(error.what()).find("no message forward handler is installed") != std::string_view::npos;
+    }
+    require(cleared, "clearing the handler silently reinstated Foundation");
+}
 // Diagnostics: ALCHEMY_PROBE_MISSING=zero's message probe and the class dump.
 void test_probe_messages() {
     Fixture f;
@@ -1193,6 +1280,8 @@ int main() {
         test_ivar_sliding();
         test_lazy_class_name();
         test_swift_classrefs();
+        test_missing_root_dependencies();
+        test_default_forwarding();
         test_probe_messages();
         test_objc4_conformance_fixes();
     } catch (const std::exception& error) { std::cerr << error.what() << '\n'; return 1; }

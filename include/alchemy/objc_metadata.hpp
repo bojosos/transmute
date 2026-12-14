@@ -7,10 +7,14 @@
 #include <vector>
 
 namespace alchemy {
+// A loader must not recover from these errors by merely failing dlopen.
+struct FatalObjcMetadata : std::runtime_error {
+    using std::runtime_error::runtime_error;
+};
 // A realized class claims to carry runtime-owned mutable state. Finding
 // that state inside a static image is fatal even during a dynamic load.
-struct InvalidRealizedClassData : std::runtime_error {
-    using std::runtime_error::runtime_error;
+struct InvalidRealizedClassData : FatalObjcMetadata {
+    using FatalObjcMetadata::FatalObjcMetadata;
 };
 
 struct ObjcMethodInfo {
