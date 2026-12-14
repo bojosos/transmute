@@ -429,6 +429,7 @@ int launch(const std::vector<std::string>& arguments, const std::vector<std::str
         alchemy::RunOptions options;
         std::optional<std::filesystem::path> root;
         std::optional<alchemy::ChildLaunch> child;
+        std::optional<alchemy::host::Handle> exit_channel;
         bool json = false, recursive = false, scan_bundle = false, allow_auto_runtime = true, apply_profile = true;
         for (; index < arguments.size(); ++index) {
             const auto& argument = arguments[index];
@@ -442,6 +443,10 @@ int launch(const std::vector<std::string>& arguments, const std::vector<std::str
             else if (argument == "--jit-stats") { options.jit = true; options.jit_stats = true; options.launch_options.push_back("--jit"); }
             else if (argument == "--no-auto-runtime") { allow_auto_runtime = false; options.launch_options.push_back(argument); }
             else if (argument == "--no-profile") { apply_profile = false; }
+            else if (!inspect && argument == "--alchemy-child-status") {
+                if (exit_channel || ++index == arguments.size()) throw std::runtime_error("invalid child exit channel");
+                exit_channel = alchemy::host::Handle{static_cast<std::uintptr_t>(number(arguments[index]))};
+            }
             else if (!inspect && argument == "--alchemy-child-spec") {
                 // Internal: this process is a guest child (darwin_process.hpp).
                 if (++index == arguments.size()) throw std::runtime_error(argument + " requires a value");
@@ -483,10 +488,14 @@ int launch(const std::vector<std::string>& arguments, const std::vector<std::str
                 }
             } else throw std::runtime_error("unknown option: " + argument);
         }
+        if (exit_channel && (!child || !alchemy::host::process::adopt_exit_channel(*exit_channel)))
+            throw std::runtime_error("invalid child exit channel");
         if (child && !child->tool.empty()) {
             // A built-in tool child (the shell): no guest program.
             if (root) alchemy::configure_alchemy_root(*root);
-            return alchemy::run_child_tool(*child, options.launch_options);
+            const int code = alchemy::run_child_tool(*child, options.launch_options);
+            alchemy::host::process::report_exit(static_cast<std::uint32_t>(code));
+            return code;
         }
         if (index == arguments.size())
             throw std::runtime_error(run_installed ? "missing installed application name" : "missing guest executable path");
@@ -607,8 +616,11 @@ int launch(const std::vector<std::string>& arguments, const std::vector<std::str
         }
         // A child ended by a signal's default action tells its guest parent so
         // (WIFSIGNALED); a top-level process keeps the shell status 128 + signal.
-        if (options.child && result.signal)
-            return static_cast<int>(alchemy::child_signal_exit_marker | static_cast<std::uint32_t>(result.signal));
+        if (options.child && result.signal) {
+            const auto code = alchemy::child_signal_exit_marker | static_cast<std::uint32_t>(result.signal);
+            alchemy::host::process::report_exit(code);
+            return static_cast<int>(code);
+        }
         return static_cast<int>(result.exit_code);
     } catch (const alchemy::ForkImageConflict&) {
         return alchemy::fork_image_conflict_exit;

@@ -75,6 +75,11 @@ struct Entry { std::uint32_t pid{}, parent{}; };
 [[nodiscard]] Result<std::uint32_t> exit_code(Handle process);
 // Waits until a process has ended in exit_code's sense and returns its exit code.
 [[nodiscard]] Result<std::uint32_t> wait_exit(Handle process);
+// A cooperating child on a host with narrow exit codes takes ownership
+// of the channel passed by spawn and reports the full code before exit.
+// terminate_self reports automatically. With no channel, report_exit is a no-op.
+[[nodiscard]] Status adopt_exit_channel(Handle channel);
+void report_exit(std::uint32_t code) noexcept;
 // Ends a process with `exit_code` (kill(2) of a process that cannot run a
 // handler): by handle, or by host pid.
 [[nodiscard]] Status terminate(Handle process, std::uint32_t exit_code);
@@ -117,6 +122,10 @@ struct Spawn {
     // job limits allow it, outside the jobs this process runs in. Ignores
     // end_with_parent.
     bool detached{};
+    // For suspended launches of a cooperating program only. Where needed,
+    // prepend this option and a decimal handle to the child's arguments.
+    // The full code is available through both wait_exit and exit_code.
+    std::string_view exit_channel_option{};
 };
 struct Child {
     Handle process, thread;                   // close both with host::close

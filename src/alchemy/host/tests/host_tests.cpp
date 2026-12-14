@@ -486,6 +486,54 @@ void exit_codes(const std::string& self) {
             require(static_cast<bool>(host::sync::wait_any(processes, 0)), "a child that exits with 259 has ended once signalled");
         }
     }
+    // A cooperative child can report the full result even where the host
+    // only returns the low eight bits. Peeking twice must not consume it.
+    for (const auto code : {9U, 137U, 259U, 0x41430009U, 0x4143000fU}) {
+        host::process::Spawn options;
+        options.program = self;
+        options.arguments = {"--exit-child", std::to_string(code)};
+        options.suspended = true;
+        options.exit_channel_option = "--exit-report";
+        const auto child = host::process::spawn(options);
+        require(child && child->process, "spawn child with exit channel");
+        host::OwnedHandle process(child->process), thread(child->thread);
+#if defined(ALCHEMY_HOST_LINUX)
+        // Closing the suspension gate also releases a Linux child, even
+        // while the parent keeps the return channel open to collect status.
+        if (code != 0x4143000fU)
+#endif
+            require(static_cast<bool>(host::process::resume(thread.get())), "resume reporting child");
+        thread.reset();
+        const std::array processes{process.get()};
+        require(static_cast<bool>(host::sync::wait_any(processes, 5'000'000'000ULL)), "reporting child stuck at gate");
+        require(host::process::wait_exit(process.get()).value_or(0) == code &&
+                host::process::exit_code(process.get()).value_or(0) == code, "full exit code lost or consumed");
+        // A late termination request may fail or be a no-op on an ended
+        // child. Its requested status must never replace the actual one.
+        static_cast<void>(host::process::terminate(process.get(), 42));
+        require(host::process::exit_code(process.get()).value_or(0) == code, "late terminate changed the exit code");
+    }
+#if defined(ALCHEMY_HOST_LINUX)
+    for (const bool by_id : {false, true}) {
+        host::process::Spawn options;
+        options.program = self;
+        options.arguments = {"--exit-child", "9"};
+        options.suspended = true;
+        options.exit_channel_option = "--exit-report";
+        const auto child = host::process::spawn(options);
+        require(child && child->process, "spawn child for forced termination");
+        host::OwnedHandle process(child->process), thread(child->thread);
+        constexpr std::uint32_t forced = 0x4143000fU;
+        const auto stopped = by_id ? host::process::terminate_pid(child->pid, forced)
+                                   : host::process::terminate(process.get(), forced);
+        require(static_cast<bool>(stopped), "terminate suspended reporting child");
+        static_cast<void>(host::process::terminate(process.get(), 42));
+        const std::array processes{process.get()};
+        require(static_cast<bool>(host::sync::wait_any(processes, 5'000'000'000ULL)) &&
+                host::process::wait_exit(process.get()).value_or(0) == forced &&
+                host::process::exit_code(process.get()).value_or(0) == forced, "first termination code lost");
+    }
+#endif
 }
 
 // A listener, a client, both directions, a second listener, cancel.
@@ -1625,9 +1673,19 @@ void power_area() {
 } // namespace
 
 int main(int argc, char** argv) {
+    if (argc > 2 && std::string_view(argv[1]) == "--exit-report") {
+        if (!host::process::adopt_exit_channel(host::Handle{static_cast<std::uintptr_t>(std::stoull(argv[2]))})) return 1;
+        argc -= 2;
+        argv += 2;
+    }
     if (argc > 1 && std::string_view(argv[1]) == "--pipe-child") return pipe_child(argc, argv);
     if (argc > 2 && std::string_view(argv[1]) == "--section-child") return section_child(argv);
-    if (argc > 2 && std::string_view(argv[1]) == "--exit-child") return std::atoi(argv[2]);
+    if (argc > 2 && std::string_view(argv[1]) == "--exit-child") {
+        const auto code = static_cast<std::uint32_t>(std::stoul(argv[2]));
+        if (code == 0x41430009U) host::process::terminate_self(code);
+        host::process::report_exit(code);
+        return static_cast<int>(code);
+    }
     try {
         result_type();
         addresses();

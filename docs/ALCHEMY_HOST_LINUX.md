@@ -273,6 +273,13 @@ For a reproducible build and both test lists, see the
   `process::duplicate_into`, `sections::duplicate_into` and
   `net::export_socket` go through it. Only the same user's processes are
   served.
+* **Guest child status** (`process.cpp`). The direct parent keeps the
+  receive side of the suspended launch socket. An Alchemy child sends its
+  full exit code there when it exceeds 255. After `waitid` confirms a
+  normal exit, the parent accepts a complete record with a matching low
+  byte. Repeated queries can peek at the same result. Ordinary host programs
+  retain the host wait status. Dropping a launch gate without resuming it
+  closes the outgoing half, allowing the child to proceed.
 * **Case-insensitive Alchemy root lookups** (`src/alchemy/path_case.cpp`).
   macOS apps expect APFS-style case-insensitive, case-preserving lookups inside
   the Alchemy root (`/Applications`, `/Library`, `/Users`, `/etc`, `/opt`,

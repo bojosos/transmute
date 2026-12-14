@@ -152,6 +152,10 @@ Status terminate_pid(std::uint32_t host_pid, std::uint32_t exit_code) {
     return {};
 }
 
+// Native process exit codes already carry all 32 bits.
+Status adopt_exit_channel(Handle) { return Error::unsupported; }
+void report_exit(std::uint32_t) noexcept {}
+
 void terminate_self(std::uint32_t exit_code) noexcept {
     TerminateProcess(GetCurrentProcess(), exit_code);
     std::abort();

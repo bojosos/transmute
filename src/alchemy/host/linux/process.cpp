@@ -31,6 +31,8 @@
 #include <sys/wait.h>
 #include <unistd.h>
 
+#include <atomic>
+#include <climits>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -63,6 +65,22 @@ std::map<int, pid_t>& children() {   // pidfds of processes this process started
     static auto* map = new std::map<int, pid_t>;
     return *map;
 }
+// Called with g_lock held after a successful termination request. Only
+// direct children have a wait status and a matching cleanup at reap time.
+void record_termination(pid_t pid, std::uint32_t code) {
+    for (const auto& entry : children()) if (entry.second == pid) {
+        forced_codes().try_emplace(pid, code);
+        break;
+    }
+}
+// A suspended launch already has a private sequenced-packet socket. After
+// resume its reverse direction is unused. Cooperating children send their
+// full exit code on it, since waitid only preserves the low byte.
+std::map<pid_t, int>& exit_channels() {
+    static auto* map = new std::map<pid_t, int>;
+    return *map;
+}
+std::atomic<int> parent_channel{-1};
 
 int pidfd_open(pid_t pid) { return static_cast<int>(syscall(SYS_pidfd_open, pid, 0)); }
 
@@ -113,7 +131,20 @@ std::uint64_t boot_time_ns() {
 std::uint32_t code_of(pid_t pid, const siginfo_t& info) {
     {
         std::lock_guard guard(g_lock);
-        if (const auto it = forced_codes().find(pid); it != forced_codes().end()) return it->second;
+        // A signal sent to a zombie can succeed without affecting its status.
+        if (info.si_code == CLD_KILLED && info.si_status == SIGKILL) {
+            if (const auto it = forced_codes().find(pid); it != forced_codes().end()) return it->second;
+        }
+        const auto channel = exit_channels().find(pid);
+        if (info.si_code == CLD_EXITED && channel != exit_channels().end()) {
+            std::uint32_t code{};
+            ssize_t count;
+            // Multiple waiters may inspect the same unreaped child.
+            do {
+                count = ::recv(channel->second, &code, sizeof(code), MSG_PEEK | MSG_TRUNC | MSG_DONTWAIT);
+            } while (count < 0 && errno == EINTR);
+            if (count == sizeof(code) && (code & 255U) == static_cast<std::uint32_t>(info.si_status)) return code;
+        }
     }
     if (info.si_code == CLD_EXITED) return static_cast<std::uint32_t>(info.si_status);
     return 128u + static_cast<std::uint32_t>(info.si_status);   // ended by a signal: the shell's convention
@@ -284,26 +315,47 @@ Result<std::uint32_t> wait_exit(Handle process) {
 }
 
 Status terminate(Handle process, std::uint32_t code) {
-    const auto pid = pid_of(process);
-    if (!pid) return Error::bad_handle;
-    {
-        std::lock_guard guard(g_lock);
-        forced_codes()[*pid] = code;
-    }
+    std::lock_guard guard(g_lock);
+    const auto pid = pidfds().find(fd_of(process));
+    if (pid == pidfds().end()) return Error::bad_handle;
     if (syscall(SYS_pidfd_send_signal, fd_of(process), SIGKILL, nullptr, 0) != 0) return last_error();
+    record_termination(pid->second, code);
     return {};
 }
 
 Status terminate_pid(std::uint32_t host_pid, std::uint32_t code) {
-    {
-        std::lock_guard guard(g_lock);
-        forced_codes()[static_cast<pid_t>(host_pid)] = code;
-    }
+    if (!host_pid || host_pid > INT_MAX) return Error::invalid_argument;
+    std::lock_guard guard(g_lock);
     if (kill(static_cast<pid_t>(host_pid), SIGKILL) != 0) return last_error();
+    record_termination(static_cast<pid_t>(host_pid), code);
     return {};
 }
 
-void terminate_self(std::uint32_t code) noexcept { _exit(static_cast<int>(code)); }
+Status adopt_exit_channel(Handle channel) {
+    if (channel.value <= 3 || channel.value > static_cast<std::uintptr_t>(INT_MAX)) return Error::bad_handle;
+    const int fd = fd_of(channel);
+    int type = 0, domain = 0;
+    socklen_t length = sizeof(type);
+    if (::getsockopt(fd, SOL_SOCKET, SO_TYPE, &type, &length) != 0 || type != SOCK_SEQPACKET ||
+        ::getsockopt(fd, SOL_SOCKET, SO_DOMAIN, &domain, &length) != 0 || domain != AF_UNIX)
+        return Error::bad_handle;
+    if (fcntl(fd, F_SETFD, FD_CLOEXEC) < 0) return last_error();
+    int empty = -1;
+    if (!parent_channel.compare_exchange_strong(empty, fd)) return Error::busy;
+    return {};
+}
+
+void report_exit(std::uint32_t code) noexcept {
+    if (code <= 255) return;
+    const int fd = parent_channel.load();
+    if (fd < 0) return;
+    while (::send(fd, &code, sizeof(code), MSG_NOSIGNAL | MSG_DONTWAIT) < 0 && errno == EINTR) {}
+}
+
+void terminate_self(std::uint32_t code) noexcept {
+    report_exit(code);
+    _exit(static_cast<int>(code));
+}
 
 void suspend_other_threads() noexcept {
     const int parking = SIGRTMIN + 4;
@@ -369,8 +421,14 @@ std::map<std::uint32_t, int>& gates() {
 } // namespace
 
 Result<Child> spawn(const Spawn& options) {
+    const bool report_exit_code = !options.exit_channel_option.empty();
+    if (report_exit_code && !options.suspended) return Error::invalid_argument;
     std::vector<std::string> arguments;
     arguments.push_back(options.program);
+    if (report_exit_code) {
+        arguments.emplace_back(options.exit_channel_option);
+        arguments.emplace_back(); // handle filled in after socketpair
+    }
     for (const auto& argument : options.arguments) arguments.push_back(argument);
     std::vector<char*> argv;
     for (auto& argument : arguments) argv.push_back(argument.data());
@@ -380,27 +438,49 @@ Result<Child> spawn(const Spawn& options) {
     const int standard[3] = {options.standard_input ? fd_of(options.standard_input) : -1,
                              options.standard_output ? fd_of(options.standard_output) : -1,
                              options.standard_error ? fd_of(options.standard_error) : -1};
-    // The gate (suspended starts: a socket pair, which also carries
-    // descriptors to the waiting child) and the exec-error report, both
-    // close-on-exec.
+    // A suspended start returns to the caller before exec, so it only
+    // needs the gate. Other starts use a pipe to report exec errors.
     int gate[2] = {-1, -1}, report[2] = {-1, -1};
-    if (options.suspended && socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0, gate) != 0) return last_error();
-    if (pipe2(report, O_CLOEXEC) != 0) {
-        const auto error = last_error();
-        if (gate[0] >= 0) { ::close(gate[0]); ::close(gate[1]); }
-        return error;
+    if (options.suspended) {
+        if (socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0, gate) != 0) return last_error();
+    } else if (pipe2(report, O_CLOEXEC) != 0) return last_error();
+    // The parent may have closed a standard stream. Keep both ends out of
+    // the descriptors that the child will replace before exec.
+    auto& endpoints = options.suspended ? gate : report;
+    for (auto& fd : endpoints) {
+        if (fd >= 3) continue;
+        const int moved = fcntl(fd, F_DUPFD_CLOEXEC, 3);
+        if (moved < 0) {
+            const auto error = last_error();
+            ::close(endpoints[0]); ::close(endpoints[1]);
+            return error;
+        }
+        ::close(fd);
+        fd = moved;
+    }
+    OwnedHandle channel;
+    if (report_exit_code) {
+        // Child::thread is closed immediately after resume. Keep a separate
+        // reference for exit_code, released with the process handle.
+        channel.reset(handle_of(fcntl(gate[1], F_DUPFD_CLOEXEC, 3)));
+        if (!channel) {
+            const auto error = last_error();
+            ::close(gate[0]); ::close(gate[1]);
+            return error;
+        }
+        arguments[2] = std::to_string(handle_of(gate[0]).value);
+        argv[2] = arguments[2].data();
     }
     const pid_t pid = fork();
     if (pid < 0) {
         const auto error = last_error();
-        ::close(report[0]); ::close(report[1]);
-        if (gate[0] >= 0) { ::close(gate[0]); ::close(gate[1]); }
+        ::close(endpoints[0]); ::close(endpoints[1]);
         return error;
     }
     if (pid == 0) {
         // The child: async-signal-safe calls only until execve.
         const auto fail = [&](int error) {
-            static_cast<void>(::write(report[1], &error, sizeof(error)));
+            if (report[1] >= 0) static_cast<void>(::write(report[1], &error, sizeof(error)));
             _exit(127);
         };
         if (options.new_group || options.detached) setsid();
@@ -420,6 +500,7 @@ Result<Child> spawn(const Spawn& options) {
             // then a message 'f' carries a descriptor (send_descriptor): it is
             // kept, without close-on-exec, and its number goes back.
             ::close(gate[1]);
+            if (channel) ::close(fd_of(channel.get()));
             for (;;) {
                 char kind = 0;
                 iovec part{&kind, 1};
@@ -440,21 +521,25 @@ Result<Child> spawn(const Spawn& options) {
                 }
             }
         }
+        if (report_exit_code && fcntl(gate[0], F_SETFD, 0) < 0) fail(errno);
         execve(options.program.c_str(), argv.data(), environ);
         fail(errno);
     }
-    ::close(report[1]);
     if (gate[0] >= 0) ::close(gate[0]);
     if (!options.suspended) {
+        ::close(report[1]);
         int error = 0;
-        if (::read(report[0], &error, sizeof(error)) == static_cast<ssize_t>(sizeof(error))) {
-            ::close(report[0]);
+        ssize_t got;
+        do {
+            got = ::read(report[0], &error, sizeof(error));
+        } while (got < 0 && errno == EINTR);
+        ::close(report[0]);
+        if (got == static_cast<ssize_t>(sizeof(error))) {
             waitpid(pid, nullptr, 0);
             errno = error;
             return error == E2BIG ? Error::out_of_range : last_error();
         }
     }
-    ::close(report[0]);
     const int pidfd = pidfd_open(pid);
     if (pidfd < 0) {
         const auto error = last_error();
@@ -466,6 +551,10 @@ Result<Child> spawn(const Spawn& options) {
     Child child;
     child.pid = static_cast<std::uint32_t>(pid);
     child.process = remember(pidfd, pid, true);
+    if (channel) {
+        std::lock_guard guard(g_lock);
+        exit_channels()[pid] = fd_of(channel.release());
+    }
     child.thread = gate[1] >= 0 ? handle_of(gate[1]) : handle_of(fcntl(pidfd, F_DUPFD_CLOEXEC, 0));
     if (gate[1] >= 0) {
         std::lock_guard guard(g_gates_lock);
@@ -475,16 +564,18 @@ Result<Child> spawn(const Spawn& options) {
 }
 
 Status resume(Handle thread) {
-    {
-        std::lock_guard guard(g_gates_lock);
-        for (auto it = gates().begin(); it != gates().end(); ++it)
-            if (it->second == fd_of(thread)) {
-                gates().erase(it);
-                break;
-            }
-    }
+    std::lock_guard guard(g_gates_lock);
     const char go = 1;
-    if (::send(fd_of(thread), &go, 1, MSG_NOSIGNAL) != 1 && errno != EPIPE) return last_error();
+    ssize_t sent;
+    do {
+        sent = ::send(fd_of(thread), &go, 1, MSG_NOSIGNAL);
+    } while (sent < 0 && errno == EINTR);
+    if (sent != 1 && errno != EPIPE) return last_error();
+    for (auto it = gates().begin(); it != gates().end(); ++it)
+        if (it->second == fd_of(thread)) {
+            gates().erase(it);
+            break;
+        }
     return {};
 }
 
@@ -529,6 +620,9 @@ void forget_process(int fd) noexcept {
         std::lock_guard guard(g_gates_lock);
         for (auto it = gates().begin(); it != gates().end(); ++it)
             if (it->second == fd) {
+                // A second reference can still be open to read the child's
+                // result. End only the outgoing half, releasing recvmsg.
+                ::shutdown(fd, SHUT_WR);
                 gates().erase(it);
                 break;
             }
@@ -542,6 +636,11 @@ void forget_process(int fd) noexcept {
         pid = it->second;
         children().erase(it);
         forced_codes().erase(pid);
+        const auto channel = exit_channels().find(pid);
+        if (channel != exit_channels().end()) {
+            ::close(channel->second);
+            exit_channels().erase(channel);
+        }
     }
     if (waitpid(pid, nullptr, WNOHANG) == 0) {
         try {
