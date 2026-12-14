@@ -1821,6 +1821,16 @@ public:
         bool socket_alias_released{};
         bool guest_root{};   // opened as "/" (its host directory is also /Volumes/<drive>'s): path_at, F_GETPATH
         std::filesystem::path path;
+        // Directory descriptors are path-backed. Retain the identity seen at
+        // open so a process fork cannot silently bind a replacement directory.
+        static constexpr std::uint64_t directory_flags = 4 | 8 | 0x40 | 0x80 | 0x8000 | 0x100000 | 0x400000;
+        static std::array<std::uint64_t, 3> directory_id(const host::files::Metadata& info) {
+            return {info.device, info.inode, static_cast<std::uint64_t>(info.created_ns)};
+        }
+        std::optional<std::array<std::uint64_t, 3>> directory_identity;
+        void remember_directory(const host::files::Metadata& info) {
+            if (info.directory && info.inode) directory_identity = directory_id(info);
+        }
         // Duplicates share the directory cursor and its io_gate. A fresh open
         // starts at zero even if it reuses a closed descriptor number.
         std::shared_ptr<DirectoryCursor> directory_cursor;
@@ -2627,6 +2637,7 @@ public:
             if (original->directory) {
                 if (!original->directory_cursor) original->directory_cursor = std::make_shared<DirectoryCursor>();
                 copy->directory_cursor = original->directory_cursor;
+                copy->directory_identity = original->directory_identity;
                 copy->guest_root = original->guest_root;
             }
             copy->standard = original->standard; copy->flags = original->flags;
@@ -2964,13 +2975,14 @@ public:
         const bool system_dir = system_directory_at(name) != SystemDirectory::none;
         if (flags & 0x100000 || system_dir) {
             if (flags & (3 | 8 | 0x200 | 0x400 | 0x800)) throw ServiceError{einval};
+            auto record = std::make_shared<File>();
             if (!system_dir) {
                 const auto info = host::files::metadata(path_text(name), true);
                 if (!info) throw ServiceError{file_failure(info.error())};
                 if (!info->directory) throw ServiceError{enotdir};
                 if (!(flags & 0x8000)) require_recorded_access(info->recorded.permissions, 4); // O_EVTONLY needs no read access.
+                record->remember_directory(*info);
             }
-            auto record = std::make_shared<File>();
             record->native = {}; record->directory = true; record->path = name;
             record->flags = flags; record->cloexec = (flags & 0x1000000) != 0;
             return add_file(std::move(record));
@@ -2982,6 +2994,7 @@ public:
             if (info && !(flags & 0x8000)) require_recorded_access(info->recorded.permissions, 4);
             if (info && info->directory) {
                 auto record = std::make_shared<File>();
+                record->remember_directory(*info);
                 record->native = {}; record->directory = true; record->path = name;
                 record->flags = flags; record->cloexec = (flags & 0x1000000) != 0;
                 return add_file(std::move(record));

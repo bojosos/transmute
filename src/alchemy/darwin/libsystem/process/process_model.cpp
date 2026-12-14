@@ -532,7 +532,11 @@ bool DarwinServices::Impl::install_descriptor(const ChildFd& fd) {
             record->flock_owner = std::make_shared<FlockOwner>();
         }
     } else if (fd.kind == ChildFdKind::directory) {
-        record->directory = true; record->path = utf8_path(fd.path); record->flags = 0x100000; record->readable = true; record->writable = false;
+        record->directory = true; record->path = utf8_path(fd.path);
+        record->flags = fd.flags & File::directory_flags;
+        record->readable = true; record->writable = false;
+        if (const auto info = host::files::metadata(fd.path); info && info->directory)
+            record->remember_directory(*info);
     } else if (fd.kind == ChildFdKind::random) {
         record->random_device = true; record->path = "/dev/urandom"; record->readable = true; record->writable = false;
         record->random_flags = std::make_shared<std::uint64_t>(fd.flags & 4);
@@ -673,8 +677,11 @@ std::vector<ChildFd> child_descriptors(const Overlay& table, const std::set<int>
                 entry.terminal_master = record.socket->terminal_master;
                 entry.terminal_section = record.socket->terminal->section.value;
             }
-        } else if (record.directory) { entry.kind = ChildFdKind::directory; entry.path = path_text(record.path); }
-        else if (record.random_device) { entry.kind = ChildFdKind::random; entry.flags = *record.random_flags & 4; }
+        } else if (record.directory) {
+            entry.kind = ChildFdKind::directory;
+            entry.path = path_text(record.path);
+            entry.flags = record.flags & record.directory_flags;
+        } else if (record.random_device) { entry.kind = ChildFdKind::random; entry.flags = *record.random_flags & 4; }
         else if (record.queue) continue;   // kqueues are not inherited (as on Darwin)
         else if (record.native) {
             entry.kind = ChildFdKind::handle;
