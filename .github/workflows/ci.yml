@@ -25,6 +25,11 @@ on:
   push:
   pull_request:
   workflow_dispatch:
+    inputs:
+      swift_core:
+        description: Build guest Swift Core and require both objc4 interop tests on Windows and Linux
+        type: boolean
+        default: false
   schedule:
     - cron: "43 5 * * 3"
 
@@ -227,6 +232,8 @@ jobs:
 
   guest_llvm:
     uses: ./.github/workflows/guest-llvm.yml
+    with:
+      swift_core: ${{ github.event_name == 'workflow_dispatch' && inputs.swift_core }}
 
   # Six open-source suites, built as SDK-free arm64 macOS programs the way conformance-macos.yml
   # builds them, run under the fx job's alchemy-fx. The gate retries required runtime failures
@@ -287,6 +294,27 @@ jobs:
           ALCHEMY_CONFORMANCE_OUT: ${{ runner.temp }}/conformance
           ALCHEMY_FX: ${{ runner.temp }}/fx/alchemy-fx.exe
         run: python -I tests/test_objc4_conformance.py -v
+
+      - name: Download optional guest Swift Core
+        id: swift_core
+        if: ${{ !cancelled() && inputs.swift_core && steps.build_suites.outcome == 'success' }}
+        uses: actions/download-artifact@v4
+        with:
+          name: guest-swift-core
+          path: ${{ runner.temp }}/guest-swift-core
+      - name: Require objc4 interop with guest Swift Core
+        if: ${{ !cancelled() && steps.swift_core.outcome == 'success' }}
+        shell: pwsh
+        run: ./scripts/ci/swift_core_conformance.ps1 -RunnerTemp "$env:RUNNER_TEMP"
+      - uses: actions/upload-artifact@v4
+        if: ${{ always() && steps.swift_core.outcome == 'success' }}
+        with:
+          name: swift-core-objc4-windows
+          retention-days: 14
+          if-no-files-found: error
+          path: |
+            ${{ runner.temp }}/objc4-swift/results/objc4.json
+            ${{ runner.temp }}/objc4-swift/logs/*.log
 
       # --quick leaves out the tests the baseline expects to fail: they cannot regress, so the verdict
       # is the same. The full run (weekly, or by hand) also reports the ones that start passing.
@@ -365,6 +393,27 @@ jobs:
         run: |
           chmod +x "$ALCHEMY_FX"
           python3 -I tests/test_objc4_conformance.py -v
+
+      - name: Download optional guest Swift Core
+        id: swift_core
+        if: ${{ !cancelled() && inputs.swift_core && steps.build_suites.outcome == 'success' }}
+        uses: actions/download-artifact@v4
+        with:
+          name: guest-swift-core
+          path: ${{ runner.temp }}/guest-swift-core
+      - name: Require objc4 interop with guest Swift Core
+        if: ${{ !cancelled() && steps.swift_core.outcome == 'success' }}
+        shell: pwsh
+        run: ./scripts/ci/swift_core_conformance.ps1 -RunnerTemp "$env:RUNNER_TEMP"
+      - uses: actions/upload-artifact@v4
+        if: ${{ always() && steps.swift_core.outcome == 'success' }}
+        with:
+          name: swift-core-objc4-linux
+          retention-days: 14
+          if-no-files-found: error
+          path: |
+            ${{ runner.temp }}/objc4-swift/results/objc4.json
+            ${{ runner.temp }}/objc4-swift/logs/*.log
 
       - name: Run suites under alchemy-fx and compare with the baselines
         if: ${{ !cancelled() && steps.build_suites.outcome == 'success' }}

@@ -2,6 +2,10 @@ name: Guest LLVM runtimes
 
 on:
   workflow_call:
+    inputs:
+      swift_core:
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -12,7 +16,7 @@ jobs:
   guest_llvm:
     name: Guest LLVM runtimes (arm64 macOS)
     runs-on: windows-latest
-    timeout-minutes: 30
+    timeout-minutes: ${{ inputs.swift_core && 90 || 30 }}
     defaults:
       run:
         shell: powershell
@@ -25,8 +29,16 @@ jobs:
         with:
           path: ${{ runner.temp }}/guest-llvm.tar
           key: conformance-llvm-v1-${{ hashFiles('runtime/include/**', 'runtime/guest/**', 'runtime/THIRD_PARTY_NOTICES.md', 'scripts/build_alchemy_llvm.ps1') }}
+      - name: Restore optional guest Swift Core
+        if: inputs.swift_core
+        id: swift_cache
+        uses: actions/cache@v4
+        with:
+          path: ${{ runner.temp }}/guest-swift-core
+          key: conformance-swift-core-v1-${{ hashFiles('scripts/build_alchemy_swift.ps1', 'scripts/alchemy_swift_gyb.py', 'scripts/alchemy_swift_link_stubs.py', 'scripts/build_alchemy_llvm.ps1', 'runtime/swift/include/**', 'runtime/include/**', 'runtime/guest/**', 'runtime/THIRD_PARTY_NOTICES.md') }}
+      # Swift also needs libcxxabi/include, which isn't in the LLVM archive.
       - name: Check out the pinned LLVM runtime sources
-        if: steps.guest_cache.outputs.cache-hit != 'true'
+        if: steps.guest_cache.outputs.cache-hit != 'true' || (inputs.swift_core && steps.swift_cache.outputs.cache-hit != 'true')
         uses: actions/checkout@v5
         with:
           repository: llvm/llvm-project
@@ -59,5 +71,28 @@ jobs:
         with:
           name: guest-llvm
           path: ${{ runner.temp }}/guest-llvm.tar
+          if-no-files-found: error
+          retention-days: 1
+
+      - name: Build Swift Core with Alchemy headers and the guest LLVM libraries
+        if: inputs.swift_core && steps.swift_cache.outputs.cache-hit != 'true'
+        run: |
+          . scripts/dev/build_env.ps1 -CacheDirectory "$env:RUNNER_TEMP\sccache"
+          if ('${{ steps.guest_cache.outputs.cache-hit }}' -eq 'true') {
+            tar.exe -xf "$env:RUNNER_TEMP\guest-llvm.tar" -C artifacts alchemy-llvm-arm64
+            if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          }
+          & scripts/build_alchemy_swift.ps1 -Library core -Fetch -FetchToolchain -Jobs 4
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          # Keep the toolchain, object files and link-only interfaces off the runners that run guests.
+          $pack = New-Item -ItemType Directory -Path "$env:RUNNER_TEMP\guest-swift-core"
+          foreach ($file in 'libswiftCore.dylib', 'provenance.json', 'LICENSE.swift.txt', 'LICENSE.libdispatch.txt', 'THIRD_PARTY_NOTICES.md') {
+            Copy-Item -LiteralPath "artifacts\alchemy-swift-arm64\$file" -Destination $pack.FullName
+          }
+      - uses: actions/upload-artifact@v4
+        if: inputs.swift_core
+        with:
+          name: guest-swift-core
+          path: ${{ runner.temp }}/guest-swift-core
           if-no-files-found: error
           retention-days: 1

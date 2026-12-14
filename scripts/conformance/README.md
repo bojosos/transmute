@@ -203,6 +203,10 @@ Gaps and substitutes:
   for Foundation's tagged number representation. `subscripting` also builds but
   needs the guest LLVM runtime for `_Unwind_Resume`. The no-runtime baseline
   records that missing symbol as a failure. Tests outside that list do not see these headers.
+  The manual CI input `swift_core=true` builds the pinned open-source Swift Core
+  for arm64 macOS and reruns `retain-release-helpers` and `swiftobject-no-custom-core`
+  with that library on both hosts. Both must pass. Results are archived separately
+  as `swift-core-objc4-windows` and `swift-core-objc4-linux` and leave the normal baseline unchanged.
 - `libc_apple` and `libpthread` use `darwintest/`, a darwintest-compatible harness. darwintest is not
   open source; the harness implements the macros the way the open-source tests use them. Each
   `T_DECL` is one test, run as `<program> <case>`. Both suites use the upstream
