@@ -179,6 +179,10 @@ static int child(int argc, char** argv) {
         close(reopened);
         if (ioctl(1, TIOCGWINSZ, &size) != 0) return 4;
         out(1, "tty "); out(1, number(text, size.ws_row)); out(1, "x"); out(1, number(text, size.ws_col)); out(1, "\n");
+        /* Stay attached until the controller has inspected the live group. */
+        struct pollfd ready = {0, 1, 0};
+        char reply;
+        if (poll(&ready, 1, 10000) != 1 || read(0, &reply, 1) != 1 || reply != '\n') return 5;
         return 0;
     }
     if (same(mode, "ids")) {   /* uid euid and an environment value */
@@ -492,6 +496,11 @@ static void test_pty(void) {
     check(ioctl(master, TIOCSWINSZ, &size) == 0, t, "TIOCSWINSZ", errno);
     const int slave = open(name, O_RDWR | O_NOCTTY);
     check(slave >= 0 && isatty(master) == 1 && isatty(slave) == 1, t, "the slave opens; both ends are terminals", slave);
+    enum { TIOCGPGRP = 0x40047477 };
+    pid_t group = -1;
+    check(ioctl(master, TIOCGPGRP, &group) == 0 && group == 0 && tcgetpgrp(master) == 0,
+          t, "unattached controller has no foreground group", group);
+    check(tcgetpgrp(slave) == -1 && errno == ENOTTY, t, "unattached slave is not a controlling terminal", errno);
     check(ttyname(slave) && same(ttyname(slave), name), t, "ttyname of the slave", 0);
     check(ioctl(slave, TIOCPTYGNAME, b) == -1 && errno == ENOTTY, t, "TIOCPTYGNAME on the slave: ENOTTY", errno);
     struct winsize got = {0, 0, 0, 0};
@@ -519,8 +528,13 @@ static void test_pty(void) {
     posix_spawn_file_actions_destroy(&actions); posix_spawnattr_destroy(&attr);
     close(slave);
     check(read_until(master, b, sizeof b, '\n') > 0 && same(b, "tty 24x80\r\n"), t, "the child's report through the terminal", b[0]);
+    group = tcgetpgrp(master);
+    check(group == pid && pid > 0, t, "the session leader's group is the foreground group", group);
+    check(write(master, "\n", 1) == 1 && read_until(master, b, sizeof b, '\n') == 2 && same(b, "\r\n"),
+          t, "controller acknowledges the live session", b[0]);
     check(waitpid(pid, &status, 0) == pid && WIFEXITED(status) && WEXITSTATUS(status) == 0, t, "child status", status);
-    check(tcgetpgrp(master) == pid, t, "the session leader's group is the foreground group", tcgetpgrp(master));
+    group = tcgetpgrp(master);
+    check(group == 0, t, "the controller no longer reports a departed session leader", group);
     struct pollfd q = {master, 1, 0};
     check(poll(&q, 1, 10000) == 1 && read(master, b, sizeof b) == 0, t, "end-of-file once every slave is closed", q.revents);
     close(master);

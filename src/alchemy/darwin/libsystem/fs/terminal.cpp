@@ -623,7 +623,9 @@ std::optional<std::uint64_t> DarwinServices::Impl::terminal_ioctl(transmute::Gue
     }
     case 0x40047477: {   // TIOCGPGRP
         const auto group = foreground_group(shared);
-        if (!group) throw ServiceError{enotty};
+        // Darwin's controller ioctl returns zero when there is no group.
+        // Only the slave requires an attached controlling terminal.
+        if (!group && !socket.terminal_master) throw ServiceError{enotty};
         memory.write32(argument(4, true), group);
         return 0;
     }
@@ -971,8 +973,9 @@ void DarwinServices::Impl::install_terminals() {
     install("_tcgetpgrp", [this](auto& s, auto&) {
         if (s.x[0] > INT32_MAX) throw ServiceError{ebadf};
         const auto socket = terminal_socket(static_cast<int>(s.x[0]));
-        const auto group = socket ? foreground_group(*socket->terminal->shared) : 0;
-        if (!group) throw ServiceError{enotty};
+        if (!socket) throw ServiceError{enotty};
+        const auto group = foreground_group(*socket->terminal->shared);
+        if (!group && !socket->terminal_master) throw ServiceError{enotty};
         return static_cast<std::uint64_t>(group);
     });
     install("_tcsetpgrp", [this](auto& s, auto&) {
