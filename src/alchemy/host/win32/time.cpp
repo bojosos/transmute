@@ -6,6 +6,14 @@
 
 #include <algorithm>
 
+#if defined(_M_X64) && !defined(_M_ARM64EC)
+#include "alchemy/host/win32/cpu_clock.hpp"
+#include <emmintrin.h>
+#include <intrin.h>
+#include <cstring>
+#include <mutex>
+#endif
+
 namespace alchemy::host::time {
 
 std::uint64_t monotonic_ns() noexcept {
@@ -34,11 +42,75 @@ std::uint64_t cpu_ns(const FILETIME& kernel, const FILETIME& user) {
     const auto ticks = [](const FILETIME& time) { return (static_cast<std::uint64_t>(time.dwHighDateTime) << 32) | time.dwLowDateTime; };
     return (ticks(kernel) + ticks(user)) * 100;
 }
+
+#if defined(_M_X64) && !defined(_M_ARM64EC)
+// Microsoft documents QueryProcessCycleTime as aggregate kernel + user
+// cycles. The QueryThreadCycleTime remarks warn against assuming a fixed
+// rate on arbitrary machines. Limit this refinement to invariant x64 TSCs
+// and the Hyper-V virtual TSC (which may change rate on live migration).
+// https://learn.microsoft.com/windows/win32/api/realtimeapiset/nf-realtimeapiset-queryprocesscycletime
+// https://learn.microsoft.com/windows/win32/api/realtimeapiset/nf-realtimeapiset-querythreadcycletime
+// See also Chromium base/cpu.cc and base/time/time_win.cc for these gates.
+bool stable_tsc() {
+    SYSTEM_INFO info{};
+    GetNativeSystemInfo(&info);
+    if (info.wProcessorArchitecture != PROCESSOR_ARCHITECTURE_AMD64) return false;
+    int data[4]{};
+    __cpuid(data, static_cast<int>(0x80000000U));
+    if (static_cast<unsigned>(data[0]) >= 0x80000007U) {
+        __cpuid(data, static_cast<int>(0x80000007U));
+        if (data[3] & (1 << 8)) return true;
+    }
+    __cpuid(data, 1);
+    if (!(static_cast<unsigned>(data[2]) & (1U << 31))) return false;
+    __cpuid(data, 0x40000000);
+    return std::memcmp(data + 1, "Microsoft Hv", 12) == 0;
+}
+
+struct Calibration {
+    std::uint64_t frequency{}, limit_ns{};
+};
+Calibration calibration() {
+    LARGE_INTEGER frequency{};
+    DWORD adjustment{}, increment{};
+    BOOL disabled{};
+    if (!stable_tsc() || !QueryPerformanceFrequency(&frequency) || frequency.QuadPart <= 0 ||
+        !GetSystemTimeAdjustment(&adjustment, &increment, &disabled) || !increment) return {};
+    // The system clock increment is only a conservative bound on how
+    // far to interpolate. It never advances the CPU clock itself.
+    return {static_cast<std::uint64_t>(frequency.QuadPart), 100ULL * increment};
+}
+
+std::optional<win32::ProcessCycles> process_cycles() {
+    ULONG64 cycles{};
+    LARGE_INTEGER before{}, after{};
+    if (!QueryProcessCycleTime(GetCurrentProcess(), &cycles) || !QueryPerformanceCounter(&before)) return std::nullopt;
+    _mm_lfence();
+    const auto tsc = __rdtsc();
+    _mm_lfence();
+    if (!QueryPerformanceCounter(&after) || before.QuadPart < 0 || after.QuadPart < 0) return std::nullopt;
+    return win32::ProcessCycles{cycles, tsc, static_cast<std::uint64_t>(before.QuadPart),
+                                static_cast<std::uint64_t>(after.QuadPart)};
+}
+#endif
 } // namespace
 Result<std::uint64_t> process_cpu_ns() {
+#if defined(_M_X64) && !defined(_M_ARM64EC)
+    static const auto timing = calibration();
+    static std::mutex sample_mutex;
+    std::unique_lock lock(sample_mutex, std::defer_lock);
+    if (timing.frequency) lock.lock();
+#endif
     FILETIME created{}, exited{}, kernel{}, user{};
     if (!GetProcessTimes(GetCurrentProcess(), &created, &exited, &kernel, &user)) return win32::last_error();
-    return cpu_ns(kernel, user);
+    const auto coarse = cpu_ns(kernel, user);
+#if defined(_M_X64) && !defined(_M_ARM64EC)
+    if (timing.frequency) {
+        static win32::ProcessCpuClock counter(timing.frequency, timing.limit_ns);
+        return counter.read(coarse, process_cycles());
+    }
+#endif
+    return coarse;
 }
 Result<std::uint64_t> thread_cpu_ns() {
     FILETIME created{}, exited{}, kernel{}, user{};

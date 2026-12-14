@@ -18,6 +18,9 @@
 #include "alchemy/host/system.hpp"
 #include "alchemy/host/time.hpp"
 #include "alchemy/host/vm.hpp"
+#if defined(ALCHEMY_HOST_WIN32)
+#include "alchemy/host/win32/cpu_clock.hpp"
+#endif
 
 #include <algorithm>
 #include <array>
@@ -1161,6 +1164,37 @@ void icu_area() {
     require(!icu::failure(error) && folded_length == 7 && folded[4] == u's' && folded[5] == u's', "case folding");
 }
 
+#if defined(ALCHEMY_HOST_WIN32)
+// Synthetic samples keep these checks independent of the host's scheduling
+// and timer resolution. 10 MHz QPC, 2 GHz TSC and a 15.625 ms system tick.
+void process_cpu_accounting() {
+    using host::win32::ProcessCycles;
+    constexpr std::uint64_t tick = 15'625'000;
+    host::win32::ProcessCpuClock cpu(10'000'000, tick);
+    require(cpu.read(0, ProcessCycles{0, 0, 0, 0}) == 0, "no initial CPU estimate");
+    require(cpu.read(0, ProcessCycles{2'000, 2'000'000, 10'000, 10'000}) == 1'000,
+            "1 us of CPU within 1 ms of elapsed time");
+    require(cpu.read(0, ProcessCycles{2'000, 4'000'000, 20'000, 20'000}) == 1'000,
+            "elapsed time alone cannot advance CPU accounting");
+    require(cpu.read(0, ProcessCycles{12'000'000, 6'000'000, 30'000, 30'000}) == 6'000'000,
+            "CPU work on several cores can exceed elapsed time");
+    require(cpu.read(tick, ProcessCycles{32'000'000, 16'000'000, 80'000, 80'000}) == tick,
+            "the kernel tick replaces previously counted work");
+    require(cpu.read(tick, ProcessCycles{96'000'000, 80'000'000, 400'000, 400'000}) == 2 * tick,
+            "interpolation is capped at one tick");
+    require(cpu.read(tick, std::nullopt) == 2 * tick &&
+            cpu.read(tick, ProcessCycles{0, 0, 0, 0}) == 2 * tick,
+            "a failed counter or a restart cannot move the CPU clock backwards");
+    require(cpu.read(3 * tick, ProcessCycles{0, 0, 0, 0}) == 3 * tick &&
+            cpu.read(3 * tick, ProcessCycles{2'000, 2'000'000, 9'000, 11'000}) == 3 * tick &&
+            cpu.read(3 * tick, ProcessCycles{4'000, 1'000'000'000, 20'000, 20'000}) == 3 * tick,
+            "uncertain timing and implausible calibration keep the kernel reading");
+    require(cpu.read(UINT64_MAX - 1, ProcessCycles{0, 0, 0, 0}) == UINT64_MAX - 1 &&
+            cpu.read(UINT64_MAX - 1, ProcessCycles{UINT64_MAX, 2'000'000, 10'000, 10'000}) == UINT64_MAX,
+            "a large cycle count cannot wrap the CPU clock");
+}
+#endif
+
 void real_backend() {
     require(host::name(host::Error::would_block) == "would block", "error names");
     require(host::name(host::Error::network_reset) == "network reset" && host::name(host::Error::loop) == "too many symbolic links",
@@ -1193,6 +1227,9 @@ void real_backend() {
     host::time::sleep_ns(20'000'000);
     require(static_cast<std::uint32_t>(host::time::tick_ms() - tick) >= 10, "tick_ms advances");
     require(host::time::process_cpu_ns() && host::time::thread_cpu_ns(), "CPU-time clocks");
+#if defined(ALCHEMY_HOST_WIN32)
+    process_cpu_accounting();
+#endif
 
     // process
     require(host::process::current_thread_id() != 0, "a thread id");
