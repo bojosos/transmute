@@ -1,4 +1,5 @@
-"""Check objc4 build recipes and output classification without launching a guest."""
+"""Check objc4 recipes and classification, plus guest exceptions when configured."""
+import os
 from pathlib import Path
 import sys
 import tempfile
@@ -110,6 +111,30 @@ class OutputTests(unittest.TestCase):
             result = objc4.classify(test, None)
         self.assertEqual(result.status, "FAIL")
         self.assertEqual(result.detail, "exit 138: alchemy: guest signal 10 at 0x1234")
+
+
+@unittest.skipUnless(os.environ.get("ALCHEMY_CONFORMANCE_OUT"), "needs the conformance build and guest LLVM")
+class ExceptionTests(unittest.TestCase):
+    def test_guest_exception_runtime(self):
+        # Reuse the project's CMake fixture. Keep it out of the Apple suite
+        # counts and exercise both normal libobjc loads and explicit dylibs.
+        c = objc4.c
+        out = Path(os.environ["ALCHEMY_CONFORMANCE_OUT"])
+        ctx = c.Context(SimpleNamespace(command="build", sources=out, out=out, native=False, jobs=1,
+                                        alchemy=os.environ["ALCHEMY_FX"], llvm_source=out, runtime_dir=[]))
+        runtime = ctx.runtime_dirs[0]
+        source = c.REPO / "src/alchemy/objc/tests/fixtures/objc_exceptions.m"
+        obj = out / "obj" / "objc_exceptions.o"
+        self.assertEqual(ctx.compile(source, obj, ["-I", str(c.REPO / "runtime/include"), "-fobjc-exceptions",
+                                                   "-fexceptions", "-fno-stack-protector", "-fno-builtin"]), "")
+        for mode, flags in (("implicit", []), ("explicit", [f"-L{runtime}", str(runtime / "libc++abi.dylib"),
+                                                            str(runtime / "libunwind.dylib")])):
+            with self.subTest(mode=mode):
+                guest = c.Test(f"alchemy/objc_exceptions_{mode}", out / "obj" / f"objc_exceptions_{mode}")
+                self.assertEqual(ctx.link([obj], guest.exe, libs=("objc",), flags=flags), "")
+                result = ctx.run_test(guest)
+                self.assertEqual(result.status, "PASS", result.output)
+                self.assertEqual(result.output.strip(), "Objective-C exceptions: 1111 3")
 
 
 if __name__ == "__main__":

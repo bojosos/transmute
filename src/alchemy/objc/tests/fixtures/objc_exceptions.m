@@ -2,11 +2,9 @@
 // C++ ABI exceptions. @throw unwinds through guest frames to the matching
 // @catch (by class, then id), @finally runs on both paths, a bare @throw
 // rethrows, and a thrown object is released once its handler finishes.
-#include "alchemy_objc_fixture.h"
-@interface NSObject (AlchemyExceptions)
-- (BOOL)isKindOfClass:(Class)cls;
-- (unsigned long)retainCount;
-@end
+#include <objc/NSObject.h>
+#include <objc/objc-exception.h>
+#include <stdio.h>
 @interface Thrown : NSObject
 @end
 @implementation Thrown
@@ -22,6 +20,11 @@
 
 static int finally_runs;
 static Thrown *kept;
+static objc_exception_preprocessor previous;
+static id original;
+static id replace_exception(id value) {
+    return previous(value) == original ? kept : value;
+}
 
 __attribute__((noinline)) static int thrower(int depth) {
     if (depth == 0) @throw kept;
@@ -70,6 +73,19 @@ int main(void) {
     } @finally {
         ++finally_runs;   // no exception: the normal path
     }
+    // The preprocessor chooses both the object and the class seen by @catch.
+    original = [Other new];
+    previous = objc_setExceptionPreprocessor(replace_exception);
+    if (!previous) return 4;
+    @try {
+        objc_exception_throw(original);
+    } @catch (Thrown *substitute) {
+        if (substitute != kept) return 5;
+    } @catch (id unexpected) {
+        return 6;
+    }
+    if (objc_setExceptionPreprocessor(previous) != replace_exception) return 7;
+    [original release];
     // Every handler has finished: the exceptions no longer hold their objects.
     if ([kept retainCount] != 1) return 3;
     printf("Objective-C exceptions: %d %d\n", caught, finally_runs);

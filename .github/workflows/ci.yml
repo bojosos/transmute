@@ -272,20 +272,26 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
       - name: Build sysroot and suites
+        id: build_suites
         run: |
           New-Item -ItemType Directory -Force artifacts | Out-Null
           tar.exe -xf "$env:RUNNER_TEMP\guest-llvm.tar" -C artifacts
-          if ($LASTEXITCODE) { exit $LASTEXITCODE }
-          python -I tests/test_objc4_conformance.py
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
           python -I scripts/conformance/build_sysroot.py --sources "$env:RUNNER_TEMP\conformance-sources" --out "$env:RUNNER_TEMP\conformance\sysroot"
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           python -I scripts/conformance/conformance.py build all --sources "$env:RUNNER_TEMP\conformance-sources" --out "$env:RUNNER_TEMP\conformance"
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
+      - name: Check Objective-C recipes and guest exceptions
+        env:
+          ALCHEMY_CONFORMANCE_OUT: ${{ runner.temp }}/conformance
+          ALCHEMY_FX: ${{ runner.temp }}/fx/alchemy-fx.exe
+        run: python -I tests/test_objc4_conformance.py -v
+
       # --quick leaves out the tests the baseline expects to fail: they cannot regress, so the verdict
       # is the same. The full run (weekly, or by hand) also reports the ones that start passing.
       - name: Run suites under alchemy-fx and compare with the baselines
+        if: ${{ !cancelled() && steps.build_suites.outcome == 'success' }}
         env:
           QUICK: ${{ github.event_name == 'push' || github.event_name == 'pull_request' }}
         run: |
@@ -345,18 +351,26 @@ jobs:
         run: python3 -I scripts/conformance/fetch_sources.py --sources "$RUNNER_TEMP/conformance-sources"
 
       - name: Build sysroot and suites
+        id: build_suites
         run: |
           mkdir -p artifacts
           tar -xf "$RUNNER_TEMP/guest-llvm.tar" -C artifacts
-          python3 -I tests/test_objc4_conformance.py
           python3 -I scripts/conformance/build_sysroot.py --sources "$RUNNER_TEMP/conformance-sources" --out "$RUNNER_TEMP/conformance/sysroot"
           python3 -I scripts/conformance/conformance.py build all --sources "$RUNNER_TEMP/conformance-sources" --out "$RUNNER_TEMP/conformance"
 
+      - name: Check Objective-C recipes and guest exceptions
+        env:
+          ALCHEMY_CONFORMANCE_OUT: ${{ runner.temp }}/conformance
+          ALCHEMY_FX: ${{ runner.temp }}/fx/alchemy-fx
+        run: |
+          chmod +x "$ALCHEMY_FX"
+          python3 -I tests/test_objc4_conformance.py -v
+
       - name: Run suites under alchemy-fx and compare with the baselines
+        if: ${{ !cancelled() && steps.build_suites.outcome == 'success' }}
         env:
           QUICK: ${{ github.event_name == 'push' || github.event_name == 'pull_request' }}
         run: |
-          chmod +x "$RUNNER_TEMP/fx/alchemy-fx"
           scope=()
           if [ "$QUICK" = "true" ]; then scope=(--quick); fi
           python3 -I scripts/conformance/conformance.py gate all "${scope[@]}" \

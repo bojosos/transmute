@@ -47,7 +47,8 @@ function(alchemy_gui_objc_tests)
                 -isystem "${personality_resource_dir}/include"
                 -I "${PROJECT_SOURCE_DIR}/runtime/include" -I "${PROJECT_SOURCE_DIR}/tests/fixtures/macos" -c
                 "${objc_fixture_dir}/objc_exceptions.m" -o "${macos_dir}/objc_exceptions.o"
-            DEPENDS "${objc_fixture_dir}/objc_exceptions.m" "${PROJECT_SOURCE_DIR}/tests/fixtures/macos/alchemy_objc_fixture.h" VERBATIM)
+            DEPENDS "${objc_fixture_dir}/objc_exceptions.m" "${PROJECT_SOURCE_DIR}/runtime/include/objc/NSObject.h"
+                "${PROJECT_SOURCE_DIR}/runtime/include/objc/objc-exception.h" VERBATIM)
         foreach(name IN ITEMS objc_exceptions objc_exceptions_implicit)
             set(llvm_libs)
             if(name STREQUAL "objc_exceptions")
