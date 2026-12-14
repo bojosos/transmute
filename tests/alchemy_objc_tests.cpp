@@ -601,8 +601,11 @@ void test_raw_ownership() {
     live = f.process.allocate_guest(size);
     f.engine.write64(live, cls);
     require(f.call("__objc_rootRetainCount", {live}) == 1, "raw retainCount before destruction");
-    f.call("_objc_destructInstance", {live});
-    require(live && !f.process.objects().find(live) && frees == 1, "destructInstance kept or freed caller storage");
+    const auto storage = live;
+    const auto frees_before_destruct = frees;
+    require(f.call("_objc_destructInstance", {storage}) == storage && live == storage &&
+            !f.process.objects().find(storage) && frees == frees_before_destruct,
+            "destructInstance kept or freed caller storage");
 
     // A custom release can reach the root before any earlier root retain.
     unsigned overrides{}, initiated{};
