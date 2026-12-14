@@ -110,7 +110,7 @@ extern int socketpair(int, int, int, int[2]);
 #define errno (*__error())
 enum { O_RDONLY = 0, O_WRONLY = 1, O_RDWR = 2, O_NONBLOCK = 4, O_CREAT = 0x200, O_TRUNC = 0x400, O_CLOEXEC = 0x1000000 };
 enum { F_DUPFD = 0, F_GETFD = 1, F_SETFD = 2, F_GETFL = 3, F_SETFL = 4, FD_CLOEXEC = 1 };
-enum { EAGAIN = 35, ENOENT = 2, ECHILD = 10, ENOSYS = 78, EBADF = 9, WNOHANG = 1 };
+enum { EAGAIN = 35, ENOENT = 2, ECHILD = 10, ENOSYS = 78, EBADF = 9, ENOMEM = 12, ENOTSUP = 45, WNOHANG = 1 };
 #define WIFEXITED(s) (((s) & 0x7f) == 0)
 #define WEXITSTATUS(s) (((s) >> 8) & 0xff)
 #define WIFSIGNALED(s) (((s) & 0x7f) != 0x7f && ((s) & 0x7f) != 0)
@@ -818,6 +818,7 @@ static void test_child_exit(void) {
  * driver counts the output as well, since restoring globals could hide a
  * second call. Only these cases should affect the fixture's stdout. */
 static volatile int fork_initializations, fork_signal;
+static volatile int startup_fork_pid, startup_fork_errno;
 static volatile int fork_data = 11;
 static volatile int *volatile stack_alias, *volatile heap_alias;
 
@@ -825,7 +826,24 @@ __attribute__((constructor)) static void fork_initialize(int argc, char** argv) 
     if (argc == 2 && (same(argv[1], "forkprocess") || same(argv[1], "forkmap"))) {
         ++fork_initializations;
         out(1, "fork constructor\n");
+    } else if (argc == 2 && same(argv[1], "forkcallback")) {
+        /* The host still owns the loader's continuation back to main. */
+        ++fork_initializations;
+        errno = 0;
+        const pid_t pid = fork();
+        if (!pid) _exit(1);
+        startup_fork_errno = errno;
+        startup_fork_pid = pid;
     }
+}
+
+static void test_fork_callback(void) {
+    const int before = failures; const char* t = "forkcallback";
+    check(fork_initializations == 1, t, "constructor count", fork_initializations);
+    check(startup_fork_pid == -1, t, "fork from loader callback", startup_fork_pid);
+    check(startup_fork_errno == ENOTSUP, t, "loader callback errno", startup_fork_errno);
+    if (startup_fork_pid > 0) (void)waitpid(startup_fork_pid, 0, 0);
+    done(t, before);
 }
 
 static void fork_handler(int sig) { fork_signal = sig; }
@@ -992,7 +1010,7 @@ static void test_fork_limit(void) {
     bytes[0] = 17;
     pid_t pid = fork();
     if (!pid) { bytes[0] = 42; _exit(1); }
-    check(pid == -1 && errno == 12 /* ENOMEM */, t, "oversized snapshot accepted", pid);
+    check(pid == -1 && errno == ENOMEM, t, "oversized snapshot accepted", pid);
     check(bytes[0] == 17 && !munmap((void*)bytes, size), t, "parent mapping changed", 0);
     done(t, before);
 }
@@ -1138,6 +1156,7 @@ int main(int argc, char** argv) {
     else if (same(test, "kill")) test_kill();
     else if (same(test, "violation")) test_violation();
     else if (same(test, "childexit")) test_child_exit();
+    else if (same(test, "forkcallback")) test_fork_callback();
     else if (same(test, "forklimit")) test_fork_limit();
     else if (same(test, "forkprocess") || same(test, "forkmap")) test_fork_process(test, same(test, "forkmap"));
     else if (same(test, "shell")) test_shell();

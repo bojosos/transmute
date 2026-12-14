@@ -172,8 +172,9 @@ libproc, SysV IPC), for `/usr/lib/libSystem.B.dylib` and its re-exports.
   eligible single-threaded guest can fork an independent process. The
   [snapshot](process/fork_snapshot.hpp) has a 64 MiB limit and requires the
   guest addresses to be available in the child. `vfork` still uses the
-  worker. See the [process guide](../../../../docs/ALCHEMY_PROCESS.md)
-  for the two modes and their limits.
+  worker. The opt-in `auto` mode selects the process route for simple
+  libSystem clients at startup and checks for unsupported host state at
+  fork. See the [process guide](../../../../docs/ALCHEMY_PROCESS.md).
 * **Signals within the process.** [Delivery](process/process_model.cpp)
   distinguishes thread-directed `raise` and `pthread_kill` from process-directed
   `kill`. Blocked signals stay pending until unblocked or consumed by

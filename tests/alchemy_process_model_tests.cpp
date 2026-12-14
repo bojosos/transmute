@@ -224,6 +224,7 @@ int main(int argc, char** argv) {
             // "superuser" runs as the sudo-equivalent root identity.
             if (test == "superuser") SetEnvironmentVariableW(L"ALCHEMY_SUPERUSER", L"1");
             const bool process_fork = test == "forkprocess" || test == "forkmap";
+            const bool refused_fork = test == "forkcallback" || test == "forklimit";
             const auto outcome = run(command, process_fork ? 45'000 : default_timeout_ms);
             if (test == "superuser") SetEnvironmentVariableW(L"ALCHEMY_SUPERUSER", nullptr);
             const auto name = test == "exec" ? std::string("exec_in_place") : test;
@@ -233,12 +234,16 @@ int main(int argc, char** argv) {
             constexpr auto marker = "fork constructor";
             const bool resumed = !process_fork || (outcome.launched >= 2 && contains(outcome.output, marker) &&
                 outcome.output.find(marker) == outcome.output.rfind(marker) && contains(outcome.output, "ok " + test));
-            const bool passed = outcome.status == expected_status && outcome.leftover == 0 && resumed &&
+            // Both refusals happen before a child launch. A failed restore
+            // after spawning is a different failure, even with the same errno.
+            const bool refused = !refused_fork || (outcome.launched == 1 && contains(outcome.output, "ok " + test));
+            const bool passed = outcome.status == expected_status && outcome.leftover == 0 && resumed && refused &&
                 (contains(outcome.output, "ok ") && !contains(outcome.output, "FAIL"));
             std::cout << (passed ? "  ok   " : "  FAIL ") << test << (rebased ? " (rebased)" : "") << " (" << outcome.seconds << " s)\n";
             if (!passed) {
                 ++failures;
                 if (process_fork) std::cout << "    processes in job: " << outcome.launched << " (expected at least 2, one constructor)\n";
+                if (refused_fork) std::cout << "    processes in job: " << outcome.launched << " (expected only the parent)\n";
                 std::cout << "    status " << outcome.status << ", leftover processes " << outcome.leftover << "\n" << outcome.output << "\n";
             }
         }

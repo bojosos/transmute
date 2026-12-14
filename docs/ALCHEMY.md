@@ -275,7 +275,8 @@ On 2026-12-14 the source tree contains 388 headers in `runtime/include`,
 35 top-level modules in [Alchemy.modulemap](../runtime/include/Alchemy.modulemap)
 and 56 standard guest programs in the SDK builder. The Blender source check
 adds one program. Windows and Linux FX run the fork environment and
-`pthread_atfork` programs in both worker and process modes. The Metal texture check can skip on hosts without
+`pthread_atfork` programs in both worker and process modes. The environment
+program also checks automatic mode. The Metal texture check can skip on hosts without
 a device. These are inventory counts. The [Mac tool checks](ALCHEMY_TOOL_COMPARISON.md#check-real-mac-programs-without-collecting-timings)
 separately exercise guest CMake, Ninja, Cargo and compiler workflows.
 

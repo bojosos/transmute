@@ -205,6 +205,9 @@ bool DeferredFrameworks::complete(ProcessContext& context, const char* reason) {
     auto* pending = current_;
     if (!pending || &pending->context_ != &context) return false;
     if (pending->failed_) throw std::runtime_error("framework installation previously failed");
+    // Completing a missing binding during the initial load is replayable.
+    // A framework first requested by guest code after launch is not.
+    if (context.auto_process_fork && context.startup_argv) context.dynamic_fork_state = true;
     current_ = nullptr;
     perf::phase(reason);
     try {

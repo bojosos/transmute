@@ -72,7 +72,9 @@ The guest checks exercise these parts of the SDK.
   child and its guest parent. The [fork environment check](../tests/sdk/fork_environment.c)
   also replaces the environment vector and exercises successful and failed
   exec calls. It and the [atfork check](../tests/sdk/fork_atfork.c) run
-  in both worker and process fork modes on Windows and Linux FX.
+  in both worker and process fork modes on Windows and Linux FX. The
+  environment check also exercises automatic process selection, including
+  refusal with open streams, directory handles or dynamic loader state.
   [Stream tests](../tests/sdk/wide_stdio.c) distinguish Darwin's counted
   and unlimited stdio entry points. The process checks also verify that
   a later `popen` shell inherits a duplicate but excludes the original pipe.

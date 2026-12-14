@@ -312,7 +312,8 @@ for tests that need a display. The latter includes `alchemy_gui_host`'s
 Wayland mock compositor and PulseAudio loopback. The headless list includes
 the Foundation service tests with the reference interpreter and the standalone
 SDK check, which runs nine ARM64 macOS programs through `alchemy-fx`.
-Two of these exercise both worker and process fork modes.
+Two exercise both worker and process fork modes. The fork environment
+program also checks automatic selection and refusal of unsupported state.
 The Windows job also runs the reference JIT checks and staged SDK tests.
 The `conformance-linux` job
 uses the [conformance harness](../scripts/conformance/README.md#in-ci).

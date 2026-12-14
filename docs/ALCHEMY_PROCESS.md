@@ -291,10 +291,27 @@ independently of its parent.
 On FX, `fork` and `vfork` default to a temporary worker for the common
 fork–prepare–exec sequence. For a single-threaded ARM64 guest on `alchemy-fx`,
 set the host environment variable `ALCHEMY_FORK_MODE=process` to try a separate
-process for `fork`. This mode has been exercised on Windows x64. `vfork` and
+process for `fork`. The SDK runs this mode on Windows and Linux x64. `vfork` and
 nested calls inside a temporary worker continue to use the worker path.
 The reference engine cannot resume a child on the caller's stack and
 returns `ENOSYS` for this operation.
+
+`ALCHEMY_FORK_MODE=auto` opts into selection at startup. FX prepares process
+fork for ARM64 command-line executables whose only linked library is libSystem
+or which have no dylib dependencies. Flat-namespace images and images with
+Objective-C or Swift metadata or runtime imports use the worker. Selecting
+early lets Alchemy give shared mappings a backing section and preserve the
+addresses of environment strings before the program calls `fork`.
+
+For the process route, automatic mode rechecks the guest after prepare
+handlers. It returns `ENOTSUP` for a guest that has already started another
+thread, used a dynamic loader handle or activated additional framework
+providers after startup. It also checks for outstanding asynchronous I/O,
+timers, extra streams, directory descriptors and traversal handles, and
+other host resources it cannot restore. Closing temporary handles can
+make a later attempt eligible. A refused capture or failed launch never
+replays the child in a worker. Explicit `worker` and `process` keep their
+existing contracts.
 
 For `fork`, `pthread_atfork` prepare handlers run in reverse registration
 order before Alchemy captures guest state. Parent and child handlers run in
@@ -326,7 +343,7 @@ valid even if the parent closes both ends immediately after spawning.
 The built-in shell retains that section when passing an endpoint on to
 another program.
 
-Interactive `forkpty` requires `ALCHEMY_FORK_MODE=process` and the same
+Interactive `forkpty` requires the process route and the same
 FX capabilities as process `fork`. It opens both ends before calling the
 fork handlers. The child restores the pair, runs its child handlers and
 attaches the slave before returning 0 to guest code. The parent keeps the
@@ -411,8 +428,8 @@ ctest --test-dir build -C Release -R "^alchemy_fork_.*_fx$" --output-on-failure
 ```
 
 The Windows `alchemy_sdk_staged` test also builds
-[`fork_environment.c`](../tests/sdk/fork_environment.c) and runs it in both
-fork modes at two load addresses. It checks cached environment pointers in
+[`fork_environment.c`](../tests/sdk/fork_environment.c) and runs it in worker,
+process and automatic modes at two load addresses. It checks cached environment pointers in
 process mode, replacing and restoring a vector after a failed `execvp`,
 passing an explicit environment to `execve`, and the parent's subsequent
 `posix_spawn`. Both modes check buffered standard output, process limits

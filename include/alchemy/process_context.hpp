@@ -265,6 +265,12 @@ public:
     // process. Their default forwarding handler belongs to Foundation,
     // and becomes active if the guest subsequently loads a framework.
     std::atomic<bool> objc_runtime_only{};
+    // Chosen before installing the CRT. Once the guest has used a dynamic
+    // loader handle or expanded its providers, replaying only the launch
+    // image would lose state, even after a later dlclose.
+    bool auto_process_fork{};
+    std::atomic<bool> dynamic_fork_state{};
+    std::atomic<std::size_t> open_fts_handles{};
     // 1 is objc4's per-thread empty-pool placeholder. All other tokens stay
     // unique across threads and must not be reissued after a process fork.
     [[nodiscard]] std::uint64_t allocate_pool_token() {

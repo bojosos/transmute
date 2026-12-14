@@ -508,6 +508,41 @@ public:
         }
     }
 
+    // Auto selects a process before creating the CRT and mapping shared
+    // memory. Recheck after prepare callbacks, before duplicating handles.
+    // Never replay a child in a worker after refusing a process snapshot.
+    template<class Services>
+    static void check_automatic(Services& services) {
+        auto& context = services.context;
+        if (!context.auto_process_fork) return;
+        if (&context.calling_engine() != &context.main_engine() || context.threads_seen() != 1)
+            throw ProcessError(45, "automatic fork requires a single-threaded guest");
+        if (context.dynamic_fork_state)
+            throw ProcessError(45, "automatic fork after dynamic loading");
+        if (context.open_fts_handles)
+            throw ProcessError(45, "open file hierarchy at automatic fork");
+        // AIO can still write into guest memory without a guest thread.
+        // Its completion path takes the AIO gate before the services lock.
+        if (services.has_async_requests())
+            throw ProcessError(45, "outstanding asynchronous I/O at automatic fork");
+        std::lock_guard lock(services.mutex);
+        if (services.real_timer_thread || services.real_timer_due)
+            throw ProcessError(45, "active interval timer at automatic fork");
+        if (services.pending_streams || !services.directories.empty() ||
+            !services.copy_states.empty() || !services.network_results.empty() ||
+            !services.network_interface_results.empty() || !services.spawn_actions.empty() ||
+            !services.spawn_attributes.empty())
+            throw ProcessError(45, "live host library state at automatic fork");
+        for (const auto& entry : services.streams) {
+            const auto& standard = services.standard_streams;
+            if (std::find(standard.begin(), standard.end(), entry.first) == standard.end())
+                throw ProcessError(45, "nonstandard FILE at automatic fork");
+        }
+        for (const auto& entry : services.files)
+            if (entry.second->directory)
+                throw ProcessError(45, "directory descriptor at automatic fork");
+    }
+
     template<class Services, class Table>
     static std::vector<std::uint8_t> capture(Services& services, const Table& table, const transmute::CpuState& s,
                                               std::vector<host::OwnedHandle>& sections, std::size_t active_handlers,

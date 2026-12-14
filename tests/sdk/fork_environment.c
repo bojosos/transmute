@@ -1,5 +1,6 @@
 #include <crt_externs.h>
 #include <dispatch/dispatch.h>
+#include <dirent.h>
 #include <dlfcn.h>
 #include <errno.h>
 #include <fcntl.h>
@@ -218,7 +219,8 @@ static int fork_refused(void) {
 static int startup_refused;
 __attribute__((constructor)) static void fork_during_startup(void) {
     const char *mode = getenv("ALCHEMY_FORK_MODE");
-    if (mode && !strcmp(mode, "process") && *_NSGetArgc() == 1) startup_refused = fork_refused();
+    if (mode && (!strcmp(mode, "process") || !strcmp(mode, "auto")) && *_NSGetArgc() == 1)
+        startup_refused = fork_refused();
 }
 
 static int callback_result;
@@ -467,6 +469,27 @@ static int fork_abort(enum abort_case how) {
     return pid > 0 && waitpid(pid, &status, 0) == pid && WIFSIGNALED(status) && WTERMSIG(status) == SIGABRT;
 }
 
+static int fork_automatic(void) {
+    // Neither a FILE nor a DIR token is meaningful in a fresh host. A
+    // refused fork must leave the parent able to use and close the handle.
+    if (!startup_refused) return 50;
+    FILE *stream = fopen("/dev/null", "w");
+    if (!stream || !fork_refused() || fputs("still usable", stream) < 0 || fclose(stream)) return 51;
+    DIR *dir = opendir(".");
+    if (!dir || !fork_refused() || !readdir(dir) || closedir(dir)) return 52;
+    // Releasing temporary host resources re-enables capture. A worker
+    // cannot satisfy the shared-page and child-only exit-handler checks.
+    if (!fork_random()) return 53;
+    if (at_quick_exit(quick_c) || at_quick_exit(quick_b) ||
+        !fork_quick_exit(1) || !fork_quick_exit(0)) return 54;
+    if (!fork_abort(thread) || !fork_abort(queue)) return 55;
+    if (!fork_terminal(1)) return 56;
+    void *handle = dlopen(NULL, RTLD_LAZY);
+    if (!handle || !fork_refused() || dlclose(handle) || !fork_refused()) return 57;
+    puts("SDK fork environment passed");
+    return 0;
+}
+
 int main(int argc, char **argv) {
     uint32_t magic;
     struct mach_header_64 *header = _NSGetMachExecuteHeader();
@@ -510,6 +533,7 @@ int main(int argc, char **argv) {
     const char *saved_payload = getenv("SDK_FORK_PAYLOAD");
     if (!saved_payload) return 3;
     const char *mode = getenv("ALCHEMY_FORK_MODE");
+    if (mode && !strcmp(mode, "auto")) return fork_automatic();
     const int process_mode = mode && !strcmp(mode, "process");
     const int worker_mode = mode && !strcmp(mode, "worker");
     if (!process_mode && !worker_mode) return 27;

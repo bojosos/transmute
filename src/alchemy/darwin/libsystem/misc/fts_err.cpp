@@ -411,7 +411,11 @@ void install_fts_err(Support& support) {
         m.write32(handle + 40, static_cast<std::uint32_t>(tree->root_fd));
         m.write64(handle + 56, tree->compar);
         m.write32(handle + 64, static_cast<std::uint32_t>(tree->options) | (tree->compar_block ? 0x80000000u : 0));
-        { std::lock_guard lock(self->mutex); self->trees[handle] = tree; }
+        {
+            std::lock_guard lock(self->mutex);
+            self->trees[handle] = tree;
+            ++self->support.process.open_fts_handles;
+        }
         s.x[0] = handle;
     };
     support.function(libsystem, "_fts_open", [open_tree](CpuState& s, GuestMemory& m) { open_tree(s, m, false); });
@@ -473,6 +477,7 @@ void install_fts_err(Support& support) {
             if (found == self->trees.end()) { self->support.process.set_errno(22); s.x[0] = static_cast<Address>(-1); return; }
             tree = found->second;
             self->trees.erase(found);
+            --self->support.process.open_fts_handles;
         }
         if (tree->compar_block) static_cast<void>(self->support.call(libsystem, "__Block_release", {tree->compar}));
         for (const auto address : tree->allocations) self->support.process.release_guest(address);

@@ -1941,7 +1941,7 @@ public:
     std::array<bool, 3> standard_cloexec{};
     std::array<std::uint64_t, 3> standard_streams{};
     bool installed{};
-    const bool process_fork = host::process::environment("ALCHEMY_FORK_MODE") == "process";
+    const bool process_fork = context.auto_process_fork || host::process::environment("ALCHEMY_FORK_MODE") == "process";
     struct SignalAction { std::uint64_t handler{}; std::uint32_t mask{}, flags{}; };
     std::array<SignalAction, 32> signal_actions{};
     std::map<std::uint64_t, std::uint32_t> signal_masks;
@@ -3573,6 +3573,7 @@ public:
     void install_python_services();
     void install_memory_streams();   // fs/memory_streams.cpp
     void install_async_io();
+    bool has_async_requests() const;
     void drain_async_io(const File&);
     bool take_async_event(const NetworkQueue&, NetworkQueue::Watch&);
     void install_process_identity();

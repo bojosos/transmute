@@ -1339,6 +1339,9 @@ std::uint64_t ModuleLoader::open(std::string_view path, unsigned flags, std::uin
             std::find(loader.global_providers.begin(), loader.global_providers.end(), provider) == loader.global_providers.end()) {
             loader.global_providers.push_back(provider);
         }
+        // Even a handle for an already resident image needs the loader's
+        // handle table, which a process snapshot cannot yet reconstruct.
+        if (loader.context.auto_process_fork) loader.context.dynamic_fork_state = true;
         // A successful local load can install the process-wide forwarding
         // handler too. Like the mappings, it survives the last dlclose.
         if (!added.empty() || (!provider.empty() && provider != "/usr/lib/libobjc.A.dylib" &&

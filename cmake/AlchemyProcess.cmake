@@ -21,7 +21,7 @@ if(BUILD_TESTING AND ALCHEMY_CLANG AND ALCHEMY_LD64_LLD AND macos_dir)
     # (fork fails with ENOSYS, which the violation case also expects).
     add_test(NAME alchemy_process_model COMMAND alchemy_process_model_tests "$<TARGET_FILE:alchemy>" "${macos_dir}/proc_model"
         pipe spawn wait popen cloexec kill violation shell interactive installer exec)
-    set_tests_properties(alchemy_process_model PROPERTIES TIMEOUT 900)
+    set_tests_properties(alchemy_process_model PROPERTIES TIMEOUT 900 ENVIRONMENT "ALCHEMY_FORK_MODE=worker")
     # Descriptors 3 and up handed to the root guest process (alchemy --fd):
     # inherited anonymous pipes, named pipes and files, modes, close and EOF.
     alchemy_object(root_fds root_fds.c)
@@ -37,15 +37,23 @@ if(BUILD_TESTING AND ALCHEMY_CLANG AND ALCHEMY_LD64_LLD AND macos_dir)
     if(TARGET alchemy-fx)
         add_dependencies(alchemy_process_model_tests alchemy-fx)
         add_test(NAME alchemy_process_model_fx COMMAND alchemy_process_model_tests "$<TARGET_FILE:alchemy-fx>" "${macos_dir}/proc_model")
-        set_tests_properties(alchemy_process_model_fx PROPERTIES TIMEOUT 900 ENVIRONMENT "ALCHEMY_GUI_NO_ACTIVATE=1")
+        # The violation case expects the worker's pre-exec call guard.
+        set_tests_properties(alchemy_process_model_fx PROPERTIES TIMEOUT 900
+            ENVIRONMENT "ALCHEMY_FORK_MODE=worker;ALCHEMY_GUI_CLOAK=1;ALCHEMY_GUI_NO_ACTIVATE=1;ALCHEMY_GUI_NO_CRASH_DIALOG=1")
         # The driver runs both load addresses, counts actual host processes,
         # and requires a single constructor invocation across parent and child.
         add_test(NAME alchemy_fork_process_fx COMMAND alchemy_process_model_tests "$<TARGET_FILE:alchemy-fx>"
             "${macos_dir}/proc_model" forkprocess forktls boost)
         add_test(NAME alchemy_fork_private_map_fx COMMAND alchemy_process_model_tests "$<TARGET_FILE:alchemy-fx>"
-            "${macos_dir}/proc_model" forkmap forklimit)
+            "${macos_dir}/proc_model" forkmap forkcallback forklimit)
         set_tests_properties(alchemy_fork_process_fx alchemy_fork_private_map_fx PROPERTIES TIMEOUT 120
             ENVIRONMENT "ALCHEMY_FORK_MODE=process;ALCHEMY_GUI_CLOAK=1;ALCHEMY_GUI_NO_ACTIVATE=1;ALCHEMY_GUI_NO_CRASH_DIALOG=1")
+        # An eligible CLI must run an independent child even without mappings.
+        # A refused snapshot must not fall through to a synchronous worker.
+        add_test(NAME alchemy_fork_auto_fx COMMAND alchemy_process_model_tests "$<TARGET_FILE:alchemy-fx>"
+            "${macos_dir}/proc_model" forkprocess forkmap forkcallback forklimit)
+        set_tests_properties(alchemy_fork_auto_fx PROPERTIES TIMEOUT 240
+            ENVIRONMENT "ALCHEMY_FORK_MODE=auto;ALCHEMY_GUI_CLOAK=1;ALCHEMY_GUI_NO_ACTIVATE=1;ALCHEMY_GUI_NO_CRASH_DIALOG=1")
         add_dependencies(alchemy_root_descriptor_tests alchemy-fx)
         add_test(NAME alchemy_process_root_fds_fx COMMAND alchemy_root_descriptor_tests "$<TARGET_FILE:alchemy-fx>" "${macos_dir}/root_fds")
         set_tests_properties(alchemy_process_root_fds_fx PROPERTIES TIMEOUT 600 ENVIRONMENT "ALCHEMY_GUI_NO_ACTIVATE=1")

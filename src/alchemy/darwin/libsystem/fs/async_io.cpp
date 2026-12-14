@@ -322,6 +322,12 @@ bool DarwinServices::Impl::take_async_event(const NetworkQueue& queue, NetworkQu
     return false;
 }
 
+bool DarwinServices::Impl::has_async_requests() const {
+    if (!async_io) return false;
+    std::lock_guard lock(async_io->gate);
+    return !async_io->requests.empty();
+}
+
 void DarwinServices::Impl::drain_async_io(const File& record) {
     if (!async_io) return;
     std::unique_lock lock(async_io->gate);
