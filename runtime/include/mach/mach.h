@@ -5,5 +5,6 @@
 #include "mach_port.h"
 #include "mach_time.h"
 #include "mach_vm.h"
+#include "task.h"
 #include "thread_act.h"
 #endif

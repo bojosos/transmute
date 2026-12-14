@@ -1095,6 +1095,17 @@ void MachProvider::install_tasks() {
         ipc->drop(previous);
         s.x[0] = kern::success;
     });
+    // Darwin succeeds immediately if the current task has no registered
+    // restartable ranges. Alchemy's own dispatch uses synchronized caches
+    // and registers none. Reject attempts to install guest recovery points
+    // until the engines can redirect other threads' PCs at synchronization.
+    raw(libsystem, "_task_restartable_ranges_register", [](CpuState& s, GuestMemory&) {
+        if (const auto error = bad_task(s.x[0])) { s.x[0] = *error; return; }
+        s.x[0] = s.x[1] && static_cast<std::uint32_t>(s.x[2]) ? kern::not_supported : kern::invalid_argument;
+    });
+    raw(libsystem, "_task_restartable_ranges_synchronize", [](CpuState& s, GuestMemory&) {
+        s.x[0] = bad_task(s.x[0]).value_or(kern::success);
+    });
     // task_threads(task, thread_act_array_t *list, mach_msg_type_number_t *count):
     // thread ports are the thread identities (mach_thread_self, pthread_mach_thread_np).
     raw(libsystem, "_task_threads", [this](CpuState& s, GuestMemory& m) {

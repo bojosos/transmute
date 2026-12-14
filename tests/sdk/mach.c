@@ -1,11 +1,33 @@
 #include <mach/mach.h>
 #include <mach/mach_time.h>
 #include <mach/mach_vm.h>
+#include <kern/restartable.h>
 #include <stdio.h>
 
 _Static_assert(sizeof(mach_timebase_info_data_t) == 8, "Mach timebase ABI");
 _Static_assert(sizeof(mach_msg_header_t) == 24 && sizeof(mach_port_t) == 4, "Mach IPC ABI");
 _Static_assert(sizeof(vm_address_t) == 8 && sizeof(mach_vm_size_t) == 8, "Darwin LP64");
+_Static_assert(sizeof(task_restartable_range_t) == 16, "Mach restartable range ABI");
+
+static int inspect_task(task_t self) {
+    thread_act_array_t threads = 0;
+    mach_msg_type_number_t count = 0;
+    if (task_threads(self, &threads, &count) || !threads || !count) return 20;
+    thread_act_t caller = mach_thread_self();
+    int found = 0;
+    for (mach_msg_type_number_t i = 0; i < count; ++i) {
+        found |= threads[i] == caller;
+        if (mach_port_deallocate(self, threads[i])) return 21;
+    }
+    if (!found || mach_port_deallocate(self, caller) ||
+        vm_deallocate(self, (vm_address_t)threads, count * sizeof(*threads))) return 22;
+    task_restartable_range_t range = {(mach_vm_address_t)&inspect_task, 4, 4, 0};
+    if (task_restartable_ranges_synchronize(TASK_NULL) != MACH_SEND_INVALID_DEST ||
+        task_restartable_ranges_register(self, &range, 0) != KERN_INVALID_ARGUMENT ||
+        task_restartable_ranges_register(self, &range, 1) != KERN_NOT_SUPPORTED ||
+        task_restartable_ranges_synchronize(self) != KERN_SUCCESS) return 23;
+    return 0;
+}
 
 int main(void) {
     mach_timebase_info_data_t scale;
@@ -13,6 +35,8 @@ int main(void) {
     if (mach_timebase_info(&scale) || !scale.numer || !scale.denom ||
         mach_absolute_time() < before || mach_continuous_time() < continuous) return 1;
     task_t self = mach_task_self();
+    int status = inspect_task(self);
+    if (status) return status;
     vm_size_t page;
     if (!mach_task_is_self(self) || host_page_size(mach_host_self(), &page) ||
         page != vm_page_size || page != (1UL << vm_page_shift) || vm_page_mask != page - 1 ||

@@ -758,6 +758,13 @@ void exports_tasks_and_bootstrap(Fixture& f) {
     for (std::uint32_t index = 0; index < f.engine.read32(count); ++index)
         found = found || f.engine.read32(f.engine.read64(list) + index * 4ULL) == static_cast<std::uint32_t>(f.call(sys, "_mach_thread_self"));
     require(found, "mach_thread_self is in task_threads");
+    require(f.status(sys, "_task_restartable_ranges_synchronize", {self}) == 0 &&
+            f.status(sys, "_task_restartable_ranges_synchronize", {0}) == 0x10000003 &&
+            f.status(sys, "_task_restartable_ranges_synchronize", {special}) == 4,
+            "synchronize an empty restartable range table only on the current task");
+    require(f.status(sys, "_task_restartable_ranges_register", {self, list, 0}) == 4 &&
+            f.status(sys, "_task_restartable_ranges_register", {self, list, 1}) == 46,
+            "restartable range registration needs cross-thread PC recovery");
     require(f.status(sys, "_vm_deallocate", {self, f.engine.read64(list), std::max<Address>(f.engine.read32(count), 1) * 4}) == 0,
             "the thread list is vm_allocate memory");
     // Identity tokens.
