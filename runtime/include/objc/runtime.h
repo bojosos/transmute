@@ -45,6 +45,12 @@ id object_getIvar(id object, Ivar ivar);
 void object_setIvar(id object, Ivar ivar, id value);
 void object_setIvarWithStrongDefault(id object, Ivar ivar, id value);
 Class objc_getClass(const char *name);
+#ifdef __clang__
+#if __has_feature(objc_arc)
+__attribute__((unavailable("objc_getFutureClass requires manual reference counting")))
+#endif
+#endif
+Class objc_getFutureClass(const char *name);
 Class objc_getRequiredClass(const char *name);
 Class objc_getMetaClass(const char *name);
 Class objc_lookUpClass(const char *name);

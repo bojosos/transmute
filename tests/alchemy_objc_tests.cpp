@@ -1406,6 +1406,124 @@ void test_protocols() {
     require(seen == object, "enumeration mutation handler was not called");
     f.call("_objc_release", {object});
 }
+void test_future_class() {
+    Fixture f;
+    const auto root = f.runtime.find_class("NSObject"), root_meta = f.engine.read64(root);
+    const auto name = f.string("PendingBase"), count = f.call("_objc_getClassList", {0, 0});
+    bool reenter = true;
+    Address nested{};
+    unsigned allocations{}, discarded{};
+    static_cast<void>(f.process.install_function("_malloc", [&](auto& s, auto&) {
+        ++allocations;
+        const auto block = f.process.allocate_guest(s.x[0]);
+        if (std::exchange(reenter, false)) nested = f.call("_objc_getFutureClass", {name});
+        s.x[0] = block;
+    }));
+    static_cast<void>(f.process.install_function("_free", [&](auto& s, auto&) {
+        ++discarded;
+        f.process.release_guest(s.x[0]);
+    }));
+    require(f.call("_objc_getFutureClass", {f.string("NSObject")}) == root &&
+            !f.call("__class_isFutureClass", {root}) && !allocations, "future lookup replaced an existing class");
+    const auto future = f.call("_objc_getFutureClass", {name});
+    require(future && future == nested && allocations == 2 && discarded == 1, "reentrant reservation leaked or changed identity");
+    const auto pending = [&] {
+        const auto bytes = f.engine.read_string(f.call("_class_getName", {future}), 1, 32);
+        require(std::string(bytes.begin(), bytes.end()) == "PendingBase" && f.call("__class_isFutureClass", {future}) &&
+                !f.call("_object_getClass", {future}) && !f.call("_class_getSuperclass", {future}) &&
+                !f.engine.read64(future + 16) && !f.engine.read64(future + 24), "invalid unresolved class storage");
+        require(f.call("_objc_getFutureClass", {f.string("PendingBase")}) == future &&
+                !f.call("_objc_getClass", {name}) && !f.call("_objc_lookUpClass", {name}) &&
+                !f.call("_objc_getMetaClass", {name}) && f.call("_objc_getClassList", {0, 0}) == count,
+                "reservation became public before its definition");
+    };
+    pending();
+
+    constexpr Address data = 0x320000000ULL, code = data + 4096, ref = code + 16, later = data + 8192;
+    constexpr Address base = data + 128, child = data + 512, methods = data + 1024;
+    f.engine.map_memory(data, 4096);
+    f.engine.map_memory(code, 16);
+    f.engine.map_memory(ref, 8);
+    const auto text = [&](Address where, std::string_view value) {
+        f.engine.write_bytes(where, {reinterpret_cast<const std::uint8_t*>(value.data()), value.size()});
+    };
+    const auto pair = [&](Address cls, Address parent, std::string_view title) {
+        const auto meta = cls + 64, ro = cls + 128, mro = cls + 208;
+        text(cls + 288, title);
+        f.engine.write64(cls, meta); f.engine.write64(cls + 8, parent); f.engine.write64(cls + 32, ro);
+        f.engine.write64(meta, root_meta); f.engine.write64(meta + 8, f.engine.read64(parent)); f.engine.write64(meta + 32, mro);
+        f.engine.write32(ro + 4, 16); f.engine.write32(ro + 8, 16); f.engine.write64(ro + 24, cls + 288);
+        f.engine.write32(mro, 1); f.engine.write32(mro + 4, 40); f.engine.write32(mro + 8, 40);
+        f.engine.write64(mro + 24, cls + 288);
+    };
+    pair(base, root, "PendingBase"); pair(child, base, "PendingChild");
+    f.engine.write64(data, child); f.engine.write64(data + 8, base); // child decoded first
+    f.engine.write64(ref, base); f.engine.write64(data + 16, base); f.engine.write64(data + 24, base + 64);
+    f.engine.write64(data + 32, base);
+    f.engine.write64(base + 208 + 32, methods);
+    text(methods + 80, "reference"); text(methods + 96, "#@:"); text(methods + 112, "answer"); text(methods + 128, "Q@:");
+    f.engine.write32(methods, 24); f.engine.write32(methods + 4, 2);
+    f.engine.write64(methods + 8, methods + 80); f.engine.write64(methods + 16, methods + 96); f.engine.write64(methods + 24, code);
+    f.engine.write64(methods + 32, methods + 112); f.engine.write64(methods + 40, methods + 128); f.engine.write64(methods + 48, code + 8);
+    f.engine.write32(code, 0x58000080); f.engine.write32(code + 4, 0xd65f03c0); // ldr x0, ref; ret
+    f.engine.write32(code + 8, 0xd2800540); f.engine.write32(code + 12, 0xd65f03c0); // mov x0, #42; ret
+    f.engine.set_memory_access(code, true, false, true);
+    alchemy::ImageRuntimeInfo image;
+    image.module_id = 43; image.header = image.begin = data; image.end = ref + 8; image.code_ranges = {{code, code + 16}};
+    image.sections = {{"__DATA", "__objc_classlist", data, 16, 0}, {"__DATA", "__objc_classrefs", ref, 8, 0},
+                      {"__DATA", "__objc_superrefs", data + 16, 16, 0}, {"__DATA", "__objc_nlclslist", data + 32, 8, 0}};
+    const auto prepare = [&] { f.runtime.prepare_images(std::span(&image, 1)); };
+    const auto restored = [&] {
+        pending();
+        require(f.engine.read64(ref) == base && f.engine.read64(data + 16) == base && f.engine.read64(child + 8) == base &&
+                !f.runtime.find_class("PendingChild"), "rollback left a redirected class reference or superclass");
+    };
+    const auto rejected = [&](std::string_view reason) {
+        try { prepare(); }
+        catch (const std::runtime_error& error) { return std::string_view(error.what()).find(reason) != std::string_view::npos; }
+        return false;
+    };
+    const auto flags = f.engine.read64(future + 32);
+    require((flags >> 63) == 1, "future class lacks the runtime data tag");
+    f.engine.write64(future + 32, 0);
+    require(rejected("future class storage"), "completion accepted a damaged reservation");
+    f.engine.write64(future + 32, flags);
+    f.engine.write64(base + 32, (base + 128) | 2);
+    require(rejected("Swift metadata"), "completion truncated a Swift class to the reserved size");
+    f.engine.write64(base + 32, base + 128);
+    restored();
+    f.engine.write64(child + 64 + 8, root_meta); // invalid metaclass ancestry after redirection
+    require(rejected("metaclass inheritance"), "future class completion bypassed metaclass validation");
+    restored();
+    f.engine.write64(child + 64 + 8, base + 64);
+    prepare();
+    require(f.call("_objc_getClass", {name}) == future && f.call("_objc_getFutureClass", {name}) == future &&
+            !f.call("__class_isFutureClass", {future}) && f.call("_object_getClass", {future}) == base + 64 &&
+            f.call("_class_getSuperclass", {child}) == future && f.engine.read64(child + 8) == future &&
+            f.engine.read64(data + 16) == future && f.engine.read64(data + 24) == base + 64 &&
+            f.call("_objc_getClassList", {0, 0}) == count + 2, "class completion changed identity or topology");
+    require(f.call("_objc_msgSend", {future, f.runtime.selector("reference")}) == future &&
+            f.call("_objc_msgSend", {child, f.runtime.selector("answer")}) == 42, "class reference or inherited dispatch missed the reservation");
+    const auto instance = f.runtime.allocate(future);
+    require(f.call("_objc_msgSend", {instance, f.runtime.selector("class")}) == future, "instance returned the static class address");
+    f.call("_objc_release", {instance});
+
+    // A subsequently loaded image still imports the static symbol address.
+    f.engine.map_memory(later, 4096);
+    f.engine.write64(later, base); f.engine.write64(later + 8, later + 32);
+    f.engine.write64(later + 32, later + 96); f.engine.write64(later + 40, base); text(later + 96, "Later");
+    alchemy::ImageRuntimeInfo consumer;
+    consumer.module_id = 44; consumer.header = consumer.begin = later; consumer.end = later + 4096;
+    consumer.sections = {{"__DATA", "__objc_classrefs", later, 8, 0}, {"__DATA", "__objc_catlist", later + 8, 8, 0}};
+    f.runtime.prepare_images(std::span(&consumer, 1));
+    require(f.engine.read64(later) == future, "later image retained a static class reference");
+    const std::array<Address, 2> ids{43, 44};
+    f.runtime.rollback_images(ids);
+    require(f.engine.read64(later) == base, "later image rollback lost its binding");
+    restored();
+    prepare();
+    require(f.runtime.find_class("PendingBase") == future, "reload lost the reserved class identity");
+}
 void test_patch_class_root() {
     Fixture f;
     constexpr Address local = 0x330000000ULL, remote = local + 0x10000, last_cell = local + 0x2000;
@@ -2260,6 +2378,7 @@ int main() {
         test_inherited_properties(); test_method_reflection(); test_method_implementation_hooks(); test_dynamic_registration();
         test_protected_transaction_rollback();
         test_protocols();
+        test_future_class();
         test_patch_class_root();
         test_ivar_sliding();
         test_swift_class_copies(1); test_swift_class_copies(2);

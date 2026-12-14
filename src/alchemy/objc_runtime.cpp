@@ -37,7 +37,8 @@
 namespace alchemy {
 namespace {
 using Address = std::uint64_t;
-constexpr Address class_data_pointer_mask = ~((1ULL << 63) | 7ULL); // class_data_bits_t flags and the rw pointer tag
+constexpr Address class_rw_tag = 1ULL << 63;
+constexpr Address class_data_pointer_mask = ~(class_rw_tag | 7ULL); // class_data_bits_t flags and the rw pointer tag
 // Legacy Swift Objective-C protocol names contain two byte-counted
 // identifiers, or the Swift standard library substitution for the module.
 // Leave unsupported and malformed names available under their original spelling.
@@ -349,6 +350,7 @@ struct ObjcRuntime::Impl {
         std::map<Address, Stub> stubs;
         std::vector<DeferredCategory> deferred_categories;
         std::vector<Address> classes;
+        std::vector<Address> future_sources; // static classes redirected to reserved guest addresses
         // Guest pointers and 32-bit ivar offsets rewritten during preparation.
         struct Patch { Address slot, original; std::uint64_t width{8}; };
         std::vector<Patch> slots;
@@ -380,6 +382,12 @@ struct ObjcRuntime::Impl {
     // `names` stays ordered (objc_copyClassList enumerates it).
     string_hash_map<Address> selectors;
     std::map<std::string, Address, std::less<>> names;
+    // Future class storage belongs to this process even when its defining
+    // image unloads. Only a completed class enters names or the class table.
+    static constexpr std::uint32_t rw_future = 1U << 30;
+    struct FutureClass { Address address, data, name_address; };
+    std::map<std::string, FutureClass, std::less<>> future_classes;
+    std::map<Address, Address> future_remaps; // static address -> realized class, owned by the image
     // Only names defined more than once need a queue. Image identifiers
     // and class addresses need not follow registration order.
     std::map<std::string, std::vector<Address>, std::less<>> duplicate_names;
@@ -692,6 +700,44 @@ struct ObjcRuntime::Impl {
         const auto fallback = names.find(encoded);
         return fallback != names.end() && cls(fallback->second)->registered ? fallback : names.end();
     }
+    Address future_class(const std::string& name) {
+        if (name.empty()) return 0;
+        const auto existing = [&]() -> Address {
+            if (const auto current = class_name_entry(name); current != names.end()) {
+                const auto value = cls(current->second);
+                if (value->registered) { observe_class(*value); return value->address; }
+            }
+            const auto future = future_classes.find(name);
+            return future != future_classes.end() ? future->second.address : 0;
+        };
+        {
+            std::lock_guard lock(mutex);
+            if (const auto address = existing()) return address;
+        }
+        // Guest malloc can reenter libobjc. Recheck after allocation and
+        // give back a losing allocation outside the class lock.
+        auto& memory = process.calling_engine();
+        const auto address = malloc_block(40);
+        const auto discard = [&] {
+            if (const auto release = process.resolve(system_library, "_free"))
+                static_cast<void>(memory.invoke_callback(release->address, address));
+        };
+        Address winner{};
+        try {
+            std::lock_guard lock(mutex);
+            winner = existing();
+            if (!winner) {
+                const auto data = arena_allocate(8);
+                memory.fill_bytes(address, 0, 40);
+                memory.write32(data, rw_future);
+                memory.write64(address + 32, data | class_rw_tag);
+                future_classes.emplace(name, FutureClass{address, data, string(name)});
+                return address;
+            }
+        } catch (...) { discard(); throw; }
+        discard();
+        return winner;
+    }
     void retire_name(const Class& value) {
         if (value.metaclass || value.name.empty()) return;
         const auto primary = names.find(value.name);
@@ -872,6 +918,59 @@ struct ObjcRuntime::Impl {
         if (previous == value) return;
         image.slots.push_back({slot, previous});
         memory.write64(slot, value);
+    }
+    // Choose all replacements before rewriting references. A subclass or
+    // category can precede its target in this batch or arrive in a later one.
+    void claim_future_classes(const ObjcImageInfo& image, Image& transaction, std::set<Address>& claimed) {
+        const auto& memory = process.main_engine();
+        for (const auto& info : image.classes) {
+            if (ignored_classes.contains(info.address)) continue;
+            if (future_remaps.contains(info.address))
+                throw std::runtime_error("duplicate Objective-C class " + info.name);
+            if (info.is_metaclass || names.contains(info.name)) continue;
+            const auto found = future_classes.find(info.name);
+            if (found == future_classes.end()) continue;
+            const auto& future = found->second;
+            if (!claimed.insert(future.address).second) continue; // first definition wins
+            // A Swift metadata prefix or suffix cannot fit a Class reservation.
+            if (info.swift) throw std::runtime_error("cannot complete a future class with Swift metadata: " + info.name);
+            if (classes.contains(info.address) || info.address == future.address || classes.contains(future.address) ||
+                memory.read64(future.address) || memory.read64(future.address + 8) ||
+                memory.read64(future.address + 16) || memory.read64(future.address + 24) ||
+                memory.read64(future.address + 32) != (future.data | class_rw_tag) || memory.read32(future.data) != rw_future)
+                throw std::runtime_error("invalid Objective-C future class storage for " + info.name);
+            transaction.future_sources.push_back(info.address);
+            future_remaps.emplace(info.address, future.address);
+        }
+    }
+    Address remap_class(Address address) const {
+        const auto found = future_remaps.find(address);
+        return found == future_remaps.end() ? address : found->second;
+    }
+    void complete_future_classes(ObjcImageInfo& image, Image& transaction) {
+        auto& memory = process.main_engine();
+        for (auto& info : image.classes) {
+            if (ignored_classes.contains(info.address)) continue;
+            const auto source = info.address;
+            const auto parent = remap_class(info.superclass);
+            if (info.superclass != parent) {
+                patch(transaction, source + 8, parent);
+                info.superclass = parent;
+            }
+            info.address = remap_class(source);
+            if (info.address == source) continue;
+            // Reuse the reserved Class, with the original metaclass and
+            // validated data pointer. Start with an empty method cache.
+            // Save all five words, including the cache fields dispatch can
+            // mutate later, so rollback leaves a usable reservation.
+            for (Address offset = 0; offset < 40; offset += 8)
+                transaction.slots.push_back({info.address + offset, memory.read64(info.address + offset)});
+            memory.write64(info.address + 32, memory.read64(source + 32));
+            memory.write64(info.address + 8, parent);
+            memory.write64(info.address, info.metaclass);
+        }
+        for (auto& category : image.categories) category.target_class = remap_class(category.target_class);
+        for (auto& target : image.nonlazy_classes) target = remap_class(target);
     }
     // object_getClass. Lock-free for classes, protocols and Blocks; one object
     // store shard lookup for instances.
@@ -3120,7 +3219,13 @@ struct ObjcRuntime::Impl {
         std::shared_ptr<Class> target;
         {
             std::lock_guard lock(mutex);
-            target = cls(address);
+            const auto known = classes.find(address);
+            if (known == classes.end()) {
+                for (const auto& entry : future_classes)
+                    if (entry.second.address == address) return entry.second.name_address;
+                unknown_class(address);
+            }
+            target = known->second;
             if (target->name_address) return target->name_address;
             if (target->metaclass) {
                 const auto owner = std::find_if(classes.begin(), classes.end(), [address](const auto& entry) {
@@ -4296,6 +4401,9 @@ struct ObjcRuntime::Impl {
             s.x[0] = class_from_hook(name_address, name);
         };
         function("_objc_getClass", find); function("_objc_lookUpClass", find);
+        function("_objc_getFutureClass", [this](auto& s, auto& m) {
+            s.x[0] = s.x[0] ? future_class(text(m, s.x[0])) : 0;
+        });
         function("_objc_getRequiredClass", [find](auto& s, auto& m) { find(s, m);
             if (!s.x[0]) throw std::runtime_error("required Objective-C class is not registered"); });
         function("_objc_getMetaClass", [this, find](auto& s, auto& m) { find(s,m); if (s.x[0]) { std::lock_guard lock(mutex); s.x[0] = cls(s.x[0])->meta; } });
@@ -4345,7 +4453,7 @@ struct ObjcRuntime::Impl {
         function("__class_isFutureClass", [this, class_data](auto& s, auto& m) {
             std::lock_guard lock(mutex);
             const auto data = class_data(m, s.x[0]) & class_data_pointer_mask;
-            s.x[0] = data && (m.read32(data) & (1U << 30)); // RW_FUTURE
+            s.x[0] = data && (m.read32(data) & rw_future);
         });
         function("__class_isSwift", [this, class_data](auto& s, auto& m) {
             std::lock_guard lock(mutex);
@@ -5841,16 +5949,25 @@ void ObjcRuntime::prepare_images(std::span<const ImageRuntimeInfo> runtime_image
             }
         }
         const auto ignored = [&](Address address) { return impl_->ignored_classes.contains(address); };
-        for (const auto& image : decoded) {
+        if (!impl_->future_classes.empty()) {
+            std::set<Address> claimed;
+            for (const auto& image : decoded)
+                if (fresh(image)) impl_->claim_future_classes(image, impl_->images.at(image.module_id), claimed);
+        }
+        for (auto& image : decoded) {
             if (!fresh(image)) continue;
             auto& transaction = impl_->images.at(image.module_id);
+            if (!impl_->future_remaps.empty()) impl_->complete_future_classes(image, transaction);
             // Break the superclass chain of skipped descendants as well as
             // their references. Rollback must restore the original topology.
             for (const auto& info : image.classes)
                 if (!info.is_metaclass && info.superclass && ignored(info.address))
                     impl_->patch(transaction, info.address + 8, 0);
-            for (const auto reference : image.class_references)
-                if (ignored(impl_->process.main_engine().read64(reference))) impl_->patch(transaction, reference, 0);
+            for (const auto reference : image.class_references) {
+                const auto source = impl_->process.main_engine().read64(reference);
+                const auto target = ignored(source) ? 0 : impl_->remap_class(source);
+                if (source != target) impl_->patch(transaction, reference, target);
+            }
         }
         for (const auto& image : decoded) {
             if (!fresh(image)) continue;
@@ -6032,6 +6149,7 @@ void ObjcRuntime::rollback_images(std::span<const Address> ids) {
             std::erase_if(list, [&](const ObjcPropertyInfo& property) { return property.address == it->second; });
         }
         std::erase_if(impl_->copy_fixups, [&](const auto& handler) { return handler.module == *index; });
+        for (const auto source : image.future_sources) impl_->future_remaps.erase(source);
         for (const auto address : image.ignored) impl_->ignored_classes.erase(address);
         for (const auto address : image.protocol_aliases) impl_->remove_protocol_alias(address);
         for (const auto address : image.protocols) {
