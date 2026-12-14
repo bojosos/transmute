@@ -39,12 +39,13 @@ if (Test-Path -LiteralPath "$out/provenance.json") {
 function Build-Library([string]$name, [string]$identity, [string[]]$files, [string[]]$extraFlags) {
     $objects = @()
     foreach ($file in $files) {
+        $inputPath = if ($file.StartsWith('runtime/guest/')) { "$repo/$file" } else { "$source/$file" }
         $object = Join-Path $out (($file -replace '[/\\.]', '_') + '.o')
         $args = $flags + $extraFlags
         if ($file.EndsWith('.cpp')) { $args += '-std=c++23' }
         $signature = $args -join "`n"
         $signaturePath = "$object.flags"
-        $inputTime = (Get-Item -LiteralPath "$source/$file").LastWriteTimeUtc
+        $inputTime = (Get-Item -LiteralPath $inputPath).LastWriteTimeUtc
         $scriptTime = (Get-Item -LiteralPath $PSCommandPath).LastWriteTimeUtc
         $rebuild = !(Test-Path -LiteralPath $object)
         if (!$rebuild) {
@@ -53,7 +54,7 @@ function Build-Library([string]$name, [string]$identity, [string[]]$files, [stri
                 !(Test-Path -LiteralPath $signaturePath) -or (Get-Content -LiteralPath $signaturePath -Raw).TrimEnd() -ne $signature
         }
         if ($rebuild) {
-            & $Clang @args -c "$source/$file" -o $object
+            & $Clang @args -c $inputPath -o $object
             if ($LASTEXITCODE) { throw "LLVM compile failed: $file" }
             Set-Content -LiteralPath $signaturePath -Value $signature -Encoding utf8
         }
@@ -92,7 +93,8 @@ if ($Runtime -in @('abi', 'all')) {
     $names = @('cxa_aux_runtime', 'cxa_default_handlers', 'cxa_demangle', 'cxa_exception_storage', 'cxa_guard',
         'cxa_handlers', 'cxa_vector', 'cxa_virtual', 'stdlib_exception', 'stdlib_stdexcept', 'stdlib_typeinfo',
         'abort_message', 'fallback_malloc', 'private_typeinfo', 'stdlib_new_delete', 'cxa_exception', 'cxa_personality')
-    Build-Library 'libc++abi.dylib' '/usr/lib/libc++abi.dylib' ($names | ForEach-Object { "libcxxabi/src/$_.cpp" }) @('-I', "$source/libcxx/src", '-fexceptions', '-frtti')
+    $abi = @($names | ForEach-Object { "libcxxabi/src/$_.cpp" }) + 'runtime/guest/objc_initializer.cpp'
+    Build-Library 'libc++abi.dylib' '/usr/lib/libc++abi.dylib' $abi @('-I', "$source/libcxx/src", '-fexceptions', '-frtti')
 }
 if ($Runtime -in @('cxx', 'all')) {
     $names = @('algorithm', 'any', 'bind', 'call_once', 'charconv', 'chrono', 'error_category', 'exception', 'expected',
@@ -118,6 +120,7 @@ $provenance = [ordered]@{
     linker_version = ((& $linker --version) | Out-String).Trim()
     guest_header_profile = 'Alchemy-authored Darwin LP64 C/POSIX declarations; no Apple SDK payloads'
     build_script_sha256 = (Get-FileHash -LiteralPath $PSCommandPath -Algorithm SHA256).Hash.ToLowerInvariant()
+    objc_initializer_sha256 = (Get-FileHash -LiteralPath "$repo/runtime/guest/objc_initializer.cpp" -Algorithm SHA256).Hash.ToLowerInvariant()
     guest_headers = @(Get-ChildItem -LiteralPath $sdk -File -Recurse | Sort-Object FullName | ForEach-Object {
         # Windows PowerShell 5.1 has no [System.IO.Path]::GetRelativePath.
         [ordered]@{ name = $_.FullName.Substring($sdkRoot.Length).TrimStart('\', '/').Replace('\', '/'); sha256 = (Get-FileHash -LiteralPath $_.FullName -Algorithm SHA256).Hash.ToLowerInvariant() }

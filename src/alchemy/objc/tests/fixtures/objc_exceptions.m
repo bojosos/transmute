@@ -20,9 +20,26 @@
 
 static int finally_runs;
 static Thrown *kept;
+static int initializations, subclass_initializations, intercepted;
+@interface RaisingInitializer : NSObject
++ (int)probe;
+@end
+@implementation RaisingInitializer
++ (void)initialize {
+    ++initializations;
+    @throw kept;
+}
++ (int)probe { return 73; }
+@end
+@interface AfterInitializer : RaisingInitializer
+@end
+@implementation AfterInitializer
++ (void)initialize { ++subclass_initializations; }
+@end
 static objc_exception_preprocessor previous;
 static id original;
 static id replace_exception(id value) {
+    ++intercepted;
     return previous(value) == original ? kept : value;
 }
 
@@ -84,6 +101,19 @@ int main(void) {
     } @catch (id unexpected) {
         return 6;
     }
+    // The provider calls +initialize on the guest's behalf. Only the
+    // original throw should run the preprocessor, even across that boundary.
+    intercepted = 0;
+    @try {
+        (void)[RaisingInitializer probe];
+        return 8;
+    } @catch (Thrown *value) {
+        if (value != kept || intercepted != 1) return 9;
+    } @catch (...) {
+        return 10;
+    }
+    if ([RaisingInitializer probe] != 73 || [AfterInitializer probe] != 73 ||
+        initializations != 1 || subclass_initializations != 1 || intercepted != 1) return 11;
     if (objc_setExceptionPreprocessor(previous) != replace_exception) return 7;
     [original release];
     // Every handler has finished: the exceptions no longer hold their objects.

@@ -24,7 +24,7 @@ jobs:
         uses: actions/cache@v4
         with:
           path: ${{ runner.temp }}/guest-llvm.tar
-          key: conformance-llvm-v1-${{ hashFiles('runtime/include/**', 'runtime/THIRD_PARTY_NOTICES.md', 'scripts/build_alchemy_llvm.ps1') }}
+          key: conformance-llvm-v1-${{ hashFiles('runtime/include/**', 'runtime/guest/**', 'runtime/THIRD_PARTY_NOTICES.md', 'scripts/build_alchemy_llvm.ps1') }}
       - name: Check out the pinned LLVM runtime sources
         if: steps.guest_cache.outputs.cache-hit != 'true'
         uses: actions/checkout@v5

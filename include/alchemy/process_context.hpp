@@ -225,6 +225,7 @@ public:
     [[nodiscard]] ObjectStore& objects() noexcept;
     void publish_image(ImageRuntimeInfo image);
     [[nodiscard]] std::vector<ImageRuntimeInfo> images() const;
+    [[nodiscard]] bool has_image_named(std::string_view filename) const;
     // Framework providers can already be registered in a pure libobjc
     // process. Their default forwarding handler belongs to Foundation,
     // and becomes active if the guest subsequently loads a framework.

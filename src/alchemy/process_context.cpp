@@ -702,6 +702,16 @@ std::vector<ImageRuntimeInfo> ProcessContext::images() const {
     return images_;
 }
 
+bool ProcessContext::has_image_named(std::string_view filename) const {
+    std::lock_guard lock(mutex_);
+    for (const auto& image : images_) {
+        std::string_view path = image.name;
+        if (const auto slash = path.find_last_of("/\\"); slash != path.npos) path.remove_prefix(slash + 1);
+        if (path == filename) return true;
+    }
+    return false;
+}
+
 void ProcessContext::register_finalizer(std::uint64_t function, std::uint64_t argument,
                                         std::uint64_t dso) {
     if (function == 0) throw std::invalid_argument("null guest finalizer");

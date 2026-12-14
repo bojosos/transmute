@@ -1466,6 +1466,28 @@ struct ObjcRuntime::Impl {
         }
         restore();
     }
+    // The guest runtime captures the primary exception before it would
+    // unwind into invoke_callback's synthetic frame. Transfer it to the
+    // nearest guest entry after unwinding the provider's own bookkeeping.
+    struct InitializerException final : std::exception {
+        Address primary, resume;
+        InitializerException(Address value, Address target) : primary(value), resume(target) {}
+        const char* what() const noexcept override { return "Objective-C initializer threw outside a guest call"; }
+    };
+    void invoke_initializer(Address implementation, Address receiver) {
+        // Keep host handlers and clients without an exception runtime on
+        // the direct path. In particular, never load a dylib for +initialize.
+        if (!handler_table.find(implementation) && process.has_image_named("libc++abi.dylib")) {
+            const auto run = cxx_runtime("___alchemy_objc_run_initializer");
+            const auto resume = run ? cxx_runtime("___alchemy_objc_resume_initializer") : 0;
+            if (resume) {
+                if (const auto primary = invoke_imp(run, {implementation, receiver, sel_initialize}))
+                    throw InitializerException(primary, resume);
+                return;
+            }
+        }
+        static_cast<void>(invoke_imp(implementation, {receiver, sel_initialize}));
+    }
     void initialize(Address address) {
         auto& value = class_record(address);
         if (value.metaclass || value.initialized.load(std::memory_order_acquire)) return;
@@ -1482,20 +1504,26 @@ struct ObjcRuntime::Impl {
             if (value.state != Class::State::fresh) return;
             value.state = Class::State::running; value.owner = std::this_thread::get_id();
         }
+        const auto complete = [&] {
+            { std::lock_guard lock(value.initialize_mutex); value.state = Class::State::complete; }
+            value.initialized.store(true, std::memory_order_release);
+            value.initialize_changed.notify_all();
+        };
         try {
             with_initializing_class(value.meta, [&] {
                 std::vector<std::pair<Address, Address>> observers;
                 { std::lock_guard lock(will_initialize_mutex); observers = will_initialize; }
                 for (const auto& [function, context] : observers) static_cast<void>(invoke_imp(function, {context, address}));
                 if (const auto entry = method(value.meta, sel_initialize)) {
-                    with_autorelease_pool([&] {
-                        static_cast<void>(invoke_imp(entry->implementation, {address, sel_initialize}));
-                    });
+                    with_autorelease_pool([&] { invoke_initializer(entry->implementation, address); });
                 }
             });
-            { std::lock_guard lock(value.initialize_mutex); value.state = Class::State::complete; }
-            value.initialized.store(true, std::memory_order_release);
-            value.initialize_changed.notify_all();
+            complete();
+        } catch (const InitializerException&) {
+            // A guest throw completes +initialize. Only the triggering
+            // message sees it, and later sends can initialize subclasses.
+            complete();
+            throw;
         } catch (...) {
             { std::lock_guard lock(value.initialize_mutex); value.initialize_error = std::current_exception(); value.state = Class::State::failed; }
             value.initialize_changed.notify_all(); throw;
@@ -3768,8 +3796,15 @@ struct ObjcRuntime::Impl {
     }
 
     void install() {
-        const auto function = [this](std::string name, transmute::GuestCallHandler handler) {
-            return process.install_function(std::move(name), std::move(handler), objc_library);
+        const auto function = [this](std::string name, auto handler) {
+            return process.install_function(std::move(name),
+                [this, handler = std::move(handler)](transmute::CpuState& s, transmute::GuestMemory& m) mutable {
+                    try { handler(s, m); }
+                    catch (const InitializerException& error) {
+                        s.x[0] = error.primary;
+                        redirect_to(s, error.resume);
+                    }
+                }, objc_library);
         };
         sel_retain = selector("retain"); sel_release = selector("release"); sel_autorelease = selector("autorelease");
         sel_retain_count = selector("retainCount"); sel_initiate_dealloc = selector("_objc_initiateDealloc");
@@ -3803,7 +3838,17 @@ struct ObjcRuntime::Impl {
             if (!dump_path.empty() && !dumped_first.exchange(true)) write_dump();
             Address forwarded{};
             const auto mode = static_cast<unsigned>(state.x[2]);
-            state.x[0] = lookup(state.x[0], state.x[1], mode, memory, caller, &forwarded);
+            try {
+                state.x[0] = lookup(state.x[0], state.x[1], mode, memory, caller, &forwarded);
+            } catch (const InitializerException& error) {
+                // Return through the slow dispatcher's normal epilogue to
+                // restore the caller's LR, stack and callee-saved state.
+                // Pass the primary in x0, even for an objc_super send.
+                memory.write64(state.sp, error.primary);
+                memory.write64(state.sp + 208, 0);
+                state.x[0] = error.resume;
+                return;
+            }
             // The slow path restores x0 and x15 from its frame (x0 at sp, x15 at sp + 208): a
             // forwarding target replaces the receiver, and _objc_msgForward's mode 3 must not
             // take the super sends' objc_super load.
