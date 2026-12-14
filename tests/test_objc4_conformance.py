@@ -155,6 +155,75 @@ class RecipeTests(unittest.TestCase):
         # The real support library defines TestRoot but cannot supply Sub1.
         self.assertIn("Sub1", objc4.verify_future_layout(executable, directory / "future0.dylib"))
 
+    def test_unload_mrc_recipe_and_relocated_helpers(self):
+        with tempfile.TemporaryDirectory(prefix="objc4 recipe's ") as temp:
+            root = Path(temp)
+            (root / "test").mkdir()
+            (root / "runtime").mkdir()
+            bundle = "$C{COMPILE}   $DIR/unload2.m -o unload2.bundle -bundle $C{FORCE_LOAD_ARCLITE} -L. -lunload5\n"
+            (root / "test/unload.m").write_text(
+                "// TEST_ENV XPC_SERVICES_UNAVAILABLE=1\nTEST_BUILD\n"
+                "$C{COMPILE} $DIR/unload5.m -o libunload5.dylib -dynamiclib -install_name /usr/lib/libz.1.dylib\n"
+                "$C{COMPILE} $DIR/unload4.m -o unload4.dylib -dynamiclib\n"
+                "$C{COMPILE_C} $DIR/unload3.c -o unload3.dylib -dynamiclib\n" + bundle +
+                "$C{COMPILE} $DIR/unload.m -o unload.exe -framework Foundation\nEND\n")
+            (root / "test/other.m").write_text("TEST_BUILD\n" + bundle + "END\n")
+            ctx = SimpleNamespace(out=root / "out", source=lambda _: root,
+                                  clang="clang", cflags=lambda **_: ["-O1"])
+
+            def emit(command, directory):
+                (directory / command[command.index("-o") + 1]).touch()
+                return ""
+
+            with patch.object(objc4, "run_in", side_effect=emit) as run, \
+                    patch.object(objc4, "verify_unload_layout", return_value="") as verify, \
+                    patch("sys.stdout", new_callable=io.StringIO):
+                objc4.c.cmd_build(ctx, "objc4", objc4, None)
+            build = ctx.out / "objc4/build/unload"
+            verify.assert_called_once_with(build)
+            outputs = ["libunload5.dylib", "unload4.dylib", "unload3.dylib", "unload2.bundle", "unload.exe"]
+            self.assertEqual(run.call_count, len(outputs))
+            for invocation, output, source in zip(run.call_args_list, outputs,
+                                                   ["unload5.m", "unload4.m", "unload3.c", "unload2.m", "unload.m"]):
+                command, directory = invocation.args
+                self.assertEqual(directory, build)
+                self.assertEqual(command[command.index("-o") + 1], output)
+                self.assertEqual(command[command.index("-x") + 1], "c" if source.endswith(".c") else "objective-c")
+                self.assertIn((ctx.out / "objc4/test" / source).as_posix(), command)
+                self.assertNotIn("-fobjc-arc", command)
+                self.assertNotIn("$C{FORCE_LOAD_ARCLITE}", command)
+            self.assertEqual(run.call_args_list[0].args[0][-2:], ["-install_name", "/usr/lib/libz.1.dylib"])
+            self.assertEqual(run.call_args_list[3].args[0][-3:], ["-bundle", "-L.", "-lunload5"])
+            self.assertEqual(run.call_args_list[4].args[0][-2:], ["-framework", "Foundation"])
+
+            ctx.out = ctx.out.rename(root / "native run")
+            tests = {test.name: test for test in objc4.c.load_tests(ctx, "objc4")}
+            self.assertTrue(tests["objc4/other"].skip)
+            unload = tests["objc4/unload"]
+            self.assertFalse(unload.skip or unload.build_error)
+            self.assertEqual(unload.env["XPC_SERVICES_UNAVAILABLE"], "1")
+            self.assertEqual(unload.exe, unload.cwd / "unload.exe")
+            self.assertEqual({p.name for p in unload.cwd.iterdir()}, set(outputs))
+
+    def test_unload_rejects_empty_arc_program_and_missing_bundle(self):
+        with tempfile.TemporaryDirectory() as temp:
+            directory = Path(temp)
+            (directory / "unload.exe").touch()
+            imports = []
+            main = SimpleNamespace(filetype=2, symbols=lambda: (imports, []))
+            with patch.object(objc4, "macho_reader", return_value=SimpleNamespace(MachO=lambda _: main)):
+                self.assertIn("MRC", objc4.verify_unload_layout(directory))
+                imports.extend((name, "flat", False) for name in ("_dlopen", "_dlclose", "_objc_copyImageNames"))
+                self.assertIn("unload2.bundle", objc4.verify_unload_layout(directory))
+
+    @unittest.skipUnless(os.environ.get("ALCHEMY_CONFORMANCE_OUT"), "needs the conformance build")
+    def test_unload_requires_all_five_real_mach_o_outputs(self):
+        ctx = SimpleNamespace(out=Path(os.environ["ALCHEMY_CONFORMANCE_OUT"]))
+        test = next(t for t in objc4.c.load_tests(ctx, "objc4") if t.name == "objc4/unload")
+        self.assertFalse(test.skip, test.skip)
+        self.assertFalse(test.build_error, test.build_error)
+        self.assertEqual(objc4.verify_unload_layout(test.cwd), "")
+
     def test_guest_paths_survive_changing_to_the_case_directory(self):
         ctx = objc4.c.Context(SimpleNamespace(command="run", sources="sources", out="out", native=False,
                                               jobs=1, alchemy="bin/alchemy-fx", llvm_source="llvm",
@@ -232,6 +301,13 @@ class RecipeTests(unittest.TestCase):
 
 
 class OutputTests(unittest.TestCase):
+    def test_unload_rejects_arc_warning_even_with_success_marker(self):
+        with patch.object(objc4, "expectation", return_value={}):
+            for output, status in (("OK: unload.m\n", "PASS"),
+                                   ("WARN: rdar://11368528 confused by Foundation\nOK: unload.m\n", "FAIL")):
+                result = objc4.c.Result("objc4/unload", "PASS", 0, 0, "", output)
+                self.assertEqual(objc4.classify(result, None).status, status)
+
     def test_run_output_preserves_indentation_and_requires_the_whole_transcript(self):
         source = "TEST_RUN_OUTPUT\nClasses:\n  A\n  B\n\nOK: example\nEND\n"
         expected = objc4.multiline("TEST_RUN_OUTPUT", source)

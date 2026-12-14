@@ -5,7 +5,7 @@ TEST_RUN_OUTPUT (a regex the output must match), TEST_CRASHES and TEST_DISABLED.
 TEST_BUILD the test is compiled alone. A run passes when its output is exactly "OK: <name>"
 (test.h's succeed()) or matches TEST_RUN_OUTPUT, with no "BAD:" line. The configuration is
 test.pl's default for macOS arm64: MEM=arc unless the test allows only mrc
-or the ARC branch of future.m would omit every assertion.
+or the ARC branch of future.m or unload.m would omit every assertion.
 
 Not supported, so SKIP: Swift tests, and TEST_BUILD recipes that use the shell (pipes, redirection)
 or test.pl variables with no conformance equivalent (TESTLIB, XCRUN, SDK_PATH, ...).
@@ -86,13 +86,18 @@ def allowed(values, value):
     return value not in negative and (not positive or value in positive)
 
 
-def verify_future_layout(executable, helper):
-    """Require the MRC program and a real, patchable classref to the helper's own Sub1."""
+def macho_reader():
     # Use the same Mach-O reader as the app inventory, including its classic
     # and chained fixup decoding. The driver runs with python -I.
     spec = importlib.util.spec_from_file_location("alchemy_objc_gap_scan", c.HERE.parent / "alchemy_objc_gap_scan.py")
     scan = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(scan)
+    return scan
+
+
+def verify_future_layout(executable, helper):
+    """Require the MRC program and a real, patchable classref to the helper's own Sub1."""
+    scan = macho_reader()
     try:
         main = scan.MachO(executable.read_bytes())
         if main.filetype != 2 or not any(name == "_objc_getFutureClass" for name, _, _ in main.symbols()[0]):
@@ -115,6 +120,41 @@ def verify_future_layout(executable, helper):
             return f"{helper.name} has no __objc_classrefs slot pointing to its own Sub1 class"
     except (OSError, ValueError, IndexError, struct.error) as error:
         return f"cannot verify future Mach-O layout: {error}"
+    return ""
+
+
+def verify_unload_layout(directory):
+    """Require the real unload loop and the distinct fixtures it loads or links against."""
+    scan = macho_reader()
+
+    def image(name, filetype):
+        result = scan.MachO((directory / name).read_bytes())
+        if result.filetype != filetype:
+            raise ValueError(f"{name} has Mach-O file type {result.filetype}, expected {filetype}")
+        return result
+
+    try:
+        main = image("unload.exe", 2)
+        imports = {name for name, _, _ in main.symbols()[0]}
+        if not {"_dlopen", "_dlclose", "_objc_copyImageNames"}.issubset(imports):
+            return "unload.exe lacks the bundle load and unload checks (MRC branch required)"
+        bundle = image("unload2.bundle", 8)
+        if not bundle.section("__objc_classlist") or not bundle.section("__objc_protolist"):
+            return "unload2.bundle lacks its Objective-C classes or protocol"
+        if not image("unload3.dylib", 6).section("__objc_imageinfo"):
+            return "unload3.dylib lacks __objc_imageinfo"
+        if not image("unload4.dylib", 6).section("__objc_foo"):
+            return "unload4.dylib lacks __objc_foo"
+        # The link-time helper supplies the weak superclass. Its install
+        # name deliberately resolves to a different library at run time.
+        helper = image("libunload5.dylib", 6)
+        missing = "_OBJC_CLASS_$_ClassThatIsWeakImportAndMissing"
+        if helper.install_name != "/usr/lib/libz.1.dylib" or missing not in helper.symbols()[1]:
+            return "libunload5.dylib lacks its expected install name or superclass"
+        if (missing, helper.install_name, True) not in bundle.symbols()[0]:
+            return "unload2.bundle lacks the weak superclass import from libunload5.dylib"
+    except (OSError, ValueError, IndexError, struct.error) as error:
+        return f"cannot verify unload Mach-O layout: {error}"
     return ""
 
 
@@ -195,10 +235,11 @@ def build(ctx):
                 return test, "SKIP", f"TEST_CONFIG {key}={','.join(values)}"
         if language == "swift":
             return test, "SKIP", "Swift test"
-        # future.m's ARC main just warns and exits successfully. Compile its
+        # Both ARC mains just warn and exit successfully. Compile each
         # whole recipe under manual reference counting to exercise the API.
         future = path.name == "future.m"
-        mem = "arc" if not future and allowed(conds["MEM"], "arc") else "mrc"
+        unload = path.name == "unload.m"
+        mem = "arc" if not (future or unload) and allowed(conds["MEM"], "arc") else "mrc"
         env = {}
         m = re.search(r"\bTEST_ENV\b(.*)$", text, re.M)
         if m:
@@ -209,12 +250,19 @@ def build(ctx):
         recipe = multiline("TEST_BUILD", text)
         if recipe:
             script = recipe[0]
+            if unload:
+                # test.pl still requests Apple's legacy archive on arm64.
+                # Our macOS 11 MRC bundle needs no ARC compatibility library.
+                # Only consume the token on the pinned helper link command.
+                bundle_link = "$C{COMPILE} $DIR/unload2.m -o unload2.bundle -bundle $C{FORCE_LOAD_ARCLITE} -L. -lunload5"
+                script = "\n".join(line.replace("$C{FORCE_LOAD_ARCLITE}", "") if line.split() == bundle_link.split()
+                                   else line for line in script.splitlines())
             if UNSUPPORTED_VARS.search(script) or re.search(r"[|;>`]|&&", script.replace("2>&1", "")):
                 return test, "SKIP", "TEST_BUILD recipe needs the shell or test.pl internals"
             commands = []
             source_dir = str(testdir).replace("\\", "/")
-            if future:
-                source_dir = shlex.quote(source_dir)  # future's recipe uses unquoted $DIR/input.m
+            if future or unload:
+                source_dir = shlex.quote(source_dir)  # these recipes use unquoted $DIR/input.m
             for line in script.splitlines():
                 line = line.strip()
                 # OBJDIR is the already created working directory. Windows
@@ -260,6 +308,8 @@ def build(ctx):
                 break
         if future and not test.build_error:
             test.build_error = verify_future_layout(test.exe, builddir / "future2.dylib")
+        if unload and not test.build_error:
+            test.build_error = verify_unload_layout(builddir)
         # A TEST_RUN_OUTPUT block may list alternatives separated by a line holding only OR.
         expected = [alt for block in multiline("TEST_RUN_OUTPUT", text) for alt in re.split(r"\nOR\n", block)]
         output_filter = re.search(r"(?m)^[ \t]*TEST_RUN_OUTPUT_FILTER[ \t]+(.+)$", text)
@@ -306,6 +356,11 @@ def classify(result, ctx):
     omit = re.compile(info["output_filter"]) if info.get("output_filter") else None
     filtered = []
     for line in result.output.splitlines():
+        # Also reject an old ARC binary if its transcript is reclassified
+        # without the current build-time import checks.
+        if result.name == "objc4/unload" and result.exit_code == 0 and line == "WARN: rdar://11368528 confused by Foundation":
+            result.status, result.detail = "FAIL", "unload.m took the ARC branch without testing bundle unloading"
+            return result
         if line.startswith(("VERBOSE: ", "WARN:")) or re.match(r"^alchemy(-fx)?: (warning|note|info)", line):
             continue
         if omit and not line.startswith(("BAD:", "OK:")) and omit.search(line):

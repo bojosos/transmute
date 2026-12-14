@@ -112,9 +112,9 @@ jobs:
           path: ${{ runner.temp }}/out
 
       - name: Restore execute permissions
-        # Artifacts do not keep file modes; the programs and test libraries have no extension or .so/.dylib/.exe.
+        # Restore the guest programs and their dynamically loaded libraries and bundles.
         run: |
-          python3 -I -c "import os, pathlib, sys; [os.chmod(p, 0o755) for p in pathlib.Path(sys.argv[1]).rglob('*') if p.is_file() and p.suffix in ('', '.exe', '.so', '.dylib')]" "$RUNNER_TEMP/out"
+          python3 -I -c "import os, pathlib, sys; [os.chmod(p, 0o755) for p in pathlib.Path(sys.argv[1]).rglob('*') if p.is_file() and p.suffix in ('', '.exe', '.so', '.dylib', '.bundle')]" "$RUNNER_TEMP/out"
 
       - name: Run suites natively
         run: |
