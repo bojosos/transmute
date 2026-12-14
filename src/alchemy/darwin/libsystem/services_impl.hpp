@@ -1797,6 +1797,7 @@ public:
         host::Handle native;   // a host::files handle (empty: none)
         int standard{-1};
         bool readable{}, writable{}, directory{}, cloexec{}, random_device{}, pipe{}, null_device{};
+        bool popen_endpoint{}; // descriptor-local, set before publication and never copied by dup
         // Pipe status flags (O_NONBLOCK), shared by every descriptor of the open pipe end.
         std::shared_ptr<std::atomic<std::uint32_t>> pipe_status;
         std::atomic<bool> closed{};
@@ -3539,7 +3540,8 @@ public:
     std::uint64_t pipe_write(transmute::GuestMemory& memory, const std::shared_ptr<File>& record, std::uint64_t address, std::uint64_t size);
     std::uint16_t pipe_ready(const std::shared_ptr<File>& record, std::uint16_t events);
     std::uint64_t pipe_available(const std::shared_ptr<File>& record);
-    std::array<int, 2> create_pipe(bool cloexec);
+    enum class PopenEnd { none, reader, writer };
+    std::array<int, 2> create_pipe(bool cloexec, PopenEnd parent_end = PopenEnd::none);
     std::array<SignalAction, 32>& signal_table();
     // Called with mutex held. A fork worker owns a separate writable environ.
     std::uint64_t environment_location(transmute::GuestMemory& memory);

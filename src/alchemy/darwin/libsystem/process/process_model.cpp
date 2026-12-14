@@ -328,7 +328,7 @@ ExecEnvironment DarwinServices::Impl::exec_environment() {
 }
 
 // ---- pipes ----------------------------------------------------------------------------------
-std::array<int, 2> DarwinServices::Impl::create_pipe(bool cloexec) {
+std::array<int, 2> DarwinServices::Impl::create_pipe(bool cloexec, PopenEnd parent_end) {
     const auto ends = host::files::create_pipe();
     if (!ends) throw ServiceError{file_failure(ends.error())};
     const auto read_native = ends->read, write_native = ends->write;
@@ -337,6 +337,7 @@ std::array<int, 2> DarwinServices::Impl::create_pipe(bool cloexec) {
         record->native = native; record->pipe = true;
         record->readable = reading; record->writable = !reading; record->flags = reading ? 0 : 1;
         record->cloexec = cloexec;
+        record->popen_endpoint = parent_end == (reading ? PopenEnd::reader : PopenEnd::writer);
         record->pipe_status = std::make_shared<std::atomic<std::uint32_t>>(0);
         return record;
     };
@@ -596,15 +597,10 @@ Overlay snapshot_table(Impl& impl, std::filesystem::path cwd, std::uint64_t umas
         result.slots[index] = {std::move(standard), impl.standard_cloexec[static_cast<std::size_t>(index)]};
     }
     for (const auto& [descriptor, record] : impl.files) {
-        if (record->closed) continue;
+        // A later popen excludes the original pipe endpoint only. pclose can
+        // free its number for reuse before the old FILE leaves the stream table.
+        if (record->closed || (for_popen && record->popen_endpoint)) continue;
         result.slots[descriptor] = {record, record->cloexec};
-    }
-    // A shell started by popen must close every earlier popen endpoint,
-    // even if the caller kept it open across ordinary execs. Inheriting a
-    // writer here can prevent the earlier command from ever seeing EOF.
-    if (for_popen) {
-        for (const auto& entry : impl.streams)
-            if (entry.second.popen_pid) result.slots.erase(entry.second.descriptor);
     }
     return result;
 }
@@ -2082,7 +2078,7 @@ void DarwinServices::Impl::install_process_services() {
         const bool reading = !mode.empty() && mode[0] == 'r';
         if (mode.empty() || (mode[0] != 'r' && mode[0] != 'w') || mode.find_first_not_of("rwe", 1) != std::string::npos ||
             mode.find_first_of("rw", 1) != std::string::npos) throw ServiceError{einval};
-        const auto ends = create_pipe(true);
+        const auto ends = create_pipe(true, reading ? PopenEnd::reader : PopenEnd::writer);
         const int ours = reading ? ends[0] : ends[1], theirs = reading ? ends[1] : ends[0];
         std::uint64_t address{};
         try {
