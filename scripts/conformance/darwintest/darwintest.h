@@ -313,17 +313,19 @@ int _t_current_result(void);
         int _t_err = _t_e == -1 ? errno : _t_e; \
         _t_result_errno(_t_e == 0, assert, __FILE__, __LINE__, #e " == 0", _t_err, __VA_ARGS__); \
     } while (0)
+/* A check may take an already computed result (for example the pid in
+ * Libc's forkpty test). Preserve its errno and capture it before any logging. */
 #define _T_POSIX_SUCCESS(assert, e, ...) do { \
-        errno = 0; long long _t_v = (long long)(e); int _t_err = errno; \
+        long long _t_v = (long long)(e); int _t_err = errno; \
         _t_result_errno(_t_v != -1, assert, __FILE__, __LINE__, #e " != -1", _t_err, __VA_ARGS__); \
     } while (0)
 #define _T_POSIX_FAILURE(assert, e, want, ...) do { \
-        errno = 0; long long _t_v = (long long)(e); int _t_err = errno; \
+        long long _t_v = (long long)(e); int _t_err = errno; \
         _t_result_errno(_t_v == -1 && _t_err == (want), assert, __FILE__, __LINE__, \
                         #e " == -1 && errno == " #want, _t_err, __VA_ARGS__); \
     } while (0)
 #define _T_POSIX_NOTNULL(assert, e, ...) do { \
-        errno = 0; const void *_t_p = (const void *)(e); int _t_err = errno; \
+        const void *_t_p = (const void *)(e); int _t_err = errno; \
         _t_result_errno(_t_p != NULL, assert, __FILE__, __LINE__, #e " != NULL", _t_err, __VA_ARGS__); \
     } while (0)
 #define T_EXPECT_POSIX_ZERO(e, ...) _T_POSIX_ZERO(0, e, __VA_ARGS__)

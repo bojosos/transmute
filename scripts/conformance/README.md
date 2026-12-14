@@ -212,7 +212,10 @@ Gaps and substitutes:
   as `swift-core-objc4-windows` and `swift-core-objc4-linux` and leave the normal baseline unchanged.
 - `libc_apple` and `libpthread` use `darwintest/`, a darwintest-compatible harness. darwintest is not
   open source; the harness implements the macros the way the open-source tests use them. Each
-  `T_DECL` is one test, run as `<program> <case>`. Both suites use the upstream
+  `T_DECL` is one test, run as `<program> <case>`. POSIX checks accept both
+  direct calls and saved results. They sample `errno` immediately after
+  evaluating the argument so that a saved failure, as in Libc's `forkpty`
+  test, retains the error from the call. Both suites use the upstream
   GNU C11 mode. Defining `_DARWIN_C_SOURCE` globally here would select the
   unlimited-stream ABI for `fdopen`, invalidating Libc's stream-limit checks
   even on macOS. Individual sources can still request that ABI.
