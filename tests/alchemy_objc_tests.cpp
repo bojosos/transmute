@@ -337,6 +337,83 @@ void test_exchange_cache() {
     }
     for (const auto obj : {a, b, c}) f.call("_objc_release", {obj});
 }
+void test_weak_destination_reuse() {
+    Fixture f;
+    const auto cls = f.runtime.find_class("NSObject");
+    const auto old = f.runtime.allocate(cls), current = f.runtime.allocate(cls);
+    const auto slot = f.process.allocate_guest(32), copied = slot + 8, moved = slot + 16, source = slot + 24;
+    for (const auto dest : {slot, copied, moved}) {
+        f.call("_objc_initWeak", {dest, old});
+        // Reused storage has an arbitrary bit pattern until initialized.
+        f.engine.write64(dest, 0x100);
+    }
+    f.call("_objc_initWeakOrNil", {slot, current});
+    f.call("_objc_copyWeak", {copied, slot});
+    f.call("_objc_initWeak", {source, current});
+    f.call("_objc_moveWeak", {moved, source});
+    // A failed destination write must leave both registrations intact.
+    constexpr Address protected_slot = 0x300000000ULL;
+    f.engine.map_memory(protected_slot, 8);
+    f.call("_objc_initWeak", {protected_slot, old});
+    f.engine.set_memory_access(protected_slot, true, false, false);
+    bool failed{};
+    try { f.call("_objc_moveWeak", {protected_slot, moved}); }
+    catch (const std::runtime_error&) { failed = true; }
+    f.engine.set_memory_access(protected_slot, true, true, false);
+    require(failed && f.engine.read64(protected_slot) == old && f.engine.read64(moved) == current,
+            "weak move modified storage on a destination write fault");
+    f.call("_objc_release", {old});
+    require(!f.engine.read64(protected_slot) && f.engine.read64(slot) == current && f.engine.read64(copied) == current &&
+            f.engine.read64(moved) == current && !f.engine.read64(source),
+            "retiring a former weak target disturbed reused destinations");
+    f.call("_objc_release", {current});
+    require(!f.engine.read64(slot) && !f.engine.read64(copied) && !f.engine.read64(moved),
+            "weak initialization, copy or move lost a reused destination");
+    f.engine.unmap_memory(protected_slot);
+}
+void test_weak_store_callbacks(bool rename) {
+    Fixture f;
+    const auto base = f.runtime.register_native_class("WeakBase", f.runtime.find_class("NSObject"));
+    const auto child = f.runtime.register_native_class("WeakChild", base);
+    bool allow = true;
+    unsigned checks{}, notifications{};
+    static_cast<void>(f.runtime.add_native_method(base, "allowsWeakReference", [&](auto& s, auto&) {
+        ++checks;
+        s.x[0] = allow;
+    }, false, "B@:"));
+    const auto object = f.runtime.allocate(child), slot = f.process.allocate_guest(8);
+    const auto notify = f.runtime.selector("_setWeaklyReferenced"), types = f.string("v@:");
+    const auto imp = f.engine.register_guest_call([&](auto& s, auto& m) {
+        require(s.x[0] == object && s.x[1] == notify && m.read64(slot) == object, "weak callback before publication");
+        const auto loaded = f.call("_objc_loadWeakRetained", {slot});
+        require(loaded == object, "weak callback could not load its slot");
+        f.call("_objc_release", {loaded});
+        ++notifications;
+    });
+    Address descriptor{};
+    if (rename) {
+        const auto pending = f.runtime.selector("pendingWeakNotification");
+        require(f.call("_class_addMethod", {base, pending, imp, types}), "add writable weak callback method");
+        descriptor = f.call("_class_getInstanceMethod", {base, pending});
+        require(descriptor, "missing weak callback descriptor");
+    }
+    require(f.call("_objc_initWeak", {slot, object}) == object && f.call("_objc_storeWeak", {slot, object}) == object &&
+            checks == 2 && !notifications, "unchanged weak store skipped eligibility check");
+    // Both an API addition and an in-place selector edit on the superclass
+    // must be visible after the subclass missed the notification method.
+    if (rename) f.engine.write64(descriptor, notify);
+    else require(f.call("_class_addMethod", {base, notify, imp, types}), "install weak callback after initial misses");
+    require(f.call("_objc_storeWeak", {slot, object}) == object && f.call("_objc_storeWeakOrNil", {slot, object}) == object &&
+            checks == 4 && notifications == 2, "unchanged weak stores missed an inherited callback");
+    allow = false;
+    require(!f.call("_objc_storeWeakOrNil", {slot, object}) && !f.engine.read64(slot) &&
+            checks == 5 && notifications == 2, "rejected weak store retained or notified its prior target");
+    allow = true;
+    require(f.call("_objc_storeWeak", {slot, object}) == object && checks == 6 && notifications == 3,
+            "weak store after rejection failed");
+    f.call("_objc_release", {object});
+    require(!f.engine.read64(slot), "weak callback leaked the target or lost the registration");
+}
 void test_ownership_and_pools() {
     Fixture f; unsigned destroyed{};
     const auto cls = f.runtime.register_native_class("Ownership", f.runtime.find_class("NSObject"));
@@ -2168,6 +2245,9 @@ int main() {
         test_arm64_instance_layout(alchemy::ObjcRuntime::IsaMode::legacy_sdk);
         test_tagged_pointers();
         test_exchange_cache();
+        test_weak_destination_reuse();
+        test_weak_store_callbacks(false);
+        test_weak_store_callbacks(true);
         test_ownership_and_pools();
         test_registration_pool();
         test_autorelease_lifetime();

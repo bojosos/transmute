@@ -308,6 +308,7 @@ struct ObjcRuntime::Impl {
         bool cache_disabled{};
         // (generation << 2) | 1 for the root implementations, | 2 for overrides.
         std::atomic<std::uint64_t> default_rr{0}, default_alloc{0}, default_core{0};
+        std::atomic<std::uint64_t> missing_weak_notification{0};
         unsigned reported_custom{}; // Last observed custom method groups, under mutex.
         // .cxx_construct IMPs root first and .cxx_destruct IMPs leaf first,
         // valid while hooks_generation matches (runtime lock).
@@ -1014,7 +1015,8 @@ struct ObjcRuntime::Impl {
         if (value.module && !value.metaclass && process.main_engine().read64(value.address + 8) == value.address)
             fatal_error("Memory corruption in class list.");
     }
-    std::optional<Method> method(Address start, Address sel, bool own = false) {
+    std::optional<Method> method(Address start, Address sel, bool own = false,
+                                 std::atomic<std::uint64_t>* missing = nullptr) {
         std::lock_guard lock(mutex);
         // Metadata validation rejects cyclic superclass chains; the bound guards runtime additions.
         for (std::uint32_t depth = 0; start; ++depth) {
@@ -1022,9 +1024,13 @@ struct ObjcRuntime::Impl {
             const auto value = cls(start);
             if (!own) check_superclass(*value);
             if (const auto found = find_method(*value, sel); found != value->methods.end()) return found->second;
+            // Guest edits to a writable Method's selector can introduce a
+            // match without a runtime mutation or a generation change.
+            if (value->has_dynamic_methods) missing = nullptr;
             if (own) break;
             start = value->super;
         }
+        if (missing) missing->store(generation.load(std::memory_order_relaxed), std::memory_order_release);
         return {};
     }
     // ---- method cache ---------------------------------------------------------
@@ -1127,10 +1133,11 @@ struct ObjcRuntime::Impl {
     }
     // The IMP for instances of `address` (lookup from that class), cached
     // once the class is initialized; 0 when there is no method.
-    Address class_imp(Address address, Address sel) {
+    Address class_imp(Address address, Address sel, std::atomic<std::uint64_t>* missing = nullptr) {
+        if (missing && missing->load(std::memory_order_acquire) == generation.load(std::memory_order_acquire)) return 0;
         if (const auto imp = cache_probe(address, sel)) return imp;
         std::lock_guard lock(mutex);
-        const auto entry = method(address, sel);
+        const auto entry = method(address, sel, false, cache_enabled ? missing : nullptr);
         if (!entry) return 0;
         auto& value = class_record(address);
         if (!value.metaclass && value.initialized.load(std::memory_order_acquire)) cache_fill(value, sel, entry->implementation);
@@ -1529,7 +1536,7 @@ struct ObjcRuntime::Impl {
     }
     void copy_weak(Address destination, Address source) {
         const auto object = load_weak_retained(source);
-        try { static_cast<void>(store_weak(destination, object, true)); } catch (...) { release(object); throw; }
+        try { static_cast<void>(store_weak(destination, object)); } catch (...) { release(object); throw; }
         release(object);
     }
     Address read_ivar(transmute::GuestMemory& memory, Address object, Address ivar, Address caller = 0) {
@@ -1541,7 +1548,7 @@ struct ObjcRuntime::Impl {
     void write_ivar(transmute::GuestMemory& memory, Address object, Address ivar, Address value, bool strong_default) {
         if (!object || !ivar) return;
         const auto [offset, kind] = ivar_access(object_class(object), ivar, memory);
-        if (kind == IvarOwnership::weak) store_weak(object + offset, value, false);
+        if (kind == IvarOwnership::weak) store_weak(object + offset, value);
         else if (kind == IvarOwnership::strong || (kind == IvarOwnership::unknown && strong_default))
             store_strong(memory, object + offset, value);
         else memory.write64(object + offset, value);
@@ -2419,25 +2426,34 @@ struct ObjcRuntime::Impl {
     }
     bool heap_block(Address block) { return (process.calling_engine().read32(block + 8) & block_needs_free) != 0; }
     // ---- weak references ----------------------------------------------------------
-    void weak_unregister(Address location) {
+    // Called with weak_mutex held. Even an uninitialized destination can
+    // reuse a registered address. Consult only the side tables for its old
+    // target, never the bytes at the destination.
+    void weak_set_target(Address location, WeakTarget target) {
         const auto found = weak_targets.find(location);
-        if (found == weak_targets.end()) return;
-        if (const auto referrers = weak_referrers.find(found->second.object); referrers != weak_referrers.end()) {
-            auto& list = referrers->second;
-            list.erase(std::remove(list.begin(), list.end(), location), list.end());
-            if (list.empty()) weak_referrers.erase(referrers);
+        if (found != weak_targets.end()) {
+            if (found->second.object == target.object) {
+                // Still refresh the ownership route after a class change.
+                found->second = target;
+                return;
+            }
+            if (const auto referrers = weak_referrers.find(found->second.object); referrers != weak_referrers.end()) {
+                auto& list = referrers->second;
+                std::erase(list, location);
+                if (list.empty()) weak_referrers.erase(referrers);
+            }
+            if (target.object) found->second = target;
+            else weak_targets.erase(found);
+        } else if (target.object) {
+            weak_targets.emplace(location, target);
         }
-        weak_targets.erase(found);
-    }
-    void weak_register(Address location, WeakTarget target) {
-        weak_targets[location] = target;
-        weak_referrers[target.object].push_back(location);
+        if (target.object) weak_referrers[target.object].push_back(location);
     }
     bool is_block(Address object) { return object && !immortal(object) && class_record(object_class(object)).block; }
     // Blocks keep their references in their flag word. For other objects the
     // store implements NSObject's default checks, unless the guest overrides
     // either the weak method or the lower-level method that it delegates to.
-    Address store_weak(Address location, Address object, bool initializing, bool or_nil = false) {
+    Address store_weak(Address location, Address object, bool or_nil = false) {
         if (!location) throw std::runtime_error("Objective-C weak reference has a null location");
         const bool tracked = object && !immortal(object);
         const auto cls = tracked ? object_class(object) : 0;
@@ -2448,7 +2464,11 @@ struct ObjcRuntime::Impl {
             const auto allows = class_imp(cls, sel_allows_weak);
             if (allows && (allows != root_allows_weak || class_imp(cls, sel_is_deallocating) != root_is_deallocating)
                 && !(invoke_imp(allows, {object, sel_allows_weak}) & 0xff)) object = 0;
-            if (object && !default_rr(class_record(cls))) notify = class_imp(cls, sel_set_weakly_referenced);
+            if (object) {
+                auto& value = class_record(cls);
+                if (!default_rr(value))
+                    notify = class_imp(cls, sel_set_weakly_referenced, &value.missing_weak_notification);
+            }
             // swift_allocObject instances own their reference counts. They
             // may have no ObjectStore entry or just a forwarding CF bridge.
             // Swift's _setWeaklyReferenced opts in to objc_destructInstance,
@@ -2463,12 +2483,10 @@ struct ObjcRuntime::Impl {
         }
         {
             std::lock_guard lock(weak_mutex);
-            if (!initializing) weak_unregister(location);
-            else weak_targets.erase(location);
             if (block) { if (!blocks_call("___alchemy_block_weak", object)) object = 0; }
             else if (tracked && object && !process.objects().mark_weakly_referenced(object) && !external_retain) object = 0;
             process.calling_engine().write64(location, object);
-            if (tracked && object) weak_register(location, {object, external_retain, block});
+            weak_set_target(location, {tracked ? object : 0, external_retain, block});
         }
         if (tracked && !block && !object && !or_nil) {
             std::ostringstream error;
@@ -2522,19 +2540,19 @@ struct ObjcRuntime::Impl {
         if (!location) return;
         std::lock_guard lock(weak_mutex);
         // Destruction unregisters the address without changing its storage.
-        weak_unregister(location);
+        weak_set_target(location, {});
     }
     void move_weak(Address destination, Address source) {
+        if (destination == source) return;
         std::lock_guard lock(weak_mutex);
         auto& memory = process.calling_engine();
         const auto object = memory.read64(source);
         const auto found = weak_targets.find(source);
         const auto target = found != weak_targets.end() ? found->second : WeakTarget{};
-        if (found != weak_targets.end()) weak_unregister(source);
-        weak_targets.erase(destination);
         memory.write64(destination, object);
-        if (object && target.object == object) weak_register(destination, target);
+        weak_set_target(destination, target.object == object ? target : WeakTarget{});
         memory.write64(source, 0);
+        weak_set_target(source, {});
     }
     std::string diagnostic_prefix() {
         Address pid{};
@@ -5080,10 +5098,10 @@ struct ObjcRuntime::Impl {
             if (s.x[0]) end_instance(s.x[0], true);
             s.x[0] = 0; });
         cleanup = function("___alchemy_objc_cleanup", [this](auto&, auto&) { cleanup_thread(*process.current_thread()); });
-        function("_objc_initWeak", [this](auto& s, auto&) { s.x[0] = store_weak(s.x[0], s.x[1], true); });
-        function("_objc_storeWeak", [this](auto& s, auto&) { s.x[0] = store_weak(s.x[0], s.x[1], false); });
-        function("_objc_initWeakOrNil", [this](auto& s, auto&) { s.x[0] = store_weak(s.x[0], s.x[1], true, true); });
-        function("_objc_storeWeakOrNil", [this](auto& s, auto&) { s.x[0] = store_weak(s.x[0], s.x[1], false, true); });
+        function("_objc_initWeak", [this](auto& s, auto&) { s.x[0] = store_weak(s.x[0], s.x[1]); });
+        function("_objc_storeWeak", [this](auto& s, auto&) { s.x[0] = store_weak(s.x[0], s.x[1]); });
+        function("_objc_initWeakOrNil", [this](auto& s, auto&) { s.x[0] = store_weak(s.x[0], s.x[1], true); });
+        function("_objc_storeWeakOrNil", [this](auto& s, auto&) { s.x[0] = store_weak(s.x[0], s.x[1], true); });
         function("_objc_loadWeakRetained", [this](auto& s, auto&) { s.x[0] = load_weak_retained(s.x[0]); });
         // Synthesized MRC weak getters can tail-call objc_loadWeak. An ARC
         // caller can then immediately claim the temporary retain.
