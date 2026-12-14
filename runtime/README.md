@@ -173,10 +173,10 @@ The C++ ABI is LLVM's stable version 1 in namespace `__1`. Matching these names
 does not prove compatibility with Apple's libc++ variants. Stock applications
 still require symbol and object-layout validation against their dependencies.
 Unavailable strong imports fail before guest startup. Guest unwinders cannot
-walk arbitrary host service callbacks. For an Objective-C `+initialize`
-method, [a guest helper](guest/objc_initializer.cpp) in Alchemy's libc++abi
-captures the primary exception. After the provider finishes initialization,
-the guest dispatcher rethrows it on the original caller's stack. Rebuild the
+walk arbitrary host service callbacks. For Objective-C `+initialize`,
+`+resolveClassMethod:` and `+resolveInstanceMethod:`, [guest helpers](guest/objc_initializer.cpp)
+in Alchemy's libc++abi capture the primary exception. After the provider
+finishes its work, the guest rethrows it on the original caller's stack. Rebuild the
 guest ABI library to use this path with an older runtime directory.
 
 The LLVM libraries retain Apache-2.0 with LLVM-exception licensing and other

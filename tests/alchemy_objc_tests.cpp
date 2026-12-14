@@ -682,6 +682,55 @@ void test_inherited_properties() {
     f.call("_objc_disposeClassPair", {child});
     require(f.call("_class_getProperty", {parent, name}) == property, "subclass disposal removed a parent declaration");
 }
+void test_method_reflection() {
+    Fixture f;
+    const auto base = f.runtime.register_native_class("ReflectionRoot", 0, 8);
+    const auto child = f.runtime.register_native_class("ReflectionChild", base, 8);
+    const auto meta = f.engine.read64(child);
+    const auto inherited = f.runtime.selector("inherited"), local = f.runtime.selector("local");
+    const auto imp = f.engine.register_guest_call([](auto& s, auto&) { s.x[0] = 73; });
+    const auto types = f.string("Q@:");
+    unsigned initialized{}, resolutions{};
+    static_cast<void>(f.runtime.add_native_method(child, "initialize", [&](auto&, auto&) { ++initialized; }, true, "v@:"));
+    require(f.call("_class_addMethod", {base, inherited, imp, types}) &&
+            f.call("_class_addMethod", {meta, local, imp, types}), "reflection fixture methods");
+    const auto instance = f.call("_class_getInstanceMethod", {base, inherited});
+    const auto class_method = f.call("_class_getClassMethod", {child, local});
+    require(instance && class_method && f.call("_class_getInstanceMethod", {child, inherited}) == instance &&
+            f.call("_class_getClassMethod", {meta, local}) == class_method &&
+            f.call("_class_getInstanceMethod", {meta, local}) == class_method &&
+            f.call("_class_respondsToSelector", {child, inherited}) &&
+            !f.call("_class_getInstanceMethod", {child, f.runtime.selector("unavailable")}) && !initialized,
+            "reflection lost an inherited method, followed the metaclass isa, or forced initialization");
+
+    const auto resolve_class = f.runtime.selector("resolveClassMethod:");
+    const auto absent = f.runtime.selector("absent"), unsupported = f.runtime.selector("unsupported");
+    const auto resolve = [&](auto& s, auto&) {
+        require(s.x[0] == child, "resolver received the wrong class");
+        ++resolutions;
+        if (s.x[2] == absent || s.x[2] == unsupported) { s.x[0] = 1; return; }
+        const auto owner = s.x[1] == resolve_class ? meta : child;
+        require(f.call("_class_addMethod", {owner, s.x[2], imp, types}), "resolver added a method twice");
+        s.x[0] = 0; // The method was installed despite the negative answer.
+    };
+    for (const auto* name : {"resolveInstanceMethod:", "resolveClassMethod:"})
+        static_cast<void>(f.runtime.add_native_method(child, name, resolve, true, "B@::"));
+    for (const auto* api : {"_class_getInstanceMethod", "_class_getClassMethod", "_class_respondsToSelector", "_class_respondsToMethod"})
+        require(!f.call(api, {0, local}) && !f.call(api, {child, 0}) && !resolutions && !initialized,
+                "nil reflection argument invoked a resolver");
+    const auto a = f.runtime.selector("installedInstance"), b = f.runtime.selector("installedClass");
+    const auto first = f.call("_class_getInstanceMethod", {child, a}), second = f.call("_class_getClassMethod", {meta, b});
+    require(first && second && f.call("_method_getImplementation", {first}) == imp &&
+            f.call("_method_getName", {second}) == b && f.call("_class_getClassMethod", {child, b}) == second &&
+            f.call("_class_getInstanceMethod", {child, a}) == first && resolutions == 2,
+            "reflected methods did not resolve exactly once");
+    require(f.call("_class_respondsToSelector", {child, f.runtime.selector("providedInstance")}) &&
+            f.call("_class_respondsToMethod", {meta, f.runtime.selector("providedClass")}) && resolutions == 4,
+            "response queries skipped dynamic resolution");
+    require(!f.call("_class_getInstanceMethod", {child, absent}) &&
+            !f.call("_class_respondsToSelector", {child, unsupported}) && resolutions == 6,
+            "a positive resolver answer fabricated an uninstalled method");
+}
 void test_method_implementation_hooks() {
     Fixture f;
     const auto counter = f.process.resolve(alchemy::objc_library, "_objc_debug_methodSetImplementationCallCount");
@@ -1668,7 +1717,7 @@ int main() {
         test_main_queue_dealloc();
         test_initializing_thread_data();
         test_concurrent_initialization();
-        test_inherited_properties(); test_method_implementation_hooks(); test_dynamic_registration();
+        test_inherited_properties(); test_method_reflection(); test_method_implementation_hooks(); test_dynamic_registration();
         test_protected_transaction_rollback();
         test_protocols();
         test_patch_class_root();

@@ -4,6 +4,7 @@
 // rethrows, and a thrown object is released once its handler finishes.
 #include <objc/NSObject.h>
 #include <objc/objc-exception.h>
+#include <objc/runtime.h>
 #include <stdio.h>
 @interface Thrown : NSObject
 @end
@@ -35,6 +36,23 @@ static int initializations, subclass_initializations, intercepted;
 @end
 @implementation AfterInitializer
 + (void)initialize { ++subclass_initializations; }
+@end
+
+@interface RaisingResolver : NSObject
+@end
+@interface RaisingResolver (Unimplemented)
++ (void)missingClassMethod;
+- (void)missingInstanceMethod;
+@end
+@implementation RaisingResolver
++ (BOOL)resolveClassMethod:(SEL)sel {
+    if (sel == @selector(missingClassMethod)) @throw kept;
+    return NO;
+}
++ (BOOL)resolveInstanceMethod:(SEL)sel {
+    if (sel == @selector(missingInstanceMethod)) @throw kept;
+    return NO;
+}
 @end
 static objc_exception_preprocessor previous;
 static id original;
@@ -114,6 +132,19 @@ int main(void) {
     }
     if ([RaisingInitializer probe] != 73 || [AfterInitializer probe] != 73 ||
         initializations != 1 || subclass_initializations != 1 || intercepted != 1) return 11;
+    @try {
+        [RaisingResolver missingClassMethod];
+        return 12;
+    } @catch (Thrown *value) {
+        if (value != kept || intercepted != 2) return 13;
+    }
+    // Reflection enters the runtime directly, without objc_msgSend's frame.
+    @try {
+        (void)class_getInstanceMethod([RaisingResolver class], @selector(missingInstanceMethod));
+        return 14;
+    } @catch (Thrown *value) {
+        if (value != kept || intercepted != 3) return 15;
+    }
     if (objc_setExceptionPreprocessor(previous) != replace_exception) return 7;
     [original release];
     // Every handler has finished: the exceptions no longer hold their objects.

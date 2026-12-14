@@ -1469,24 +1469,26 @@ struct ObjcRuntime::Impl {
     // The guest runtime captures the primary exception before it would
     // unwind into invoke_callback's synthetic frame. Transfer it to the
     // nearest guest entry after unwinding the provider's own bookkeeping.
-    struct InitializerException final : std::exception {
+    struct GuestMethodException final : std::exception {
         Address primary, resume;
-        InitializerException(Address value, Address target) : primary(value), resume(target) {}
-        const char* what() const noexcept override { return "Objective-C initializer threw outside a guest call"; }
+        GuestMethodException(Address value, Address target) : primary(value), resume(target) {}
+        const char* what() const noexcept override { return "Objective-C method threw outside a guest call"; }
     };
-    void invoke_initializer(Address implementation, Address receiver) {
+    void invoke_runtime_method(Address implementation, Address receiver, Address selector, Address missing = 0) {
         // Keep host handlers and clients without an exception runtime on
-        // the direct path. In particular, never load a dylib for +initialize.
+        // the direct path. Never load a dylib just to guard a callback.
         if (!handler_table.find(implementation) && process.has_image_named("libc++abi.dylib")) {
-            const auto run = cxx_runtime("___alchemy_objc_run_initializer");
+            const auto run = cxx_runtime(missing ? "___alchemy_objc_run_resolver" : "___alchemy_objc_run_initializer");
             const auto resume = run ? cxx_runtime("___alchemy_objc_resume_initializer") : 0;
             if (resume) {
-                if (const auto primary = invoke_imp(run, {implementation, receiver, sel_initialize}))
-                    throw InitializerException(primary, resume);
+                const auto primary = missing ? invoke_imp(run, {implementation, receiver, selector, missing})
+                                             : invoke_imp(run, {implementation, receiver, selector});
+                if (primary) throw GuestMethodException(primary, resume);
                 return;
             }
         }
-        static_cast<void>(invoke_imp(implementation, {receiver, sel_initialize}));
+        if (missing) static_cast<void>(invoke_imp(implementation, {receiver, selector, missing}));
+        else static_cast<void>(invoke_imp(implementation, {receiver, selector}));
     }
     void initialize(Address address) {
         auto& value = class_record(address);
@@ -1515,11 +1517,11 @@ struct ObjcRuntime::Impl {
                 { std::lock_guard lock(will_initialize_mutex); observers = will_initialize; }
                 for (const auto& [function, context] : observers) static_cast<void>(invoke_imp(function, {context, address}));
                 if (const auto entry = method(value.meta, sel_initialize)) {
-                    with_autorelease_pool([&] { invoke_initializer(entry->implementation, address); });
+                    with_autorelease_pool([&] { invoke_runtime_method(entry->implementation, address, sel_initialize); });
                 }
             });
             complete();
-        } catch (const InitializerException&) {
+        } catch (const GuestMethodException&) {
             // A guest throw completes +initialize. Only the triggering
             // message sees it, and later sends can initialize subclasses.
             complete();
@@ -1602,9 +1604,8 @@ struct ObjcRuntime::Impl {
     Address resolve_missing_method(Address from, Address target, Address sel) {
         const auto attempt = [&](Address owner, Address resolver) -> Address {
             if (!owner || !class_responds(object_class(owner), resolver)) return 0;
-            CallRegs query{};
-            query.x[2] = sel;
-            static_cast<void>(send_message(owner, 0, resolver, query));
+            const auto imp = resolve(owner, 0, resolver, process.calling_engine(), 0);
+            invoke_runtime_method(imp, owner, resolver, sel);
             // The installed method is authoritative, regardless of the BOOL.
             if (const auto entry = method(from, sel)) return entry->implementation;
             return 0;
@@ -3819,7 +3820,7 @@ struct ObjcRuntime::Impl {
             return process.install_function(std::move(name),
                 [this, handler = std::move(handler)](transmute::CpuState& s, transmute::GuestMemory& m) mutable {
                     try { handler(s, m); }
-                    catch (const InitializerException& error) {
+                    catch (const GuestMethodException& error) {
                         s.x[0] = error.primary;
                         redirect_to(s, error.resume);
                     }
@@ -3859,7 +3860,7 @@ struct ObjcRuntime::Impl {
             const auto mode = static_cast<unsigned>(state.x[2]);
             try {
                 state.x[0] = lookup(state.x[0], state.x[1], mode, memory, caller, &forwarded);
-            } catch (const InitializerException& error) {
+            } catch (const GuestMethodException& error) {
                 // Return through the slow dispatcher's normal epilogue to
                 // restore the caller's LR, stack and callee-saved state.
                 // Pass the primary in x0, even for an objc_super send.
@@ -4396,13 +4397,36 @@ struct ObjcRuntime::Impl {
             if (value->swift) m.write32((m.read64(value->address + 32) & ~7ULL) + 8, value->size.load());
             s.x[0] = 1;
         });
-        function("_class_getInstanceMethod", [this](auto& s, auto&) { const auto result = method(s.x[0], s.x[1]); s.x[0] = result ? result->descriptor : 0; });
-        function("_class_getClassMethod", [this](auto& s, auto&) { Address meta{}; { std::lock_guard lock(mutex); meta = s.x[0] ? cls(s.x[0])->meta : 0; }
-            const auto result = method(meta, s.x[1]); s.x[0] = result ? result->descriptor : 0; });
+        // Reflection does not request +initialize. A miss can still send a
+        // resolver message, after which the installed Method wins over its BOOL.
+        const auto reflected_method = [this](Address from, Address sel) -> Address {
+            if (!from || !sel) return 0;
+            auto result = method(from, sel);
+            if (!result) {
+                static_cast<void>(resolve_missing_method(from, resolver_class(from), sel));
+                result = method(from, sel);
+            }
+            return result ? result->descriptor : 0;
+        };
+        function("_class_getInstanceMethod", [reflected_method](auto& s, auto&) {
+            s.x[0] = reflected_method(s.x[0], s.x[1]);
+        });
+        function("_class_getClassMethod", [this, reflected_method](auto& s, auto&) {
+            if (!s.x[0] || !s.x[1]) { s.x[0] = 0; return; }
+            const auto& value = class_record(s.x[0]);
+            // A metaclass already describes class methods. Its isa can be a
+            // different (root) metaclass.
+            s.x[0] = reflected_method(value.metaclass ? value.address : value.meta, s.x[1]);
+        });
         function("_class_getMethodImplementation", [this](auto& s, auto&) { s.x[0] = implementation_or_forward(s.x[0], s.x[1]); });
-        function("_class_respondsToSelector", [this](auto& s, auto&) { s.x[0] = class_responds(s.x[0], s.x[1]); });
+        // Internal probes for the resolvers themselves must stay side-effect free.
+        const auto reflects_response = [this](auto& s, auto&) {
+            const auto from = s.x[0], sel = s.x[1];
+            s.x[0] = from && sel && (class_responds(from, sel) || resolve_missing_method(from, resolver_class(from), sel));
+        };
+        function("_class_respondsToSelector", reflects_response);
         // The pre-2.0 names of the two above.
-        function("_class_respondsToMethod", [this](auto& s, auto&) { s.x[0] = class_responds(s.x[0], s.x[1]); });
+        function("_class_respondsToMethod", reflects_response);
         function("_class_lookupMethod", [this](auto& s, auto&) { s.x[0] = implementation_or_forward(s.x[0], s.x[1]); });
         // objc4's method_* getters answer nil for a NULL Method (a class_getInstanceMethod miss).
         function("_method_getImplementation", [this](auto& s, auto& m) { if (!s.x[0]) return; std::lock_guard lock(mutex);
