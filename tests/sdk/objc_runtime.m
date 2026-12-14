@@ -159,6 +159,17 @@ static long increment(id self, SEL command, long value) {
 
 static int inspect_class_identity(void) {
     Class owner = [FirstMessage class], replacement = [RawObject class];
+    id original = class_createInstanceFromZone(owner, 12, NULL);
+    if (!original || class_createInstanceFromZone(Nil, 0, NULL)) return 66;
+    unsigned char *tail = object_getIndexedIvars(original);
+    memset(tail, 0x5a, 12);
+    id duplicate = object_copyFromZone(original, 12, NULL);
+    if (!duplicate || duplicate == original || object_getClass(duplicate) != owner ||
+        memcmp(object_getIndexedIvars(duplicate), tail, 12) || object_copyFromZone(nil, 0, NULL)) return 67;
+    tail[11] = 0;
+    if (((unsigned char *)object_getIndexedIvars(duplicate))[11] != 0x5a) return 68;
+    [original release];
+    [duplicate release];
     id instance = class_createInstance(owner, 0);
     if (!instance || class_getInstanceSize(owner) != class_getInstanceSize(replacement)) return 34;
     // Guest runtimes may write a compatible isa word before asking libobjc

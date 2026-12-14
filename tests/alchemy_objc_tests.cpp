@@ -1,4 +1,5 @@
 #include "alchemy/darwin_dispatch.hpp"
+#include "alchemy/host/process.hpp"
 #include "alchemy/objc_runtime.hpp"
 #include "transmute/jit.hpp"
 
@@ -8,6 +9,7 @@
 #include <chrono>
 #include <exception>
 #include <iostream>
+#include <optional>
 #include <set>
 #include <sstream>
 #include <stdexcept>
@@ -148,6 +150,7 @@ void test_tagged_pointers() {
     const auto base = f.runtime.register_native_class("TagBase", f.runtime.find_class("NSObject"));
     const auto derived = f.runtime.register_native_class("TagDerived", base);
     static_cast<void>(f.runtime.add_native_method(base, "echoTag", [](auto&, auto&) {}));
+    static_cast<void>(f.runtime.add_native_method(base, "self", [](auto& s, auto&) { s.x[0] = 0; }));
     const auto echo = f.runtime.selector("echoTag"), weak = f.process.allocate_guest(8);
     const auto superclass = f.process.allocate_guest(16);
     f.engine.write64(superclass + 8, derived);
@@ -162,6 +165,8 @@ void test_tagged_pointers() {
         const auto slot = tag < 7 ? classes + 8 * (encoded & 7) : extended + 8 * ((encoded >> 55) & 255);
         require(f.engine.read64(slot) == cls && f.call("_object_getClass", {encoded}) == cls, "encoded tag class lookup");
         require(!f.call("_object_isClass", {encoded}) && f.call("_objc_msgSend", {encoded, echo}) == encoded, "tagged message");
+        require(!f.call("_objc_msgSend", {encoded, f.runtime.selector("self")}) &&
+                f.call("_objc_opt_self", {encoded}) == encoded, "optimized tagged self sent a message");
         if (cls == derived) {
             f.engine.write64(superclass, encoded);
             require(f.call("_objc_msgSendSuper2", {superclass, echo}) == encoded, "tagged super dispatch");
@@ -1415,6 +1420,103 @@ void test_swift_class_copies(Address kind) {
     require(!allocate(leaf, "Interrupted") && !f.runtime.find_class("Interrupted") &&
             !f.runtime.find_class("SwiftLeaf"), "fixup published a subclass after losing its parent");
 }
+void test_custom_method_diagnostics() {
+    struct Option {
+        std::string_view key;
+        std::optional<std::string> saved = alchemy::host::process::environment(key);
+        void set(std::string_view value) const {
+            require(static_cast<bool>(alchemy::host::process::set_environment(key, value)), "cannot set Objective-C option");
+        }
+        ~Option() { static_cast<void>(alchemy::host::process::set_environment(key, saved)); }
+    };
+    const Option rr{"OBJC_PRINT_CUSTOM_RR"}, awz{"OBJC_PRINT_CUSTOM_AWZ"}, core{"OBJC_PRINT_CUSTOM_CORE"};
+    rr.set("YES"); awz.set("YES"); core.set("YES");
+    {
+        std::string log;
+        Fixture f(&log);
+        static_cast<void>(f.process.install_function("_getpid", [](auto& s, auto&) { s.x[0] = 123; }));
+        const auto root = f.runtime.find_class("NSObject");
+        const auto replacement = f.engine.register_guest_call([](auto&, auto&) {});
+        const auto replace = [&](bool meta, const char* name) {
+            const auto m = f.call(meta ? "_class_getClassMethod" : "_class_getInstanceMethod", {root, f.runtime.selector(name)});
+            require(f.call("_method_setImplementation", {m, replacement}), "missing root method for diagnostic");
+        };
+        replace(true, "allocWithZone:");
+        replace(false, "release");
+        replace(true, "new");
+        replace(true, "self");
+        replace(false, "self");
+        require(log.empty(), "custom methods reported before initialization");
+        f.call("_objc_msgSend", {root, f.runtime.selector("class")});
+        require(log.find("objc[123]: CUSTOM AWZ: NSObject (meta)\n") != log.npos &&
+                log.find("objc[123]: CUSTOM RR: NSObject\n") != log.npos &&
+                log.find("objc[123]: CUSTOM Core: NSObject\n") != log.npos &&
+                log.find("objc[123]: CUSTOM Core: NSObject (meta)\n") != log.npos &&
+                std::count(log.begin(), log.end(), '\n') == 4, "expected one record per custom method group and owner");
+        log.clear();
+        replace(true, "self");
+        f.call("__objc_flush_caches", {root});
+        require(log.empty(), "repeated swizzle or cache flush repeated the transition");
+        const auto child = f.runtime.register_native_class("LateChild", root);
+        f.call("_objc_msgSend", {child, f.runtime.selector("class")});
+        require(log.find("CUSTOM AWZ: LateChild (meta) (inherited)\n") != log.npos &&
+                log.find("CUSTOM RR: LateChild (inherited)\n") != log.npos &&
+                std::count(log.begin(), log.end(), '\n') == 4, "late subclass did not report inherited groups");
+    }
+
+    rr.set("NO"); awz.set("NO"); core.set("on");
+    {
+        std::string log;
+        Fixture f(&log);
+        const auto root = f.runtime.find_class("NSObject");
+        const auto base = f.runtime.register_native_class("EarlyBase", root);
+        const auto child = f.runtime.register_native_class("EarlyChild", base);
+        for (const auto* name : {"allowsWeakReference", "retainWeakReference", "isKindOfClass:"}) {
+            const auto sel = f.runtime.selector(name);
+            const auto instance = f.call("_class_getInstanceMethod", {root, sel});
+            const auto meta = f.call("_class_getClassMethod", {root, sel});
+            require(instance && meta && instance != meta, "class method fell through to the root instance method");
+        }
+        unsigned calls{};
+        const auto counter = f.engine.register_guest_call([&](auto&, auto&) { ++calls; });
+        const auto raw = [&](bool meta, const char* name) {
+            const auto method = f.call(meta ? "_class_getClassMethod" : "_class_getInstanceMethod", {root, f.runtime.selector(name)});
+            require(f.call("__method_setImplementationRawUnsafe", {method, counter}), "raw method write failed");
+        };
+        raw(false, "self"); raw(true, "new"); raw(false, "retain");
+        raw(false, "isKindOfClass:"); raw(false, "respondsToSelector:");
+        const auto object = f.runtime.allocate(child);
+        f.call("__objc_flush_caches", {root});
+        f.call("_objc_opt_self", {object});
+        const auto fresh = f.call("_objc_opt_new", {child});
+        require(f.call("_objc_opt_isKindOfClass", {object, base}) == 1 &&
+                !f.call("_objc_opt_isKindOfClass", {object, f.engine.read64(base)}) &&
+                f.call("_objc_opt_respondsToSelector", {object, f.runtime.selector("class")}) == 1 &&
+                !f.call("_objc_opt_respondsToSelector", {object, 0}), "raw writes bypassed default Core queries");
+        require(f.call("_objc_msgSend", {child, f.runtime.selector("allowsWeakReference")}) == 1 &&
+                f.call("_objc_msgSend", {child, f.runtime.selector("retainWeakReference")}) == 1,
+                "class objects rejected weak references");
+        require(fresh && fresh != child && !calls && log.empty(), "raw writes changed Core state");
+        f.call("_objc_release", {fresh});
+        const auto replacement = f.engine.register_guest_call([](auto& s, auto&) { s.x[0] = 1; });
+        const auto add = [&](Address target, const char* name, const char* types) {
+            require(f.call("_class_addMethod", {target, f.runtime.selector(name), replacement, f.string(types)}), "failed to add override");
+        };
+        add(base, "_tryRetain", "B@:");
+        f.call("_objc_retain", {object});
+        require(calls == 1 && log.empty(), "weak override failed to affect RR dispatch or ignored the print switch");
+        add(base, "respondsToSelector:", "B@::");
+        add(f.engine.read64(base), "respondsToSelector:", "B@::");
+        f.call("_objc_opt_self", {object});
+        f.call("_objc_opt_new", {child});
+        f.call("_objc_opt_isKindOfClass", {object, base});
+        require(f.call("_objc_opt_respondsToSelector", {object, 0}) == 1 &&
+                calls == 4 && log.find("CUSTOM Core: EarlyBase\n") != log.npos &&
+                log.find("CUSTOM Core: EarlyChild (meta) (inherited)\n") != log.npos &&
+                std::count(log.begin(), log.end(), '\n') == 4, "Core overrides did not reach initialized subclasses");
+        f.call("_objc_release", {object});
+    }
+}
 void test_optimized_class_lookup() {
     Fixture f;
     const auto root = f.runtime.find_class("NSObject");
@@ -1426,6 +1528,17 @@ void test_optimized_class_lookup() {
     const auto meta = f.engine.read64(child);
     require(!f.call("_objc_opt_class", {0}) && f.call("_objc_opt_class", {child}) == child &&
             f.call("_objc_opt_class", {object}) == child, "default class lookup failed");
+    const auto supplied = f.runtime.selector("dynamicallySupplied");
+    const auto answer = f.engine.register_guest_call([](auto& s, auto&) { s.x[0] = 17; });
+    const auto types = f.string("Q@:");
+    unsigned resolutions{};
+    static_cast<void>(f.runtime.add_native_method(child, "resolveInstanceMethod:", [&](auto& s, auto&) {
+        require(s.x[0] == child && s.x[2] == supplied, "Core query used the wrong resolver");
+        ++resolutions;
+        s.x[0] = f.call("_class_addMethod", {child, supplied, answer, types});
+    }, true, "B@::"));
+    require(f.call("_objc_opt_respondsToSelector", {object, supplied}) &&
+            f.call("_objc_msgSend", {object, supplied}) == 17 && resolutions == 1, "Core query skipped resolution");
     unsigned calls{};
     const auto replacement = f.engine.register_guest_call([&](auto& s, auto&) {
         ++calls;
@@ -1453,6 +1566,11 @@ void test_optimized_class_lookup() {
             f.call("_objc_opt_class", {child}) == base, "normal class replacement bypassed");
     require(f.call("_class_addMethod", {child, sel, custom, f.string("#@:")}) &&
             f.call("_objc_opt_class", {object}) == base, "app override of -class bypassed");
+    const auto only_here = f.runtime.selector("onlyHere");
+    require(f.call("_class_addMethod", {child, only_here, custom, f.string("@@:")}) &&
+            !f.call("_objc_opt_respondsToSelector", {object, only_here}) &&
+            !f.call("_objc_opt_isKindOfClass", {object, child}) && f.call("_objc_opt_isKindOfClass", {object, base}) &&
+            f.call("_objc_opt_isKindOfClass", {child, meta}), "Core queries ignored the class or metaclass dispatch origin");
     f.call("_objc_release", {object});
 }
 void test_swift_class_lookup() {
@@ -1858,6 +1976,7 @@ int main() {
         test_patch_class_root();
         test_ivar_sliding();
         test_swift_class_copies(1); test_swift_class_copies(2);
+        test_custom_method_diagnostics();
         test_optimized_class_lookup();
         test_swift_class_lookup();
         test_lazy_class_name();

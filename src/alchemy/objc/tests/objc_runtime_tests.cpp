@@ -542,6 +542,28 @@ void test_protocol_selector_binding() {
             !f.call("_protocol_getMethodDescription", {base, bound, 1, 1}), "only registered selectors can override image names");
 }
 
+void test_zone_copy_and_weak_cleanup() {
+    Fixture f;
+    const auto root = f.runtime.find_class("NSObject");
+    const auto weak = f.process.allocate_guest(8);
+    f.engine.write64(weak, 0);
+    const auto zoned = f.call("_class_createInstanceFromZone", {root, 8, 0x1234});
+    const auto tail = f.call("_object_getIndexedIvars", {zoned});
+    f.engine.write64(tail, 0x0123456789abcdefULL);
+    const auto duplicate = f.call("_object_copyFromZone", {zoned, 8, 0x1234});
+    require(duplicate && duplicate != zoned &&
+            f.engine.read64(f.call("_object_getIndexedIvars", {duplicate})) == 0x0123456789abcdefULL &&
+            !f.call("_object_copy", {zoned, 9}), "zone compatibility and bounded indexed byte copy");
+    require(f.call("_objc_storeWeak", {weak, zoned}) == zoned, "register weak reference before clearing");
+    static_cast<void>(f.call("_objc_clear_deallocating", {zoned}));
+    require(!f.engine.read64(weak) && f.call("_object_getClass", {zoned}) == root &&
+            f.call("_objc_storeWeak", {weak, duplicate}) == duplicate, "weak clearing preserves storage and permits reuse");
+    static_cast<void>(f.call("_objc_release", {zoned}));
+    require(f.engine.read64(weak) == duplicate, "old weak referent cleared a reused slot");
+    static_cast<void>(f.call("_objc_release", {duplicate}));
+    require(!f.engine.read64(weak), "new weak referent must clear the slot");
+}
+
 // The runtime API beyond dispatch: versions, method type queries, ivars by Ivar and by name,
 // indexed ivars, object_copy, run-time properties, sel_isMapped, outlined ARC calls.
 void test_runtime_api() {
@@ -988,6 +1010,7 @@ int main(int argc, char** argv) {
             test_forwarding(cached);
         }
         if (!bench_only) test_runtime_api();
+        if (!bench_only) test_zone_copy_and_weak_cleanup();
         if (!bench_only) test_ownership_dispatch();
         if (!bench_only) test_protocol_selector_binding();
         if (!bench_only) test_concurrent_flush();
