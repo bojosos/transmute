@@ -1578,6 +1578,43 @@ struct ObjcRuntime::Impl {
         }
         return entry->implementation;
     }
+    // Resolution starts at the class being searched. For a class method,
+    // recover the ordinary class corresponding to the starting metaclass.
+    // Walking the receiver's hierarchy also handles shared metaclasses.
+    Address resolver_class(Address from, Address receiver = 0) {
+        const auto& record = class_record(from);
+        if (!record.metaclass) return from;
+        if (record.meta == from) return record.super.load(); // root metaclass
+        std::lock_guard lock(mutex);
+        for (auto remaining = classes.size(); receiver && remaining; --remaining) {
+            const auto found = classes.find(receiver);
+            if (found == classes.end()) break;
+            if (!found->second->metaclass && found->second->meta == from) return receiver;
+            receiver = found->second->super;
+        }
+        const auto named = names.find(record.name);
+        if (named != names.end() && cls(named->second)->meta == from) return named->second;
+        // An unnamed Swift class or a duplicate can be absent from names.
+        for (const auto& [address, value] : classes)
+            if (!value->metaclass && !value->shared_meta && value->meta == from) return address;
+        return 0;
+    }
+    Address resolve_missing_method(Address from, Address target, Address sel) {
+        const auto attempt = [&](Address owner, Address resolver) -> Address {
+            if (!owner || !class_responds(object_class(owner), resolver)) return 0;
+            CallRegs query{};
+            query.x[2] = sel;
+            static_cast<void>(send_message(owner, 0, resolver, query));
+            // The installed method is authoritative, regardless of the BOOL.
+            if (const auto entry = method(from, sel)) return entry->implementation;
+            return 0;
+        };
+        // A missing class method can also be added as an instance method
+        // of the metaclass if +resolveClassMethod: did not supply it.
+        if (from != target)
+            if (const auto imp = attempt(target, sel_resolve_class)) return imp;
+        return attempt(from, sel_resolve_instance);
+    }
     // Message forwarding for a message no method answers, in objc4's order:
     // +resolveInstanceMethod: (+resolveClassMethod: for a class receiver) may add the method;
     // -forwardingTargetForSelector: may name another receiver (where the caller can replace
@@ -1590,17 +1627,11 @@ struct ObjcRuntime::Impl {
         thread_local unsigned depth = 0;
         struct Depth { Depth() { ++depth; } ~Depth() { --depth; } } nested;
         if (depth > 32) throw std::runtime_error("Objective-C message forwarding does not end: " + message_name(receiver, actual, sel, memory));
-        const bool class_receiver = [&] { const auto* value = class_table.find(receiver); return value && !value->protocol_marker; }();
-        const auto resolver = class_receiver ? sel_resolve_class : sel_resolve_instance;
-        const auto resolver_receiver = class_receiver ? receiver : actual;
         // A custom root class need not implement NSObject's optional resolution
         // or fast-forwarding hooks. Never forward a missing hook to itself.
-        if (!skip_resolve && sel != sel_resolve_class && sel != sel_resolve_instance && sel != sel_forwarding_target &&
-            class_responds(object_class(resolver_receiver), resolver)) {
-            CallRegs query{};
-            query.x[2] = sel;
-            static_cast<void>(send_message(resolver_receiver, 0, resolver, query));
-            if (const auto entry = method(start ? start : actual, sel)) return entry->implementation;
+        if (!skip_resolve && sel != sel_resolve_class && sel != sel_resolve_instance && sel != sel_forwarding_target) {
+            const auto from = start ? start : actual;
+            if (const auto imp = resolve_missing_method(from, resolver_class(from, receiver), sel)) return imp;
         }
         if (forwarded && !start && sel != sel_forwarding_target && sel != sel_resolve_class && sel != sel_resolve_instance &&
             class_responds(actual, sel_forwarding_target)) {
@@ -1638,24 +1669,12 @@ struct ObjcRuntime::Impl {
         if (!cls_address || !sel) return 0;
         // Looking up a callable IMP can run +initialize, including for a
         // metaclass lookup. Never invoke guest code under the class map lock.
-        const auto& record = class_record(cls_address);
-        Address target = cls_address;
-        if (record.metaclass) {
-            std::lock_guard lock(mutex);
-            const auto found = names.find(record.name);
-            target = found != names.end() && cls(found->second)->meta == cls_address ? found->second : 0;
-        }
+        const auto target = resolver_class(cls_address);
         if (target) initialize(target);
         if (dispatch) {
             if (const auto imp = class_imp(cls_address, sel)) return imp;
         } else if (const auto entry = method(cls_address, sel)) return entry->implementation;
-        const auto resolver = record.metaclass ? sel_resolve_class : sel_resolve_instance;
-        if (target && class_responds(object_class(target), resolver)) {
-            CallRegs query{};
-            query.x[2] = sel;
-            static_cast<void>(send_message(target, 0, resolver, query));
-            if (const auto entry = method(cls_address, sel)) return entry->implementation;
-        }
+        if (const auto imp = resolve_missing_method(cls_address, target, sel)) return imp;
         return message_forward;
     }
     // Probe mode: log the missing message once and answer with the nil IMP

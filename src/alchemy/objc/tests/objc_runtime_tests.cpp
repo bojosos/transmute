@@ -339,6 +339,52 @@ void test_dispatch_encoding(const char* object_path) {
     require(f.export_address("_objc_msgSendSuper2") == installed + 0x80 && f.export_address("_objc_msgSendSuper") == installed + 0x98,
         "dispatcher entry offsets differ from dispatch.S");
 }
+// Resolve a selector on demand, then send the same selector to super from
+// the newly installed IMP. The second resolution belongs to the parent.
+void test_super_resolution(bool cached) {
+    set_cache(cached);
+    Fixture f;
+    const auto root = f.runtime.register_native_class("ResolverRoot", 0, 8);
+    const auto parent = f.runtime.register_native_class("ResolverParent", root, 8);
+    const auto child = f.runtime.register_native_class("ResolverChild", parent, 8);
+    const auto parent_meta = f.engine.read64(parent), child_meta = f.engine.read64(child);
+    const auto object = f.runtime.allocate(child), super = f.process.allocate_guest(16);
+    const auto instance_sel = f.runtime.selector("dynamicValue:"), class_sel = f.runtime.selector("dynamicKind:");
+    const auto fallback = f.runtime.selector("dynamicFallback:"), types = f.string("Q@:Q");
+    const auto parent_imp = f.engine.register_guest_call([&](auto& s, auto&) {
+        require(s.x[0] == (s.x[1] == instance_sel ? object : child) && s.x[2] == 17,
+                "super resolution changed the original receiver or argument");
+        s.x[0] = 27;
+    });
+    const auto child_imp = f.engine.register_guest_call([&](auto& s, auto& m) {
+        m.write64(super, s.x[0]);
+        m.write64(super + 8, s.x[1] == instance_sel ? child : child_meta);
+        s.x[0] = f.call("_objc_msgSendSuper2", {super, s.x[1], s.x[2]}) + 1;
+    });
+    std::vector<Address> owners;
+    const auto resolve_class = f.runtime.selector("resolveClassMethod:");
+    const auto resolve = [&](auto& s, auto& m) {
+        const auto owner = s.x[0];
+        owners.push_back(owner);
+        if (s.x[2] == fallback && s.x[1] == resolve_class) { s.x[0] = 0; return; }
+        const auto destination = s.x[1] == resolve_class ? m.read64(owner) : owner;
+        s.x[0] = f.call("_class_addMethod", {destination, s.x[2], owner == child ? child_imp : parent_imp, types});
+    };
+    for (const auto* name : {"resolveInstanceMethod:", "resolveClassMethod:"})
+        static_cast<void>(f.runtime.add_native_method(root, name, resolve, true, "B@::"));
+    for (int i = 0; i < 3; ++i)
+        require(f.call("_objc_msgSend", {object, instance_sel, 17}) == 28 &&
+                f.call("_objc_msgSend", {child, class_sel, 17}) == 28, "dynamic super dispatch");
+    require(owners == std::vector<Address>{child, parent, child, parent},
+            "super resolution repeated or used the receiver's class");
+    // objc_msgSendSuper specifies the lookup start directly. The ordinary
+    // class can decline and let its metaclass resolve the instance method.
+    owners.clear();
+    f.engine.write64(super, child); f.engine.write64(super + 8, parent_meta);
+    require(f.call("_objc_msgSendSuper", {super, fallback, 17}) == 27 &&
+            owners == std::vector<Address>{parent, parent_meta}, "metaclass resolver fallback");
+    f.call("_object_dispose", {object});
+}
 // Message forwarding: +resolveInstanceMethod: adds a method, -forwardingTargetForSelector:
 // redirects through objc_msgSend, the host send path and performSelector:, the forward
 // handler receives the original registers, and _objc_msgForward always forwards.
@@ -938,6 +984,7 @@ int main(int argc, char** argv) {
         if (!bench_only) for (const bool cached : {true, false}) {
             test_dispatch_and_flush(cached);
             test_send(cached);
+            test_super_resolution(cached);
             test_forwarding(cached);
         }
         if (!bench_only) test_runtime_api();
