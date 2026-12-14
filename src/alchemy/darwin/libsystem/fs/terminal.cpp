@@ -43,8 +43,9 @@ constexpr std::uint64_t version_bits = 0xffffffff00000000ULL;
 // Validate the published generation too, so PID reuse cannot inherit a tty.
 std::uint64_t terminal_session(TerminalShared& shared) {
     auto owner = shared.session.load();
-    while (owner && process_tree::terminal_session_generation(static_cast<std::uint32_t>(owner)) !=
-                        static_cast<std::uint32_t>(owner >> 32)) {
+    while (owner) {
+        const auto generation = process_tree::terminal_session_generation(static_cast<std::uint32_t>(owner));
+        if (!generation || *generation == static_cast<std::uint32_t>(owner >> 32)) break;
         if (shared.session.compare_exchange_strong(owner, 0)) return 0;
     }
     return owner;
@@ -665,7 +666,7 @@ void DarwinServices::Impl::claim_terminal(const std::shared_ptr<NetworkSocket>& 
     if (!socket || !socket->terminal) throw ServiceError{enotty};
     if (socket->terminal_master) throw ServiceError{einval};
     if (overlay || own_sid != own_pid) throw ServiceError{eperm};
-    const auto generation = process_tree::terminal_session_generation(own_pid);
+    const auto generation = process_tree::terminal_session_generation(own_pid).value_or(0);
     if (!generation) throw ServiceError{eio};
     const auto owner = (static_cast<std::uint64_t>(generation) << 32) | own_pid;
     std::lock_guard lock(mutex);

@@ -58,8 +58,9 @@ std::optional<Record> lookup(std::uint32_t pid);
 std::uint32_t pidversion(std::uint32_t pid);
 
 // A terminal belongs to the session across exec, even though a replacement
-// image has a different pidversion. Zero if the session leader is gone.
-std::uint32_t terminal_session_generation(std::uint32_t sid);
+// image has a different pidversion. Zero if the leader is gone or no longer
+// leads this session. A transient lookup failure returns no value.
+std::optional<std::uint32_t> terminal_session_generation(std::uint32_t sid);
 
 // Whether `pid` is a live Alchemy process (with that generation, when
 // `version` is nonzero).

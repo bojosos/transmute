@@ -79,11 +79,6 @@ struct Publication {
     ~Publication() { reset(); }
 };
 
-// Whether a process handle's process still runs (it is signalled once it ends).
-bool handle_running(host::Handle process) {
-    const std::array processes{process};
-    return host::sync::wait_any(processes, 0).error() == host::Error::timed_out;
-}
 // Whether the host process `pid` is running.
 bool host_running(std::uint32_t pid) {
     const auto running = host::process::is_running(pid);
@@ -291,33 +286,48 @@ std::optional<Record> self() {
     return self_record;
 }
 
-std::optional<Record> lookup(std::uint32_t pid) {
-    if (!pid) return std::nullopt;
-    if (auto own = self(); own && own->pid == pid) return own;
+namespace {
+
+struct Lookup {
+    std::optional<Record> record;
+    bool exited{};
+};
+
+Lookup inspect(std::uint32_t pid) {
+    if (!pid) return {std::nullopt, true};
+    if (auto own = self(); own && own->pid == pid) return {std::move(own)};
     // Holding the process handle keeps the pid from being reused while the
     // record is read; the record exists only while its publisher runs.
     const auto process = host::process::open(pid);
-    if (!process) return std::nullopt;
-    std::optional<Record> result;
+    if (!process) return {std::nullopt, process.error() == host::Error::not_found};
+    const host::OwnedHandle owner(*process);
+    const std::array processes{owner.get()};
+    const auto ended = host::sync::wait_any(processes, 0);
+    if (ended) return {std::nullopt, true};
+    if (ended.error() != host::Error::timed_out) return {};
     // A process that has exited is gone, though its handle is signalled only once the host
     // has torn it down (over a minute for a large address space on a loaded machine): a
     // Chrome launch would otherwise take a dying browser for the live owner of its profile.
-    // (A process that exits with status 259, STILL_ACTIVE, still reads as running until its
-    // handle is signalled: the behaviour before this check.)
-    if (handle_running(*process) && host_running(pid)) {
-        if (const auto object = host::sections::open_existing(object_name(pid), false)) {
-            if (const auto view = host::sections::map(*object, 0, sizeof(Shared), false)) {
-                result = read_shared(*reinterpret_cast<const Shared*>(*view));
-                static_cast<void>(host::sections::unmap(*view));
-            }
-            host::close(*object);
-        }
-        if (result && result->pid != pid) result.reset();
-        // An exec'd image is a different host process: it must run too.
-        if (result && result->host_pid != pid && !host_running(result->host_pid)) result.reset();
-    }
-    host::close(*process);
-    return result;
+    // Confirm an early exit on the pinned handle before treating a failed
+    // liveness probe as evidence that the session is gone.
+    if (!host_running(pid)) return {std::nullopt, static_cast<bool>(host::process::exit_code(owner.get()))};
+    const auto object = host::sections::open_existing(object_name(pid), false);
+    if (!object) return {};
+    const host::OwnedHandle section(*object);
+    const auto view = host::sections::map(section.get(), 0, sizeof(Shared), false);
+    if (!view) return {};
+    auto result = read_shared(*reinterpret_cast<const Shared*>(*view));
+    static_cast<void>(host::sections::unmap(*view));
+    if (!result || result->pid != pid) return {};
+    // An exec'd image is a different host process: it must run too.
+    if (result->host_pid != pid && !host_running(result->host_pid)) return {};
+    return {std::move(result)};
+}
+
+} // namespace
+
+std::optional<Record> lookup(std::uint32_t pid) {
+    return inspect(pid).record;
 }
 
 std::uint32_t pidversion(std::uint32_t pid) {
@@ -325,9 +335,13 @@ std::uint32_t pidversion(std::uint32_t pid) {
     return record ? record->pidversion : 0;
 }
 
-std::uint32_t terminal_session_generation(std::uint32_t sid) {
-    const auto leader = lookup(sid);
-    if (!leader || leader->sid != sid) return 0;
+std::optional<std::uint32_t> terminal_session_generation(std::uint32_t sid) {
+    const auto [leader, exited] = inspect(sid);
+    // Busy publishers, inaccessible sections and failed host probes cannot
+    // prove the leader is gone. A confirmed exit or absent PID can.
+    if (exited) return 0;
+    if (!leader) return std::nullopt;
+    if (leader->sid != sid) return 0;
     // The guest's start time follows it into replacement host processes.
     // Without a timestamp, keep the stricter image lifetime check.
     const auto start = leader->start_seconds * 1'000'000ULL + leader->start_microseconds;

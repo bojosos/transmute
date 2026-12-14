@@ -5,6 +5,7 @@
 #include "alchemy/gui/tests/fill_fixture.hpp"
 #include "alchemy/darwin/compression/bzip2.hpp"
 #include "alchemy/host/network_policy.hpp"
+#include "alchemy/host/sections.hpp"
 #include "alchemy/darwin/network/http.hpp"
 #include "alchemy/process_tree.hpp"
 #include "alchemy/path.hpp"
@@ -12,6 +13,7 @@
 #include <windows.h>
 #include <tlhelp32.h>
 
+#include <atomic>
 #include <chrono>
 #include <thread>
 #include <cmath>
@@ -1461,6 +1463,26 @@ void process_tree_api(Fixture& f) {
         record->uid == 501 && record->start_seconds > 1600000000ULL, "lookup of the helper");
     const auto version = record->pidversion;
     require(version && version != own->pidversion && tree::pidversion(pid) == version, "the helper's generation");
+    const auto session = tree::terminal_session_generation(pid);
+    require(session && *session, "the helper leads a terminal session");
+    {
+        // The helper is parked on its input pipe. Hold the v4 publication
+        // sequence (immediately after the magic) odd for one entire lookup.
+        namespace host = alchemy::host;
+        const auto section = host::sections::open_existing("alchemy-process-v4-" + std::to_string(pid), true);
+        require(static_cast<bool>(section), "open the helper's published record");
+        const host::OwnedHandle handle(*section);
+        constexpr auto offset = sizeof(std::uint64_t);
+        const auto view = host::sections::map(handle.get(), 0, offset + sizeof(std::atomic<std::uint32_t>), true);
+        require(static_cast<bool>(view), "map the publication sequence");
+        auto& sequence = *reinterpret_cast<std::atomic<std::uint32_t>*>(*view + offset);
+        sequence.fetch_add(1);
+        const auto busy = tree::terminal_session_generation(pid);
+        sequence.fetch_add(1);
+        static_cast<void>(host::sections::unmap(*view));
+        require(!busy && tree::terminal_session_generation(pid) == session,
+                "a busy record is inconclusive and the session survives");
+    }
     // Watches: one fires at exit, one is cancelled, one has a stale generation.
     std::mutex mutex; std::condition_variable signal;
     int fired = 0, cancelled_fired = 0, stale = 0; std::uint32_t fired_pid = 0;
@@ -1471,6 +1493,21 @@ void process_tree_api(Fixture& f) {
     require(token && cancelled && token != cancelled, "watch_exit tokens");
     require(tree::watch_exit(pid, version ^ 0x40, [&](std::uint32_t) { ++stale; }) == 0 && stale == 1, "a stale generation fires at once");
     require(tree::unwatch_exit(cancelled) && !tree::unwatch_exit(cancelled), "unwatch_exit");
+    const auto republish = [&](char action) {
+        DWORD written = 0;
+        require(WriteFile(input_write, &action, 1, &written, nullptr) && written == 1 &&
+                ReadFile(output_read, ready, 1, &got, nullptr) && got == 1 && ready[0] == action, "helper republished");
+    };
+    republish('e');
+    require(tree::pidversion(pid) != version && tree::terminal_session_generation(pid) == session,
+            "an exec changes image generation without dropping the terminal");
+    republish('r');
+    const auto reused = tree::terminal_session_generation(pid);
+    require(reused && *reused && reused != session, "PID reuse starts a new session generation");
+    republish('s');
+    require(tree::terminal_session_generation(pid) == 0U, "a different SID invalidates the session");
+    republish('s');
+    require(tree::terminal_session_generation(pid) == reused, "the helper is a session leader before exiting");
     CloseHandle(input_write);   // the helper ends
     {
         std::unique_lock lock(mutex);
@@ -1480,6 +1517,7 @@ void process_tree_api(Fixture& f) {
     require(fired == 1 && fired_pid == pid && cancelled_fired == 0, "fired once; the cancelled watch never");
     require(!tree::unwatch_exit(token), "unwatch after firing");
     require(!tree::lookup(pid) && !tree::alive(pid) && tree::pidversion(pid) == 0, "the helper is gone");
+    require(tree::terminal_session_generation(pid) == 0U, "a confirmed exit invalidates the session");
     int late = 0;
     require(tree::watch_exit(pid, 0, [&](std::uint32_t) { ++late; }) == 0 && late == 1, "watching a gone process fires at once");
     CloseHandle(output_read); CloseHandle(helper.hThread); CloseHandle(helper.hProcess);
@@ -1487,6 +1525,7 @@ void process_tree_api(Fixture& f) {
 
 int process_tree_helper() {
     alchemy::process_tree::Record record;
+    record.sid = GetCurrentProcessId();
     record.ppid = GetCurrentProcessId();
     record.uid = 501; record.gid = 20;
     record.path = "/Applications/Helper.app/Contents/MacOS/Helper";
@@ -1496,11 +1535,18 @@ int process_tree_helper() {
     for (auto ok = Process32FirstW(snapshot, &entry); ok; ok = Process32NextW(snapshot, &entry))
         if (entry.th32ProcessID == GetCurrentProcessId()) { record.ppid = entry.th32ParentProcessID; break; }
     CloseHandle(snapshot);
-    static_cast<void>(alchemy::process_tree::publish(record));
+    record = alchemy::process_tree::publish(record);
     DWORD written = 0;
     WriteFile(GetStdHandle(STD_OUTPUT_HANDLE), "ready\n", 6, &written, nullptr);
-    char buffer[64]; DWORD got = 0;
-    while (ReadFile(GetStdHandle(STD_INPUT_HANDLE), buffer, sizeof(buffer), &got, nullptr) && got) {}
+    char action{}; DWORD got = 0;
+    while (ReadFile(GetStdHandle(STD_INPUT_HANDLE), &action, 1, &got, nullptr) && got) {
+        if (action == 'e') record.pidversion = record.pidversion == 1 ? 2U : 1U;
+        else if (action == 'r') ++record.start_seconds;
+        else if (action == 's') record.sid = record.sid == record.pid ? record.ppid : record.pid;
+        else return 1;
+        record = alchemy::process_tree::publish(record);
+        WriteFile(GetStdHandle(STD_OUTPUT_HANDLE), &action, 1, &written, nullptr);
+    }
     return 0;
 }
 
