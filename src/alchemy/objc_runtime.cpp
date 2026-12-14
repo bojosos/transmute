@@ -1483,8 +1483,8 @@ struct ObjcRuntime::Impl {
             const auto resume = run ? cxx_runtime("___alchemy_objc_resume_initializer") : 0;
             if (resume) {
                 const auto thread = process.current_thread();
-                const auto& handlers = thread->objc_exception_handlers;
-                const auto previous = handlers.empty() ? 0 : handlers.back().token;
+                const auto& alternate = thread->objc_exception_handlers;
+                const auto previous = alternate.empty() ? 0 : alternate.back().token;
                 const auto primary = missing ? invoke_imp(run, {implementation, receiver, sel, missing})
                                              : invoke_imp(run, {implementation, receiver, sel});
                 if (primary) {
@@ -4824,18 +4824,18 @@ struct ObjcRuntime::Impl {
         install_exceptions(function);
         function("_objc_addExceptionHandler", [this](auto& s, auto&) {
             if (!s.x[0]) throw std::runtime_error("objc_addExceptionHandler: null callback");
-            auto& handlers = process.current_thread()->objc_exception_handlers;
+            auto& alternate = process.current_thread()->objc_exception_handlers;
             const auto token = next_exception_token.fetch_add(1, std::memory_order_relaxed);
-            handlers.push_back({token, s.sp, s.x[30], s.x[0], s.x[1]});
+            alternate.push_back({token, s.sp, s.x[30], s.x[0], s.x[1]});
             s.x[0] = token;
         });
         function("_objc_removeExceptionHandler", [this](auto& s, auto&) {
             if (!s.x[0]) return;
-            auto& handlers = process.current_thread()->objc_exception_handlers;
-            const auto it = std::find_if(handlers.begin(), handlers.end(),
+            auto& alternate = process.current_thread()->objc_exception_handlers;
+            const auto it = std::find_if(alternate.begin(), alternate.end(),
                 [&](const auto& entry) { return entry.token == s.x[0]; });
-            if (it == handlers.end()) throw std::runtime_error("objc_removeExceptionHandler: inactive token on this thread");
-            handlers.erase(it);
+            if (it == alternate.end()) throw std::runtime_error("objc_removeExceptionHandler: inactive token on this thread");
+            alternate.erase(it);
         });
         function("_objc_exception_throw", [this](auto& s, auto& m) { throw_exception(s, m, s.x[0]); });
         function("_objc_exception_rethrow", [this](auto& s, auto&) {
