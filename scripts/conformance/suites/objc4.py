@@ -22,6 +22,9 @@ CONFIG = {"OS": "macosx", "ARCH": "arm64", "CC": "clang", "CXX": "clang++", "SDK
           "GUARDMALLOC": "0", "BUILD": "1"}
 EXT_LANGUAGE = {".m": "objective-c", ".mm": "objective-c++", ".c": "c", ".cpp": "c++", ".swift": "swift"}
 ARC_LAYOUTS = {"ARCLayouts", "06-ARCLayoutsWithoutWeak"}
+# These two test programs call fail() unconditionally in main. Unlike
+# TEST_CRASHES, they die during image registration, before test.h can run.
+PREMAIN_ABORTS = {"rootMissingCategoryClass", "rootMissingSuperclass"}
 FOUNDATION_TESTS = ARC_LAYOUTS | {
     "04-load-image-notification", "05-load-image-notification2",
     "accessors", "foreach", "literals", "subscripting", "uniquelyref",
@@ -252,7 +255,15 @@ def classify(result, ctx):
     if result.status == "TIMEOUT":
         result.detail = "timed out"
         return result
-    if info.get("crashes"):
+    if name in PREMAIN_ABORTS:
+        # test.pl matches the entire guest diagnostic. macOS aborts (SIGABRT).
+        # Alchemy stops the guest and the CLI repeats the reason on exit 1.
+        # A partial match, extra output or unrelated signal is a failure.
+        diagnostic = re.fullmatch(r"objc\[[0-9]+\]: (.+)", lines[0]) if lines else None
+        ok = bool(diagnostic and any(re.fullmatch(p, lines[0]) for p in patterns) and
+                  ((result.exit_code == -6 and len(lines) == 1) or
+                   (result.exit_code == 1 and lines[1:] == ["alchemy: " + diagnostic[1]])))
+    elif info.get("crashes"):
         # A run without OBJC_DEBUG_DONT_CRASH (older test lists) dies by a signal and prints no HALTED line.
         if result.exit_code is not None and result.exit_code < 0:
             patterns = [re.sub(r"\n?objc\\\[\\d\+\\\]: HALTED", "", p) for p in patterns]

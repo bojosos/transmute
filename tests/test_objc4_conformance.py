@@ -78,6 +78,24 @@ class RecipeTests(unittest.TestCase):
 
 
 class OutputTests(unittest.TestCase):
+    def test_abort_before_main_requires_the_exact_runtime_diagnostic(self):
+        body = "Superclass of Widget at 0x10 in demo.exe is missing"
+        line = "objc[17]: " + body
+        echoed = line + "\nalchemy: " + body
+        info = {"expected": [r"objc\[[0-9]+\]: " + body], "crashes": False}
+        with patch.object(objc4, "expectation", return_value=info):
+            for name in ("rootMissingCategoryClass", "rootMissingSuperclass"):
+                for code, text, expected in ((-6, line, "PASS"), (1, echoed, "PASS"),
+                                             (0, line, "FAIL"), (-11, line, "FAIL"),
+                                             (1, "alchemy: " + body, "FAIL"),
+                                             (1, line + "\nalchemy: other failure", "FAIL"),
+                                             (1, line + "\nBAD: continued", "FAIL"),
+                                             (1, echoed + "\nextra", "FAIL")):
+                    case = objc4.c.Result("objc4/" + name, "FAIL", code, 0, "", text)
+                    self.assertEqual(objc4.classify(case, None).status, expected, (name, code, text))
+            ordinary = objc4.c.Result("objc4/ordinary", "FAIL", 1, 0, "", echoed)
+            self.assertEqual(objc4.classify(ordinary, None).status, "FAIL")
+
     def test_long_log_includes_earliest_failure_and_final_summary(self):
         prefix = "[PASS] ok\n" * 800
         summary = "[FAIL] parser: 1 failure(s)\n"
