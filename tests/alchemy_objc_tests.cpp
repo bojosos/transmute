@@ -648,7 +648,7 @@ void test_concurrent_initialization() {
 }
 void test_inherited_properties() {
     Fixture f;
-    const auto parent = f.runtime.register_native_class("PropertyBase", f.runtime.find_class("NSObject"));
+    const auto parent = f.runtime.register_native_class("PropertyBase", f.runtime.find_class("NSObject"), 16);
     const auto child = f.call("_objc_allocateClassPair", {parent, f.string("PropertyChild"), 0});
     const auto name = f.string("answer"), attribute = f.string("T"), attrs = f.process.allocate_guest(16);
     f.engine.write64(attrs, attribute); f.engine.write64(attrs + 8, f.string("i"));
@@ -659,9 +659,10 @@ void test_inherited_properties() {
     require(f.call("_class_addIvar", {child, block, 8, 3, f.string("@?")}) == 1, "block ivar rejected");
     f.call("_objc_registerClassPair", {child});
     const auto ivar = f.call("_class_getInstanceVariable", {child, block});
-    require(ivar && f.call("_ivar_getOffset", {ivar}) == 8 &&
-            f.engine.read_string(f.call("_ivar_getTypeEncoding", {ivar}), 1, 8) == std::vector<std::uint8_t>{'@', '?'},
-            "block ivar lost its layout or encoding");
+    require(ivar && f.call("_ivar_getOffset", {ivar}) == 16 &&
+            f.call("_class_getInstanceSize", {child}) == 24, "block ivar must follow the inherited instance");
+    require(f.engine.read_string(f.call("_ivar_getTypeEncoding", {ivar}), 1, 8) == std::vector<std::uint8_t>{'@', '?'},
+            "block ivar lost its encoding");
     require(property && !f.call("_class_addProperty", {child, name, attrs, 1}) &&
             f.call("_class_getProperty", {child, name}) == property, "registered subclass shadowed inherited property");
     f.engine.write64(attrs + 8, f.string("q"));
