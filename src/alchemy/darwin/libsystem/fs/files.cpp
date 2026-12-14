@@ -1129,14 +1129,14 @@ void DarwinServices::Impl::install_python_services() {
     });
     install("_fchdir", [this](auto& s, auto&) {
         const auto record = file(static_cast<int>(s.x[0]));
-        std::lock_guard file_lock(record->mutex);
-        if (record->closed) throw ServiceError{ebadf};
-        if (!record->directory) throw ServiceError{enotdir};
-        if (overlay) { overlay->cwd = record->path; return std::uint64_t{0}; }
-        std::lock_guard lock(mutex);
-        context.working_directory = record->path;
-        process_tree::set_cwd(guest_path_string(context.working_directory));
-        return std::uint64_t{0};
+        std::filesystem::path directory;
+        {
+            std::lock_guard file_lock(record->mutex);
+            if (record->closed) throw ServiceError{ebadf};
+            if (!record->directory) throw ServiceError{enotdir};
+            directory = record->path;
+        }
+        return change_directory(std::move(directory));
     });
     install("_mkdirat", [this](auto& s, auto& m) {
         const auto dir = filesystem_path_at(m, s.x[0], s.x[1]);

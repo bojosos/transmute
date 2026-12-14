@@ -79,7 +79,13 @@ static int by_name(const FTSENT **a, const FTSENT **b) {
 
 static int in_directory(const char *expected) {
     char current[PATH_MAX];
-    return getcwd(current, sizeof current) && !strcmp(current, expected);
+    if (!getcwd(current, sizeof current)) {
+        fprintf(stderr, "getcwd failed with errno %d\n", errno);
+        return 0;
+    }
+    if (!strcmp(current, expected)) return 1;
+    fprintf(stderr, "expected cwd '%s', got '%s'\n", expected, current);
+    return 0;
 }
 
 static int check_walk_cwd(void) {
@@ -89,7 +95,13 @@ static int check_walk_cwd(void) {
     FTS *tree = fts_open(roots, FTS_PHYSICAL, NULL);
     if (!tree || !fts_read(tree)) return 51;
     FTSENT *child = fts_read(tree);
-    if (!child || strcmp(child->fts_accpath, "child") || !in_directory(level)) return 52;
+    if (!child) return 89;
+    if (strcmp(child->fts_accpath, "child")) {
+        fprintf(stderr, "expected child, got '%s' (fts_info %d, errno %d)\n",
+                child->fts_accpath, child->fts_info, child->fts_errno);
+        return 90;
+    }
+    if (!in_directory(level)) return 52;
     // Closing a second physical walk early restores the outer walk's cwd.
     char *inner_roots[] = {"child", NULL};
     FTS *inner = fts_open(inner_roots, FTS_PHYSICAL, NULL);
@@ -299,7 +311,7 @@ int main(void) {
         !getcwd(name, sizeof name) || strcmp(name, "/System/Library") ||
         stat("Frameworks", &system_dir) || !S_ISDIR(system_dir.st_mode) ||
         !realpath("Frameworks/..", name) || strcmp(name, "/System/Library") ||
-        chdir(start)) return 73;
+        chdir(start)) return 88;
 
     char path[] = "/tmp/alchemy-dir-XXXXXX";
     if (!mkdtemp(path)) return 3;

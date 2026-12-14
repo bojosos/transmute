@@ -877,6 +877,13 @@ void volumes_lookups() {
             static_cast<transmute::GuestMemory&>(f.engine).read8(entry + 20) == 4) listed = true;
     }
     require(f.call("_closedir", {library}) == 0 && listed, "System/Library lists the Frameworks directory");
+    const auto users = f.string("/Users/");
+    const auto dir_fd = f.call("_open", {users, 0});
+    require(dir_fd < 1024 && f.call("_chdir", {users}) == 0 &&
+        get(f.engine, f.call("_getcwd", {resolved, 1024})) == "/Users" &&
+        f.call("_chdir", {system_library}) == 0 && f.call("_fchdir", {dir_fd}) == 0 &&
+        get(f.engine, f.call("_getcwd", {resolved, 1024})) == "/Users" &&
+        f.call("_close", {dir_fd}) == 0, "chdir and fchdir publish the same physical directory as realpath");
     require(f.call("_symlink", {f.string("../usr/bin"), f.string("/Users/tools")}) == 0 &&
         get(f.engine, f.call("_realpath", {f.string("/Users/tools/uname"), resolved})) == "/usr/bin/uname",
         "realpath reaches a virtual program through a directory link");

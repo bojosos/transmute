@@ -30,6 +30,23 @@ void DarwinServices::Impl::remove_path(const std::filesystem::path& name, bool d
     notify_vnode_path(name, 0x1);
 }
 
+std::uint64_t DarwinServices::Impl::change_directory(std::filesystem::path directory) {
+    if (is_random_device(directory)) throw ServiceError{enotdir};
+    if (system_directory_at(directory) == SystemDirectory::none) {
+        std::error_code error;
+        if (!std::filesystem::is_directory(directory, error)) throw ServiceError{error ? host_error(error) : enotdir};
+        // getcwd reports a physical path. Use realpath's spelling even for
+        // host junctions, short Windows temp paths and recorded bundle links.
+        directory = installed_real_path(directory);
+        if (directory.has_relative_path() && !directory.has_filename()) directory = directory.parent_path();
+    }
+    if (overlay) { overlay->cwd = std::move(directory); return 0; }
+    std::lock_guard lock(mutex);
+    context.working_directory = std::move(directory);
+    process_tree::set_cwd(guest_path_string(context.working_directory));
+    return 0;
+}
+
 void DarwinServices::Impl::Directory::snapshot(const std::filesystem::path& directory) {
     switch (system_directory_at(directory)) {
     case SystemDirectory::system:
@@ -711,19 +728,7 @@ void DarwinServices::Impl::install_all() {
         put_text(m, address, value);
         return address;
     }, 0);
-    install("_chdir", [this](auto& s, auto& m) {
-        auto value = path(m, s.x[0]);
-        if (is_random_device(value)) throw ServiceError{enotdir};
-        if (system_directory_at(value) == SystemDirectory::none) {
-            std::error_code error;
-            if (!std::filesystem::is_directory(value, error)) throw ServiceError{error ? host_error(error) : enotdir};
-            value = std::filesystem::absolute(value);
-        }
-        if (overlay) { overlay->cwd = std::move(value); return std::uint64_t{0}; }
-        std::lock_guard lock(mutex);
-        context.working_directory = std::move(value);
-        process_tree::set_cwd(guest_path_string(context.working_directory));
-        return std::uint64_t{0}; });
+    install("_chdir", [this](auto& s, auto& m) { return change_directory(path(m, s.x[0])); });
     install("_mkdir", [this](auto& s, auto& m) {
         const auto value = filesystem_path(m, s.x[0]);
         if (libsystem::symlink_record(value)) throw ServiceError{eexist};

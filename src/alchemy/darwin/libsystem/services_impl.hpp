@@ -2491,6 +2491,7 @@ public:
         }
         return result;
     }
+    std::uint64_t change_directory(std::filesystem::path directory);
     std::filesystem::path path_at(transmute::GuestMemory& memory, std::uint64_t descriptor, std::uint64_t address,
                                   CaseResolveMode mode = CaseResolveMode::full) {
         const auto value = text(memory, address);
