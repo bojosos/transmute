@@ -1,4 +1,5 @@
 #include "alchemy/darwin/kit/export_fill/export_fill.hpp"
+#include "alchemy/darwin_services.hpp"
 #include "alchemy/engine_adapter.hpp"
 #include "alchemy/host/process.hpp"
 #include "alchemy/host/system.hpp"
@@ -582,6 +583,14 @@ void install_libsystem_misc(Provider& p) {
     };
     struct Workgroups { std::mutex mutex; std::map<std::uint64_t, Workgroup> values; std::map<std::uint64_t, std::shared_ptr<Group>> ports; };
     const auto workgroups = std::make_shared<Workgroups>();
+    add_darwin_image_check(process, [workgroups](std::uint64_t begin, std::uint64_t end) {
+        std::unique_lock lock(workgroups->mutex, std::try_to_lock);
+        if (!lock) return true;
+        const auto inside = [=](std::uint64_t value) { return value >= begin && value < end; };
+        for (const auto& entry : workgroups->values)
+            if (inside(entry.second.arena) || inside(entry.second.arena_destructor)) return true;
+        return false;
+    });
     constexpr std::uint32_t join_token_signature = 0x4a4f494e;   // the token's signature word ("JOIN")
     const auto make_workgroup = [objects, workgroups](std::string name, std::shared_ptr<Group> group, bool interval) {
         OsObject value;

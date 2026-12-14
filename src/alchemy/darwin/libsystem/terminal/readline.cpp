@@ -1,6 +1,7 @@
 #include "alchemy/engine_adapter.hpp"
 #include "alchemy/darwin/kit/export_fill/export_fill.hpp"
 #include "alchemy/darwin/libsystem/install.hpp"
+#include "alchemy/darwin_services.hpp"
 
 #include <algorithm>
 #include <array>
@@ -360,6 +361,23 @@ void install_libedit_readline(Provider& p) {
     p.function(libedit, "_rl_complete", [readline](CpuState&, GuestMemory&) -> std::uint64_t { readline->complete(); return 0; });
     state.complete_function = p.process().resolve(libedit, "_rl_complete")->address;
     state.bindings['\t'] = state.complete_function;
+
+    add_darwin_image_check(p.process(), [weak = std::weak_ptr{readline}](Address begin, Address end) {
+        const auto provider = weak.lock();
+        if (!provider) return true;
+        const auto& input = *provider->state;
+        std::unique_lock lock(provider->state->mutex, std::try_to_lock);
+        const auto inside = [=](Address value) { return value >= begin && value < end; };
+        if (!lock || inside(input.handler) || std::ranges::any_of(input.bindings, inside)) return true;
+        // Guest code assigns these globals directly. Check their current
+        // values, including the strings and streams used for completion.
+        try {
+            for (const auto cell : {input.attempted_completion, input.startup_hook, input.pre_input_hook,
+                                   input.display_hook, input.completer_breaks, input.line_cell, input.instream, input.outstream})
+                if (inside(cell) || inside(provider->memory().read64(cell))) return true;
+        } catch (const std::exception&) { return true; }
+        return false;
+    });
 
     // ---- bindings and settings (kept) ----
     for (const auto* name : {"_rl_bind_key", "_rl_bind_key_in_map"})

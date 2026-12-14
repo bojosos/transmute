@@ -1,4 +1,5 @@
 #include "alchemy/darwin/libsystem/malloc/malloc_zones.hpp"
+#include "alchemy/darwin_services.hpp"
 #include "alchemy/host/process.hpp"
 #include "alchemy/object_store.hpp"
 
@@ -34,6 +35,7 @@ public:
     }
 
     [[nodiscard]] std::uint64_t system() const noexcept { return system_; }
+    [[nodiscard]] bool has_guest_zones() const noexcept { return guest_zones_.load(std::memory_order_acquire); }
     [[nodiscard]] bool host_owns(std::uint64_t address) const { return heap_.owns(address); }
     // Zone 0 (the system zone while no zone is registered at all).
     [[nodiscard]] std::uint64_t default_zone() const noexcept { return default_.load(std::memory_order_acquire); }
@@ -78,7 +80,7 @@ public:
             if (size) *size = heap_.size(address);
             return system_;
         }
-        if (!guest_zones_.load(std::memory_order_acquire)) return 0;
+        if (!has_guest_zones()) return 0;
         const auto list = zones();
         for (const auto zone : *list) {
             if (zone == system_) continue;
@@ -390,6 +392,24 @@ void complete_system_zone(ProcessContext& context, const std::shared_ptr<Zones>&
     memory.write32(table + in::zone_type, 0);
     put(layout::introspect, table);
     memory.write32(system + layout::version, layout::system_version);
+
+    // A guest zone can supply its own versioned function and introspection
+    // tables. Only the two tables we allocated have known, readable extents.
+    // Even these can have been patched in place by an allocator shim.
+    add_darwin_image_check(context, [weak = std::weak_ptr{zones}, system, table](std::uint64_t begin, std::uint64_t end) {
+        const auto registry = weak.lock();
+        if (!registry || registry->has_guest_zones()) return true;
+        const auto inside = [=](std::uint64_t value) { return value >= begin && value < end; };
+        try {
+            if (registry->version(system) != layout::system_version ||
+                registry->slot(system, layout::introspect) != table) return true;
+            for (auto offset = layout::size; offset <= layout::claimed_address; offset += 8)
+                if (offset != layout::version && inside(registry->slot(system, offset))) return true;
+            for (auto offset = in::enumerator; offset < in::zone_type; offset += 8)
+                if (inside(registry->slot(table, offset))) return true;
+        } catch (const std::exception&) { return true; }
+        return false;
+    });
 }
 
 } // namespace

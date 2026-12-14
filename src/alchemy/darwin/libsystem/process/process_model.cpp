@@ -724,6 +724,42 @@ void DarwinServices::bind_fork_state(DarwinThreads& threads, ObjcRuntime& objc) 
     impl_->fork_objc = &objc;
 }
 
+void DarwinServices::install_image_check() {
+    add_darwin_image_check(impl_->context, [weak = std::weak_ptr{impl_}](std::uint64_t begin, std::uint64_t end) {
+        const auto services = weak.lock();
+        if (!services || Impl::fork_child || Impl::overlay) return true;
+        // AIO can still access guest memory without a second guest thread.
+        // Both AIO and dispatch must be queried outside the descriptor lock.
+        if (services->has_async_requests() || dispatch_has_fork_state(services->context)) return true;
+        const auto inside = [=](std::uint64_t value) { return value >= begin && value < end; };
+        const auto overlaps = [=](std::uint64_t address, std::uint64_t size) {
+            return size > UINT64_MAX - address || (size && address < end && address + size > begin);
+        };
+        // Slot zero is the version of libc_hooks_t.
+        const auto& hooks = services->libc_hooks.slots;
+        for (std::size_t i = 1; i < hooks.size(); ++i)
+            if (inside(hooks[i].load(std::memory_order_relaxed))) return true;
+
+        std::unique_lock lock(services->mutex, std::try_to_lock);
+        if (!lock || services->pending_streams || services->real_timer_thread) return true;
+        // Pending signals look up the disposition at delivery time.
+        for (const auto& action : services->signal_actions)
+            if (action.handler > 1 && inside(action.handler)) return true;
+        for (const auto& [identity, stack] : services->alternate_stacks)
+            if (stack.active || (!stack.disabled && overlaps(stack.base, stack.size))) return true;
+        for (const auto& [address, state] : services->copy_states)
+            if (inside(state.status_callback) || inside(state.status_context) || inside(state.quarantine)) return true;
+        for (const auto& [address, stream] : services->streams) {
+            // Opaque backends include funopen's cookie and callbacks. A
+            // descriptor-backed FILE can retain guest storage via setvbuf.
+            if (stream.backend) return true;
+            std::unique_lock file_lock(*stream.lock, std::try_to_lock);
+            if (!file_lock || overlaps(stream.buffer->data, stream.buffer->size)) return true;
+        }
+        return false;
+    });
+}
+
 void DarwinServices::Impl::install_process_services() {
     // ---- portable descriptors (Mach fileports) ----
     context.export_descriptor = [this](int fd, std::uint32_t target) -> std::optional<PortableDescriptor> {

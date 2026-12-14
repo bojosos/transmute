@@ -1,5 +1,6 @@
 #define _CRT_SECURE_NO_WARNINGS
 #include "alchemy/darwin_native.hpp"
+#include "alchemy/darwin_services.hpp"
 #include "alchemy/process_context.hpp"
 #include "alchemy/engine_adapter.hpp"
 
@@ -370,6 +371,10 @@ void install_darwin_native(ProcessContext& context) {
     // NULL) instead of walking the frames, as Libc's; NULL restores the frame walk. Trailing NULL entries
     // are not counted.
     const auto pcs_function = std::make_shared<std::atomic<std::uint64_t>>(0);
+    add_darwin_image_check(context, [pcs_function](std::uint64_t begin, std::uint64_t end) {
+        const auto address = pcs_function->load();
+        return address >= begin && address < end;
+    });
     static_cast<void>(context.install_function("_backtrace_set_pcs_func", [pcs_function](auto& state, auto&) { pcs_function->store(state.x[0]); }));
     static_cast<void>(context.install_function("_backtrace", [&context, pcs_function](auto& state, auto& memory) {
         const auto count = std::bit_cast<std::int32_t>(static_cast<std::uint32_t>(state.x[1]));

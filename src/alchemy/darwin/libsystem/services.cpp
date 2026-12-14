@@ -1487,7 +1487,11 @@ std::uint64_t DarwinServices::Impl::syscall(std::uint64_t number, transmute::Cpu
     }
 }
 
-DarwinServices::DarwinServices(ProcessContext& context) : impl_(std::make_unique<Impl>(context)) { install(); }
+DarwinServices::DarwinServices(ProcessContext& context) : impl_(std::make_shared<Impl>(context)) {
+    // Test the service lifetime before any provider inspects guest memory.
+    install_image_check();
+    install();
+}
 DarwinServices::~DarwinServices() = default;
 void DarwinServices::install() { impl_->install_all(); }
 void DarwinServices::initialize_environment() {

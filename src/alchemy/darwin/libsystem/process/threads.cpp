@@ -1,4 +1,5 @@
 #include "alchemy/darwin_threads.hpp"
+#include "alchemy/darwin_services.hpp"
 #include "alchemy/darwin/libsystem/errno.hpp"
 #include "alchemy/deferred_frameworks.hpp"
 #include "alchemy/engine_adapter.hpp"
@@ -303,6 +304,47 @@ struct DarwinThreads::Impl : std::enable_shared_from_this<Impl> {
     }
 
     bool stopping() { return closing.load() || process.requested_exit().has_value(); }
+    // Called only for a single-threaded dlclose, outside the process lock.
+    bool references_image(std::uint64_t begin, std::uint64_t end) {
+        if (closing.load() || hook_context().owner || in_fork_handler() ||
+            &process.calling_engine() != &process.main_engine()) return true;
+        const auto thread = process.current_thread();
+        std::unique_lock lock(metadata, std::try_to_lock);
+        if (!lock || !workers.empty() || handles.size() != 1 || handles.begin()->first != thread->identity ||
+            handles.begin()->second != main_handle || thread->exit_value || thread->exiting_process) return true;
+        const auto inside = [=](std::uint64_t value) { return value >= begin && value < end; };
+        const auto registered = [&](const ForkHandler& handler) {
+            return inside(handler.prepare) || inside(handler.parent) || inside(handler.child);
+        };
+        if (inside(introspection_hook.load()) || std::ranges::any_of(fork_handlers, registered) ||
+            std::ranges::any_of(pending_child_handlers, registered)) return true;
+
+        auto& memory = process.main_engine();
+        // A nonempty cleanup chain is guest-owned and can contain arbitrary
+        // callback records. Never chase it during image teardown.
+        const auto tsd = thread->pthread_storage;
+        if (tsd_arrays.size() != 1 || tsd_arrays.begin()->first != thread->identity ||
+            tsd_arrays.begin()->second != tsd) return true;
+        if (!accessible(memory, main_handle, 16, false) || memory.read64(main_handle + 8) ||
+            !accessible(memory, tsd, tsd_slots * 8, false) || memory.read64(tsd) != main_handle) return true;
+        for (const auto& [key, destructor] : keys) {
+            if (inside(destructor)) return true;
+            if (key < tsd_slots) {
+                if (inside(memory.read64(tsd + key * 8))) return true;
+            } else if (const auto item = thread->key_values.find(key);
+                       item != thread->key_values.end() && inside(item->second)) return true;
+        }
+        // A reloaded bundle must not pick up a completed pthread_once or
+        // another synchronization object keyed by its former address.
+        const auto owned = [&](const auto& table) {
+            for (const auto& entry : table) if (inside(entry.first)) return true;
+            return false;
+        };
+        return owned(once) || owned(guards) || owned(mutexes) || owned(conditions) || owned(address_waits) ||
+            owned(rwlocks) || owned(attributes) || owned(thread_attributes) || owned(mutex_shared) ||
+            owned(condition_attributes);
+    }
+
     // Called with metadata locked after the FX rendezvous. A host-backed
     // object can be discarded only when its guest bytes describe all of its
     // remaining state. In particular pthread_once completion lives here.
@@ -2055,9 +2097,18 @@ bool guest_worker_must_stop(ProcessContext& context) {
     return (context.requested_exit().has_value() || engine_stop_requested(engine)) && &engine != &context.main_engine();
 }
 
-DarwinThreads::DarwinThreads(ProcessContext& context) : impl_(std::make_shared<Impl>(context)) { impl_->install(); }
+DarwinThreads::DarwinThreads(ProcessContext& context) : impl_(std::make_shared<Impl>(context)) {
+    impl_->install();
+    add_darwin_image_check(context, [weak = std::weak_ptr{impl_}](std::uint64_t begin, std::uint64_t end) {
+        const auto threads = weak.lock();
+        try { return !threads || threads->references_image(begin, end); }
+        catch (const std::exception&) { return true; } // unreadable guest pthread or TSD
+    });
+}
 DarwinThreads::~DarwinThreads() {
     try { impl_->join_all(); } catch (...) { /* Explicit joins report guest failures. */ }
+    // Engine registrations can keep Impl alive after a graceful join.
+    impl_->closing.store(true);
     impl_->process.join_workers = {};
     impl_->process.cleanup_thread = {};
     impl_->process.syscall_extension = {};
