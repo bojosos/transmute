@@ -135,8 +135,12 @@ The rest of this guide describes the ARM64 runners.
   before main. An initializer's raw exit stops process startup.
 - Guest `argc`, `argv`, inherited UTF-8 environment strings, and an `apple`
   vector containing `executable_path=PATH`, with aligned guest stack storage.
-- Persistent module handles, `dlopen`/`dlsym`/`dlclose`/`dlerror`/`dladdr`, and
-  basic dyld image queries. Closed modules remain mapped until shutdown.
+- `dlopen`/`dlsym`/`dlclose`/`dlerror`/`dladdr` and basic dyld image queries.
+  Last close can run the image's destructors and remove callbacks and unmap
+  an unused, single-threaded Mach-O bundle. Dylibs, providers, `RTLD_NODELETE`,
+  TLS, Swift metadata and bundles with known live references stay resident.
+  Eligible FX bundles use JIT translation so background compilation cannot
+  read unmapped headers. Callers must stop using symbols before closing.
 - Independent libSystem services for memory, allocation, strings, numeric
   formatting, opaque stdio objects, files/directories, environment, clocks,
   entropy, C/POSIX locale, and checked whole-region VM operations. Darwin

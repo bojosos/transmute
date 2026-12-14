@@ -298,6 +298,62 @@ struct LoaderFiles {
 
 void provider_image_tests(transmute::ReferenceEngine& engine, alchemy::ProcessContext& context, alchemy::ModuleLoader& loader);
 
+void bundle_lifetime_tests(const LoaderFiles& files, transmute::ReferenceEngine& engine,
+                           alchemy::ProcessContext& context, alchemy::ModuleLoader& loader) {
+    auto plugin = image(8);
+    exports(plugin, "_answer", 0, 0x500);
+    const auto path = files.write("retire.bundle", plugin).string();
+    const auto initial = context.images().size();
+    const auto first = loader.open(path, 2 | 4);
+    const auto alias = loader.open(path, 2 | 4 | 0x100); // RTLD_FIRST
+    const auto answer = loader.symbol(first, "answer");
+    const auto header = context.images().back().begin;
+    expect(first != alias && answer && answer->address == header + 0x500 &&
+           engine.invoke_callback(answer->address, std::span<const std::uint64_t>{}) == 7,
+           "missing bundle code before unload");
+    const auto reg = context.resolve("/usr/lib/libSystem.B.dylib", "__dyld_register_func_for_remove_image");
+    expect(reg.has_value(), "no dyld remove-image callback registration");
+    std::vector<std::uint64_t> events;
+    const auto destructor = context.install_function("_test_destructor", [&](auto& state, auto&) {
+        events.push_back(state.x[0]);
+    });
+    const auto removed = context.install_function("_test_remove", [&](auto& state, auto&) {
+        const auto address = state.x[0];
+        expect(state.x[1] == address - preferred && engine.query_region(address) &&
+               context.images().back().header == address, "remove callback ran after image retirement");
+        events.push_back(address);
+        fails([&] { static_cast<void>(loader.open(path, 2)); }, "being unloaded");
+        expect(!loader.close(alias), "remove callback recursively consumed a handle");
+    });
+    static_cast<void>(engine.invoke_callback(reg->address, std::array<std::uint64_t, 1>{removed}));
+    context.register_finalizer(destructor, 1, preferred + 16);
+    context.register_finalizer(destructor, 2, header + 32);
+    context.register_finalizer(destructor, 3, header);
+    expect(loader.close(first) && events.empty() && engine.query_region(header), "unloaded through a live alias");
+    expect(loader.close(alias) && events == std::vector<std::uint64_t>{3, 2, header} &&
+           context.images().size() == initial && !engine.query_region(header) &&
+           !engine.query_region(header + 0x1000) && !engine.query_region(header + 0x2000),
+           "last close did not finalize and unmap just the bundle");
+    expect(!loader.close(alias), "retired bundle handle accepted");
+    fails([&] { static_cast<void>(loader.open(path, 2 | 0x10)); }, "RTLD_NOLOAD");
+    const auto reopened = loader.open(path, 2 | 4);
+    const auto second = context.images().back().begin;
+    expect(reopened != first && second != header && !loader.close(first), "stale handle or address was reused");
+    // Both a direct return and an older stack frame must keep code alive.
+    expect(loader.close(reopened, second + 0x500) && engine.query_region(second), "direct self-unload");
+    const auto frame = context.allocate_guest(16, 16);
+    engine.write64(frame, 0);
+    engine.write64(frame + 8, second + 0x504);
+    expect(loader.close(loader.open(path, 2 | 0x10), preferred + 0x500, frame) &&
+           engine.query_region(second), "indirect self-unload");
+    context.darwin_references_image = [second](auto begin, auto end) { return begin <= second && second < end; };
+    expect(loader.close(loader.open(path, 2 | 0x10)) && engine.query_region(second), "live callback did not pin code");
+    context.darwin_references_image = {};
+    expect(loader.close(loader.open(path, 2 | 0x10)) && !engine.query_region(second), "unpinned bundle stayed resident");
+    context.run_finalizers();
+    expect(events == std::vector<std::uint64_t>{3, 2, header, second, 1}, "wrong DSO or duplicate close notifications");
+}
+
 void registration_order_tests() {
     const LoaderFiles files;
     transmute::ReferenceEngine engine(transmute::ExecutionStart{preferred + 0x500});
@@ -348,6 +404,7 @@ void registration_order_tests() {
     expect(engine.read64(base + 0x1000) == base + 0x500, "registration fixup was lost");
     context.prepare_images = {};
     provider_image_tests(engine, context, loader);
+    bundle_lifetime_tests(files, engine, context, loader);
 }
 
 void provider_image_tests(transmute::ReferenceEngine& engine, alchemy::ProcessContext& context, alchemy::ModuleLoader& loader) {
@@ -448,7 +505,7 @@ void persistent_loader_tests() {
     const auto strong_source = write("strong.bundle", strong);
     fails([&] { static_cast<void>(loader.open(strong_source.string(), 2)); }, "unresolved strong import");
     expect(context.images().size() == before && !engine.query_region(0x200000000ULL), "binding failure leaked guest mappings");
-    const auto handle = loader.open(source.string(), 2 | 4);
+    const auto handle = loader.open(source.string(), 2 | 4 | 0x80); // RTLD_NODELETE
     const auto answer = loader.symbol(handle, "answer");
     expect(answer && answer->kind == alchemy::ExportKind::function, "plugin function resolution failed");
     const auto header_for = context.resolve("/usr/lib/libSystem.B.dylib", "__dyld_get_dlopen_image_header");

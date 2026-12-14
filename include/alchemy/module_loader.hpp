@@ -32,9 +32,9 @@ public:
     [[nodiscard]] std::optional<RuntimeExport> symbol(std::uint64_t handle,
                                                      std::string_view name,
                                                      std::uint64_t caller = 0);
-    // Closing retires a handle reference; mappings and initialized code remain
-    // resident until the process and every guest worker have stopped.
-    [[nodiscard]] bool close(std::uint64_t handle);
+    // The last reference may retire an unused MH_BUNDLE. Dylibs, providers,
+    // RTLD_NODELETE and bundles with live users remain resident.
+    [[nodiscard]] bool close(std::uint64_t handle, std::uint64_t caller = 0, std::uint64_t frame = 0);
 private:
     struct Implementation;
     std::unique_ptr<Implementation> implementation_;

@@ -6,6 +6,7 @@
 #include "alchemy/deferred_frameworks.hpp"
 #include "alchemy/engine_adapter.hpp"
 #include "alchemy/host/files.hpp"
+#include "alchemy/object_store.hpp"
 #include "alchemy/path.hpp"
 #include "alchemy/perf.hpp"
 #include "alchemy/runtime_libraries.hpp"
@@ -191,8 +192,12 @@ struct ModuleLoader::Implementation {
         // Companions of provider dependencies this image binds names from:
         // initialized before it, like its dependencies.
         std::vector<Module*> companions;
+        // Flat and weak binds can point into an earlier dlopen bundle
+        // without an LC_LOAD_DYLIB dependency.
+        std::set<std::uint64_t> bundle_imports;
         std::vector<std::filesystem::path> runpaths;
         bool global{};
+        bool unloadable{};
         bool initialized{};
         std::string initialization_failure;
         std::thread::id initializing;
@@ -206,6 +211,21 @@ struct ModuleLoader::Implementation {
     std::vector<std::filesystem::path> directories;
     std::vector<std::filesystem::path> runtime_directories;
     std::recursive_mutex mutex;
+    Module* retiring{};
+    unsigned image_users{};
+    // Keep the images visited by add callbacks, dlopen and initializers
+    // alive while the loader lock is released for guest code.
+    struct ImageUse {
+        Implementation& loader;
+        explicit ImageUse(Implementation& owner) : loader(owner) {
+            std::lock_guard lock(loader.mutex);
+            ++loader.image_users;
+        }
+        ~ImageUse() {
+            std::lock_guard lock(loader.mutex);
+            --loader.image_users;
+        }
+    };
     std::condition_variable_any initialization_changed;
     std::map<std::thread::id, std::thread::id> initialization_waits;
     std::vector<std::unique_ptr<Module>> modules;
@@ -737,6 +757,7 @@ struct ModuleLoader::Implementation {
     ImageRuntimeInfo metadata(Module& module) {
         ImageRuntimeInfo info;
         info.module_id = module.id;
+        info.bundle = module.image.is_bundle();
         info.header = module.base;
         info.begin = module.base;
         info.end = checked_add(module.base, module.image.image_size());
@@ -852,9 +873,12 @@ struct ModuleLoader::Implementation {
         }
     }
 
-    std::vector<Module*> finish(std::size_t first) {
+    std::vector<Module*> finish(std::size_t first, Module* opened_bundle = nullptr) {
         std::vector<ImageRuntimeInfo> images;
         std::vector<Module*> added;
+        std::vector<Module*> bundles;
+        for (auto& module : modules)
+            if (module->unloadable) bundles.push_back(module.get());
         // Startup phases (the first load only: later phases keep the first time).
         perf::phase("loader: images mapped, binding starts");
         for (std::size_t index = first; index < modules.size(); ++index) {
@@ -870,6 +894,11 @@ struct ModuleLoader::Implementation {
                         address = binding(module, ordinal, symbol_name, weak);
                     }
 #endif
+                    if (address) for (auto* bundle : bundles) {
+                        if (bundle != &module && *address >= bundle->base &&
+                            *address - bundle->base < bundle->image.image_size())
+                            module.bundle_imports.insert(bundle->id);
+                    }
                     return address;
                 });
             // prepare_images may attach a category to a class already in use.
@@ -884,6 +913,15 @@ struct ModuleLoader::Implementation {
         perf::phase("loader: bound");
         for (auto* module : preparation_order(first)) {
             images.push_back(metadata(*module));
+            if (module == opened_bundle) {
+                // Thread-local storage and Swift records can outlive every
+                // dlopen handle. Keep those images in the normal AOT registry.
+                for (const auto& section : images.back().sections) {
+                    const auto type = section.flags & 0xffU;
+                    if ((type >= 0x11 && type <= 0x15) || section.name.starts_with("__swift"))
+                        module->unloadable = false;
+                }
+            }
             static_cast<void>(module->image.initializers(context.main_engine(), module->base));
         }
         perf::phase("loader: image metadata read");
@@ -895,7 +933,10 @@ struct ModuleLoader::Implementation {
         perf::phase("loader: protected and validated");
         // Keep dyld's public image list in discovery order (main at index 0).
         std::ranges::sort(images, {}, &ImageRuntimeInfo::module_id);
-        for (auto& image : images) context.publish_image(std::move(image));
+        for (auto& image : images) {
+            const bool unloadable = opened_bundle && opened_bundle->unloadable && image.module_id == opened_bundle->id;
+            context.publish_image(std::move(image), unloadable);
+        }
         perf::phase("loader: images published (fx modules registered)");
         return added;
     }
@@ -965,6 +1006,56 @@ struct ModuleLoader::Implementation {
             initialization_changed.notify_all();
             throw InitializationFailure(module.initialization_failure);
         }
+    }
+
+    // Darwin arm64 frame records hold the preceding FP and the saved LR.
+    // A caller outside the bundle can still have a return into it. Unfamiliar
+    // frame layouts, asynchronous continuations and unreadable frames pin it.
+    bool stack_uses(std::uint64_t begin, std::uint64_t end, std::uint64_t caller, std::uint64_t frame) const {
+        constexpr std::uint64_t mask = 0x0000ffffffffffffULL;
+        const auto inside = [=](std::uint64_t value) { return (value & mask) >= begin && (value & mask) < end; };
+        if (inside(caller)) return true;
+        auto& memory = context.calling_engine();
+        try {
+            for (unsigned count = 0; frame; ++count) {
+                if (count >= 4096 || (frame & 15) || frame > mask) return true;
+                const auto region = memory.query_region(frame);
+                if (!region || !region->readable || region->size < 16 || frame - region->base > region->size - 16)
+                    return true;
+                if (inside(memory.read64(frame + 8))) return true;
+                const auto parent = memory.read64(frame);
+                if (parent && parent <= frame) return true;
+                frame = parent;
+            }
+        } catch (const std::exception&) { return true; }
+        return false;
+    }
+
+    bool can_retire(const Module& target, bool finalized) const {
+        if (image_users || !target.unloadable || !target.initialized || target.initializing != std::thread::id{})
+            return false;
+        for (const auto& entry : handles)
+            if (entry.second.module == &target && entry.second.references) return false;
+        for (const auto& module : modules)
+            if (module->bundle_imports.contains(target.id) ||
+                std::ranges::find(module->dependencies, &target) != module->dependencies.end() ||
+                std::ranges::find(module->companions, &target) != module->companions.end()) return false;
+        const auto begin = target.base, end = begin + target.image.image_size();
+        const auto inside = [=](std::uint64_t value) { return value >= begin && value < end; };
+        if (std::ranges::any_of(add_callbacks, inside) || std::ranges::any_of(remove_callbacks, inside) ||
+            context.has_bundle_roots(begin, end, finalized)) return false;
+        auto& engine = context.main_engine();
+        if (!can_unregister_engine_image(engine, begin)) return false;
+        for (const auto& segment : target.image.segments()) {
+            if (!segment.size) continue;
+            if (segment.name == "__PAGEZERO") return false;
+            const auto address = begin + segment.address - target.image.preferred_base();
+            const auto region = engine.query_region(address);
+            if (!region || region->base != address || region->size != segment.size) return false;
+        }
+        if (context.darwin_references_image && context.darwin_references_image(begin, end)) return false;
+        if (context.can_unload_bundle) return context.unload_bundle && context.can_unload_bundle(target.id);
+        return !context.prepare_images && !context.unload_bundle && !context.objects().references_image(begin, end);
     }
 
     Module* image_at(std::uint64_t address) const {
@@ -1089,7 +1180,7 @@ struct ModuleLoader::Implementation {
             } catch (const std::exception& error) { context.set_dlerror(error.what()); state.x[0] = 0; }
         }));
         static_cast<void>(context.install_function("_dlclose", [&facade](auto& state, auto&) {
-            state.x[0] = facade.close(state.x[0]) ? 0 : UINT64_MAX;
+            state.x[0] = facade.close(state.x[0], state.x[30], state.x[29]) ? 0 : UINT64_MAX;
         }));
         static_cast<void>(context.install_function("_dlerror", [this](auto& state, auto&) { state.x[0] = error_pointer(); }));
         static_cast<void>(context.install_function("_dladdr", [this](auto& state, auto& memory) {
@@ -1238,6 +1329,7 @@ struct ModuleLoader::Implementation {
         static_cast<void>(context.install_function("__dyld_register_func_for_add_image", [this](auto& state, auto&) {
             const auto callback = state.x[0];
             if (callback == 0) throw std::runtime_error("null dyld image callback");
+            const ImageUse use(*this);
             std::vector<Module*> loaded;
             { std::lock_guard lock(mutex); add_callbacks.push_back(callback); for (const auto& module : modules) loaded.push_back(module.get()); }
             for (auto* module : loaded) {
@@ -1378,6 +1470,7 @@ std::uint64_t ModuleLoader::open(std::string_view path, unsigned flags, std::uin
         throw std::runtime_error("unsupported or conflicting dlopen flags");
     }
     auto& loader = *implementation_;
+    const Implementation::ImageUse use(loader);
 #ifdef ALCHEMY_WITH_GUI
     DeferredFrameworks::complete(loader.context, "providers: dlopen");
 #endif
@@ -1397,6 +1490,7 @@ std::uint64_t ModuleLoader::open(std::string_view path, unsigned flags, std::uin
                 provider = identity;
             } else {
                 selected = loader.existing(*source);
+                if (selected && loader.retiring == selected) throw std::runtime_error("bundle is being unloaded");
                 if (!selected && (flags & 0x10U) != 0) throw std::runtime_error("RTLD_NOLOAD module is not resident");
                 const auto check_identity = [&] {
                     if (runtime_identity(path) && (!selected->image.is_dylib() || selected->image.install_name() != path))
@@ -1408,9 +1502,11 @@ std::uint64_t ModuleLoader::open(std::string_view path, unsigned flags, std::uin
                     try {
                         selected = loader.load(*source, loader.containing(caller), (flags & 4U) == 0);
                         check_identity();
-                        added = loader.finish(first);
+                        selected->unloadable = selected->image.is_bundle() && !(flags & 0x80U);
+                        added = loader.finish(first, selected->unloadable ? selected : nullptr);
                     } catch (...) { loader.rollback(first); loader.next_base = previous_base; loader.next_id = previous_id; throw; }
                 } else check_identity();
+                if (flags & 0x80U) selected->unloadable = false; // RTLD_NODELETE is sticky across aliases.
                 if ((flags & 4U) == 0) {
                     std::set<std::uint64_t> seen;
                     const auto promote = [&](auto&& self, Implementation::Module& module) -> void {
@@ -1431,7 +1527,7 @@ std::uint64_t ModuleLoader::open(std::string_view path, unsigned flags, std::uin
         // handle table, which a process snapshot cannot yet reconstruct.
         loader.context.dynamic_fork_state = true;
         // A successful local load can install the process-wide forwarding
-        // handler too. Like the mappings, it survives the last dlclose.
+        // handler too. Its effects can survive the last dlclose.
         if (!added.empty() || (!provider.empty() && provider != "/usr/lib/libobjc.A.dylib" &&
                                 provider != "/usr/lib/libSystem.B.dylib"))
             loader.context.objc_runtime_only = false;
@@ -1523,14 +1619,61 @@ std::optional<RuntimeExport> ModuleLoader::symbol(std::uint64_t handle, std::str
     return result;
 }
 
-bool ModuleLoader::close(std::uint64_t handle) {
+bool ModuleLoader::close(std::uint64_t handle, std::uint64_t caller, std::uint64_t frame) {
     auto& loader = *implementation_;
-    std::lock_guard lock(loader.mutex);
+    std::unique_lock lock(loader.mutex);
     const auto found = loader.handles.find(handle);
     if (found == loader.handles.end() || found->second.references == 0) {
         loader.context.set_dlerror("invalid or closed dynamic-library handle"); return false;
     }
-    --found->second.references;
+    auto* target = found->second.module;
+    if (--found->second.references || !target || loader.retiring || !loader.can_retire(*target, false)) return true;
+    const auto begin = target->base, end = begin + target->image.image_size();
+    if (loader.stack_uses(begin, end, caller, frame)) return true;
+
+    // No loader or runtime metadata lock may cross a guest call. Callbacks
+    // may load another image, register new roots or start a guest worker.
+    // Keep the mapping if any of that makes detaching it unsafe.
+    loader.retiring = target;
+    const auto pinned = [&] {
+        target->unloadable = false;
+        loader.retiring = nullptr;
+        return true;
+    };
+    auto& context = loader.context;
+    try {
+        lock.unlock();
+        context.run_finalizers(begin, end);
+        lock.lock();
+        if (!loader.can_retire(*target, true)) return pinned();
+        if (!loader.remove_callbacks.empty()) {
+            const auto callbacks = loader.remove_callbacks;
+            const std::array<std::uint64_t, 2> args{begin, begin - target->image.preferred_base()};
+            lock.unlock();
+            for (const auto callback : callbacks) {
+                static_cast<void>(EngineAdapter(context.calling_engine()).call(callback, args));
+                if (context.requested_exit()) break;
+            }
+            lock.lock();
+            if (!loader.can_retire(*target, true)) return pinned();
+        }
+        if (!unregister_engine_image(context.main_engine(), begin)) return pinned();
+        if (context.unload_bundle) context.unload_bundle(target->id);
+        context.retire_bundle(target->id);
+        for (const auto& segment : target->image.segments())
+            if (segment.size) context.main_engine().unmap_memory(begin + segment.address - target->image.preferred_base());
+    } catch (...) {
+        if (!lock.owns_lock()) lock.lock();
+        pinned();
+        throw;
+    }
+    // Keep the identifier, address and handle high-water marks monotonic.
+    // An old handle must stay invalid after reloading the same file.
+    std::erase_if(loader.handles, [target](const auto& entry) { return entry.second.module == target; });
+    std::erase_if(loader.by_source, [target](const auto& entry) { return entry.second == target; });
+    std::erase_if(loader.by_identity, [target](const auto& entry) { return entry.second == target; });
+    loader.retiring = nullptr;
+    std::erase_if(loader.modules, [target](const auto& module) { return module.get() == target; });
     return true;
 }
 

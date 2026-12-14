@@ -70,7 +70,9 @@ void run(const std::filesystem::path& executable, const std::filesystem::path& e
     expect(context.images().size() == initial_images + 1 && engine.read32(counter->address) == 1,
            "failed dependent extension changed resident modules");
 
-    const auto reopened = loader.open(extension.string(), 2 | 4 | 0x10);
+    // Keep the extension resident across a period with no handles. Setting
+    // RTLD_NODELETE on a later successful lookup must pin the original image.
+    const auto reopened = loader.open(extension.string(), 2 | 4 | 0x10 | 0x80);
     expect(reopened == handle && engine.read32(counter->address) == 1,
            "resident extension reopened with a duplicate constructor or identity");
     expect(loader.close(reopened) && loader.close(handle), "extension handle references were not counted");
