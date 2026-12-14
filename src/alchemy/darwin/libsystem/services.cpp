@@ -1229,7 +1229,10 @@ void DarwinServices::Impl::install_all() {
             {
                 std::lock_guard lock(mutex);
                 caught = signal_actions[sigabrt].handler > 1;
-                if (caught) signal_masks[identity] &= ~(1U << (sigabrt - 1));
+                if (caught) {
+                    signal_masks[identity] &= ~(1U << (sigabrt - 1));
+                    publish_signal_masks();
+                }
             }
             if (caught && deliver_self_signal) {
                 deliver_self_signal(sigabrt);
@@ -1415,6 +1418,7 @@ void DarwinServices::Impl::install_all() {
         [this](std::uint32_t value) {
             const auto identity = context.current_thread()->identity;
             std::lock_guard lock(mutex); signal_masks[identity] = value & ~((1U << 8) | (1U << 16)); // SIGKILL/SIGSTOP stay unblocked
+            publish_signal_masks();
         }});
     // Replaces libsystem_extra's madvise: MADV_FREE of anonymous memory lets the host drop its pages.
     install("_madvise", [this](auto& s, auto&) {
@@ -1491,6 +1495,9 @@ DarwinServices::DarwinServices(ProcessContext& context) : impl_(std::make_shared
     // Test the service lifetime before any provider inspects guest memory.
     install_image_check();
     install();
+    if (context.child_launch) context.deliver_parent_signals = [weak = std::weak_ptr{impl_}] {
+        if (const auto services = weak.lock()) static_cast<void>(services->deliver_parent_signals());
+    };
 }
 DarwinServices::~DarwinServices() = default;
 void DarwinServices::install() { impl_->install_all(); }

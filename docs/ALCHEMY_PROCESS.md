@@ -123,22 +123,23 @@ forced termination on Linux can still lose the original guest signal.
 
 `kill(pid, sig)` behaves as follows:
 
-- **`pid` is a child.** The child cannot run a handler for a signal sent from
-  outside it (Alchemy has no asynchronous signal delivery). So:
-  - A terminating signal ends it with `TerminateProcess` and is reported as
-    `WIFSIGNALED`. This covers SIGTERM, SIGKILL, SIGINT, SIGHUP and the other
-    signals whose default action terminates. Once SIGKILL has been sent and
-    `TerminateProcess` succeeded, the child is waitable at once (with the
-    signal that ended it), not when the host has finished tearing the process
-    down (seconds for a large process); until then its pid is not reused and
-    `kill()` answers ESRCH. Other signals alone wait for the host process.
-  - `SIGSTOP` requests a cooperative stop in a separate Alchemy child.
-    The parent can observe `WIFSTOPPED` after a guest thread reaches a
-    provider call. `SIGCONT` resumes it. A child can also stop itself
-    inside a signal handler. A stop before the child publishes its process
-    record can return `EAGAIN`. Parent-sent `SIGTSTP`, `SIGTTIN` and
-    `SIGTTOU` still fail with `ENOTSUP`.
-  - Other signals ignored by default do nothing.
+- **`pid` is a separate Alchemy child.** The child publishes its signal
+  dispositions and masks in its process record.
+  - Caught and blocked signals are queued for delivery in the child.
+    Repeated instances of a pending standard signal coalesce. An eligible
+    guest thread runs the handler at a provider call or a supported wait,
+    including `select` and `poll`. A tight loop in guest code can delay
+    delivery. Explicitly ignored signals are discarded.
+  - `SIGKILL` and unblocked signals with a terminating default action can
+    terminate the host child directly. The parent sees `WIFSIGNALED`.
+    After a confirmed `SIGKILL` the parent may reap the child before host
+    teardown completes. Other terminating signals wait for host exit.
+  - `SIGSTOP` requests a cooperative stop. The same applies to `SIGTSTP`,
+    `SIGTTIN` and `SIGTTOU` with their default disposition. A stop before
+    the child publishes its process record can return `EAGAIN`.
+    `SIGCONT` resumes a stopped child even if it is blocked or caught.
+    Waiters can observe the stop and continuation independently of the
+    child running its `SIGCONT` handler.
   - Signal 0 checks that the child exists.
 - **Process groups.** `pid == 0`, `pid < -1` and `killpg` signal every child
   in the group. `pid == -1` signals every child.
@@ -515,6 +516,9 @@ The [pthread guest](../tests/sdk/fork_threads.c) checks one running and one
 suspended peer, private writes across two generations, creation of a fresh
 thread, parent joins, independent alarms and the failure handlers for a
 caller-provided stack.
+The [signal guest](../tests/sdk/fork_signals.c) uses pipes to verify that
+the child actually caught the signal and that `select` returned `EINTR`.
+It also checks ignored and blocked signals and stop and continue reports.
 
 ### Worker mode
 

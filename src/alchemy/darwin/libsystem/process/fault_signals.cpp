@@ -34,7 +34,11 @@ void DarwinServices::Impl::install_fault_signals() {
         for (unsigned index = 0; index < 32; ++index) s.v[index] = {m.read64(machine + 288 + index * 16), m.read64(machine + 296 + index * 16)};
         s.fpsr = m.read32(machine + 800); s.fpcr = m.read32(machine + 804);
         const auto identity = context.current_thread()->identity;
-        { std::lock_guard lock(mutex); signal_masks[identity] = m.read32(frame + 4) & ~kUnblockable; }
+        {
+            std::lock_guard lock(mutex);
+            signal_masks[identity] = m.read32(frame + 4) & ~kUnblockable;
+            publish_signal_masks();
+        }
         resume_at_pc() = true;
     }, "alchemy.internal");
 
@@ -76,6 +80,7 @@ void DarwinServices::Impl::install_fault_signals() {
             if (action.flags & 4) signal_table()[signal] = SignalAction{};   // SA_RESETHAND
             // sa_mask and, without SA_NODEFER, the signal itself while the handler runs.
             signal_masks[identity] = (mask | action.mask | ((action.flags & 0x10) ? 0U : bit)) & ~kUnblockable;
+            publish_signal_masks();
         }
         s.x[0] = fault.signal; s.x[1] = info; s.x[2] = frame;
         s.x[30] = sigreturn; s.sp = frame; s.pc = action.handler;

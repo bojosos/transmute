@@ -2037,9 +2037,13 @@ public:
     std::map<std::uint64_t, AlternateStack> alternate_stacks;
     std::function<bool(std::uint32_t)> deliver_pending_signals;
     std::function<void(std::uint64_t)> deliver_self_signal;
+    void publish_signal_masks();   // caller holds mutex or is restoring the initial image
+    bool deliver_parent_signals(); // caller holds no service locks
+    bool child_signal_checkpoint();
     // Discards a pending `signal` everywhere (its disposition became SIG_IGN). Caller holds `mutex`.
     void discard_pending_signal(std::uint64_t signal);
     std::uint32_t pending_for_thread(std::uint64_t identity);
+    bool take_pending_signal(std::uint64_t identity, std::uint32_t bit, bool& from_parent);
     // struct termios last set on the console (fs/terminal.cpp), under `mutex`.
     std::optional<std::array<std::uint8_t, 72>> console_attributes;
     // ITIMER_REAL (process/process_model.cpp), under `mutex`. The start flag

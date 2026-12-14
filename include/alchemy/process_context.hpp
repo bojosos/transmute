@@ -370,6 +370,9 @@ public:
     // A signal delivered to this process (libSystem's kill/raise to itself), before its action
     // runs, whether that action is a handler, SIG_IGN or the default: dispatch signal sources.
     std::function<void(int)> signal_observed;
+    // Called at guest provider boundaries only when the parent has posted a
+    // signal. Delivery itself belongs to the guest's libSystem signal table.
+    std::function<void()> deliver_parent_signals;
     // Called once the main executable's segments are mapped at their fixed
     // addresses (before its dependencies load): work that may allocate host
     // memory on other threads starts here, never before.

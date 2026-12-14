@@ -75,6 +75,8 @@ The guest checks exercise these parts of the SDK.
   in both worker and process fork modes on Windows and Linux FX. The
   environment check also exercises automatic process selection, including
   refusal with open streams, directory handles or dynamic loader state.
+  A [signal guest](../tests/sdk/fork_signals.c) verifies delivery to a
+  child process, interrupted waits, signal masks and job control.
   [Stream tests](../tests/sdk/wide_stdio.c) distinguish Darwin's counted
   and unlimited stdio entry points. The process checks also verify that
   a later `popen` shell inherits a duplicate but excludes the original pipe.
@@ -223,13 +225,14 @@ cmake -DALCHEMY_FX=/path/to/alchemy-fx -P tests/sdk/check.cmake
 The first command compiles C, Objective-C and Objective-C++ Mach-O objects
 with only the project headers and Clang's resource headers. It checks arm64
 layouts, selector result types and expected errors for invalid calls. The
-second also uses `ld64.lld` and runs ten programs without opening windows.
+second also uses `ld64.lld` and runs twelve programs without opening windows.
 The programs test collection and JSON handling, notifications, control actions
 and constraints, bitmap drawing, Objective-C runtime lookup, dispatch,
 directory traversal, symbolic links, POSIX file and terminal APIs and child exit
 status. Both the fork environment and `pthread_atfork` programs run in worker
 and process modes. The environment check also runs in automatic mode.
-The Objective-C fork check uses process mode, for thirteen guest runs in total.
+The Objective-C, pthread and signal fork checks use process mode, for
+fifteen guest runs in total.
 Set `ALCHEMY_CLANG` or `ALCHEMY_LD64_LLD` with `-D` for nonstandard tool
 paths. Standalone outputs go to `artifacts/sdk` by default.
 

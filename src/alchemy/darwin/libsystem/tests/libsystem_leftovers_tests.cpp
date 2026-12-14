@@ -1497,10 +1497,10 @@ void process_tree_api(Fixture& f) {
     const auto session = tree::terminal_session_generation(pid);
     require(session && *session, "the helper leads a terminal session");
     {
-        // The helper is parked on its input pipe. Hold the v4 publication
+        // The helper is parked on its input pipe. Hold the v5 publication
         // sequence (immediately after the magic) odd for one entire lookup.
         namespace host = alchemy::host;
-        const auto section = host::sections::open_existing("alchemy-process-v4-" + std::to_string(pid), true);
+        const auto section = host::sections::open_existing("alchemy-process-v5-" + std::to_string(pid), true);
         require(static_cast<bool>(section), "open the helper's published record");
         const host::OwnedHandle handle(*section);
         constexpr auto offset = sizeof(std::uint64_t);
@@ -1529,10 +1529,15 @@ void process_tree_api(Fixture& f) {
         require(WriteFile(input_write, &action, 1, &written, nullptr) && written == 1 &&
                 ReadFile(output_read, ready, 1, &got, nullptr) && got == 1 && ready[0] == action, "helper republished");
     };
+    require(!tree::signal_child(pid, own_pid ^ 1U, 30) && !tree::signal_child(pid, own_pid, 9),
+            "only the guest parent may post catchable signals");
+    require(tree::signal_child(pid, own_pid, 30), "the first image receives SIGUSR1");
     republish('e');
     require(tree::pidversion(pid) != version && tree::terminal_session_generation(pid) == session,
             "an exec changes image generation without dropping the terminal");
+    require(tree::signal_child(pid, own_pid, 30), "the replacement image receives SIGUSR1");
     republish('r');
+    require(!tree::signal_child(pid, own_pid, 30), "the reused PID has no previous signal dispositions");
     const auto reused = tree::terminal_session_generation(pid);
     require(reused && *reused && reused != session, "PID reuse starts a new session generation");
     republish('s');
@@ -1567,15 +1572,20 @@ int process_tree_helper() {
         if (entry.th32ProcessID == GetCurrentProcessId()) { record.ppid = entry.th32ParentProcessID; break; }
     CloseHandle(snapshot);
     record = alchemy::process_tree::publish(record);
+    constexpr std::uint32_t usr1 = 1U << 29;
+    alchemy::process_tree::publish_signal_masks(usr1, 0);
     DWORD written = 0;
     WriteFile(GetStdHandle(STD_OUTPUT_HANDLE), "ready\n", 6, &written, nullptr);
     char action{}; DWORD got = 0;
     while (ReadFile(GetStdHandle(STD_INPUT_HANDLE), &action, 1, &got, nullptr) && got) {
+        if ((action == 'e' || action == 'r') && alchemy::process_tree::pending_parent_signals() != usr1) return 2;
         if (action == 'e') record.pidversion = record.pidversion == 1 ? 2U : 1U;
         else if (action == 'r') ++record.start_seconds;
         else if (action == 's') record.sid = record.sid == record.pid ? record.ppid : record.pid;
         else return 1;
         record = alchemy::process_tree::publish(record);
+        if (alchemy::process_tree::pending_parent_signals()) return 3;
+        if (action == 'e') alchemy::process_tree::publish_signal_masks(usr1, 0);
         WriteFile(GetStdHandle(STD_OUTPUT_HANDLE), &action, 1, &written, nullptr);
     }
     return 0;

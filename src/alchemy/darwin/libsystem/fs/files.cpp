@@ -1407,6 +1407,7 @@ void DarwinServices::Impl::install_file_services() {
         const auto identity = context.current_thread()->identity;
         for (;;) {
             if (process_exiting(context)) return 89; // ECANCELED
+            if (context.child_launch && !fork_child) process_tree::child_checkpoint();
             std::unique_lock lock(mutex);
             const auto mask = signal_masks[identity];
             if (pending_for_thread(identity) & ~mask) {

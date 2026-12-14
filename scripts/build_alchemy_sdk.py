@@ -119,6 +119,7 @@ def verify(sdk, temp, engine, compiler, linker, env, blender_source, llvm_source
          *fork_modes, *(("auto",) if process_fork else ())),
         (tests / "fork_atfork.c", ["-std=c11"], [], "SDK pthread_atfork passed", *fork_modes),
         *([(tests / "fork_threads.c", ["-std=c11"], [], "SDK fork threads passed", "process"),
+           (tests / "fork_signals.c", ["-std=c11"], [], "SDK fork signals passed", "process"),
            (tests / "fork_objc.m", ["-fno-objc-exceptions"], [], "SDK Objective-C fork passed", "process")]
           if process_fork else []),
         (tests / "aio.c", ["-std=c11"], [], "SDK asynchronous I/O passed"),

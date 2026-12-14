@@ -578,6 +578,7 @@ std::uint64_t call_delay_microseconds() {
     return delay;
 }
 thread_local ForkChildGuard* current_fork_child_guard = nullptr;
+thread_local const ProcessContext* active_child_provider = nullptr;
 } // namespace
 
 ForkChildGuard*& ProcessContext::fork_child_guard() noexcept { return current_fork_child_guard; }
@@ -689,10 +690,21 @@ std::uint64_t ProcessContext::install_function(std::string symbol,
     const auto registered_library = std::string_view(key).substr(0, library.size());
     const auto registered_symbol = std::string_view(key).substr(library.size() + 1);
     auto guarded = [symbol = std::move(symbol), library = std::move(library), inner = std::move(handler),
-                    child = static_cast<bool>(child_launch)]
+                    child = child_launch ? this : nullptr]
                    (transmute::CpuState& state, transmute::GuestMemory& memory) {
-        if (child) process_tree::child_checkpoint();
         if (auto* guard = current_fork_child_guard) guard->check_call(library, symbol);
+        else if (child && active_child_provider != child) {
+            // A nested guest callback may still have the outer provider's
+            // host locks on its stack. Defer asynchronous work until a safe
+            // boundary or an explicit checkpoint in an unlocked wait.
+            struct Restore {
+                const ProcessContext* previous;
+                ~Restore() { active_child_provider = previous; }
+            } restore{std::exchange(active_child_provider, child)};
+            if (process_tree::child_checkpoint() && child->deliver_parent_signals) child->deliver_parent_signals();
+            inner(state, memory);
+            return;
+        }
         inner(state, memory);
     };
     const auto address = engine_.register_guest_call(std::move(guarded));

@@ -27,16 +27,23 @@ struct Shared {
     char path[1024];
     char name[256];
     char cwd[1024];
-    // Independent of the record sequence: parent and child both update it.
-    std::atomic<std::uint32_t> job;
+    // Independent of the record sequence: parent and child both update
+    // these. Tag parent requests with the receiving image's pidversion so
+    // a late writer cannot post to a replacement image or a reused pid.
+    std::atomic<std::uint64_t> job, parent_signals;
+    std::atomic<std::uint64_t> signal_masks;
     std::atomic<std::uint32_t> child_signals;
 };
 static_assert(std::atomic<std::uint32_t>::is_always_lock_free);
+static_assert(std::atomic<std::uint64_t>::is_always_lock_free);
 constexpr std::uint32_t accepts_signals = 1U << 31;  // lower bits are Darwin signals 1..31
 
 // Low byte = current stop signal, SIGCONT, or zero when running. The
 // parent may request a stop but only a guest thread can acknowledge it.
 constexpr std::uint32_t request_stop = 0x100, reported = 0x200, sigstop = 17, sigcont = 19;
+constexpr std::uint32_t stop_bits = (1U << (sigstop - 1)) | (1U << 17) | (1U << 20) | (1U << 21);
+constexpr std::uint32_t continue_bit = 1U << (sigcont - 1);
+constexpr std::uint64_t tag(std::uint32_t version) { return static_cast<std::uint64_t>(version) << 32; }
 
 void copy_text(char (&target)[1024], std::string_view value) { const auto n = std::min(value.size(), sizeof target - 1); std::memcpy(target, value.data(), n); target[n] = 0; }
 void copy_text(char (&target)[256], std::string_view value) { const auto n = std::min(value.size(), sizeof target - 1); std::memcpy(target, value.data(), n); target[n] = 0; }
@@ -60,7 +67,7 @@ std::mutex self_mutex;
 std::optional<Record> self_record;
 
 // The session-wide named section of a published record.
-std::string object_name(std::uint32_t pid) { return "alchemy-process-v4-" + std::to_string(pid); }
+std::string object_name(std::uint32_t pid) { return "alchemy-process-v5-" + std::to_string(pid); }
 
 Shared* self_view{};
 
@@ -124,15 +131,6 @@ bool with_record(std::uint32_t pid, Action action) {
     return record && record->pid == pid && action(*record, shared);
 }
 
-template<class Action>
-bool with_child_job(std::uint32_t pid, std::uint32_t parent, Action action) {
-    return with_record(pid, [&](const Record& record, Shared& shared) {
-        if (record.ppid != parent) return false;
-        action(shared.job);
-        return true;
-    });
-}
-
 } // namespace
 
 void accept_child_signals() {
@@ -165,16 +163,29 @@ std::uint32_t take_child_signals() {
     return self_view ? self_view->child_signals.fetch_and(accepts_signals) & ~accepts_signals : 0U;
 }
 
-void child_checkpoint() {
+void publish_signal_masks(std::uint32_t caught_or_blocked, std::uint32_t ignored) {
+    if (self_view) self_view->signal_masks.store((static_cast<std::uint64_t>(ignored) << 32) | caught_or_blocked);
+}
+
+std::uint32_t pending_parent_signals() {
+    return self_view ? static_cast<std::uint32_t>(self_view->parent_signals.load()) : 0U;
+}
+
+bool take_parent_signal(std::uint32_t bit) {
+    return self_view && (self_view->parent_signals.fetch_and(~static_cast<std::uint64_t>(bit)) & bit);
+}
+
+std::uint32_t child_checkpoint() {
     // The image publishes its record before guest execution and keeps its
     // view until exit. Never hold a process or descriptor lock while parked.
-    if (!self_view) return;
+    if (!self_view) return 0;
     auto& job = self_view->job;
     for (;;) {
         auto state = job.load(std::memory_order_acquire);
-        if (!state || state == sigcont) return;
-        if (state == request_stop) {
-            job.compare_exchange_strong(state, sigstop);
+        const auto status = static_cast<std::uint32_t>(state);
+        if (!status || status == sigcont) return pending_parent_signals();
+        if (status & request_stop) {
+            job.compare_exchange_strong(state, state & ~static_cast<std::uint64_t>(request_stop));
             continue;
         }
         std::this_thread::sleep_for(std::chrono::milliseconds(2));
@@ -185,37 +196,62 @@ bool stop_self(std::uint32_t signal) {
     {
         std::lock_guard lock(self_mutex);
         if (!self_view || !self_record || self_record->ppid <= 1) return false;
-        self_view->job.store(signal, std::memory_order_release);
+        self_view->job.store(tag(self_record->pidversion) | signal, std::memory_order_release);
     }
     child_checkpoint();
     return true;
 }
 
-bool control_child(std::uint32_t pid, std::uint32_t parent, bool resume) {
-    return with_child_job(pid, parent, [resume](auto& job) {
-        auto state = job.load();
+bool signal_child(std::uint32_t pid, std::uint32_t parent, std::uint32_t signal) {
+    if (!signal || signal > 31 || signal == 9) return false;
+    return with_record(pid, [&](const Record& record, Shared& shared) {
+        if (record.ppid != parent) return false;
+        const auto bit = 1U << (signal - 1);
+        const auto masks = shared.signal_masks.load();
+        const bool ignored = signal != sigstop && ((masks >> 32) & bit);
+        const bool queue = signal != sigstop && !ignored && (masks & bit);
+        const bool stop = (stop_bits & bit) != 0, resume = signal == sigcont;
+        if (!stop && !resume && !queue) return ignored;
+
+        // Stop and continue signals cancel each other's pending instances.
+        // Post a caught/blocked SIGCONT before waking a stopped guest.
+        const auto discard = resume ? stop_bits : stop ? continue_bit : 0U;
+        const auto version = tag(record.pidversion);
+        auto pending = shared.parent_signals.load();
         for (;;) {
-            const bool running = !state || state == sigcont;
-            if (resume == running) return;
-            // SIGCONT before the child actually stops cancels the request.
-            const auto next = resume ? (state == request_stop ? 0U : sigcont) : request_stop;
-            if (job.compare_exchange_weak(state, next)) return;
+            if ((pending >> 32) != record.pidversion) return false;
+            const auto next = version | (static_cast<std::uint32_t>(pending) & ~discard) | (queue ? bit : 0U);
+            if (shared.parent_signals.compare_exchange_weak(pending, next)) break;
         }
+        if (!resume && (!stop || queue || ignored)) return true;
+        auto state = shared.job.load();
+        while ((state >> 32) == record.pidversion) {
+            const auto status = static_cast<std::uint32_t>(state);
+            const bool running = !status || status == sigcont;
+            if (resume == running) return true;
+            // SIGCONT before the child actually stops cancels the request.
+            const auto next = resume ? ((status & request_stop) ? 0U : sigcont) : request_stop | signal;
+            if (shared.job.compare_exchange_weak(state, version | next)) return true;
+        }
+        return false;
     });
 }
 
 std::uint32_t child_change(std::uint32_t pid, std::uint32_t parent, bool stops, bool continues, bool consume) {
     std::uint32_t result = 0;
-    with_child_job(pid, parent, [&](auto& job) {
-        auto state = job.load();
-        while (state && !(state & (reported | request_stop))) {
-            if (!(state == sigcont ? continues : stops)) return;
-            const auto next = state == sigcont ? 0U : (state | reported);
-            if (!consume || job.compare_exchange_weak(state, next)) {
-                result = state;
-                return;
+    with_record(pid, [&](const Record& record, Shared& shared) {
+        if (record.ppid != parent) return false;
+        auto state = shared.job.load();
+        while ((state >> 32) == record.pidversion) {
+            const auto status = static_cast<std::uint32_t>(state);
+            if (!status || (status & (reported | request_stop)) || !(status == sigcont ? continues : stops)) break;
+            const auto next = status == sigcont ? tag(record.pidversion) : (state | reported);
+            if (!consume || shared.job.compare_exchange_weak(state, next)) {
+                result = status;
+                break;
             }
         }
+        return true;
     });
     return result;
 }
@@ -227,7 +263,10 @@ Record publish(Record record) {
     if (!record.pid) record.pid = record.host_pid;
     const auto started = host::process::start_time().value_or(0);   // Unix nanoseconds
     if (!record.pidversion) record.pidversion = generation_of(started ^ (static_cast<std::uint64_t>(record.host_pid) << 40));
+    bool new_image = !self_record || self_record->pid != record.pid || self_record->pidversion != record.pidversion;
+    std::uint32_t inherited_job = 0;
     if (!self_view || (self_record && self_record->pid != record.pid)) {
+        new_image = true;
         publication.reset();
         const auto named = host::sections::open_named(object_name(record.pid), sizeof(Shared));
         const bool existed = named && !named->created;
@@ -239,10 +278,10 @@ Record publish(Record record) {
         // exec in place: the new image keeps the start time of the pid.
         if (self_view) {
             const auto previous = existed ? read_shared(*self_view) : std::nullopt;
-            self_view->child_signals.store(0);
-            if (!previous || previous->pid != record.pid || previous->host_pid == record.host_pid)
-                self_view->job.store(0);
-            if (previous && !record.start_seconds) {
+            const bool replacement = previous && previous->pid == record.pid && record.pid != record.host_pid &&
+                                     previous->host_pid != record.host_pid;
+            if (replacement) inherited_job = static_cast<std::uint32_t>(self_view->job.load());
+            if (replacement && !record.start_seconds) {
                 record.start_seconds = previous->start_seconds; record.start_microseconds = previous->start_microseconds;
             }
         }
@@ -256,6 +295,13 @@ Record publish(Record record) {
         auto& shared = *self_view;
         shared.sequence.fetch_add(1, std::memory_order_acq_rel);
         std::atomic_thread_fence(std::memory_order_release);
+        if (new_image || self_record->start_seconds != record.start_seconds ||
+            self_record->start_microseconds != record.start_microseconds) {
+            shared.job.store(tag(record.pidversion) | inherited_job);
+            shared.parent_signals.store(tag(record.pidversion));
+            shared.signal_masks.store(0);
+            shared.child_signals.store(0);
+        }
         shared.magic = Shared::expected_magic;
         shared.pid = record.pid; shared.ppid = record.ppid; shared.pgid = record.pgid; shared.sid = record.sid;
         shared.uid = record.uid; shared.gid = record.gid;

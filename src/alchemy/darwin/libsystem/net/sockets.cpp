@@ -761,6 +761,7 @@ std::uint64_t DarwinServices::Impl::network_poll(transmute::CpuState& state, tra
     }
     for (;;) {
         if (process_exiting(context)) throw ServiceError{89};
+        if (child_signal_checkpoint()) throw ServiceError{libsystem::darwin::eintr};
         std::uint64_t count = 0;
         for (auto& wait : waits) {
             if (wait.descriptor < 0) wait.ready = 0;

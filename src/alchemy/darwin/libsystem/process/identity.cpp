@@ -244,7 +244,10 @@ void DarwinServices::Impl::install_process_identity() {
         // A fork child changes its own copy of the dispositions (they reach exec).
         std::lock_guard lock(mutex); auto& value = signal_table()[static_cast<std::size_t>(s.x[0])];
         if (s.x[2]) { m.write64(s.x[2], value.handler); m.write32(s.x[2] + 8, value.mask); m.write32(s.x[2] + 12, value.flags); }
-        if (s.x[1]) value = replacement;
+        if (s.x[1]) {
+            value = replacement;
+            publish_signal_masks();
+        }
         if (s.x[1] && replacement.handler == 1) discard_pending_signal(s.x[0]);   // SIG_IGN discards a pending signal
         return std::uint64_t{0};
     });
@@ -252,6 +255,7 @@ void DarwinServices::Impl::install_process_identity() {
         if (s.x[0] == 0 || s.x[0] >= signal_actions.size() || s.x[0] == 9 || s.x[0] == 17) throw ServiceError{einval};
         std::lock_guard lock(mutex); auto& value = signal_table()[static_cast<std::size_t>(s.x[0])]; const auto old = value.handler;
         value = {s.x[1], 0, 2};
+        publish_signal_masks();
         if (s.x[1] == 1) discard_pending_signal(s.x[0]);
         return old;
     });
@@ -264,7 +268,10 @@ void DarwinServices::Impl::install_process_identity() {
         {
             std::lock_guard lock(mutex); auto& mask = signal_masks[identity];
             if (s.x[2]) m.write32(s.x[2], mask);
-            if (s.x[1]) { if (s.x[0] == 1) mask |= replacement; else if (s.x[0] == 2) mask &= ~replacement; else mask = replacement; }
+            if (s.x[1]) {
+                if (s.x[0] == 1) mask |= replacement; else if (s.x[0] == 2) mask &= ~replacement; else mask = replacement;
+                publish_signal_masks();
+            }
             now = mask;
         }
         // Pending signals the new mask unblocks are delivered before sigprocmask returns.

@@ -68,10 +68,18 @@ bool alive(std::uint32_t pid, std::uint32_t version = 0);
 
 // Cooperative job control for a separate Alchemy child. A stop becomes
 // observable only when the child reaches a provider boundary or stops itself.
-void child_checkpoint();
+// Checkpoints return the signals waiting for the guest once it can run.
+std::uint32_t child_checkpoint();
 bool stop_self(std::uint32_t signal);
-bool control_child(std::uint32_t pid, std::uint32_t parent, bool resume);
 std::uint32_t child_change(std::uint32_t pid, std::uint32_t parent, bool stops, bool continues, bool consume);
+
+// Signals from a parent to a separate guest process. The child publishes
+// which signals require guest delivery and claims pending bits as they
+// become unblocked. False leaves an uncaught default action to the parent.
+void publish_signal_masks(std::uint32_t caught_or_blocked, std::uint32_t ignored);
+bool signal_child(std::uint32_t pid, std::uint32_t parent, std::uint32_t signal);
+std::uint32_t pending_parent_signals();
+bool take_parent_signal(std::uint32_t bit);
 
 // Cooperative signals from a shell child to its own virtual parent. The
 // receiver opts in and drains coalesced bits outside the wait table lock.
