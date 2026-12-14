@@ -83,6 +83,61 @@ void change_attributes(const std::filesystem::path& path, std::optional<std::uin
 
 } // namespace
 
+// Darwin's fallback counts names, including directories and links, but
+// charges allocated file blocks only once across hard links. Reuse readdir's
+// namespace so provider directories and links without a host entry are seen.
+std::array<std::uint64_t, 2> DarwinServices::Impl::directory_statistics(const std::filesystem::path& start, bool guest_root) {
+    if (device_node(start) || is_random_device(start)) throw ServiceError{enotdir};
+    const auto top = host_metadata(start);
+    if (!top.directory) throw ServiceError{enotdir};
+    require_recorded_access(top.recorded.permissions, 4);
+    std::uint64_t bytes{}, descendants{};
+    std::unordered_set<std::uint64_t> visited_dirs{top.inode}, linked_files;
+    std::vector<std::filesystem::path> pending{start};
+    bool first = true;
+    while (!pending.empty()) {
+        auto parent = std::move(pending.back());
+        pending.pop_back();
+        Directory listing;
+        try {
+            listing.snapshot(parent, first && guest_root);
+        } catch (const ServiceError&) {
+            if (first) throw;
+            continue; // An inaccessible or removed subtree does not fail the whole walk.
+        }
+        const auto guest = virtual_directory(parent, first && guest_root);
+        first = false;
+        for (const auto& entry : listing.entries) {
+            try {
+                auto child = guest ? translate_path((*guest == "/" ? *guest : *guest + "/") + entry.name)
+                                   : parent / utf8_path(entry.name);
+                if (entry.type == 10 && libsystem::symlink_record(child)) {
+                    ++descendants; // A synthetic symlink has no allocated blocks.
+                    continue;
+                }
+                const auto info = host_metadata(child, true);
+                ++descendants;
+                // A mount point itself is visible, but its contents are on a
+                // different volume. /Volumes may alias the root's host drive.
+                if (info.device != top.device || (guest && *guest == "/Volumes")) continue;
+                if (info.directory && !info.symlink && entry.type != 10) {
+                    require_recorded_access(info.recorded.permissions, 4);
+                    if (visited_dirs.insert(info.inode).second) pending.push_back(std::move(child));
+                    continue;
+                }
+                if (info.links > 1 && !linked_files.insert(info.inode).second) continue;
+                // Match ATTR_FILE_ALLOCSIZE and st_blocks (512-byte units).
+                if (info.allocated > static_cast<std::uint64_t>(INT64_MAX) - bytes - 511) throw ServiceError{eoverflow};
+                bytes += (info.allocated + 511) & ~std::uint64_t{511};
+            } catch (const ServiceError& error) {
+                if (error.value == eoverflow) throw;
+                // Like getattrlistbulk, ignore individual lookup failures.
+            }
+        }
+    }
+    return {bytes, descendants};
+}
+
 void DarwinServices::Impl::install_extra() {
     static_cast<void>(context.install_function("___assert_rtn", [](auto& s, auto& m) {
         try {
@@ -112,6 +167,37 @@ void DarwinServices::Impl::install_extra() {
         if (!record->directory) throw ServiceError{enotdir};
         return new_directory(m, record->path, record->guest_root, descriptor);
     }, 0);
+    for (bool at : {false, true}) install(at ? "_dirstatat_np" : "_dirstat_np", [this, at](auto& s, auto& m) {
+        const auto arg = at ? 1U : 0U;
+        // Alchemy has no filesystem-maintained APFS counters. FAST_ONLY
+        // forbids the walk even if the caller also asks for FORCE_FALLBACK.
+        if (s.x[arg + 1] & 1) throw ServiceError{45}; // ENOTSUP
+        const auto fd = at ? s.x[0] : static_cast<std::uint64_t>(-2);
+        auto directory = path_at(m, fd, s.x[arg]);
+        const auto spelling = path_text(utf8_path(text(m, s.x[arg])).lexically_normal());
+        bool guest_root = spelling == "/";
+        if (spelling == "." && static_cast<std::int32_t>(fd) != -2) {
+            const auto record = file(static_cast<int>(fd));
+            std::lock_guard lock(record->mutex);
+            guest_root = record->guest_root;
+        }
+        // The starting path is followed, unlike links found inside the tree.
+        if (directory.has_relative_path() && !directory.has_filename()) directory = directory.parent_path();
+        for (unsigned depth = 0; const auto target = libsystem::symlink_record(directory); ++depth) {
+            if (depth == 32) throw ServiceError{62}; // ELOOP
+            if (target->empty()) throw ServiceError{enoent};
+            guest_root = *target == "/";
+            directory = target->front() == '/' ? translate_path(*target)
+                : resolve_alchemy_root_case((directory.parent_path() / utf8_path(*target)).lexically_normal());
+        }
+        if (system_directory_at(directory) == SystemDirectory::none) directory = installed_real_path(directory);
+        const auto output = s.x[arg + 2], size = std::min<std::uint64_t>(s.x[arg + 3], 16);
+        validate(m, output, size, true);
+        const auto result = directory_statistics(directory, guest_root);
+        // The caller supplies its structure size for versioned prefix copies.
+        if (size) m.write_bytes(output, std::span(reinterpret_cast<const std::uint8_t*>(result.data()), static_cast<std::size_t>(size)));
+        return std::uint64_t{0};
+    });
     install("_lstat", [this](auto& s, auto& m) {
         const auto name = path(m, s.x[0]);
         if (system_directory_at(name) != SystemDirectory::none) return stat(m, s.x[0], s.x[1], false);
@@ -767,36 +853,41 @@ void DarwinServices::Impl::install_extra() {
         return put_wide(m, standard_streams[1], static_cast<std::uint32_t>(s.x[0]));
     }, UINT32_MAX);
     install("_getwchar", [this, get_wide](auto&, auto& m) { return get_wide(m, standard_streams[0]); }, UINT32_MAX);
-    install("_snprintf_l", [this](auto& s, auto& m) { validate_locale(s.x[2]); const auto value = format(m, s.x[3], s.sp); if (s.x[1]) put_text(m, s.x[0], std::string_view(value.data(), static_cast<std::size_t>(std::min<std::uint64_t>(value.size(), s.x[1] - 1)))); return static_cast<std::uint64_t>(value.size()); }, UINT32_MAX);
-    install("_asprintf_l", [this](auto& s, auto& m) { validate_locale(s.x[1]); const auto value = format(m, s.x[2], s.sp); const auto address = allocate(value.size() + 1); put_text(m, address, value); m.write64(s.x[0], address); return static_cast<std::uint64_t>(value.size()); }, UINT32_MAX);
+    install("_snprintf_l", [this](auto& s, auto& m) {
+        validate_locale(s.x[2]);
+        return print_formatted(m, PrintfTarget::buffer, s.x[0], s.x[3], s.sp, s.x[1]);
+    }, UINT32_MAX);
+    install("_asprintf_l", [this](auto& s, auto& m) {
+        validate_locale(s.x[1]);
+        return print_formatted(m, PrintfTarget::allocated, s.x[0], s.x[2], s.sp);
+    }, UINT32_MAX);
     // The *printf_l forms: the C locale is the only one, so they print as their plain forms.
     for (const bool va : {false, true}) {
         install(va ? "_vprintf_l" : "_printf_l", [this, va](auto& s, auto& m) {
             validate_locale(s.x[0]);
             libc_hooks.locale(LibcHooks::read, s.x[0]);
-            return output_stream(m, standard_streams[1], format(m, s.x[1], va ? s.x[2] : s.sp, &libc_hooks));
+            return print_formatted(m, PrintfTarget::stream, standard_streams[1], s.x[1], va ? s.x[2] : s.sp);
         }, UINT32_MAX);
         install(va ? "_vfprintf_l" : "_fprintf_l", [this, va](auto& s, auto& m) {
             validate_locale(s.x[1]);
             libc_hooks.file(s.x[0]);
             libc_hooks.locale(LibcHooks::read, s.x[1]);
-            return output_stream(m, s.x[0], format(m, s.x[2], va ? s.x[3] : s.sp, &libc_hooks));
+            return print_formatted(m, PrintfTarget::stream, s.x[0], s.x[2], va ? s.x[3] : s.sp);
         }, UINT32_MAX);
     }
     for (const auto va : {false, true})
         install(va ? "_vsprintf_l" : "_sprintf_l", [this, va](auto& s, auto& m) {
             validate_locale(s.x[1]);
-            const auto value = format(m, s.x[2], va ? s.x[3] : s.sp);
-            put_text(m, s.x[0], value);
-            return static_cast<std::uint64_t>(value.size());
+            return print_formatted(m, PrintfTarget::buffer, s.x[0], s.x[2], va ? s.x[3] : s.sp);
         }, UINT32_MAX);
     install("_vsnprintf_l", [this](auto& s, auto& m) {
         validate_locale(s.x[2]);
-        const auto value = format(m, s.x[3], s.x[4]);
-        if (s.x[1]) put_text(m, s.x[0], std::string_view(value.data(), static_cast<std::size_t>(std::min<std::uint64_t>(value.size(), s.x[1] - 1))));
-        return static_cast<std::uint64_t>(value.size());
+        return print_formatted(m, PrintfTarget::buffer, s.x[0], s.x[3], s.x[4], s.x[1]);
     }, UINT32_MAX);
-    install("_vasprintf_l", [this](auto& s, auto& m) { validate_locale(s.x[1]); const auto value = format(m, s.x[2], s.x[3]); const auto address = allocate(value.size() + 1); put_text(m, address, value); m.write64(s.x[0], address); return static_cast<std::uint64_t>(value.size()); }, UINT32_MAX);
+    install("_vasprintf_l", [this](auto& s, auto& m) {
+        validate_locale(s.x[1]);
+        return print_formatted(m, PrintfTarget::allocated, s.x[0], s.x[2], s.x[3]);
+    }, UINT32_MAX);
     // Darwin va_list addresses the same 8-byte slots as the caller's stack.
     for (const bool va : {false, true}) {
         install(va ? "_vsscanf" : "_sscanf", [this, va](auto& s, auto& m) {
@@ -1147,7 +1238,7 @@ void DarwinServices::Impl::install_python_services() {
         if (command == 50 && record) {
             if (record->socket || record->queue) throw ServiceError{45};
             std::optional<std::string> virtual_path;
-            { std::lock_guard lock(record->mutex); virtual_path = virtual_directory(*record); }
+            { std::lock_guard lock(record->mutex); virtual_path = virtual_directory(record->path, record->guest_root); }
             const auto value = virtual_path.value_or(guest_path_string(record->path));   // "/", "/Volumes"
             if (value.size() >= 1024) throw ServiceError{63};
             validate(m, argument, value.size() + 1, true); put_text(m, argument, value);

@@ -123,6 +123,78 @@ void memory_and_format() {
     require(!f.engine.query_region(enlarged), "free left memory accessible");
 }
 
+void printf_limits_and_callbacks() {
+    Fixture f;
+    transmute::GuestMemory& memory = f.engine;
+    const auto destination = f.context.allocate_guest(128);
+    const auto count = f.context.allocate_guest(8);
+    const auto error = f.call("___error", {});
+    const auto out = memory.read64(f.context.resolve(system_library, "___stdoutp")->address);
+    constexpr std::size_t length = 1024 * 1024 + 17;
+    const auto large = f.context.allocate_guest(length + 1);
+    memory.fill_bytes(large, 'x', length);
+    memory.write8(large + length, 0);
+    f.slot(0, large); f.slot(1, large);
+    memory.fill_bytes(destination, 0xac, 128);
+    require(f.call("_snprintf", {destination, 5, f.string("[%s:%s]")}) == 2 * length + 3 &&
+        get(memory, destination) == "[xxx" && memory.read8(destination + 5) == 0xac, "large snprintf prefix or guard");
+    require(f.call("_fprintf", {out, f.string("<%s>")}) == length + 2 && f.output == "<" + std::string(length, 'x') + ">",
+        "large fprintf lost data at a chunk boundary");
+    f.output.clear();
+
+    // Exercise both a single field and a sum at INT_MAX without allocating
+    // or writing gigabytes. The stream and destination must stay untouched.
+    f.slot(0, f.string("x")); f.slot(1, large);
+    require(f.call("_fprintf", {out, f.string("%2147483640s:%s")}) == UINT32_MAX && memory.read32(error) == 84 &&
+        f.output.empty() && f.call("_ferror", {out}) == 1, "cumulative fprintf overflow");
+    require(f.call("_clearerr", {out}) == 0, "clear fprintf error");
+    f.slot(0, 0x80000000U); f.slot(1, large);
+    require(f.call("_snprintf", {destination, 5, f.string("%*s")}) == UINT32_MAX && memory.read32(error) == 84 &&
+        get(memory, destination) == "[xxx", "INT_MIN width overflow");
+    const auto limit = f.string("%2147483646s%n");
+    f.engine.set_memory_access(limit, true, false, false);
+    f.slot(0, f.string("x")); f.slot(1, count);
+    require(f.call("_snprintf", {destination, 5, limit}) == 2147483646 && get(memory, destination) == "    " &&
+        memory.read32(count) == 2147483646 && memory.read8(destination + 5) == 0xac, "truncated snprintf count or %n");
+    f.slot(0, 17); f.slot(1, 42); f.slot(2, 0xfffffffdU); f.slot(3, std::bit_cast<std::uint64_t>(1.25));
+    const std::string fields = "     017|0x00002a|-000000003|         1";
+    require(f.call("_snprintf", {destination, 128, f.string("%08.3d|%#08x|%+010d|%10.0f")}) == fields.size() &&
+        get(memory, destination) == fields, "printf sign, prefix or precision padding");
+    f.slot(0, 3);
+    require(f.call("_snprintf", {destination, 5, f.string("%.1000000000d")}) == 1000000000 &&
+        get(memory, destination) == "0000", "integer precision should not expand the discarded suffix");
+
+    const auto crash_slot = f.context.resolve(system_library, "__os_crash_callback");
+    require(crash_slot.has_value(), "missing OS crash callback slot");
+    unsigned calls = 0;
+    std::string message;
+    const auto callback = f.context.install_function("_test_printf_crash", [&](auto& state, auto& m) {
+        ++calls;
+        message = get(m, state.x[0]);
+        state.x[0] = 0;
+    });
+    memory.write64(crash_slot->address, callback);
+    const auto writable = f.string("%010d%n");
+    f.slot(0, 0); f.slot(1, 0);
+    require(f.call("_snprintf", {0, 0, writable}) == 10 && !calls, "Darwin skips a null %n pointer");
+    f.slot(1, count);
+    memory.write32(count, 0xdecafbad);
+    bool rejected = false;
+    try { static_cast<void>(f.call("_snprintf", {destination, 128, writable})); }
+    catch (const std::runtime_error& failure) {
+        rejected = std::string_view(failure.what()).find("non-immutable") != std::string_view::npos;
+    }
+    require(rejected && calls == 1 && message.find("%n") != std::string::npos && memory.read32(count) == 0xdecafbad &&
+        get(memory, destination) == "0000", "returning crash callback bypassed writable-format rejection");
+    const auto terminating = f.context.install_function("_test_printf_crash_exit", [&](auto&, auto&) {
+        ++calls;
+        f.context.request_exit(23);
+    });
+    memory.write64(crash_slot->address, terminating);
+    require(f.call("_fprintf", {out, writable}) == 23 && calls == 2 && f.context.requested_exit() == 23 &&
+        memory.read32(count) == 0xdecafbad && f.output.empty(), "printf continued past an exiting guest callback");
+}
+
 void files_stdio_syscalls() {
     Fixture f;
     const auto filename = std::filesystem::temp_directory_path() /
@@ -1194,7 +1266,8 @@ void libc_conformance_fixes() {
 
 int main(int argc, char** argv) {
     try {
-        memory_and_format(); files_stdio_syscalls(); stdio_buffering(); environment_clock_mapping(); termination_wrappers(); locale_and_scanning(); guest_path_roundtrips();
+        memory_and_format(); printf_limits_and_callbacks(); files_stdio_syscalls(); stdio_buffering(); environment_clock_mapping();
+        termination_wrappers(); locale_and_scanning(); guest_path_roundtrips();
         jumps_and_contexts(); blocks_runtime(); mach_and_identity(); patterns_and_directories(); libc_leftovers();
         runtime_link_renames(); volumes_lookups(); freed_large_blocks(); libc_conformance_fixes();
         if (argc == 2) compiled_fixture(argv[1]);

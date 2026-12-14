@@ -948,6 +948,10 @@ inline std::uint64_t integer_field_size(std::string_view length) {
     return length.empty() || length == "L" ? 4 : 8;
 }
 
+struct MutablePrintfFormat final : std::runtime_error {
+    MutablePrintfFormat() : std::runtime_error("%n used in a non-immutable format string") {}
+};
+
 // %n stores the count written so far, with the width its length modifier
 // gives (hh char, h short, l/ll/q/z/t/j 64 bits, otherwise int), and a NULL
 // pointer is skipped, as Apple's Libc (FreeBSD vfprintf) does. Its printf
@@ -956,8 +960,8 @@ inline std::uint64_t integer_field_size(std::string_view length) {
 inline void store_printf_count(transmute::GuestMemory* counts, std::string_view length, std::uint64_t target,
                                std::size_t written) {
     if (!target) return;
-    if (!counts)
-        throw std::runtime_error("%n used in a non-immutable format string");
+    if (!counts) throw MutablePrintfFormat{};
+    validate(*counts, target, integer_field_size(length), true);
     const auto value = static_cast<std::uint64_t>(written);
     if (length == "hh") counts->write8(target, static_cast<std::uint8_t>(value));
     else if (length == "h") {
@@ -967,10 +971,18 @@ inline void store_printf_count(transmute::GuestMemory* counts, std::string_view 
     else counts->write64(target, value);
 }
 
-// Libc's check: the format's first byte is in memory that is not writable.
-inline bool immutable_format(const transmute::GuestMemory& memory, std::uint64_t address) {
-    const auto region = memory.query_region(address);
-    return region && !region->writable;
+// Darwin checks the complete format, including any continuation in another mapping.
+inline bool immutable_format(const transmute::GuestMemory& memory, std::uint64_t address, std::uint64_t size) {
+    if (size > UINT64_MAX - address) return false;
+    while (size) {
+        const auto region = memory.query_region(address);
+        if (!region || !region->readable || region->writable || address < region->base ||
+            address - region->base >= region->size) return false;
+        const auto step = std::min(size, region->size - (address - region->base));
+        address += step;
+        size -= step;
+    }
+    return true;
 }
 
 // Parse the guest format and read Apple ARM64 stack slots ourselves. Only local
@@ -984,12 +996,12 @@ inline std::optional<std::pair<std::string, std::vector<std::size_t>>> numbered_
     // "digits$" at `at`: its number, `at` moved past it; else 0 and `at` unchanged.
     const auto number = [&](std::size_t& at) -> std::size_t {
         auto end = at;
+        while (digit(end)) ++end;
+        if (end == at || end >= input.size() || input[end] != '$') return 0;
         std::size_t value = 0;
-        while (digit(end)) {
-            value = value * 10 + static_cast<std::size_t>(input[end++] - '0');
-            if (value > 9999) throw std::runtime_error("Darwin printf argument number exceeds limit");
-        }
-        if (end == at || end >= input.size() || input[end] != '$' || value == 0) return 0;
+        if (std::from_chars(input.data() + at, input.data() + end, value).ec != std::errc{} || value > 9999)
+            throw std::runtime_error("Darwin printf argument number exceeds limit");
+        if (!value) return 0;
         at = end + 1;
         return value;
     };
@@ -1042,9 +1054,86 @@ inline bool unicode_scalar(std::uint32_t c) {
 }
 inline std::string utf32_to_utf8(std::u32string_view text);
 
-inline std::string format_text(const transmute::GuestMemory& memory, std::string_view input, std::uint64_t& arguments,
-                               transmute::GuestMemory* counts = nullptr, const LibcHooks* hooks = nullptr) {
-    std::string output;
+// Keep ordinary output contiguous. Large guest strings and runs of padding
+// occupy a single record until the final count fits Darwin's int return type.
+// snprintf consumes only the prefix that the caller can actually receive.
+struct PrintfOutput {
+    struct Run {
+        std::size_t offset, size;
+        std::uint64_t address;  // zero denotes repeated padding
+        char fill;
+    };
+    std::string bytes;
+    std::vector<Run> runs;
+    std::size_t total{};
+
+    [[nodiscard]] std::size_t remaining() const { return INT_MAX - total; }
+    void account(std::size_t count) {
+        if (count >= remaining()) throw ServiceError{eoverflow};
+        total += count;
+    }
+    void append(std::string_view value) {
+        account(value.size());
+        if (value.size() > transfer_limit - bytes.size()) throw ServiceError{enomem};
+        bytes.append(value);
+    }
+    void pad(std::size_t count, char fill) {
+        if (!count) return;
+        account(count);
+        if (count <= 64 && bytes.size() + count <= string_limit) bytes.append(count, fill);
+        else runs.push_back({bytes.size(), count, 0, fill});
+    }
+    void guest(const transmute::GuestMemory& memory, std::uint64_t address, std::size_t count) {
+        if (!count) return;
+        account(count);
+        if (count > 4096 || bytes.size() + count > string_limit) {
+            runs.push_back({bytes.size(), count, address, 0});
+            return;
+        }
+        const auto start = bytes.size();
+        bytes.resize(start + count);
+        memory.read_bytes(address, {reinterpret_cast<std::uint8_t*>(bytes.data() + start), count});
+    }
+    template<class Write>
+    void emit(const transmute::GuestMemory& memory, std::size_t limit, Write write) const {
+        std::size_t offset = 0;
+        const auto literal = [&](std::size_t end) {
+            const auto count = std::min(limit, end - offset);
+            if (count) write(std::string_view(bytes.data() + offset, count));
+            limit -= count;
+            offset = end;
+        };
+        for (const auto& run : runs) {
+            literal(run.offset);
+            if (!limit) return;
+            const auto count = std::min(limit, run.size);
+            std::array<char, 16384> block;
+            if (!run.address) std::fill_n(block.data(), std::min(count, block.size()), run.fill);
+            for (std::size_t at = 0; at < count;) {
+                const auto n = std::min(count - at, block.size());
+                if (run.address) memory.read_bytes(add(run.address, at), {reinterpret_cast<std::uint8_t*>(block.data()), n});
+                write(std::string_view(block.data(), n));
+                at += n;
+            }
+            limit -= count;
+        }
+        literal(bytes.size());
+    }
+    // Internal callers such as wide conversions and path construction still
+    // request a single, size-limited host string.
+    std::string collect(const transmute::GuestMemory& memory) && {
+        if (total > string_limit) throw ServiceError{eoverflow};
+        if (runs.empty()) return std::move(bytes);
+        std::string result;
+        result.reserve(total);
+        emit(memory, total, [&](std::string_view piece) { result.append(piece); });
+        return result;
+    }
+};
+
+inline PrintfOutput format_text(const transmute::GuestMemory& memory, std::string_view input, std::uint64_t& arguments,
+                                transmute::GuestMemory* counts = nullptr, const LibcHooks* hooks = nullptr) {
+    PrintfOutput output;
     const auto numbered = numbered_format(input);
     if (numbered) input = numbered->first;
     const auto base = arguments;
@@ -1061,50 +1150,44 @@ inline std::string format_text(const transmute::GuestMemory& memory, std::string
         arguments = add(arguments, 8);
         return value;
     };
-    const auto append = [&](std::string_view value) {
-        if (value.size() > string_limit - output.size())
-            throw std::runtime_error("Darwin formatted output exceeds 1 MiB");
-        output.append(value);
+    const auto decimal = [&](std::size_t& at) {
+        const auto start = at;
+        while (at < input.size() && input[at] >= '0' && input[at] <= '9') ++at;
+        std::size_t number = 0;
+        if (at != start && (std::from_chars(input.data() + start, input.data() + at, number).ec != std::errc{} ||
+                            number > INT_MAX)) throw ServiceError{eoverflow};
+        return number;
     };
     for (std::size_t at = 0; at < input.size();) {
-        if (input[at] != '%') { append(std::string_view(input.data() + at++, 1)); continue; }
+        if (input[at] != '%') {
+            const auto end = input.find('%', at);
+            output.append(input.substr(at, end - at));
+            if (end == input.npos) break;
+            at = end;
+        }
         ++at;
         if (at == input.size()) throw std::runtime_error("Darwin printf has an incomplete conversion");
-        if (input[at] == '%') { append("%"); ++at; continue; }
+        if (input[at] == '%') { output.append("%"); ++at; continue; }
         std::string spec = "%";
         std::optional<std::size_t> string_precision;
         while (at < input.size() && std::string_view("-+ #0").find(input[at]) != std::string_view::npos)
             spec += input[at++];
+        const bool zero_flag = spec.find('0') != spec.npos;
+        bool left = spec.find('-') != spec.npos;
+        std::size_t width = 0;
         if (at < input.size() && input[at] == '*') {
-            const auto width = std::bit_cast<std::int32_t>(static_cast<std::uint32_t>(next()));
-            if (width < -static_cast<int>(string_limit) || width > static_cast<int>(string_limit))
-                throw std::runtime_error("Darwin printf width exceeds limit");
-            if (width < 0) spec += '-';
-            spec += std::to_string(width < 0 ? -width : width);
+            const std::int64_t field = std::bit_cast<std::int32_t>(static_cast<std::uint32_t>(next()));
+            if (field < 0) left = true;
+            width = static_cast<std::size_t>(field < 0 ? -field : field);
             ++at;
-        } else {
-            while (at < input.size() && input[at] >= '0' && input[at] <= '9') spec += input[at++];
-        }
+        } else width = decimal(at);
         if (at < input.size() && input[at] == '.') {
             ++at;
             if (at < input.size() && input[at] == '*') {
                 const auto precision = std::bit_cast<std::int32_t>(static_cast<std::uint32_t>(next()));
-                if (precision > static_cast<int>(string_limit))
-                    throw std::runtime_error("Darwin printf precision exceeds limit");
-                if (precision >= 0) { spec += '.' + std::to_string(precision); string_precision = static_cast<std::size_t>(precision); }
+                if (precision >= 0) string_precision = static_cast<std::size_t>(precision);
                 ++at;
-            } else {
-                spec += '.';
-                const auto precision_begin = at;
-                while (at < input.size() && input[at] >= '0' && input[at] <= '9') spec += input[at++];
-                std::size_t precision = 0;
-                if (at != precision_begin) {
-                    const auto converted = std::from_chars(input.data() + precision_begin, input.data() + at, precision);
-                    if (converted.ec != std::errc{} || precision > string_limit)
-                        throw std::runtime_error("Darwin printf precision exceeds limit");
-                }
-                string_precision = precision;
-            }
+            } else string_precision = decimal(at);
         }
         std::string length;
         if (at < input.size() && std::string_view("hlztjL").find(input[at]) != std::string_view::npos) {
@@ -1117,7 +1200,7 @@ inline std::string format_text(const transmute::GuestMemory& memory, std::string
         if (conversion == 'n') {
             const auto target = next();
             if (hooks && counts) hooks->notify(LibcHooks::write, target, integer_field_size(length));
-            store_printf_count(counts, length, target, output.size());
+            store_printf_count(counts, length, target, output.total);
             continue;
         }
         if ((length == "L" && std::string_view("eEfFgGaA").find(conversion) == std::string_view::npos) ||
@@ -1125,6 +1208,16 @@ inline std::string format_text(const transmute::GuestMemory& memory, std::string
             (std::string_view("eEfFgGaA").find(conversion) != std::string_view::npos && !length.empty() && length != "l" && length != "L") ||
             std::string_view("diuoxXcspeEfFgGaA").find(conversion) == std::string_view::npos)
             throw std::runtime_error(std::string("unsupported Darwin printf conversion %") + conversion);
+        if (width >= output.remaining()) throw ServiceError{eoverflow};
+        const bool integral = std::string_view("diuoxX").find(conversion) != std::string_view::npos;
+        const bool floating_point = std::string_view("eEfFgGaA").find(conversion) != std::string_view::npos;
+        // Never ask host snprintf to expand an untrusted width. Integer
+        // precision beyond the natural digit count is just another zero run.
+        const bool long_digits = integral && string_precision.value_or(0) > 64;
+        if (string_precision && ((integral && !long_digits) || floating_point)) {
+            if (*string_precision > string_limit) throw ServiceError{eoverflow};
+            spec += '.' + std::to_string(*string_precision);
+        }
         // A small stack buffer; a larger result is formatted again into a
         // buffer of its exact size (a 1 MiB zero-filled buffer per conversion
         // made every printf cost about 0.3-0.8 ms).
@@ -1143,12 +1236,23 @@ inline std::string format_text(const transmute::GuestMemory& memory, std::string
         const auto value = next();
         if (conversion == 's') {
             if (hooks && !string_precision) hooks->notify(length == "l" ? LibcHooks::wcstring : LibcHooks::cstring, value);
+            if (value && length.empty()) {
+                const auto bound = std::min(output.remaining(), string_precision.value_or(INT_MAX));
+                std::size_t n = 0;
+                try { if (bound) n = memory.string_length(value, 1, bound, nullptr); }
+                catch (const std::runtime_error&) { throw ServiceError{efault}; }
+                const auto padding = width > n ? width - n : 0;
+                if (!left) output.pad(padding, ' ');
+                output.guest(memory, value, n);
+                if (left) output.pad(padding, ' ');
+                continue;
+            }
             std::string string;
-            if (value == 0) string = "(null)";
+            if (value == 0) string = std::string_view("(null)").substr(0, string_precision.value_or(6));
             else if (length == "l") {
                 // Darwin wchar_t is a Unicode scalar, unlike Windows wchar_t.
                 // Narrow printf precision counts bytes and cannot split a character.
-                const auto limit = string_precision.value_or(string_limit);
+                const auto limit = std::min(string_precision.value_or(string_limit), string_limit);
                 for (std::size_t i = 0; string.size() < limit; ++i) {
                     const auto c = static_cast<char32_t>(memory.read32(add(value, i * 4)));
                     if (!c) break;
@@ -1157,14 +1261,13 @@ inline std::string format_text(const transmute::GuestMemory& memory, std::string
                     if (encoded.size() > limit - string.size()) break;
                     string += encoded;
                 }
-                if (!string_precision && string.size() == limit) throw ServiceError{84};
+                if (string_precision.value_or(INT_MAX) > limit && string.size() == limit) throw ServiceError{eoverflow};
             }
-            else if (string_precision) {
-                const auto bytes = memory.read_string(value, 1, *string_precision);
-                string.assign(bytes.begin(), bytes.end());
-            } else string = text(memory, value);
-            spec += 's';
-            render([&](char* out, std::size_t size) { return std::snprintf(out, size, spec.c_str(), string.c_str()); });
+            const auto padding = width > string.size() ? width - string.size() : 0;
+            if (!left) output.pad(padding, ' ');
+            output.append(string);
+            if (left) output.pad(padding, ' ');
+            continue;
         } else if (conversion == 'c' && length == "l" && static_cast<std::uint32_t>(value)) {
             const auto c = static_cast<char32_t>(value);
             if (!unicode_scalar(c)) throw ServiceError{92};
@@ -1178,7 +1281,7 @@ inline std::string format_text(const transmute::GuestMemory& memory, std::string
             if (spec != "%" || !length.empty())
                 throw std::runtime_error("unsupported Darwin printf pointer modifiers");
             render([&](char* out, std::size_t size) { return std::snprintf(out, size, "0x%llx", static_cast<unsigned long long>(value)); });
-        } else if (std::string_view("eEfFgGaA").find(conversion) != std::string_view::npos) {
+        } else if (floating_point) {
             const double floating = std::bit_cast<double>(value);
             if ((conversion == 'a' || conversion == 'A') && !string_precision && floating == 0.0)
                 spec += ".0";
@@ -1199,9 +1302,20 @@ inline std::string format_text(const transmute::GuestMemory& memory, std::string
                 render([&](char* out, std::size_t size) { return std::snprintf(out, size, spec.c_str(), static_cast<long long>(signed_value)); });
             } else render([&](char* out, std::size_t size) { return std::snprintf(out, size, spec.c_str(), static_cast<unsigned long long>(integer)); });
         }
-        if (count < 0 || static_cast<std::size_t>(count) > string_limit)
-            throw std::runtime_error("Darwin formatted output exceeds 1 MiB");
-        append(std::string_view(buffer, static_cast<std::size_t>(count)));
+        if (count < 0 || static_cast<std::size_t>(count) > string_limit) throw ServiceError{eoverflow};
+        const std::string_view rendered(buffer, static_cast<std::size_t>(count));
+        std::size_t prefix = !rendered.empty() && std::string_view("+- ").find(rendered[0]) != rendered.npos ? 1 : 0;
+        if (rendered.substr(prefix, 2) == "0x" || rendered.substr(prefix, 2) == "0X") prefix += 2;
+        const auto zeros = long_digits ? *string_precision - (rendered.size() - prefix) : 0;
+        const auto size = rendered.size() + zeros;
+        const auto padding = width > size ? width - size : 0;
+        const bool zero_pad = !left && zero_flag &&
+            ((integral && !string_precision) || (floating_point && std::isfinite(std::bit_cast<double>(value))));
+        if (!left && !zero_pad) output.pad(padding, ' ');
+        output.append(rendered.substr(0, prefix));
+        output.pad(zeros + (zero_pad ? padding : 0), '0');
+        output.append(rendered.substr(prefix));
+        if (left) output.pad(padding, ' ');
     }
     return output;
 }
@@ -1209,7 +1323,7 @@ inline std::string format_text(const transmute::GuestMemory& memory, std::string
 inline std::string format(const transmute::GuestMemory& memory, std::uint64_t format_address,
                    std::uint64_t arguments) {
     const auto input = text(memory, format_address);
-    return format_text(memory, input, arguments);
+    return format_text(memory, input, arguments).collect(memory);
 }
 
 // The printf family proper: %n may store into the guest when the format is a literal.
@@ -1217,7 +1331,7 @@ inline std::string format(transmute::GuestMemory& memory, std::uint64_t format_a
                           const LibcHooks* hooks = nullptr) {
     if (hooks) hooks->notify(LibcHooks::cstring, format_address);
     const auto input = text(memory, format_address);
-    return format_text(memory, input, arguments, immutable_format(memory, format_address) ? &memory : nullptr, hooks);
+    return format_text(memory, input, arguments, immutable_format(memory, format_address, input.size()) ? &memory : nullptr, hooks).collect(memory);
 }
 
 // UTF-8 -> code points (invalid sequences become U+FFFD).
@@ -1385,7 +1499,7 @@ inline std::u32string wide_format_text(const transmute::GuestMemory& memory, std
         }
         spec += length;
         spec += static_cast<char>(conversion);
-        const auto narrow = format_text(memory, spec, arguments);
+        const auto narrow = format_text(memory, spec, arguments).collect(memory);
         std::u32string converted;
         for (const auto c : narrow) converted.push_back(static_cast<unsigned char>(c));
         append(converted);
@@ -1968,10 +2082,9 @@ public:
         return directory;
     }
     // Guest paths relative to /, /Volumes and /System can cross mount points.
-    // The caller holds the record's mutex.
-    std::optional<std::string> virtual_directory(const File& record) {
-        if (record.guest_root) return std::string("/");
-        if (system_directory_at(record.path) != SystemDirectory::none) return path_text(record.path);
+    std::optional<std::string> virtual_directory(const std::filesystem::path& directory, bool guest_root) {
+        if (guest_root) return std::string("/");
+        if (system_directory_at(directory) != SystemDirectory::none) return path_text(directory);
         if (guest_root_mapping().host_generic.empty()) return std::nullopt;
         const auto text = [](const std::filesystem::path& value) {
             auto generic = path_text(value.lexically_normal());
@@ -1979,7 +2092,7 @@ public:
             std::transform(generic.begin(), generic.end(), generic.begin(), [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
             return generic;
         };
-        if (text(record.path) == text(utf8_path(guest_root_mapping().host_generic + "/.alchemy/Volumes"))) return std::string("/Volumes");
+        if (text(directory) == text(utf8_path(guest_root_mapping().host_generic + "/.alchemy/Volumes"))) return std::string("/Volumes");
         return std::nullopt;
     }
     std::filesystem::path translate_path(std::string_view value, CaseResolveMode mode = CaseResolveMode::full) {
@@ -2526,6 +2639,7 @@ public:
         if (requested & ~(*permissions >> shift)) throw ServiceError{eacces};
     }
     std::uint64_t make_directory(const std::filesystem::path& directory);
+    std::array<std::uint64_t, 2> directory_statistics(const std::filesystem::path& start, bool guest_root);
     std::filesystem::path path_at(transmute::GuestMemory& memory, std::uint64_t descriptor, std::uint64_t address,
                                   CaseResolveMode mode = CaseResolveMode::full) {
         const auto value = text(memory, address);
@@ -2539,7 +2653,7 @@ public:
         std::lock_guard lock(record->mutex);
         if (record->closed) throw ServiceError{ebadf};
         if (!record->directory) throw ServiceError{enotdir};
-        if (const auto guest = virtual_directory(*record))
+        if (const auto guest = virtual_directory(record->path, record->guest_root))
             return translate_path((*guest == "/" ? std::string("/") : *guest + "/") + value, mode);
         return resolve_alchemy_root_case((record->path / candidate).lexically_normal(), mode);
     }
@@ -3173,6 +3287,9 @@ public:
         } catch (...) { context.release_guest(address); throw; }
         return address;
     }
+    enum class PrintfTarget { stream, buffer, allocated };
+    std::uint64_t print_formatted(transmute::GuestMemory& memory, PrintfTarget target, std::uint64_t address,
+                                  std::uint64_t format_address, std::uint64_t arguments, std::uint64_t capacity = INT_MAX);
     std::uint64_t output_stream(transmute::GuestMemory& memory, std::uint64_t address, std::string_view value, int orientation = -1) {
         const auto record = stream(address, orientation);
         std::lock_guard stream_lock(*record.lock);

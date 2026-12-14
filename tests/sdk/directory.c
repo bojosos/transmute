@@ -1,4 +1,5 @@
 #include <dirent.h>
+#include <dirstat.h>
 #include <copyfile.h>
 #include <errno.h>
 #include <fcntl.h>
@@ -16,6 +17,8 @@
 #include <unistd.h>
 
 _Static_assert(offsetof(struct dirent, d_name) == 21 && sizeof(struct dirent) == 1048, "Darwin dirent ABI");
+_Static_assert(offsetof(struct dirstat, descendants) == 8 && sizeof(struct dirstat) == 16 &&
+               DIRSTAT_FAST_ONLY == 1 && DIRSTAT_FORCE_FALLBACK == 2, "Darwin directory statistics ABI");
 _Static_assert(offsetof(FTSENT, fts_info) == 88 && offsetof(FTSENT, fts_name) == 104 &&
                sizeof(FTSENT) == 112 && sizeof(FTS) == 72, "Darwin FTS ABI");
 
@@ -236,6 +239,46 @@ static int check_links_at(void) {
     return 0;
 }
 
+static int check_dirstat(void) {
+    struct dirstat result, sub, expected;
+    struct { struct dirstat value; uint64_t guard; } extended = {{0, 0}, 123};
+    struct stat item, back;
+    char data[4096] = {1};
+    int fd = open("level", O_RDONLY | O_DIRECTORY);
+    if (fd < 0) return 109;
+    int file = openat(fd, "child/item", O_WRONLY);
+    if (file < 0 || write(file, data, sizeof data) != (ssize_t)sizeof data || close(file) ||
+        linkat(fd, "child/item", fd, "second", 0) || symlinkat("..", fd, "child/back") ||
+        fstatat(fd, "child/item", &item, 0) || fstatat(fd, "child/back", &back, AT_SYMLINK_NOFOLLOW)) return 110;
+
+    // Both names count, but only one allocation. The child directory counts
+    // too, and its link back to the parent must not cause another traversal.
+    if (dirstat_np("level", 0, &result, sizeof result) || result.descendants != 4 ||
+        result.total_size != (item.st_blocks + back.st_blocks) * 512) return 111;
+    if (dirstatat_np(fd, ".", DIRSTAT_FORCE_FALLBACK, &extended.value, sizeof extended) ||
+        memcmp(&extended.value, &result, sizeof result) || extended.guard != 123) return 112;
+    if (dirstatat_np(fd, "child", 0, &sub, sizeof sub) || sub.descendants != 2 ||
+        sub.total_size != result.total_size || dirstat_np("alias", 0, &expected, sizeof expected) ||
+        memcmp(&sub, &expected, sizeof sub)) return 113;
+    memset(&sub, 0x55, sizeof sub);
+    expected = sub;
+    memcpy(&expected, &result, 9);
+    if (dirstat_np("level", 0, &sub, 9) || memcmp(&sub, &expected, sizeof sub) ||
+        dirstat_np("level", 0, &sub, 0) || memcmp(&sub, &expected, sizeof sub)) return 114;
+    if (dirstat_np("level", DIRSTAT_FAST_ONLY, &sub, sizeof sub) != -1 || errno != ENOTSUP ||
+        dirstat_np("level", DIRSTAT_FORCE_FALLBACK | DIRSTAT_FAST_ONLY, &sub, sizeof sub) != -1 ||
+        errno != ENOTSUP) return 115;
+    if (dirstatat_np(-1, "child", 0, &sub, sizeof sub) != -1 || errno != EBADF ||
+        dirstatat_np(fd, "child/item", 0, &sub, sizeof sub) != -1 || errno != ENOTDIR ||
+        dirstatat_np(fd, "absent", 0, &sub, sizeof sub) != -1 || errno != ENOENT) return 116;
+    // Absolute guest paths ignore the descriptor and work on virtual mounts.
+    if (dirstatat_np(-1, "/System/Library/Frameworks", 0, &sub, sizeof sub) ||
+        dirstat_np("/System/Library/Frameworks", DIRSTAT_FORCE_FALLBACK, &expected, sizeof expected) ||
+        memcmp(&sub, &expected, sizeof sub)) return 117;
+    if (unlinkat(fd, "child/back", 0) || unlinkat(fd, "second", 0) || close(fd)) return 118;
+    return 0;
+}
+
 static int check_walk_roots(void) {
     char *roots[] = {"level/child/item", "level/", "level/child", NULL};
     FTS *tree = fts_open(roots, FTS_PHYSICAL | FTS_NOCHDIR, by_name);
@@ -333,6 +376,8 @@ static int check_walk(const char *directory) {
     if (root_result) return root_result;
     int at = check_links_at();
     if (at) return at;
+    int stats = check_dirstat();
+    if (stats) return stats;
     if (unlink("alias") || unlink("cycle") || unlink("level/child/item") ||
         rmdir("level/child") || rmdir("level") || chdir(saved)) return 32;
     free(saved);

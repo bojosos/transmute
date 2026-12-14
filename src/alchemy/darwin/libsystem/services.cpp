@@ -150,6 +150,64 @@ std::uint64_t DarwinServices::Impl::Directory::read(transmute::GuestMemory& memo
     return address;
 }
 
+std::uint64_t DarwinServices::Impl::print_formatted(transmute::GuestMemory& memory, PrintfTarget target,
+        std::uint64_t address, std::uint64_t format_address, std::uint64_t arguments, std::uint64_t capacity) {
+    if (target == PrintfTarget::allocated) validate(memory, address, 8, true);
+    const auto* hooks = target == PrintfTarget::stream ? &libc_hooks : nullptr;
+    if (hooks) hooks->notify(LibcHooks::cstring, format_address);
+    const auto input = text(memory, format_address);
+    PrintfOutput value;
+    try {
+        auto* counts = immutable_format(memory, format_address, input.size()) ? &memory : nullptr;
+        value = format_text(memory, input, arguments, counts, hooks);
+    } catch (const MutablePrintfFormat& error) {
+        // As with os_crash(), notify the guest synchronously, then trap if
+        // the callback returned. Neither the destination nor %n is written.
+        const auto crash = context.resolve(system_library, "__os_crash");
+        if (crash) {
+            const std::string_view message(error.what());
+            const auto guest = context.allocate_guest(message.size() + 1);
+            try {
+                put_text(memory, guest, message);
+                static_cast<void>(context.calling_engine().invoke_callback(crash->address, guest));
+            } catch (...) { context.release_guest(guest); throw; }
+            context.release_guest(guest);
+            if (const auto status = context.requested_exit()) return *status;
+        }
+        throw;
+    } catch (const ServiceError& failure) {
+        if (target == PrintfTarget::stream && failure.value == eoverflow) stream_error(memory, stream(address));
+        throw;
+    }
+
+    if (target == PrintfTarget::stream) {
+        if (value.runs.empty()) return output_stream(memory, address, value.bytes);
+        const auto record = stream(address, -1);
+        std::lock_guard stream_lock(*record.lock);
+        value.emit(memory, value.total, [&](std::string_view piece) {
+            static_cast<void>(output_stream(memory, address, piece));
+        });
+        return value.total;
+    }
+    if (!capacity) return value.total;
+    const auto count = static_cast<std::size_t>(std::min<std::uint64_t>(capacity - 1, value.total));
+    const auto destination = target == PrintfTarget::allocated ? allocate(count + 1) : address;
+    try {
+        validate(memory, destination, count + 1, true);
+        auto cursor = destination;
+        value.emit(memory, count, [&](std::string_view piece) {
+            memory.write_bytes(cursor, {reinterpret_cast<const std::uint8_t*>(piece.data()), piece.size()});
+            cursor += piece.size();
+        });
+        memory.write8(cursor, 0);
+        if (target == PrintfTarget::allocated) memory.write64(address, destination);
+    } catch (...) {
+        if (target == PrintfTarget::allocated) release(destination);
+        throw;
+    }
+    return value.total;
+}
+
 void DarwinServices::Impl::install_all() {
     if (installed) return;
     installed = true;
@@ -795,30 +853,21 @@ void DarwinServices::Impl::install_all() {
     install("_putchar", [this](auto& s, auto& m) { const char byte = static_cast<char>(s.x[0]); static_cast<void>(output_stream(m, standard_streams[1], std::string_view(&byte, 1))); return s.x[0] & 255; }, UINT32_MAX);
     for (const bool va : {false, true}) {
         install(va ? "_vprintf" : "_printf", [this, va](auto& s, auto& m) {
-            return output_stream(m, standard_streams[1], format(m, s.x[0], va ? s.x[1] : s.sp, &libc_hooks));
+            return print_formatted(m, PrintfTarget::stream, standard_streams[1], s.x[0], va ? s.x[1] : s.sp);
         }, UINT32_MAX);
         install(va ? "_vfprintf" : "_fprintf", [this, va](auto& s, auto& m) {
             libc_hooks.file(s.x[0]);
-            return output_stream(m, s.x[0], format(m, s.x[1], va ? s.x[2] : s.sp, &libc_hooks));
+            return print_formatted(m, PrintfTarget::stream, s.x[0], s.x[1], va ? s.x[2] : s.sp);
         }, UINT32_MAX);
     }
-    for (const auto va : {false, true}) install(va ? "_vsnprintf" : "_snprintf", [va](auto& s, auto& m) {
-        const auto value = format(m, s.x[2], va ? s.x[3] : s.sp);
-        if (s.x[1]) { const auto count = static_cast<std::size_t>(std::min<std::uint64_t>(value.size(), s.x[1] - 1)); put_text(m, s.x[0], std::string_view(value.data(), count)); }
-        return static_cast<std::uint64_t>(value.size());
+    for (const auto va : {false, true}) install(va ? "_vsnprintf" : "_snprintf", [this, va](auto& s, auto& m) {
+        return print_formatted(m, PrintfTarget::buffer, s.x[0], s.x[2], va ? s.x[3] : s.sp, s.x[1]);
     }, UINT32_MAX);
-    for (const auto va : {false, true}) install(va ? "_vsprintf" : "_sprintf", [va](auto& s, auto& m) {
-        const auto value = format(m, s.x[1], va ? s.x[2] : s.sp);
-        put_text(m, s.x[0], value);
-        return static_cast<std::uint64_t>(value.size());
+    for (const auto va : {false, true}) install(va ? "_vsprintf" : "_sprintf", [this, va](auto& s, auto& m) {
+        return print_formatted(m, PrintfTarget::buffer, s.x[0], s.x[1], va ? s.x[2] : s.sp);
     }, UINT32_MAX);
     for (const auto va : {false, true}) install(va ? "_vasprintf" : "_asprintf", [this, va](auto& s, auto& m) {
-        validate(m, s.x[0], 8, true);
-        const auto value = format(m, s.x[1], va ? s.x[2] : s.sp);
-        const auto address = allocate(value.size() + 1);
-        put_text(m, address, value);
-        m.write64(s.x[0], address);
-        return static_cast<std::uint64_t>(value.size());
+        return print_formatted(m, PrintfTarget::allocated, s.x[0], s.x[1], va ? s.x[2] : s.sp);
     }, UINT32_MAX);
     install("_getenv", [this](auto& s, auto& m) {
         const auto key = text(m, s.x[0]);
