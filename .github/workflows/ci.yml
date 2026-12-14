@@ -48,8 +48,10 @@ jobs:
       matrix:
         include:
           - name: core
+            cache_size: 1G
             cmake_options: ""
           - name: fx
+            cache_size: 2G
             cmake_options: "-DTRANSMUTE_WITH_FX=ON"
     defaults:
       run:
@@ -78,7 +80,8 @@ jobs:
           $tool.DirectoryName | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
 
       - name: Restore the compiler cache
-        uses: actions/cache@v4
+        id: compiler_cache
+        uses: actions/cache/restore@v4
         with:
           path: ${{ runner.temp }}/sccache
           key: sccache-windows-v1-${{ matrix.name }}-${{ github.sha }}
@@ -86,17 +89,25 @@ jobs:
 
       - name: Configure
         run: |
-          . scripts/dev/build_env.ps1 -CacheDirectory "$env:RUNNER_TEMP\sccache" -CacheSize 1G
+          . scripts/dev/build_env.ps1 -CacheDirectory "$env:RUNNER_TEMP\sccache" -CacheSize '${{ matrix.cache_size }}'
           cmake -S . -B build -G "Ninja Multi-Config" -DCMAKE_CONFIGURATION_TYPES=Release -DTRANSMUTE_COMPILER_CACHE=ON ${{ matrix.cmake_options }}
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
       - name: Build
         run: |
-          . scripts/dev/build_env.ps1 -CacheDirectory "$env:RUNNER_TEMP\sccache" -CacheSize 1G
+          . scripts/dev/build_env.ps1 -CacheDirectory "$env:RUNNER_TEMP\sccache" -CacheSize '${{ matrix.cache_size }}'
           cmake --build build --config Release
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           sccache --stop-server
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      # Keep the compiler outputs for the next build even when a later test fails.
+      - name: Save the compiler cache
+        if: steps.compiler_cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: ${{ runner.temp }}/sccache
+          key: ${{ steps.compiler_cache.outputs.cache-primary-key }}
 
       # The conformance job runs its suites under this alchemy-fx (one self-contained executable).
       - name: Upload alchemy-fx for the conformance job
