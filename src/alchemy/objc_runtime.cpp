@@ -1607,8 +1607,12 @@ struct ObjcRuntime::Impl {
                 current = owner->super;
             }
         }
-        if (const auto imp = class_imp(actual, sel)) static_cast<void>(invoke_imp(imp, {self, sel}));
-        else if (sel == sel_initiate_dealloc) throw std::runtime_error("missing Objective-C _objc_initiateDealloc method");
+        if (const auto imp = class_imp(actual, sel)) {
+            // The hook can dispatch -dealloc to another thread. Transfer
+            // responsibility before the callback can publish its context.
+            if (sel == sel_initiate_dealloc) process.objects().require(self)->custom_deallocation = true;
+            static_cast<void>(invoke_imp(imp, {self, sel}));
+        } else if (sel == sel_initiate_dealloc) throw std::runtime_error("missing Objective-C _objc_initiateDealloc method");
     }
     // Guest code can calloc an instance and write its isa directly. Only
     // claim a live allocation base large enough for a realized guest layout.
@@ -3375,6 +3379,23 @@ struct ObjcRuntime::Impl {
         const auto mask = arena_allocate(8);
         memory.write64(mask, ~((1ULL << 63) | 7ULL)); // class_data_bits_t flags and the rw pointer tag
         process.install_export(objc_library, "_objc_debug_class_rw_data_mask", {mask, ExportKind::data});
+        // Instance isa is a full class pointer. Reference counts live in
+        // ObjectStore, and there is no packed cookie or indexed class table.
+        // These are readable uintptr_t globals, not absolute mask symbols.
+        const auto isa_word = [&](const char* name, Address value) {
+            const auto cell = arena_allocate(sizeof(Address));
+            memory.write64(cell, value);
+            process.install_export(objc_library, name, {cell, ExportKind::data});
+        };
+        isa_word("_objc_debug_isa_class_mask", UINT64_MAX);
+        isa_word("_objc_debug_isa_magic_mask", 0);
+        isa_word("_objc_debug_isa_magic_value", 0);
+        isa_word("_objc_debug_indexed_isa_magic_mask", 0);
+        isa_word("_objc_debug_indexed_isa_magic_value", 0);
+        isa_word("_objc_debug_indexed_isa_index_mask", 0);
+        isa_word("_objc_debug_indexed_isa_index_shift", 0);
+        isa_word("_objc_indexed_classes_count", 0);
+        isa_word("_objc_indexed_classes", 0); // reserved, invalid index zero
         for (const auto& [address, value] : classes) { static_cast<void>(address); publish_realized(*value); }
 
         // Only the runtime's string-keyed class map is supported. Never interpret
@@ -3492,6 +3513,8 @@ struct ObjcRuntime::Impl {
             perf::set_counter_source(perf::objc_send, [this, counter] { return process.main_engine().read64(counter); });
         }
         process.install_export(objc_library, "_objc_msgSend", {exported_send});
+        // arm64 no-argument methods use the same return ABI (including SIMD).
+        process.install_export(objc_library, "_objc_msgSend_noarg", {exported_send});
         // arm64 callers tail-branch to x17. Leave the receiver, selector,
         // integer/FP arguments and indirect result register untouched.
         function("_objc_msgLookup", [this](auto& s, auto&) {
@@ -4042,6 +4065,12 @@ struct ObjcRuntime::Impl {
         // IMP object_getMethodImplementation(id, SEL): its class's, NULL for nil.
         function("_object_getMethodImplementation", [this](auto& s, auto&) {
             s.x[0] = s.x[0] ? implementation_or_forward(object_class(s.x[0]), s.x[1]) : 0;
+        });
+        // dispatch_async_f supplies the unretained object as its context.
+        // The queue has already selected the thread. Send -dealloc directly
+        // so neither the caller's custom -release nor its initiation runs again.
+        function("__objc_deallocOnMainThreadHelper", [this](auto& s, auto&) {
+            static_cast<void>(send_message(s.x[0], 0, sel_dealloc, {}));
         });
         function("__class_setCustomDeallocInitiation", [this](auto& s, auto&) {
             if (!s.x[0]) return;

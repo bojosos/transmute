@@ -1,3 +1,4 @@
+#include "alchemy/darwin_dispatch.hpp"
 #include "alchemy/objc_runtime.hpp"
 #include "transmute/jit.hpp"
 
@@ -5,6 +6,7 @@
 #include <array>
 #include <atomic>
 #include <chrono>
+#include <exception>
 #include <iostream>
 #include <set>
 #include <stdexcept>
@@ -38,6 +40,14 @@ void test_dispatch(bool jit) {
     f.engine.write64(super, object); f.engine.write64(super + 8, derived);
     require(f.call("_objc_msgSendSuper2", {super, sel, 7}) == 14, "super dispatch failed");
     require(f.call("_objc_msgSend", {0, sel, 7}) == 0, "nil integer dispatch failed");
+    const auto noarg = f.process.resolve(alchemy::objc_library, "_objc_msgSend_noarg");
+    require(noarg && noarg->kind == alchemy::ExportKind::function &&
+            noarg->address == f.process.resolve(alchemy::objc_library, "_objc_msgSend")->address,
+            "arm64 noarg should share the full messenger return ABI");
+    const auto self = f.runtime.selector("self");
+    require(f.call("_objc_msgSend_noarg", {object, self}) == object &&
+            f.call("_objc_msgSend_noarg", {derived, self}) == derived &&
+            !f.call("_objc_msgSend_noarg", {0, self}), "noarg instance, class or nil dispatch");
     const auto vector_sel = f.runtime.selector("preserve:");
     const auto output = f.process.allocate_guest(32);
     const auto sp = (f.engine.state().sp - 256) & ~15ULL;
@@ -81,6 +91,33 @@ void test_native_registration() {
     f.call("_method_exchangeImplementations", {a, b});
     require(f.call("_objc_msgSend", {object, first}) == 140 && f.call("_objc_msgSend", {object, last}) == 1,
             "interned types changed Method exchange");
+    f.call("_objc_release", {object});
+}
+void test_raw_isa_debug_info() {
+    Fixture f;
+    const auto read = [&](const char* name) {
+        const auto symbol = f.process.resolve(alchemy::objc_library, name);
+        require(symbol && symbol->address && symbol->kind == alchemy::ExportKind::data, "missing isa debugger data");
+        return f.engine.read64(symbol->address);
+    };
+    const auto mask = read("_objc_debug_isa_class_mask");
+    require(mask == UINT64_MAX && !read("_objc_debug_isa_magic_mask") && !read("_objc_debug_isa_magic_value"),
+            "isa debugger exported non-pointer bits");
+    for (const auto* name : {"_objc_debug_indexed_isa_magic_mask", "_objc_debug_indexed_isa_magic_value",
+                            "_objc_debug_indexed_isa_index_mask", "_objc_debug_indexed_isa_index_shift",
+                            "_objc_indexed_classes_count", "_objc_indexed_classes"})
+        require(!read(name), "raw isa exposed nonempty indexed data");
+    for (const auto* name : {"_objc_absolute_packed_isa_class_mask", "_objc_absolute_indexed_isa_magic_mask",
+                            "_objc_absolute_indexed_isa_magic_value", "_objc_absolute_indexed_isa_index_mask",
+                            "_objc_absolute_indexed_isa_index_shift"})
+        require(!f.process.resolve(alchemy::objc_library, name), "raw isa advertised a packed or indexed format");
+    const auto cls = f.runtime.find_class("NSObject"), object = f.runtime.allocate(cls);
+    const auto before = f.engine.read64(object);
+    f.call("_objc_retain", {object});
+    require((before & mask) == cls && f.engine.read64(object) == before &&
+            f.call("__objc_rootRetainCount", {object}) == 2, "retain modified the raw class pointer");
+    f.call("_objc_release", {object});
+    require(f.engine.read64(object) == before, "release modified the raw class pointer");
     f.call("_objc_release", {object});
 }
 void test_tagged_pointers() {
@@ -344,6 +381,90 @@ void test_raw_ownership() {
     f.call("_objc_release_x3", {0, 0, 0, live});
     f.call("_objc_autoreleasePoolPop", {pool});
     require(!live && overrides == 1 && initiated == 1 && frees == 2 && destroyed == 2, "raw [super release] lost its owner");
+}
+void test_main_queue_dealloc() {
+    Fixture f;
+    alchemy::install_darwin_dispatch(f.process);
+    const auto dispatch_symbol = [&](const char* name) {
+        const auto symbol = f.process.resolve("/usr/lib/libSystem.B.dylib", name);
+        require(symbol.has_value(), "missing dispatch export");
+        return symbol->address;
+    };
+    const auto queue = dispatch_symbol("__dispatch_main_q"), submit = dispatch_symbol("_dispatch_async_f");
+    const auto barrier = dispatch_symbol("_dispatch_barrier_async_f"), drain = dispatch_symbol("__dispatch_main_queue_callback_4CF");
+    const auto helper = f.process.resolve(alchemy::objc_library, "__objc_deallocOnMainThreadHelper");
+    require(helper && helper->kind == alchemy::ExportKind::function, "missing main-thread dealloc helper");
+    f.call("__objc_deallocOnMainThreadHelper", {0});
+    const auto schedule = [&](Address function, Address object) {
+        const std::array<Address, 3> args{queue, object, helper->address};
+        static_cast<void>(f.process.calling_engine().invoke_callback(function, args));
+    };
+    const auto root = f.runtime.find_class("NSObject");
+    const auto base = f.runtime.register_native_class("DeferredOwner", root);
+    const auto child = f.runtime.register_native_class("DeferredChild", base);
+    const auto manual = f.runtime.register_native_class("InlineOwner", root);
+    const auto main_thread = std::this_thread::get_id();
+    unsigned initiated{}, releases{}, destroyed{};
+    static_cast<void>(f.runtime.add_native_method(base, "_objc_initiateDealloc", [&](auto& s, auto&) {
+        require(std::this_thread::get_id() != main_thread && !initiated, "unexpected dealloc initiation");
+        ++initiated;
+        schedule(submit, s.x[0]);
+    }, false, "v@:"));
+    f.call("__class_setCustomDeallocInitiation", {base});
+    // A class that keeps its own count queues the helper from -release
+    // without entering NSObject's final-release path at all.
+    static_cast<void>(f.runtime.add_native_method(manual, "release", [&](auto& s, auto&) {
+        require(!releases, "helper called custom release again");
+        ++releases;
+        schedule(barrier, s.x[0]);
+    }, false, "v@:"));
+    const auto object = f.runtime.allocate(child), counted = f.runtime.allocate(manual);
+    for (const auto cls : {child, manual}) {
+        static_cast<void>(f.runtime.add_native_method(cls, "dealloc", [&, cls](auto& s, auto&) {
+            require(std::this_thread::get_id() == main_thread && s.x[0] == (destroyed ? counted : object),
+                    "dealloc received the wrong context, thread or order");
+            ++destroyed;
+            static_cast<void>(f.runtime.send_super(s.x[0], cls, f.runtime.selector("dealloc")));
+        }, false, "v@:"));
+    }
+    const auto weak = f.process.allocate_guest(16);
+    f.call("_objc_initWeak", {weak, object});
+    const auto release = f.process.resolve(alchemy::objc_library, "_objc_release")->address;
+    auto worker = f.engine.fork_thread(release, 0);
+    std::exception_ptr error;
+    std::thread background([&] {
+        try {
+            const std::array<Address, 1> args{object};
+            static_cast<void>(worker->invoke_callback(release, args));
+        } catch (...) { error = std::current_exception(); }
+    });
+    background.join();
+    f.process.release_thread(*worker);
+    if (error) std::rethrow_exception(error);
+    require(initiated == 1 && !destroyed && f.engine.read64(object) == child &&
+            f.call("__objc_rootIsDeallocating", {object}) && !f.call("__objc_rootRetainCount", {object}) &&
+            !f.call("_objc_loadWeakRetained", {weak}) && !f.call("_objc_initWeakOrNil", {weak + 8, object}),
+            "queued object was reclaimed or weakly retained before main dispatch");
+    f.call("_objc_retain", {object}); f.call("_objc_release", {object});
+    f.call("_objc_release", {counted});
+    require(!destroyed && !f.call("__objc_rootRetainCount", {object}) &&
+            alchemy::dispatch_main_queue_length(f.process) == 2, "dealloc was revived, repeated or run inline");
+    static_cast<void>(f.engine.invoke_callback(drain, std::span<const Address>{}));
+    require(destroyed == 2 && releases == 1 && initiated == 1 && !f.engine.read64(weak) &&
+            !f.process.objects().find(object) && !f.process.objects().find(counted) &&
+            !alchemy::dispatch_main_queue_length(f.process), "main dispatch did not finish both lifetimes once");
+    f.call("_objc_destroyWeak", {weak}); f.call("_objc_destroyWeak", {weak + 8});
+
+    // A custom initiator can also keep destructed storage for explicit disposal.
+    const auto kept = f.runtime.register_native_class("DeferredStorage", root);
+    static_cast<void>(f.runtime.add_native_method(kept, "_objc_initiateDealloc", [](auto&, auto&) {}, false, "v@:"));
+    f.call("__class_setCustomDeallocInitiation", {kept});
+    const auto storage = f.runtime.allocate(kept);
+    f.call("_objc_release", {storage});
+    f.call("_objc_destructInstance", {storage});
+    require(f.process.objects().destructed(storage), "deferred destruction lost caller-owned storage");
+    f.call("_object_dispose", {storage});
+    require(!f.process.objects().find(storage), "deferred disposal left an object record");
 }
 void test_concurrent_initialization() {
     Fixture f; std::atomic<unsigned> count{};
@@ -1053,7 +1174,27 @@ void test_objc4_conformance_fixes() {
 }
 }
 int main() {
-    try { test_dispatch(false); test_dispatch(true); test_native_registration(); test_tagged_pointers(); test_exchange_cache(); test_ownership_and_pools(); test_autorelease_lifetime(); test_raw_ownership(); test_concurrent_initialization(); test_dynamic_registration(); test_protected_transaction_rollback(); test_protocols(); test_patch_class_root(); test_ivar_sliding(); test_lazy_class_name(); test_swift_classrefs(); test_probe_messages(); test_objc4_conformance_fixes(); }
-    catch (const std::exception& error) { std::cerr << error.what() << '\n'; return 1; }
+    try {
+        test_dispatch(false);
+        test_dispatch(true);
+        test_native_registration();
+        test_raw_isa_debug_info();
+        test_tagged_pointers();
+        test_exchange_cache();
+        test_ownership_and_pools();
+        test_autorelease_lifetime();
+        test_raw_ownership();
+        test_main_queue_dealloc();
+        test_concurrent_initialization();
+        test_dynamic_registration();
+        test_protected_transaction_rollback();
+        test_protocols();
+        test_patch_class_root();
+        test_ivar_sliding();
+        test_lazy_class_name();
+        test_swift_classrefs();
+        test_probe_messages();
+        test_objc4_conformance_fixes();
+    } catch (const std::exception& error) { std::cerr << error.what() << '\n'; return 1; }
     std::cout << "Alchemy Objective-C tests passed\n";
 }

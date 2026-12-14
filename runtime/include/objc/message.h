@@ -9,6 +9,7 @@ extern "C" {
 #pragma clang diagnostic push
 #pragma clang diagnostic ignored "-Wincompatible-library-redeclaration"
 void objc_msgSend(void);
+id objc_msgSend_noarg(id self, SEL selector);
 void objc_msgSendSuper(void);
 /* Cast with Method in place of SEL. The runtime supplies the method's selector. */
 void method_invoke(void);

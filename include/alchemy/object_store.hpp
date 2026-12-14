@@ -22,6 +22,9 @@ struct ObjectRecord {
     std::uint64_t address{}, size{};
     std::atomic<std::uint64_t> class_address{0}, references{1};
     ObjectKind kind{ObjectKind::instance};
+    // _objc_initiateDealloc, possibly on a different queue, owns the
+    // eventual disposal. The object stays at +0 and rejects weak loads.
+    std::atomic<bool> custom_deallocation{false};
     std::shared_ptr<ObjectPayload> payload;
     std::function<void(std::uint64_t)> destroy;
     bool immortal{}, owned_memory{true};

@@ -228,6 +228,9 @@ void ObjectStore::release(std::uint64_t address) {
     }
     try { if (record->destroy) record->destroy(address); }
     catch (...) { finish(record); throw; }
+    // A custom initiator can still be waiting for its target queue. It
+    // ends the lifetime with object_dispose or the root -dealloc itself.
+    if (record->custom_deallocation) return;
     if (record->destructed && !record->disposed) {
         // The dealloc destructed the object and kept its memory (objc_destructInstance without
         // object_dispose): the address stays taken until object_dispose.
@@ -254,7 +257,10 @@ void ObjectStore::note_destructed(std::uint64_t address) {
         const auto found = part.objects.find(address);
         if (found != part.objects.end()) {
             record = found->second;
-            if (record->destroying) record->destructed = true;
+            if (record->destroying) {
+                record->destructed = true;
+                if (record->custom_deallocation) record->destroying = false;
+            }
         }
     }
     if (!record) { clear_untracked_references(address); return; }
@@ -264,7 +270,8 @@ void ObjectStore::note_destructed(std::uint64_t address) {
     // object_dispose): the record goes with the object.
     // Outside -dealloc, objc_destructInstance gives a guest malloc block
     // back to its caller, who can now reuse or free it directly.
-    if (!record->destroying && (record->forward_release || record->guest_free)) finish(record, true);
+    if (!record->destroying && !record->custom_deallocation && (record->forward_release || record->guest_free))
+        finish(record, true);
 }
 
 void ObjectStore::retire_forwarding(const std::shared_ptr<ObjectRecord>& record) {
@@ -290,8 +297,13 @@ void ObjectStore::dispose(std::uint64_t address) {
         }
     }
     // [super dealloc] clears weak slots before returning to the subclass.
-    // Leave the memory to the outer release until its dealloc returns.
-    if (inside_dealloc) { clear_references(*record); return; }
+    // Keep the dying record visible during weak and association cleanup.
+    // Only the ordinary synchronous path has an outer release that will
+    // reclaim the storage after -dealloc returns.
+    if (inside_dealloc) {
+        clear_references(*record);
+        if (!record->custom_deallocation) return;
+    }
     finish(record);
 }
 
