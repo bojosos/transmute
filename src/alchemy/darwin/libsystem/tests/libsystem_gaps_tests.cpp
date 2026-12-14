@@ -847,6 +847,12 @@ void test_b11(Fixture& f) {
     f.engine.write64(frames + 32, 0); f.engine.write64(frames + 40, 0x2222);
     require(f.sys("_backtrace_from_fp", {frames, addresses, 4}) == 2 && f.engine.read64(addresses) == 0x1111 &&
             f.engine.read64(addresses + 8) == 0x2222, "backtrace_from_fp");
+    f.engine.write64(frames, (1ULL << 60) | (frames + 32));
+    f.engine.write64(frames + 32, frames);
+    require(f.sys("_backtrace_from_fp", {frames + 32, addresses, 4}) == 2 &&
+            f.engine.read64(addresses) == 0x2222 && f.engine.read64(addresses + 8) == 0x1111,
+            "frame traversal crosses stacks and terminates on repeated frame pointers");
+    require(f.sys("_backtrace_from_fp", {frames, 1, 1}) == 0, "backtrace rejects inaccessible output");
     const auto offsets = f.process.allocate_guest(20), none = f.process.allocate_guest(8);
     f.engine.fill_bytes(offsets, 0x55, 20);
     f.engine.write64(none, 0);

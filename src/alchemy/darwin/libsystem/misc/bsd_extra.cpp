@@ -16,6 +16,7 @@
 #include <string>
 #include <string_view>
 #include <tuple>
+#include <unordered_set>
 #include <utility>
 #include <vector>
 
@@ -557,17 +558,26 @@ void install_libsystem_bsd_extra(Provider& p) {
     // int backtrace_from_fp(void* fp, void** array, int size): the return addresses of the frame
     // chain from fp ({previous fp, lr} records; pointer authentication bits cleared).
     p.libsystem("_backtrace_from_fp", [](CpuState& s, GuestMemory& m) -> std::uint64_t {
-        const auto size = static_cast<std::int32_t>(s.x[2]);
+        const auto size = std::min<std::int32_t>(static_cast<std::int32_t>(s.x[2]), 1024);
+        constexpr std::uint64_t pointer_mask = 0x0000ffffffffffffULL;
+        std::unordered_set<std::uint64_t> seen;
         std::int32_t count = 0;
-        for (auto frame = s.x[0]; frame && !(frame & 15) && count < size && m.query_region(frame);) {
-            const std::uint64_t next = m.read64(frame), address = m.read64(frame + 8) & 0x0000ffffffffffffULL;
+        auto out = s.x[1];
+        for (auto frame = s.x[0] & pointer_mask; frame && !(frame & 15) && count < size && seen.insert(frame).second;) {
+            const auto source = m.query_region(frame);
+            if (!source || !source->readable || source->size < 16 || frame - source->base > source->size - 16) break;
+            const std::uint64_t next = m.read64(frame) & pointer_mask, address = m.read64(frame + 8) & pointer_mask;
             if (!address) break;
-            m.write64(s.x[1] + static_cast<std::uint64_t>(count++) * 8, address);
-            if (next <= frame) break;
+            const auto destination = m.query_region(out);
+            if (!destination || !destination->writable || destination->size < 8 ||
+                out - destination->base > destination->size - 8) throw Errno{efault};
+            m.write64(out, address);
+            ++count;
+            out += 8;
             frame = next;
         }
         return static_cast<std::uint32_t>(count);
-    });
+    }, 0);
     // void backtrace_image_offsets(void* const* array, struct image_offset* offsets, int size):
     // {uuid_t of the image (its LC_UUID), uint32_t offset from its header} per address; zeros for
     // an address in no image.

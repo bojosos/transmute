@@ -1,6 +1,6 @@
 #ifndef ALCHEMY_DLFCN_H
 #define ALCHEMY_DLFCN_H
-typedef struct { const char* dli_fname; void* dli_fbase; const char* dli_sname; void* dli_saddr; } Dl_info;
+typedef struct dl_info { const char* dli_fname; void* dli_fbase; const char* dli_sname; void* dli_saddr; } Dl_info;
 #ifdef __cplusplus
 extern "C" {
 #endif

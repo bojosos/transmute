@@ -138,6 +138,12 @@ void run(bool jit) {
     f.engine.write32(bridge + 80, 0xa8c17bfd); // ldp x29,x30,[sp],#16
     f.engine.write32(bridge + 84, 0xd65f03c0); // ret
     f.engine.write64(bridge + 96, f.context.resolve("/usr/lib/libSystem.B.dylib", "_backtrace")->address);
+    // Call x4 using an explicitly supplied guest frame chain in x3.
+    f.engine.write32(bridge + 128, 0xa9bf7bfd); // stp x29,x30,[sp,#-16]!
+    f.engine.write32(bridge + 132, 0xaa0303fd); // mov x29,x3
+    f.engine.write32(bridge + 136, 0xd63f0080); // blr x4
+    f.engine.write32(bridge + 140, 0xa8c17bfd); // ldp x29,x30,[sp],#16
+    f.engine.write32(bridge + 144, 0xd65f03c0); // ret
     f.engine.set_memory_access(bridge, true, false, true);
     f.engine.write64(addresses + 16, 0x1122334455667788ULL);
     f.engine.write64(addresses + 24, 0x8877665544332211ULL);
@@ -151,6 +157,41 @@ void run(bool jit) {
             "backtrace wrote beyond its actual frame count");
     if (jit) require(f.engine.jit_stats().native_guest_instructions != 0,
                      "backtrace bridge did not execute translated guest code");
+    const auto chain = f.context.allocate_guest(128, 16);
+    const auto frame = chain + 16, continuation = chain + 32, task = chain + 80, extra = chain + 120;
+    const auto thread = f.context.current_thread();
+    const auto original_storage = thread->pthread_storage;
+    thread->pthread_storage = f.context.allocate_guest(alchemy::ThreadContext::pthread_storage_size, 16);
+    f.engine.write64(thread->pthread_storage + 103 * 8, task);
+    f.engine.write32(task + 36, 321);
+    f.engine.write64(frame - 8, continuation);
+    f.engine.write64(frame, 1ULL << 60);
+    f.engine.write64(frame + 8, bridge + 64);
+    f.engine.write64(continuation, continuation + 16);
+    f.engine.write64(continuation + 8, bridge);
+    f.engine.write64(continuation + 16, continuation); // malformed cycle must terminate
+    f.engine.write64(continuation + 24, bridge + 64);
+    const auto trace = [&](const char* name, unsigned capacity) {
+        const auto fn = f.context.resolve("/usr/lib/libSystem.B.dylib", name);
+        require(fn.has_value(), "missing stack walk provider");
+        const std::array<std::uint64_t, 5> args{addresses, capacity, extra, frame, fn->address};
+        return f.engine.invoke_callback(bridge + 128, args);
+    };
+    require(trace("_backtrace_async", 4) == 3 && f.engine.read32(extra) == 321 &&
+            f.engine.read64(addresses) == bridge + 140 && f.engine.read64(addresses + 8) == bridge + 1 &&
+            f.engine.read64(addresses + 16) == bridge + 65 && f.engine.read64(addresses + 24) == 0x8877665544332211ULL,
+            "async backtrace must replace the marked physical caller with bounded continuations");
+    require(trace("_thread_stack_pcs", 4) == 1 && f.engine.read32(extra) == 3 &&
+            f.engine.read64(addresses + 16) == bridge + 64, "physical stack omitted the marked caller");
+    require(trace("_thread_stack_async_pcs", 4) == 321 && f.engine.read32(extra) == 4 &&
+            f.engine.read64(addresses + 24) == bridge + 65, "thread async stack task and continuation");
+    require(trace("_thread_stack_pcs", 0) == 0 && !f.engine.read32(extra), "empty stack must reset frame count");
+    f.engine.write64(frame, frame);
+    require(trace("_backtrace_async", 4) == 2 && !f.engine.read32(extra), "physical frame cycle");
+    f.engine.write64(frame, UINT64_MAX - 15);
+    require(trace("_backtrace_async", 4) == 2 && !f.engine.read32(extra), "broken physical frame");
+    f.context.release_guest(thread->pthread_storage);
+    thread->pthread_storage = original_storage;
     // longjmp is implemented (darwin_libsystem_extra); an invalid jmp_buf is a diagnostic.
     bool rejected{};
     try { static_cast<void>(f.call("_longjmp", {0, 1})); }

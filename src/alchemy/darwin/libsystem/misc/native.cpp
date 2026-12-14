@@ -15,6 +15,7 @@
 #include <mutex>
 #include <stdexcept>
 #include <string>
+#include <unordered_set>
 
 namespace alchemy {
 namespace {
@@ -269,6 +270,59 @@ std::uint64_t scan(ProcessContext& process, std::uint64_t stream, std::uint64_t 
     }
     return assigned;
 }
+
+struct StackTrace {
+    std::uint32_t frames{}, task{};
+};
+
+// Only read guest frame records. A stack switch can make the next FP lower
+// than its predecessor, so address ordering alone cannot detect cycles.
+StackTrace walk_frames(ProcessContext& context, const transmute::CpuState& state,
+                       transmute::GuestMemory& memory, std::uint32_t capacity,
+                       bool asynchronous, std::uint64_t entry = 0) {
+    constexpr std::uint64_t pointer_mask = 0x0000ffffffffffffULL;
+    StackTrace result;
+    const auto append = [&](std::uint64_t pc) {
+        const auto code = memory.query_region(pc);
+        if (!pc || !code || !code->executable) return false;
+        memory.write64(state.x[0] + result.frames++ * 8ULL, pc);
+        return true;
+    };
+    if (entry && capacity) memory.write64(state.x[0] + result.frames++ * 8ULL, entry);
+    if (result.frames >= capacity || !append(state.x[30] & pointer_mask)) return result;
+    std::unordered_set<std::uint64_t> seen;
+    auto frame = state.x[29] & pointer_mask;
+    while (result.frames < capacity && !(frame & 15) && accessible(memory, frame, 16, false) &&
+           seen.insert(frame).second) {
+        const auto saved = memory.read64(frame);
+        if ((saved >> 60) == 1) {
+            // Swift marks an extended frame in the high nibble of the saved
+            // FP. Slot 103 holds the current task, whose ID follows 4 words
+            // and the 32-bit task flags on LP64 Darwin.
+            const auto tsd = context.current_thread()->pthread_storage;
+            const auto task = tsd && accessible(memory, tsd + 103 * 8, 8, false)
+                ? memory.read64(tsd + 103 * 8) & pointer_mask : 0;
+            if (accessible(memory, task, 40, false)) {
+                result.task = memory.read32(task + 36);
+                if (asynchronous && result.task && frame >= 8 && accessible(memory, frame - 8, 8, false)) {
+                    // The continuation chain replaces the marked frame's
+                    // physical caller. Resume addresses are reported as PC+1.
+                    auto link = memory.read64(frame - 8) & pointer_mask;
+                    while (result.frames < capacity && !(link & 7) && accessible(memory, link, 16, false) &&
+                           seen.insert(link).second) {
+                        const auto resume = memory.read64(link + 8) & pointer_mask;
+                        if (!resume || !append(resume + 1)) break;
+                        link = memory.read64(link) & pointer_mask;
+                    }
+                    break;
+                }
+            }
+        }
+        if (!append(memory.read64(frame + 8) & pointer_mask)) break;
+        frame = saved & pointer_mask;
+    }
+    return result;
+}
 } // namespace
 
 std::string_view deferred_native_api(std::string_view) {
@@ -330,18 +384,24 @@ void install_darwin_native(ProcessContext& context) {
             state.x[0] = frames;
             return;
         }
-        auto frame = state.x[29], address = state.x[30];
-        unsigned written{};
-        while (written < static_cast<unsigned>(count)) {
-            const auto code = memory.query_region(address);
-            if (!code || !code->executable) break;
-            memory.write64(state.x[0] + written++ * 8, address);
-            if ((frame & 15) || !accessible(memory, frame, 16, false)) break;
-            const auto next = memory.read64(frame);
-            address = memory.read64(frame + 8);
-            frame = next > frame && next - frame <= 1024 * 1024 ? next : 0;
-        }
-        state.x[0] = written;
+        state.x[0] = walk_frames(context, state, memory, static_cast<std::uint32_t>(count), false).frames;
     }));
+    for (const auto* name : {"_thread_stack_pcs", "_thread_stack_async_pcs", "_backtrace_async"}) {
+        const bool stack = std::string_view(name) != "_backtrace_async";
+        const bool asynchronous = std::string_view(name) != "_thread_stack_pcs";
+        static_cast<void>(context.install_function(name, [&context, name, stack, asynchronous](auto& state, auto& memory) {
+            const auto capacity = static_cast<std::uint32_t>(std::min<std::uint64_t>(
+                stack ? static_cast<std::uint32_t>(state.x[1]) : state.x[1], 1024));
+            const auto extra = state.x[2];
+            if ((capacity && !accessible(memory, state.x[0], capacity * 8ULL, true)) ||
+                ((extra || stack) && !accessible(memory, extra, 4, true))) {
+                context.set_errno(14); state.x[0] = 0; return;
+            }
+            const auto entry = stack ? context.resolve(library, name).value().address : 0;
+            const auto trace = walk_frames(context, state, memory, capacity, asynchronous, entry);
+            if (extra) memory.write32(extra, stack ? trace.frames : trace.task);
+            state.x[0] = stack ? (asynchronous ? trace.task : static_cast<unsigned>(trace.task != 0)) : trace.frames;
+        }));
+    }
 }
 } // namespace alchemy

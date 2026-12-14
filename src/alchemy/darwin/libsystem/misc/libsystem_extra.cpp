@@ -1190,13 +1190,13 @@ void install_identity(const std::shared_ptr<State>& state) {
 constexpr std::uint32_t glob_append = 1, glob_dooffs = 2, glob_err = 4, glob_mark = 8, glob_nocheck = 0x10, glob_nosort = 0x20,
     glob_altdirfunc = 0x40, glob_brace = 0x80, glob_magchar = 0x100, glob_nomagic = 0x200, glob_tilde = 0x800, glob_noescape = 0x2000;
 
-struct GlobScratch {
+struct GuestScratch {
     ProcessContext& context;
     std::uint64_t address;
-    GlobScratch(ProcessContext& owner, std::uint64_t allocation) : context(owner), address(allocation) {}
-    GlobScratch(const GlobScratch&) = delete;
-    GlobScratch& operator=(const GlobScratch&) = delete;
-    ~GlobScratch() { if (address) context.release_guest(address); }
+    GuestScratch(ProcessContext& owner, std::uint64_t allocation) : context(owner), address(allocation) {}
+    GuestScratch(const GuestScratch&) = delete;
+    GuestScratch& operator=(const GuestScratch&) = delete;
+    ~GuestScratch() { if (address) context.release_guest(address); }
 };
 
 // Darwin LP64 glob_t ends with five guest function pointers. The directory
@@ -1205,7 +1205,7 @@ struct AlternateGlob {
     State& state;
     transmute::GuestMemory& memory;
     const std::uint64_t close_dir, read_dir, open_dir, link_status, status;
-    GlobScratch metadata;
+    GuestScratch metadata;
     std::size_t visited{};
 
     AlternateGlob(State& owner, transmute::GuestMemory& m, std::uint64_t output)
@@ -1216,7 +1216,7 @@ struct AlternateGlob {
     // Missing paths are not matches. A dangling symlink is still a match,
     // but cannot receive a directory mark or be traversed.
     std::optional<bool> directory(std::string_view candidate, bool follow) {
-        const GlobScratch path{state.context, state.guest_string(candidate)};
+        const GuestScratch path{state.context, state.guest_string(candidate)};
         const auto mode = [&](std::uint64_t function) -> std::optional<unsigned> {
             memory.fill_bytes(metadata.address, 0, 144);
             if (static_cast<std::uint32_t>(state.invoke(function, {path.address, metadata.address}))) return std::nullopt;
@@ -1229,7 +1229,7 @@ struct AlternateGlob {
     }
 
     std::uint32_t enumerate(std::string_view directory_name, const std::function<bool(const std::string&)>& visit) {
-        const GlobScratch path{state.context, state.guest_string(directory_name.empty() ? "." : directory_name)};
+        const GuestScratch path{state.context, state.guest_string(directory_name.empty() ? "." : directory_name)};
         state.context.set_errno(0);
         const auto handle = state.invoke(open_dir, {path.address});
         if (!handle) {
@@ -1463,7 +1463,7 @@ void install_patterns(const std::shared_ptr<State>& state) {
         bool magic{}, abort{}, exhausted{};
         const auto failed = [&](const std::string& directory, std::uint32_t error) {
             if (callback) {
-                const GlobScratch path{state->context, state->guest_string(directory.empty() ? "." : directory)};
+                const GuestScratch path{state->context, state->guest_string(directory.empty() ? "." : directory)};
                 const auto stop = static_cast<std::uint32_t>(state->invoke(callback, {path.address, error}));
                 if (stop) abort = true;
             }
@@ -1751,6 +1751,8 @@ void install_logging(const std::shared_ptr<State>& state) {
         if (count <= 0 || count > 4096) throw ExtraError{einval};
         validate(m, s.x[0], static_cast<std::uint64_t>(count) * 8, false);
         const auto images = state->context.images();
+        const auto lookup = state->find(system_library, "_dladdr");
+        const GuestScratch info{state->context, lookup ? state->context.allocate_guest(32) : 0};
         std::vector<std::string> lines;
         std::uint64_t bytes = static_cast<std::uint64_t>(count) * 8;
         for (std::int32_t index = 0; index < count; ++index) {
@@ -1762,9 +1764,17 @@ void install_logging(const std::shared_ptr<State>& state) {
                     const auto name = utf8_path(image.name).filename().u8string();
                     module.assign(reinterpret_cast<const char*>(name.data()), name.size()); offset = address - image.begin; break;
                 }
+            std::string symbol = module;
+            if (lookup && state->invoke(*lookup, {address, info.address})) {
+                const auto name = m.read64(info.address + 16), start = m.read64(info.address + 24);
+                if (name && start && start <= address) {
+                    symbol = text(m, name);
+                    offset = address - start;
+                }
+            }
             char line[512];
             std::snprintf(line, sizeof(line), "%-4d%-35s 0x%016llx %s + %llu", index, module.c_str(),
-                static_cast<unsigned long long>(address), module.c_str(), static_cast<unsigned long long>(offset));
+                static_cast<unsigned long long>(address), symbol.c_str(), static_cast<unsigned long long>(offset));
             lines.emplace_back(line);
             bytes += lines.back().size() + 1;
         }
