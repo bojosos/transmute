@@ -5,6 +5,7 @@
 module ObjectiveC [system] {
   header "objc/objc.h"
   header "objc/objc-abi.h"
+  header "objc/objc-exception.h"
   header "objc/objc-gdb.h"
   header "objc/objc-sync.h"
   header "objc/maptable.h"

@@ -3182,7 +3182,7 @@ struct ObjcRuntime::Impl {
     // pointer, the stub that returns into libc++abi, the payload destructor and the terminate
     // handler; objc_setUncaughtExceptionHandler's handler.
     Address ehtype_vptr{}, throw_stub{}, exception_destructor{}, terminate_handler{}, previous_terminate{};
-    Address uncaught_handler{}, exception_preprocessor{};
+    Address uncaught_handler{}, exception_preprocessor{}, default_preprocessor{};
     // objc_setExceptionMatcher's matcher (none: the default) and the default's guest address.
     Address exception_matcher{}, default_matcher{};
     std::atomic<bool> terminate_installed{false};
@@ -3231,6 +3231,9 @@ struct ObjcRuntime::Impl {
                 if (address == handler_class) return true;
             return false;
         };
+        // A chainable preprocessor must be callable even before anyone has
+        // installed one. Returning the incoming id leaves x0 unchanged.
+        default_preprocessor = function("___alchemy_objc_identity_preprocessor", [](auto&, auto&) {});
         default_matcher = function("___alchemy_objc_default_exception_matcher", [is_kind](auto& s, auto&) {
             s.x[0] = s.x[0] && s.x[1] && is_kind(s.x[0], s.x[1]) ? 1 : 0;
         });
@@ -3280,7 +3283,10 @@ struct ObjcRuntime::Impl {
         // objc_setExceptionPreprocessor's function sees the object first and returns the one thrown.
         Address preprocessor{};
         { std::lock_guard lock(mutex); preprocessor = exception_preprocessor; }
-        if (preprocessor) { const std::array<Address, 1> argument{object}; object = process.calling_engine().invoke_callback(preprocessor, argument); }
+        if (preprocessor && preprocessor != default_preprocessor) {
+            const std::array<Address, 1> argument{object};
+            object = process.calling_engine().invoke_callback(preprocessor, argument);
+        }
         object = retain(object);
         const std::array<Address, 1> size{32};
         const auto payload = process.calling_engine().invoke_callback(allocate_exception, size);
@@ -4493,7 +4499,10 @@ struct ObjcRuntime::Impl {
             std::lock_guard lock(mutex); s.x[0] = std::exchange(uncaught_handler, s.x[0]); });
         // objc_exception_preprocessor objc_setExceptionPreprocessor(fn): the previous one.
         function("_objc_setExceptionPreprocessor", [this](auto& s, auto&) {
-            std::lock_guard lock(mutex); s.x[0] = std::exchange(exception_preprocessor, s.x[0]); });
+            std::lock_guard lock(mutex);
+            const auto prior = std::exchange(exception_preprocessor, s.x[0]);
+            s.x[0] = prior ? prior : default_preprocessor;
+        });
         // objc_exception_matcher objc_setExceptionMatcher(fn): the previous one (at first the default matcher). An
         // @catch naming a class asks the matcher whether the exception matches; @catch (id) catches every one.
         function("_objc_setExceptionMatcher", [this](auto& s, auto&) {

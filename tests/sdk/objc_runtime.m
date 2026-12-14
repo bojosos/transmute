@@ -1,5 +1,6 @@
 #import <objc/runtime.h>
 #import <objc/objc-abi.h>
+#import <objc/objc-exception.h>
 #import <objc/objc-gdb.h>
 #import <objc/message.h>
 #import <objc/objc-sync.h>
@@ -16,6 +17,22 @@ extern id objc_retainAutoreleaseReturnValue(id);
 extern id objc_autoreleaseReturnValue(id);
 extern const char *_protocol_getMethodTypeEncoding(Protocol *, SEL, BOOL, BOOL);
 static int released, initialized;
+
+static id preprocess(id value) { return value; }
+static int matches(Class cls, id value) { return [value isKindOfClass:cls]; }
+static void uncaught(id value) { (void)value; }
+
+static int inspect_exception_hooks(id value) {
+    objc_exception_preprocessor prior = objc_setExceptionPreprocessor(preprocess);
+    if (!prior || prior(value) != value || objc_setExceptionPreprocessor(prior) != preprocess) return 71;
+    objc_exception_matcher matcher = objc_setExceptionMatcher(matches);
+    Class other = objc_getClass("FirstMessage");
+    if (!other || !matcher || !matcher([NSObject class], value) || matcher(other, value) ||
+        objc_setExceptionMatcher(matcher) != matches) return 72;
+    objc_uncaught_exception_handler handler = objc_setUncaughtExceptionHandler(uncaught);
+    if (objc_setUncaughtExceptionHandler(handler) != uncaught) return 73;
+    return 0;
+}
 
 @interface LoadTemporary : NSObject @end
 @implementation LoadTemporary
@@ -263,6 +280,8 @@ int main(void) {
         pthread_t worker;
         if (!lock || !threadData || pthread_create(&worker, NULL, synchronize_only, (void *)lock)) return 61;
         if (pthread_join(worker, &workerResult) || workerResult || pthread_getspecific(40) != threadData) return 62;
+        int hooks = inspect_exception_hooks(lock);
+        if (hooks) return hooks;
         [lock release];
         int identity = inspect_class_identity();
         if (identity) return identity;
