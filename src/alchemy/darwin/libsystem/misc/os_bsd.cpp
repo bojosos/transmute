@@ -274,7 +274,7 @@ void install_darwin_os_bsd(ProcessContext& context) {
     // build root and with no internal configuration flags. These queries
     // describe the same profile as kern.osvariant_status, never the host.
     const auto xbs_chrooted = context.allocate_guest(1);
-    context.main_engine().write8(xbs_chrooted, 0);
+    static_cast<Memory&>(context.main_engine()).write8(xbs_chrooted, 0);
     context.install_export(std::string(system_library), "__os_xbs_chrooted", {xbs_chrooted, ExportKind::data});
     static_cast<void>(context.install_function("_csr_check", [&context](auto& state, auto&) {
         if (static_cast<std::uint32_t>(state.x[0])) {
