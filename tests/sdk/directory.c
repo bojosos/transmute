@@ -197,14 +197,16 @@ static int check_links_at(void) {
     if (access("level/links/missing", F_OK) != -1 || errno != ENOENT) return 95;
     if (faccessat(fd, "links/missing", 8, AT_SYMLINK_NOFOLLOW | AT_EACCESS) != -1 || errno != EINVAL ||
         symlinkat("", fd, "links/empty") != -1 || errno != ENOENT) return 84;
-    if (openat(fd, "links/missing", O_RDONLY | O_NOFOLLOW) != -1 || errno != ELOOP ||
-        openat(fd, "links/missing", O_WRONLY | O_CREAT | O_EXCL, 0600) != -1 || errno != EEXIST ||
-        mkdirat(fd, "links/missing", 0700) != -1 || errno != EEXIST ||
-        mkdir("level/links/missing", 0700) != -1 || errno != EEXIST) return 87;
-    if (unlinkat(fd, "links/dir", AT_REMOVEDIR) != -1 || errno != ENOTDIR ||
-        rmdir("level/links/dir") != -1 || errno != ENOTDIR) return 76;
-    if (unlinkat(fd, "links/dir", 0) || access("level/child/item", F_OK) ||
-        unlinkat(fd, "links", AT_REMOVEDIR) != -1 || errno != ENOTEMPTY) return 77;
+    if (openat(fd, "links/missing", O_RDONLY | O_NOFOLLOW) != -1 || errno != ELOOP) return 87;
+    if (openat(fd, "links/missing", O_WRONLY | O_CREAT | O_EXCL, 0600) != -1 || errno != EEXIST) return 96;
+    if (mkdirat(fd, "links/missing", 0700) != -1 || errno != EEXIST) return 97;
+    if (mkdir("level/links/missing", 0700) != -1 || errno != EEXIST) return 98;
+    if (fstatat(fd, "links/missing", &status, AT_SYMLINK_NOFOLLOW) || !S_ISLNK(status.st_mode) ||
+        fstatat(fd, "links/absent", &status, 0) != -1 || errno != ENOENT) return 99;
+    if (unlinkat(fd, "links/dir", AT_REMOVEDIR) != -1 || errno != ENOTDIR) return 76;
+    if (rmdir("level/links/dir") != -1 || errno != ENOTDIR) return 100;
+    if (unlinkat(fd, "links/dir", 0) || access("level/child/item", F_OK)) return 77;
+    if (unlinkat(fd, "links", AT_REMOVEDIR) != -1 || errno != ENOTEMPTY) return 101;
     if (fstatat(fd, "", &status, 0) != -1 || errno != ENOENT ||
         openat(fd, "", O_RDONLY) != -1 || errno != ENOENT) return 85;
     if (unlinkat(fd, "links/missing", 0) || unlinkat(fd, "links", AT_REMOVEDIR) || close(fd)) return 78;

@@ -1137,12 +1137,7 @@ void DarwinServices::Impl::install_python_services() {
         return change_directory(std::move(directory), true);
     });
     install("_mkdirat", [this](auto& s, auto& m) {
-        const auto dir = filesystem_path_at(m, s.x[0], s.x[1]);
-        if (libsystem::symlink_record(dir)) throw ServiceError{eexist};
-        const auto created = host::files::create_directory(path_text(dir), false);
-        if (!created) throw ServiceError{file_failure(created.error())};
-        invalidate_case_cache(dir.parent_path());
-        return std::uint64_t{0};
+        return make_directory(filesystem_path_at(m, s.x[0], s.x[1]));
     });
     install("_renameat", [this](auto& s, auto& m) {
         rename_and_notify(filesystem_path_at(m, s.x[0], s.x[1]), filesystem_path_at(m, s.x[2], s.x[3], CaseResolveMode::parent_only));

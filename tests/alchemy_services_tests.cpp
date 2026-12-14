@@ -190,6 +190,16 @@ void files_stdio_syscalls() {
             f.engine.read64(alias_metadata + 8) != f.engine.read64(metadata + 8),
             "lstat did not preserve symbolic link identity/kind");
         require(f.call("_unlink", {symbolic_pathname}) == 0, "symbolic link cleanup failed");
+        const auto missing = filename.parent_path() / (filename.filename().string() + ".absent");
+        std::filesystem::create_symlink(missing.filename(), symbolic);
+        const auto error = f.call("___error", {});
+        require(f.call("_mkdir", {symbolic_pathname, 0700}) == UINT64_MAX && f.engine.read32(error) == 17,
+            "mkdir on a dangling native link must return EEXIST");
+        const auto parent = f.call("_open", {f.string(utf8(filename.parent_path())), 0x100000});
+        require(parent != UINT64_MAX && f.call("_mkdirat", {parent, f.string(utf8(symbolic.filename())), 0700}) == UINT64_MAX &&
+            f.engine.read32(error) == 17, "mkdirat on a dangling native link must return EEXIST");
+        require(f.call("_close", {parent}) == 0 && std::filesystem::is_symlink(std::filesystem::symlink_status(symbolic)) &&
+            !std::filesystem::exists(missing) && f.call("_unlink", {symbolic_pathname}) == 0, "mkdir through a dangling link modified the filesystem");
     } else {
         bool permission_or_unsupported = symlink_error == std::errc::operation_not_permitted ||
             symlink_error == std::errc::permission_denied || symlink_error == std::errc::not_supported;

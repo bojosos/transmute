@@ -30,6 +30,18 @@ void DarwinServices::Impl::remove_path(const std::filesystem::path& name, bool d
     notify_vnode_path(name, 0x1);
 }
 
+std::uint64_t DarwinServices::Impl::make_directory(const std::filesystem::path& directory) {
+    // mkdir and mkdirat test the final name itself. A link occupies it even
+    // when its target is absent. Only probe native links if creation failed.
+    if (libsystem::symlink_record(directory) || installed_link(directory)) throw ServiceError{eexist};
+    if (const auto created = host::files::create_directory(path_text(directory)); !created) {
+        if (created.error() == host::Error::exists || is_host_link(directory)) throw ServiceError{eexist};
+        throw ServiceError{file_failure(created.error())};
+    }
+    invalidate_case_cache(directory.parent_path());
+    return 0;
+}
+
 std::uint64_t DarwinServices::Impl::change_directory(std::filesystem::path directory, bool open_directory) {
     if (is_random_device(directory)) throw ServiceError{enotdir};
     if (system_directory_at(directory) == SystemDirectory::none) {
@@ -733,20 +745,7 @@ void DarwinServices::Impl::install_all() {
         return address;
     }, 0);
     install("_chdir", [this](auto& s, auto& m) { return change_directory(path(m, s.x[0])); });
-    install("_mkdir", [this](auto& s, auto& m) {
-        const auto value = filesystem_path(m, s.x[0]);
-        if (libsystem::symlink_record(value)) throw ServiceError{eexist};
-        std::error_code error;
-        const auto result = std::filesystem::create_directory(value, error);
-        if (error) {
-            std::error_code exists_error;
-            if (std::filesystem::exists(value, exists_error) && !exists_error) throw ServiceError{eexist};
-            throw ServiceError{host_error(error)};
-        }
-        if (!result) throw ServiceError{eexist};
-        invalidate_case_cache(value.parent_path());
-        return std::uint64_t{0};
-    });
+    install("_mkdir", [this](auto& s, auto& m) { return make_directory(filesystem_path(m, s.x[0])); });
     install("_unlink", [this](auto& s, auto& m) {
         remove_path(filesystem_path(m, s.x[0]), false);
         return std::uint64_t{0};
