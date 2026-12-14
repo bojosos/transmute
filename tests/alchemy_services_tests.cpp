@@ -626,9 +626,14 @@ void environment_clock_mapping() {
     const auto dst = f.engine.read32(zone + 4);
     require(west >= -24 * 60 && west <= 24 * 60 && dst <= 1, "gettimeofday timezone out of range");
     f.engine.write64(timestamp, seconds);
-    require(f.call("_localtime_r", {timestamp, calendar}) == calendar &&
+    const auto standard = f.context.resolve(system_library, "_timezone");
+    // gettimeofday reports the standard offset. The seasonal change in a
+    // local calendar need not be an hour (e.g. Australia/Lord_Howe).
+    require(standard && std::bit_cast<std::int64_t>(f.engine.read64(standard->address)) / 60 == west &&
+        f.call("_localtime_r", {timestamp, calendar}) == calendar &&
         (f.engine.read32(calendar + 32) != 0) == (dst == 1) &&
-        std::bit_cast<std::int64_t>(f.engine.read64(calendar + 40)) == -60LL * (west - (dst ? 60 : 0)),
+        (dst || std::bit_cast<std::int64_t>(f.engine.read64(calendar + 40)) == -60LL * west) &&
+        f.call("_mktime", {calendar}) == seconds,
         "gettimeofday timezone disagrees with localtime_r");
     require(f.call("_gettimeofday", {0, zone}) == 0 && f.call("_gettimeofday", {0, 0}) == 0, "gettimeofday optional arguments");
     const auto tz_name = f.string("TZ"), utc_value = f.string("UTC");
