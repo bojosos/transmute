@@ -4,13 +4,13 @@
 #include "alchemy/darwin_locale.hpp"
 #include "alchemy/host/icu.hpp"
 #include "alchemy/host/locale.hpp"
+#include "numeric_internal.hpp"
 
 #include <algorithm>
 #include <array>
 #include <bit>
 #include <cerrno>
 #include <climits>
-#include <cmath>
 #include <cstdlib>
 #include <locale.h>
 #include <map>
@@ -476,6 +476,35 @@ public:
     }
 };
 
+// Called only for a zero or subnormal result. Exact hexadecimal subnormals
+// have no set bit below the target's least representable binary exponent.
+bool underflow_range(std::string_view token, int least_exponent) {
+    if (!token.starts_with("0x") && !token.starts_with("0X"))
+        return token.substr(0, token.find_first_of("eE")).find_first_of("123456789") != std::string_view::npos;
+
+    int scale = 0, trailing = -1;
+    bool fractional = false;
+    std::size_t i = 2;
+    for (; i < token.size() && token[i] != 'p' && token[i] != 'P'; ++i) {
+        if (token[i] == '.') { fractional = true; continue; }
+        if (fractional) scale -= 4;
+        const auto digit = numeric_detail::hex_digit(token[i]);
+        if (digit) trailing = std::countr_zero(digit);
+        else if (trailing >= 0) trailing += 4;
+    }
+    if (trailing < 0) return false;
+    if (i < token.size()) {
+        ++i;
+        const bool negative = i < token.size() && token[i] == '-';
+        if (i < token.size() && (negative || token[i] == '+')) ++i;
+        // Beyond the maximum length of a guest significand, only the sign matters.
+        int exponent = 0;
+        for (; i < token.size() && exponent < 10'000'000; ++i) exponent = exponent * 10 + (token[i] - '0');
+        scale += negative ? -exponent : exponent;
+    }
+    return scale + trailing < least_exponent;
+}
+
 using Operation = std::function<std::uint64_t(transmute::CpuState&, transmute::GuestMemory&)>;
 void install(ProcessContext& context, std::string symbol, Operation operation, std::uint64_t failure = UINT64_MAX) {
     static_cast<void>(context.install_function(std::move(symbol), [&context, operation = std::move(operation), failure](auto& state, auto& memory) {
@@ -891,76 +920,89 @@ DarwinLocaleServices install_darwin_locale(ProcessContext& context) {
             if (wide) { for (const auto value : wide_string(m, s.x[0])) { if (value > 127) throw LocaleError{eilseq}; input += static_cast<char>(value); } }
             else input = string(m, s.x[0]);
 
-            std::string normalized;
-            const std::string* target = &input;
-            bool dp_replaced = false;
-            std::size_t dp_norm_pos = 0;
-            if (dp != ".") {
-                std::size_t pos = 0;
-                while (pos < input.size() && (input[pos] == ' ' || (input[pos] >= '\t' && input[pos] <= '\r'))) ++pos;
-                if (pos < input.size() && (input[pos] == '+' || input[pos] == '-')) ++pos;
-                const auto is_ascii_ci = [&](std::string_view lit) {
-                    if (pos + lit.size() > input.size()) return false;
-                    for (std::size_t k = 0; k < lit.size(); ++k) {
-                        char c = input[pos + k];
-                        if (c >= 'A' && c <= 'Z') c = static_cast<char>(c - 'A' + 'a');
-                        if (c != lit[k]) return false;
+            std::size_t start = 0;
+            while (start < input.size() && (input[start] == ' ' || (input[start] >= '\t' && input[start] <= '\r'))) ++start;
+            const bool negative = start < input.size() && input[start] == '-';
+            if (start < input.size() && (negative || input[start] == '+')) ++start;
+            const bool single = floating == 0;
+            const auto sign = single ? 0x80000000ULL : 0x8000000000000000ULL;
+            const auto infinity = single ? 0x7f800000ULL : 0x7ff0000000000000ULL;
+            const auto finish = [&](std::uint64_t magnitude, std::size_t consumed) {
+                if (s.x[1]) m.write64(s.x[1], checked(s.x[0], static_cast<std::uint64_t>(consumed) * (wide ? 4 : 1)));
+                s.v[0] = {magnitude | (negative && consumed ? sign : 0), 0};
+                return s.x[0];
+            };
+            const auto starts = [&](std::string_view lit) {
+                if (start + lit.size() > input.size()) return false;
+                for (std::size_t i = 0; i < lit.size(); ++i)
+                    if ((input[start + i] | 0x20) != lit[i]) return false;
+                return true;
+            };
+            if (starts("inf")) return finish(infinity, start + (starts("infinity") ? 8 : 3));
+            if (starts("nan")) {
+                std::size_t end = start + 3;
+                std::string_view tag;
+                if (end < input.size() && input[end] == '(') {
+                    std::size_t i = end + 1;
+                    while (i < input.size() && ((input[i] >= '0' && input[i] <= '9') ||
+                           (input[i] >= 'a' && input[i] <= 'z') || (input[i] >= 'A' && input[i] <= 'Z') || input[i] == '_')) ++i;
+                    if (i < input.size() && input[i] == ')') {
+                        tag = std::string_view(input).substr(end + 1, i - end - 1);
+                        end = i + 1;
                     }
-                    return true;
-                };
-                if (!is_ascii_ci("inf") && !is_ascii_ci("nan")) {
-                    const bool hex = pos + 1 < input.size() && input[pos] == '0' &&
-                                     (input[pos + 1] == 'x' || input[pos + 1] == 'X');
-                    if (hex) pos += 2;
-                    normalized.assign(input, 0, pos);
-                    const auto is_digit = [hex](char c) {
-                        return (c >= '0' && c <= '9') ||
-                               (hex && ((c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F')));
-                    };
-                    while (pos < input.size() && is_digit(input[pos])) normalized.push_back(input[pos++]);
-                    if (pos + dp.size() <= input.size() && input.compare(pos, dp.size(), dp) == 0) {
-                        dp_replaced = true;
-                        dp_norm_pos = normalized.size();
-                        normalized.push_back('.');
-                        pos += dp.size();
-                        while (pos < input.size() && is_digit(input[pos])) normalized.push_back(input[pos++]);
-                    }
-                    if (pos < input.size() && (hex ? (input[pos] == 'p' || input[pos] == 'P')
-                                                   : (input[pos] == 'e' || input[pos] == 'E'))) {
-                        normalized.push_back(input[pos++]);
-                        if (pos < input.size() && (input[pos] == '+' || input[pos] == '-')) normalized.push_back(input[pos++]);
-                        while (pos < input.size() && input[pos] >= '0' && input[pos] <= '9') normalized.push_back(input[pos++]);
-                    }
-                    target = &normalized;
                 }
+                return finish(numeric_detail::nan_bits(tag, single), end);
+            }
+
+            std::size_t dp_pos = std::string::npos;
+            if (dp != ".") {
+                std::size_t pos = start;
+                const bool hex = pos + 1 < input.size() && input[pos] == '0' && (input[pos + 1] == 'x' || input[pos + 1] == 'X');
+                if (hex) pos += 2;
+                while (pos < input.size() && numeric_detail::hex_digit(input[pos]) < (hex ? 16U : 10U)) ++pos;
+                if (input.compare(pos, dp.size(), dp) == 0) {
+                    dp_pos = pos;
+                    input.replace(pos, dp.size(), ".");
+                } else if (pos < input.size() && input[pos] == '.') input.resize(pos);
             }
 
             char* end = nullptr;
-            errno = 0;
+            std::uint64_t bits;
+            bool host_range;
+            std::uint32_t status;
+            {
+                numeric_detail::FloatingEnvironment env(s.fpcr);
 #ifdef _WIN32
-            const auto value = floating == 0 ? static_cast<double>(_strtof_l(target->c_str(), &end, state->host_locale)) : _strtod_l(target->c_str(), &end, state->host_locale);
+                bits = single ? std::bit_cast<std::uint32_t>(_strtof_l(input.c_str(), &end, state->host_locale))
+                              : std::bit_cast<std::uint64_t>(_strtod_l(input.c_str(), &end, state->host_locale));
 #else
-            const auto value = floating == 0 ? static_cast<double>(std::strtof(target->c_str(), &end)) : std::strtod(target->c_str(), &end);
+                bits = single ? std::bit_cast<std::uint32_t>(std::strtof(input.c_str(), &end))
+                              : std::bit_cast<std::uint64_t>(std::strtod(input.c_str(), &end));
 #endif
-            auto consumed = static_cast<std::size_t>(end - target->c_str());
-            if (dp_replaced && consumed > dp_norm_pos) consumed += dp.size() - 1;
-            if (s.x[1]) m.write64(s.x[1], checked(s.x[0], static_cast<std::uint64_t>(consumed) * (wide ? 4 : 1)));
-            if (errno == ERANGE) state->context.set_errno(erange);
-            // Canonicalize quiet NaN bit patterns to match ARM64 Darwin (UCRT sets
-            // sign bit / all-ones payload on "nan").
-            if (std::isnan(value)) {
-                std::size_t at = 0;
-                while (at < input.size() && (input[at] == ' ' || (input[at] >= '\t' && input[at] <= '\r'))) ++at;
-                const bool negative = at < input.size() && input[at] == '-';
-                if (floating == 0) {
-                    s.v[0] = {negative ? 0xffc00000ULL : 0x7fc00000ULL, 0};
-                } else {
-                    s.v[0] = {negative ? 0xfff8000000000000ULL : 0x7ff8000000000000ULL, 0};
-                }
-            } else {
-                s.v[0] = floating == 0 ? std::array<std::uint64_t, 2>{std::bit_cast<std::uint32_t>(static_cast<float>(value)), 0} : std::array<std::uint64_t, 2>{std::bit_cast<std::uint64_t>(value), 0};
+                host_range = errno == ERANGE;
+                status = env.status();
             }
-            return s.x[0];
+            auto consumed = static_cast<std::size_t>(end - input.c_str());
+            if (!consumed) return finish(0, 0);
+            auto magnitude = bits & ~sign;
+            const auto mode = (s.fpcr >> 22) & 3U;
+            const bool away = mode == (negative ? 2U : 1U);
+            // Darwin tests tininess after rounding. Some hosts report ERANGE
+            // even when a tiny value rounded to the smallest normal instead.
+            if (magnitude < (single ? 0x00800000ULL : 0x0010000000000000ULL)) {
+                if (underflow_range(std::string_view(input).substr(start, consumed - start), single ? -149 : -1074)) {
+                    if (!magnitude && away) magnitude = 1;
+                    state->context.set_errno(erange);
+                    status |= 8U | 16U;
+                }
+            } else if (magnitude == infinity || (magnitude == infinity - 1 && host_range)) {
+                if (mode && !away) magnitude = infinity - 1;
+                state->context.set_errno(erange);
+                status |= 4U | 16U;
+            }
+            numeric_detail::merge_status(s, status);
+            if (consumed > dp_pos) consumed += dp.size() - 1;
+            return finish(magnitude, consumed);
         });
     }
     for (const auto unsigned_value : {false, true}) for (const auto wide : {false, true}) for (const auto localized : {false, true}) {

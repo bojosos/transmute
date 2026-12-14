@@ -3,8 +3,6 @@
 
 #include <algorithm>
 #include <array>
-#include <cmath>
-#include <limits>
 #include <map>
 #include <mutex>
 #include <random>
@@ -23,7 +21,7 @@
 //   returned as argument 1); a leading ':' reports a missing argument as ':'
 //   without a message. crashpad_handler parses its command line this way.
 // - getprogname/setprogname (over __progname),
-//   nan/nanf/fmaf/nearbyintf, __math_errhandling (MATH_ERREXCEPT: Darwin's
+//   __math_errhandling (MATH_ERREXCEPT: Darwin's
 //   libm does not set errno) and
 //   __maskrune_l (over the locale provider), _dirhelper (over
 //   confstr's _CS_DARWIN_USER_* names), the Mach-O byte-swap helpers of
@@ -320,8 +318,6 @@ void Leftovers::install() {
     });
 
     // ---- math ----
-    raw(libsystem, "_nan", [](CpuState& s, GuestMemory&) { return_real(s, std::numeric_limits<double>::quiet_NaN()); });
-    raw(libsystem, "_nanf", [](CpuState& s, GuestMemory&) { return_real32(s, std::numeric_limits<float>::quiet_NaN()); });
     constant(libsystem, "___math_errhandling", 2);   // MATH_ERREXCEPT
 
     // ---- locale (over the locale provider) ----

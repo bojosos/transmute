@@ -1,7 +1,6 @@
 #include "alchemy/darwin_numeric.hpp"
+#include "numeric_internal.hpp"
 
-#include <algorithm>
-#include <array>
 #include <cstdint>
 #include <string_view>
 #include <bit>
@@ -16,33 +15,8 @@
 
 namespace alchemy {
 namespace {
-class FloatingEnvironment {
-public:
-    explicit FloatingEnvironment(std::uint32_t fpcr) : old_errno_(errno) {
-        if (std::feholdexcept(&saved_)) throw std::runtime_error("Alchemy numeric: host floating-point environment is unavailable");
-        const int modes[]{FE_TONEAREST, FE_UPWARD, FE_DOWNWARD, FE_TOWARDZERO};
-        if (std::fesetround(modes[(fpcr >> 22) & 3])) {
-            static_cast<void>(std::fesetenv(&saved_)); errno = old_errno_;
-            throw std::runtime_error("Alchemy numeric: host floating-point rounding is unavailable");
-        }
-        errno = 0;
-    }
-    ~FloatingEnvironment() { static_cast<void>(std::fesetenv(&saved_)); errno = old_errno_; }
-    FloatingEnvironment(const FloatingEnvironment&) = delete;
-    FloatingEnvironment& operator=(const FloatingEnvironment&) = delete;
-    std::uint32_t status() const {
-        const auto flags = std::fetestexcept(FE_ALL_EXCEPT);
-        return ((flags & FE_INVALID) ? 1U : 0U) | ((flags & FE_DIVBYZERO) ? 2U : 0U) |
-            ((flags & FE_OVERFLOW) ? 4U : 0U) | ((flags & FE_UNDERFLOW) ? 8U : 0U) | ((flags & FE_INEXACT) ? 16U : 0U);
-    }
-private:
-    std::fenv_t saved_{};
-    int old_errno_{};
-};
-void merge_status(transmute::CpuState& state, std::uint32_t status) {
-    if ((status << 8) & state.fpcr) throw std::runtime_error("Alchemy numeric: enabled floating-point exception trap requires guest signal delivery");
-    state.fpsr |= status;
-}
+using numeric_detail::FloatingEnvironment;
+using numeric_detail::merge_status;
 template<class R> R argument(const transmute::CpuState& state, unsigned index) {
     if constexpr (sizeof(R) == 4) return std::bit_cast<float>(static_cast<std::uint32_t>(state.v[index][0]));
     else return std::bit_cast<double>(state.v[index][0]);
@@ -442,13 +416,8 @@ R ieee_fminmax(R a, R b) noexcept {
 // __sincospi_stret, fegetexceptflag/fesetexceptflag, and the complex conj/cproj/creal/cimag.
 // Every name is installed only where no provider exports it yet (some float forms already exist).
 template<class R> void install_precision_extra(ProcessContext& context, const std::string& suffix) {
-    // Only _nan/_nanf stay fill-only for leftovers; _nearbyintf/_fmaf/_remainder/_remainderf/_ilogbf
-    // are installed here so they execute inside FloatingEnvironment with exact IEEE exception flags.
-    static const std::array<std::string_view, 2> owned_elsewhere{"_nanf", "_nan"};
     const auto missing = [&](const std::string& name) {
-        const auto symbol = "_" + name + suffix;
-        return std::find(owned_elsewhere.begin(), owned_elsewhere.end(), symbol) == owned_elsewhere.end() &&
-            !context.resolve("/usr/lib/libSystem.B.dylib", symbol);
+        return !context.resolve("/usr/lib/libSystem.B.dylib", "_" + name + suffix);
     };
     const auto install = [&](const std::string& name, transmute::GuestCallHandler handler) {
         if (missing(name)) static_cast<void>(context.install_function("_" + name + suffix, numeric_floating_handler(std::move(handler))));
@@ -486,8 +455,16 @@ template<class R> void install_precision_extra(ProcessContext& context, const st
             if (s.x[0]) m.write32(s.x[0], static_cast<std::uint32_t>(gamma_sign(x)));
             result(s, std::lgamma(x));
         })));
-    // nan(const char* tag): a quiet NaN (the tag's payload is not encoded).
-    install("nan", [](auto& s, auto&) { result(s, std::numeric_limits<R>::quiet_NaN()); });
+    install("nan", [](auto& s, auto& m) {
+        std::string tag;
+        if (s.x[0]) {
+            bool terminated = false;
+            const auto bytes = m.read_string(s.x[0], 1, 1024 * 1024, &terminated);
+            if (!terminated) throw std::runtime_error("Darwin NaN tag exceeds limit");
+            tag.assign(bytes.begin(), bytes.end());
+        }
+        s.v[0] = {numeric_detail::nan_bits(tag, sizeof(R) == 4), 0};
+    });
 }
 
 template<class R> R sin_pi(R x) {

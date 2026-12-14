@@ -9,8 +9,10 @@
 #include <complex>
 #include <iostream>
 #include <limits>
+#include <span>
 #include <stdexcept>
 #include <string>
+#include <string_view>
 #include <vector>
 
 namespace {
@@ -302,6 +304,49 @@ void locale_parse(bool jit) {
     require(f.call("_strtod", {neg_nan, 0}).d0 == 0xfff8000000000000ULL, "strtod('-nan') canonical qNaN mismatch");
     require(static_cast<std::uint32_t>(f.call("_strtof", {pos_nan, 0}).d0) == 0x7fc00000U, "strtof('nan') canonical qNaN mismatch");
     require(f.call("_strtold", {pos_nan, 0}).d0 == 0x7ff8000000000000ULL, "strtold('nan') canonical qNaN mismatch");
+
+    const auto text = [&](std::string_view value) {
+        const auto address = f.allocation(value.size() + 1);
+        auto& memory = static_cast<transmute::GuestMemory&>(f.engine);
+        memory.write_bytes(address, std::span(reinterpret_cast<const std::uint8_t*>(value.data()), value.size()));
+        memory.write8(address + value.size(), 0);
+        return address;
+    };
+    const auto parse = [&](std::string_view symbol, std::string_view token, std::uint32_t mode,
+                           std::uint64_t expected, bool range, std::string_view tail = "!") {
+        const auto address = text(std::string(token) + std::string(tail));
+        f.context.set_errno(77);
+        const auto parsed = f.call(symbol, {address, end}, {}, {}, mode << 22);
+        const auto detail = std::string(symbol) + "(" + std::string(token) + ") mode " + std::to_string(mode);
+        require(parsed.d0 == expected, detail + " value");
+        require(f.engine.read64(end) == address + token.size(), detail + " end pointer");
+        require(f.engine.read32(f.context.thread(f.engine)->errno_address) == (range ? 34U : 77U), detail + " errno");
+    };
+    require(f.call("_nan", {text("052")}).d0 == 0x7ff800000000002aULL, "octal nan payload");
+    require(f.call("_nanf", {text("0x800025")}).d0 == 0x7fc00025U, "nanf payload width");
+    require(f.call("_nanl", {text("37")}).d0 == 0x7ff8000000000025ULL, "decimal nanl payload");
+    parse("_strtod", " -NaN(052)", 0, 0xfff800000000002aULL, false);
+    parse("_strtof", "+nan(37)", 0, 0x7fc00025U, false);
+    parse("_strtold", "nan(0x1000000000000000025)", 0, 0x7ff8000000000025ULL, false);
+    parse("_strtod", "nan", 0, 0x7ff8000000000000ULL, false, "(123!");
+    parse("_strtod", "-InF", 3, 0xfff0000000000000ULL, false, "inite");
+    parse("_strtod", "0x3p-1074", 0, 3, false);
+    parse("_strtod", "2.2250738585072013e-308", 0, 0x0010000000000000ULL, false);
+    parse("_strtod", "2.2250738585072013e-308", 2, 0x000fffffffffffffULL, true);
+    parse("_strtod", "0x0.fffffffffffff8p-1022", 0, 0x0010000000000000ULL, false);
+    parse("_strtod", "0x0.fffffffffffff8p-1022", 2, 0x000fffffffffffffULL, true);
+    parse("_strtof", "0x0.ffffffp-126", 0, 0x00800000U, false);
+    parse("_strtof", "0x0.ffffffp-126", 3, 0x007fffffU, true);
+    parse("_strtof", "1e-7000", 1, 1, true);
+    parse("_strtof", "-0e-7000", 2, 0x80000000U, false);
+    parse("_strtold", "-1e7000", 1, 0xffefffffffffffffULL, true);
+    parse("_strtod", "0x1.00000000000008p0", 1, 0x3ff0000000000001ULL, false);
+    parse("_strtof", "0x1.ffffffp127", 3, 0x7f7fffffU, false);
+    const auto wide = f.allocation();
+    constexpr char32_t wide_nan[] = U"-nan(0x15)x";
+    for (std::size_t i = 0; i < std::size(wide_nan); ++i) f.engine.write32(wide + i * 4, wide_nan[i]);
+    require(f.call("_wcstof", {wide, end}).d0 == 0xffc00015U && f.engine.read64(end) == wide + 40,
+            "wcstof payload or wide end pointer");
 }
 void ieee_math_guards(bool jit) {
     Fixture f(jit);
