@@ -208,7 +208,9 @@ Gaps and substitutes:
   for Foundation's tagged number representation. `subscripting` also builds but
   needs the guest LLVM runtime for `_Unwind_Resume`. The no-runtime baseline
   records that missing symbol as a failure. Tests outside that list do not see these headers.
-  The manual CI input `swift_core=true` builds the pinned open-source Swift Core
+  Set the manual CI input `swift_core=true` or include `[swift-core]` in the
+  tip commit message of a push to reuse that push's host builds. Either
+  option builds the pinned open-source Swift Core
   for arm64 macOS and reruns `retain-release-helpers` and `swiftobject-no-custom-core`
   with that library on both hosts. Both must pass. Results are archived separately
   as `swift-core-objc4-windows` and `swift-core-objc4-linux` and leave the normal baseline unchanged.

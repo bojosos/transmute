@@ -6,6 +6,13 @@ on:
       swift_core:
         type: boolean
         default: false
+    outputs:
+      llvm_artifact:
+        description: LLVM package uploaded before the optional Swift build
+        value: ${{ jobs.guest_llvm.outputs.llvm_artifact }}
+      swift_artifact:
+        description: Optional Swift Core package
+        value: ${{ jobs.guest_llvm.outputs.swift_artifact }}
 
 permissions:
   contents: read
@@ -17,6 +24,9 @@ jobs:
     name: Guest LLVM runtimes (arm64 macOS)
     runs-on: windows-latest
     timeout-minutes: ${{ inputs.swift_core && 90 || 30 }}
+    outputs:
+      llvm_artifact: ${{ steps.upload_llvm.outputs.artifact-id }}
+      swift_artifact: ${{ steps.upload_swift.outputs.artifact-id }}
     defaults:
       run:
         shell: powershell
@@ -67,7 +77,8 @@ jobs:
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
           tar.exe -cf "$env:RUNNER_TEMP\guest-llvm.tar" '--exclude=*.o' '--exclude=*.flags' -C artifacts alchemy-llvm-arm64 alchemy-llvm-source/libcxx/include
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
-      - uses: actions/upload-artifact@v4
+      - id: upload_llvm
+        uses: actions/upload-artifact@v4
         with:
           name: guest-llvm
           path: ${{ runner.temp }}/guest-llvm.tar
@@ -89,7 +100,8 @@ jobs:
           foreach ($file in 'libswiftCore.dylib', 'provenance.json', 'LICENSE.swift.txt', 'LICENSE.libdispatch.txt', 'THIRD_PARTY_NOTICES.md') {
             Copy-Item -LiteralPath "artifacts\alchemy-swift-arm64\$file" -Destination $pack.FullName
           }
-      - uses: actions/upload-artifact@v4
+      - id: upload_swift
+        uses: actions/upload-artifact@v4
         if: inputs.swift_core
         with:
           name: guest-swift-core

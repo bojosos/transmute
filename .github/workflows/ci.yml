@@ -253,7 +253,9 @@ jobs:
   guest_llvm:
     uses: ./.github/workflows/guest-llvm.yml
     with:
-      swift_core: ${{ github.event_name == 'workflow_dispatch' && inputs.swift_core }}
+      # On a branch push, reuse the normal builds for an explicitly requested
+      # Swift check instead of dispatching a second complete host matrix.
+      swift_core: ${{ (github.event_name == 'workflow_dispatch' && inputs.swift_core) || (github.event_name == 'push' && contains(github.event.head_commit.message, '[swift-core]')) }}
 
   # Six open-source suites, built as SDK-free arm64 macOS programs the way conformance-macos.yml
   # builds them, run under the fx job's alchemy-fx. The gate retries required runtime failures
@@ -265,7 +267,8 @@ jobs:
     name: Conformance (alchemy-fx)
     needs: [windows, guest_llvm]
     # Run after an upload even if CTest failed. Only the FX matrix leg sets this output.
-    if: ${{ !cancelled() && needs.windows.outputs.fx_artifact != '' && needs.guest_llvm.result == 'success' }}
+    # The standard suites can still use LLVM when a later Swift build fails.
+    if: ${{ !cancelled() && needs.windows.outputs.fx_artifact != '' && (needs.guest_llvm.result == 'success' || needs.guest_llvm.outputs.llvm_artifact != '') }}
     runs-on: windows-latest
     timeout-minutes: 120
     defaults:
@@ -317,7 +320,7 @@ jobs:
 
       - name: Download optional guest Swift Core
         id: swift_core
-        if: ${{ !cancelled() && inputs.swift_core && steps.build_suites.outcome == 'success' }}
+        if: ${{ !cancelled() && needs.guest_llvm.outputs.swift_artifact != '' && steps.build_suites.outcome == 'success' }}
         uses: actions/download-artifact@v4
         with:
           name: guest-swift-core
@@ -362,7 +365,7 @@ jobs:
   conformance-linux:
     name: Conformance (alchemy-fx, linux)
     needs: [linux, guest_llvm]
-    if: ${{ !cancelled() && needs.linux.outputs.fx_artifact != '' && needs.guest_llvm.result == 'success' }}
+    if: ${{ !cancelled() && needs.linux.outputs.fx_artifact != '' && (needs.guest_llvm.result == 'success' || needs.guest_llvm.outputs.llvm_artifact != '') }}
     runs-on: ubuntu-24.04
     timeout-minutes: 120
     steps:
@@ -416,7 +419,7 @@ jobs:
 
       - name: Download optional guest Swift Core
         id: swift_core
-        if: ${{ !cancelled() && inputs.swift_core && steps.build_suites.outcome == 'success' }}
+        if: ${{ !cancelled() && needs.guest_llvm.outputs.swift_artifact != '' && steps.build_suites.outcome == 'success' }}
         uses: actions/download-artifact@v4
         with:
           name: guest-swift-core
