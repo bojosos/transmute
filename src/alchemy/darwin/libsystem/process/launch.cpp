@@ -6,6 +6,7 @@
 #endif
 #include "alchemy/darwin_process.hpp"
 #include "alchemy/darwin/libsystem/errno.hpp"
+#include "alchemy/host/crypto.hpp"
 #include "alchemy/host/files.hpp"
 #include "alchemy/host/net.hpp"
 #include "alchemy/host/process.hpp"
@@ -15,6 +16,7 @@
 #include "alchemy/path.hpp"
 #include "alchemy/process_tree.hpp"
 #include "../fs/guest_metadata.hpp"
+#include "open_file_status.hpp"
 
 #include <algorithm>
 #include <array>
@@ -114,6 +116,140 @@ private:
     std::span<const std::uint8_t> data;
     std::size_t at{};
 };
+} // namespace
+
+// Host-only pages. Only their creator allocates slots, and a slot is
+// never reused: a descendant can still hold it after every local close.
+struct OpenFileStatus::Page {
+    static constexpr std::size_t bytes = 4096;
+    static constexpr std::uint64_t magic = 0x3153545346444c41ULL; // ALDFSTS1
+    struct Cell { std::uint64_t token; std::uint32_t bits; };
+    static constexpr std::size_t capacity = (bytes - 8) / sizeof(Cell);
+    struct Layout { std::uint64_t signature; Cell cells[capacity]; };
+    static_assert(sizeof(Layout) <= bytes);
+    static_assert(alignof(Cell) >= std::atomic_ref<std::uint32_t>::required_alignment);
+
+    host::OwnedHandle section;
+    Layout* view{};
+    std::uint32_t next{};
+
+    explicit Page(host::OwnedHandle handle) : section(std::move(handle)) {
+        const auto mapped = host::sections::map(section.get(), 0, bytes, true);
+        if (!mapped) throw ProcessError(libsystem::darwin_spawn_errno(mapped.error()), "cannot map open file status");
+        view = reinterpret_cast<Layout*>(*mapped);
+    }
+    ~Page() { static_cast<void>(host::sections::unmap(reinterpret_cast<std::uintptr_t>(view))); }
+};
+
+std::uint64_t OpenFileStatus::section_handle() const noexcept {
+    return local_.load(std::memory_order_acquire) == published ? page_->section.get().value : 0;
+}
+
+class OpenFileStatusTransport {
+    using Page = OpenFileStatus::Page;
+    static constexpr std::uint32_t tag = 0x3153464f; // OFS1
+    std::map<std::uintptr_t, host::Handle> exported_;
+
+    static bool supported(ChildFdKind kind) {
+        return kind == ChildFdKind::handle || kind == ChildFdKind::directory || kind == ChildFdKind::random;
+    }
+
+    static std::shared_ptr<Page> create_page() {
+        const auto section = host::sections::create_fixed_anonymous(Page::bytes);
+        if (!section) throw ProcessError(libsystem::darwin_spawn_errno(section.error()), "cannot create open file status");
+        auto page = std::make_shared<Page>(host::OwnedHandle(*section));
+        // A per-cell identity catches a stale handle or a corrupted slot
+        // index even if it happens to select another live open description.
+        auto& layout = *page->view;
+        if (!host::crypto::random(std::as_writable_bytes(std::span(layout.cells))))
+            throw ProcessError(eio, "cannot initialize open file status");
+        layout.signature = Page::magic;
+        for (auto& cell : layout.cells) cell.bits = UINT32_MAX;
+        return page;
+    }
+
+    static void promote(OpenFileStatus& status) {
+        if (status.local_.load(std::memory_order_acquire) == OpenFileStatus::published) return;
+        static std::mutex gate;
+        static std::weak_ptr<Page> current;
+        std::lock_guard lock(gate);
+        auto bits = status.local_.load(std::memory_order_acquire);
+        if (bits == OpenFileStatus::published) return;
+        auto page = current.lock();
+        if (!page || page->next == Page::capacity) {
+            page = create_page();
+            current = page;
+        }
+        status.page_ = page;
+        status.slot_ = page->next++;
+        status.word_ = &page->view->cells[status.slot_].bits;
+        // Until this CAS wins the mapped word is private. A racing local
+        // update forces a retry with its new bits, never a stale overwrite.
+        do {
+            std::atomic_ref(*status.word_).store(bits, std::memory_order_relaxed);
+        } while (!status.local_.compare_exchange_weak(bits, OpenFileStatus::published,
+                                                       std::memory_order_release, std::memory_order_relaxed));
+    }
+
+public:
+    template<class Duplicate>
+    void encode(ChildFd& fd, const Duplicate& duplicate) {
+        if (!fd.status || !supported(fd.kind)) return;
+        if (!fd.blob.empty()) throw ProcessError(einval, "conflicting descriptor metadata");
+        auto& status = *fd.status;
+        promote(status);
+        const auto& page = *status.page_;
+        auto& handle = exported_[page.section.get().value];
+        if (!handle) handle = duplicate(page.section.get());
+        SpecWriter fields;
+        fields.u32(tag); fields.u64(handle.value); fields.u32(status.slot_);
+        fields.u64(page.view->cells[status.slot_].token);
+        fd.blob = std::move(fields.bytes);
+    }
+
+    static void decode(ChildLaunch& launch, host::Handle mapping, const std::set<std::uint64_t>& inherited) {
+        std::map<std::uint64_t, std::shared_ptr<Page>> pages;
+        std::map<std::pair<std::uint64_t, std::uint32_t>, std::shared_ptr<OpenFileStatus>> slots;
+        for (auto& fd : launch.fds) {
+            if (!supported(fd.kind) || fd.blob.empty()) continue;
+            SpecReader fields(fd.blob);
+            if (fields.u32() != tag) throw std::runtime_error("unknown open file status format");
+            const auto handle = fields.u64();
+            const auto index = fields.u32();
+            const auto token = fields.u64();
+            if (fd.fd < 0 || fd.fd >= 4096 || (fd.kind == ChildFdKind::handle) != (fd.handle != 0) ||
+                !fields.remaining().empty() || !handle || handle >= UINTPTR_MAX || index >= Page::capacity ||
+                handle == mapping.value || inherited.contains(handle) ||
+                (launch.fork_ready && handle == launch.fork_ready->get().value))
+                throw std::runtime_error("invalid open file status reference");
+            auto& page = pages[handle];
+            if (!page) {
+                const host::Handle section{static_cast<std::uintptr_t>(handle)};
+                if (!host::sections::is_fixed_anonymous(section, Page::bytes))
+                    throw std::runtime_error("invalid open file status section");
+                page = std::make_shared<Page>(host::OwnedHandle(section));
+            }
+            auto& cell = page->view->cells[index];
+            if (page->view->signature != Page::magic || cell.token != token ||
+                (std::atomic_ref(cell.bits).load(std::memory_order_relaxed) & ~OpenFileStatus::mask))
+                throw std::runtime_error("invalid open file status slot");
+            auto& status = slots[{handle, index}];
+            if (!status) {
+                status = std::make_shared<OpenFileStatus>();
+                status->page_ = page;
+                status->slot_ = index;
+                status->word_ = &cell.bits;
+                // The parent may have changed the flags since the launch
+                // was encoded. Never initialize an imported cell.
+                status->local_.store(OpenFileStatus::published, std::memory_order_release);
+            }
+            fd.status = status;
+            fd.blob.clear();
+        }
+    }
+};
+
+namespace {
 
 std::vector<std::uint8_t> encode(const ChildLaunch& launch, host::Handle ready, std::size_t snapshot_size) {
     SpecWriter w;
@@ -238,6 +374,7 @@ ChildLaunch decode(std::span<const std::uint8_t> bytes, host::Handle mapping) {
         const auto snapshot = bytes.last(snapshot_size);
         launch.fork_snapshot.assign(snapshot.begin(), snapshot.end());
     }
+    OpenFileStatusTransport::decode(launch, mapping, inherited_handles);
     return launch;
 }
 
@@ -531,7 +668,7 @@ static SpawnedProcess spawn_once(const SpawnRequest& request, std::span<const ho
         std::vector<host::Handle> handles;
         ~Owned() { for (const auto handle : handles) host::close(handle); }
     } owned;
-    owned.handles.reserve(request.fds.size() + 2); // descriptors, readiness event, launch section
+    owned.handles.reserve(request.fds.size() * 2 + 2); // descriptors, status pages, readiness event and launch section
     const auto duplicate_for_child = [](host::Handle source) -> host::Handle {
         if (!source) return {};
         const auto copy = host::process::inheritable(source);
@@ -565,6 +702,7 @@ static SpawnedProcess spawn_once(const SpawnRequest& request, std::span<const ho
     launch.subsystem_root_path = request.subsystem_root_path;
     std::array<host::Handle, 3> standard{};
     host::OwnedHandle diagnostics;
+    OpenFileStatusTransport statuses;
     std::vector<std::pair<std::size_t, host::Handle>> sockets;
     for (const auto& fd : request.fds) {
         ChildFd entry = fd;
@@ -596,6 +734,7 @@ static SpawnedProcess spawn_once(const SpawnRequest& request, std::span<const ho
             diagnostics.reset(duplicate_for_child(host::process::standard_handle(host::process::Standard::error)));
             standard[2] = diagnostics.get();
         }
+        statuses.encode(entry, inheritable);
         launch.fds.push_back(std::move(entry));
     }
     // Room for the socket records written once the child's id is known (a

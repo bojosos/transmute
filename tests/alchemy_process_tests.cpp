@@ -1,11 +1,14 @@
 #include "alchemy/darwin_process.hpp"
+#include "alchemy/host/files.hpp"
 #include "alchemy/host/process.hpp"
 #include "alchemy/process.hpp"
+#include "../src/alchemy/darwin/libsystem/process/open_file_status.hpp"
 #include "test_runner.hpp"
 
 #include <array>
 #include <filesystem>
 #include <iostream>
+#include <memory>
 #include <stdexcept>
 #include <string>
 #include <string_view>
@@ -42,6 +45,21 @@ int fork_test_child(std::string_view handle) {
     if (launch.argv.front() == "fail") return 2;
     if (launch.argv.front() == "conflict" || (launch.argv.front() == "retry" && launch.special_ports.empty()))
         return alchemy::fork_image_conflict_exit;
+    if (launch.argv.front() == "status") {
+        require(launch.fds.size() == 4, "incomplete status transport");
+        const auto& fds = launch.fds;
+        const alchemy::host::OwnedHandle original(alchemy::host::Handle{static_cast<std::uintptr_t>(fds[0].handle)});
+        const alchemy::host::OwnedHandle alias(alchemy::host::Handle{static_cast<std::uintptr_t>(fds[1].handle)});
+        require(original && alias && original.get() != alias.get() &&
+                fds[0].status && fds[0].status == fds[1].status && fds[0].status->load() == 12,
+                "late status update or open-file alias lost");
+        require(fds[2].status && fds[3].status && fds[2].status->load() == 0 && fds[3].status->load() == 4 &&
+                fds[0].status->section_handle() == fds[3].status->section_handle(),
+                "independent statuses did not share one inherited page");
+        fds[1].status->set_nonblocking(false);
+        fds[2].status->store(0xffff);
+        require(fds[0].status->load() == 8 && fds[3].status->load() == 4, "status update crossed slots");
+    }
     alchemy::acknowledge_fork(launch);
     require(launch.fork_snapshot.empty() && launch.fork_ready && !*launch.fork_ready, "fork resources still held");
     if (launch.argv.front() == "signal") {
@@ -57,9 +75,34 @@ void test_fork_transport(const char* program, const std::string& scenario) {
     alchemy::SpawnRequest request;
     request.target.host_program = program;
     request.target.argv = {scenario};
+    alchemy::host::OwnedHandle source;
+    if (scenario == "status") {
+        const auto file = alchemy::host::files::open_null(alchemy::host::files::Access::read_write);
+        require(static_cast<bool>(file), "open status fixture handle");
+        source.reset(*file);
+        alchemy::ChildFd original;
+        original.fd = 3;
+        original.handle = source.get().value;
+        original.status = std::make_shared<alchemy::OpenFileStatus>(8);
+        auto alias = original;
+        alias.fd = 4;
+        alchemy::ChildFd directory;
+        directory.fd = 5;
+        directory.kind = alchemy::ChildFdKind::directory;
+        directory.path = ".";
+        directory.status = std::make_shared<alchemy::OpenFileStatus>();
+        alchemy::ChildFd random;
+        random.fd = 6;
+        random.kind = alchemy::ChildFdKind::random;
+        random.status = std::make_shared<alchemy::OpenFileStatus>(4);
+        request.fds = {original, alias, directory, random};
+        require(!original.status->section_handle(), "unexported status eagerly allocated a page");
+    }
     unsigned attempts = 0;
     request.special_ports = [&](std::uint32_t) {
         std::vector<std::pair<std::uint32_t, std::vector<std::uint8_t>>> ports;
+        // The child has inherited its handles but has not decoded the launch.
+        if (scenario == "status") request.fds[0].status->set_nonblocking(true);
         if (++attempts > 1) ports.push_back({1, {1}});
         return ports;
     };
@@ -70,9 +113,13 @@ void test_fork_transport(const char* program, const std::string& scenario) {
         const auto child = alchemy::spawn_child(request);
         const alchemy::host::OwnedHandle process(alchemy::host::Handle{reinterpret_cast<std::uintptr_t>(child.process)});
         const auto status = alchemy::host::process::wait_exit(process.get());
-        require(scenario == "restore" || scenario == "retry" || scenario == "signal", "fork succeeded without child acknowledgement");
+        require(scenario == "restore" || scenario == "retry" || scenario == "signal" || scenario == "status",
+                "fork succeeded without child acknowledgement");
         const auto expected = scenario == "signal" ? fork_signal_exit : alchemy::fork_image_conflict_exit;
         require(status && *status == expected, "acknowledged fork exit status lost");
+        if (scenario == "status")
+            require(request.fds[0].status->load() == 8 && request.fds[2].status->load() == 12 &&
+                    request.fds[3].status->load() == 4, "child status changes did not reach the parent");
     } catch (const alchemy::ProcessError& error) {
         if (!(scenario == "fail" && error.error() == 5) && !(scenario == "conflict" && error.error() == 12)) throw;
     }
@@ -120,6 +167,7 @@ int main(int argc, char** argv) {
         runner.configure(argc, argv);
         if (argc != 9 && argc != 10) throw std::runtime_error("expected eight fixture paths and optional external binary");
         runner.run("fork_restore_ack", [&] { test_fork_transport(argv[1], "restore"); });
+        runner.run("fork_file_status", [&] { test_fork_transport(argv[1], "status"); });
         runner.run("fork_restore_signal", [&] { test_fork_transport(argv[1], "signal"); });
         runner.run("fork_restore_failure", [&] { test_fork_transport(argv[1], "fail"); });
         runner.run("fork_image_retry", [&] { test_fork_transport(argv[1], "retry"); });

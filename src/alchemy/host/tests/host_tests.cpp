@@ -214,6 +214,15 @@ void file_table(const std::string& directory) {
     host::OwnedHandle file(*opened);
     require(files::open(path, files::Access::read, files::Create::create_new).error() == host::Error::exists, "create_new of an existing file");
     {
+        require(static_cast<bool>(files::set_size(file.get(), 4096)), "size file for section validation");
+        const auto section = host::sections::create_file_section(file.get(), true);
+        require(static_cast<bool>(section), "file-backed section");
+        host::OwnedHandle mapped_file(*section);
+        require(!host::sections::is_fixed_anonymous(file.get(), 4096) &&
+                !host::sections::is_fixed_anonymous(mapped_file.get(), 4096), "a file cannot serve as anonymous host data");
+    }
+    require(static_cast<bool>(files::set_size(file.get(), 0)), "restore empty file");
+    {
         auto sequential = files::open(path, files::Access::read, files::Create::open_existing, files::open_sequential);
         require(static_cast<bool>(sequential), "open_sequential");
         host::close(*sequential);
@@ -463,6 +472,14 @@ void spawn_piped(const std::string& self) {
 // This test program run by spawn_general: reads the inheritable section
 // whose handle value is its second argument and exits with its first byte.
 int section_child(char** argv) {
+    if (argv[3]) {
+        host::OwnedHandle fixed(host::Handle{static_cast<std::uintptr_t>(std::stoull(argv[3]))});
+        if (!host::sections::is_fixed_anonymous(fixed.get(), 4096)) return 101;
+        const auto shared = host::sections::map(fixed.get(), 0, 4096, true);
+        if (!shared) return 102;
+        *reinterpret_cast<unsigned char*>(*shared) = 17;
+        if (!host::sections::unmap(*shared)) return 103;
+    }
     const auto value = std::stoull(argv[2], nullptr, 16);
     const auto view = host::sections::map(host::Handle{static_cast<std::uintptr_t>(value)}, 0, 4096, false);
     if (!view) return 100;
@@ -487,15 +504,25 @@ void spawn_general(const std::string& self) {
     auto section = host::sections::create_section(4096, true);
     require(static_cast<bool>(section), "an inheritable section");
     host::OwnedHandle owned_section(*section);
+    const auto fixed = host::sections::create_fixed_anonymous(4096);
+    require(static_cast<bool>(fixed), "fixed anonymous section");
+    host::OwnedHandle page(*fixed);
+    require(host::sections::is_fixed_anonymous(page.get(), 4096) &&
+            !host::sections::is_fixed_anonymous(page.get(), 8192) &&
+            !host::sections::is_fixed_anonymous({}, 4096), "fixed section size and identity");
+    const auto shared = host::process::inheritable(page.get());
+    require(static_cast<bool>(shared), "inheritable fixed section");
+    host::OwnedHandle inherited_page(*shared);
     char text[32];
     std::snprintf(text, sizeof(text), "%llx", static_cast<unsigned long long>(owned_section.get().value));
     host::process::Spawn options;
     options.program = self;
-    options.arguments = {"--section-child", text};
-    options.inherit = {owned_section.get()};
+    options.arguments = {"--section-child", text, std::to_string(inherited_page.get().value)};
+    options.inherit = {owned_section.get(), inherited_page.get()};
     options.suspended = true;
     options.end_with_parent = true;
     auto child = host::process::spawn(options);
+    inherited_page.reset();
     require(child && child->pid && child->process && child->thread, "spawn suspended");
     host::OwnedHandle process(child->process), thread(child->thread);
     // The child is suspended: the section is written before it reads it.
@@ -508,6 +535,9 @@ void spawn_general(const std::string& self) {
     const std::array processes{process.get()};
     require(static_cast<bool>(host::sync::wait_any(processes, 10'000'000'000ULL)) && *host::process::exit_code(process.get()) == 42,
         "the child read the inherited section");
+    const auto observed = host::sections::map(page.get(), 0, 4096, false);
+    require(observed && *reinterpret_cast<const unsigned char*>(*observed) == 17 &&
+            host::sections::unmap(*observed), "the child wrote the inherited fixed section");
     const auto copy = host::process::inheritable(owned_section.get());
     require(copy && copy->value != owned_section.get().value, "inheritable");
     host::close(*copy);
@@ -680,6 +710,8 @@ void null_backend() {
                 host::sync::create_semaphore("x", 0, 1).error() == host::Error::unsupported &&
                 host::sections::open_named("x", 4096).error() == host::Error::unsupported,
         "null named objects fail");
+    require(host::sections::create_fixed_anonymous(4096).error() == host::Error::unsupported &&
+            !host::sections::is_fixed_anonymous({}, 4096), "null fixed sections fail");
     require(host::process::current_thread_id() != 0, "null thread id");
     require(host::process::thread_usage().error() == host::Error::unsupported, "null thread usage fails");
     require(host::process::memory_usage().error() == host::Error::unsupported, "null memory usage fails");

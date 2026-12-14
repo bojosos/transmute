@@ -13,6 +13,7 @@
 #include <sys/stat.h>
 #include <unistd.h>
 
+#include <climits>
 #include <map>
 #include <mutex>
 #include <optional>
@@ -24,6 +25,7 @@ namespace {
 using linux_backend::fd_of;
 using linux_backend::handle_of;
 using linux_backend::last_error;
+constexpr int fixed_seals = F_SEAL_GROW | F_SEAL_SHRINK | F_SEAL_SEAL;
 
 std::mutex g_lock;
 std::map<std::uintptr_t, std::size_t>& views() {
@@ -167,6 +169,31 @@ Result<Handle> create_section(std::uint64_t size, bool inheritable) {
         return error;
     }
     return handle_of(fd);
+}
+
+Result<Handle> create_fixed_anonymous(std::uint64_t size) {
+    if (!size || (size & 4095) || size > INT64_MAX) return Error::invalid_argument;
+    const int fd = memfd_create("alchemy-fixed", MFD_CLOEXEC | MFD_ALLOW_SEALING);
+    if (fd < 0) return last_error();
+    OwnedHandle section(handle_of(fd));
+    if (ftruncate(fd, static_cast<off_t>(size)) != 0 || fcntl(fd, F_ADD_SEALS, fixed_seals) < 0)
+        return last_error();
+    // Duplicates for inheritance cannot occupy vacant standard slots.
+    if (fd < 3) return host::duplicate(section.get());
+    return section.release();
+}
+
+bool is_fixed_anonymous(Handle section, std::uint64_t size) noexcept {
+    if (!section || section.value > static_cast<std::uintptr_t>(INT_MAX) ||
+        !size || (size & 4095) || size > INT64_MAX) return false;
+    const int fd = fd_of(section);
+    // mmap accepts lengths beyond EOF. Check the extent only after ruling
+    // out both ordinary files and later truncation by another process.
+    const int seals = fcntl(fd, F_GET_SEALS);
+    if (seals < 0 || (seals & fixed_seals) != fixed_seals) return false;
+    struct stat status {};
+    return fstat(fd, &status) == 0 && S_ISREG(status.st_mode) && !status.st_nlink &&
+           status.st_size == static_cast<off_t>(size);
 }
 
 Result<Handle> create_file_section(Handle file, bool writable) {

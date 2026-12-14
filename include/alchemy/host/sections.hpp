@@ -16,6 +16,11 @@ namespace alchemy::host::sections {
 // an `inheritable` one is passed to children that process::spawn names in
 // its inherit list, under the same handle value.
 [[nodiscard]] Result<Handle> create_section(std::uint64_t size, bool inheritable = false);
+// Fixed-size anonymous storage for host records shared with descendants.
+// The size is a positive multiple of 4 KiB. Check the backing and extent
+// of an inherited handle before using its pages for writable host data.
+[[nodiscard]] Result<Handle> create_fixed_anonymous(std::uint64_t size);
+[[nodiscard]] bool is_fixed_anonymous(Handle section, std::uint64_t size) noexcept;
 // A section over an open file (mmap(MAP_SHARED) of a file): its pages are the
 // file's, for every process that maps the file.
 [[nodiscard]] Result<Handle> create_file_section(Handle file, bool writable);

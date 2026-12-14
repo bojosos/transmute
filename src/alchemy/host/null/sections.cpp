@@ -5,6 +5,8 @@
 namespace alchemy::host::sections {
 
 Result<Handle> create_section(std::uint64_t, bool) { return Error::unsupported; }
+Result<Handle> create_fixed_anonymous(std::uint64_t) { return Error::unsupported; }
+bool is_fixed_anonymous(Handle, std::uint64_t) noexcept { return false; }
 Result<Handle> create_file_section(Handle, bool) { return Error::unsupported; }
 Status flush(std::uintptr_t, std::size_t) { return Error::unsupported; }
 bool same(Handle first, Handle second) noexcept { return first == second; }

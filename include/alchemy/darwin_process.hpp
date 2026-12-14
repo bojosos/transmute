@@ -32,6 +32,7 @@
 namespace alchemy {
 
 namespace host { class OwnedHandle; }
+class OpenFileStatus;
 
 // A child exits with this value | signal when a Darwin signal's default action
 // ended it (kill() from its parent, or a fatal guest signal), so waitpid can
@@ -70,6 +71,9 @@ struct ChildFd {
     // Keep a PTY's attributes alive while its socket crosses a process
     // boundary. The socket itself uses blob, leaving handle free on the wire.
     std::uint64_t terminal_section{};
+    // Consumed by the child descriptor table, which can outlive the
+    // launch metadata or close its last alias while that metadata is live.
+    mutable std::shared_ptr<OpenFileStatus> status{};
 };
 
 // Only explicitly set resources are carried through fork, spawn and exec.

@@ -12,6 +12,26 @@ Result<Handle> create_section(std::uint64_t size, bool inheritable) {
     return win32::wrap(section);
 }
 
+Result<Handle> create_fixed_anonymous(std::uint64_t size) {
+    if (!size || (size & 4095) || size > INT64_MAX) return Error::invalid_argument;
+    return create_section(size);
+}
+
+bool is_fixed_anonymous(Handle section, std::uint64_t size) noexcept {
+    if (!section || !size || (size & 4095) || size > INT64_MAX) return false;
+    // VirtualQuery only reports the view. Query the section itself to
+    // distinguish committed paging-file storage from a file or image.
+    struct BasicInfo { void* base; ULONG attributes; LARGE_INTEGER maximum; };
+    using QuerySection = LONG (NTAPI*)(HANDLE, ULONG, void*, SIZE_T, SIZE_T*);
+    static const auto query = reinterpret_cast<QuerySection>(
+        reinterpret_cast<void*>(GetProcAddress(GetModuleHandleW(L"ntdll.dll"), "NtQuerySection")));
+    BasicInfo info{};
+    if (!query || query(win32::native(section), 0 /* SectionBasicInformation */, &info, sizeof(info), nullptr) < 0)
+        return false;
+    return (info.attributes & (SEC_FILE | SEC_IMAGE | SEC_RESERVE | SEC_COMMIT)) == SEC_COMMIT &&
+           info.maximum.QuadPart == static_cast<LONGLONG>(size);
+}
+
 bool same(Handle first, Handle second) noexcept { return CompareObjectHandles(win32::native(first), win32::native(second)) != 0; }
 
 Result<std::uint64_t> duplicate_into(Handle section, std::uint32_t target_pid, bool writable) {
