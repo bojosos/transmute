@@ -3480,6 +3480,7 @@ public:
     bool fork_child_handles_exit() const noexcept;
     [[noreturn]] void fork_child_exit(std::uint32_t status);
     [[noreturn]] void fork_child_signal(std::uint32_t signal);
+    [[noreturn]] void fatal_signal(std::uint32_t signal, const std::string& reason);
     void install_all();
     void install_extra();
     void install_python_services();

@@ -1,5 +1,8 @@
 #include <crt_externs.h>
+#include <dispatch/dispatch.h>
 #include <errno.h>
+#include <pthread.h>
+#include <signal.h>
 #include <spawn.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -10,6 +13,7 @@
 #include <unistd.h>
 
 extern char **environ;
+extern void __stack_chk_fail(void) __attribute__((noreturn));
 
 static int matches(const char *value) {
     const char *actual = getenv("SDK_FORK_ENV");
@@ -96,6 +100,42 @@ static int fork_quick_exit(int add_handler) {
     return pipe_equals(p[0], add_handler ? "hello, abc" : "hello, bc");
 }
 
+enum abort_case { direct, stack_check, caught, thread, queue };
+
+static void exit_on_abort(int signo) { _Exit(signo == SIGABRT ? 134 : 1); }
+static void *abort_thread(void *arg) { (void)arg; abort(); }
+static void abort_queue(void *arg) { (void)arg; abort(); }
+
+static int fork_abort(enum abort_case how) {
+    pid_t pid = fork();
+    if (!pid) {
+        if (how == direct) abort();
+        if (how == stack_check || how == caught) {
+            if (signal(SIGABRT, exit_on_abort) == SIG_ERR) _Exit(1);
+            if (how == stack_check) __stack_chk_fail();
+            sigset_t blocked;
+            if (sigemptyset(&blocked) || sigaddset(&blocked, SIGABRT) ||
+                sigprocmask(SIG_BLOCK, &blocked, NULL)) _Exit(1);
+            abort();
+        }
+        if (how == thread) {
+            pthread_t tid;
+            if (signal(SIGABRT, SIG_IGN) == SIG_ERR || pthread_create(&tid, NULL, abort_thread, NULL)) _Exit(1);
+        } else {
+            dispatch_queue_t work = dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_DEFAULT, 0);
+            if (!work) _Exit(1);
+            dispatch_async_f(work, NULL, abort_queue);
+        }
+        pause();
+        _Exit(1);
+    }
+    // The handler's ordinary exit(134) and a fatal SIGABRT have the same
+    // shell status but waitpid must distinguish them.
+    if (how == caught) return reaped_as(pid, 134);
+    int status;
+    return pid > 0 && waitpid(pid, &status, 0) == pid && WIFSIGNALED(status) && WTERMSIG(status) == SIGABRT;
+}
+
 int main(int argc, char **argv) {
     uint32_t magic;
     struct mach_header_64 *header = _NSGetMachExecuteHeader();
@@ -177,7 +217,12 @@ int main(int argc, char **argv) {
     if (!matches("parent") || getenv("SDK_OVERLAY")) return 23;
     if (posix_spawn(&pid, argv[0], NULL, NULL, args, NULL) || !reaped(pid)) return 9;
     if (!fork_stdio()) return 25;
+    if (!fork_abort(direct)) return 31;
+    if (!fork_abort(stack_check)) return 32;
     if (process_mode) {
+        if (!fork_abort(caught)) return 33;
+        if (!fork_abort(thread)) return 34;
+        if (!fork_abort(queue)) return 35;
         if (!fork_random()) return 28;
         if (at_quick_exit(quick_c) || at_quick_exit(quick_b)) return 29;
         if (!fork_quick_exit(1) || !fork_quick_exit(0)) return 30;

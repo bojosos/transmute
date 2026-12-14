@@ -1157,10 +1157,39 @@ void DarwinServices::Impl::install_all() {
     // The raw exit stub under a private name, for exec() without fork().
     context.install_export(std::string(system_library), "__alchemy_raw_exit", {raw_exit, ExportKind::function});
     context.install_export(std::string(system_library), "__Exit", {raw_exit, ExportKind::function});
-    install("_abort", [](auto&, auto&) -> std::uint64_t {
-        throw std::runtime_error("Darwin abort requested SIGABRT; signal delivery is unsupported");
+    install("_abort", [this](auto&, auto& memory) -> std::uint64_t {
+        constexpr std::uint32_t sigabrt = 6;
+        // A pre-exec worker shares the parent's streams and signal handlers.
+        // Report only its own death, without entering parent guest code.
+        if (fork_child) fork_child_signal(sigabrt);
+        static thread_local bool aborting = false;
+        if (!aborting) {
+            aborting = true;
+            struct Reset {
+                bool& flag;
+                ~Reset() { flag = false; }
+            } reset{aborting};
+            // Darwin abort flushes stdio and gives a caught SIGABRT one
+            // chance to take control, even if the caller blocked it.
+            try { flush_streams(memory, true); } catch (const ServiceError&) {}
+            const auto identity = context.current_thread()->identity;
+            bool caught = false;
+            {
+                std::lock_guard lock(mutex);
+                caught = signal_actions[sigabrt].handler > 1;
+                if (caught) signal_masks[identity] &= ~(1U << (sigabrt - 1));
+            }
+            if (caught && deliver_self_signal) {
+                deliver_self_signal(sigabrt);
+                if (const auto status = context.requested_exit()) return *status;
+            }
+        }
+        fatal_signal(sigabrt, "Darwin abort() called");
     });
-    install("___stack_chk_fail", [](auto&, auto&) -> std::uint64_t { throw std::runtime_error("Darwin guest stack protector failure"); });
+    install("___stack_chk_fail", [this](auto&, auto&) -> std::uint64_t {
+        // Darwin's stack protector calls __abort directly, bypassing handlers.
+        fatal_signal(6, "Darwin guest stack protector failure");
+    });
     const auto canary = context.allocate_guest(8);
     context.calling_engine().write64(canary, 0x8a13be027ff30000ULL);
     context.install_export(std::string(system_library), "___stack_chk_guard", {canary, ExportKind::data});

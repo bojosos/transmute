@@ -290,12 +290,9 @@ int main(int argc, char** argv) {
                    "__builtin_trap -> SIGTRAP", outcome, "expected status 133");
         }
         {
-            // abort() raises SIGABRT once libSystem's _abort throws
-            // GuestSignalTermination; before that it is an error (status 1).
             const auto outcome = run({fx, threads, "abort"});
-            expect(outcome.status == 134 || (outcome.status == 1 && contains(outcome.output, "abort")),
+            expect(outcome.status == 134 && contains(outcome.output, "SIGABRT"),
                    "abort() -> SIGABRT", outcome, "expected status 134");
-            if (outcome.status != 134) std::cout << "       note: _abort does not raise SIGABRT yet (status 1)\n";
         }
         if (!vm_remap.empty()) {
             // Mach vm_remap of vm_allocate'd (shared) memory: a real alias, also

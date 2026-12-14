@@ -112,7 +112,7 @@ bool fork_child_may_call(std::string_view symbol) {
         "_setsid", "_setpgid", "_setpgrp", "_setgroups", "_setuid", "_seteuid", "_setreuid", "_setgid", "_setegid",
         "_setregid", "_initgroups", "_getenv", "_setenv", "_unsetenv", "__NSGetEnviron",
         "_signal", "_sigaction", "_sigprocmask", "_pthread_sigmask", "_sigemptyset", "_sigfillset", "_sigaddset",
-        "_sigdelset", "_sigismember", "_raise", "_sigpending",
+        "_sigdelset", "_sigismember", "_raise", "_sigpending", "_abort",
         "_execve", "_execv", "_execvp", "_execvP", "_execl", "_execle", "_execlp", "_fork", "_vfork", "_proc_pidinfo",
         "_posix_spawn", "_posix_spawnp", "_waitpid", "_wait4", "_wait", "_kill",
         "_nanosleep", "_usleep", "_sleep", "_clock_gettime", "_gettimeofday", "_time",
@@ -295,6 +295,18 @@ void DarwinServices::Impl::fork_child_signal(std::uint32_t signal) {
     // and let the parent collect the signal through waitpid.
     fork_child->fault_signal = signal;
     throw ForkChildEnd{};
+}
+
+void DarwinServices::Impl::fatal_signal(std::uint32_t signal, const std::string& reason) {
+    if (fork_child) fork_child_signal(signal);
+    if constexpr (!engine_can_stop<transmute::ReferenceEngine>) {
+        // The reference engine wraps exceptions leaving a synthetic call.
+        // Preserve the signal for a waiting parent or the shell here.
+        std::cout.flush();
+        std::cerr << "alchemy: guest terminated by signal " << signal << ": " << reason << std::endl;
+        host::process::terminate_self(context.child_launch ? child_signal_exit_marker | signal : 128U + signal);
+    }
+    terminate_by_signal(static_cast<int>(signal), reason);
 }
 
 ExecEnvironment DarwinServices::Impl::exec_environment() {
@@ -1563,17 +1575,8 @@ void DarwinServices::Impl::install_process_services() {
             std::cerr << "alchemy: a job-control stop needs a separate Alchemy child process" << std::endl;
             throw ServiceError{enotsup_error};
         }
-        if (fork_child) fork_child_signal(static_cast<std::uint32_t>(signal));
         const auto reason = "Darwin signal " + std::to_string(signal) + " sent to the process itself (default action)";
-        if constexpr (!engine_can_stop<transmute::ReferenceEngine>) {
-            // The reference engine cannot carry a signal termination out of
-            // run(): end the process here with the signal's status.
-            std::cout.flush();
-            std::cerr << "alchemy: guest terminated by signal " << signal << ": " << reason << std::endl;
-            host::process::terminate_self(context.child_launch ? child_signal_exit_marker | static_cast<std::uint32_t>(signal)
-                                                               : 128U + static_cast<std::uint32_t>(signal));
-        }
-        terminate_by_signal(static_cast<int>(signal), reason);
+        fatal_signal(static_cast<std::uint32_t>(signal), reason);
     };
     const auto signal_child = [this](Child& child, std::uint64_t signal) -> std::uint64_t {
         if (!signal || child.pseudo_status) return 0;

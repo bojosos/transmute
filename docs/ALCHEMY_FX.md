@@ -125,6 +125,19 @@ cmake --build build --config Release --target alchemy-fx --parallel 2
 | Frameworks (`src/alchemy/darwin/frameworks.cpp`) | Headless providers for every Apple framework and `/usr/lib` identity in the graph. Doctor reports 0 missing identities. Metal has no device. OpenAL 1.1 has no device. CoreGraphics has zero displays. IOKit, CoreVideo, AudioUnit and CoreServices return real failure codes. iconv. AppKit, Metal and QuartzCore classes. `LSSharedFileListCreate`/`CopySnapshot` return a list object and an empty +1 CFArray (Blender's `fsmenu_read_system` does not NULL-check) |
 | Mach VM | `vm_remap` of an immutable source is an exact copy with the source protection (libffi trampolines) |
 
+## Guest abort and stack checks
+
+An unhandled `abort()` or `__stack_chk_fail()` terminates the guest with
+`SIGABRT`, including when raised on a pthread or dispatch worker. A top-level
+run returns 134. A waiting guest parent sees signal 6 through `waitpid` and
+can distinguish it from a normal `_Exit(134)`.
+
+In a full guest process, `abort()` flushes buffered output and lets a caught
+`SIGABRT` handler run even when the signal was blocked. Ignoring the signal
+or returning from the handler still ends the process. The stack protector
+bypasses handlers. An emulated pre-exec fork worker reports its own fatal
+signal without running the parent's handlers or flushing its streams.
+
 ## Remaining work (as of the 2026-10-02 bring-up)
 
 Most items listed during the initial headless bring-up below have since been
@@ -135,16 +148,8 @@ CFRunLoop/NSRunLoop in `src/alchemy/darwin/runloop/`, and interactive AppKit /
 QuartzCore / Metal-on-Vulkan / MSL under `cmake/darwin/`). Current per-framework
 status lives in each `src/alchemy/darwin/<framework>/README.md`.
 
-Original bring-up notes preserved below:
+Other historical bring-up notes follow.
 
-- **abort.** `abort()` and `___stack_chk_fail` throw `runtime_error` and exit 1.
-  They should call `alchemy::terminate_by_signal(6, ...)` and exit 134 with a
-  backtrace. The same applies to raise, kill and pthread_kill of the process
-  itself with SIG_DFL.
-- **Signal handlers.** Faults and abort are not delivered to guest `sigaction`
-  handlers (Blender's crash handler, Python `faulthandler`). This needs
-  libSystem `signal_actions` plus an engine hook that runs a guest handler on
-  the faulting thread.
 - **Dispatch.** Queues run on pooled guest workers with one timer thread;
   groups, barriers, `dispatch_apply`, suspension and timer/data sources are
   implemented. Missing: queue hierarchies (`set_target_queue` to a non-global
