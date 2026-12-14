@@ -1,4 +1,5 @@
 #include "alchemy/fx/fx_engine.hpp"
+#include "transmute/fx/process.hpp"
 
 #include <array>
 #include <atomic>
@@ -31,6 +32,25 @@ void expect_unregistered(F operation) {
         throw;
     }
     throw std::runtime_error("unregistered callback remained callable");
+}
+
+void fork_stack_conflict(FxEngine& engine) {
+    constexpr std::uint64_t granule = 0x10000;
+    const auto occupied = engine.reserve_anywhere(granule, granule, true, true);
+    engine.write32(occupied, 0x12345678);
+    // The blocker covers the guard below the first requested stack and
+    // the usable bytes of the second. Neither attempt may replace it.
+    require(!engine.prepare_fork_stack(occupied + granule, occupied + 2 * granule),
+            "a fixed fork stack ignored its occupied guard");
+    require(!engine.prepare_fork_stack(occupied, occupied + granule),
+            "a fixed fork stack replaced an existing mapping");
+    require(!engine.materialized_stack_bounds().first && engine.read32(occupied) == 0x12345678,
+            "failed stack placement changed guest state");
+    bool invalid = false;
+    try { static_cast<void>(engine.prepare_fork_stack(occupied + 1, occupied + granule)); }
+    catch (const std::invalid_argument&) { invalid = true; }
+    require(invalid, "malformed fixed stack was treated as retryable");
+    engine.unmap_memory(occupied);
 }
 
 void self_unregister(FxEngine& engine) {
@@ -220,6 +240,55 @@ struct LoopWorker {
     }
 };
 
+void unloadable_image(FxEngine& engine) {
+    constexpr std::uint64_t size = 0x10000;
+    const auto base = engine.reserve_anywhere(size, size, true, true);
+    const auto pc = base + 0x100;
+    engine.write32(base, 0xfeedfacf);    // mach_header_64
+    engine.write32(base + 12, 8);       // MH_BUNDLE
+    engine.write32(base + 16, 1);
+    engine.write32(base + 20, 24);
+    engine.write32(base + 32, 0x1b);    // LC_UUID makes a resident image cacheable
+    engine.write32(base + 36, 24);
+    engine.write32(pc, 0xd2800540);     // mov x0, #42
+    engine.write32(pc + 4, 0xd65f03c0); // ret
+    // A real guest caller trying to close its own image.
+    engine.write32(pc + 8, 0xa9bf7bfd);  // stp x29, x30, [sp, #-16]!
+    engine.write32(pc + 12, 0xd63f0000); // blr x0
+    engine.write32(pc + 16, 0xa8c17bfd); // ldp x29, x30, [sp], #16
+    engine.write32(pc + 20, 0xd65f03c0); // ret
+    engine.set_memory_access(base, true, false, true);
+    const auto refused = [&] { return !engine.can_unregister_image(base) && !engine.unregister_image(base); };
+    require(refused(), "unregistered an unknown image");
+    engine.register_image(base, base, base + size, pc, pc + 24, "leaf.bundle", true);
+    require(!transmute::fx::find_guest_module(pc) && transmute::fx::is_guest_code(pc),
+            "an unloadable image must be JIT code without asynchronous module registration");
+    require(engine.invoke_callback(pc, 0) == 42, "could not run the unloadable image");
+
+    const auto loop = map_loop(engine);
+    LoopWorker worker(engine, loop);
+    worker.await_ack();
+    require(refused(), "unregistered an image with another active guest");
+    worker.control = 0;
+    require(worker.exit_code() == 42, "worker did not exit after refused unload");
+    engine.unmap_memory(loop);
+
+    const auto check = engine.register_guest_call([&](CpuState& state, GuestMemory&) {
+        state.x[0] = refused();
+    });
+    require(engine.invoke_callback(pc + 8, check) == 1, "unregistered an image before returning into it");
+    const auto unload = engine.register_guest_call([&](CpuState&, GuestMemory&) {
+        require(engine.can_unregister_image(base), "single-threaded unload preflight failed");
+        require(engine.invoke_callback(check, 0) == 1, "unregistered an image in a nested callback");
+        require(engine.unregister_image(base) && refused(), "image removal was not one-shot");
+        engine.unmap_memory(base);
+    });
+    engine.invoke_callback(unload, 0);
+    require(!engine.query_region(base) && !transmute::fx::is_guest_code(pc), "unloaded bundle remained executable");
+    engine.unregister_guest_call(unload);
+    engine.unregister_guest_call(check);
+}
+
 void reject_unsafe_workers(FxEngine& parent, std::uint64_t loop) {
     std::mutex provider_lock;
     const auto nested = parent.register_guest_call([&](CpuState& state, GuestMemory& memory) {
@@ -338,10 +407,12 @@ void fork_pause(FxEngine& host) {
 int main(int argc, char** argv) {
     try {
         FxEngine engine(transmute::ExecutionStart{0});
+        fork_stack_conflict(engine);
         native_leaf(engine, argc == 1 || std::string_view(argv[1]) != "--svc");
         self_unregister(engine);
         repeated_callbacks(engine);
         concurrent_unregister(engine);
+        unloadable_image(engine);
         stop_in_nested_callback(engine);
         fork_pause(engine);
         std::puts("Alchemy fx callback lifetime passed");

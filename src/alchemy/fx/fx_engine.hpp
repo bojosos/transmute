@@ -111,9 +111,15 @@ public:
     void map_file_copy(std::uint64_t base, std::uint64_t size, void* section, std::uint64_t offset,
                        std::uint64_t file_bytes);
     // Names a mapped Mach-O image for fault reports, the profiler and the
-    // persistent translation cache (keyed by the image's LC_UUID).
+    // persistent translation cache (keyed by the image's LC_UUID). A bundle
+    // the loader may unload uses only synchronous JIT translation.
     void register_image(std::uint64_t header, std::uint64_t begin, std::uint64_t end, std::uint64_t text_begin,
-                        std::uint64_t text_end, const std::string& path);
+                        std::uint64_t text_end, const std::string& path, bool unloadable = false);
+    // Preflight before guest finalizers. Unregistration repeats the checks.
+    // The loader must exclude new guest entries through segment unmapping.
+    // False means keep the image and its mappings resident.
+    [[nodiscard]] bool can_unregister_image(std::uint64_t begin) const;
+    [[nodiscard]] bool unregister_image(std::uint64_t begin);
     // Writes pending translations to the persistent cache (process exit).
     void flush_translations();
     // The guest rewrote code in [address, address + size)
@@ -164,7 +170,9 @@ public:
     // A forked process must keep guest pointers into the caller's stack valid.
     // Reserve its exact bounds before loading, then restore the stack bytes
     // and arm the next run() to continue from the caller's saved registers.
-    void prepare_fork_stack(std::uint64_t lower, std::uint64_t upper);
+    // False only for a confirmed address conflict, including the guard.
+    // Invalid layouts and allocation failures still throw.
+    [[nodiscard]] bool prepare_fork_stack(std::uint64_t lower, std::uint64_t upper);
     void resume_fork(const CpuState& state);
     // On the owning thread, only run()'s main guest frame can be restored.
     // invoke_callback() also runs at depth one during startup and teardown.
@@ -301,6 +309,7 @@ private:
     void enter_thread();
     bool enter_guest(void* guest_context, bool from_run = false);
     void leave_guest(void* guest_context) noexcept;
+    [[nodiscard]] bool can_unregister_image_locked(std::uint64_t begin) const;
     void leave_thread() noexcept;
     std::uint64_t call_registers(fx::GuestContext& context, std::uint64_t address,
                                  std::span<const std::uint64_t> arguments, const CpuState& saved, bool outermost);

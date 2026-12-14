@@ -528,6 +528,18 @@ struct FxEngine::Stack {
 struct FxEngine::Shared {
     mutable std::shared_mutex memory_lock;
     std::map<std::uint64_t, Region> regions;     // by base
+    std::map<std::uint64_t, std::uint64_t> unloadable_images;   // [begin, end), memory_lock
+    // Losing even a non-header segment invalidates the loader's ownership
+    // of the range. A later mapping at that address need not be its own.
+    void forget_unloadable_images(std::uint64_t begin, std::uint64_t end) {
+        if (unloadable_images.empty()) return;
+        auto it = unloadable_images.lower_bound(begin);
+        if (it != unloadable_images.begin()) --it;
+        while (it != unloadable_images.end() && it->first < end) {
+            if (it->second > begin) it = unloadable_images.erase(it);
+            else ++it;
+        }
+    }
     // Reservations of the guest malloc heap (base -> size) that served a
     // block. Heap blocks are guest memory too (query_region reports them).
     mutable std::shared_mutex heap_lock;
@@ -1184,6 +1196,7 @@ struct FxEngine::Shared {
             }
             cut.push_back(region);
         }
+        forget_unloadable_images(begin, end);
         // Shared views (file and section mappings, shared guest memory): fx
         // cuts them, keeping the parts outside the range mapped.
         for (const auto& region : cut)
@@ -1394,15 +1407,39 @@ void FxEngine::ensure_stack() {
     if (!stack_ready_) stack_->attach(*this, fx::allocate_guest_stack(align_up(stack_size_, kGranule)));
 }
 
-void FxEngine::prepare_fork_stack(std::uint64_t lower, std::uint64_t upper) {
+bool FxEngine::prepare_fork_stack(std::uint64_t lower, std::uint64_t upper) {
     std::lock_guard guard(stack_lock_);
     if (!main_ || stack_ready_ || initial_sp_set_)
         throw std::logic_error("alchemy-fx: fork needs a fresh process engine");
     if (lower >= upper || upper - lower > (1ULL << 30))
         throw std::invalid_argument("alchemy-fx: invalid fork stack size");
-    stack_->attach(*this, fx::allocate_guest_stack_at(lower, upper));
+    fx::GuestStack allocated;
+    try {
+        allocated = fx::allocate_guest_stack_at(lower, upper);
+    } catch (const std::bad_alloc&) {
+        // The fixed stack reservation includes one 64 KiB guard below
+        // lower (fx/runtime/runtime.hpp). A fresh host process can place
+        // its arena or libraries anywhere in that interval. Only a proven
+        // clash permits a new child, never a failed query or ordinary OOM.
+        for (auto at = lower - kGranule; at < upper;) {
+            vm::RegionInfo info;
+            if (!vm::query(host(at), info) || info.base > at || info.size <= at - info.base) break;
+            if (info.state != vm::State::free) {
+                std::fprintf(stderr, "alchemy-fx: fork stack [0x%llx, 0x%llx) conflicts with host memory at 0x%llx (%s)\n",
+                             static_cast<unsigned long long>(lower), static_cast<unsigned long long>(upper),
+                             static_cast<unsigned long long>(at), at < lower ? "guard" : "stack");
+                return false;
+            }
+            at = info.base + info.size;
+        }
+        std::fprintf(stderr, "alchemy-fx: cannot allocate fork stack [0x%llx, 0x%llx) and guard\n",
+                     static_cast<unsigned long long>(lower), static_cast<unsigned long long>(upper));
+        throw;
+    }
+    stack_->attach(*this, allocated);
     stack_->fork_state = Stack::ForkState::prepared;
     stack_size_ = upper - lower;
+    return true;
 }
 
 void FxEngine::resume_fork(const CpuState& state) {
@@ -3056,6 +3093,7 @@ void FxEngine::unmap_memory(std::uint64_t base) {
     const auto found = shared_->regions.find(base);
     if (found == shared_->regions.end()) throw std::runtime_error("unmap of an unknown guest region");
     const Region region = found->second;
+    shared_->forget_unloadable_images(base, base + region.size);
     shared_->regions.erase(found);
     if (region.stack) return;
     if (region.executable) {
@@ -3267,8 +3305,21 @@ std::uint64_t FxEngine::reserve_anywhere(std::uint64_t size, std::uint64_t align
 }
 
 void FxEngine::register_image(std::uint64_t header, std::uint64_t begin, std::uint64_t end, std::uint64_t text_begin,
-                              std::uint64_t text_end, const std::string& path) {
+                              std::uint64_t text_end, const std::string& path, bool unloadable) {
     if (end <= begin) return;
+    {
+        std::unique_lock lock(shared_->memory_lock);
+        shared_->forget_unloadable_images(begin, end);
+        if (unloadable) {
+            // External module registration itself queues a cache task that
+            // probes the mapped headers, even with no UUID. Unregistering
+            // can't drain that task or an already-running AOT job. Leave
+            // these bundles to the JIT via set_memory_access's code ranges.
+            if (header == begin && shared_->regions.contains(begin))
+                shared_->unloadable_images.emplace(begin, end);
+            return;
+        }
+    }
     // Identity: LC_UUID (the linker's hash of the image contents). Without one
     // the module is named but not cached.
     std::uint64_t identity = 0;
@@ -3390,6 +3441,40 @@ void FxEngine::register_image(std::uint64_t header, std::uint64_t begin, std::ui
         // Unreadable metadata: translate from the JIT's flow only.
     }
     fx::aot_external_module(request);
+}
+
+bool FxEngine::can_unregister_image_locked(std::uint64_t begin) const {
+    const auto found = shared_->unloadable_images.find(begin);
+    if (found == shared_->unloadable_images.end() || shared_->stopping || shared_->pause_id) return false;
+    const auto end = found->second;
+    if (!shared_->running.empty()) {
+        const auto& [ctx, entry] = *shared_->running.begin();
+        if (shared_->running.size() != 1 || t_current != this || entry.engine != this ||
+            entry.count != 1 || fx::current_context() != ctx || depth_ != 1 || ctx->nesting != 1) return false;
+        const auto inside = [begin, end](std::uint64_t address) { return begin <= address && address < end; };
+        if (inside(state_.pc) || inside(state_.x[30])) return false;
+    }
+    // A previous load may have left an external registration behind. It
+    // can still own background readers even after guest execution stopped.
+    for (const auto* module : fx::guest_modules())
+        if (module->base < end && begin < module->base + module->size) return false;
+    return true;
+}
+
+bool FxEngine::can_unregister_image(std::uint64_t begin) const {
+    std::scoped_lock lock(shared_->stop_lock, shared_->memory_lock);
+    return can_unregister_image_locked(begin);
+}
+
+bool FxEngine::unregister_image(std::uint64_t begin) {
+    std::scoped_lock lock(shared_->stop_lock, shared_->memory_lock);
+    if (!can_unregister_image_locked(begin)) return false;
+    const auto found = shared_->unloadable_images.find(begin);
+    // Also cover any data read during translation. Segment unmap removes
+    // each executable range from FX's guest code registry separately.
+    fx::invalidate_guest_code(begin, found->second - begin);
+    shared_->unloadable_images.erase(found);
+    return true;
 }
 
 std::optional<std::uint64_t> FxEngine::heap_allocate(std::uint64_t size, std::uint64_t alignment) {

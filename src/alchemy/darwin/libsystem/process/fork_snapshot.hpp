@@ -547,7 +547,9 @@ public:
         if constexpr (requires { engine.prepare_fork_stack(0, 0); }) {
             Reader in{launch.fork_snapshot};
             const auto [lower, upper] = in.stack();
-            engine.prepare_fork_stack(lower, upper);
+            // Still before guest code or acknowledgement. Reuse the
+            // loader's single placement retry for a fixed stack conflict.
+            if (!engine.prepare_fork_stack(lower, upper)) throw ForkImageConflict{};
             std::vector<std::uint64_t> bases(in.count());
             for (auto& base : bases) {
                 base = in.word();
