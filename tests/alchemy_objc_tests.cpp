@@ -224,6 +224,127 @@ void test_ownership_and_pools() {
     f.runtime.cleanup_thread(*f.process.thread(f.engine));
     require(reentrant_destroyed == 2 && f.process.objects().live_count() == 0, "cleanup leaked destructor-created autoreleased object");
 }
+void test_autorelease_lifetime() {
+    Fixture f;
+    const auto empty = f.call("_objc_autoreleasePoolPush", {});
+    require(empty == 1, "fresh thread did not use an empty pool placeholder");
+    f.call("_objc_autoreleasePoolPop", {empty});
+    const auto pool = f.call("_objc_autoreleasePoolPush", {});
+    require(pool == 1, "empty pop materialized a pool");
+    const auto root = f.runtime.find_class("NSObject");
+    const auto cls = f.runtime.register_native_class("SelfDuringDealloc", root);
+    const auto other = f.runtime.allocate(root);
+    unsigned initiated{}, destroyed{};
+    static_cast<void>(f.runtime.add_native_method(cls, "_objc_initiateDealloc", [&](auto& s, auto&) {
+        ++initiated;
+        static_cast<void>(f.runtime.send(s.x[0], "dealloc"));
+    }, false, "v@:"));
+    static_cast<void>(f.runtime.add_native_method(cls, "dealloc", [&](auto& s, auto&) {
+        ++destroyed;
+        const auto self = s.x[0];
+        require(f.call("__objc_rootIsDeallocating", {self}) && !f.call("__objc_rootRetainCount", {self}),
+            "dealloc did not see the final release");
+        require(f.call("__objc_rootAutorelease", {self}) == self && f.runtime.send(self, "autorelease").x0 == self,
+            "autorelease of a deallocating instance lost self");
+        f.call("_objc_autorelease", {other});
+        f.call("__objc_rootDealloc", {self});
+    }, false, "v@:"));
+    f.call("__class_setCustomDeallocInitiation", {cls});
+    f.call("_objc_release", {f.runtime.allocate(cls)});
+    require(initiated == 1 && destroyed == 1 && f.process.objects().find(other),
+        "deallocation did not preserve the unrelated autorelease until pop");
+    f.call("_objc_autoreleasePoolPop", {pool});
+    require(!f.process.objects().live_count() && destroyed == 1, "pool released a dying object or leaked its peer");
+
+    const auto large = f.call("_objc_autoreleasePoolPush", {});
+    require(large != 1, "materialized storage reverted to a placeholder");
+    const auto object = f.runtime.allocate(root);
+    f.call("_objc_autorelease", {object});
+    auto& entries = f.process.current_thread()->autorelease_pools.back().objects;
+    for (unsigned i = 0; i < 65536; ++i) entries.push_back(f.process.objects().retain(object));
+    f.call("_objc_autoreleasePoolPop", {large});
+    require(!f.process.objects().find(object), "finite pool hit the reentrant cleanup limit");
+}
+void test_raw_ownership() {
+    Fixture f;
+    // A guest class with 24 bytes of instance storage and ordinary NSObject ownership.
+    constexpr Address data = 0x300000000ULL, cls = data + 64, meta = data + 128, ro = data + 256, meta_ro = data + 384;
+    f.engine.map_memory(data, 4096);
+    const auto root = f.runtime.find_class("NSObject"), root_meta = f.engine.read64(root);
+    constexpr Address name = data + 1024;
+    constexpr char class_name[] = "RawOwnership";
+    f.engine.write_bytes(name, {reinterpret_cast<const std::uint8_t*>(class_name), sizeof(class_name)});
+    f.engine.write64(data, cls);
+    f.engine.write64(cls, meta); f.engine.write64(cls + 8, root); f.engine.write64(cls + 32, ro);
+    f.engine.write64(meta, root_meta); f.engine.write64(meta + 8, root_meta); f.engine.write64(meta + 32, meta_ro);
+    f.engine.write32(ro + 4, 8); f.engine.write32(ro + 8, 24); f.engine.write64(ro + 24, name);
+    f.engine.write32(meta_ro, 1); f.engine.write32(meta_ro + 4, 40); f.engine.write32(meta_ro + 8, 40);
+    f.engine.write64(meta_ro + 24, name);
+    alchemy::ImageRuntimeInfo image; image.module_id = 42; image.begin = data; image.end = data + 4096;
+    image.sections = {{"__DATA", "__objc_classlist", data, 8, 0}};
+    f.runtime.prepare_images(std::span(&image, 1));
+    const auto size = f.call("_class_getInstanceSize", {cls});
+    require(size == 24, "raw instance fixture has the wrong layout");
+    Address live{};
+    unsigned frees{}, destroyed{};
+    const auto small = f.process.allocate_guest(8);
+    static_cast<void>(f.process.install_function("_malloc_size", [&](auto& s, auto&) {
+        s.x[0] = live && s.x[0] == live ? size : s.x[0] == small ? 8 : 0;
+    }));
+    static_cast<void>(f.process.install_function("_free", [&](auto& s, auto& m) {
+        require(live && s.x[0] == live && !m.read64(live) && !f.process.objects().find(live),
+            "raw storage freed before retirement or through the wrong allocator");
+        ++frees;
+        f.process.release_guest(live);
+        live = 0;
+    }));
+    static_cast<void>(f.runtime.add_native_method(cls, "dealloc", [&](auto& s, auto&) {
+        ++destroyed;
+        const auto self = s.x[0];
+        require(f.runtime.send(self, "_isDeallocating").x0 == 1, "raw object missing dealloc state");
+        f.call("__objc_rootAutorelease", {self});
+        f.call("__objc_rootDealloc", {self});
+    }, false, "v@:"));
+    const auto pool = f.call("_objc_autoreleasePoolPush", {});
+    live = f.process.allocate_guest(size);
+    f.engine.write64(live, cls);
+    for (const auto invalid : {small, live + 8}) {
+        f.engine.write64(invalid, cls);
+        bool rejected{};
+        try { f.call("__objc_rootRelease", {invalid}); } catch (const std::runtime_error&) { rejected = true; }
+        require(rejected && !f.process.objects().find(invalid), "accepted an undersized block or interior isa");
+    }
+    f.call("_objc_retain_x3", {0, 0, 0, live});
+    require(f.runtime.send(live, "retainCount").x0 == 2, "raw instance did not start at +1");
+    f.call("_objc_release_x3", {0, 0, 0, live});
+    require(f.call("__objc_rootRetainCount", {live}) == 1, "outlined release lost raw ownership");
+    f.call("_objc_release", {live});
+    require(!live && frees == 1 && destroyed == 1, "raw instance did not deallocate exactly once");
+
+    // Explicit destruction returns the storage to the caller, which can
+    // initialize another instance at the very same address.
+    live = f.process.allocate_guest(size);
+    f.engine.write64(live, cls);
+    require(f.call("__objc_rootRetainCount", {live}) == 1, "raw retainCount before destruction");
+    f.call("_objc_destructInstance", {live});
+    require(live && !f.process.objects().find(live) && frees == 1, "destructInstance kept or freed caller storage");
+
+    // A custom release can reach the root before any earlier root retain.
+    unsigned overrides{}, initiated{};
+    static_cast<void>(f.runtime.add_native_method(cls, "_objc_initiateDealloc", [&](auto& s, auto&) {
+        ++initiated;
+        static_cast<void>(f.runtime.send(s.x[0], "dealloc"));
+    }, false, "v@:"));
+    f.call("__class_setCustomDeallocInitiation", {cls});
+    static_cast<void>(f.runtime.add_native_method(cls, "release", [&](auto& s, auto&) {
+        ++overrides;
+        static_cast<void>(f.runtime.send_super(s.x[0], cls, f.runtime.selector("release")));
+    }, false, "v@:"));
+    f.engine.write64(live, cls);
+    f.call("_objc_release_x3", {0, 0, 0, live});
+    f.call("_objc_autoreleasePoolPop", {pool});
+    require(!live && overrides == 1 && initiated == 1 && frees == 2 && destroyed == 2, "raw [super release] lost its owner");
+}
 void test_concurrent_initialization() {
     Fixture f; std::atomic<unsigned> count{};
     const auto cls = f.runtime.register_native_class("Initialized", f.runtime.find_class("NSObject"));
@@ -828,7 +949,7 @@ void test_objc4_conformance_fixes() {
 }
 }
 int main() {
-    try { test_dispatch(false); test_dispatch(true); test_native_registration(); test_tagged_pointers(); test_exchange_cache(); test_ownership_and_pools(); test_concurrent_initialization(); test_dynamic_registration(); test_protected_transaction_rollback(); test_protocols(); test_ivar_sliding(); test_lazy_class_name(); test_swift_classrefs(); test_probe_messages(); test_objc4_conformance_fixes(); }
+    try { test_dispatch(false); test_dispatch(true); test_native_registration(); test_tagged_pointers(); test_exchange_cache(); test_ownership_and_pools(); test_autorelease_lifetime(); test_raw_ownership(); test_concurrent_initialization(); test_dynamic_registration(); test_protected_transaction_rollback(); test_protocols(); test_ivar_sliding(); test_lazy_class_name(); test_swift_classrefs(); test_probe_messages(); test_objc4_conformance_fixes(); }
     catch (const std::exception& error) { std::cerr << error.what() << '\n'; return 1; }
     std::cout << "Alchemy Objective-C tests passed\n";
 }

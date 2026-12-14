@@ -33,6 +33,7 @@ struct ObjectRecord {
     // memory (Chrome's Objective-C zombies), so it is not freed then. A kept record stays
     // `destructed` until object_dispose frees it.
     std::atomic<bool> destructed{false}, disposed{false};
+    std::uint64_t guest_free{}; // a guest malloc allocation must go back through its zone
     // Forwarding records (adopt_forwarding): objects whose reference count
     // lives elsewhere (heap Blocks). retain/release run these instead of the
     // record's count; forward_release returns true when the object is gone.
@@ -55,6 +56,10 @@ public:
         std::function<void(std::uint64_t)> destroy = {}, bool immortal = false);
     void adopt(std::uint64_t address, std::uint64_t size, std::uint64_t class_address,
         ObjectKind kind, std::shared_ptr<ObjectPayload> payload, bool immortal = true);
+    // A guest allocated a raw-isa instance with malloc. Keep its original
+    // storage and initial +1, and dispose through libSystem after dealloc.
+    void adopt_malloc(std::uint64_t address, std::uint64_t size, std::uint64_t class_address,
+        std::uint64_t guest_free, std::function<void(std::uint64_t)> destroy);
     // An object whose reference count another runtime keeps (a heap Block, a
     // guest-implemented string): retain/release forward to the hooks, and the
     // record goes away when `release` reports the object gone or that runtime
@@ -111,7 +116,7 @@ private:
     };
     static constexpr std::size_t shard_count = 64;
     [[nodiscard]] Shard& shard(std::uint64_t address) const noexcept;
-    void finish(const std::shared_ptr<ObjectRecord>& record);
+    void finish(const std::shared_ptr<ObjectRecord>& record, bool keep_memory = false);
     void clear_references(ObjectRecord& record);
     void release_memory(std::uint64_t address, bool heap);
     ProcessContext& process_;

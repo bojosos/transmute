@@ -364,7 +364,8 @@ struct ObjcRuntime::Impl {
     Address send{}, send_super{}, send_super2{}, nil{}, cleanup{};
     std::atomic<bool> has_custom_dealloc_initiation{};
     Address root_allows_weak{}, root_retain_weak{}, root_is_deallocating{}, root_try_retain{};
-    Address next_pool{1};
+    const bool debug_pool_allocation = host_environment("OBJC_DEBUG_POOL_ALLOCATION") == "YES";
+    Address next_pool{2}; // 1 is the per-thread empty-pool placeholder.
     // Lock-free views for the dispatch path: classes (and protocol objects,
     // through protocol_marker) and the host handlers of native IMPs.
     AddressMap<Class> class_table;
@@ -767,6 +768,7 @@ struct ObjcRuntime::Impl {
             // __SwiftNative* bases) manage their memory themselves.
             if (auto* value = class_table.find(isa); value && !value->protocol_marker && !value->metaclass && !default_rr(*value))
                 return isa;
+            if (adopt_raw_instance(object, isa)) return isa;
             if (process.adopt_object) static_cast<void>(process.adopt_object(object));
             view = process.objects().peek(object);
             if (!view) {
@@ -1233,12 +1235,21 @@ struct ObjcRuntime::Impl {
         flush_caches();
         return imp;
     }
+    Address push_pool(ThreadContext& thread) {
+        return_slot() = {};
+        Address token = 1;
+        if (debug_pool_allocation || thread.autorelease_storage || !thread.autorelease_pools.empty()) {
+            thread.autorelease_storage = true;
+            std::lock_guard lock(mutex);
+            token = next_pool++;
+        }
+        thread.autorelease_pools.push_back({token, {}});
+        return token;
+    }
     template<class Callback>
     void with_autorelease_pool(Callback callback) {
-        Address token{};
-        { std::lock_guard lock(mutex); token = next_pool++; }
         auto thread = process.current_thread();
-        thread->autorelease_pools.push_back({token, {}});
+        const auto token = push_pool(*thread);
         try {
             callback();
         } catch (...) {
@@ -1565,6 +1576,66 @@ struct ObjcRuntime::Impl {
         registers.x[0] = forwarded ? forwarded : receiver; registers.x[1] = sel;
         return call_imp(imp, registers);
     }
+    void deallocate(Address self) {
+        // object_setClass may have changed the deallocator since allocation.
+        const auto actual = object_class(self);
+        auto sel = sel_dealloc;
+        if (has_custom_dealloc_initiation.load(std::memory_order_acquire)) {
+            std::lock_guard lock(mutex);
+            auto current = actual;
+            for (std::uint32_t depth = 0; current; ++depth) {
+                if (depth > 4096) throw std::runtime_error("cyclic Objective-C inheritance");
+                const auto owner = cls(current);
+                if (owner->custom_dealloc_initiation) { sel = sel_initiate_dealloc; break; }
+                current = owner->super;
+            }
+        }
+        if (const auto imp = class_imp(actual, sel)) static_cast<void>(invoke_imp(imp, {self, sel}));
+        else if (sel == sel_initiate_dealloc) throw std::runtime_error("missing Objective-C _objc_initiateDealloc method");
+    }
+    // Guest code can calloc an instance and write its isa directly. Only
+    // claim a live allocation base large enough for a realized guest layout.
+    // Provider payloads, Swift and Blocks have their own storage contracts.
+    bool adopt_raw_instance(Address object, Address isa) {
+        const auto* value = class_table.find(isa);
+        if (!value || !value->registered || value->metaclass || value->protocol_marker ||
+            value->native || value->swift || value->block || (object & 7)) return false;
+        const auto size = process.resolve(system_library, "_malloc_size");
+        const auto free_block = process.resolve(system_library, "_free");
+        if (!size || !free_block) return false;
+        const std::array<Address, 1> args{object};
+        const auto bytes = process.calling_engine().invoke_callback(size->address, args);
+        const auto required = (static_cast<Address>(value->size) + 7) & ~Address{7};
+        if (bytes < 8 || bytes < required) return false;
+        process.objects().adopt_malloc(object, bytes, isa, free_block->address,
+            [this](Address self) { deallocate(self); });
+        return true;
+    }
+    // A cached send or a custom -release calling [super release] can reach
+    // NSObject without object_class having looked up this instance.
+    void prepare_root_ownership(Address object) {
+        if (!process.objects().peek(object))
+            static_cast<void>(adopt_raw_instance(object, process.calling_engine().read64(object)));
+    }
+    Address root_retain(Address object) {
+        if (!object || immortal(object)) return object;
+        prepare_root_ownership(object);
+        return process.objects().retain(object);
+    }
+    void root_release(Address object) {
+        if (!object || immortal(object)) return;
+        prepare_root_ownership(object);
+        process.objects().release(object);
+    }
+    Address root_retain_count(Address object) {
+        if (!object || immortal(object)) return object ? UINT64_MAX : 0;
+        auto record = process.objects().find(object);
+        if (!record) {
+            static_cast<void>(adopt_raw_instance(object, process.calling_engine().read64(object)));
+            record = process.objects().require(object);
+        }
+        return record->immortal ? UINT64_MAX : record->references.load();
+    }
     // `extra`: class_createInstance's indexed bytes after the instance
     // (the Swift runtime tail-allocates boxed values and errors there).
     // class_createInstance is a raw allocation. The first message to the
@@ -1575,23 +1646,8 @@ struct ObjcRuntime::Impl {
         if (extra > (1ULL << 30)) throw std::runtime_error("Objective-C extra instance bytes exceed limit");
         if (send_initialize) initialize(address);
         const auto aligned_size = std::max<std::uint64_t>((static_cast<std::uint64_t>(value.size) + 7ULL) & ~7ULL, 8ULL);
-        const auto object = process.objects().create(aligned_size + extra, address, ObjectKind::instance, {}, [this](Address self) {
-            // object_setClass may have changed the deallocator since allocation.
-            const auto actual = object_class(self);
-            auto sel = sel_dealloc;
-            if (has_custom_dealloc_initiation.load(std::memory_order_acquire)) {
-                std::lock_guard lock(mutex);
-                auto current = actual;
-                for (std::uint32_t depth = 0; current; ++depth) {
-                    if (depth > 4096) throw std::runtime_error("cyclic Objective-C inheritance");
-                    const auto owner = cls(current);
-                    if (owner->custom_dealloc_initiation) { sel = sel_initiate_dealloc; break; }
-                    current = owner->super;
-                }
-            }
-            if (const auto imp = class_imp(actual, sel)) static_cast<void>(invoke_imp(imp, {self, sel}));
-            else if (sel == sel_initiate_dealloc) throw std::runtime_error("missing Objective-C _objc_initiateDealloc method");
-        });
+        const auto object = process.objects().create(aligned_size + extra, address, ObjectKind::instance, {},
+            [this](Address self) { deallocate(self); });
         try {
             for (const auto imp : hooks(value, true))
                 if (!invoke_imp(imp, {object, sel_construct})) throw std::runtime_error("Objective-C instance construction failed");
@@ -1638,7 +1694,11 @@ struct ObjcRuntime::Impl {
     }
     Address queue_autorelease(Address object) {
         if (!object || tagged(object)) return object;
+        // A root autorelease of self from -dealloc must not outlive the
+        // object. Other objects autoreleased there still join the active pool.
+        if (const auto view = process.objects().peek(object); view && view->destroying) return object;
         const auto thread = process.current_thread();
+        thread->autorelease_storage = true;
         if (thread->autorelease_pools.empty()) thread->unpooled_autoreleases.push_back(object);
         else thread->autorelease_pools.back().objects.push_back(object);
         return object;
@@ -1708,7 +1768,15 @@ struct ObjcRuntime::Impl {
         }
         return kind == Claim::unsafe ? object : retain(object);
     }
-    void drain(ThreadContext& thread, Address token, std::uint64_t* cleanup_count = nullptr) {
+    // Existing entries are finite, even for very large pools. Allow bounded
+    // additional work from deallocators that autorelease more objects.
+    static std::uint64_t drain_budget(const ThreadContext& thread, std::size_t first) {
+        std::uint64_t remaining = 65536;
+        for (auto i = first; i < thread.autorelease_pools.size(); ++i)
+            remaining += thread.autorelease_pools[i].objects.size();
+        return remaining;
+    }
+    void drain(ThreadContext& thread, Address token, std::uint64_t* cleanup_budget = nullptr) {
         return_slot() = {};
         const auto found = std::find_if(thread.autorelease_pools.begin(), thread.autorelease_pools.end(),
             [token](const auto& pool) { return pool.token == token; });
@@ -1720,8 +1788,8 @@ struct ObjcRuntime::Impl {
             fatal_error("Invalid autorelease pools are a fatal error");
         }
         const auto index = static_cast<std::size_t>(found - thread.autorelease_pools.begin());
-        std::uint64_t local_count{};
-        auto& count = cleanup_count ? *cleanup_count : local_count;
+        auto local_budget = cleanup_budget ? 0 : drain_budget(thread, index);
+        auto& remaining = cleanup_budget ? *cleanup_budget : local_budget;
         while (thread.autorelease_pools.size() > index) {
             // A deallocator can autorelease more objects or push a nested
             // pool. Keep this pool active and reacquire it after each call.
@@ -1730,21 +1798,21 @@ struct ObjcRuntime::Impl {
                 thread.autorelease_pools.pop_back();
                 continue;
             }
-            if (count >= 65536)
-                throw std::runtime_error("Objective-C autorelease cleanup exceeds 65536 releases");
-            ++count;
+            if (!remaining)
+                throw std::runtime_error("Objective-C autorelease cleanup exceeds 65536 additional releases");
+            --remaining;
             const auto object = objects.back();
             objects.pop_back();
             release(object);
         }
     }
     void cleanup_thread(ThreadContext& thread) {
-        std::uint64_t count{};
+        auto remaining = drain_budget(thread, 0) + thread.unpooled_autoreleases.size();
         while (!thread.autorelease_pools.empty() || !thread.unpooled_autoreleases.empty()) {
-            if (!thread.autorelease_pools.empty()) drain(thread, thread.autorelease_pools.front().token, &count);
-            if (thread.unpooled_autoreleases.size() > 65536 - count)
-                throw std::runtime_error("Objective-C thread cleanup exceeds 65536 releases");
-            count += thread.unpooled_autoreleases.size();
+            if (!thread.autorelease_pools.empty()) drain(thread, thread.autorelease_pools.front().token, &remaining);
+            if (thread.unpooled_autoreleases.size() > remaining)
+                throw std::runtime_error("Objective-C thread cleanup exceeds 65536 additional releases");
+            remaining -= thread.unpooled_autoreleases.size();
             auto pending = std::move(thread.unpooled_autoreleases); thread.unpooled_autoreleases.clear();
             for (auto it = pending.rbegin(); it != pending.rend(); ++it) release(*it);
         }
@@ -2491,11 +2559,9 @@ struct ObjcRuntime::Impl {
         for (const auto* name : {"__objc_rootAlloc", "__objc_rootAllocWithZone"})
             function(name, [this](auto& s, auto&) { s.x[0] = s.x[0] ? allocate(s.x[0]) : 0; });
         function("__objc_rootInit", [](auto&, auto&) {});
-        function("__objc_rootRetain", [this](auto& s, auto&) { if (s.x[0] && !immortal(s.x[0])) s.x[0] = process.objects().retain(s.x[0]); });
-        function("__objc_rootRelease", [this](auto& s, auto&) { if (s.x[0] && !immortal(s.x[0])) process.objects().release(s.x[0]); });
-        function("__objc_rootRetainCount", [this](auto& s, auto&) {
-            if (!s.x[0] || immortal(s.x[0])) { s.x[0] = s.x[0] ? UINT64_MAX : 0; return; }
-            const auto record = process.objects().require(s.x[0]); s.x[0] = record->immortal ? UINT64_MAX : record->references.load(); });
+        function("__objc_rootRetain", [this](auto& s, auto&) { s.x[0] = root_retain(s.x[0]); });
+        function("__objc_rootRelease", [this](auto& s, auto&) { root_release(s.x[0]); });
+        function("__objc_rootRetainCount", [this](auto& s, auto&) { s.x[0] = root_retain_count(s.x[0]); });
         function("__objc_rootDealloc", [this](auto& s, auto&) {
             if (!s.x[0] || immortal(s.x[0])) return;
             destruct(s.x[0]); process.objects().dispose(s.x[0]); });
@@ -4005,9 +4071,8 @@ struct ObjcRuntime::Impl {
                 s.x[0] = autorelease(retained);
             } else s.x[0] = value;
         });
-        const auto pool_push = function("_objc_autoreleasePoolPush", [this](auto& s, auto&) { Address token{}; { std::lock_guard lock(mutex); token = next_pool++; }
-            return_slot() = {};
-            process.current_thread()->autorelease_pools.push_back({token, {}}); s.x[0] = token; });
+        const auto pool_push = function("_objc_autoreleasePoolPush", [this](auto& s, auto&) {
+            s.x[0] = push_pool(*process.current_thread()); });
         const auto pool_pop = function("_objc_autoreleasePoolPop", [this](auto& s, auto&) { drain(*process.current_thread(), s.x[0]); });
         // _objc_autoreleasePoolPush / Pop: objc4's SPI names of the same calls (NSObject.mm), which some
         // frameworks' code links directly.
@@ -4389,20 +4454,14 @@ struct ObjcRuntime::Impl {
         add_native(root, "class", [this](auto& s, auto&) { s.x[0] = object_class(s.x[0]); }, false, "#@:");
         add_native(root, "class", [](auto&, auto&) {}, true, "#@:");
         add_native(root, "superclass", [this](auto& s, auto&) { std::lock_guard lock(mutex); s.x[0] = cls(s.x[0])->super; }, true, "#@:");
-        add_native(root, "retain", [this](auto& s, auto&) {
-            if (immortal(s.x[0])) return;
-            s.x[0] = process.objects().retain(s.x[0]); }, false);
-        add_native(root, "release", [this](auto& s, auto&) {
-            if (immortal(s.x[0])) return;
-            process.objects().release(s.x[0]); }, false, "v@:");
+        add_native(root, "retain", [this](auto& s, auto&) { s.x[0] = root_retain(s.x[0]); }, false);
+        add_native(root, "release", [this](auto& s, auto&) { root_release(s.x[0]); }, false, "v@:");
         add_native(root, "autorelease", [this](auto& s, auto&) { s.x[0] = queue_autorelease(s.x[0]); }, false);
         add_native(root, "retain", [](auto&, auto&) {}, true);
         add_native(root, "release", [](auto&, auto&) {}, true, "v@:");
         add_native(root, "autorelease", [](auto&, auto&) {}, true);
         add_native(root, "retainCount", [](auto& s, auto&) { s.x[0] = UINT64_MAX; }, true, "Q@:");
-        add_native(root, "retainCount", [this](auto& s, auto&) {
-            if (immortal(s.x[0])) { s.x[0] = UINT64_MAX; return; }
-            const auto record = process.objects().require(s.x[0]); s.x[0] = record->immortal ? UINT64_MAX : record->references.load(); }, false, "Q@:");
+        add_native(root, "retainCount", [this](auto& s, auto&) { s.x[0] = root_retain_count(s.x[0]); }, false, "Q@:");
         add_native(root, "isEqual:", [](auto& s, auto&) { s.x[0] = s.x[0] == s.x[2]; }, false, "B@:@");
         add_native(root, "hash", [](auto&, auto&) {}, false, "Q@:");
         add_native(root, "respondsToSelector:", [this](auto& s, auto&) { s.x[0] = class_responds(object_class(s.x[0]), s.x[2]); }, false, "B@::");

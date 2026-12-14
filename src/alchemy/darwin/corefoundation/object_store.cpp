@@ -66,6 +66,23 @@ void ObjectStore::adopt(std::uint64_t address, std::uint64_t size, std::uint64_t
         throw std::runtime_error("conflicting adopted compatibility object");
 }
 
+void ObjectStore::adopt_malloc(std::uint64_t address, std::uint64_t size, std::uint64_t class_address,
+    std::uint64_t guest_free, std::function<void(std::uint64_t)> destroy) {
+    if (!address || size < 8 || !class_address || !guest_free || !destroy)
+        throw std::runtime_error("invalid malloc-backed compatibility object");
+    auto record = std::make_shared<ObjectRecord>();
+    record->address = address;
+    record->size = size;
+    record->class_address = class_address;
+    record->destroy = std::move(destroy);
+    record->guest_free = guest_free;
+    auto& part = shard(address);
+    std::lock_guard lock(part.mutex);
+    const auto [position, inserted] = part.objects.try_emplace(address, record);
+    if (!inserted && (position->second->guest_free != guest_free || position->second->class_address != class_address))
+        throw std::runtime_error("conflicting malloc-backed compatibility object");
+}
+
 std::shared_ptr<ObjectRecord> ObjectStore::find(std::uint64_t address) const {
     perf::add(perf::objc_store_lookups);
     const auto& part = shard(address);
@@ -160,7 +177,7 @@ void ObjectStore::clear_untracked_references(std::uint64_t address) {
     if (weak_clearer_) weak_clearer_(address);
 }
 
-void ObjectStore::finish(const std::shared_ptr<ObjectRecord>& record) {
+void ObjectStore::finish(const std::shared_ptr<ObjectRecord>& record, bool keep_memory) {
     bool removed = false;
     {
         auto& part = shard(record->address);
@@ -177,11 +194,14 @@ void ObjectStore::finish(const std::shared_ptr<ObjectRecord>& record) {
     // memory is the other runtime's); it runs once, by whoever removed the record.
     if (record->forward_release && record->destroy) record->destroy(record->address);
     clear_references(*record);
-    if (!record->owned_memory) return;
+    if (!record->owned_memory || keep_memory) return;
     // A message to the freed object misses the dispatch cache (isa 0) and
     // fails explicitly in the slow path instead of running a stale method.
     try { process_.main_engine().write64(record->address, 0); } catch (const std::exception&) {}
-    release_memory(record->address, record->heap_memory);
+    if (record->guest_free) {
+        const std::array<std::uint64_t, 1> args{record->address};
+        static_cast<void>(process_.calling_engine().invoke_callback(record->guest_free, args));
+    } else release_memory(record->address, record->heap_memory);
 }
 
 void ObjectStore::release(std::uint64_t address) {
@@ -242,7 +262,9 @@ void ObjectStore::note_destructed(std::uint64_t address) {
     // The runtime that keeps a forwarding record's object is freeing it (Swift's
     // swift_deallocClassInstance destructs before it frees, and never calls
     // object_dispose): the record goes with the object.
-    if (!record->destroying && record->forward_release) finish(record);
+    // Outside -dealloc, objc_destructInstance gives a guest malloc block
+    // back to its caller, who can now reuse or free it directly.
+    if (!record->destroying && (record->forward_release || record->guest_free)) finish(record, true);
 }
 
 void ObjectStore::retire_forwarding(const std::shared_ptr<ObjectRecord>& record) {
