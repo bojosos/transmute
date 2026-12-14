@@ -18,7 +18,7 @@ void run_selector_audit(Support& support) {
     const std::string path = *value;
     std::ifstream in(path);
     if (!in) { diagnostic("audit: cannot read " + path); return; }
-    std::vector<Address> probes, classes;
+    std::vector<Address> classes;
     for (const auto* name : {"NSObject", "NSResponder", "NSView", "NSWindow", "NSPanel", "NSApplication", "NSEvent", "NSScreen",
                              "NSMenu", "NSMenuItem", "NSCursor", "NSPasteboard", "NSPasteboardItem", "NSColor", "NSColorSpace",
                              "NSFont", "NSFontDescriptor", "NSFontManager", "NSImage", "NSImageRep", "NSBitmapImageRep",
@@ -41,19 +41,19 @@ void run_selector_audit(Support& support) {
         const auto cls = support.objc.find_class(name);
         if (!cls) continue;
         classes.push_back(cls);
-        probes.push_back(support.objc.allocate(cls));
     }
     std::string selector;
     std::size_t missing = 0;
     while (in >> selector) {
         const auto sel = support.objc.selector(selector);
         bool answered = false;
-        for (std::size_t index = 0; index < probes.size() && !answered; ++index)
-            answered = support.objc.responds(probes[index], sel) || support.objc.responds(classes[index], sel);
+        for (const auto cls : classes) {
+            answered = support.objc.instances_respond(cls, sel) || support.objc.responds(cls, sel);
+            if (answered) break;
+        }
         if (!answered) { diagnostic("audit: no host class answers " + selector); ++missing; }
     }
     diagnostic("audit: " + std::to_string(missing) + " selectors without a host implementation");
-    for (const auto probe : probes) support.process.objects().release(probe);
 }
 
 } // namespace alchemy::gui::support_kit

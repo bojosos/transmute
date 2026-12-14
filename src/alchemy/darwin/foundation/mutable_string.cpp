@@ -18,13 +18,6 @@ namespace {
 
 using Units = std::vector<std::uint16_t>;
 
-bool instances_respond(Support& support, Address cls, std::string_view selector) {
-    const auto probe = support.objc.allocate(cls);
-    const bool answer = support.objc.responds(probe, support.objc.selector(selector));
-    support.process.objects().release(probe);
-    return answer;
-}
-
 Units units_of(Support& support, Address string) { return string ? support.cf.units(string) : Units{}; }
 
 // The caller (module+offset) of a native method: x30 on entry.
@@ -57,7 +50,8 @@ void install_mutable_string(Support& support) {
     const auto string_class = support.objc.find_class("NSString");
     if (!string_class) return;
     const auto add = [&](Address cls, const char* name, Handler handler, const char* types, bool class_method = false) {
-        if (class_method ? support.objc.responds(cls, support.objc.selector(name)) : instances_respond(support, cls, name)) return;
+        const auto sel = support.objc.selector(name);
+        if (class_method ? support.objc.responds(cls, sel) : support.objc.instances_respond(cls, sel)) return;
         support.method(cls, name, std::move(handler), types, class_method);
     };
     const auto replace = [s](Address self, std::uint64_t location, std::uint64_t length, const Units& with, std::string_view method,

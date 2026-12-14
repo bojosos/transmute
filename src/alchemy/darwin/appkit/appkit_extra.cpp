@@ -22,13 +22,10 @@
 namespace alchemy::gui::support_kit {
 namespace {
 
-// True when instances of `cls` respond to `selector` (checked through the
-// class's own instance-method lookup on a throwaway instance).
+// Inspect inherited methods without allocating and tearing down a control
+// while the rest of its framework is still being registered.
 bool instances_respond(Support& support, Address cls, std::string_view selector) {
-    const auto probe = support.objc.allocate(cls);
-    const bool answer = support.objc.responds(probe, support.objc.selector(selector));
-    support.process.objects().release(probe);
-    return answer;
+    return support.objc.instances_respond(cls, support.objc.selector(selector));
 }
 
 } // namespace

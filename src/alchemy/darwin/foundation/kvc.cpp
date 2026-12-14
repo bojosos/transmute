@@ -302,13 +302,7 @@ struct Kvc {
 
 void install_key_value_coding(Support& support) {
     const auto root = support.objc.find_class("NSObject");
-    if (!root) return;
-    {
-        const auto probe = support.objc.allocate(root);
-        const bool present = support.objc.responds(probe, support.objc.selector("setValue:forKey:"));
-        support.process.objects().release(probe);
-        if (present) return;
-    }
+    if (!root || support.objc.instances_respond(root, support.objc.selector("setValue:forKey:"))) return;
     auto kvc = std::make_shared<Kvc>(Kvc{support});
     // NSArray: -valueForKey: is the array of the elements' values (NSNull for
     // nil); -setValue:forKey: sets it on every element. Added before NSObject's
