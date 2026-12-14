@@ -326,7 +326,7 @@ void DarwinServices::Impl::flush_output(transmute::GuestMemory& memory, const St
     try {
         while (sent < pending) {
             const auto count = value.backend ? value.backend->write(memory, base + sent, pending - sent)
-                                             : write(memory, value.descriptor, base + sent, pending - sent);
+                : write(memory, value.descriptor, base + sent, pending - sent, (memory.read8(value.address + 17) & 1U) != 0);
             if (!count) throw ServiceError{eio};
             sent += static_cast<std::uint32_t>(count);
         }
@@ -388,11 +388,12 @@ std::uint64_t DarwinServices::Impl::close_stream(transmute::GuestMemory& memory,
 
 std::uint64_t DarwinServices::Impl::stream_write(transmute::GuestMemory& memory, const Stream& value,
                                                  std::uint64_t address, std::uint64_t size) {
+    if (!(memory.read8(value.address + 16) & 0x18U)) throw ServiceError{ebadf};
     prepare_stream_buffer(memory, value);
     auto& buffer = stream_buffer(memory, value);
     if (buffer.mode == 2)
-        return value.backend ? value.backend->write(memory, address, size) : write(memory, value.descriptor, address, size);
-    if (!(memory.read8(value.address + 16) & 0x18U)) throw ServiceError{ebadf};
+        return value.backend ? value.backend->write(memory, address, size)
+            : write(memory, value.descriptor, address, size, (memory.read8(value.address + 17) & 1U) != 0);
     if (buffer.used == buffer.size) flush_output(memory, value);
     auto count = static_cast<std::uint32_t>(std::min<std::uint64_t>(size, buffer.size - buffer.used));
     bool newline = false;
@@ -421,9 +422,40 @@ std::uint64_t DarwinServices::Impl::stream_seek(transmute::GuestMemory& memory, 
     if (whence < 0 || whence > 2) throw ServiceError{einval};
     std::lock_guard stream_lock(*value.lock);
     if (!tell) flush_output(memory, value);
+    // ungetc changes the logical position without moving the descriptor.
+    // Consult the live stream after taking its lock, including for SEEK_CUR.
+    std::uint64_t unread = 0;
+    if (whence == 1) {
+        std::lock_guard lock(mutex);
+        const auto& current = streams.at(value.address);
+        if (current.pushed >= 0) {
+            const auto c = current.pushed;
+            unread = !current.utf8 || c < 0x80 ? 1 : c < 0x800 ? 2 : c < 0x10000 ? 3 : 4;
+        }
+    }
+    if (!tell && unread) {
+        if (std::bit_cast<std::int64_t>(offset) < INT64_MIN + static_cast<std::int64_t>(unread))
+            throw ServiceError{eoverflow};
+        offset -= unread;
+    }
+    // Buffered __SAPP output starts at EOF even when a shared descriptor
+    // was last positioned elsewhere. A query must leave the buffer intact.
+    const auto pending = tell ? stream_buffer(memory, value).used : 0U;
+    if (pending && !value.backend && (memory.read8(value.address + 17) & 1U)) whence = 2;
     const auto position = value.backend ? value.backend->seek(memory, std::bit_cast<std::int64_t>(offset), whence)
                                         : seek(value.descriptor, offset, whence);
-    return tell ? add(position, stream_buffer(memory, value).used) : position;
+    if (tell) {
+        if (position > static_cast<std::uint64_t>(INT64_MAX) - pending) throw ServiceError{eoverflow};
+        if (position + pending < unread) throw ServiceError{espipe};
+        return position + pending - unread;
+    }
+    // Only successful seeks discard pushback and clear the EOF indicator.
+    std::lock_guard lock(mutex);
+    auto& current = streams.at(value.address);
+    current.eof = false;
+    current.pushed = -1;
+    memory.write8(value.address + 16, static_cast<std::uint8_t>(memory.read8(value.address + 16) & ~0x20U));
+    return position;
 }
 
 void DarwinServices::Impl::install_memory_streams() {

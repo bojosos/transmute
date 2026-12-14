@@ -233,6 +233,43 @@ static int check_short_reads(void) {
     return ferror(stream) || feof(stream) || fclose(stream) ? 45 : 0;
 }
 
+static int stdio_pipe_child(void) {
+    if (fdopen(STDIN_FILENO, "r+") || errno != EINVAL ||
+        fdopen(STDOUT_FILENO, "r") || errno != EINVAL) return 80;
+    FILE *input = fdopen(STDIN_FILENO, "r");
+    FILE *output = fdopen(STDOUT_FILENO, "w");
+    char buffer[16];
+    if (!input || !output || setvbuf(output, buffer, _IOFBF, sizeof buffer)) return 81;
+    int first = fgetc(input);
+    if (first != 'p' || ungetc('P', input) != 'P' ||
+        fseek(input, 0, SEEK_CUR) == 0 || errno != ESPIPE) return 82;
+    // Failed positioning must leave the pushed byte available on a pipe.
+    if (fputc(fgetc(input), output) != 'P' || fputc(fgetc(input), output) != 'q' ||
+        fclose(input) || fclose(output)) return 83;
+    return fdopen(STDIN_FILENO, "r") || errno != EBADF ? 84 : 0;
+}
+
+static int check_stdio_pipes(char *self) {
+    int input[2], output[2];
+    posix_spawn_file_actions_t actions;
+    if (pipe(input) || pipe(output) || write(input[1], "pq", 2) != 2 || close(input[1]) ||
+        posix_spawn_file_actions_init(&actions) ||
+        posix_spawn_file_actions_adddup2(&actions, input[0], STDIN_FILENO) ||
+        posix_spawn_file_actions_adddup2(&actions, output[1], STDOUT_FILENO) ||
+        posix_spawn_file_actions_addclose(&actions, input[0]) ||
+        posix_spawn_file_actions_addclose(&actions, output[0]) ||
+        posix_spawn_file_actions_addclose(&actions, output[1])) return 85;
+    char *args[] = {self, "stdio-pipes", NULL};
+    pid_t pid;
+    int status;
+    if (posix_spawn(&pid, self, &actions, NULL, args, environ) ||
+        posix_spawn_file_actions_destroy(&actions) || close(input[0]) || close(output[1]) ||
+        waitpid(pid, &status, 0) != pid || !WIFEXITED(status)) return 86;
+    if (WEXITSTATUS(status)) return WEXITSTATUS(status);
+    char reply[2];
+    return read(output[0], reply, 2) != 2 || memcmp(reply, "Pq", 2) || close(output[0]) ? 87 : 0;
+}
+
 static int check_system_tools(void) {
     struct utsname host;
     if (uname(&host) || strcmp(host.sysname, "Darwin") || strcmp(host.machine, "arm64")) return 38;
@@ -314,6 +351,7 @@ static int check_shell(void) {
 
 int main(int argc, char **argv) {
     if (argc == 2 && !strcmp(argv[1], "check-limit")) return file_limit(48) ? 0 : 4;
+    if (argc == 2 && !strcmp(argv[1], "stdio-pipes")) return stdio_pipe_child();
     if (argc == 4 && !strcmp(argv[1], "subsystem")) return subsystem_child(argv[2], argv[3]);
     if (argc == 3 && !strcmp(argv[1], "subsystem")) {
         struct stat st;
@@ -380,6 +418,8 @@ int main(int argc, char **argv) {
     if (spawn_chdir_error("./missing-alchemy-sdk-directory") != ENOENT) return 33;
     int read_status = check_short_reads();
     if (read_status) return read_status;
+    int pipes = check_stdio_pipes(argv[0]);
+    if (pipes) return pipes;
     int tools = check_system_tools();
     if (tools) return tools;
     int search = check_exec_search();

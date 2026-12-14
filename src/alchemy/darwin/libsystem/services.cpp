@@ -703,13 +703,25 @@ void DarwinServices::Impl::install_all() {
         if (cloexec) flags |= 0x1000000;
         return flags;
     };
-    install("_fopen", [this, fopen_flags](auto& s, auto& m) {
-        libc_hooks.notify(LibcHooks::cstring, s.x[0]);
-        libc_hooks.notify(LibcHooks::cstring, s.x[1]);
-        const auto descriptor = open(m, s.x[0], fopen_flags(text(m, s.x[1], 16)), 0666);
-        try { return new_stream(descriptor); }
-        catch (...) { static_cast<void>(close(descriptor)); throw; }
-    }, 0);
+    // Darwin's extended entry points do not charge STREAM_MAX. Opening a
+    // new descriptor still checks RLIMIT_NOFILE in both variants.
+    for (const bool counted : {true, false}) {
+        install(counted ? "_fopen" : "_fopen$DARWIN_EXTSN", [this, fopen_flags, counted](auto& s, auto& m) {
+            libc_hooks.notify(LibcHooks::cstring, s.x[0]);
+            libc_hooks.notify(LibcHooks::cstring, s.x[1]);
+            const auto flags = fopen_flags(text(m, s.x[1], 16));
+            StreamSlot slot(*this, counted);
+            const auto descriptor = open(m, s.x[0], flags, 0666);
+            try { return new_stream(descriptor, slot, flags & 3); }
+            catch (...) { static_cast<void>(close(descriptor)); throw; }
+        }, 0);
+        install(counted ? "_fdopen" : "_fdopen$DARWIN_EXTSN", [this, fopen_flags, counted](auto& s, auto& m) {
+            libc_hooks.notify(LibcHooks::cstring, s.x[1]);
+            const auto descriptor = static_cast<int>(s.x[0]);
+            if (descriptor > INT16_MAX) throw ServiceError{emfile}; // Darwin FILE._file
+            return new_stream(descriptor, fopen_flags(text(m, s.x[1], 16)), counted);
+        }, 0);
+    }
     install("_freopen", [this, fopen_flags](auto& s, auto& m) {
         if (!s.x[0]) throw ServiceError{einval}; // mode-only changes are unsupported
         libc_hooks.notify(LibcHooks::cstring, s.x[0]);
@@ -736,16 +748,8 @@ void DarwinServices::Impl::install_all() {
         current.pushed = -1;
         current.orientation = 0;
         m.write8(s.x[2] + 16, (flags & 2) ? 18 : (flags & 1) ? 10 : 6);
+        m.write8(s.x[2] + 17, 0);
         return s.x[2];
-    }, 0);
-    install("_fdopen", [this](auto& s, auto& m) {
-        libc_hooks.notify(LibcHooks::cstring, s.x[1]);
-        const auto record = file(static_cast<int>(s.x[0]));
-        const auto mode = text(m, s.x[1], 16);
-        if (mode.empty() || std::string_view("rwa").find(mode[0]) == std::string_view::npos || (mode[0] == 'r' && !record->readable) ||
-            (mode[0] != 'r' && !record->writable)) throw ServiceError{einval};
-        if (mode[0] == 'a') { std::lock_guard lock(record->mutex); record->flags |= 8ULL; }   // O_APPEND
-        return new_stream(static_cast<int>(s.x[0]));
     }, 0);
     install("_fclose", [this](auto& s, auto& m) {
         libc_hooks.file(s.x[0]);
@@ -795,7 +799,10 @@ void DarwinServices::Impl::install_all() {
     install("_feof", [this](auto& s, auto&) { return static_cast<std::uint64_t>(stream(s.x[0]).eof); });
     install("_ferror", [this](auto& s, auto&) { return static_cast<std::uint64_t>(stream(s.x[0]).error); });
     install("_clearerr", [this](auto& s, auto& m) { static_cast<void>(stream(s.x[0])); std::lock_guard lock(mutex); streams.at(s.x[0]).eof = false; streams.at(s.x[0]).error = false; m.write8(s.x[0] + 16, static_cast<std::uint8_t>(m.read8(s.x[0] + 16) & ~0x60U)); return std::uint64_t{0}; });
-    install("_fseek", [this](auto& s, auto& m) { const auto value = stream(s.x[0]); static_cast<void>(stream_seek(m, value, s.x[1], static_cast<int>(s.x[2]))); std::lock_guard lock(mutex); streams.at(s.x[0]).eof = false; streams.at(s.x[0]).pushed = -1; return std::uint64_t{0}; });
+    install("_fseek", [this](auto& s, auto& m) {
+        static_cast<void>(stream_seek(m, stream(s.x[0]), s.x[1], static_cast<int>(s.x[2])));
+        return std::uint64_t{0};
+    });
     install("_ftell", [this](auto& s, auto& m) { return stream_seek(m, stream(s.x[0]), 0, 1, true); });
     install("_fgetc", [this](auto& s, auto& m) {
         const auto byte = context.allocate_guest(1);
@@ -877,7 +884,10 @@ void DarwinServices::Impl::install_all() {
     install("_getdelim", [getdelim](auto& s, auto& m) { return getdelim(s, m, s.x[2], s.x[3]); });
     install("_getline", [getdelim](auto& s, auto& m) { return getdelim(s, m, '\n', s.x[2]); });
     install("_fgetpos", [this](auto& s, auto& m) { m.write64(s.x[1], stream_seek(m, stream(s.x[0]), 0, 1, true)); return std::uint64_t{0}; });
-    install("_fsetpos", [this](auto& s, auto& m) { static_cast<void>(stream_seek(m, stream(s.x[0]), m.read64(s.x[1]), 0)); std::lock_guard lock(mutex); streams.at(s.x[0]).eof = false; streams.at(s.x[0]).pushed = -1; return std::uint64_t{0}; });
+    install("_fsetpos", [this](auto& s, auto& m) {
+        static_cast<void>(stream_seek(m, stream(s.x[0]), m.read64(s.x[1]), 0));
+        return std::uint64_t{0};
+    });
     install("_puts", [this](auto& s, auto& m) { return output_stream(m, standard_streams[1], text(m, s.x[0]) + '\n'); }, UINT32_MAX);
     install("_putchar", [this](auto& s, auto& m) { const char byte = static_cast<char>(s.x[0]); static_cast<void>(output_stream(m, standard_streams[1], std::string_view(&byte, 1))); return s.x[0] & 255; }, UINT32_MAX);
     for (const bool va : {false, true}) {

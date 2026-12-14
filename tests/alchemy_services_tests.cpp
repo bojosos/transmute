@@ -353,6 +353,68 @@ void files_stdio_syscalls() {
     require(f.call("_fclose", {stream}) == 0 && f.call("_unlink", {pathname}) == 0, "stdio/file cleanup failed");
 }
 
+void stdio_descriptor_modes() {
+    Fixture f;
+    const auto error = f.call("___error", {});
+    const auto r = f.string("rb"), w = f.string("w");
+    require(!f.call("_fdopen", {0, f.string("rb+")}) && f.engine.read32(error) == 22 &&
+            !f.call("_fdopen", {1, f.string("w+")}) && f.engine.read32(error) == 22 &&
+            !f.call("_fdopen", {2, r}) && f.engine.read32(error) == 22, "fdopen rejects incompatible standard modes");
+    require(!f.call("_fdopen", {UINT32_MAX, r}) && f.engine.read32(error) == 9 &&
+            !f.call("_fdopen", {32768, r}) && f.engine.read32(error) == 24, "invalid and unrepresentable FILE descriptors");
+
+    // A standard descriptor does not need a file record. fdopen consumes a
+    // stream slot independently of the descriptor count, including on dup(0).
+    const auto copy = f.call("_dup", {0});
+    const auto limit = f.context.allocate_guest(16);
+    require(copy == 3 && !f.call("_getrlimit", {8, limit}), "prepare stream limits");
+    const auto saved = f.engine.read64(limit);
+    f.engine.write64(limit, 4);
+    require(!f.call("_setrlimit", {8, limit}), "lower stream limit");
+    const auto first = f.call("_fdopen", {copy, r});
+    require(first && !f.call("_fdopen", {0, r}) && f.engine.read32(error) == 24, "STREAM_MAX includes standard streams");
+    const auto output = f.call("_fdopen$DARWIN_EXTSN", {1, w});
+    require(output && f.call("_fileno", {output}) == 1 && !f.call("_setvbuf", {output, 0, 0, 16}) &&
+            !f.call("_fputs", {f.string("out"), output}) && f.output.empty(), "extended stdout stream with buffering");
+    f.engine.write64(limit, 5);
+    require(!f.call("_setrlimit", {8, limit}), "raise stream limit");
+    const auto input = f.call("_fdopen", {0, r});
+    require(input && !f.call("_fileno", {input}) && !f.call("_fdopen", {2, w}) && f.engine.read32(error) == 24,
+            "raising STREAM_MAX makes one counted slot available");
+    const auto path = f.string("/dev/zero");
+    require(!f.call("_fopen", {path, r}) && f.engine.read32(error) == 24, "fopen shares the fdopen stream limit");
+    const auto extended = f.call("_fopen$DARWIN_EXTSN", {path, r});
+    require(extended && !f.call("_fclose", {extended}) && !f.call("_fclose", {first}), "release stream slot");
+    const auto diagnostic = f.call("_fdopen", {2, w});
+    require(diagnostic && f.call("_fileno", {diagnostic}) == 2, "fclose releases a counted slot");
+    f.engine.write64(limit, saved);
+    require(!f.call("_setrlimit", {8, limit}) && !f.call("_fclose", {input}) &&
+            !f.call("_fdopen", {0, r}) && f.engine.read32(error) == 9, "closed stdin must give EBADF");
+    require(!f.call("_dup2", {2, 0}) && !f.call("_fdopen", {0, r}) && f.engine.read32(error) == 22,
+            "fdopen checks the replacement descriptor's access");
+    const auto redirected = f.call("_fdopen", {0, w});
+    require(redirected && !f.call("_fputs", {f.string("err"), redirected}) && !f.call("_fclose", {redirected}) &&
+            !f.call("_fclose", {output}) && f.output == "errout" && !f.call("_fclose", {diagnostic}) &&
+            !f.call("_fdopen$DARWIN_EXTSN", {1, w}) && f.engine.read32(error) == 9, "flush and retire reassigned streams");
+}
+
+void stdio_file_modes() {
+    Fixture f;
+    const auto file = f.call("_tmpfile", {}), fd = f.call("_fileno", {file});
+    require(file && !f.call("_fputs", {f.string("abc"), file}) && !f.call("_fseek", {file, 0, 0}), "prepare fdopen modes");
+    const auto input = f.call("_fdopen", {f.call("_dup", {fd}), f.string("r")});
+    require(input && f.call("_fputc", {'!', input}) == UINT64_MAX && f.call("_ferror", {input}) &&
+            f.call("_fgetc", {input}) == 'a' && !f.call("_fclose", {input}), "read-only FILE on a read-write descriptor");
+    const auto copy = f.call("_dup", {fd});
+    const auto append = f.call("_fdopen", {copy, f.string("a")});
+    require(append && !(f.call("_fcntl", {copy, 3}) & 8) &&
+            f.call("_fgetc", {append}) == UINT64_MAX && f.call("_ferror", {append}), "append only affects the FILE");
+    require(!f.call("_clearerr", {append}) && !f.call("_setvbuf", {append, 0, 0, 8}) &&
+            f.call("_fputc", {'d', append}) == 'd' && f.call("_ftell", {append}) == 4 && !f.call("_fclose", {append}) &&
+            !f.call("_fseek", {file, 2, 0}) && f.call("_fgetc", {file}) == 'c' &&
+            f.call("_fgetc", {file}) == 'd' && !f.call("_fclose", {file}), "fdopen append seeks to EOF when flushing");
+}
+
 void stdio_buffering() {
     Fixture f;
     const transmute::GuestMemory& guest = f.engine;
@@ -369,7 +431,20 @@ void stdio_buffering() {
     require(f.call("_fflush", {0}) == 0 && f.output == "first\nsecond" && f.call("_lseek", {fd, 0, 1}) == 4,
             "fflush(NULL) must flush every descriptor stream");
     require(f.call("_fputs", {f.string("next"), file}) == 0 && f.call("_fseek", {file, 4, 0}) == 0 &&
-            f.call("_fgetc", {file}) == 'n' && f.call("_fclose", {file}) == 0, "seek flushes pending output");
+            f.call("_fgetc", {file}) == 'n' && f.call("_ftell", {file}) == 5, "seek flushes pending output");
+    const auto position = f.context.allocate_guest(8);
+    require(f.call("_ungetc", {'Q', file}) == 'Q' && f.call("_ftello", {file}) == 4 &&
+            !f.call("_fgetpos", {file, position}) && guest.read64(position) == 4 && f.call("_lseek", {fd, 0, 1}) == 5 &&
+            f.call("_fgetc", {file}) == 'Q' && f.call("_ftell", {file}) == 5, "pushback affects logical position only");
+    require(f.call("_ungetc", {UINT32_MAX, file}) == UINT64_MAX && f.call("_ftell", {file}) == 5 &&
+            f.call("_ungetc", {'X', file}) == 'X' && !f.call("_fseeko", {file, 0, 1}) &&
+            f.call("_fgetc", {file}) == 'n', "SEEK_CUR discards pushback relative to the logical position");
+    require(f.call("_ungetc", {'Y', file}) == 'Y' && f.call("_fseek", {file, 1ULL << 63, 1}) == UINT64_MAX &&
+            f.call("_fgetc", {file}) == 'Y' && !f.call("_fseek", {file, 0, 2}) &&
+            f.call("_fgetc", {file}) == UINT64_MAX && f.call("_feof", {file}), "failed seek preserves pushback");
+    require(f.call("_ungetc", {'Z', file}) == 'Z' && !f.call("_feof", {file}) && !(guest.read8(file + 16) & 0x20U) &&
+            !f.call("_fsetpos", {file, position}) && f.call("_fgetc", {file}) == 'n' && !f.call("_fclose", {file}),
+            "ungetc clears EOF and absolute positioning discards the replacement");
 
     f.output.clear();
     const auto user = f.context.allocate_guest(4);
@@ -1310,7 +1385,8 @@ void libc_conformance_fixes() {
 
 int main(int argc, char** argv) {
     try {
-        memory_and_format(); printf_limits_and_callbacks(); files_stdio_syscalls(); stdio_buffering(); environment_clock_mapping();
+        memory_and_format(); printf_limits_and_callbacks(); files_stdio_syscalls();
+        stdio_descriptor_modes(); stdio_file_modes(); stdio_buffering(); environment_clock_mapping();
         termination_wrappers(); locale_and_scanning(); guest_path_roundtrips();
         jumps_and_contexts(); blocks_runtime(); mach_and_identity(); patterns_and_directories(); libc_leftovers();
         runtime_link_renames(); volumes_lookups(); freed_large_blocks(); libc_conformance_fixes();

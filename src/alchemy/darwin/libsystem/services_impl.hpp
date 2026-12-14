@@ -1859,6 +1859,7 @@ public:
         std::uint64_t address{};
         std::shared_ptr<StreamBuffer> buffer{std::make_shared<StreamBuffer>()}; // protected by lock
         bool buffered_output{}; // descriptor table snapshot for fflush(NULL) and exit
+        bool counted{};         // UNIX03 STREAM_MAX includes stdin, stdout and stderr
         std::shared_ptr<StreamBackend> backend;   // set: the stream has no descriptor (fileno is EBADF)
         int orientation{};                        // fwide: < 0 bytes, > 0 wide, 0 not yet set
         bool utf8{};                              // encoding bound when the stream becomes wide
@@ -1901,6 +1902,7 @@ public:
     std::set<std::uint64_t> network_interface_results;
     std::map<std::string, std::uint64_t> network_strings;
     std::map<std::uint64_t, Stream> streams;
+    std::uint64_t pending_streams{};
     std::optional<std::array<std::string, 4>> stdio_environment;
     std::map<std::uint64_t, Directory> directories;
     std::map<std::uint64_t, Mapping> mappings;
@@ -3022,7 +3024,8 @@ public:
         record->release_flock();
         return 0;
     }
-    std::uint64_t write(transmute::GuestMemory& memory, int descriptor, std::uint64_t address, std::uint64_t size) {
+    std::uint64_t write(transmute::GuestMemory& memory, int descriptor, std::uint64_t address, std::uint64_t size,
+                        bool append = false) {
         if (size > INT64_MAX) throw ServiceError{einval};
         auto record = descriptor_file(descriptor);
         if (record) {
@@ -3048,8 +3051,8 @@ public:
             } else {
                 std::lock_guard lock(record->mutex);
                 if (record->closed) { if (total) break; throw ServiceError{ebadf}; }
-                // O_APPEND: every write goes to the end of the file.
-                const auto at_end = (record->flags & 8) ? host::files::seek(record->native, 0, host::files::Whence::end) : host::Result<std::uint64_t>(0);
+                // fdopen("a") can request append for one stream without changing O_APPEND on the fd.
+                const auto at_end = (append || (record->flags & 8)) ? host::files::seek(record->native, 0, host::files::Whence::end) : host::Result<std::uint64_t>(0);
                 const auto result = at_end ? host::files::write(record->native, std::as_bytes(std::span(buffer.data(), count))) : host::Result<std::size_t>(at_end.error());
                 if (!result) error = crt_failure(result.error()); else written = static_cast<std::uint64_t>(*result);
             }
@@ -3105,7 +3108,8 @@ public:
     }
     std::uint64_t seek(int descriptor, std::uint64_t offset, int whence) {
         if (whence < 0 || whence > 2) throw ServiceError{einval};
-        auto record = file(descriptor);
+        auto record = descriptor_file(descriptor);
+        if (!record) throw ServiceError{29}; // ESPIPE on an open virtual standard descriptor
         if (record->directory) {
             // A directory's position counts the entries read (getattrlistbulk); SEEK_END has no meaning there.
             std::lock_guard lock(record->mutex);
@@ -3215,6 +3219,10 @@ public:
         std::lock_guard stream_lock(*value.lock);
         validate(memory, address, size, true);
         if (size) {
+            if (!(memory.read8(stream_address + 16) & 0x14U)) {
+                stream_error(memory, value);
+                throw ServiceError{ebadf};
+            }
             prepare_stream_buffer(memory, value);
             flush_output(memory, value);
         }
@@ -3286,18 +3294,60 @@ public:
         } catch (...) { context.release_guest(address); throw; }
         return address;
     }
-    std::uint64_t new_stream(int descriptor) {
+    // Reserve before fopen can create/truncate a file. Never hold the table
+    // lock across guest allocation or filesystem calls.
+    struct StreamSlot {
+        Impl& owner;
+        bool counted;
+        StreamSlot(Impl& services, bool limited) : owner(services), counted(limited) {
+            if (!counted) return;
+            std::lock_guard lock(owner.mutex);
+            const auto limit = owner.nofile_soft_limit_locked();
+            if (owner.pending_streams + owner.streams.size() >= limit) {
+                auto used = owner.pending_streams;
+                for (const auto& entry : owner.streams) if (entry.second.counted) ++used;
+                if (used >= limit) throw ServiceError{emfile};
+            }
+            ++owner.pending_streams;
+        }
+        StreamSlot(const StreamSlot&) = delete;
+        ~StreamSlot() {
+            if (!counted) return;
+            std::lock_guard lock(owner.mutex);
+            --owner.pending_streams;
+        }
+        void publish(Stream& value) {
+            std::lock_guard lock(owner.mutex);
+            value.counted = counted;
+            owner.streams.emplace(value.address, std::move(value));
+            if (counted) { --owner.pending_streams; counted = false; }
+        }
+    };
+    std::uint64_t new_stream(int descriptor, std::optional<std::uint64_t> mode = {}, bool counted = true) {
+        const auto record = descriptor_file(descriptor);
+        if (record && record->closed) throw ServiceError{ebadf};
+        const bool readable = record ? record->readable : descriptor == 0;
+        const bool writable = record ? record->writable : descriptor != 0;
+        const auto access = mode ? (*mode & 3) : (readable && writable ? 2U : readable ? 0U : 1U);
+        if ((access != 1 && !readable) || (access != 0 && !writable)) throw ServiceError{einval};
+        bool append = mode && (*mode & 8);
+        if (record && append) {
+            std::lock_guard lock(record->mutex);
+            append = !(record->flags & 8);
+        }
+        StreamSlot slot(*this, counted);
+        return new_stream(descriptor, slot, access, append);
+    }
+    std::uint64_t new_stream(int descriptor, StreamSlot& slot, std::uint64_t access, bool append = false) {
         // Public Darwin FILE prefix, independently populated. Zero counters
         // force compiled getc/putc inline paths through our checked callbacks.
-        const auto record = descriptor_file(descriptor);
-        const auto flags = !record ? (descriptor == 0 ? 6 : 10) :
-            (record->readable && record->writable ? 18 : (record->readable ? 6 : 10));
         const auto address = context.allocate_guest(guest_file_size);
         try {
             auto& memory = static_cast<transmute::GuestMemory&>(context.calling_engine());
             memory.fill_bytes(address, 0, guest_file_size);
             memory.write64(address, address + 119);
-            memory.write8(address + 16, static_cast<std::uint8_t>(flags));
+            memory.write8(address + 16, access == 2 ? 18 : access == 1 ? 10 : 6);
+            memory.write8(address + 17, append ? 1 : 0); // __SAPP
             memory.write8(address + 18, static_cast<std::uint8_t>(descriptor));
             memory.write8(address + 19, static_cast<std::uint8_t>(descriptor >> 8));
             memory.write64(address + 24, address + 119);
@@ -3305,7 +3355,7 @@ public:
             Stream value;
             value.address = address;
             value.descriptor = descriptor;
-            std::lock_guard lock(mutex); streams.emplace(address, std::move(value));
+            slot.publish(value);
         } catch (...) { context.release_guest(address); throw; }
         return address;
     }

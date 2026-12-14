@@ -774,12 +774,13 @@ void DarwinServices::Impl::install_extra() {
         if (!is_terminal(static_cast<int>(s.x[0]))) throw ServiceError{25};
         return std::uint64_t{1};
     }, 0);
-    install("_ungetc", [this](auto& s, auto&) {
+    install("_ungetc", [this](auto& s, auto& m) {
         const auto record = stream(s.x[1]); std::lock_guard stream_lock(*record.lock);
-        if (static_cast<std::uint32_t>(s.x[0]) == UINT32_MAX) return UINT64_MAX;
+        if (static_cast<std::uint32_t>(s.x[0]) == UINT32_MAX || !(m.read8(s.x[1] + 16) & 0x14U)) return UINT64_MAX;
         std::lock_guard lock(mutex); auto& current = streams.at(s.x[1]);
         if (current.pushed != -1) return UINT64_MAX;
         current.pushed = static_cast<int>(s.x[0] & 255); current.eof = false;
+        m.write8(s.x[1] + 16, static_cast<std::uint8_t>(m.read8(s.x[1] + 16) & ~0x20U));
         return s.x[0] & 255;
     });
     install("_flockfile", [this](auto& s, auto&) { stream(s.x[0]).lock->lock(); return std::uint64_t{0}; });
@@ -841,8 +842,8 @@ void DarwinServices::Impl::install_extra() {
         const auto c = static_cast<std::uint32_t>(s.x[0]);
         if (!unicode_scalar(c)) return UINT32_MAX;
         const auto record = stream(s.x[1], 1);
-        if (!record.utf8 && c > 255) return UINT32_MAX;
         std::lock_guard stream_lock(*record.lock);
+        if ((!record.utf8 && c > 255) || !(m.read8(s.x[1] + 16) & 0x14U)) return UINT32_MAX;
         std::lock_guard lock(mutex);
         auto& current = streams.at(s.x[1]);
         if (current.pushed != -1) return UINT32_MAX;
@@ -1088,8 +1089,7 @@ void DarwinServices::Impl::install_extra() {
 }
 
 void DarwinServices::Impl::install_python_services() {
-    for (const auto target : {"_fopen", "_fdopen", "_realpath"})
-        context.install_export(std::string(system_library), std::string(target) + "$DARWIN_EXTSN", *context.resolve(system_library, target));
+    context.install_export(std::string(system_library), "_realpath$DARWIN_EXTSN", *context.resolve(system_library, "_realpath"));
     install("___srget", [this](auto& s, auto& m) {
         const auto temporary = context.allocate_guest(1);
         try { const auto count = read_stream(m, s.x[0], temporary, 1);
@@ -1116,7 +1116,6 @@ void DarwinServices::Impl::install_python_services() {
         try { static_cast<void>(stream_seek(m, value, 0, 0)); }
         catch (const ServiceError&) { clear(); throw; }
         clear();
-        { std::lock_guard lock(mutex); streams.at(s.x[0]).pushed = -1; }
         m.write32(s.x[0] + 8, 0);
         return std::uint64_t{0};
     });
