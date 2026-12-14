@@ -620,9 +620,9 @@ void test_memory_streams(Fixture& f) {
     const auto expected = temporary + (temporary.ends_with('/') ? "" : "/") + "abcdefg";
     require(name && f.read(name).starts_with(expected) && f.read(name).size() == expected.size() + 6, "tempnam");
     f.sys("_free", {name});
-    const auto fallback = f.sys("_tempnam", {0, 0});
-    require(fallback && f.read(fallback).starts_with("/var/tmp/tmp."), "tempnam prefers P_tmpdir over TMPDIR");
-    f.sys("_free", {fallback});
+    const auto default_name = f.sys("_tempnam", {0, 0});
+    require(default_name && f.read(default_name).starts_with("/var/tmp/tmp."), "tempnam prefers P_tmpdir over TMPDIR");
+    f.sys("_free", {default_name});
     f.sys("_unsetenv", {f.text("TMPDIR")});
 }
 
@@ -2082,12 +2082,12 @@ void test_temporary_name_hooks(Fixture& f) {
         Address pointer, size;
         bool operator==(const Event&) const = default;
     };
-    std::vector<Event> log;
+    std::vector<Event> events;
     const auto hook = [&](char kind) {
-        return f.engine.register_guest_call([&f, &log, kind](auto& state, auto&) {
+        return f.engine.register_guest_call([&f, &events, kind](auto& state, auto&) {
             const auto pointer = state.x[0];
             const auto size = kind == 's' ? f.read(pointer).size() + 1 : state.x[1];
-            log.push_back({kind, pointer, size});
+            events.push_back({kind, pointer, size});
         });
     };
     const auto table = f.process.allocate_guest(40), saved = f.process.allocate_guest(40);
@@ -2097,7 +2097,7 @@ void test_temporary_name_hooks(Fixture& f) {
     f.engine.write64(table + 24, 0);
     f.engine.write64(table + 32, hook('w'));
     const auto traced = [&](std::string_view function, std::initializer_list<Address> args) {
-        log.clear();
+        events.clear();
         f.sys("_libc_set_introspection_hooks", {table, saved, 40});
         const auto result = f.sys(function, args);
         f.sys("_libc_set_introspection_hooks", {saved, 0, 40});
@@ -2113,12 +2113,12 @@ void test_temporary_name_hooks(Fixture& f) {
     const auto path = traced("_tempnam", {missing, prefix});
     require(path && f.read(path).starts_with("/var/tmp/abcdefg") && f.sys("_access", {path, 0}) == UINT64_MAX,
             "tempnam names an uncreated file");
-    require(log.size() == 6 && log[0] == Event{'s', missing, f.read(missing).size() + 1} &&
-            log[1] == Event{'s', prefix, 8} && log[2].kind == 'r' && log[2].size == 1472 &&
-            log[3].kind == 's' && f.read(log[3].pointer) == "%s%sXXXXXX" &&
-            log[4] == Event{'r', log[4].pointer, 9} && f.read(log[4].pointer) == "/var/tmp/" &&
-            log[5] == Event{'r', prefix, 7}, "tempnam reports caller strings then the actual formatter reads");
-    const auto global = log[2].pointer, directory = log[4].pointer;
+    require(events.size() == 6 && events[0] == Event{'s', missing, f.read(missing).size() + 1} &&
+            events[1] == Event{'s', prefix, 8} && events[2].kind == 'r' && events[2].size == 1472 &&
+            events[3].kind == 's' && events[3].size == 11 && f.read(events[3].pointer) == "%s%sXXXXXX" &&
+            events[4].kind == 'r' && events[4].size == 9 && f.read(events[4].pointer) == "/var/tmp/" &&
+            events[5] == Event{'r', prefix, 7}, "tempnam reports caller strings then the actual formatter reads");
+    const auto global = events[2].pointer, directory = events[4].pointer;
     require(global && global != UINT64_MAX && f.sys("_querylocale", {0x3f, global}), "readable global locale object");
     f.sys("_free", {path});
 
@@ -2127,14 +2127,14 @@ void test_temporary_name_hooks(Fixture& f) {
     const auto buffer = f.process.allocate_guest(1024);
     require(locale && previous && traced("_tmpnam", {buffer}) == buffer && f.read(buffer).starts_with("/var/tmp/tmp.0."),
             "tmpnam returns the supplied buffer");
-    require(log.size() == 4 && log[0] == Event{'w', buffer, 1024} && log[1] == Event{'r', locale, 1472} &&
-            log[2].kind == 's' && f.read(log[2].pointer) == "%stmp.%lu.XXXXXX" &&
-            log[3] == Event{'r', directory, 9}, "tmpnam reports the active locale and the shared P_tmpdir string");
+    require(events.size() == 4 && events[0] == Event{'w', buffer, 1024} && events[1] == Event{'r', locale, 1472} &&
+            events[2].kind == 's' && events[2].size == 17 && f.read(events[2].pointer) == "%stmp.%lu.XXXXXX" &&
+            events[3] == Event{'r', directory, 9}, "tmpnam reports the active locale and the shared P_tmpdir string");
     require(f.sys("_uselocale", {previous}) == locale, "restore locale");
     f.sys("_freelocale", {locale});
     const auto shared = traced("_tmpnam", {0});
-    require(shared && shared != buffer && log.size() == 4 && log[0] == Event{'w', shared, 1024} &&
-            log[1] == Event{'r', global, 1472} && f.read(shared).starts_with("/var/tmp/tmp.1."),
+    require(shared && shared != buffer && events.size() == 4 && events[0] == Event{'w', shared, 1024} &&
+            events[1] == Event{'r', global, 1472} && f.read(shared).starts_with("/var/tmp/tmp.1."),
             "tmpnam(NULL) reports the process buffer and restored global locale");
 }
 
