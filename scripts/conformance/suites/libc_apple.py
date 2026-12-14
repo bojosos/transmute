@@ -26,7 +26,9 @@ def build(ctx):
     libc = ctx.source("Libc")
     # Libc's tests use a few Libc-internal headers (libc_private.h and friends) from the sources.
     return dt.build_suite(ctx, "libc_apple", libc / "tests", owner, excluded=EXCLUDED,
-                          extra_includes=[libc / "darwin"])
+                          extra_includes=[libc / "darwin"],
+                          # fts_simple uses MAXPATHLEN without including its defining header.
+                          file_flags={"fts_simple": ["-include", "sys/param.h"]})
 
 
 classify = dt.classify

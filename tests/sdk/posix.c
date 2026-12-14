@@ -7,12 +7,16 @@
 #include <string.h>
 #include <sys/mman.h>
 #include <sys/resource.h>
+#include <sys/sysctl.h>
+#include <sys/utsname.h>
 #include <sys/wait.h>
 #include <unistd.h>
 
 _Static_assert(sizeof(posix_spawnattr_t) == 8 && sizeof(posix_spawn_file_actions_t) == 8, "spawn handles");
 _Static_assert(sizeof(struct rlimit) == 16 && sizeof(struct rusage) == 144, "resource ABI");
 _Static_assert(offsetof(struct rusage, ru_stime) == 16 && sizeof(siginfo_t) == 104, "wait ABI");
+_Static_assert(sizeof(struct utsname) == 1280 && offsetof(struct utsname, machine) == 1024, "uname ABI");
+_Static_assert(sizeof(struct loadavg) == 24 && offsetof(struct loadavg, fscale) == 16, "loadavg ABI");
 
 static int file_limit(rlim_t expected) {
     struct rlimit files;
@@ -59,6 +63,60 @@ static int spawn_chdir_error(const char *directory) {
     return posix_spawn_file_actions_destroy(&actions) ? -1 : result;
 }
 
+static int partial_input(void *context, char *out, int count) {
+    int *calls = context;
+    if ((*calls)++ == 0 && count >= 5) { memcpy(out, "abcde", 5); return 5; }
+    errno = EIO;
+    return -1;
+}
+
+static int check_short_reads(void) {
+    int calls = 0;
+    char buf[6] = {0};
+    FILE *stream = fropen(&calls, partial_input);
+    if (!stream) return 43;
+    errno = 0;
+    if (fread(buf, 2, 3, stream) != 2 || errno != EIO || !ferror(stream) || feof(stream) ||
+        calls != 2 || memcmp(buf, "abcde", 5)) return 44;
+    clearerr(stream);
+    return ferror(stream) || feof(stream) || fclose(stream) ? 45 : 0;
+}
+
+static int check_system_tools(void) {
+    struct utsname host;
+    if (uname(&host) || strcmp(host.sysname, "Darwin") || strcmp(host.machine, "arm64")) return 38;
+    char kernel[256];
+    size_t size = sizeof kernel;
+    if (sysctlbyname("kern.version", kernel, &size, NULL, 0) || size != strlen(host.version) + 1 ||
+        strcmp(kernel, host.version)) return 39;
+    int mib[CTL_MAXNAME], maxfiles;
+    size_t count = CTL_MAXNAME;
+    if (sysctlnametomib("kern.maxfilesperproc", mib, &count) || count != 2 ||
+        mib[0] != CTL_KERN || mib[1] != KERN_MAXFILESPERPROC) return 40;
+    size = sizeof maxfiles;
+    if (sysctl(mib, 2, &maxfiles, &size, NULL, 0) || size != sizeof maxfiles || maxfiles <= 0) return 41;
+    errno = 0;
+    if (sysctl(mib, 2, NULL, NULL, &maxfiles, sizeof maxfiles) != -1 || errno != EPERM) return 42;
+    // The paths and output formats are consumed by CMake's Darwin probes.
+    if (access("/usr/bin/uname", X_OK) || access("/usr/bin/sw_vers", X_OK) ||
+        access("/usr/sbin/sysctl", X_OK) || access("/usr/bin/vm_stat", X_OK)) return 34;
+    FILE *stream = popen("PATH=/usr/bin:/bin:/usr/sbin; export PATH; "
+                         "uname && uname -m -srp && sw_vers -productVersion && "
+                         "sysctl -q hw.optional.arm64 && sysctl -n kern.osrelease hw.pagesize && "
+                         "vm_stat | grep 'page size'", "r");
+    if (!stream) return 35;
+    const char expected[] = "Darwin\nDarwin 23.0.0 arm64 arm\n14.0\nhw.optional.arm64: 1\n23.0.0\n16384\n"
+                            "Mach Virtual Memory Statistics: (page size of 16384 bytes)\n";
+    char actual[sizeof expected];
+    size = fread(actual, 1, sizeof actual, stream);
+    int end = feof(stream) && !ferror(stream);
+    if (pclose(stream) || !end || size != sizeof expected - 1 || memcmp(actual, expected, size)) return 36;
+    if (system("! /usr/sbin/sysctl -q kern.nonexistent && "
+               "! /usr/sbin/sysctl -q kern.hostname=changed && "
+               "! uname -Z 2>/dev/null && ! sw_vers -unknown 2>/dev/null")) return 37;
+    return 0;
+}
+
 static int check_shell(void) {
     // spawnp passes an argv vector. A literal semicolon and dollar sign must
     // not turn it into a second shell command or a parameter expansion.
@@ -84,6 +142,9 @@ static int check_shell(void) {
     if (system("[ x = x 2>/dev/null") != (2 << 8)) return 25;
     status = system("kill -TERM $$");
     if (!WIFSIGNALED(status) || WTERMSIG(status) != SIGTERM) return 26;
+    status = system("kill -9 $$");
+    if (!WIFSIGNALED(status) || WTERMSIG(status) != SIGKILL) return 46;
+    if (system("exit 9") != (9 << 8) || system("exit 137") != (137 << 8)) return 47;
     if (system("kill -0 2147483647 2>/dev/null") != (1 << 8)) return 27;
 
     // A final incomplete line sets the variable but gives read a nonzero
@@ -159,6 +220,10 @@ int main(int argc, char **argv) {
     if (shell) return shell;
     if (spawn_chdir_error(argv[0]) != ENOTDIR) return 32;
     if (spawn_chdir_error("./missing-alchemy-sdk-directory") != ENOENT) return 33;
+    int read_status = check_short_reads();
+    if (read_status) return read_status;
+    int tools = check_system_tools();
+    if (tools) return tools;
     puts("SDK POSIX passed");
     return 0;
 }

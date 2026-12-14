@@ -251,7 +251,7 @@ void test_libsystem_extras(Fixture& f) {
         s.x[0] = static_cast<Address>(static_cast<std::int64_t>(left < right ? -1 : left > right ? 1 : 0));
         static_cast<void>(f);
     });
-    const auto argv = f.process.allocate_guest(16);
+    const auto argv = f.process.allocate_guest(24);
     f.engine.write64(argv, f.c_string(guest_path_of(base)));
     f.engine.write64(argv + 8, 0);
     const auto tree = f.call(lib, "_fts_open", {argv, 0x010 | 0x004, compare});   // FTS_PHYSICAL | FTS_NOCHDIR
@@ -290,6 +290,31 @@ void test_libsystem_extras(Fixture& f) {
     got.clear();
     for (const auto& value : seen) got += value + " ";
     require(seen == reverse_order && f.call(lib, "_fts_close", {reversed}) == 0, "fts_open_b order: " + got);
+    for (const auto option : {0x008u, 0x800u}) {   // FTS_NOSTAT and FTS_NOSTAT_TYPE
+        const auto walk = f.call(lib, "_fts_open", {argv, option | 0x010, compare});
+        require(walk != 0, "fts_open without stat data");
+        std::vector<std::uint32_t> kinds;
+        for (auto entry = f.call(lib, "_fts_read", {walk}); entry; entry = f.call(lib, "_fts_read", {walk})) {
+            require(!f.engine.read64(entry + 96), "fts_statp must be null without stat data");
+            kinds.push_back(f.engine.read32(entry + 88) & 0xffff);
+        }
+        const auto regular = option == 0x008 ? 11u : 8u;   // FTS_NSOK or FTS_F
+        require(kinds == std::vector<std::uint32_t>{1, regular, 1, regular, 6, 6}, "fts must descend without stat data");
+        require(f.call(lib, "_fts_close", {walk}) == 0, "fts_close without stat data");
+    }
+    // A bad starting path is its own sortable FTS_NS entry. The walk must
+    // still visit the other roots, and fts_close must own the whole walk.
+    f.engine.write64(argv + 8, f.c_string(""));
+    f.engine.write64(argv + 16, 0);
+    const auto mixed = f.call(lib, "_fts_open", {argv, 0, compare});
+    require(mixed != 0, "fts_open with an empty root");
+    const auto missing = f.call(lib, "_fts_read", {mixed});
+    require(missing && static_cast<GuestMemory&>(f.engine).read8(missing + 104) == 0 && f.engine.read32(missing + 56) == 2 &&
+            (f.engine.read32(missing + 88) & 0xffff) == 10, "empty FTS root is FTS_NS with ENOENT");
+    const auto present = f.call(lib, "_fts_read", {mixed});
+    require(present && (f.engine.read32(present + 88) & 0xffff) == 1 &&
+            f.engine.read32(present + 56) == 0, "valid FTS root after the empty root");
+    require(f.call(lib, "_fts_close", {mixed}) == 0, "fts_close with an empty root");
     fs::remove_all(base);
 }
 

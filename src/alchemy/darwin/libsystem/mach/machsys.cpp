@@ -2,6 +2,7 @@
 
 #include "alchemy/call_regs.hpp"
 #include "alchemy/darwin/launchd/client.hpp"
+#include "alchemy/darwin/libsystem/mach/host_vm.hpp"
 #include "alchemy/engine_adapter.hpp"
 #include "alchemy/process_tree.hpp"
 #include "alchemy/host/process.hpp"
@@ -404,17 +405,14 @@ void Machsys::install_mach() {
         if (static_cast<std::uint32_t>(s.x[1]) != 4) { s.x[0] = kern_invalid_argument; return; }
         if (!s.x[2] || !s.x[3]) { s.x[0] = kern_invalid_argument; return; }
         if (m.read32(s.x[3]) < vm_info64_count) { s.x[0] = kern_failure; return; }
-        std::uint64_t total = 0, available = 0;
-        if (const auto memory = host::system::memory()) { total = memory->physical; available = memory->available; }
-        constexpr std::uint64_t page = 16384;
+        const auto pages = darwin_vm_pages();
         std::vector<std::uint8_t> block(vm_info64_count * 4, 0);
-        const auto put32 = [&](std::size_t offset, std::uint64_t value) {
-            const auto word = static_cast<std::uint32_t>(std::min<std::uint64_t>(value, 0xffffffffULL));
+        const auto put32 = [&](std::size_t offset, std::uint32_t word) {
             std::memcpy(block.data() + offset, &word, 4);
         };
-        put32(0, available / page);                       // free_count
-        put32(4, (total - std::min(total, available)) / page);   // active_count (in use)
-        put32(140, (total - std::min(total, available)) / page); // internal_page_count
+        put32(0, pages.free);      // free_count
+        put32(4, pages.active);    // active_count (in use)
+        put32(140, pages.active);  // internal_page_count
         m.write_bytes(s.x[2], block);
         m.write32(s.x[3], vm_info64_count);
         s.x[0] = kern_success;

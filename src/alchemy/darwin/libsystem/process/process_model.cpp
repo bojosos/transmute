@@ -25,6 +25,19 @@ struct ForkChildViolation { std::string message; };
 
 std::vector<std::string> host_environment_strings() { return host::process::environment_block(); }
 
+std::vector<std::string> read_guest_strings(const transmute::GuestMemory& m, std::uint64_t vector) {
+    std::vector<std::string> result;
+    if (!vector) return result;
+    for (std::uint64_t index = 0; index < 65536; ++index) {
+        const auto slot = add(vector, index * 8);
+        validate(m, slot, 8, false);
+        const auto item = m.read64(slot);
+        if (!item) return result;
+        result.push_back(text(m, item));
+    }
+    throw ServiceError{7};   // E2BIG
+}
+
 // A Go libc call runs on the pthread's system stack, with the goroutine
 // suspended on a different stack in a private VM mapping. After the child
 // returns through asmcgocall it reuses those same goroutine frames for exec.
@@ -97,7 +110,7 @@ bool fork_child_may_call(std::string_view symbol) {
         "_chdir", "_fchdir", "_getcwd", "_umask",
         "_getpid", "_getppid", "_getuid", "_geteuid", "_getgid", "_getegid", "_getpgrp", "_getpgid", "_getsid",
         "_setsid", "_setpgid", "_setpgrp", "_setgroups", "_setuid", "_seteuid", "_setreuid", "_setgid", "_setegid",
-        "_setregid", "_initgroups", "_getenv", "_setenv", "_unsetenv",
+        "_setregid", "_initgroups", "_getenv", "_setenv", "_unsetenv", "__NSGetEnviron",
         "_signal", "_sigaction", "_sigprocmask", "_pthread_sigmask", "_sigemptyset", "_sigfillset", "_sigaddset",
         "_sigdelset", "_sigismember", "_raise", "_sigpending",
         "_execve", "_execv", "_execvp", "_execvP", "_execl", "_execle", "_execlp", "_fork", "_vfork", "_proc_pidinfo",
@@ -135,7 +148,8 @@ struct DarwinServices::Impl::ForkChild : ForkChildGuard {
     std::optional<std::uint32_t> exit_status;
     std::uint32_t fault_signal{};
     // setenv/unsetenv and credential changes before exec: the child's own.
-    std::optional<std::vector<std::string>> environment;
+    std::vector<std::string> environment;
+    std::uint64_t environment_cell{};
     std::optional<std::array<std::uint32_t, 4>> credentials;
     void check_call(std::string_view library, std::string_view symbol) override {
         // Internal entries that stand behind allowed libSystem calls: exit's
@@ -179,11 +193,48 @@ std::uint32_t DarwinServices::Impl::pending_for_thread(std::uint64_t identity) {
     return process_pending | (found == thread_pending.end() ? 0U : found->second);
 }
 
-// Called with `mutex` held.
-std::vector<std::string>* DarwinServices::Impl::fork_child_environment(bool create) {
-    if (!fork_child) return nullptr;
-    if (!fork_child->environment && create) fork_child->environment = context.environment;
-    return fork_child->environment ? &*fork_child->environment : nullptr;
+std::uint64_t DarwinServices::Impl::environment_location(transmute::GuestMemory& memory) {
+    if (!fork_child) return environment_cell;
+    if (!fork_child->environment_cell) publish_environment(memory);
+    return fork_child->environment_cell;
+}
+
+std::vector<std::string>& DarwinServices::Impl::mutable_environment(transmute::GuestMemory& memory) {
+    // A caller can replace *_NSGetEnviron() with its own null-terminated
+    // array. Import it before applying setenv or unsetenv.
+    auto& entries = fork_child ? fork_child->environment : context.environment;
+    const auto cell = fork_child ? fork_child->environment_cell : environment_cell;
+    if (cell) {
+        const auto vector = memory.read64(cell);
+        if (fork_child || !environment_array || vector != environment_array) {
+            entries = read_guest_strings(memory, vector);
+            // A caller may restore the previous table after an exec
+            // failure. Do not reuse it for mutations of a replacement.
+            if (!fork_child) environment_array = environment_capacity = 0;
+        }
+    }
+    return entries;
+}
+
+void DarwinServices::Impl::publish_environment(transmute::GuestMemory& memory) {
+    if (!fork_child) { update_environment(); return; }
+    // The worker shares the parent's address space. Copy the strings too:
+    // even an in-place edit through the child's char** must stay local.
+    // allocate() tracks these blocks for release when the worker finishes.
+    const auto& entries = fork_child->environment;
+    const auto table_size = (entries.size() + 1) * 8;
+    auto size = table_size;
+    for (const auto& entry : entries) size += entry.size() + 1;
+    const auto vector = allocate(size);
+    auto next = vector + table_size;
+    for (std::size_t i = 0; i < entries.size(); ++i) {
+        memory.write64(vector + i * 8, next);
+        put_text(memory, next, entries[i]);
+        next += entries[i].size() + 1;
+    }
+    memory.write64(vector + entries.size() * 8, 0);
+    if (!fork_child->environment_cell) fork_child->environment_cell = allocate(8);
+    memory.write64(fork_child->environment_cell, vector);
 }
 
 std::array<std::uint32_t, 4> DarwinServices::Impl::current_credentials() const {
@@ -696,21 +747,13 @@ void DarwinServices::Impl::install_process_services() {
         child.program = std::move(program); child.waitable = waitable;
         children[spawned.pid] = std::move(child);
     };
-    const auto read_strings = [](transmute::GuestMemory& m, std::uint64_t vector) {
-        std::vector<std::string> result;
-        if (!vector) return result;
-        for (std::uint64_t index = 0; index < 65536; ++index) {
-            validate(m, vector + index * 8, 8, false);
-            const auto item = m.read64(vector + index * 8);
-            if (!item) return result;
-            result.push_back(text(m, item));
-        }
-        throw ServiceError{7};   // E2BIG
-    };
     const auto current_environment = [this] {
         std::lock_guard lock(mutex);
-        if (fork_child && fork_child->environment) return *fork_child->environment;
-        return context.environment;
+        if (fork_child && !fork_child->environment_cell) return fork_child->environment;
+        auto& memory = context.calling_engine();
+        const auto vector = memory.read64(environment_location(memory));
+        if (!fork_child && vector && vector == environment_array) return context.environment;
+        return read_guest_strings(memory, vector);
     };
     // The request every spawn path shares; the caller sets the target and descriptors.
     const auto base_request = [this](const std::vector<std::string>& envp) {
@@ -789,7 +832,7 @@ void DarwinServices::Impl::install_process_services() {
     };
 
     // ---- exec ----
-    const auto execute = [this, read_strings, base_request, resolve, exec_in_place, start](transmute::GuestMemory& m,
+    const auto execute = [this, base_request, resolve, exec_in_place, start](transmute::GuestMemory& m,
         const std::string& path, std::vector<std::string> argv, std::vector<std::string> envp) -> std::uint64_t {
         if (fork_child) fork_child->exec_attempted = true;   // a failed exec may end in _exit
         auto request = base_request(envp);
@@ -813,15 +856,15 @@ void DarwinServices::Impl::install_process_services() {
         request.fds = child_descriptors(table);
         return exec_in_place(std::move(request));
     };
-    install("_execve", [this, read_strings, execute](auto& s, auto& m) -> std::uint64_t {
+    install("_execve", [execute](auto& s, auto& m) -> std::uint64_t {
         const auto path = text(m, s.x[0]);
-        auto envp = s.x[2] ? read_strings(m, s.x[2]) : std::vector<std::string>{};
-        return execute(m, path, read_strings(m, s.x[1]), std::move(envp));
+        auto envp = read_guest_strings(m, s.x[2]);
+        return execute(m, path, read_guest_strings(m, s.x[1]), std::move(envp));
     });
-    install("_execv", [this, read_strings, execute, current_environment](auto& s, auto& m) -> std::uint64_t {
-        return execute(m, text(m, s.x[0]), read_strings(m, s.x[1]), current_environment());
+    install("_execv", [execute, current_environment](auto& s, auto& m) -> std::uint64_t {
+        return execute(m, text(m, s.x[0]), read_guest_strings(m, s.x[1]), current_environment());
     });
-    for (const auto name : {"_execvp", "_execvP"}) install(name, [this, read_strings, execute, current_environment,
+    for (const auto name : {"_execvp", "_execvP"}) install(name, [this, execute, current_environment,
         searched = std::string_view(name) == "_execvP"](auto& s, auto& m) -> std::uint64_t {
         auto envp = current_environment();
         const auto file = text(m, s.x[0]);
@@ -830,11 +873,11 @@ void DarwinServices::Impl::install_process_services() {
         std::string path;
         try { path = search_path(file, search, exec_environment()); }
         catch (const ProcessError& error) { throw ServiceError{error.error()}; }
-        return execute(m, path, read_strings(m, s.x[searched ? 2 : 1]), std::move(envp));
+        return execute(m, path, read_guest_strings(m, s.x[searched ? 2 : 1]), std::move(envp));
     });
     // execl(path, arg0, ...), execle(path, arg0, ..., NULL, envp), execlp(file, arg0, ...):
     // Apple ARM64 passes the variadic arguments in 8-byte stack slots.
-    for (const auto name : {"_execl", "_execle", "_execlp"}) install(name, [this, read_strings, execute, current_environment,
+    for (const auto name : {"_execl", "_execle", "_execlp"}) install(name, [this, execute, current_environment,
         kind = std::string_view(name)](auto& s, auto& m) -> std::uint64_t {
         std::vector<std::string> argv;
         if (s.x[1]) argv.push_back(text(m, s.x[1]));
@@ -844,8 +887,7 @@ void DarwinServices::Impl::install_process_services() {
             if (!item) break;
             argv.push_back(text(m, item));
         }
-        auto envp = current_environment();
-        if (kind == "_execle") envp = read_strings(m, m.read64(slot + 8));
+        auto envp = kind == "_execle" ? read_guest_strings(m, m.read64(slot + 8)) : current_environment();
         auto path = text(m, s.x[0]);
         if (kind == "_execlp") {
             try { path = search_path(path, envp, exec_environment()); }
@@ -860,7 +902,7 @@ void DarwinServices::Impl::install_process_services() {
         const auto& action = signal_table()[20]; // SIGCHLD
         return action.handler == 1 || (action.flags & 0x20U); // SIG_IGN or SA_NOCLDWAIT
     };
-    const auto fork = [this, register_child, discard_child_exit](transmute::CpuState& s, transmute::GuestMemory& m) -> std::uint64_t {
+    const auto fork = [this, register_child, discard_child_exit, current_environment](transmute::CpuState& s, transmute::GuestMemory& m) -> std::uint64_t {
         auto& parent_engine = context.calling_engine();
         // The stack above the caller's SP is restored after the child: the
         // child's writes to the frames it shares with the parent stay private.
@@ -871,6 +913,7 @@ void DarwinServices::Impl::install_process_services() {
         m.read_bytes(s.sp, stack);
 
         auto child = std::make_shared<ForkChild>(*this);
+        child->environment = current_environment();
         {
             std::filesystem::path cwd; std::uint64_t mask;
             { std::lock_guard lock(mutex); cwd = context.working_directory; mask = creation_mask; }
@@ -1037,8 +1080,7 @@ void DarwinServices::Impl::install_process_services() {
     // Keep vfork on its synchronous path. Process fork resumes the caller's
     // continuation in a fresh FX process and never executes guest code on
     // the parent's behalf. A failed restore must not silently retry in-place.
-    const bool process_fork = host::process::environment("ALCHEMY_FORK_MODE") == "process";
-    install("_fork", [this, process_fork, fork, base_request, current_environment, register_child]
+    install("_fork", [this, fork, base_request, current_environment, register_child]
             (transmute::CpuState& s, transmute::GuestMemory& m) -> std::uint64_t {
         if (!process_fork || fork_child) return fork(s, m);
         if constexpr (!engine_can_stop<transmute::ReferenceEngine>) throw ServiceError{enosys};
@@ -1182,7 +1224,7 @@ void DarwinServices::Impl::install_process_services() {
         if (s.x[4]) m.write64(s.x[4], s.x[1] ? 1 : 0); return 0; });
 
     for (const auto searching : {false, true}) install(searching ? "_posix_spawnp" : "_posix_spawn",
-        [this, searching, read_strings, base_request, resolve, exec_in_place, start, actions_of, attributes_of, current_environment](auto& s, auto& m) -> std::uint64_t {
+        [this, searching, base_request, resolve, exec_in_place, start, actions_of, attributes_of, current_environment](auto& s, auto& m) -> std::uint64_t {
         try {
             SpawnFileActions actions; SpawnAttributes attributes;
             if (s.x[2]) { const auto value = actions_of(m, s.x[2]); std::lock_guard lock(mutex); actions = *value; }
@@ -1191,7 +1233,7 @@ void DarwinServices::Impl::install_process_services() {
                 std::cerr << "alchemy: posix_spawn: POSIX_SPAWN_START_SUSPENDED is unsupported" << std::endl;
                 return enotsup_error;
             }
-            auto envp = s.x[5] ? read_strings(m, s.x[5]) : current_environment();
+            auto envp = s.x[5] ? read_guest_strings(m, s.x[5]) : current_environment();
             auto path = text(m, s.x[1]);
             if (searching) {
                 try { path = search_path(path, current_environment(), exec_environment()); }
@@ -1239,7 +1281,7 @@ void DarwinServices::Impl::install_process_services() {
             if (attributes.flags & 0x8) request.signal_mask = attributes.sigmask;
             if (attributes.flags & 0x2) { if (attributes.pgroup) request.pgid = attributes.pgroup; else { request.new_group = true; request.pgid = 0; } }
             if (attributes.flags & 0x400) { request.new_session = request.new_group = true; request.pgid = 0; request.sid = 0; }
-            request.target = resolve(path, read_strings(m, s.x[4]), request.envp);
+            request.target = resolve(path, read_guest_strings(m, s.x[4]), request.envp);
             if (attributes.flags & 0x40) return exec_in_place(std::move(request));   // POSIX_SPAWN_SETEXEC
             const auto attributes_token = s.x[3] ? m.read64(s.x[3]) : 0;
             // The special ports travel in the launch specification, written before the

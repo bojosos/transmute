@@ -1,4 +1,5 @@
 #include "alchemy/darwin/kit/export_fill/export_fill.hpp"
+#include "alchemy/darwin/libsystem/mach/host_vm.hpp"
 #include "alchemy/host/process.hpp"
 #include "alchemy/host/system.hpp"
 
@@ -40,12 +41,6 @@ constexpr std::uint64_t pthread_attr_magic = 0x5448524441545452ULL;   // darwin_
 // <sched.h>
 constexpr std::uint32_t sched_other = 1, sched_rr = 2, sched_fifo = 4;
 constexpr std::int32_t default_priority = 31;
-
-struct MemoryStatus { std::uint64_t total{}, available{}; };
-MemoryStatus memory_status() {
-    if (const auto memory = host::system::memory()) return {memory->physical, memory->available};
-    return {};
-}
 
 } // namespace
 
@@ -183,13 +178,10 @@ void install_libsystem_process(Provider& p) {
             for (const auto average : *averages)
                 words.push_back(static_cast<std::uint32_t>(std::lround(std::max(0.0, processors - average) * 1000)));
         } else if (flavor == host_vm_info) {
-            const auto status = memory_status();
-            const auto page = darwin_arm64_page_size;
-            const auto free_pages = static_cast<std::uint32_t>(status.available / page);
-            const auto used_pages = static_cast<std::uint32_t>((status.total - status.available) / page);
+            const auto pages = darwin_vm_pages();
             // vm_statistics: free, active, inactive, wire, zero_fill, reactivations, pageins,
             // pageouts, faults, cow_faults, lookups, hits, purgeable, purges, speculative.
-            words = {free_pages, used_pages, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0};
+            words = {pages.free, pages.active, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0};
         } else if (flavor == host_cpu_load_info) {
             const auto times = host::system::cpu_times().value_or(host::system::CpuTimes{});
             // cpu_ticks[USER, SYSTEM, IDLE, NICE] in 10 ms ticks.

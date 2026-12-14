@@ -7,19 +7,69 @@
 
 namespace alchemy {
 
+void DarwinServices::Impl::remove_path(const std::filesystem::path& name, bool directory) {
+    // unlink and unlinkat act on the final link itself. This also applies to
+    // runtime junctions, hard links and links with no host directory entry.
+    if (directory && libsystem::symlink_record(name)) throw ServiceError{enotdir};
+    if (!directory && libsystem::remove_symlink_record(name)) {
+        invalidate_case_cache(name.parent_path());
+        notify_vnode_path(name, 0x1);
+        return;
+    }
+    const bool recorded = installed_link(name).has_value();
+    const bool link = recorded || is_host_link(name);
+    std::error_code error;
+    const bool is_directory = !link && std::filesystem::is_directory(name, error);
+    if (error) throw ServiceError{host_error(error)};
+    if (directory != is_directory) throw ServiceError{directory ? enotdir : eisdir};
+    if (directory && !libsystem::symlink_record_names(name).empty()) throw ServiceError{enotempty};
+    if (!directory && !link) remove_unix_socket_file(name);
+    if (!std::filesystem::remove(name, error)) throw ServiceError{error ? host_error(error) : enoent};
+    if (recorded) forget_installed_link(name);
+    invalidate_case_cache(name.parent_path());
+    notify_vnode_path(name, 0x1);
+}
+
+void DarwinServices::Impl::Directory::snapshot(const std::filesystem::path& directory) {
+    // Keep virtual links in the same snapshot as host entries so telldir,
+    // seekdir, rewinddir and FTS all see a consistent list and d_type.
+    auto links = libsystem::symlink_record_names(directory);
+    std::error_code error;
+    for (std::filesystem::directory_iterator it(directory, error), end; !error && it != end; it.increment(error)) {
+        if (!links.empty() && libsystem::symlink_record(it->path())) continue;
+        std::error_code status_error;
+        const auto status = it->symlink_status(status_error);
+        std::uint8_t type = 0;
+        if (std::filesystem::is_symlink(status) || (installed_link_count() && installed_link(it->path()))) type = 10;
+        else if (!status_error) {
+            using Type = std::filesystem::file_type;
+            switch (status.type()) {
+            case Type::fifo: type = 1; break;
+            case Type::character: type = 2; break;
+            case Type::directory: type = 4; break;
+            case Type::block: type = 6; break;
+            case Type::regular: type = 8; break;
+            case Type::socket: type = 12; break;
+            default: break;
+            }
+        }
+        entries.push_back({path_text(it->path().filename()), type});
+    }
+    if (error) throw ServiceError{host_error(error)};
+    for (auto& name : links) entries.push_back({std::move(name), 10});
+}
+
 std::uint64_t DarwinServices::Impl::Directory::read(transmute::GuestMemory& memory, std::uint64_t address) {
     if (at >= size()) return 0;
     // std::filesystem skips dot entries. They are part of Darwin's stream,
     // including its seek positions, regardless of the host filesystem.
-    std::string name;
+    std::string_view name;
     std::uint8_t type = 4;   // DT_DIR
     if (at < 2) name = at ? ".." : ".";
     else {
         const auto& entry = entries[at - 2];
-        name = path_text(entry.path().filename());
-        std::error_code error;
-        const auto status = entry.symlink_status(error);
-        type = error ? 0 : (std::filesystem::is_directory(status) ? 4 : (std::filesystem::is_symlink(status) ? 10 : 8));
+        name = entry.name;
+        type = entry.type;
     }
     if (name.size() > 1023) throw ServiceError{erange};
     memory.fill_bytes(address, 0, 1048);
@@ -98,8 +148,12 @@ void DarwinServices::Impl::install_all() {
         }
         if (!has_tmpdir && temporary) context.environment.push_back("TMPDIR=" + *temporary + (temporary->ends_with("/") ? "" : "/"));
     }
+    const bool fork_sections = process_fork && engine_can_stop<transmute::ReferenceEngine>;
+    // A real fork replays provider installation with the current, possibly
+    // resized, environment. Keep the environ cell fixed and allocate its
+    // variable-length contents after the pthread and image addresses are set.
     environment_cell = context.allocate_guest(8);
-    update_environment();
+    if (!fork_sections) update_environment();
     context.install_export(std::string(system_library), "_environ", {environment_cell, ExportKind::data});
     for (int descriptor = 0; descriptor < 3; ++descriptor) {
         const auto stream_address = new_stream(descriptor);
@@ -110,7 +164,16 @@ void DarwinServices::Impl::install_all() {
         context.install_export(std::string(system_library), names[static_cast<std::size_t>(descriptor)], {cell, ExportKind::data});
     }
     install("___error", [this](auto&, auto&) { return context.current_thread()->errno_address; });
-    install("__NSGetEnviron", [this](auto&, auto&) { return environment_cell; });
+    install("__NSGetEnviron", [this](auto&, auto& m) {
+        std::lock_guard lock(mutex);
+        return environment_location(m);
+    }, 0);
+    install("__NSGetProgname", [this](auto&, auto&) {
+        // The loader and setprogname share this cell. A second copy would
+        // become stale as soon as the program changes its display name.
+        const auto cell = context.resolve(system_library, "___progname");
+        return cell ? cell->address : std::uint64_t{0};
+    }, 0);
     // The system malloc zone: malloc_zone_t with adapters over the process allocator; malloc(3) and
     // the zone registry over it are malloc/malloc_zones.cpp.
     // Layout: reserved1, reserved2, size, malloc, calloc, valloc, free, realloc, destroy, zone_name,
@@ -438,10 +501,7 @@ void DarwinServices::Impl::install_all() {
         if (s.x[2] > UINT64_MAX / s.x[1]) throw ServiceError{einval};
         libc_hooks.file(s.x[3]);
         libc_hooks.notify(LibcHooks::write, s.x[0], s.x[1] * s.x[2]);
-        try { const auto count = read_stream(m, s.x[3], s.x[0], s.x[1] * s.x[2]);
-            if (count < s.x[1] * s.x[2]) { std::lock_guard lock(mutex); streams.at(s.x[3]).eof = true; }
-            return count / s.x[1];
-        } catch (const ServiceError&) { std::lock_guard lock(mutex); streams.at(s.x[3]).error = true; throw; }
+        return read_stream(m, s.x[3], s.x[0], s.x[1] * s.x[2]) / s.x[1];
     }, 0);
     install("_fwrite", [this](auto& s, auto& m) {
         if (!s.x[1] || !s.x[2]) return std::uint64_t{0};
@@ -591,31 +651,40 @@ void DarwinServices::Impl::install_all() {
         const auto key = text(m, s.x[0]);
         if (key.empty() || key.find('=') != std::string::npos) return std::uint64_t{0};
         std::lock_guard lock(mutex);
-        const auto* child_environment = fork_child_environment();
-        for (const auto& value : child_environment ? *child_environment : context.environment) if (value.starts_with(key + '='))
-            return add(environment_string(m, value), key.size() + 1);
+        const auto vector = m.read64(environment_location(m));
+        if (!vector) return std::uint64_t{0};
+        const auto prefix = key + '=';
+        if (!fork_child && vector == environment_array) {
+            for (const auto& value : context.environment) if (value.starts_with(prefix))
+                return add(environment_string(m, value), prefix.size());
+            return std::uint64_t{0};
+        }
+        for (std::uint64_t index = 0; index < 65536; ++index) {
+            const auto slot = add(vector, index * 8);
+            validate(m, slot, 8, false);
+            const auto item = m.read64(slot);
+            if (!item) break;
+            if (text(m, item).starts_with(prefix)) return add(item, prefix.size());
+        }
         return std::uint64_t{0};
     }, 0);
     install("_setenv", [this](auto& s, auto& m) {
         const auto key = text(m, s.x[0]), value = text(m, s.x[1]);
         if (key.empty() || key.find('=') != std::string::npos) throw ServiceError{einval};
         std::lock_guard lock(mutex);
-        // A fork child's environment is its own (exec passes it on); environ stays the parent's.
-        auto* child_environment = fork_child_environment(true);
-        auto& environment = child_environment ? *child_environment : context.environment;
+        auto& environment = mutable_environment(m);
         auto found = std::find_if(environment.begin(), environment.end(), [&](const auto& item) { return item.starts_with(key + '='); });
         if (found != environment.end()) { if (!s.x[2]) return std::uint64_t{0}; *found = key + '=' + value; }
         else environment.push_back(key + '=' + value);
-        if (!child_environment) update_environment();
+        publish_environment(m);
         return std::uint64_t{0};
     });
     install("_unsetenv", [this](auto& s, auto& m) {
         const auto key = text(m, s.x[0]);
         if (key.empty() || key.find('=') != std::string::npos) throw ServiceError{einval};
         std::lock_guard lock(mutex);
-        auto* child_environment = fork_child_environment(true);
-        std::erase_if(child_environment ? *child_environment : context.environment, [&](const auto& value) { return value.starts_with(key + '='); });
-        if (!child_environment) update_environment();
+        std::erase_if(mutable_environment(m), [&](const auto& value) { return value.starts_with(key + '='); });
+        publish_environment(m);
         return std::uint64_t{0};
     });
     install("_getcwd", [this](auto& s, auto& m) {
@@ -638,6 +707,7 @@ void DarwinServices::Impl::install_all() {
         return std::uint64_t{0}; });
     install("_mkdir", [this](auto& s, auto& m) {
         const auto value = filesystem_path(m, s.x[0]);
+        if (libsystem::symlink_record(value)) throw ServiceError{eexist};
         std::error_code error;
         const auto result = std::filesystem::create_directory(value, error);
         if (error) {
@@ -650,32 +720,14 @@ void DarwinServices::Impl::install_all() {
         return std::uint64_t{0};
     });
     install("_unlink", [this](auto& s, auto& m) {
-        const auto value = filesystem_path(m, s.x[0]); std::error_code error;
-        if (libsystem::remove_symlink_record(value)) { invalidate_case_cache(value.parent_path()); return std::uint64_t{0}; }
-        remove_unix_socket_file(value);
-        // A link is removed itself, never what it points to: a recorded one (junction or hard link), or any host
-        // symlink or junction (lstat reports those as links), recorded or not (another process may have made it).
-        if (const bool recorded = installed_link(value).has_value(); recorded || is_host_link(value)) {
-            if (!std::filesystem::remove(value, error)) throw ServiceError{error ? host_error(error) : enoent};
-            if (recorded) forget_installed_link(value);
-            invalidate_case_cache(value.parent_path());
-            return std::uint64_t{0};
-        }
-        if (std::filesystem::is_directory(value, error)) throw ServiceError{eisdir};
-        if (!std::filesystem::remove(value, error)) throw ServiceError{error ? host_error(error) : enoent};
-        invalidate_case_cache(value.parent_path());
-        notify_vnode_path(value, 0x1);
+        remove_path(filesystem_path(m, s.x[0]), false);
         return std::uint64_t{0};
     });
     install("_rmdir", [this](auto& s, auto& m) {
         const auto value = path(m, s.x[0]);
         if (is_random_device(value)) throw ServiceError{enotdir};
         refuse_read_only(value);
-        std::error_code error;
-        if (!std::filesystem::is_directory(value, error)) throw ServiceError{error ? host_error(error) : enotdir};
-        if (!std::filesystem::remove(value, error)) throw ServiceError{error ? host_error(error) : enoent};
-        invalidate_case_cache(value.parent_path());
-        notify_vnode_path(value, 0x1);
+        remove_path(value, true);
         return std::uint64_t{0};
     });
     install("_rename", [this](auto& s, auto& m) {
@@ -862,8 +914,6 @@ void DarwinServices::Impl::install_all() {
     context.calling_engine().write64(canary, 0x8a13be027ff30000ULL);
     context.install_export(std::string(system_library), "___stack_chk_guard", {canary, ExportKind::data});
     // libm: install_darwin_numeric (misc/numeric_math.cpp).
-    const bool fork_sections = host::process::environment("ALCHEMY_FORK_MODE") == "process" &&
-                               engine_can_stop<transmute::ReferenceEngine>;
     install("_mmap", [this, fork_sections](auto& s, auto& m) {
         constexpr std::uint64_t map_shared = 1, map_private = 2, map_anonymous = 0x1000;
         auto flags = s.x[3];
@@ -1077,6 +1127,10 @@ std::uint64_t DarwinServices::Impl::syscall(std::uint64_t number, transmute::Cpu
 DarwinServices::DarwinServices(ProcessContext& context) : impl_(std::make_unique<Impl>(context)) { install(); }
 DarwinServices::~DarwinServices() = default;
 void DarwinServices::install() { impl_->install_all(); }
+void DarwinServices::initialize_environment() {
+    if (!impl_->environment_array && !impl_->context.main_engine().read64(impl_->environment_cell))
+        impl_->update_environment();
+}
 bool DarwinServices::handles_syscall(std::uint64_t number) const noexcept {
     switch (number) {
     case 1: return impl_->fork_child_handles_exit();   // _exit on the child side of an emulated fork

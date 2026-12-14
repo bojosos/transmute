@@ -5,6 +5,21 @@
 
 namespace alchemy {
 
+std::optional<std::string> darwin_sysctl_text(std::string_view name) {
+    // vm.loadavg is a struct, not a string or integer.
+    if (name == "vm.loadavg" || name.find('=') != name.npos) return std::nullopt;
+    const auto value = sysctl_named(name);
+    if (!value || value->bytes.empty()) return std::nullopt;
+    const auto& bytes = value->bytes;
+    if (value->integer) {
+        std::uint64_t number = 0;
+        for (auto i = bytes.rbegin(); i != bytes.rend(); ++i) number = (number << 8) | *i;
+        return std::to_string(number);
+    }
+    if (bytes.back() != 0 || std::find(bytes.begin(), bytes.end(), 0) != bytes.end() - 1) return std::nullopt;
+    return std::string(bytes.begin(), bytes.end() - 1);
+}
+
 void DarwinServices::Impl::install_process_identity() {
     // Nonprivileged virtual Darwin identity (uid/gid 1000). ALCHEMY_SUPERUSER=1
     // in the guest environment runs the process as root (uid/gid 0), the
@@ -33,8 +48,8 @@ void DarwinServices::Impl::install_process_identity() {
     }, 0);
     install("_uname", [](auto& s, auto& m) {
         validate(m, s.x[0], 5 * 256, true); m.fill_bytes(s.x[0], 0, 5 * 256);
-        const std::array<std::string_view, 5> fields{"Darwin", "alchemy", darwin_release, "Alchemy compatibility profile", "arm64"};
-        for (std::size_t index = 0; index < fields.size(); ++index) put_text(m, s.x[0] + index * 256, fields[index]);
+        for (std::size_t index = 0; index < darwin_utsname.size(); ++index)
+            put_text(m, s.x[0] + index * 256, darwin_utsname[index]);
         return std::uint64_t{0};
     });
     const auto pathconf = [](std::uint64_t name) -> std::uint64_t {

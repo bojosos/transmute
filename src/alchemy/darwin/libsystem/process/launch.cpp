@@ -1,7 +1,9 @@
 // Darwin child processes over host::process: launch specification, target
 // resolution, process creation in a kill-on-close job, and the built-in
 // shell (include/alchemy/darwin_process.hpp, docs/ALCHEMY_PROCESS.md).
+#ifndef _CRT_SECURE_NO_WARNINGS
 #define _CRT_SECURE_NO_WARNINGS
+#endif
 #include "alchemy/darwin_process.hpp"
 #include "alchemy/darwin/libsystem/errno.hpp"
 #include "alchemy/host/files.hpp"
@@ -229,9 +231,13 @@ bool is_env_path(std::string_view path) { return path == "/usr/bin/env" || path 
 // launchctl: only "asuser <uid> <program> [arguments]" (resolve_exec).
 bool is_launchctl_path(std::string_view path) { return path == "/bin/launchctl"; }
 // macOS system programs Alchemy answers itself (run_child_tool): their guest
-// binaries do not exist, but installers call them.
+// binaries do not exist, but guest build systems and installers call them.
 std::string_view system_tool(std::string_view path) {
     if (path == "/bin/echo") return "echo";
+    if (path == "/usr/bin/uname") return "uname";
+    if (path == "/usr/bin/sw_vers") return "sw_vers";
+    if (path == "/usr/sbin/sysctl") return "sysctl";
+    if (path == "/usr/bin/vm_stat") return "vm_stat";
     if (path == "/usr/sbin/lsof" || path == "/usr/bin/lsof") return "lsof";
     if (path == "/usr/bin/grep" || path == "/bin/grep") return "grep";
     if (path == "/usr/libexec/ApplicationFirewall/socketfilterfw") return "socketfilterfw";
@@ -551,6 +557,7 @@ static SpawnedProcess spawn_once(const SpawnRequest& request, std::span<const ho
     for (const auto& section : sections) options.inherit.push_back(section.get());
     options.new_group = request.new_session || request.new_group;
     options.suspended = true;
+    options.exit_channel_option = "--alchemy-child-status";
     // The root of an Alchemy process tree (started from the host) puts its children in its
     // kill-on-close job, and their descendants join it too (nested jobs), so nothing outlives
     // the tree. Deeper processes don't add their own: as on Darwin, a child outlives the

@@ -13,6 +13,7 @@ namespace {
 struct Table {
     std::mutex mutex;
     bool loaded{};
+    std::string root;
     std::optional<std::filesystem::path> file;
     std::map<std::string, std::pair<std::string, std::string>> links;   // key -> (host text, target)
 };
@@ -43,8 +44,10 @@ std::string key_of(const std::string& text) {
 
 // Fields are tab-separated; link text with a tab or newline is never recorded.
 void load(Table& t) {
-    if (t.loaded) return;
+    const auto& current = guest_root_mapping().host_generic;
+    if (t.loaded && t.root == current) return;
     t.loaded = true;
+    t.root = current;
     t.links.clear();
     const auto root = configured_alchemy_root();
     t.file = root ? std::optional(*root / ".alchemy" / "symlinks.tsv") : std::nullopt;
@@ -86,6 +89,21 @@ std::optional<std::string> symlink_record(const std::filesystem::path& host) {
     const auto found = t.links.find(key_of(host_text(host)));
     if (found == t.links.end()) return std::nullopt;
     return found->second.second;
+}
+
+std::vector<std::string> symlink_record_names(const std::filesystem::path& directory) {
+    auto& t = table();
+    std::lock_guard lock(t.mutex);
+    load(t);
+    if (t.links.empty()) return {};
+    auto prefix = key_of(host_text(directory));
+    if (!prefix.ends_with('/')) prefix += '/';
+    std::vector<std::string> names;
+    for (auto it = t.links.lower_bound(prefix); it != t.links.end() && it->first.starts_with(prefix); ++it) {
+        if (it->first.size() > prefix.size() && it->first.find('/', prefix.size()) == std::string::npos)
+            names.push_back(it->second.first.substr(prefix.size()));  // preserve the guest's spelling
+    }
+    return names;
 }
 
 bool add_symlink_record(const std::filesystem::path& host, const std::string& target) {

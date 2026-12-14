@@ -8,7 +8,7 @@
 namespace alchemy {
 
 class ForkSnapshot {
-    static constexpr std::uint64_t version = 0x324b524f464d4c41ULL;
+    static constexpr std::uint64_t version = 0x334b524f464d4c41ULL;
     static constexpr std::size_t max_ranges = 65536;
     using Memory = transmute::GuestMemory;
     using Range = std::pair<std::uint64_t, std::uint64_t>;
@@ -307,6 +307,7 @@ public:
         for (const auto& reg : s.v) { out.word(reg[0]); out.word(reg[1]); }
         out.word(s.nzcv); out.word(s.fpcr); out.word(s.fpsr);
         out.word(context.startup_argc); out.word(context.startup_argv);
+        out.word(engine.read64(services.environment_cell));
         out.bytes(engine, s.sp, upper - s.sp);
         for (const auto& image : images) {
             out.word(image.end); out.word(image.module_id);
@@ -374,6 +375,7 @@ public:
         state.pc = state.x[30];
         state.nzcv = in.count(UINT32_MAX); state.fpcr = in.count(UINT32_MAX); state.fpsr = in.count(UINT32_MAX);
         context.startup_argc = in.word(); context.startup_argv = in.word();
+        const auto environment = in.word();
         engine.write_bytes(state.sp, in.take(bounds.second - state.sp));
         for (const auto& image : images) {
             in.expect(image.end, "image end"); in.expect(image.module_id, "module ID");
@@ -422,6 +424,10 @@ public:
         alt.base = in.word(); alt.size = in.word(); alt.disabled = in.count(1) != 0;
         for (auto& id : services.credential_ids) id = in.count(UINT32_MAX);
         if (!in.data.empty()) Reader::bad();
+        // The vector and its strings live in the restored private heap or
+        // in guest memory supplied by a caller through *_NSGetEnviron().
+        // Bind the original pointer without overwriting the caller's data.
+        engine.write64(services.environment_cell, environment);
         if constexpr (requires { engine.resume_fork(state); }) engine.resume_fork(state);
         else throw std::runtime_error("process fork requires alchemy-fx");
     }

@@ -21,15 +21,7 @@ void DarwinServices::Impl::install_extra() {
     install("_openat", [this](auto& s, auto& m) { return static_cast<std::uint64_t>(open_path(path_at(m, s.x[0], s.x[1]), s.x[2], (s.x[2] & 0x200) ? m.read64(s.sp) : 0666)); });
     install("_unlinkat", [this](auto& s, auto& m) {
         if (s.x[2] != 0 && s.x[2] != 0x80) throw ServiceError{einval};
-        const auto name = filesystem_path_at(m, s.x[0], s.x[1]);
-        std::error_code error;
-        const auto directory = std::filesystem::is_directory(name, error);
-        if (error) throw ServiceError{host_error(error)};
-        if (directory && !s.x[2]) throw ServiceError{eisdir};
-        if (!directory && s.x[2]) throw ServiceError{enotdir};
-        if (!std::filesystem::remove(name, error)) throw ServiceError{error ? host_error(error) : enoent};
-        invalidate_case_cache(name.parent_path());
-        notify_vnode_path(name, 0x1);
+        remove_path(filesystem_path_at(m, s.x[0], s.x[1]), s.x[2] != 0);
         return std::uint64_t{0};
     });
     install("_fdopendir", [this](auto& s, auto& m) { const auto record = file(static_cast<int>(s.x[0])); if (!record->directory) throw ServiceError{enotdir}; return new_directory(m, record->path, static_cast<int>(s.x[0])); }, 0);
@@ -180,16 +172,11 @@ void DarwinServices::Impl::install_extra() {
         invalidate_case_cache(target.parent_path());
         return std::uint64_t{0};
     });
-    install("_symlink", [this](auto& s, auto& m) {
-        const auto target = text(m, s.x[0]);
-        auto value = std::filesystem::path(std::u8string(reinterpret_cast<const char8_t*>(target.data()), target.size()));
-#ifdef _WIN32
-        if (value.has_root_directory() && !value.has_root_name())
-            value = translate_path(target);
-#endif
-        if (is_random_device(value)) throw ServiceError{enosys};
-        const auto link = filesystem_path(m, s.x[1]);
+    const auto make_link = [this](const std::string& target, const std::filesystem::path& link) {
         if (target.empty()) throw ServiceError{enoent};
+        auto value = std::filesystem::path(std::u8string(reinterpret_cast<const char8_t*>(target.data()), target.size()));
+        if (value.has_root_directory() || value.has_root_name()) value = translate_path(target);
+        if (is_random_device(value)) throw ServiceError{enosys};
         if (libsystem::symlink_record(link)) throw ServiceError{eexist};
         std::error_code error; std::filesystem::create_symlink(value, link, error);
         if (!error) { invalidate_case_cache(link.parent_path()); return std::uint64_t{0}; }
@@ -201,11 +188,12 @@ void DarwinServices::Impl::install_extra() {
         const auto record = [&] {
             { std::error_code parent; if (!std::filesystem::is_directory(link.parent_path(), parent)) throw ServiceError{enoent}; }
             if (!libsystem::add_symlink_record(link, target)) throw ServiceError{eexist};
+            invalidate_case_cache(link.parent_path());
             return std::uint64_t{0};
         };
         if (!configured_alchemy_root()) return record();
         auto relative = target;
-        if (!target.empty() && target.front() == '/') {
+        if (target.front() == '/') {
             const auto host_target = translate_path(target);
             relative = path_text(host_target.lexically_relative(link.parent_path()));
             if (relative.empty()) return record();
@@ -219,78 +207,130 @@ void DarwinServices::Impl::install_extra() {
         }
         invalidate_case_cache(link.parent_path());
         return std::uint64_t{0};
+    };
+    install("_symlink", [this, make_link](auto& s, auto& m) {
+        return make_link(text(m, s.x[0]), filesystem_path(m, s.x[1]));
     });
-    install("_readlink", [this](auto& s, auto& m) {
-        if (!s.x[2]) throw ServiceError{einval};
-        if (is_random_device(path(m, s.x[0]))) throw ServiceError{einval};
+    install("_symlinkat", [this, make_link](auto& s, auto& m) {
+        return make_link(text(m, s.x[0]), filesystem_path_at(m, s.x[1], s.x[2]));
+    });
+    const auto read_link = [](auto& m, const std::filesystem::path& name, std::uint64_t buffer, std::uint64_t size) {
+        if (!size || is_random_device(name)) throw ServiceError{einval};
         std::string value;
-        if (const auto record = libsystem::symlink_record(path(m, s.x[0]))) value = *record;
-        else if (const auto recorded = installed_link(path(m, s.x[0]))) value = recorded->target;
+        if (const auto record = libsystem::symlink_record(name)) value = *record;
+        else if (const auto recorded = installed_link(name)) value = recorded->target;
         else {
-            std::error_code error; const auto target = std::filesystem::read_symlink(path(m, s.x[0]), error);
+            std::error_code error; const auto target = std::filesystem::read_symlink(name, error);
             if (error) throw ServiceError{host_error(error)};
             value = target.is_absolute() ? guest_path_string(target) : path_text(target);
         }
-        const auto count = static_cast<std::size_t>(std::min<std::uint64_t>(value.size(), s.x[2]));
-        m.write_bytes(s.x[1], std::span(reinterpret_cast<const std::uint8_t*>(value.data()), count));
+        const auto count = static_cast<std::size_t>(std::min<std::uint64_t>(value.size(), size));
+        validate(m, buffer, count, true);
+        m.write_bytes(buffer, std::span(reinterpret_cast<const std::uint8_t*>(value.data()), count));
         return static_cast<std::uint64_t>(count);
+    };
+    install("_readlink", [this, read_link](auto& s, auto& m) {
+        return read_link(m, path(m, s.x[0]), s.x[1], s.x[2]);
+    });
+    install("_readlinkat", [this, read_link](auto& s, auto& m) {
+        return read_link(m, path_at(m, s.x[0], s.x[1]), s.x[2], s.x[3]);
     });
     install("_realpath", [this](auto& s, auto& m) {
         if (!s.x[0]) throw ServiceError{einval};
-        const auto raw = text(m, s.x[0]);
-        if (raw.empty()) throw ServiceError{enoent};
-        // POSIX/Darwin realpath must verify intermediate components exist and are
-        // directories BEFORE collapsing ".." (e.g. "/usr/null/.." -> ENOENT).
-        if (raw.find("..") != std::string::npos) {
-            const bool is_abs = !raw.empty() && raw.front() == '/';
-            std::vector<std::string> stack;
-            std::size_t pos = 0;
-            while (pos < raw.size()) {
-                while (pos < raw.size() && raw[pos] == '/') ++pos;
-                if (pos >= raw.size()) break;
-                const auto slash = raw.find('/', pos);
-                const auto part = raw.substr(pos, slash == std::string::npos ? std::string::npos : slash - pos);
-                pos = slash == std::string::npos ? raw.size() : slash + 1;
-                if (part == ".") continue;
-                if (part == "..") {
-                    if (!stack.empty()) {
-                        std::string prefix = is_abs ? "/" : "";
-                        for (std::size_t i = 0; i < stack.size(); ++i) {
-                            if (i) prefix.push_back('/');
-                            prefix += stack[i];
-                        }
-                        if (prefix != "/" && !(prefix == "/Volumes" && !guest_root_mapping().host_generic.empty())) {
-                            const auto host_prefix = translate_path(prefix);
-                            std::error_code ec;
-                            const auto st = std::filesystem::status(host_prefix, ec);
-                            if (ec || !std::filesystem::exists(st)) throw ServiceError{ec ? host_error(ec) : enoent};
-                            if (!std::filesystem::is_directory(st)) throw ServiceError{enotdir};
-                        }
-                        stack.pop_back();
-                    }
+        constexpr std::uint32_t eloop = 62, enametoolong = 63;
+        auto pending = text(m, s.x[0]);
+        if (pending.empty()) throw ServiceError{enoent};
+        if (pending.size() >= 1024) throw ServiceError{enametoolong};
+#ifdef _WIN32
+        if (pending.size() >= 3 && pending[1] == ':' && (pending[2] == '/' || pending[2] == '\\'))
+            pending = guest_path_string(utf8_path(pending));
+#endif
+        // Guest '/' and '/Volumes' straddle multiple mounts. Resolve each
+        // component in guest space, including links followed by '..', before
+        // asking the host to canonicalize the resulting name.
+        const auto virtual_root = [](const std::string& path) {
+            return path == "/" || (path == "/Volumes" && !guest_root_mapping().host_generic.empty());
+        };
+        std::string value = pending.front() == '/' ? "/" : guest_path_string(translate_path("."));
+        if (value.size() > 1 && value.back() == '/') value.pop_back();
+        bool virtual_executable = false;
+        unsigned links = 0;
+        for (std::size_t next = 0; next < pending.size();) {
+            const auto begin = pending.find_first_not_of('/', next);
+            if (begin == std::string::npos) break;
+            const auto slash = pending.find('/', begin);
+            const auto part = pending.substr(begin, slash - begin);
+            const bool more = slash != std::string::npos;
+            next = more ? slash + 1 : pending.size();
+            if (part == ".") continue;
+            if (part == "..") {
+                if (!virtual_root(value)) {
+                    std::error_code error;
+                    if (!std::filesystem::is_directory(translate_path(value), error))
+                        throw ServiceError{error ? host_error(error) : enotdir};
+                }
+                value.resize(std::max<std::size_t>(1, value.rfind('/')));
+                continue;
+            }
+#ifdef _WIN32
+            // Win32 strips trailing dots and spaces and interprets a backslash
+            // as a separator. Neither may silently name a different guest file.
+            if (part.back() == '.' || part.back() == ' ' || part.find('\\') != std::string::npos)
+                throw ServiceError{enoent};
+#endif
+            auto candidate = (value == "/" ? "/" : value + "/") + part;
+            if (candidate.size() >= 1024) throw ServiceError{enametoolong};
+            if (!virtual_root(candidate)) {
+                const auto host = translate_path(candidate);
+                if (device_node(host)) {
+                    if (more) throw ServiceError{enotdir};
                 } else {
-                    stack.push_back(part);
+                    auto link = libsystem::symlink_record(host);
+                    if (!link) {
+                        if (const auto installed = installed_link(host)) link = installed->target;
+                    }
+                    if (!link) {
+                        std::error_code error;
+                        const auto status = std::filesystem::symlink_status(host, error);
+                        if (!error && std::filesystem::is_symlink(status)) {
+                            const auto target = std::filesystem::read_symlink(host, error);
+                            if (error) throw ServiceError{host_error(error)};
+                            link = target.is_absolute() ? guest_path_string(target) : path_text(target);
+                        } else if (status.type() == std::filesystem::file_type::not_found &&
+                                   (candidate.starts_with("/bin/") || candidate.starts_with("/usr/") || candidate.starts_with("/opt/")) &&
+                                   is_virtual_program(candidate)) {
+                            // stat and access also expose the guest tools that
+                            // exec resolves without a corresponding host file.
+                            if (more) throw ServiceError{enotdir};
+                            virtual_executable = true;
+                        } else if (more && std::filesystem::exists(status) && !std::filesystem::is_directory(status)) {
+                            throw ServiceError{enotdir};
+                        }
+                    }
+                    if (link) {
+                        if (++links > 32) throw ServiceError{eloop};
+                        if (link->empty()) throw ServiceError{enoent};
+                        if (link->front() == '/') value = "/";
+                        pending.replace(0, slash, *link);
+                        if (pending.size() >= 1024) throw ServiceError{enametoolong};
+                        next = 0;
+                        continue;
+                    }
                 }
             }
+            value = std::move(candidate);
         }
-        // The guest root is "/": it maps to the host drive (with the Alchemy root's directories in
-        // it), whose own name would otherwise come back as /Volumes/<drive>.
-        // So is /Volumes, whose host directory is in the Alchemy root.
-        if (!raw.empty() && raw.front() == '/') {
-            auto normalized = std::filesystem::path(raw).lexically_normal().generic_string();
-            if (normalized.size() > 1 && normalized.back() == '/') normalized.pop_back();
-            if (normalized == "/" || (normalized == "/Volumes" && !guest_root_mapping().host_generic.empty())) {
-                const auto address = s.x[1] ? s.x[1] : allocate(normalized.size() + 1);
-                put_text(m, address, normalized);
-                return address;
+        if (!virtual_executable && !virtual_root(value)) {
+            const auto host = translate_path(value);
+            if (!device_node(host)) {
+                std::error_code error;
+                const auto canonical = std::filesystem::canonical(host, error);
+                if (error) throw ServiceError{host_error(error)};
+                value = guest_path_string(resolve_installed_links(canonical));
+                if (value.size() > 1 && value.back() == '/') value.pop_back();
             }
         }
-        const auto name = path(m, s.x[0]);
-        std::error_code error; const auto canonical = is_random_device(name) ? name : std::filesystem::canonical(name, error);
-        if (error) throw ServiceError{host_error(error)};
-        auto value = guest_path_string(is_random_device(name) ? canonical : resolve_installed_links(canonical));
-        if (value.size() > 1 && value.back() == '/') value.pop_back();   // a drive's root (C:/): /Volumes/C
-        if (value.size() >= 1024 && s.x[1]) throw ServiceError{erange};
+        if (value.size() >= 1024) throw ServiceError{enametoolong};
         const auto address = s.x[1] ? s.x[1] : allocate(value.size() + 1);
         put_text(m, address, value);
         return address;
@@ -446,15 +486,7 @@ void DarwinServices::Impl::install_extra() {
         }
         return std::uint64_t{0};
     });
-    install("_fcopyfile", [this](auto& s, auto& m) {
-        if (s.x[0] == s.x[1] || s.x[3] != 8) throw ServiceError{einval};
-        if (s.x[2]) {
-            std::lock_guard lock(mutex);
-            const auto found = copy_states.find(s.x[2]);
-            if (found == copy_states.end()) throw ServiceError{einval};
-            found->second.source_fd = static_cast<std::int32_t>(s.x[0]); found->second.destination_fd = static_cast<std::int32_t>(s.x[1]);
-            found->second.copied = 0; found->second.cloned = false;
-        }
+    const auto copy_file_data = [this](auto& s, auto& m) {
         static_cast<void>(seek(static_cast<int>(s.x[0]), 0, 0)); static_cast<void>(seek(static_cast<int>(s.x[1]), 0, 0));
         const auto buffer = context.allocate_guest(65536);
         try {
@@ -479,6 +511,64 @@ void DarwinServices::Impl::install_extra() {
             }
             context.release_guest(buffer);
         } catch (...) { context.release_guest(buffer); throw; }
+    };
+    install("_fcopyfile", [this, copy_file_data](auto& s, auto& m) {
+        constexpr unsigned acl = 1, stat = 2, xattr = 4, data = 8;
+        const auto flags = static_cast<unsigned>(s.x[3]);
+        if (!flags || (flags & ~(acl | stat | xattr | data)) || s.x[0] == s.x[1]) throw ServiceError{einval};
+        const auto source = file(static_cast<int>(s.x[0])), target = file(static_cast<int>(s.x[1]));
+        if (s.x[2]) {
+            std::lock_guard lock(mutex);
+            const auto found = copy_states.find(s.x[2]);
+            if (found == copy_states.end()) throw ServiceError{einval};
+            found->second.source_fd = static_cast<std::int32_t>(s.x[0]); found->second.destination_fd = static_cast<std::int32_t>(s.x[1]);
+            found->second.copied = 0; found->second.cloned = false;
+        }
+        const auto describe = [](const auto& record) {
+            std::lock_guard lock(record->mutex);
+            if (record->closed) throw ServiceError{ebadf};
+            if (!record->native || record->pipe || record->socket || record->queue) throw ServiceError{einval};
+            const auto info = host::files::metadata(record->native);
+            if (!info) throw ServiceError{file_failure(info.error())};
+            return *info;
+        };
+        const auto before = describe(source), destination = describe(target);
+        if (before.device == destination.device && before.inode == destination.inode) throw ServiceError{einval};
+        if ((flags & data) && (before.directory || destination.directory)) throw ServiceError{eisdir};
+        if (flags & data) copy_file_data(s, m);
+        // The guest ACL provider exposes no extended ACLs. The STAT and
+        // XATTR host operations use paths, so never follow a stale fd name
+        // to an unrelated replacement file.
+        if (!(flags & (stat | xattr))) return std::uint64_t{0};
+        const auto checked_path = [](const auto& record, const auto& expected) {
+            const auto name = path_text(record->path);
+            const auto current = host::files::metadata(name);
+            if (!current) throw ServiceError{file_failure(current.error())};
+            if (current->device != expected.device || current->inode != expected.inode) throw ServiceError{enoent};
+            return name;
+        };
+        refuse_read_only(target->path);
+        const auto to = checked_path(target, destination);
+        const auto require_success = [](const host::Status& result) {
+            if (!result) throw ServiceError{file_failure(result.error())};
+        };
+        if (flags & xattr) {
+            const auto from = checked_path(source, before);
+            const auto names = host::files::list_attributes(from);
+            if (!names) throw ServiceError{file_failure(names.error())};
+            for (const auto& name : *names) {
+                const auto bytes = host::files::get_attribute(from, name);
+                if (!bytes) throw ServiceError{file_failure(bytes.error())};
+                require_success(host::files::set_attribute(to, name, *bytes));
+            }
+        }
+        // Copy timestamps last, after writes to the data and attribute streams.
+        if (flags & stat) {
+            if (before.hidden != destination.hidden) require_success(host::files::set_hidden(to, before.hidden));
+            if (before.created_ns) require_success(host::files::set_creation_time(to, before.created_ns));
+            require_success(host::files::set_times(to, before.accessed_ns, before.modified_ns));
+            if (before.read_only != destination.read_only) require_success(host::files::set_read_only(to, before.read_only));
+        }
         return std::uint64_t{0};
     });
     for (const auto& [alias, original] : std::array<std::pair<const char*, const char*>, 3>{{{"_fseeko", "_fseek"}, {"_ftello", "_ftell"}, {"_lstat$INODE64", "_lstat"}}})
@@ -1019,12 +1109,10 @@ void DarwinServices::Impl::install_python_services() {
     // AT_SYMLINK_NOFOLLOW (0x20): a final symbolic link is checked itself (lrwxr-xr-x, the caller's
     // own), not followed, so F_OK holds for a dangling one.
     install("_faccessat", [this, check_access](auto& s, auto& m) {
-        if (s.x[3] & ~0x30ULL) throw ServiceError{einval};
+        if ((s.x[2] & ~7ULL) || (s.x[3] & ~0x30ULL)) throw ServiceError{einval};
         const auto name = path_at(m, s.x[0], s.x[1]);
-        if (s.x[3] & 0x20) {
-            std::error_code error;
-            if (std::filesystem::is_symlink(std::filesystem::symlink_status(name, error))) return std::uint64_t{0};
-        }
+        if ((s.x[3] & 0x20) && (libsystem::symlink_record(name) || installed_link(name) || is_host_link(name)))
+            return std::uint64_t{0};
         check_access(name, s.x[2]); return std::uint64_t{0};
     });
     install("_chmod", [this](auto& s, auto& m) {
@@ -1046,6 +1134,7 @@ void DarwinServices::Impl::install_python_services() {
     });
     install("_mkdirat", [this](auto& s, auto& m) {
         const auto dir = filesystem_path_at(m, s.x[0], s.x[1]);
+        if (libsystem::symlink_record(dir)) throw ServiceError{eexist};
         const auto created = host::files::create_directory(path_text(dir), false);
         if (!created) throw ServiceError{file_failure(created.error())};
         invalidate_case_cache(dir.parent_path());
@@ -1061,36 +1150,6 @@ void DarwinServices::Impl::install_python_services() {
         std::error_code error; std::filesystem::create_hard_link(filesystem_path_at(m, s.x[0], s.x[1]), dst, error);
         if (error) throw ServiceError{host_error(error)};
         invalidate_case_cache(dst.parent_path());
-        return std::uint64_t{0};
-    });
-    install("_readlinkat", [this](auto& s, auto& m) {
-        if (!s.x[3]) throw ServiceError{einval};
-        if (is_random_device(path_at(m, s.x[0], s.x[1]))) throw ServiceError{einval};
-        std::string value;
-        if (const auto record = libsystem::symlink_record(path_at(m, s.x[0], s.x[1]))) value = *record;
-        else {
-            std::error_code error; const auto target = std::filesystem::read_symlink(path_at(m, s.x[0], s.x[1]), error);
-            if (error) throw ServiceError{host_error(error)};
-            value = target.is_absolute() ? guest_path_string(target) : path_text(target);
-        }
-        const auto count = static_cast<std::size_t>(std::min<std::uint64_t>(value.size(), s.x[3]));
-        validate(m, s.x[2], count, true);
-        m.write_bytes(s.x[2], std::span(reinterpret_cast<const std::uint8_t*>(value.data()), count)); return static_cast<std::uint64_t>(count);
-    });
-    install("_symlinkat", [this](auto& s, auto& m) {
-        const auto value = text(m, s.x[0]);
-        auto target = std::filesystem::path(std::u8string(reinterpret_cast<const char8_t*>(value.data()), value.size()));
-        if (target.has_root_directory() || target.has_root_name()) target = translate_path(value);
-        if (is_random_device(target)) throw ServiceError{enosys};
-        const auto link = filesystem_path_at(m, s.x[1], s.x[2]);
-        if (libsystem::symlink_record(link)) throw ServiceError{eexist};
-        std::error_code error; std::filesystem::create_symlink(target, link, error);
-        if (!error) { invalidate_case_cache(link.parent_path()); return std::uint64_t{0}; }
-        // As symlink(2): a link the host cannot create is a symlink record.
-        { std::error_code existing; if (std::filesystem::exists(std::filesystem::symlink_status(link, existing))) throw ServiceError{eexist}; }
-        { std::error_code parent; if (!std::filesystem::is_directory(link.parent_path(), parent)) throw ServiceError{enoent}; }
-        if (value.empty() || !libsystem::add_symlink_record(link, value)) throw ServiceError{host_error(error)};
-        invalidate_case_cache(link.parent_path());
         return std::uint64_t{0};
     });
     // Reuse the established checked Darwin layouts by calling the existing

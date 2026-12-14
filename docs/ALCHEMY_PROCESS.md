@@ -85,6 +85,12 @@ guest job-control changes into Darwin wait results.
 | Ended by a signal's default action after `kill`, `raise` or a fatal guest fault | `WIFSIGNALED`, `WTERMSIG`. The child exits with `0x41430000 \| signal`. A top-level process keeps the shell status 128 + signal. |
 | Host crash (NTSTATUS) | `WIFSIGNALED`: SIGSEGV, SIGILL, SIGFPE, SIGINT or SIGABRT, otherwise SIGKILL |
 
+Linux preserves only eight exit bits. Cooperating Alchemy children also
+report the full status over the launch socket, so a signal can be
+distinguished from an ordinary exit with code 9 or 137. Direct parent
+termination records the first accepted request. A separate sibling's
+forced termination on Linux can still lose the original guest signal.
+
 - `waitpid`, `wait3` and `wait4` accept `WNOHANG`, `WUNTRACED` and
   `WCONTINUED`. A stop or continuation is reported once and leaves the
   child available for a later exit wait.
@@ -278,6 +284,11 @@ mappings, and the parent can collect status with `waitpid`.
   heap allocations, thread-local blocks and finalizers, registered pthread
   keys with their values and destructors, and supported private VM mappings.
   The child rebuilds loader-owned bindings and TLS descriptors.
+* The mutable environment vector and strings occupy tracked guest heap
+  blocks. A pointer returned by `getenv` before the fork stays valid in the
+  child. The snapshot also preserves a caller-supplied `*_NSGetEnviron()`
+  vector in the saved stack, heap or writable image data. Changing the
+  number or size of entries no longer moves the child's pthread handle.
 * The child inherits descriptors including their `FD_CLOEXEC` flags, signal
   dispositions and mask, the inactive alternate stack and guest credentials.
   Pending signals start empty. Shared file and anonymous mappings use inherited
@@ -300,6 +311,13 @@ enabled, run them from a Windows Release build using PowerShell.
 cmake --build build --config Release --target alchemy_process_model_tests
 ctest --test-dir build -C Release -R "^alchemy_fork_.*_fx$" --output-on-failure
 ```
+
+The Windows `alchemy_sdk_staged` test also builds
+[`fork_environment.c`](../tests/sdk/fork_environment.c) and runs it in both
+fork modes at two load addresses. It checks cached environment pointers in
+process mode, replacing and restoring a vector after a failed `execvp`,
+passing an explicit environment to `execve`, and the parent's subsequent
+`posix_spawn`.
 
 ### Default worker mode
 
@@ -329,6 +347,13 @@ ctest --test-dir build -C Release -R "^alchemy_fork_.*_fx$" --output-on-failure
    after it started a grandchild with a nested fork, `fork()` returns a pseudo
    pid. `waitpid` also reports an isolated child's exit or fatal signal
    under its pseudo pid when no exec occurred.
+
+The worker inherits the active environment. Calling `_NSGetEnviron()` in
+the child returns a private cell with its own vector and strings. Rust can
+replace that vector before `execvp`, and a failed exec leaves it available
+for restoration. `getenv`, `setenv` and `unsetenv` use the worker's active
+vector. Direct writes through the global `environ` symbol or through raw
+pointers saved before fork can still touch parent memory in worker mode.
 
 The child starts with no pending signals. `getpid()` in the worker returns
 the pseudo pid and `getppid()` returns the caller's pid. The child's
@@ -482,6 +507,11 @@ gives `system()` and `popen()` a real pid and the usual status.
   `export`, `unset` and `exec`, plus `command -v NAME`, `getconf ARG_MAX`
   (1048576) and `ps` (the header only: no process is visible).
 - A guest can also spawn `/bin/echo` directly. Its arguments stay literal.
+- The guest tools `/usr/bin/uname`, `/usr/bin/sw_vers` and
+  `/usr/sbin/sysctl` describe the emulated Darwin system. The read-only
+  `sysctl` subset accepts `-n` and `-q` and reports unknown names as
+  failures. `/usr/bin/vm_stat` supplies a single page-count snapshot with
+  zeroes for unavailable inactive and wired counts.
 - `test` and `[ ... ]` accept strings, `-n`, `-z`, string equality and inequality,
   signed integer comparisons and negation. A false condition returns 1.
   Malformed and unsupported expressions, including file tests, return 2.

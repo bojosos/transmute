@@ -169,6 +169,8 @@ struct SpawnedProcess {
 void acknowledge_fork(const ChildLaunch& launch);
 // Runs a built-in tool child (no guest code). Returns its exit code.
 [[nodiscard]] int run_child_tool(const ChildLaunch& launch, const std::vector<std::string>& launch_options);
+// Format the same read-only scalar values that guests see through sysctlbyname.
+[[nodiscard]] std::optional<std::string> darwin_sysctl_text(std::string_view name);
 
 // ---- descriptors of the root process ---------------------------------------------------------
 // The launcher's `--fd N=MODE:TARGET` (the analogue of a shell's N< N> N>> N<>

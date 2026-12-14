@@ -91,6 +91,7 @@ def verify(sdk, temp, engine, compiler, linker, env, blender_source, llvm_source
         (tests / "objc_lifetime.m", ["-fno-objc-exceptions"], ["Foundation"], "SDK Objective-C lifetime passed"),
         (tests / "oslog.m", ["-fno-objc-exceptions", "-fblocks"], ["Foundation", "OSLog"], "SDK oslog passed"),
         (tests / "posix.c", ["-std=c11"], [], "SDK POSIX passed"),
+        (tests / "fork_environment.c", ["-std=c11"], [], "SDK fork environment passed"),
         (tests / "aio.c", ["-std=c11"], [], "SDK asynchronous I/O passed"),
         (tests / "calendar.c", ["-std=c11"], [], "SDK calendar passed"),
         (tests / "math.c", ["-std=c11", "-fno-builtin"], [], "SDK math passed"),
@@ -147,13 +148,10 @@ def verify(sdk, temp, engine, compiler, linker, env, blender_source, llvm_source
          "SDK Vision passed"),
     ]
 
-    def link_and_run(name, objects, libraries, marker):
-        subprocess.run([linker, "-arch", "arm64", "-platform_version", "macos", "11.0", "11.0",
-                        "-syslibroot", sdk, "-e", "_main", "-fixup_chains", *objects, *libraries,
-                        "-lSystem", "-o", app], check=True, env=env)
+    def run_at_both_addresses(name, marker, guest_env):
         outputs = []
         for args in ([], ["--load-base", "0x120000000"]):
-            run = subprocess.run([engine, *args, app], env=env, text=True, stdout=subprocess.PIPE,
+            run = subprocess.run([engine, *args, app], env=guest_env, text=True, stdout=subprocess.PIPE,
                                  timeout=60)
             if run.returncode:
                 address = args[-1] if args else "default"
@@ -165,6 +163,17 @@ def verify(sdk, temp, engine, compiler, linker, env, blender_source, llvm_source
         if outputs != [marker + "\n"] * 2:
             raise RuntimeError(f"{name}: unexpected SDK probe outputs {outputs!r}")
         print(f"Linked and ran {name} at both load addresses.")
+
+    def link_and_run(name, objects, libraries, marker):
+        subprocess.run([linker, "-arch", "arm64", "-platform_version", "macos", "11.0", "11.0",
+                        "-syslibroot", sdk, "-e", "_main", "-fixup_chains", *objects, *libraries,
+                        "-lSystem", "-o", app], check=True, env=env)
+        if name != "fork_environment.c":
+            run_at_both_addresses(name, marker, env)
+            return
+        run_at_both_addresses(f"{name} (worker)", marker, dict(env, ALCHEMY_FORK_MODE="worker"))
+        if os.name == "nt" and engine.name.lower() == "alchemy-fx.exe":
+            run_at_both_addresses(f"{name} (process)", marker, dict(env, ALCHEMY_FORK_MODE="process"))
 
     for source, options, frameworks, marker in cases:
         subprocess.run([*flags, "-O1", "-fno-exceptions", *options, "-c", source, "-o", obj],

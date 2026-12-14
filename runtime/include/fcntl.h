@@ -22,6 +22,7 @@
 #define F_DUPFD_CLOEXEC 67
 #define FD_CLOEXEC 1
 #define AT_FDCWD (-2)
+#define AT_EACCESS 0x10
 #define AT_SYMLINK_NOFOLLOW 0x20
 #define AT_REMOVEDIR 0x80
 #ifdef __cplusplus

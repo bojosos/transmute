@@ -729,12 +729,13 @@ inline std::optional<SysctlValue> sysctl_named(std::string_view name) {
 }
 // Fixed Darwin MIB numbers; int widths follow the numeric interface.
 struct SysctlMib { int top, second; std::string_view name; unsigned width; };
-inline constexpr std::array<SysctlMib, 18> sysctl_mibs{{
+inline constexpr std::array<SysctlMib, 21> sysctl_mibs{{
     {6, 1, "hw.machine", 0}, {6, 2, "hw.model", 0}, {6, 3, "hw.ncpu", 4}, {6, 4, "hw.byteorder", 4},
     {6, 7, "hw.pagesize", 4}, {6, 16, "hw.cachelinesize", 4}, {6, 17, "hw.l1icachesize", 4},
     {6, 18, "hw.l1dcachesize", 4}, {6, 20, "hw.l2cachesize", 4}, {6, 24, "hw.memsize", 8},
     {6, 25, "hw.activecpu", 4}, {1, 1, "kern.ostype", 0}, {1, 2, "kern.osrelease", 0},
-    {1, 4, "kern.version", 0}, {1, 8, "kern.argmax", 4}, {1, 10, "kern.hostname", 0}, {1, 65, "kern.osversion", 0},
+    {1, 3, "kern.osrevision", 4}, {1, 4, "kern.version", 0}, {1, 7, "kern.maxfiles", 4},
+    {1, 8, "kern.argmax", 4}, {1, 10, "kern.hostname", 0}, {1, 29, "kern.maxfilesperproc", 4}, {1, 65, "kern.osversion", 0},
     {2, 2, "vm.loadavg", 0}}};
 // Names without fixed numbers get private MIBs {sysctl_private, index}.
 inline constexpr int sysctl_private = 0x414c;
@@ -1685,10 +1686,12 @@ public:
         bool utf8{};                              // encoding bound when the stream becomes wide
     };
     struct Directory {
-        std::vector<std::filesystem::directory_entry> entries;
+        struct Entry { std::string name; std::uint8_t type; };
+        std::vector<Entry> entries;
         std::size_t at{};
         std::uint64_t buffer{};
         std::optional<int> descriptor;
+        void snapshot(const std::filesystem::path& directory);
         std::size_t size() const { return entries.size() + 2; }   // include "." and ".."
         std::uint64_t read(transmute::GuestMemory& memory, std::uint64_t address);
     };
@@ -1745,6 +1748,7 @@ public:
     std::array<bool, 3> standard_cloexec{};
     std::array<std::uint64_t, 3> standard_streams{};
     bool installed{};
+    const bool process_fork = host::process::environment("ALCHEMY_FORK_MODE") == "process";
     struct SignalAction { std::uint64_t handler{}; std::uint32_t mask{}, flags{}; };
     std::array<SignalAction, 32> signal_actions{};
     std::map<std::uint64_t, std::uint32_t> signal_masks;
@@ -2459,6 +2463,9 @@ public:
     std::filesystem::path path_at(transmute::GuestMemory& memory, std::uint64_t descriptor, std::uint64_t address,
                                   CaseResolveMode mode = CaseResolveMode::full) {
         const auto value = text(memory, address);
+        // Joining an empty name to a directory descriptor would operate on
+        // the directory itself. Darwin's *at calls require a nonempty path.
+        if (value.empty()) throw ServiceError{enoent};
         const auto candidate = std::filesystem::path(std::u8string(reinterpret_cast<const char8_t*>(value.data()), value.size()));
         if (candidate.is_absolute() || candidate.has_root_directory() || candidate.has_root_name() || static_cast<std::int32_t>(descriptor) == -2)
             return path(memory, address, mode);
@@ -2480,9 +2487,7 @@ public:
     std::uint64_t new_directory(transmute::GuestMemory& memory, const std::filesystem::path& directory_path, std::optional<int> descriptor = {}) {
         if (is_random_device(directory_path)) throw ServiceError{enotdir};
         Directory value;
-        std::error_code error;
-        for (std::filesystem::directory_iterator it(directory_path, error), end; !error && it != end; it.increment(error)) value.entries.push_back(*it);
-        if (error) throw ServiceError{host_error(error)};
+        value.snapshot(directory_path);
         const auto address = context.allocate_guest(16);
         std::optional<int> owned_descriptor;
         try {
@@ -2677,18 +2682,13 @@ public:
         // EVFILT_VNODE); it opens like O_RDONLY and never blocks deletion.
         constexpr std::uint64_t supported = 3 | 4 | 8 | 0x100 | 0x200 | 0x400 | 0x800 | 0x1000000 | 0x100000 | 0x20000 | 0x8000;
         if ((flags & ~supported) || (flags & 3) == 3) throw ServiceError{einval};
-        // O_NOFOLLOW: a symbolic link (or junction, or recorded run-time link) as
-        // the last component fails with ELOOP. Python's tempfile opens with it.
-        if (flags & 0x100) {
-            std::error_code error;
-            const auto type = std::filesystem::symlink_status(name, error).type();
-#ifdef _WIN32
-            const bool junction = type == std::filesystem::file_type::junction;
-#else
-            const bool junction = false;
-#endif
-            if (!error && (type == std::filesystem::file_type::symlink || junction || installed_link(name)))
-                throw ServiceError{62};
+        // A dangling link also occupies its name, including when it exists
+        // only in the guest link table. O_EXCL|O_CREAT takes precedence over
+        // O_NOFOLLOW so the host cannot create a file shadowing that link.
+        const bool exclusive_create = (flags & 0xa00) == 0xa00;
+        if (exclusive_create || (flags & 0x100)) {
+            if (libsystem::symlink_record(name) || installed_link(name) || is_host_link(name))
+                throw ServiceError{exclusive_create ? eexist : 62u};
             flags &= ~std::uint64_t{0x100};
         }
         if (overlay) mode &= ~overlay->umask;
@@ -2974,25 +2974,29 @@ public:
         std::uint64_t prefix = 0;
         { std::lock_guard lock(mutex); auto& current = streams.at(stream_address);
           if (size && current.pushed != -1) { memory.write8(address, static_cast<std::uint8_t>(current.pushed)); current.pushed = -1; prefix = 1; } }
+        auto total = prefix;
         try {
-            std::uint64_t count = 0;
-            if (value.backend) {
-                // A backend (a funopen read function) may return less than asked before its end.
-                while (count < size - prefix) {
-                    const auto got = value.backend->read(memory, address + prefix + count, size - prefix - count);
-                    if (!got) break;
-                    count += got;
+            // A short pipe, socket or funopen read is not EOF. Keep the
+            // stream lock across refills, including any ungetc prefix.
+            while (total < size) {
+                const auto got = value.backend
+                    ? value.backend->read(memory, address + total, size - total)
+                    : read(memory, value.descriptor, address + total, size - total);
+                if (!got) {
+                    std::lock_guard lock(mutex); streams.at(stream_address).eof = true;
+                    memory.write8(stream_address + 16, static_cast<std::uint8_t>(memory.read8(stream_address + 16) | 0x20U));
+                    break;
                 }
-            } else count = read(memory, value.descriptor, address + prefix, size - prefix);
-            if (count < size - prefix) {
-                std::lock_guard lock(mutex); streams.at(stream_address).eof = true;
-                memory.write8(stream_address + 16, static_cast<std::uint8_t>(memory.read8(stream_address + 16) | 0x20U));
+                total += got;
             }
-            return prefix + count;
-        } catch (const ServiceError&) {
-            std::lock_guard lock(mutex); streams.at(stream_address).error = true;
-            memory.write8(stream_address + 16, static_cast<std::uint8_t>(memory.read8(stream_address + 16) | 0x40U)); throw;
+        } catch (const ServiceError& error) {
+            { std::lock_guard lock(mutex); streams.at(stream_address).error = true; }
+            memory.write8(stream_address + 16, static_cast<std::uint8_t>(memory.read8(stream_address + 16) | 0x40U));
+            if (!total) throw;
+            // fread still returns the complete items preceding this error.
+            context.set_errno(error.value);
         }
+        return total;
     }
     // Writes and seeks of a stream: its descriptor's, or its backend's.
     std::uint64_t stream_write(transmute::GuestMemory& memory, const Stream& value, std::uint64_t address, std::uint64_t size) {
@@ -3083,6 +3087,11 @@ public:
             throw;
         }
     }
+    // A process fork must retain pointers cached before fork, even to old
+    // strings and vectors. Its snapshot already records live heap blocks.
+    std::uint64_t environment_storage(std::uint64_t size) {
+        return process_fork ? allocate(size) : context.allocate_guest(size);
+    }
     // The guest copy of one "NAME=value" string (the caller holds `mutex`). Copies live as long as the
     // process, as getenv's results may still be in use, and come from 64 KiB blocks: a mapping of its
     // own per string was a host mapping for every value a setenv loop wrote.
@@ -3090,10 +3099,10 @@ public:
         if (const auto found = environment_strings.find(value); found != environment_strings.end()) return found->second;
         const auto size = (static_cast<std::uint64_t>(value.size()) + 1 + 7) & ~std::uint64_t{7};
         std::uint64_t address;
-        if (size > 4096) address = context.allocate_guest(size);
+        if (size > 4096) address = environment_storage(size);
         else {
             if (size > environment_pool_left) {
-                environment_pool = context.allocate_guest(64 * 1024);
+                environment_pool = environment_storage(64 * 1024);
                 environment_pool_left = 64 * 1024;
             }
             address = environment_pool;
@@ -3114,7 +3123,7 @@ public:
         // over a minute.) A grown-out array stays mapped: another thread may still be reading it.
         if (values.size() + 1 > environment_capacity) {
             const auto capacity = std::max<std::uint64_t>(64, (values.size() + 1) * 2);
-            environment_array = context.allocate_guest(capacity * 8);
+            environment_array = environment_storage(capacity * 8);
             environment_capacity = capacity;
         }
         for (std::size_t index = 0; index < values.size(); ++index) memory.write64(environment_array + index * 8, values[index]);
@@ -3195,7 +3204,7 @@ public:
         }
         permissions |= (permissions & 0700) >> 3;
         permissions |= (permissions & 0700) >> 6;
-        if (details.private_owner) permissions = details.directory ? 0700 : 0600;
+        if (details.private_owner) permissions &= details.directory ? 0700 : 0600;
         // st_rdev: the drive number (0 = A:).
         std::uint32_t drive = 0;
         if (const auto volume = path_text(host.root_name()); by_path && volume.size() == 2 && volume[1] == ':')
@@ -3231,9 +3240,10 @@ public:
     std::uint64_t pipe_available(const std::shared_ptr<File>& record);
     std::array<int, 2> create_pipe(bool cloexec);
     std::array<SignalAction, 32>& signal_table();
-    // The environment of the fork child running on this thread (nullptr in a
-    // process); `create` copies the parent's on the child's first change.
-    std::vector<std::string>* fork_child_environment(bool create = false);
+    // Called with mutex held. A fork worker owns a separate writable environ.
+    std::uint64_t environment_location(transmute::GuestMemory& memory);
+    std::vector<std::string>& mutable_environment(transmute::GuestMemory& memory);
+    void publish_environment(transmute::GuestMemory& memory);
     ExecEnvironment exec_environment();
     bool is_virtual_program(std::string_view value) { return virtual_program(value, exec_environment()); }
     void install_inherited_descriptors();
@@ -3287,6 +3297,7 @@ public:
     std::shared_ptr<VnodeState> vnode_watch(const std::shared_ptr<File>& record);
     std::uint32_t vnode_poll(VnodeState& state);
     void notify_vnode_path(const std::filesystem::path& target, std::uint32_t note, const std::filesystem::path& renamed_to = {});
+    void remove_path(const std::filesystem::path& name, bool directory);
     void rename_and_notify(const std::filesystem::path& from, const std::filesystem::path& to, bool replace = true) {
         const auto existing_to = resolve_alchemy_root_case(to.lexically_normal(), CaseResolveMode::full).lexically_normal();
         std::error_code ec;

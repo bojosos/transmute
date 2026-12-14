@@ -39,11 +39,11 @@ inline constexpr std::string_view alchemy_root_marker = ".alchemy-root";
 [[nodiscard]] std::filesystem::path default_alchemy_root();
 // Nearest ancestor of start (inclusive) that carries the root marker.
 [[nodiscard]] std::optional<std::filesystem::path> find_alchemy_root(const std::filesystem::path& start);
-// Creates the root layout (marker, Applications, Library, .alchemy/links).
+// Creates the root layout, including System/Library and the standard usr directories.
 std::filesystem::path create_alchemy_root(const std::filesystem::path& root);
 
 // Process-wide configuration, made once before guest execution. It enables
-// guest /Applications and /Library mapping and loads every link manifest.
+// guest root directory mapping and loads every link manifest without creating directories.
 // Throws when the directory is not an Alchemy root or a manifest is invalid.
 void configure_alchemy_root(const std::filesystem::path& root);
 void clear_alchemy_root();

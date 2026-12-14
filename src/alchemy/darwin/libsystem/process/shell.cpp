@@ -5,7 +5,9 @@
 #define _CRT_SECURE_NO_WARNINGS
 #endif
 #include "alchemy/darwin_process.hpp"
+#include "alchemy/darwin_version.hpp"
 #include "alchemy/darwin/libsystem/fs/shell_terminal.hpp"
+#include "alchemy/darwin/libsystem/mach/host_vm.hpp"
 #include "alchemy/darwin/launchd/launchctl.hpp"
 #include "alchemy/host/files.hpp"
 #include "alchemy/host/net.hpp"
@@ -1073,6 +1075,93 @@ int lsof_cwd(Shell& shell, const std::vector<std::string>& argv) {
     return 0;
 }
 
+// Guest build tools use these programs both as direct children and through
+// the shell. They must report the guest OS, even when the host isn't Darwin.
+int uname_tool(Shell& shell, const std::vector<std::string>& argv) {
+    constexpr std::string_view order = "snrvmp";
+    std::array<bool, order.size()> selected{};
+    const auto usage = [&] { shell.output(2, "usage: uname [-amnoprsv]\n"); return 1; };
+    for (std::size_t i = 1; i < argv.size(); ++i) {
+        std::string_view option = argv[i];
+        if (option == "--" && i + 1 == argv.size()) break;
+        if (!option.starts_with('-') || option.size() < 2) return usage();
+        for (const char flag : option.substr(1)) {
+            if (flag == 'a') {
+                std::fill_n(selected.begin(), darwin_utsname.size(), true);
+                continue;
+            }
+            const auto index = order.find(flag == 'o' ? 's' : flag);
+            if (index == order.npos) return usage();
+            selected[index] = true;
+        }
+    }
+    std::string result;
+    for (std::size_t i = 0; i < selected.size(); ++i) {
+        if (!selected[i]) continue;
+        if (!result.empty()) result += ' ';
+        result += i < darwin_utsname.size() ? darwin_utsname[i] : "arm";
+    }
+    if (result.empty()) result = darwin_utsname.front();
+    return shell.output(1, result + "\n") ? 0 : 1;
+}
+
+int sw_vers_tool(Shell& shell, const std::vector<std::string>& argv) {
+    std::string result;
+    if (argv.size() == 1) {
+        result = "ProductName:\t\tmacOS\nProductVersion:\t\t";
+        result += macos_product_version;
+        result += "\nBuildVersion:\t\t";
+        result += darwin_build;
+    } else if (argv.size() == 2 && argv[1] == "-productName") result = "macOS";
+    else if (argv.size() == 2 && argv[1] == "-productVersion") result = macos_product_version;
+    else if (argv.size() == 2 && argv[1] == "-buildVersion") result = darwin_build;
+    else {
+        shell.output(2, "usage: sw_vers [-productName | -productVersion | -buildVersion]\n");
+        return 1;
+    }
+    return shell.output(1, result + "\n") ? 0 : 1;
+}
+
+int sysctl_tool(Shell& shell, const std::vector<std::string>& argv) {
+    const auto usage = [&] { shell.output(2, "usage: sysctl [-nq] name ...\n"); return 1; };
+    bool quiet = false, values_only = false;
+    std::size_t i = 1;
+    for (; i < argv.size() && argv[i].starts_with('-'); ++i) {
+        if (argv[i] == "--") { ++i; break; }
+        if (argv[i].size() == 1) return usage();
+        for (const char flag : std::string_view(argv[i]).substr(1)) {
+            if (flag == 'n') values_only = true;
+            else if (flag == 'q') quiet = true;
+            else return usage();
+        }
+    }
+    if (i >= argv.size()) return usage();
+    int status = 0;
+    for (; i < argv.size(); ++i) {
+        const auto& name = argv[i];
+        const auto value = darwin_sysctl_text(name);
+        if (!value) {
+            if (!quiet) shell.output(2, "sysctl: unknown or unsupported query '" + name + "'\n");
+            status = 1;
+            continue;
+        }
+        if (!shell.output(1, (values_only ? "" : name + ": ") + *value + "\n")) return 1;
+    }
+    return status;
+}
+
+int vm_stat_tool(Shell& shell, const std::vector<std::string>& argv) {
+    if (argv.size() != 1) {
+        shell.output(2, "vm_stat: only single snapshots are supported\n");
+        return 1;
+    }
+    const auto pages = darwin_vm_pages();
+    const auto text = "Mach Virtual Memory Statistics: (page size of " + std::to_string(darwin_arm64_page_size) +
+        " bytes)\nPages free: " + std::to_string(pages.free) + ".\nPages active: " + std::to_string(pages.active) +
+        ".\nPages inactive: 0.\nPages wired down: 0.\n";
+    return shell.output(1, text) ? 0 : 1;
+}
+
 // Literal stdin filters only. Reject regex syntax instead of silently
 // interpreting it as fixed text and returning misleading matches.
 int grep_stdin(Shell& shell, const std::vector<std::string>& argv) {
@@ -1115,6 +1204,10 @@ std::optional<std::string> shell_syntax_error(std::string_view script) {
 int run_child_tool(const ChildLaunch& launch, const std::vector<std::string>& launch_options) {
     Shell shell(launch, launch_options);
     if (launch.tool == "echo") return shell.output(1, echo_output(launch.argv)) ? 0 : 1;
+    if (launch.tool == "uname") return uname_tool(shell, launch.argv);
+    if (launch.tool == "sw_vers") return sw_vers_tool(shell, launch.argv);
+    if (launch.tool == "sysctl") return sysctl_tool(shell, launch.argv);
+    if (launch.tool == "vm_stat") return vm_stat_tool(shell, launch.argv);
     if (launch.tool == "lsof") return lsof_cwd(shell, launch.argv);
     if (launch.tool == "grep") return grep_stdin(shell, launch.argv);
     if (launch.tool == "env") {

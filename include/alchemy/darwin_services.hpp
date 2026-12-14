@@ -22,6 +22,9 @@ public:
     // binding respectively. No guest code may run between these two steps.
     static std::vector<std::uint64_t> prepare_fork(transmute::ReferenceEngine& engine, const ChildLaunch& launch);
     void restore_fork(const ChildLaunch& launch);
+    // Materialize the mutable environment after binding fixed guest addresses,
+    // before guest initializers. A process fork restores its own copy instead.
+    void initialize_environment();
     [[nodiscard]] bool handles_syscall(std::uint64_t number) const noexcept;
     [[nodiscard]] std::optional<std::uint32_t> supervisor_call(
         const transmute::SupervisorCall& call, transmute::CpuState& state,

@@ -1,5 +1,6 @@
 #pragma once
 
+#include <array>
 #include <cstdint>
 #include <string_view>
 
@@ -22,6 +23,9 @@ inline constexpr std::string_view macos_version_string = "Alchemy macOS 14.0.0 c
 inline constexpr std::string_view darwin_release = "23.0.0";
 inline constexpr std::string_view darwin_build = "23A344";
 inline constexpr std::string_view darwin_kernel_version = "Darwin Kernel Version 23.0.0: Alchemy compatibility profile";
+// struct utsname order, shared by uname(3) and /usr/bin/uname.
+inline constexpr std::array<std::string_view, 5> darwin_utsname{
+    "Darwin", "alchemy", darwin_release, darwin_kernel_version, "arm64"};
 // dyld_build_version_t encoding (major << 16 | minor << 8 | patch).
 inline constexpr std::uint32_t macos_packed_version =
     static_cast<std::uint32_t>(macos_major << 16 | macos_minor << 8 | macos_patch);

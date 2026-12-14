@@ -511,6 +511,7 @@ ProcessResult run_program(const std::filesystem::path& executable,
             loader.resume_after_fork({context.startup_argc, context.startup_argv, startup[2], startup[3]});
             acknowledge_fork(*options.child);
         } else {
+            services.initialize_environment();
             loader.initialize(startup);
         }
         perf::phase("initializers done: guest main starts");

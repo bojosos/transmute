@@ -849,13 +849,35 @@ void volumes_lookups() {
     const auto work = base / "work";
     std::filesystem::create_directories(work);
     std::ofstream(work / "input.txt") << "x";
+    Fixture f;
+    const auto resolved = f.context.allocate_guest(1024);
+    const auto frameworks = "/System/Library/Frameworks";
+    require(std::filesystem::is_directory(root / "System" / "Library" / "Frameworks") &&
+        get(f.engine, f.call("_realpath", {f.string(frameworks), resolved})) == frameworks, "initialized System framework directory");
+    const auto library = f.call("_opendir", {f.string("/System/Library")});
+    require(library != 0, "guest can list its own System/Library");
+    bool listed = false;
+    while (const auto entry = f.call("_readdir", {library})) {
+        if (get(f.engine, entry + 21) == "Frameworks" &&
+            static_cast<transmute::GuestMemory&>(f.engine).read8(entry + 20) == 4) listed = true;
+    }
+    require(f.call("_closedir", {library}) == 0 && listed, "System/Library lists the Frameworks directory");
+    require(f.call("_symlink", {f.string("../usr/bin"), f.string("/Users/tools")}) == 0 &&
+        get(f.engine, f.call("_realpath", {f.string("/Users/tools/uname"), resolved})) == "/usr/bin/uname",
+        "realpath reaches a virtual program through a directory link");
+    const auto users_fd = f.call("_open", {f.string("/Users"), 0});
+    const auto tools = f.string("tools");
+    const auto link_text = f.string("..........");
+    require(users_fd < 1024 && f.call("_readlinkat", {users_fd, tools, link_text, 10}) == 10 &&
+        get(f.engine, link_text) == "../usr/bin" && f.call("_unlinkat", {users_fd, tools, 0}) == 0 &&
+        f.call("_close", {users_fd}) == 0 && std::filesystem::is_directory(root / "usr" / "bin"),
+        "readlinkat and unlinkat use the link itself and preserve its directory target");
     const auto guest_work = alchemy::guest_path_string(work);   // /Volumes/<drive>/... on Windows
 #ifndef _WIN32
     if (!guest_work.starts_with("/Volumes/")) return;
 #endif
     require(guest_work.starts_with("/Volumes/"), "the work directory's guest path");
     const auto drive = guest_work.substr(9, 1);
-    Fixture f;
     const auto stat_buffer = f.context.allocate_guest(144);
     const auto root_fd = f.call("_open", {f.string("/"), 0});
     const auto volumes_fd = f.call("_open", {f.string("/Volumes"), 0});
@@ -869,7 +891,6 @@ void volumes_lookups() {
     std::error_code error;
     require(std::filesystem::is_directory(root / ".alchemy" / "Volumes" / drive) &&
         std::filesystem::is_empty(root / ".alchemy" / "Volumes" / drive, error), "/Volumes lists the drive, and nothing is created below it");
-    const auto resolved = f.context.allocate_guest(1024);
     require(get(f.engine, f.call("_realpath", {f.string("/Volumes"), resolved})) == "/Volumes" &&
         get(f.engine, f.call("_realpath", {f.string("/Volumes/" + drive), resolved})) == "/Volumes/" + drive, "realpath of /Volumes and a drive");
     static_cast<void>(f.call("_close", {root_fd}));

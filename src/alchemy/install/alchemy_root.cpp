@@ -162,7 +162,10 @@ std::filesystem::path create_alchemy_root(const std::filesystem::path& root) {
         output << "alchemy-root\t1\n";
         if (!output) throw std::runtime_error("cannot write the Alchemy root marker: " + generic_text(marker));
     }
-    for (const auto* directory : {"Applications", "Library", ".alchemy/links", ".alchemy/Volumes", "Users", "etc", "usr/local", "var/log"}) {
+    // Frameworks and the system tools need discoverable parent directories.
+    // Their provider-backed images do not have placeholder files on disk.
+    for (const auto* directory : {"Applications", "Library", ".alchemy/links", ".alchemy/Volumes", "System/Library/Frameworks",
+                                  "Users", "etc", "usr/bin", "usr/lib", "usr/libexec", "usr/local", "usr/sbin", "var/log"}) {
         std::filesystem::create_directories(canonical / std::filesystem::path(directory));
     }
     return canonical;

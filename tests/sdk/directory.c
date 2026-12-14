@@ -2,16 +2,57 @@
 #include <copyfile.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <fts.h>
 #include <libgen.h>
 #include <signal.h>
 #include <stddef.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/stat.h>
+#include <sys/time.h>
 #include <sys/wait.h>
+#include <sys/xattr.h>
 #include <unistd.h>
 
 _Static_assert(offsetof(struct dirent, d_name) == 21 && sizeof(struct dirent) == 1048, "Darwin dirent ABI");
+_Static_assert(offsetof(FTSENT, fts_info) == 88 && offsetof(FTSENT, fts_name) == 104 &&
+               sizeof(FTSENT) == 112 && sizeof(FTS) == 72, "Darwin FTS ABI");
+
+static int check_copy(void) {
+    char source[] = "/tmp/alchemy-src-XXXXXX", target[] = "/tmp/alchemy-dst-XXXXXX";
+    int from = mkstemp(source), to = mkstemp(target), result = 40;
+    copyfile_state_t state = copyfile_state_alloc();
+    const char key[] = "org.alchemy.copy", value[] = { 'a', 0, 'b' };
+    const struct timeval times[] = {{1234567800, 0}, {1234567890, 0}};
+    struct stat status;
+    off_t copied = -1;
+    char bytes[8];
+    if (from < 0 || to < 0 || !state || write(from, "new", 3) != 3 || write(to, "original", 8) != 8 ||
+        fsetxattr(from, key, value, sizeof value, 0, XATTR_CREATE) || utimes(source, times)) goto done;
+    result = 41;
+    if (fcopyfile(from, to, state, COPYFILE_EXCL | COPYFILE_DATA) != -1 || errno != EINVAL ||
+        fcopyfile(from, to, state, COPYFILE_METADATA)) goto done;
+    result = 42;
+    if (copyfile_state_get(state, COPYFILE_STATE_COPIED, &copied) || copied ||
+        pread(to, bytes, 8, 0) != 8 || memcmp(bytes, "original", 8) ||
+        fgetxattr(to, key, bytes, sizeof bytes, 0, 0) != sizeof value || memcmp(bytes, value, sizeof value) ||
+        fstat(to, &status) || status.st_mtime != times[1].tv_sec) goto done;
+    result = 43;
+    if (fremovexattr(to, key, 0) || fchmod(from, 0400) || fstat(from, &status) ||
+        (status.st_mode & 0777) != 0400 || fcopyfile(from, to, state, COPYFILE_ALL)) goto done;
+    result = 44;
+    if (copyfile_state_get(state, COPYFILE_STATE_COPIED, &copied) || copied != 3 ||
+        pread(to, bytes, sizeof bytes, 0) != 3 || memcmp(bytes, "new", 3) ||
+        fgetxattr(to, key, bytes, sizeof bytes, 0, 0) != sizeof value || memcmp(bytes, value, sizeof value) ||
+        fstat(to, &status) || status.st_mtime != times[1].tv_sec || (status.st_mode & S_IWUSR)) goto done;
+    result = 0;
+done:
+    if (state) copyfile_state_free(state);
+    if (from >= 0) { fchmod(from, 0600); close(from); unlink(source); }
+    if (to >= 0) { fchmod(to, 0600); close(to); unlink(target); }
+    return result;
+}
 
 static int check_stream(DIR *stream) {
     struct dirent copy, *entry;
@@ -32,6 +73,215 @@ static int check_stream(DIR *stream) {
     return telldir(stream) == end && !readdir(stream) ? 0 : 10;
 }
 
+static int by_name(const FTSENT **a, const FTSENT **b) {
+    return strcmp((*a)->fts_name, (*b)->fts_name);
+}
+
+static int in_directory(const char *expected) {
+    char current[PATH_MAX];
+    return getcwd(current, sizeof current) && !strcmp(current, expected);
+}
+
+static int check_walk_cwd(void) {
+    char start[PATH_MAX], level[PATH_MAX], nested[PATH_MAX];
+    if (!getcwd(start, sizeof start) || !realpath("level", level) || !realpath("level/child", nested)) return 50;
+    char *roots[] = {"level", NULL};
+    FTS *tree = fts_open(roots, FTS_PHYSICAL, NULL);
+    if (!tree || !fts_read(tree)) return 51;
+    FTSENT *child = fts_read(tree);
+    if (!child || strcmp(child->fts_accpath, "child") || !in_directory(level)) return 52;
+    // Closing a second physical walk early restores the outer walk's cwd.
+    char *inner_roots[] = {"child", NULL};
+    FTS *inner = fts_open(inner_roots, FTS_PHYSICAL, NULL);
+    if (!inner || !fts_read(inner) || !fts_read(inner) || !in_directory(nested) ||
+        fts_close(inner) || !in_directory(level)) return 86;
+    if (fts_close(tree) || !in_directory(start)) return 53;
+
+    tree = fts_open(roots, FTS_PHYSICAL, NULL);
+    FTSENT *root = tree ? fts_read(tree) : NULL;
+    if (!root || !(child = fts_read(tree)) || fts_set(tree, child, FTS_SKIP) ||
+        fts_read(tree) != child || child->fts_info != FTS_DP || !in_directory(level)) return 54;
+    // FTS_AGAIN on a post-order visit repeats the whole subtree.
+    child->fts_number = 77;
+    if (fts_set(tree, child, FTS_AGAIN) || fts_read(tree) != child || child->fts_info != FTS_D ||
+        child->fts_number != 77 || !in_directory(level)) return 61;
+    FTSENT *item = fts_read(tree);
+    if (!item || item->fts_info != FTS_F || strcmp(item->fts_accpath, "item") || !in_directory(nested) ||
+        fts_read(tree) != child || child->fts_info != FTS_DP || !in_directory(level) ||
+        fts_read(tree) != root || root->fts_info != FTS_DP || !in_directory(start) ||
+        fts_read(tree) || errno || fts_close(tree)) return 62;
+
+    tree = fts_open(roots, FTS_PHYSICAL | FTS_NOCHDIR, NULL);
+    if (!tree) return 55;
+    while ((child = fts_read(tree))) {
+        if (strcmp(child->fts_accpath, child->fts_path) || !in_directory(start)) return 56;
+    }
+    if (fts_close(tree) || !in_directory(start)) return 57;
+
+    // Let a directory disappear after pre-order, then close during descent.
+    if (mkdir("level/child/gone", 0700)) return 58;
+    tree = fts_open(roots, FTS_PHYSICAL, by_name);
+    if (!tree || !fts_read(tree) || !fts_read(tree) || !(child = fts_read(tree)) ||
+        strcmp(child->fts_accpath, "gone") || !in_directory(nested) || rmdir("gone")) return 59;
+    if (fts_read(tree) != child || child->fts_info != FTS_DNR || child->fts_errno != ENOENT ||
+        fts_close(tree) || !in_directory(start)) return 60;
+    return 0;
+}
+
+static int check_walk_links(void) {
+    char start[PATH_MAX], nested[PATH_MAX];
+    if (!getcwd(start, sizeof start) || !realpath("level/child", nested) ||
+        symlink("child", "level/link") || symlink("absent", "level/missing") ||
+        symlink("..", "level/child/up")) return 63;
+    char *roots[] = {"level", NULL};
+    FTS *tree = fts_open(roots, FTS_PHYSICAL, by_name);
+    FTSENT *root = tree ? fts_read(tree) : NULL;
+    FTSENT *dir = root ? fts_children(tree, 0) : NULL;
+    FTSENT *link = dir ? dir->fts_link : NULL;
+    FTSENT *missing = link ? link->fts_link : NULL;
+    if (!missing || missing->fts_link || strcmp(dir->fts_name, "child") || strcmp(link->fts_name, "link") ||
+        strcmp(missing->fts_name, "missing") || link->fts_info != FTS_SL || missing->fts_info != FTS_SL ||
+        fts_set(tree, dir, FTS_SKIP) || fts_set(tree, link, FTS_FOLLOW) || fts_set(tree, missing, FTS_FOLLOW) ||
+        !in_directory(start)) return 64;
+    // fts_children instructions apply before the first visit. The access
+    // path is relative to the resolved cwd, while fts_path keeps the link.
+    if (fts_read(tree) != link || link->fts_info != FTS_D || !S_ISDIR(link->fts_statp->st_mode)) return 65;
+    FTSENT *item = fts_read(tree);
+    if (!item || strcmp(item->fts_path, "level/link/item") || item->fts_info != FTS_F ||
+        !in_directory(nested) || access(item->fts_accpath, F_OK)) return 66;
+    FTSENT *up = fts_read(tree);
+    if (!up || up->fts_info != FTS_SL || fts_set(tree, up, FTS_FOLLOW) ||
+        fts_read(tree) != up || up->fts_info != FTS_DC || up->fts_cycle != root) return 67;
+    if (fts_read(tree) != link || link->fts_info != FTS_DP ||
+        fts_read(tree) != missing || missing->fts_info != FTS_SLNONE || !S_ISLNK(missing->fts_statp->st_mode) ||
+        fts_read(tree) != root || root->fts_info != FTS_DP || fts_read(tree) || errno ||
+        fts_close(tree) || !in_directory(start)) return 68;
+
+    tree = fts_open(roots, FTS_LOGICAL | FTS_NOSTAT_TYPE, by_name);
+    if (!tree) return 69;
+    int files = 0, cycles = 0, dangling = 0;
+    FTSENT *entry;
+    while ((entry = fts_read(tree))) {
+        if (entry->fts_statp || !in_directory(start) || entry->fts_level > 2) return 70;
+        if (entry->fts_info == FTS_F) ++files;
+        if (entry->fts_info == FTS_DC) ++cycles;
+        if (entry->fts_info == FTS_SLNONE) ++dangling;
+    }
+    if (errno || fts_close(tree) || files != 2 || cycles != 2 || dangling != 1) return 71;
+    if (unlink("level/child/up") || unlink("level/missing") || unlink("level/link")) return 72;
+    return 0;
+}
+
+static int check_links_at(void) {
+    int fd = open("level", O_RDONLY | O_DIRECTORY);
+    if (fd < 0 || mkdirat(fd, "links", 0700) ||
+        symlinkat("../child", fd, "links/dir") || symlinkat("absent", fd, "links/missing")) return 73;
+    struct stat status;
+    char target[9] = {0};
+    if (fstatat(fd, "links/dir", &status, AT_SYMLINK_NOFOLLOW) || !S_ISLNK(status.st_mode) ||
+        readlinkat(fd, "links/dir", target, sizeof target) != 8 || strcmp(target, "../child")) return 74;
+    if (faccessat(fd, "links/missing", F_OK, AT_SYMLINK_NOFOLLOW) ||
+        faccessat(fd, "links/missing", F_OK, 0) != -1 || errno != ENOENT) return 75;
+    if (faccessat(fd, "links/missing", 8, AT_SYMLINK_NOFOLLOW | AT_EACCESS) != -1 || errno != EINVAL ||
+        symlinkat("", fd, "links/empty") != -1 || errno != ENOENT) return 84;
+    if (openat(fd, "links/missing", O_RDONLY | O_NOFOLLOW) != -1 || errno != ELOOP ||
+        openat(fd, "links/missing", O_WRONLY | O_CREAT | O_EXCL, 0600) != -1 || errno != EEXIST ||
+        mkdirat(fd, "links/missing", 0700) != -1 || errno != EEXIST ||
+        mkdir("level/links/missing", 0700) != -1 || errno != EEXIST) return 87;
+    if (unlinkat(fd, "links/dir", AT_REMOVEDIR) != -1 || errno != ENOTDIR ||
+        rmdir("level/links/dir") != -1 || errno != ENOTDIR) return 76;
+    if (unlinkat(fd, "links/dir", 0) || access("level/child/item", F_OK) ||
+        unlinkat(fd, "links", AT_REMOVEDIR) != -1 || errno != ENOTEMPTY) return 77;
+    if (fstatat(fd, "", &status, 0) != -1 || errno != ENOENT ||
+        openat(fd, "", O_RDONLY) != -1 || errno != ENOENT) return 85;
+    if (unlinkat(fd, "links/missing", 0) || unlinkat(fd, "links", AT_REMOVEDIR) || close(fd)) return 78;
+    return 0;
+}
+
+static int check_walk_roots(void) {
+    char *roots[] = {"level/child/item", "level/", "level/child", NULL};
+    FTS *tree = fts_open(roots, FTS_PHYSICAL | FTS_NOCHDIR, by_name);
+    FTSENT *first = tree ? fts_children(tree, 0) : NULL;
+    // At initialization comparators and fts_children see the original arguments.
+    if (!first || strcmp(first->fts_name, "level/") || !first->fts_link ||
+        strcmp(first->fts_link->fts_name, "level/child") || !first->fts_link->fts_link ||
+        strcmp(first->fts_link->fts_link->fts_name, "level/child/item")) return 79;
+    if (fts_read(tree) != first || first->fts_name[0] || first->fts_namelen ||
+        strcmp(first->fts_path, "level/") || first->fts_pathlen != 6) return 80;
+    if (fts_set(tree, first, 0x10000 | FTS_SKIP) != 1 || errno != EINVAL ||
+        first->fts_instr != FTS_NOINSTR || fts_set(tree, first, FTS_SKIP) ||
+        fts_read(tree) != first || first->fts_info != FTS_DP) return 81;
+    FTSENT *child = fts_read(tree);
+    if (!child || strcmp(child->fts_name, "child") || child->fts_namelen != 5 ||
+        strcmp(child->fts_path, "level/child") || fts_set(tree, child, FTS_SKIP) ||
+        fts_read(tree) != child || child->fts_info != FTS_DP) return 82;
+    FTSENT *item = fts_read(tree);
+    if (!item || strcmp(item->fts_name, "item") || item->fts_info != FTS_F ||
+        strcmp(item->fts_accpath, "level/child/item") || fts_read(tree) || errno || fts_close(tree)) return 83;
+    return 0;
+}
+
+static int check_walk(const char *directory) {
+    char *saved = getcwd(NULL, 0);
+    if (!saved || chdir(directory) || mkdir("level", 0700) || mkdir("level/child", 0700)) return 18;
+    int item = open("level/child/item", O_WRONLY | O_CREAT | O_EXCL, 0600);
+    if (item < 0 || close(item)) return 19;
+    char *roots[] = {"level", "", NULL};
+    for (int typed = 0; typed < 2; ++typed) {
+        int options = FTS_PHYSICAL | FTS_NOCHDIR | (typed ? FTS_NOSTAT_TYPE : FTS_NOSTAT);
+        FTS *tree = fts_open(roots, options, by_name);
+        if (!tree) return 20;
+        FTSENT *e = fts_read(tree);
+        if (!e || e != tree->fts_cur || e->fts_info != FTS_NS || e->fts_errno != ENOENT || e->fts_name[0]) return 21;
+        e = fts_read(tree);
+        if (!e || e->fts_info != FTS_D || e->fts_level || e->fts_statp || strcmp(e->fts_name, "level")) return 22;
+        e = fts_read(tree);
+        if (!e || e->fts_info != FTS_D || e->fts_level != 1 || strcmp(e->fts_path, "level/child")) return 23;
+        e = fts_read(tree);
+        if (!e || e->fts_info != (typed ? FTS_F : FTS_NSOK) || e->fts_statp || e->fts_level != 2 ||
+            strcmp(e->fts_name, "item") || strcmp(e->fts_parent->fts_name, "child")) return 24;
+        for (int depth = 1; depth >= 0; --depth) {
+            e = fts_read(tree);
+            if (!e || e->fts_info != FTS_DP || e->fts_level != depth) return 25;
+        }
+        if (fts_read(tree) || errno || fts_close(tree)) return 26;
+    }
+    FTS *tree = fts_open(roots, FTS_PHYSICAL | FTS_NOCHDIR, NULL);
+    if (!tree) return 27;
+    FTSENT *parent = fts_read(tree), *child = fts_children(tree, FTS_NAMEONLY);
+    if (!parent || !child || child->fts_info != FTS_NSOK || strcmp(child->fts_name, "child")) return 33;
+    parent->fts_number = 123;
+    if (fts_set(tree, parent, FTS_AGAIN) || fts_read(tree) != parent || parent->fts_number != 123) return 34;
+    child = fts_children(tree, 0);
+    if (!parent || !child || child->fts_parent != parent || strcmp(child->fts_name, "child") ||
+        fts_set(tree, parent, FTS_SKIP) || fts_read(tree) != parent || parent->fts_info != FTS_DP ||
+        fts_close(tree)) return 28;
+
+    char expected[PATH_MAX], actual[PATH_MAX];
+    if (!realpath("level", expected) || symlink("level/child", "alias") ||
+        !realpath("alias/../", actual) || strcmp(actual, expected)) return 29;
+    if (realpath("level/child/item/", actual) || errno != ENOTDIR ||
+        realpath("level/child/item/..", actual) || errno != ENOTDIR ||
+        realpath("absent/..", actual) || errno != ENOENT) return 30;
+    if (symlink("cycle", "cycle") || realpath("cycle", actual) || errno != ELOOP) return 31;
+    if (!realpath("/usr//bin/uname", actual) || strcmp(actual, "/usr/bin/uname")) return 35;
+    if (!realpath("/usr/sbin/sysctl", actual) || strcmp(actual, "/usr/sbin/sysctl")) return 36;
+    if (realpath("/usr/bin/uname/", actual) || errno != ENOTDIR) return 37;
+    if (realpath("/usr/bin/uname/..", actual) || errno != ENOTDIR) return 38;
+    int cwd = check_walk_cwd();
+    if (cwd) return cwd;
+    int links = check_walk_links();
+    if (links) return links;
+    int root_result = check_walk_roots();
+    if (root_result) return root_result;
+    int at = check_links_at();
+    if (at) return at;
+    if (unlink("alias") || unlink("cycle") || unlink("level/child/item") ||
+        rmdir("level/child") || rmdir("level") || chdir(saved)) return 32;
+    free(saved);
+    return 0;
+}
+
 int main(void) {
     char name[PATH_MAX];
     if (basename_r("/a//item///", name) != name || strcmp(name, "item") ||
@@ -44,6 +294,8 @@ int main(void) {
 
     char path[] = "/tmp/alchemy-dir-XXXXXX";
     if (!mkdtemp(path)) return 3;
+    struct stat directory;
+    if (stat(path, &directory) || (directory.st_mode & 0777) != 0700) return 45;
     if (copyfile(path, NULL, NULL, COPYFILE_CHECK | COPYFILE_METADATA | COPYFILE_NOFOLLOW_SRC) != 0) return 17;
     int result = 3, fd = open(path, O_RDONLY | O_DIRECTORY);
     if (fd >= 0) {
@@ -63,8 +315,9 @@ int main(void) {
             if (stream ? closedir(stream) : close(fd)) result = 13;
         } else close(fd);
     }
-    if (rmdir(path)) return 14;
+    if (!result) result = check_walk(path);
     if (result) return result;
+    if (rmdir(path)) return 14;
     // A bad destination must terminate only the child. The parent's wait
     // status must distinguish an unmapped address from a protected page.
     pid_t child = fork();
@@ -75,6 +328,7 @@ int main(void) {
     }
     int status;
     if (waitpid(child, &status, 0) != child || !WIFSIGNALED(status) || WTERMSIG(status) != SIGSEGV) return 16;
+    if ((result = check_copy())) return result;
     puts("SDK directory passed");
     return 0;
 }

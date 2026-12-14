@@ -21,8 +21,8 @@ libc_apple/backtrace/backtrace_async	BUILD	fw-system	C:\dev\conformance\out\libc
 libc_apple/backtrace/backtrace_from_fp	BUILD	fw-system	C:\dev\conformance\out\libc_apple\src\backtrace.c:5:10: fatal error: 'mach-o/dyld_priv.h' file not found
 libc_apple/backtrace/backtrace_image_offsets	BUILD	fw-system	C:\dev\conformance\out\libc_apple\src\backtrace.c:5:10: fatal error: 'mach-o/dyld_priv.h' file not found
 libc_apple/backtrace/backtrace_symbols	BUILD	fw-system	C:\dev\conformance\out\libc_apple\src\backtrace.c:5:10: fatal error: 'mach-o/dyld_priv.h' file not found
-libc_apple/basename_r/basename_r_null	FAIL	fw-system	[FAIL] C:\dev\conformance\out\libc_apple\src\basename_r.c:31: sig == 11 (0 vs 11): basename_r(NULL, NULL)
-libc_apple/basename_r/basename_r_pathlen	FAIL	fw-system	alchemy: stopping after: Darwin string exceeds 1 MiB during synthetic guest call 0x710000002c50 [guest pc 0x710000002c50, thread 1]
+libc_apple/basename_r/basename_r_null	PASS	fw-system
+libc_apple/basename_r/basename_r_pathlen	PASS	fw-system
 libc_apple/clock/clock_getres	PASS	fw-system	
 libc_apple/clock/clock_gettime_cputime	FAIL	fw-system	[FAIL] C:\dev\conformance\out\libc_apple\src\clock.c:104: nsec_diff >= 1000ull (0 vs 1000): clock_gettime(CLOCK_PROCESS_CPUTIME_ID) should advance at least 1us
 libc_apple/clock/clock_gettime_monotonic	PASS	fw-system	
@@ -68,15 +68,15 @@ libc_apple/darwin_bsd/os_parse_boot_arg	BUILD	fw-system	C:\dev\conformance\Libc-
 libc_apple/darwin_bsd/os_parse_boot_arg_from_buffer_int	BUILD	fw-system	C:\dev\conformance\Libc-1752.120.2\src\darwin\../libdarwin\internal.h:49:10: fatal error: 'sys/syscall.h' file not found
 libc_apple/darwin_bsd/os_parse_boot_arg_from_buffer_string	BUILD	fw-system	C:\dev\conformance\Libc-1752.120.2\src\darwin\../libdarwin\internal.h:49:10: fatal error: 'sys/syscall.h' file not found
 libc_apple/darwin_bsd/parse_boot_arg_value	BUILD	fw-system	C:\dev\conformance\Libc-1752.120.2\src\darwin\../libdarwin\internal.h:49:10: fatal error: 'sys/syscall.h' file not found
-libc_apple/dir/readdir	FAIL	fw-system	alchemy: Mach-O: unresolved strong import _scandir_b from library ordinal -2
+libc_apple/dir/readdir	PASS	fw-system
 libc_apple/dir/rewinddir	PASS	fw-system	
 libc_apple/dir/rewinddir_dup	PASS	fw-system	
 libc_apple/dir/scandir	PASS	fw-system	
 libc_apple/dir/scandir_b	PASS	fw-system	
-libc_apple/dir/seekdir_basic	FAIL	fw-system	alchemy: Mach-O: unresolved strong import _scandir_b from library ordinal -2
-libc_apple/dir/tell_seek_tell	FAIL	fw-system	alchemy: Mach-O: unresolved strong import _scandir_b from library ordinal -2
-libc_apple/dirname_r/dirname_r_null	FAIL	fw-system	[FAIL] C:\dev\conformance\out\libc_apple\src\dirname_r.c:31: sig == 11 (0 vs 11): dirname_r(NULL, NULL)
-libc_apple/dirname_r/dirname_r_pathlen	FAIL	fw-system	alchemy: stopping after: Darwin string exceeds 1 MiB during synthetic guest call 0x710000002c60 [guest pc 0x710000002c60, thread 1]
+libc_apple/dir/seekdir_basic	PASS	fw-system
+libc_apple/dir/tell_seek_tell	PASS	fw-system
+libc_apple/dirname_r/dirname_r_null	PASS	fw-system
+libc_apple/dirname_r/dirname_r_pathlen	PASS	fw-system
 libc_apple/dirstat/dirstat	BUILD	fw-system	C:\dev\conformance\out\libc_apple\src\dirstat.c:3:10: fatal error: 'dirstat.h' file not found
 libc_apple/dirstat/dirstat_fallback	BUILD	fw-system	C:\dev\conformance\out\libc_apple\src\dirstat.c:3:10: fatal error: 'dirstat.h' file not found
 libc_apple/dirstat/dirstat_flags	BUILD	fw-system	C:\dev\conformance\out\libc_apple\src\dirstat.c:3:10: fatal error: 'dirstat.h' file not found
@@ -141,11 +141,11 @@ libc_apple/ftell_ungetc/ftell_ungetc	XFAIL	fw-system	fails on real macOS too (FA
 libc_apple/fts_fd_leak/fts_fd_leak_symlink	BUILD	fw-system	C:\dev\conformance\out\libc_apple\src\fts_fd_leak.c:153:25: error: call to undeclared function 'mkdir'; ISO C99 and later do not support implicit function declarations [-Wimplicit-function-declaration]
 libc_apple/fts_fd_leak/fts_fd_leak_xdev	BUILD	fw-system	C:\dev\conformance\out\libc_apple\src\fts_fd_leak.c:153:25: error: call to undeclared function 'mkdir'; ISO C99 and later do not support implicit function declarations [-Wimplicit-function-declaration]
 libc_apple/fts_find/fts_find	PASS	fw-system	
-libc_apple/fts_find/fts_find_empty_path	FAIL	fw-system	alchemy: Mach-O: unresolved strong import _fts_open_b from library ordinal -2
+libc_apple/fts_find/fts_find_empty_path	FAIL	fw-system	[FAIL] C:\dev\conformance\out\libc_apple\src\fts_find.c:153: (int)entry->fts_info == 1 (10 vs 1): Second fts_info is FTS_D
 libc_apple/fts_nappend/fts_emptydir	PASS	fw-system	
 libc_apple/fts_nappend/fts_nappend	FAIL	fw-system	[FAIL] C:\dev\conformance\out\libc_apple\src\fts_nappend.c:31: ent->fts_path == *expect ("/usr/bin" vs "/bin"): /bin
 libc_apple/fts_read_eperm/fts_read_eperm_directory	FAIL	fw-system	[FAIL] C:\dev\conformance\out\libc_apple\src\fts_read_eperm.c:29: fts_close(fts) == -1 && errno == 13: fts_close
-libc_apple/fts_simple/fts_simple	BUILD	fw-system	C:\dev\conformance\out\libc_apple\src\fts_simple.c:74:20: error: use of undeclared identifier 'MAXPATHLEN'
+libc_apple/fts_simple/fts_simple	PASS	fw-system
 libc_apple/fwide/fwide_fgets	PASS	fw-system
 libc_apple/fwide/fwide_fgetwc	PASS	fw-system
 libc_apple/fwide/fwide_nop	PASS	fw-system
@@ -203,7 +203,7 @@ libc_apple/netbsd_fmemopen/netbsd_fmemopen_test10	PASS	fw-system
 libc_apple/netbsd_fmemopen/netbsd_fmemopen_test11	PASS	fw-system	
 libc_apple/netbsd_fmemopen/netbsd_fmemopen_test13	PASS	fw-system	
 libc_apple/netbsd_fmemopen/netbsd_fmemopen_test14	PASS	fw-system	
-libc_apple/netbsd_getcwd/getcwd_err	FAIL	fw-system	[FAIL] C:\dev\conformance\out\libc_apple\src\netbsd_getcwd.c:56: (*__error()) == 22 (34 vs 22)
+libc_apple/netbsd_getcwd/getcwd_err	PASS	fw-system
 libc_apple/netbsd_getcwd/getcwd_fts	PASS	fw-system	
 libc_apple/netbsd_getcwd/getcwd_nested	PASS	fw-system	
 libc_apple/netbsd_getenv_thread/putenv_thread	PASS	fw-system	
@@ -255,10 +255,10 @@ libc_apple/querylocale/querylocale_newlocale_names	PASS	fw-system
 libc_apple/querylocale/querylocale_order	PASS	fw-system
 libc_apple/quick_exit/quick_exit	FAIL	fw-system	[FAIL] C:\dev\conformance\out\libc_apple\src\quick_exit.c:60: pid != -1: expect fork() to succeed
 libc_apple/readpassphrase/readpassphrase_stdin	PASS	fw-system	
-libc_apple/realpath/realpath_basic	FAIL	fw-system	[FAIL] C:\dev\conformance\out\libc_apple\src\realpath.c:83: ptr == paths[i].result ("/Volumes/C/" vs "/"): Real path matches expected path
+libc_apple/realpath/realpath_basic	PASS	fw-system
 libc_apple/realpath/realpath_huge	PASS	fw-system	
-libc_apple/realpath/realpath_symlink	FAIL	fw-system	[FAIL] C:\dev\conformance\out\libc_apple\src\realpath.c:129: realpath(slnk, resb) != NULL
-libc_apple/realpath/realpath_trailing	FAIL	fw-system	[FAIL] C:\dev\conformance\out\libc_apple\src\realpath.c:93: realpath("/usr/null/..", result) == NULL
+libc_apple/realpath/realpath_symlink	PASS	fw-system
+libc_apple/realpath/realpath_trailing	PASS	fw-system
 libc_apple/realpath_edge/realpath_buffer_overflow	BUILD	fw-system	C:\dev\conformance\Libc-1752.120.2\src\darwin\../stdlib/FreeBSD/realpath.c:35:10: fatal error: 'namespace.h' file not found
 libc_apple/regex_limits/regex_limits	XFAIL	fw-system	fails on real macOS too (TIMEOUT); under Alchemy: [FAIL] C:\dev\conformance\out\libc_apple\src\regex_limits.c:34: buf = malloc(size + 1) != NULL
 libc_apple/rpmatch/rpmatch	PASS	fw-system	
