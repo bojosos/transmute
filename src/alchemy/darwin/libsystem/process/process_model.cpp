@@ -1270,7 +1270,7 @@ void DarwinServices::Impl::install_process_services() {
         }
         if constexpr (!engine_can_stop<transmute::ReferenceEngine>) throw ServiceError{enosys};
         try {
-            ForkSnapshot::check_automatic(*this);
+            ForkSnapshot::check_process_state(*this);
             if (pty) check_fork_pty(*pty);
             auto request = base_request(current_environment());
             const auto images = context.images();

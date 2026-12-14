@@ -406,7 +406,12 @@ struct ObjcRuntime::Impl {
         std::size_t classes{}, selectors{}, protocols{}, images{}, objects{};
     };
     std::optional<ForkLayout> fork_layout;
-    std::atomic<bool> fork_associations{};
+    // Some guest changes, notably raw IMP writes, deliberately leave the
+    // method cache generation alone. A fresh runtime cannot replay them.
+    std::atomic<bool> fork_runtime_changed{};
+    void note_fork_mutation() {
+        if (fork_layout) fork_runtime_changed = true;
+    }
     Address next_supplied_module{UINT64_MAX};
     // A +load method may dlopen another image. Its C constructors run as
     // usual, but the nested +load methods wait for the caller to return.
@@ -903,6 +908,7 @@ struct ObjcRuntime::Impl {
     }
     Address type_string(const std::string& value) {
         if (const auto found = type_strings.find(value); found != type_strings.end()) return found->second;
+        note_fork_mutation();
         return type_strings.emplace(value, string(value)).first->second;
     }
     // Returns a malloc-owned array the guest releases with free(), as libobjc does.
@@ -3658,6 +3664,7 @@ struct ObjcRuntime::Impl {
             if (image.module_id == module) {
                 const auto address = string(image.name);
                 std::lock_guard lock(mutex);
+                note_fork_mutation();
                 return image_names.emplace(module, address).first->second;
             }
         return 0;
@@ -3972,6 +3979,7 @@ struct ObjcRuntime::Impl {
             fatal_error(error.str());
         }
         publish_tagged_class(slot, address);
+        if (address != previous) note_fork_mutation();
     }
     void install_tagged_pointers(Address root) {
         auto& encoding = static_cast<ProcessContext::ObjcTags&>(tags);
@@ -4512,7 +4520,11 @@ struct ObjcRuntime::Impl {
             if (found != class_versions.end()) { s.x[0] = static_cast<std::uint32_t>(found->second); return; }
             s.x[0] = cls(s.x[0])->metaclass ? 7U : 0U; });
         function("_class_setVersion", [this](auto& s, auto&) {
-            std::lock_guard lock(mutex); if (s.x[0]) class_versions[s.x[0]] = static_cast<std::int32_t>(s.x[1]); });
+            if (!s.x[0]) return;
+            std::lock_guard lock(mutex);
+            class_versions[s.x[0]] = static_cast<std::int32_t>(s.x[1]);
+            note_fork_mutation();
+        });
         // const char* class_getImageName(Class): invokes registered getImageName
         // hook first, then falls back to the defining image (NULL for dynamic/provider classes).
         function("_class_getImageName", [this](auto& s, auto&) {
@@ -4744,8 +4756,11 @@ struct ObjcRuntime::Impl {
                 s.x[0] = s.x[0] ? ivar_layout(*cls(s.x[0]), weak, m) : 0; });
             function(weak ? "_class_setWeakIvarLayout" : "_class_setIvarLayout", [this, weak](auto& s, auto& m) {
                 std::lock_guard lock(mutex);
-                if (s.x[0] && !cls(s.x[0])->registered)
-                    ivar_layouts[{s.x[0], weak}] = s.x[1] ? string(text(m, s.x[1])) : 0; });
+                if (s.x[0] && !cls(s.x[0])->registered) {
+                    ivar_layouts[{s.x[0], weak}] = s.x[1] ? string(text(m, s.x[1])) : 0;
+                    note_fork_mutation();
+                }
+            });
         }
         // BOOL sel_isMapped(SEL)
         function("_sel_isMapped", [this](auto& s, auto&) { std::lock_guard lock(mutex); s.x[0] = s.x[0] && selector_addresses.contains(s.x[0]); });
@@ -4762,6 +4777,7 @@ struct ObjcRuntime::Impl {
                 const auto attributes = encode_attributes(m, s.x[2], static_cast<std::uint32_t>(s.x[3]));
                 if (existing) {
                     replaced_attributes[existing] = string(attributes);
+                    note_fork_mutation();
                     s.x[0] = 1; return;
                 }
                 const auto record = arena_allocate(16, 8);
@@ -4769,6 +4785,7 @@ struct ObjcRuntime::Impl {
                 memory.write64(record, string(name)); memory.write64(record + 8, string(attributes));
                 ++property_records[record];
                 cls(s.x[0])->properties.push_back(ObjcPropertyInfo{name, attributes, record});
+                note_fork_mutation();
                 s.x[0] = 1; });
         // objc_property_attribute_t* property_copyAttributeList(objc_property_t, unsigned* count):
         // one malloc'd block, the {name, value} pairs followed by their strings.
@@ -4954,6 +4971,7 @@ struct ObjcRuntime::Impl {
             if (!s.x[0]) return;
             std::lock_guard lock(mutex);
             cls(s.x[0])->custom_dealloc_initiation = true;
+            note_fork_mutation();
             has_custom_dealloc_initiation.store(true, std::memory_order_release);
         });
         // _objc_addWillInitializeClassFunc(func, context): func(context, cls) now for every class already
@@ -5009,6 +5027,7 @@ struct ObjcRuntime::Impl {
                 m.write64(descriptor + 16, replacement);
                 update_implementation(owner->second, sel, descriptor, replacement, raw);
                 if (!raw) flush_caches();
+                else if (replacement != previous) note_fork_mutation();
             }
             lock.unlock();
             // A nil IMP leaves dispatch unchanged, but the public API still
@@ -5325,7 +5344,7 @@ struct ObjcRuntime::Impl {
             }
         });
         const auto check_association = [this](auto& s, auto& m, bool enforce) {
-            if (enforce && fork_layout) fork_associations = true;
+            if (enforce) note_fork_mutation();
             const auto actual = object_class(s.x[0]);
             for (auto address = actual; address; address = class_record(address).super) {
                 if (!forbids_associations(class_record(address), m)) continue;
@@ -5365,7 +5384,9 @@ struct ObjcRuntime::Impl {
             if (!s.x[0] || !s.x[1]) { s.x[0] = 0; return; }
             const auto proto = canonical_protocol(s.x[1]);
             if (class_conforms(s.x[0], proto)) { s.x[0] = 0; return; }
-            cls(s.x[0])->protocols.push_back(proto); s.x[0] = 1; });
+            cls(s.x[0])->protocols.push_back(proto);
+            note_fork_mutation();
+            s.x[0] = 1; });
         function("_class_copyProtocolList", [this](auto& s, auto& m) { std::vector<Address> values;
             { std::lock_guard lock(mutex); if (s.x[0]) values = cls(s.x[0])->protocols; }
             s.x[0] = copy_words(values, s.x[1], m); });
@@ -5733,6 +5754,15 @@ void ObjcRuntime::prepare_process_fork() {
     for (const auto& [address, value] : runtime.classes) {
         mix(address); mix(value->meta); mix(value->super.load()); mix(value->module);
         mix(value->name_address); name(value->name);
+        // Guest code can keep Ivar and class_getImageName results across
+        // fork. Materialize these in the same order before either process
+        // begins allocating caches and other transient runtime storage.
+        if (value->module) mix(runtime.image_name(value->module));
+        for (const auto& ivar : value->ivars) {
+            mix(runtime.ivar_descriptor(address, ivar));
+            mix(ivar.offset_address); mix(ivar.offset);
+            name(ivar.name); name(ivar.types);
+        }
     }
     std::vector<std::pair<Address, std::string_view>> ordered;
     ordered.reserve(runtime.selectors.size());
@@ -5761,11 +5791,12 @@ bool ObjcRuntime::capture_process_fork(ForkState& state) const {
     if (!runtime.process.objc_runtime_only || runtime.generation != layout.generation ||
         runtime.classes.size() != layout.classes || runtime.selectors.size() != layout.selectors ||
         runtime.protocols.size() != layout.protocols || runtime.images.size() != layout.images ||
-        runtime.process.objects().live_count(true) != layout.objects || runtime.fork_associations ||
+        runtime.process.objects().live_count(true) != layout.objects || runtime.fork_runtime_changed ||
         !runtime.weak_targets.empty() || !runtime.will_initialize.empty() || !runtime.load_image_functions.empty() ||
         !runtime.copy_fixups.empty() || !runtime.load_queues.empty() || runtime.get_class_hook ||
         runtime.image_name_hook || runtime.lazy_namer_hook || runtime.forward_handler || runtime.method_change_hook ||
-        runtime.mutation_handler || runtime.uncaught_handler || runtime.exception_preprocessor) return false;
+        runtime.mutation_handler || runtime.uncaught_handler || runtime.exception_preprocessor ||
+        runtime.exception_matcher) return false;
     for (const auto& [id, image] : runtime.images) {
         static_cast<void>(id);
         if (!image.initialized || image.initializing || image.error || image.supplied || !image.stubs.empty()) return false;

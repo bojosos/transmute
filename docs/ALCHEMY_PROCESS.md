@@ -423,8 +423,12 @@ mappings, and the parent can collect status with `waitpid`.
   with static classes, the child checks the class and selector layout,
   restores completed initialization and starts with fresh message caches
   and synchronization monitors. It does this before child atfork handlers.
-  Active initializers, pending future classes, runtime class additions,
-  method mutations and live guest instances are outside that support.
+  The parent and child build static ivar descriptors and class image names
+  in the same order so saved reflection pointers stay valid. Pending future
+  classes, runtime class additions, method and metadata changes, new tag
+  registrations and live guest instances prevent this fork. Both automatic
+  and explicit process forks also refuse live dispatch objects that require
+  host state, including private queues, groups and semaphores.
 * Multiple guest threads, an alternate execution stack,
   unsupported VM aliases or protections and changed
   image layouts can make `fork` fail. A child image placement conflict gets one

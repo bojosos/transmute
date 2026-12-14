@@ -541,8 +541,10 @@ public:
     // memory. Recheck after prepare callbacks, before duplicating handles.
     // Never replay a child in a worker after refusing a process snapshot.
     template<class Services>
-    static void check_automatic(Services& services) {
+    static void check_process_state(Services& services) {
         auto& context = services.context;
+        if (dispatch_has_fork_state(context))
+            throw ProcessError(45, "live dispatch state at process fork");
         if (!context.auto_process_fork) return;
         if (&context.calling_engine() != &context.main_engine() || context.threads_seen() != 1)
             throw ProcessError(45, "automatic fork requires a single-threaded guest");
@@ -552,8 +554,6 @@ public:
             throw ProcessError(45, "open file hierarchy at automatic fork");
         if (context.open_named_semaphores)
             throw ProcessError(45, "open POSIX named semaphore at automatic fork");
-        if (dispatch_has_fork_state(context))
-            throw ProcessError(45, "live dispatch state at automatic fork");
         // AIO can still write into guest memory without a guest thread.
         // Its completion path takes the AIO gate before the services lock.
         if (services.has_async_requests())

@@ -513,6 +513,20 @@ static int fork_automatic(void) {
     if (second == SEM_FAILED || sem_unlink(name) || !fork_refused() ||
         sem_trywait(first) || sem_post(second) || sem_close(first) ||
         !fork_refused() || sem_trywait(second) || sem_close(second)) return 59;
+    // Releasing temporary host resources re-enables capture. A worker
+    // cannot satisfy the shared-page and child-only exit-handler checks.
+    if (!fork_random()) return 53;
+    if (at_quick_exit(quick_c) || at_quick_exit(quick_b) ||
+        !fork_quick_exit(1) || !fork_quick_exit(0)) return 54;
+    if (!fork_abort(thread) || !fork_abort(queue)) return 55;
+    if (!fork_terminal(1)) return 56;
+    void *handle = dlopen(NULL, RTLD_LAZY);
+    if (!handle || !fork_refused() || dlclose(handle) || !fork_refused()) return 57;
+    puts("SDK fork environment passed");
+    return 0;
+}
+
+static int fork_dispatch_state(void) {
     // None of these dispatch operations starts a worker. The live host
     // records themselves prevent a child from resuming safely.
     dispatch_semaphore_t semaphore = dispatch_semaphore_create(1);
@@ -529,16 +543,6 @@ static int fork_automatic(void) {
     dispatch_queue_set_specific(target, &key, &key, NULL);
     if (!fork_refused() || dispatch_queue_get_specific(target, &key) != &key) return 63;
     dispatch_queue_set_specific(target, &key, NULL, NULL);
-    // Releasing temporary host resources re-enables capture. A worker
-    // cannot satisfy the shared-page and child-only exit-handler checks.
-    if (!fork_random()) return 53;
-    if (at_quick_exit(quick_c) || at_quick_exit(quick_b) ||
-        !fork_quick_exit(1) || !fork_quick_exit(0)) return 54;
-    if (!fork_abort(thread) || !fork_abort(queue)) return 55;
-    if (!fork_terminal(1)) return 56;
-    void *handle = dlopen(NULL, RTLD_LAZY);
-    if (!handle || !fork_refused() || dlclose(handle) || !fork_refused()) return 57;
-    puts("SDK fork environment passed");
     return 0;
 }
 
@@ -589,7 +593,11 @@ int main(int argc, char **argv) {
     const char *saved_payload = getenv("SDK_FORK_PAYLOAD");
     if (!saved_payload) return 3;
     const char *mode = getenv("ALCHEMY_FORK_MODE");
-    if (mode && !strcmp(mode, "auto")) return fork_automatic();
+    if (mode && (!strcmp(mode, "process") || !strcmp(mode, "auto"))) {
+        int error = fork_dispatch_state();
+        if (error) return error;
+        if (!strcmp(mode, "auto")) return fork_automatic();
+    }
     const int process_mode = mode && !strcmp(mode, "process");
     const int worker_mode = mode && !strcmp(mode, "worker");
     if (!process_mode && !worker_mode) return 27;

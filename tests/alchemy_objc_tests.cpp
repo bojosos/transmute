@@ -1971,6 +1971,34 @@ void test_fork_class_state() {
         static_cast<void>(f.runtime.selector("addedAfterBinding"));
         require(!f.runtime.capture_process_fork(invalid), "a new selector escaped the fork layout guard");
     }
+    // These operations don't invalidate the method cache or change the
+    // number of classes, protocols or selectors. They still change what
+    // the same guest code would see in a freshly bound child.
+    const auto rejects_change = [](auto change, const char* message) {
+        Fixture f;
+        const auto root = f.runtime.find_class("NSObject");
+        f.process.objc_runtime_only = true;
+        f.runtime.prepare_process_fork();
+        alchemy::ObjcRuntime::ForkState snapshot;
+        require(f.runtime.capture_process_fork(snapshot), "unmodified runtime refused class snapshot");
+        change(f, root);
+        require(!f.runtime.capture_process_fork(snapshot), message);
+    };
+    rejects_change([](Fixture& guest, Address root) {
+        guest.call("_class_setVersion", {root, 87});
+        require(guest.call("_class_getVersion", {root}) == 87, "class version not set");
+    }, "class version lost across fork");
+    rejects_change([](Fixture& guest, Address root) {
+        const auto method = guest.call("_class_getClassMethod", {root, guest.runtime.selector("class")});
+        const auto other = guest.call("_class_getClassMethod", {root, guest.runtime.selector("alloc")});
+        const auto imp = guest.call("_method_getImplementation", {other});
+        require(method && imp && guest.call("__method_setImplementationRawUnsafe", {method, imp}) != imp,
+                "expected distinct raw IMPs");
+    }, "raw method change lost across fork");
+    rejects_change([](Fixture& guest, Address root) {
+        guest.call("__objc_registerTaggedPointerClass", {135, root});
+        require(guest.call("__objc_getClassForTag", {135}) == root, "tag not registered");
+    }, "tag class lost across fork");
     Fixture f;
     const auto cls = setup(f);
     auto invalid = state;

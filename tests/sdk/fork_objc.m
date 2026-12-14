@@ -9,9 +9,14 @@
 static int loads, initializations, first_uses, child_checks;
 static Class saved_class;
 static SEL saved_selector;
+static Ivar saved_ivar;
+static const char *saved_image;
 
 __attribute__((objc_root_class))
-@interface ForkWarm
+@interface ForkWarm {
+    Class isa;
+    int number;
+}
 + (int)warm;
 + (int)cold;
 @end
@@ -33,6 +38,9 @@ __attribute__((objc_root_class))
 
 static void check_child(void) {
     if (objc_getClass("ForkWarm") != saved_class || sel_registerName("warm") != saved_selector) _exit(10);
+    if (class_getInstanceVariable(saved_class, "number") != saved_ivar ||
+        ivar_getOffset(saved_ivar) != sizeof(Class) || class_getImageName(saved_class) != saved_image ||
+        !*saved_image) _exit(16);
     if ([ForkWarm warm] != 73 || [ForkWarm cold] != 74 || loads != 1 || initializations != 1) _exit(11);
     if (first_uses || [ForkCold first] != 1 || [ForkCold first] != 1) _exit(12);
     // Darwin resets ordinary synchronized monitors in the child, including
@@ -45,6 +53,9 @@ static void check_child(void) {
 int main(void) {
     saved_class = objc_getClass("ForkWarm");
     saved_selector = @selector(warm);
+    saved_ivar = class_getInstanceVariable(saved_class, "number");
+    saved_image = class_getImageName(saved_class);
+    if (!saved_ivar || ivar_getOffset(saved_ivar) != sizeof(Class) || !saved_image || !*saved_image) return 16;
     if (!saved_class || [ForkWarm warm] != 73 || [ForkWarm warm] != 73 ||
         loads != 1 || initializations != 1 || first_uses) return 1;
     if (pthread_atfork(NULL, NULL, check_child)) return 2;
