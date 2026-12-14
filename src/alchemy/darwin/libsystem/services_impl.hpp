@@ -599,6 +599,32 @@ inline std::string path_text(const std::filesystem::path& path) {
     return std::string(reinterpret_cast<const char*>(bytes.data()), bytes.size());
 }
 
+// Provider directories live in guest space. Neither an installer-created
+// <root>/System nor a drive's System directory supplies their contents.
+enum class SystemDirectory { none, system, library, frameworks };
+inline SystemDirectory system_directory(std::string_view name) {
+    if (name == "/System") return SystemDirectory::system;
+    if (name == "/System/Library") return SystemDirectory::library;
+    if (name == "/System/Library/Frameworks") return SystemDirectory::frameworks;
+    return SystemDirectory::none;
+}
+inline SystemDirectory system_directory_at(const std::filesystem::path& path) {
+    // Exclude drive-qualified names and ordinary paths without allocating.
+    const auto& value = path.native();
+    if (value.size() < 7 || value[1] != 'S' || !path.has_root_directory() || path.has_root_name()) return SystemDirectory::none;
+    return system_directory(path_text(path));
+}
+inline std::filesystem::path system_path(std::string_view name) {
+    if (name.back() == '/') name.remove_suffix(1);
+    if (system_directory(name) != SystemDirectory::none) return utf8_path(name);
+    constexpr std::string_view fonts = "/System/Library/Fonts";
+    if (name == fonts || name.starts_with("/System/Library/Fonts/")) {
+        if (const auto& directory = libsystem::host_fonts_directory())
+            return name == fonts ? *directory : *directory / utf8_path(name.substr(fonts.size() + 1));
+    }
+    throw ServiceError{enoent};
+}
+
 inline std::size_t bounded_size(std::uint64_t size) {
     if (size > transfer_limit) throw ServiceError{einval};
     return static_cast<std::size_t>(size);
@@ -884,7 +910,17 @@ inline HostMetadata host_metadata(const host::Result<host::files::Metadata>& fou
 }
 // A path's metadata (nofollow: a final symbolic link's own), or an open file's.
 inline HostMetadata host_metadata(const std::filesystem::path& path, bool nofollow = false) {
-    return host_metadata(host::files::metadata(path_text(path), !nofollow));
+    const auto name = path_text(path);
+    if (const auto directory = system_directory(name); directory != SystemDirectory::none) {
+        HostMetadata result;
+        result.device = 0x414c43;
+        result.inode = 0x5359530000000000ULL | static_cast<std::uint64_t>(directory);
+        result.directory = result.read_only = true;
+        result.links = directory == SystemDirectory::frameworks ? 2 : 3;
+        if (directory == SystemDirectory::library && libsystem::host_fonts_directory()) ++result.links;
+        return result;
+    }
+    return host_metadata(host::files::metadata(name, !nofollow));
 }
 inline HostMetadata host_metadata(host::Handle file) { return host_metadata(host::files::metadata(file)); }
 
@@ -1894,9 +1930,9 @@ public:
         if (write) refuse_read_only(result);
         return result;
     }
-    // EROFS for a host path inside /System/Library/Fonts' view (fonts_view.hpp).
+    // EROFS for the guest system directories and the host fonts view.
     static void refuse_read_only(const std::filesystem::path& host) {
-        if (libsystem::in_fonts_view(host)) throw ServiceError{30};   // EROFS
+        if (system_directory_at(host) != SystemDirectory::none || libsystem::in_fonts_view(host)) throw ServiceError{30};
     }
     // <root>/.alchemy/Volumes, created with one empty directory per host drive letter (C, D, ...) the first time.
     std::filesystem::path volumes_directory() {
@@ -1911,11 +1947,11 @@ public:
         });
         return directory;
     }
-    // The guest path of a directory descriptor opened as "/" or "/Volumes": names relative to those are guest paths
-    // below them (/Volumes/<drive>, /tmp and the root's own directories are elsewhere on the host). The caller
-    // holds the record's mutex.
+    // Guest paths relative to /, /Volumes and /System can cross mount points.
+    // The caller holds the record's mutex.
     std::optional<std::string> virtual_directory(const File& record) {
         if (record.guest_root) return std::string("/");
+        if (system_directory_at(record.path) != SystemDirectory::none) return path_text(record.path);
         if (guest_root_mapping().host_generic.empty()) return std::nullopt;
         const auto text = [](const std::filesystem::path& value) {
             auto generic = path_text(value.lexically_normal());
@@ -1938,13 +1974,8 @@ public:
         if (result.has_root_directory() && !result.has_root_name()) {
             if (value.find('\\') != std::string::npos) throw ServiceError{einval};
             const auto normalized = path_text(result);
-            if (normalized == "/System/Library/Fonts" || normalized.starts_with("/System/Library/Fonts/")) {
-                // The read-only view of the host's system fonts (writes: refuse_read_only).
-                const auto& fonts = libsystem::host_fonts_directory();
-                if (!fonts) throw ServiceError{enoent};
-                result = *fonts;
-                if (normalized.size() > 22) result /= utf8_path(normalized.substr(22));
-            } else if (normalized == "/tmp" || normalized.starts_with("/tmp/")) {
+            if (normalized == "/System" || normalized.starts_with("/System/")) return system_path(normalized);
+            if (normalized == "/tmp" || normalized.starts_with("/tmp/")) {
                 result = std::filesystem::temp_directory_path();
                 if (normalized.size() > 5) result /= std::filesystem::path(std::u8string(
                     reinterpret_cast<const char8_t*>(normalized.data() + 5), normalized.size() - 5));
@@ -1974,22 +2005,22 @@ public:
         // host's own (there are no drives, so no /Volumes/<drive>).
         if (result.has_root_directory()) {
             const auto normalized = path_text(result);
-            if (normalized == "/System/Library/Fonts" || normalized.starts_with("/System/Library/Fonts/")) {
-                const auto& fonts = libsystem::host_fonts_directory();
-                if (!fonts) throw ServiceError{enoent};
-                result = *fonts;
-                if (normalized.size() > 22) result /= utf8_path(normalized.substr(22));
-            } else if (auto in_root = guest_root_host_path(normalized, mode)) {
+            if (normalized == "/System" || normalized.starts_with("/System/")) return system_path(normalized);
+            if (auto in_root = guest_root_host_path(normalized, mode)) {
                 result = std::move(*in_root);
             }
         }
 #endif
         if (result.is_relative()) {
-            if (overlay) result = overlay->cwd / result;
+            std::filesystem::path cwd;
+            if (overlay) cwd = overlay->cwd;
             else {
                 std::lock_guard lock(mutex);
-                result = context.working_directory / result;
+                cwd = context.working_directory;
             }
+            if (system_directory_at(cwd) != SystemDirectory::none) return translate_path(path_text(cwd / result), mode);
+            cwd /= result;
+            result = std::move(cwd);
         }
         return resolve_alchemy_root_case(result.lexically_normal(), mode);
     }
@@ -2704,11 +2735,14 @@ public:
             record->flags = flags & ~0x1000000ULL; record->cloexec = (flags & 0x1000000) != 0;
             return add_file(std::move(record));
         }
-        if (flags & 0x100000) {
+        const bool system_dir = system_directory_at(name) != SystemDirectory::none;
+        if (flags & 0x100000 || system_dir) {
             if (flags & (3 | 8 | 0x200 | 0x400 | 0x800)) throw ServiceError{einval};
-            const auto info = host::files::metadata(path_text(name), true);
-            if (!info) throw ServiceError{file_failure(info.error())};
-            if (!info->directory) throw ServiceError{enotdir};
+            if (!system_dir) {
+                const auto info = host::files::metadata(path_text(name), true);
+                if (!info) throw ServiceError{file_failure(info.error())};
+                if (!info->directory) throw ServiceError{enotdir};
+            }
             auto record = std::make_shared<File>();
             record->native = {}; record->directory = true; record->path = name;
             record->flags = flags; record->cloexec = (flags & 0x1000000) != 0;

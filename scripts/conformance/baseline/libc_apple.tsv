@@ -141,7 +141,7 @@ libc_apple/ftell_ungetc/ftell_ungetc	XFAIL	fw-system	fails on real macOS too (FA
 libc_apple/fts_fd_leak/fts_fd_leak_symlink	BUILD	fw-system	C:\dev\conformance\out\libc_apple\src\fts_fd_leak.c:153:25: error: call to undeclared function 'mkdir'; ISO C99 and later do not support implicit function declarations [-Wimplicit-function-declaration]
 libc_apple/fts_fd_leak/fts_fd_leak_xdev	BUILD	fw-system	C:\dev\conformance\out\libc_apple\src\fts_fd_leak.c:153:25: error: call to undeclared function 'mkdir'; ISO C99 and later do not support implicit function declarations [-Wimplicit-function-declaration]
 libc_apple/fts_find/fts_find	PASS	fw-system	
-libc_apple/fts_find/fts_find_empty_path	FAIL	fw-system	[FAIL] C:\dev\conformance\out\libc_apple\src\fts_find.c:153: (int)entry->fts_info == 1 (10 vs 1): Second fts_info is FTS_D
+libc_apple/fts_find/fts_find_empty_path	PASS	fw-system
 libc_apple/fts_nappend/fts_emptydir	PASS	fw-system	
 libc_apple/fts_nappend/fts_nappend	FAIL	fw-system	[FAIL] C:\dev\conformance\out\libc_apple\src\fts_nappend.c:31: ent->fts_path == *expect ("/usr/bin" vs "/bin"): /bin
 libc_apple/fts_read_eperm/fts_read_eperm_directory	FAIL	fw-system	[FAIL] C:\dev\conformance\out\libc_apple\src\fts_read_eperm.c:29: fts_close(fts) == -1 && errno == 13: fts_close

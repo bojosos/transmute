@@ -292,6 +292,15 @@ int main(void) {
     long_name[PATH_MAX] = 0;
     if (basename_r(long_name, name) || errno != ENAMETOOLONG) return 2;
 
+    // Provider directories must be usable without an initialized disk root.
+    char start[PATH_MAX];
+    struct stat system_dir;
+    if (!getcwd(start, sizeof start) || chdir("/System/Library/") ||
+        !getcwd(name, sizeof name) || strcmp(name, "/System/Library") ||
+        stat("Frameworks", &system_dir) || !S_ISDIR(system_dir.st_mode) ||
+        !realpath("Frameworks/..", name) || strcmp(name, "/System/Library") ||
+        chdir(start)) return 73;
+
     char path[] = "/tmp/alchemy-dir-XXXXXX";
     if (!mkdtemp(path)) return 3;
     struct stat directory;

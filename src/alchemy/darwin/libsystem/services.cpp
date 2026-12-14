@@ -31,6 +31,18 @@ void DarwinServices::Impl::remove_path(const std::filesystem::path& name, bool d
 }
 
 void DarwinServices::Impl::Directory::snapshot(const std::filesystem::path& directory) {
+    switch (system_directory_at(directory)) {
+    case SystemDirectory::system:
+        entries.push_back({"Library", 4});
+        return;
+    case SystemDirectory::library:
+        entries.push_back({"Frameworks", 4});
+        if (libsystem::host_fonts_directory()) entries.push_back({"Fonts", 4});
+        return;
+    case SystemDirectory::frameworks:
+        return; // Providers do not install framework bundles on disk.
+    case SystemDirectory::none: break;
+    }
     // Keep virtual links in the same snapshot as host entries so telldir,
     // seekdir, rewinddir and FTS all see a consistent list and d_type.
     auto links = libsystem::symlink_record_names(directory);
@@ -699,10 +711,17 @@ void DarwinServices::Impl::install_all() {
         put_text(m, address, value);
         return address;
     }, 0);
-    install("_chdir", [this](auto& s, auto& m) { const auto value = path(m, s.x[0]); if (is_random_device(value)) throw ServiceError{enotdir}; std::error_code error; if (!std::filesystem::is_directory(value, error)) throw ServiceError{error ? host_error(error) : enotdir};
-        if (overlay) { overlay->cwd = std::filesystem::absolute(value); return std::uint64_t{0}; }
+    install("_chdir", [this](auto& s, auto& m) {
+        auto value = path(m, s.x[0]);
+        if (is_random_device(value)) throw ServiceError{enotdir};
+        if (system_directory_at(value) == SystemDirectory::none) {
+            std::error_code error;
+            if (!std::filesystem::is_directory(value, error)) throw ServiceError{error ? host_error(error) : enotdir};
+            value = std::filesystem::absolute(value);
+        }
+        if (overlay) { overlay->cwd = std::move(value); return std::uint64_t{0}; }
         std::lock_guard lock(mutex);
-        context.working_directory = std::filesystem::absolute(value);
+        context.working_directory = std::move(value);
         process_tree::set_cwd(guest_path_string(context.working_directory));
         return std::uint64_t{0}; });
     install("_mkdir", [this](auto& s, auto& m) {

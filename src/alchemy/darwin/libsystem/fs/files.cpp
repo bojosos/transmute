@@ -27,6 +27,7 @@ void DarwinServices::Impl::install_extra() {
     install("_fdopendir", [this](auto& s, auto& m) { const auto record = file(static_cast<int>(s.x[0])); if (!record->directory) throw ServiceError{enotdir}; return new_directory(m, record->path, static_cast<int>(s.x[0])); }, 0);
     install("_lstat", [this](auto& s, auto& m) {
         const auto name = path(m, s.x[0]);
+        if (system_directory_at(name) != SystemDirectory::none) return stat(m, s.x[0], s.x[1], false);
         if (is_random_device(name)) return random_device_stat(m, s.x[1], name);
         if (const auto* node = device_node(name)) return device_stat(m, s.x[1], *node, current_credentials()[0]);
         if (const auto record = libsystem::symlink_record(name)) {
@@ -249,7 +250,8 @@ void DarwinServices::Impl::install_extra() {
         // component in guest space, including links followed by '..', before
         // asking the host to canonicalize the resulting name.
         const auto virtual_root = [](const std::string& path) {
-            return path == "/" || (path == "/Volumes" && !guest_root_mapping().host_generic.empty());
+            return path == "/" || (path == "/Volumes" && !guest_root_mapping().host_generic.empty()) ||
+                system_directory(path) != SystemDirectory::none;
         };
         std::string value = pending.front() == '/' ? "/" : guest_path_string(translate_path("."));
         if (value.size() > 1 && value.back() == '/') value.pop_back();
@@ -1078,6 +1080,10 @@ void DarwinServices::Impl::install_python_services() {
     }
     const auto check_access = [this](const std::filesystem::path& name, std::uint64_t mode) {
         if (mode & ~7ULL) throw ServiceError{einval};
+        if (system_directory_at(name) != SystemDirectory::none) {
+            if (mode & 2) throw ServiceError{30}; // EROFS
+            return;
+        }
         if (is_random_device(name)) { if (mode & 3) throw ServiceError{eacces}; return; }
         if (is_null_device(name)) { if (mode & 1) throw ServiceError{eacces}; return; }
         if (const auto* node = device_node(name)) {
@@ -1387,6 +1393,7 @@ void DarwinServices::Impl::install_libsystem_files() {
     // `follow` false: a final symbolic link's own times (AT_SYMLINK_NOFOLLOW).
     const auto set_times = [](const std::filesystem::path& name, std::optional<std::int64_t> access, std::optional<std::int64_t> modified,
                               bool follow = true) {
+        refuse_read_only(name);
         const auto set = follow ? host::files::set_times(path_text(name), access, modified)
                                 : host::files::set_link_times(path_text(name), access, modified);
         if (!set) throw ServiceError{file_failure(set.error())};
@@ -1441,7 +1448,7 @@ void DarwinServices::Impl::install_libsystem_files() {
     });
     install("_renameatx_np", [this](auto& s, auto& m) {
         if (s.x[4] & ~0x4ULL) throw ServiceError{(s.x[4] & 2) ? 45U : einval};
-        const auto from = path_at(m, s.x[0], s.x[1]), to = path_at(m, s.x[2], s.x[3], CaseResolveMode::parent_only);
+        const auto from = filesystem_path_at(m, s.x[0], s.x[1]), to = filesystem_path_at(m, s.x[2], s.x[3], CaseResolveMode::parent_only);
         rename_and_notify(from, to, (s.x[4] & 4) == 0);
         return std::uint64_t{0};
     });

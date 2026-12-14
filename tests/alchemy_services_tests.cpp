@@ -852,12 +852,27 @@ void volumes_lookups() {
     Fixture f;
     const auto resolved = f.context.allocate_guest(1024);
     const auto frameworks = "/System/Library/Frameworks";
-    require(std::filesystem::is_directory(root / "System" / "Library" / "Frameworks") &&
+    require(!std::filesystem::exists(root / "System") && !alchemy::guest_root_host_path(frameworks) &&
         get(f.engine, f.call("_realpath", {f.string(frameworks), resolved})) == frameworks, "initialized System framework directory");
+    const auto status = f.context.allocate_guest(144);
+    const auto system_library = f.string("/System/Library");
+    require(f.call("_lstat", {system_library, status}) == 0 && (f.engine.read32(status + 4) & 0xffff) == 0040555 &&
+        f.call("_access", {system_library, 5}) == 0, "guest System directory is readable and searchable");
+    const auto inode = f.engine.read64(status + 8);
+    const auto fd = f.call("_open", {system_library, 0});
+    require(fd < 1024 && f.call("_fstat", {fd, status}) == 0 && f.engine.read64(status + 8) == inode &&
+        f.call("_fstatat", {fd, f.string("Frameworks"), status, 0}) == 0 && f.engine.read64(status + 8) != inode &&
+        f.call("_close", {fd}) == 0, "System descriptor and relative framework lookup preserve identity");
+    require(f.call("_access", {system_library, 2}) == UINT64_MAX && f.call("_rmdir", {system_library}) == UINT64_MAX &&
+        f.engine.read32(f.call("___error", {})) == 30, "System directory is read-only");
+    std::filesystem::create_directories(root / "System" / "Library" / "Unrelated");
+    require(f.call("_stat", {f.string("/System/Library/Unrelated"), status}) == UINT64_MAX &&
+        f.engine.read32(f.call("___error", {})) == 2, "System ignores writable files in the application root");
     const auto library = f.call("_opendir", {f.string("/System/Library")});
     require(library != 0, "guest can list its own System/Library");
     bool listed = false;
     while (const auto entry = f.call("_readdir", {library})) {
+        require(get(f.engine, entry + 21) != "Unrelated", "guest System listing included application files");
         if (get(f.engine, entry + 21) == "Frameworks" &&
             static_cast<transmute::GuestMemory&>(f.engine).read8(entry + 20) == 4) listed = true;
     }
