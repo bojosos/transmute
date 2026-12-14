@@ -4,6 +4,7 @@
 // and URLs. NSRange results come back in x0/x1; this engine shows x0 only.
 #include "alchemy/gui/tests/fill_fixture.hpp"
 #include "alchemy/object_store.hpp"
+#include "alchemy/process_context.hpp"
 
 #include <chrono>
 #include <filesystem>
@@ -32,6 +33,20 @@ std::filesystem::path scratch_directory() {
         ("alchemy-core-classes-" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
     std::filesystem::create_directories(directory);
     return directory;
+}
+
+void startup_and_immutable_copies(Fixture& f) {
+    // This must run first, before any guest sends on the shared fixture.
+    const auto thread = f.process.current_thread();
+    require(thread->autorelease_pools.empty() && thread->unpooled_autoreleases.empty(),
+            "provider installation left pending guest autoreleases");
+    const auto pool = f.call(objc, "_objc_autoreleasePoolPush");
+    const auto zone = f.send(f.cls("NSTimeZone"), "localTimeZone");
+    const auto copy = f.send(zone, "copyWithZone:", {0});
+    require(zone && copy == zone, "immutable time zone copy");
+    static_cast<void>(f.call(objc, "_objc_autoreleasePoolPop", {pool}));
+    require(f.process.objects().find(copy) != nullptr, "time zone copy survives its original pool");
+    static_cast<void>(f.send(copy, "release"));
 }
 
 void associations(Fixture& f) {
@@ -270,6 +285,7 @@ void user_defaults(Fixture& f) {
 } // namespace
 
 int main() {
-    return run("foundation core classes", {{"strings", strings}, {"collections", collections}, {"foundation more", foundation_more},
+    return run("foundation core classes", {{"startup", startup_and_immutable_copies},
+        {"strings", strings}, {"collections", collections}, {"foundation more", foundation_more},
         {"user defaults", user_defaults}, {"associations", associations}});
 }

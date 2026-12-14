@@ -250,6 +250,9 @@ static int fork_stdio_input(void) {
 // Prime the generator before fork. The marker also rules out a false pass
 // if the child got a private copy of the zero-filled anonymous mapping.
 static int fork_random(void) {
+    // Binding the uniform API also exercises the full provider installation
+    // path. Its startup temporaries must not prevent a plain C process fork.
+    if (arc4random_uniform(17) >= 17) return 0;
     struct page {
         unsigned char child[32];
         volatile int written;

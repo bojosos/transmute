@@ -2,10 +2,10 @@
 
 #include <vector>
 
-// NSCopying for Foundation's immutable value classes whose providers lack it
-// (NSURL, NSDate, NSLocale, NSNumber, NSTimeZone): as in Foundation, a copy
-// of an immutable value is the same object, retained. Each class gets the
-// methods only when its instances do not already answer -copyWithZone:.
+// Add NSCopying to NSURL, NSDate, NSLocale and NSNumber where the provider
+// lacks -copyWithZone:. Copying an immutable value retains the same object.
+// NSTimeZone implements it in value_classes.cpp. Probing +localTimeZone
+// here would put a provider temporary on the guest's autorelease queue.
 namespace alchemy::gui::completion_kit {
 
 void install_immutable_copies(Support& support) {
@@ -15,10 +15,6 @@ void install_immutable_copies(Support& support) {
     samples.push_back(support.cf.date(0));
     samples.push_back(support.cf.integer(0));
     if (const auto locale_class = support.objc.find_class("NSLocale")) samples.push_back(support.send_id(support.send_id(locale_class, "systemLocale"), "retain"));
-    if (const auto zone_class = support.objc.find_class("NSTimeZone")) {
-        const auto zone = support.send_id(zone_class, "localTimeZone");
-        if (zone) samples.push_back(support.send_id(zone, "retain"));
-    }
     const auto copy_selector = support.objc.selector("copyWithZone:");
     for (const auto sample : samples) {
         if (!sample) continue;
