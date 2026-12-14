@@ -221,7 +221,9 @@ void dt_run_helpers(dt_helper_t *helpers, size_t count, int timeout) {
 /* ---- main ------------------------------------------------------------------------------------ */
 int main(int argc, char **argv) {
     self_path = argv[0];
-    setvbuf(stdout, NULL, _IOLBF, 0);
+    /* Preserve buffering explicitly requested in a case's environment. */
+    if (!getenv("STDBUF") && !getenv("STDBUF1") && !getenv("_STDBUF_O"))
+        setvbuf(stdout, NULL, _IOLBF, 0);
     if (argc < 2) {
         for (int i = 0; i < case_count; i++)
             if (!cases[i].helper) printf("%s\n", cases[i].name);
