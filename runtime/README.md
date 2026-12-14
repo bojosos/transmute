@@ -223,12 +223,13 @@ cmake -DALCHEMY_FX=/path/to/alchemy-fx -P tests/sdk/check.cmake
 The first command compiles C, Objective-C and Objective-C++ Mach-O objects
 with only the project headers and Clang's resource headers. It checks arm64
 layouts, selector result types and expected errors for invalid calls. The
-second also uses `ld64.lld` and runs nine programs without opening windows.
+second also uses `ld64.lld` and runs ten programs without opening windows.
 The programs test collection and JSON handling, notifications, control actions
 and constraints, bitmap drawing, Objective-C runtime lookup, dispatch,
 directory traversal, symbolic links, POSIX file and terminal APIs and child exit
 status. Both the fork environment and `pthread_atfork` programs run in worker
-and process modes, for eleven guest runs in total.
+and process modes. The environment check also runs in automatic mode.
+The Objective-C fork check uses process mode, for thirteen guest runs in total.
 Set `ALCHEMY_CLANG` or `ALCHEMY_LD64_LLD` with `-D` for nonstandard tool
 paths. Standalone outputs go to `artifacts/sdk` by default.
 

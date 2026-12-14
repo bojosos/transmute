@@ -49,7 +49,7 @@ DarwinProviders::DarwinProviders(ProcessContext& context, ObjcRuntime::IsaMode i
       cf(context),
       foundation(context, objc, cf),
       frameworks_installed_(install_frameworks(context, objc, cf)) {
-    services.bind_fork_threads(threads);
+    services.bind_fork_state(threads, objc);
 }
 
 } // namespace alchemy

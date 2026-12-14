@@ -518,6 +518,8 @@ ProcessResult run_program(const std::filesystem::path& executable,
 #endif
     perf::phase("load main image and dependencies: start");
     static_cast<void>(loader.load_main(std::move(image)));   // parsed once, above
+    if (fork_resume || host::process::environment("ALCHEMY_FORK_MODE") == "process")
+        providers.objc.prepare_process_fork();
     perf::phase("load main image and dependencies: done (mapped, bound, fixed up, ObjC prepared)");
     // The environment as the guest sees it (DarwinServices normalized PATH and temporary paths).
     runtime.initialize_startup(context.arguments, context.environment, guest_path_string(source),

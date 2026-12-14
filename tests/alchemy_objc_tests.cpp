@@ -1949,6 +1949,38 @@ void test_optimized_class_lookup() {
             f.call("_objc_opt_isKindOfClass", {child, meta}), "Core queries ignored the class or metaclass dispatch origin");
     f.call("_objc_release", {object});
 }
+void test_fork_class_state() {
+    unsigned initialized{};
+    const auto setup = [&](Fixture& f) {
+        f.process.objc_runtime_only = true;
+        const auto cls = f.runtime.register_native_class("ForkFixture", f.runtime.find_class("NSObject"));
+        static_cast<void>(f.runtime.add_native_method(cls, "initialize", [&](auto&, auto&) { ++initialized; }, true, "v@:"));
+        f.runtime.prepare_process_fork();
+        return cls;
+    };
+    alchemy::ObjcRuntime::ForkState state;
+    {
+        Fixture f;
+        const auto cls = setup(f);
+        require(f.runtime.send(cls, "class").x0 == cls && initialized == 1, "parent did not initialize the class");
+        require(f.runtime.capture_process_fork(state) && !state.classes.empty(), "class state was not captured");
+        alchemy::ObjcRuntime::ForkState invalid;
+        const auto object = f.call("_class_createInstance", {cls, 0});
+        require(object && !f.runtime.capture_process_fork(invalid), "live object allowed across a class-only fork");
+        f.call("_objc_release", {object});
+        static_cast<void>(f.runtime.selector("addedAfterBinding"));
+        require(!f.runtime.capture_process_fork(invalid), "a new selector escaped the fork layout guard");
+    }
+    Fixture f;
+    const auto cls = setup(f);
+    auto invalid = state;
+    invalid.layout ^= 1;
+    bool rejected{};
+    try { f.runtime.restore_process_fork(invalid); } catch (const std::runtime_error&) { rejected = true; }
+    require(rejected, "mismatched Objective-C layout accepted at fork");
+    f.runtime.restore_process_fork(state);
+    require(f.runtime.send(cls, "class").x0 == cls && initialized == 1, "child repeated +initialize");
+}
 void test_swift_class_lookup() {
     Fixture f;
     const auto root = f.runtime.find_class("NSObject");
@@ -2384,6 +2416,7 @@ int main() {
         test_swift_class_copies(1); test_swift_class_copies(2);
         test_custom_method_diagnostics();
         test_optimized_class_lookup();
+        test_fork_class_state();
         test_swift_class_lookup();
         test_lazy_class_name();
         test_swift_classrefs();

@@ -15,6 +15,9 @@ namespace alchemy {
 // timer/data sources. Queue work runs on pooled guest worker threads.
 void install_darwin_dispatch(ProcessContext& context);
 
+// Does the process hold dispatch objects or work a fresh provider cannot recreate?
+[[nodiscard]] bool dispatch_has_fork_state(ProcessContext& context);
+
 // Main dispatch queue service for the GUI run loop (main thread only, inside a
 // synthetic call): runs at most `limit` pending main-queue items in order and
 // returns how many ran. Zero when the process has no dispatch provider.

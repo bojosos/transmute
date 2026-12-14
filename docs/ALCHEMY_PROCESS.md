@@ -310,8 +310,8 @@ For the process route, automatic mode rechecks the guest after prepare
 handlers. It returns `ENOTSUP` for a guest that has already started another
 thread, used a dynamic loader handle or activated additional framework
 providers after startup. It also checks for outstanding asynchronous I/O,
-timers, extra streams, directory descriptors and traversal handles, and
-other host resources it cannot restore. Closing temporary handles can
+timers, extra streams, directory descriptors, traversal handles, live POSIX
+named semaphores and dispatch objects. Closing temporary handles can
 make a later attempt eligible. A refused capture or failed launch never
 replays the child in a worker. Explicit `worker` and `process` keep their
 existing contracts.
@@ -415,6 +415,13 @@ mappings, and the parent can collect status with `waitpid`.
   outside a pool, and active class initialization prevent a process fork.
   A guest callback such as a sort comparator also depends on a host call frame
   that the child cannot resume. These cases return `ENOTSUP`.
+* A process child uses the parent's tagged-pointer encoding, so an inherited
+  tagged number keeps its value. For a single-threaded libobjc executable
+  with static classes, the child checks the class and selector layout,
+  restores completed initialization and starts with fresh message caches
+  and synchronization monitors. It does this before child atfork handlers.
+  Active initializers, pending future classes, runtime class additions,
+  method mutations and live guest instances are outside that support.
 * Multiple guest threads, an alternate execution stack,
   unsupported VM aliases or protections and changed
   image layouts can make `fork` fail. A child image placement conflict gets one
@@ -439,6 +446,9 @@ passing an explicit environment to `execve`, and the parent's subsequent
 and descriptor cleanup after a failed `forkpty`. Process mode also checks
 EOF, stream errors, byte and wide pushback, a reopened standard stream
 and a two-way PTY exchange with a guest-selected window size and raw mode.
+The [static Objective-C guest](../tests/sdk/fork_objc.m) checks warm and
+cold message sends in a child handler, class initialization, independent
+monitors, repeated forks and refusal after runtime class creation.
 
 ### Default worker mode
 

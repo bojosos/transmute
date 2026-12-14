@@ -2490,6 +2490,27 @@ std::shared_ptr<Dispatch> dispatch_of(ProcessContext& context) {
 }
 } // namespace
 
+bool dispatch_has_fork_state(ProcessContext& context) {
+    const auto dispatch = dispatch_of(context);
+    if (!dispatch) return false;
+    std::lock_guard lock(dispatch->metadata);
+    // Installation recreates the main/global queues and the two public
+    // attributes. Their labels alone need no snapshot, unlike guest state
+    // added to those queues or custom attributes interned at runtime.
+    for (const auto& entry : dispatch->queues) {
+        const auto& queue = *entry.second;
+        if (!queue.immortal || !queue.items.empty() || !queue.specifics.empty() ||
+            queue.active || queue.running || queue.owner) return true;
+    }
+    for (const auto& entry : dispatch->attributes)
+        if (entry.first != dispatch->serial_attribute && entry.first != dispatch->concurrent_attribute) return true;
+    return !dispatch->semaphores.empty() || !dispatch->groups.empty() || !dispatch->sources.empty() ||
+           !dispatch->dispatch_blocks.empty() || !dispatch->object_contexts.empty() || !dispatch->finalizers.empty() ||
+           !dispatch->pending_destructors.empty() || !dispatch->pending_target_releases.empty() ||
+           !dispatch->draining.empty() || !dispatch->tasks.empty() || !dispatch->timers.empty() ||
+           dispatch->timer_running || dispatch->mach_watching || dispatch->kqueue_watching || dispatch->polling;
+}
+
 std::size_t drain_dispatch_main_queue(ProcessContext& context, std::size_t limit) {
     const auto dispatch = dispatch_of(context);
     return dispatch ? dispatch->drain_main(limit) : 0;

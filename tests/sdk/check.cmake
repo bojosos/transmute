@@ -32,6 +32,8 @@ function(sdk_program source marker)
         if(name STREQUAL "graphics")
             set(libraries "${CMAKE_CURRENT_LIST_DIR}/CoreGraphics.tbd" "${CMAKE_CURRENT_LIST_DIR}/CoreServices.tbd"
                 "${CMAKE_CURRENT_LIST_DIR}/ImageIO.tbd")
+        elseif(name STREQUAL "fork_objc")
+            set(libraries "${CMAKE_CURRENT_LIST_DIR}/libobjc.tbd")
         endif()
         execute_process(COMMAND "${ALCHEMY_LD64_LLD}" -arch arm64 -platform_version macos 11.0 11.0
             -fixup_chains -e _main -undefined dynamic_lookup "${program}.o" ${libraries} -o "${program}"
@@ -45,6 +47,8 @@ function(sdk_program source marker)
             set(modes worker process auto)
         elseif(name STREQUAL "fork_atfork")
             set(modes worker process)
+        elseif(name STREQUAL "fork_objc")
+            set(modes process)
         endif()
         foreach(mode IN LISTS modes)
             set(prefix)
@@ -70,6 +74,7 @@ sdk_program(objc_runtime.m "SDK Objective-C runtime passed" -fno-objc-exceptions
 sdk_program(posix.c "SDK POSIX passed" -std=c11 -fblocks)
 sdk_program(fork_environment.c "SDK fork environment passed" -std=c11)
 sdk_program(fork_atfork.c "SDK pthread_atfork passed" -std=c11)
+sdk_program(fork_objc.m "SDK Objective-C fork passed" -fno-objc-exceptions)
 execute_process(COMMAND "${ALCHEMY_CLANG}" ${flags} -fobjc-arc -fsyntax-only
     -Xclang -verify -Xclang -verify-ignore-unexpected=note "${CMAKE_CURRENT_LIST_DIR}/diagnostics.m"
     RESULT_VARIABLE status)

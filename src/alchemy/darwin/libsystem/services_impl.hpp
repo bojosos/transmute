@@ -3652,6 +3652,7 @@ public:
 
     LibcHooks libc_hooks{context};
     DarwinThreads* fork_threads{}; // installed together by DarwinProviders
+    ObjcRuntime* fork_objc{};
     struct AsyncIO;
     std::shared_ptr<AsyncIO> async_io;
 };

@@ -1,0 +1,76 @@
+#include <errno.h>
+#include <objc/objc-sync.h>
+#include <objc/runtime.h>
+#include <pthread.h>
+#include <stdio.h>
+#include <sys/wait.h>
+#include <unistd.h>
+
+static int loads, initializations, first_uses, child_checks;
+static Class saved_class;
+static SEL saved_selector;
+
+__attribute__((objc_root_class))
+@interface ForkWarm
++ (int)warm;
++ (int)cold;
+@end
+@implementation ForkWarm
++ (void)load { ++loads; }
++ (void)initialize { ++initializations; }
++ (int)warm { return 73; }
++ (int)cold { return 74; }
+@end
+
+__attribute__((objc_root_class))
+@interface ForkCold
++ (int)first;
+@end
+@implementation ForkCold
++ (void)initialize { ++first_uses; }
++ (int)first { return first_uses; }
+@end
+
+static void check_child(void) {
+    if (objc_getClass("ForkWarm") != saved_class || sel_registerName("warm") != saved_selector) _exit(10);
+    if ([ForkWarm warm] != 73 || [ForkWarm cold] != 74 || loads != 1 || initializations != 1) _exit(11);
+    if (first_uses || [ForkCold first] != 1 || [ForkCold first] != 1) _exit(12);
+    // Darwin resets ordinary synchronized monitors in the child, including
+    // recursive locks held by the thread that called fork.
+    if (!objc_sync_try_enter(saved_class) || objc_sync_exit(saved_class) ||
+        objc_sync_exit(saved_class) != OBJC_SYNC_NOT_OWNING_THREAD_ERROR) _exit(13);
+    ++child_checks;
+}
+
+int main(void) {
+    saved_class = objc_getClass("ForkWarm");
+    saved_selector = @selector(warm);
+    if (!saved_class || [ForkWarm warm] != 73 || [ForkWarm warm] != 73 ||
+        loads != 1 || initializations != 1 || first_uses) return 1;
+    if (pthread_atfork(NULL, NULL, check_child)) return 2;
+    for (unsigned attempt = 0; attempt < 2; ++attempt) {
+        if (objc_sync_enter(saved_class) || objc_sync_enter(saved_class)) return 3;
+        pid_t pid = fork();
+        if (!pid) _exit(child_checks == 1 && [ForkWarm warm] == 73 ? 0 : 14);
+        if (pid < 0) { perror("fork"); return 4; }
+        int status = 0;
+        if (waitpid(pid, &status, 0) != pid || status) {
+            fprintf(stderr, "Objective-C fork child status %d\n", status);
+            return 5;
+        }
+        if (objc_sync_exit(saved_class) || objc_sync_exit(saved_class) ||
+            objc_sync_exit(saved_class) != OBJC_SYNC_NOT_OWNING_THREAD_ERROR) return 6;
+        if (child_checks || first_uses || loads != 1 || initializations != 1 || [ForkWarm warm] != 73) return 7;
+    }
+    // A runtime-created class cannot be reconstructed by mapping the executable.
+    Class dynamic = objc_allocateClassPair(saved_class, "ForkDynamic", 0);
+    if (!dynamic) return 8;
+    objc_registerClassPair(dynamic);
+    errno = 0;
+    pid_t pid = fork();
+    if (!pid) _exit(15);
+    if (pid > 0) (void)waitpid(pid, NULL, 0);
+    if (pid != -1 || errno != ENOTSUP) return 9;
+    puts("SDK Objective-C fork passed");
+    return 0;
+}

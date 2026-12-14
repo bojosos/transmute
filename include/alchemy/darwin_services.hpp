@@ -7,6 +7,7 @@
 namespace alchemy {
 
 class DarwinThreads;
+class ObjcRuntime;
 
 inline constexpr std::uint64_t darwin_arm64_page_size = 16384;
 
@@ -38,7 +39,7 @@ public:
 
 private:
     friend class DarwinProviders;
-    void bind_fork_threads(DarwinThreads& threads);
+    void bind_fork_state(DarwinThreads& threads, ObjcRuntime& objc);
     class Impl;
     std::unique_ptr<Impl> impl_;
 };

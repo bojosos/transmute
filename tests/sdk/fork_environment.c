@@ -513,6 +513,22 @@ static int fork_automatic(void) {
     if (second == SEM_FAILED || sem_unlink(name) || !fork_refused() ||
         sem_trywait(first) || sem_post(second) || sem_close(first) ||
         !fork_refused() || sem_trywait(second) || sem_close(second)) return 59;
+    // None of these dispatch operations starts a worker. The live host
+    // records themselves prevent a child from resuming safely.
+    dispatch_semaphore_t semaphore = dispatch_semaphore_create(1);
+    if (!semaphore || !fork_refused() || dispatch_semaphore_wait(semaphore, DISPATCH_TIME_NOW)) return 60;
+    dispatch_release(semaphore);
+    dispatch_group_t group = dispatch_group_create();
+    if (!group || !fork_refused() || dispatch_group_wait(group, DISPATCH_TIME_NOW)) return 61;
+    dispatch_release(group);
+    dispatch_queue_t target = dispatch_queue_create("sdk.fork", DISPATCH_QUEUE_SERIAL);
+    if (!target || !fork_refused() || strcmp(dispatch_queue_get_label(target), "sdk.fork")) return 62;
+    dispatch_release(target);
+    target = dispatch_get_main_queue();
+    int key = 0;
+    dispatch_queue_set_specific(target, &key, &key, NULL);
+    if (!fork_refused() || dispatch_queue_get_specific(target, &key) != &key) return 63;
+    dispatch_queue_set_specific(target, &key, NULL, NULL);
     // Releasing temporary host resources re-enables capture. A worker
     // cannot satisfy the shared-page and child-only exit-handler checks.
     if (!fork_random()) return 53;

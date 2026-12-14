@@ -399,6 +399,14 @@ struct ObjcRuntime::Impl {
     hash_set<Address, address_hash> selector_addresses;
     std::map<Address, std::shared_ptr<Class>> classes;
     std::map<Address, Image> images;
+    // Recorded after image binding, before +load or C constructors. The
+    // baseline describes the metadata the fresh child can rebuild itself.
+    struct ForkLayout {
+        std::uint64_t identity{}, generation{};
+        std::size_t classes{}, selectors{}, protocols{}, images{}, objects{};
+    };
+    std::optional<ForkLayout> fork_layout;
+    std::atomic<bool> fork_associations{};
     Address next_supplied_module{UINT64_MAX};
     // A +load method may dlopen another image. Its C constructors run as
     // usual, but the nested +load methods wait for the caller to return.
@@ -5317,6 +5325,7 @@ struct ObjcRuntime::Impl {
             }
         });
         const auto check_association = [this](auto& s, auto& m, bool enforce) {
+            if (enforce && fork_layout) fork_associations = true;
             const auto actual = object_class(s.x[0]);
             for (auto address = actual; address; address = class_record(address).super) {
                 if (!forbids_associations(class_record(address), m)) continue;
@@ -5707,6 +5716,101 @@ struct ObjcRuntime::Impl {
         install_swift_support();
     }
 };
+
+void ObjcRuntime::prepare_process_fork() {
+    auto& runtime = *impl_;
+    std::lock_guard lock(runtime.mutex);
+    if (!runtime.process.objc_runtime_only) return;
+    // Guest registers and writable sections can hold both Class and SEL
+    // values. Compare their addresses and spellings in registration order,
+    // independent of the host hash table's enumeration order.
+    std::uint64_t identity = 14695981039346656037ULL;
+    const auto mix = [&](std::uint64_t value) { identity = (identity ^ value) * 1099511628211ULL; };
+    const auto name = [&](std::string_view spelling) {
+        mix(spelling.size());
+        for (const auto c : spelling) mix(static_cast<unsigned char>(c));
+    };
+    for (const auto& [address, value] : runtime.classes) {
+        mix(address); mix(value->meta); mix(value->super.load()); mix(value->module);
+        mix(value->name_address); name(value->name);
+    }
+    std::vector<std::pair<Address, std::string_view>> ordered;
+    ordered.reserve(runtime.selectors.size());
+    for (const auto& [spelling, address] : runtime.selectors) ordered.emplace_back(address, spelling);
+    std::sort(ordered.begin(), ordered.end());
+    for (const auto& [address, spelling] : ordered) { mix(address); name(spelling); }
+    runtime.fork_layout = Impl::ForkLayout{identity, runtime.generation.load(), runtime.classes.size(),
+        runtime.selectors.size(), runtime.protocols.size(), runtime.images.size(), runtime.process.objects().live_count(true)};
+}
+
+bool ObjcRuntime::capture_process_fork(ForkState& state) const {
+    auto& runtime = *impl_;
+    state = {};
+    // Called only for a quiescent, single-threaded guest. Never try to
+    // transport a callback frame, an active initializer or a host object.
+    std::scoped_lock lock(runtime.mutex, runtime.weak_mutex, runtime.will_initialize_mutex);
+    if (!runtime.future_classes.empty() || !runtime.future_remaps.empty()) return false;
+    if (!runtime.fork_layout) {
+        // A C client can still send messages to the preinstalled providers.
+        // Never inherit a guest class's cache word without its runtime state.
+        return std::none_of(runtime.classes.begin(), runtime.classes.end(), [](const auto& item) {
+            return item.second->module || item.second->disposable;
+        });
+    }
+    const auto& layout = *runtime.fork_layout;
+    if (!runtime.process.objc_runtime_only || runtime.generation != layout.generation ||
+        runtime.classes.size() != layout.classes || runtime.selectors.size() != layout.selectors ||
+        runtime.protocols.size() != layout.protocols || runtime.images.size() != layout.images ||
+        runtime.process.objects().live_count(true) != layout.objects || runtime.fork_associations ||
+        !runtime.weak_targets.empty() || !runtime.will_initialize.empty() || !runtime.load_image_functions.empty() ||
+        !runtime.copy_fixups.empty() || !runtime.load_queues.empty() || runtime.get_class_hook ||
+        runtime.image_name_hook || runtime.lazy_namer_hook || runtime.forward_handler || runtime.method_change_hook ||
+        runtime.mutation_handler || runtime.uncaught_handler || runtime.exception_preprocessor) return false;
+    for (const auto& [id, image] : runtime.images) {
+        static_cast<void>(id);
+        if (!image.initialized || image.initializing || image.error || image.supplied || !image.stubs.empty()) return false;
+    }
+    state.layout = layout.identity;
+    state.classes.reserve(layout.classes);
+    for (const auto& [address, value] : runtime.classes) {
+        static_cast<void>(address);
+        std::lock_guard guard(value->initialize_mutex);
+        if (value->disposable || value->swift || !value->registered || value->state == Impl::Class::State::running ||
+            value->state == Impl::Class::State::failed) return false;
+        state.classes.push_back(static_cast<std::uint8_t>((value->initialized ? 1 : 0) |
+            (value->generation_pending ? 2 : 0)));
+    }
+    return true;
+}
+
+void ObjcRuntime::restore_process_fork(const ForkState& state) {
+    auto& runtime = *impl_;
+    std::lock_guard lock(runtime.mutex);
+    if (!runtime.fork_layout && !state.layout && state.classes.empty()) return;
+    if (!runtime.fork_layout || state.layout != runtime.fork_layout->identity ||
+        runtime.classes.size() != state.classes.size())
+        throw std::runtime_error("Objective-C class or selector layout changed across fork");
+    auto& memory = runtime.process.main_engine();
+    std::size_t index{};
+    for (const auto& [address, value] : runtime.classes) {
+        const auto flags = state.classes[index++];
+        if (flags > 3 || (!(flags & 1) && value->initialized) || ((flags & 2) && !value->generation_pending))
+            throw std::runtime_error("invalid Objective-C class state at fork");
+        if (!(flags & 2)) runtime.observe_class(*value);
+        if ((flags & 1) && !value->metaclass) {
+            value->state = Impl::Class::State::complete;
+            value->initialized.store(true, std::memory_order_release);
+        }
+        // The parent populated its dispatch cache in a private engine
+        // allocation. Its header arrived in __objc_data but the buckets
+        // must never be dereferenced by the child. Providers are remapped
+        // independently and were not part of the writable section copy.
+        if (value->module && memory.read64(address + cache_check) == address && memory.read64(address + cache_word))
+            memory.write64(address + cache_word, 0);
+    }
+    for (auto& entry : runtime.images) entry.second.initialized = true;
+    // Ordinary @synchronized monitors deliberately remain fresh in the child.
+}
 
 ObjcRuntime::ObjcRuntime(ProcessContext& process, IsaMode isa) : impl_(std::make_unique<Impl>(process, isa)) {
     process.objects().set_immediate_resolver([this](Address object, std::shared_ptr<ObjectPayload>* payload) {

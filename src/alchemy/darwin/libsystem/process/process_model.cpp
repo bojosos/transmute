@@ -700,8 +700,9 @@ void DarwinServices::attach_fork_terminal() {
     }
 }
 
-void DarwinServices::bind_fork_threads(DarwinThreads& threads) {
+void DarwinServices::bind_fork_state(DarwinThreads& threads, ObjcRuntime& objc) {
     impl_->fork_threads = &threads;
+    impl_->fork_objc = &objc;
 }
 
 void DarwinServices::Impl::install_process_services() {

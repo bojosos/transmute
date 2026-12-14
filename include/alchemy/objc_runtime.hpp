@@ -30,6 +30,15 @@ public:
     void prepare_images(std::span<const ImageRuntimeInfo> images);
     void rollback_images(std::span<const std::uint64_t> ids);
     void initialize_image(std::uint64_t id);
+    // Process-mode fork rebuilds the ordinary image metadata on both sides.
+    // Only completed state can cross. No native lock or cache survives.
+    struct ForkState {
+        std::uint64_t layout{};
+        std::vector<std::uint8_t> classes;
+    };
+    void prepare_process_fork();
+    [[nodiscard]] bool capture_process_fork(ForkState& state) const;
+    void restore_process_fork(const ForkState& state);
     void cleanup_thread(ThreadContext& thread);
     // Framework registration may also run during a guest dlsym call.
     // Its temporaries and ARC handoffs belong to the installer alone.

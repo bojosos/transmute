@@ -4,11 +4,13 @@
 // handled by launch.cpp. No C++ object layouts, host pointers or JIT code
 // are serialized. A failed restore exits before acknowledging the parent.
 #include "alchemy/darwin/libsystem/services_impl.hpp"
+#include "alchemy/darwin_dispatch.hpp"
+#include "alchemy/objc_runtime.hpp"
 
 namespace alchemy {
 
 class ForkSnapshot {
-    static constexpr std::uint64_t version = 0x434b524f464d4c41ULL;
+    static constexpr std::uint64_t version = 0x444b524f464d4c41ULL;
     static constexpr std::uint64_t pty_tag = 0x31305954504d4c41ULL; // ALMPTY01
     static constexpr std::size_t max_ranges = 65536;
     using Memory = transmute::GuestMemory;
@@ -550,6 +552,8 @@ public:
             throw ProcessError(45, "open file hierarchy at automatic fork");
         if (context.open_named_semaphores)
             throw ProcessError(45, "open POSIX named semaphore at automatic fork");
+        if (dispatch_has_fork_state(context))
+            throw ProcessError(45, "live dispatch state at automatic fork");
         // AIO can still write into guest memory without a guest thread.
         // Its completion path takes the AIO gate before the services lock.
         if (services.has_async_requests())
@@ -619,6 +623,13 @@ public:
             }
         }
         write_provider_images(out, context);
+        ObjcRuntime::ForkState objc;
+        if (services.fork_objc && !services.fork_objc->capture_process_fork(objc))
+            throw ProcessError(45, "unsupported live Objective-C state at fork");
+        if (objc.classes.size() > max_ranges) throw ProcessError(12, "too many Objective-C classes for fork");
+        out.word(objc.layout);
+        out.word(objc.classes.size());
+        std::ranges::copy(objc.classes, out.append(objc.classes.size()).begin());
         std::vector<Range> heap;
         if (!services.allocations.fork_ranges(heap, max_ranges)) throw ProcessError(12, "too many allocations for fork");
         out.word(heap.size());
@@ -707,6 +718,12 @@ public:
             }
         }
         read_provider_images(in, context);
+        ObjcRuntime::ForkState objc;
+        objc.layout = in.word();
+        const auto classes = in.take(in.count());
+        objc.classes.assign(classes.begin(), classes.end());
+        if (services.fork_objc) services.fork_objc->restore_process_fork(objc);
+        else if (objc.layout || !objc.classes.empty()) Reader::bad();
         for (auto count = in.count(); count; --count) {
             const auto address = in.word(), size = in.word();
             map_block(context, address, in.take(size));
