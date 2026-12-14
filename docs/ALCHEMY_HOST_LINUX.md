@@ -57,8 +57,10 @@ For a reproducible build and both test lists, see the
   installation order.
 * **Guest paths.** As on Windows, libSystem maps the Alchemy root's
   directories (`/Applications`, `/Library`, `/Users`, `/etc`, `/usr`, ...)
-  and the fonts view (`/System/Library/Fonts`) to their host locations; any
-  other absolute guest path is the host's own.
+  and the fonts view (`/System/Library/Fonts`) to their host locations.
+  The read-only `/System`, `/System/Library` and `/System/Library/Frameworks`
+  directories exist in guest space even on a host without a `/System`
+  directory. Outside those mappings, absolute guest paths use Linux paths.
 * **Data protection** (`crypto::protect` / `unprotect`, DPAPI on Windows)
   seals data with AES-256-GCM under a 32-byte per-user key kept in the
   desktop's secret store (the Secret Service: GNOME Keyring, KWallet).

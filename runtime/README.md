@@ -68,7 +68,14 @@ The guest checks exercise these parts of the SDK.
 - [File I/O](../tests/sdk/aio.c) covers per-request and grouped operations,
   cancellation, signals, kqueue notifications and descriptor replacement.
   [Process checks](../tests/sdk/posix.c) verify resource limits across fork
-  and exec, shell arguments and signals between a child and its guest parent.
+  and exec, shell arguments, Darwin system queries and signals between a
+  child and its guest parent. The [fork environment check](../tests/sdk/fork_environment.c)
+  also replaces the environment vector and exercises successful and failed
+  exec calls. On Windows FX it covers both worker and process fork modes.
+- [Directory checks](../tests/sdk/directory.c) cover file tree traversal,
+  descriptor-relative operations, sorting callbacks and symlink handling.
+  The [CFURL](../tests/sdk/cf_urls.c) and [Foundation](../tests/sdk/text_pipeline.m)
+  programs exercise relative URLs, escaping and query round trips.
 - [Thread checks](../tests/sdk/threads.c) cover suspended creation, resume,
   introspection, stack bounds, QoS and pthread-specific values in a fork child.
   [Signal checks](../tests/sdk/signals.c) exercise a full-width ARM64 stack

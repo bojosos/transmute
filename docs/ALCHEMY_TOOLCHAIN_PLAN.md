@@ -18,6 +18,13 @@ See the [SDK guide](../runtime/README.md#building-an-alchemy-sdk) for the
 optional Blender source check. The [Linux port record](ALCHEMY_HOST_LINUX.md)
 also reports running LLVM 23 guest tools.
 
+The [Mac tool checks](ALCHEMY_TOOL_COMPARISON.md#check-real-mac-programs-without-collecting-timings)
+also build local projects with the staged SDK on Windows. The CMake check
+runs a configure-time program, builds with Ninja and verifies incremental
+recompilation after a header edit. The Cargo check runs a build script and
+verifies which artifacts stay fresh after changing an environment variable
+or a source input. Both checks use guest ARM64 compilers and linkers.
+
 ## Compile and link with translated macOS LLVM
 
 [Verify the guest toolchain](../scripts/apps-wave/verify_llvm_sdk.py) with

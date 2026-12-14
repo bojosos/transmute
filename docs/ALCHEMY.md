@@ -187,15 +187,18 @@ program run in its command-line mode), which installs headless as root
   absolute guest path as follows. `/tmp` is the host temporary directory.
   `/System/Library/Fonts/...` is a read-only view of the host's system fonts
   (the Fonts known folder). fontconfig apps look there, and writes there fail
-  with EROFS (`refuse_read_only`). Not provided yet: statfs does not report
-  MNT_RDONLY for it, `/System` and `/System/Library` are not listed
-  directories, and the host's per-user fonts are not in it.
+  with EROFS (`refuse_read_only`). The guest can traverse `/System`,
+  `/System/Library` and `/System/Library/Frameworks` without creating
+  directories in the writable app root. Framework providers do not create
+  bundle files in that listing. The Fonts entry appears only when the host
+  supplies a system font directory. The view omits per-user fonts and
+  `statfs` does not report MNT_RDONLY for it.
   `/Volumes/<letter>/...` is that host drive. With an Alchemy root configured
   (`--root`, `ALCHEMY_ROOT`, or a `.alchemy-root` marker above the program),
   `/Applications`, `/Library`, `/Users`, `/etc`, `/opt`, `/private`, `/usr` and
-  `/var` live under the root, and `/Volumes` itself is an empty directory of
-  the root. Every other absolute path, and all paths when no root is
-  configured, is relative to the drive root of the working directory. That
+  `/var` live under the root. On Windows, `/Volumes` lists the host drive
+  letters. Other absolute paths on Windows resolve relative to the drive
+  root of the working directory. That
   drive root is the `root` member, set in `DarwinServices::Impl`'s
   constructor. An installer that writes system locations therefore needs a
   root, or it writes into the host drive.
@@ -265,6 +268,14 @@ compilation checks declarations. A successful link checks symbol availability.
 Each guest run checks only the behavior exercised by that program. These counts
 have no denominator for the whole Apple SDK.
 
+On 2026-12-14 the source tree contains 353 headers in `runtime/include`,
+34 top-level modules in [Alchemy.modulemap](../runtime/include/Alchemy.modulemap)
+and 52 standard guest programs in the SDK builder. The Blender source check
+adds one program. Windows FX runs the fork environment program in both
+worker and process modes. The Metal texture check can skip on hosts without
+a device. These are inventory counts. The [Mac tool checks](ALCHEMY_TOOL_COMPARISON.md#check-real-mac-programs-without-collecting-timings)
+separately exercise guest CMake, Ninja, Cargo and compiler workflows.
+
 ## Fixtures and verification
 
 With Clang and `ld64.lld` available, CMake builds project-owned Mach-O fixtures
@@ -289,6 +300,16 @@ milestone verification logs are preserved in
 [ALCHEMY_EXPANSION.md](ALCHEMY_EXPANSION.md),
 [ALCHEMY_OBJC_CF.md](ALCHEMY_OBJC_CF.md), and
 [ALCHEMY_BLENDER_AUDIT.md](ALCHEMY_BLENDER_AUDIT.md).
+
+### Upstream regression requirements, 2026-12-14
+
+The [Apple libc baseline](../scripts/conformance/baseline/libc_apple.tsv)
+now requires 182 of 330 entries to pass, up from 169. The
+[objc4 baseline](../scripts/conformance/baseline/objc4.tsv) requires 111 of
+202, up from 107. These changes cover directory traversal, path handling
+and Objective-C runtime metadata. The totals include cases with separate
+build, skip and expected-failure statuses. Push CI checks passing entries
+with `--quick`. The two inventories differ from the filtered runs below.
 
 ### Selected upstream checks on Windows x64, 2026-12-13
 

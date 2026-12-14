@@ -41,6 +41,24 @@ the loader removes new mappings. Closed plugin modules remain resident, so
 reopening does not repeat `+load`. Per-thread cleanup drains destructor-created
 autoreleases too; excessive cleanup fails explicitly at 65,536 releases.
 
+The [debugger interface](../runtime/include/objc/objc-gdb.h) exposes
+`gdb_objc_realized_classes`, a generation counter and a copy of the
+realized class list. Lookup and iteration use the runtime's read-only,
+string-keyed [NXMapTable](../runtime/include/objc/maptable.h). The list
+omits pending Swift metadata and does not invoke lazy name hooks. For
+duplicate names, the first registered definition wins. Disposing that
+definition or rolling back its image promotes the next surviving one.
+
+The private `_objc_map_images` and `_objc_load_image` entry points accept
+anonymous, metadata-only headers containing a class list and optional zero
+image flags. The classes and metaclasses must belong to one loaded guest
+image. Registration checks method addresses against executable guest
+ranges, delivers image callbacks and removes borrowed records when their
+owner rolls back. The [metadata tests](../tests/alchemy_objc_metadata_tests.cpp)
+cover a partially invalid batch, a late observer and address reuse.
+Additional segments, named mappings and in-memory category lists are
+outside this subset.
+
 A retain or release of an object during its own destruction changes nothing, as
 with objc4: Swift's `-dealloc` thunk for a Swift subclass of an Objective-C
 class retains `self` before its deinit consumes it. A weak load of such an
