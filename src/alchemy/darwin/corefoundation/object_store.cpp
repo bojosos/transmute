@@ -523,6 +523,30 @@ bool ObjectStore::has_instances(std::span<const std::uint64_t> sorted_classes) c
     return false;
 }
 
+void ObjectStore::add_image_reference_check(ImageReferenceCheck check) {
+    image_reference_checks_.push_back(std::move(check));
+}
+
+bool ObjectStore::references_image(std::uint64_t begin, std::uint64_t end) const {
+    const auto inside = [=](std::uint64_t address) { return address >= begin && address < end; };
+    for (const auto& part : shards_) {
+        std::lock_guard lock(part.mutex);
+        for (const auto& entry : part.objects) {
+            const auto& record = *entry.second;
+            if (inside(record.address) || (record.address < begin && record.size > begin - record.address) ||
+                inside(record.class_address.load(std::memory_order_relaxed)) || inside(record.guest_free)) return true;
+            // A guest may change the actual isa without notifying the store,
+            // including on storage supplied to objc_constructInstance.
+            if (record.kind == ObjectKind::instance && record.size >= 8 &&
+                inside(objc_isa::decode(load_isa(record.address)))) return true;
+        }
+    }
+    // Association and Blocks tables have their own locks. Never nest them
+    // under an object shard or invoke guest code during an unload probe.
+    for (const auto& check : image_reference_checks_) if (check(begin, end)) return true;
+    return false;
+}
+
 std::size_t ObjectStore::live_count(bool include_immortal) const {
     std::size_t count = 0;
     for (const auto& part : shards_) {

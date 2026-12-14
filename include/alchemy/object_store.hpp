@@ -12,6 +12,7 @@
 #include <optional>
 #include <span>
 #include <unordered_map>
+#include <vector>
 
 namespace alchemy {
 class ProcessContext;
@@ -132,6 +133,11 @@ public:
     // Caller excludes publication of new instances for these sorted classes.
     // Dying objects still occupy their original layout until retirement.
     [[nodiscard]] bool has_instances(std::span<const std::uint64_t> sorted_classes) const;
+    // Providers retaining guest pointers outside ObjectRecords register a
+    // read-only probe. The loader calls these only with guest work quiescent.
+    using ImageReferenceCheck = std::function<bool(std::uint64_t begin, std::uint64_t end)>;
+    void add_image_reference_check(ImageReferenceCheck check);
+    [[nodiscard]] bool references_image(std::uint64_t begin, std::uint64_t end) const;
     // Objective-C weak references (objc_storeWeak): marks a live object, false
     // when it is unknown or being destroyed. When a marked object is
     // destructed, the clearer runs once with its address (outside the store
@@ -164,5 +170,6 @@ private:
     ImmediateResolver immediate_;
     std::function<void(std::uint64_t)> weak_clearer_;
     std::function<void(std::uint64_t)> association_clearer_;
+    std::vector<ImageReferenceCheck> image_reference_checks_;
 };
 } // namespace alchemy

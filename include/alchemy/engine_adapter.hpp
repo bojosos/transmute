@@ -335,9 +335,25 @@ bool force_engine_exit(Engine& engine, std::uint32_t status, std::string_view di
 // persistent translation cache.
 template <class Engine>
 void register_engine_image(Engine& engine, std::uint64_t header, std::uint64_t begin, std::uint64_t end,
-                           std::uint64_t text_begin, std::uint64_t text_end, const std::string& path) {
-    if constexpr (requires { engine.register_image(header, begin, end, text_begin, text_end, path); })
+                           std::uint64_t text_begin, std::uint64_t text_end, const std::string& path,
+                           bool unloadable = false) {
+    if constexpr (requires { engine.register_image(header, begin, end, text_begin, text_end, path, unloadable); })
+        engine.register_image(header, begin, end, text_begin, text_end, path, unloadable);
+    else if constexpr (requires { engine.register_image(header, begin, end, text_begin, text_end, path); })
         engine.register_image(header, begin, end, text_begin, text_end, path);
+}
+
+// Engines without a persistent image registry need only unmap the segments.
+template <class Engine>
+bool can_unregister_engine_image(Engine& engine, std::uint64_t begin) {
+    if constexpr (requires { engine.can_unregister_image(begin); }) return engine.can_unregister_image(begin);
+    else return true;
+}
+
+template <class Engine>
+bool unregister_engine_image(Engine& engine, std::uint64_t begin) {
+    if constexpr (requires { engine.unregister_image(begin); }) return engine.unregister_image(begin);
+    else return true;
 }
 
 // Optional engine capability: shared guest memory that can be mapped at a

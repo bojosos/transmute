@@ -58,8 +58,19 @@ void install_objc_associations(Support& support) {
         if (destroying)
             for (const auto& [key, entry] : keys) if (entry.system_object) drop(*s, entry);
     };
-    if (!support.process.resolve(objc_library, "_objc_setAssociatedObject"))
+    if (!support.process.resolve(objc_library, "_objc_setAssociatedObject")) {
         support.process.objects().set_association_clearer([clear](Address object) { clear(object, true); });
+        support.process.objects().add_image_reference_check([table](Address begin, Address end) {
+            const auto inside = [=](Address address) { return address >= begin && address < end; };
+            std::lock_guard lock(table->mutex);
+            for (const auto& [owner, entries] : table->objects) {
+                if (inside(owner)) return true;
+                for (const auto& [key, entry] : entries)
+                    if (inside(key) || inside(entry.value)) return true;
+            }
+            return false;
+        });
+    }
     support.fill_function(objc_library, "_objc_setAssociatedObject", [s, table](CpuState& c, GuestMemory&) {
         const auto object = c.x[0], key = c.x[1], value = c.x[2], policy = c.x[3] & ~policy_system_object;
         if (!object) return;

@@ -197,6 +197,10 @@ public:
     [[nodiscard]] std::string dump_json() const;
 
 private:
+    // Called by the loader with a quiescent process, before unmapping any
+    // segments. Failed image preparation still uses rollback_images alone.
+    [[nodiscard]] bool can_unload_bundle(std::uint64_t id) const;
+    void unload_bundle(std::uint64_t id);
     std::shared_ptr<ObjectPayload> host_payload(std::uint64_t object,
         const std::function<std::shared_ptr<ObjectPayload>()>& make) const;
     struct Impl;

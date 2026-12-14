@@ -391,6 +391,11 @@ struct State : std::enable_shared_from_this<State> {
     std::mutex mutex;        // general state
     std::mutex block_mutex;  // Blocks reference counts (guest flag words)
     std::set<std::uint64_t> weak_blocks;   // heap blocks with Objective-C weak references (block_mutex)
+    // Blocks can escape through dispatch and IMP trampolines without ever
+    // acquiring an Objective-C object record. Keep their ABI pointers while
+    // a bundle could own them, including through the last dispose helper.
+    using BlockRoots = std::array<std::uint64_t, 7>;
+    std::map<std::uint64_t, BlockRoots> block_roots; // block_mutex
     std::uint64_t malloc_block_isa{};
     std::uint64_t context_entry{}, context_return{};
     // Mach semaphores.
@@ -458,6 +463,27 @@ struct State : std::enable_shared_from_this<State> {
     static std::uint32_t increment(std::uint32_t flags) {
         return (flags & refcount_mask) == refcount_mask ? flags : flags + 2;
     }
+    // Called with block_mutex held. A global Block has no balancing release,
+    // so its actual address, code and metadata stay pinned on first copy.
+    void remember_block(transmute::GuestMemory& m, std::uint64_t block, std::uint32_t flags) {
+        if (!context.has_bundles || block_roots.contains(block)) return;
+        const auto descriptor = m.read64(block + 24);
+        BlockRoots roots{block, m.read64(block + 16), descriptor};
+        const auto extra = (flags & has_copy_dispose) ? 16U : 0U;
+        if (extra && accessible(m, descriptor, 32, false)) {
+            roots[3] = m.read64(descriptor + 16);
+            roots[4] = m.read64(descriptor + 24);
+        }
+        if ((flags & (1U << 30)) && accessible(m, descriptor, 32 + extra, false)) {
+            roots[5] = m.read64(descriptor + 16 + extra);
+            roots[6] = m.read64(descriptor + 24 + extra);
+        }
+        block_roots.emplace(block, roots);
+    }
+    void forget_block(std::uint64_t address) {
+        std::lock_guard lock(block_mutex);
+        block_roots.erase(address);
+    }
     void retain_object(std::uint64_t object) {
         // libobjc installs objc_retain/objc_release as the Blocks object hooks.
         if (!object) return;
@@ -469,7 +495,7 @@ struct State : std::enable_shared_from_this<State> {
     }
     // Guest helpers, libobjc and malloc zones can all reenter the Blocks runtime.
     // Keep storage live until they are done and propagate the first failure.
-    void finish_block(transmute::GuestMemory& m, std::uint64_t block, std::uint32_t flags, bool weak,
+    void finish_block(transmute::GuestMemory& m, std::uint64_t block, std::uint32_t flags, bool weak, bool tracked,
                       std::exception_ptr failure = {}) {
         const auto cleanup = [&](auto action) {
             try { action(); }
@@ -499,6 +525,7 @@ struct State : std::enable_shared_from_this<State> {
         // CF may have adopted the block even when the last release came directly
         // through libSystem. Drop its forwarding record before malloc can reuse the address.
         cleanup([&] { context.objects().retire_forwarding(context.objects().find(block)); });
+        if (tracked) forget_block(block);
         cleanup([&] { guest_free(block); });
         if (failure) std::rethrow_exception(failure);
     }
@@ -511,10 +538,11 @@ struct State : std::enable_shared_from_this<State> {
             flags = m.read32(block + 8);
             if (flags & needs_free) {
                 if (flags & deallocating) return 0;
+                remember_block(m, block, flags);
                 m.write32(block + 8, increment(flags));
                 return block;
             }
-            if (flags & is_global) return block;
+            if (flags & is_global) { remember_block(m, block, flags); return block; }
         }
         const auto descriptor = m.read64(block + 24);
         if (!accessible(m, descriptor, (flags & has_copy_dispose) ? 32 : 16, false))
@@ -525,23 +553,28 @@ struct State : std::enable_shared_from_this<State> {
         // small capture exhausts host mapping limits when many IMPs stay live.
         const auto copy = guest_malloc(size);
         const auto heap_flags = (flags & ~(refcount_mask | deallocating)) | needs_free;
-        bool helper_started{};
+        bool helper_started{}, tracked{};
         try {
             m.copy_bytes(copy, block, size);
             m.write32(copy + 8, heap_flags | 2);
             m.write64(copy, malloc_block_isa);
+            if (context.has_bundles) {
+                std::lock_guard lock(block_mutex);
+                remember_block(m, copy, heap_flags);
+                tracked = block_roots.contains(copy);
+            }
             if (flags & has_copy_dispose) {
                 helper_started = true;
                 static_cast<void>(invoke(m.read64(descriptor + 16), {copy, block}));
             }
-        } catch (...) { finish_block(m, copy, helper_started ? heap_flags : 0, false, std::current_exception()); }
+        } catch (...) { finish_block(m, copy, helper_started ? heap_flags : 0, false, tracked, std::current_exception()); }
         return copy;
     }
     void block_release(transmute::GuestMemory& m, std::uint64_t block) {
         if (!block) return;
         if (!accessible(m, block, 32, false)) throw std::runtime_error("_Block_release received an invalid block");
         std::uint32_t flags;
-        bool weak{};
+        bool weak{}, tracked{};
         {
             std::lock_guard lock(block_mutex);
             flags = m.read32(block + 8);
@@ -552,8 +585,9 @@ struct State : std::enable_shared_from_this<State> {
             if (flags & refcount_mask) { m.write32(block + 8, flags); return; }
             m.write32(block + 8, flags | deallocating);
             weak = weak_blocks.erase(block) != 0;
+            tracked = block_roots.contains(block);
         }
-        finish_block(m, block, flags, weak);
+        finish_block(m, block, flags, weak, tracked);
     }
     // __block variables: {isa, forwarding, flags, size, [keep, destroy], [layout], payload}.
     std::uint64_t byref_copy(transmute::GuestMemory& m, std::uint64_t source) {
@@ -583,6 +617,9 @@ struct State : std::enable_shared_from_this<State> {
                 m.write64(copy + 24, keep);
                 m.write64(copy + 32, m.read64(source + 32));
                 if (flags & layout_extended) m.write64(copy + 40, m.read64(source + 40));
+                if (context.has_bundles)
+                    block_roots.emplace(copy, BlockRoots{copy, keep, m.read64(copy + 32),
+                        flags & layout_extended ? m.read64(copy + 40) : 0});
             } else m.copy_bytes(copy + 24, source + 24, size - 24);
         }
         if (keep) static_cast<void>(invoke(keep, {copy, source}));
@@ -592,6 +629,7 @@ struct State : std::enable_shared_from_this<State> {
         if (!accessible(m, object, 24, false)) throw std::runtime_error("_Block_object_dispose received an invalid __block variable");
         std::uint64_t byref;
         std::uint32_t flags;
+        bool tracked{};
         {
             std::lock_guard lock(block_mutex);
             byref = m.read64(object + 8);
@@ -601,8 +639,10 @@ struct State : std::enable_shared_from_this<State> {
             flags -= 2;
             m.write32(byref + 16, flags);
             if (flags & refcount_mask) return;
+            tracked = block_roots.contains(byref);
         }
         if (flags & has_copy_dispose) static_cast<void>(invoke(m.read64(byref + 32), {byref}));
+        if (tracked) forget_block(byref);
         context.release_guest(byref);
     }
 
@@ -748,6 +788,13 @@ constexpr std::uint32_t task_port = libsystem::headless_task_port, host_port = 0
 
 void install_blocks(const std::shared_ptr<State>& state) {
     auto& context = state->context;
+    context.objects().add_image_reference_check([state](std::uint64_t begin, std::uint64_t end) {
+        std::lock_guard lock(state->block_mutex);
+        for (const auto& entry : state->block_roots)
+            for (const auto address : entry.second)
+                if (address >= begin && address < end) return true;
+        return false;
+    });
     const std::array<const char*, 6> classes{"__NSConcreteGlobalBlock", "__NSConcreteStackBlock", "__NSConcreteMallocBlock",
         "__NSConcreteAutoBlock", "__NSConcreteFinalizingBlock", "__NSConcreteWeakBlockVariable"};
     for (const auto name : classes) {
@@ -805,8 +852,10 @@ void install_blocks(const std::shared_ptr<State>& state) {
         if (!s.x[0]) return 0;
         std::lock_guard lock(state->block_mutex);
         const auto flags = m.read32(s.x[0] + 8);
-        if ((flags & State::is_global) || !(flags & State::needs_free)) return 1;
+        if (flags & State::is_global) { state->remember_block(m, s.x[0], flags); return 1; }
+        if (!(flags & State::needs_free)) return 1;
         if (flags & State::deallocating) return 0;
+        state->remember_block(m, s.x[0], flags);
         m.write32(s.x[0] + 8, State::increment(flags));
         return 1;
     }, 0);

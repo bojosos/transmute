@@ -1,4 +1,5 @@
 #include "alchemy/darwin_dispatch.hpp"
+#include "alchemy/darwin_services.hpp"
 #include "alchemy/host/process.hpp"
 #include "alchemy/objc_runtime.hpp"
 #include "transmute/jit.hpp"
@@ -1507,8 +1508,149 @@ void test_protected_transaction_rollback() {
         require(f.call("_objc_msgSend", {object, class_sel}) == root &&
                 f.call("_objc_opt_class", {object}) == (raw ? cls : root), "hidden swizzle lost its Core state on rollback");
     }
+    image.bundle = true;
+    f.engine.set_memory_access(data, true, true, false);
+    f.engine.write64(data + 72, cls);
+    bytes(288, std::string_view("answer\0", 7)); bytes(320, "q@:");
+    const auto base = f.call("_class_getInstanceMethod", {cls, sel});
+    f.runtime.prepare_images(std::span(&image, 1));
+    f.runtime.initialize_image(image.module_id);
+    f.engine.set_memory_access(data, true, false, true);
+    require(f.call("_objc_msgSend", {object, sel}) == 42 && f.process.can_unload_bundle(image.module_id),
+            "a detachable category should not pin its target");
+    const auto saved = f.call("_method_setImplementation", {base, data + 2048});
+    require(!f.process.can_unload_bundle(image.module_id), "a hidden method would restore a dangling IMP");
+    f.call("_method_setImplementation", {base, saved});
+    const auto duplicate = f.call("_objc_duplicateClass", {cls, f.string("CopiedCategory"), 0});
+    require(duplicate && !f.process.can_unload_bundle(image.module_id), "copied category IMP did not pin the bundle");
+    f.call("_objc_disposeClassPair", {duplicate});
+    f.process.unload_bundle(image.module_id);
+    f.engine.unmap_memory(data);
+    require(f.call("_objc_msgSend", {object, sel}) == 27, "unload retained a cached category IMP");
     f.call("_objc_release", {object});
 }
+void test_bundle_unload() {
+    Fixture f;
+    constexpr Address data = 0x300000000ULL, cls = data + 64, meta = cls + 40, ro = data + 160, meta_ro = ro + 80;
+    constexpr Address proto = data + 336, methods = data + 448, properties = data + 496;
+    const auto root = f.runtime.find_class("NSObject");
+    alchemy::ImageRuntimeInfo image;
+    image.bundle = true; image.module_id = 101; image.header = image.begin = data; image.end = data + 4096;
+    image.name = "Runtime.bundle";
+    image.sections = {{"__DATA", "__objc_classlist", data, 8, 0}, {"__DATA", "__objc_protolist", data + 8, 8, 0},
+        {"__DATA", "__objc_protorefs", data + 16, 8, 0}, {"__DATA", "__objc_selrefs", data + 24, 8, 0}};
+    const auto map = [&](std::string_view name) {
+        f.engine.map_memory(data, 4096);
+        const auto string = [&](Address offset, std::string_view value) {
+            f.engine.write_bytes(data + offset, {reinterpret_cast<const std::uint8_t*>(value.data()), value.size()});
+            return data + offset;
+        };
+        f.engine.write64(data, cls); f.engine.write64(data + 8, proto); f.engine.write64(data + 16, proto);
+        f.engine.write64(data + 24, string(640, "bundleMessage"));
+        f.engine.write64(cls, meta); f.engine.write64(cls + 8, root); f.engine.write64(cls + 32, ro);
+        f.engine.write64(meta, f.engine.read64(root)); f.engine.write64(meta + 8, f.engine.read64(root)); f.engine.write64(meta + 32, meta_ro);
+        f.engine.write32(ro + 4, 16); f.engine.write32(ro + 8, 16); f.engine.write64(ro + 24, string(576, "BundleClass"));
+        f.engine.write32(meta_ro, 1); f.engine.write32(meta_ro + 4, 40); f.engine.write32(meta_ro + 8, 40);
+        f.engine.write64(meta_ro + 24, data + 576);
+        f.engine.write64(proto + 8, string(608, name)); f.engine.write32(proto + 64, 96);
+        f.engine.write64(proto + 24, methods); f.engine.write32(methods, 24); f.engine.write32(methods + 4, 1);
+        f.engine.write64(methods + 8, data + 640); f.engine.write64(methods + 16, string(672, "q@:"));
+        f.engine.write64(proto + 56, properties); f.engine.write32(properties, 16); f.engine.write32(properties + 4, 1);
+        f.engine.write64(properties + 8, string(704, "number")); f.engine.write64(properties + 16, string(736, "Tq,N"));
+    };
+    const auto prepare = [&] { f.runtime.prepare_images(std::span(&image, 1)); };
+    const auto load = [&] { prepare(); f.process.publish_image(image); f.runtime.initialize_image(image.module_id); };
+    const auto can_unload = [&] { return f.process.can_unload_bundle(image.module_id); };
+    const auto unload = [&] {
+        f.process.unload_bundle(image.module_id);
+        f.process.retire_bundle(image.module_id);
+        f.engine.unmap_memory(data);
+    };
+    const auto protocol_name = f.string("BundleProtocol");
+    map("BundleProtocol");
+    prepare();
+    require(!can_unload() && f.call("_objc_getProtocol", {protocol_name}), "uninitialized bundle became unloadable");
+    f.runtime.rollback_images(std::span(&image.module_id, 1));
+    require(!f.call("_objc_getProtocol", {protocol_name}) && !f.runtime.find_class("BundleClass") &&
+            f.engine.read64(data + 16) == proto, "a failed load promoted its protocol");
+    load();
+    const auto canonical = f.call("_objc_getProtocol", {protocol_name});
+    const auto sel = f.engine.read64(data + 24), late = f.runtime.selector("lateBinding");
+    const auto property = f.call("_protocol_getProperty", {canonical, f.string("number"), 1, 1});
+    require(canonical && canonical != proto && f.engine.read64(data + 16) == canonical &&
+            f.call("_protocol_isEqual", {canonical, proto}) && property && f.runtime.find_class("BundleClass") == cls &&
+            can_unload(), "bundle protocol or class registration");
+    f.engine.write64(methods + 8, late);
+    const auto object = f.runtime.allocate(cls);
+    require(object && !can_unload(), "live bundle instance did not pin the image");
+    f.call("_objc_release", {object});
+    const auto other = f.runtime.allocate(root);
+    f.engine.write64(other, cls);
+    require(!can_unload(), "an unreported isa change escaped unload checks");
+    f.engine.write64(other, root);
+    f.call("_objc_initWeak", {data + 768, other});
+    require(!can_unload(), "a registered weak slot in the image was overlooked");
+    f.call("_objc_destroyWeak", {data + 768});
+    f.call("_objc_release", {other});
+    const auto weak_class = f.process.allocate_guest(8);
+    f.call("_objc_initWeak", {weak_class, cls});
+    require(!can_unload(), "surviving weak class reference did not pin the bundle");
+    f.call("_objc_destroyWeak", {weak_class});
+    const auto subclass = f.call("_objc_allocateClassPair", {cls, f.string("ExternalChild"), 0});
+    f.call("_objc_registerClassPair", {subclass});
+    require(subclass && !can_unload(), "surviving subclass lost its superclass");
+    f.call("_objc_disposeClassPair", {subclass});
+    f.call("_objc_setForwardHandler", {data + 2048, 0});
+    require(!can_unload(), "guest forwarding callback did not pin the bundle");
+    f.call("_objc_setForwardHandler", {0, 0});
+    require(!f.call("_objc_sync_enter", {cls}) && !can_unload() && !f.call("_objc_sync_exit", {cls}) && can_unload(),
+            "a class monitor should pin the image only while held");
+    unload();
+    const auto read = [&](Address address) {
+        const auto bytes = static_cast<const transmute::GuestMemory&>(f.engine).read_string(address, 1, 64);
+        return std::string(bytes.begin(), bytes.end());
+    };
+    require(!f.runtime.find_class("BundleClass") && !can_unload() && sel == f.runtime.selector("bundleMessage") &&
+            read(f.call("_sel_getName", {sel})) == "bundleMessage", "class or selector lifetime after unmap");
+    require(f.call("_objc_getProtocol", {protocol_name}) == canonical && f.engine.read64(canonical) == f.runtime.find_class("Protocol") &&
+            read(f.call("_protocol_getName", {canonical})) == "BundleProtocol" &&
+            f.call("_protocol_getMethodDescription", {canonical, late, 1, 1}) == late &&
+            read(f.call("_property_getName", {property})) == "number" && read(f.call("_property_getAttributes", {property})) == "Tq,N",
+            "protocol reflection retained image-backed metadata");
+    for (const auto* name : {"BundleProtocol", "OtherProtocol"}) {
+        ++image.module_id;
+        map(name); load();
+        const auto next = f.engine.read64(data + 16);
+        require(next == f.call("_objc_getProtocol", {f.string(name)}) && f.call("_protocol_isEqual", {proto, next}) &&
+                ((next == canonical) == (std::string_view(name) == "BundleProtocol")), "reused bundle address aliased the wrong protocol");
+        unload();
+    }
+}
+
+void test_bundle_blocks() {
+    Fixture f;
+    alchemy::DarwinServices services(f.process);
+    constexpr Address data = 0x300000000ULL;
+    f.engine.map_memory(data, 4096);
+    alchemy::ImageRuntimeInfo image;
+    image.bundle = true; image.module_id = 102; image.header = image.begin = data; image.end = data + 4096;
+    f.runtime.prepare_images(std::span(&image, 1)); f.process.publish_image(image); f.runtime.initialize_image(image.module_id);
+    const auto can_unload = [&] { return f.process.can_unload_bundle(image.module_id); };
+    const auto block_call = [&](std::string_view name, Address address) {
+        return f.engine.invoke_callback(f.process.resolve("/usr/lib/libSystem.B.dylib", name)->address, address);
+    };
+    const auto source = f.process.allocate_guest(32);
+    f.engine.write64(source + 16, data + 2048); f.engine.write64(source + 24, data + 64); f.engine.write64(data + 72, 32);
+    const auto copied = block_call("__Block_copy", source);
+    require(copied && copied != source && !can_unload(), "promoted block did not retain its bundle metadata");
+    block_call("__Block_release", copied);
+    const auto outside = f.process.allocate_guest(32);
+    f.engine.write32(outside + 8, 1U << 28);
+    require(block_call("__Block_copy", outside) == outside && can_unload(), "unrelated global block pinned a bundle");
+    f.engine.write32(data + 8, 1U << 28);
+    require(block_call("__Block_copy", data) == data && !can_unload(), "global block storage escaped unload checks");
+}
+
 void test_protocols() {
     Fixture f; constexpr Address first = 0x300000000ULL, second = first + 4096;
     const auto building = f.call("_objc_allocateProtocol", {f.string("UnderConstruction")});
@@ -2681,6 +2823,8 @@ int main() {
         test_class_pair_lifetime_and_imp_lookup();
         test_inherited_properties(); test_method_reflection(); test_method_implementation_hooks(); test_dynamic_registration();
         test_protected_transaction_rollback();
+        test_bundle_unload();
+        test_bundle_blocks();
         test_protocols();
         test_future_class();
         test_patch_class_root();

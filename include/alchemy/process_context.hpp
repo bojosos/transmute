@@ -76,6 +76,7 @@ struct ImageRuntimeInfo {
     std::vector<TlsTemplate> tls;
     std::vector<Section> sections;
     std::vector<CodeRange> code_ranges;
+    bool bundle{};
 };
 
 struct AutoreleasePool { std::uint64_t token{}; std::vector<std::uint64_t> objects; };
@@ -264,7 +265,10 @@ public:
     };
     [[nodiscard]] static bool in_runtime_lookup() noexcept;
     [[nodiscard]] ObjectStore& objects() noexcept;
-    void publish_image(ImageRuntimeInfo image);
+    void publish_image(ImageRuntimeInfo image, bool unloadable = false);
+    std::atomic<bool> has_bundles{};
+    void retire_bundle(std::uint64_t module_id);
+    [[nodiscard]] bool has_bundle_roots(std::uint64_t begin, std::uint64_t end, bool after_finalizers) const;
     [[nodiscard]] std::vector<ImageRuntimeInfo> images() const;
     [[nodiscard]] bool has_image_named(std::string_view filename) const;
     // Framework providers can already be registered in a pure libobjc
@@ -320,7 +324,7 @@ public:
     // hang dump (called on the dump's own thread, without guest calls).
     void at_hang_dump(std::function<std::string()> section);
     [[nodiscard]] std::string hang_dump_sections() const;
-    void run_finalizers(std::optional<std::uint64_t> dso = {});
+    void run_finalizers(std::optional<std::uint64_t> dso = {}, std::uint64_t dso_end = 0);
     void request_exit(std::uint32_t status);
     // ALCHEMY_TRACE_CALLS_RING: prints the calling thread's last traced provider calls to stderr.
     void print_call_ring();
@@ -358,6 +362,11 @@ public:
     std::function<bool()> load_swift_core;
     std::function<void(std::span<const ImageRuntimeInfo>)> prepare_images;
     std::function<void(std::span<const std::uint64_t>)> rollback_images;
+    // A published bundle needs a live-reference check and must preserve
+    // permanent runtime metadata when its last dlopen reference goes away.
+    std::function<bool(std::uint64_t)> can_unload_bundle;
+    std::function<void(std::uint64_t)> unload_bundle;
+    std::function<bool(std::uint64_t, std::uint64_t)> darwin_references_image;
     // A signal delivered to this process (libSystem's kill/raise to itself), before its action
     // runs, whether that action is a handler, SIG_IGN or the default: dispatch signal sources.
     std::function<void(int)> signal_observed;

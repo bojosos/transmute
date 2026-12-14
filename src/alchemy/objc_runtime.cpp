@@ -353,7 +353,8 @@ struct ObjcRuntime::Impl {
         ImageRuntimeInfo info;
     };
     struct Image {
-        Address header{};
+        Address header{}, begin{}, end{};
+        bool bundle{};
         // A replacement in another image can disappear before a subclass
         // whose original parent belongs to the subclass's own image.
         struct Redirect { Class* owner; Address previous, replacement; };
@@ -370,7 +371,8 @@ struct ObjcRuntime::Impl {
         std::vector<Address> protocols, protocol_aliases;
         std::vector<std::pair<Address, Address>> adopted; // Category protocols: class, protocol.
         std::vector<std::pair<Address, Address>> attached_properties; // Category properties: class, property_t.
-        std::vector<std::tuple<Address, Address, std::optional<Method>>> replaced;
+        struct Replacement { Address owner, selector; std::optional<Method> previous; Address descriptor; };
+        std::vector<Replacement> replaced;
         std::vector<std::pair<Address, Address>> loads;
         std::vector<Address> ignored;   // classes with a missing weak-linked superclass
         Address section_locations{};
@@ -913,6 +915,32 @@ struct ObjcRuntime::Impl {
     void publish_protocol_name(const Protocol& value) {
         protocol_names.emplace(value.name, value.address);
         if (!value.display_name.empty()) protocol_names.emplace(value.display_name, value.address);
+    }
+    // Dynamic protocols and protocols first defined by an unloadable bundle
+    // share the same process-owned protocol_t. Reflection lists live in the
+    // runtime and must never return a pointer into an unmapped image.
+    void own_protocol(Protocol& value) {
+        auto& memory = process.main_engine();
+        const auto address = arena_allocate(104, 8);
+        memory.fill_bytes(address, 0, 104);
+        memory.write64(address, protocol_class);
+        memory.write64(address + 8, value.display_name.empty() ? value.name_address : string(value.name));
+        memory.write32(address + 64, 104);
+        value.address = address;
+        for (auto& list : value.properties) for (auto& property : list) {
+            property.address = arena_allocate(16);
+            memory.write64(property.address, string(property.name));
+            memory.write64(property.address + 8, string(property.attributes));
+        }
+    }
+    Address protocol_selector(const ProtocolMethod& entry, const transmute::GuestMemory& memory) const {
+        // A guest may bind an absolute method-name field after preparation.
+        // Only accept an interned selector, never follow an arbitrary pointer.
+        if (entry.selector_slot) {
+            const auto bound = memory.read64(entry.selector_slot);
+            if (selector_addresses.contains(bound)) return bound;
+        }
+        return entry.selector;
     }
     bool protocol_conforms(Address self, Address other) const {
         if (self == other) return true;
@@ -1501,7 +1529,7 @@ struct ObjcRuntime::Impl {
         }
         if (raw) return;
         for (auto& image : images) for (auto& change : image.second.replaced) {
-            auto& previous = std::get<2>(change);
+            auto& previous = change.previous;
             if (previous && previous->descriptor == descriptor) {
                 previous->root_default = false;
                 return;
@@ -2713,7 +2741,10 @@ struct ObjcRuntime::Impl {
             if (block) { if (!blocks_call("___alchemy_block_weak", object)) object = 0; }
             else if (tracked && object && !process.objects().mark_weakly_referenced(object) && !external_retain) object = 0;
             process.calling_engine().write64(location, object);
-            weak_set_target(location, {tracked ? object : 0, external_retain, block});
+            // Classes are normally immortal. A bundle can nevertheless take
+            // their storage away while an external weak slot still names it.
+            const bool image_object = !tracked && object && !tagged(object) && process.has_bundles;
+            weak_set_target(location, {tracked || image_object ? object : 0, external_retain, block});
         }
         if (tracked && !block && !object && !or_nil) {
             std::ostringstream error;
@@ -3427,7 +3458,7 @@ struct ObjcRuntime::Impl {
             for (const auto& info : methods) {
                 auto entry = make_method(info);
                 const auto previous = method(owner->address, entry.selector, true);
-                image.replaced.emplace_back(owner->address, entry.selector, previous);
+                image.replaced.push_back({owner->address, entry.selector, previous, entry.descriptor});
                 if (previous) owner->shadowed_methods.push_back(previous->descriptor);
                 owner->methods[entry.selector] = entry;
                 method_owners[entry.descriptor] = owner->address;
@@ -3742,7 +3773,11 @@ struct ObjcRuntime::Impl {
         add_native(block_root, "copy", [this](auto& s, auto&) { s.x[0] = blocks_call("__Block_copy", s.x[0]); }, false);
         add_native(block_root, "copyWithZone:", [this](auto& s, auto&) { s.x[0] = blocks_call("__Block_copy", s.x[0]); }, false, "@@:^v");
         // Heap blocks count references in their flag word; stack and global blocks are not reference counted.
-        add_native(block_root, "retain", heap_only([this](auto& s) { s.x[0] = blocks_call("__Block_copy", s.x[0]); }), false);
+        add_native(block_root, "retain", [this](auto& s, auto& m) {
+            const auto flags = m.read32(s.x[0] + 8);
+            if ((flags & block_needs_free) || ((flags & (1U << 28)) && process.has_bundles))
+                s.x[0] = blocks_call("__Block_copy", s.x[0]);
+        }, false);
         add_native(block_root, "release", heap_only([this](auto& s) { static_cast<void>(blocks_call("__Block_release", s.x[0])); }), false, "v@:");
         add_native(block_root, "autorelease", heap_only([this](auto& s) { s.x[0] = queue_autorelease(s.x[0]); }), false);
         add_native(block_root, "retainCount", [this](auto& s, auto& m) {
@@ -5514,20 +5549,9 @@ struct ObjcRuntime::Impl {
             { std::lock_guard lock(mutex); for (const auto& [name, address] : protocol_names)
                 if (protocols.at(address)->name == name) values.push_back(address); }
             s.x[0] = copy_words(values, s.x[0], m); });
-        // A guest may bind a protocol's absolute method-name field to a SEL
-        // after image preparation. Trust only an interned selector address:
-        // never follow a replacement pointer as a guest string. The original
-        // interned SEL remains the fallback for an unresolved field.
-        const auto protocol_selector = [this](const ProtocolMethod& entry, const transmute::GuestMemory& memory) {
-            if (entry.selector_slot) {
-                const auto bound = memory.read64(entry.selector_slot);
-                if (selector_addresses.contains(bound)) return bound;
-            }
-            return entry.selector;
-        };
         // Both reflection APIs search incorporated protocols in the same
         // order. Compare SEL identity without reading the guest name per call.
-        const auto description = [this, protocol_selector](auto& s, auto& m, bool extended) -> std::pair<Address, Address> {
+        const auto description = [this](auto& s, auto& m, bool extended) -> std::pair<Address, Address> {
             if (!s.x[0] || !s.x[1]) return {};
             const auto list = (s.x[2] & 0xff ? 0U : 2U) + (s.x[3] & 0xff ? 0U : 1U);
             std::lock_guard lock(mutex);
@@ -5560,7 +5584,7 @@ struct ObjcRuntime::Impl {
         function("__protocol_getMethodTypeEncoding", [description](auto& s, auto& m) {
             s.x[0] = description(s, m, true).second;
         });
-        function("_protocol_copyMethodDescriptionList", [this, protocol_selector](auto& s, auto& m) {
+        function("_protocol_copyMethodDescriptionList", [this](auto& s, auto& m) {
             const auto list = (s.x[1] & 0xff ? 0U : 2U) + (s.x[2] & 0xff ? 0U : 1U);
             std::vector<Address> values;
             { std::lock_guard lock(mutex); if (s.x[0]) for (const auto& entry : protocol(s.x[0])->methods[list]) {
@@ -5586,16 +5610,12 @@ struct ObjcRuntime::Impl {
                     s.x[0] = 0; return;
                 }
             }
-            const auto address = arena_allocate(104, 8);   // protocol_t
-            auto& memory = process.main_engine();
-            memory.fill_bytes(address, 0, 104);
             auto value = std::make_shared<Protocol>();
-            value->address = address; value->name = name;
+            value->name = name;
             value->display_name = display;
             value->name_address = string(value->display_name.empty() ? name : value->display_name);
-            memory.write64(address, protocol_class);
-            memory.write64(address + 8, value->display_name.empty() ? value->name_address : string(name));
-            memory.write32(address + 64, 104);
+            own_protocol(*value);
+            const auto address = value->address;
             protocols.emplace(address, value);
             add_protocol_alias(address, address);
             constructing_protocols.insert(address);
@@ -5966,12 +5986,15 @@ ObjcRuntime::ObjcRuntime(ProcessContext& process, IsaMode isa) : impl_(std::make
     });
     process.prepare_images = [this](auto images) { prepare_images(images); };
     process.rollback_images = [this](auto ids) { rollback_images(ids); };
+    process.can_unload_bundle = [this](auto id) { return can_unload_bundle(id); };
+    process.unload_bundle = [this](auto id) { unload_bundle(id); };
     process.initialize_image = [this](auto id) { initialize_image(id); };
     process.cleanup_objects = [this](auto& thread) { cleanup_thread(thread); };
 }
 ObjcRuntime::~ObjcRuntime() {
     try { impl_->write_dump(); } catch (const std::exception&) {}
     impl_->process.prepare_images = {}; impl_->process.rollback_images = {};
+    impl_->process.can_unload_bundle = {}; impl_->process.unload_bundle = {};
     impl_->process.initialize_image = {}; impl_->process.cleanup_objects = {};
     impl_->process.objects().set_immediate_resolver({});
     impl_->process.objects().set_weak_clearer({});
@@ -6130,6 +6153,9 @@ void ObjcRuntime::prepare_images(std::span<const ImageRuntimeInfo> runtime_image
             if (impl_->images.contains(image.module_id)) continue;
             auto& transaction = impl_->images.try_emplace(image.module_id).first->second;
             transaction.header = runtime_images[i].header;
+            transaction.begin = runtime_images[i].begin;
+            transaction.end = runtime_images[i].end;
+            transaction.bundle = runtime_images[i].bundle;
             added.push_back(image.module_id);
             for (const auto& entry : image.swift_stubs) {
                 const auto* previous = impl_->swift_stub(entry.address);
@@ -6169,11 +6195,13 @@ void ObjcRuntime::prepare_images(std::span<const ImageRuntimeInfo> runtime_image
                     }
                 }
                 value->properties = {info.properties, info.class_properties};
+                if (transaction.bundle) impl_->own_protocol(*value);
                 for (const auto& list : value->properties) for (const auto& property : list) ++impl_->property_records[property.address];
-                impl_->protocols.emplace(info.address, value);
+                impl_->protocols.emplace(value->address, value);
                 impl_->publish_protocol_name(*value);
-                impl_->add_protocol_alias(info.address, info.address);
-                transaction.protocols.push_back(info.address); defined.emplace_back(&info, info.address);
+                impl_->add_protocol_alias(info.address, value->address);
+                if (transaction.bundle) impl_->add_protocol_alias(value->address, value->address);
+                transaction.protocols.push_back(value->address); defined.emplace_back(&info, value->address);
             }
         }
         for (const auto& [info, address] : defined) {
@@ -6353,6 +6381,150 @@ void ObjcRuntime::prepare_images(std::span<const ImageRuntimeInfo> runtime_image
     } catch (...) { rollback_images(added); throw; }
     impl_->report_custom_methods();
 }
+bool ObjcRuntime::can_unload_bundle(Address id) const {
+    // The loader excludes other guest threads and nested image operations.
+    // Inspect only published runtime state. No resolution, +initialize,
+    // reference counting or guest callbacks may run during this check.
+    auto& rt = *impl_;
+    std::lock_guard lock(rt.mutex);
+    const auto found = rt.images.find(id);
+    if (found == rt.images.end()) return false;
+    const auto& image = found->second;
+    if (!image.bundle || !image.initialized || image.initializing || image.error || !image.begin || image.end <= image.begin ||
+        !image.stubs.empty() || !image.future_sources.empty() || !image.redirects.empty() || image.supplied ||
+        !rt.load_queues.empty() || !rt.resolving_classrefs.empty()) return false;
+    const auto inside = [&](Address address) { return address >= image.begin && address < image.end; };
+    const auto& memory = static_cast<const transmute::GuestMemory&>(rt.process.main_engine());
+    try {
+        if (rt.process.objects().references_image(image.begin, image.end)) return false;
+        const auto thread = rt.process.current_thread();
+        if (thread->objc_initializing_depth || std::ranges::any_of(thread->unpooled_autoreleases, inside)) return false;
+        for (const auto& pool : thread->autorelease_pools)
+            if (std::ranges::any_of(pool.objects, inside)) return false;
+        for (const auto& handler : thread->objc_exception_handlers)
+            if (inside(handler.function) || inside(handler.context) || inside(handler.return_pc)) return false;
+        if (inside(rt.forward_handler.value_or(0)) || inside(rt.foundation_forward_handler) || inside(rt.mutation_handler) ||
+            inside(rt.get_class_hook) || inside(rt.image_name_hook) || inside(rt.lazy_namer_hook) || inside(rt.method_change_hook) ||
+            inside(rt.uncaught_handler) || inside(rt.exception_preprocessor) || inside(rt.exception_matcher) ||
+            inside(rt.previous_terminate) || inside(rt.ehtype_vptr)) return false;
+        for (const auto& [name, address] : rt.cxx_found) if (inside(address)) return false;
+        for (const auto& callback : rt.load_image_functions) if (inside(callback.function)) return false;
+        for (const auto& [function, context] : rt.will_initialize) if (inside(function) || inside(context)) return false;
+        for (const auto& handler : rt.copy_fixups) if (inside(handler.function) || handler.module == id) return false;
+        for (const auto& slot : rt.tags.slots) if (inside(slot)) return false;
+        for (const auto& provider : rt.tags.providers) if (inside(provider.cls)) return false;
+        for (const auto& [slot, target] : rt.weak_targets)
+            if (inside(slot) || inside(target.object) || inside(target.external_retain)) return false;
+        for (const auto& [owner, monitor] : rt.monitors) if (inside(owner) && monitor->depth) return false;
+
+        // Never retire another image's metadata or leave a pending rollback
+        // that could restore an address from this one after it is unmapped.
+        for (const auto& slot : image.slots) if (!inside(slot.slot)) return false;
+        for (const auto alias : image.protocol_aliases) if (!inside(alias)) return false;
+        for (const auto& [other_id, other] : rt.images) {
+            if (other_id == id) continue;
+            if (other.initializing || (other.supplied && other.supplied->owner_module == id)) return false;
+            for (const auto& slot : other.slots)
+                if (inside(slot.slot) || (slot.width == 8 && inside(slot.original))) return false;
+            for (const auto& link : other.redirects)
+                if (inside(link.owner->address) || inside(link.previous) || inside(link.replacement)) return false;
+            for (const auto& [address, stub] : other.stubs)
+                if (inside(address) || inside(stub.initializer) || inside(stub.target)) return false;
+            for (const auto& change : other.replaced) if (inside(change.owner)) return false;
+            for (const auto& pair : other.adopted) if (inside(pair.first) || inside(pair.second)) return false;
+            for (const auto& pair : other.attached_properties) if (inside(pair.first) || inside(pair.second)) return false;
+            for (const auto alias : other.protocol_aliases) if (inside(alias)) return false;
+        }
+        // A category can be detached only while its full replacement chain
+        // is on top. A later category may be holding our Method in reserve.
+        std::map<std::pair<Address, Address>, Address> visible;
+        std::set<Address> detached;
+        for (auto it = image.replaced.rbegin(); it != image.replaced.rend(); ++it) {
+            const auto owner = rt.classes.find(it->owner);
+            if (owner == rt.classes.end()) return false;
+            const auto current = owner->second->methods.find(it->selector);
+            if (current == owner->second->methods.end()) return false;
+            auto& top = visible.try_emplace(std::pair{it->owner, it->selector}, current->second.descriptor).first->second;
+            if (top != it->descriptor) return false;
+            top = it->previous ? it->previous->descriptor : 0;
+            detached.insert(it->descriptor);
+        }
+        const auto method_references_image = [&](Address descriptor) {
+            return inside(descriptor) || inside(memory.read64(descriptor)) || inside(memory.read64(descriptor + 8)) ||
+                   inside(memory.read64(descriptor + 16));
+        };
+        const auto property_references_image = [&](const ObjcPropertyInfo& property) {
+            return inside(property.address) || inside(memory.read64(property.address)) || inside(memory.read64(property.address + 8));
+        };
+        for (const auto& [address, value] : rt.classes) {
+            if (value->initializing()) return false;
+            if (value->module == id) {
+                if (!inside(address) || value->swift || rt.metaclass_borrowers.contains(address)) return false;
+                continue;
+            }
+            if (inside(address) || inside(value->meta) || inside(value->super) || inside(value->flags_address) ||
+                inside(value->swift_initializer) || inside(memory.read64(address)) || inside(memory.read64(address + 8)) ||
+                inside(memory.read64(address + 32) & class_data_pointer_mask) || inside(rt.ivar_layout(*value, false, memory)) ||
+                inside(rt.ivar_layout(*value, true, memory))) return false;
+            // An inherited or swizzled IMP may still be cached even after
+            // its Method changed. Rollback must be able to withdraw the
+            // published word on every surviving class before code vanishes.
+            if (const auto published = Impl::published_cache(memory, address)) {
+                const auto region = memory.query_region(address + cache_word);
+                if (!value->cache_buckets || (published & cache_buckets_mask) != value->cache_buckets ||
+                    !region || !region->writable) return false;
+            }
+            for (const auto& [sel, method] : value->methods)
+                if (!detached.contains(method.descriptor) &&
+                    (inside(method.implementation) || method_references_image(method.descriptor))) return false;
+            for (const auto descriptor : value->shadowed_methods)
+                if (!detached.contains(descriptor) && method_references_image(descriptor)) return false;
+            for (const auto& ivar : value->ivars) if (inside(ivar.offset_address)) return false;
+            for (const auto& property : value->properties)
+                if (property_references_image(property) &&
+                    std::ranges::find(image.attached_properties, std::pair{address, property.address}) == image.attached_properties.end())
+                    return false;
+        }
+        for (const auto& [address, protocol] : rt.protocols) {
+            if (inside(address) || std::ranges::any_of(protocol->protocols, inside)) return false;
+            for (const auto& list : protocol->properties)
+                if (std::ranges::any_of(list, property_references_image)) return false;
+            for (const auto& list : protocol->methods) for (const auto& method : list) {
+                if (protocol->module == id) static_cast<void>(rt.protocol_selector(method, memory));
+                else if (inside(method.selector_slot)) return false;
+            }
+        }
+    } catch (const std::exception&) {
+        // A guest may have made one of its records unreadable. Keep the
+        // image mapped if a reference cannot be ruled out.
+        return false;
+    }
+    return true;
+}
+
+void ObjcRuntime::unload_bundle(Address id) {
+    if (!can_unload_bundle(id)) throw std::runtime_error("Objective-C bundle is still in use");
+    {
+        std::lock_guard lock(impl_->mutex);
+        auto& image = impl_->images.at(id);
+        // Only a successful unload promotes these records to process
+        // lifetime. A failed dlopen must still remove its protocols entirely.
+        for (const auto address : image.protocols) {
+            auto& protocol = *impl_->protocols.at(address);
+            for (auto& list : protocol.methods) for (auto& method : list) {
+                method.selector = impl_->protocol_selector(method, impl_->process.main_engine());
+                method.selector_slot = 0;
+            }
+            protocol.module = 0;
+        }
+        image.protocols.clear();
+        std::erase_if(impl_->monitors, [&](const auto& entry) { return entry.first >= image.begin && entry.first < image.end; });
+        auto& slot = Impl::return_slot();
+        if (slot.caller >= image.begin && slot.caller < image.end) slot = {};
+    }
+    rollback_images(std::span(&id, 1));
+}
+
 void ObjcRuntime::rollback_images(std::span<const Address> ids) {
     std::unique_lock lock(impl_->mutex);
     // Supplied class lists borrow their defining module's static records.
@@ -6376,7 +6548,8 @@ void ObjcRuntime::rollback_images(std::span<const Address> ids) {
             owner.super = it->previous;
         }
         for (auto it = image.replaced.rbegin(); it != image.replaced.rend(); ++it) {
-            const auto& [owner, sel, previous] = *it;
+            const auto owner = it->owner, sel = it->selector;
+            const auto& previous = it->previous;
             const auto target = impl_->cls(owner);
             const auto current = target->methods.find(sel);
             if (current != target->methods.end()) impl_->method_owners.erase(current->second.descriptor);
@@ -6405,6 +6578,7 @@ void ObjcRuntime::rollback_images(std::span<const Address> ids) {
         for (const auto address : image.ignored) impl_->ignored_classes.erase(address);
         for (const auto address : image.protocol_aliases) impl_->remove_protocol_alias(address);
         for (const auto address : image.protocols) {
+            if (image.bundle) impl_->remove_protocol_alias(address);
             for (const auto& list : impl_->protocols.at(address)->properties)
                 for (const auto& property : list) impl_->forget_property(property.address);
             const auto& value = *impl_->protocols.at(address);

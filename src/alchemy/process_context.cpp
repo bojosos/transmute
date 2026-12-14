@@ -867,7 +867,7 @@ bool ProcessContext::is_provider_library(std::string_view library) {
 
 ObjectStore& ProcessContext::objects() noexcept { return *objects_; }
 
-void ProcessContext::publish_image(ImageRuntimeInfo image) {
+void ProcessContext::publish_image(ImageRuntimeInfo image, bool unloadable) {
     {
         std::uint64_t text_begin = UINT64_MAX, text_end = 0;
         for (const auto& range : image.code_ranges) {
@@ -875,7 +875,7 @@ void ProcessContext::publish_image(ImageRuntimeInfo image) {
             text_end = std::max(text_end, range.end);
         }
         if (text_begin >= text_end) text_begin = text_end = 0;
-        register_engine_image(engine_, image.header, image.begin, image.end, text_begin, text_end, image.name);
+        register_engine_image(engine_, image.header, image.begin, image.end, text_begin, text_end, image.name, unloadable);
     }
     // The engine needs the host path for its file cache. Guest image APIs
     // expose the same path spelling as argv[0] and _dyld_get_image_name.
@@ -884,8 +884,40 @@ void ProcessContext::publish_image(ImageRuntimeInfo image) {
     const auto found = std::find_if(images_.begin(), images_.end(), [&](const auto& item) {
         return item.module_id == image.module_id;
     });
-    if (found == images_.end()) images_.push_back(std::move(image));
-    else *found = std::move(image);
+    if (found == images_.end()) {
+        images_.push_back(std::move(image));
+        if (images_.back().bundle) has_bundles.store(true, std::memory_order_release);
+    } else {
+        *found = std::move(image);
+        has_bundles.store(std::ranges::any_of(images_, &ImageRuntimeInfo::bundle), std::memory_order_release);
+    }
+}
+
+void ProcessContext::retire_bundle(std::uint64_t module_id) {
+    std::lock_guard lock(mutex_);
+    std::erase_if(images_, [module_id](const auto& image) { return image.bundle && image.module_id == module_id; });
+    has_bundles.store(std::ranges::any_of(images_, &ImageRuntimeInfo::bundle), std::memory_order_release);
+}
+
+bool ProcessContext::has_bundle_roots(std::uint64_t begin, std::uint64_t end, bool after_finalizers) const {
+    const auto inside = [begin, end](std::uint64_t value) { return value >= begin && value < end; };
+    std::lock_guard lock(mutex_);
+    if (exit_ || threads_seen_ > 1 || std::ranges::any_of(quick_exit_functions_, inside)) return true;
+    for (const auto& item : finalizers_) {
+        // The bundle's own DSO destructors are about to run. Callbacks
+        // registered on behalf of another image must keep the code alive.
+        if (inside(item.dso)) {
+            if (after_finalizers) return true;
+        } else if (inside(item.function) || inside(item.argument)) return true;
+    }
+    for (const auto& [engine, thread] : threads_) {
+        static_cast<void>(engine);
+        if (thread->exiting_process || thread->objc_initializing_depth || !thread->objc_exception_handlers.empty())
+            return true;
+        for (const auto& [function, argument] : thread->finalizers)
+            if (inside(function) || inside(argument)) return true;
+    }
+    return false;
 }
 
 std::vector<ImageRuntimeInfo> ProcessContext::images() const {
@@ -910,14 +942,15 @@ void ProcessContext::register_finalizer(std::uint64_t function, std::uint64_t ar
     finalizers_.push_back({function, argument, dso});
 }
 
-void ProcessContext::run_finalizers(std::optional<std::uint64_t> dso) {
+void ProcessContext::run_finalizers(std::optional<std::uint64_t> dso, std::uint64_t dso_end) {
     for (;;) {
         if (requested_exit()) return;
         std::optional<Finalizer> selected;
         {
             std::lock_guard lock(mutex_);
             const auto found = std::find_if(finalizers_.rbegin(), finalizers_.rend(), [&](const auto& item) {
-                return !dso || *dso == 0 || item.dso == *dso;
+                if (!dso || *dso == 0) return true;
+                return dso_end ? item.dso >= *dso && item.dso < dso_end : item.dso == *dso;
             });
             if (found == finalizers_.rend()) return;
             selected = *found;
