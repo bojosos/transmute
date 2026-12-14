@@ -737,6 +737,11 @@ void install_blocks(const std::shared_ptr<State>& state) {
     install(state, "__Block_has_signature", [](auto& s, auto& m) -> std::uint64_t {
         return s.x[0] && accessible(m, s.x[0], 32, false) && (m.read32(s.x[0] + 8) & has_signature) ? 1 : 0;
     }, 0);
+    install(state, "__Block_use_stret", [](auto& s, auto& m) -> std::uint64_t {
+        // Bit 29 describes the return convention only if a signature is present.
+        constexpr auto mask = has_signature | (1U << 29);
+        return s.x[0] && accessible(m, s.x[0], 32, false) && (m.read32(s.x[0] + 8) & mask) == mask ? 1 : 0;
+    }, 0);
     install(state, "__Block_signature", [signature_slot](auto& s, auto& m) -> std::uint64_t {
         const auto slot = signature_slot(m, s.x[0]);
         return slot ? m.read64(*slot) : 0;

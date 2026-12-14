@@ -489,6 +489,12 @@ void test_blocks(Fixture& f) {
     f.engine.write64(block, 0); f.engine.write32(block + 8, has_signature); f.engine.write32(block + 12, 0);
     f.engine.write64(block + 16, 0); f.engine.write64(block + 24, descriptor);
     require(f.sys("__Block_has_signature", {block}) == 1 && f.sys("__Block_signature", {block}) == signature, "_Block_signature");
+    constexpr std::uint32_t stret = 1U << 29;
+    require(!f.sys("__Block_use_stret", {block}) && !f.sys("__Block_use_stret", {0}), "ordinary or null block");
+    f.engine.write32(block + 8, stret);
+    require(!f.sys("__Block_use_stret", {block}), "stret bit has no meaning without a signature");
+    f.engine.write32(block + 8, has_signature | stret);
+    require(f.sys("__Block_use_stret", {block}) == 1, "block signature with a structure return");
     require(f.sys("__Block_size", {block}) == 32 && f.sys("_Block_size", {block}) == 32, "_Block_size");
     require(f.sys("__Block_layout", {block}) == 0x1234 && f.sys("__Block_extended_layout", {block}) == 0, "the old layout");
     f.engine.write32(block + 8, has_signature | extended);

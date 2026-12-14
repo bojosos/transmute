@@ -5,6 +5,7 @@
 #import <objc/message.h>
 #import <objc/objc-sync.h>
 #import <objc/NSObject.h>
+#include <Block_private.h>
 #include <pthread.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -21,6 +22,20 @@ static int released, initialized;
 static id preprocess(id value) { return value; }
 static int matches(Class cls, id value) { return [value isKindOfClass:cls]; }
 static void uncaught(id value) { (void)value; }
+
+static int inspect_blocks(id receiver, int increment) {
+    int (^answer)(id, int) = Block_copy(^(id object, int value) {
+        return object == receiver ? value + increment : 0;
+    });
+    if (!answer || !_Block_has_signature(answer) || _Block_use_stret(answer) ||
+        !_Block_signature(answer) || Block_size(answer) < 32) return 74;
+    IMP imp = imp_implementationWithBlock((id)answer);
+    if (!imp || imp_getBlock(imp) != (id)answer) return 75;
+    Block_release(answer);
+    if (((int (*)(id, SEL, int))imp)(receiver, sel_registerName("answer:"), 41) != 42 ||
+        !imp_removeBlock(imp) || imp_getBlock(imp)) return 76;
+    return 0;
+}
 
 static int inspect_exception_hooks(id value) {
     objc_exception_preprocessor prior = objc_setExceptionPreprocessor(preprocess);
@@ -282,6 +297,8 @@ int main(void) {
         if (pthread_join(worker, &workerResult) || workerResult || pthread_getspecific(40) != threadData) return 62;
         int hooks = inspect_exception_hooks(lock);
         if (hooks) return hooks;
+        int blocks = inspect_blocks(lock, 1);
+        if (blocks) return blocks;
         [lock release];
         int identity = inspect_class_identity();
         if (identity) return identity;
