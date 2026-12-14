@@ -28,6 +28,21 @@ struct OwnerOnly {
     }
     ~OwnerOnly() { if (descriptor) LocalFree(descriptor); }
 };
+
+// CreateFileW can report an invalid name or parameter for an oversized
+// NTFS component. Only refine a failed lookup, and count UTF-16 code units
+// separately for each name, drive prefix and alternate data stream.
+Error open_error(std::wstring_view path, DWORD code) noexcept {
+    if (code == ERROR_INVALID_NAME || code == ERROR_INVALID_PARAMETER) {
+        std::size_t units = 0;
+        for (const auto c : path) {
+            if (!c) break;
+            if (c == L'/' || c == L'\\' || c == L':') units = 0;
+            else if (++units > 255) return Error::name_too_long;
+        }
+    }
+    return win32::error(code);
+}
 } // namespace
 
 Result<Handle> open(std::string_view path, Access access, Create create, std::uint32_t options) {
@@ -46,10 +61,11 @@ Result<Handle> open(std::string_view path, Access access, Create create, std::ui
     OwnerOnly owner;
     if ((options & open_owner_only) && !owner.make()) return win32::last_error();
     const DWORD attributes = (options & open_create_read_only) ? FILE_ATTRIBUTE_READONLY : FILE_ATTRIBUTE_NORMAL;
-    const auto file = CreateFileW(win32::widen(path).c_str(), desired, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+    const auto name = win32::widen(path);
+    const auto file = CreateFileW(name.c_str(), desired, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
                                   (options & open_owner_only) ? &owner.attributes : nullptr, disposition,
                                   attributes | FILE_FLAG_BACKUP_SEMANTICS | ((options & open_sequential) ? FILE_FLAG_SEQUENTIAL_SCAN : 0), nullptr);
-    if (file == INVALID_HANDLE_VALUE) return win32::last_error();
+    if (file == INVALID_HANDLE_VALUE) return open_error(name, GetLastError());
     return win32::wrap(file);
 }
 
@@ -536,7 +552,7 @@ Result<Metadata> metadata(std::string_view path, bool follow) {
     auto name = win32::widen(path);
     const auto file = CreateFileW(name.c_str(), FILE_READ_ATTRIBUTES | READ_CONTROL, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
                                   nullptr, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS | (follow ? 0 : FILE_FLAG_OPEN_REPARSE_POINT), nullptr);
-    if (file == INVALID_HANDLE_VALUE) return win32::last_error();
+    if (file == INVALID_HANDLE_VALUE) return open_error(name, GetLastError());
     auto result = describe(file, !follow);
     CloseHandle(file);
     if (result && !result->symlink) result->recorded = read_recorded(std::move(name));

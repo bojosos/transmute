@@ -80,6 +80,23 @@ static int subsystem_child(const char *name, const char *alternate) {
         stat(alternate, &expected) || stat_with_subsystem(name, &actual) ||
         expected.st_ino != actual.st_ino) return 70;
     if (open_with_subsystem(name, O_CREAT | O_WRONLY) != -1 || errno != EINVAL) return 71;
+    // One oversized component, even though the entire path and each
+    // subsystem-prefixed candidate fit in PATH_MAX.
+    char path[PATH_MAX] = "/tmp/";
+    memset(path + 5, 'x', NAME_MAX + 1);
+    if (open_with_subsystem(path, O_RDWR) != -1 || errno != ENAMETOOLONG ||
+        stat_with_subsystem(path, &actual) != -1 || errno != ENAMETOOLONG) return 77;
+    // Here all components fit. Pad a missing primary name with separators
+    // so only adding the subsystem prefix crosses the path limit.
+    const char *leaf = strrchr(name, '/');
+    if (!leaf || strlen(name) >= sizeof path) return 78;
+    const size_t tail = strlen(leaf) + 1;
+    memset(path, '/', sizeof path);
+    memcpy(path, name, (size_t)(leaf - name));
+    memcpy(path + sizeof path - tail, leaf, tail);
+    if (stat(path, &actual) != -1 || errno != ENOENT ||
+        open_with_subsystem(path, O_RDWR) != -1 || errno != ENAMETOOLONG ||
+        stat_with_subsystem(path, &actual) != -1 || errno != ENAMETOOLONG) return 79;
     int fd = open_with_subsystem(name, O_WRONLY);
     if (fd < 0 || write(fd, "item", 4) != 4 || close(fd) || stat(alternate, &actual) || actual.st_size != 4)
         return 72;
