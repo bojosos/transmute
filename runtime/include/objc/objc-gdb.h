@@ -1,5 +1,5 @@
-#ifndef ALCHEMY_OBJC_GDB_H
-#define ALCHEMY_OBJC_GDB_H
+#ifndef _OBJC_GDB_H
+#define _OBJC_GDB_H
 #include "maptable.h"
 #include "objc.h"
 

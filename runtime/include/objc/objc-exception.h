@@ -1,5 +1,5 @@
-#ifndef ALCHEMY_OBJC_EXCEPTION_H
-#define ALCHEMY_OBJC_EXCEPTION_H
+#ifndef __OBJC_EXCEPTION_H_
+#define __OBJC_EXCEPTION_H_
 #include <stdint.h>
 #include "objc.h"
 

@@ -4,12 +4,18 @@
 // stubs under System/Library/Frameworks. Keep imports and autolinking together.
 module ObjectiveC [system] {
   header "objc/objc.h"
+  header "objc/objc-api.h"
   header "objc/objc-abi.h"
+  header "objc/objc-class.h"
   header "objc/objc-exception.h"
   header "objc/objc-gdb.h"
+  header "objc/objc-runtime.h"
   header "objc/objc-sync.h"
   header "objc/maptable.h"
+  header "objc/NSObjCRuntime.h"
   header "objc/NSObject.h"
+  header "objc/Object.h"
+  header "objc/Protocol.h"
   header "objc/message.h"
   header "objc/runtime.h"
   link "objc"

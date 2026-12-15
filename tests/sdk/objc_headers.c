@@ -1,0 +1,80 @@
+/* One client for all four Clang language modes. A preprocessing-only pass
+   collects the macros introduced by the non-Objective-C prerequisites. */
+#if defined(SDK_BASELINE) && SDK_BASELINE
+#include <AvailabilityMacros.h>
+#include <TargetConditionals.h>
+#include <stddef.h>
+#include <stdbool.h>
+#include <stdint.h>
+#include <stdarg.h>
+#else
+#include <objc/objc.h>
+
+#if OBJC_API_VERSION != 2 || !defined(OBJC_BOOL_DEFINED) || OBJC_BOOL_IS_BOOL != 1
+#error Wrong arm64 Objective-C runtime types
+#endif
+#if !defined(OBJC_OLD_DISPATCH_PROTOTYPES) || OBJC_OLD_DISPATCH_PROTOTYPES
+#error arm64 dispatch must use the exact method signature
+#endif
+
+/* These declarations must be available before importing runtime.h. */
+OBJC_EXPORT BOOL sdk_selector_known(SEL selector, id object);
+BOOL sdk_selector_known(SEL selector, id object) {
+    return sel_isMapped(selector) && object_getIndexedIvars(object) != NULL;
+}
+
+#include <objc/objc-class.h>
+typedef char sdk_super_layout[sizeof(struct objc_super) == 16 ? 1 : -1];
+typedef char sdk_method_layout[sizeof(struct objc_method_description) == 16 ? 1 : -1];
+#include <objc/Object.h>
+#include <objc/Protocol.h>
+#include <objc/NSObjCRuntime.h>
+#include <objc/NSObject.h>
+#include <objc/message.h>
+#include <objc/objc-api.h>
+#include <objc/objc-runtime.h>
+#include <objc/runtime.h>
+#include <objc/objc-exception.h>
+#include <objc/objc-sync.h>
+#include <objc/objc-abi.h>
+#include <objc/objc-gdb.h>
+#include <objc/maptable.h>
+
+#if !NSINTEGER_DEFINED || !defined(OBJC_SUPER) || !defined(OBJC_DYNAMIC_CLASSES)
+#error Missing non-block runtime declarations
+#endif
+#if !OBJC_GETCLASSHOOK_DEFINED || !OBJC_ADDLOADIMAGEFUNC_DEFINED || !OBJC_SETHOOK_LAZYCLASSNAMER_DEFINED
+#error Missing hook API feature checks
+#endif
+#if _C_ID != '@' || _C_SEL != ':' || _C_BOOL != 'B' || _C_STRUCT_B != '{' || _C_BYREF != 'R'
+#error Unexpected Objective-C type encoding
+#endif
+
+typedef OBJC_ENUM(NSInteger, SDKMode) { SDKRead = -1, SDKWrite = 1 };
+typedef OBJC_OPTIONS(NSUInteger, SDKFlags) { SDKFirst = 1, SDKLast = 2 };
+typedef char sdk_enum_width[sizeof(SDKMode) == 8 && sizeof(SDKFlags) == 8 ? 1 : -1];
+typedef char sdk_object_layout[sizeof(struct objc_object) == 8 && sizeof(BOOL) == 1 ? 1 : -1];
+typedef char sdk_integer_limits[NSIntegerMin == -9223372036854775807L - 1 &&
+                               NSUIntegerMax == 18446744073709551615UL ? 1 : -1];
+
+void sdk_runtime_types(id receiver, SEL selector, objc_hook_lazyClassNamer hook) {
+    struct objc_super call = {receiver, Nil};
+    IMP send = objc_msgSend, forward = _objc_msgForward;
+    id (*super2)(struct objc_super *, SEL, ...) = objc_msgSendSuper2;
+    Protocol * __unsafe_unretained *protocols = objc_copyProtocolList(NULL);
+    Category category = NULL;
+    objc_zone_t zone = NULL;
+    objc_objectptr_t opaque = OBJC_DYNAMIC_CLASSES;
+    objc_setHook_lazyClassNamer(hook, &hook);
+    (void)send; (void)forward; (void)protocols; (void)category; (void)zone; (void)opaque;
+    (void)super2(&call, selector);
+#ifdef __OBJC__
+    Protocol *protocol = objc_getProtocol("NSObject");
+    NSObject *object = protocol;
+    if (![object isProxy]) (void)[object forwardingTargetForSelector:selector];
+    (void)[NSObject instanceMethodForSelector:selector];
+    (void)[NSObject resolveInstanceMethod:selector];
+    (void)object.debugDescription;
+#endif
+}
+#endif

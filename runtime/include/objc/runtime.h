@@ -1,13 +1,24 @@
-#ifndef ALCHEMY_OBJC_RUNTIME_H
-#define ALCHEMY_OBJC_RUNTIME_H
+#ifndef _OBJC_RUNTIME_H
+#define _OBJC_RUNTIME_H
 #include "objc.h"
 #include <stddef.h>
+#include <stdint.h>
+#include <stdarg.h>
 
+#if !defined(OBJC_TYPES_DEFINED) || !OBJC_TYPES_DEFINED
 typedef struct objc_method *Method;
 typedef struct objc_ivar *Ivar;
+typedef struct objc_category *Category;
 typedef struct objc_property *objc_property_t;
+#endif
+#define OBJC_GETCLASSHOOK_DEFINED 1
+#define OBJC_ADDLOADIMAGEFUNC_DEFINED 1
+#define OBJC_ADDLOADIMAGEFUNC2_DEFINED 1
+#define OBJC_SETHOOK_LAZYCLASSNAMER_DEFINED 1
+#define OBJC_ISUNIQUELYREFERENCED_DEFINED 1
 typedef BOOL (*objc_hook_getClass)(const char *name, Class *outClass);
 typedef BOOL (*objc_hook_getImageName)(Class cls, const char **outImageName);
+typedef const char *(*objc_hook_lazyClassNamer)(Class cls);
 struct mach_header;
 struct _dyld_section_location_info_s;
 typedef void (*objc_func_loadImage)(const struct mach_header *header);
@@ -26,38 +37,75 @@ enum {
     OBJC_ASSOCIATION_RETAIN = 01401, OBJC_ASSOCIATION_COPY = 01403
 };
 
+/* Characters in Objective-C method, ivar and property type encodings. */
+#define _C_ID '@'
+#define _C_SEL ':'
+#define _C_CLASS '#'
+#define _C_PTR '^'
+#define _C_CHARPTR '*'
+#define _C_VOID 'v'
+#define _C_UNDEF '?'
+#define _C_ATOM '%'
+#define _C_BOOL 'B'
+#define _C_CHR 'c'
+#define _C_UCHR 'C'
+#define _C_SHT 's'
+#define _C_USHT 'S'
+#define _C_INT 'i'
+#define _C_UINT 'I'
+#define _C_LNG 'l'
+#define _C_ULNG 'L'
+#define _C_LNG_LNG 'q'
+#define _C_ULNG_LNG 'Q'
+#define _C_INT128 't'
+#define _C_UINT128 'T'
+#define _C_FLT 'f'
+#define _C_DBL 'd'
+#define _C_LNG_DBL 'D'
+#define _C_COMPLEX 'j'
+#define _C_BFLD 'b'
+#define _C_VECTOR '!'
+#define _C_ARY_B '['
+#define _C_ARY_E ']'
+#define _C_STRUCT_B '{'
+#define _C_STRUCT_E '}'
+#define _C_UNION_B '('
+#define _C_UNION_E ')'
+#define _C_CONST 'r'
+#define _C_ATOMIC 'A'
+#define _C_IN 'n'
+#define _C_OUT 'o'
+#define _C_INOUT 'N'
+#define _C_BYCOPY 'O'
+#define _C_BYREF 'R'
+#define _C_ONEWAY 'V'
+#define _C_GNUREGISTER '+'
+
 #ifdef __cplusplus
 extern "C" {
 #endif
 Class object_getClass(id object);
-const char *object_getClassName(id object);
 Class object_setClass(id object, Class cls);
 BOOL object_isClass(id object);
 BOOL objc_isUniquelyReferenced(id object);
-id object_copy(id object, size_t extraBytes);
+id object_copy(id object, size_t extraBytes) OBJC_ARC_UNAVAILABLE;
 id object_copyFromZone(id object, size_t extraBytes, void *zone);
-id object_dispose(id object);
-void *object_getIndexedIvars(id object);
-Ivar object_getInstanceVariable(id object, const char *name, void **outValue);
-Ivar object_setInstanceVariable(id object, const char *name, void *value);
-Ivar object_setInstanceVariableWithStrongDefault(id object, const char *name, void *value);
+id object_dispose(id object) OBJC_ARC_UNAVAILABLE;
+Ivar object_getInstanceVariable(id object, const char *name, void **outValue) OBJC_ARC_UNAVAILABLE;
+Ivar object_setInstanceVariable(id object, const char *name, void *value) OBJC_ARC_UNAVAILABLE;
+Ivar object_setInstanceVariableWithStrongDefault(id object, const char *name, void *value) OBJC_ARC_UNAVAILABLE;
 id object_getIvar(id object, Ivar ivar);
 void object_setIvar(id object, Ivar ivar, id value);
 void object_setIvarWithStrongDefault(id object, Ivar ivar, id value);
 Class objc_getClass(const char *name);
-#ifdef __clang__
-#if __has_feature(objc_arc)
-__attribute__((unavailable("objc_getFutureClass requires manual reference counting")))
-#endif
-#endif
-Class objc_getFutureClass(const char *name);
+Class objc_getFutureClass(const char *name) OBJC_ARC_UNAVAILABLE;
 Class objc_getRequiredClass(const char *name);
 Class objc_getMetaClass(const char *name);
 Class objc_lookUpClass(const char *name);
 int objc_getClassList(Class *buffer, int count);
 Class *objc_copyClassList(unsigned int *count);
-#ifdef __BLOCKS__
 #define OBJC_DYNAMIC_CLASSES ((const void *)-1)
+#ifdef __BLOCKS__
 void objc_enumerateClasses(const void *image, const char *namePrefix, Protocol *conformingTo,
                            Class subclassing, void (^block)(Class cls, BOOL *stop));
 #endif
@@ -68,6 +116,7 @@ void objc_addLoadImageFunc(objc_func_loadImage callback);
 void objc_addLoadImageFunc2(objc_func_loadImage2 callback);
 void objc_setHook_getClass(objc_hook_getClass hook, objc_hook_getClass *previous);
 void objc_setHook_getImageName(objc_hook_getImageName hook, objc_hook_getImageName *previous);
+void objc_setHook_lazyClassNamer(objc_hook_lazyClassNamer hook, objc_hook_lazyClassNamer *previous);
 Class objc_allocateClassPair(Class parent, const char *name, size_t extraBytes);
 void objc_registerClassPair(Class cls);
 void objc_disposeClassPair(Class cls);
@@ -77,10 +126,13 @@ const char *class_getImageName(Class cls);
 int class_getVersion(Class cls);
 void class_setVersion(Class cls, int version);
 Class class_getSuperclass(Class cls);
+Class class_setSuperclass(Class cls, Class parent) OBJC_DEPRECATED("changing a superclass is discouraged");
 BOOL class_isMetaClass(Class cls);
 size_t class_getInstanceSize(Class cls);
-id class_createInstance(Class cls, size_t extraBytes);
+id class_createInstance(Class cls, size_t extraBytes) OBJC_RETURNS_RETAINED;
 id class_createInstanceFromZone(Class cls, size_t extraBytes, void *zone);
+id objc_constructInstance(Class cls, void *memory) OBJC_ARC_UNAVAILABLE;
+void *objc_destructInstance(id object) OBJC_ARC_UNAVAILABLE;
 BOOL class_respondsToSelector(Class cls, SEL selector);
 BOOL class_conformsToProtocol(Class cls, Protocol *protocol);
 BOOL class_addProtocol(Class cls, Protocol *protocol);
@@ -142,7 +194,7 @@ objc_property_t *protocol_copyPropertyList2(Protocol *protocol, unsigned int *co
 IMP imp_implementationWithBlock(id block);
 id imp_getBlock(IMP imp);
 BOOL imp_removeBlock(IMP imp);
-BOOL sel_isMapped(SEL selector);
+void objc_setForwardHandler(void *handler, void *stretHandler);
 void objc_enumerationMutation(id object);
 void objc_setEnumerationMutationHandler(void (*handler)(id));
 void objc_setAssociatedObject(id object, const void *key, id value, objc_AssociationPolicy policy);

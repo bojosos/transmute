@@ -1,5 +1,5 @@
-#ifndef ALCHEMY_OBJC_MAPTABLE_H
-#define ALCHEMY_OBJC_MAPTABLE_H
+#ifndef _OBJC_MAPTABLE_H_
+#define _OBJC_MAPTABLE_H_
 
 /* Read-only access to the Objective-C debugger's class-name table. */
 #include <stdint.h>

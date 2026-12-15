@@ -276,7 +276,7 @@ compilation checks declarations. A successful link checks symbol availability.
 Each guest run checks only the behavior exercised by that program. These counts
 have no denominator for the whole Apple SDK.
 
-On 2026-12-15 the source tree contains 389 headers in `runtime/include`,
+On 2026-12-15 the source tree contains 395 headers in `runtime/include`,
 36 top-level modules in [Alchemy.modulemap](../runtime/include/Alchemy.modulemap)
 and 56 standard guest programs in the SDK builder. Windows and Linux FX add
 process-mode pthread, signal and Objective-C fork programs. The optional Blender source check

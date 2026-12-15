@@ -1,5 +1,5 @@
-#ifndef ALCHEMY_OBJC_SYNC_H
-#define ALCHEMY_OBJC_SYNC_H
+#ifndef __OBJC_SNYC_H_
+#define __OBJC_SNYC_H_
 #include "objc.h"
 
 #ifdef __cplusplus
