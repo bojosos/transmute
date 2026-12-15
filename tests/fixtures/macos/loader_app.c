@@ -32,19 +32,26 @@ int main(int argc, char** argv) {
     if (dlsym(plugin, "does_not_exist") || !dlerror() || dlerror()) return 7;
     if (dlclose(plugin)) return 8;
     plugin = dlopen(argv[1], 2 | 4);
+    if (!plugin) return 18;
     int* initializations = (int*)dlsym(plugin, "loader_plugin_initializations");
     if (!initializations || *initializations != 1) return 9;
+    run = (int (*)(int))dlsym(plugin, "loader_plugin_run");
+    if (!run || run(5) != 25) return 19;
     if (dlclose(plugin) || !dlclose(plugin)) return 10;
     plugin = dlopen(argv[1], 2 | 8);
-    if (!plugin || !dlsym((void*)-2L, "loader_plugin_run")) return 11;
+    if (!plugin) return 11;
+    // dlsym results only remain callable while the bundle is resident.
+    run = (int (*)(int))dlsym((void*)-2L, "loader_plugin_run");
+    if (!run || (void*)run != dlsym(plugin, "loader_plugin_run")) return 11;
     if (dlsym((void*)-1L, "loader_plugin_run") || dlsym((void*)-3L, "loader_plugin_run")) return 12;
     if (!dlsym((void*)-1L, "loader_bridge") || !dlsym((void*)-3L, "loader_value")) return 13;
     if (!dlsym((void*)-5L, "executable_callback") || dlsym((void*)-5L, "loader_value")) return 14;
     void* process = dlopen((const char*)0, 2);
-    if (!process || !dlsym(process, "loader_plugin_run") || dlclose(process) || dlclose(plugin)) return 15;
+    if (!process || dlsym(process, "loader_plugin_run") != (void*)run || dlclose(process)) return 15;
     void* implicit = dlopen("loader_rpath.dylib", 2 | 4);   // a leaf name: @rpath/loader_rpath.dylib
     int (*rpath_value)(void) = implicit ? (int (*)(void))dlsym(implicit, "loader_rpath_value") : 0;
     if (!rpath_value || rpath_value() != 41) return 17;
     printf("Plugin: %d\n", run(5));
+    if (dlclose(plugin)) return 20;
     return 0;
 }
