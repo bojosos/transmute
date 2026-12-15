@@ -2115,8 +2115,13 @@ struct ObjcRuntime::Impl {
         const auto& meta = class_record(value.meta);
         const auto entry = meta.methods.find(sel_initialize);
         if (entry == meta.methods.end() || entry->second.dynamic) return 0;
-        const auto imp = entry->second.implementation;
-        return fork_method_target(value, sel_initialize, imp) ? imp : 0;
+        const auto& declared = entry->second;
+        const auto& memory = process.main_engine();
+        if (!fork_method_target(value, sel_initialize, declared.implementation) ||
+            memory.read64(value.address) != value.meta || memory.read64(value.address + 8) != value.super ||
+            memory.read64(declared.descriptor) != sel_initialize || memory.read64(declared.descriptor + 8) != declared.types ||
+            memory.read64(declared.descriptor + 16) != declared.implementation) return 0;
+        return declared.implementation;
     }
     static Address initializer_entries(const ThreadContext& thread) {
         return thread.pthread_storage + ThreadContext::objc_offset + ThreadContext::objc_entries_offset;
@@ -2149,6 +2154,7 @@ struct ObjcRuntime::Impl {
     }
     bool begin_guest_initializer(transmute::CpuState& s, transmute::GuestMemory& memory) {
         if (&memory != &process.main_engine() || s.x[30] != send + dispatcher_resume || active_initializer ||
+            !class_table.find(s.x[0]) ||
             !process.can_fork_static_objc() || fork_runtime_changed || !outer_guest_run(process.main_engine()) ||
             process.threads_seen() != 1 || ProcessContext::fork_child_guard()) return false;
         const auto thread = process.current_thread();
