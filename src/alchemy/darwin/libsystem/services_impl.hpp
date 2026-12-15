@@ -1499,14 +1499,13 @@ inline std::string utf32_to_utf8(std::u32string_view text) {
     return out;
 }
 
-// Wide printf (swprintf, vswprintf, fwprintf) over a UTF-32 guest format
-// (Darwin wchar_t is 32-bit). Literal text may be any Unicode. %ls/%S and
-// %lc/%C take wchar_t strings/characters; %s takes a char string, decoded as
-// UTF-8 (the guest's multibyte encoding); %c a char. Width and precision of
+// Wide printf (swprintf, vswprintf, fwprintf) over a 32-bit guest format.
+// %ls/%S and %lc/%C take wchar_t strings/characters. %s and %c use the
+// destination's multibyte encoding. Width and precision of
 // string conversions count characters. Every other conversion is the narrow
 // printf's (format_text) with the same Apple ARM64 stack-slot arguments.
 inline std::u32string wide_format_text(const transmute::GuestMemory& memory, std::uint64_t format_address, std::uint64_t arguments,
-                                       transmute::GuestMemory* counts = nullptr, std::uint32_t fpcr = 0) {
+                                       transmute::GuestMemory* counts, std::uint32_t fpcr, DarwinLocaleServices::Encoding encoding) {
     std::u32string input;
     for (std::uint64_t at = 0;; ++at) {
         if (at == string_limit) throw std::runtime_error("Darwin wide printf format exceeds limit");
@@ -1596,11 +1595,31 @@ inline std::u32string wide_format_text(const transmute::GuestMemory& memory, std
             } else if (wide_char) {
                 text_value.push_back(static_cast<char32_t>(static_cast<std::uint32_t>(value)));
             } else if (conversion == U's') {
-                text_value = value ? utf8_to_utf32(text(memory, value)) : std::u32string(U"(null)");
-                if (precision && static_cast<std::int64_t>(text_value.size()) > *precision)
-                    text_value.resize(static_cast<std::size_t>(*precision));
+                if (!value) {
+                    text_value = U"(null)";
+                    if (precision && static_cast<std::int64_t>(text_value.size()) > *precision)
+                        text_value.resize(static_cast<std::size_t>(*precision));
+                } else {
+                    std::uint32_t prefix = 0;
+                    for (std::size_t i = 0; !precision || static_cast<std::int64_t>(text_value.size()) < *precision; ++i) {
+                        if (i == string_limit) throw ServiceError{eoverflow};
+                        const auto byte = memory.read8(add(value, i));
+                        if (!byte) {
+                            if (prefix) throw ServiceError{92};
+                            break;
+                        }
+                        prefix = (prefix << 8) | byte;
+                        const auto wc = DarwinLocaleServices::decode_bytes(encoding, prefix);
+                        if (wc == DarwinLocaleServices::invalid) throw ServiceError{92};
+                        if (wc == DarwinLocaleServices::incomplete) continue;
+                        text_value.push_back(static_cast<char32_t>(wc));
+                        prefix = 0;
+                    }
+                }
             } else {
-                text_value.push_back(static_cast<char32_t>(value & 255));
+                const auto wc = DarwinLocaleServices::decode_bytes(encoding, static_cast<std::uint8_t>(value));
+                if (wc == DarwinLocaleServices::invalid || wc == DarwinLocaleServices::incomplete) throw ServiceError{92};
+                text_value.push_back(static_cast<char32_t>(wc));
             }
             const auto pad = width && *width > static_cast<std::int64_t>(text_value.size())
                                  ? static_cast<std::size_t>(*width - static_cast<std::int64_t>(text_value.size())) : 0;
@@ -1628,8 +1647,8 @@ inline std::u32string wide_format_text(const transmute::GuestMemory& memory, std
 
 // The wprintf family proper: Libc's vfwprintf stores %n whatever memory holds the format.
 inline std::u32string wide_format_text(transmute::GuestMemory& memory, std::uint64_t format_address, std::uint64_t arguments,
-                                       std::uint32_t fpcr = 0) {
-    return wide_format_text(static_cast<const transmute::GuestMemory&>(memory), format_address, arguments, &memory, fpcr);
+                                       std::uint32_t fpcr, DarwinLocaleServices::Encoding encoding) {
+    return wide_format_text(static_cast<const transmute::GuestMemory&>(memory), format_address, arguments, &memory, fpcr, encoding);
 }
 
 inline bool space(char character) { return character == ' ' || (character >= '\t' && character <= '\r'); }
@@ -2026,7 +2045,8 @@ public:
         std::optional<std::uint32_t> popen_pid; // present for a shell pipe, zero while opening or closing
         std::shared_ptr<StreamBackend> backend;   // set: the stream has no descriptor (fileno is EBADF)
         int orientation{};                        // fwide: < 0 bytes, > 0 wide, 0 not yet set
-        bool utf8{};                              // encoding bound when the stream becomes wide
+        DarwinLocaleServices::Encoding encoding{}; // bound once on wide orientation
+        std::uint32_t pending_bytes{};             // incomplete wide input, most significant byte first
     };
     struct Directory {
         using Entry = libsystem::DirectoryEntry;
@@ -3507,11 +3527,11 @@ public:
         if (!found->second.orientation && orientation > 0) {
             // Consult the calling thread's locale outside the descriptor lock.
             lock.unlock();
-            const auto utf8 = locale_services.utf8_ctype();
+            const auto encoding = locale_services.current_encoding();
             lock.lock();
             found = streams.find(address);
             if (found == streams.end()) throw ServiceError{ebadf};
-            if (!found->second.orientation) found->second.utf8 = utf8;
+            if (!found->second.orientation) found->second.encoding = encoding;
         }
         if (!found->second.orientation) found->second.orientation = orientation;
         return found->second;
@@ -3575,7 +3595,8 @@ public:
     std::uint64_t stream_write(transmute::GuestMemory& memory, const Stream& value, std::uint64_t address, std::uint64_t size);
     std::uint64_t stream_seek(transmute::GuestMemory& memory, const Stream& value, std::uint64_t offset, int whence, bool tell = false);
     // A FILE over a backend (no descriptor: _file is -1).
-    std::uint64_t new_backend_stream(std::shared_ptr<StreamBackend> backend, bool readable, bool writable, bool wide = false) {
+    std::uint64_t new_backend_stream(std::shared_ptr<StreamBackend> backend, bool readable, bool writable,
+                                     std::optional<DarwinLocaleServices::Encoding> wide = {}) {
         const auto address = context.allocate_guest(guest_file_size);
         try {
             auto& memory = static_cast<transmute::GuestMemory&>(context.calling_engine());
@@ -3590,9 +3611,7 @@ public:
             value.address = address;
             value.descriptor = -1;
             value.backend = std::move(backend);
-            // open_wmemstream stores wchar_t directly. Its backing buffer
-            // uses UTF-8 internally, independent of the current locale.
-            if (wide) { value.orientation = 1; value.utf8 = true; }
+            if (wide) { value.orientation = 1; value.encoding = *wide; }
             std::lock_guard lock(mutex); streams.emplace(address, std::move(value));
         } catch (...) { context.release_guest(address); throw; }
         return address;

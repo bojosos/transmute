@@ -290,6 +290,51 @@ static int euc_conversions(void) {
     return setlocale(LC_CTYPE, "en_US.UTF-8") ? 0 : 109;
 }
 
+static int euc_streams(void) {
+    char backing[32] = {0};
+    const char expected[] = "\xa1\x21\x8f\x00\xae\x8e\x42\n";
+    const wchar_t rest[] = {0x8f00ae, 0x8e42, L'\n', 0};
+    wchar_t result[6];
+    if (!setlocale(LC_CTYPE, "ja_JP.eucJP")) return 113;
+    FILE *file = fmemopen(backing, sizeof backing, "w+b");
+    // The stream and the wide memory sink keep their own codec, even when
+    // the calling thread switches back to the single-byte C locale.
+    size_t count = 0;
+    wchar_t *wide = NULL;
+    FILE *sink = open_wmemstream(&wide, &count);
+    char buffer[2];
+    if (!file || fwide(file, 1) <= 0 || !sink || setvbuf(sink, buffer, _IOFBF, sizeof buffer) ||
+        !setlocale(LC_CTYPE, "C")) return 114;
+    if (fputwc(0xa121, file) != 0xa121 || fputwc(0x8f00ae, file) != 0x8f00ae ||
+        fwprintf(file, L"%.1s\n", "\x8e\x42\x80") != 2 || fflush(file) ||
+        ftello(file) != 8 || memcmp(backing, expected, 8)) return 115;
+    if (fputws(rest, sink) < 0 || fclose(sink) || count != 3 || memcmp(wide, rest, sizeof rest)) return 116;
+    free(wide);
+    rewind(file);
+    if (getwc(file) != 0xa121 || ungetwc(0xa122, file) != 0xa122 || ftell(file) ||
+        fflush(file) || fgetwc(file) != 0xa121 || ftell(file) != 2) return 117;
+    if (getwc(file) != 0x8f00ae || ungetwc(0x8faabb, file) != 0x8faabb || ftello(file) != 2 ||
+        fseeko(file, 0, SEEK_CUR) || !fgetws(result, 6, file) || memcmp(result, rest, sizeof rest) ||
+        fgetwc(file) != WEOF || !feof(file) || ferror(file)) return 118;
+    if (ungetwc(WEOF, file) != WEOF || ferror(file)) return 119;
+    errno = 0;
+    if (ungetwc(0x8fff, file) != WEOF || errno != EILSEQ || !ferror(file)) return 120;
+    clearerr(file);
+    errno = 0;
+    if (fputwc(0x9fff, file) != WEOF || errno != EILSEQ || !ferror(file) || fclose(file)) return 121;
+
+    char truncated[] = {'A', (char)0x8f, (char)0xa2};
+    if (!setlocale(LC_CTYPE, "ja_JP.eucJP") || !(file = fmemopen(truncated, sizeof truncated, "rb")) ||
+        fgetwc(file) != 'A') return 122;
+    errno = 0;
+    if (fgetwc(file) != WEOF || errno != EILSEQ || !ferror(file) || !feof(file)) return 123;
+    clearerr(file);
+    if (fseek(file, 0, SEEK_SET) || fgetwc(file) != 'A' || fclose(file)) return 124;
+    if (!setlocale(LC_CTYPE, "zh_CN.eucCN") || !malformed("\x8e\xa1", 2) ||
+        !setlocale(LC_CTYPE, "ko_KR.eucKR") || !malformed("\x8f\xa1\x21", 3)) return 125;
+    return setlocale(LC_CTYPE, "en_US.UTF-8") ? 0 : 126;
+}
+
 static int hexadecimal_printf(void) {
     static const struct {
         const char *format;
@@ -346,6 +391,8 @@ int main(void) {
     if (conversions) return conversions;
     const int euc = euc_conversions();
     if (euc) return euc;
+    const int streams = euc_streams();
+    if (streams) return streams;
     const int hex = hexadecimal_printf();
     if (hex) return hex;
     if (!setlocale(LC_CTYPE, "en_US.UTF-8") || MB_CUR_MAX < 4) return 1;

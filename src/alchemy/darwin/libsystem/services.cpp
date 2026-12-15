@@ -774,7 +774,9 @@ void DarwinServices::Impl::install_all() {
         publish_buffer(m, value);
         std::lock_guard lock(mutex);
         auto& current = streams.at(s.x[2]);
-        current.eof = current.error = current.utf8 = false;
+        current.eof = current.error = false;
+        current.encoding = {};
+        current.pending_bytes = 0;
         current.pushed = -1;
         current.orientation = 0;
         m.write8(s.x[2] + 16, (flags & 2) ? 18 : (flags & 1) ? 10 : 6);

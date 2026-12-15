@@ -804,6 +804,7 @@ void DarwinServices::Impl::install_extra() {
         std::lock_guard lock(mutex);
         auto& current = streams.at(address);
         current.pushed = -1;
+        current.pending_bytes = 0;
         current.eof = false;
         m.write8(address + 16, static_cast<std::uint8_t>(m.read8(address + 16) & ~0x20U));
         m.write32(address + 8, 0);
@@ -822,7 +823,9 @@ void DarwinServices::Impl::install_extra() {
         publish_buffer(m, value);
         m.write32(s.x[0] + 8, 0);
         std::lock_guard lock(mutex);
-        streams.at(s.x[0]).pushed = -1;
+        auto& current = streams.at(s.x[0]);
+        current.pushed = -1;
+        current.pending_bytes = 0;
         return std::uint64_t{0};
     });
     // isatty: fs/terminal.cpp (is_terminal).
@@ -832,7 +835,8 @@ void DarwinServices::Impl::install_extra() {
         return std::uint64_t{1};
     }, 0);
     install("_ungetc", [this](auto& s, auto& m) {
-        const auto record = stream(s.x[1]); std::lock_guard stream_lock(*record.lock);
+        const auto record = stream(s.x[1], -1); std::lock_guard stream_lock(*record.lock);
+        if (record.orientation > 0) return UINT64_MAX;
         if (static_cast<std::uint32_t>(s.x[0]) == UINT32_MAX || !(m.read8(s.x[1] + 16) & 0x14U)) return UINT64_MAX;
         flush_output(m, record);
         std::lock_guard lock(mutex); auto& current = streams.at(s.x[1]);
@@ -844,22 +848,21 @@ void DarwinServices::Impl::install_extra() {
     install("_flockfile", [this](auto& s, auto&) { stream(s.x[0]).lock->lock(); return std::uint64_t{0}; });
     install("_funlockfile", [this](auto& s, auto&) { stream(s.x[0]).lock->unlock(); return std::uint64_t{0}; });
     install("_ftrylockfile", [this](auto& s, auto&) { return stream(s.x[0]).lock->try_lock() ? std::uint64_t{0} : std::uint64_t{1}; });
-    const auto encoding_error = [this](auto& m, std::uint64_t file) {
-        std::lock_guard lock(mutex);
-        streams.at(file).error = true;
-        m.write8(file + 16, static_cast<std::uint8_t>(m.read8(file + 16) | 0x40));
-        throw ServiceError{92}; // EILSEQ
+    const auto encoding_error = [this](auto& m, const Stream& record, std::uint32_t error = 92) {
+        stream_error(m, record);
+        throw ServiceError{error}; // EILSEQ unless an incomplete conversion requires EINVAL
     };
     const auto write_wide = [this, encoding_error](auto& m, std::uint64_t file, std::u32string_view value) {
         const auto record = stream(file, 1);
         std::lock_guard stream_lock(*record.lock);
-        for (const auto c : value)
-            if (!unicode_scalar(c) || (!record.utf8 && c > 255)) encoding_error(m, file);
+        if (stream(file).pending_bytes) encoding_error(m, record, einval);
         std::string bytes;
-        if (record.utf8) bytes = utf32_to_utf8(value);
-        else {
-            bytes.reserve(value.size());
-            for (const auto c : value) bytes.push_back(static_cast<char>(c));
+        bytes.reserve(value.size());
+        std::array<std::uint8_t, 4> encoded{};
+        for (const auto c : value) {
+            const auto length = DarwinLocaleServices::encode_bytes(record.encoding, c, encoded);
+            if (!length) encoding_error(m, record);
+            bytes.append(reinterpret_cast<const char*>(encoded.data()), length);
         }
         static_cast<void>(output_stream(m, file, bytes, 1));
     };
@@ -874,6 +877,7 @@ void DarwinServices::Impl::install_extra() {
     const auto get_wide = [this, encoding_error](auto& m, std::uint64_t file) -> std::uint32_t {
         const auto record = stream(file, 1);
         std::lock_guard stream_lock(*record.lock);
+        std::uint32_t prefix{};
         {
             std::lock_guard lock(mutex);
             auto& current = streams.at(file);
@@ -882,26 +886,47 @@ void DarwinServices::Impl::install_extra() {
                 current.pushed = -1;
                 return static_cast<std::uint32_t>(c);
             }
+            prefix = current.pending_bytes;
         }
         // Use the FILE's one-byte buffer. Keep the stream lock across all
-        // continuation reads, including when a pipe splits the encoding.
+        // continuation reads. A nonblocking pipe can deliver a valid prefix
+        // and then EAGAIN. Keep that prefix on this FILE for the next call.
         const auto byte = file + 119;
-        if (!read_stream(m, file, byte, 1)) return UINT32_MAX;
-        const auto lead = m.read8(byte);
-        if (!record.utf8 || lead < 0x80) return lead;
-        const auto c = read_utf8_scalar(lead, [&]() -> std::uint32_t {
-            return read_stream(m, file, byte, 1) ? m.read8(byte) : UINT32_MAX;
-        });
-        if (c == UINT32_MAX) encoding_error(m, file);
-        return c;
+        const auto saved = prefix;
+        const auto remember = [&](std::uint32_t pending) {
+            if (saved == pending) return;
+            std::lock_guard lock(mutex);
+            streams.at(file).pending_bytes = pending;
+        };
+        for (;;) {
+            std::uint64_t got;
+            try { got = read_stream(m, file, byte, 1); }
+            catch (const ServiceError&) { remember(prefix); throw; }
+            if (!got) {
+                if (prefix) {
+                    remember(prefix);
+                    encoding_error(m, record);
+                }
+                return UINT32_MAX;
+            }
+            prefix = (prefix << 8) | m.read8(byte);
+            const auto c = DarwinLocaleServices::decode_bytes(record.encoding, prefix);
+            if (c == DarwinLocaleServices::incomplete) continue;
+            remember(0);
+            if (c == DarwinLocaleServices::invalid) encoding_error(m, record);
+            return c;
+        }
     };
     install("_getwc", [get_wide](auto& s, auto& m) { return get_wide(m, s.x[0]); }, UINT32_MAX);
-    install("_ungetwc", [this](auto& s, auto& m) -> std::uint64_t {
+    install("_ungetwc", [this, encoding_error](auto& s, auto& m) -> std::uint64_t {
         const auto c = static_cast<std::uint32_t>(s.x[0]);
-        if (!unicode_scalar(c)) return UINT32_MAX;
+        if (c == UINT32_MAX) return UINT32_MAX;
         const auto record = stream(s.x[1], 1);
         std::lock_guard stream_lock(*record.lock);
-        if ((!record.utf8 && c > 255) || !(m.read8(s.x[1] + 16) & 0x14U)) return UINT32_MAX;
+        if (!(m.read8(s.x[1] + 16) & 0x14U)) return UINT32_MAX;
+        if (stream(s.x[1]).pending_bytes) encoding_error(m, record, einval);
+        std::array<std::uint8_t, 4> bytes{};
+        if (!DarwinLocaleServices::encode_bytes(record.encoding, c, bytes)) encoding_error(m, record);
         flush_output(m, record);
         std::lock_guard lock(mutex);
         auto& current = streams.at(s.x[1]);
@@ -1004,10 +1029,10 @@ void DarwinServices::Impl::install_extra() {
         return static_cast<std::uint64_t>(written);
     }, 0);
     for (const bool va : {false, true})
-        install(va ? "_vswprintf" : "_swprintf", [va](auto& s, auto& m) -> std::uint64_t {
+        install(va ? "_vswprintf" : "_swprintf", [this, va](auto& s, auto& m) -> std::uint64_t {
             const auto capacity = s.x[1];
             if (!capacity) return UINT32_MAX;
-            const auto value = wide_format_text(m, s.x[2], va ? s.x[3] : s.sp, s.fpcr);
+            const auto value = wide_format_text(m, s.x[2], va ? s.x[3] : s.sp, s.fpcr, locale_services.current_encoding());
             const auto count = std::min<std::uint64_t>(capacity - 1, value.size());
             for (std::size_t at = 0; at < count; ++at) m.write32(add(s.x[0], at * 4), static_cast<std::uint32_t>(value[at]));
             m.write32(add(s.x[0], count * 4), 0);
@@ -1073,10 +1098,17 @@ void DarwinServices::Impl::install_extra() {
     install("_wscanf", [this, wide_stream_scan](auto& s, auto& m) { return wide_stream_scan(m, standard_streams[0], s.x[0], s.sp, "wscanf"); }, UINT32_MAX);
     install("_vwscanf", [this, wide_stream_scan](auto& s, auto& m) { return wide_stream_scan(m, standard_streams[0], s.x[0], s.x[1], "vwscanf"); }, UINT32_MAX);
     // The result counts wide characters, independently of the stream encoding.
-    const auto wide_print = [write_wide](auto& m, std::uint32_t fpcr, std::uint64_t file, std::uint64_t format_wide, std::uint64_t arguments) -> std::uint64_t {
-        const auto value = wide_format_text(m, format_wide, arguments, fpcr);
-        write_wide(m, file, value);
-        return static_cast<std::uint64_t>(value.size());
+    const auto wide_print = [this, write_wide](auto& m, std::uint32_t fpcr, std::uint64_t file, std::uint64_t format_wide, std::uint64_t arguments) -> std::uint64_t {
+        const auto record = stream(file, 1);
+        std::lock_guard stream_lock(*record.lock);
+        try {
+            const auto value = wide_format_text(m, format_wide, arguments, fpcr, record.encoding);
+            write_wide(m, file, value);
+            return static_cast<std::uint64_t>(value.size());
+        } catch (const ServiceError&) {
+            stream_error(m, record);
+            throw;
+        }
     };
     install("_fwprintf", [wide_print](auto& s, auto& m) { return wide_print(m, s.fpcr, s.x[0], s.x[1], s.sp); }, UINT32_MAX);
     install("_vfwprintf", [wide_print](auto& s, auto& m) { return wide_print(m, s.fpcr, s.x[0], s.x[1], s.x[2]); }, UINT32_MAX);

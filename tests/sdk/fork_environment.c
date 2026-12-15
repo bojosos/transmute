@@ -567,6 +567,32 @@ static int fork_stream_refusals(void) {
            !close(saved) && fputs("ok", file) >= 0 && !fclose(file);
 }
 
+static int fork_wide_input(void) {
+    int pair[2];
+    if (!setlocale(LC_CTYPE, "ja_JP.eucJP") || pipe(pair) || fcntl(pair[0], F_SETFL, O_NONBLOCK)) return 0;
+    FILE *partial = fdopen(pair[0], "r");
+    FILE *pushed = fdopen(dup(pair[0]), "r");
+    if (!partial || !pushed || write(pair[1], "\x8f\x00", 2) != 2) return 0;
+    // Two FILEs on the same open pipe have independent decoder states.
+    // The trailing zero is payload, not the end of the pending character.
+    errno = 0;
+    if (fgetwc(partial) != WEOF || errno != EAGAIN || !ferror(partial) || feof(partial) ||
+        ungetwc(0x8fa1a2, pushed) != 0x8fa1a2 || !setlocale(LC_CTYPE, "C")) return 0;
+    const pid_t child = fork();
+    if (!child) {
+        if (!ferror(partial) || feof(partial) || fwide(partial, 0) <= 0 ||
+            getwc(pushed) != 0x8fa1a2 || ferror(pushed)) _exit(80);
+        clearerr(partial);
+        if (write(pair[1], "C", 1) != 1 || getwc(partial) != 0x8f0043 || ferror(partial) ||
+            fclose(partial) || fclose(pushed) || close(pair[1])) _exit(81);
+        _exit(0);
+    }
+    if (!reaped(child) || !ferror(partial) || getwc(pushed) != 0x8fa1a2) return 0;
+    clearerr(partial);
+    return write(pair[1], "P", 1) == 1 && getwc(partial) == 0x8f0050 && !ferror(partial) &&
+           !fclose(partial) && !fclose(pushed) && !close(pair[1]);
+}
+
 static int fork_stdio_input(void) {
     int empty[2], saved_in = dup(0), saved_out = dup(1);
     if (saved_in < 0 || saved_out < 0 || pipe(empty) || close(empty[1]) ||
@@ -892,6 +918,7 @@ int main(int argc, char **argv) {
         if (!fork_crt_cells()) return 40;
         if (!fork_kqueue()) return 41;
         if (!fork_stdio_input()) return 39;
+        if (!fork_wide_input()) return 48;
         if (!fork_abort(caught)) return 33;
         if (!fork_abort(thread)) return 34;
         if (!fork_abort(queue)) return 35;

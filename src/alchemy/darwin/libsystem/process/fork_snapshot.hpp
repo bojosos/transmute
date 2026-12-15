@@ -23,7 +23,7 @@ public:
     };
 
 private:
-    static constexpr std::uint64_t version = 0x4f4b524f464d4c41ULL;
+    static constexpr std::uint64_t version = 0x504b524f464d4c41ULL;
     static constexpr std::uint64_t pty_tag = 0x31305954504d4c41ULL; // ALMPTY01
     static constexpr std::size_t max_ranges = 65536;
     using Memory = transmute::GuestMemory;
@@ -768,7 +768,9 @@ public:
             out.word(address); out.word(static_cast<unsigned>(stream.descriptor)); out.word(stream.counted);
             const auto& buffer = *stream.buffer;
             out.word(buffer.mode); out.word(buffer.data); out.word(buffer.size); out.word(buffer.used); out.word(buffer.owned);
-            out.word(static_cast<unsigned>(stream.orientation + 1)); out.word(stream.utf8);
+            out.word(static_cast<unsigned>(stream.orientation + 1));
+            out.word(static_cast<unsigned>(stream.encoding));
+            out.word(stream.pending_bytes);
             // freopen can change the access mode. dup2 alone leaves it alone.
             out.word(memory.read8(address + 16) & 0x1cU);
             out.word(memory.read8(address + 17) & 1U); // __SAPP
@@ -829,17 +831,27 @@ public:
                 catch (const ServiceError&) { Reader::bad(); }
             }
             stream.orientation = static_cast<int>(in.count(2)) - 1;
-            stream.utf8 = in.count(1) != 0;
-            if (stream.utf8 && stream.orientation != 1) Reader::bad();
+            using Encoding = DarwinLocaleServices::Encoding;
+            stream.encoding = static_cast<Encoding>(in.count(static_cast<unsigned>(Encoding::euc_jp)));
+            if (stream.encoding != Encoding::single_byte && stream.orientation != 1) Reader::bad();
+            stream.pending_bytes = static_cast<std::uint32_t>(in.count(0xffffffU));
+            if (stream.pending_bytes &&
+                DarwinLocaleServices::decode_bytes(stream.encoding, stream.pending_bytes) != DarwinLocaleServices::incomplete)
+                Reader::bad();
             const auto access = in.count(0x10);
             const auto append = in.count(1);
             if (access != 4 && access != 8 && access != 16) Reader::bad();
             if (access == 4 && (append || buffer.used)) Reader::bad();
             stream.eof = in.count(1) != 0;
             stream.error = in.count(1) != 0;
-            stream.pushed = static_cast<int>(in.count(stream.utf8 ? 0x110000U : 256U)) - 1;
-            if (stream.pushed >= 0 && (access == 8 || stream.eof ||
-                !unicode_scalar(static_cast<std::uint32_t>(stream.pushed)))) Reader::bad();
+            stream.pushed = static_cast<int>(in.count(0x1000000U)) - 1;
+            if (stream.pending_bytes && (access == 8 || stream.pushed >= 0 || buffer.used)) Reader::bad();
+            if (stream.pushed >= 0) {
+                std::array<std::uint8_t, 4> bytes{};
+                if (access == 8 || stream.eof ||
+                    !DarwinLocaleServices::encode_bytes(stream.encoding, static_cast<std::uint32_t>(stream.pushed), bytes))
+                    Reader::bad();
+            }
             memory.write8(address + 16, static_cast<std::uint8_t>(access |
                 (stream.eof ? 0x20U : 0U) | (stream.error ? 0x40U : 0U)));
             memory.write8(address + 17, static_cast<std::uint8_t>(append));

@@ -197,7 +197,7 @@ bool uses_comma_decimal(std::string_view numeric_locale) noexcept {
            numeric_locale.starts_with("es_") || numeric_locale.starts_with("ru_");
 }
 
-enum class Encoding { single_byte, utf8, euc_cn, euc_kr, euc_jp };
+using Encoding = DarwinLocaleServices::Encoding;
 
 constexpr std::uint32_t max_width(Encoding encoding) {
     switch (encoding) {
@@ -258,65 +258,35 @@ void write_mbstate(transmute::GuestMemory& m, std::uint64_t ps, ConversionState&
     }
 }
 
-std::uint64_t utf8_mbrtowc(transmute::GuestMemory& m, std::uint64_t pwc, std::uint64_t s, std::uint64_t n,
-                           std::uint64_t ps, ConversionState& internal, std::uint32_t* decoded = nullptr) {
-    auto st = read_mbstate(m, ps, internal, Encoding::utf8);
-    if (!s) {
-        // A null input is one NUL byte, which cannot complete UTF-8.
-        if (st.remaining) throw LocaleError{eilseq};
-        return 0;
-    }
-    if (!n) return UINT64_MAX - 1;
-    std::uint64_t consumed = 0;
-    while (consumed < n) {
-        const auto b = m.read8(checked(s, consumed));
-        if (st.remaining == 0) {
-            if (b < 0x80) {
-                if (decoded) *decoded = b;
-                if (pwc) m.write32(pwc, b);
-                return b == 0 ? 0 : 1;
-            }
-            if ((b & 0xE0) == 0xC0) {
-                if (b < 0xC2) throw LocaleError{eilseq};
-                st = {static_cast<std::uint32_t>(b & 0x1Fu), 1, 0x80, 0xbf};
-                ++consumed;
-            } else if ((b & 0xF0) == 0xE0) {
-                st = {static_cast<std::uint32_t>(b & 0x0Fu), 2, 0x80, 0xbf};
-                if (b == 0xe0) st.lower = 0xa0;
-                if (b == 0xed) st.upper = 0x9f;
-                ++consumed;
-            } else if ((b & 0xF8) == 0xF0) {
-                if (b > 0xF4) throw LocaleError{eilseq};
-                st = {static_cast<std::uint32_t>(b & 0x07u), 3, 0x80, 0xbf};
-                if (b == 0xf0) st.lower = 0x90;
-                if (b == 0xf4) st.upper = 0x8f;
-                ++consumed;
-            } else {
-                throw LocaleError{eilseq};
-            }
-        } else {
-            if ((b & 0xC0) != 0x80 || (st.lower && (b < st.lower || b > st.upper))) throw LocaleError{eilseq};
+// The stdio and mbstate_t paths must accept exactly the same prefixes.
+void decode_byte(Encoding encoding, ConversionState& st, std::uint8_t b) {
+    if (st.remaining) {
+        if (encoding == Encoding::utf8) {
+            if ((b & 0xc0) != 0x80 || (st.lower && (b < st.lower || b > st.upper))) throw LocaleError{eilseq};
             st.lower = st.upper = 0;
-            st.cp = (st.cp << 6) | static_cast<std::uint32_t>(b & 0x3Fu);
-            --st.remaining;
-            ++consumed;
-            if (st.remaining == 0) {
-                const auto cp = st.cp;
-                write_mbstate(m, ps, internal, {}, Encoding::utf8);
-                if (decoded) *decoded = cp;
-                if (pwc) m.write32(pwc, cp);
-                return cp == 0 ? 0 : consumed;
-            }
-        }
-    }
-    write_mbstate(m, ps, internal, st, Encoding::utf8);
-    return UINT64_MAX - 1;
+            st.cp = (st.cp << 6) | (b & 0x3fU);
+        } else st.cp = (st.cp << 8) | b;
+        --st.remaining;
+    } else if (b < 128 || encoding == Encoding::single_byte) {
+        st.cp = b;
+    } else if (encoding != Encoding::utf8) {
+        st = {b, euc_width(encoding, b) - 1};
+    } else if (b >= 0xc2 && b <= 0xdf) {
+        st = {b & 0x1fU, 1, 0x80, 0xbf};
+    } else if (b >= 0xe0 && b <= 0xef) {
+        st = {b & 0x0fU, 2, 0x80, 0xbf};
+        if (b == 0xe0) st.lower = 0xa0;
+        if (b == 0xed) st.upper = 0x9f;
+    } else if (b >= 0xf0 && b <= 0xf4) {
+        st = {b & 0x07U, 3, 0x80, 0xbf};
+        if (b == 0xf0) st.lower = 0x90;
+        if (b == 0xf4) st.upper = 0x8f;
+    } else throw LocaleError{eilseq};
 }
 
-std::uint64_t decode_character(ProcessContext& context, transmute::GuestMemory& m, Encoding encoding,
+std::uint64_t decode_character(ProcessContext* context, transmute::GuestMemory& m, Encoding encoding,
                                std::uint64_t dst, std::uint64_t src, std::uint64_t n,
-                               std::uint64_t ps, ConversionState& internal) {
-    if (encoding == Encoding::utf8) return utf8_mbrtowc(m, dst, src, n, ps, internal);
+                               std::uint64_t ps, ConversionState& internal, std::uint32_t* decoded = nullptr) {
     if (encoding == Encoding::single_byte) {
         if (!src) return 0;
         if (!n) return UINT64_MAX - 1;
@@ -328,23 +298,18 @@ std::uint64_t decode_character(ProcessContext& context, transmute::GuestMemory& 
     if (!src) { n = 1; dst = 0; }
     if (!n) return UINT64_MAX - 1;
     std::uint64_t consumed = 0;
-    if (!st.remaining) {
-        const auto lead = src ? m.read8(src) : std::uint8_t{0};
-        st.cp = lead;
-        st.remaining = euc_width(encoding, lead) - 1;
+    do {
+        decode_byte(encoding, st, src ? m.read8(checked(src, consumed)) : std::uint8_t{0});
         ++consumed;
-    }
-    while (st.remaining && consumed < n) {
-        st.cp = (st.cp << 8) | (src ? m.read8(checked(src, consumed)) : 0U);
-        ++consumed;
-        --st.remaining;
-    }
+    } while (st.remaining && consumed < n);
     if (st.remaining) {
         write_mbstate(m, ps, internal, st, encoding);
-        context.set_errno(eilseq); // Darwin EUC also sets errno on a partial sequence.
+        // Darwin EUC also sets errno on a partial sequence.
+        if (context && encoding != Encoding::utf8) context->set_errno(eilseq);
         return UINT64_MAX - 1;
     }
     write_mbstate(m, ps, internal, {}, encoding);
+    if (decoded) *decoded = st.cp;
     if (dst) m.write32(dst, st.cp);
     return st.cp ? consumed : 0;
 }
@@ -512,7 +477,7 @@ std::uint64_t collating_scalar(transmute::GuestMemory& m, std::uint64_t address,
                                const LocaleData& data, std::uint32_t& scalar) {
     if (!wide && data.utf8_ctype()) {
         ConversionState conversion{};
-        return utf8_mbrtowc(m, 0, address, 4, 0, conversion, &scalar);
+        return decode_character(nullptr, m, Encoding::utf8, 0, address, 4, 0, conversion, &scalar);
     }
     scalar = wide ? m.read32(address) : m.read8(address);
     return scalar != 0;
@@ -1094,6 +1059,24 @@ void install(ProcessContext& context, std::string symbol, Operation operation, s
 
 } // namespace
 
+std::uint32_t DarwinLocaleServices::decode_bytes(Encoding encoding, std::uint32_t packed) noexcept {
+    ConversionState st{};
+    const unsigned bytes = packed > 0xffffff ? 4 : packed > 0xffff ? 3 : packed > 0xff ? 2 : 1;
+    try {
+        for (auto i = bytes; i; --i) {
+            decode_byte(encoding, st, static_cast<std::uint8_t>(packed >> (8 * (i - 1))));
+            if (!st.remaining) return i == 1 ? st.cp : invalid;
+        }
+        return incomplete;
+    } catch (const LocaleError&) { return invalid; }
+}
+
+std::size_t DarwinLocaleServices::encode_bytes(Encoding encoding, std::uint32_t wc,
+                                               std::array<std::uint8_t, 4>& out) noexcept {
+    try { return encode_character(encoding, wc, out); }
+    catch (const LocaleError&) { return 0; }
+}
+
 DarwinLocaleServices install_darwin_locale(ProcessContext& context) {
     auto state = std::make_shared<LocaleState>(context);
     auto& memory = context.calling_engine();
@@ -1425,7 +1408,7 @@ DarwinLocaleServices install_darwin_locale(ProcessContext& context) {
                     internal = {};
                     return std::uint64_t{0};
                 }
-                const auto result = decode_character(state->context, m, encoding, dst, src, n, ps, internal);
+                const auto result = decode_character(&state->context, m, encoding, dst, src, n, ps, internal);
                 if (!restartable && result == UINT64_MAX - 1) throw LocaleError{eilseq};
                 return result;
             });
@@ -1466,7 +1449,7 @@ DarwinLocaleServices install_darwin_locale(ProcessContext& context) {
                     const auto dst = s.x[0] ? checked(s.x[0], count * 4) : std::uint64_t{0};
                     std::uint64_t step{};
                     try {
-                        step = decode_character(state->context, m, encoding, dst, cursor, avail, ps, internal);
+                        step = decode_character(&state->context, m, encoding, dst, cursor, avail, ps, internal);
                     } catch (const LocaleError&) {
                         if (update) m.write64(s.x[1], cursor);
                         throw;
@@ -1671,7 +1654,8 @@ DarwinLocaleServices install_darwin_locale(ProcessContext& context) {
     return {[state](std::uint64_t handle) {
         try { state->check_locale(handle); return true; }
         catch (const LocaleError&) { return false; }
-    }, [state] { return state->is_utf8(0, false); }, [state] { return state->current_handle(); }};
+    }, [state] { return state->is_utf8(0, false); }, [state] { return state->current_handle(); },
+       [state] { return state->snapshot_locale(0, false).encoding(); }};
 }
 
 } // namespace alchemy
