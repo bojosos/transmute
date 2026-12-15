@@ -16,10 +16,12 @@ typedef int wint_t;
 #ifdef __cplusplus
 extern "C" {
 #endif
+#ifndef ALCHEMY_STDLIB_H
 int mbtowc(wchar_t*, const char*, size_t);
 int wctomb(char*, wchar_t);
 size_t mbstowcs(wchar_t*, const char*, size_t);
 size_t wcstombs(char*, const wchar_t*, size_t);
+#endif
 wint_t btowc(int);
 int wctob(wint_t);
 size_t mbrlen(const char*, size_t, mbstate_t*);

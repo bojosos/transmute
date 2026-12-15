@@ -196,6 +196,87 @@ static int multibyte_conversions(void) {
     return encoding;
 }
 
+static int packed_roundtrip(wchar_t packed, int width) {
+    char source[3], output[4] = {0, 0, 0, '!'};
+    for (int i = 0; i < width; ++i) source[i] = (char)(packed >> (8 * (width - i - 1)));
+    mbstate_t state = {0};
+    wchar_t result = -1;
+    return mbtowc(&result, source, width) == width && packed == result &&
+           wcrtomb(output, result, &state) == (size_t)width && !memcmp(output, source, width) &&
+           output[3] == '!' && mbsinit(&state);
+}
+
+static int euc_conversions(void) {
+    static const char *const names[] = {"zh_CN.eucCN", "ko_KR.eucKR", "ja_JP.eucJP"};
+    for (int i = 0; i < 3; ++i) {
+        const char *selected = setlocale(LC_CTYPE, names[i]);
+        const int width = i == 2 ? 3 : 2;
+        if (!selected || strcmp(selected, names[i]) || MB_CUR_MAX != width || __mb_cur_max != width ||
+            strcmp(nl_langinfo(CODESET), strchr(names[i], '.') + 1) || btowc(0x80) != WEOF ||
+            wctob(0x80) != EOF || mblen("x", 1) != 1 || mblen("", 1)) return 93;
+        // Darwin uses packed codes, including low-bit and zero payload bytes.
+        for (int byte = 0; byte <= 255; ++byte) {
+            if (!packed_roundtrip(0xa100 | byte, 2) || !packed_roundtrip(0xfe00 | byte, 2)) return 94;
+            if (width == 3 && (!packed_roundtrip(0x8e00 | byte, 2) ||
+                               !packed_roundtrip(0x8f0000 | (byte << 8) | byte, 3))) return 95;
+        }
+        errno = 0;
+        if (mbrlen("\x80", 1, NULL) != (size_t)-1 || errno != EILSEQ) return 96;
+        if (width == 2 && (mbrlen("\x8e\xa1", 2, NULL) != (size_t)-1 ||
+                           mbrlen("\x8f\xa1\xa1", 3, NULL) != (size_t)-1)) return 97;
+    }
+
+    locale_t japanese = newlocale(LC_CTYPE_MASK, "ja_JP.eucJP", NULL);
+    if (!japanese || !setlocale(LC_CTYPE, "ko_KR.eucKR") || MB_CUR_MAX_L(japanese) != 3 ||
+        strcmp(nl_langinfo_l(CODESET, japanese), "eucJP")) return 98;
+    const char bytes[] = "\x8f\xa2\x23\x8e""Q\xa1\x21";
+    const wchar_t codes[] = {0x8fa223, 0x8e51, 0xa121, 0};
+    mbstate_t state = {0};
+    wchar_t wc = -1, wide[4];
+    char output[sizeof bytes] = {'!'};
+    errno = 0;
+    if (mbrtowc_l(&wc, bytes, 1, &state, japanese) != (size_t)-2 || errno != EILSEQ ||
+        wc != -1 || mbsinit_l(&state, japanese)) return 99;
+    errno = 0;
+    if (wcrtomb_l(output, 0xa1ab, &state, japanese) != (size_t)-1 || errno != EINVAL ||
+        output[0] != '!' || mbrlen_l(bytes + 1, 1, &state, japanese) != (size_t)-2 ||
+        mbrtowc_l(&wc, bytes + 2, 1, &state, japanese) != 1 || wc != codes[0] ||
+        !mbsinit_l(&state, japanese)) return 100;
+    if (wctomb_l(output, 0x8fa1, japanese) != -1 || errno != EILSEQ ||
+        wctomb(output, 0x8ea1) != -1 || errno != EILSEQ || output[0] != '!') return 101;
+    const char *src = bytes;
+    if (mbsnrtowcs_l(wide, &src, 2, 4, &state, japanese) || src != bytes + 2 ||
+        mbsinit_l(&state, japanese) || mbsrtowcs_l(wide, &src, 4, &state, japanese) != 3 ||
+        src || memcmp(wide, codes, sizeof codes)) return 102;
+    const wchar_t *cursor = codes;
+    if (wcsrtombs_l(output, &cursor, 2, &state, japanese) || cursor != codes || output[0] != '!' ||
+        wcsnrtombs_l(output, &cursor, 4, 4, &state, japanese) != 3 || cursor != codes + 1 ||
+        wcsrtombs_l(output + 3, &cursor, sizeof output - 3, &state, japanese) != 4 ||
+        cursor || memcmp(output, bytes, sizeof bytes)) return 103;
+
+    if (mbstowcs_l(NULL, bytes, 0, japanese) != 3 || wcstombs_l(NULL, codes, 0, japanese) != 7 ||
+        mbtowc_l(&wc, bytes, 1, japanese) != -1 || mblen_l("A", 1, japanese) != 1 ||
+        mbtowc_l(&wc, bytes + 1, 2, japanese) != 2 || wc != codes[0]) return 104;
+    const locale_t previous = uselocale(japanese);
+    if (!previous || MB_CUR_MAX != 3 || __mb_cur_max != 2 || MB_CUR_MAX_L(LC_GLOBAL_LOCALE) != 2 ||
+        mbrtowc(&wc, bytes, 1, NULL) != (size_t)-2 || mbstowcs(wide, bytes, 4) != 3 ||
+        memcmp(wide, codes, sizeof codes) || wcstombs(output, wide, sizeof output) != 7 ||
+        memcmp(output, bytes, sizeof bytes) || mbrtowc(&wc, bytes + 1, 2, NULL) != 2 ||
+        wc != codes[0] || uselocale(previous) != japanese || MB_CUR_MAX != 2) return 105;
+    freelocale(japanese);
+
+    if (!setlocale(LC_CTYPE, "ru_RU.UTF-8") || MB_CUR_MAX != 4 ||
+        mbrtowc(&wc, "\xd0\xb0", 2, &state) != 2 || wc != 0x430 || towupper(wc) != 0x410) return 106;
+    // Darwin checks the next byte's bounds even when a UTF-8 prefix
+    // arrived in a previous call. A NUL cannot complete a partial rune.
+    if (mbrtowc(&wc, "\xed", 1, &state) != (size_t)-2 ||
+        mbrtowc(&wc, "\xa0", 1, &state) != (size_t)-1 || errno != EILSEQ) return 107;
+    memset(&state, 0, sizeof state);
+    if (mbrlen("\xf0", 1, &state) != (size_t)-2 ||
+        mbrlen(NULL, 0, &state) != (size_t)-1 || errno != EILSEQ) return 108;
+    return setlocale(LC_CTYPE, "en_US.UTF-8") ? 0 : 109;
+}
+
 static int hexadecimal_printf(void) {
     static const struct {
         const char *format;
@@ -250,6 +331,8 @@ int main(void) {
     if (variants) return variants;
     const int conversions = multibyte_conversions();
     if (conversions) return conversions;
+    const int euc = euc_conversions();
+    if (euc) return euc;
     const int hex = hexadecimal_printf();
     if (hex) return hex;
     if (!setlocale(LC_CTYPE, "en_US.UTF-8") || MB_CUR_MAX < 4) return 1;

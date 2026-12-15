@@ -11,6 +11,13 @@ extern "C" {
 #endif
 extern int __mb_cur_max;
 int ___mb_cur_max(void);
+int mblen(const char*, size_t);
+#ifndef ALCHEMY_WCHAR_H
+int mbtowc(wchar_t*, const char*, size_t);
+int wctomb(char*, wchar_t);
+size_t mbstowcs(wchar_t*, const char*, size_t);
+size_t wcstombs(char*, const wchar_t*, size_t);
+#endif
 void _Exit(int) __attribute__((noreturn));
 int at_quick_exit(void (*)(void));
 int rpmatch(const char *);

@@ -880,11 +880,6 @@ void install_darwin_support(ProcessContext& context) {
         }
         m.write64(s.x[2], 0); return result;
     }, 0);
-    for (const auto narrow : {false, true}) install(state, narrow ? "_wcstombs" : "_mbstowcs", [state, narrow](auto& s, auto& m) {
-        const auto cell = state->context.allocate_guest(8);
-        try { m.write64(cell, s.x[1]); const std::array<std::uint64_t, 4> arguments{s.x[0], cell, s.x[2], 0}; const auto result = state->call(narrow ? "_wcsrtombs" : "_mbsrtowcs", arguments); state->context.release_guest(cell); return result; }
-        catch (...) { state->context.release_guest(cell); throw; }
-    });
     install(state, "_memset_pattern16", [](auto& s, auto& m) { if (s.x[2] > transfer_limit) throw SupportError{einval}; std::array<std::uint8_t, 16> pattern{}; m.read_bytes(s.x[1], pattern); for (std::uint64_t at = 0; at < s.x[2]; at += 16) m.write_bytes(add(s.x[0], at), std::span(pattern).first(static_cast<std::size_t>(std::min<std::uint64_t>(16, s.x[2] - at)))); return s.x[0]; });
     // Both qsort and psort make a guest call per comparison.
     // Use the same bounded merge for both. The explicit heapsort API and

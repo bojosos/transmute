@@ -40,6 +40,8 @@ unsigned long long strtoull_l(const char*, char**, int, locale_t);
 wint_t btowc_l(int, locale_t); int wctob_l(wint_t, locale_t);
 int mblen_l(const char*, size_t, locale_t);
 int wctomb_l(char*, wchar_t, locale_t);
+size_t mbstowcs_l(wchar_t*, const char*, size_t, locale_t);
+size_t wcstombs_l(char*, const wchar_t*, size_t, locale_t);
 int mbsinit_l(const mbstate_t*, locale_t);
 size_t wcsrtombs_l(char*, const wchar_t**, size_t, mbstate_t*, locale_t);
 size_t wcsnrtombs_l(char*, const wchar_t**, size_t, size_t, mbstate_t*, locale_t);
