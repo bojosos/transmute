@@ -36,15 +36,6 @@ void install_libsystem_threads_extra(Provider& p) {
     const auto state = std::make_shared<Threads>();
     // The main thread's launch class is independent of later per-thread QoS changes.
     p.libsystem("_qos_class_main", [](CpuState&, GuestMemory&) -> std::uint64_t { return qos_user_interactive; });
-    // int pthread_setschedprio(pthread_t, int): pthread_setschedparam with SCHED_OTHER.
-    p.libsystem("_pthread_setschedprio", [p](CpuState& s, GuestMemory&) -> std::uint64_t {
-        auto& process = p.process();
-        const auto parameter = process.allocate_guest(8);
-        process.calling_engine().write32(parameter, static_cast<std::uint32_t>(s.x[1]));
-        const auto result = p.call(libsystem_library, "_pthread_setschedparam", {s.x[0], 1, parameter});
-        process.release_guest(parameter);
-        return result;
-    });
     // pthread_getconcurrency / pthread_setconcurrency: the level is a hint, kept and reported.
     p.libsystem("_pthread_getconcurrency", [state](CpuState&, GuestMemory&) -> std::uint64_t {
         std::lock_guard lock(state->mutex); return static_cast<std::uint32_t>(state->concurrency);

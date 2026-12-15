@@ -348,10 +348,12 @@ void test_guest_misc(Fixture& f) {
     const auto attr = f.process.allocate_guest(64), param = f.process.allocate_guest(8), out = f.process.allocate_guest(8);
     require(f.sys("_pthread_attr_init", {attr}) == 0, "pthread_attr_init");
     require(f.sys("_pthread_attr_getschedpolicy", {attr, out}) == 0 && f.engine.read32(out) == 1, "default policy SCHED_OTHER");
-    require(f.sys("_pthread_attr_setschedpolicy", {attr, 4}) == 45, "SCHED_FIFO is ENOTSUP");
-    f.engine.write32(param, 40);
+    require(!f.sys("_pthread_attr_setschedpolicy", {attr, 4}) && !f.sys("_pthread_attr_getschedpolicy", {attr, out}) &&
+            f.engine.read32(out) == 4, "SCHED_FIFO attribute round trip");
+    f.engine.write64(param, (10ULL << 32) | 40);
     require(f.sys("_pthread_attr_setschedparam", {attr, param}) == 0, "setschedparam");
-    require(f.sys("_pthread_attr_getschedparam", {attr, out}) == 0 && f.engine.read32(out) == 40, "getschedparam");
+    require(f.sys("_pthread_attr_getschedparam", {attr, out}) == 0 && f.engine.read64(out) == f.engine.read64(param),
+            "getschedparam preserves both words");
     require(f.sys("_pthread_attr_setinheritsched", {attr, 2}) == 0 && f.sys("_pthread_attr_setinheritsched", {attr, 7}) == 22,
             "setinheritsched");
     require(f.sys("_pthread_attr_destroy", {attr}) == 0, "pthread_attr_destroy");

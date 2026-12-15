@@ -1,6 +1,7 @@
 #include "alchemy/darwin_threads.hpp"
 #include "alchemy/darwin_services.hpp"
 #include "alchemy/darwin/libsystem/errno.hpp"
+#include "alchemy/darwin/libsystem/process/scheduling.hpp"
 #include "alchemy/deferred_frameworks.hpp"
 #include "alchemy/engine_adapter.hpp"
 #include "alchemy/host/system.hpp"
@@ -142,6 +143,10 @@ struct DarwinThreads::Impl : std::enable_shared_from_this<Impl> {
     std::mutex metadata;
     std::map<std::uint64_t, std::shared_ptr<Worker>> workers;
     std::map<std::uint64_t, std::uint64_t> handles;
+    // Darwin pthread_getschedparam reports the requested policy and full
+    // parameter, independent of temporary priority donations. These are
+    // guest settings only. Host workers receive no real-time privileges.
+    std::map<std::uint64_t, pthread_sched::Scheduling> schedules;  // pthread_t -> requested state
     std::uint64_t main_handle{};
     std::map<std::uint64_t, unsigned> attributes;
     std::map<std::uint64_t, ThreadAttribute> thread_attributes;
@@ -272,6 +277,7 @@ struct DarwinThreads::Impl : std::enable_shared_from_this<Impl> {
         const auto handle = process.allocate_guest(thread_object_size);
         process.main_engine().write64(handle, 0x544852440001ULL);
         handles.emplace(thread->identity, handle);
+        schedules.try_emplace(handle);
         return handle;
     }
 
@@ -657,6 +663,7 @@ struct DarwinThreads::Impl : std::enable_shared_from_this<Impl> {
                     (worker->joined || (worker->detached && worker->finished));
                 if (!gone) { ++entry; continue; }
                 handles.erase(worker->context->identity);
+                schedules.erase(worker->handle);
                 thread_qos.erase(worker->context->identity);
                 done.push_back(worker);
                 entry = workers.erase(entry);
@@ -676,6 +683,7 @@ struct DarwinThreads::Impl : std::enable_shared_from_this<Impl> {
         if (!accessible(memory, state.x[0], 8) || state.x[2] == 0) { state.x[0] = einval; return; }
         reap();
         ThreadAttribute attribute;
+        pthread_sched::Scheduling schedule;
         std::uint32_t attr_qos = 0;
         std::int32_t attr_relative = 0;
         if (state.x[1] != 0) {
@@ -683,9 +691,19 @@ struct DarwinThreads::Impl : std::enable_shared_from_this<Impl> {
             const auto found = thread_attributes.find(state.x[1]);
             if (found == thread_attributes.end()) { state.x[0] = einval; return; }
             attribute = found->second;
-            if (accessible(memory, state.x[1], 60, false)) {
-                attr_qos = memory.read32(state.x[1] + 52);
-                attr_relative = static_cast<std::int32_t>(memory.read32(state.x[1] + 56));
+            const auto attr = state.x[1];
+            if (!accessible(memory, attr, 64, false) || memory.read64(attr) != pthread_sched::attr_magic) {
+                state.x[0] = einval; return;
+            }
+            // libpthread copies the attributes into the new thread even
+            // when inheritsched is PTHREAD_INHERIT_SCHED. Explicit scheduling
+            // parameters take precedence over a previously requested QoS.
+            schedule.policy = memory.read32(attr + pthread_sched::attr_policy);
+            if (!pthread_sched::valid_policy(schedule.policy)) { state.x[0] = einval; return; }
+            schedule.param = memory.read64(attr + pthread_sched::attr_param);
+            if (!memory.read32(attr + pthread_sched::attr_schedset)) {
+                attr_qos = memory.read32(attr + pthread_sched::attr_qos);
+                attr_relative = static_cast<std::int32_t>(memory.read32(attr + pthread_sched::attr_relative));
                 if (attr_qos && !valid_qos(attr_qos, attr_relative)) { state.x[0] = einval; return; }
             }
         }
@@ -726,6 +744,7 @@ struct DarwinThreads::Impl : std::enable_shared_from_this<Impl> {
             }
             workers.emplace(worker->handle, worker);
             handles.emplace(worker->context->identity, worker->handle);
+            schedules.emplace(worker->handle, schedule);
             if (attr_qos) set_qos_locked(*worker->context, attr_qos, attr_relative);
             ++worker_generation;
         }
@@ -784,6 +803,7 @@ struct DarwinThreads::Impl : std::enable_shared_from_this<Impl> {
                 std::lock_guard lock(metadata);
                 workers.erase(worker->handle);
                 handles.erase(worker->context->identity);
+                schedules.erase(worker->handle);
                 thread_qos.erase(worker->context->identity);
                 ++worker_generation;
             }
@@ -1145,7 +1165,13 @@ struct DarwinThreads::Impl : std::enable_shared_from_this<Impl> {
         add("_pthread_attr_init", [](auto& self, auto& s, auto& m) {
             if (!accessible(m, s.x[0], 64)) { s.x[0] = einval; return; }
             std::lock_guard lock(self.metadata); self.thread_attributes[s.x[0]] = {};
-            m.fill_bytes(s.x[0], 0, 64); m.write64(s.x[0], 0x5448524441545452ULL); s.x[0] = 0;
+            const pthread_sched::Scheduling defaults;
+            m.fill_bytes(s.x[0], 0, 64);
+            m.write64(s.x[0], pthread_sched::attr_magic);
+            m.write64(s.x[0] + pthread_sched::attr_param, defaults.param);
+            m.write32(s.x[0] + pthread_sched::attr_policy, defaults.policy);
+            m.write32(s.x[0] + pthread_sched::attr_inherit, 1); // PTHREAD_INHERIT_SCHED
+            s.x[0] = 0;
         });
         add("_pthread_attr_destroy", [](auto& self, auto& s, auto& m) {
             std::lock_guard lock(self.metadata);
@@ -1381,9 +1407,40 @@ struct DarwinThreads::Impl : std::enable_shared_from_this<Impl> {
         }
         add("_pthread_testcancel", [](auto& self, auto& s, auto&) { if (!self.cancel_point(s)) s.x[0] = 0; });
         add("_pthread_yield_np", [](auto&, auto& s, auto&) { std::this_thread::yield(); s.x[0] = 0; });
-        for (const auto name : {"_sched_get_priority_min", "_sched_get_priority_max"}) add(name, [](auto& self, auto& s, auto&) {
-            // Only the ordinary SCHED_OTHER policy is implemented.
-            if (s.x[0] != 1) { self.process.set_errno(78); s.x[0] = UINT64_MAX; return; }
+        // Darwin's bounds queries ignore the policy and leave errno alone.
+        add("_sched_get_priority_min", [](auto&, auto& s, auto&) { s.x[0] = pthread_sched::default_priority - 16; });
+        add("_sched_get_priority_max", [](auto&, auto& s, auto&) { s.x[0] = pthread_sched::default_priority + 16; });
+        add("_pthread_getschedparam", [](auto& self, auto& s, auto& m) {
+            std::lock_guard lock(self.metadata);
+            const auto found = self.schedules.find(s.x[0]);
+            if (found == self.schedules.end()) { s.x[0] = esrch; return; }
+            if ((s.x[1] && !accessible(m, s.x[1], 4)) || (s.x[2] && !accessible(m, s.x[2], 8))) {
+                s.x[0] = einval; return;
+            }
+            if (s.x[1]) m.write32(s.x[1], found->second.policy);
+            if (s.x[2]) m.write64(s.x[2], found->second.param);
+            s.x[0] = 0;
+        });
+        add("_pthread_setschedparam", [](auto& self, auto& s, auto& m) {
+            std::lock_guard lock(self.metadata);
+            const auto found = self.schedules.find(s.x[0]);
+            if (found == self.schedules.end()) { s.x[0] = esrch; return; }
+            const auto policy = static_cast<std::uint32_t>(s.x[1]);
+            if (!pthread_sched::valid_policy(policy) || !accessible(m, s.x[2], 8, false)) { s.x[0] = einval; return; }
+            const auto param = m.read64(s.x[2]);
+            if (static_cast<std::uint32_t>(param) > pthread_sched::max_kernel_priority) { s.x[0] = einval; return; }
+            found->second = {policy, param};
+            s.x[0] = 0;
+        });
+        // Alchemy extension. Change just the priority, keeping the policy
+        // and the opaque half of sched_param intact.
+        add("_pthread_setschedprio", [](auto& self, auto& s, auto&) {
+            std::lock_guard lock(self.metadata);
+            const auto found = self.schedules.find(s.x[0]);
+            if (found == self.schedules.end()) { s.x[0] = esrch; return; }
+            const auto priority = static_cast<std::uint32_t>(s.x[1]);
+            if (priority > pthread_sched::max_kernel_priority) { s.x[0] = einval; return; }
+            found->second.param = (found->second.param & 0xffffffff00000000ULL) | priority;
             s.x[0] = 0;
         });
         add("___alchemy_pthread_cleanup_push", [](auto& self, auto& s, auto& m) {
@@ -2372,7 +2429,10 @@ void DarwinThreads::resume_fork_child() {
 
 DarwinThreads::ForkKeys DarwinThreads::fork_keys() const {
     std::lock_guard lock(impl_->metadata);
-    return {impl_->next_key, impl_->keys, impl_->fork_handlers};
+    // Process fork only transfers the calling main thread. A stale
+    // pthread_t for a vanished peer must not resolve in the child.
+    const auto schedule = impl_->schedules.at(impl_->main_handle);
+    return {impl_->next_key, impl_->keys, impl_->fork_handlers, schedule.policy, schedule.param};
 }
 
 void DarwinThreads::restore_fork_keys(ForkKeys keys, std::size_t active) {
@@ -2380,6 +2440,7 @@ void DarwinThreads::restore_fork_keys(ForkKeys keys, std::size_t active) {
     impl_->next_key = keys.next;
     impl_->keys = std::move(keys.destructors);
     impl_->fork_handlers = std::move(keys.handlers);
+    impl_->schedules.at(impl_->main_handle) = {keys.scheduling_policy, keys.scheduling_param};
     impl_->pending_child_handlers.assign(impl_->fork_handlers.begin(), impl_->fork_handlers.begin() + active);
 }
 

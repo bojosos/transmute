@@ -160,10 +160,12 @@ libproc, SysV IPC), for `/usr/lib/libSystem.B.dylib` and its re-exports.
   reaps them, as wait4's rusage), getpwent/setpwent/endpwent over the one account,
   getgrouplist, lockf over fcntl locks, ctermid_r. Network interfaces share
   names across getifaddrs and the if_* calls (`net/interface_names.hpp`).
-* **Thread information.** thread_info reports basic accounting and timeshare
-  priority for the calling thread. The priority reflects pthread and dispatch
-  QoS and donations from threads waiting on Objective-C class initialization.
-  This does not change the host scheduler. Real-time policies are unsupported.
+* **Thread information.** Pthreads record the requested scheduling policy
+  (`SCHED_OTHER`, `SCHED_FIFO` or `SCHED_RR`) and the full Darwin `sched_param`.
+  Process fork copies the caller's settings into the child. These requests
+  are advisory and do not grant host real-time scheduling. Mach `thread_info`
+  still reports timeshare priority based on pthread and dispatch QoS and
+  donations from threads waiting on Objective-C class initialization.
 * **File attributes** (`fs/files.cpp`). lutimes and utimensat with
   AT_SYMLINK_NOFOLLOW update the link itself. futimes and futimens use
   the open file handle. Directory descriptors still use their stored path.

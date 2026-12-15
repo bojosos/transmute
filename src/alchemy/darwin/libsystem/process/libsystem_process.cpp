@@ -1,5 +1,6 @@
 #include "alchemy/darwin/kit/export_fill/export_fill.hpp"
 #include "alchemy/darwin/libsystem/mach/host_vm.hpp"
+#include "alchemy/darwin/libsystem/process/scheduling.hpp"
 #include "alchemy/host/process.hpp"
 #include "alchemy/host/system.hpp"
 
@@ -35,10 +36,6 @@ constexpr std::uint32_t host_load_info = 1, host_vm_info = 2, host_cpu_load_info
 constexpr std::uint32_t proc_all_pids = 1, proc_uid_only = 4, proc_ruid_only = 5, proc_ppid_only = 6;
 // <pthread/qos.h>
 constexpr std::uint64_t qos_classes[] = {0x21, 0x19, 0x15, 0x11, 0x09, 0x00};
-constexpr std::uint64_t pthread_attr_magic = 0x5448524441545452ULL;   // darwin_threads' initialized attribute
-// <sched.h>
-constexpr std::uint32_t sched_other = 1, sched_rr = 2, sched_fifo = 4;
-constexpr std::int32_t default_priority = 31;
 
 } // namespace
 
@@ -296,13 +293,11 @@ void install_libsystem_process(Provider& p) {
 
     // pthread attributes and scheduling (error-number return convention).
     // threads.cpp applies QoS when starting a guest worker. Guard size remains a hint.
-    // Both are kept inside the zero-filled 64-byte pthread_attr_t (after misc/libsystem_misc.cpp's
-    // scheduling fields at 40..51) so the getters read them back: the QoS class at 52, its
-    // relative priority at 56, the guard size at 60 (16 KB pages plus one; 0 is the default page).
-    constexpr std::uint64_t attr_qos = 52, attr_relative = 56, attr_guard = 60;
+    using pthread_sched::attr_qos, pthread_sched::attr_relative, pthread_sched::attr_guard;
     constexpr std::uint64_t guard_page = 16384;
     p.libsystem("_pthread_attr_set_qos_class_np", [](CpuState& s, GuestMemory& m) -> std::uint64_t {
-        if (!s.x[0] || m.read64(s.x[0]) != pthread_attr_magic) return einval;
+        if (!s.x[0] || m.read64(s.x[0]) != pthread_sched::attr_magic ||
+            m.read32(s.x[0] + pthread_sched::attr_schedset)) return einval;
         const auto relative = static_cast<std::int32_t>(s.x[2]);
         if (std::find(std::begin(qos_classes), std::end(qos_classes), static_cast<std::uint32_t>(s.x[1])) == std::end(qos_classes) ||
             relative > 0 || relative < -15) return einval;
@@ -312,38 +307,23 @@ void install_libsystem_process(Provider& p) {
     });
     // pthread_attr_get_qos_class_np(attr, qos_class_t*, int* relative): QOS_CLASS_UNSPECIFIED, 0 until set.
     p.libsystem("_pthread_attr_get_qos_class_np", [](CpuState& s, GuestMemory& m) -> std::uint64_t {
-        if (!s.x[0] || m.read64(s.x[0]) != pthread_attr_magic) return einval;
+        if (!s.x[0] || m.read64(s.x[0]) != pthread_sched::attr_magic) return einval;
         if (s.x[1]) m.write32(s.x[1], m.read32(s.x[0] + attr_qos));
         if (s.x[2]) m.write32(s.x[2], m.read32(s.x[0] + attr_relative));
         return 0;
     });
     // The guard size rounds up to whole pages.
     p.libsystem("_pthread_attr_setguardsize", [](CpuState& s, GuestMemory& m) -> std::uint64_t {
-        if (!s.x[0] || m.read64(s.x[0]) != pthread_attr_magic) return einval;
+        if (!s.x[0] || m.read64(s.x[0]) != pthread_sched::attr_magic) return einval;
         const auto pages = (s.x[1] + guard_page - 1) / guard_page;
         if (pages >= 0xffffffffULL) return einval;
         m.write32(s.x[0] + attr_guard, static_cast<std::uint32_t>(pages + 1));
         return 0;
     });
     p.libsystem("_pthread_attr_getguardsize", [](CpuState& s, GuestMemory& m) -> std::uint64_t {
-        if (!s.x[0] || !s.x[1] || m.read64(s.x[0]) != pthread_attr_magic) return einval;
+        if (!s.x[0] || !s.x[1] || m.read64(s.x[0]) != pthread_sched::attr_magic) return einval;
         const auto stored = m.read32(s.x[0] + attr_guard);
         m.write64(s.x[1], stored ? (stored - 1ULL) * guard_page : guard_page);
-        return 0;
-    });
-    p.libsystem("_pthread_getschedparam", [](CpuState& s, GuestMemory& m) -> std::uint64_t {
-        if (s.x[1]) m.write32(s.x[1], sched_other);
-        if (s.x[2]) m.write32(s.x[2], static_cast<std::uint32_t>(default_priority));
-        return 0;
-    });
-    // SCHED_OTHER requests within its priority range succeed (the host
-    // scheduler decides); real-time policies are not available (ENOTSUP).
-    p.libsystem("_pthread_setschedparam", [](CpuState& s, GuestMemory& m) -> std::uint64_t {
-        const auto policy = static_cast<std::uint32_t>(s.x[1]);
-        if (!s.x[2]) return einval;
-        const auto priority = static_cast<std::int32_t>(m.read32(s.x[2]));
-        if (policy == sched_rr || policy == sched_fifo) return enotsup;
-        if (policy != sched_other || priority < 0 || priority > 47) return einval;
         return 0;
     });
 

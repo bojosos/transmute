@@ -1,6 +1,7 @@
 #ifndef ALCHEMY_PTHREAD_H
 #define ALCHEMY_PTHREAD_H
 #include "alchemy_c.h"
+#include <sched.h>
 #include <sys/qos.h>
 typedef struct _opaque_pthread_mutex_t { long sig; char opaque[56]; } pthread_mutex_t;
 typedef struct _opaque_pthread_cond_t { long sig; char opaque[40]; } pthread_cond_t;
@@ -32,6 +33,8 @@ typedef unsigned int mach_port_t;
 #define PTHREAD_MUTEX_DEFAULT PTHREAD_MUTEX_NORMAL
 #define PTHREAD_CREATE_JOINABLE 1
 #define PTHREAD_CREATE_DETACHED 2
+#define PTHREAD_INHERIT_SCHED 1
+#define PTHREAD_EXPLICIT_SCHED 2
 #define PTHREAD_SCOPE_SYSTEM 1
 #define PTHREAD_SCOPE_PROCESS 2
 #define PTHREAD_PROCESS_SHARED 1
@@ -53,6 +56,14 @@ int pthread_attr_init(pthread_attr_t*);
 int pthread_attr_destroy(pthread_attr_t*);
 int pthread_attr_getdetachstate(const pthread_attr_t*, int*);
 int pthread_attr_setdetachstate(pthread_attr_t*, int);
+int pthread_attr_getinheritsched(const pthread_attr_t*, int*);
+int pthread_attr_setinheritsched(pthread_attr_t*, int);
+int pthread_attr_getschedpolicy(const pthread_attr_t*, int*);
+int pthread_attr_setschedpolicy(pthread_attr_t*, int);
+int pthread_attr_getschedparam(const pthread_attr_t*, struct sched_param*);
+int pthread_attr_setschedparam(pthread_attr_t*, const struct sched_param*);
+int pthread_getschedparam(pthread_t, int*, struct sched_param*);
+int pthread_setschedparam(pthread_t, int, const struct sched_param*);
 int pthread_attr_getscope(const pthread_attr_t*, int*);
 int pthread_attr_setscope(pthread_attr_t*, int);
 int pthread_attr_getstack(const pthread_attr_t*, void**, size_t*);

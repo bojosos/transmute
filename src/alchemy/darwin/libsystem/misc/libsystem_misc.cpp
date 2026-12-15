@@ -1,4 +1,5 @@
 #include "alchemy/darwin/kit/export_fill/export_fill.hpp"
+#include "alchemy/darwin/libsystem/process/scheduling.hpp"
 #include "alchemy/darwin_services.hpp"
 #include "alchemy/engine_adapter.hpp"
 #include "alchemy/host/process.hpp"
@@ -35,17 +36,11 @@ namespace {
 constexpr std::uint64_t kern_success = 0, kern_invalid_argument = 4, kern_no_space = 3, kern_failure = 5;
 constexpr std::uint64_t kern_invalid_policy = 28;
 constexpr std::uint32_t echild = 10;
-constexpr std::uint64_t pthread_attr_magic = 0x5448524441545452ULL;   // darwin_threads' initialized attribute
-// Scheduling fields kept inside the 64-byte pthread_attr_t, which
-// darwin_threads zero-fills and otherwise tracks by address.
-constexpr std::uint64_t attr_policy = 40, attr_priority = 44, attr_inherit = 48;
-constexpr std::uint32_t sched_other = 1, sched_rr = 2, sched_fifo = 4;
-constexpr std::int32_t default_priority = 31;
 
 void return_double(CpuState& state, double value) { state.v[0] = {std::bit_cast<std::uint64_t>(value), 0}; }
 
 bool attribute(const GuestMemory& memory, std::uint64_t address) {
-    return address && memory.read64(address) == pthread_attr_magic;
+    return address && memory.read64(address) == pthread_sched::attr_magic;
 }
 
 std::string base_name(std::string path) {
@@ -140,34 +135,29 @@ void install_libsystem_misc(Provider& p) {
         return &process.calling_engine() == &process.main_engine() ? 1 : 0;
     });
 
-    // Attribute scheduling. SCHED_OTHER with a priority in 0..47 is accepted
-    // (advisory: the host scheduler decides, as pthread_setschedparam does);
-    // the real-time policies are unavailable (ENOTSUP).
+    // Darwin copies the requested attributes into a new pthread, including
+    // the opaque half of sched_param. Its attr setter does no range check.
     p.libsystem("_pthread_attr_setschedpolicy", [](CpuState& s, GuestMemory& m) -> std::uint64_t {
         if (!attribute(m, s.x[0])) return einval;
         const auto policy = static_cast<std::uint32_t>(s.x[1]);
-        if (policy == sched_rr || policy == sched_fifo) return enotsup;
-        if (policy != sched_other) return einval;
-        m.write32(s.x[0] + attr_policy, policy);
+        if (!pthread_sched::valid_policy(policy)) return einval;
+        m.write32(s.x[0] + pthread_sched::attr_policy, policy);
         return 0;
     });
     p.libsystem("_pthread_attr_getschedpolicy", [](CpuState& s, GuestMemory& m) -> std::uint64_t {
         if (!attribute(m, s.x[0]) || !s.x[1]) return einval;
-        const auto policy = m.read32(s.x[0] + attr_policy);
-        m.write32(s.x[1], policy ? policy : sched_other);
+        m.write32(s.x[1], m.read32(s.x[0] + pthread_sched::attr_policy));
         return 0;
     });
     p.libsystem("_pthread_attr_setschedparam", [](CpuState& s, GuestMemory& m) -> std::uint64_t {
         if (!attribute(m, s.x[0]) || !s.x[1]) return einval;
-        const auto priority = static_cast<std::int32_t>(m.read32(s.x[1]));
-        if (priority < 0 || priority > 47) return einval;
-        m.write32(s.x[0] + attr_priority, static_cast<std::uint32_t>(priority) | 0x80000000U);
+        m.write64(s.x[0] + pthread_sched::attr_param, m.read64(s.x[1]));
+        m.write32(s.x[0] + pthread_sched::attr_schedset, 1);
         return 0;
     });
     p.libsystem("_pthread_attr_getschedparam", [](CpuState& s, GuestMemory& m) -> std::uint64_t {
         if (!attribute(m, s.x[0]) || !s.x[1]) return einval;
-        const auto stored = m.read32(s.x[0] + attr_priority);
-        m.write32(s.x[1], stored ? stored & 0x7fffffffU : static_cast<std::uint32_t>(default_priority));
+        m.write64(s.x[1], m.read64(s.x[0] + pthread_sched::attr_param));
         return 0;
     });
     // PTHREAD_INHERIT_SCHED 1, PTHREAD_EXPLICIT_SCHED 2.
@@ -175,13 +165,12 @@ void install_libsystem_misc(Provider& p) {
         if (!attribute(m, s.x[0])) return einval;
         const auto value = static_cast<std::uint32_t>(s.x[1]);
         if (value != 1 && value != 2) return einval;
-        m.write32(s.x[0] + attr_inherit, value);
+        m.write32(s.x[0] + pthread_sched::attr_inherit, value);
         return 0;
     });
     p.libsystem("_pthread_attr_getinheritsched", [](CpuState& s, GuestMemory& m) -> std::uint64_t {
         if (!attribute(m, s.x[0]) || !s.x[1]) return einval;
-        const auto value = m.read32(s.x[0] + attr_inherit);
-        m.write32(s.x[1], value ? value : 1);
+        m.write32(s.x[1], m.read32(s.x[0] + pthread_sched::attr_inherit));
         return 0;
     });
 

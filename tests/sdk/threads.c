@@ -2,6 +2,8 @@
 #include <pthread/introspection.h>
 #include <pthread/introspection_private.h>
 #include <pthread/qos.h>
+#include <pthread/sched.h>
+#include <sched.h>
 #include <dlfcn.h>
 #include <errno.h>
 #include <mach/mach.h>
@@ -12,6 +14,7 @@
 #include <unistd.h>
 
 _Static_assert(sizeof(pthread_attr_t) == 64 && sizeof(pthread_t) == 8, "Darwin arm64 pthread ABI");
+_Static_assert(sizeof(struct sched_param) == 8 && _Alignof(struct sched_param) == 4, "Darwin sched_param ABI");
 
 enum { capacity = 4 * PTHREAD_STACK_MIN };
 static pthread_key_t key;
@@ -43,6 +46,60 @@ static int fork_keys(void) {
 
 static void cleanup(void *value) {
     if (value == &token) ++destroyed;
+}
+
+static void *scheduled(void *arg) {
+    struct sched_param param;
+    int policy;
+    pthread_t self = pthread_self();
+    if (pthread_getschedparam(self, &policy, &param) || policy != SCHED_RR ||
+        memcmp(&param, arg, sizeof param)) return NULL;
+    param.sched_priority = 15;
+    if (pthread_setschedparam(self, SCHED_FIFO, &param) || pthread_getschedparam(self, &policy, NULL) ||
+        policy != SCHED_FIFO || pthread_getschedparam(self, NULL, &param) || param.sched_priority != 15) return NULL;
+    return arg;
+}
+
+static int scheduling(void) {
+    // Darwin queries report a common range for every policy and preserve errno.
+    const int policies[] = {SCHED_OTHER, SCHED_RR, SCHED_FIFO, -1};
+    errno = EDOM;
+    for (unsigned i = 0; i < sizeof policies / sizeof policies[0]; ++i) {
+        if (sched_get_priority_min(policies[i]) != 15 || sched_get_priority_max(policies[i]) != 47 ||
+            errno != EDOM) return 21;
+    }
+    int policy, inherit;
+    pthread_attr_t attr;
+    struct sched_param requested = {-1, {1, 2, 3, 4}}, actual;
+    if (pthread_attr_init(&attr) || pthread_attr_getinheritsched(&attr, &inherit) || inherit != PTHREAD_INHERIT_SCHED ||
+        pthread_attr_getschedpolicy(&attr, &policy) || policy != SCHED_OTHER ||
+        pthread_attr_getschedparam(&attr, &actual) || actual.sched_priority != 31 || actual.__opaque[0] != 10) return 22;
+    if (pthread_attr_setschedpolicy(&attr, SCHED_FIFO) || pthread_attr_setschedpolicy(&attr, 3) != EINVAL ||
+        pthread_attr_getschedpolicy(&attr, &policy) || policy != SCHED_FIFO ||
+        pthread_attr_setschedparam(&attr, &requested) || pthread_attr_getschedparam(&attr, &actual) ||
+        memcmp(&actual, &requested, sizeof actual) ||
+        pthread_attr_set_qos_class_np(&attr, QOS_CLASS_UTILITY, 0) != EINVAL) return 23;
+    requested.sched_priority = 20;
+    pthread_t worker;
+    if (pthread_attr_setinheritsched(&attr, PTHREAD_EXPLICIT_SCHED) || pthread_attr_setschedparam(&attr, &requested) ||
+        pthread_create_suspended_np(&worker, &attr, scheduled, &requested) || pthread_attr_destroy(&attr)) return 24;
+    if (pthread_getschedparam(worker, &policy, &actual) || policy != SCHED_FIFO ||
+        memcmp(&actual, &requested, sizeof actual)) return 25;
+    actual.sched_priority = 128;
+    if (pthread_setschedparam(worker, SCHED_RR, &actual) != EINVAL ||
+        pthread_setschedparam(worker, 3, &requested) != EINVAL ||
+        pthread_getschedparam(worker, &policy, &actual) || policy != SCHED_FIFO ||
+        memcmp(&actual, &requested, sizeof actual)) return 26;
+    requested.sched_priority = 47;
+    void *result;
+    if (pthread_setschedparam(worker, SCHED_RR, &requested) ||
+        thread_resume(pthread_mach_thread_np(worker)) != KERN_SUCCESS ||
+        pthread_join(worker, &result) || result != &requested) return 27;
+    if (pthread_getschedparam(worker, &policy, &actual) != ESRCH ||
+        pthread_setschedparam(worker, SCHED_RR, &requested) != ESRCH ||
+        pthread_getschedparam(main_thread, &policy, &actual) || policy != SCHED_OTHER ||
+        actual.sched_priority != 31) return 28;
+    return 0;
 }
 
 static void observe(unsigned event, pthread_t worker, void *address, size_t size) {
@@ -132,6 +189,8 @@ int main(void) {
         initialised != 2 || destroyed != 2 || cleared != 2 || pthread_getspecific(key) != &parent) return 9;
     if (pthread_key_delete(key)) return 10;
     free(storage);
+    int error = scheduling();
+    if (error) return error;
     puts("SDK threads passed");
     return 0;
 }

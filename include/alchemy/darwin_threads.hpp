@@ -94,6 +94,8 @@ private:
         std::uint64_t next{};
         std::map<std::uint64_t, std::uint64_t> destructors;
         std::vector<ForkHandler> handlers;
+        std::uint32_t scheduling_policy{};
+        std::uint64_t scheduling_param{};
     };
     ForkKeys fork_keys() const;
     void restore_fork_keys(ForkKeys keys, std::size_t active);

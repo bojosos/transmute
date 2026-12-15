@@ -22,6 +22,15 @@ static volatile unsigned char *heap;
 static _Atomic unsigned ready, phase, resumed;
 static volatile unsigned trace;
 enum { middle = 2048, last = 4095 };
+static const struct sched_param caller_param = {20, {1, 2, 3, 4}};
+static const struct sched_param child_param = {35, {4, 3, 2, 1}};
+
+static int caller_schedule(int policy, const struct sched_param *expected) {
+    int observed;
+    struct sched_param param;
+    return !pthread_getschedparam(caller, &observed, &param) && policy == observed &&
+           !memcmp(expected, &param, sizeof param);
+}
 
 static void prepare(void) { trace = trace * 10 + 1; }
 static void parent(void) { trace = trace * 10 + 2; }
@@ -58,9 +67,12 @@ static void *resume_once(void *token) {
 
 static void *fresh(void *token) {
     uint64_t id;
+    int policy;
+    struct sched_param param;
     if (pthread_main_np() || pthread_threadid_np(NULL, &id) || !id ||
         id == caller_id || id == live_id || id == suspended_id ||
         pthread_self() == live || pthread_self() == suspended ||
+        pthread_getschedparam(pthread_self(), &policy, &param) || policy != SCHED_OTHER || param.sched_priority != 31 ||
         local != 17 || pthread_getspecific(key)) return NULL;
     local = 99;
     return token;
@@ -72,6 +84,10 @@ static int check_child(void) {
         pthread_self() != caller || resumed || phase) return 31;
     if (sem_trywait(permits)) return 43;
     if (pthread_threadid_np(live, &id) != ESRCH || pthread_threadid_np(suspended, &id) != ESRCH) return 32;
+    int policy;
+    if (!caller_schedule(SCHED_FIFO, &caller_param) || pthread_getschedparam(live, &policy, NULL) != ESRCH ||
+        pthread_getschedparam(suspended, &policy, NULL) != ESRCH ||
+        pthread_setschedparam(caller, SCHED_RR, &child_param)) return 48;
     if (pthread_getspecific(key) != &tokens[0] || local != 21 || peer_tls == &local) return 33;
     if (*peer_stack != 41 || peer_stack[middle] || peer_stack[last] != 45 ||
         *peer_tls != 42 || heap[0] != 43 || heap[63] != 44) return 34;
@@ -97,6 +113,7 @@ static int check_child(void) {
     if (!next) {
         if (trace != 1313 || *peer_stack != 51 || peer_stack[middle] != 56 ||
             peer_stack[last] != 57 || *peer_tls != 52 || local != 55) _exit(39);
+        if (!caller_schedule(SCHED_RR, &child_param)) _exit(49);
         peer_stack[middle] = 99;
         if (sem_trywait(permits) || sem_close(permits)) _exit(44);
         _exit(0);
@@ -109,6 +126,7 @@ static int check_child(void) {
 }
 
 static int fork_with_peers(void) {
+    if (pthread_setschedparam(caller, SCHED_FIFO, &caller_param)) return 50;
     char name[32];
     snprintf(name, sizeof name, "/sdk-peer-%d", (int)getpid());
     permits = sem_open(name, O_CREAT | O_EXCL, 0600, 2U);
@@ -142,6 +160,7 @@ static int fork_with_peers(void) {
     if (resumed || thread_resume(port) != KERN_SUCCESS || pthread_join(suspended, &result) ||
         result != &tokens[2] || !resumed) return 8;
     if (failed) return 9;
+    if (!caller_schedule(SCHED_FIFO, &caller_param)) return 51;
     if (sem_trywait(permits) != -1 || errno != EAGAIN || sem_post(permits) || sem_close(permits)) return 47;
     if (pthread_self() != caller || pthread_getspecific(key) != &tokens[0] ||
         local != 21 || heap[0] != 43 || heap[63] != 44) return 10;

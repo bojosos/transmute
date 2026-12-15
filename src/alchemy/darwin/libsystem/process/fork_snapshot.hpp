@@ -4,13 +4,14 @@
 // handled by launch.cpp. No C++ object layouts, host pointers or JIT code
 // are serialized. A failed restore exits before acknowledging the parent.
 #include "alchemy/darwin/libsystem/services_impl.hpp"
+#include "alchemy/darwin/libsystem/process/scheduling.hpp"
 #include "alchemy/darwin_dispatch.hpp"
 #include "alchemy/objc_runtime.hpp"
 
 namespace alchemy {
 
 class ForkSnapshot {
-    static constexpr std::uint64_t version = 0x4b4b524f464d4c41ULL;
+    static constexpr std::uint64_t version = 0x4c4b524f464d4c41ULL;
     static constexpr std::uint64_t pty_tag = 0x31305954504d4c41ULL; // ALMPTY01
     static constexpr std::size_t max_ranges = 65536;
     using Memory = transmute::GuestMemory;
@@ -368,6 +369,8 @@ class ForkSnapshot {
         if (!threads || !thread.pthread_storage) throw ProcessError(45, "missing pthread state at fork");
         const auto keys = threads->fork_keys();
         out.word(memory.read64(thread.pthread_storage));
+        out.word(keys.scheduling_policy);
+        out.word(keys.scheduling_param);
         out.bytes(memory, thread.pthread_storage + 8, (ThreadContext::pthread_slots - 1) * 8);
         const auto objc = thread.owns_objc_storage(memory);
         out.word(objc);
@@ -398,12 +401,16 @@ class ForkSnapshot {
                           std::span<const ImageRuntimeInfo> images) {
         if (!threads || !thread.pthread_storage) Reader::bad();
         in.expect(memory.read64(thread.pthread_storage), "pthread handle");
+        DarwinThreads::ForkKeys keys;
+        keys.scheduling_policy = in.count(pthread_sched::fifo);
+        keys.scheduling_param = in.word();
+        if (!pthread_sched::valid_policy(keys.scheduling_policy) ||
+            static_cast<std::uint32_t>(keys.scheduling_param) > pthread_sched::max_kernel_priority) Reader::bad();
         memory.write_bytes(thread.pthread_storage + 8, in.take((ThreadContext::pthread_slots - 1) * 8));
         if (in.count(1)) {
             memory.write_bytes(thread.pthread_storage + ThreadContext::objc_offset, in.take(ThreadContext::objc_storage_size));
             thread.bind_objc_storage(memory);
         }
-        DarwinThreads::ForkKeys keys;
         keys.next = in.word();
         if (keys.next < keys.first_dynamic || keys.next > UINT64_MAX - 512) Reader::bad();
         thread.key_values.clear();
