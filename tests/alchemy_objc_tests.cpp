@@ -2375,11 +2375,14 @@ void test_fork_class_state() {
         require(f.runtime.capture_process_fork(state) && f.runtime.send(cls, "class").x0 == cls && initialized == 1,
                 "pure cache invalidation changed the fork layout");
         alchemy::ObjcRuntime::ForkState invalid;
+        std::string refusal;
         const auto object = f.call("_class_createInstance", {cls, 0});
-        require(object && !f.runtime.capture_process_fork(invalid), "live object allowed across a class-only fork");
+        require(object && !f.runtime.capture_process_fork(invalid, &refusal) &&
+                refusal.starts_with("live object count changed from "), "live object not diagnosed at fork");
         f.call("_objc_release", {object});
         static_cast<void>(f.runtime.selector("addedAfterBinding"));
-        require(!f.runtime.capture_process_fork(invalid), "a new selector escaped the fork layout guard");
+        require(!f.runtime.capture_process_fork(invalid, &refusal) &&
+                refusal.starts_with("selector count changed from "), "new selector not diagnosed at fork");
     }
     // These operations don't change the number of classes, protocols
     // or selectors. They still change what
@@ -2471,17 +2474,23 @@ void test_fork_added_methods() {
         require(f.call("_class_addMethod", {meta, answer, code + 8, empty}) &&
                 f.call("_objc_msgSend", {cls, answer}) == 37, "static metaclass method not callable");
         require(f.runtime.capture_process_fork(first) && first.methods.size() == 2, "static method additions refused");
+        std::string refusal;
         f.engine.set_memory_access(code, true, true, true);
-        require(!f.runtime.capture_process_fork(second), "writable code escaped the fork guard");
+        require(!f.runtime.capture_process_fork(second, &refusal) && refusal.starts_with("added method no longer targets"),
+                "writable code not diagnosed at fork");
         f.engine.set_memory_access(code, true, false, true);
+        require(f.runtime.capture_process_fork(second, &refusal) && refusal.empty(),
+                "successful fork capture retained a stale refusal");
         for (const auto offset : {0, 8, 16}) {
             const auto saved = f.engine.read64(descriptor + offset);
             f.engine.write64(descriptor + offset, 0);
-            require(!f.runtime.capture_process_fork(second), "direct Method edit escaped the fork guard");
+            require(!f.runtime.capture_process_fork(second, &refusal) && refusal == "added method descriptor changed",
+                    "direct Method edit not diagnosed at fork");
             f.engine.write64(descriptor + offset, saved);
         }
         memory.write8(types, 'x');
-        require(!f.runtime.capture_process_fork(second), "changed encoding escaped the fork guard");
+        require(!f.runtime.capture_process_fork(second, &refusal) && refusal == "added method encoding changed",
+                "changed encoding not diagnosed at fork");
     }
     {
         Fixture f; setup(f);
@@ -2551,7 +2560,9 @@ void test_fork_inside_initializer() {
             const auto resume = memory.read64(frame + 216);
             memory.write64(frame + 216, 0);
             Snapshot invalid;
-            require(!f.runtime.capture_process_fork(invalid), "modified initializer return address accepted");
+            std::string refusal;
+            require(!f.runtime.capture_process_fork(invalid, &refusal) && refusal == "invalid guest initializer continuation",
+                    "modified initializer return address not diagnosed at fork");
             memory.write64(frame + 216, resume);
         });
         f.engine.map_memory(data, 4096);

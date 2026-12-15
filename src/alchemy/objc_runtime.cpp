@@ -442,6 +442,21 @@ struct ObjcRuntime::Impl {
         std::vector<ForkState::AddedMethod> methods;
     };
     std::optional<ForkLayout> fork_layout;
+    // Capture runs with the runtime locked and peer threads parked. Return
+    // a diagnostic to the caller rather than writing to a stream here.
+    struct ForkRefusal {
+        std::string* output;
+        bool operator()(std::string_view reason) const {
+            if (output) *output = reason;
+            return false;
+        }
+        bool matches(const char* kind, std::size_t before, std::size_t now) const {
+            if (before == now) return true;
+            if (output) *output = std::string(kind) + " count changed from " + std::to_string(before) +
+                                  " to " + std::to_string(now);
+            return false;
+        }
+    };
     // The guest owns the return path. Neither this priority donation
     // scope nor a pointer into a host stack is sent to the child.
     struct ActiveInitializer {
@@ -1608,20 +1623,23 @@ struct ObjcRuntime::Impl {
         method_owners[value.descriptor] = owner.address;
         fork_layout->methods.push_back(entry);
     }
-    bool capture_fork_methods(ForkState& state) const {
+    bool capture_fork_methods(ForkState& state, ForkRefusal refuse) const {
         const transmute::GuestMemory& memory = process.main_engine();
         for (const auto& entry : fork_layout->methods) {
             const auto owner = classes.find(entry.owner);
-            if (owner == classes.end() || !fork_method_target(*owner->second, entry.selector, entry.implementation)) return false;
+            if (owner == classes.end() || !fork_method_target(*owner->second, entry.selector, entry.implementation))
+                return refuse("added method no longer targets static guest code");
             const auto found = owner->second->methods.find(entry.selector);
             if (found == owner->second->methods.end() || !found->second.dynamic ||
                 found->second.descriptor != entry.descriptor || found->second.implementation != entry.implementation ||
-                found->second.types != entry.types) return false;
+                found->second.types != entry.types) return refuse("added method registration changed");
             // Guest code can edit a published Method directly, bypassing
             // method_setImplementation and the mutation flag.
             if (memory.read64(entry.descriptor) != entry.selector || memory.read64(entry.descriptor + 8) != entry.types ||
-                memory.read64(entry.descriptor + 16) != entry.implementation ||
-                memory.read8(entry.types + entry.encoding.size()) || text(memory, entry.types) != entry.encoding) return false;
+                memory.read64(entry.descriptor + 16) != entry.implementation)
+                return refuse("added method descriptor changed");
+            if (memory.read8(entry.types + entry.encoding.size()) || text(memory, entry.types) != entry.encoding)
+                return refuse("added method encoding changed");
         }
         state.methods = fork_layout->methods;
         return true;
@@ -2260,16 +2278,19 @@ struct ObjcRuntime::Impl {
             initializer_frame(memory, saved.frame, value.address) && memory.read64(saved.frame + 216) == send + dispatcher_resume &&
             initializer_storage(thread, memory, value.meta);
     }
-    bool capture_guest_initializer(ForkState& state) const {
+    bool capture_guest_initializer(ForkState& state, ForkRefusal refuse) const {
         if (!active_initializer) return true;
         const auto& active = *active_initializer;
         const auto& thread = *active.thread;
         auto& value = class_record(active.saved.owner);
         std::lock_guard guard(value.initialize_mutex);
-        if (active.finishing || !outer_guest_run(process.main_engine()) || thread.priority_scope != &active.priority ||
+        if (active.finishing || !outer_guest_run(process.main_engine()))
+            return refuse("initializer outside resumable guest execution");
+        if (thread.priority_scope != &active.priority ||
             thread.objc_initializing_depth != 1 || thread.objc_initializing_array != initializer_entries(thread) ||
             value.state != Class::State::running || value.owner != std::this_thread::get_id() ||
-            value.initializer_priority != &active.priority || !valid_guest_initializer(active.saved, value, thread)) return false;
+            value.initializer_priority != &active.priority) return refuse("initializer owner or nesting changed");
+        if (!valid_guest_initializer(active.saved, value, thread)) return refuse("invalid guest initializer continuation");
         state.initializer = active.saved;
         return true;
     }
@@ -6282,47 +6303,70 @@ void ObjcRuntime::prepare_process_fork() {
     runtime.fork_layout = std::move(layout);
 }
 
-bool ObjcRuntime::capture_process_fork(ForkState& state) const {
+bool ObjcRuntime::capture_process_fork(ForkState& state, std::string* refusal) const {
     auto& runtime = *impl_;
     state = {};
+    if (refusal) refusal->clear();
+    const Impl::ForkRefusal refuse{refusal};
     // Called only with all other guest threads quiescent. The one
     // resumable initializer has no saved host call or driver frame.
     std::scoped_lock lock(runtime.mutex, runtime.weak_mutex, runtime.will_initialize_mutex);
-    if (!runtime.future_classes.empty() || !runtime.future_remaps.empty()) return false;
+    if (!runtime.future_classes.empty()) return refuse("unresolved future classes");
+    if (!runtime.future_remaps.empty()) return refuse("remapped future classes");
     if (!runtime.fork_layout) {
         // A C client can still send messages to the preinstalled providers.
         // Never inherit a guest class's cache word without its runtime state.
-        return std::none_of(runtime.classes.begin(), runtime.classes.end(), [](const auto& item) {
-            return item.second->module || item.second->disposable;
-        });
+        for (const auto& [address, value] : runtime.classes) {
+            if (value->module) return refuse("guest class without a static layout " + std::to_string(address));
+            if (value->disposable) return refuse("dynamic class without a static layout " + std::to_string(address));
+        }
+        return true;
     }
     const auto& layout = *runtime.fork_layout;
-    if (!runtime.process.can_fork_static_objc() ||
-        runtime.classes.size() != layout.classes || runtime.selectors.size() != layout.selectors ||
-        runtime.protocols.size() != layout.protocols || runtime.images.size() != layout.images ||
-        runtime.process.objects().live_count(true) != layout.objects || runtime.fork_runtime_changed ||
-        !runtime.weak_targets.empty() || !runtime.will_initialize.empty() || !runtime.load_image_functions.empty() ||
-        !runtime.copy_fixups.empty() || !runtime.load_queues.empty() || runtime.get_class_hook ||
-        runtime.image_name_hook || runtime.lazy_namer_hook || runtime.forward_handler || runtime.method_change_hook ||
-        runtime.mutation_handler || runtime.uncaught_handler || runtime.exception_preprocessor ||
-        runtime.exception_matcher) return false;
+    if (!runtime.process.can_fork_static_objc()) return refuse("image linkage no longer static");
+    if (!refuse.matches("class", layout.classes, runtime.classes.size()) ||
+        !refuse.matches("selector", layout.selectors, runtime.selectors.size()) ||
+        !refuse.matches("protocol", layout.protocols, runtime.protocols.size()) ||
+        !refuse.matches("image", layout.images, runtime.images.size()) ||
+        !refuse.matches("live object", layout.objects, runtime.process.objects().live_count(true))) return false;
+    if (runtime.fork_runtime_changed) return refuse("unrecorded runtime mutation");
+    if (!runtime.weak_targets.empty()) return refuse("live weak references");
+    if (!runtime.will_initialize.empty()) return refuse("class initialization callbacks");
+    if (!runtime.load_image_functions.empty()) return refuse("image load callbacks");
+    if (!runtime.copy_fixups.empty()) return refuse("class copy fixups");
+    if (!runtime.load_queues.empty()) return refuse("pending +load methods");
+    if (runtime.get_class_hook) return refuse("class lookup hook");
+    if (runtime.image_name_hook) return refuse("image name hook");
+    if (runtime.lazy_namer_hook) return refuse("lazy class name hook");
+    if (runtime.forward_handler) return refuse("guest forwarding handler");
+    if (runtime.method_change_hook) return refuse("method change hook");
+    if (runtime.mutation_handler) return refuse("enumeration mutation handler");
+    if (runtime.uncaught_handler) return refuse("uncaught exception handler");
+    if (runtime.exception_preprocessor) return refuse("exception preprocessor");
+    if (runtime.exception_matcher) return refuse("exception matcher");
     for (const auto& [id, image] : runtime.images) {
-        static_cast<void>(id);
-        if (!image.initialized || image.initializing || image.error || image.supplied || !image.stubs.empty()) return false;
+        if (image.error) return refuse("failed initialization of image " + std::to_string(id));
+        if (image.initializing) return refuse("initializing image " + std::to_string(id));
+        if (!image.initialized) return refuse("uninitialized image " + std::to_string(id));
+        if (image.supplied) return refuse("externally supplied image " + std::to_string(id));
+        if (!image.stubs.empty()) return refuse("class stubs in image " + std::to_string(id));
     }
-    if (!runtime.capture_guest_initializer(state)) return false;
+    if (!runtime.capture_guest_initializer(state, refuse)) return false;
     state.layout = layout.identity;
     state.classes.reserve(layout.classes);
     for (const auto& [address, value] : runtime.classes) {
-        static_cast<void>(address);
         std::lock_guard guard(value->initialize_mutex);
-        if (value->disposable || value->swift || !value->registered ||
-            (value->initializing() && (!state.initializer || state.initializer->owner != address)) ||
-            value->state == Impl::Class::State::failed) return false;
+        if (value->disposable) return refuse("disposable class " + std::to_string(address));
+        if (value->swift) return refuse("Swift class " + std::to_string(address));
+        if (!value->registered) return refuse("unregistered class " + std::to_string(address));
+        if (value->initializing() && (!state.initializer || state.initializer->owner != address))
+            return refuse("unresumable initialization of class " + std::to_string(address));
+        if (value->state == Impl::Class::State::failed)
+            return refuse("failed initialization of class " + std::to_string(address));
         state.classes.push_back(static_cast<std::uint8_t>((value->initialized ? 1 : 0) |
             (value->generation_pending ? 2 : 0)));
     }
-    return runtime.capture_fork_methods(state);
+    return runtime.capture_fork_methods(state, refuse);
 }
 
 void ObjcRuntime::restore_process_fork(const ForkState& state) {

@@ -821,8 +821,9 @@ public:
         }
         write_provider_images(out, context);
         ObjcRuntime::ForkState objc;
-        if (services.fork_objc && !services.fork_objc->capture_process_fork(objc))
-            throw ProcessError(45, "unsupported live Objective-C state at fork");
+        std::string objc_refusal;
+        if (services.fork_objc && !services.fork_objc->capture_process_fork(objc, &objc_refusal))
+            throw ProcessError(45, "unsupported live Objective-C state at fork (" + objc_refusal + ")");
         if (objc.classes.size() > max_ranges) throw ProcessError(12, "too many Objective-C classes for fork");
         out.word(objc.layout);
         out.word(objc.classes.size());

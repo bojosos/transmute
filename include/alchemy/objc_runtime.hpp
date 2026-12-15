@@ -49,7 +49,9 @@ public:
         std::optional<Initializer> initializer;
     };
     void prepare_process_fork();
-    [[nodiscard]] bool capture_process_fork(ForkState& state) const;
+    // The optional diagnostic identifies the first failed guard. It is
+    // cleared on success and never becomes part of the child snapshot.
+    [[nodiscard]] bool capture_process_fork(ForkState& state, std::string* refusal = nullptr) const;
     void restore_process_fork(const ForkState& state);
     // Called after main guest execution has unwound, before worker joins.
     void abandon_initializer() noexcept;
