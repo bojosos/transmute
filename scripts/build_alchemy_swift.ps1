@@ -429,6 +429,8 @@ if (!$partialBuild) {
 
 if ($Objc4TestDirectory) {
     $tests = "$obj/tests"
+    # ld64.lld parses backslashes as escapes in Mach-O response files.
+    $testStubs = Slash "$repo/tests/sdk"
     $null = New-Item -ItemType Directory -Force -Path $tests
     $fixtureFlags = @('-frontend', '-c', '-target', 'arm64-apple-macosx11.0', '-O', '-swift-version', '5',
         '-disable-implicit-concurrency-module-import', '-disable-implicit-string-processing-module-import',
@@ -442,8 +444,8 @@ if ($Objc4TestDirectory) {
         $program = "$tests/$case"
         Invoke-Tool $frontend ($fixtureFlags + @('-module-name', $case.Replace('-', '_'), $source, '-o', "$program.o")) "$program-compile"
         Invoke-Tool $linker @('-arch', 'arm64', '-platform_version', 'macos', '11.0', '11.0',
-            '-fixup_chains', '-e', '_main', "$program.o", "$out/libswiftCore.dylib", "$repo/tests/sdk/libSystem.tbd",
-            "$repo/tests/sdk/libobjc.tbd", '-L', $out, '-L', (Slash (Split-Path $cxx)),
+            '-fixup_chains', '-e', '_main', "$program.o", "$out/libswiftCore.dylib", "$testStubs/libSystem.tbd",
+            "$testStubs/libobjc.tbd", '-L', $out, '-L', (Slash (Split-Path $cxx)),
             '-undefined', 'dynamic_lookup', '-o', $program) "$program-link"
     }
 }
