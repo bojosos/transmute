@@ -430,8 +430,10 @@ bool engine_alias_memory(Engine& engine, std::uint64_t destination, std::uint64_
 template <class Engine>
 std::optional<std::uint64_t> engine_map_section(Engine& engine, std::uint64_t base, std::uint64_t size, void* section,
                                                 std::uint64_t offset, std::uint64_t view_size, bool writable_section,
-                                                bool readable, bool writable) {
-    if constexpr (requires { engine.map_section(base, size, section, offset, view_size, writable_section, readable, writable); })
+                                                bool readable, bool writable, bool track_writes = false) {
+    if constexpr (requires { engine.map_section(base, size, section, offset, view_size, writable_section, readable, writable, track_writes); })
+        return engine.map_section(base, size, section, offset, view_size, writable_section, readable, writable, track_writes);
+    else if constexpr (requires { engine.map_section(base, size, section, offset, view_size, writable_section, readable, writable); })
         return engine.map_section(base, size, section, offset, view_size, writable_section, readable, writable);
     else
         return std::nullopt;
@@ -441,11 +443,22 @@ std::optional<std::uint64_t> engine_map_section(Engine& engine, std::uint64_t ba
 // no unmap-and-retry fallback on engines without reserved replacement.
 template <class Engine>
 bool engine_replace_section(Engine& engine, std::uint64_t base, std::uint64_t size, void* section,
-                            std::uint64_t offset, bool writable_section, bool readable, bool writable) {
-    if constexpr (requires { engine.replace_section(base, size, section, offset, writable_section, readable, writable); })
+                            std::uint64_t offset, bool writable_section, bool readable, bool writable, bool track_writes = false) {
+    if constexpr (requires { engine.replace_section(base, size, section, offset, writable_section, readable, writable, track_writes); })
+        return engine.replace_section(base, size, section, offset, writable_section, readable, writable, track_writes);
+    else if constexpr (requires { engine.replace_section(base, size, section, offset, writable_section, readable, writable); })
         return engine.replace_section(base, size, section, offset, writable_section, readable, writable);
     else
         return false;
+}
+
+// On hosts needing explicit file timestamp updates, consume only stores in
+// the requested view range and rearm that range for the next sync.
+template <class Engine>
+bool engine_take_section_writes(Engine& engine, std::uint64_t base, std::uint64_t size) {
+    if constexpr (requires { engine.take_section_writes(base, size); })
+        return engine.take_section_writes(base, size);
+    return false;
 }
 
 // Optional engine capability: a host section viewed as `granule`-byte shared

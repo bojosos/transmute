@@ -53,6 +53,11 @@ enum class Whence : std::uint8_t { set, current, end };
 [[nodiscard]] Status set_size(Handle file, std::uint64_t size);
 // Writes the file's data and metadata to the disk (fsync).
 [[nodiscard]] Status flush(Handle file);
+// Some hosts do not timestamp stores through a shared file view. Such
+// hosts return an owned handle for updating just mtime/ctime even after
+// the descriptor is closed or reused. A null handle means automatic.
+[[nodiscard]] Result<Handle> mapped_time_handle(Handle file);
+[[nodiscard]] Status mark_mapped_write(Handle handle);
 // fsync of a directory: its entries reach the disk. Error::not_found when it
 // is missing; a host that cannot flush a directory succeeds (its file system
 // journals directory metadata).

@@ -2037,6 +2037,10 @@ public:
     struct SysVSession;
     struct SysVAttachment;
     std::shared_ptr<SysVSession> sysv_session;
+    struct MappingTimes {
+        host::OwnedHandle file;
+        bool pending{};
+    };
     // A guest mmap or shmat. Splitting a SysV view into several ranges must
     // still count as just one attachment until the last range disappears.
     struct Mapping {
@@ -2046,6 +2050,7 @@ public:
         std::uint64_t file_offset{};
         std::uint64_t view{};        // bytes of the section view; the rest is past the end of the file
         std::shared_ptr<SysVAttachment> sysv{};
+        std::shared_ptr<MappingTimes> times{}; // shared by pieces of this mapping, independent of the fd
     };
     ProcessContext& context;
     std::filesystem::path root;
@@ -2071,6 +2076,7 @@ public:
         catch (const DarwinVmError& error) { throw ServiceError{error.value}; }
     }
     std::atomic<std::size_t> section_mappings{};   // MAP_SHARED views in `mappings` (fast path of shared_location)
+    bool track_mapping_times{};
     // copyfile_state_t (copyfile(3)): what copyfile_state_get/_set report and set.
     struct CopyState {
         std::int32_t source_fd{-1}, destination_fd{-1};
@@ -2445,6 +2451,34 @@ public:
         if (found == files.end()) throw ServiceError{ebadf};
         return found->second;
     }
+    // Called with mutex held. Never use a descriptor number or a path to
+    // update a mapping: either can have been reused since mmap.
+    void update_mapping_time(const Mapping& mapping, std::uint64_t address, std::uint64_t length) {
+        if (!mapping.times || !length) return;
+        auto& times = *mapping.times;
+        try {
+            if (engine_take_section_writes(context.main_engine(), address, length)) times.pending = true;
+        } catch (const std::exception&) { throw ServiceError{eio}; }
+        if (!times.pending) return;
+        const auto modified = host::files::mark_mapped_write(times.file.get());
+        if (!modified) throw ServiceError{file_failure(modified.error())};
+        times.pending = false;
+    }
+
+    // msync of a read-only alias also covers stores through writable aliases
+    // of the same file bytes. Leave dirty pages outside that range pending.
+    void sync_mapping_times(const Mapping& view, std::uint64_t into, std::uint64_t length) {
+        if (!track_mapping_times || !length) return;
+        const auto start = view.file_offset + into, end = start + length;
+        for (const auto& [address, mapping] : mappings) {
+            if (!mapping.times || mapping.object != view.object) continue;
+            const auto first = std::max(start, mapping.file_offset);
+            const auto last = std::min(end, mapping.file_offset + mapping.view);
+            if (first < last)
+                update_mapping_time(mapping, address + (first - mapping.file_offset), last - first);
+        }
+    }
+
     // Darwin munmap on engines with VM ranges: any page range, over anonymous
     // memory (DarwinVmSpace), file and shared views in `mappings` (cut; the
     // parts left keep their file identity and offsets) or both. A range with
@@ -2467,6 +2501,8 @@ public:
                 if (!mapping.section && (from != base || to != base + mapping.size))
                     EngineAdapter::require("range unmapping for partial Darwin munmap of a private mapping");
                 handled = true;
+                if (mapping.times && from - base < mapping.view)
+                    update_mapping_time(mapping, from, std::min(to - from, mapping.view - (from - base)));
                 if (from == base && to == base + mapping.size) context.main_engine().unmap_memory(base);
                 else engine_unmap_range(context.main_engine(), from, to - from);
                 mappings.erase(base);
@@ -2545,6 +2581,7 @@ public:
         host::Handle section;
         std::uint64_t view{};
         std::string object;
+        std::shared_ptr<MappingTimes> times;
         {
             std::lock_guard lock(record->mutex);
             if (record->closed) throw ServiceError{ebadf};
@@ -2555,6 +2592,15 @@ public:
                 notice("mmap(MAP_SHARED) of a range wholly past the end of a file is unsupported (file size " +
                        std::to_string(end) + ", offset " + std::to_string(offset) + ")");
                 throw ServiceError{einval};
+            }
+            if (record->writable) {
+                const auto metadata = host::files::mapped_time_handle(record->native);
+                if (!metadata) throw ServiceError{file_failure(metadata.error())};
+                if (*metadata) {
+                    host::OwnedHandle handle(*metadata);
+                    times = std::make_shared<MappingTimes>();
+                    times->file = std::move(handle);
+                }
             }
             const auto created = host::sections::create_file_section(record->native, record->writable);
             if (!created) throw ServiceError{file_failure(created.error())};
@@ -2574,9 +2620,12 @@ public:
                 prior->second.object.starts_with("anon-") || prior->second.size != size ||
                 prior->second.view != size || view != size) throw ServiceError{einval};
             Mapping replacement{size, false, true, record->writable, std::move(object), offset, view};
+            replacement.times = times;
+            update_mapping_time(prior->second, address, size);
             if (!engine_replace_section(context.main_engine(), address, size, engine_section, offset,
-                                        record->writable, (protection & 3) != 0, (protection & 2) != 0))
+                                        record->writable, (protection & 3) != 0, (protection & 2) != 0, times != nullptr))
                 throw ServiceError{einval};
+            if (times) track_mapping_times = true;
             prior->second = std::move(replacement);
             return address;
         }
@@ -2589,14 +2638,14 @@ public:
             if (hint >= 0x100000000ULL && hint <= UINT64_MAX - size) {
                 try {
                     mapped = engine_map_section(context.main_engine(), hint, size, engine_section, offset, view, record->writable,
-                                                (protection & 3) != 0, (protection & 2) != 0);
+                                                (protection & 3) != 0, (protection & 2) != 0, times != nullptr);
                 } catch (const std::exception&) {
                     mapped.reset();   // in use: anywhere
                 }
             }
             if (!mapped)
                 mapped = engine_map_section(context.main_engine(), 0, size, engine_section, offset, view, record->writable,
-                                            (protection & 3) != 0, (protection & 2) != 0);
+                                            (protection & 3) != 0, (protection & 2) != 0, times != nullptr);
         } catch (const std::exception& error) {
             notice(std::string("mmap(MAP_SHARED) failed: ") + error.what());
             throw ServiceError{enomem};
@@ -2610,7 +2659,8 @@ public:
             throw ServiceError{einval};
         }
         std::lock_guard lock(mutex);
-        mappings.emplace(*mapped, Mapping{size, false, true, record->writable, std::move(object), offset, view});
+        if (times) track_mapping_times = true;
+        mappings.emplace(*mapped, Mapping{size, false, true, record->writable, std::move(object), offset, view, {}, std::move(times)});
         section_mappings.fetch_add(1);
         return *mapped;
     }

@@ -102,9 +102,11 @@ public:
     // and set_memory_access work on it. Darwin mmap(MAP_SHARED): every
     // process viewing the same file or named section sees the same pages.
     std::uint64_t map_section(std::uint64_t base, std::uint64_t size, void* section, std::uint64_t offset,
-                              std::uint64_t view_size, bool writable_section, bool readable, bool writable);
+                              std::uint64_t view_size, bool writable_section, bool readable, bool writable,
+                              bool track_writes = false);
     [[nodiscard]] bool replace_section(std::uint64_t base, std::uint64_t size, void* section, std::uint64_t offset,
-                                       bool writable_section, bool readable, bool writable);
+                                       bool writable_section, bool readable, bool writable, bool track_writes = false);
+    [[nodiscard]] bool take_section_writes(std::uint64_t base, std::uint64_t size);
     // A Mach-O segment from its file (`section`, a read-only file-mapping
     // HANDLE) at [base, base + size): the first `file_bytes` from `offset`
     // copy-on-write, the rest zero (fx::map_file_copy_guest_memory). The file's

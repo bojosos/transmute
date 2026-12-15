@@ -488,6 +488,8 @@ Result<std::uint64_t> seek(Handle file, std::int64_t offset, Whence whence) {
 
 Status set_size(Handle file, std::uint64_t bytes) { return status_of(ftruncate(fd_of(file), static_cast<off_t>(bytes))); }
 Status flush(Handle file) { return status_of(fsync(fd_of(file))); }
+Result<Handle> mapped_time_handle(Handle) { return Handle{}; }
+Status mark_mapped_write(Handle) { return {}; }
 
 Status sync_directory(std::string_view path) {
     const auto name = zstring(path);

@@ -1413,6 +1413,7 @@ void DarwinServices::Impl::install_all() {
         { std::lock_guard lock(mutex); const auto found = mappings.find(s.x[0]);
           if (found == mappings.end() || found->second.size != length) EngineAdapter::require("range unmapping for partial Darwin munmap");
           if (found->second.engine_reserved || found->second.section) {
+              update_mapping_time(found->second, s.x[0], found->second.view);
               if (found->second.section) section_mappings.fetch_sub(1);
               mappings.erase(found); context.main_engine().unmap_memory(s.x[0]); return std::uint64_t{0}; }
           mappings.erase(found); }
@@ -1578,7 +1579,16 @@ DarwinServices::DarwinServices(ProcessContext& context) : impl_(std::make_shared
         return services->deliver_pending_signals(mask);
     };
 }
-DarwinServices::~DarwinServices() = default;
+DarwinServices::~DarwinServices() {
+    // Process teardown may be the last reference to a view that was never
+    // explicitly synced or unmapped. The engine is still available here.
+    std::lock_guard lock(impl_->mutex);
+    if (!impl_->track_mapping_times) return;
+    for (const auto& [address, mapping] : impl_->mappings) {
+        try { impl_->update_mapping_time(mapping, address, mapping.view); }
+        catch (...) { /* No caller remains to receive a file-system error. */ }
+    }
+}
 void DarwinServices::install() { impl_->install_all(); }
 void DarwinServices::initialize_environment() {
     if (!impl_->environment_array && !impl_->context.main_engine().read64(impl_->environment_cell))

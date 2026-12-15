@@ -317,27 +317,28 @@ void DarwinServices::Impl::install_extra() {
         if ((flags & ~(ms_async | ms_invalidate | ms_sync)) || ((flags & ms_async) && (flags & ms_sync)) ||
             s.x[0] % darwin_arm64_page_size) throw ServiceError{einval};
         if (!s.x[1]) return std::uint64_t{0};
-        bool section = false;
-        std::uint64_t flush = 0;
         {
             std::lock_guard lock(mutex);
             auto found = mappings.upper_bound(s.x[0]);
             if (found != mappings.begin()) {
                 --found;
-                if (s.x[0] - found->first < found->second.size) {
-                    if (s.x[1] > found->second.size - (s.x[0] - found->first)) throw ServiceError{enomem};
-                    section = found->second.section;
-                    const auto into = s.x[0] - found->first;
-                    flush = into < found->second.view ? std::min(s.x[1], found->second.view - into) : 0;
+                const auto& mapping = found->second;
+                const auto into = s.x[0] - found->first;
+                if (into < mapping.size) {
+                    if (s.x[1] > mapping.size - into) throw ServiceError{enomem};
+                    if (mapping.section) {
+                        // Keep the address bound to the same view until the
+                        // flush and dirty-range accounting are both complete.
+                        if (into < mapping.view && flags != ms_invalidate) {
+                            const auto flush = std::min(page_round(s.x[1]), mapping.view - into);
+                            const auto flushed = host::sections::flush(s.x[0], static_cast<std::size_t>(flush));
+                            if (!flushed) throw ServiceError{file_failure(flushed.error())};
+                            sync_mapping_times(mapping, into, flush);
+                        }
+                        return std::uint64_t{0};
+                    }
                 }
             }
-        }
-        if (section) {
-            if (flush && !(flags & ms_invalidate)) {
-                if (const auto flushed = host::sections::flush(s.x[0], static_cast<std::size_t>(flush)); !flushed)
-                    throw ServiceError{file_failure(flushed.error())};
-            }
-            return std::uint64_t{0};
         }
         try { static_cast<void>(m.read8(s.x[0])); static_cast<void>(m.read8(s.x[0] + s.x[1] - 1)); }
         catch (...) { throw ServiceError{enomem}; }

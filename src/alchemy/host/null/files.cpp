@@ -28,6 +28,8 @@ Result<Handle> open_null(Access) { return Error::unsupported; }
 Result<std::uint64_t> seek(Handle, std::int64_t, Whence) { return Error::unsupported; }
 Status set_size(Handle, std::uint64_t) { return Error::unsupported; }
 Status flush(Handle) { return Error::unsupported; }
+Result<Handle> mapped_time_handle(Handle) { return Error::unsupported; }
+Status mark_mapped_write(Handle) { return Error::unsupported; }
 Status sync_directory(std::string_view) { return Error::unsupported; }
 bool is_character_device(Handle) noexcept { return false; }
 Kind kind(Handle) noexcept { return Kind::unknown; }

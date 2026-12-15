@@ -248,6 +248,29 @@ Status replace(std::string_view from, std::string_view to) {
     return {};
 }
 
+Result<Handle> mapped_time_handle(Handle file) {
+    // Keep an independent metadata handle so explicitly setting LastWriteTime
+    // cannot change the original descriptor's automatic timestamp behavior.
+    // ReOpenFile may refuse a delete-pending file. Its existing writable
+    // handle still names the right object, even after a replacement by name.
+    const auto metadata = ReOpenFile(win32::native(file), FILE_WRITE_ATTRIBUTES,
+                                     FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, 0);
+    if (metadata != INVALID_HANDLE_VALUE) return win32::wrap(metadata);
+    return host::duplicate(file);
+}
+
+Status mark_mapped_write(Handle handle) {
+    FILETIME now{};
+    GetSystemTimePreciseAsFileTime(&now);
+    FILE_BASIC_INFO update{};
+    update.LastWriteTime.LowPart = now.dwLowDateTime;
+    update.LastWriteTime.HighPart = static_cast<LONG>(now.dwHighDateTime);
+    update.ChangeTime = update.LastWriteTime;
+    if (!SetFileInformationByHandle(win32::native(handle), FileBasicInfo, &update, sizeof(update)))
+        return win32::last_error();
+    return {};
+}
+
 Result<Handle> open_metadata(std::string_view path) {
     // Backup semantics open directories too.
     const auto file = CreateFileW(win32::widen(path).c_str(), FILE_READ_ATTRIBUTES, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,

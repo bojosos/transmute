@@ -590,8 +590,115 @@ struct FxEngine::Shared {
     std::map<std::uint64_t, Pending> pending;    // begin -> range, disjoint
     // Serializes demand commits with changes of `pending`. Never held while
     // touching guest memory or calling into fx (the fault handler takes it).
-    std::shared_mutex commit_lock;
+    mutable std::shared_mutex commit_lock;
     std::atomic<bool> any_pending{false};
+    // Some hosts do not timestamp stores to mapped files. Only file views
+    // explicitly opting in participate. A logically writable page starts
+    // read-only and its first write makes it writable until the next sync.
+    // All storage is provisioned at map time. Faults use commit_lock alone,
+    // never the guest memory lock, file I/O, callbacks or allocation.
+    static constexpr std::uint8_t write_allowed = 1, written = 2;
+    struct FilePages {
+        std::uint64_t base{};
+        std::vector<std::uint8_t> flags;
+        std::uint8_t& at(std::uint64_t address) { return flags[(address - base) / kPage]; }
+    };
+    struct FileRange { std::uint64_t end; std::shared_ptr<FilePages> pages; };
+    using FileWatches = std::map<std::uint64_t, FileRange>;
+    FileWatches file_watches;   // splits share a bitmap, never a removed address
+    std::atomic<bool> any_file_watches{};
+
+    static FileWatches::node_type prepare_watch(std::uint64_t size, bool writable) {
+        if (!size) return {};
+        auto pages = std::make_shared<FilePages>();
+        pages->flags.resize(align_up(size, kPage) / kPage, writable ? write_allowed : std::uint8_t{0});
+        FileWatches prepared;
+        prepared.emplace(0, FileRange{align_up(size, kPage), std::move(pages)});
+        return prepared.extract(prepared.begin());
+    }
+
+    // memory_lock is held across each map change. Remove the fault record
+    // before a guest address can become unrelated memory. Splitting never
+    // copies the bitmap and the removed node can be put back on rollback.
+    FileWatches::node_type detach_watch(std::uint64_t begin, std::uint64_t end) {
+        auto it = file_watches.upper_bound(begin);
+        if (it == file_watches.begin() || std::prev(it)->second.end <= begin) return {};
+        --it;
+        std::unique_lock guard(commit_lock);
+        if (it->first < begin) {
+            const auto part = file_watches.emplace(begin, it->second).first;
+            it->second.end = begin;
+            it = part;
+        }
+        if (it->second.end > end) {
+            file_watches.emplace(end, it->second);
+            it->second.end = end;
+        }
+        auto removed = file_watches.extract(it);
+        any_file_watches.store(!file_watches.empty(), std::memory_order_release);
+        return removed;
+    }
+
+    void attach_watch(FileWatches::node_type node, std::uint64_t base = 0) {
+        if (!node) return;
+        if (base) {
+            node.key() = node.mapped().pages->base = base;
+            node.mapped().end += base;
+        }
+        std::unique_lock guard(commit_lock);
+        auto it = file_watches.insert(std::move(node)).position;
+        if (!base) {
+            // Undo splits if a partial unmap was rejected.
+            const auto next = std::next(it);
+            if (next != file_watches.end() && it->second.end == next->first && it->second.pages == next->second.pages) {
+                it->second.end = next->second.end;
+                file_watches.erase(next);
+            }
+            if (it != file_watches.begin()) {
+                const auto before = std::prev(it);
+                if (before->second.end == it->first && before->second.pages == it->second.pages) {
+                    before->second.end = it->second.end;
+                    file_watches.erase(it);
+                }
+            }
+        }
+        any_file_watches.store(true, std::memory_order_release);
+    }
+
+    std::uint8_t* file_page(std::uint64_t address) const {
+        auto it = file_watches.upper_bound(address);
+        if (it == file_watches.begin() || (--it)->second.end <= address) return nullptr;
+        return &it->second.pages->at(address);
+    }
+
+    // The guest's protection is independent of the temporary first-write
+    // trap. In particular PROT_READ or PROT_NONE cannot be upgraded by it.
+    bool protect_views(std::uint64_t begin, std::uint64_t end, vm::Protection access) {
+        auto it = file_watches.upper_bound(begin);
+        if (it != file_watches.begin() && std::prev(it)->second.end > begin) --it;
+        for (; it != file_watches.end() && it->first < end; ++it) {
+            if (begin < it->first && !protect(begin, it->first, access)) return false;
+            const auto first = std::max(begin, it->first), last = std::min(end, it->second.end);
+            const bool writable = access == vm::kReadWrite;
+            std::unique_lock guard(commit_lock);
+            if (!protect(first, last, writable ? vm::kReadOnly : access)) return false;
+            for (auto page = first; page < last; page += kPage) {
+                auto& flags = it->second.pages->at(page);
+                flags = static_cast<std::uint8_t>((flags & written) | (writable ? write_allowed : 0));
+            }
+            begin = last;
+        }
+        return begin == end || protect(begin, end, access);
+    }
+
+    bool visible_file_write(std::uint64_t page) const {
+        if (file_watches.empty()) return false;
+        // The map and the write_allowed bit change under memory_lock. The
+        // fault handler updates the byte's dirty bit under commit_lock.
+        std::shared_lock guard(commit_lock);
+        const auto* flags = file_page(page);
+        return flags && (*flags & write_allowed);
+    }
     std::atomic<std::uint64_t> demand_commits{}, demand_committed_bytes{}, demand_commit_failures{};
     // ALCHEMY_FX_LAZY_COMMIT=0 commits every accessible range up front (A/B measurement).
     const bool lazy_commit = [] {
@@ -839,8 +946,23 @@ struct FxEngine::Shared {
     // guest code, commit_lock only.
     static bool demand_commit_hook(std::uint64_t address, std::uint32_t access, void* user) {
         auto& self = *static_cast<Shared*>(user);
-        if (!self.any_pending.load(std::memory_order_acquire)) return false;
+        const bool check_file = access == fx::host::kFaultWrite && self.any_file_watches.load(std::memory_order_acquire);
+        if (!check_file && !self.any_pending.load(std::memory_order_acquire)) return false;
         std::unique_lock commit_guard(self.commit_lock);
+        if (check_file) {
+            auto* flags = self.file_page(address);
+            if (flags && (*flags & write_allowed)) {
+                vm::RegionInfo info;
+                if (!vm::query(host(address), info) || !info.committed() || info.type != vm::Type::mapped ||
+                    (info.protect & vm::kGuard)) return false;
+                // A racing first store may already have opened the page.
+                if ((info.protect & 0xff) == vm::kReadWrite) return (*flags & written) != 0;
+                if ((info.protect & 0xff) != vm::kReadOnly ||
+                    !vm::protect(host(align_down(address, kPage)), kPage, vm::kReadWrite)) return false;
+                *flags |= written;
+                return true;
+            }
+        }
         const auto* entry = self.pending_at(address);
         if (!entry) return false;
         const auto protection = entry->second.protection;
@@ -962,7 +1084,7 @@ struct FxEngine::Shared {
         }
         forget_pending(begin, end);
         if (!commit(begin, end)) throw std::bad_alloc();
-        if (!protect(begin, end, protection)) throw std::runtime_error("alchemy-fx: VirtualProtect failed");
+        if (!protect_views(begin, end, protection)) throw std::runtime_error("alchemy-fx: VirtualProtect failed");
     }
 
     // Last-chance guest fault hook: a fault no guest handler took becomes the
@@ -1232,7 +1354,11 @@ struct FxEngine::Shared {
         for (const auto& region : cut)
             if (region.shared) {
                 const auto from = std::max(begin, region.base), to = std::min(end, region.base + region.size);
-                if (to > from) fx::unmap_shared_guest_range(from, to - from);
+                if (to > from) {
+                    auto watch = detach_watch(from, to);
+                    try { fx::unmap_shared_guest_range(from, to - from); }
+                    catch (...) { attach_watch(std::move(watch)); throw; }
+                }
             }
         for (const auto& region : cut) {
             regions.erase(region.base);
@@ -3041,6 +3167,11 @@ void FxEngine::alias_memory(std::uint64_t destination, std::uint64_t source, std
     for (auto it = shared_->regions.lower_bound(destination); it != shared_->regions.end() && it->first < end; ++it) {
         const auto& region = it->second;
         if (region.shared && !region.copy_on_write && it->first + region.size <= end) {
+            // Only mmap's replacement path retires a file view's pending
+            // timestamps and backing identity. Do not leave a write trap
+            // attached to the unrelated memory supplied by vm_remap.
+            if (shared_->file_watches.contains(it->first))
+                throw std::runtime_error("alchemy-fx: cannot replace a tracked file view with an alias");
             replaced.push_back(it->first);
             continue;
         }
@@ -3087,14 +3218,17 @@ void FxEngine::alias_memory(std::uint64_t destination, std::uint64_t source, std
 }
 
 std::uint64_t FxEngine::map_section(std::uint64_t base, std::uint64_t size, void* section, std::uint64_t offset,
-                                    std::uint64_t view_size, bool writable_section, bool readable, bool writable) {
+                                    std::uint64_t view_size, bool writable_section, bool readable, bool writable,
+                                    bool track_writes) {
     if (size == 0 || base % kPage || size % kPage || view_size > size || view_size > UINT64_MAX - (kDarwinPage - 1))
         throw std::invalid_argument("alchemy-fx: a section mapping must be page aligned");
     std::unique_lock lock(shared_->memory_lock);
     if (base && shared_->overlaps(base, size)) throw std::runtime_error("guest mapping overlaps an existing region");
     load_range::release_if_overlaps(base, size);
+    const auto extent = std::min(size, align_up(view_size, kDarwinPage));
+    auto watch = Shared::prepare_watch(track_writes && writable_section ? extent : 0, writable);
     const auto mapped = fx::map_section_guest_memory(base, size, section, offset, view_size, writable_section,
-                                                     protection(readable, writable), std::min(size, align_up(view_size, kDarwinPage)));
+                                                     protection(readable || writable, writable && !watch), extent);
     if (!base && shared_->overlaps(mapped, size)) {
         // Host-chosen space inside a bookkeeping-only guest range (__PAGEZERO).
         fx::unmap_shared_guest_memory(mapped, size);
@@ -3107,11 +3241,12 @@ std::uint64_t FxEngine::map_section(std::uint64_t base, std::uint64_t size, void
     region.writable = writable;
     region.shared = true;
     shared_->regions[mapped] = region;
+    shared_->attach_watch(std::move(watch), mapped);
     return mapped;
 }
 
 bool FxEngine::replace_section(std::uint64_t base, std::uint64_t size, void* section, std::uint64_t offset,
-                               bool writable_section, bool readable, bool writable) {
+                               bool writable_section, bool readable, bool writable, bool track_writes) {
     if (!size || base < kLowLimit || base % kDarwinPage || size % kDarwinPage || base > UINT64_MAX - size) return false;
     std::unique_lock lock(shared_->memory_lock);
     const auto found = shared_->regions.find(base);
@@ -3119,11 +3254,47 @@ bool FxEngine::replace_section(std::uint64_t base, std::uint64_t size, void* sec
     auto& region = found->second;
     if (region.size != size || !region.mapped || !region.shared || region.stack ||
         region.executable || region.copy_on_write) return false;
-    if (!fx::replace_section_guest_memory(base, size, section, offset, writable_section, protection(readable, writable)))
-        return false;
+    auto watch = Shared::prepare_watch(track_writes && writable_section ? size : 0, writable);
+    auto previous = shared_->detach_watch(base, base + size);
+    try {
+        if (!fx::replace_section_guest_memory(base, size, section, offset, writable_section,
+                                              protection(readable || writable, writable && !watch))) {
+            shared_->attach_watch(std::move(previous));
+            return false;
+        }
+    } catch (...) {
+        shared_->attach_watch(std::move(previous));
+        throw;
+    }
+    shared_->attach_watch(std::move(watch), base);
     region.readable = readable;
     region.writable = writable;
     return true;
+}
+
+bool FxEngine::take_section_writes(std::uint64_t base, std::uint64_t size) {
+    if (!size || base > UINT64_MAX - size) return false;
+    std::shared_lock lock(shared_->memory_lock);
+    auto it = shared_->file_watches.upper_bound(base);
+    if (it == shared_->file_watches.begin() || (--it)->second.end <= base) return false;
+    const auto last = std::min(base + size, it->second.end);
+    auto& pages = *it->second.pages;
+    bool dirty = false;
+    std::unique_lock guard(shared_->commit_lock);
+    // Rearm contiguous runs before clearing any flags. A failed protection
+    // change leaves all prior stores pending for the next sync.
+    const auto first = align_down(base, kPage);
+    for (auto page = first; page < last;) {
+        const auto flags = pages.at(page);
+        if (flags & Shared::written) dirty = true;
+        if (flags != (Shared::write_allowed | Shared::written)) { page += kPage; continue; }
+        const auto start = page;
+        do { page += kPage; } while (page < last && pages.at(page) == flags);
+        if (!protect(start, page, vm::kReadOnly)) throw std::runtime_error("alchemy-fx: cannot rearm mapped file writes");
+    }
+    if (dirty)
+        for (auto page = first; page < last; page += kPage) pages.at(page) &= Shared::write_allowed;
+    return dirty;
 }
 
 void FxEngine::map_file_copy(std::uint64_t base, std::uint64_t size, void* section, std::uint64_t offset,
@@ -3185,7 +3356,13 @@ void FxEngine::unmap_memory(std::uint64_t base) {
     }
     if (region.shared) {
         // One fx view (or several whole ones); other aliases keep the pages.
-        fx::unmap_shared_guest_memory(region.base, region.size);
+        auto watch = shared_->detach_watch(region.base, region.base + region.size);
+        try { fx::unmap_shared_guest_memory(region.base, region.size); }
+        catch (...) {
+            shared_->regions.emplace(region.base, region);
+            shared_->attach_watch(std::move(watch));
+            throw;
+        }
         return;
     }
     if (!region.mapped) return;
@@ -3357,7 +3534,7 @@ void FxEngine::set_memory_access(std::uint64_t base, bool readable, bool writabl
             vm::RegionInfo info;
             if (!vm::query(host(address), info)) return false;
             if (!info.committed()) return true;
-            return vm::protect(host(address), static_cast<std::size_t>(size), protection(readable, writable));
+            return shared_->protect_views(address, address + size, protection(readable, writable));
         });
         if (!changed) throw std::runtime_error("alchemy-fx: VirtualProtect failed");
     } else if (!protect(begin, end, protection(readable, writable)))
@@ -3662,7 +3839,7 @@ void FxEngine::protect_range(std::uint64_t address, std::uint64_t size, bool rea
         shared_->provide(begin, end, protection(readable, writable), lazy);
     } else {
         shared_->forget_pending(begin, end);
-        if (!protect(begin, end, vm::kNoAccess)) throw std::runtime_error("alchemy-fx: VirtualProtect failed");
+        if (!shared_->protect_views(begin, end, vm::kNoAccess)) throw std::runtime_error("alchemy-fx: VirtualProtect failed");
     }
     // fx saved the guest's writable protection of pages it write-protected
     // (SMC): forget it, so neither an SMC fault nor the invalidation below
@@ -3784,7 +3961,9 @@ std::optional<ViewRun> view_run(const FxEngine::Shared& shared, std::uint64_t pa
                 run_begin = std::max(run_begin, std::prev(it)->second.end);
         }
     }
-    const auto view = guest_view(info, page, region_executable, pending);
+    auto view = guest_view(info, page, region_executable, pending);
+    if (info.committed() && (info.protect & 0xff) == vm::kReadOnly && shared.visible_file_write(page))
+        view.writable = true;
     const bool coded = info.committed() || pending;
     const bool uniform = (!info.committed() || (info.protect & 0xff) != vm::kReadOnly) &&
                          (region_executable || !coded ||

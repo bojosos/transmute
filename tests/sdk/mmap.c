@@ -3,6 +3,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <sys/mman.h>
+#include <sys/stat.h>
 #include <unistd.h>
 
 static int file_access(size_t page, int write_only, int read_only) {
@@ -70,6 +71,55 @@ static int partial_page(size_t page, int fd) {
     return 0;
 }
 
+static int same_time(struct timespec a, struct timespec b) {
+    return a.tv_sec == b.tv_sec && a.tv_nsec == b.tv_nsec;
+}
+
+static int mapped_times(size_t page) {
+    const struct timespec old[2] = {{0, UTIME_OMIT}, {1500000000, 123456700}};
+    const int rw = PROT_READ | PROT_WRITE;
+    char name[] = "/tmp/alchemy-map-time-XXXXXX";
+    int fd = mkstemp(name);
+    if (fd < 0 || ftruncate(fd, 5 * page) || lseek(fd, 17, SEEK_SET) != 17) return 22;
+    int reader = open(name, O_RDONLY);
+    unsigned char *view = mmap(NULL, 5 * page, PROT_READ, MAP_SHARED, fd, 0);
+    unsigned char *alias = mmap(NULL, 5 * page, PROT_READ, MAP_SHARED, reader, 0);
+    struct stat before, after;
+    if (reader < 0 || view == MAP_FAILED || alias == MAP_FAILED || futimens(fd, old) || stat(name, &before))
+        return 23;
+    // Neither merely making a view writable nor syncing a clean range is a store.
+    if (msync(alias, page, MS_SYNC) || mprotect(view, 5 * page, rw) || msync(view, page, MS_ASYNC) ||
+        fstat(fd, &after) || !same_time(before.st_mtimespec, after.st_mtimespec) ||
+        !same_time(before.st_ctimespec, after.st_ctimespec)) return 24;
+    usleep(30000);
+    view[7] = 45;
+    if (alias[7] != 45 || msync(alias, 1024, MS_SYNC) || fsync(fd) || stat(name, &after) ||
+        same_time(before.st_mtimespec, after.st_mtimespec) || same_time(before.st_ctimespec, after.st_ctimespec) ||
+        lseek(fd, 0, SEEK_CUR) != 17) return 25;
+
+    // The dirty indication is consumed once across aliases. A new store
+    // survives a protection downgrade until MS_ASYNC.
+    if (futimens(fd, old) || msync(view, page, MS_SYNC) || fstat(fd, &before) ||
+        !same_time(old[1], before.st_mtimespec)) return 26;
+    view[7] = 46;
+    if (mprotect(view, page, PROT_READ) || msync(view, page, MS_ASYNC) ||
+        fstat(fd, &after) || same_time(before.st_mtimespec, after.st_mtimespec)) return 27;
+
+    // Leave the last page mapped while reusing the original descriptor
+    // for a different file. No explicit sync before munmap.
+    if (munmap(view + page, 3 * page) || munmap(view, page) || futimens(fd, old) || close(fd))
+        return 28;
+    char other[] = "/tmp/alchemy-map-other-XXXXXX";
+    int replacement = mkstemp(other);
+    if (replacement < 0 || futimens(replacement, old) || fstat(reader, &before) ||
+        !same_time(old[1], before.st_mtimespec)) return 29;
+    view[4 * page + 1] = 47;
+    if (munmap(view + 4 * page, page) || fstat(reader, &after) || same_time(old[1], after.st_mtimespec) ||
+        fstat(replacement, &after) || !same_time(old[1], after.st_mtimespec) || after.st_size ||
+        munmap(alias, 5 * page) || close(reader) || close(replacement) || unlink(name) || unlink(other)) return 30;
+    return 0;
+}
+
 int main(void) {
     const size_t page = (size_t)getpagesize();
     char first_name[] = "/tmp/alchemy-map-a-XXXXXX", second_name[] = "/tmp/alchemy-map-b-XXXXXX";
@@ -81,6 +131,7 @@ int main(void) {
     int rc = file_access(page, write_only, read_only);
     if (!rc) rc = fixed_view(page, first, second, read_only);
     if (!rc) rc = partial_page(page, first);
+    if (!rc) rc = mapped_times(page);
     if (rc) return rc;
     if (close(write_only) || close(read_only) || close(first) || close(second)) return 21;
     puts("SDK mmap passed");
