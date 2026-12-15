@@ -125,6 +125,8 @@ sdk_program(abi.mm "SDK ABI passed" -std=c++17 -fno-objc-exceptions -fblocks -fo
 sdk_program(objc_runtime.m "SDK Objective-C runtime passed" -fno-objc-exceptions -fblocks)
 sdk_program(objc_release_race.m "SDK Objective-C concurrent release passed" -fno-objc-arc -fno-objc-exceptions -fblocks)
 sdk_program(posix.c "SDK POSIX passed" -std=c11 -fblocks)
+sdk_program(threads.c "SDK threads passed" -std=c11)
+sdk_program(dispatch.c "SDK dispatch passed" -std=c11 -fblocks)
 sdk_program(fork_environment.c "SDK fork environment passed" -std=c11)
 sdk_program(fork_atfork.c "SDK pthread_atfork passed" -std=c11)
 sdk_program(fork_signals.c "SDK fork signals passed" -std=c11)

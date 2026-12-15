@@ -21,7 +21,7 @@ public:
     };
 
 private:
-    static constexpr std::uint64_t version = 0x4c4b524f464d4c41ULL;
+    static constexpr std::uint64_t version = 0x4d4b524f464d4c41ULL;
     static constexpr std::uint64_t pty_tag = 0x31305954504d4c41ULL; // ALMPTY01
     static constexpr std::size_t max_ranges = 65536;
     using Memory = transmute::GuestMemory;

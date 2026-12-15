@@ -1,6 +1,7 @@
 #include <pthread.h>
 #include <pthread/introspection.h>
 #include <pthread/introspection_private.h>
+#include <pthread/private.h>
 #include <pthread/qos.h>
 #include <pthread/sched.h>
 #include <sched.h>
@@ -29,23 +30,28 @@ static unsigned events;
 // calls in a fork child. A fresh pthread, or a zero pointer, loses its keys.
 static int fork_keys(void) {
     pthread_t caller = pthread_self();
+    const uint64_t before = __thread_selfid();
+    if (!before || _pthread_threadid_self_np_direct() != before || pthread_self_is_exiting_np()) return 6;
     int status;
     pid_t pid = fork();
     if (!pid) {
         uintptr_t slots;
         __asm__ volatile ("mrs %0, tpidrro_el0" : "=r"(slots));
         if (!(slots & ~(uintptr_t)7)) _exit(1);
+        uint64_t after = 0;
+        if (pthread_threadid_np(caller, &after) || after == before || !after ||
+            after != __thread_selfid() || after != _pthread_threadid_self_np_direct()) _exit(7);
         if (pthread_self() != caller || pthread_getspecific(key) != &parent) _exit(2);
         if (pthread_setspecific(key, &token) || pthread_getspecific(key) != &token) _exit(3);
         _exit(0);
     }
     if (pid < 0 || waitpid(pid, &status, 0) != pid || !WIFEXITED(status)) return 4;
-    if (pthread_getspecific(key) != &parent || pthread_self() != caller) return 5;
+    if (pthread_getspecific(key) != &parent || pthread_self() != caller || __thread_selfid() != before) return 5;
     return WEXITSTATUS(status);
 }
 
 static void cleanup(void *value) {
-    if (value == &token) ++destroyed;
+    if (value == &token && pthread_self_is_exiting_np() == 1) ++destroyed;
 }
 
 static void *scheduled(void *arg) {
@@ -124,7 +130,8 @@ static void *run(void *arg) {
     char name[16];
     qos_class_t qos;
     int relative;
-    if (pthread_main_np() || pthread_threadid_np(NULL, &id) || !id ||
+    if (pthread_main_np() || pthread_threadid_np(NULL, &id) || !id || pthread_self_is_exiting_np() ||
+        id != __thread_selfid() || id != _pthread_threadid_self_np_direct() ||
         pthread_getspecific(key) != &token || pthread_setname_np("sdk.worker") || pthread_getname_np(self, name, sizeof(name)) ||
         strcmp(name, "sdk.worker") || pthread_get_qos_class_np(self, &qos, &relative) ||
         qos != QOS_CLASS_UTILITY || relative != -3 || qos_class_self() != qos) return NULL;

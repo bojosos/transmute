@@ -238,7 +238,10 @@ void signals_threads_and_once() {
     require(f.call("_pthread_sigmask", {3, action, previous}) == 0 && f.engine.read32(previous) == 0, "pthread mask installation failed");
     require(f.call("_pthread_sigmask", {0, 0, previous}) == 0 && f.engine.read32(previous) == (1U << 1), "unblockable signal mask bits retained");
     require(f.call("_pthread_sigmask", {0, action, previous}) == 22, "pthread mask error convention incorrect");
-    require(f.call("_pthread_threadid_np", {0, previous}) == 0 && f.engine.read64(previous) == f.context.current_thread()->identity,
+    const auto id = f.call("___thread_selfid", {});
+    require(id && f.call("_pthread_threadid_np", {0, previous}) == 0 && f.engine.read64(previous) == id &&
+            f.engine.read64(f.context.current_thread()->pthread_storage - 8) == id &&
+            f.call("_pthread_self_is_exiting_np", {}) == 0,
         "pthread identity query failed");
     const auto attribute = f.context.allocate_guest(64), thread = f.context.allocate_guest(8), result = f.context.allocate_guest(8);
     require(f.call("_pthread_attr_init", {attribute}) == 0 && f.call("_pthread_attr_setscope", {attribute, 1}) == 0,

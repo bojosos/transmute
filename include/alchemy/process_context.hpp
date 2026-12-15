@@ -84,6 +84,10 @@ struct AutoreleasePool { std::uint64_t token{}; std::vector<std::uint64_t> objec
 
 struct ThreadContext {
     std::uint64_t identity{};
+    // Darwin exposes a system-wide ID. Keep the process-local identity
+    // separately for scheduler bookkeeping, port names and lock ownership.
+    static std::uint64_t darwin_id(std::uint64_t identity) noexcept;
+    bool pthread_exiting{};
     std::uint64_t host_thread{};   // the host thread id, when its own thread made the context (diagnostics)
     // Guest timeshare policy. The running guest owns its QoS and active
     // scopes. A waiter can raise only the atomic floor of its blocking scope.
@@ -134,7 +138,7 @@ struct ThreadContext {
     // Darwin's pthread_self plus the direct pthread-specific slots, followed
     // by the fast lock owner token and an inline objc4 thread record. The
     // latter is published only on first class initialization on this thread.
-    static constexpr std::uint64_t pthread_slots = 768;
+    static constexpr std::uint64_t pthread_tsd_offset = 224, pthread_slots = 768;
     static constexpr std::uint64_t objc_key = 40, objc_offset = (pthread_slots + 1) * 8;
     static constexpr std::uint64_t objc_list_offset = 72, objc_entries_offset = objc_list_offset + 16;
     static constexpr std::uint32_t objc_inline_count = 4;

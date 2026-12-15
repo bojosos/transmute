@@ -194,6 +194,12 @@ std::int32_t ThreadContext::effective_priority() const noexcept {
     return priority;
 }
 
+std::uint64_t ThreadContext::darwin_id(std::uint64_t local_id) noexcept {
+    // A snapshot child inherits its caller's pthread_t and local identity,
+    // but gets a fresh ID even before its first guest instruction.
+    return (static_cast<std::uint64_t>(host::process::current_pid()) << 32) | local_id;
+}
+
 std::shared_ptr<ThreadContext> ProcessContext::thread(transmute::ReferenceEngine& engine) {
     // Per-thread cache of the last answer (__tlv_bootstrap, errno and every
     // libSystem call ask, thousands of times per frame): valid while no

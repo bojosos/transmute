@@ -47,6 +47,7 @@ constexpr std::size_t mutex_size = 64;
 constexpr std::size_t cond_size = 48;
 constexpr std::size_t rwlock_size = 200;
 constexpr std::size_t thread_object_size = 8192;
+static_assert(ThreadContext::pthread_tsd_offset + ThreadContext::pthread_storage_size <= thread_object_size);
 constexpr auto poll_period = std::chrono::milliseconds(10);
 
 bool accessible(transmute::GuestMemory& memory, std::uint64_t address,
@@ -240,7 +241,10 @@ struct DarwinThreads::Impl : std::enable_shared_from_this<Impl> {
     // The calling thread's TSD array, made (and given to TPIDRRO_EL0) on first use.
     std::uint64_t tsd_array(ThreadContext& thread, std::uint64_t handle) {
         if (thread.pthread_storage) return thread.pthread_storage;
-        const auto array = process.allocate_guest(ThreadContext::pthread_storage_size, 16);
+        // Darwin arm64 private inlines derive pthread_self from TPIDRRO_EL0
+        // and load the system-wide ID from the word before the TSD slots.
+        const auto array = handle + ThreadContext::pthread_tsd_offset;
+        process.main_engine().write64(array - 8, ThreadContext::darwin_id(thread.identity));
         process.main_engine().fill_bytes(array, 0, ThreadContext::pthread_storage_size);
         process.main_engine().write64(array, handle);
         process.main_engine().write32(array + tsd_slots * 8, unfair_token(thread.identity));
@@ -545,6 +549,7 @@ struct DarwinThreads::Impl : std::enable_shared_from_this<Impl> {
     }
 
     void cleanup(ThreadContext& thread, Worker* worker = nullptr) {
+        thread.pthread_exiting = true;
         std::uint64_t handle = 0;
         {
             std::lock_guard lock(metadata);
@@ -627,12 +632,11 @@ struct DarwinThreads::Impl : std::enable_shared_from_this<Impl> {
         // terminators and atexit handlers run after this and still read it (mimalloc's process detach).
         if (thread.engine != &process.main_engine()) {
             set_engine_thread_readonly_pointer(*thread.engine, 0);
-            std::uint64_t array = 0;
             {
                 std::lock_guard lock(metadata);
-                if (const auto found = tsd_arrays.find(thread.identity); found != tsd_arrays.end()) { array = found->second; tsd_arrays.erase(found); }
+                tsd_arrays.erase(thread.identity);
             }
-            if (array) process.release_guest(array);
+            // The TSD is part of the handle, released after join or reap.
             thread.pthread_storage = 0;
             if (auto& cache = tsd_cache(); cache.owner == serial && cache.identity == thread.identity) cache = {};
         }
@@ -1259,11 +1263,24 @@ struct DarwinThreads::Impl : std::enable_shared_from_this<Impl> {
             m.write64(s.x[0], *cpu);
             s.x[0] = 0;
         });
+        add("___thread_selfid", [](auto& self, auto& s, auto&) {
+            s.x[0] = ThreadContext::darwin_id(self.process.current_thread()->identity);
+        });
+        add("_pthread_self_is_exiting_np", [](auto& self, auto& s, auto&) {
+            s.x[0] = self.process.current_thread()->pthread_exiting;
+        });
         add("_pthread_threadid_np", [](auto& self, auto& s, auto& m) {
             if (!accessible(m, s.x[1], 8)) { s.x[0] = einval; return; }
-            if (!s.x[0]) { m.write64(s.x[1], self.process.current_thread()->identity); s.x[0] = 0; return; }
+            if (!s.x[0] || ProcessContext::fork_child_guard()) {
+                if (s.x[0] && s.x[0] != self.self()) { s.x[0] = esrch; return; }
+                m.write64(s.x[1], ThreadContext::darwin_id(self.process.current_thread()->identity));
+                s.x[0] = 0;
+                return;
+            }
             std::lock_guard lock(self.metadata);
-            for (const auto& [identity, handle] : self.handles) if (handle == s.x[0]) { m.write64(s.x[1], identity); s.x[0] = 0; return; }
+            for (const auto& [identity, handle] : self.handles) if (handle == s.x[0]) {
+                m.write64(s.x[1], ThreadContext::darwin_id(identity)); s.x[0] = 0; return;
+            }
             s.x[0] = esrch;
         });
         // The size the thread asked for (the engine may round its stack up): the attribute's
@@ -2252,7 +2269,7 @@ struct DarwinThreads::ForkPeers::State {
                 !append(thread.errno_address, 8)) return false;
             if (suspended) {
                 if (thread.pthread_storage || thread.tlv_table || !thread.tls_blocks.empty()) return false;
-            } else if (!append(thread.pthread_storage, ThreadContext::pthread_storage_size) ||
+            } else if (thread.pthread_storage != worker->handle + ThreadContext::pthread_tsd_offset ||
                        memory.read64(thread.pthread_storage) != worker->handle) return false;
             if (thread.tlv_table && !append(thread.tlv_table, Impl::tlv_table_entries * 8)) return false;
             if (!thread.tls_blocks.empty() && images.empty()) images = owner->process.images();

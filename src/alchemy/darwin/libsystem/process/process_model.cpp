@@ -101,6 +101,7 @@ bool fork_child_may_call(std::string_view symbol) {
         "___strcat_chk", "___snprintf_chk", "___vsnprintf_chk", "___sprintf_chk", "___stack_chk_fail", "___chkstk_darwin",
         "__tlv_bootstrap", "_pthread_self", "_pthread_main_np", "_pthread_getspecific", "_pthread_setspecific",
         "_mach_absolute_time", "_mach_timebase_info",
+        "___thread_selfid", "_pthread_threadid_np", "_pthread_self_is_exiting_np",
         "_close", "_close$NOCANCEL", "_dup", "_dup2", "_fcntl", "_fcntl$NOCANCEL", "_open", "_open$NOCANCEL", "_openat",
         "_open_with_subsystem", "_stat_with_subsystem",
         "_read", "_read$NOCANCEL", "_write", "_write$NOCANCEL", "_ioctl", "_pipe", "_isatty", "_lseek",
@@ -1297,7 +1298,10 @@ void DarwinServices::Impl::install_process_services() {
                     m.read_bytes(parent_thread->pthread_storage, bytes);
                     const auto count = std::max(ThreadContext::objc_inline_count, parent_thread->objc_initializing_depth);
                     const auto extra = (count - ThreadContext::objc_inline_count) * 8ULL;
-                    child_thread->pthread_storage = context.allocate_guest(bytes.size() + extra, 16);
+                    // This in-process child keeps the parent's public pthread_t
+                    // but needs a private TSD and a distinct direct ID.
+                    child_thread->pthread_storage = context.allocate_guest(bytes.size() + extra + 16, 16) + 16;
+                    m.write64(child_thread->pthread_storage - 8, ThreadContext::darwin_id(child_thread->identity));
                     m.write_bytes(child_thread->pthread_storage, bytes);
                     if (parent_thread->owns_objc_storage(m)) {
                         child_thread->bind_objc_storage(m, count);
@@ -1324,7 +1328,7 @@ void DarwinServices::Impl::install_process_services() {
             overlay = previous_overlay; fork_child = previous_child; guard = previous_guard;
             if (child_thread->pthread_storage) {
                 set_engine_thread_readonly_pointer(*worker, 0);
-                context.release_guest(child_thread->pthread_storage);
+                context.release_guest(child_thread->pthread_storage - 16);
                 child_thread->pthread_storage = 0;
             }
             for (const auto& [module, address] : child_thread->tls_blocks) {
@@ -2286,7 +2290,8 @@ void DarwinServices::Impl::install_process_services() {
                         if (!EngineAdapter(context.calling_engine()).call(identify->address, lookup)) {
                             const auto identity = context.calling_engine().read64(cell);
                             std::lock_guard lock(mutex);
-                            real_timer_helper = identity;
+                            // Fork parking uses the scheduler's local identity.
+                            real_timer_helper = static_cast<std::uint32_t>(identity);
                         }
                     }
                 }
