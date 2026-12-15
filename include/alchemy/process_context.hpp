@@ -391,7 +391,10 @@ public:
     std::function<void(int)> signal_observed;
     // Called at guest provider boundaries only when the parent has posted a
     // signal. Delivery itself belongs to the guest's libSystem signal table.
-    std::function<void()> deliver_parent_signals;
+    std::function<bool()> deliver_parent_signals;
+    // Blocking providers may call this without locks between wait slices.
+    // A caught signal interrupts the wait. Blocked signals stay pending.
+    bool poll_parent_signals();
     // Called once the main executable's segments are mapped at their fixed
     // addresses (before its dependencies load): work that may allocate host
     // memory on other threads starts here, never before.

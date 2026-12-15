@@ -1,5 +1,7 @@
 #include <errno.h>
+#include <fcntl.h>
 #include <poll.h>
+#include <semaphore.h>
 #include <signal.h>
 #include <stdio.h>
 #include <sys/select.h>
@@ -9,8 +11,10 @@
 // Exercise signals that normally get ignored, resume, stop or terminate.
 static const int signals[] = {SIGURG, SIGCHLD, SIGCONT, SIGTSTP, SIGTTIN, SIGTTOU, SIGUSR1};
 static volatile sig_atomic_t caught;
+static volatile sig_atomic_t interrupt;
 
 static void capture(int signo) { caught = caught ? -1 : signo; }
+static void interrupt_wait(int signo) { interrupt = signo; }
 
 static int send_byte(int fd, unsigned char value) { return write(fd, &value, 1) == 1; }
 
@@ -37,6 +41,17 @@ static int interrupted(int events, int signo) {
 
 static int child(int events, int replies) {
     struct sigaction action = {0};
+    // An unlinked, empty semaphore cannot wake us accidentally. Signals
+    // must reach this provider even while the guest is blocked inside it.
+    char name[32];
+    snprintf(name, sizeof name, "/sdk-sig-%d", (int)getpid());
+    sem_t *empty = sem_open(name, O_CREAT | O_EXCL, 0600, 0U);
+    action.sa_handler = interrupt_wait;
+    if (empty == SEM_FAILED || sem_unlink(name) || sigaction(SIGUSR2, &action, NULL) ||
+        !send_byte(events, 'W')) return 51;
+    if (sem_wait(empty) != -1 || errno != EINTR || interrupt != SIGUSR2 ||
+        signal(SIGUSR2, SIG_IGN) == SIG_ERR || sem_trywait(empty) != -1 || errno != EAGAIN ||
+        sem_close(empty) || !send_byte(events, 'w')) return 52;
     action.sa_handler = capture;
     for (size_t i = 0; i < sizeof signals / sizeof signals[0]; ++i) {
         if (sigaction(signals[i], &action, NULL) || !interrupted(events, signals[i])) return 10 + signals[i];
@@ -77,6 +92,15 @@ static int wait_status(pid_t pid, int *status, int options) {
 }
 
 static int parent(pid_t pid, int events, int replies, int *status) {
+    if (receive_byte(events) != 'W') return 0;
+    // A signal sent between publishing readiness and entering sem_wait
+    // can run at the ordinary provider boundary. Retry that race.
+    struct pollfd ready = {events, POLLIN, 0};
+    for (int attempt = 0; attempt < 30; ++attempt) {
+        if (kill(pid, SIGUSR2)) return 0;
+        if (poll(&ready, 1, 100) == 1) break;
+    }
+    if (receive_byte(events) != 'w') return 0;
     for (size_t i = 0; i < sizeof signals / sizeof signals[0]; ++i) {
         int event = receive_byte(events);
         if (event != 'S') return 0;

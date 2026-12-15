@@ -602,6 +602,10 @@ bool ProcessContext::fast_path_allowed(std::string_view symbol) const {
     return !traced_call(symbol) && !perf::enabled();
 }
 
+bool ProcessContext::poll_parent_signals() {
+    return child_launch && process_tree::child_checkpoint() && deliver_parent_signals && deliver_parent_signals();
+}
+
 std::uint64_t ProcessContext::install_function(std::string symbol,
     transmute::GuestCallHandler handler, std::string library, const std::source_location& where) {
     if (registration_audit::enabled()) {
@@ -701,7 +705,7 @@ std::uint64_t ProcessContext::install_function(std::string symbol,
                 const ProcessContext* previous;
                 ~Restore() { active_child_provider = previous; }
             } restore{std::exchange(active_child_provider, child)};
-            if (process_tree::child_checkpoint() && child->deliver_parent_signals) child->deliver_parent_signals();
+            child->poll_parent_signals();
             inner(state, memory);
             return;
         }

@@ -1500,7 +1500,8 @@ DarwinServices::DarwinServices(ProcessContext& context) : impl_(std::make_shared
     install_image_check();
     install();
     if (context.child_launch) context.deliver_parent_signals = [weak = std::weak_ptr{impl_}] {
-        if (const auto services = weak.lock()) static_cast<void>(services->deliver_parent_signals());
+        if (const auto services = weak.lock()) return services->deliver_parent_signals();
+        return false;
     };
 }
 DarwinServices::~DarwinServices() = default;

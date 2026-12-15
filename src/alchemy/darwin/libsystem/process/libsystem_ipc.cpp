@@ -302,7 +302,7 @@ void install_libsystem_ipc(Provider& p) {
         const std::array semaphores{owner->wake.get()};
         bool consumed_wake{};
         while (!owner->take(consumed_wake)) {
-            if (process_exiting(process)) throw Errno{eintr};
+            if (process_exiting(process) || process.poll_parent_signals()) throw Errno{eintr};
             const auto wake = host::sync::wait_any(semaphores, 20'000'000);
             if (!wake && wake.error() != host::Error::timed_out) throw Errno{libsystem::darwin_errno(wake.error())};
             consumed_wake = static_cast<bool>(wake);
