@@ -141,6 +141,173 @@ static int check_channel(dispatch_queue_t queue, dispatch_semaphore_t done) {
     return 0;
 }
 
+static int check_path_channels(dispatch_queue_t queue, dispatch_semaphore_t done) {
+    char name[] = "/tmp/alchemy-io-XXXXXX";
+    int fd = mkstemp(name);
+    if (fd < 0 || close(fd) || unlink(name)) return 57;
+    struct state { int failed, cleanups; } state = {0}, *s = &state;
+    void (^cleanup)(int) = ^(int error) {
+        dispatch_assert_queue(queue);
+        if (error) s->failed = 1;
+        ++s->cleanups;
+        dispatch_semaphore_signal(done);
+    };
+    dispatch_io_t out = dispatch_io_create_with_path(DISPATCH_IO_RANDOM, name, O_CREAT | O_RDWR, 0600, queue, cleanup);
+    if (!out || dispatch_io_get_descriptor(out) != -1 || !access(name, F_OK)) return 58;
+    dispatch_io_barrier(out, ^{
+        if (dispatch_io_get_descriptor(out) < 0) s->failed = 1;
+        dispatch_semaphore_signal(done);
+    });
+    if (dispatch_semaphore_wait(done, deadline()) || s->failed || access(name, F_OK)) return 59;
+    dispatch_data_t bytes = dispatch_data_create("xyz", 3, NULL, DISPATCH_DATA_DESTRUCTOR_DEFAULT);
+    dispatch_io_write(out, 0, bytes, queue, ^(bool finished, dispatch_data_t remaining, int error) {
+        if (error || (finished && remaining && dispatch_data_get_size(remaining))) s->failed = 1;
+        if (finished) dispatch_semaphore_signal(done);
+    });
+    if (dispatch_semaphore_wait(done, deadline()) || s->failed) return 60;
+    dispatch_io_t in = dispatch_io_create_with_io(DISPATCH_IO_STREAM, out, queue, cleanup);
+    dispatch_release(out);
+    if (!in || dispatch_semaphore_wait(done, deadline()) || s->failed || s->cleanups != 1) return 61;
+    // The derived path channel owns an independent open after the first closes.
+    dispatch_io_set_low_water(in, 3);
+    dispatch_io_read(in, 0, 3, queue, ^(bool finished, dispatch_data_t data, int error) {
+        const void *buf = NULL;
+        size_t length = 0;
+        dispatch_data_t map = data ? dispatch_data_create_map(data, &buf, &length) : NULL;
+        if (error || !finished || length != 3 || memcmp(buf, "xyz", 3)) s->failed = 1;
+        if (map) dispatch_release(map);
+        if (finished) dispatch_semaphore_signal(done);
+    });
+    dispatch_release(in);
+    if (dispatch_semaphore_wait(done, deadline()) || dispatch_semaphore_wait(done, deadline()) ||
+        s->failed || s->cleanups != 2) return 62;
+
+    // A valid path that cannot be opened is an operation failure. The write
+    // returns the complete payload, and cleanup still reports success.
+    out = dispatch_io_create_with_path(DISPATCH_IO_RANDOM, name, O_CREAT | O_EXCL | O_RDWR, 0600, queue, cleanup);
+    if (!out) return 63;
+    dispatch_io_write(out, 0, bytes, queue, ^(bool finished, dispatch_data_t remaining, int error) {
+        if (!finished || error != EEXIST || !remaining || dispatch_data_get_size(remaining) != 3) s->failed = 1;
+        dispatch_semaphore_signal(done);
+    });
+    dispatch_release(bytes);
+    dispatch_release(out);
+    if (dispatch_semaphore_wait(done, deadline()) || dispatch_semaphore_wait(done, deadline()) ||
+        s->failed || s->cleanups != 3 || unlink(name)) return 64;
+
+    // A missing input path fails during setup, even with no operation queued.
+    in = dispatch_io_create_with_path(DISPATCH_IO_STREAM, name, O_RDONLY, 0, queue, ^(int error) {
+        if (error != ENOENT) s->failed = 1;
+        dispatch_semaphore_signal(done);
+    });
+    if (!in || dispatch_semaphore_wait(done, deadline()) || s->failed) return 65;
+    dispatch_release(in);
+    dispatch_sync(queue, ^{});
+    return dispatch_semaphore_wait(done, DISPATCH_TIME_NOW) ? 0 : 66;
+}
+
+static int check_shared_channels(dispatch_queue_t queue, dispatch_semaphore_t done) {
+    char name[] = "/tmp/alchemy-shared-io-XXXXXX";
+    int fd = mkstemp(name);
+    if (fd < 0 || unlink(name) || write(fd, "X", 1) != 1) return 67;
+    struct state { int failed, next, closed, returned; } state = {0}, *s = &state;
+    dispatch_io_t out = dispatch_io_create(DISPATCH_IO_RANDOM, fd, queue, ^(int error) {
+        if (error || close(fd)) s->failed = 1;
+        s->closed = 1;
+        dispatch_semaphore_signal(done);
+    });
+    dispatch_data_t bytes = dispatch_data_create("Q", 1, NULL, DISPATCH_DATA_DESTRUCTOR_DEFAULT);
+    dispatch_io_write(out, 0, bytes, queue, ^(bool finished, dispatch_data_t remaining, int error) {
+        if (error || remaining) s->failed = 1;
+        if (finished) dispatch_semaphore_signal(done);
+    });
+    dispatch_release(bytes);
+    if (dispatch_semaphore_wait(done, deadline()) || s->failed) return 68;
+    dispatch_io_t stream = dispatch_io_create_with_io(DISPATCH_IO_STREAM, out, queue, NULL);
+    dispatch_io_t sibling = dispatch_io_create(DISPATCH_IO_STREAM, fd, queue, NULL);
+    if (!stream || !sibling) return 69;
+    dispatch_release(out);
+    // The borrowed fd remains under control of the other channels. This
+    // barrier observes the random write relative to the original position.
+    dispatch_io_barrier(stream, ^{
+        char pair[2];
+        if (s->closed || pread(fd, pair, sizeof pair, 0) != 2 || memcmp(pair, "XQ", 2) ||
+            lseek(fd, 0, SEEK_CUR) != 1) s->failed = 1;
+    });
+    enum { count = 16 };
+    for (int i = 0; i < count; ++i) {
+        // Even a separately created channel shares the descriptor barrier.
+        if (i == count / 2) dispatch_io_barrier(sibling, ^{
+            if (lseek(fd, 0, SEEK_CUR) != 1 + (off_t)(count / 2 * sizeof(int))) s->failed = 1;
+        });
+        dispatch_data_t part = dispatch_data_create(&i, sizeof i, NULL, DISPATCH_DATA_DESTRUCTOR_DEFAULT);
+        dispatch_io_write(stream, 0, part, queue, ^(bool finished, dispatch_data_t remaining, int error) {
+            if (error || remaining || !finished || i != s->next++) s->failed = 1;
+        });
+        dispatch_release(part);
+    }
+    dispatch_release(sibling);
+    dispatch_io_barrier(stream, ^{
+        int records[count];
+        if (pread(fd, records, sizeof records, 1) != (ssize_t)sizeof records) s->failed = 1;
+        else for (int i = 0; i < count; ++i) if (records[i] != i) s->failed = 1;
+        dispatch_semaphore_signal(done);
+    });
+    if (dispatch_semaphore_wait(done, deadline()) || s->failed || s->closed || s->next != count) return 69;
+    dispatch_io_close(stream, 0);
+    if (dispatch_semaphore_wait(done, deadline()) || s->failed || !s->closed) return 70;
+    dispatch_sync(queue, ^{
+        dispatch_io_read(stream, 0, 1, queue, ^(bool finished, dispatch_data_t data, int error) {
+            if (!s->returned || !finished || data || error != ECANCELED) s->failed = 1;
+            dispatch_semaphore_signal(done);
+        });
+        s->returned = 1;
+    });
+    dispatch_release(stream);
+    return dispatch_semaphore_wait(done, deadline()) || s->failed ? 71 : 0;
+}
+
+static int check_channel_interval(dispatch_queue_t queue, dispatch_semaphore_t done) {
+    int fds[2];
+    if (pipe(fds) || write(fds[1], "I", 1) != 1) return 72;
+    struct state { int failed, partial, tick; } state = {0}, *s = &state;
+    dispatch_io_t invalid = dispatch_io_create(DISPATCH_IO_RANDOM, fds[0], queue, ^(int error) {
+        if (error != ESPIPE) s->failed = 1;
+        dispatch_semaphore_signal(done);
+    });
+    if (!invalid || dispatch_semaphore_wait(done, deadline()) || s->failed) return 73;
+    dispatch_release(invalid);
+
+    // The writer remains open, so the one available byte is below the water
+    // mark. A strict interval delivers it, then an empty progress callback.
+    dispatch_io_t in = dispatch_io_create(DISPATCH_IO_STREAM, fds[0], queue, ^(int error) {
+        if (error) s->failed = 1;
+        dispatch_semaphore_signal(done);
+    });
+    dispatch_io_set_low_water(in, 2);
+    dispatch_io_set_interval(in, 10 * NSEC_PER_MSEC, DISPATCH_IO_STRICT_INTERVAL);
+    dispatch_io_read(in, 0, 2, queue, ^(bool finished, dispatch_data_t part, int error) {
+        if (finished) {
+            if (part || error != ECANCELED) s->failed = 1;
+            dispatch_semaphore_signal(done);
+        } else if (error || !part) {
+            s->failed = 1;
+            dispatch_io_close(in, DISPATCH_IO_STOP);
+        } else if (dispatch_data_get_size(part)) {
+            if (s->partial || dispatch_data_get_size(part) != 1) s->failed = 1;
+            s->partial = 1;
+        } else if (s->partial) {
+            s->tick = 1;
+            dispatch_io_close(in, DISPATCH_IO_STOP);
+        }
+    });
+    if (dispatch_semaphore_wait(done, deadline())) return 74;
+    dispatch_release(in);
+    if (dispatch_semaphore_wait(done, deadline()) || s->failed || !s->partial || !s->tick ||
+        close(fds[0]) || close(fds[1])) return 75;
+    return 0;
+}
+
 static int ordered_writes(dispatch_queue_t queue, dispatch_semaphore_t done) {
     char name[] = "/tmp/alchemy-dispatch-XXXXXX";
     int fd = mkstemp(name);
@@ -334,6 +501,12 @@ int main(void) {
     int error = check_source_lifetime(queue, done);
     if (error) return error;
     error = check_channel(queue, done);
+    if (error) return error;
+    error = check_path_channels(queue, done);
+    if (error) return error;
+    error = check_shared_channels(queue, done);
+    if (error) return error;
+    error = check_channel_interval(queue, done);
     if (error) return error;
     error = check_convenience_io(queue, done);
     if (error) return error;

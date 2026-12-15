@@ -5,10 +5,12 @@
 
 #include <algorithm>
 #include <array>
+#include <chrono>
 #include <deque>
 #include <map>
 #include <optional>
 #include <sstream>
+#include <utility>
 #include <vector>
 
 // Dispatch objects as Objective-C objects (OS_OBJECT_USE_OBJC). On macOS a
@@ -35,9 +37,9 @@
 // dispatch_data_t (copied, at most the high-water mark and, before the end, at
 // least the low-water mark at a time), and the cleanup handler runs on the
 // channel's queue once the channel is closed (or released) and no operation is
-// pending. Descriptor ownership stays with the caller, except for a path
-// channel's own descriptor, closed at cleanup. Deliveries are not paced by
-// dispatch_io_set_interval: data is handed over as it is read. dispatch_read
+// pending. Related descriptor channels defer cleanup until they all close.
+// Each path channel opens its own descriptor lazily. Strict intervals also
+// deliver progress while a stream is waiting for readiness. dispatch_read
 // and dispatch_write preserve file position order and enqueue completions
 // in submission order once the descriptor's outstanding operations finish.
 namespace alchemy::gui::completion_kit {
@@ -49,17 +51,33 @@ constexpr std::uint64_t io_stream = 0, io_random = 1, io_stop = 1;
 constexpr std::uint32_t error_canceled = 89;   // ECANCELED
 constexpr std::uint64_t chunk = 64 * 1024;
 
+struct ChannelPath {
+    std::string name;
+    std::uint64_t flags{}, mode{};
+};
+
+struct ChannelGroup {
+    std::size_t users{1}, running{};
+    bool barrier{}, reading{}, writing{};
+    std::deque<Address> waiting;
+    std::vector<std::pair<Address, Address>> cleanups;   // retained queue, copied block
+};
+
 struct Channel {
     std::int32_t descriptor{-1};
     std::uint64_t type{};
     Address queue{}, cleanup{};   // retained queue, copied block (0 when none)
     std::uint64_t references{1}, pending{};
     bool closed{}, stopped{}, cleaned{};
-    bool owned{};                 // a path channel's descriptor, closed at cleanup
-    std::uint32_t open_error{};   // a path channel whose open failed: every operation and the cleanup report it
-    std::uint64_t high_water{UINT64_MAX}, low_water{}, interval{};
-    std::vector<Address> barriers;   // copied blocks waiting for pending operations to finish
-    std::shared_ptr<std::mutex> stream_gate{std::make_shared<std::mutex>()};
+    std::shared_ptr<const ChannelPath> path;
+    std::shared_ptr<ChannelGroup> group;
+    std::uint32_t setup_error{}, open_error{};
+    std::int64_t origin{};   // random offsets are relative to the file position at creation
+    std::uint32_t kind{};
+    [[nodiscard]] bool duplex() const { return kind == 0140000U || kind == 0020000U; }
+    std::uint64_t barrier_thread{};
+    std::uint64_t high_water{UINT64_MAX}, low_water{1024 * 1024}, interval{};
+    bool strict_interval{};
 };
 
 struct Operation {
@@ -70,6 +88,8 @@ struct Operation {
     std::int32_t descriptor{-1};   // dispatch_read / dispatch_write: the descriptor (no channel)
     std::uint32_t error{};
     std::uint64_t written{};
+    bool barrier{};
+    std::uint64_t high_water{UINT64_MAX}, low_water{}, interval{};
 };
 
 struct DescriptorIO {
@@ -80,15 +100,13 @@ struct DescriptorIO {
 struct Channels {
     std::mutex mutex;
     std::map<Address, Channel> objects;
+    std::map<std::int32_t, std::shared_ptr<ChannelGroup>> descriptors;
     std::map<Address, Operation> operations;
     std::map<std::int32_t, DescriptorIO> outstanding;
     Address next{1};
     Address io_class{};
-    Address read_entry{}, deliver_entry{}, cleanup_entry{}, oneshot_entry{}, deliver_pair_entry{}, barrier_entry{};
+    Address read_entry{}, deliver_entry{}, cleanup_entry{}, oneshot_entry{}, deliver_pair_entry{};
 };
-
-// The pending handler call that deliver_entry runs on the target queue.
-struct Delivery { Address block{}; bool done{}; Address data{}; std::uint32_t error{}; };
 
 } // namespace
 
@@ -105,7 +123,7 @@ void install_dispatch_objects(Support& support) {
     const auto concurrent = support.declare_class("OS_dispatch_queue_concurrent", "OS_dispatch_queue", libsystem);
     const auto global = support.declare_class("OS_dispatch_queue_global", "OS_dispatch_queue", libsystem);
     const auto attribute = support.declare_class("OS_dispatch_queue_attr", "OS_dispatch_object", libsystem);
-    const auto group = support.declare_class("OS_dispatch_group", "OS_dispatch_object", libsystem);
+    const auto group_class = support.declare_class("OS_dispatch_group", "OS_dispatch_object", libsystem);
     const auto source = support.declare_class("OS_dispatch_source", "OS_dispatch_object", libsystem);
     const auto semaphore = support.declare_class("OS_dispatch_semaphore", "OS_dispatch_object", libsystem);
     static_cast<void>(object_class);
@@ -174,7 +192,7 @@ void install_dispatch_objects(Support& support) {
     classes.main_queue = main;
     classes.global_queue = global;
     classes.queue_attribute = attribute;
-    classes.group = group;
+    classes.group = group_class;
     classes.source = source;
     classes.semaphore = semaphore;
     set_dispatch_object_classes(support.process, classes);
@@ -184,11 +202,22 @@ void install_dispatch_objects(Support& support) {
         static_cast<void>(support.call(libsystem, sync ? "_dispatch_sync_f" : "_dispatch_async_f", {target, context, function}));
     };
     const auto global_queue = [&support] { return support.call(libsystem, "_dispatch_get_global_queue", {0, 0}); };
-    // Runs the cleanup handler once the channel is closed and idle; caller
-    // must not hold the mutex.
-    const auto maybe_cleanup = [&support, channels, submit](Address object) {
-        Address queue_object{}, block{};
-        std::uint32_t error{};
+    const auto enqueue_cleanup = [channels, submit](Address target, Address block, std::uint32_t error) {
+        Address id{};
+        {
+            std::lock_guard lock(channels->mutex);
+            id = channels->next++;
+            auto& cleanup = channels->operations[id];
+            cleanup.queue = target;
+            cleanup.handler = block;
+            cleanup.error = error;
+        }
+        submit(target, channels->cleanup_entry, id, false);
+    };
+    // The cleanup block of a caller-owned fd may close it. Defer all
+    // such blocks until the last related channel relinquishes the fd.
+    const auto maybe_cleanup = [&support, channels, enqueue_cleanup](Address object) {
+        std::vector<std::pair<Address, Address>> cleanups;
         std::int32_t owned_descriptor{-1};
         {
             std::lock_guard lock(channels->mutex);
@@ -197,24 +226,17 @@ void install_dispatch_objects(Support& support) {
             auto& value = found->second;
             if (!value.closed || value.pending || value.cleaned) return;
             value.cleaned = true;
-            queue_object = value.queue;
-            block = std::exchange(value.cleanup, 0);
-            error = value.open_error;
-            if (value.owned && value.descriptor >= 0) owned_descriptor = std::exchange(value.descriptor, -1);
+            if (value.path) owned_descriptor = std::exchange(value.descriptor, -1);
+            if (value.cleanup) value.group->cleanups.emplace_back(value.queue, std::exchange(value.cleanup, 0));
+            if (!--value.group->users) {
+                if (const auto it = channels->descriptors.find(value.descriptor);
+                    it != channels->descriptors.end() && it->second == value.group)
+                    channels->descriptors.erase(it);
+                cleanups.swap(value.group->cleanups);
+            }
         }
         if (owned_descriptor >= 0) static_cast<void>(support.call(libsystem, "_close", {static_cast<Address>(owned_descriptor)}));
-        if (block) {
-            // cleanup_handler(int error): 0 after an orderly close.
-            auto delivery = std::make_shared<Delivery>();
-            delivery->block = block;
-            Address id{};
-            {
-                std::lock_guard lock(channels->mutex);
-                id = channels->next++;
-                channels->operations.emplace(id, Operation{object, queue_object, block, 0, 0, error, false});
-            }
-            submit(queue_object, channels->cleanup_entry, id, false);
-        }
+        for (const auto& [target, block] : cleanups) enqueue_cleanup(target, block, 0);
     };
     const auto release_channel = [&support, channels, maybe_cleanup](Address object) {
         bool destroy{};
@@ -275,8 +297,9 @@ void install_dispatch_objects(Support& support) {
             operation = found->second;
             channels->operations.erase(found);
         }
-        static_cast<void>(invoke_block(support, operation.handler, {operation.length}));
+        static_cast<void>(invoke_block(support, operation.handler, {operation.error}));
         block_release(support, operation.handler);
+        static_cast<void>(support.call(libsystem, "_dispatch_release", {operation.queue}));
         s.x[0] = 0;
     }, "alchemy.internal");
     // Hands one handler call to the operation's queue and waits for it, so
@@ -290,68 +313,182 @@ void install_dispatch_objects(Support& support) {
         m.write64(record + 24, error);
         submit(operation.queue, channels->deliver_entry, record, true);
     };
-    const auto finish = [&support, channels, maybe_cleanup, release_channel, submit](const Operation& operation) {
-        block_release(support, operation.handler);
-        static_cast<void>(support.call(libsystem, "_dispatch_release", {operation.queue}));
-        std::vector<Address> barriers;
-        Address queue_object{};
+    // Reserve stream positions at admission. A worker-side mutex would let a
+    // later write win the race, and could strand every worker behind one read.
+    // A barrier blocks both directions and all random operations in the group.
+    const auto schedule = [channels, submit, global_queue](const std::shared_ptr<ChannelGroup>& group) {
+        std::vector<std::pair<Address, Address>> ready;
         {
             std::lock_guard lock(channels->mutex);
-            if (const auto found = channels->objects.find(operation.channel); found != channels->objects.end()) {
-                if (!--found->second.pending) barriers.swap(found->second.barriers);
-                queue_object = found->second.queue;
+            if (group->barrier) return;
+            for (auto it = group->waiting.begin(); it != group->waiting.end();) {
+                const auto& operation = channels->operations.at(*it);
+                const auto& channel = channels->objects.at(operation.channel);
+                if (operation.barrier) {
+                    if (group->running) break;
+                    group->barrier = true;
+                } else if (channel.path && channel.descriptor < 0 && !channel.open_error && group->running) {
+                    break;   // only one worker may perform the initial open
+                } else if (channel.type == io_stream) {
+                    auto& active = channel.duplex() && operation.write ? group->writing : group->reading;
+                    if (active) { ++it; continue; }
+                    active = true;
+                }
+                ++group->running;
+                ready.emplace_back(operation.barrier ? operation.queue : 0, *it);
+                it = group->waiting.erase(it);
+                if (group->barrier) break;
             }
         }
-        for (const auto barrier : barriers) submit(queue_object, channels->barrier_entry, barrier, false);
+        for (const auto& [target, id] : ready)
+            submit(target ? target : global_queue(), channels->read_entry, id, false);
+    };
+    const auto finish = [&support, channels, maybe_cleanup, release_channel, schedule](const Operation& operation) {
+        block_release(support, operation.handler);
+        static_cast<void>(support.call(libsystem, "_dispatch_release", {operation.queue}));
+        std::shared_ptr<ChannelGroup> group;
+        {
+            std::lock_guard lock(channels->mutex);
+            auto& channel = channels->objects.at(operation.channel);
+            group = channel.group;
+            --channel.pending;
+            --group->running;
+            if (operation.barrier) {
+                group->barrier = false;
+                channel.barrier_thread = 0;
+            } else if (channel.type == io_stream) {
+                (channel.duplex() && operation.write ? group->writing : group->reading) = false;
+            }
+        }
+        schedule(group);
         maybe_cleanup(operation.channel);
         release_channel(operation.channel);   // the reference the operation held
     };
-    channels->read_entry = support.process.install_function("___alchemy_completion_dispatch_io_run", [&support, channels, deliver, finish](CpuState& s, GuestMemory& m) {
+    // Only the first worker, or the channel's own barrier, can open a path.
+    // A failure here belongs to the I/O operation. Setup errors, in contrast,
+    // have already been submitted to the cleanup handler at creation.
+    const auto open_path = [&support, channels](Address object) {
+        std::shared_ptr<const ChannelPath> path;
+        {
+            std::lock_guard lock(channels->mutex);
+            const auto& channel = channels->objects.at(object);
+            if (!channel.path || channel.descriptor >= 0 || channel.setup_error || channel.open_error || channel.stopped) return;
+            path = channel.path;
+        }
+        GuestBlock name(support, path->name);
+        CallRegs registers{};
+        registers.x[0] = name;
+        registers.x[1] = path->flags;
+        registers.push_variadic(path->mode);
+        std::int32_t descriptor{};
+        std::uint32_t error{};
+        do {
+            descriptor = static_cast<std::int32_t>(support.call(libsystem, "_open", registers).x0);
+            error = descriptor < 0 ? guest_errno(support) : 0;
+        } while (error == alchemy::libsystem::darwin::eintr && !support.process.requested_exit());
+        std::lock_guard lock(channels->mutex);
+        auto& channel = channels->objects.at(object);
+        channel.descriptor = descriptor;
+        channel.open_error = error;
+    };
+    channels->read_entry = support.process.install_function("___alchemy_completion_dispatch_io_run", [&support, channels, deliver, finish, open_path](CpuState& s, GuestMemory& m) {
         Operation operation;
         std::int32_t descriptor{};
         std::uint64_t type{}, high_water{UINT64_MAX}, low_water{};
         std::uint32_t open_error{};
-        std::shared_ptr<std::mutex> stream_gate;
+        bool pipe{};
         {
             std::lock_guard lock(channels->mutex);
             const auto found = channels->operations.find(s.x[0]);
             if (found == channels->operations.end()) fail("dispatch I/O operation without its record");
             operation = found->second;
             channels->operations.erase(found);
+        }
+        if (!operation.channel) {
+            // Closed channels still deliver asynchronously, even when called
+            // from the same serial queue as the completion handler.
+            static_cast<void>(invoke_block(support, operation.handler, {1, operation.data, error_canceled}));
+            if (operation.data) static_cast<void>(support.call(libsystem, "_dispatch_release", {operation.data}));
+            block_release(support, operation.handler);
+            static_cast<void>(support.call(libsystem, "_dispatch_release", {operation.queue}));
+            s.x[0] = 0;
+            return;
+        }
+        if (operation.barrier) {
+            const auto thread = support.process.current_thread()->identity;
+            {
+                std::lock_guard lock(channels->mutex);
+                channels->objects.at(operation.channel).barrier_thread = thread;
+            }
+            static_cast<void>(invoke_block(support, operation.handler, {}));
+            finish(operation);
+            s.x[0] = 0;
+            return;
+        }
+        open_path(operation.channel);
+        {
+            std::lock_guard lock(channels->mutex);
             const auto& channel = channels->objects.at(operation.channel);
             descriptor = channel.descriptor;
             type = channel.type;
-            open_error = channel.open_error;
-            high_water = std::max<std::uint64_t>(1, channel.high_water);
-            low_water = channel.low_water;
-            stream_gate = channel.stream_gate;
+            open_error = channel.setup_error ? channel.setup_error : channel.open_error;
+            pipe = channel.kind == 0010000U;
+            high_water = operation.high_water;
+            low_water = operation.low_water;
+            if (!open_error && type == io_random) {
+                if (operation.offset > INT64_MAX - channel.origin) open_error = alchemy::libsystem::darwin::einval;
+                else operation.offset += channel.origin;
+            }
         }
-        std::unique_lock<std::mutex> stream_lock;
-        if (type == io_stream && stream_gate) stream_lock = std::unique_lock<std::mutex>(*stream_gate);
         const auto stopped = [&] {
             std::lock_guard lock(channels->mutex);
             return channels->objects.at(operation.channel).stopped;
         };
-        const auto wait_stream_ready = [&](std::uint32_t events) -> std::uint32_t {
-            if (type != io_stream) return 0;
+        using Clock = std::chrono::steady_clock;
+        auto last_tick = operation.interval ? Clock::now() : Clock::time_point{};
+        const auto wait_ready = [&](std::uint32_t events, const auto& on_interval) -> std::uint32_t {
+            if (type != io_stream && !operation.interval) return 0;
             GuestBlock pollfd_buf(support, 8, false);
             for (;;) {
                 if (stopped() || support.process.requested_exit()) return error_canceled;
+                std::uint64_t timeout = 20;
+                if (operation.interval) {
+                    auto elapsed = static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(Clock::now() - last_tick).count());
+                    if (elapsed >= operation.interval) {
+                        on_interval();
+                        if (stopped() || support.process.requested_exit()) return error_canceled;
+                        last_tick = Clock::now();
+                        elapsed = 0;
+                    }
+                    timeout = std::min(timeout, 1 + (operation.interval - elapsed - 1) / 1000000);
+                }
+                if (type != io_stream) return 0;
                 m.write32(pollfd_buf, static_cast<std::uint32_t>(descriptor));
                 m.write32(pollfd_buf + 4, events);
-                const auto ready = static_cast<std::int64_t>(support.call(libsystem, "_poll", {pollfd_buf, 1, 20}));
+                const auto ready = static_cast<std::int32_t>(support.call(libsystem, "_poll", {pollfd_buf, 1, timeout}));
                 if (ready < 0) {
                     const auto err = guest_errno(support);
-                    if (err == 4) continue;   // EINTR
+                    if (err == alchemy::libsystem::darwin::eintr) continue;
                     return err;
                 }
                 if (ready > 0) return 0;
             }
         };
         std::uint32_t error{};
+        const auto retry = [&](std::uint32_t code) {
+            return code == alchemy::libsystem::darwin::eintr || (type == io_stream && code == alchemy::libsystem::darwin::eagain);
+        };
+        const auto invalid_offset = [&](std::uint64_t progress) {
+            return type == io_random && (operation.offset < 0 || progress > static_cast<std::uint64_t>(INT64_MAX - operation.offset));
+        };
+        if (stopped()) open_error = error_canceled;
+        if (!open_error && type == io_stream) {
+            const auto flags = static_cast<std::int32_t>(support.call(libsystem, "_fcntl", {static_cast<Address>(descriptor), 3}));
+            if (flags < 0) open_error = guest_errno(support);
+            else if ((flags & 3) == (operation.write ? 0 : 1)) open_error = alchemy::libsystem::darwin::ebadf;
+        }
         if (open_error) {
-            const auto empty = support.process.resolve(libsystem, "__dispatch_data_empty");
-            deliver(operation, true, operation.write ? operation.data : (empty ? empty->address : 0), open_error);
+            deliver(operation, true, operation.data, open_error);
             if (operation.write) static_cast<void>(support.call(libsystem, "_dispatch_release", {operation.data}));
         } else if (!operation.write) {
             GuestBlock buffer(support, chunk, false);
@@ -361,19 +498,24 @@ void install_dispatch_objects(Support& support) {
             std::uint64_t held_size{};
             const auto hand_over = [&](bool done, std::uint32_t code) {
                 const auto empty = support.process.resolve(libsystem, "__dispatch_data_empty");
-                deliver(operation, done, held ? held : (empty ? empty->address : 0), code);
+                deliver(operation, done, held ? held : (!code && empty ? empty->address : 0), code);
                 if (held) static_cast<void>(support.call(libsystem, "_dispatch_release", {held}));
                 held = 0; held_size = 0;
             };
             while (consumed < operation.length) {
-                if (stopped()) { error = error_canceled; break; }
-                const auto want = std::min({chunk, high_water - std::min(high_water, held_size), operation.length - consumed});
-                if (!want) { hand_over(false, 0); continue; }   // the high-water mark is reached
-                if (const auto wait_err = wait_stream_ready(1 /*POLLIN*/)) { error = wait_err; break; }
+                if (stopped() || support.process.requested_exit()) { error = error_canceled; break; }
+                if (invalid_offset(consumed)) { error = alchemy::libsystem::darwin::einval; break; }
+                if (const auto wait_err = wait_ready(1 /*POLLIN*/, [&] { hand_over(false, 0); })) { error = wait_err; break; }
+                const auto want = std::min({chunk, high_water - held_size, operation.length - consumed});
                 const auto count = static_cast<std::int64_t>(type == io_random
                     ? support.call(libsystem, "_pread", {static_cast<Address>(descriptor), buffer, want, static_cast<Address>(operation.offset + static_cast<std::int64_t>(consumed))})
                     : support.call(libsystem, "_read", {static_cast<Address>(descriptor), buffer, want}));
-                if (count < 0) { error = guest_errno(support); break; }
+                if (count < 0) {
+                    const auto code = guest_errno(support);
+                    if (retry(code)) continue;
+                    error = code;
+                    break;
+                }
                 if (count == 0) break;   // end of file
                 consumed += static_cast<std::uint64_t>(count);
                 const auto data = support.call(libsystem, "_dispatch_data_create", {buffer, static_cast<Address>(count), 0, 0});
@@ -384,22 +526,42 @@ void install_dispatch_objects(Support& support) {
                     held = joined;
                 } else held = data;
                 held_size += static_cast<std::uint64_t>(count);
-                if (held_size >= std::max<std::uint64_t>(low_water, 1)) hand_over(false, 0);
+                if (consumed < operation.length && held_size >= std::max<std::uint64_t>(low_water, 1)) hand_over(false, 0);
             }
+            // EOF and errors each have a separate terminal delivery. Hand off
+            // bytes below the low-water mark first, even on a short read.
+            if (consumed < operation.length && held) hand_over(false, 0);
             hand_over(true, error);
         } else {
             GuestBlock pointer(support, 16);
             const auto map = support.call(libsystem, "_dispatch_data_create_map", {operation.data, pointer, pointer + 8});
             const auto bytes = m.read64(pointer), size = m.read64(pointer + 8);
-            std::uint64_t written{};
+            std::uint64_t written{}, reported{};
+            const auto report_progress = [&] {
+                const auto tail = support.call(libsystem, "_dispatch_data_create_subrange", {operation.data, written, size - written});
+                deliver(operation, false, tail, 0);
+                static_cast<void>(support.call(libsystem, "_dispatch_release", {tail}));
+                reported = written;
+            };
             while (written < size) {
-                if (stopped()) { error = error_canceled; break; }
-                if (const auto wait_err = wait_stream_ready(4 /*POLLOUT*/)) { error = wait_err; break; }
+                if (stopped() || support.process.requested_exit()) { error = error_canceled; break; }
+                if (invalid_offset(written)) { error = alchemy::libsystem::darwin::einval; break; }
+                if (const auto wait_err = wait_ready(4 /*POLLOUT*/, report_progress)) { error = wait_err; break; }
+                // POLLOUT guarantees PIPE_BUF bytes. A larger blocking write
+                // could otherwise strand a DISPATCH_IO_STOP behind a full pipe.
+                const auto want = std::min({pipe ? std::uint64_t{512} : chunk, size - written, high_water - (written - reported)});
                 const auto count = static_cast<std::int64_t>(type == io_random
-                    ? support.call(libsystem, "_pwrite", {static_cast<Address>(descriptor), bytes + written, size - written, static_cast<Address>(operation.offset + static_cast<std::int64_t>(written))})
-                    : support.call(libsystem, "_write", {static_cast<Address>(descriptor), bytes + written, size - written}));
-                if (count < 0) { error = guest_errno(support); break; }
+                    ? support.call(libsystem, "_pwrite", {static_cast<Address>(descriptor), bytes + written, want, static_cast<Address>(operation.offset + static_cast<std::int64_t>(written))})
+                    : support.call(libsystem, "_write", {static_cast<Address>(descriptor), bytes + written, want}));
+                if (count < 0) {
+                    const auto code = guest_errno(support);
+                    if (retry(code)) continue;
+                    error = code;
+                    break;
+                }
+                if (!count) { error = alchemy::libsystem::darwin::eio; break; }
                 written += static_cast<std::uint64_t>(count);
+                if (written < size && written - reported >= low_water) report_progress();
             }
             // The data not written, when the write ended early.
             Address remaining{};
@@ -409,134 +571,172 @@ void install_dispatch_objects(Support& support) {
             if (remaining) static_cast<void>(support.call(libsystem, "_dispatch_release", {remaining}));
             static_cast<void>(support.call(libsystem, "_dispatch_release", {operation.data}));
         }
-        if (stream_lock.owns_lock()) stream_lock.unlock();
         finish(operation);
         s.x[0] = 0;
     }, "alchemy.internal");
 
-    // dispatch_io_t dispatch_io_create(dispatch_io_type_t, dispatch_fd_t, dispatch_queue_t, void (^cleanup)(int))
-    support.function(libsystem, "_dispatch_io_create", [&support, channels](CpuState& s, GuestMemory& m) {
+    const auto validate_mode = [](Channel& channel, std::uint32_t mode) {
+        const auto kind = mode & 0170000U;
+        channel.kind = kind;
+        if (kind == 0040000U) channel.setup_error = alchemy::libsystem::darwin::eisdir;
+        else if (channel.type == io_random && (kind == 0010000U || kind == 0140000U)) channel.setup_error = 29;   // ESPIPE
+    };
+    const auto inspect_descriptor = [&support, validate_mode](Channel& channel) {
+        GuestBlock info(support, 144, false);
+        const auto fd = static_cast<Address>(channel.descriptor);
+        if (static_cast<std::int32_t>(support.call(libsystem, "_fstat", {fd, info})) < 0) {
+            channel.setup_error = guest_errno(support);
+            return;
+        }
+        validate_mode(channel, support.memory().read32(info + 4));
+        if (channel.type == io_random && !channel.setup_error) {
+            channel.origin = static_cast<std::int64_t>(support.call(libsystem, "_lseek", {fd, 0, 1}));
+            if (channel.origin < 0) channel.setup_error = guest_errno(support);
+        }
+    };
+    const auto publish_channel = [&support, channels, enqueue_cleanup](Channel channel, Address target, Address cleanup, GuestMemory& m) {
+        channel.queue = target;
+        static_cast<void>(support.call(libsystem, "_dispatch_retain", {target}));
+        channel.cleanup = block_copy(support, cleanup);
+        // A pending cleanup can outlive the channel, including its queue reference.
+        if (channel.cleanup) static_cast<void>(support.call(libsystem, "_dispatch_retain", {target}));
+        const auto error = channel.setup_error;
+        const auto failed = error ? std::exchange(channel.cleanup, 0) : 0;
+        const auto object = support.process.allocate_guest(32, 16);
+        m.fill_bytes(object, 0, 32);
+        m.write64(object, channels->io_class);
+        {
+            std::lock_guard lock(channels->mutex);
+            // Direct creations on the same borrowed fd participate in the
+            // same barriers, just like dispatch_io_create_with_io siblings.
+            if (!channel.group && !channel.path && !channel.setup_error) {
+                auto& shared = channels->descriptors[channel.descriptor];
+                if (!shared) shared = std::make_shared<ChannelGroup>();
+                else ++shared->users;
+                channel.group = shared;
+            }
+            if (!channel.group) channel.group = std::make_shared<ChannelGroup>();
+            channels->objects.emplace(object, std::move(channel));
+        }
+        if (failed) enqueue_cleanup(target, failed, error);
+        return object;
+    };
+    support.function(libsystem, "_dispatch_io_create", [inspect_descriptor, publish_channel](CpuState& s, GuestMemory& m) {
         if (s.x[0] != io_stream && s.x[0] != io_random) { s.x[0] = 0; return; }
         if (!s.x[2]) fail("dispatch_io_create with a NULL queue");
         Channel channel;
         channel.type = s.x[0];
         channel.descriptor = static_cast<std::int32_t>(s.x[1]);
-        channel.queue = s.x[2];
-        static_cast<void>(support.call(libsystem, "_dispatch_retain", {channel.queue}));
-        channel.cleanup = block_copy(support, s.x[3]);
-        const auto object = support.process.allocate_guest(32, 16);
-        m.fill_bytes(object, 0, 32);
-        m.write64(object, channels->io_class);
-        { std::lock_guard lock(channels->mutex); channels->objects.emplace(object, channel); }
-        s.x[0] = object;
+        inspect_descriptor(channel);
+        s.x[0] = publish_channel(std::move(channel), s.x[2], s.x[3], m);
     });
-    const auto start = [&support, channels, submit, global_queue](Operation operation) {
-        Address id{};
-        {
+    const auto start = [&support, channels, submit, schedule](Operation operation) {
+        if (operation.barrier) {
             std::lock_guard lock(channels->mutex);
-            const auto found = channels->objects.find(operation.channel);
-            if (found == channels->objects.end()) fail("dispatch I/O on an unknown channel");
-            if (found->second.closed) return false;
-            ++found->second.pending;
-            ++found->second.references;
-            id = channels->next++;
+            operation.queue = channels->objects.at(operation.channel).queue;
         }
         operation.handler = block_copy(support, operation.handler);
         static_cast<void>(support.call(libsystem, "_dispatch_retain", {operation.queue}));
         if (operation.data) static_cast<void>(support.call(libsystem, "_dispatch_retain", {operation.data}));
-        { std::lock_guard lock(channels->mutex); channels->operations.emplace(id, operation); }
-        submit(global_queue(), channels->read_entry, id, false);
-        return true;
-    };
-    const auto closed_error = [&support, channels, submit](Address target, Address handler) {
-        // An operation on a closed channel completes at once with ECANCELED.
-        GuestBlock record(support, 32);
-        auto& m = support.memory();
-        m.write64(record, handler);
-        m.write64(record + 8, 1);
-        m.write64(record + 16, 0);
-        m.write64(record + 24, error_canceled);
-        submit(target, channels->deliver_entry, record, true);
+        Address id{};
+        std::shared_ptr<ChannelGroup> group;
+        {
+            std::lock_guard lock(channels->mutex);
+            const auto found = channels->objects.find(operation.channel);
+            if (found == channels->objects.end()) fail("dispatch I/O on an unknown channel");
+            auto& channel = found->second;
+            id = channels->next++;
+            if (channel.closed && !operation.barrier) {
+                operation.channel = 0;
+            } else {
+                ++channel.pending;
+                ++channel.references;
+                operation.high_water = channel.high_water;
+                operation.low_water = channel.low_water;
+                // Ordinary progress already delivers as soon as the low-water
+                // mark is reached. Only these cases can need an earlier tick.
+                if (channel.strict_interval || !channel.low_water) operation.interval = channel.interval;
+                group = channel.group;
+                group->waiting.push_back(id);
+            }
+            channels->operations.emplace(id, operation);
+        }
+        if (group) schedule(group);
+        else submit(operation.queue, channels->read_entry, id, false);
     };
     // void dispatch_io_read(dispatch_io_t, off_t, size_t, dispatch_queue_t, handler)
-    support.function(libsystem, "_dispatch_io_read", [start, closed_error](CpuState& s, GuestMemory&) {
+    support.function(libsystem, "_dispatch_io_read", [start](CpuState& s, GuestMemory&) {
         if (!s.x[4]) fail("dispatch_io_read with a NULL handler");
-        Operation operation{s.x[0], s.x[3], s.x[4], 0, static_cast<std::int64_t>(s.x[1]), s.x[2], false};
-        if (!start(operation)) closed_error(s.x[3], s.x[4]);
+        start({s.x[0], s.x[3], s.x[4], 0, static_cast<std::int64_t>(s.x[1]), s.x[2], false});
     });
     // void dispatch_io_write(dispatch_io_t, off_t, dispatch_data_t, dispatch_queue_t, handler)
-    support.function(libsystem, "_dispatch_io_write", [start, closed_error](CpuState& s, GuestMemory&) {
+    support.function(libsystem, "_dispatch_io_write", [start](CpuState& s, GuestMemory&) {
         if (!s.x[4] || !s.x[2]) fail("dispatch_io_write with a NULL handler or data");
-        Operation operation{s.x[0], s.x[3], s.x[4], s.x[2], static_cast<std::int64_t>(s.x[1]), 0, true};
-        if (!start(operation)) closed_error(s.x[3], s.x[4]);
+        start({s.x[0], s.x[3], s.x[4], s.x[2], static_cast<std::int64_t>(s.x[1]), 0, true});
     });
-    // dispatch_io_t dispatch_io_create_with_path(type, const char* path, int oflag, mode_t mode,
-    // dispatch_queue_t, void (^cleanup)(int)): the channel opens the path now and owns the
-    // descriptor; a failed open makes every operation and the cleanup report its errno.
-    support.function(libsystem, "_dispatch_io_create_with_path", [&support, channels](CpuState& s, GuestMemory& m) {
+    // Validate without creating or truncating the file. Only an operation or a
+    // barrier requesting the descriptor should cause a path channel to open.
+    support.function(libsystem, "_dispatch_io_create_with_path", [&support, validate_mode, publish_channel](CpuState& s, GuestMemory& m) {
         if (s.x[0] != io_stream && s.x[0] != io_random) { s.x[0] = 0; return; }
         if (!s.x[4]) fail("dispatch_io_create_with_path with a NULL queue");
         if (!s.x[1] || m.read8(s.x[1]) != '/') { s.x[0] = 0; return; }   // an absolute path is required
         Channel channel;
         channel.type = s.x[0];
-        CallRegs registers{};
-        registers.x[0] = s.x[1]; registers.x[1] = s.x[2];
-        registers.push_variadic(static_cast<std::uint64_t>(static_cast<std::uint16_t>(s.x[3])));
-        const auto descriptor = static_cast<std::int32_t>(support.call(libsystem, "_open", registers).x0);
-        if (descriptor < 0) channel.open_error = guest_errno(support);
-        else { channel.descriptor = descriptor; channel.owned = true; }
-        channel.queue = s.x[4];
-        static_cast<void>(support.call(libsystem, "_dispatch_retain", {channel.queue}));
-        channel.cleanup = block_copy(support, s.x[5]);
-        const auto object = support.process.allocate_guest(32, 16);
-        m.fill_bytes(object, 0, 32);
-        m.write64(object, channels->io_class);
-        { std::lock_guard lock(channels->mutex); channels->objects.emplace(object, channel); }
-        s.x[0] = object;
+        channel.path = std::make_shared<ChannelPath>(ChannelPath{c_string(m, s.x[1]), s.x[2], static_cast<std::uint16_t>(s.x[3])});
+        GuestBlock info(support, 144, false);
+        const auto stat = (s.x[2] & 0x100U) ? "_lstat" : "_stat";   // O_NOFOLLOW
+        if (static_cast<std::int32_t>(support.call(libsystem, stat, {s.x[1], info})) >= 0) {
+            validate_mode(channel, m.read32(info + 4));
+        } else {
+            channel.setup_error = guest_errno(support);
+            const std::string_view path = channel.path->name;
+            if ((s.x[2] & 0x200U) && path.back() != '/') {   // O_CREAT
+                GuestBlock parent(support, path.substr(0, std::max<std::size_t>(1, path.rfind('/'))));
+                if (static_cast<std::int32_t>(support.call(libsystem, "_stat", {parent, info})) >= 0) {
+                    if ((m.read32(info + 4) & 0170000U) == 0040000U) {
+                        channel.setup_error = 0;
+                        validate_mode(channel, 0100000U);
+                    } else channel.setup_error = alchemy::libsystem::darwin::enotdir;
+                }
+            }
+        }
+        s.x[0] = publish_channel(std::move(channel), s.x[4], s.x[5], m);
     });
-    // dispatch_io_t dispatch_io_create_with_io(type, dispatch_io_t, queue, cleanup): a channel on
-    // the other channel's descriptor (owned by neither).
-    support.function(libsystem, "_dispatch_io_create_with_io", [&support, channels](CpuState& s, GuestMemory& m) {
+    // A derived path channel reopens its own descriptor. A derived descriptor
+    // channel instead shares the original's serialization and cleanup lifetime.
+    support.function(libsystem, "_dispatch_io_create_with_io", [channels, validate_mode, inspect_descriptor, publish_channel](CpuState& s, GuestMemory& m) {
         if (s.x[0] != io_stream && s.x[0] != io_random) { s.x[0] = 0; return; }
         if (!s.x[2]) fail("dispatch_io_create_with_io with a NULL queue");
         Channel channel;
+        channel.type = s.x[0];
         {
             std::lock_guard lock(channels->mutex);
             const auto found = channels->objects.find(s.x[1]);
             if (found == channels->objects.end()) fail("dispatch_io_create_with_io of an unknown channel");
-            if (found->second.closed) { s.x[0] = 0; return; }
-            channel.descriptor = found->second.descriptor;
-            channel.open_error = found->second.open_error;
+            const auto& original = found->second;
+            if (original.closed) channel.setup_error = error_canceled;
+            else if (original.setup_error) channel.setup_error = original.setup_error;
+            else if (original.open_error) channel.setup_error = original.open_error;
+            else {
+                validate_mode(channel, original.kind);
+                if (original.path) channel.path = original.path;
+                else if (!channel.setup_error) {
+                    channel.descriptor = original.descriptor;
+                    channel.group = original.group;
+                    ++channel.group->users;
+                }
+            }
         }
-        channel.type = s.x[0];
-        channel.queue = s.x[2];
-        static_cast<void>(support.call(libsystem, "_dispatch_retain", {channel.queue}));
-        channel.cleanup = block_copy(support, s.x[3]);
-        const auto object = support.process.allocate_guest(32, 16);
-        m.fill_bytes(object, 0, 32);
-        m.write64(object, channels->io_class);
-        { std::lock_guard lock(channels->mutex); channels->objects.emplace(object, channel); }
-        s.x[0] = object;
+        if (!channel.path && !channel.setup_error) inspect_descriptor(channel);
+        s.x[0] = publish_channel(std::move(channel), s.x[2], s.x[3], m);
     });
-    // void dispatch_io_barrier(dispatch_io_t, dispatch_block_t): runs once the operations
-    // enqueued before it finished (on the channel's queue).
-    channels->barrier_entry = support.process.install_function("___alchemy_completion_dispatch_io_barrier", [&support](CpuState& s, GuestMemory&) {
-        static_cast<void>(invoke_block(support, s.x[0], {}));
-        block_release(support, s.x[0]);
-        s.x[0] = 0;
-    }, "alchemy.internal");
-    support.function(libsystem, "_dispatch_io_barrier", [&support, channels, submit](CpuState& s, GuestMemory&) {
+    support.function(libsystem, "_dispatch_io_barrier", [start](CpuState& s, GuestMemory&) {
         if (!s.x[1]) fail("dispatch_io_barrier with a NULL block");
-        const auto copy = block_copy(support, s.x[1]);
-        Address queue_object{};
-        {
-            std::lock_guard lock(channels->mutex);
-            const auto found = channels->objects.find(s.x[0]);
-            if (found == channels->objects.end()) fail("dispatch_io_barrier of an unknown channel");
-            if (found->second.pending) { found->second.barriers.push_back(copy); return; }
-            queue_object = found->second.queue;
-        }
-        submit(queue_object, channels->barrier_entry, copy, false);
+        Operation barrier;
+        barrier.channel = s.x[0];
+        barrier.handler = s.x[1];
+        barrier.barrier = true;
+        start(barrier);
     });
     // dispatch_io_set_high_water / _set_low_water(channel, size_t) and
     // dispatch_io_set_interval(channel, uint64_t interval, flags).
@@ -549,7 +749,10 @@ void install_dispatch_objects(Support& support) {
             auto& value = found->second;
             if (which == 0) { value.high_water = s.x[1] ? s.x[1] : 1; if (value.low_water > value.high_water) value.low_water = value.high_water; }
             else if (which == 1) { value.low_water = s.x[1]; if (value.high_water < value.low_water) value.high_water = value.low_water; }
-            else value.interval = s.x[1];
+            else {
+                value.interval = s.x[1];
+                value.strict_interval = (s.x[2] & 1) != 0;
+            }
         });
     // The operation owns the copied handler, queue and result until delivery.
     // A suspended completion queue must not stall later I/O on the same fd.
@@ -723,11 +926,19 @@ void install_dispatch_objects(Support& support) {
         }
         maybe_cleanup(s.x[0]);
     });
-    support.function(libsystem, "_dispatch_io_get_descriptor", [channels](CpuState& s, GuestMemory&) {
+    support.function(libsystem, "_dispatch_io_get_descriptor", [&support, channels, open_path](CpuState& s, GuestMemory&) {
+        const auto thread = support.process.current_thread()->identity;
+        bool request_open{};
+        {
+            std::lock_guard lock(channels->mutex);
+            const auto found = channels->objects.find(s.x[0]);
+            if (found == channels->objects.end()) fail("dispatch_io_get_descriptor of an unknown channel");
+            request_open = !found->second.closed && found->second.group->barrier && found->second.barrier_thread == thread;
+        }
+        if (request_open) open_path(s.x[0]);
         std::lock_guard lock(channels->mutex);
-        const auto found = channels->objects.find(s.x[0]);
-        if (found == channels->objects.end()) fail("dispatch_io_get_descriptor of an unknown channel");
-        s.x[0] = found->second.closed ? static_cast<Address>(static_cast<std::int64_t>(-1)) : static_cast<Address>(static_cast<std::uint32_t>(found->second.descriptor));
+        const auto& channel = channels->objects.at(s.x[0]);
+        s.x[0] = channel.closed || channel.setup_error ? UINT64_MAX : static_cast<Address>(channel.descriptor);
     });
 }
 
