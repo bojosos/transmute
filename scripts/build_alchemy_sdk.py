@@ -158,6 +158,7 @@ def verify(sdk, temp, engine, compiler, linker, env, blender_source, llvm_source
         *([(tests / "mach_threads.c", ["-std=c11"], [], "SDK Mach threads passed")] if process_fork else []),
         (tests / "thread_cancel.c", ["-std=c11"], [], "SDK pthread cancellation passed"),
         (tests / "thread_main_exit.c", ["-std=c11"], [], "SDK pthread main exit passed"),
+        (tests / "thread_backlog.c", ["-std=c11"], [], "SDK pthread backlog passed"),
         (tests / "collections_ui.m", ["-fno-objc-exceptions"], ["Foundation", "AppKit"], "SDK collections UI passed"),
         (tests / "operations.m", ["-fblocks", "-fno-objc-exceptions"], ["Foundation"], "SDK operations passed"),
         (tests / "bitmap.m", ["-fno-objc-exceptions"], ["AppKit", "Foundation", "CoreGraphics"], "SDK AppKit bitmap passed"),
