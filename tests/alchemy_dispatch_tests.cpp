@@ -173,6 +173,75 @@ void test_worker_start_failure() {
     f.call("_dispatch_release", {queue});
 }
 
+void test_timer_start_failure() {
+    Fixture f;
+    const auto queue = f.call("_dispatch_queue_create", {0, 0});
+    const auto refs = [&] { return alchemy::dispatch_object_info(f.process, queue).value().references; };
+    unsigned copies{}, releases{}, calls{};
+    const auto body = f.process.install_function("test_delayed_block", [&](auto& s, auto&) {
+        ++calls; s.x[0] = 0;
+    });
+    const auto block = f.process.allocate_guest(32);
+    f.engine.write64(block + 16, body);
+    static_cast<void>(f.process.install_function("__Block_copy", [&](auto&, auto&) { ++copies; }));
+    static_cast<void>(f.process.install_function("__Block_release", [&](auto& s, auto&) {
+        require(s.x[0] == block && refs() != 0, "timer released the wrong block or lost its queue");
+        ++releases; s.x[0] = 0;
+    }));
+    // Capture successful starts and enter them explicitly. A late thread from
+    // a failed detach must not service a subsequent launch.
+    bool allow_start{}, fail_detach{}, reentered{};
+    std::uint64_t entry{}, argument{};
+    static_cast<void>(f.process.install_function("_pthread_create", [&](auto& s, auto& memory) {
+        if (!allow_start) { s.x[0] = 35; return; } // Darwin EAGAIN
+        allow_start = false;
+        if (!reentered) {
+            // A pthread introspection hook can call dispatch before create returns.
+            f.rejected([&] { f.call("_dispatch_after_f", {0, queue, 0, body}); }, "nested timer start succeeded");
+            reentered = true;
+        }
+        entry = s.x[2]; argument = s.x[3];
+        memory.write64(s.x[0], 42); s.x[0] = 0;
+    }));
+    static_cast<void>(f.process.install_function("_pthread_detach", [&](auto& s, auto&) {
+        if (fail_detach) throw std::runtime_error("test detach failure");
+        s.x[0] = 0;
+    }));
+    const auto submit = [&] { f.call("_dispatch_after", {0, queue, block}); };
+    f.rejected(submit, "timer creation failure was swallowed");
+    require(copies == 1 && releases == 1 && refs() == 1, "failed timer retained block or queue");
+    const auto pressure = f.symbol("__dispatch_source_type_memorypressure");
+    for (unsigned i = 0; i < 2; ++i) {
+        f.rejected([&] { f.call("_dispatch_source_create", {pressure, 0, 1, queue}); },
+                   "failed poll timer prevented a fresh launch");
+        require(refs() == 1, "failed poll timer retained its source target");
+    }
+
+    allow_start = fail_detach = true;
+    f.rejected(submit, "timer detach failure was swallowed");
+    const auto stale = argument;
+    allow_start = true; fail_detach = false;
+    submit();
+    static_cast<void>(f.engine.invoke_callback(entry, stale));
+    require(reentered && copies == 3 && releases == 2 && refs() == 2, "stale timer claimed the retry");
+    // The timer hands the block to the queue. Worker startup fails, so the
+    // queue must keep the block while the timer gives up its queue reference.
+    f.rejected([&] { static_cast<void>(f.engine.invoke_callback(entry, argument)); }, "expected worker failure");
+    require(refs() == 1 && releases == 2 && !calls, "timer handoff lost block ownership");
+    f.call("_dispatch_suspend", {queue});
+    f.call("_dispatch_set_target_queue", {queue, f.symbol("__dispatch_main_q")});
+    f.call("_dispatch_resume", {queue});
+    f.call("__dispatch_main_queue_callback_4CF");
+    require(calls == 1 && releases == 3, "timer retry lost or duplicated work");
+
+    f.process.request_exit(0);
+    submit(); // EAGAIN during shutdown drops the work without throwing.
+    require(copies == 4 && releases == 4 && refs() == 1, "exiting timer leaked pending work");
+    f.call("_dispatch_release", {queue});
+    f.process.release_guest(block);
+    require(!alchemy::dispatch_has_fork_state(f.process), "rejected timer left dispatch state behind");
+}
+
 void test_pending_teardown() {
     std::weak_ptr<unsigned> lifetime;
     unsigned calls{};
@@ -391,7 +460,7 @@ void test_object_semantics() {
 int main() {
     try {
         test_counting_and_ownership(); test_deadlines(); test_concurrent_waiters(); test_queues(); test_object_semantics();
-        test_worker_start_failure(); test_pending_teardown(); test_shutdown();
+        test_worker_start_failure(); test_timer_start_failure(); test_pending_teardown(); test_shutdown();
         std::cout << "Alchemy dispatch tests passed\n"; return 0;
     } catch (const std::exception& error) { std::cerr << error.what() << '\n'; return 1; }
 }

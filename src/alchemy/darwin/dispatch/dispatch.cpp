@@ -262,7 +262,8 @@ struct Dispatch : std::enable_shared_from_this<Dispatch> {
     // One timer guest thread serves dispatch_after and timer sources.
     std::map<std::uint64_t, TimerTask> timers;
     std::uint64_t next_timer{1};
-    bool timer_running{};
+    std::thread::id timer_starter{};
+    std::uint64_t timer_running{};   // launch id of the accepted service
     bool mach_watching{};            // the Mach source watcher task runs
     bool polling{};                  // the memory-pressure / process poll timer is armed
     std::int64_t kqueue{-1};         // READ/WRITE/VNODE sources: their kqueue (udata = source)
@@ -620,28 +621,48 @@ struct Dispatch : std::enable_shared_from_this<Dispatch> {
     }
 
     // ---- timer thread -----------------------------------------------------------
-    void schedule_timer(std::uint64_t when, std::function<void()> fire, std::function<void()> drop) {
-        bool start{};
-        {
-            std::lock_guard lock(metadata);
-            timers.emplace(next_timer++, TimerTask{when, std::move(fire), std::move(drop)});
-            if (!timer_running) start = timer_running = true;
-        }
-        timer_changed.notify_all();
-        if (!start) return;
-        bool started{};
-        try { started = spawn(timer_entry, 0); }
-        catch (...) { std::lock_guard lock(metadata); timer_running = false; throw; }
-        if (!started) { std::lock_guard lock(metadata); timer_running = false; }
-    }
-    void timer_service() {
+    // Publish a timer only after its service has started. Concurrent submitters
+    // can retry a failed launch without inheriting the rejected timer.
+    bool schedule_timer(std::uint64_t when, std::function<void()> fire, std::function<void()> drop,
+                        bool* pending = nullptr) {
         std::unique_lock lock(metadata);
+        const auto id = next_timer++;
+        if (!timer_running) {
+            // A pthread introspection hook can itself submit a timer. Let it
+            // start the service; the outer launch then exits as a duplicate.
+            const auto caller = std::this_thread::get_id();
+            timer_changed.wait(lock, [&] { return timer_starter == std::thread::id{} || timer_starter == caller; });
+            if (!timer_running) {
+                const auto previous = std::exchange(timer_starter, caller);
+                lock.unlock();
+                bool started{};
+                std::exception_ptr error;
+                attempt(error, [&] { started = spawn(timer_entry, id); });
+                lock.lock();
+                timer_starter = previous;
+                timer_changed.notify_all();
+                if (error) std::rethrow_exception(error);
+                if (!started) return false; // Exiting. The caller still owns the work.
+                if (!timer_running) timer_running = id;
+            }
+        }
+        if (pending && *pending) return true;
+        timers.emplace(id, TimerTask{when, std::move(fire), std::move(drop)});
+        if (pending) *pending = true;
+        timer_changed.notify_one();
+        return true;
+    }
+    void timer_service(std::uint64_t launch) {
+        std::unique_lock lock(metadata);
+        // A guest pthread can enter before detach returns, or after it threw.
+        timer_changed.wait(lock, [this] { return timer_starter == std::thread::id{}; });
+        if (timer_running != launch) return;
         auto idle_since = std::chrono::steady_clock::now();
         for (;;) {
             if (exiting()) {
                 auto pending = std::move(timers);
                 timers.clear();
-                timer_running = false;
+                timer_running = 0;
                 lock.unlock();
                 for (auto& [id, task] : pending) { static_cast<void>(id); if (task.drop) task.drop(); }
                 return;
@@ -656,13 +677,13 @@ struct Dispatch : std::enable_shared_from_this<Dispatch> {
             if (!due.empty()) {
                 lock.unlock();
                 try { for (auto& task : due) task.fire(); }
-                catch (...) { lock.lock(); timer_running = false; throw; }
+                catch (...) { lock.lock(); timer_running = 0; throw; }
                 lock.lock();
                 idle_since = std::chrono::steady_clock::now();
                 continue;
             }
             if (!timers.empty()) idle_since = std::chrono::steady_clock::now();
-            else if (std::chrono::steady_clock::now() - idle_since >= idle_period) { timer_running = false; return; }
+            else if (std::chrono::steady_clock::now() - idle_since >= idle_period) { timer_running = 0; return; }
             timer_changed.wait_for(lock, std::chrono::nanoseconds(wait));
         }
     }
@@ -1121,13 +1142,28 @@ struct Dispatch : std::enable_shared_from_this<Dispatch> {
 
     void after(std::uint64_t when, std::uint64_t address, Work work) {
         if (when == forever) { discard(work); return; } // DISPATCH_TIME_FOREVER never fires.
-        static_cast<void>(queue(address));
-        reference(address, true); // Pending timers keep their queue.
-        try {
-            schedule_timer(when,
-                [this, address, work] { async(address, work); reference(address, false); },
-                [this, address, work] { discard(work); reference(address, false); });
-        } catch (...) { reference(address, false); throw; }
+        bool retained{}, scheduled{};
+        std::exception_ptr error;
+        attempt(error, [&] {
+            static_cast<void>(queue(address));
+            reference(address, true); // Pending timers keep their queue.
+            retained = true;
+            scheduled = schedule_timer(when,
+                [this, address, work] { finish_after(address, work, true); },
+                [this, address, work] { finish_after(address, work, false); });
+        });
+        if (!scheduled) {
+            attempt(error, [&] { discard(work); });
+            if (retained) attempt(error, [&] { reference(address, false); });
+        }
+        if (error) std::rethrow_exception(error);
+    }
+    void finish_after(std::uint64_t address, const Work& work, bool submit) {
+        std::exception_ptr error;
+        // async owns the block even if activating its queue subsequently fails.
+        attempt(error, [&] { if (submit) async(address, work); else discard(work); });
+        attempt(error, [&] { reference(address, false); });
+        if (error) std::rethrow_exception(error);
     }
 
     // ---- suspension and context -------------------------------------------------
@@ -1497,7 +1533,18 @@ struct Dispatch : std::enable_shared_from_this<Dispatch> {
         try { std::lock_guard lock(metadata); sources.emplace(source->address, source); }
         catch (...) { reference(target, false); process.release_guest(source->address); throw; }
         if (mach) watch_mach();
-        if (kind == SourceType::memory_pressure || kind == SourceType::vm_pressure || kind == SourceType::proc) start_polling();
+        if (kind == SourceType::memory_pressure || kind == SourceType::vm_pressure || kind == SourceType::proc) {
+            std::exception_ptr error;
+            bool started{};
+            attempt(error, [&] { started = start_polling(); });
+            if (!started) {
+                { std::lock_guard lock(metadata); retire_source(*source); }
+                process.release_guest(source->address);
+                attempt(error, [&] { run_destructors(); });
+                if (error) std::rethrow_exception(error);
+                return 0;
+            }
+        }
         if (kind == SourceType::read || kind == SourceType::write || kind == SourceType::vnode) {
             // The kernel refuses the descriptor: the source is cancelled (libdispatch).
             if (!kevent_change(*source, 1 | (kind == SourceType::vnode ? 0x20 : 0x80))) {
@@ -1669,18 +1716,16 @@ struct Dispatch : std::enable_shared_from_this<Dispatch> {
         if (!pressure) return 1;
         return *pressure == host::system::Pressure::critical ? 4 : *pressure == host::system::Pressure::warning ? 2 : 1;
     }
-    void start_polling() {
+    bool start_polling() {
         {
             std::lock_guard lock(metadata);
             if (!pressure_level) pressure_level = memory_pressure_level();   // the baseline: no event for it
-            if (polling) return;
-            polling = true;
         }
-        arm_poll();
+        return arm_poll(true);
     }
-    void arm_poll() {
-        schedule_timer(deadline(Clock::uptime, now(Clock::uptime), 250'000'000), [this] { poll_sources(); },
-                       [this] { std::lock_guard lock(metadata); polling = false; });
+    bool arm_poll(bool initial = false) {
+        return schedule_timer(deadline(Clock::uptime, now(Clock::uptime), 250'000'000), [this] { poll_sources(); },
+                              [this] { std::lock_guard lock(metadata); polling = false; }, initial ? &polling : nullptr);
     }
     void poll_sources() {
         const auto level = memory_pressure_level();
@@ -2117,7 +2162,7 @@ void Dispatch::install_queues() {
         owned->worker(); state.x[0] = 0;
     }, "alchemy.internal");
     timer_entry = process.install_function("__alchemy_dispatch_timer", [owned](auto& state, auto&) {
-        owned->timer_service(); state.x[0] = 0;
+        owned->timer_service(state.x[0]); state.x[0] = 0;
     }, "alchemy.internal");
     // void dispatch_queue_set_width(dispatch_queue_t, long width) (SPI): how many items a private concurrent queue
     // runs at once: a count, or DISPATCH_QUEUE_WIDTH_ACTIVE_CPUS (-1), _MAX_PHYSICAL_CPUS (-2) or
@@ -2540,7 +2585,8 @@ bool dispatch_has_fork_state(ProcessContext& context) {
         !dispatch->dispatch_blocks.empty() || !dispatch->object_contexts.empty() || !dispatch->finalizers.empty() ||
         !dispatch->pending_destructors.empty() || !dispatch->pending_target_releases.empty() ||
         !dispatch->draining.empty() || !dispatch->tasks.empty() || !dispatch->timers.empty() ||
-        dispatch->timer_running || dispatch->mach_watching || dispatch->kqueue_watching || dispatch->polling) return true;
+        dispatch->timer_starter != std::thread::id{} || dispatch->timer_running || dispatch->mach_watching ||
+        dispatch->kqueue_watching || dispatch->polling) return true;
     // Other providers hold their own locks while calling into dispatch.
     const auto providers = dispatch->object_providers;
     lock.unlock();
