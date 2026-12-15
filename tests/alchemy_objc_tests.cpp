@@ -924,30 +924,47 @@ void test_initialization_observers() {
             current == std::vector<Address>{1, 2, 3} && future == current,
             "reentrant registration lost or duplicated a class notification");
 }
-void test_concurrent_initialization() {
+void test_concurrent_initialization(bool nested) {
     Fixture f; std::atomic<unsigned> count{};
     const auto cls = f.runtime.register_native_class("Initialized", f.runtime.find_class("NSObject"));
+    const auto target = nested ? f.runtime.register_native_class("InitializedChild", cls) : cls;
+    const auto sel = f.runtime.selector("answer");
+    const auto target_meta = f.engine.read64(target);
     std::atomic<unsigned> observed{};
     const auto observer = f.engine.register_guest_call([&](auto& s, auto&) {
-        if (s.x[0] == 0x77 && s.x[1] == cls) ++observed;
+        if (s.x[0] == 0x77 && s.x[1] == target) ++observed;
     });
+    std::atomic<unsigned> child_count{};
+    Address recursive{}, repeated{}, early_cache{};
+    if (nested) {
+        static_cast<void>(f.runtime.add_native_method(target, "initialize", [&](auto&, auto&) {
+            ++child_count;
+            recursive = f.runtime.send(target, sel).x0;
+        }, true, "v@:"));
+    }
     std::int32_t initial{}, donated{};
-    std::atomic<bool> ready{};
+    std::atomic<bool> ready{}, returned{};
     const auto signal = [&] { ready.store(true); ready.notify_one(); };
-    static_cast<void>(f.runtime.add_native_method(cls, "initialize", [&](auto&, auto&) {
+    static_cast<void>(f.runtime.add_native_method(cls, "initialize", [&](auto&, auto& memory) {
         const auto thread = f.process.current_thread();
         initial = thread->effective_priority();
         ++count;
+        if (nested) {
+            // The owner can use the subclass after its callback returns.
+            // A cached IMP would allow a second thread to enter too soon.
+            static_cast<void>(f.runtime.send(target, sel));
+            repeated = f.runtime.send(target, sel).x0;
+            early_cache = memory.read64(target_meta + 16);
+        }
         signal();
         // Check the donation while the higher-priority caller is actually
         // blocked. A broken implementation must not hang the test.
         const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
-        while ((donated = thread->effective_priority()) == initial && std::chrono::steady_clock::now() < deadline)
+        while ((donated = thread->effective_priority()) == initial && !returned && std::chrono::steady_clock::now() < deadline)
             std::this_thread::yield();
     }, true));
     static_cast<void>(f.runtime.add_native_method(cls, "answer", [](auto& s, auto&) { s.x[0] = 27; }, true));
     const auto send = f.process.resolve(alchemy::objc_library, "_objc_msgSend")->address;
-    const auto sel = f.runtime.selector("answer");
     auto first = f.engine.fork_thread(send, 0), second = f.engine.fork_thread(send, 0);
     auto background = f.process.thread(*first);
     background->requested_qos = 0x09;
@@ -966,9 +983,11 @@ void test_concurrent_initialization() {
         require(background->effective_priority() == 37, "nested scope cleared the outer donation");
     }
     std::array<Address, 2> results{};
+    std::array<std::exception_ptr, 2> failures{};
     std::thread a([&] {
         const std::array<Address, 2> args{cls, sel};
-        results[0] = first->invoke_callback(send, args);
+        try { results[0] = first->invoke_callback(send, args); }
+        catch (...) { failures[0] = std::current_exception(); }
         signal(); // also unblock the test if +initialize was incorrectly skipped
     });
     ready.wait(false);
@@ -976,14 +995,84 @@ void test_concurrent_initialization() {
     try { f.call("__objc_addWillInitializeClassFunc", {observer, 0x77}); }
     catch (...) { registration_error = std::current_exception(); }
     const auto immediate = observed.load();
-    std::thread b([&] { const std::array<Address, 2> args{cls, sel}; results[1] = second->invoke_callback(send, args); });
+    std::thread b([&] {
+        const std::array<Address, 2> args{target, sel};
+        try { results[1] = second->invoke_callback(send, args); }
+        catch (...) { failures[1] = std::current_exception(); }
+        returned = true;
+    });
     a.join(); b.join();
+    for (const auto& error : failures) if (error) std::rethrow_exception(error);
     if (registration_error) std::rethrow_exception(registration_error);
     require(immediate == 1 && observed == 1, "concurrent registration missed or repeated the active initializer");
     require(results[0] == 27 && results[1] == 27 && count == 1, "concurrent class initialization ran twice");
     require(initial == 4 && donated == 37 && background->effective_priority() == 4,
             "initializer did not temporarily inherit the blocked caller's priority");
+    if (nested) {
+        require(child_count == 1 && recursive == 27 && repeated == 27, "owner recursion repeated or lost a subclass initializer");
+        require(!early_cache && (!f.engine.read64(f.engine.read64(cls) + 16) || f.engine.read64(target_meta + 16)),
+                "nested subclass dispatch cache published out of order");
+    }
     f.process.release_thread(*first); f.process.release_thread(*second);
+}
+void test_nested_initializer_failure(bool guest_exception) {
+    Fixture f;
+    const auto parent = f.runtime.register_native_class("ThrowingParent", f.runtime.find_class("NSObject"));
+    const auto child = f.runtime.register_native_class("PendingChild", parent);
+    const auto leaf = f.runtime.register_native_class("PendingLeaf", child);
+    const auto sibling = f.runtime.register_native_class("PendingSibling", parent);
+    const auto initialize = f.runtime.selector("initialize"), message = f.runtime.selector("class");
+    unsigned outer{}, inner{}, resumed{};
+    for (const auto cls : {child, sibling}) {
+        static_cast<void>(f.runtime.add_native_method(cls, "initialize", [&](auto& s, auto&) {
+            ++inner;
+            if (s.x[0] == child) require(f.runtime.send(leaf, message).x0 == leaf, "nested leaf send");
+        }, true, "v@:"));
+    }
+    const auto imp = f.engine.register_guest_call([&](auto& s, auto&) {
+        ++outer;
+        require(s.x[0] == parent && s.x[1] == initialize, "initializer ABI");
+        for (const auto cls : {child, sibling})
+            require(f.runtime.send(cls, message).x0 == cls, "recursive send from parent initializer");
+        if (!guest_exception) throw std::runtime_error("host initializer failed");
+    });
+    require(f.call("_class_addMethod", {f.engine.read64(parent), initialize, imp, f.string("v@:")}),
+            "install guest initializer");
+    const auto primary = f.process.allocate_guest(8);
+    if (guest_exception) {
+        // Model the guest exception boundary's non-null primary result and
+        // resume entry. The provider must only redirect the triggering send.
+        constexpr auto library = "/usr/lib/libc++abi.dylib";
+        alchemy::ImageRuntimeInfo image;
+        image.name = library;
+        image.header = image.begin = primary;
+        image.end = primary + 8;
+        f.process.publish_image(std::move(image));
+        static_cast<void>(f.process.install_function("___alchemy_objc_run_initializer", [&](auto& s, auto&) {
+            require(s.x[0] == imp, "unexpected guarded initializer");
+            const std::array<Address, 2> args{s.x[1], s.x[2]};
+            static_cast<void>(f.engine.invoke_callback(imp, args));
+            s.x[0] = primary;
+        }, library));
+        static_cast<void>(f.process.install_function("___alchemy_objc_resume_initializer", [&](auto& s, auto&) {
+            require(s.x[0] == primary, "lost primary during initializer unwind");
+            ++resumed;
+        }, library));
+        require(f.call("_objc_msgSend", {parent, message}) == primary && resumed == 1, "guest exception did not resume");
+    }
+    for (const auto cls : {parent, child, leaf, sibling}) {
+        if (guest_exception) {
+            require(f.call("_objc_msgSend", {cls, message}) == cls, "guest throw left an initializer unfinished");
+        } else {
+            bool failed{};
+            try { f.call("_objc_msgSend", {cls, message}); }
+            catch (const std::runtime_error& e) {
+                failed = std::string_view(e.what()).find("host initializer failed") != std::string_view::npos;
+            }
+            require(failed, "host failure permitted an initialized subclass");
+        }
+    }
+    require(outer == 1 && inner == 3 && resumed == (guest_exception ? 1u : 0u), "initializer failure replayed callbacks");
 }
 void test_class_pair_lifetime_and_imp_lookup() {
     std::string log;
@@ -2512,7 +2601,10 @@ int main() {
         test_main_queue_dealloc();
         test_initializing_thread_data();
         test_initialization_observers();
-        test_concurrent_initialization();
+        test_concurrent_initialization(false);
+        test_concurrent_initialization(true);
+        test_nested_initializer_failure(false);
+        test_nested_initializer_failure(true);
         test_class_pair_lifetime_and_imp_lookup();
         test_inherited_properties(); test_method_reflection(); test_method_implementation_hooks(); test_dynamic_registration();
         test_protected_transaction_rollback();

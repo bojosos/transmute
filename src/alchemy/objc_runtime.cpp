@@ -300,11 +300,16 @@ struct ObjcRuntime::Impl {
         std::vector<std::string> native_protocols; // add_native_protocol names, matched when queried.
         std::mutex initialize_mutex;
         std::condition_variable initialize_changed;
-        enum class State { fresh, running, complete, failed } state{State::fresh};
+        enum class State { fresh, running, waiting_super, complete, failed } state{State::fresh};
+        bool initializing() const { return state == State::running || state == State::waiting_super; }
         std::thread::id owner;
         ThreadContext::PriorityScope* initializer_priority{}; // protected by initialize_mutex
         std::exception_ptr initialize_error;
-        std::atomic<bool> initialized{}; // +initialize finished; metaclasses are always initialized.
+        // Only the initializer's owner links and drains pending subclasses.
+        // Class records remain stable even on disposal (retired_classes).
+        Class* pending_children{};
+        Class* pending_sibling{};
+        std::atomic<bool> initialized{}; // This class and its superclasses are ready for cached dispatch.
         // Method cache published at address + 16 (runtime lock).
         Address cache_buckets{};
         std::uint32_t cache_mask{}, cache_occupied{};
@@ -1883,14 +1888,51 @@ struct ObjcRuntime::Impl {
         if (missing) static_cast<void>(invoke_imp(implementation, {receiver, sel, missing}));
         else static_cast<void>(invoke_imp(implementation, {receiver, sel}));
     }
-    void initialize(Address address) {
+    void finish_initialization(Class& value, Class* unfinished_super, std::exception_ptr failure = {}) {
+        if (unfinished_super && !failure) {
+            // The owner can message this subclass recursively. Other threads
+            // must still pass through the unfinished ancestor and donate there.
+            std::lock_guard lock(value.initialize_mutex);
+            value.initializer_priority = nullptr; // this callback's scope is about to unwind
+            value.state = Class::State::waiting_super;
+            value.pending_sibling = std::exchange(unfinished_super->pending_children, &value);
+            return;
+        }
+        const bool nested = value.pending_children != nullptr;
+        // Flatten each sibling list onto the remaining work, superclass
+        // first. Completion must not allocate or retain a child's stack frame.
+        for (auto* current = &value; current;) {
+            auto* next = std::exchange(current->pending_sibling, nullptr);
+            for (auto* child = std::exchange(current->pending_children, nullptr); child;) {
+                auto* sibling = child->pending_sibling;
+                child->pending_sibling = next;
+                next = child;
+                child = sibling;
+            }
+            {
+                std::lock_guard lock(current->initialize_mutex);
+                current->initializer_priority = nullptr;
+                current->owner = {};
+                current->initialize_error = failure;
+                current->state = failure ? Class::State::failed : Class::State::complete;
+                if (!failure) current->initialized.store(true, std::memory_order_release);
+            }
+            current->initialize_changed.notify_all();
+            current = next;
+        }
+        if (!failure && print_custom) report_custom_methods(nested ? nullptr : &value);
+    }
+    // Only recursive messages on the initializing thread can return with
+    // an unfinished class. A subclass can then defer its publication to it.
+    Class* initialize(Address address) {
         auto& value = class_record(address);
-        if (value.metaclass || value.initialized.load(std::memory_order_acquire)) return;
+        if (value.metaclass || value.initialized.load(std::memory_order_acquire)) return nullptr;
         if (value.native) { std::lock_guard lock(mutex); observe_class(value); }
         // Swift initializes the requested metadata and publishes its ancestry.
         // Objective-C +initialize itself still runs superclass first.
         realize_swift(value);
-        if (value.super) initialize(value.super);
+        const auto superclass = value.super.load();
+        auto* unfinished_super = superclass ? initialize(superclass) : nullptr;
         const auto thread = process.current_thread();
         ThreadContext::PriorityScope priority(*thread);
         decltype(will_initialize) observers;
@@ -1899,15 +1941,16 @@ struct ObjcRuntime::Impl {
             std::unique_lock lock(value.initialize_mutex);
             if (value.state != Class::State::fresh) {
                 registration.unlock();
-                if (value.state == Class::State::running && value.owner != std::this_thread::get_id()) {
+                if (value.initializing()) {
+                    if (value.owner == std::this_thread::get_id()) return &value;
                     // A higher-priority caller cannot make progress until this
                     // +initialize returns. Scope the donation to this class,
                     // including when its owner initializes another class inside.
-                    value.initializer_priority->donate(thread->effective_priority());
-                    value.initialize_changed.wait(lock, [&] { return value.state != Class::State::running; });
+                    if (value.initializer_priority) value.initializer_priority->donate(thread->effective_priority());
+                    value.initialize_changed.wait(lock, [&] { return !value.initializing(); });
                 }
                 if (value.state == Class::State::failed) std::rethrow_exception(value.initialize_error);
-                return;
+                return nullptr;
             }
             // A later registration sees this class running and replays it
             // directly. Only earlier observers belong to this snapshot.
@@ -1915,17 +1958,6 @@ struct ObjcRuntime::Impl {
             value.initializer_priority = &priority;
             value.state = Class::State::running; value.owner = std::this_thread::get_id();
         }
-        const auto complete = [&](std::exception_ptr failure = {}) {
-            {
-                std::lock_guard lock(value.initialize_mutex);
-                value.initializer_priority = nullptr;
-                value.owner = {};
-                value.initialize_error = failure;
-                value.state = failure ? Class::State::failed : Class::State::complete;
-                if (!failure) value.initialized.store(true, std::memory_order_release);
-            }
-            value.initialize_changed.notify_all();
-        };
         try {
             with_initializing_class(value.meta, [&] {
                 for (const auto& [function, context] : observers) static_cast<void>(invoke_imp(function, {context, address}));
@@ -1936,15 +1968,14 @@ struct ObjcRuntime::Impl {
         } catch (const GuestMethodException&) {
             // A guest throw completes +initialize. Only the triggering
             // message sees it, and later sends can initialize subclasses.
-            complete();
-            if (print_custom) report_custom_methods(&value);
+            finish_initialization(value, unfinished_super);
             throw;
         } catch (...) {
-            complete(std::current_exception());
+            finish_initialization(value, unfinished_super, std::current_exception());
             throw;
         }
-        complete();
-        if (print_custom) report_custom_methods(&value);
+        finish_initialization(value, unfinished_super);
+        return unfinished_super ? &value : nullptr;
     }
     // super_mode: 0 objc_msgSend, 1 objc_msgSendSuper2, 2 objc_msgSendSuper, 3 _objc_msgForward.
     Address lookup(Address receiver, Address sel, unsigned super_mode, const transmute::GuestMemory& memory, Address caller = 0,
@@ -5024,7 +5055,7 @@ struct ObjcRuntime::Impl {
                 for (const auto& [address, record] : classes) {
                     if (!record->registered || !realized(*record)) continue;
                     std::lock_guard guard(record->initialize_mutex);
-                    if (record->state == Class::State::running || record->state == Class::State::complete)
+                    if (record->initializing() || record->state == Class::State::complete)
                         replay.push_back(address);
                 }
                 will_initialize.emplace_back(function_address, context);
@@ -5847,7 +5878,7 @@ bool ObjcRuntime::capture_process_fork(ForkState& state) const {
     for (const auto& [address, value] : runtime.classes) {
         static_cast<void>(address);
         std::lock_guard guard(value->initialize_mutex);
-        if (value->disposable || value->swift || !value->registered || value->state == Impl::Class::State::running ||
+        if (value->disposable || value->swift || !value->registered || value->initializing() ||
             value->state == Impl::Class::State::failed) return false;
         state.classes.push_back(static_cast<std::uint8_t>((value->initialized ? 1 : 0) |
             (value->generation_pending ? 2 : 0)));
