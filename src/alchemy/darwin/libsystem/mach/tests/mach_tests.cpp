@@ -1252,12 +1252,34 @@ void exports_vnode(Fixture& f) {
     require(f.status(sys, "_mkdir", {f.text(directory + "/sub"), 0755}) == 0, "mkdir");
     seen = notes_of(folder, note_write | note_link);
     require((seen & (note_write | note_link)) == (note_write | note_link), "a subdirectory: NOTE_WRITE | NOTE_LINK");
-    // Rename, then delete the watched file.
+    // Two disabled knotes for the same file. A rename while disabled must
+    // survive EV_ENABLE and a one-entry event buffer must leave the other
+    // note queued. Use a separate queue so directory changes cannot intervene.
+    const auto batch = f.call(sys, "_kqueue");
+    add(watched, note_rename, 0);
+    add(writer, note_rename, 48);   // a write-only file is watchable too
+    for (const auto offset : {0, 48}) write16(f.engine, changes + offset + 10, 1 | 8 | 0x20);
+    require(f.status(sys, "_kevent64", {batch, changes, 2, 0, 0, 0, 0}) == 0, "disabled vnode registrations");
     require(f.status(sys, "_rename", {f.text(file), f.text(directory + "/renamed.txt")}) == 0, "rename");
     require(notes_of(watched, note_rename) & note_rename, "NOTE_RENAME");
+    require(f.status(sys, "_kevent64", {batch, 0, 0, events, 2, 1, 0}) == 0, "disabled watches are quiet");
+    for (const auto offset : {0, 48}) write16(f.engine, changes + offset + 10, 4);
+    require(f.status(sys, "_kevent64", {batch, changes, 2, 0, 0, 0, 0}) == 0, "enable both watches");
+    unsigned delivered = 0;
+    for (int index = 0; index < 2; ++index) {
+        require(f.status(sys, "_kevent64", {batch, 0, 0, events, 1, 1, 0}) == 1 &&
+                f.engine.read32(events + 12) == note_rename, "exactly the requested rename note");
+        const auto ident = f.engine.read64(events);
+        if (ident == static_cast<std::uint32_t>(watched)) delivered |= 1;
+        if (ident == static_cast<std::uint32_t>(writer)) delivered |= 2;
+    }
+    require(delivered == 3 && f.status(sys, "_kevent64", {batch, 0, 0, events, 2, 1, 0}) == 0,
+            "EV_CLEAR consumes only the returned knote");
     require(f.status(sys, "_close", {static_cast<std::uint32_t>(writer)}) == 0, "close the writer");
     require(f.status(sys, "_unlink", {f.text(directory + "/renamed.txt")}) == 0, "unlink");
     require(notes_of(watched, note_delete) & note_delete, "NOTE_DELETE");
+    require(f.status(sys, "_kevent64", {batch, 0, 0, events, 2, 1, 0}) == 0, "a rename-only watch excludes deletion");
+    require(f.status(sys, "_close", {batch}) == 0, "close rename queue");
     // A pipe cannot be watched as a vnode.
     const auto fds = f.block(8);
     require(f.status(sys, "_pipe", {fds}) == 0, "pipe");

@@ -1983,6 +1983,8 @@ public:
         std::mutex gate;
         std::map<std::pair<std::uint64_t, std::int16_t>, Watch> watches;
         std::uint64_t serial{};
+        std::condition_variable changed;
+        std::uint64_t wake_epoch{};
     };
     struct StreamBuffer {
         std::uint64_t data{};   // guest storage, either caller-supplied or a tracked allocation
@@ -3805,8 +3807,8 @@ public:
         std::uint64_t peer = 0, std::uint64_t peer_length = 0);
     std::uint16_t network_ready(const std::shared_ptr<File>& record, std::uint16_t events);
     std::uint64_t network_read_hint(const std::shared_ptr<File>& record);
-    std::shared_ptr<VnodeState> vnode_watch(const std::shared_ptr<File>& record);
-    std::uint32_t vnode_poll(VnodeState& state);
+    std::shared_ptr<VnodeState> vnode_watch(const std::shared_ptr<File>& record, const std::shared_ptr<NetworkQueue>& queue);
+    void vnode_poll(VnodeState& state);
     void notify_vnode_path(const std::filesystem::path& target, std::uint32_t note, const std::filesystem::path& renamed_to = {});
     void remove_path(const std::filesystem::path& name, bool directory);
     void rename_and_notify(const std::filesystem::path& from, const std::filesystem::path& to, bool replace = true) {

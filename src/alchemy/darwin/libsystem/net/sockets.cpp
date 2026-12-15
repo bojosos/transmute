@@ -499,17 +499,18 @@ std::uint16_t DarwinServices::Impl::network_ready(const std::shared_ptr<File>& r
     }
     return static_cast<std::uint16_t>(ready);
 }
-// EVFILT_VNODE: the watched file or directory is opened again (attributes
-// only, sharing read/write/delete so the guest can still rename or remove
-// it) and compared with its last state: NOTE_DELETE when it is delete-pending
+// EVFILT_VNODE: compare a handle to the watched file or directory with
+// its last state: NOTE_DELETE when it is delete-pending
 // or has no links left, NOTE_RENAME when its final path changes, NOTE_WRITE
 // when its last-write time changes (directories: a create, delete or rename
 // inside, from a change notification), NOTE_EXTEND when it grows, NOTE_LINK
 // when its link count (directories: subdirectory count) changes, NOTE_ATTRIB
 // when its attributes or change time change otherwise. NOTE_REVOKE (unmount)
-// and NOTE_FUNLOCK are never reported. Checked at most every 20 ms.
+// and NOTE_FUNLOCK are never reported. Guest rename and unlink wake the
+// kqueue directly. External changes are checked every 20 ms.
 struct DarwinServices::Impl::VnodeState {
     std::mutex gate;
+    std::weak_ptr<NetworkQueue> queue;
     host::Handle handle, change;
     bool directory{}, deleted{};
     std::string path;
@@ -525,12 +526,12 @@ struct DarwinServices::Impl::VnodeState {
     }
 };
 namespace {
-struct VnodeSnapshot { bool ok{}, deleted{}; std::string path; std::int64_t write{}, changed{}; std::uint64_t size{}, links{}; std::uint32_t attributes{}; };
-VnodeSnapshot vnode_snapshot(host::Handle handle) {
+struct VnodeSnapshot { bool directory{}, deleted{}; std::string path; std::int64_t write{}, changed{}; std::uint64_t size{}, links{}; std::uint32_t attributes{}; };
+host::Result<VnodeSnapshot> vnode_snapshot(host::Handle handle) {
     VnodeSnapshot snapshot;
     const auto info = host::files::info(handle);
-    if (!info) return snapshot;
-    snapshot.ok = true;
+    if (!info) return info.error();
+    snapshot.directory = info->directory;
     snapshot.write = info->modified_ns;
     snapshot.changed = info->changed_ns;
     snapshot.attributes = info->mode;
@@ -540,6 +541,16 @@ VnodeSnapshot vnode_snapshot(host::Handle handle) {
     if (auto path = host::files::final_path(handle)) snapshot.path = std::move(*path);
     return snapshot;
 }
+std::string vnode_path(std::string_view path) {
+#ifdef _WIN32
+    // GetFinalPathNameByHandleW normally returns an extended path. Guest
+    // rename/unlink supply ordinary host paths, including for UNC shares.
+    if (path.starts_with(R"(\\?\UNC\)"))
+        return path_text(utf8_path("\\\\" + std::string(path.substr(8))).lexically_normal());
+    if (path.starts_with(R"(\\?\)") && path.size() > 5 && path[5] == ':') path.remove_prefix(4);
+#endif
+    return path_text(utf8_path(path).lexically_normal());
+}
 std::uint64_t vnode_subdirectories(const std::filesystem::path& path) {
     std::uint64_t count = 0;
     std::error_code error;
@@ -548,19 +559,39 @@ std::uint64_t vnode_subdirectories(const std::filesystem::path& path) {
     return count;
 }
 } // namespace
-std::shared_ptr<DarwinServices::Impl::VnodeState> DarwinServices::Impl::vnode_watch(const std::shared_ptr<File>& record) {
+std::shared_ptr<DarwinServices::Impl::VnodeState> DarwinServices::Impl::vnode_watch(
+    const std::shared_ptr<File>& record, const std::shared_ptr<NetworkQueue>& queue) {
     auto state = std::make_shared<VnodeState>();
-    const auto opened = host::files::open_metadata(path_text(record->path));
-    if (!opened) throw ServiceError{file_failure(opened.error())};
-    state->handle = *opened;
-    const auto snapshot = vnode_snapshot(state->handle);
-    if (!snapshot.ok) throw ServiceError{file_failure(host::files::info(state->handle).error())};
+    state->queue = queue;
+    {
+        std::lock_guard lock(record->mutex);
+        if (record->closed) throw ServiceError{ebadf};
+        // A path may already name a replacement by the time EV_ADD runs.
+        // Keep the open file's identity. Directory descriptors are path-backed.
+        const auto opened = record->native ? host::duplicate(record->native) : host::files::open_metadata(path_text(record->path));
+        if (!opened) throw ServiceError{file_failure(opened.error())};
+        state->handle = *opened;
+    }
+    auto observed = vnode_snapshot(state->handle);
+    if (!observed && observed.error() == host::Error::access_denied) {
+        // A write-only Windows handle may lack FILE_READ_ATTRIBUTES. Reopen
+        // for attributes using the host's descriptor-checked current name.
+        const auto current = host::files::attribute_path(state->handle);
+        if (!current) throw ServiceError{file_failure(current.error())};
+        const auto metadata = host::files::open_metadata(*current);
+        if (!metadata) throw ServiceError{file_failure(metadata.error())};
+        host::close(state->handle);
+        state->handle = *metadata;
+        observed = vnode_snapshot(state->handle);
+    }
+    if (!observed) throw ServiceError{file_failure(observed.error())};
+    const auto& snapshot = *observed;
     state->path = snapshot.path;
-    state->watched_path = path_text(record->path.lexically_normal());
+    state->watched_path = snapshot.path.empty() ? path_text(record->path.lexically_normal()) : vnode_path(snapshot.path);
     state->write = snapshot.write; state->changed = snapshot.changed;
     state->size = snapshot.size; state->attributes = snapshot.attributes; state->links = snapshot.links;
     state->deleted = snapshot.deleted;
-    state->directory = record->directory || host::files::info(state->handle)->directory;
+    state->directory = snapshot.directory;
     if (state->directory) {
         const auto watch = host::files::watch_directory(path_text(record->path));
         if (!watch) throw ServiceError{file_failure(watch.error())};
@@ -594,27 +625,36 @@ void DarwinServices::Impl::notify_vnode_path(const std::filesystem::path& target
 #endif
     };
     for (const auto& watcher : live) {
-        std::lock_guard lock(watcher->gate);
-        if (same_path(watcher->watched_path, target_norm)) {
+        {
+            std::lock_guard lock(watcher->gate);
+            if (watcher->deleted || !same_path(watcher->watched_path, target_norm)) continue;
             watcher->pending |= note;
             if ((note & 0x20U) && !to_norm.empty()) watcher->watched_path = to_norm;
             if (note & 0x1U) watcher->deleted = true;
             watcher->next = {};
         }
+        if (const auto queue = watcher->queue.lock()) {
+            { std::lock_guard lock(queue->gate); ++queue->wake_epoch; }
+            queue->changed.notify_all();
+        }
     }
 }
-std::uint32_t DarwinServices::Impl::vnode_poll(VnodeState& state) {
+// The caller holds state.gate through validation and delivery. A disabled
+// watch keeps its pending bits until a later EV_ENABLE.
+void DarwinServices::Impl::vnode_poll(VnodeState& state) {
     constexpr std::uint32_t note_delete = 0x1, note_write = 0x2, note_extend = 0x4, note_attrib = 0x8, note_link = 0x10, note_rename = 0x20;
-    std::lock_guard lock(state.gate);
-    const std::uint32_t sync_notes = std::exchange(state.pending, 0);
     const auto now = std::chrono::steady_clock::now();
-    if (state.deleted || now < state.next) return sync_notes;
+    if (state.deleted || now < state.next) return;
     state.next = now + std::chrono::milliseconds(20);
-    const auto snapshot = vnode_snapshot(state.handle);
-    if (!snapshot.ok) return sync_notes;
-    std::uint32_t notes = sync_notes;
+    const auto observed = vnode_snapshot(state.handle);
+    if (!observed) return;
+    const auto& snapshot = *observed;
+    auto& notes = state.pending;
     if (snapshot.deleted) { notes |= note_delete; state.deleted = true; }
-    if (!snapshot.path.empty() && !state.path.empty() && snapshot.path != state.path) notes |= note_rename;
+    else if (!snapshot.path.empty() && !state.path.empty() && snapshot.path != state.path) {
+        notes |= note_rename;
+        state.watched_path = vnode_path(snapshot.path);
+    }
     if (state.directory) {
         if (const auto changed = host::files::directory_changed(state.change); changed && *changed) {
             notes |= note_write;
@@ -634,7 +674,6 @@ std::uint32_t DarwinServices::Impl::vnode_poll(VnodeState& state) {
     if (!snapshot.path.empty()) state.path = snapshot.path;
     state.write = snapshot.write; state.changed = snapshot.changed; state.size = snapshot.size;
     state.attributes = snapshot.attributes; state.links = snapshot.links;
-    return notes;
 }
 
 std::uint64_t DarwinServices::Impl::network_read_hint(const std::shared_ptr<File>& record) {
@@ -1095,7 +1134,7 @@ void DarwinServices::Impl::install_network_services() {
                         if (!change.record || change.record->queue || change.record->socket || change.record->pipe ||
                             change.record->random_device || change.record->null_device || change.record->standard >= 0 ||
                             change.record->path.empty()) error = einval;
-                        else change.vnode = vnode_watch(change.record);
+                        else change.vnode = vnode_watch(change.record, queue);
                     } else {
                         if (change.record && (change.record->queue || change.record->directory)) error = 45;
                         if (change.filter == -1 && (!change.record || change.record->standard >= 0)) error = 45;
@@ -1129,6 +1168,10 @@ void DarwinServices::Impl::install_network_services() {
                     queue->watches.insert_or_assign(key, change);
                 } else if (found == queue->watches.end()) error = enoent;
                 else { if (change.flags & 4) found->second.enabled = true; if (change.flags & 8) found->second.enabled = false; }
+                if (!error) {
+                    ++queue->wake_epoch;
+                    queue->changed.notify_all();
+                }
             }
             if (error || (change.flags & 0x40)) {
                 if (produced < static_cast<std::uint64_t>(capacity)) emit(change, 0x4000, error);
@@ -1148,7 +1191,15 @@ void DarwinServices::Impl::install_network_services() {
                 if (produced == static_cast<std::uint64_t>(capacity)) return produced;
             }
             std::vector<NetworkQueue::Watch> watches;
-            { std::lock_guard lock(queue->gate); for (const auto& [key, watch] : queue->watches) { static_cast<void>(key); if (watch.enabled) watches.push_back(watch); } }
+            std::uint64_t wake_epoch{};
+            {
+                std::lock_guard lock(queue->gate);
+                wake_epoch = queue->wake_epoch;
+                for (const auto& [key, watch] : queue->watches) {
+                    static_cast<void>(key);
+                    if (watch.enabled) watches.push_back(watch);
+                }
+            }
             bool watching_ports = false;
             for (const auto& watch : watches) {
                 if (watch.filter == user_filter) {
@@ -1202,13 +1253,13 @@ void DarwinServices::Impl::install_network_services() {
                         if (found != queue->watches.end() && found->second.serial == watch.serial) queue->watches.erase(found);   // close drops the knote
                         continue;
                     }
-                    const auto notes = vnode_poll(*watch.vnode);
                     std::uint32_t delivered = 0;
                     {
+                        std::lock_guard state_lock(watch.vnode->gate);
+                        vnode_poll(*watch.vnode);
                         std::lock_guard lock(queue->gate); const auto found = queue->watches.find({watch.ident, watch.filter});
                         if (found == queue->watches.end() || found->second.serial != watch.serial || !found->second.enabled) continue;
-                        std::lock_guard state_lock(watch.vnode->gate);
-                        watch.vnode->pending |= notes & watch.fflags;
+                        watch.vnode->pending &= watch.fflags;
                         delivered = watch.vnode->pending;
                         if (!delivered) continue;
                         if (watch.flags & (0x20 | 0x10)) watch.vnode->pending = 0;
@@ -1287,9 +1338,15 @@ void DarwinServices::Impl::install_network_services() {
                 }
             }
             if (produced || std::chrono::steady_clock::now() >= deadline) return produced;
-            // A queued Mach message ends the wait at once; descriptors are polled.
+            // A rename or EV_ENABLE can arrive after the scan but before we
+            // sleep. Compare the generation captured with that scan under the
+            // same mutex as the notifier. Other descriptors still need polling.
             if (watching_ports && mach) mach->wait(epoch, std::chrono::milliseconds(1));
-            else std::this_thread::sleep_for(std::chrono::milliseconds(1));
+            else {
+                const auto until = std::min(deadline, std::chrono::steady_clock::now() + std::chrono::milliseconds(1));
+                std::unique_lock lock(queue->gate);
+                queue->changed.wait_until(lock, until, [&] { return queue->wake_epoch != wake_epoch; });
+            }
         }
     };
     install("_kevent", [run_kevent](auto& s, auto& m) { return run_kevent(s, m, false, s.x[5], false); });

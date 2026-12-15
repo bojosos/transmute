@@ -248,6 +248,43 @@ static int check_convenience_io(dispatch_queue_t queue, dispatch_semaphore_t don
     return check_duplex(queue, done);
 }
 
+static int check_vnode(dispatch_queue_t queue, dispatch_semaphore_t done) {
+    char first[] = "/tmp/alchemy-vnode-XXXXXX", second[] = "/tmp/alchemy-moved-XXXXXX";
+    int a = mkstemp(first), b = mkstemp(second);
+    if (a < 0 || b < 0 || close(a) || close(b)) return 50;
+    int fd = open(first, O_EVTONLY);
+    if (fd < 0 || rename(first, second)) return 51;
+    // Register after the rename, when the old path already names another
+    // file. Unlinking that replacement must not retire the actual watch.
+    int replacement = open(first, O_WRONLY | O_CREAT | O_EXCL, 0600);
+    if (replacement < 0 || close(replacement)) return 52;
+    dispatch_source_t source = dispatch_source_create(DISPATCH_SOURCE_TYPE_VNODE, fd, DISPATCH_VNODE_RENAME, queue);
+    if (!source) return 53;
+    dispatch_semaphore_t changed = dispatch_semaphore_create(0);
+    int events = 0, *seen = &events;
+    dispatch_source_set_registration_handler(source, ^{ dispatch_semaphore_signal(done); });
+    dispatch_source_set_event_handler(source, ^{
+        if (dispatch_source_get_data(source) == DISPATCH_VNODE_RENAME) ++*seen;
+        dispatch_semaphore_signal(changed);
+    });
+    dispatch_source_set_cancel_handler(source, ^{
+        if (close(fd)) *seen = -1;
+        dispatch_semaphore_signal(done);
+    });
+    dispatch_activate(source);
+    if (dispatch_semaphore_wait(done, deadline()) || unlink(first)) return 54;
+    for (int i = 0; i < 4; ++i) {
+        if (rename(i % 2 ? first : second, i % 2 ? second : first) ||
+            dispatch_semaphore_wait(changed, deadline())) return 55;
+    }
+    dispatch_source_cancel(source);
+    if (dispatch_semaphore_wait(done, deadline()) || events != 4 ||
+        !dispatch_semaphore_wait(changed, DISPATCH_TIME_NOW) || unlink(second)) return 56;
+    dispatch_release(source);
+    dispatch_release(changed);
+    return 0;
+}
+
 int main(void) {
     int count = 0;
     int *result = &count;
@@ -299,6 +336,8 @@ int main(void) {
     error = check_channel(queue, done);
     if (error) return error;
     error = check_convenience_io(queue, done);
+    if (error) return error;
+    error = check_vnode(queue, done);
     if (error) return error;
     dispatch_release(queue);
 
