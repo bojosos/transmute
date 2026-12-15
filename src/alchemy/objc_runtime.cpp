@@ -419,6 +419,11 @@ struct ObjcRuntime::Impl {
     struct ForkLayout {
         std::uint64_t identity{};
         std::size_t classes{}, selectors{}, protocols{}, images{}, objects{};
+        // Keep writable Method and type pointers stable even when the
+        // parent allocated unrelated caches between additions.
+        Address module{}, method_base{}, next_method{};
+        std::vector<ImageRuntimeInfo::CodeRange> code;
+        std::vector<ForkState::AddedMethod> methods;
     };
     std::optional<ForkLayout> fork_layout;
     // Some guest changes, notably raw IMP writes, deliberately leave the
@@ -1489,19 +1494,102 @@ struct ObjcRuntime::Impl {
     }
     // Caller holds the runtime mutex. Encodings are immutable C strings, like
     // those returned by protocol reflection. Only the Method itself is mutable.
-    Method make_method(std::string_view name, Address implementation, Address types) {
-        if (!implementation) throw std::runtime_error("Objective-C method has null implementation");
-        Method result{arena_allocate(24), selector(name), implementation, types};
+    void write_method(const Method& result) {
         auto& memory = process.main_engine();
         if constexpr (std::endian::native == std::endian::little) {
-            const std::array<Address, 3> words{result.selector, result.types, implementation};
+            const std::array<Address, 3> words{result.selector, result.types, result.implementation};
             memory.write_bytes(result.descriptor, {reinterpret_cast<const std::uint8_t*>(words.data()), sizeof(words)});
         } else {
             memory.write64(result.descriptor, result.selector);
             memory.write64(result.descriptor + 8, result.types);
-            memory.write64(result.descriptor + 16, implementation);
+            memory.write64(result.descriptor + 16, result.implementation);
         }
+    }
+    Method make_method(std::string_view name, Address implementation, Address types) {
+        if (!implementation) throw std::runtime_error("Objective-C method has null implementation");
+        Method result{arena_allocate(24), selector(name), implementation, types};
+        write_method(result);
         return result;
+    }
+    bool fork_method_target(const Class& owner, Address sel, Address imp) const {
+        if (!fork_layout || !fork_layout->method_base || owner.module != fork_layout->module ||
+            owner.native || owner.swift || owner.disposable || owner.constructed || !owner.registered ||
+            !selector_addresses.contains(sel) || !imp || (imp & 3) || handler_table.find(imp)) return false;
+        if (std::none_of(fork_layout->code.begin(), fork_layout->code.end(), [imp](const auto& range) {
+            return range.begin <= imp && imp < range.end && range.end - imp >= 4;
+        })) return false;
+        const auto code = process.main_engine().query_region(imp);
+        // The reference engine stores owned image bytes in ordinary
+        // regions. Its mapped flag describes external backing.
+        return code && code->readable && code->executable && !code->writable &&
+            code->size >= 4 && imp - code->base <= code->size - 4;
+    }
+    // Both sides derive all destinations locally. Never use a snapshot
+    // address as an allocation request or as an unchecked write target.
+    bool place_fork_method(ForkState::AddedMethod& entry, Address& cursor,
+                           const string_hash_map<Address>& encodings) const {
+        if (entry.encoding.size() > ForkState::max_encoding || entry.encoding.find('\0') != std::string::npos) return false;
+        entry.descriptor = cursor;
+        cursor += 24;
+        if (const auto found = encodings.find(entry.encoding); found != encodings.end()) entry.types = found->second;
+        else {
+            entry.types = cursor;
+            cursor += (entry.encoding.size() + 8) & ~Address{7};
+        }
+        return cursor <= fork_layout->method_base + arena_chunk;
+    }
+    void publish_fork_method(Class& owner, const ForkState::AddedMethod& entry) {
+        if (type_strings.emplace(entry.encoding, entry.types).second) {
+            process.main_engine().write_bytes(entry.types,
+                {reinterpret_cast<const std::uint8_t*>(entry.encoding.c_str()), entry.encoding.size() + 1});
+        }
+        Method value{entry.descriptor, entry.selector, entry.implementation, entry.types, false, true};
+        write_method(value);
+        owner.methods.emplace(value.selector, value);
+        owner.has_dynamic_methods = true;
+        method_owners[value.descriptor] = owner.address;
+        fork_layout->methods.push_back(entry);
+    }
+    bool capture_fork_methods(ForkState& state) const {
+        const transmute::GuestMemory& memory = process.main_engine();
+        for (const auto& entry : fork_layout->methods) {
+            const auto owner = classes.find(entry.owner);
+            if (owner == classes.end() || !fork_method_target(*owner->second, entry.selector, entry.implementation)) return false;
+            const auto found = owner->second->methods.find(entry.selector);
+            if (found == owner->second->methods.end() || !found->second.dynamic ||
+                found->second.descriptor != entry.descriptor || found->second.implementation != entry.implementation ||
+                found->second.types != entry.types) return false;
+            // Guest code can edit a published Method directly, bypassing
+            // method_setImplementation and the mutation flag.
+            if (memory.read64(entry.descriptor) != entry.selector || memory.read64(entry.descriptor + 8) != entry.types ||
+                memory.read64(entry.descriptor + 16) != entry.implementation ||
+                memory.read8(entry.types + entry.encoding.size()) || text(memory, entry.types) != entry.encoding) return false;
+        }
+        state.methods = fork_layout->methods;
+        return true;
+    }
+    void restore_fork_methods(const ForkState& state) {
+        if (!fork_layout->methods.empty() || state.methods.size() > ForkState::max_methods)
+            throw std::runtime_error("invalid Objective-C method count at fork");
+        if (state.methods.empty()) return;
+        // Validate the entire sequence before publishing even its first
+        // Method. Several methods can share a new interned encoding.
+        auto cursor = fork_layout->method_base;
+        auto encodings = type_strings;
+        std::set<std::pair<Address, Address>> seen;
+        for (const auto& entry : state.methods) {
+            const auto owner = classes.find(entry.owner);
+            auto expected = entry;
+            if (owner == classes.end() || !fork_method_target(*owner->second, entry.selector, entry.implementation) ||
+                owner->second->methods.contains(entry.selector) || !seen.emplace(entry.owner, entry.selector).second ||
+                !place_fork_method(expected, cursor, encodings) || expected.descriptor != entry.descriptor ||
+                expected.types != entry.types)
+                throw std::runtime_error("invalid Objective-C method at fork");
+            encodings.emplace(entry.encoding, entry.types);
+        }
+        invalidate_caches_locked({});
+        for (const auto& entry : state.methods) publish_fork_method(*classes.at(entry.owner), entry);
+        fork_layout->next_method = cursor;
     }
     Method make_method(const ObjcMethodInfo& info, const ObjcClassInfo* owner = nullptr) {
         // The metadata decoder reserves an empty encoding for a NULL pointer.
@@ -5045,10 +5133,27 @@ struct ObjcRuntime::Impl {
         // Caller holds the runtime lock. Only methods declared on the target
         // prevent an addition. A nil IMP masks an inherited method by forwarding.
         const auto change_method = [this](transmute::GuestMemory& m, Class& target, Address name, Address imp,
-                                          Address types, bool replace, bool& changed) -> Address {
+                                          Address types, bool replace, bool& changed, bool single = false) -> Address {
             const auto sel = selector_addresses.contains(name) ? name : selector(text(m, name));
             const auto existing = target.methods.find(sel);
             if (existing != target.methods.end() && !replace) return existing->second.implementation;
+            // Only a new class_addMethod entry can be replayed. Keep the
+            // ordinary mutation guard for replacement, bulk changes, new
+            // selectors and anything that cannot fit in the reserved arena.
+            if (single && !replace && fork_layout && !fork_runtime_changed &&
+                fork_layout->selectors == selectors.size() && fork_layout->methods.size() < ForkState::max_methods &&
+                fork_method_target(target, sel, imp)) {
+                ForkState::AddedMethod added{target.address, sel, imp, 0, 0, types ? text(m, types) : std::string()};
+                auto cursor = fork_layout->next_method;
+                if (place_fork_method(added, cursor, type_strings)) {
+                    invalidate_caches_locked({});
+                    try { publish_fork_method(target, added); }
+                    catch (...) { note_fork_mutation(); throw; }
+                    fork_layout->next_method = cursor;
+                    changed = true;
+                    return 0;
+                }
+            }
             // Invalidate once per operation, before publishing any changes.
             if (!changed) { flush_caches(); changed = true; }
             if (!imp) imp = message_forward;
@@ -5070,7 +5175,7 @@ struct ObjcRuntime::Impl {
                 if (!s.x[0] || !s.x[1]) { s.x[0] = 0; return; }
                 std::unique_lock lock(mutex);
                 bool changed = false;
-                const auto old = change_method(m, *cls(s.x[0]), s.x[1], s.x[2], s.x[3], replace, changed);
+                const auto old = change_method(m, *cls(s.x[0]), s.x[1], s.x[2], s.x[3], replace, changed, true);
                 lock.unlock();
                 if (changed) report_custom_methods();
                 if (replace && old) notify_method_change(MethodChange::replace, s.x[0], 0, s.x[1], s.x[2]);
@@ -5906,8 +6011,27 @@ void ObjcRuntime::prepare_process_fork() {
     for (const auto& [spelling, address] : runtime.selectors) ordered.emplace_back(address, spelling);
     std::sort(ordered.begin(), ordered.end());
     for (const auto& [address, spelling] : ordered) { mix(address); name(spelling); }
-    runtime.fork_layout = Impl::ForkLayout{identity, runtime.classes.size(),
-        runtime.selectors.size(), runtime.protocols.size(), runtime.images.size(), runtime.process.objects().live_count(true)};
+    Impl::ForkLayout layout;
+    layout.classes = runtime.classes.size();
+    layout.selectors = runtime.selectors.size();
+    layout.protocols = runtime.protocols.size();
+    layout.images = runtime.images.size();
+    layout.objects = runtime.process.objects().live_count(true);
+    if (runtime.images.size() == 1) {
+        const auto& [id, source] = *runtime.images.begin();
+        if (id && !source.classes.empty() && !source.bundle && !source.supplied) {
+            for (const auto& image : runtime.process.images()) {
+                if (image.module_id != id || image.header != source.header || image.code_ranges.empty()) continue;
+                layout.module = id;
+                layout.code = image.code_ranges;
+                layout.next_method = layout.method_base = runtime.process.allocate_guest(Impl::arena_chunk);
+                mix(layout.method_base);
+                break;
+            }
+        }
+    }
+    layout.identity = identity;
+    runtime.fork_layout = std::move(layout);
 }
 
 bool ObjcRuntime::capture_process_fork(ForkState& state) const {
@@ -5948,22 +6072,29 @@ bool ObjcRuntime::capture_process_fork(ForkState& state) const {
         state.classes.push_back(static_cast<std::uint8_t>((value->initialized ? 1 : 0) |
             (value->generation_pending ? 2 : 0)));
     }
-    return true;
+    return runtime.capture_fork_methods(state);
 }
 
 void ObjcRuntime::restore_process_fork(const ForkState& state) {
     auto& runtime = *impl_;
     std::lock_guard lock(runtime.mutex);
-    if (!runtime.fork_layout && !state.layout && state.classes.empty()) return;
+    if (!runtime.fork_layout && !state.layout && state.classes.empty() && state.methods.empty()) return;
     if (!runtime.fork_layout || state.layout != runtime.fork_layout->identity ||
-        runtime.classes.size() != state.classes.size())
+        runtime.classes.size() != state.classes.size() || runtime.fork_runtime_changed ||
+        runtime.selectors.size() != runtime.fork_layout->selectors)
         throw std::runtime_error("Objective-C class or selector layout changed across fork");
     auto& memory = runtime.process.main_engine();
     std::size_t index{};
     for (const auto& [address, value] : runtime.classes) {
+        static_cast<void>(address);
         const auto flags = state.classes[index++];
         if (flags > 3 || (!(flags & 1) && value->initialized) || ((flags & 2) && !value->generation_pending))
             throw std::runtime_error("invalid Objective-C class state at fork");
+    }
+    runtime.restore_fork_methods(state);
+    index = 0;
+    for (const auto& [address, value] : runtime.classes) {
+        const auto flags = state.classes[index++];
         if (!(flags & 2)) runtime.observe_class(*value);
         if ((flags & 1) && !value->metaclass) {
             value->state = Impl::Class::State::complete;

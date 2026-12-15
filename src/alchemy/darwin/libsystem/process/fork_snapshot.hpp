@@ -10,7 +10,7 @@
 namespace alchemy {
 
 class ForkSnapshot {
-    static constexpr std::uint64_t version = 0x484b524f464d4c41ULL;
+    static constexpr std::uint64_t version = 0x494b524f464d4c41ULL;
     static constexpr std::uint64_t pty_tag = 0x31305954504d4c41ULL; // ALMPTY01
     static constexpr std::size_t max_ranges = 65536;
     using Memory = transmute::GuestMemory;
@@ -780,6 +780,21 @@ public:
         out.word(objc.layout);
         out.word(objc.classes.size());
         std::ranges::copy(objc.classes, out.append(objc.classes.size()).begin());
+        if (objc.methods.size() > ObjcRuntime::ForkState::max_methods)
+            throw ProcessError(12, "too many Objective-C methods for fork");
+        out.word(objc.methods.size());
+        for (const auto& method : objc.methods) {
+            if (method.encoding.size() > ObjcRuntime::ForkState::max_encoding ||
+                method.encoding.find('\0') != std::string::npos)
+                throw ProcessError(45, "unsupported Objective-C type encoding at fork");
+            out.word(method.owner);
+            out.word(method.selector);
+            out.word(method.implementation);
+            out.word(method.descriptor);
+            out.word(method.types);
+            out.word(method.encoding.size());
+            std::ranges::copy(method.encoding, out.append(method.encoding.size()).begin());
+        }
         std::vector<Range> heap;
         if (!services.allocations.fork_ranges(heap, max_ranges)) throw ProcessError(12, "too many allocations for fork");
         out.word(heap.size());
@@ -883,8 +898,21 @@ public:
         objc.layout = in.word();
         const auto classes = in.take(in.count());
         objc.classes.assign(classes.begin(), classes.end());
+        const auto method_count = in.count(ObjcRuntime::ForkState::max_methods);
+        objc.methods.reserve(method_count);
+        for (std::uint32_t i = 0; i < method_count; ++i) {
+            auto& method = objc.methods.emplace_back();
+            method.owner = in.word();
+            method.selector = in.word();
+            method.implementation = in.word();
+            method.descriptor = in.word();
+            method.types = in.word();
+            const auto encoding = in.take(in.count(ObjcRuntime::ForkState::max_encoding));
+            if (std::ranges::find(encoding, 0) != encoding.end()) Reader::bad();
+            method.encoding.assign(encoding.begin(), encoding.end());
+        }
         if (services.fork_objc) services.fork_objc->restore_process_fork(objc);
-        else if (objc.layout || !objc.classes.empty()) Reader::bad();
+        else if (objc.layout || !objc.classes.empty() || !objc.methods.empty()) Reader::bad();
         for (auto count = in.count(); count; --count) {
             const auto address = in.word(), size = in.word();
             map_block(context, address, in.take(size));

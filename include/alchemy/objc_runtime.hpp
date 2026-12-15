@@ -4,6 +4,7 @@
 #include "alchemy/object_store.hpp"
 #include "alchemy/process_context.hpp"
 
+#include <cstddef>
 #include <functional>
 #include <memory>
 #include <optional>
@@ -33,8 +34,14 @@ public:
     // Process-mode fork rebuilds the ordinary image metadata on both sides.
     // Only completed state can cross. No native lock or cache survives.
     struct ForkState {
+        struct AddedMethod {
+            std::uint64_t owner{}, selector{}, implementation{}, descriptor{}, types{};
+            std::string encoding;
+        };
+        static constexpr std::size_t max_methods = 1024, max_encoding = 4096;
         std::uint64_t layout{};
         std::vector<std::uint8_t> classes;
+        std::vector<AddedMethod> methods;
     };
     void prepare_process_fork();
     [[nodiscard]] bool capture_process_fork(ForkState& state) const;

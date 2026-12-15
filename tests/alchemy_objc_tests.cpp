@@ -2388,6 +2388,106 @@ void test_fork_class_state() {
     f.runtime.restore_process_fork(state);
     require(f.runtime.send(cls, "class").x0 == cls && initialized == 1, "child repeated +initialize");
 }
+void test_fork_added_methods() {
+    using Snapshot = alchemy::ObjcRuntime::ForkState;
+    constexpr Address data = 0x300000000ULL, code = data + 4096;
+    constexpr Address cls = data + 64, meta = data + 128, ro = data + 256, meta_ro = data + 384;
+    const auto setup = [](Fixture& f) {
+        const auto root = f.runtime.find_class("NSObject"), root_meta = f.engine.read64(root);
+        f.engine.map_memory(data, 4096);
+        f.engine.map_memory(code, 4096);
+        f.engine.write32(code, 0x52800540); f.engine.write32(code + 4, 0xd65f03c0); // mov w0, #42; ret
+        f.engine.write32(code + 8, 0x528004a0); f.engine.write32(code + 12, 0xd65f03c0); // mov w0, #37; ret
+        f.engine.set_memory_access(code, true, false, true);
+        constexpr char name[] = "ForkMethods";
+        f.engine.write_bytes(data + 512, {reinterpret_cast<const std::uint8_t*>(name), sizeof(name)});
+        f.engine.write64(data, cls);
+        f.engine.write64(cls, meta); f.engine.write64(cls + 8, root); f.engine.write64(cls + 32, ro);
+        f.engine.write64(meta, root_meta); f.engine.write64(meta + 8, root_meta); f.engine.write64(meta + 32, meta_ro);
+        f.engine.write32(ro + 4, 16); f.engine.write32(ro + 8, 16); f.engine.write64(ro + 24, data + 512);
+        f.engine.write32(meta_ro, 1); f.engine.write32(meta_ro + 4, 40); f.engine.write32(meta_ro + 8, 40);
+        f.engine.write64(meta_ro + 24, data + 512);
+        alchemy::ImageRuntimeInfo image;
+        image.name = "ForkMethods"; image.module_id = 1; image.header = image.begin = data; image.end = code + 4096;
+        image.sections = {{"__DATA", "__objc_classlist", data, 8, 0}};
+        image.code_ranges = {{code, code + 16}};
+        f.runtime.prepare_images(std::span(&image, 1));
+        f.process.publish_image(image);
+        static_cast<void>(f.runtime.selector("forkAnswer"));
+        f.process.objc_runtime_only = true;
+        f.runtime.prepare_process_fork();
+    };
+    Snapshot first, second;
+    Address answer{}, descriptor{}, types{};
+    {
+        Fixture f; setup(f); f.runtime.initialize_image(1);
+        answer = f.runtime.selector("forkAnswer");
+        const auto empty = f.string("");
+        require(f.call("_class_addMethod", {cls, answer, code, empty}) &&
+                !f.call("_class_addMethod", {cls, answer, code + 8, empty}), "duplicate method changed the registration");
+        descriptor = f.call("_class_getInstanceMethod", {cls, answer});
+        types = f.call("_method_getTypeEncoding", {descriptor});
+        transmute::GuestMemory& memory = f.engine;
+        require(types && types != empty && !memory.read8(types), "empty encoding was not interned");
+        require(f.call("_class_addMethod", {meta, answer, code + 8, empty}) &&
+                f.call("_objc_msgSend", {cls, answer}) == 37, "static metaclass method not callable");
+        require(f.runtime.capture_process_fork(first) && first.methods.size() == 2, "static method additions refused");
+        f.engine.set_memory_access(code, true, true, true);
+        require(!f.runtime.capture_process_fork(second), "writable code escaped the fork guard");
+        f.engine.set_memory_access(code, true, false, true);
+        for (const auto offset : {0, 8, 16}) {
+            const auto saved = f.engine.read64(descriptor + offset);
+            f.engine.write64(descriptor + offset, 0);
+            require(!f.runtime.capture_process_fork(second), "direct Method edit escaped the fork guard");
+            f.engine.write64(descriptor + offset, saved);
+        }
+        memory.write8(types, 'x');
+        require(!f.runtime.capture_process_fork(second), "changed encoding escaped the fork guard");
+    }
+    {
+        Fixture f; setup(f);
+        const auto reject = [&](auto change) {
+            auto invalid = first;
+            change(invalid.methods.back());
+            bool refused{};
+            try { f.runtime.restore_process_fork(invalid); } catch (const std::runtime_error&) { refused = true; }
+            require(refused, "invalid static method snapshot accepted");
+        };
+        reject([](auto& method) { method.descriptor += 8; });
+        reject([](auto& method) { method.types = 0; });
+        reject([](auto& method) { method.selector = 0; });
+        reject([](auto& method) { ++method.implementation; });
+        reject([](auto& method) { method.implementation = code + 16; }); // mapped but outside image code
+        reject([&](auto& method) { method.owner = f.runtime.find_class("NSObject"); });
+        reject([&](auto& method) { method = first.methods.front(); });
+        reject([](auto& method) { method.encoding.resize(Snapshot::max_encoding + 1, 'x'); });
+        f.runtime.restore_process_fork(first);
+        require(f.call("_class_getInstanceMethod", {cls, answer}) == descriptor &&
+                f.call("_method_getTypeEncoding", {descriptor}) == types &&
+                f.call("_method_getImplementation", {descriptor}) == code &&
+                f.call("_objc_msgSend", {cls, answer}) == 37, "child lost a Method, its type or its IMP");
+        const auto hash = f.runtime.selector("hash");
+        require(f.call("_class_addMethod", {cls, hash, code + 8, f.string("Q@:")}) &&
+                f.runtime.capture_process_fork(second) && second.methods.size() == 3,
+                "child could not extend and re-snapshot the method table");
+        require(f.call("_method_setImplementation", {descriptor, code + 8}) == code &&
+                !f.runtime.capture_process_fork(first), "later swizzle escaped the fork guard");
+    }
+    {
+        Fixture f; setup(f); f.runtime.restore_process_fork(second);
+        const auto instance = f.runtime.allocate(cls);
+        require(f.call("_objc_msgSend", {instance, answer}) == 42 &&
+                f.call("_objc_msgSend", {instance, f.runtime.selector("hash")}) == 37,
+                "grandchild lost an added or inherited method override");
+        f.call("_objc_release", {instance});
+    }
+    {
+        Fixture f; setup(f); f.runtime.initialize_image(1);
+        const auto callback = f.engine.register_guest_call([](auto& s, auto&) { s.x[0] = 77; });
+        require(f.call("_class_addMethod", {cls, answer, callback, 0}) && !f.runtime.capture_process_fork(first),
+                "host callback was accepted as an image IMP");
+    }
+}
 void test_swift_class_lookup() {
     Fixture f;
     const auto root = f.runtime.find_class("NSObject");
@@ -2833,6 +2933,7 @@ int main() {
         test_custom_method_diagnostics();
         test_optimized_class_lookup();
         test_fork_class_state();
+        test_fork_added_methods();
         test_swift_class_lookup();
         test_lazy_class_name();
         test_swift_classrefs();
