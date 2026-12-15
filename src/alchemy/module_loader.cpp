@@ -90,32 +90,43 @@ bool runtime_provider_fallback(std::string_view identity) {
     return found && found->provider_fallback;
 }
 
-// Eager provider registration does not imply a +load from Foundation.
-// Only select libobjc's bare forwarding policy for a known runtime-only
-// executable. Keep the framework default for mixed and ambiguous clients.
-bool libobjc_only(const MachOImage& image) {
-    if (image.flat_namespace()) return false;
+// A Foundation load command activates framework forwarding. It need not
+// introduce any state beyond libobjc, for example when Clang autolinks
+// Foundation but the executable only sends messages to its own classes.
+enum class ObjcLinkage { mixed, runtime, foundation_link_only };
+ObjcLinkage objc_linkage(const MachOImage& image) {
+    if (image.flat_namespace()) return ObjcLinkage::mixed;
+    constexpr std::string_view foundation = "/System/Library/Frameworks/Foundation.framework/Versions/C/Foundation";
+    const auto& dependencies = image.dependencies();
     bool linked = false;
-    for (const auto& dependency : image.dependencies()) {
+    bool framework = false;
+    for (const auto& dependency : dependencies) {
         if (dependency.install_name == "/usr/lib/libobjc.A.dylib") linked = true;
-        else if (dependency.install_name != "/usr/lib/libSystem.B.dylib") return false;
+        else if (dependency.install_name == foundation && !dependency.weak && !dependency.reexport) framework = true;
+        else if (dependency.install_name != "/usr/lib/libSystem.B.dylib") return ObjcLinkage::mixed;
     }
-    if (!linked) return false;
+    if (!linked) return ObjcLinkage::mixed;
     // Dynamic lookup and re-exported classes can bind Cocoa without a
     // direct framework load command. Only the runtime's own classes are
     // unambiguous in the absence of a framework dependency.
     for (const auto& item : image.imports()) {
         const std::string_view symbol = item.symbol;
+        if (framework && item.library_ordinal > 0) {
+            const auto index = static_cast<std::size_t>(item.library_ordinal - 1);
+            if (index >= dependencies.size()) return ObjcLinkage::mixed;
+            if (dependencies[index].install_name == foundation && symbol != "_OBJC_CLASS_$_NSObject" &&
+                symbol != "_OBJC_METACLASS_$_NSObject") return ObjcLinkage::mixed;
+        }
         if (symbol.starts_with("_OBJC_")) {
             const auto marker = symbol.find("_$_");
-            if (marker == std::string_view::npos) return false;
+            if (marker == std::string_view::npos) return ObjcLinkage::mixed;
             const auto name = symbol.substr(marker + 3);
-            if (name != "NSObject" && name != "Object" && name != "Protocol") return false;
+            if (name != "NSObject" && name != "Object" && name != "Protocol") return ObjcLinkage::mixed;
         }
         if (symbol.starts_with("_NS") || symbol.starts_with("_CF") ||
-            symbol == "___CFConstantStringClassReference" || swift_mangled_symbol(symbol)) return false;
+            symbol == "___CFConstantStringClassReference" || swift_mangled_symbol(symbol)) return ObjcLinkage::mixed;
     }
-    return true;
+    return framework ? ObjcLinkage::foundation_link_only : ObjcLinkage::runtime;
 }
 
 bool apple_system_path(std::string_view identity) {
@@ -1431,7 +1442,9 @@ std::uint64_t ModuleLoader::load_main() {
             }
             added = loader.finish(first);
             entry = module->image.entry(module->base);
-            loader.context.objc_runtime_only = first == 0 && loader.handles.empty() && libobjc_only(module->image);
+            const auto objc = first == 0 && loader.handles.empty() ? objc_linkage(module->image) : ObjcLinkage::mixed;
+            loader.context.objc_runtime_only = objc == ObjcLinkage::runtime;
+            loader.context.objc_foundation_link_only = objc == ObjcLinkage::foundation_link_only;
         } catch (...) { loader.rollback(first); loader.next_base = previous_base; loader.next_id = previous_id; throw; }
     }
     loader.announce(added);
