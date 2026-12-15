@@ -879,6 +879,16 @@ plus the byte offset in the file.
     condition waits, and pairing a shared condition variable with either
     kind of mutex are supported. Process-shared objects in private memory
     use the process-local implementation.
+- **System V queues and semaphore sets** share a host session and use guest
+  user and group IDs for permissions. Queues support typed and nonblocking
+  receives, truncation, removal while waiting, and status and limit updates.
+  The session allows 40 queues, 40 messages and 16 KiB of payload in
+  eight-byte segments. A queue starts with a 2,048-byte limit. A negative
+  type selects the first eligible message in Darwin queue order. Semaphore
+  sets allow 128 sets, 64 cells per set and 32 operations per atomic request.
+  Waits poll in short slices. Normal provider teardown applies `SEM_UNDO`.
+  Forced host termination cannot run that cleanup. Neither table persists
+  after its last provider closes.
 - **Named POSIX semaphores** share counts among Alchemy processes in the
   same host session. Unlinking removes the name. Existing handles still
   refer to the old semaphore when another one takes its name. During process

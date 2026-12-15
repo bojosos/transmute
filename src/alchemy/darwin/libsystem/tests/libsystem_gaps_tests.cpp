@@ -2188,8 +2188,29 @@ void test_b31(Fixture& f) {
     require(!f.sys("_popen$DARWIN_EXTSN", {f.text("exit 0"), f.text("x")}) && errno_value() == 22,
             "popen$DARWIN_EXTSN still validates the mode");
     require(f.sys("_daemon", {0, 0}) == UINT64_MAX && errno_value() == 78, "daemon is ENOSYS");
-    require(static_cast<std::uint32_t>(f.sys("_msgget", {0, 0x200})) == UINT32_MAX && errno_value() == 78, "msgget is ENOSYS");
-    require(static_cast<std::uint32_t>(f.sys("_msgctl", {0, 2, 0})) == UINT32_MAX && errno_value() == 78, "msgctl is ENOSYS");
+    // Darwin LP64 message types are eight bytes and excluded from msgsz.
+    {
+        const auto queue = f.sys("_msgget", {0, 0600});
+        const auto message = f.process.allocate_guest(16), control = f.process.allocate_guest(120);
+        f.engine.write64(message, 0x100000002ULL);
+        f.engine.write64(message + 8, 0x0123456789abcdefULL);
+        require(queue != UINT64_MAX && !f.sys("_msgsnd", {queue, message, 8, 0x800}), "private queue send");
+        f.engine.fill_bytes(control, 0x7f, 120);
+        require(!f.sys("_msgctl", {queue, 2, control}) && f.engine.read64(control + 32) == 8 &&
+                f.engine.read64(control + 40) == 1 && f.engine.read64(control + 48) == 2048 &&
+                f.engine.read64(control + 64) && !f.engine.read64(control + 76) &&
+                f.engine.read64(control + 88) && f.engine.read32(control + 116) == 0x7f7f7f7f,
+                "packed Darwin message queue status");
+        require(f.sys("_msgrcv", {queue, message, 3, 0, 0x800}) == UINT64_MAX && errno_value() == 7,
+                "short receive must leave an oversized message on the queue");
+        f.engine.fill_bytes(message, 0, 16);
+        require(f.sys("_msgrcv", {queue, message, 3, 0x100000002ULL, 0x1800}) == 3 &&
+                f.engine.read64(message) == 0x100000002ULL && f.engine.read64(message + 8) == 0xabcdef &&
+                f.sys("_msgrcv", {queue, message, 8, 0, 0x800}) == UINT64_MAX && errno_value() == 91,
+                "truncated receive and empty queue");
+        require(!f.sys("_msgctl", {queue, 0, 0}) && f.sys("_msgctl", {queue, 2, control}) == UINT64_MAX &&
+                errno_value() == 22, "removed queue ID must be stale");
+    }
 
     // bind: sin_len is replaced by the length argument (xnu sockargs), so garbage there is harmless.
     const auto socket = f.sys("_socket", {2, 1, 0});

@@ -88,6 +88,7 @@ list(APPEND ALCHEMY_GUI_SOURCES
     src/alchemy/darwin/libsystem/net/libsystem_net.cpp
     src/alchemy/darwin/libsystem/process/libsystem_ipc.cpp
     src/alchemy/darwin/libsystem/process/libsystem_sysv.cpp
+    src/alchemy/darwin/libsystem/process/sysv_msg.cpp
     src/alchemy/darwin/libsystem/process/libsystem_process.cpp
     src/alchemy/darwin/libsystem/misc/libsystem_runtime.cpp
     src/alchemy/darwin/libsystem/misc/libsystem_misc.cpp

@@ -8,6 +8,7 @@ void install_libsystem_gaps(gui::InstallContext& context) {
     export_fill::Provider p(context.process);
     export_fill::install_libsystem_net(p);
     export_fill::install_libsystem_sysv(p);
+    export_fill::install_libsystem_messages(p);
     export_fill::install_libsystem_ipc(p);
     export_fill::install_libsystem_process(p);
     export_fill::install_libsystem_runtime(p);

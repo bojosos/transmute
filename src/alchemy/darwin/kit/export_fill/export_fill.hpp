@@ -157,6 +157,7 @@ std::uint64_t make_time_zone(ProcessContext& process, CoreFoundation& cf, ObjcRu
 void install_libsystem_net(Provider& p);
 void install_libsystem_ipc(Provider& p);
 void install_libsystem_sysv(Provider& p);
+void install_libsystem_messages(Provider& p);
 void install_libsystem_process(Provider& p);
 void install_libsystem_runtime(Provider& p);
 void install_libsystem_misc(Provider& p);

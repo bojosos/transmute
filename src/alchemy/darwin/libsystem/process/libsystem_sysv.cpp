@@ -1,6 +1,6 @@
 #include "alchemy/darwin/kit/export_fill/export_fill.hpp"
+#include "alchemy/darwin/libsystem/process/sysv_access.hpp"
 #include "alchemy/darwin_threads.hpp"
-#include "alchemy/host/process.hpp"
 #include "alchemy/host/sections.hpp"
 #include "alchemy/host/sync.hpp"
 
@@ -8,49 +8,49 @@
 #include <array>
 #include <chrono>
 #include <cstring>
-#include <map>
 #include <memory>
 #include <mutex>
+#include <new>
 #include <set>
 #include <span>
 #include <string>
 #include <thread>
-#include <vector>
-
 
 // System V semaphores (semget, semctl, semop) shared by all Alchemy
-// processes of the session. The sets live in host shared memory, never in
-// guest memory: a named file mapping ("Local\alchemy.sysv.sem") holds a
-// fixed table of sets, guarded by a named mutex, so semop's all-or-nothing
+// processes of the session. A versioned host mapping holds a fixed table
+// of sets, guarded by a named mutex, so semop's all-or-nothing
 // operation arrays are atomic across processes. Blocking operations wait by
 // re-checking every few milliseconds (no lost wake-ups; latency instead of a
-// kernel wait queue) and return EINTR when the process is asked to exit.
+// kernel wait queue) and return EINTR on caught parent signals or exit.
 // SEM_UNDO adjustments are applied when this process exits normally.
 //
 // Divergences from Darwin: at most 128 sets of at most 64 semaphores; the
 // table disappears with the last Alchemy process using it (Darwin keeps sets
-// until IPC_RMID or reboot); every Alchemy process runs as the same virtual
-// user, so permission bits are recorded but every access is the owner's.
+// until IPC_RMID or reboot). Access checks use the virtual Darwin identity.
 namespace alchemy::export_fill {
 namespace {
 
 // <sys/ipc.h>, <sys/sem.h>, <sys/errno.h> (Darwin)
 constexpr std::uint32_t ipc_creat = 0x200, ipc_excl = 0x400, ipc_nowait = 0x800, sem_undo = 0x1000;
+constexpr std::uint32_t ipc_read = 0400, ipc_write = 0200, ipc_modify = 010000, sem_alloc = 01000;
 constexpr std::uint32_t ipc_rmid = 0, ipc_set = 1, ipc_stat = 2, getncnt = 3, getpid = 4, getval = 5, getall = 6, getzcnt = 7,
     setval = 8, setall = 9;
 constexpr std::uint32_t enoent_value = 2, eexist_value = 17, enospc = 28, erange_value = 34, e2big = 7, efbig = 27, eidrm = 90;
 constexpr std::int32_t sem_value_limit = 32767;   // SEMVMX
 constexpr std::size_t max_sets = 128, max_semaphores = 64, max_operations = 32;
 
-struct Semaphore { std::int32_t value, pid, ncnt, zcnt; };
+struct Semaphore {
+    std::int32_t value, pid, ncnt, zcnt;
+    std::uint32_t undo_generation;
+};
 struct Set {
     std::int32_t used, key, sequence, nsems;
-    std::uint32_t mode, uid, gid;
+    std::uint32_t mode, uid, gid, cuid, cgid;
     std::int64_t otime, ctime;
     Semaphore semaphores[max_semaphores];
 };
 struct Table { std::uint32_t magic; std::uint32_t pad; Set sets[max_sets]; };
-constexpr std::uint32_t table_magic = 0x53595356;   // "SYSV"
+constexpr std::uint32_t table_magic = 0x53595332;   // "SYS2"
 
 std::int64_t now() { return std::chrono::duration_cast<std::chrono::seconds>(std::chrono::system_clock::now().time_since_epoch()).count(); }
 
@@ -58,8 +58,8 @@ class SharedTable {
 public:
     SharedTable() {
         // Named objects of the login session, shared by every Alchemy process.
-        if (const auto mutex = host::sync::create_mutex("alchemy.sysv.sem.lock")) mutex_ = *mutex;
-        if (const auto mapping = host::sections::open_named("alchemy.sysv.sem", sizeof(Table))) {
+        if (const auto mutex = host::sync::create_mutex("alchemy.sysv.sem.v2.lock")) mutex_ = *mutex;
+        if (const auto mapping = host::sections::open_named("alchemy.sysv.sem.v2", sizeof(Table))) {
             mapping_ = mapping->handle;
             if (const auto view = host::sections::map(mapping_, 0, sizeof(Table), true)) table_ = reinterpret_cast<Table*>(*view);
         }
@@ -67,8 +67,13 @@ public:
             release();
             throw std::runtime_error("Alchemy System V semaphores: the shared table could not be created");
         }
-        Guard guard(*this);
-        if (table_->magic != table_magic) { std::memset(table_, 0, sizeof(Table)); table_->magic = table_magic; }
+        try {
+            Guard guard(*this);
+            if (table_->magic != table_magic) { std::memset(table_, 0, sizeof(Table)); table_->magic = table_magic; }
+        } catch (...) {
+            release();
+            throw;
+        }
     }
     ~SharedTable() { release(); }
     struct Guard {
@@ -93,31 +98,84 @@ private:
     Table* table_{};
 };
 
-std::int32_t identifier(std::size_t index, const Set& set) { return static_cast<std::int32_t>(set.sequence * static_cast<std::int32_t>(max_sets) + static_cast<std::int32_t>(index)); }
+std::int32_t identifier(std::size_t index, const Set& set) {
+    return (set.sequence << 16) | static_cast<std::int32_t>(index);
+}
+
+std::size_t slot(std::int32_t semid) { return static_cast<std::size_t>(semid & 0xffff); }
 
 // The live set named by a semid, or nullptr.
-Set* lookup(Table& table, std::int64_t semid) {
-    if (semid < 0) return nullptr;
-    const auto index = static_cast<std::size_t>(semid % static_cast<std::int64_t>(max_sets));
+Set* lookup(Table& table, std::int32_t semid) {
+    const auto index = slot(semid);
+    if (semid < 0 || index >= max_sets) return nullptr;
     auto& set = table.sets[index];
     return set.used && identifier(index, set) == semid ? &set : nullptr;
 }
 
-std::int32_t process_id() { return static_cast<std::int32_t>(host::process::current_pid()); }
+using sysv::credentials;
+using sysv::check_access;
+using sysv::validate_buffer;
 
 struct State {
     SharedTable shared;
-    std::mutex mutex;
-    std::map<std::pair<std::int64_t, std::uint16_t>, std::int32_t> undo;   // (semid, semaphore) -> adjustment
+    // Accessed under SharedTable::Guard. An explicit SETVAL/SETALL by
+    // any process supersedes earlier SEM_UNDO adjustments for that cell.
+    struct Undo { std::uint32_t generation{}; std::int64_t adjustment{}; };
+    struct UndoSet {
+        std::int32_t id{};
+        std::array<Undo, max_semaphores> entries{};
+    };
+    std::array<std::unique_ptr<UndoSet>, max_sets> undo;
+
+    // At most one record per slot, even if a different process repeatedly
+    // removes and recreates the set. Call only after validating the ID.
+    UndoSet* prepare_undo(std::int32_t id) {
+        auto& current = undo[slot(id)];
+        if (!current || current->id != id) {
+            current.reset(new (std::nothrow) UndoSet{});
+            if (!current) throw Errno{enomem};
+            current->id = id;
+        }
+        return current.get();
+    }
+
     ~State() {
         try {
             SharedTable::Guard guard(shared);
-            for (const auto& [where, adjustment] : undo) {
-                if (auto* set = lookup(shared.table(), where.first); set && where.second < set->nsems) {
-                    auto& value = set->semaphores[where.second].value;
-                    value = std::clamp(value + adjustment, 0, sem_value_limit);
+            for (const auto& record : undo) {
+                if (!record) continue;
+                auto* set = lookup(shared.table(), record->id);
+                if (!set) continue;
+                for (std::size_t i = 0; i < static_cast<std::size_t>(set->nsems); ++i) {
+                    auto& cell = set->semaphores[i];
+                    const auto& entry = record->entries[i];
+                    if (entry.generation != cell.undo_generation) continue;
+                    const auto value = static_cast<std::int64_t>(cell.value) + entry.adjustment;
+                    cell.value = static_cast<std::int32_t>(std::clamp<std::int64_t>(value, 0, sem_value_limit));
                 }
             }
+        } catch (...) {
+        }
+    }
+};
+
+struct WaitCount {
+    SharedTable& shared;
+    std::int32_t id;
+    std::uint16_t number{};
+    std::int32_t Semaphore::*counter{};
+
+    void clear(Set& set) noexcept {
+        if (counter) --(set.semaphores[number].*counter);
+        counter = nullptr;
+    }
+    ~WaitCount() {
+        if (!counter) return;
+        // A signal handler can throw, remove the set, or reuse its slot
+        // while the caller is outside the lock. Only touch the original ID.
+        try {
+            SharedTable::Guard guard(shared);
+            if (auto* set = lookup(shared.table(), id)) clear(*set);
         } catch (...) {
         }
     }
@@ -148,18 +206,20 @@ void install_libsystem_sysv(Provider& p) {
     }
 
     // int semget(key_t, int nsems, int semflg)
-    p.libsystem("_semget", [state](CpuState& s, GuestMemory&) -> std::uint64_t {
+    p.libsystem("_semget", [p, state](CpuState& s, GuestMemory&) -> std::uint64_t {
         const auto key = static_cast<std::int32_t>(s.x[0]);
         const auto nsems = static_cast<std::int32_t>(s.x[1]);
         const auto flags = static_cast<std::uint32_t>(s.x[2]);
+        const auto caller = credentials(p);
         SharedTable::Guard guard(state->shared);
         auto& table = state->shared.table();
         if (key != 0) {
             for (std::size_t index = 0; index < max_sets; ++index) {
                 auto& set = table.sets[index];
                 if (!set.used || set.key != key) continue;
-                if ((flags & ipc_creat) && (flags & ipc_excl)) throw Errno{eexist_value};
+                check_access(set, caller, flags & 0700);
                 if (nsems > set.nsems || nsems < 0) throw Errno{einval};
+                if ((flags & ipc_creat) && (flags & ipc_excl)) throw Errno{eexist_value};
                 return static_cast<std::uint64_t>(identifier(index, set));
             }
             if (!(flags & ipc_creat)) throw Errno{enoent_value};
@@ -168,15 +228,16 @@ void install_libsystem_sysv(Provider& p) {
         for (std::size_t index = 0; index < max_sets; ++index) {
             auto& set = table.sets[index];
             if (set.used) continue;
-            const auto sequence = set.sequence + 1;
+            const auto sequence = (set.sequence + 1) & 0x7fff;
             std::memset(&set, 0, sizeof(Set));
-            set.used = 1;
             set.key = key;
             set.sequence = sequence;
             set.nsems = nsems;
             set.mode = flags & 0777;
-            set.uid = set.gid = 1000;
+            set.uid = set.cuid = caller.uid;
+            set.gid = set.cgid = caller.gid;
             set.ctime = now();
+            set.used = 1;
             return static_cast<std::uint64_t>(identifier(index, set));
         }
         throw Errno{enospc};
@@ -184,87 +245,117 @@ void install_libsystem_sysv(Provider& p) {
 
     // int semop(int semid, struct sembuf* sops, size_t nsops)
     // struct sembuf { unsigned short sem_num; short sem_op; short sem_flg; }
-    p.libsystem("_semop", [&process, state](CpuState& s, GuestMemory& m) -> std::uint64_t {
+    p.libsystem("_semop", [p, state](CpuState& s, GuestMemory& m) -> std::uint64_t {
         const auto semid = static_cast<std::int32_t>(s.x[0]);
         const auto count = s.x[2];
-        if (count > max_operations) throw Errno{e2big};
+        const auto caller = credentials(p);
+        const auto pid = static_cast<std::int32_t>(p.call(libsystem_library, "_getpid", {}));
         struct Operation { std::uint16_t number; std::int16_t op, flags; };
-        std::vector<Operation> operations(static_cast<std::size_t>(count));
-        for (std::size_t i = 0; i < operations.size(); ++i) {
-            const auto at = s.x[1] + i * 6;
-            operations[i] = {static_cast<std::uint16_t>(m.read8(at) | (m.read8(at + 1) << 8)),
-                             static_cast<std::int16_t>(m.read8(at + 2) | (m.read8(at + 3) << 8)),
-                             static_cast<std::int16_t>(m.read8(at + 4) | (m.read8(at + 5) << 8))};
-        }
+        std::array<Operation, max_operations> storage{};
+        std::span<Operation> operations;
         auto delay = std::chrono::milliseconds(1);
-        bool counted = false;
+        WaitCount waiting{state->shared, semid};
         for (;;) {
             {
                 SharedTable::Guard guard(state->shared);
                 auto* set = lookup(state->shared.table(), semid);
-                if (!set) throw Errno{counted ? eidrm : einval};
-                bool ready = true;
-                std::size_t blocking = 0;
-                for (std::size_t i = 0; i < operations.size() && ready; ++i) {
-                    const auto& operation = operations[i];
-                    if (operation.number >= set->nsems) throw Errno{efbig};
-                    const auto value = set->semaphores[operation.number].value;
-                    if (operation.op < 0 && value < -operation.op) { ready = false; blocking = i; }
-                    else if (operation.op == 0 && value != 0) { ready = false; blocking = i; }
-                    else if (operation.op > 0 && value + operation.op > sem_value_limit) throw Errno{erange_value};
-                }
-                // Values change only when every operation can proceed.
-                if (ready) {
-                    if (counted) {
-                        for (const auto& operation : operations) {
-                            auto& semaphore = set->semaphores[operation.number];
-                            if (operation.op < 0 && semaphore.ncnt) --semaphore.ncnt;
-                            if (operation.op == 0 && semaphore.zcnt) --semaphore.zcnt;
-                        }
+                if (!set) throw Errno{waiting.counter ? eidrm : einval};
+                if (waiting.counter) {
+                    waiting.clear(*set);
+                } else {
+                    check_access(*set, caller, ipc_write);
+                    if (count > max_operations) throw Errno{e2big};
+                    validate_buffer(m, s.x[1], count * 6, false);
+                    operations = std::span(storage).first(static_cast<std::size_t>(count));
+                    for (std::size_t i = 0; i < operations.size(); ++i) {
+                        const auto at = s.x[1] + i * 6;
+                        operations[i] = {static_cast<std::uint16_t>(m.read8(at) | (m.read8(at + 1) << 8)),
+                                         static_cast<std::int16_t>(m.read8(at + 2) | (m.read8(at + 3) << 8)),
+                                         static_cast<std::int16_t>(m.read8(at + 4) | (m.read8(at + 5) << 8))};
                     }
-                    std::lock_guard lock(state->mutex);
-                    for (const auto& operation : operations) {
-                        auto& semaphore = set->semaphores[operation.number];
-                        semaphore.value += operation.op;
-                        semaphore.pid = process_id();
-                        if ((operation.flags & sem_undo) && operation.op != 0) state->undo[{semid, operation.number}] -= operation.op;
+                }
+
+                // Later entries see earlier entries in this vector. Stage
+                // the whole operation before publishing any value or undo.
+                std::array<std::int32_t, max_semaphores> changes{};
+                const Operation* blocking = nullptr;
+                bool needs_undo = false;
+                for (const auto& op : operations) {
+                    if (op.number >= set->nsems) throw Errno{efbig};
+                    const auto value = set->semaphores[op.number].value + changes[op.number];
+                    if ((op.op < 0 && value < -op.op) || (!op.op && value != 0)) {
+                        blocking = &op;
+                        break;
+                    }
+                    if (value + op.op > sem_value_limit) throw Errno{erange_value};
+                    changes[op.number] += op.op;
+                    if ((op.flags & sem_undo) && op.op) needs_undo = true;
+                }
+                if (!blocking) {
+                    // Reserve the one potentially allocating record before
+                    // committing any part of the operation.
+                    auto* undo = needs_undo ? state->prepare_undo(semid) : nullptr;
+                    for (const auto& op : operations) {
+                        auto& cell = set->semaphores[op.number];
+                        cell.value += op.op;
+                        cell.pid = pid;
+                        if ((op.flags & sem_undo) && op.op) {
+                            auto& entry = undo->entries[op.number];
+                            if (entry.generation != cell.undo_generation) entry = {cell.undo_generation, 0};
+                            entry.adjustment -= op.op;
+                        }
                     }
                     set->otime = now();
                     return 0;
                 }
-                if (operations[blocking].flags & ipc_nowait) throw Errno{eagain};
-                if (!counted) {
-                    auto& semaphore = set->semaphores[operations[blocking].number];
-                    if (operations[blocking].op < 0) ++semaphore.ncnt; else ++semaphore.zcnt;
-                    counted = true;
-                }
+                if (blocking->flags & ipc_nowait) throw Errno{eagain};
+                waiting.number = blocking->number;
+                waiting.counter = blocking->op < 0 ? &Semaphore::ncnt : &Semaphore::zcnt;
+                ++(set->semaphores[waiting.number].*waiting.counter);
             }
-            if (process_exiting(process)) throw Errno{eintr};
             std::this_thread::sleep_for(delay);
+            if (process_exiting(p.process()) || p.process().poll_parent_signals()) throw Errno{eintr};
             delay = std::min(delay * 2, std::chrono::milliseconds(10));
         }
     });
 
     // int semctl(int semid, int semnum, int cmd, ...): the union semun
     // argument arrives in a variadic stack slot.
-    p.libsystem("_semctl", [state](CpuState& s, GuestMemory& m) -> std::uint64_t {
+    p.libsystem("_semctl", [p, state](CpuState& s, GuestMemory& m) -> std::uint64_t {
         const auto semid = static_cast<std::int32_t>(s.x[0]);
         const auto number = static_cast<std::int32_t>(s.x[1]);
         const auto command = static_cast<std::uint32_t>(s.x[2]);
-        const auto argument = variadic(s, m, 0);
+        const auto caller = credentials(p);
+        const auto pid = command == setval || command == setall
+            ? static_cast<std::int32_t>(p.call(libsystem_library, "_getpid", {})) : 0;
         SharedTable::Guard guard(state->shared);
         auto* set = lookup(state->shared.table(), semid);
         if (!set) throw Errno{einval};
+        if (command == ipc_rmid || command == ipc_set) check_access(*set, caller, ipc_modify);
+        else if (command == setval || command == setall) check_access(*set, caller, ipc_write);
+        else if (command >= ipc_stat && command <= getzcnt) check_access(*set, caller, ipc_read);
+
+        // GETVAL, GETPID, GETNCNT, GETZCNT and IPC_RMID have no fourth
+        // argument. Their caller need not reserve a stack slot.
+        const auto argument = [&] {
+            validate_buffer(m, s.sp, 8, false);
+            return variadic(s, m, 0);
+        };
         const auto semaphore = [&]() -> Semaphore& {
             if (number < 0 || number >= set->nsems) throw Errno{einval};
             return set->semaphores[number];
         };
+        const auto assign = [pid](Semaphore& cell, std::int32_t value) {
+            cell.value = value;
+            cell.pid = pid;
+            ++cell.undo_generation;
+        };
+        constexpr std::size_t semid_ds_size = 72;
         switch (command) {
         case ipc_rmid: {
             std::memset(set->semaphores, 0, sizeof(set->semaphores));
             set->used = 0;
-            std::lock_guard lock(state->mutex);
-            std::erase_if(state->undo, [semid](const auto& entry) { return entry.first.first == semid; });
+            state->undo[slot(semid)].reset();
             return 0;
         }
         case getval: return static_cast<std::uint64_t>(semaphore().value);
@@ -272,47 +363,57 @@ void install_libsystem_sysv(Provider& p) {
         case getncnt: return static_cast<std::uint64_t>(semaphore().ncnt);
         case getzcnt: return static_cast<std::uint64_t>(semaphore().zcnt);
         case setval: {
-            const auto value = static_cast<std::int32_t>(argument);
+            auto& cell = semaphore();
+            const auto value = static_cast<std::int32_t>(argument());
             if (value < 0 || value > sem_value_limit) throw Errno{erange_value};
-            semaphore().value = value;
-            set->ctime = now();
-            std::lock_guard lock(state->mutex);
-            state->undo.erase({semid, static_cast<std::uint16_t>(number)});
+            assign(cell, value);
             return 0;
         }
-        case getall:
-            for (std::int32_t i = 0; i < set->nsems; ++i) write16(m, argument + static_cast<std::uint64_t>(i) * 2, static_cast<std::uint16_t>(set->semaphores[i].value));
+        case getall: {
+            const auto address = argument();
+            validate_buffer(m, address, static_cast<std::uint64_t>(set->nsems) * 2, true);
+            for (std::int32_t i = 0; i < set->nsems; ++i)
+                write16(m, address + static_cast<std::uint64_t>(i) * 2, static_cast<std::uint16_t>(set->semaphores[i].value));
             return 0;
+        }
         case setall: {
-            for (std::int32_t i = 0; i < set->nsems; ++i) {
-                const auto value = static_cast<std::int32_t>(m.read8(argument + static_cast<std::uint64_t>(i) * 2) |
-                                                             (m.read8(argument + static_cast<std::uint64_t>(i) * 2 + 1) << 8));
-                if (value > sem_value_limit) throw Errno{erange_value};
-                set->semaphores[i].value = value;
+            const auto address = argument();
+            const auto count = static_cast<std::size_t>(set->nsems);
+            validate_buffer(m, address, count * 2, false);
+            std::array<std::int32_t, max_semaphores> values{};
+            for (std::size_t i = 0; i < count; ++i) {
+                values[i] = m.read8(address + i * 2) | (m.read8(address + i * 2 + 1) << 8);
+                if (values[i] > sem_value_limit) throw Errno{erange_value};
             }
-            set->ctime = now();
-            std::lock_guard lock(state->mutex);
-            std::erase_if(state->undo, [semid](const auto& entry) { return entry.first.first == semid; });
+            for (std::size_t i = 0; i < count; ++i) assign(set->semaphores[i], values[i]);
+            state->undo[slot(semid)].reset();
             return 0;
         }
         case ipc_stat: {
             // struct semid_ds (Darwin, 4-byte packing): ipc_perm {uid, gid, cuid,
             // cgid, mode u16, seq u16, key}, sem_base, sem_nsems u16, sem_otime,
             // pad, sem_ctime, pad[5].
-            std::vector<std::uint8_t> bytes(72, 0);
+            const auto address = argument();
+            validate_buffer(m, address, semid_ds_size, true);
+            std::array<std::uint8_t, semid_ds_size> bytes{};
             const auto put32 = [&](std::size_t at, std::uint32_t v) { std::memcpy(bytes.data() + at, &v, 4); };
             const auto put64 = [&](std::size_t at, std::int64_t v) { std::memcpy(bytes.data() + at, &v, 8); };
-            put32(0, set->uid); put32(4, set->gid); put32(8, set->uid); put32(12, set->gid);
-            put32(16, (set->mode & 0xffffU) | (static_cast<std::uint32_t>(set->sequence & 0xffff) << 16));
+            put32(0, set->uid); put32(4, set->gid); put32(8, set->cuid); put32(12, set->cgid);
+            put32(16, set->mode | sem_alloc | (static_cast<std::uint32_t>(set->sequence) << 16));
             put32(20, static_cast<std::uint32_t>(set->key));
             put32(28, static_cast<std::uint32_t>(set->nsems));
             put64(32, set->otime);
             put64(44, set->ctime);
-            m.write_bytes(argument, bytes);
+            m.write_bytes(address, bytes);
             return 0;
         }
         case ipc_set: {
-            const auto mode = m.read32(argument + 16) & 0x1ffU;
+            const auto address = argument();
+            validate_buffer(m, address, semid_ds_size, false);
+            const auto uid = m.read32(address), gid = m.read32(address + 4);
+            const auto mode = m.read32(address + 16) & 0777U;
+            set->uid = uid;
+            set->gid = gid;
             set->mode = mode;
             set->ctime = now();
             return 0;
