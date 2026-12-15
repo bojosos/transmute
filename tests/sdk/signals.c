@@ -1,7 +1,9 @@
 #include <signal.h>
 #include <stddef.h>
+#include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <sys/mman.h>
 #include <sys/wait.h>
 #include <unistd.h>
 
@@ -65,6 +67,37 @@ static int check_stack_probe(void) {
     return calls == 1 && !sigaltstack(&alternate, NULL);
 }
 
+static volatile uintptr_t fault_address;
+
+static void mapping_fault(int sig, siginfo_t *info, void *saved) {
+    mcontext_t mc = ((ucontext_t *)saved)->uc_mcontext;
+    if (sig != target || info->si_signo != sig || info->si_code != 1 ||
+        (uintptr_t)info->si_addr != fault_address || mc->__es.__far != fault_address) _exit(18);
+    ++calls;
+    mc->__ss.__pc += 4;  // Resume past the single ARM64 probe below.
+}
+
+static int check_mapping_faults(void) {
+    struct sigaction action = {0};
+    action.sa_flags = SA_SIGINFO;
+    action.sa_sigaction = mapping_fault;
+    if (sigaction(SIGBUS, &action, NULL) || sigaction(SIGSEGV, &action, NULL)) return 0;
+    const size_t page = (size_t)getpagesize();
+    char name[] = "/tmp/alchemy-signal-XXXXXX";
+    int fd = mkstemp(name);
+    if (fd < 0 || unlink(name) || ftruncate(fd, 2 * page)) return 0;
+    void *view = mmap(NULL, page + 1, PROT_READ, MAP_SHARED, fd, 0);
+    if (view == MAP_FAILED || close(fd)) return 0;
+    fault_address = (uintptr_t)view + page + 2;
+    calls = 0;
+    target = SIGBUS;
+    __asm__ volatile ("strb wzr, [%0]" :: "r"(fault_address) : "memory");
+    if (calls != 1 || munmap(view, page + 1)) return 0;
+    target = SIGSEGV;
+    __asm__ volatile ("ldrb w9, [%0]" :: "r"(fault_address) : "x9", "memory");
+    return calls == 2;
+}
+
 int main(void) {
     if (!check_delivery(0, 0, SIGUSR1, 1)) return 1;
     if (!check_delivery(SA_NODEFER, 0, SIGUSR1, 2)) return 2;
@@ -107,6 +140,7 @@ int main(void) {
     }
     if (pid < 0 || waitpid(pid, &status, 0) != pid || !WIFSIGNALED(status) || WTERMSIG(status) != SIGTERM) return 14;
     if (!check_stack_probe()) return 16;
+    if (!check_mapping_faults()) return 19;
     puts("SDK signals passed");
     return 0;
 }

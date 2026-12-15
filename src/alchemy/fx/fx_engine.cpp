@@ -980,12 +980,19 @@ struct FxEngine::Shared {
             // Darwin: an unmapped address is KERN_INVALID_ADDRESS (SIGSEGV);
             // a mapped page without the access is KERN_PROTECTION_FAILURE (SIGBUS).
             const auto address = parameter(1);
-            vm::RegionInfo info;
-            bool mapped = vm::query(host(address), info) && info.committed();
-            if (!mapped && address >= kLowLimit) {
+            // A host allocation can already have reused an address released by
+            // guest munmap when exception handling queries it. Only guest-owned
+            // regions (including stacks), or committed guest heap pages count.
+            vm::RegionInfo info{};
+            const bool committed = vm::query(host(address), info) && info.committed();
+            bool mapped = false;
+            {
                 std::shared_lock lock(memory_lock);
-                const auto* region = find(address);
-                mapped = region && region->mapped;
+                if (const auto* region = find(address)) mapped = region->mapped;
+                else if (committed) {
+                    std::shared_lock heap(heap_lock);
+                    mapped = heap_segment(address) != nullptr;
+                }
             }
             signal = mapped ? 10 : 11;
             // xnu: SIGSEGV is SEGV_MAPERR, SIGBUS BUS_ADRALN; esr an instruction
