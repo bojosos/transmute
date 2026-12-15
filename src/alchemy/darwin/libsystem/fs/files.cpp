@@ -1160,7 +1160,7 @@ void DarwinServices::Impl::install_python_services() {
                 record->stream_status->set_nonblocking((argument & 4) != 0); return std::uint64_t{0};
             }
             if (record && record->pipe) {
-                // O_NONBLOCK is honoured by pipe reads (PeekNamedPipe); O_APPEND has no meaning.
+                // Pipe readers and writers each share O_NONBLOCK with their aliases.
                 std::lock_guard lock(record->mutex); if (record->closed) throw ServiceError{ebadf};
                 record->stream_status->store(static_cast<std::uint32_t>(argument & 4)); return std::uint64_t{0};
             }

@@ -164,8 +164,9 @@ independently of its parent.
 
 ## Pipes and descriptors
 
-- **`pipe`.** It creates an anonymous Windows pipe with a 64 KiB buffer. Pipe
-  descriptors support:
+- **`pipe`.** Alchemy requests a 64 KiB anonymous pipe from the host.
+  The effective capacity depends on host limits. Pipe descriptors support
+  the following operations.
   - `read`/`write`, `dup`/`dup2`/`F_DUPFD`/`F_DUPFD_CLOEXEC`, `close`.
   - `fcntl` `FD_CLOEXEC`, `F_GETFL`, and `F_SETFL` with `O_NONBLOCK`.
   - `ioctl(FIONREAD)` and `fstat` (`S_IFIFO`).
@@ -175,9 +176,22 @@ independently of its parent.
 - **Read waits.** A blocking read polls the pipe without holding the
   descriptor's lock. A `close()` from another thread is therefore never
   blocked by a reader.
-- **Write limits.** Anonymous pipes cannot report free buffer space, so a
-  write blocks while the pipe is full, even with `O_NONBLOCK`. A write to a
-  pipe whose read end is closed fails with EPIPE. SIGPIPE is not delivered.
+- **Nonblocking writes.** Darwin's `PIPE_BUF` is 512 bytes. For a request
+  up to this limit, `write` and `writev` transfer the whole request or
+  return `EAGAIN` when there is too little space. A larger write can
+  transfer only the available prefix. `poll`, `select` and `EVFILT_WRITE`
+  use the 512-byte threshold for write readiness. The event's data field
+  reports a snapshot of writable space. A closed read end gives the writer
+  `EPIPE`. Alchemy does not deliver guest `SIGPIPE` for pipe writes.
+  - Linux uses `/proc/self/fd` to obtain a separate nonblocking handle
+    for each attempt. When the kernel pipe has multiple pages, Alchemy
+    reserves one page in its estimate because the kernel cannot reuse
+    a partly drained page at the head of the pipe.
+  - Windows queries the pipe's [remaining write quota](https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-fscc/de9abdc7-b974-4ec3-a4dc-42853777f412)
+    and temporarily sets [`PIPE_NOWAIT`](https://learn.microsoft.com/en-us/windows/win32/api/namedpipeapi/nf-namedpipeapi-setnamedpipehandlestate).
+    Alchemy serializes these attempts across inherited
+    handles. Contending nonblocking writers can receive `EAGAIN`.
+    Other host writers do not participate in this coordination.
 - **Other descriptors.**
   - `socketpair` stays the existing TCP loopback pair; its descriptors are
     inherited as sockets.
@@ -189,7 +203,7 @@ independently of its parent.
   - Duplicated regular file descriptors share changes to `O_APPEND` and
     `O_NONBLOCK`, including across process fork, spawn and shell redirection.
     Separate opens keep independent flags. `FD_CLOEXEC` belongs to each
-    descriptor. Pipe readers also share `O_NONBLOCK` with their aliases.
+    descriptor. Each pipe end shares `O_NONBLOCK` with its aliases.
     Sockets and PTY endpoints still pass an initial status across processes.
   - Regular writes in append mode request end-of-file placement for each
     host write. A large guest write can span multiple host writes. Darwin
@@ -1071,6 +1085,11 @@ Mach IPC works across the Alchemy process tree on alchemy-fx
   notification.
 
 ## Tests
+
+The [POSIX SDK guest](../tests/sdk/posix.c) spawns a child with a duplicate
+nonblocking pipe writer. It checks full and partial writes, `writev`
+atomicity with 511 bytes free, `FIONREAD`, `poll`, `EVFILT_WRITE`,
+byte order after refilling the pipe, and `EPIPE` after closing the reader.
 
 The `proc_model` guest fixture (`tests/fixtures/macos/proc_model.c`, linked
 against the link-only `proc_link_system.dylib`) is both parent and child.
