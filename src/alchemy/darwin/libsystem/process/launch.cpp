@@ -404,6 +404,7 @@ std::string_view system_tool(std::string_view path) {
     if (path == "/usr/bin/vm_stat") return "vm_stat";
     if (path == "/usr/sbin/lsof" || path == "/usr/bin/lsof") return "lsof";
     if (path == "/usr/bin/grep" || path == "/bin/grep") return "grep";
+    if (path == "/usr/bin/gencat") return "gencat";
     if (path == "/usr/libexec/ApplicationFirewall/socketfilterfw") return "socketfilterfw";
     return {};
 }

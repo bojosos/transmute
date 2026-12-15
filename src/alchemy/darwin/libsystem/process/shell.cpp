@@ -12,6 +12,7 @@
 #include "alchemy/darwin/libsystem/fs/shell_terminal.hpp"
 #include "alchemy/darwin/libsystem/fs/symlink_records.hpp"
 #include "alchemy/darwin/libsystem/mach/host_vm.hpp"
+#include "alchemy/darwin/libsystem/misc/catalog.hpp"
 #include "alchemy/darwin/libsystem/system_directories.hpp"
 #include "open_file_status.hpp"
 #include "alchemy/darwin/launchd/launchctl.hpp"
@@ -663,6 +664,50 @@ public:
         return result.lexically_normal();
     }
 
+    std::filesystem::path ordinary_path([[maybe_unused]] const std::filesystem::path& normalized, const std::string& guest) {
+#ifdef _WIN32
+        if (guest.starts_with("/Volumes/") && (guest.size() < 10 || (guest.size() > 10 && guest[10] != '/') ||
+            !((guest[9] >= 'A' && guest[9] <= 'Z') || (guest[9] >= 'a' && guest[9] <= 'z'))))
+            throw ProcessError(2, "invalid volume");
+        const bool temporary = guest_root_mapping().host_generic.empty() && (guest == "/var/tmp" || guest.starts_with("/var/tmp/"));
+        return resolve_alchemy_root_case(map(temporary ? std::string_view(guest).substr(4) : std::string_view(guest)));
+#else
+        return guest_root_host_path(guest).value_or(normalized);
+#endif
+    }
+
+    // gencat reads the old catalog before deciding whether to create a
+    // new file or update it. An absent optional file is distinct from a
+    // file we cannot read or one the compiler does not understand.
+    std::optional<Slot> catalog_file(const std::string& name, host::files::Create create, bool optional = false) {
+        using namespace host::files;
+        const auto operand = utf8_path(name);
+        if (name.empty() || name.find('\\') != name.npos || operand.has_root_name()) throw ProcessError(22, "invalid path");
+        const auto normalized = (utf8_path(logical_cwd()) / operand).lexically_normal();
+        const auto guest = text_of(normalized);
+        if (guest_system_path(guest) || virtual_program(guest, exec_environment) || guest.starts_with("/dev/"))
+            throw ProcessError(45, "expected a regular file");
+        const auto path = ordinary_path(normalized, guest);
+        if (libsystem::symlink_record(path) || (installed_link_count() && installed_link(path)))
+            throw ProcessError(45, "virtual link is not a regular file");
+        const auto native = path_utf8(path);
+        const bool writing = create != Create::open_existing;
+        if (create == Create::create_new && libsystem::immutable_creation_parent(path))
+            throw ProcessError(1, "immutable parent directory");
+        if (const auto info = metadata(native)) {
+            if (info->directory) throw ProcessError(21, "is a directory");
+            const auto shift = exec_environment.user_id == 1000 ? 6 : exec_environment.group_id == 1000 ? 3 : 0;
+            if (const auto mode = info->recorded.permissions; mode && exec_environment.user_id &&
+                !((*mode >> shift) & (writing ? 2 : 4))) throw ProcessError(13, "permission denied");
+        }
+        const auto file = host::files::open(native, writing ? Access::write : Access::read, create);
+        if (optional && !file && file.error() == host::Error::not_found) return {};
+        if (!file) throw ProcessError(libsystem::darwin_file_errno(file.error()), writing ? "cannot write file" : "cannot read file");
+        auto slot = opened_slot(*file, writing ? 1 : 0);
+        if (host::files::kind(slot.handle) != Kind::file) throw ProcessError(45, "expected a regular file");
+        return slot;
+    }
+
     struct Listing {
         std::string name;
         std::filesystem::path directory; // empty for non-directories
@@ -696,17 +741,12 @@ public:
             return require_directory ? enotdir : 0;
         } else {
 #ifdef _WIN32
-            if (guest.starts_with("/Volumes/") && (guest.size() < 10 || (guest.size() > 10 && guest[10] != '/') ||
-                !((guest[9] >= 'A' && guest[9] <= 'Z') || (guest[9] >= 'a' && guest[9] <= 'z')))) return enoent;
             if (guest == "/Volumes" && !guest_root_mapping().host_generic.empty()) {
                 item.directory = normalized;
                 return 0;
             }
-            const bool temporary = guest_root_mapping().host_generic.empty() && (guest == "/var/tmp" || guest.starts_with("/var/tmp/"));
-            path = resolve_alchemy_root_case(map(temporary ? std::string_view(guest).substr(4) : std::string_view(guest)));
-#else
-            path = guest_root_host_path(guest).value_or(normalized);
 #endif
+            path = ordinary_path(normalized, guest);
         }
         // Only command-line operands can follow a directory link. Entries
         // from the shared readdir snapshot always retain their own d_type.
@@ -1160,6 +1200,174 @@ private:
     std::string subsystem_root_path;
 };
 
+// POSIX gencat input is a sequence of edits to a catalog. Apply every
+// source in memory before opening the destination for writing.
+class CatalogSource {
+public:
+    libsystem::catalog::Sets sets;
+    std::size_t line{};
+
+    void parse(std::string_view source) {
+        line = 0;
+        if (source.find('\0') != source.npos) throw SyntaxError{"NUL in message source"};
+        std::string logical;
+        while (!source.empty()) {
+            ++line;
+            const auto nl = source.find('\n');
+            auto part = source.substr(0, nl);
+            source.remove_prefix(nl == source.npos ? source.size() : nl + 1);
+            if (part.ends_with('\r')) part.remove_suffix(1);
+            logical += part;
+            std::size_t slashes = 0;
+            while (slashes < part.size() && part[part.size() - slashes - 1] == '\\') ++slashes;
+            if (slashes % 2) {
+                if (source.empty()) throw SyntaxError{"unfinished continuation"};
+                logical.pop_back();
+                continue;
+            }
+            edit(logical);
+            logical.clear();
+        }
+    }
+
+private:
+    std::uint32_t current{1};
+    char quote{};
+    std::size_t edits{};
+
+    static std::string_view trim_left(std::string_view value) {
+        const auto start = value.find_first_not_of(" \t");
+        return start == value.npos ? std::string_view{} : value.substr(start);
+    }
+    std::string message(std::string_view text) const {
+        const bool quoted = quote && text.starts_with(quote);
+        if (quoted) text.remove_prefix(1);
+        std::string result;
+        while (!text.empty()) {
+            auto c = text.front();
+            text.remove_prefix(1);
+            if (quoted && c == quote) {
+                if (!trim_left(text).empty()) throw SyntaxError{"text after closing quote"};
+                return result;
+            }
+            if (c == '\\') {
+                if (text.empty()) throw SyntaxError{"unfinished escape"};
+                c = text.front();
+                text.remove_prefix(1);
+                switch (c) {
+                case 'n': c = '\n'; break;
+                case 't': c = '\t'; break;
+                case 'v': c = '\v'; break;
+                case 'b': c = '\b'; break;
+                case 'r': c = '\r'; break;
+                case 'f': c = '\f'; break;
+                case '\\': case '"': break;
+                default:
+                    if (c == quote) break;
+                    if (c < '0' || c > '7') throw SyntaxError{"unsupported escape"};
+                    unsigned value = static_cast<unsigned>(c - '0');
+                    for (int i = 1; i < 3 && !text.empty() && text.front() >= '0' && text.front() <= '7'; ++i) {
+                        value = 8 * value + static_cast<unsigned>(text.front() - '0');
+                        text.remove_prefix(1);
+                    }
+                    if (!value || value > 255) throw SyntaxError{"invalid octal byte"};
+                    c = static_cast<char>(value);
+                }
+            }
+            if (result.size() >= 2048) throw SyntaxError{"message exceeds NL_TEXTMAX"};
+            result += c;
+        }
+        if (quoted) throw SyntaxError{"missing closing quote"};
+        return result;
+    }
+
+    void edit(std::string_view input) {
+        input = trim_left(input);
+        if (input.empty()) return;
+        const auto space = input.find_first_of(" \t");
+        const auto key = input.substr(0, space);
+        if (key == "$") return;
+        const auto rest = space == input.npos ? std::string_view{} : input.substr(space + 1);
+        const auto argument = trim_left(rest);
+        if (key == "$quote") {
+            if (argument.size() > 1) throw SyntaxError{"expected one quote character"};
+            quote = argument.empty() ? '\0' : argument.front();
+            return;
+        }
+        std::uint32_t id{};
+        if (key == "$set" || key == "$delset") {
+            if (!decimal(argument.substr(0, argument.find_first_of(" \t")), id) || !id || id > 255)
+                throw SyntaxError{"invalid set number"};
+            if (key == "$set") current = id;
+            else sets.erase(id);
+            return;
+        }
+        if (!decimal(key, id) || !id || id > 32767) throw SyntaxError{"expected a message number or directive"};
+        if (space == input.npos) {
+            if (const auto it = sets.find(current); it != sets.end()) it->second.erase(id);
+        } else {
+            if (++edits > libsystem::catalog::entry_limit) throw SyntaxError{"too many messages"};
+            sets[current][id] = message(rest);
+        }
+    }
+};
+
+int gencat_tool(Shell& shell, const std::vector<std::string>& argv) {
+    using host::files::Create;
+    namespace format = libsystem::catalog;
+    const std::size_t first = argv.size() > 1 && argv[1] == "--" ? 2 : 1;
+    if (argv.size() <= first + 1 || (first == 1 && argv[first].starts_with('-') && argv[first] != "-")) {
+        shell.output(2, "usage: gencat [--] catalog source ...\n");
+        return 1;
+    }
+    CatalogSource source;
+    const auto& destination = argv[first];
+    auto file = first;
+    std::string contents;
+    std::size_t budget = format::byte_limit;
+    const auto append = [&](std::string_view chunk) {
+        if (chunk.size() > budget) throw SyntaxError{"input too large"};
+        budget -= chunk.size();
+        contents += chunk;
+        return true;
+    };
+    const auto error = [&](const std::string& message) {
+        shell.output(2, "gencat: " + argv[file] + (source.line ? ":" + std::to_string(source.line) : "") + ": " + message + "\n");
+        return 1;
+    };
+    try {
+        auto create = Create::create_new;
+        if (destination != "-") {
+            if (const auto existing = shell.catalog_file(destination, Create::open_existing, true)) {
+                if (!read_chunks(*existing, append)) return error("cannot read catalog");
+                auto decoded = format::decode(contents);
+                if (!decoded) return error("invalid catalog");
+                source.sets = std::move(*decoded);
+                create = Create::truncate_existing;
+                budget = format::byte_limit;
+            }
+        }
+        for (file = first + 1; file < argv.size(); ++file) {
+            contents.clear();
+            source.line = 0;
+            const auto& name = argv[file];
+            const bool read = name == "-" ? shell.standard_input(append) :
+                read_chunks(*shell.catalog_file(name, Create::open_existing), append);
+            if (!read) return error("cannot read source");
+            source.parse(contents);
+        }
+        file = first;
+        source.line = 0;
+        const auto encoded = format::encode(source.sets);
+        if (!encoded) return error("empty or oversized catalog");
+        const bool written = destination == "-" ? shell.output(1, *encoded) :
+            write_all(*shell.catalog_file(destination, create), *encoded);
+        return written ? 0 : error("write failed");
+    } catch (const SyntaxError& failure) { return error(failure.message); }
+    catch (const ProcessError& failure) { return error(failure.what()); }
+    catch (const std::filesystem::filesystem_error&) { return error("invalid file path"); }
+}
+
 // Non-interactive BSD ls. Sort by guest name, keeping file operands before
 // directory groups and retaining the user's original spelling in headers.
 int ls_tool(Shell& shell, const std::vector<std::string>& argv) {
@@ -1447,6 +1655,7 @@ int run_child_tool(const ChildLaunch& launch, const std::vector<std::string>& la
     if (launch.tool == "vm_stat") return vm_stat_tool(shell, launch.argv);
     if (launch.tool == "lsof") return lsof_cwd(shell, launch.argv);
     if (launch.tool == "grep") return grep_stdin(shell, launch.argv);
+    if (launch.tool == "gencat") return gencat_tool(shell, launch.argv);
     if (launch.tool == "env") {
         std::string text;
         for (const auto& entry : launch.envp) text += entry + "\n";

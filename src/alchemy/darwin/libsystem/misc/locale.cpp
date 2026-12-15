@@ -4,6 +4,7 @@
 #include "alchemy/darwin_locale.hpp"
 #include "alchemy/host/icu.hpp"
 #include "alchemy/host/locale.hpp"
+#include "catalog.hpp"
 #include "legacy_collation.hpp"
 #include "numeric_internal.hpp"
 
@@ -410,7 +411,7 @@ public:
     std::uint64_t locale_name{}, utf8_codeset{}, latin1_codeset{}, conventions{}, mb_cur_max{};
     std::uint64_t empty_str{}, point_str{}, comma_str{};
     std::array<std::uint64_t, 7> environment_keys{};
-    std::uint64_t language_key{}, path_locale_key{};
+    std::uint64_t language_key{}, path_locale_key{}, nlspath_key{};
     std::array<std::uint64_t, 58> language_info{};
 
     std::shared_ptr<Decoders> implicit_decoders(std::uint64_t handle) {
@@ -438,12 +439,12 @@ public:
         return addr;
     }
 
-    std::string environment(std::uint64_t key) {
+    std::string environment(std::uint64_t key, std::string_view fallback = {}) {
         const auto function = context.resolve(library, "_getenv");
         if (!function) throw std::runtime_error("Darwin locale requires getenv service");
         const std::array arguments{key};
         const auto value = context.calling_engine().invoke_callback(function->address, arguments);
-        return value ? string(context.calling_engine(), value) : std::string{};
+        return value ? string(context.calling_engine(), value) : std::string(fallback);
     }
 
     // Resolve before acquiring the locale lock. Guest getenv callbacks and
@@ -727,6 +728,164 @@ TinyDecimal round_tiny_decimal(std::string_view token, bool single, bool nearest
     return {magnitude, inexact};
 }
 
+namespace catalogs {
+
+namespace format = libsystem::catalog;
+constexpr std::uint32_t eftype = 79, enametoolong = 63, ebadf = 9;
+constexpr std::size_t path_limit = 1024;
+constexpr std::string_view default_path =
+    "/usr/share/nls/%L/%N.cat:/usr/share/nls/%N/%L:/usr/local/share/nls/%L/%N.cat:/usr/local/share/nls/%N/%L";
+
+template<class... Args>
+std::uint64_t service(ProcessContext& context, std::string_view symbol, Args... args) {
+    const auto function = context.resolve(library, symbol);
+    if (!function) throw LocaleError{78};
+    const std::array<std::uint64_t, sizeof...(Args)> arguments{static_cast<std::uint64_t>(args)...};
+    return context.calling_engine().invoke_callback(function->address, arguments);
+}
+
+// Use the caller's guest descriptors and pathname rules. A completed open
+// owns a private snapshot of the messages even if the file is replaced.
+format::Sets read_file(ProcessContext& context, std::string_view path) {
+    if (path.size() >= path_limit) throw LocaleError{enametoolong};
+    constexpr std::size_t chunk = 32768;
+    struct Scratch {
+        ProcessContext& context;
+        std::uint64_t address;
+        ~Scratch() { context.release_guest(address); }
+    } scratch{context, context.allocate_guest(chunk)};
+    auto& memory = context.calling_engine();
+    write_string(memory, scratch.address, path);
+    const auto fd = service(context, "_open$NOCANCEL", scratch.address, 0x1000000); // O_RDONLY | O_CLOEXEC
+    const auto failure = [&] { return LocaleError{memory.read32(context.current_thread()->errno_address)}; };
+    if (static_cast<std::int32_t>(fd) < 0) throw failure();
+    std::string contents;
+    try {
+        for (;;) {
+            const auto length = service(context, "_read$NOCANCEL", fd, scratch.address, chunk);
+            if (length == UINT64_MAX) throw failure();
+            if (!length) break;
+            if (length > chunk || length > format::byte_limit - contents.size()) throw LocaleError{27}; // EFBIG
+            const auto offset = contents.size();
+            contents.resize(offset + length);
+            memory.read_bytes(scratch.address, std::span(reinterpret_cast<std::uint8_t*>(contents.data() + offset), length));
+        }
+    } catch (...) {
+        service(context, "_close$NOCANCEL", fd);
+        throw;
+    }
+    service(context, "_close$NOCANCEL", fd);
+    auto sets = format::decode(contents);
+    if (!sets) throw LocaleError{eftype};
+    return std::move(*sets);
+}
+
+format::Sets find(LocaleState& state, std::string_view name, bool localized) {
+    if (name.empty()) throw LocaleError{einval};
+    if (name.size() >= path_limit) throw LocaleError{enametoolong};
+    if (name.find('/') != std::string_view::npos) return read_file(state.context, name);
+    auto lang = localized ? state.snapshot_locale(0, true).categories[5] : state.environment(state.language_key);
+    if (lang.empty() || lang.size() > 31 || lang == "." || lang == ".." ||
+        lang.find_first_of("/\\") != std::string::npos) lang = "C";
+    const auto base = std::string_view(lang).substr(0, lang.find('@'));
+    const auto dot = base.find('.');
+    const auto region = base.substr(0, dot);
+    const auto split = region.find('_');
+    const auto paths = state.environment(state.nlspath_key, default_path);
+    std::string_view remaining(paths);
+    for (;;) {
+        const auto colon = remaining.find(':');
+        const auto pattern = remaining.substr(0, colon);
+        std::string path;
+        if (pattern.empty()) path = name;
+        for (std::size_t i = 0; i < pattern.size(); ++i) {
+            if (pattern[i] != '%' || i + 1 == pattern.size()) path += pattern[i];
+            else switch (pattern[++i]) {
+            case 'N': path += name; break;
+            case 'L': path += lang; break;
+            case 'l': path += region.substr(0, split); break;
+            case 't': if (split != region.npos) path += region.substr(split + 1); break;
+            case 'c': if (dot != base.npos) path += base.substr(dot + 1); break;
+            case '%': path += '%'; break;
+            default: path += '%'; path += pattern[i]; break;
+            }
+            if (path.size() >= path_limit) throw LocaleError{enametoolong};
+        }
+        try { return read_file(state.context, path); }
+        catch (const LocaleError& error) {
+            if (error.value != enoent && error.value != 20) throw;
+        }
+        if (colon == remaining.npos) throw LocaleError{enoent};
+        remaining.remove_prefix(colon + 1);
+    }
+}
+
+// A single guest malloc block contains a sorted (set, message) index and
+// NUL-terminated strings. No native handle or pointer needs reconstruction
+// at process fork. The child owns its own copy at the same guest address.
+constexpr std::uint64_t tag = 0x414c43484d534731ULL;
+constexpr std::size_t header = 16, stride = 16;
+std::uint64_t open(ProcessContext& context, const format::Sets& sets) {
+    std::uint64_t count = 0, bytes = header;
+    for (const auto& [id, messages] : sets) {
+        count += messages.size();
+        for (const auto& [key, text] : messages) bytes += stride + text.size() + 1;
+    }
+    const auto handle = service(context, "_malloc", bytes);
+    if (!handle) throw LocaleError{12};
+    auto& memory = context.calling_engine();
+    try {
+        memory.write64(handle, tag ^ handle ^ bytes);
+        memory.write64(handle + 8, count);
+        auto index = handle + header, offset = header + count * stride;
+        for (const auto& [id, messages] : sets) {
+            for (const auto& [key, text] : messages) {
+                memory.write64(index, (std::uint64_t{id} << 32) | key);
+                memory.write64(index + 8, offset);
+                write_string(memory, handle + offset, text);
+                index += stride;
+                offset += text.size() + 1;
+            }
+        }
+    } catch (...) {
+        service(context, "_free", handle);
+        throw;
+    }
+    return handle;
+}
+
+std::uint64_t extent(ProcessContext& context, std::uint64_t handle) {
+    if (!handle || handle == UINT64_MAX) return 0;
+    const auto size = service(context, "_malloc_size", handle);
+    if (size < header || size > header + format::byte_limit + stride * format::entry_limit ||
+        context.calling_engine().read64(handle) != (tag ^ handle ^ size)) return 0;
+    return size;
+}
+
+std::uint64_t lookup(ProcessContext& context, std::uint64_t handle, std::uint32_t set, std::uint32_t id,
+                     std::uint64_t fallback) {
+    const auto size = extent(context, handle);
+    if (!size) return fallback;
+    auto& memory = context.calling_engine();
+    const auto count = memory.read64(handle + 8);
+    if (count > (size - header) / stride) return fallback;
+    const auto target = (std::uint64_t{set} << 32) | id;
+    std::uint64_t lo = 0, hi = count;
+    while (lo < hi) {
+        const auto mid = (lo + hi) / 2;
+        const auto entry = handle + header + mid * stride;
+        const auto key = memory.read64(entry);
+        if (key < target) lo = mid + 1;
+        else if (key > target) hi = mid;
+        else {
+            const auto offset = memory.read64(entry + 8);
+            return offset >= header + count * stride && offset < size ? handle + offset : fallback;
+        }
+    }
+    return fallback;
+}
+} // namespace catalogs
+
 using Operation = std::function<std::uint64_t(transmute::CpuState&, transmute::GuestMemory&)>;
 void install(ProcessContext& context, std::string symbol, Operation operation, std::uint64_t failure = UINT64_MAX) {
     static_cast<void>(context.install_function(std::move(symbol), [&context, operation = std::move(operation), failure](auto& state, auto& memory) {
@@ -755,6 +914,7 @@ DarwinLocaleServices install_darwin_locale(ProcessContext& context) {
     }
     state->language_key = context.allocate_guest(5); write_string(memory, state->language_key, "LANG");
     state->path_locale_key = context.allocate_guest(12); write_string(memory, state->path_locale_key, "PATH_LOCALE");
+    state->nlspath_key = context.allocate_guest(8); write_string(memory, state->nlspath_key, "NLSPATH");
     state->conventions = context.allocate_guest(96);
     memory.write64(state->conventions, point);
     for (unsigned at = 1; at < 10; ++at) memory.write64(state->conventions + at * 8, empty);
@@ -1335,10 +1495,22 @@ DarwinLocaleServices install_darwin_locale(ProcessContext& context) {
             return static_cast<std::uint64_t>(value);
         }, 0);
     }
-    // Catalog lookup failure is a valid API result. No Apple message catalogs are supplied.
-    install(context, "_catopen", [](auto&, auto&) -> std::uint64_t { throw LocaleError{enoent}; });
-    install(context, "_catgets", [&context](auto& s, auto&) { context.set_errno(9); return s.x[3]; });
-    install(context, "_catclose", [](auto&, auto&) -> std::uint64_t { throw LocaleError{9}; });
+    install(context, "_catopen", [state](auto& s, auto& m) {
+        if (!s.x[0]) throw LocaleError{einval};
+        const auto sets = catalogs::find(*state, string(m, s.x[0]), static_cast<int>(s.x[1]) == 1);
+        return catalogs::open(state->context, sets);
+    });
+    install(context, "_catgets", [&context](auto& s, auto&) {
+        return catalogs::lookup(context, s.x[0], static_cast<std::uint32_t>(s.x[1]),
+                                static_cast<std::uint32_t>(s.x[2]), s.x[3]);
+    });
+    install(context, "_catclose", [&context](auto& s, auto& m) {
+        const auto handle = s.x[0];
+        if (!catalogs::extent(context, handle)) throw LocaleError{catalogs::ebadf};
+        m.write64(handle, 0);
+        catalogs::service(context, "_free", handle);
+        return std::uint64_t{0};
+    });
     return {[state](std::uint64_t handle) {
         try { state->check_locale(handle); return true; }
         catch (const LocaleError&) { return false; }

@@ -127,6 +127,7 @@ def verify(sdk, temp, engine, compiler, linker, env, blender_source, llvm_source
         (tests / "interval_timers.c", ["-std=c11"], [], "SDK interval timers passed", *fork_modes),
         *([(tests / "fork_threads.c", ["-std=c11"], [], "SDK fork threads passed", "process"),
            (tests / "fork_default.c", ["-std=c11"], [], "SDK default fork passed"),
+           (tests / "catalog.c", ["-std=c11"], [], "SDK message catalogs passed", "process"),
            (tests / "rwlock.c", ["-std=c11"], [], "SDK pthread rwlock passed", "process"),
            (tests / "sysv_ipc.c", ["-std=c11"], [], "SDK System V IPC passed", "process"),
            (tests / "sysv_shm.c", ["-std=c11"], [], "SDK System V shared memory passed", "process"),

@@ -60,7 +60,7 @@ function(sdk_program source marker)
         elseif(name STREQUAL "fork_objc" OR name STREQUAL "fork_initialize" OR name STREQUAL "fork_initialize_peers" OR
                name STREQUAL "fork_sync" OR
                name STREQUAL "fork_threads" OR name STREQUAL "fork_signals" OR name STREQUAL "rwlock" OR
-               name STREQUAL "sysv_ipc" OR name STREQUAL "sysv_shm")
+               name STREQUAL "sysv_ipc" OR name STREQUAL "sysv_shm" OR name STREQUAL "catalog")
             set(modes process)
         endif()
         foreach(mode IN LISTS modes)
@@ -152,6 +152,7 @@ sdk_program(rwlock.c "SDK pthread rwlock passed" -std=c11)
 sdk_program(dispatch.c "SDK dispatch passed" -std=c11 -fblocks)
 sdk_program(fork_environment.c "SDK fork environment passed" -std=c11)
 sdk_program(fork_default.c "SDK default fork passed" -std=c11)
+sdk_program(catalog.c "SDK message catalogs passed" -std=c11)
 sdk_program(fork_atfork.c "SDK pthread_atfork passed" -std=c11)
 sdk_program(interval_timers.c "SDK interval timers passed" -std=c11)
 sdk_program(fork_signals.c "SDK fork signals passed" -std=c11)
