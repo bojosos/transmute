@@ -36,7 +36,10 @@ function(sdk_program source marker)
         elseif(name STREQUAL "fork_objc")
             set(libraries "${CMAKE_CURRENT_LIST_DIR}/libobjc.tbd")
         elseif(name STREQUAL "fork_initialize")
-            set(libraries "${CMAKE_CURRENT_LIST_DIR}/libobjc.tbd" "${CMAKE_CURRENT_LIST_DIR}/Foundation.tbd")
+            # Match the upstream objc4 executable. With guest LLVM present,
+            # libSystem also loads a metadata-free libunwind companion.
+            set(libraries "${CMAKE_CURRENT_LIST_DIR}/libobjc.tbd" "${CMAKE_CURRENT_LIST_DIR}/Foundation.tbd"
+                "${CMAKE_CURRENT_LIST_DIR}/libSystem.tbd")
         endif()
         execute_process(COMMAND "${ALCHEMY_LD64_LLD}" -arch arm64 -platform_version macos 11.0 11.0
             -fixup_chains -e _main -undefined dynamic_lookup "${program}.o" ${libraries} -o "${program}"
@@ -60,7 +63,11 @@ function(sdk_program source marker)
             if(NOT mode STREQUAL "default")
                 set(prefix "${CMAKE_COMMAND}" -E env "ALCHEMY_FORK_MODE=${mode}")
             endif()
-            execute_process(COMMAND ${prefix} "${ALCHEMY_FX}" "${program}" RESULT_VARIABLE status
+            set(runtime_flags)
+            if(name STREQUAL "fork_initialize" AND ALCHEMY_LLVM_DIR)
+                set(runtime_flags --runtime-dir "${ALCHEMY_LLVM_DIR}")
+            endif()
+            execute_process(COMMAND ${prefix} "${ALCHEMY_FX}" ${runtime_flags} "${program}" RESULT_VARIABLE status
                 OUTPUT_VARIABLE output ERROR_VARIABLE errors TIMEOUT 110)
             if(NOT status STREQUAL "0" OR NOT output MATCHES "${marker}" OR
                (name STREQUAL "foundation" AND (output MATCHES "SDK-log-" OR errors MATCHES "SDK-log-")))
