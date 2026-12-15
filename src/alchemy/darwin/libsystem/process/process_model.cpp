@@ -749,7 +749,6 @@ DarwinServices::ForkLayout DarwinServices::prepare_fork(transmute::ReferenceEngi
 
 void DarwinServices::restore_fork(const ChildLaunch& launch) {
     ForkSnapshot::restore(*impl_, impl_->context.main_engine(), launch);
-    impl_->publish_signal_masks();
 }
 
 void DarwinServices::attach_fork_terminal() {

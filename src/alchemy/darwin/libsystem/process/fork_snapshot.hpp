@@ -1045,8 +1045,10 @@ public:
         // in guest memory supplied by a caller through *_NSGetEnviron().
         // Bind the original pointer without overwriting the caller's data.
         engine.write64(services.environment_cell, environment);
-        if constexpr (requires { engine.resume_fork(state); }) engine.resume_fork(state);
-        else throw std::runtime_error("process fork requires alchemy-fx");
+        if constexpr (requires { engine.resume_fork(state); }) {
+            engine.resume_fork(state);
+            services.publish_signal_masks();
+        } else throw std::runtime_error("process fork requires alchemy-fx");
     }
 };
 
