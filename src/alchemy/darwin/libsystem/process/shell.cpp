@@ -6,9 +6,13 @@
 #endif
 #include "alchemy/darwin_process.hpp"
 #include "alchemy/darwin_version.hpp"
+#include "alchemy/alchemy_root.hpp"
+#include "alchemy/darwin/libsystem/errno.hpp"
 #include "alchemy/darwin/libsystem/fs/guest_metadata.hpp"
 #include "alchemy/darwin/libsystem/fs/shell_terminal.hpp"
+#include "alchemy/darwin/libsystem/fs/symlink_records.hpp"
 #include "alchemy/darwin/libsystem/mach/host_vm.hpp"
+#include "alchemy/darwin/libsystem/system_directories.hpp"
 #include "open_file_status.hpp"
 #include "alchemy/darwin/launchd/launchctl.hpp"
 #include "alchemy/host/files.hpp"
@@ -659,6 +663,71 @@ public:
         return result.lexically_normal();
     }
 
+    struct Listing {
+        std::string name;
+        std::filesystem::path directory; // empty for non-directories
+        bool root{}, unreadable{};
+    };
+    std::uint32_t inspect_listing(Listing& item, bool physical) {
+        using namespace libsystem::darwin;
+        if (item.name.empty()) return enoent;
+        const auto operand = utf8_path(item.name);
+        if (item.name.find('\\') != std::string::npos || operand.has_root_name()) return einval;
+        const bool require_directory = !operand.has_filename() || operand.filename() == "." || operand.filename() == "..";
+        auto normalized = (utf8_path(logical_cwd()) / operand).lexically_normal();
+        if (normalized.has_relative_path() && !normalized.has_filename()) normalized = normalized.parent_path();
+        const auto guest = text_of(normalized);
+        item.root = guest == "/";
+        std::filesystem::path path;
+        if (guest_system_path(guest)) {
+            if (libsystem::system_directory(guest) != libsystem::SystemDirectory::none) {
+                item.directory = normalized;
+                return 0;
+            }
+            if (guest == libsystem::system_version_path) return require_directory ? enotdir : 0;
+            constexpr std::string_view fonts = "/System/Library/Fonts";
+            if (guest != fonts && !guest.starts_with("/System/Library/Fonts/")) return enoent;
+            const auto& base = libsystem::host_fonts_directory();
+            if (!base) return enoent;
+            path = *base;
+            if (guest.size() > fonts.size()) path /= utf8_path(guest.substr(fonts.size() + 1));
+        } else if (virtual_program(guest, exec_environment) || guest == "/dev/null" ||
+                   guest == "/dev/random" || guest == "/dev/urandom") {
+            return require_directory ? enotdir : 0;
+        } else {
+#ifdef _WIN32
+            if (guest.starts_with("/Volumes/") && (guest.size() < 10 || (guest.size() > 10 && guest[10] != '/') ||
+                !((guest[9] >= 'A' && guest[9] <= 'Z') || (guest[9] >= 'a' && guest[9] <= 'z')))) return enoent;
+            if (guest == "/Volumes" && !guest_root_mapping().host_generic.empty()) {
+                item.directory = normalized;
+                return 0;
+            }
+            const bool temporary = guest_root_mapping().host_generic.empty() && (guest == "/var/tmp" || guest.starts_with("/var/tmp/"));
+            path = resolve_alchemy_root_case(map(temporary ? std::string_view(guest).substr(4) : std::string_view(guest)));
+#else
+            path = guest_root_host_path(guest).value_or(normalized);
+#endif
+        }
+        // Only command-line operands can follow a directory link. Entries
+        // from the shared readdir snapshot always retain their own d_type.
+        if (libsystem::symlink_record(path)) return require_directory ? enoent : 0;
+        bool follow = require_directory || !physical;
+        if (!follow && installed_link_count() && installed_link(path)) return 0;
+        const auto native = path_utf8(path);
+        auto info = host::files::metadata(native, follow);
+        if (!info && follow && !require_directory) {
+            follow = false;   // a dangling link still has a name of its own
+            info = host::files::metadata(native, false);
+        }
+        if (!info) return libsystem::darwin_file_errno(info.error());
+        if (!info->directory || (!follow && info->symlink)) return require_directory ? enotdir : 0;
+        item.directory = std::move(path);
+        const auto shift = exec_environment.user_id == 1000 ? 6 : exec_environment.group_id == 1000 ? 3 : 0;
+        if (const auto permissions = info->recorded.permissions; permissions && exec_environment.user_id)
+            item.unreadable = !((*permissions >> shift) & 4);
+        return 0;
+    }
+
 private:
     struct ExitRequest { int status; };
 
@@ -1091,6 +1160,88 @@ private:
     std::string subsystem_root_path;
 };
 
+// Non-interactive BSD ls. Sort by guest name, keeping file operands before
+// directory groups and retaining the user's original spelling in headers.
+int ls_tool(Shell& shell, const std::vector<std::string>& argv) {
+    bool hidden{}, dots{}, as_entries{}, physical{}, mark_dirs{}, reverse{};
+    std::size_t first = 1;
+    for (; first < argv.size(); ++first) {
+        const std::string_view option = argv[first];
+        if (option == "--") { ++first; break; }
+        if (!option.starts_with('-') || option.size() == 1) break;
+        for (const char flag : option.substr(1)) {
+            switch (flag) {
+            case '1': break; // one name per line is the non-tty default
+            case 'a': hidden = dots = true; break;
+            case 'A': hidden = true; break;
+            case 'd': as_entries = true; break;
+            case 'P': physical = true; break;
+            case 'p': mark_dirs = true; break;
+            case 'r': reverse = true; break;
+            default:
+                shell.output(2, std::string("ls: illegal option -- ") + flag + "\nusage: ls [-1AaPdpr] [file ...]\n");
+                return 1;
+            }
+        }
+    }
+    int status{};
+    const auto diagnose = [&](const std::string& name, std::uint32_t code) {
+        using namespace libsystem::darwin;
+        const auto reason = code == enoent ? "No such file or directory" : code == enotdir ? "Not a directory" :
+            code == eacces ? "Permission denied" : code == eperm ? "Operation not permitted" :
+            code == einval ? "Invalid argument" : code == enametoolong ? "File name too long" :
+            code == eloop ? "Too many levels of symbolic links" : "Input/output error";
+        shell.output(2, "ls: " + name + ": " + reason + "\n");
+        status = 1;
+    };
+    std::vector<Shell::Listing> operands;
+    const auto inspect = [&](const std::string& name) {
+        Shell::Listing item;
+        item.name = name;
+        try {
+            if (const auto error = shell.inspect_listing(item, physical || as_entries)) diagnose(name, error);
+            else operands.push_back(std::move(item));
+        } catch (const ProcessError& error) {
+            diagnose(name, error.error());
+        } catch (const std::filesystem::filesystem_error& error) {
+            diagnose(name, libsystem::darwin_file_errno(host::files::error(error.code())));
+        }
+    };
+    if (first >= argv.size()) inspect(".");
+    else for (auto index = first; index < argv.size(); ++index) inspect(argv[index]);
+    const auto before = [reverse](const auto& a, const auto& b) { return reverse ? a.name > b.name : a.name < b.name; };
+    std::sort(operands.begin(), operands.end(), [&](const auto& a, const auto& b) {
+        if (!as_entries && a.directory.empty() != b.directory.empty()) return a.directory.empty();
+        return before(a, b);
+    });
+    bool printed{};
+    const auto line = [&](const std::string& name, bool directory) {
+        printed = true;
+        return shell.output(1, name + (directory && mark_dirs && !name.ends_with('/') ? "/\n" : "\n"));
+    };
+    for (const auto& item : operands) {
+        if (as_entries || item.directory.empty()) {
+            if (!line(item.name, !item.directory.empty())) return 1;
+            continue;
+        }
+        std::vector<libsystem::DirectoryEntry> entries;
+        const auto error = item.unreadable ? libsystem::darwin::eacces :
+            libsystem::snapshot_directory(item.directory, item.root, entries);
+        if (error) { diagnose(item.name, error); continue; }
+        if (argv.size() > first + 1) {
+            if (!shell.output(1, (printed ? "\n" : "") + item.name + ":\n")) return 1;
+            printed = true;
+        }
+        if (dots) { entries.push_back({".", 4}); entries.push_back({"..", 4}); }
+        std::sort(entries.begin(), entries.end(), before);
+        for (const auto& entry : entries) {
+            if (!hidden && entry.name.starts_with('.')) continue;
+            if (!line(entry.name, entry.type == 4)) return 1;
+        }
+    }
+    return status;
+}
+
 // Only report the working directory of a live Alchemy process. The macOS
 // VS Code pty host filters the default lsof table with "grep cwd".
 int lsof_cwd(Shell& shell, const std::vector<std::string>& argv) {
@@ -1288,6 +1439,7 @@ std::optional<std::string> shell_syntax_error(std::string_view script) {
 int run_child_tool(const ChildLaunch& launch, const std::vector<std::string>& launch_options) {
     Shell shell(launch, launch_options);
     if (launch.tool == "echo") return shell.output(1, echo_output(launch.argv)) ? 0 : 1;
+    if (launch.tool == "ls") return ls_tool(shell, launch.argv);
     if (launch.tool == "sleep") return sleep_tool(shell, launch.argv);
     if (launch.tool == "uname") return uname_tool(shell, launch.argv);
     if (launch.tool == "sw_vers") return sw_vers_tool(shell, launch.argv);

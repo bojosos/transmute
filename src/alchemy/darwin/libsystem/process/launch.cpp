@@ -396,6 +396,7 @@ bool is_launchctl_path(std::string_view path) { return path == "/bin/launchctl";
 // binaries do not exist, but guest build systems and installers call them.
 std::string_view system_tool(std::string_view path) {
     if (path == "/bin/echo") return "echo";
+    if (path == "/bin/ls") return "ls";
     if (path == "/bin/sleep") return "sleep";
     if (path == "/usr/bin/uname") return "uname";
     if (path == "/usr/bin/sw_vers") return "sw_vers";

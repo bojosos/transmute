@@ -3,11 +3,20 @@
 #include "alchemy/darwin/libsystem/fonts_view.hpp"
 #include "alchemy/darwin_version.hpp"
 
+#include <cstdint>
+#include <filesystem>
 #include <span>
 #include <string>
 #include <string_view>
+#include <vector>
 
 namespace alchemy::libsystem {
+
+// Shared by readdir, FTS and the guest directory listing tool. Entries use
+// Darwin d_type values and exclude the caller-supplied "." and "..".
+struct DirectoryEntry { std::string name; std::uint8_t type; };
+[[nodiscard]] std::uint32_t snapshot_directory(const std::filesystem::path& directory, bool guest_root,
+                                               std::vector<DirectoryEntry>& entries);
 
 // These guest directories have no host backing. Keep their inode suffixes,
 // link counts and children consistent across stat, readdir and URL queries.

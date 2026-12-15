@@ -1,3 +1,4 @@
+#include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <limits.h>
@@ -526,6 +527,94 @@ static int check_pipe_capacity(char *self) {
     return 0;
 }
 
+static int check_ls(char *self) {
+    char root[] = "/tmp/alchemy-ls-XXXXXX";
+    if (access("/bin/ls", X_OK) || !mkdtemp(root)) return 137;
+    const char *names[] = {"zdir", "adir", "two words", "alpha", ".hidden", "-dash", "adir/first", "zdir/last"};
+    enum { paths = sizeof names / sizeof names[0] };
+    char path[paths][96];
+    for (int i = 0; i < paths; ++i) snprintf(path[i], sizeof path[i], "%s/%s", root, names[i]);
+    char link[96];
+    snprintf(link, sizeof link, "%s/adir/shortcut", root);
+    int result = 138;
+    if (mkdir(path[0], 0700) || mkdir(path[1], 0700)) goto cleanup;
+    for (int i = 2; i < paths; ++i) {
+        int fd = open(path[i], O_CREAT | O_EXCL | O_WRONLY, 0600);
+        if (fd < 0 || close(fd)) goto cleanup;
+    }
+
+    // Replace a Mach-O child with ls and no operands. The working directory
+    // and the pipe attached to stdout must survive exec.
+    int output[2], status;
+    posix_spawn_file_actions_t actions;
+    result = 139;
+    if (pipe(output) || posix_spawn_file_actions_init(&actions) ||
+        posix_spawn_file_actions_addclose(&actions, output[0]) ||
+        posix_spawn_file_actions_adddup2(&actions, output[1], STDOUT_FILENO) ||
+        posix_spawn_file_actions_addclose(&actions, output[1])) goto cleanup;
+    char *args[] = {self, "exec-ls", root, NULL};
+    pid_t pid;
+    int error = posix_spawn(&pid, self, &actions, NULL, args, environ);
+    result = 140;
+    if (posix_spawn_file_actions_destroy(&actions) || close(output[1]) || error ||
+        waitpid(pid, &status, 0) != pid || status) goto cleanup;
+    const char plain[] = "-dash\nadir\nalpha\ntwo words\nzdir\n";
+    char actual[512];
+    FILE *stream = fdopen(output[0], "r");
+    result = 141;
+    if (!stream) goto cleanup;
+    size_t size = fread(actual, 1, sizeof actual, stream);
+    if (fclose(stream) || size != sizeof plain - 1 || memcmp(actual, plain, size)) goto cleanup;
+
+    result = 142;
+    if (setenv("SDK_LS_DIR", root, 1)) goto cleanup;
+    stream = popen("PATH=/usr/bin:/bin; export PATH; cd \"$SDK_LS_DIR\" && "
+                   "ls -1Apr && ls -a adir && ls -dp -- zdir -dash && "
+                   "ls -p zdir alpha adir && /bin/ls /System/Library/CoreServices && "
+                   "! ls missing 2>&1 && ! ls -Z 2>/dev/null", "r");
+    unsetenv("SDK_LS_DIR");
+    if (!stream) goto cleanup;
+    const char expected[] = "zdir/\ntwo words\nalpha\nadir/\n.hidden\n-dash\n"
+                            ".\n..\nfirst\n-dash\nzdir/\n"
+                            "alpha\n\nadir:\nfirst\n\nzdir:\nlast\n"
+                            "SystemVersion.plist\nls: missing: No such file or directory\n";
+    size = fread(actual, 1, sizeof actual, stream);
+    result = 143;
+    if (pclose(stream) || size != sizeof expected - 1 || memcmp(actual, expected, size)) goto cleanup;
+
+    // The guest snapshot must classify the link itself. On hosts without
+    // native symlinks a record outside an Alchemy root can be process-local.
+    result = 146;
+    if (symlink("../zdir", link)) goto cleanup;
+    DIR *dir = opendir(path[1]);
+    if (!dir) goto cleanup;
+    int links = 0;
+    for (struct dirent *entry; (entry = readdir(dir));)
+        if (!strcmp(entry->d_name, "shortcut") && entry->d_type == DT_LNK) ++links;
+    if (closedir(dir) || links != 1) goto cleanup;
+    int alias = open(link, O_RDONLY | O_DIRECTORY);
+    if (alias < 0) {
+        if (errno != ENOENT) goto cleanup;
+    } else {
+        result = 147;
+        if (close(alias) || setenv("SDK_LS_DIR", root, 1)) goto cleanup;
+        stream = popen("cd \"$SDK_LS_DIR\" && /bin/ls -p adir && /bin/ls -Pp adir/shortcut", "r");
+        unsetenv("SDK_LS_DIR");
+        if (!stream) goto cleanup;
+        const char linked[] = "first\nshortcut\nadir/shortcut\n";
+        size = fread(actual, 1, sizeof actual, stream);
+        if (pclose(stream) || size != sizeof linked - 1 || memcmp(actual, linked, size)) goto cleanup;
+    }
+    result = 0;
+cleanup:
+    unlink(link);
+    for (int i = 2; i < paths; ++i) unlink(path[i]);
+    rmdir(path[0]);
+    rmdir(path[1]);
+    rmdir(root);
+    return result;
+}
+
 static int check_system_tools(char *self) {
     struct utsname host;
     if (uname(&host) || strcmp(host.sysname, "Darwin") || strcmp(host.machine, "arm64")) return 38;
@@ -654,6 +743,11 @@ static int check_suspended_spawn(char *self) {
 }
 
 int main(int argc, char **argv) {
+    if (argc == 3 && !strcmp(argv[1], "exec-ls")) {
+        if (chdir(argv[2])) return 144;
+        execl("/bin/ls", "ls", (char *)NULL);
+        return 145;
+    }
     if (argc == 3 && !strcmp(argv[1], "spawn-stopped")) {
         char command = 0;
         return read(atoi(argv[2]), &command, 1) == 1 && command == 'g' ? 47 : 48;
@@ -735,6 +829,8 @@ int main(int argc, char **argv) {
     pipes = check_pipe_capacity(argv[0]);
     if (pipes) return pipes;
     int tools = check_system_tools(argv[0]);
+    if (tools) return tools;
+    tools = check_ls(argv[0]);
     if (tools) return tools;
     int search = check_exec_search();
     if (search) return search;

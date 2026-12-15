@@ -2018,7 +2018,7 @@ public:
         bool utf8{};                              // encoding bound when the stream becomes wide
     };
     struct Directory {
-        struct Entry { std::string name; std::uint8_t type; };
+        using Entry = libsystem::DirectoryEntry;
         std::vector<Entry> entries;
         std::uint64_t inode_seed{};
         std::size_t at{};
@@ -2257,10 +2257,9 @@ public:
         std::call_once(volumes_listed, [&] {
             std::error_code error;
             std::filesystem::create_directories(directory, error);
-            if (const auto roots = host::files::volume_roots())
-                for (const auto& value : *roots)
-                    if (value.size() >= 2 && value[1] == ':' && std::isalpha(static_cast<unsigned char>(value[0])))
-                        std::filesystem::create_directory(directory / std::string(1, static_cast<char>(std::toupper(static_cast<unsigned char>(value[0])))), error);
+            std::vector<libsystem::DirectoryEntry> drives;
+            if (!libsystem::snapshot_directory(utf8_path("/Volumes"), false, drives))
+                for (const auto& drive : drives) std::filesystem::create_directory(directory / drive.name, error);
         });
         return directory;
     }

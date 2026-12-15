@@ -750,6 +750,10 @@ gives `system()` and `popen()` a real pid and the usual status.
   `export`, `unset` and `exec`, plus `command -v NAME`, `getconf ARG_MAX`
   (1048576) and `ps` (the header only: no process is visible).
 - A guest can also spawn `/bin/echo` directly. Its arguments stay literal.
+- The guest `/bin/ls` uses the same directory entries as `readdir`,
+  including virtual system entries. It sorts names by byte value and
+  prints one per line. It accepts `-1`, `-a`, `-A`, `-d`, `-P`, `-p`,
+  `-r`, grouped options and `--`. Unsupported options produce an error.
 - The guest tools `/usr/bin/uname`, `/usr/bin/sw_vers` and
   `/usr/sbin/sysctl` describe the emulated Darwin system. The read-only
   `sysctl` subset accepts `-n` and `-q` and reports unknown names as

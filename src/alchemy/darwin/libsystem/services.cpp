@@ -70,13 +70,30 @@ std::uint64_t DarwinServices::Impl::change_directory(std::filesystem::path direc
 }
 
 void DarwinServices::Impl::Directory::snapshot(const std::filesystem::path& directory, bool guest_root) {
-    if (system_file_at(directory)) throw ServiceError{enotdir};
     // Keep the raw directory stream's stable name hash in both interfaces.
     inode_seed = dirent_hash(guest_path_string(directory) + "/");
+    if (const auto error = libsystem::snapshot_directory(directory, guest_root, entries)) throw ServiceError{error};
+}
+
+std::uint32_t libsystem::snapshot_directory(const std::filesystem::path& directory, bool guest_root,
+                                           std::vector<DirectoryEntry>& entries) {
+    if (system_file_at(directory)) return enotdir;
+#ifdef _WIN32
+    // A built-in tool can request the guest mount directly, before a Darwin
+    // directory descriptor has materialized its backing directory.
+    if (directory == "/Volumes" && !guest_root_mapping().host_generic.empty()) {
+        const auto roots = host::files::volume_roots();
+        if (!roots) return file_failure(roots.error());
+        for (const auto& value : *roots)
+            if (value.size() >= 2 && value[1] == ':' && std::isalpha(static_cast<unsigned char>(value[0])))
+                entries.push_back({std::string(1, static_cast<char>(std::toupper(static_cast<unsigned char>(value[0])))), 4});
+        return 0;
+    }
+#endif
     if (const auto provider = system_directory_at(directory); provider != SystemDirectory::none) {
         for (const auto& entry : libsystem::system_children(provider))
             entries.push_back({entry.name, static_cast<std::uint8_t>(entry.directory ? 4 : 8)});
-        return;
+        return 0;
     }
     // Keep virtual links in the same snapshot as host entries so telldir,
     // seekdir, rewinddir and FTS all see a consistent list and d_type.
@@ -102,15 +119,15 @@ void DarwinServices::Impl::Directory::snapshot(const std::filesystem::path& dire
         }
         entries.push_back({path_text(it->path().filename()), type});
     }
-    if (error) throw ServiceError{host_error(error)};
+    if (error) return host_error(error);
     for (auto& name : links) entries.push_back({std::move(name), 10});
-    if (!guest_root) return;
+    if (!guest_root) return 0;
 
     // '/' and a host volume can have the same backing directory. Only the
     // former includes Darwin mounts. An entry on the host (such as Linux's
     // /bin symlink) must not shadow a mounted guest directory or duplicate it.
     const auto mount = [&](std::string_view name, bool exists = true) {
-        std::erase_if(entries, [name](const Entry& entry) {
+        std::erase_if(entries, [name](const DirectoryEntry& entry) {
             return entry.name.size() == name.size() && path_detail::same_ascii_ci(entry.name, name);
         });
         if (exists) entries.push_back({std::string(name), 4});
@@ -127,6 +144,7 @@ void DarwinServices::Impl::Directory::snapshot(const std::filesystem::path& dire
         mount("tmp");
 #endif
     }
+    return 0;
 }
 
 void DarwinServices::Impl::Directory::write_entry(transmute::GuestMemory& memory, std::uint64_t address,
