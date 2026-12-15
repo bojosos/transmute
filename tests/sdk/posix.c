@@ -11,11 +11,13 @@
 #include <stdlib.h>
 #include <string.h>
 #include <subsystem.h>
+#include <sys/event.h>
 #include <sys/ioctl.h>
 #include <sys/mman.h>
 #include <sys/resource.h>
 #include <sys/stat.h>
 #include <sys/sysctl.h>
+#include <sys/uio.h>
 #include <sys/utsname.h>
 #include <sys/wait.h>
 #include <termios.h>
@@ -28,6 +30,7 @@ _Static_assert(sizeof(struct utsname) == 1280 && offsetof(struct utsname, machin
 _Static_assert(sizeof(struct loadavg) == 24 && offsetof(struct loadavg, fscale) == 16, "loadavg ABI");
 _Static_assert(sizeof(malloc_zone_malloc_options_t) == 8 && sizeof(malloc_type_id_t) == 8, "malloc options ABI");
 _Static_assert(offsetof(struct termios, c_ispeed) == 56 && offsetof(struct termios, c_ospeed) == 64, "termios speeds");
+_Static_assert(PIPE_BUF == 512, "Darwin atomic pipe write limit");
 
 static int terminal_errors(int fd, int expected) {
     return tcgetsid(fd) == -1 && errno == expected &&
@@ -450,6 +453,79 @@ static int check_stdio_pipes(char *self) {
     return read(output[0], reply, 2) != 2 || memcmp(reply, "Pq", 2) || close(output[0]) ? 87 : 0;
 }
 
+static int fill_pipe_child(int writer, int report) {
+    static char large[128 * 1024];
+    memset(large, 'A', sizeof large);
+    if (fcntl(writer, F_GETFL) != (O_WRONLY | O_NONBLOCK)) return 120;
+    ssize_t sent = write(writer, large, sizeof large);
+    if (sent < 2 * PIPE_BUF || sent >= (ssize_t)sizeof large) return 121;
+    struct pollfd ready = {writer, POLLOUT, 0};
+    if (poll(&ready, 1, 0) || write(writer, "!", 1) != -1 || errno != EAGAIN) return 122;
+    return write(report, &sent, sizeof sent) == (ssize_t)sizeof sent ? 0 : 123;
+}
+
+static int check_pipe_capacity(char *self) {
+    int data[2], report[2];
+    if (pipe(data) || pipe(report) || fpathconf(data[1], _PC_PIPE_BUF) != PIPE_BUF) return 124;
+    int alias = dup(data[1]);
+    if (alias < 0 || fcntl(alias, F_SETFL, O_NONBLOCK) || fcntl(data[1], F_GETFL) != (O_WRONLY | O_NONBLOCK))
+        return 125;
+    // Let a child fill the pipe. Closing the only reader on timeout releases
+    // even a regressed blocking write, without leaving a stuck child.
+    char writer_fd[16], report_fd[16];
+    snprintf(writer_fd, sizeof writer_fd, "%d", alias);
+    snprintf(report_fd, sizeof report_fd, "%d", report[1]);
+    char *args[] = {self, "fill-pipe", writer_fd, report_fd, NULL};
+    posix_spawn_file_actions_t actions;
+    pid_t pid;
+    if (posix_spawn_file_actions_init(&actions) || posix_spawn_file_actions_addclose(&actions, data[0]) ||
+        posix_spawn_file_actions_addclose(&actions, report[0]) || posix_spawn(&pid, self, &actions, NULL, args, environ) ||
+        posix_spawn_file_actions_destroy(&actions) || close(report[1])) return 126;
+    struct pollfd ready = {report[0], POLLIN, 0};
+    ssize_t sent = 0;
+    int reported = poll(&ready, 1, 5000) == 1 && (ready.revents & POLLIN) &&
+        read(report[0], &sent, sizeof sent) == (ssize_t)sizeof sent;
+    if (!reported) close(data[0]);
+    int status;
+    if (waitpid(pid, &status, 0) != pid || !WIFEXITED(status)) return 127;
+    if (WEXITSTATUS(status)) return WEXITSTATUS(status);
+    if (!reported || close(report[0]) || fcntl(data[0], F_SETFL, O_NONBLOCK)) return 128;
+
+    int kq = kqueue(), queued;
+    struct kevent64_s change, event;
+    EV_SET64(&change, alias, EVFILT_WRITE, EV_ADD | EV_CLEAR, 0, 0, 0, 0, 0);
+    if (kq < 0 || kevent64(kq, &change, 1, &event, 1, KEVENT_FLAG_IMMEDIATE, NULL) ||
+        ioctl(data[0], FIONREAD, &queued) || queued != sent) return 129;
+    char bytes[2 * PIPE_BUF] = {0};
+    struct iovec vec[] = {{bytes, PIPE_BUF / 2}, {bytes + PIPE_BUF / 2, PIPE_BUF / 2}};
+    ready.fd = data[1];
+    ready.events = POLLOUT;
+    if (read(data[0], bytes, PIPE_BUF - 1) != PIPE_BUF - 1 || poll(&ready, 1, 0) ||
+        writev(alias, vec, 2) != -1 || errno != EAGAIN || ioctl(data[0], FIONREAD, &queued) ||
+        queued != sent - (PIPE_BUF - 1)) return 130;
+    // A larger request can use the same sub-PIPE_BUF space. Free one full
+    // atomic write next and check both readiness interfaces before refilling.
+    memset(bytes, 'B', sizeof bytes);
+    if (write(data[1], bytes, sizeof bytes) != PIPE_BUF - 1 || read(data[0], bytes, PIPE_BUF) != PIPE_BUF ||
+        poll(&ready, 1, 0) != 1 || !(ready.revents & POLLOUT) ||
+        kevent64(kq, NULL, 0, &event, 1, KEVENT_FLAG_IMMEDIATE, NULL) != 1 ||
+        event.filter != EVFILT_WRITE || event.data != PIPE_BUF) return 131;
+    memset(bytes, 'C', sizeof bytes);
+    if (writev(alias, vec, 2) != PIPE_BUF || poll(&ready, 1, 0) || close(kq)) return 132;
+    for (ssize_t left = sent; left > 0;) {
+        ssize_t n = read(data[0], bytes, sizeof bytes);
+        if (n <= 0 || n > left) return 133;
+        for (ssize_t i = 0; i < n; ++i, --left) {
+            char expected = left <= PIPE_BUF ? 'C' : left < 2 * PIPE_BUF ? 'B' : 'A';
+            if (bytes[i] != expected) return 134;
+        }
+    }
+    sig_t previous = signal(SIGPIPE, SIG_IGN);
+    if (previous == SIG_ERR || close(data[0]) || write(alias, "!", 1) != -1 || errno != EPIPE ||
+        signal(SIGPIPE, previous) == SIG_ERR || close(alias) || close(data[1])) return 135;
+    return 0;
+}
+
 static int check_system_tools(char *self) {
     struct utsname host;
     if (uname(&host) || strcmp(host.sysname, "Darwin") || strcmp(host.machine, "arm64")) return 38;
@@ -545,6 +621,7 @@ int main(int argc, char **argv) {
         return fcntl(atoi(argv[2]), F_GETFD) == -1 && errno == EBADF && fcntl(atoi(argv[3]), F_GETFD) == 0 ? 0 : 90;
     if (argc == 2 && !strcmp(argv[1], "check-limit")) return file_limit(48) ? 0 : 4;
     if (argc == 2 && !strcmp(argv[1], "stdio-pipes")) return stdio_pipe_child();
+    if (argc == 4 && !strcmp(argv[1], "fill-pipe")) return fill_pipe_child(atoi(argv[2]), atoi(argv[3]));
     if (argc == 4 && !strcmp(argv[1], "subsystem")) return subsystem_child(argv[2], argv[3]);
     if (argc == 3 && !strcmp(argv[1], "subsystem")) {
         struct stat st;
@@ -612,6 +689,8 @@ int main(int argc, char **argv) {
     int read_status = check_short_reads();
     if (read_status) return read_status;
     int pipes = check_stdio_pipes(argv[0]);
+    if (pipes) return pipes;
+    pipes = check_pipe_capacity(argv[0]);
     if (pipes) return pipes;
     int tools = check_system_tools(argv[0]);
     if (tools) return tools;

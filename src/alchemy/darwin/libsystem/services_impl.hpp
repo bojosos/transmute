@@ -3204,6 +3204,13 @@ public:
         std::lock_guard lock(record->mutex);
         if (record->closed || !record->native) return {0, ebadf};
         const auto bytes = std::as_bytes(data);
+        if (record->pipe && (record->open_flags() & 4)) {
+            const auto sent = host::files::try_write_pipe(record->native, bytes, pipe_buf);
+            if (sent) return {*sent, 0};
+            if (sent.error() == host::Error::would_block) return {0, libsystem::darwin::eagain};
+            if (sent.error() == host::Error::broken_pipe) return {0, libsystem::darwin::epipe};
+            return {0, file_failure(sent.error())};
+        }
         // fdopen("a") can request append for one stream without changing O_APPEND on the fd.
         const auto result = !record->pipe && !record->null_device && (append || (record->open_flags() & 8))
             ? host::files::write_append(record->native, bytes) : host::files::write(record->native, bytes);
@@ -3730,7 +3737,8 @@ public:
     // Process model (process/process_model.cpp).
     std::uint64_t pipe_read(transmute::GuestMemory& memory, const std::shared_ptr<File>& record, std::uint64_t address, std::uint64_t size);
     std::uint64_t pipe_write(transmute::GuestMemory& memory, const std::shared_ptr<File>& record, std::uint64_t address, std::uint64_t size);
-    std::uint16_t pipe_ready(const std::shared_ptr<File>& record, std::uint16_t events);
+    static constexpr std::size_t pipe_buf = 512;   // Darwin PIPE_BUF, also _PC_PIPE_BUF
+    std::uint16_t pipe_ready(const std::shared_ptr<File>& record, std::uint16_t events, std::uint64_t* write_hint = nullptr);
     std::uint64_t pipe_available(const std::shared_ptr<File>& record);
     enum class PopenEnd { none, reader, writer };
     std::array<int, 2> create_pipe(bool cloexec, PopenEnd parent_end = PopenEnd::none);

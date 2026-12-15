@@ -400,10 +400,16 @@ std::uint64_t DarwinServices::Impl::pipe_available(const std::shared_ptr<File>& 
     return available ? *available : 0;
 }
 
-std::uint16_t DarwinServices::Impl::pipe_ready(const std::shared_ptr<File>& record, std::uint16_t events) {
+std::uint16_t DarwinServices::Impl::pipe_ready(const std::shared_ptr<File>& record, std::uint16_t events, std::uint64_t* write_hint) {
     std::lock_guard lock(record->mutex);
     if (record->closed || !record->native) return 32;   // POLLNVAL
-    if (!record->readable) return static_cast<std::uint16_t>(events & (4 | 0x100));   // a write end is writable
+    if (!record->readable) {
+        const auto room = host::files::pipe_space(record->native);
+        if (!room) return room.error() == host::Error::broken_pipe ? 16 : 8;   // POLLHUP or POLLERR
+        if (write_hint) *write_hint = *room;
+        // XNU's pipe_select and EVFILT_WRITE use PIPE_BUF as the low water mark.
+        return *room >= pipe_buf ? static_cast<std::uint16_t>(events & (4 | 0x100)) : 0;
+    }
     const auto available = host::files::pipe_available(record->native);
     if (!available) return static_cast<std::uint16_t>(16 | (events & (1 | 0x40)));   // every writer closed: POLLHUP, read returns 0
     return *available ? static_cast<std::uint16_t>(events & (1 | 0x40)) : 0;
@@ -449,9 +455,8 @@ std::uint64_t DarwinServices::Impl::pipe_write(transmute::GuestMemory& memory, c
     while (total < size) {
         bytes.resize(static_cast<std::size_t>(std::min<std::uint64_t>(size - total, 1U << 20)));
         memory.read_bytes(address + total, bytes);
-        // Anonymous pipes cannot report free buffer space: a write blocks while
-        // the pipe is full, also with O_NONBLOCK. A closed read end is EPIPE
-        // (SIGPIPE's default action is not delivered).
+        // The byte writer also handles nonblocking stdio. Its first partial
+        // transfer completes the syscall, even if a later call would block.
         const auto [written, error] = write_file_bytes(record, -1, bytes);
         total += written;
         if (error || written != bytes.size()) {

@@ -70,8 +70,8 @@ enum class Kind : std::uint8_t { file, pipe, character, unknown };
 // chmod as far as the host's attributes go: write permission or none.
 [[nodiscard]] Status set_read_only(std::string_view path, bool read_only);
 
-// An anonymous pipe (pipe(2)) with a buffer of at least 64 KiB; neither end is
-// inherited by child processes.
+// An anonymous pipe (pipe(2)). Request a 64 KiB buffer subject to host
+// limits. Neither end is inherited by default.
 struct Pipe {
     Handle read, write;
 };
@@ -79,6 +79,12 @@ struct Pipe {
 // Bytes waiting in a pipe without reading them (FIONREAD). A pipe whose
 // writers are gone fails with Error::broken_pipe.
 [[nodiscard]] Result<std::size_t> pipe_available(Handle pipe);
+// Writable bytes at the write end. A pipe with no readers fails with
+// Error::broken_pipe. Readiness does not reserve the reported space.
+[[nodiscard]] Result<std::size_t> pipe_space(Handle writer);
+// Make one immediate attempt. Writes through atomic_limit must fit in
+// full. No progress due to a full pipe is Error::would_block.
+[[nodiscard]] Result<std::size_t> try_write_pipe(Handle writer, ConstBytes data, std::size_t atomic_limit);
 
 // File-local metadata kept by the compatibility layer. Absent permissions
 // mean the caller should project the host defaults for an untouched file.

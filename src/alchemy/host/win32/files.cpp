@@ -5,6 +5,7 @@
 #include <aclapi.h>
 #include <sddl.h>
 #include <winioctl.h>
+#include <winternl.h>
 
 #include <algorithm>
 #include <cstring>
@@ -501,6 +502,64 @@ Result<std::size_t> pipe_available(Handle pipe) {
     DWORD available = 0;
     if (!PeekNamedPipe(win32::native(pipe), nullptr, 0, nullptr, &available, nullptr)) return win32::last_error();
     return static_cast<std::size_t>(available);
+}
+
+Result<std::size_t> pipe_space(Handle writer) {
+    // FilePipeLocalInformation (MS-FSCC 2.4.38) reports the remaining
+    // quota at this end, unlike GetNamedPipeInfo's initial buffer sizes.
+    struct PipeLocalInfo {
+        ULONG type, configuration, maximum_instances, current_instances;
+        ULONG inbound_quota, readable, outbound_quota, writable, state, end;
+    } info{};
+    using QueryFile = LONG (NTAPI*)(HANDLE, PIO_STATUS_BLOCK, void*, ULONG, ULONG);
+    static const auto query = reinterpret_cast<QueryFile>(
+        reinterpret_cast<void*>(GetProcAddress(GetModuleHandleW(L"ntdll.dll"), "NtQueryInformationFile")));
+    if (!query) return Error::unsupported;
+    IO_STATUS_BLOCK io{};
+    const auto status = query(win32::native(writer), &io, &info, sizeof(info), 24);
+    if (status < 0) {
+        using Translate = ULONG (NTAPI*)(LONG);
+        static const auto translate = reinterpret_cast<Translate>(
+            reinterpret_cast<void*>(GetProcAddress(GetModuleHandleW(L"ntdll.dll"), "RtlNtStatusToDosError")));
+        return translate ? win32::error(translate(status)) : Error::io;
+    }
+    if (info.state != 3 /* FILE_PIPE_CONNECTED_STATE */) return Error::broken_pipe;
+    return static_cast<std::size_t>(info.writable);
+}
+
+Result<std::size_t> try_write_pipe(Handle writer, ConstBytes data, std::size_t atomic_limit) {
+    if (data.empty()) return std::size_t{0};
+    const auto file = win32::native(writer);
+    // A byte-mode PIPE_NOWAIT write can transfer a prefix. Serialize the
+    // quota check with the write across inherited handles so two atomic
+    // writes cannot both consume the same room. CreatePipe uses a unique
+    // name per instance. Providers without FileNameInfo share a fallback.
+    alignas(FILE_NAME_INFO) std::array<std::byte, 1024> storage{};
+    std::uint64_t key{};
+    if (GetFileInformationByHandleEx(file, FileNameInfo, storage.data(), static_cast<DWORD>(storage.size()))) {
+        const auto* name = reinterpret_cast<const FILE_NAME_INFO*>(storage.data());
+        for (const wchar_t c : std::wstring_view(name->FileName, name->FileNameLength / sizeof(wchar_t)))
+            key = (key ^ c) * 1099511628211ULL;
+    }
+    const auto name = L"Local\\AlchemyPipeWrite-" + std::to_wstring(key);
+    OwnedHandle mutex(win32::wrap(CreateMutexW(nullptr, FALSE, name.c_str())));
+    if (!mutex) return win32::last_error();
+    const auto acquired = WaitForSingleObject(win32::native(mutex.get()), 0);
+    if (acquired == WAIT_TIMEOUT) return Error::would_block;
+    if (acquired != WAIT_OBJECT_0 && acquired != WAIT_ABANDONED) return win32::last_error();
+    struct Unlock { HANDLE handle; ~Unlock() { ReleaseMutex(handle); } } unlock{win32::native(mutex.get())};
+
+    const auto space = pipe_space(writer);
+    if (!space) return space.error();
+    if (!*space || (data.size() <= atomic_limit && data.size() > *space)) return Error::would_block;
+    DWORD mode{};
+    if (!GetNamedPipeHandleStateW(file, &mode, nullptr, nullptr, nullptr, nullptr, 0)) return win32::last_error();
+    DWORD immediate = mode | PIPE_NOWAIT;
+    if (mode != immediate && !SetNamedPipeHandleState(file, &immediate, nullptr, nullptr)) return win32::last_error();
+    const auto sent = write(writer, data.first(std::min(data.size(), *space)));
+    if (mode != immediate) SetNamedPipeHandleState(file, &mode, nullptr, nullptr);
+    if (sent && !*sent) return Error::would_block;
+    return sent;
 }
 
 namespace {

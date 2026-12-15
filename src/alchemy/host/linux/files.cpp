@@ -14,10 +14,13 @@
 #include <dirent.h>
 #include <fcntl.h>
 #include <poll.h>
+#include <pthread.h>
+#include <signal.h>
 #include <sys/eventfd.h>
 #include <sys/file.h>
 #include <sys/inotify.h>
 #include <sys/ioctl.h>
+#include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/statvfs.h>
 #include <sys/sysmacros.h>
@@ -553,6 +556,68 @@ Result<std::size_t> pipe_available(Handle pipe) {
         if (poll(&fd, 1, 0) == 1 && (fd.revents & POLLHUP) && !(fd.revents & POLLIN)) return Error::broken_pipe;
     }
     return static_cast<std::size_t>(bytes);
+}
+
+Result<std::size_t> pipe_space(Handle writer) {
+    const int fd = fd_of(writer);
+    pollfd state{fd, POLLOUT, 0};
+    if (::poll(&state, 1, 0) < 0) return last_error();
+    if (state.revents & POLLNVAL) return Error::bad_handle;
+    if (state.revents & (POLLERR | POLLHUP)) return Error::broken_pipe;
+    const int capacity = fcntl(fd, F_GETPIPE_SZ);
+    if (capacity < 0) {
+        // A socket inherited as a standard stream is also Kind::pipe.
+        struct stat info{};
+        if (fstat(fd, &info) == 0 && S_ISSOCK(info.st_mode))
+            return (state.revents & POLLOUT) ? std::size_t{65536} : std::size_t{0};
+        return Error::bad_handle;
+    }
+    int queued{};
+    if (ioctl(fd, FIONREAD, &queued) != 0) return last_error();
+    // Linux allocates a ring of pages. A short read frees bytes, but a
+    // partially consumed first page cannot be reused yet. Leave a page
+    // of slack so even a short read at capacity restores writable bytes.
+    static const int page = ::getpagesize();
+    const int limit = capacity > page ? capacity - page : capacity;
+    return static_cast<std::size_t>(std::max(0, limit - queued));
+}
+
+Result<std::size_t> try_write_pipe(Handle writer, ConstBytes data, std::size_t atomic_limit) {
+    if (data.empty()) return std::size_t{0};
+    const auto space = pipe_space(writer);
+    if (!space) return space.error();
+    if (!*space || (data.size() <= atomic_limit && data.size() > *space)) return Error::would_block;
+    data = data.first(std::min(data.size(), *space));
+    const int fd = fd_of(writer);
+    struct stat info{};
+    if (fstat(fd, &info) != 0) return last_error();
+    if (S_ISSOCK(info.st_mode)) {
+        const auto sent = ::send(fd, data.data(), data.size(), MSG_DONTWAIT | MSG_NOSIGNAL);
+        if (sent < 0) return last_error();
+        return static_cast<std::size_t>(sent);
+    }
+    // A dup would share O_NONBLOCK with every other writer, including
+    // spawned children. Reopen this pipe with a private file description.
+    char name[64];
+    std::snprintf(name, sizeof(name), "/proc/self/fd/%d", fd);
+    const int attempt = ::open(name, O_WRONLY | O_CLOEXEC | O_NONBLOCK);
+    if (attempt < 0) return errno == ENXIO ? Error::broken_pipe : last_error();
+    OwnedHandle owned(handle_of(attempt));
+    // The last reader can disappear after the readiness check. Its SIGPIPE
+    // belongs to the guest operation and must not terminate the host.
+    sigset_t blocked{}, previous{}, pending{};
+    sigemptyset(&blocked);
+    sigaddset(&blocked, SIGPIPE);
+    const int error = pthread_sigmask(SIG_BLOCK, &blocked, &previous);
+    if (error) return linux_backend::error(error);
+    const bool clear = sigpending(&pending) == 0 && !sigismember(&pending, SIGPIPE);
+    const auto sent = write(owned.get(), data);
+    if (clear && !sent && sent.error() == Error::broken_pipe) {
+        const timespec now{};
+        while (sigtimedwait(&blocked, nullptr, &now) < 0 && errno == EINTR) {}
+    }
+    static_cast<void>(pthread_sigmask(SIG_SETMASK, &previous, nullptr));
+    return sent;
 }
 
 Result<Metadata> metadata(std::string_view path, bool follow) {

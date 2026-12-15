@@ -1306,7 +1306,10 @@ void DarwinServices::Impl::install_network_services() {
                     if (produced == static_cast<std::uint64_t>(capacity)) break;
                     continue;
                 }
-                auto ready = network_ready(watch.record, watch.filter == -1 ? 1 : 4);
+                const bool write_pipe = watch.filter == -2 && watch.record && watch.record->pipe;
+                std::uint64_t space = 0;
+                auto ready = write_pipe ? pipe_ready(watch.record, 4, &space) :
+                    network_ready(watch.record, watch.filter == -1 ? 1 : 4);
                 // EVFILT_WRITE's EOF is "this side cannot send any more" (a local
                 // SHUT_WR, or an error). Winsock reports POLLHUP as soon as the
                 // peer shuts down its sending side (a FIN, e.g. crashpad's
@@ -1315,10 +1318,10 @@ void DarwinServices::Impl::install_network_services() {
                     !watch.record->socket->send_shut)
                     ready = static_cast<std::uint16_t>(ready & ~16);
                 const bool available = (ready & (watch.filter == -1 ? (1 | 8 | 16 | 32) : (4 | 8 | 16 | 32))) != 0;
-                // Write data1 is a conservative capacity hint from native
-                // writable readiness. This adapter does not claim exact
-                // kernel send-buffer accounting.
-                const auto data = !available ? 0ULL : (ready & 32) ? ebadf : watch.filter == -1 ? network_read_hint(watch.record) : (ready & 4) ? 1ULL : 0ULL;
+                // Pipe write hints use the same observation as readiness.
+                // Sockets still use a conservative one-byte readiness hint.
+                const auto data = !available ? 0ULL : (ready & 32) ? ebadf : watch.filter == -1 ? network_read_hint(watch.record) :
+                    write_pipe ? space : (ready & 4) ? 1ULL : 0ULL;
                 const auto state = data | ((ready & 16) ? (1ULL << 63) : 0);   // EOF is part of the state
                 bool deliver = false;
                 {

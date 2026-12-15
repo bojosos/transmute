@@ -7,6 +7,8 @@
 #endif
 #define PATH_MAX 1024
 #define NAME_MAX 255
+#undef PIPE_BUF
+#define PIPE_BUF 512
 #undef MB_LEN_MAX
 #define MB_LEN_MAX 6
 #endif

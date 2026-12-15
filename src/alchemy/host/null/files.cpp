@@ -36,6 +36,8 @@ Status create_directory(std::string_view, bool) { return Error::unsupported; }
 Status set_read_only(std::string_view, bool) { return Error::unsupported; }
 Result<Pipe> create_pipe() { return Error::unsupported; }
 Result<std::size_t> pipe_available(Handle) { return Error::unsupported; }
+Result<std::size_t> pipe_space(Handle) { return Error::unsupported; }
+Result<std::size_t> try_write_pipe(Handle, ConstBytes, std::size_t) { return Error::unsupported; }
 Result<Metadata> metadata(std::string_view, bool) { return Error::unsupported; }
 Result<Metadata> metadata(Handle) { return Error::unsupported; }
 Result<std::string> attribute_path(Handle) { return Error::unsupported; }
