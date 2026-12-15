@@ -275,6 +275,12 @@ public:
     // process. Their default forwarding handler belongs to Foundation,
     // and becomes active if the guest subsequently loads a framework.
     std::atomic<bool> objc_runtime_only{};
+    // A linked Foundation image changes forwarding even when no framework
+    // service is referenced. Its static libobjc state can still be rebuilt.
+    std::atomic<bool> objc_foundation_link_only{};
+    [[nodiscard]] bool can_fork_static_objc() const noexcept {
+        return !dynamic_fork_state && (objc_runtime_only || objc_foundation_link_only);
+    }
     // Split tags are values, not allocations. A child needs the same
     // encoding before any provider registers its decoder or creates a tag.
     struct ObjcTags {

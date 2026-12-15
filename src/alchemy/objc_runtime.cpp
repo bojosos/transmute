@@ -5983,7 +5983,7 @@ struct ObjcRuntime::Impl {
 void ObjcRuntime::prepare_process_fork() {
     auto& runtime = *impl_;
     std::lock_guard lock(runtime.mutex);
-    if (!runtime.process.objc_runtime_only) return;
+    if (!runtime.process.can_fork_static_objc()) return;
     // Guest registers and writable sections can hold both Class and SEL
     // values. Compare their addresses and spellings in registration order,
     // independent of the host hash table's enumeration order.
@@ -6049,7 +6049,7 @@ bool ObjcRuntime::capture_process_fork(ForkState& state) const {
         });
     }
     const auto& layout = *runtime.fork_layout;
-    if (!runtime.process.objc_runtime_only ||
+    if (!runtime.process.can_fork_static_objc() ||
         runtime.classes.size() != layout.classes || runtime.selectors.size() != layout.selectors ||
         runtime.protocols.size() != layout.protocols || runtime.images.size() != layout.images ||
         runtime.process.objects().live_count(true) != layout.objects || runtime.fork_runtime_changed ||
