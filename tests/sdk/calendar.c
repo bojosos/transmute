@@ -48,6 +48,15 @@ int main(void) {
         mktime(&tm) != 1067160600) return 16;
     if (!strptime("1067157000", "%s", &tm) || tm.tm_hour != 1 || tm.tm_isdst != 1 ||
         !tm.tm_zone || strcmp(tm.tm_zone, "PDT")) return 17;
+    struct tm zone = {0};
+    tail = strptime("-06 tail", "%z", &zone);
+    if (!tail || strcmp(tail, " tail") || zone.tm_gmtoff != -21600 || zone.tm_mday || zone.tm_year) return 18;
+    tail = strptime("+0545!", "%z", &zone);
+    if (!tail || strcmp(tail, "!") || zone.tm_gmtoff != 20700 || zone.tm_hour || zone.tm_mday) return 19;
+    if (strptime("+0", "%z", &zone) || strptime("+052", "%z", &zone) ||
+        strptime("+01:45", "%z", &zone)) return 20;
+    tail = strptime("+0200 2003-10-26 11:30:00", "%z %F %T", &zone);
+    if (!tail || *tail || zone.tm_gmtoff != -28800 || zone.tm_hour != 1 || zone.tm_isdst) return 21;
     puts("SDK calendar passed");
     return 0;
 }

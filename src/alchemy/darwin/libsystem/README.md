@@ -134,6 +134,10 @@ libproc, SysV IPC), for `/usr/lib/libSystem.B.dylib` and its re-exports.
   the Bessel functions (j0..yn), gamma/drem/significand/finite,
   __sinpi/__cospi/__tanpi/__sincospi_stret, fegetexceptflag/fesetexceptflag
   and conj/cproj/creal/cimag.
+* **Calendar inputs**. For dated `strptime` inputs, a four-digit numeric zone is converted to
+  guest local time at the parsed instant, including historical IANA daylight-saving changes.
+  As a compatibility extension, an offset without a calendar day stays in `tm_gmtoff` and
+  accepts either `±hh` or `±hhmm`. No date is synthesized for that case.
 * **More fill-only pieces** (alchemy-fx, `install_libsystem_gaps`): `misc/stdlib_extra.cpp` (the
   rand48 generators), `misc/ndbm.cpp` (ndbm(3) over an append-only record file `<name>.db`, in
   Alchemy's own format, through the guest's open/read/write) and `net/rpc_nis.cpp`.

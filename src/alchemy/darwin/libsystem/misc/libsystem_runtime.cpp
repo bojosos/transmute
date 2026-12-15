@@ -181,7 +181,7 @@ public:
         }
         return true;
     }
-    void finalize() {
+    bool finalize() {
         const auto is_leap = [](std::int64_t y) { return y % 4 == 0 && (y % 100 != 0 || y % 400 == 0); };
         const auto civil_days = [](std::int64_t y, int m, int d) -> std::int64_t {
             // Days since 1970-01-01 (Howard Hinnant's algorithm).
@@ -232,6 +232,14 @@ public:
             }
             from_yday(y, yday);
         }
+        // An offset alone doesn't identify an instant. Keep it in tm_gmtoff
+        // instead of normalizing a missing day to December 31, 1899. Decide
+        // here since the date can follow %z or come from the caller.
+        if (numeric_zone_ && tm_.mday != 0) {
+            if (short_zone_) return false;
+            absolute_ = true;
+        }
+        return true;
     }
 
 private:
@@ -354,17 +362,21 @@ private:
             return false;
         }
         case 'z': {
-            // Darwin consumes a signed, four-digit numerical offset.
-            if (in_.size() - at_ < 5 || (in_[at_] != '+' && in_[at_] != '-')) return false;
+            if (in_.size() - at_ < 3 || (in_[at_] != '+' && in_[at_] != '-')) return false;
             const bool minus = in_[at_++] == '-';
-            int offset = 0;
-            for (int digit = 0; digit < 4; ++digit) {
-                const auto c = in_[at_++];
-                if (c < '0' || c > '9') return false;
-                offset = offset * 10 + c - '0';
+            int offset = 0, digits = 0;
+            while (digits < 4 && at_ < in_.size() && in_[at_] >= '0' && in_[at_] <= '9') {
+                offset = offset * 10 + in_[at_++] - '0';
+                ++digits;
             }
+            if (digits == 2) {
+                // Accept the hour-only extension for undated offsets.
+                if (offset > 14 || (at_ < in_.size() && in_[at_] == ':')) return false;
+                short_zone_ = true;
+                offset *= 100;
+            } else if (digits != 4) return false;
             tm_.gmtoff = (minus ? -60 : 60) * (offset / 100 * 60 + offset % 100);
-            absolute_ = true;
+            numeric_zone_ = true;
             return true;
         }
         case 's': {
@@ -400,6 +412,8 @@ private:
     const std::array<std::string, 2>& zones_;
     std::uint32_t set_{};
     bool absolute_{};
+    bool numeric_zone_{};
+    bool short_zone_{};
     char year_part_{};
     char week_kind_{};
     int week_value_{};
@@ -894,8 +908,7 @@ void install_libsystem_runtime(Provider& p) {
             }
         }
         TimeParser parser(input, tm, zones);
-        if (!parser.parse(format)) return 0;
-        parser.finalize();
+        if (!parser.parse(format) || !parser.finalize()) return 0;
         const std::array<std::int32_t, 9> out{tm.sec, tm.min, tm.hour, tm.mday, tm.mon, tm.year, tm.wday, tm.yday, tm.isdst};
         for (std::size_t index = 0; index < out.size(); ++index) m.write32(s.x[2] + index * 4, static_cast<std::uint32_t>(out[index]));
         m.write64(s.x[2] + 40, static_cast<std::uint64_t>(tm.gmtoff));

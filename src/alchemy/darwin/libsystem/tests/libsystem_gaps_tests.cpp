@@ -256,6 +256,13 @@ void test_guest_libsystem(Fixture& f) {
     require(!f.sys("_strptime", {f.text("+04"), f.text("%z"), tm}) &&
             !f.sys("_strptime", {f.text("+01:45"), f.text("%z"), tm}) &&
             !f.sys("_strptime", {f.text("NOZONE"), f.text("%Z"), tm}), "malformed Darwin time zones");
+    f.engine.fill_bytes(tm, 0, 56);
+    const auto offset = f.text("-0330!");
+    require(f.sys("_strptime", {offset, f.text("%z"), tm}) == offset + 5 &&
+            static_cast<std::int64_t>(f.engine.read64(tm + 40)) == -12600 &&
+            !f.engine.read32(tm + 12) && !f.engine.read32(tm + 20), "undated offset preserves missing calendar fields");
+    require(!f.sys("_strptime", {f.text("+04 2020-03-01"), f.text("%z %F"), tm}) &&
+            !f.engine.read32(tm + 12), "a following date also requires a four-digit zone");
     require(!f.sys("_unsetenv", {tz}), "restore guest time zone");
     // host_info(HOST_BASIC_INFO).
     const auto info = f.process.allocate_guest(64), info_count = f.process.allocate_guest(4);
