@@ -326,9 +326,10 @@ template<class Instant>
 auto info(const time_zone& zone, Instant instant) {
     // Bound the conversion to the calendar's representable year range before
     // a backend converts seconds to milliseconds or probes nearby transitions.
-    constexpr auto first = sys_days{year::min() / January / 1}.time_since_epoch();
-    constexpr auto last = sys_days{year::max() / December / 31}.time_since_epoch() + days{1};
-    if (instant.time_since_epoch() < first || instant.time_since_epoch() >= last) throw SupportError{eoverflow};
+    constexpr auto begin_day = sys_days{year::min() / January / 1}.time_since_epoch();
+    constexpr auto end_day = sys_days{year::max() / December / 31}.time_since_epoch() + days{1};
+    if (instant.time_since_epoch() < begin_day || instant.time_since_epoch() >= end_day)
+        throw SupportError{eoverflow};
     try { return zone.get_info(instant); }
     catch (const std::runtime_error&) { throw SupportError{eoverflow}; }
 }
