@@ -10,6 +10,7 @@
 #include <sys/wait.h>
 #include <unistd.h>
 #include <wchar.h>
+#include <wctype.h>
 #include <xlocale.h>
 
 static int stream_variants(void) {
@@ -96,9 +97,108 @@ static int memory_streams(void) {
     return 0;
 }
 
+static int utf8_encoder_state(locale_t utf8, const char *face) {
+    mbstate_t state = {0};
+    wchar_t wc;
+    char output[4] = "!";
+    const wchar_t input[] = L"X";
+    const wchar_t *wide = input;
+    if (!mbsinit(NULL) || !mbsinit_l(NULL, utf8) ||
+        mbrtowc(&wc, face, 2, &state) != (size_t)-2 || mbsinit(&state) ||
+        mbsinit_l(&state, utf8)) return 65;
+    // Darwin checks for an unfinished decode before a reset, a size
+    // query, the output limit, or the validity of the next character.
+    errno = 0;
+    if (wcrtomb(NULL, 0, &state) != (size_t)-1 || errno != EINVAL) return 66;
+    errno = 0;
+    if (wcrtomb_l(output, 0xd800, &state, utf8) != (size_t)-1 ||
+        errno != EINVAL || output[0] != '!') return 67;
+    errno = 0;
+    if (wcsnrtombs_l(NULL, &wide, 1, 0, &state, utf8) != (size_t)-1 ||
+        errno != EINVAL || wide != input) return 68;
+    errno = 0;
+    if (wcsrtombs(output, &wide, 0, &state) != (size_t)-1 ||
+        errno != EINVAL || output[0] != '!' || wide != input) return 69;
+    if (mbrtowc_l(&wc, face + 2, 2, &state, utf8) != 2 || wc != 0x1f642 ||
+        !mbsinit(&state) || !mbsinit_l(&state, utf8) || wcrtomb(NULL, 0, &state) != 1 ||
+        wcsrtombs(NULL, &wide, 0, &state) != 1 || wide != input) return 70;
+    return 0;
+}
+
+static int multibyte_conversions(void) {
+    if (!setlocale(LC_CTYPE, "C") || __mb_cur_max != 1 || MB_CUR_MAX != 1) return 52;
+    mbstate_t state = {0};
+    wchar_t map[257], roundtrip[256];
+    char bytes[256];
+    for (int i = 0; i < 256; ++i) {
+        const char byte = (char)i;
+        if (mbrtowc(&map[i], &byte, 1, &state) != (size_t)(i != 0) || map[i] != i ||
+            btowc(i) != i || wctob(map[i]) != i || wcrtomb(bytes, map[i], &state) != 1 ||
+            (unsigned char)bytes[0] != i) return 53;
+        if (i >= 128 && (iswalnum(i) || iswalpha(i) || iswblank(i) || iswcntrl(i) ||
+                         iswdigit(i) || iswgraph(i) || iswlower(i) || iswprint(i) ||
+                         iswpunct(i) || iswspace(i) || iswupper(i) || iswxdigit(i))) return 54;
+    }
+    map[256] = 0;
+    const wchar_t *wide = map + 1;
+    const char *src = bytes;
+    if (wcsrtombs(bytes, &wide, sizeof bytes, &state) != 255 || wide ||
+        mbsrtowcs(roundtrip, &src, 256, &state) != 255 || src ||
+        memcmp(roundtrip, map + 1, sizeof roundtrip)) return 55;
+
+    // The first unrepresentable character is outside the current output buffer.
+    const wchar_t invalid[] = {L'a', 0x100, 0};
+    wide = invalid;
+    errno = 0;
+    if (wcsnrtombs(bytes, &wide, 3, 1, &state) != 1 || wide != invalid + 1 || bytes[0] != 'a' ||
+        errno || wcsrtombs(bytes, &wide, 0, &state) || wide != invalid + 1 || errno) return 56;
+    if (wcsrtombs(bytes, &wide, 1, &state) != (size_t)-1 || errno != EILSEQ ||
+        wide != invalid + 1 || wctob(0x100) != EOF) return 57;
+
+    // Darwin's C codec ignores the entire state, including a partial UTF-8 character.
+    locale_t utf8 = newlocale(LC_CTYPE_MASK, "en_US.UTF-8", NULL);
+    const char face[] = "\xf0\x9f\x99\x82";
+    wchar_t wc;
+    memset(&state, 0, sizeof state);
+    if (!utf8 || mbrtowc_l(&wc, face, 1, &state, utf8) != (size_t)-2 ||
+        mbsinit_l(&state, utf8) || !mbsinit(&state)) return 58;
+    src = face;
+    if (mbsnrtowcs(NULL, &src, sizeof face, 0, &state) != 4 || src != face ||
+        mbsnrtowcs(roundtrip, &src, 1, 1, &state) != 1 || src != face + 1 ||
+        roundtrip[0] != 0xf0 || wcrtomb(NULL, 0, &state) != 1 || mbsinit_l(&state, utf8)) return 64;
+    if (mbrlen(face, 1, &state) != 1 || mbrtowc(&wc, face, 1, &state) != 1 || wc != 0xf0 ||
+        wcrtomb(bytes, wc, &state) != 1 || mbrtowc_l(&wc, face + 1, 3, &state, utf8) != 3 ||
+        wc != 0x1f642 || !mbsinit_l(&state, utf8)) return 59;
+
+    // Implicit state belongs to a particular conversion function and locale.
+    if (!setlocale(LC_CTYPE, "en_US.UTF-8") || mbrtowc_l(&wc, face, 1, NULL, utf8) != (size_t)-2 ||
+        mbrlen_l("!", 1, NULL, utf8) != 1 || mbrtowc(&wc, "X", 1, NULL) != 1 || wc != 'X' ||
+        mbrtowc_l(&wc, face + 1, 3, NULL, utf8) != 3 || wc != 0x1f642) return 60;
+    src = face;
+    const char *ascii = "a";
+    if (mbsnrtowcs(roundtrip, &src, 2, 2, NULL) != 0 || src != face + 2 ||
+        mbsrtowcs(roundtrip, &ascii, 2, NULL) != 1 || ascii || roundtrip[0] != L'a' ||
+        mbsnrtowcs(roundtrip, &src, 3, 2, NULL) != 1 || src ||
+        roundtrip[0] != 0x1f642 || roundtrip[1] != 0) return 61;
+    wide = roundtrip;
+    bytes[0] = '!';
+    if (wcsnrtombs_l(NULL, &wide, 1, 0, NULL, utf8) != 4 || wide != roundtrip ||
+        wcsrtombs_l(bytes, &wide, 3, NULL, utf8) != 0 || wide != roundtrip || bytes[0] != '!' ||
+        wcsrtombs_l(bytes, &wide, sizeof face, NULL, utf8) != 4 || wide ||
+        memcmp(bytes, face, sizeof face)) return 62;
+    memset(bytes, 0, sizeof face);
+    if (mblen_l(face, sizeof face, utf8) != 4 || wctomb_l(bytes, wc, utf8) != 4 ||
+        memcmp(bytes, face, 4)) return 63;
+    const int encoding = utf8_encoder_state(utf8, face);
+    freelocale(utf8);
+    return encoding;
+}
+
 int main(void) {
     int variants = stream_variants();
     if (variants) return variants;
+    const int conversions = multibyte_conversions();
+    if (conversions) return conversions;
     if (!setlocale(LC_CTYPE, "en_US.UTF-8") || MB_CUR_MAX < 4) return 1;
     FILE *zero = fopen("/dev/zero", "r");
     if (!zero || fwide(zero, 0) || fgetwc(zero) != 0 || fwide(zero, -1) <= 0 || fclose(zero)) return 2;

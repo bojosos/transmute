@@ -200,6 +200,12 @@ Utf8State read_mbstate(transmute::GuestMemory& m, std::uint64_t ps, const Utf8St
     return st;
 }
 
+bool initial_mbstate(transmute::GuestMemory& m, std::uint64_t ps, bool utf8) {
+    // Darwin's UTF-8 codec tests only the pending byte count. The NONE
+    // codec is stateless and never inspects the supplied mbstate_t.
+    return !utf8 || !ps || read_mbstate(m, ps, {}).remaining == 0;
+}
+
 void write_mbstate(transmute::GuestMemory& m, std::uint64_t ps, Utf8State& fallback, const Utf8State& st) {
     if (!ps) { fallback = st; return; }
     if (st.remaining == 0) {
@@ -395,13 +401,34 @@ public:
     std::uint64_t global_handle{};
     std::map<std::uint64_t, LocaleData> locales;
     std::map<std::uint64_t, std::uint64_t> current_locales;
-    std::map<std::uint64_t, Utf8State> internal_mbrtowc_state;
+    // Darwin keeps a separate implicit mbstate_t for each restartable
+    // decoder on a locale. Retain guest thread isolation too. Pin the
+    // states during conversion without holding the locale mutex over I/O.
+    struct Decoders { Utf8State character, length, sequence, bounded_sequence; };
+    std::map<std::pair<std::uint64_t, std::uint64_t>, std::shared_ptr<Decoders>> decoders;
     std::map<std::string, std::uint64_t> name_strings;
     std::uint64_t locale_name{}, utf8_codeset{}, latin1_codeset{}, conventions{}, mb_cur_max{};
     std::uint64_t empty_str{}, point_str{}, comma_str{};
     std::array<std::uint64_t, 7> environment_keys{};
     std::uint64_t language_key{}, path_locale_key{};
     std::array<std::uint64_t, 58> language_info{};
+
+    std::shared_ptr<Decoders> implicit_decoders(std::uint64_t handle) {
+        const auto tid = context.current_thread()->identity;
+        std::lock_guard lock(mutex);
+        if (!handle) {
+            const auto selected = current_locales.find(tid);
+            if (selected != current_locales.end() && locales.contains(selected->second)) handle = selected->second;
+        }
+        if (handle == global_handle || handle == UINT64_MAX) handle = 0;
+        auto& current = decoders[{handle, tid}];
+        if (!current) current = std::make_shared<Decoders>();
+        return current;
+    }
+
+    void discard_decoders_locked(std::uint64_t handle) {
+        std::erase_if(decoders, [handle](const auto& entry) { return entry.first.first == handle; });
+    }
 
     std::uint64_t intern_name_locked(const std::string& name) {
         if (const auto it = name_strings.find(name); it != name_strings.end()) return it->second;
@@ -462,6 +489,7 @@ public:
         auto& next = global_locale.categories;
         if (requested) {
             const bool numeric_changed = (category == 0 || category == 4);
+            if ((!category || category == 2) && next[1] != resolved.categories[1]) discard_decoders_locked(0);
             if (!category) next = std::move(resolved.categories);
             else next[category - 1] = std::move(resolved.categories[category - 1]);
             if (category <= 1) global_locale.legacy = std::move(resolved.legacy);
@@ -809,6 +837,7 @@ DarwinLocaleServices install_darwin_locale(ProcessContext& context) {
             std::lock_guard lock(state->mutex);
             if (const auto it = state->locales.find(s.x[2]); it != state->locales.end()) {
                 const auto existing_lconv = it->second.lconv_addr;
+                if (it->second.categories[1] != base_data.categories[1]) state->discard_decoders_locked(s.x[2]);
                 it->second = base_data;
                 it->second.lconv_addr = existing_lconv;
                 if (existing_lconv) {
@@ -842,6 +871,7 @@ DarwinLocaleServices install_darwin_locale(ProcessContext& context) {
             const auto it = state->locales.find(s.x[0]);
             if (it == state->locales.end()) throw LocaleError{einval};
             lconv_to_free = it->second.lconv_addr;
+            state->discard_decoders_locked(s.x[0]);
             state->locales.erase(it);
         }
         if (lconv_to_free) state->context.release_guest(lconv_to_free);
@@ -1008,40 +1038,31 @@ DarwinLocaleServices install_darwin_locale(ProcessContext& context) {
             const auto wc = static_cast<std::uint32_t>(s.x[0]);
             return wc <= (utf8 ? 127U : 255U) ? static_cast<std::uint64_t>(wc) : static_cast<std::uint64_t>(UINT32_MAX);
         });
-        install(context, localized ? "_mbrtowc_l" : "_mbrtowc", [state, localized](auto& s, auto& m) {
-            const bool utf8 = state->is_utf8(localized ? s.x[4] : 0, localized);
-            if (!utf8) {
-                // Darwin C/POSIX ("NONE") encoding maps every byte 0x00..0xff 1:1.
-                if (!s.x[1]) { if (s.x[3]) m.fill_bytes(s.x[3], 0, 128); return std::uint64_t{0}; }
-                if (!s.x[2]) return UINT64_MAX - 1;
-                const auto value = m.read8(s.x[1]);
-                if (s.x[0]) m.write32(s.x[0], value);
-                if (s.x[3]) m.fill_bytes(s.x[3], 0, 128);
-                return static_cast<std::uint64_t>(value != 0);
-            }
-            Utf8State internal{};
-            const auto tid = state->context.current_thread()->identity;
-            if (!s.x[3]) { std::lock_guard lock(state->mutex); internal = state->internal_mbrtowc_state[tid]; }
-            const auto res = utf8_mbrtowc(m, s.x[0], s.x[1], s.x[2], s.x[3], internal);
-            if (!s.x[3]) { std::lock_guard lock(state->mutex); state->internal_mbrtowc_state[tid] = internal; }
-            return res;
+        install(context, localized ? "_mbsinit_l" : "_mbsinit", [state, localized](auto& s, auto& m) {
+            const bool utf8 = state->is_utf8(localized ? s.x[1] : 0, localized);
+            return std::uint64_t{initial_mbstate(m, s.x[0], utf8)};
         });
-        install(context, localized ? "_mbrlen_l" : "_mbrlen", [state, localized](auto& s, auto& m) {
-            const bool utf8 = state->is_utf8(localized ? s.x[3] : 0, localized);
-            if (!utf8) {
-                if (!s.x[0]) { if (s.x[2]) m.fill_bytes(s.x[2], 0, 128); return std::uint64_t{0}; }
-                if (!s.x[1]) return UINT64_MAX - 1;
-                const auto value = m.read8(s.x[0]);
-                if (s.x[2]) m.fill_bytes(s.x[2], 0, 128);
-                return static_cast<std::uint64_t>(value != 0);
-            }
-            Utf8State internal{};
-            const auto tid = state->context.current_thread()->identity;
-            if (!s.x[2]) { std::lock_guard lock(state->mutex); internal = state->internal_mbrtowc_state[tid]; }
-            const auto res = utf8_mbrtowc(m, 0, s.x[0], s.x[1], s.x[2], internal);
-            if (!s.x[2]) { std::lock_guard lock(state->mutex); state->internal_mbrtowc_state[tid] = internal; }
-            return res;
-        });
+        for (const auto length_only : {false, true}) {
+            const auto name = length_only ? (localized ? "_mbrlen_l" : "_mbrlen") : (localized ? "_mbrtowc_l" : "_mbrtowc");
+            install(context, name, [state, localized, length_only](auto& s, auto& m) {
+                const auto offset = length_only ? 0 : 1;
+                const auto dst = length_only ? std::uint64_t{0} : s.x[0];
+                const auto src = s.x[offset], n = s.x[offset + 1], ps = s.x[offset + 2];
+                const auto locale = localized ? s.x[offset + 3] : 0;
+                if (!state->is_utf8(locale, localized)) {
+                    // Darwin's single-byte NONE codec ignores mbstate_t entirely.
+                    if (!src) return std::uint64_t{0};
+                    if (!n) return UINT64_MAX - 1;
+                    const auto value = m.read8(src);
+                    if (dst) m.write32(dst, value);
+                    return static_cast<std::uint64_t>(value != 0);
+                }
+                Utf8State scratch{};
+                const auto implicit = ps ? nullptr : state->implicit_decoders(locale);
+                auto& internal = implicit ? (length_only ? implicit->length : implicit->character) : scratch;
+                return utf8_mbrtowc(m, dst, src, n, ps, internal);
+            });
+        }
         install(context, localized ? "_mbtowc_l" : "_mbtowc", [state, localized](auto& s, auto& m) {
             const bool utf8 = state->is_utf8(localized ? s.x[3] : 0, localized);
             if (!s.x[1]) return std::uint64_t{0};
@@ -1082,29 +1103,31 @@ DarwinLocaleServices install_darwin_locale(ProcessContext& context) {
         });
         install(context, localized ? "_wcrtomb_l" : "_wcrtomb", [state, localized](auto& s, auto& m) {
             const bool utf8 = state->is_utf8(localized ? s.x[3] : 0, localized);
-            if (!s.x[0]) { if (s.x[2]) m.fill_bytes(s.x[2], 0, 128); return std::uint64_t{1}; }
+            if (!initial_mbstate(m, s.x[2], utf8)) throw LocaleError{einval};
+            if (!s.x[0]) return std::uint64_t{1};
             const auto wc = static_cast<std::uint32_t>(s.x[1]);
             if (!utf8) {
                 if (wc > 255) throw LocaleError{eilseq};
                 m.write8(s.x[0], static_cast<std::uint8_t>(wc));
-                if (s.x[2]) m.fill_bytes(s.x[2], 0, 128);
                 return std::uint64_t{1};
             }
             std::array<std::uint8_t, 4> bytes{};
             const auto len = utf8_encode_cp(wc, bytes);
             m.write_bytes(s.x[0], std::span(bytes.data(), len));
-            if (s.x[2]) m.fill_bytes(s.x[2], 0, 128);
             return static_cast<std::uint64_t>(len);
         });
         for (const auto bounded : {false, true}) {
             install(context, std::string(bounded ? "_mbsnrtowcs" : "_mbsrtowcs") + (localized ? "_l" : ""), [state, localized, bounded](auto& s, auto& m) {
-                const bool utf8 = state->is_utf8(localized ? s.x[bounded ? 5 : 4] : 0, localized);
+                const auto locale = localized ? s.x[bounded ? 5 : 4] : 0;
+                const bool utf8 = state->is_utf8(locale, localized);
                 const auto ps = s.x[bounded ? 4 : 3];
                 auto cursor = m.read64(s.x[1]);
                 const auto max_bytes = bounded ? s.x[2] : std::uint64_t{1024 * 1024};
                 const auto capacity = s.x[0] ? s.x[bounded ? 3 : 2] : UINT64_MAX;
                 std::uint64_t count = 0, used = 0;
-                Utf8State internal{};
+                Utf8State scratch{};
+                const auto implicit = utf8 && !ps ? state->implicit_decoders(locale) : nullptr;
+                auto& internal = implicit ? (bounded ? implicit->bounded_sequence : implicit->sequence) : scratch;
                 while (used < max_bytes && count < capacity) {
                     if (!utf8) {
                         const auto value = m.read8(cursor);
@@ -1137,11 +1160,12 @@ DarwinLocaleServices install_darwin_locale(ProcessContext& context) {
             });
             install(context, std::string(bounded ? "_wcsnrtombs" : "_wcsrtombs") + (localized ? "_l" : ""), [state, localized, bounded](auto& s, auto& m) {
                 const bool utf8 = state->is_utf8(localized ? s.x[bounded ? 5 : 4] : 0, localized);
+                if (!initial_mbstate(m, s.x[bounded ? 4 : 3], utf8)) throw LocaleError{einval};
                 auto cursor = m.read64(s.x[1]);
                 const auto max_wchars = bounded ? s.x[2] : std::uint64_t{1024 * 1024};
                 const auto capacity = s.x[0] ? s.x[bounded ? 3 : 2] : UINT64_MAX;
                 std::uint64_t wcount = 0, bcount = 0;
-                while (wcount < max_wchars) {
+                while (wcount < max_wchars && bcount < capacity) {
                     const auto value = m.read32(checked(cursor, wcount * 4));
                     std::array<std::uint8_t, 4> bytes{};
                     std::size_t len = 1;
@@ -1154,13 +1178,12 @@ DarwinLocaleServices install_darwin_locale(ProcessContext& context) {
                     }
                     if (!value) {
                         if (s.x[0]) {
-                            if (bcount >= capacity) { m.write64(s.x[1], checked(cursor, wcount * 4)); return bcount; }
                             m.write8(checked(s.x[0], bcount), 0);
                             m.write64(s.x[1], 0);
                         }
                         return bcount;
                     }
-                    if (s.x[0] && bcount + len > capacity) {
+                    if (s.x[0] && len > capacity - bcount) {
                         m.write64(s.x[1], checked(cursor, wcount * 4));
                         return bcount;
                     }
@@ -1173,7 +1196,6 @@ DarwinLocaleServices install_darwin_locale(ProcessContext& context) {
             });
         }
     }
-    install(context, "_mbsinit", [](auto& s, auto& m) { if (!s.x[0]) return std::uint64_t{1}; for (unsigned at = 0; at < 128; ++at) if (m.read8(s.x[0] + at)) return std::uint64_t{0}; return std::uint64_t{1}; });
     for (const auto floating : {0, 1, 2}) for (const auto wide : {false, true}) for (const auto localized : {false, true}) {
         const auto name = std::string(wide ? "_wcs" : "_str") + (floating == 0 ? "tof" : (floating == 1 ? "tod" : "told")) + (localized ? "_l" : "");
         install(context, name, [state, floating, wide, localized](auto& s, auto& m) {
