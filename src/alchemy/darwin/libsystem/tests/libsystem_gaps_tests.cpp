@@ -1958,9 +1958,14 @@ void test_threads_extra(Fixture& f) {
     static Address jitted = 0;
     const auto callback = f.process.install_function("_gaps_jit_callback", [](transmute::CpuState& s, transmute::GuestMemory&) { jitted = s.x[0]; s.x[0] = 7; });
     require(f.sys("_pthread_jit_write_with_callback_np", {callback, 5}) == 7 && jitted == 5, "pthread_jit_write_with_callback_np runs the callback");
-    const auto rwattr = f.process.allocate_guest(16), rwlock = f.process.allocate_guest(200);
-    require(f.sys("_pthread_rwlockattr_init", {rwattr}) == 0 && f.sys("_pthread_rwlockattr_setpshared", {rwattr, 1}) == 45 &&
-            f.sys("_pthread_rwlockattr_getpshared", {rwattr, out}) == 0 && f.engine.read32(out) == 2, "rwlock attributes: process-private");
+    const auto rwattr = f.process.allocate_guest(24), rwlock = f.process.allocate_guest(200);
+    require(f.sys("_pthread_rwlockattr_init", {rwattr}) == 0 &&
+            f.sys("_pthread_rwlockattr_getpshared", {rwattr, out}) == 0 && f.engine.read32(out) == 2 &&
+            f.sys("_pthread_rwlockattr_setpshared", {rwattr, 1}) == 0 &&
+            f.sys("_pthread_rwlockattr_setpshared", {rwattr, 3}) == 22 &&
+            f.sys("_pthread_rwlockattr_getpshared", {rwattr, out}) == 0 && f.engine.read32(out) == 1 &&
+            f.sys("_pthread_rwlockattr_setpshared", {rwattr, 2}) == 0 &&
+            f.sys("_pthread_rwlockattr_getpshared", {rwattr, out}) == 0 && f.engine.read32(out) == 2, "rwlock attributes: sharing modes");
     require(f.sys("_pthread_rwlock_init", {rwlock, rwattr}) == 0 && f.sys("_pthread_rwlock_destroy", {rwlock}) == 0 &&
             f.sys("_pthread_rwlockattr_destroy", {rwattr}) == 0, "pthread_rwlock_init with attributes");
     // QoS classes and guard sizes are kept on the attribute.

@@ -1538,6 +1538,19 @@ DarwinServices::DarwinServices(ProcessContext& context) : impl_(std::make_shared
         if (const auto services = weak.lock()) return services->deliver_parent_signals();
         return false;
     };
+    context.poll_wait_signals = [weak = std::weak_ptr{impl_}] {
+        const auto services = weak.lock();
+        if (!services || services->fork_child || !services->deliver_pending_signals) return false;
+        if (services->context.poll_parent_signals()) return true;
+        const auto identity = services->context.current_thread()->identity;
+        std::uint32_t mask;
+        {
+            std::lock_guard lock(services->mutex);
+            mask = services->signal_masks[identity];
+            if (!(services->pending_for_thread(identity) & ~mask)) return false;
+        }
+        return services->deliver_pending_signals(mask);
+    };
 }
 DarwinServices::~DarwinServices() = default;
 void DarwinServices::install() { impl_->install_all(); }

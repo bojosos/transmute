@@ -409,6 +409,9 @@ public:
     // Blocking providers may call this without locks between wait slices.
     // A caught signal interrupts the wait. Blocked signals stay pending.
     bool poll_parent_signals();
+    // Blocking thread primitives use this without their object locks held.
+    // A handler runs on the waiting guest and a masked signal stays pending.
+    std::function<bool()> poll_wait_signals;
     // Called once the main executable's segments are mapped at their fixed
     // addresses (before its dependencies load): work that may allocate host
     // memory on other threads starts here, never before.

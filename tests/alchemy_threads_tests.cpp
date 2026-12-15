@@ -390,9 +390,13 @@ void test_guards_and_timed_condition() {
     const auto past_result = f.call("_pthread_cond_timedwait", {data + 256, data + 128, data + 512});
     require(past_result == 60, "past signed deadline returned " + std::to_string(past_result));
     require(f.call("_pthread_mutex_unlock", {data + 128}) == 0, "negative deadline lost mutex ownership");
-    require(f.call("_pthread_rwlock_wrlock", {data + 768}) == 0, "rwlock writer failed");
+    require(f.call("_pthread_rwlock_unlock", {data + 768}) == 22, "uninitialized rwlock unlock must report EINVAL");
+    require(f.call("_pthread_rwlock_init", {data + 768, 0}) == 0 &&
+        f.call("_pthread_rwlock_wrlock", {data + 768}) == 0, "rwlock writer failed");
     require(f.call("_pthread_rwlock_tryrdlock", {data + 768}) == 16 && f.call("_pthread_rwlock_trywrlock", {data + 768}) == 16, "rwlock busy trylock error wrong");
     require(f.call("_pthread_rwlock_unlock", {data + 768}) == 0, "rwlock writer unlock failed");
+    require(f.call("_pthread_rwlock_destroy", {data + 768}) == 0 &&
+        f.call("_pthread_rwlock_rdlock", {data + 768}) == 22, "destroyed rwlock accepted a reader");
 }
 void test_address_waits_and_context_release() {
     Fixture f;

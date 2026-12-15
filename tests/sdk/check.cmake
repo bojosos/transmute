@@ -56,7 +56,7 @@ function(sdk_program source marker)
         elseif(name STREQUAL "fork_atfork" OR name STREQUAL "interval_timers")
             set(modes worker process)
         elseif(name STREQUAL "fork_objc" OR name STREQUAL "fork_initialize" OR name STREQUAL "fork_sync" OR
-               name STREQUAL "fork_threads" OR name STREQUAL "fork_signals" OR
+               name STREQUAL "fork_threads" OR name STREQUAL "fork_signals" OR name STREQUAL "rwlock" OR
                name STREQUAL "sysv_ipc" OR name STREQUAL "sysv_shm")
             set(modes process)
         endif()
@@ -137,6 +137,7 @@ sdk_program(objc_hash_table.m "SDK Objective-C hash tables passed" -std=c11 -Wno
 sdk_program(posix.c "SDK POSIX passed" -std=c11 -fblocks)
 sdk_program(threads.c "SDK threads passed" -std=c11)
 sdk_program(thread_cancel.c "SDK pthread cancellation passed" -std=c11)
+sdk_program(rwlock.c "SDK pthread rwlock passed" -std=c11)
 sdk_program(dispatch.c "SDK dispatch passed" -std=c11 -fblocks)
 sdk_program(fork_environment.c "SDK fork environment passed" -std=c11)
 sdk_program(fork_atfork.c "SDK pthread_atfork passed" -std=c11)

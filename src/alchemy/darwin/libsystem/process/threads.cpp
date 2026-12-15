@@ -105,11 +105,13 @@ struct DarwinThreads::Impl : std::enable_shared_from_this<Impl> {
         std::uint32_t operation{};
     };
     struct Rwlock {
+        struct Waiter { unsigned rank; bool write; };
         std::mutex gate;
         std::condition_variable changed;
         std::map<std::uint64_t, unsigned> readers;
         std::uint64_t writer{};
-        unsigned waiting_writers{};
+        std::deque<const Waiter*> waiters;
+        bool busy() const { return writer || !readers.empty() || !waiters.empty(); }
     };
     struct Once {
         std::mutex gate;
@@ -158,6 +160,9 @@ struct DarwinThreads::Impl : std::enable_shared_from_this<Impl> {
     ObjectTable<Condition> conditions;
     ObjectTable<AddressWait> address_waits;
     ObjectTable<Rwlock> rwlocks;
+    // Per-thread ownership, independent of which alias was used for rdlock.
+    // The total reader count lives in the shared guest mapping.
+    std::map<std::pair<std::string, std::uint64_t>, unsigned> shared_rw_readers;
     ObjectTable<Once> once;
     ObjectTable<Guard> guards;
     std::map<std::uint64_t, std::uint64_t> keys;
@@ -299,10 +304,14 @@ struct DarwinThreads::Impl : std::enable_shared_from_this<Impl> {
         std::lock_guard lock(metadata);
         if (const auto found = table.find(address); found != table.end()) return found->second;
         auto value = std::make_shared<T>();
-        // A mutex first seen here was set up statically: PTHREAD_ERRORCHECK_MUTEX_INITIALIZER and
-        // PTHREAD_RECURSIVE_MUTEX_INITIALIZER leave their own signatures (libpthread's
-        // _PTHREAD_ERRORCHECK_MUTEX_SIG_init, _PTHREAD_RECURSIVE_MUTEX_SIG_init) and no attribute.
-        if constexpr (std::is_same_v<T, Mutex>) {
+        if constexpr (std::is_same_v<T, Rwlock>) {
+            const auto signature = memory.read64(address);
+            if (signature == rwlock_initializer) memory.write64(address, rwlock_signature);
+            else if (signature != rwlock_signature || memory.read32(address + 8) == pshared_rwlock_magic) return {};
+        } else if constexpr (std::is_same_v<T, Mutex>) {
+            // A mutex first seen here was set up statically: PTHREAD_ERRORCHECK_MUTEX_INITIALIZER and
+            // PTHREAD_RECURSIVE_MUTEX_INITIALIZER leave their own signatures (libpthread's
+            // _PTHREAD_ERRORCHECK_MUTEX_SIG_init, _PTHREAD_RECURSIVE_MUTEX_SIG_init) and no attribute.
             if (size >= 8) {
                 const auto signature = memory.read64(address);
                 if (signature == 0x32aaaba1) value->type = 1;
@@ -373,7 +382,7 @@ struct DarwinThreads::Impl : std::enable_shared_from_this<Impl> {
             condition_attributes.empty() && once.empty() &&
             idle(mutexes, [](const Mutex& m) { return !m.owner && !m.waiters && !m.depth && !m.type; }) &&
             idle(conditions, no_waiters) && idle(address_waits, no_waiters) &&
-            idle(rwlocks, [](const Rwlock& r) { return !r.writer && !r.waiting_writers && r.readers.empty(); }) &&
+            idle(rwlocks, [](const Rwlock& r) { return !r.busy(); }) &&
             idle(guards, [](const Guard& g) { return !g.owner; });
     }
 
@@ -449,17 +458,20 @@ struct DarwinThreads::Impl : std::enable_shared_from_this<Impl> {
     }
 
     // ---- process-shared objects in MAP_SHARED memory (alchemy/shared_wait.hpp) ----
-    // A PTHREAD_PROCESS_SHARED mutex or condition variable initialized inside
+    // A PTHREAD_PROCESS_SHARED mutex, condition or rwlock initialized inside
     // a shared file mapping keeps its whole state in the guest object, so
     // every process mapping the file uses the same object:
     //   mutex (64 bytes): +0 signature, +8 'ALPS', +12 type, +16 state
     //     (0 free, 1 locked, 2 locked with waiters), +20 owner token, +24 depth;
-    //   condition (48 bytes): +0 signature, +8 'ALPC', +16 sequence.
+    //   condition (48 bytes): +0 signature, +8 'ALPC', +16 sequence;
+    //   rwlock (200 bytes): +0 signature, +8 'ALPR', +16 64-bit owner/count.
     // Blocking waits are keyed by the shared location of the state word.
     // Shared mappings exist only on alchemy-fx, where a guest address is the
     // host address, so the state words are host atomics.
     static constexpr std::uint64_t mutex_signature = 0x32aaaba7, cond_signature = 0x3cb0b1bb;
     static constexpr std::uint32_t pshared_mutex_magic = 0x53504c41, pshared_cond_magic = 0x43504c41;
+    static constexpr std::uint64_t rwlock_signature = 0x52574c4b, rwlock_initializer = 0x2da8b3b4;
+    static constexpr std::uint32_t pshared_rwlock_magic = 0x52504c41;
     std::optional<std::string> shared_key(std::uint64_t address) {
         if (!process.shared_location) return std::nullopt;
         const auto location = process.shared_location(address);
@@ -480,6 +492,153 @@ struct DarwinThreads::Impl : std::enable_shared_from_this<Impl> {
     }
     bool pshared_cond(transmute::GuestMemory& memory, std::uint64_t address) {
         return pshared_object(memory, address, cond_signature, pshared_cond_magic);
+    }
+    bool pshared_rwlock(transmute::GuestMemory& memory, std::uint64_t address) {
+        return pshared_object(memory, address, rwlock_signature, pshared_rwlock_magic);
+    }
+    std::optional<std::string> shared_rw_key(transmute::GuestMemory& memory, std::uint64_t address) {
+        // Establish that the entire object is in one writable host-backed
+        // range before ever interpreting a guest address as a host atomic.
+        if (!process.shared_location || address % 8 || !accessible(memory, address, rwlock_size)) return std::nullopt;
+        const auto first = process.shared_location(address);
+        const auto last = process.shared_location(address + rwlock_size - 1);
+        if (!first || !last || first->object != last->object || last->offset - first->offset != rwlock_size - 1)
+            return std::nullopt;
+        return first->object + ":" + std::to_string(first->offset + 16);
+    }
+    static std::atomic_ref<std::uint64_t> shared_rw_state(std::uint64_t address) {
+        static_assert(std::atomic_ref<std::uint64_t>::is_always_lock_free);
+        return std::atomic_ref<std::uint64_t>(*reinterpret_cast<std::uint64_t*>(address + 16));
+    }
+    std::uint32_t reset_rwlock(transmute::GuestMemory& memory, std::uint64_t address, bool shared, bool destroy) {
+        if (!accessible(memory, address, rwlock_size)) return einval;
+        const auto signature = memory.read64(address);
+        if (destroy && signature != rwlock_signature && signature != rwlock_initializer) return einval;
+        const bool was_shared = pshared_rwlock(memory, address);
+        if ((shared || was_shared) && !shared_rw_key(memory, address)) return libsystem::darwin::enotsup;
+        if (was_shared && shared_rw_state(address).load()) return ebusy;
+        std::lock_guard lock(metadata);
+        if (const auto found = rwlocks.find(address); found != rwlocks.end()) {
+            const auto value = found->second;
+            std::unique_lock gate(value->gate, std::try_to_lock);
+            if (!gate || value->busy()) return ebusy;
+            rwlocks.erase(found);
+        }
+        if (shared) shared_rw_state(address).store(0);
+        memory.write32(address + 8, shared ? pshared_rwlock_magic : 0);
+        memory.write64(address, destroy ? 0 : rwlock_signature);
+        return 0;
+    }
+
+    // The high half is a live host thread token for an exclusive lock.
+    // Otherwise the low half counts all outstanding reads in all processes.
+    // No host pointer or process-local wait handle is stored in guest memory.
+    std::uint32_t shared_rwlock_op(transmute::GuestMemory& memory, std::uint64_t address,
+                                   bool write, bool attempt, bool unlock) {
+        auto key = shared_rw_key(memory, address);
+        if (!key) return einval;
+        const auto reader = std::pair{std::move(*key), process.current_thread()->identity};
+        const auto writer = static_cast<std::uint64_t>(shared_wait::owner_token()) << 32;
+        if (!writer) return libsystem::darwin::enotsup;
+        auto state = shared_rw_state(address);
+        if (unlock) {
+            auto current = state.load();
+            if (current >> 32) {
+                if (current != writer || !state.compare_exchange_strong(current, 0)) return eperm;
+            } else {
+                std::lock_guard lock(metadata);
+                const auto found = shared_rw_readers.find(reader);
+                if (!current || found == shared_rw_readers.end()) return eperm;
+                if (!--found->second) shared_rw_readers.erase(found);
+                if (state.fetch_sub(1) != 1) return 0;
+            }
+            shared_wait::wake(reader.first, true);
+            return 0;
+        }
+        if (write) {
+            std::lock_guard lock(metadata);
+            if (shared_rw_readers.contains(reader)) return attempt ? ebusy : edeadlk;
+        }
+        for (;;) {
+            auto current = state.load();
+            if (current == writer) return attempt ? ebusy : edeadlk;
+            if (write && !current) {
+                if (state.compare_exchange_strong(current, writer)) return 0;
+                continue;
+            }
+            if (!write && !(current >> 32)) {
+                if (current == UINT32_MAX) return eagain;
+                // Reserve bookkeeping before publishing the read. A failed
+                // allocation must never leave the shared count incremented.
+                std::lock_guard lock(metadata);
+                const auto [found, inserted] = shared_rw_readers.try_emplace(reader, 0);
+                if (state.compare_exchange_strong(current, current + 1)) { ++found->second; return 0; }
+                if (inserted) shared_rw_readers.erase(found);
+                continue;
+            }
+            if (attempt) return ebusy;
+            const auto result = shared_wait::wait(reader.first, [&] {
+                const auto held = state.load();
+                return write ? held != 0 : (held >> 32) != 0;
+            }, std::chrono::steady_clock::now() + poll_period, [this] { return stopping(); });
+            if (result == shared_wait::Result::stopped) { stop_point(); return ecanceled; }
+            // Guest callbacks may unwind. Invoke them after unregistering
+            // the wait slot, then resume waiting without returning EINTR.
+            if (process.poll_wait_signals) process.poll_wait_signals();
+        }
+    }
+
+    std::uint32_t private_rwlock(const std::shared_ptr<Rwlock>& value, bool write, bool attempt) {
+        const auto identity = process.current_thread()->identity;
+        Rwlock::Waiter request{0, write};
+        {
+            std::lock_guard lock(metadata);
+            const auto handle = handles.find(identity);
+            if (handle != handles.end()) {
+                const auto schedule = schedules.find(handle->second);
+                if (schedule != schedules.end() && schedule->second.policy != pthread_sched::other)
+                    request.rank = 1U + 2U * static_cast<unsigned>(schedule->second.param) + (write ? 1U : 0U);
+            }
+        }
+        std::unique_lock lock(value->gate);
+        if (value->writer == identity || (write && value->readers.contains(identity))) return attempt ? ebusy : edeadlk;
+        const auto ready = [&] {
+            if (value->writer || (write && !value->readers.empty())) return false;
+            if (!write && value->readers.contains(identity)) return true;
+            // FIFO within a rank. Readers can enter as a group until the
+            // first writer. At equal FIFO/RR priorities writers take precedence.
+            for (const auto* other : value->waiters) {
+                if (other == &request || other->rank < request.rank) break;
+                if (write || other->write) return false;
+            }
+            return true;
+        };
+        if (!ready()) {
+            if (attempt) return ebusy;
+            auto& queue = value->waiters;
+            const auto before = std::find_if(queue.begin(), queue.end(),
+                [&](const auto* other) { return other->rank < request.rank; });
+            queue.insert(before, &request);
+            try {
+                while (!ready()) {
+                    value->changed.wait_for(lock, poll_period);
+                    lock.unlock();
+                    if (process.poll_wait_signals) process.poll_wait_signals();
+                    lock.lock();
+                    if (stopping()) { stop_point(); break; }
+                }
+            } catch (...) {
+                if (!lock.owns_lock()) lock.lock();
+                std::erase(queue, &request);
+                value->changed.notify_all();
+                throw;
+            }
+            std::erase(queue, &request);
+            if (stopping()) { value->changed.notify_all(); return ecanceled; }
+        }
+        if (write) value->writer = identity;
+        else ++value->readers[identity];
+        return 0;
     }
     std::uint32_t pshared_lock(transmute::GuestMemory& memory, std::uint64_t address, bool attempt) {
         auto state = word(address + 16), owner = word(address + 20), depth = word(address + 24);
@@ -1713,51 +1872,48 @@ struct DarwinThreads::Impl : std::enable_shared_from_this<Impl> {
             if (value->waiters != 0) { s.x[0] = ebusy; return; }
             std::lock_guard lock(self.metadata); self.conditions.erase(address); m.write64(address, 0); s.x[0] = 0;
         });
-        // pthread_rwlockattr_t: a marker word and the process-shared setting. Locks are
-        // process-private; PTHREAD_PROCESS_SHARED (1) is not supported (ENOTSUP).
-        static constexpr std::uint64_t rwlock_attribute_marker = 0x52574c4b41545452ULL;   // "RTTAKLWR"
+        // Darwin LP64 pthread_rwlockattr_t has a long signature and an int pshared.
+        static constexpr std::uint64_t rwlock_attribute_marker = 0x52574c41;
         add("_pthread_rwlockattr_init", [](auto&, auto& s, auto& m) {
             if (!accessible(m, s.x[0], 16)) { s.x[0] = einval; return; }
-            m.write64(s.x[0], rwlock_attribute_marker); m.write64(s.x[0] + 8, 2); s.x[0] = 0;   // PTHREAD_PROCESS_PRIVATE
+            m.write64(s.x[0], rwlock_attribute_marker); m.write32(s.x[0] + 8, 2); s.x[0] = 0;   // PTHREAD_PROCESS_PRIVATE
         });
         add("_pthread_rwlockattr_destroy", [](auto&, auto& s, auto& m) {
             if (!accessible(m, s.x[0], 16) || m.read64(s.x[0]) != rwlock_attribute_marker) { s.x[0] = einval; return; }
             m.write64(s.x[0], 0); s.x[0] = 0;
         });
         add("_pthread_rwlockattr_setpshared", [](auto&, auto& s, auto& m) {
-            if (!accessible(m, s.x[0], 16) || m.read64(s.x[0]) != rwlock_attribute_marker || (s.x[1] != 1 && s.x[1] != 2)) { s.x[0] = einval; return; }
-            if (s.x[1] == 1) { s.x[0] = 45; return; }
-            m.write64(s.x[0] + 8, s.x[1]); s.x[0] = 0;
+            const auto sharing = static_cast<std::uint32_t>(s.x[1]);
+            if (!accessible(m, s.x[0], 16) || m.read64(s.x[0]) != rwlock_attribute_marker || (sharing != 1 && sharing != 2)) { s.x[0] = einval; return; }
+            m.write32(s.x[0] + 8, sharing); s.x[0] = 0;
         });
         add("_pthread_rwlockattr_getpshared", [](auto&, auto& s, auto& m) {
-            if (!accessible(m, s.x[0], 16) || m.read64(s.x[0]) != rwlock_attribute_marker || !accessible(m, s.x[1], 4)) { s.x[0] = einval; return; }
-            m.write32(s.x[1], static_cast<std::uint32_t>(m.read64(s.x[0] + 8))); s.x[0] = 0;
+            if (!accessible(m, s.x[0], 16, false) || m.read64(s.x[0]) != rwlock_attribute_marker || !accessible(m, s.x[1], 4)) { s.x[0] = einval; return; }
+            m.write32(s.x[1], m.read32(s.x[0] + 8)); s.x[0] = 0;
         });
         add("_pthread_rwlock_init", [](auto& self, auto& s, auto& m) {
-            if (s.x[1] && (!accessible(m, s.x[1], 16) || m.read64(s.x[1]) != rwlock_attribute_marker)) { s.x[0] = einval; return; }
-            if (!self.object(self.rwlocks, m, s.x[0], rwlock_size)) { s.x[0] = einval; return; }
-            m.write64(s.x[0], 0x2da8b3b4); s.x[0] = 0;
+            if (s.x[1] && (!accessible(m, s.x[1], 16, false) || m.read64(s.x[1]) != rwlock_attribute_marker)) { s.x[0] = einval; return; }
+            const auto sharing = s.x[1] ? m.read32(s.x[1] + 8) : 2U;
+            if (sharing != 1 && sharing != 2) { s.x[0] = einval; return; }
+            s.x[0] = self.reset_rwlock(m, s.x[0], sharing == 1, false);
         });
         for (const auto& [name, write, attempt] : std::array<std::tuple<const char*, bool, bool>, 4>{{
             {"_pthread_rwlock_rdlock", false, false}, {"_pthread_rwlock_wrlock", true, false},
             {"_pthread_rwlock_tryrdlock", false, true}, {"_pthread_rwlock_trywrlock", true, true}}}) {
             add(name, [write, attempt](auto& self, auto& s, auto& m) {
+                if (self.pshared_rwlock(m, s.x[0])) {
+                    s.x[0] = self.shared_rwlock_op(m, s.x[0], write, attempt, false);
+                    return;
+                }
                 const auto value = self.object(self.rwlocks, m, s.x[0], rwlock_size);
-                if (!value) { s.x[0] = einval; return; }
-                const auto identity = self.process.current_thread()->identity;
-                std::unique_lock lock(value->gate);
-                if (value->writer == identity || (write && value->readers.contains(identity))) { s.x[0] = attempt ? ebusy : edeadlk; return; }
-                const auto ready = [&] { return value->writer == 0 && (!write || value->readers.empty()); };
-                if (attempt && !ready()) { s.x[0] = ebusy; return; }
-                if (write) ++value->waiting_writers;
-                while (!ready()) { value->changed.wait_for(lock, poll_period);
-                    if (self.stopping()) { if (write) --value->waiting_writers; self.stop_point(); s.x[0] = ecanceled; return; } }
-                if (write) { --value->waiting_writers; value->writer = identity; }
-                else ++value->readers[identity];
-                s.x[0] = 0;
+                s.x[0] = value ? self.private_rwlock(value, write, attempt) : einval;
             });
         }
         add("_pthread_rwlock_unlock", [](auto& self, auto& s, auto& m) {
+            if (self.pshared_rwlock(m, s.x[0])) {
+                s.x[0] = self.shared_rwlock_op(m, s.x[0], false, false, true);
+                return;
+            }
             const auto value = self.object(self.rwlocks, m, s.x[0], rwlock_size);
             if (!value) { s.x[0] = einval; return; }
             const auto identity = self.process.current_thread()->identity;
@@ -1769,11 +1925,7 @@ struct DarwinThreads::Impl : std::enable_shared_from_this<Impl> {
             value->changed.notify_all(); s.x[0] = 0;
         });
         add("_pthread_rwlock_destroy", [](auto& self, auto& s, auto& m) {
-            const auto address = s.x[0]; const auto value = self.object(self.rwlocks, m, address, rwlock_size);
-            if (!value) { s.x[0] = einval; return; }
-            std::lock_guard object_lock(value->gate);
-            if (value->writer != 0 || !value->readers.empty() || value->waiting_writers != 0) { s.x[0] = ebusy; return; }
-            std::lock_guard lock(self.metadata); self.rwlocks.erase(address); m.write64(address, 0); s.x[0] = 0;
+            s.x[0] = self.reset_rwlock(m, s.x[0], false, true);
         });
         add("_pthread_once", [](auto& self, auto& s, auto& m) {
             const auto value = self.object(self.once, m, s.x[0], 16);
