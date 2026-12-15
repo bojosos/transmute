@@ -319,11 +319,11 @@ milestone verification logs are preserved in
 [ALCHEMY_OBJC_CF.md](ALCHEMY_OBJC_CF.md), and
 [ALCHEMY_BLENDER_AUDIT.md](ALCHEMY_BLENDER_AUDIT.md).
 
-### Upstream regression requirements, 2026-12-14
+### Upstream regression requirements, 2026-12-15
 
 The [Apple libc baseline](../scripts/conformance/baseline/libc_apple.tsv)
-requires 282 of 330 recorded cases to pass. The
-[objc4 baseline](../scripts/conformance/baseline/objc4.tsv) requires 153 of
+requires 285 of 330 recorded cases to pass. The
+[objc4 baseline](../scripts/conformance/baseline/objc4.tsv) requires 156 of
 202. We first promoted 89 libc and 24 Objective-C cases after matching the same
 names on [Apple Silicon](https://github.com/salatka23/transmute/actions/runs/49364390930),
 Windows and Linux in [two](https://github.com/salatka23/transmute/actions/runs/49351334729)
@@ -337,6 +337,15 @@ and on both hosts in [two](https://github.com/salatka23/transmute/actions/runs/4
 [more runs](https://github.com/salatka23/transmute/actions/runs/49393564347).
 The additions include directory statistics, floating-point parsing, custom
 reference counting, priority donation during class initialization and unwinding.
+We then added six cases covering failed `forkpty` cleanup, stdio limits,
+the AppleScriptObjC bundle category and packed and raw class pointers.
+All six passed in both Apple Silicon controls
+([first run](https://github.com/salatka23/transmute/actions/runs/49414902030),
+[second run](https://github.com/salatka23/transmute/actions/runs/49424903778))
+and in both translated runs on Windows and Linux
+([first run](https://github.com/salatka23/transmute/actions/runs/49402825773),
+[second run](https://github.com/salatka23/transmute/actions/runs/49414873386)).
+The bundle check does not exercise script execution.
 These links document individual case results. Some runs also found unrelated
 regressions. A failure in a required case blocks the build.
 

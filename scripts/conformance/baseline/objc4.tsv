@@ -14,7 +14,7 @@ objc4/accessors2	PASS	fw-system
 objc4/addMethod	PASS	fw-system
 objc4/addMethods	PASS	fw-system
 objc4/addProtocol	PASS	fw-system
-objc4/applescriptobjc	BUILD	fw-system	C:\dev\conformance\out\objc4\test\applescriptobjc.m:6:10: fatal error: 'Foundation/Foundation.h' file not found
+objc4/applescriptobjc	PASS	fw-system
 objc4/arr-cast	PASS	fw-system	
 objc4/arr-weak	FAIL	fw-system	alchemy: Mach-O: unresolved strong import __objc_flush_caches from library ordinal -2
 objc4/arr-weak-error	PASS	fw-system
@@ -127,7 +127,7 @@ objc4/msgSend	PASS	fw-system
 objc4/msgSend-performance	SKIP	fw-system	TEST_CONFIG OS=!macosx
 objc4/msgSend-performance-macos	BUILD	fw-system	C:\dev\conformance\out\objc4\test\msgSend-performance.m:5:10: fatal error: 'simd/simd.h' file not found
 objc4/nilAPIArgs	PASS	fw-system	
-objc4/nonpointerisa	BUILD	fw-system	C:\dev\conformance\out\objc4\test\nonpointerisa.m:8:10: fatal error: 'Foundation/Foundation.h' file not found
+objc4/nonpointerisa	PASS	fw-system
 objc4/nopool	PASS	fw-system
 objc4/nscdtors	PASS	fw-system
 objc4/nsexc	PASS	fw-system
@@ -146,7 +146,7 @@ objc4/protocolSmall	PASS	fw-system
 objc4/protocol_copyMethodList	PASS	fw-system	
 objc4/protocol_copyPropertyList	PASS	fw-system	
 objc4/ptrauth	SKIP	fw-system	TEST_CONFIG ARCH=arm64e
-objc4/rawisa	FAIL	fw-system	OK: rawisa.m
+objc4/rawisa	PASS	fw-system
 objc4/readClassPair	PASS	fw-system
 objc4/readClassPairIvarFixup	PASS	fw-system
 objc4/realizedClassGenerationCount	PASS	fw-system

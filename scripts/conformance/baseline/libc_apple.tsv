@@ -117,7 +117,7 @@ libc_apple/flockfile/flockfile_preserve_errno	PASS	fw-system
 libc_apple/flockfile/ftrylockfile_preserve_errno	PASS	fw-system	
 libc_apple/flockfile/funlockfile_preserve_errno	PASS	fw-system	
 libc_apple/fopen/libc_hooks_fopen	PASS	fw-system
-libc_apple/forkpty/forkpty_forkfail	XFAIL	fw-system	fails on real macOS too (FAIL); under Alchemy: [FAIL] C:\dev\conformance\out\libc_apple\src\forkpty.c:44: pid == -1 && errno == 35: expected fork() to fail
+libc_apple/forkpty/forkpty_forkfail	PASS	fw-system
 libc_apple/fprintf/libc_hooks_fprintf_l	PASS	fw-system
 libc_apple/fputs/libc_hooks_fputs	PASS	fw-system
 libc_apple/fread/libc_hooks_fread	PASS	fw-system
@@ -276,8 +276,8 @@ libc_apple/scanf/scanf_string	PASS	fw-system
 libc_apple/scanf/scanf_unsigned	PASS	fw-system	
 libc_apple/signal/sigsetops	PASS	fw-system	
 libc_apple/sscanf/libc_hooks_sscanf_l	PASS	fw-system
-libc_apple/stdio/stdio_PR_22813396	XFAIL	fw-system	fails on real macOS too (FAIL); under Alchemy: [FAIL] C:\dev\conformance\out\libc_apple\src\stdio.c:83: (unsigned long long)stream_max == rlim.rlim_cur (20 vs 4096): stream limit equals file limit
-libc_apple/stdio/stdio_PR_22813396_close	XFAIL	fw-system	fails on real macOS too (FAIL); under Alchemy: [FAIL] C:\dev\conformance\out\libc_apple\src\stdio.c:120: (unsigned long long)stream_max == rlim.rlim_cur (20 vs 4096): stream limit equals file limit
+libc_apple/stdio/stdio_PR_22813396	PASS	fw-system
+libc_apple/stdio/stdio_PR_22813396_close	PASS	fw-system
 libc_apple/stdio/stdio_PR_63187147_SC_STREAM_MAX	PASS	fw-system
 libc_apple/stdtime/strptime_PR_10842560	PASS	fw-system
 libc_apple/stdtime/strptime_PR_24428248	PASS	fw-system
