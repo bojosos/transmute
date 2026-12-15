@@ -10,6 +10,36 @@ std::optional<std::uint32_t> libsystem::explicit_mode(const std::filesystem::pat
     return host::files::recorded_attributes(path_text(path)).permissions;
 }
 
+bool libsystem::immutable_directory(const std::filesystem::path& path, bool follow) {
+    if (follow) return host::files::recorded_attributes(path_text(path)).immutable_directory;
+    const auto info = host::files::metadata(path_text(path), false);
+    return info && !info->symlink && info->directory && info->recorded.immutable_directory;
+}
+
+bool libsystem::immutable_creation_parent(const std::filesystem::path& path) {
+    // O_CREAT can follow a dangling link into a different directory.
+    // The target's parent is the one where a new name would appear.
+    auto target = path;
+    for (unsigned links = 0; is_host_link(target); ++links) {
+        // If a target cannot be established, let a non-creating open
+        // report the host's lookup error without creating a new name.
+        if (links == 32) return true;
+        std::error_code error;
+        const auto next = std::filesystem::read_symlink(target, error);
+        if (error) return true;
+        target = target.parent_path() / next;
+    }
+    return immutable_directory(target.parent_path());
+}
+
+void libsystem::require_mutable_entry(const std::filesystem::path& path, bool removing) {
+    // A trailing slash on a directory does not change which parent owns
+    // the entry. Unlink and rename operate on a final symlink itself.
+    const auto entry = path.has_filename() ? path : path.parent_path();
+    if (immutable_directory(entry.parent_path()) || (removing && immutable_directory(entry, false)))
+        throw ServiceError{eperm};
+}
+
 namespace {
 
 std::string descriptor_attribute_path(host::Handle handle) {
@@ -18,20 +48,46 @@ std::string descriptor_attribute_path(host::Handle handle) {
     return std::move(*name);
 }
 
+// std::filesystem::copy can merge into an existing tree. Check every
+// destination directory it would enter, stopping at newly created branches.
+void check_copy_destination(const std::filesystem::path& from, const std::filesystem::path& to, unsigned depth = 0) {
+    std::error_code error;
+    const auto target = std::filesystem::status(to, error);
+    if (target.type() == std::filesystem::file_type::not_found) {
+        if (libsystem::immutable_creation_parent(to)) throw ServiceError{eperm};
+        return;
+    }
+    if (error) throw ServiceError{host_error(error)};
+    if (!std::filesystem::is_directory(target)) return;
+    if (libsystem::immutable_directory(to)) throw ServiceError{eperm};
+    if (!std::filesystem::is_directory(from, error)) return;
+    if (depth == 128) throw ServiceError{62}; // ELOOP
+    for (std::filesystem::directory_iterator it(from, error), end; !error && it != end; it.increment(error))
+        check_copy_destination(it->path(), to / it->path().filename(), depth + 1);
+    if (error) throw ServiceError{host_error(error)};
+}
+
 // Host attributes are inode-local, so hard links and other Alchemy processes
 // see the same flags and mode. Serialize updates of the shared record.
 void change_attributes(const std::filesystem::path& path, std::optional<std::uint32_t> mode,
                        std::optional<std::uint32_t> flags, bool follow = true, host::Handle handle = {}) {
-    constexpr std::uint32_t no_dump = 1, hidden = 0x8000;
-    if (flags && (*flags & ~(no_dump | hidden))) throw ServiceError{45}; // ENOTSUP
+    constexpr std::uint32_t no_dump = 1, immutable = 2, hidden = 0x8000;
+    if (flags && (*flags & ~(no_dump | immutable | hidden))) throw ServiceError{45}; // ENOTSUP
     static std::mutex changes;
     std::lock_guard lock(changes);
     const auto name = handle ? descriptor_attribute_path(handle) : path_text(path);
     const auto before = handle ? host::files::metadata(handle) : host::files::metadata(name, follow);
     if (!before) throw ServiceError{file_failure(before.error())};
+    // Regular files would also require immutable writes, mappings and
+    // truncation through existing descriptors. Do not promise those yet.
+    if (flags && (*flags & immutable) && (!before->directory || before->symlink)) throw ServiceError{45};
+    if (mode && before->recorded.immutable_directory) throw ServiceError{eperm};
     auto next = before->recorded;
     if (mode) next.permissions = *mode & 0777U; // The guest does not grant set-ID privileges.
-    if (flags) next.no_dump = (*flags & no_dump) != 0;
+    if (flags) {
+        next.no_dump = (*flags & no_dump) != 0;
+        next.immutable_directory = (*flags & immutable) != 0;
+    }
     const bool want_hidden = flags ? (*flags & hidden) != 0 : before->hidden;
     const bool want_read_only = mode ? (*mode & 0200) == 0 : before->read_only;
     bool read_only = before->read_only, recorded_changed = false, hidden_changed = false;
@@ -45,7 +101,8 @@ void change_attributes(const std::filesystem::path& path, std::optional<std::uin
         auto changed = write();
         // Some filesystems require write permission even for an owner's
         // metadata update. Restore the original attribute on failure.
-        if (!changed && read_only && !before->symlink && changed.error() == host::Error::access_denied) {
+        if (!changed && read_only && !before->symlink && !(flags && before->directory) &&
+            changed.error() == host::Error::access_denied) {
             set_read_only(false);
             changed = write();
         }
@@ -210,7 +267,7 @@ void DarwinServices::Impl::install_extra() {
             m.write64(s.x[1] + 40 + index * 16, details.times[index][1]);
         }
         m.write64(s.x[1] + 104, (details.allocated + 511) / 512); m.write32(s.x[1] + 112, 4096);
-        m.write32(s.x[1] + 116, (details.hidden ? 0x8000U : 0U) | (details.recorded.no_dump ? 1U : 0U));
+        m.write32(s.x[1] + 116, details.darwin_flags());
         return std::uint64_t{0};
     });
     install("_ftruncate", [this](auto& s, auto&) {
@@ -294,6 +351,7 @@ void DarwinServices::Impl::install_extra() {
     });
     install("_remove", [this](auto& s, auto& m) {
         const auto target = filesystem_path(m, s.x[0]);
+        libsystem::require_mutable_entry(target, true);
         std::error_code error;
         if (!std::filesystem::remove(target, error)) throw ServiceError{error ? host_error(error) : enoent};
         invalidate_case_cache(target.parent_path());
@@ -302,6 +360,7 @@ void DarwinServices::Impl::install_extra() {
     });
     install("_link", [this](auto& s, auto& m) {
         const auto target = filesystem_path(m, s.x[1]);
+        libsystem::require_mutable_entry(target);
         std::error_code error;
         std::filesystem::create_hard_link(filesystem_path(m, s.x[0]), target, error);
         if (error) throw ServiceError{host_error(error)};
@@ -310,6 +369,7 @@ void DarwinServices::Impl::install_extra() {
     });
     const auto make_link = [this](const std::string& target, const std::filesystem::path& link) {
         if (target.empty()) throw ServiceError{enoent};
+        libsystem::require_mutable_entry(link);
         auto value = std::filesystem::path(std::u8string(reinterpret_cast<const char8_t*>(target.data()), target.size()));
         if (value.has_root_directory() || value.has_root_name()) value = translate_path(target);
         if (is_random_device(value) || virtual_system_node(value)) throw ServiceError{enosys};
@@ -543,6 +603,7 @@ void DarwinServices::Impl::install_extra() {
         if (record->random_device) throw ServiceError{eperm};
         if (record->socket || record->queue || record->pipe || record->path.empty()) throw ServiceError{45};
         refuse_read_only(record->path);
+        record->verify_directory();
         const auto value = static_cast<std::uint32_t>(s.x[1]);
         if (flags) change_attributes(record->path, std::nullopt, value, true, record->native);
         else change_attributes(record->path, value, std::nullopt, true, record->native);
@@ -690,6 +751,8 @@ void DarwinServices::Impl::install_extra() {
         const auto before = describe(source), destination = describe(target);
         if (before.device == destination.device && before.inode == destination.inode) throw ServiceError{einval};
         if ((flags & data) && (before.directory || destination.directory)) throw ServiceError{eisdir};
+        if ((flags & (stat | xattr)) && destination.recorded.immutable_directory) throw ServiceError{eperm};
+        if ((flags & stat) && before.recorded.immutable_directory && !destination.directory) throw ServiceError{45};
         if (flags & data) copy_file_data(s, m);
         // The guest ACL provider exposes no extended ACLs. The STAT and
         // XATTR host operations use paths, so never follow a stale fd name
@@ -1277,7 +1340,9 @@ void DarwinServices::Impl::install_python_services() {
             return;
         }
         if (const auto allowed = host::files::access(path_text(name), (mode & 2) != 0); !allowed) throw ServiceError{crt_failure(allowed.error())};
-        const auto permissions = mode ? libsystem::explicit_mode(name) : std::nullopt;
+        const auto attributes = mode ? host::files::recorded_attributes(path_text(name)) : host::files::RecordedAttributes{};
+        if ((mode & 2) && attributes.immutable_directory) throw ServiceError{eperm};
+        const auto permissions = attributes.permissions;
         require_recorded_access(permissions, static_cast<unsigned>(mode & 6), real_ids);
         if (mode & 1) {
             std::error_code error;
@@ -1335,6 +1400,7 @@ void DarwinServices::Impl::install_python_services() {
     install("_linkat", [this](auto& s, auto& m) {
         if (s.x[4]) throw ServiceError{enosys};
         const auto dst = filesystem_path_at(m, s.x[2], s.x[3]);
+        libsystem::require_mutable_entry(dst);
         std::error_code error; std::filesystem::create_hard_link(filesystem_path_at(m, s.x[0], s.x[1]), dst, error);
         if (error) throw ServiceError{host_error(error)};
         invalidate_case_cache(dst.parent_path());
@@ -1595,6 +1661,7 @@ void DarwinServices::Impl::install_libsystem_files() {
     const auto set_times = [](const std::filesystem::path& name, std::optional<std::int64_t> access, std::optional<std::int64_t> modified,
                               bool follow = true) {
         refuse_read_only(name);
+        if ((access || modified) && libsystem::immutable_directory(name, follow)) throw ServiceError{eperm};
         const auto set = follow ? host::files::set_times(path_text(name), access, modified)
                                 : host::files::set_link_times(path_text(name), access, modified);
         if (!set) throw ServiceError{file_failure(set.error())};
@@ -1642,6 +1709,7 @@ void DarwinServices::Impl::install_libsystem_files() {
         // Directory descriptors currently store the directory path only.
         // Keep their metadata operations available through that path.
         if (record->directory && !record->native) {
+            record->verify_directory();
             set_times(record->path, times[0], times[1]);
             return std::uint64_t{0};
         }
@@ -1743,16 +1811,23 @@ void DarwinServices::Impl::install_libsystem_files() {
         const auto source = std::filesystem::status(from, error);
         if (error) throw ServiceError{host_error(error)};
         if ((flags & exclusive) && std::filesystem::exists(std::filesystem::symlink_status(to, error))) throw ServiceError{eexist};
-        if (flags & move) { std::filesystem::rename(from, to, error); if (error) throw ServiceError{host_error(error)}; return std::uint64_t{0}; }
-        if (flags & unlink) { std::filesystem::remove(to, error); error.clear(); }
+        if (flags & move) { rename_and_notify(from, to, !(flags & exclusive)); return std::uint64_t{0}; }
+        if (flags & unlink) {
+            libsystem::require_mutable_entry(to, true);
+            std::filesystem::remove(to, error);
+            error.clear();
+        }
         if (std::filesystem::is_directory(source)) {
             if (!(flags & recursive)) throw ServiceError{eisdir};
+            check_copy_destination(from, to);
             std::filesystem::copy(from, to, std::filesystem::copy_options::recursive | std::filesystem::copy_options::overwrite_existing, error);
         } else if (flags & data) {
+            check_copy_destination(from, to);
             std::filesystem::copy_file(from, to, std::filesystem::copy_options::overwrite_existing, error);
             if (!error) count_copied();
         } else if (std::filesystem::exists(to, error)) {
             // Metadata only: carry the modification time.
+            if (libsystem::immutable_directory(to)) throw ServiceError{eperm};
             const auto time = std::filesystem::last_write_time(from, error);
             if (!error) std::filesystem::last_write_time(to, time, error);
         } else throw ServiceError{enoent};
@@ -1791,6 +1866,7 @@ void DarwinServices::Impl::install_libsystem_files() {
         AttributeFile target;
         if (!descriptor) {
             const auto path = filesystem_path(m, argument, write);
+            if (write && libsystem::immutable_directory(path)) throw ServiceError{eperm};
             target.virtual_node = virtual_system_node(path);
             target.name = path_text(path);
             return target;
@@ -1802,6 +1878,8 @@ void DarwinServices::Impl::install_libsystem_files() {
         if (record->closed) throw ServiceError{ebadf};
         if (record->socket || record->pipe || record->queue || record->standard >= 0 || record->random_device || record->path.empty()) throw ServiceError{eperm};
         if (write) refuse_read_only(record->path);
+        record->verify_directory();
+        if (write && record->directory && libsystem::immutable_directory(record->path)) throw ServiceError{eperm};
         target.virtual_node = virtual_system_node(record->path);
         target.name = record->native ? descriptor_attribute_path(record->native) : path_text(record->path);
         return target;

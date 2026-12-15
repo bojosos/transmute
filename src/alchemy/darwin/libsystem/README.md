@@ -169,7 +169,13 @@ libproc, SysV IPC), for `/usr/lib/libSystem.B.dylib` and its re-exports.
 * **File attributes** (`fs/files.cpp`). lutimes and utimensat with
   AT_SYMLINK_NOFOLLOW update the link itself. futimes and futimens use
   the open file handle. Directory descriptors still use their stored path.
-  chflags, lchflags and fchflags support UF_HIDDEN and UF_NODUMP.
+  chflags, lchflags and fchflags support UF_HIDDEN and UF_NODUMP, plus
+  UF_IMMUTABLE on directories. The guest flag lives in Alchemy's private
+  inode metadata. It prevents changing directory entries and metadata.
+  Existing files remain writable according to their own permissions.
+  Regular-file immutability and UF_APPEND return ENOTSUP. The checks run
+  in the guest file services and cannot prevent direct host mutations or
+  races with concurrent path replacement.
   Linux uses the open descriptor for extended attributes even after unlink.
   Windows checks file identity before accessing a named stream, so an
   unavailable name can fail and a concurrent rename can still race the check.

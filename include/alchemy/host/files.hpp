@@ -91,6 +91,7 @@ struct Pipe {
 struct RecordedAttributes {
     std::optional<std::uint32_t> permissions;
     bool no_dump{};
+    bool immutable_directory{}; // guest namespace policy only, never a native immutable bit
     bool operator==(const RecordedAttributes&) const = default;
 };
 [[nodiscard]] RecordedAttributes recorded_attributes(std::string_view path);

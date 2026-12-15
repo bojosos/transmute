@@ -67,6 +67,7 @@ Extras extras_of(int fd, const char* path, bool follow) {
         std::memcpy(&extras.created_ns, bytes, 8);
         extras.hidden = (bytes[8] & 1) != 0;
         extras.recorded.no_dump = (bytes[8] & 2) != 0;
+        extras.recorded.immutable_directory = (bytes[8] & 8) != 0;
         if (got == 11 && (bytes[8] & 4)) extras.recorded.permissions = (bytes[9] | (bytes[10] << 8)) & 0777U;
     }
     return extras;
@@ -75,7 +76,8 @@ Extras extras_of(int fd, const char* path, bool follow) {
 Status store_extras(const char* path, bool follow, const Extras& extras) {
     unsigned char bytes[11]{};
     std::memcpy(bytes, &extras.created_ns, 8);
-    bytes[8] = static_cast<unsigned char>((extras.hidden ? 1 : 0) | (extras.recorded.no_dump ? 2 : 0));
+    bytes[8] = static_cast<unsigned char>((extras.hidden ? 1 : 0) | (extras.recorded.no_dump ? 2 : 0) |
+                                          (extras.recorded.immutable_directory ? 8 : 0));
     if (extras.recorded.permissions) {
         bytes[8] |= 4;
         bytes[9] = static_cast<unsigned char>(*extras.recorded.permissions);

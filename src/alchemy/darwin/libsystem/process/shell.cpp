@@ -6,6 +6,7 @@
 #endif
 #include "alchemy/darwin_process.hpp"
 #include "alchemy/darwin_version.hpp"
+#include "alchemy/darwin/libsystem/fs/guest_metadata.hpp"
 #include "alchemy/darwin/libsystem/fs/shell_terminal.hpp"
 #include "alchemy/darwin/libsystem/mach/host_vm.hpp"
 #include "open_file_status.hpp"
@@ -806,6 +807,8 @@ private:
             const auto host = map(target);
             std::error_code status_error;
             if (std::filesystem::is_directory(host, status_error)) throw ProcessError(2, target + ": cannot open");
+            if (create != Create::open_existing && libsystem::immutable_creation_parent(host))
+                create = create == Create::create_or_truncate ? Create::truncate_existing : Create::open_existing;
             const auto native = host.u8string();
             const auto handle = host::files::open(std::string(reinterpret_cast<const char*>(native.data()), native.size()), access, create);
             if (!handle) throw ProcessError(2, target + ": cannot open");

@@ -917,6 +917,10 @@ struct HostMetadata {
     std::uint32_t device{};
     bool directory{}, symlink{}, private_owner{}, read_only{}, hidden{};
     host::files::RecordedAttributes recorded{};
+    std::uint32_t darwin_flags() const {
+        return (hidden ? 0x8000U : 0U) | (recorded.no_dump ? 1U : 0U) |
+               (directory && !symlink && recorded.immutable_directory ? 2U : 0U);
+    }
     std::array<std::array<std::uint64_t, 2>, 4> times{};   // access, modification, change, birth: {seconds, nanoseconds}
 };
 // Unix-epoch nanoseconds as a Darwin timespec (seconds rounded down).
@@ -1943,6 +1947,14 @@ public:
         void remember_directory(const host::files::Metadata& info) {
             if (info.directory && info.inode) directory_identity = directory_id(info);
         }
+        // A path-backed descriptor cannot be allowed to change the flags
+        // or namespace of an unrelated replacement at the old name.
+        void verify_directory() const {
+            if (!directory_identity) return;
+            const auto info = host::files::metadata(path_text(path));
+            if (!info) throw ServiceError{file_failure(info.error())};
+            if (!info->directory || directory_id(*info) != *directory_identity) throw ServiceError{enoent};
+        }
         // Duplicates share the directory cursor and its io_gate. A fresh open
         // starts at zero even if it reuses a closed descriptor number.
         std::shared_ptr<DirectoryCursor> directory_cursor;
@@ -2838,6 +2850,7 @@ public:
         std::lock_guard lock(record->mutex);
         if (record->closed) throw ServiceError{ebadf};
         if (!record->directory) throw ServiceError{enotdir};
+        record->verify_directory();
         if (const auto guest = virtual_directory(record->path, record->guest_root))
             return translate_path((*guest == "/" ? std::string("/") : *guest + "/") + value, mode);
         return resolve_alchemy_root_case((record->path / candidate).lexically_normal(), mode);
@@ -2889,6 +2902,7 @@ public:
     }
     int private_temporary_file(const std::filesystem::path& name, bool anonymous, std::uint32_t flags = 0) {
         if (is_random_device(name)) throw ServiceError{eperm};
+        libsystem::require_mutable_entry(name);
         auto record = std::make_shared<File>();
         const auto opened = host::files::open(path_text(name), host::files::Access::read_write, host::files::Create::create_new,
             host::files::open_owner_only | (anonymous ? host::files::open_deletable : 0));
@@ -2958,6 +2972,7 @@ public:
                 return address;
             }
             if (kind == TemporaryKind::directory) {
+                libsystem::require_mutable_entry(name);
                 if (const auto created = host::files::create_directory(path_text(name), true); !created) {
                     const auto error = file_failure(created.error()); if (error == eexist) continue; throw ServiceError{error};
                 }
@@ -3145,12 +3160,24 @@ public:
         // O_CREAT, O_EXCL and O_TRUNC choose how the file is created; O_APPEND
         // is the record's (every write goes to the end of the file).
         using host::files::Create;
-        const auto create = flags & 0x200 ? (flags & 0x800 ? Create::create_new : (flags & 0x400 ? Create::create_or_truncate : Create::open_or_create)) :
+        // O_CREAT is still legal for an existing file in an immutable
+        // directory. Never pass a creating disposition to the host there,
+        // even if the name disappears between our checks and the open.
+        const bool immutable_parent = (flags & 0x200) && libsystem::immutable_creation_parent(name);
+        if (immutable_parent && exclusive_create) {
+            const auto existing = host::files::metadata(path_text(name), false);
+            if (existing) throw ServiceError{eexist};
+            if (existing.error() != host::Error::not_found) throw ServiceError{file_failure(existing.error())};
+            throw ServiceError{eperm};
+        }
+        const bool can_create = (flags & 0x200) && !immutable_parent;
+        const auto create = can_create ? (flags & 0x800 ? Create::create_new : (flags & 0x400 ? Create::create_or_truncate : Create::open_or_create)) :
             (flags & 0x400 ? Create::truncate_existing : Create::open_existing);
         const auto opened = host::files::open(path_text(name), access_of(flags), create,
-            (flags & 0x200) && !(mode & 0200) ? host::files::open_create_read_only : 0);
+            can_create && !(mode & 0200) ? host::files::open_create_read_only : 0);
+        if (!opened && immutable_parent && opened.error() == host::Error::not_found) throw ServiceError{eperm};
         if (!opened) throw ServiceError{file_failure(opened.error())};
-        if (flags & 0x200) invalidate_case_cache(name.parent_path());
+        if (can_create) invalidate_case_cache(name.parent_path());
         std::shared_ptr<File> record;
         try { record = std::make_shared<File>(); }
         catch (...) { host::close(*opened); throw; }
@@ -3691,6 +3718,7 @@ public:
             if (record->closed) throw ServiceError{ebadf};
             host = record->path;
             by_path = record->directory || !record->native;
+            record->verify_directory();
             details = by_path ? host_metadata(record->path) : host_metadata(record->native);
         } else {
             details = host_metadata(host);
@@ -3720,7 +3748,7 @@ public:
         memory.write8(result + 7, static_cast<std::uint8_t>(links >> 8));
         // Darwin uid/gid have no established host mapping.
         memory.write32(result + 16, 1000); memory.write32(result + 20, 1000);
-        memory.write32(result + 116, (details.hidden ? 0x8000U : 0U) | (details.recorded.no_dump ? 1U : 0U));
+        memory.write32(result + 116, details.darwin_flags());
         memory.write32(result + 24, drive);
         for (std::size_t index = 0; index < details.times.size(); ++index) {
             memory.write64(result + 32 + index * 16, details.times[index][0]);
@@ -3823,6 +3851,8 @@ public:
     void remove_path(const std::filesystem::path& name, bool directory);
     void rename_and_notify(const std::filesystem::path& from, const std::filesystem::path& to, bool replace = true) {
         const auto existing_to = resolve_alchemy_root_case(to.lexically_normal(), CaseResolveMode::full).lexically_normal();
+        libsystem::require_mutable_entry(from, true);
+        libsystem::require_mutable_entry(existing_to, true);
         std::error_code ec;
         const bool replaced_other = replace && existing_to != from.lexically_normal() &&
             std::filesystem::exists(std::filesystem::symlink_status(existing_to, ec));

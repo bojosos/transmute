@@ -10,6 +10,7 @@ namespace alchemy {
 void DarwinServices::Impl::remove_path(const std::filesystem::path& name, bool directory) {
     // unlink and unlinkat act on the final link itself. This also applies to
     // runtime junctions, hard links and links with no host directory entry.
+    libsystem::require_mutable_entry(name, true);
     if (directory && libsystem::symlink_record(name)) throw ServiceError{enotdir};
     if (!directory && libsystem::remove_symlink_record(name)) {
         invalidate_case_cache(name.parent_path());
@@ -34,6 +35,7 @@ std::uint64_t DarwinServices::Impl::make_directory(const std::filesystem::path& 
     // mkdir and mkdirat test the final name itself. A link occupies it even
     // when its target is absent. Only probe native links if creation failed.
     if (libsystem::symlink_record(directory) || installed_link(directory)) throw ServiceError{eexist};
+    libsystem::require_mutable_entry(directory);
     if (const auto created = host::files::create_directory(path_text(directory)); !created) {
         if (created.error() == host::Error::exists || is_host_link(directory)) throw ServiceError{eexist};
         throw ServiceError{file_failure(created.error())};

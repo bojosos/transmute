@@ -1,6 +1,7 @@
 #include "alchemy/darwin/kit/export_fill/export_fill.hpp"
 #include "alchemy/darwin/libsystem/install.hpp"
 #include "alchemy/darwin/libsystem/fonts_view.hpp"
+#include "alchemy/darwin/libsystem/fs/guest_metadata.hpp"
 #include "alchemy/host/files.hpp"
 #include "alchemy/path.hpp"
 
@@ -29,7 +30,7 @@
 //
 // setattrlist sets, in the same order and packing (without the length): ATTR_CMN_CRTIME (the host creation time),
 // MODTIME and ACCTIME (utimensat / futimens), FNDRINFO (the com.apple.FinderInfo extended attribute), OWNERID /
-// GRPID (chown), ACCESSMASK (chmod) and FLAGS (chflags: UF_HIDDEN and UF_NODUMP). Any other attribute cannot be set: EINVAL.
+// GRPID (chown), ACCESSMASK (chmod) and FLAGS (chflags). Any other attribute cannot be set: EINVAL.
 //
 // getattrlistbulk packs one such record per directory entry (without "." and ".."; symbolic links not followed),
 // from the directory descriptor's position on, as many as fit; each record's length covers its padding to 8 bytes.
@@ -393,8 +394,10 @@ public:
         const auto guest_path = string(path);
         const auto check = [&](std::uint64_t result) { if (static_cast<std::int32_t>(result) != 0) { const auto error = p_.guest_errno(); free(guest_path); throw Errno{error}; } };
         if (created) {
-            const auto host = path_utf8(p_.process().map_guest_path(path));
-            if (libsystem::in_fonts_view(p_.process().map_guest_path(path))) { free(guest_path); throw Errno{30}; }   // EROFS
+            const auto mapped = p_.process().map_guest_path(path);
+            if (libsystem::in_fonts_view(mapped)) { free(guest_path); throw Errno{30}; }   // EROFS
+            if (libsystem::immutable_directory(mapped, follow)) { free(guest_path); throw Errno{eperm}; }
+            const auto host = path_utf8(mapped);
             if (const auto set_created = host::files::set_creation_time(host, *created, follow); !set_created) {
                 free(guest_path);
                 throw Errno{set_created.error() == host::Error::not_found ? enoent : set_created.error() == host::Error::access_denied ? eacces : einval};

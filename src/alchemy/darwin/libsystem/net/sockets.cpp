@@ -884,6 +884,7 @@ void DarwinServices::Impl::install_network_services() {
             std::lock_guard lock(record->socket->gate); if (record->closed) throw ServiceError{ebadf};
             if (!record->socket->unix_local.empty()) throw ServiceError{einval};
             // The placeholder claims the pathname (EADDRINUSE when it exists).
+            libsystem::require_mutable_entry(address.host);
             const auto placeholder = host::files::open(path_text(address.host), host::files::Access::write, host::files::Create::create_new);
             if (!placeholder) throw ServiceError{placeholder.error() == host::Error::exists ? 48U : file_failure(placeholder.error())};
             const auto marker = std::as_bytes(std::span(unix_placeholder_marker.data(), unix_placeholder_marker.size()));

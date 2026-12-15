@@ -608,6 +608,7 @@ RecordedAttributes read_recorded(std::wstring name, const Metadata* expected = n
     RecordedAttributes attributes;
     if (bytes[4] & 1) attributes.permissions = (bytes[5] | (bytes[6] << 8)) & 0777U;
     attributes.no_dump = (bytes[4] & 2) != 0;
+    attributes.immutable_directory = (bytes[4] & 4) != 0;
     return attributes;
 }
 
@@ -680,7 +681,8 @@ Status set_recorded_attributes(std::string_view path, const RecordedAttributes& 
     if (!follow && (info & FILE_ATTRIBUTE_REPARSE_POINT)) return Error::unsupported;
     const auto mode = attributes.permissions.value_or(0);
     const std::array<std::uint8_t, 8> bytes{'A', 'L', 'C', 1,
-        static_cast<std::uint8_t>((attributes.permissions ? 1 : 0) | (attributes.no_dump ? 2 : 0)),
+        static_cast<std::uint8_t>((attributes.permissions ? 1 : 0) | (attributes.no_dump ? 2 : 0) |
+                                  (attributes.immutable_directory ? 4 : 0)),
         static_cast<std::uint8_t>(mode), static_cast<std::uint8_t>(mode >> 8), 0};
     const auto written = set_attribute(path, recorded_name, std::as_bytes(std::span(bytes)));
     if (!written && written.error() == Error::invalid_argument) return Error::unsupported;

@@ -69,6 +69,61 @@ static int check_descriptor_attributes(int file, const char *moved, const char *
     return 0;
 }
 
+static int check_immutable_directory(const char *root, int parent) {
+    char name[PATH_MAX], moved[PATH_MAX], item[PATH_MAX], alias[PATH_MAX];
+    snprintf(name, sizeof name, "%s/locked", root);
+    snprintf(moved, sizeof moved, "%s/moved", root);
+    snprintf(item, sizeof item, "%s/locked/new", root);
+    snprintf(alias, sizeof alias, "%s/locked/alias", root);
+    if (mkdirat(parent, "locked", 0700)) return 146;
+    int dir = open(name, O_RDONLY | O_DIRECTORY);
+    int file = -1, result = 147;
+    struct stat status;
+    const unsigned flags = UF_NODUMP | UF_IMMUTABLE;
+    if (dir < 0 || chflags(name, flags) || fstat(dir, &status) || status.st_flags != flags) goto done;
+    result = 148;
+    if (open(item, O_CREAT | O_RDWR, 0600) != -1 || errno != EPERM ||
+        openat(dir, "new", O_CREAT | O_EXCL | O_RDWR, 0600) != -1 || errno != EPERM ||
+        stat(item, &status) != -1 || errno != ENOENT ||
+        mkdirat(dir, "new", 0700) != -1 || errno != EPERM ||
+        symlinkat("other", dir, "new") != -1 || errno != EPERM ||
+        rename(name, moved) != -1 || errno != EPERM ||
+        rmdir(name) != -1 || errno != EPERM) goto done;
+    result = 149;
+    if (fchmod(dir, 0777) != -1 || errno != EPERM || utimes(name, NULL) != -1 || errno != EPERM ||
+        fchflags(dir, UF_APPEND) != -1 || errno != ENOTSUP ||
+        lstat(name, &status) || status.st_flags != flags || fchflags(dir, 0)) goto done;
+    file = open(item, O_CREAT | O_RDWR, 0600);
+    if (file < 0 || fchflags(file, UF_IMMUTABLE) != -1 || errno != ENOTSUP || close(file)) goto done;
+    file = -1;
+    result = 150;
+    // The directory owns names. An existing child has its own data and flags.
+    if (lchflags(name, UF_IMMUTABLE) || unlinkat(dir, "new", 0) != -1 || errno != EPERM ||
+        linkat(dir, "new", dir, "alias", 0) != -1 || errno != EPERM ||
+        copyfile(item, alias, NULL, COPYFILE_DATA) != -1 || errno != EPERM ||
+        openat(dir, "new", O_CREAT | O_EXCL | O_RDWR, 0600) != -1 || errno != EEXIST) goto done;
+    file = openat(dir, "new", O_CREAT | O_RDWR, 0600);
+    if (file < 0 || write(file, "x", 1) != 1 || close(file)) goto done;
+    file = -1;
+    result = 151;
+    if (chflags(name, 0) || unlink(item) || rename(name, moved) || mkdir(name, 0700)) goto done;
+    // A stale path-backed descriptor must never mark the replacement.
+    if (fchflags(dir, UF_IMMUTABLE) != -1 || errno != ENOENT ||
+        stat(name, &status) || (status.st_flags & UF_IMMUTABLE)) goto done;
+    result = 0;
+done:
+    if (file >= 0) close(file);
+    if (dir >= 0) close(dir);
+    chflags(name, 0);
+    chflags(moved, 0);
+    unlink(item);
+    unlink(alias);
+    rmdir(item);
+    rmdir(name);
+    rmdir(moved);
+    return result;
+}
+
 static int check_descriptor_times(void) {
     char name[] = "/tmp/alchemy-stamp-XXXXXX", moved[] = "/tmp/alchemy-moved-XXXXXX";
     int file = mkstemp(name), target = mkstemp(moved), replacement = -1;
@@ -561,6 +616,8 @@ int main(void) {
     if (copyfile(path, NULL, NULL, COPYFILE_CHECK | COPYFILE_METADATA | COPYFILE_NOFOLLOW_SRC) != 0) return 17;
     int result = 3, fd = open(path, O_RDONLY | O_DIRECTORY);
     if (fd >= 0) {
+        const int immutable = check_immutable_directory(path, fd);
+        if (immutable) { close(fd); rmdir(path); return immutable; }
         const struct timeval micros[2] = {{1400000000, 0}, {1400000001, 123456}};
         const struct timespec nanos[2] = {{0, UTIME_OMIT}, {1500000000, 987654300}};
         if (futimes(fd, micros) || fstat(fd, &directory) || directory.st_mtime != 1400000001 ||

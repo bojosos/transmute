@@ -24,6 +24,8 @@ struct stat {
 #define UTIME_NOW (-1)
 #define UTIME_OMIT (-2)
 #define UF_NODUMP 0x00000001U
+#define UF_IMMUTABLE 0x00000002U
+#define UF_APPEND 0x00000004U
 #define UF_HIDDEN 0x00008000U
 #define S_IRWXU 0000700
 #define S_IRUSR 0000400
