@@ -161,16 +161,40 @@ void test_worker_start_failure() {
     f.call("_dispatch_suspend", {queue});
     submit();
     f.rejected([&] { f.call("_dispatch_resume", {queue}); }, "batch worker creation failure was swallowed");
+    f.rejected([&] { f.call("_dispatch_barrier_sync_f", {queue, 0, body}); },
+               "inline barrier gate survived failed worker creation");
     f.call("_dispatch_suspend", {queue});
     f.call("_dispatch_set_target_queue", {queue, f.symbol("__dispatch_main_q")});
     f.call("_dispatch_resume", {queue});
-    require(attempts == 2 && alchemy::dispatch_main_queue_length(f.process) == 2,
+    require(attempts == 3 && alchemy::dispatch_main_queue_length(f.process) == 2,
             "a failed worker batch retained a drainer reservation");
     f.call("__dispatch_main_queue_callback_4CF");
     require(calls == 2 && f.call("_dispatch_group_wait", {group, 0}) == 0,
             "worker retry lost or duplicated group work");
+    f.call("_dispatch_barrier_async_f", {queue, 0, body});
+    f.call("__dispatch_main_queue_callback_4CF");
+    require(calls == 3, "an abandoned inline gate held the queue's barrier slot");
     f.call("_dispatch_release", {group});
     f.call("_dispatch_release", {queue});
+
+    // The target holds a drainer after its launch failed. Retrying it must
+    // never run the failed submitter's now-expired synchronous context.
+    const auto target = f.call("_dispatch_queue_create", {0, 0});
+    const auto child = f.call("_dispatch_queue_create_with_target$V2",
+                              {0, f.symbol("__dispatch_queue_attr_concurrent"), target});
+    unsigned stale{};
+    const auto borrowed = f.process.install_function("test_expired_context", [&](auto&, auto&) { ++stale; });
+    f.rejected([&] { f.call("_dispatch_barrier_async_and_wait_f", {child, 0x1234, borrowed}); },
+               "target worker creation failure was swallowed");
+    require(attempts == 4, "failed target submission did not reach worker startup");
+    f.call("_dispatch_suspend", {target});
+    f.call("_dispatch_set_target_queue", {target, f.symbol("__dispatch_main_q")});
+    f.call("_dispatch_async_f", {child, 0, body});
+    f.call("_dispatch_resume", {target});
+    f.call("__dispatch_main_queue_callback_4CF");
+    require(!stale && calls == 4, "target retry replayed a failed synchronous call or dropped subsequent work");
+    f.call("_dispatch_release", {child});
+    f.call("_dispatch_release", {target});
 }
 
 void test_timer_start_failure() {

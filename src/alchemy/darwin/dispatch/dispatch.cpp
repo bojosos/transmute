@@ -1118,6 +1118,19 @@ struct Dispatch : std::enable_shared_from_this<Dispatch> {
         run_inline(address, *value, work, barrier, targets);
         return true;
     }
+    // Caller holds metadata. An activation can fail after enqueue, including
+    // on an ancestor queue. Remove just this waiter, preserving other work
+    // for a later activation and the exact barrier count.
+    template<class Match>
+    static std::optional<Work> withdraw_waiter(Queue& queue, Match match) {
+        const auto item = std::find_if(queue.items.begin(), queue.items.end(), match);
+        if (item == queue.items.end()) return std::nullopt;
+        auto removed = std::move(*item);
+        if (removed.barrier) --queue.queued_barriers;
+        queue.items.erase(item);
+        queue.changed.notify_all();
+        return removed;
+    }
     enum class WaitMode { sync, async_and_wait };
     void sync(std::uint64_t address, Work work, bool barrier = false, WaitMode mode = WaitMode::sync) {
         const auto caller = process.current_thread();
@@ -1149,16 +1162,35 @@ struct Dispatch : std::enable_shared_from_this<Dispatch> {
             work.done = std::make_shared<Completion>();
             work.barrier = barrier;
             const auto done = work.done;
-            async(address, std::move(work));
+            std::exception_ptr activation_error;
+            bool submitted{};
+            try { async(address, std::move(work), &submitted); }
+            catch (...) {
+                if (!submitted) throw; // async already disposed of it
+                activation_error = std::current_exception();
+                std::optional<Work> removed;
+                {
+                    std::lock_guard lock(metadata);
+                    removed = withdraw_waiter(*value, [&](const Work& item) { return item.done == done; });
+                    if (removed) retire(address, *value);
+                }
+                if (removed) {
+                    finish_work(*removed, {}, activation_error);
+                    return restart(address, 0, activation_error);
+                }
+                // A drainer already owns the callback. Its context can be
+                // borrowed from the submitter (e.g. dispatch I/O delivery).
+                // Wait for that callback before the caller can release it.
+            }
             std::unique_lock lock(metadata);
             while (!done->finished) {
                 value->changed.wait_for(lock, poll_period);
                 if (exiting()) { lock.unlock(); stop("dispatch_sync"); }
             }
-            if (done->error) {
+            if (activation_error || done->error) {
                 lock.unlock();
                 if (exiting()) stop("dispatch_sync");
-                std::rethrow_exception(done->error);
+                std::rethrow_exception(activation_error ? activation_error : done->error);
             }
             return;
         }
@@ -1219,7 +1251,25 @@ struct Dispatch : std::enable_shared_from_this<Dispatch> {
                 start = wanted(*value);
             }
         }
-        activate(address, start);
+        try { activate(address, start); }
+        catch (...) {
+            auto error = std::current_exception();
+            unsigned more{};
+            {
+                std::lock_guard lock(metadata);
+                if (gate->granted) {
+                    // This submitter will not run the inline item after all.
+                    finish_concurrent(*value, barrier, false);
+                    if (!exiting()) more = wanted(*value);
+                    value->changed.notify_all();
+                } else {
+                    withdraw_waiter(*value, [&](const Work& item) { return item.gate == gate; });
+                }
+                retire(address, *value);
+            }
+            finish_work(work, {}, error);
+            return restart(address, more, error);
+        }
         {
             std::unique_lock lock(metadata);
             while (!gate->granted) {

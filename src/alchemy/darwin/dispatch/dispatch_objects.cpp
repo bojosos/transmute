@@ -7,6 +7,7 @@
 #include <array>
 #include <chrono>
 #include <deque>
+#include <exception>
 #include <map>
 #include <optional>
 #include <sstream>
@@ -33,7 +34,7 @@
 // _read, _write, _barrier, _close, _get_descriptor, _set_high_water,
 // _set_low_water, _set_interval) are implemented here over the guest's
 // read/write/pread/pwrite on dispatch worker threads; handlers are submitted to
-// their queue in order with dispatch_sync_f, data is delivered as
+// their queue in order with dispatch_async_and_wait_f, data is delivered as
 // dispatch_data_t (copied, at most the high-water mark and, before the end, at
 // least the low-water mark at a time), and the cleanup handler runs on the
 // channel's queue once the channel is closed (or released) and no operation is
@@ -106,6 +107,72 @@ struct Channels {
     Address next{1};
     Address io_class{};
     Address read_entry{}, deliver_entry{}, cleanup_entry{}, oneshot_entry{}, deliver_pair_entry{};
+};
+
+// Guest handlers, block dispose helpers and dispatch finalizers can all throw.
+// Always retire the other obligations and preserve the original exception.
+struct IOFailure {
+    std::exception_ptr first;
+    template<class Action> void attempt(Action action) {
+        try { action(); }
+        catch (...) { if (!first) first = std::current_exception(); }
+    }
+    void rethrow() const { if (first) std::rethrow_exception(first); }
+};
+
+void release_dispatch(Support& support, Address object) {
+    if (object && !support.process.requested_exit())
+        static_cast<void>(support.call(rt::libsystem, "_dispatch_release", {object}));
+}
+
+void release_operation(Support& support, const Operation& operation, IOFailure& failure) {
+    failure.attempt([&] { release_dispatch(support, operation.data); });
+    if (operation.handler && !support.process.requested_exit())
+        failure.attempt([&] { block_release(support, operation.handler); });
+    failure.attempt([&] { release_dispatch(support, operation.queue); });
+}
+
+// Until the operation is published, unwind only references we acquired.
+// Once published, its eventual worker owns them even if activation fails.
+template<class Publish>
+void admit_operation(Support& support, Operation& operation, Publish publish) {
+    Operation acquired;
+    IOFailure failure;
+    failure.attempt([&] {
+        acquired.handler = block_copy(support, operation.handler);
+        static_cast<void>(support.call(rt::libsystem, "_dispatch_retain", {operation.queue}));
+        acquired.queue = operation.queue;
+        if (operation.data) {
+            static_cast<void>(support.call(rt::libsystem, "_dispatch_retain", {operation.data}));
+            acquired.data = operation.data;
+        }
+        operation.handler = acquired.handler;
+        publish();
+    });
+    if (failure.first) {
+        release_operation(support, acquired, failure);
+        failure.rethrow();
+    }
+}
+
+// Each field owns exactly one reference, even if a map aliases its input.
+// Clear the field before a release can invoke a guest finalizer.
+struct IOBuffers {
+    Support& support;
+    Address data{}, incoming{}, map{};
+    void release(Address& object) { release_dispatch(support, std::exchange(object, 0)); }
+    void append(Address piece) {
+        if (!data) { data = piece; return; }
+        incoming = piece;
+        const auto joined = support.call(rt::libsystem, "_dispatch_data_create_concat", {data, incoming});
+        release_dispatch(support, std::exchange(data, joined));
+        release(incoming);
+    }
+    void clear(IOFailure& failure) {
+        failure.attempt([&] { release(map); });
+        failure.attempt([&] { release(incoming); });
+        failure.attempt([&] { release(data); });
+    }
 };
 
 } // namespace
@@ -238,8 +305,12 @@ void install_dispatch_objects(Support& support) {
                 cleanups.swap(value.group->cleanups);
             }
         }
-        if (owned_descriptor >= 0) static_cast<void>(support.call(libsystem, "_close", {static_cast<Address>(owned_descriptor)}));
-        for (const auto& [target, block] : cleanups) enqueue_cleanup(target, block, 0);
+        IOFailure failure;
+        if (owned_descriptor >= 0 && !support.process.requested_exit())
+            failure.attempt([&] { static_cast<void>(support.call(libsystem, "_close", {static_cast<Address>(owned_descriptor)})); });
+        for (const auto& [target, block] : cleanups)
+            if (!support.process.requested_exit()) failure.attempt([&] { enqueue_cleanup(target, block, 0); });
+        failure.rethrow();
     };
     const auto release_channel = [&support, channels, maybe_cleanup](Address object) {
         bool destroy{};
@@ -252,7 +323,8 @@ void install_dispatch_objects(Support& support) {
             if (--value.references) return;
             value.closed = true;   // the last release closes the channel
         }
-        maybe_cleanup(object);
+        IOFailure failure;
+        failure.attempt([&] { maybe_cleanup(object); });
         {
             std::lock_guard lock(channels->mutex);
             const auto found = channels->objects.find(object);
@@ -262,10 +334,13 @@ void install_dispatch_objects(Support& support) {
                 destroy = true;
             }
         }
-        if (!destroy) return;
-        static_cast<void>(support.call(libsystem, "_dispatch_release", {queue_object}));
-        dispatch_object_disposed(support.process, object);
-        support.process.release_guest(object);
+        if (destroy) {
+            failure.attempt([&] { release_dispatch(support, queue_object); });
+            if (!support.process.requested_exit())
+                failure.attempt([&] { dispatch_object_disposed(support.process, object); });
+            failure.attempt([&] { support.process.release_guest(object); });
+        }
+        failure.rethrow();
     };
     // dispatch_retain/dispatch_release accept channels (a reference handler of
     // the dispatch provider, which owns both exports).
@@ -300,14 +375,16 @@ void install_dispatch_objects(Support& support) {
             operation = found->second;
             channels->operations.erase(found);
         }
-        static_cast<void>(invoke_block(support, operation.handler, {operation.error}));
-        block_release(support, operation.handler);
-        static_cast<void>(support.call(libsystem, "_dispatch_release", {operation.queue}));
+        IOFailure failure;
+        failure.attempt([&] { static_cast<void>(invoke_block(support, operation.handler, {operation.error})); });
+        release_operation(support, operation, failure);
+        failure.rethrow();
         s.x[0] = 0;
     }, "alchemy.internal");
     // Hands one handler call to the operation's queue and waits for it, so
     // calls stay in order on concurrent queues too.
     const auto deliver = [&support, channels, submit](const Operation& operation, bool done, Address data, std::uint32_t error) {
+        if (support.process.requested_exit()) return;
         GuestBlock record(support, 32);
         auto& m = support.memory();
         m.write64(record, operation.handler);
@@ -319,7 +396,7 @@ void install_dispatch_objects(Support& support) {
     // Reserve stream positions at admission. A worker-side mutex would let a
     // later write win the race, and could strand every worker behind one read.
     // A barrier blocks both directions and all random operations in the group.
-    const auto schedule = [channels, submit, global_queue](const std::shared_ptr<ChannelGroup>& group) {
+    const auto schedule = [&support, channels, submit, global_queue](const std::shared_ptr<ChannelGroup>& group) {
         std::vector<std::pair<Address, Address>> ready;
         {
             std::lock_guard lock(channels->mutex);
@@ -343,12 +420,16 @@ void install_dispatch_objects(Support& support) {
                 if (group->barrier) break;
             }
         }
-        for (const auto& [target, id] : ready)
-            submit(target ? target : global_queue(), channels->read_entry, id, false);
+        IOFailure failure;
+        for (const auto& [target, id] : ready) {
+            if (support.process.requested_exit()) break;
+            failure.attempt([&] { submit(target ? target : global_queue(), channels->read_entry, id, false); });
+        }
+        failure.rethrow();
     };
-    const auto finish = [&support, channels, maybe_cleanup, release_channel, schedule](const Operation& operation) {
-        block_release(support, operation.handler);
-        static_cast<void>(support.call(libsystem, "_dispatch_release", {operation.queue}));
+    const auto finish = [&support, channels, maybe_cleanup, release_channel, schedule](const Operation& operation, IOFailure& failure) {
+        release_operation(support, operation, failure);
+        if (!operation.channel) return; // a callback on an already closed channel
         std::shared_ptr<ChannelGroup> group;
         {
             std::lock_guard lock(channels->mutex);
@@ -363,9 +444,9 @@ void install_dispatch_objects(Support& support) {
                 (channel.duplex() && operation.write ? group->writing : group->reading) = false;
             }
         }
-        schedule(group);
-        maybe_cleanup(operation.channel);
-        release_channel(operation.channel);   // the reference the operation held
+        if (!support.process.requested_exit()) failure.attempt([&] { schedule(group); });
+        failure.attempt([&] { maybe_cleanup(operation.channel); });
+        failure.attempt([&] { release_channel(operation.channel); }); // the reference the operation held
     };
     // Only the first worker, or the channel's own barrier, can open a path.
     // A failure here belongs to the I/O operation. Setup errors, in contrast,
@@ -394,27 +475,15 @@ void install_dispatch_objects(Support& support) {
         channel.descriptor = descriptor;
         channel.open_error = error;
     };
-    channels->read_entry = support.process.install_function("___alchemy_completion_dispatch_io_run", [&support, channels, deliver, finish, open_path](CpuState& s, GuestMemory& m) {
-        Operation operation;
+    const auto perform = [&support, channels, deliver, open_path](Operation& operation, IOBuffers& buffers, GuestMemory& m) {
         std::int32_t descriptor{};
         std::uint64_t type{}, high_water{UINT64_MAX}, low_water{};
         std::uint32_t open_error{};
         bool pipe{};
-        {
-            std::lock_guard lock(channels->mutex);
-            const auto found = channels->operations.find(s.x[0]);
-            if (found == channels->operations.end()) fail("dispatch I/O operation without its record");
-            operation = found->second;
-            channels->operations.erase(found);
-        }
         if (!operation.channel) {
             // Closed channels still deliver asynchronously, even when called
             // from the same serial queue as the completion handler.
             static_cast<void>(invoke_block(support, operation.handler, {1, operation.data, error_canceled}));
-            if (operation.data) static_cast<void>(support.call(libsystem, "_dispatch_release", {operation.data}));
-            block_release(support, operation.handler);
-            static_cast<void>(support.call(libsystem, "_dispatch_release", {operation.queue}));
-            s.x[0] = 0;
             return;
         }
         if (operation.barrier) {
@@ -424,8 +493,6 @@ void install_dispatch_objects(Support& support) {
                 channels->objects.at(operation.channel).barrier_thread = thread;
             }
             static_cast<void>(invoke_block(support, operation.handler, {}));
-            finish(operation);
-            s.x[0] = 0;
             return;
         }
         open_path(operation.channel);
@@ -492,18 +559,17 @@ void install_dispatch_objects(Support& support) {
         }
         if (open_error) {
             deliver(operation, true, operation.data, open_error);
-            if (operation.write) static_cast<void>(support.call(libsystem, "_dispatch_release", {operation.data}));
         } else if (!operation.write) {
             GuestBlock buffer(support, chunk, false);
             std::uint64_t consumed{};
             // Data waiting for the low-water mark (a retained dispatch_data_t, 0 when none).
-            Address held{};
+            auto& held = buffers.data;
             std::uint64_t held_size{};
             const auto hand_over = [&](bool done, std::uint32_t code) {
                 const auto empty = support.process.resolve(libsystem, "__dispatch_data_empty");
                 deliver(operation, done, held ? held : (!code && empty ? empty->address : 0), code);
-                if (held) static_cast<void>(support.call(libsystem, "_dispatch_release", {held}));
-                held = 0; held_size = 0;
+                buffers.release(held);
+                held_size = 0;
             };
             while (consumed < operation.length) {
                 if (stopped() || support.process.requested_exit()) { error = error_canceled; break; }
@@ -521,13 +587,7 @@ void install_dispatch_objects(Support& support) {
                 }
                 if (count == 0) break;   // end of file
                 consumed += static_cast<std::uint64_t>(count);
-                const auto data = support.call(libsystem, "_dispatch_data_create", {buffer, static_cast<Address>(count), 0, 0});
-                if (held) {
-                    const auto joined = support.call(libsystem, "_dispatch_data_create_concat", {held, data});
-                    static_cast<void>(support.call(libsystem, "_dispatch_release", {held}));
-                    static_cast<void>(support.call(libsystem, "_dispatch_release", {data}));
-                    held = joined;
-                } else held = data;
+                buffers.append(support.call(libsystem, "_dispatch_data_create", {buffer, static_cast<Address>(count), 0, 0}));
                 held_size += static_cast<std::uint64_t>(count);
                 if (consumed < operation.length && held_size >= std::max<std::uint64_t>(low_water, 1)) hand_over(false, 0);
             }
@@ -537,13 +597,13 @@ void install_dispatch_objects(Support& support) {
             hand_over(true, error);
         } else {
             GuestBlock pointer(support, 16);
-            const auto map = support.call(libsystem, "_dispatch_data_create_map", {operation.data, pointer, pointer + 8});
+            buffers.map = support.call(libsystem, "_dispatch_data_create_map", {operation.data, pointer, pointer + 8});
             const auto bytes = m.read64(pointer), size = m.read64(pointer + 8);
             std::uint64_t written{}, reported{};
             const auto report_progress = [&] {
-                const auto tail = support.call(libsystem, "_dispatch_data_create_subrange", {operation.data, written, size - written});
-                deliver(operation, false, tail, 0);
-                static_cast<void>(support.call(libsystem, "_dispatch_release", {tail}));
+                buffers.data = support.call(libsystem, "_dispatch_data_create_subrange", {operation.data, written, size - written});
+                deliver(operation, false, buffers.data, 0);
+                buffers.release(buffers.data);
                 reported = written;
             };
             while (written < size) {
@@ -567,14 +627,27 @@ void install_dispatch_objects(Support& support) {
                 if (written < size && written - reported >= low_water) report_progress();
             }
             // The data not written, when the write ended early.
-            Address remaining{};
-            if (written < size) remaining = support.call(libsystem, "_dispatch_data_create_subrange", {operation.data, written, size - written});
-            static_cast<void>(support.call(libsystem, "_dispatch_release", {map}));
-            deliver(operation, true, remaining, error);
-            if (remaining) static_cast<void>(support.call(libsystem, "_dispatch_release", {remaining}));
-            static_cast<void>(support.call(libsystem, "_dispatch_release", {operation.data}));
+            if (written < size)
+                buffers.data = support.call(libsystem, "_dispatch_data_create_subrange", {operation.data, written, size - written});
+            buffers.release(buffers.map);
+            deliver(operation, true, buffers.data, error);
         }
-        finish(operation);
+    };
+    channels->read_entry = support.process.install_function("___alchemy_completion_dispatch_io_run", [&support, channels, perform, finish](CpuState& s, GuestMemory& m) {
+        Operation operation;
+        {
+            std::lock_guard lock(channels->mutex);
+            const auto found = channels->operations.find(s.x[0]);
+            if (found == channels->operations.end()) fail("dispatch I/O operation without its record");
+            operation = found->second;
+            channels->operations.erase(found);
+        }
+        IOBuffers buffers{support};
+        IOFailure failure;
+        failure.attempt([&] { perform(operation, buffers, m); });
+        buffers.clear(failure);
+        failure.attempt([&] { finish(operation, failure); });
+        failure.rethrow();
         s.x[0] = 0;
     }, "alchemy.internal");
 
@@ -638,12 +711,9 @@ void install_dispatch_objects(Support& support) {
             std::lock_guard lock(channels->mutex);
             operation.queue = channels->objects.at(operation.channel).queue;
         }
-        operation.handler = block_copy(support, operation.handler);
-        static_cast<void>(support.call(libsystem, "_dispatch_retain", {operation.queue}));
-        if (operation.data) static_cast<void>(support.call(libsystem, "_dispatch_retain", {operation.data}));
         Address id{};
         std::shared_ptr<ChannelGroup> group;
-        {
+        admit_operation(support, operation, [&] {
             std::lock_guard lock(channels->mutex);
             const auto found = channels->objects.find(operation.channel);
             if (found == channels->objects.end()) fail("dispatch I/O on an unknown channel");
@@ -652,18 +722,21 @@ void install_dispatch_objects(Support& support) {
             if (channel.closed && !operation.barrier) {
                 operation.channel = 0;
             } else {
-                ++channel.pending;
-                ++channel.references;
                 operation.high_water = channel.high_water;
                 operation.low_water = channel.low_water;
                 // Ordinary progress already delivers as soon as the low-water
                 // mark is reached. Only these cases can need an earlier tick.
                 if (channel.strict_interval || !channel.low_water) operation.interval = channel.interval;
                 group = channel.group;
-                group->waiting.push_back(id);
             }
             channels->operations.emplace(id, operation);
-        }
+            if (group) {
+                try { group->waiting.push_back(id); }
+                catch (...) { channels->operations.erase(id); throw; }
+                ++channel.pending;
+                ++channel.references;
+            }
+        });
         if (group) schedule(group);
         else submit(operation.queue, channels->read_entry, id, false);
     };
@@ -766,28 +839,22 @@ void install_dispatch_objects(Support& support) {
             operation = channels->operations.at(s.x[0]);
             channels->operations.erase(s.x[0]);
         }
-        Address data = operation.data;
-        if (!data && !operation.write) {
-            const auto empty = support.process.resolve(libsystem, "__dispatch_data_empty");
-            if (empty) data = empty->address;
-        }
-        static_cast<void>(invoke_block(support, operation.handler, {data, operation.error}));
-        if (operation.data) static_cast<void>(support.call(libsystem, "_dispatch_release", {operation.data}));
-        block_release(support, operation.handler);
-        static_cast<void>(support.call(libsystem, "_dispatch_release", {operation.queue}));
+        IOFailure failure;
+        failure.attempt([&] {
+            Address data = operation.data;
+            if (!data && !operation.write) {
+                const auto empty = support.process.resolve(libsystem, "__dispatch_data_empty");
+                if (empty) data = empty->address;
+            }
+            static_cast<void>(invoke_block(support, operation.handler, {data, operation.error}));
+        });
+        release_operation(support, operation, failure);
+        failure.rethrow();
         s.x[0] = 0;
     }, "alchemy.internal");
-    channels->oneshot_entry = support.process.install_function("___alchemy_completion_dispatch_io_oneshot", [&support, channels, submit, global_queue](CpuState& s, GuestMemory& m) {
-        const auto id = s.x[0];
-        Operation operation;
-        {
-            std::lock_guard lock(channels->mutex);
-            operation = channels->operations.at(id);
-        }
+    const auto perform_oneshot = [&support](Operation& operation, IOBuffers& buffers, GuestMemory& m, bool& retry) {
         const auto descriptor = static_cast<Address>(operation.descriptor);
-        std::uint32_t error{};
-        bool retry{};
-        Address result{};
+        auto& error = operation.error;
         // A pipe end opened in the wrong direction would never poll ready.
         // Keep the file status flags intact, including on duplicated fds.
         const auto flags = static_cast<std::int32_t>(support.call(libsystem, "_fcntl", {descriptor, 3 /* F_GETFL */}));
@@ -826,17 +893,11 @@ void install_dispatch_objects(Support& support) {
                 if (count < 0) { if (interrupted(!consumed)) continue; break; }
                 if (count == 0) break;
                 consumed += static_cast<std::uint64_t>(count);
-                const auto data = support.call(libsystem, "_dispatch_data_create", {*buffer, static_cast<Address>(count), 0, 0});
-                if (result) {
-                    const auto joined = support.call(libsystem, "_dispatch_data_create_concat", {result, data});
-                    static_cast<void>(support.call(libsystem, "_dispatch_release", {result}));
-                    static_cast<void>(support.call(libsystem, "_dispatch_release", {data}));
-                    result = joined;
-                } else result = data;
+                buffers.append(support.call(libsystem, "_dispatch_data_create", {*buffer, static_cast<Address>(count), 0, 0}));
             }
         } else {
             GuestBlock pointer(support, 16);
-            const auto map = support.call(libsystem, "_dispatch_data_create_map", {operation.data, pointer, pointer + 8});
+            buffers.map = support.call(libsystem, "_dispatch_data_create_map", {operation.data, pointer, pointer + 8});
             const auto bytes = m.read64(pointer), size = m.read64(pointer + 8);
             auto& written = operation.written;
             while (written < size && ready(true)) {
@@ -846,10 +907,23 @@ void install_dispatch_objects(Support& support) {
                 written += static_cast<std::uint64_t>(count);
             }
             if (!retry && written < size)
-                result = support.call(libsystem, "_dispatch_data_create_subrange", {operation.data, written, size - written});
-            static_cast<void>(support.call(libsystem, "_dispatch_release", {map}));
-            if (!retry) static_cast<void>(support.call(libsystem, "_dispatch_release", {operation.data}));
+                buffers.data = support.call(libsystem, "_dispatch_data_create_subrange", {operation.data, written, size - written});
         }
+        return (flags & 2) != 0;
+    };
+    channels->oneshot_entry = support.process.install_function("___alchemy_completion_dispatch_io_oneshot", [&support, channels, submit, global_queue, perform_oneshot](CpuState& s, GuestMemory& m) {
+        const auto id = s.x[0];
+        Operation operation;
+        {
+            std::lock_guard lock(channels->mutex);
+            operation = channels->operations.at(id);
+        }
+        IOFailure failure;
+        IOBuffers buffers{support};
+        bool retry{}, duplex{};
+        failure.attempt([&] { duplex = perform_oneshot(operation, buffers, m, retry); });
+        const bool aborted = static_cast<bool>(failure.first);
+        if (aborted) retry = false;
         Address next{};
         std::vector<std::pair<Address, Address>> completions;
         {
@@ -862,7 +936,7 @@ void install_dispatch_objects(Support& support) {
                 // A full-duplex stream may need a write to unblock a read,
                 // or vice versa. A regular file always polls ready. Keep FIFO
                 // order within each direction when yielding the descriptor.
-                if (flags & 2) {
+                if (duplex) {
                     const auto other = std::find_if(pending.begin(), pending.end(), [&](Address candidate) {
                         return channels->operations.at(candidate).write != operation.write;
                     });
@@ -870,11 +944,20 @@ void install_dispatch_objects(Support& support) {
                 }
                 next = pending.front();
             } else {
-                record.data = result;
-                record.error = error;
+                if (aborted) {
+                    // A guest exception cannot be delivered as a Darwin
+                    // errno. Drop only this operation from the ordered batch.
+                    std::erase_if(io.completions, [id](const auto& entry) { return entry.second == id; });
+                    channels->operations.erase(id);
+                } else {
+                    record.data = std::exchange(buffers.data, 0);
+                    record.error = operation.error;
+                }
                 if (pending.size() > 1) {
                     pending.pop_front();
                     next = pending.front();
+                } else if (io.completions.empty()) {
+                    channels->outstanding.erase(operation.descriptor);
                 } else {
                     // Keep the last id as owner while enqueuing the batch.
                     // A concurrent submit must not overtake these completions.
@@ -882,16 +965,23 @@ void install_dispatch_objects(Support& support) {
                 }
             }
         }
+        buffers.clear(failure);
+        if (aborted) release_operation(support, operation, failure);
+        else if (!retry) failure.attempt([&] { release_dispatch(support, operation.data); });
         if (!completions.empty()) {
-            for (const auto& [target, completed] : completions)
-                submit(target, channels->deliver_pair_entry, completed, false);
+            for (const auto& [target, completed] : completions) {
+                if (support.process.requested_exit()) break;
+                failure.attempt([&] { submit(target, channels->deliver_pair_entry, completed, false); });
+            }
             std::lock_guard lock(channels->mutex);
             auto& pending = channels->outstanding.at(operation.descriptor).pending;
             pending.pop_front();
             if (pending.empty()) channels->outstanding.erase(operation.descriptor);
             else next = pending.front();
         }
-        if (next) submit(global_queue(), channels->oneshot_entry, next, false);
+        if (next && !support.process.requested_exit())
+            failure.attempt([&] { submit(global_queue(), channels->oneshot_entry, next, false); });
+        failure.rethrow();
         s.x[0] = 0;
     }, "alchemy.internal");
     for (const bool write : {false, true})
@@ -900,22 +990,28 @@ void install_dispatch_objects(Support& support) {
             Operation operation;
             operation.descriptor = static_cast<std::int32_t>(s.x[0]);
             operation.write = write;
-            if (write) { operation.data = s.x[1]; static_cast<void>(support.call(libsystem, "_dispatch_retain", {operation.data})); }
+            if (write) operation.data = s.x[1];
             else operation.length = s.x[1];
             operation.queue = s.x[2];
-            static_cast<void>(support.call(libsystem, "_dispatch_retain", {operation.queue}));
-            operation.handler = block_copy(support, s.x[3]);
+            operation.handler = s.x[3];
             Address id{};
             bool first{};
-            {
+            admit_operation(support, operation, [&] {
                 std::lock_guard lock(channels->mutex);
                 id = channels->next++;
                 auto& io = channels->outstanding[operation.descriptor];
                 first = io.pending.empty();
-                io.pending.push_back(id);
-                io.completions.emplace_back(operation.queue, id);
-                channels->operations.emplace(id, operation);
-            }
+                try {
+                    channels->operations.emplace(id, operation);
+                    io.pending.push_back(id);
+                    io.completions.emplace_back(operation.queue, id);
+                } catch (...) {
+                    channels->operations.erase(id);
+                    if (!io.pending.empty() && io.pending.back() == id) io.pending.pop_back();
+                    if (io.pending.empty()) channels->outstanding.erase(operation.descriptor);
+                    throw;
+                }
+            });
             if (first) submit(global_queue(), channels->oneshot_entry, id, false);
         });
     // void dispatch_io_close(dispatch_io_t, dispatch_io_close_flags_t)

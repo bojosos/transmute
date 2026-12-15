@@ -69,6 +69,84 @@ void test_fork_state(Fixture& f) {
     require(!blocked(), "drained dispatch I/O cleanup left a fork guard");
 }
 
+void test_io_unwind(Fixture& f) {
+    // Keep callbacks on the main thread. The actual I/O workers wait for
+    // progress callbacks and must release their stream slots on an unwind.
+    const auto queue = f.libsystem("_dispatch_queue_create_with_target$V2", {0, 0, f.symbol(sys, "__dispatch_main_q")});
+    struct CallbackUnwind { Address block, first, second, third; };
+    const auto fail = f.process.install_function("_dispatch_api_io_unwind", [](CpuState& s, GuestMemory&) {
+        throw CallbackUnwind{s.x[0], s.x[1], s.x[2], s.x[3]};
+    });
+    const auto stack = f.block(fail);
+    f.engine.write64(stack, f.symbol(sys, "__NSConcreteStackBlock"));
+    f.engine.write32(stack + 8, 0);
+    const auto block = f.libsystem("__Block_copy", {stack});
+    require(block != stack && f.libsystem("_malloc_size", {block}) == 32, "I/O test needs an owned block");
+    const auto drain = [&] {
+        eventually([&] { return alchemy::dispatch_main_queue_length(f.process) != 0; }, "I/O delivery to main");
+        f.libsystem("__dispatch_main_queue_callback_4CF");
+    };
+    const auto unwind = [&] {
+        try { drain(); }
+        catch (const CallbackUnwind& event) {
+            require(event.block == block, "I/O replaced the handler during delivery");
+            return event;
+        }
+        throw std::runtime_error("I/O lost the callback exception");
+    };
+    static unsigned barriers{};
+    const auto barrier = f.block(f.process.install_function("_dispatch_api_io_unwind_barrier",
+        [](CpuState&, GuestMemory&) { ++barriers; }));
+    const auto ends = f.process.allocate_guest(8);
+    require(!f.libsystem("_pipe", {ends}), "I/O failure pipe");
+    const Address input = f.engine.read32(ends), output = f.engine.read32(ends + 4);
+    const auto bytes = f.c_string("ab");
+    const auto data = f.libsystem("_dispatch_data_create", {bytes, 2, 0, 0});
+    require(stops([&] { f.libsystem("_dispatch_io_write", {0, 0, data, queue, block}); }),
+            "I/O accepted an unknown channel");
+
+    for (bool writing : {true, false}) {
+        if (!writing) require(f.libsystem("_write", {output, bytes, 2}) == 2, "seed read after failed write");
+        const auto channel = f.libsystem("_dispatch_io_create", {0, writing ? output : input, queue, 0});
+        f.libsystem("_dispatch_io_set_high_water", {channel, 1});
+        f.libsystem("_dispatch_io_set_low_water", {channel, 1});
+        if (writing) f.libsystem("_dispatch_io_write", {channel, 0, data, queue, block});
+        else f.libsystem("_dispatch_io_read", {channel, 0, 2, queue, block});
+        f.libsystem("_dispatch_io_barrier", {channel, barrier});
+        f.libsystem("_dispatch_io_close", {channel, 0});
+        f.libsystem("_dispatch_release", {channel});
+        const auto progress = unwind();
+        require(!progress.first && progress.second && !progress.third, "expected nonterminal data before unwind");
+        drain();
+        require(barriers == (writing ? 1U : 2U), "failed I/O stranded a barrier");
+    }
+
+    f.libsystem("_dispatch_read", {input, 1, queue, block});
+    const auto result = unwind();
+    require(result.first && !result.second, "one-shot read did not deliver data");
+
+    const auto channel = f.libsystem("_dispatch_io_create", {0, output, queue, block});
+    f.libsystem("_dispatch_io_barrier", {channel, block});
+    f.libsystem("_dispatch_io_barrier", {channel, barrier});
+    f.libsystem("_dispatch_io_close", {channel, 1});
+    f.libsystem("_dispatch_io_write", {channel, 0, data, queue, block});
+    f.libsystem("_dispatch_release", {channel});
+    unwind(); // failing barrier
+    const auto canceled = unwind();
+    require(canceled.first && canceled.second == data && canceled.third == 89, "closed write lost its cancellation");
+    require(!unwind().first && barriers == 3, "barrier unwind stranded later work or cleanup");
+
+    f.libsystem("_close", {input});
+    f.libsystem("_close", {output});
+    f.process.release_guest(ends);
+    f.process.release_guest(bytes);
+    f.libsystem("_dispatch_release", {data});
+    f.libsystem("_dispatch_release", {queue});
+    f.libsystem("__Block_release", {block});
+    require(!f.libsystem("_malloc_size", {block}), "failed I/O leaked a copied block");
+    eventually([&] { return !alchemy::dispatch_has_fork_state(f.process); }, "failed I/O retained data, queue or channel");
+}
+
 void test_blocks(Fixture& f) {
     static std::atomic<int> runs{0}, notified{0};
     const auto body = f.process.install_function("_dispatch_api_body", [](CpuState& s, GuestMemory&) { ++runs; s.x[0] = 0; });
@@ -504,6 +582,7 @@ int main() {
         }
         const auto stage = [](std::string_view name) { std::cout << "[stage] " << name << std::endl; };
         stage("fork state"); test_fork_state(fixture);
+        stage("io unwind"); test_io_unwind(fixture);
         stage("blocks"); test_blocks(fixture);
         stage("queue admission"); test_queue_admission(fixture);
         stage("callback failures"); test_failed_work(fixture);
