@@ -297,6 +297,26 @@ void test_tagged_pointers() {
     f.call("_objc_destroyWeak", {weak});
     f.call("_objc_autoreleasePoolPop", {pool});
     require(f.process.objects().live_count() == 0, "tagged pointers created heap records");
+
+    // A duplicated Class shares its metaclass. Disposing either class
+    // must not retire the tag while the other one still owns it.
+    const auto owner = f.call("_objc_allocateClassPair", {base, f.string("TagOwner"), 0});
+    f.call("_objc_registerClassPair", {owner});
+    const auto meta = f.engine.read64(owner);
+    const auto copy = f.call("_objc_duplicateClass", {owner, f.string("TagCopy"), 0});
+    require(copy && f.engine.read64(copy) == meta, "tag metaclass fixture");
+    const auto slot = classes + 8 * ((permutation >> 8) & 255);
+    f.call("__objc_registerTaggedPointerClass", {1, meta});
+    f.call("__objc_registerTaggedPointerClass", {1, meta});
+    f.call("_objc_disposeClassPair", {owner});
+    require(f.engine.read64(slot) == meta && f.call("__objc_getClassForTag", {1}) == meta,
+            "shared tag disappeared with the original class");
+    f.call("_objc_disposeClassPair", {copy});
+    require(!f.engine.read64(slot) && !f.call("__objc_getClassForTag", {1}), "retired metaclass remained tagged");
+    bool rejected = false;
+    try { f.call("__objc_registerTaggedPointerClass", {1, meta}); }
+    catch (const std::runtime_error&) { rejected = true; }
+    require(rejected && !f.engine.read64(slot), "accepted a retired metaclass as a tag");
 }
 void test_exchange_cache() {
     Fixture f;
@@ -2046,7 +2066,8 @@ void test_patch_class_root() {
 // Non-fragile ivars: a guest class compiled against an 8-byte superclass whose
 // real instance size is 64 has its ivar slid past the superclass.
 void test_ivar_sliding() {
-    Fixture f; constexpr Address data = 0x300000000ULL;
+    std::string log;
+    Fixture f(&log); constexpr Address data = 0x300000000ULL;
     f.engine.map_memory(data, 4096);
     const auto root = f.runtime.find_class("NSObject");
     const auto base = f.runtime.register_native_class("SlideBase", root, 64);
@@ -2069,6 +2090,24 @@ void test_ivar_sliding() {
     alchemy::ImageRuntimeInfo image; image.module_id = 41; image.begin = data; image.end = data + 4096;
     image.sections = {{"__DATA", "__objc_classlist", data, 8, 0}};
     f.runtime.prepare_images(std::span(&image, 1));
+    // Raw image symbols can reach the SPI before a class receives its
+    // first message. Registration must preserve the metaclass verbatim.
+    constexpr Address tag = 171, immediate = (1ULL << 63) | ((tag - 8) << 55) | 7;
+    f.call("__objc_registerTaggedPointerClass", {tag, meta});
+    require(f.call("__objc_getClassForTag", {tag}) == meta && f.call("_object_getClass", {immediate}) == meta &&
+            f.engine.read64(cls + 32) == ro && f.engine.read64(meta + 32) == meta_ro,
+            "tagging an image metaclass rewrote or substituted its metadata");
+    // A published layout is immutable. Diagnose a rejected setter even
+    // for a null layout, without dereferencing any replacement bytes.
+    log.clear();
+    f.call("_class_setIvarLayout", {cls, 1});
+    f.call("_class_setWeakIvarLayout", {cls, 0});
+    f.call("_class_setWeakIvarLayout", {meta, 0});
+    require(std::count(log.begin(), log.end(), '\n') == 3 &&
+            log.find("Can't set ivar layout for already-registered class 'SlideChild'") != log.npos &&
+            log.find("Can't set weak ivar layout for already-registered class 'SlideChild'") != log.npos &&
+            !f.call("_class_getIvarLayout", {cls}) && !f.call("_class_getWeakIvarLayout", {cls}),
+            "registered class layout changed or lacked its diagnostic");
     require(f.engine.read32(offset) == 64, "ivar offset was not slid past the superclass");
     require(f.call("_class_getInstanceSize", {cls}) == 72, "slid instance size mismatch");
     const auto ivar = f.call("_class_getInstanceVariable", {cls, f.string("value")});
@@ -2081,6 +2120,7 @@ void test_ivar_sliding() {
                 f.call("_class_getInstanceSize", {cls}) == 104, "class pair reread did not reconcile an existing Ivar exactly once");
     }
     const std::array<Address, 1> ids{41}; f.runtime.rollback_images(ids);
+    require(!f.call("__objc_getClassForTag", {tag}), "image rollback left a stale metaclass tag");
     require(f.engine.read32(offset) == 8, "rollback did not restore the ivar offset");
     // The Swift version of this class has a placeholder field offset at
     // image load. Only the initializer can publish its completed layout.

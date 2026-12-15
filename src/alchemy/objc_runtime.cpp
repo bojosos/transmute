@@ -964,7 +964,7 @@ struct ObjcRuntime::Impl {
             else if (!--extra->second) extra_ivar_owners.erase(extra);
             it = ivar_descriptors.erase(it);
         }
-        if (tags.enabled && !found->second->metaclass) {
+        if (tags.enabled) {
             for (std::size_t slot = 0; slot < tags.slots.size(); ++slot)
                 if (tags.slots[slot].load() == address) publish_tagged_class(slot, 0);
         }
@@ -4548,12 +4548,15 @@ struct ObjcRuntime::Impl {
         process.main_engine().write64(tags.guest_slots + 8 * slot, address);
         tags.slots[slot].store(address, std::memory_order_release);
     }
-    void register_tagged_class(std::uint32_t tag, Address address) {
+    enum class TagBinding { guest, decoder };
+    void register_tagged_class(std::uint32_t tag, Address address, TagBinding binding) {
         if (!tags.enabled) fatal_error("tagged pointers are disabled");
         if (tag == 7 || tag >= tags.slots.size()) fatal_error("tag index " + std::to_string(tag) + " is invalid");
         const auto slot = tags.slot_for_tag(tag);
         std::lock_guard lock(mutex);
-        if (address && (!is_class(address) || class_record(address).metaclass))
+        // The guest SPI stores a Class verbatim, including an unrealized
+        // metaclass. Only framework decoders require an instance class.
+        if (address && (!is_class(address) || (binding == TagBinding::decoder && class_record(address).metaclass)))
             fatal_error("invalid Objective-C class for tag index " + std::to_string(tag));
         const auto previous = tags.slots[slot].load();
         if (address && previous && address != previous) {
@@ -4617,7 +4620,7 @@ struct ObjcRuntime::Impl {
                 tags.slots[tags.slot_for_tag(tag)].load(std::memory_order_acquire);
         }, objc_library));
         static_cast<void>(process.install_function("__objc_registerTaggedPointerClass", [this](auto& s, auto&) {
-            register_tagged_class(static_cast<std::uint32_t>(s.x[0]), s.x[1]);
+            register_tagged_class(static_cast<std::uint32_t>(s.x[0]), s.x[1], TagBinding::guest);
         }, objc_library));
     }
     // A metadata-only header has no file or executable segments. Its section
@@ -5342,11 +5345,21 @@ struct ObjcRuntime::Impl {
                 std::lock_guard lock(mutex);
                 s.x[0] = s.x[0] ? ivar_layout(*cls(s.x[0]), weak, m) : 0; });
             function(weak ? "_class_setWeakIvarLayout" : "_class_setIvarLayout", [this, weak](auto& s, auto& m) {
-                std::lock_guard lock(mutex);
-                if (s.x[0] && !cls(s.x[0])->registered) {
+                if (!s.x[0]) return;
+                std::unique_lock lock(mutex);
+                const auto owner = cls(s.x[0]);
+                if (!owner->registered) {
                     ivar_layouts[{s.x[0], weak}] = s.x[1] ? string(text(m, s.x[1])) : 0;
                     note_fork_mutation();
+                    return;
                 }
+                // A published layout cannot change while other threads
+                // are accessing ivars. Reject before reading the layout.
+                observe_class(*owner);
+                const auto name = owner->name;
+                lock.unlock();
+                diagnostic(std::string("*** Can't set ") + (weak ? "weak " : "") +
+                           "ivar layout for already-registered class '" + name + "'");
             });
         }
         // BOOL sel_isMapped(SEL)
@@ -6549,7 +6562,7 @@ void ObjcRuntime::install_tagged_class(std::uint32_t tag, Address cls, ObjectKin
     auto& tags = impl_->tags;
     if (!tags.enabled) return;
     if (tag >= tags.providers.size() || !cls || !decoder) throw std::invalid_argument("invalid framework tagged class");
-    impl_->register_tagged_class(tag, cls);
+    impl_->register_tagged_class(tag, cls, Impl::TagBinding::decoder);
     tags.providers[tags.slot_for_tag(tag)] = {cls, kind, decoder};
 }
 std::uint64_t ObjcRuntime::tagged_pointer(std::uint32_t tag, Address payload) const {
