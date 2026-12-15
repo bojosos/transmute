@@ -37,6 +37,7 @@
 #include <variant>
 
 namespace alchemy {
+void install_objc_hash_tables(ProcessContext&);
 namespace {
 using Address = std::uint64_t;
 constexpr Address class_rw_tag = 1ULL << 63;
@@ -4868,6 +4869,7 @@ struct ObjcRuntime::Impl {
         process.install_export(objc_library, "__objc_debug_realized_class_generation_count",
             {realized_class_generation_slot, ExportKind::data});
         install_debugger_classes();
+        install_objc_hash_tables(process);
         process.objects().set_weak_clearer([this](Address object) { clear_weak(object); });
         const auto optimized_alloc = [this](Address address, bool zone) -> Address {
             if (!address) return 0;

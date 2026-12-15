@@ -4,6 +4,7 @@ add_library(alchemy_core
     src/alchemy/darwin_providers.cpp
     src/alchemy/registration_audit.cpp
     src/alchemy/objc_runtime.cpp
+    src/alchemy/objc_hash_table.cpp
     src/alchemy/objc_metadata.cpp
     src/alchemy/bundle.cpp
     src/alchemy/path_case.cpp

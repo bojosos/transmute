@@ -12,6 +12,8 @@ module ObjectiveC [system] {
   header "objc/objc-runtime.h"
   header "objc/objc-sync.h"
   header "objc/maptable.h"
+  header "objc/hashtable.h"
+  header "objc/hashtable2.h"
   header "objc/NSObjCRuntime.h"
   header "objc/NSObject.h"
   header "objc/Object.h"

@@ -302,6 +302,7 @@ public:
     std::atomic<bool> dynamic_fork_state{};
     std::atomic<std::size_t> open_fts_handles{};
     std::atomic<std::size_t> open_named_semaphores{};
+    std::atomic<std::size_t> open_objc_hash_tables{};
     // The guest cell is private. The slot and generation identify the
     // shared semaphore even if its old name now denotes a different one.
     struct NamedSemaphore {
@@ -395,6 +396,7 @@ public:
     std::function<bool(std::uint64_t)> can_unload_bundle;
     std::function<void(std::uint64_t)> unload_bundle;
     std::function<bool(std::uint64_t, std::uint64_t)> darwin_references_image;
+    std::function<bool(std::uint64_t, std::uint64_t)> objc_hash_references_image;
     // A signal delivered to this process (libSystem's kill/raise to itself), before its action
     // runs, whether that action is a handler, SIG_IGN or the default: dispatch signal sources.
     std::function<void(int)> signal_observed;

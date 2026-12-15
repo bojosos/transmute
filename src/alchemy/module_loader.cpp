@@ -1065,6 +1065,7 @@ struct ModuleLoader::Implementation {
             if (!region || region->base != address || region->size != segment.size) return false;
         }
         if (context.darwin_references_image && context.darwin_references_image(begin, end)) return false;
+        if (context.objc_hash_references_image && context.objc_hash_references_image(begin, end)) return false;
         if (context.can_unload_bundle) return context.unload_bundle && context.can_unload_bundle(target.id);
         return !context.prepare_images && !context.unload_bundle && !context.objects().references_image(begin, end);
     }

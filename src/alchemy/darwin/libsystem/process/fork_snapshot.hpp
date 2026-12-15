@@ -812,6 +812,7 @@ public:
             if (!engine.can_snapshot_fork()) throw ProcessError(45, "fork inside a host callback");
         }
         if (thread->exiting_process) throw ProcessError(45, "fork during process cleanup");
+        if (context.open_objc_hash_tables) throw ProcessError(45, "live Objective-C hash tables at process fork");
         const auto [lower, upper] = engine.stack_bounds();
         if (s.sp < lower || s.sp > upper || (s.sp & 15)) throw ProcessError(45, "fork on an alternate guest stack");
         Writer out;
