@@ -1,6 +1,12 @@
 #include <dispatch/dispatch.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <poll.h>
+#include <stdint.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
+#include <sys/socket.h>
 #include <unistd.h>
 
 static const char key;
@@ -135,6 +141,113 @@ static int check_channel(dispatch_queue_t queue, dispatch_semaphore_t done) {
     return 0;
 }
 
+static int ordered_writes(dispatch_queue_t queue, dispatch_semaphore_t done) {
+    char name[] = "/tmp/alchemy-dispatch-XXXXXX";
+    int fd = mkstemp(name);
+    if (fd < 0 || unlink(name) || fcntl(fd, F_NOCACHE, 1)) return 35;
+    // The first completion cannot run until explicitly activated. Later
+    // writes to this fd must still progress in submission order.
+    dispatch_queue_t held = dispatch_queue_create("sdk.held", DISPATCH_QUEUE_SERIAL_INACTIVE);
+    enum { count = 32 };
+    struct state { int next, failed; } state = {1, 0}, *s = &state;
+    for (int i = 0; i < count; ++i) {
+        dispatch_data_t part = dispatch_data_create(&i, sizeof i, NULL, DISPATCH_DATA_DESTRUCTOR_DEFAULT);
+        dispatch_queue_t target = i ? queue : held;
+        dispatch_write(fd, part, target, ^(dispatch_data_t remainder, int error) {
+            dispatch_assert_queue(target);
+            if (error || remainder || (i && i != s->next++)) s->failed = 1;
+            if (i == count - 1 || !i) dispatch_semaphore_signal(done);
+        });
+        dispatch_release(part);
+    }
+    if (dispatch_semaphore_wait(done, deadline()) || s->failed || s->next != count) return 36;
+    int bytes[count];
+    if (pread(fd, bytes, sizeof bytes, 0) != (ssize_t)sizeof bytes) return 37;
+    for (int i = 0; i < count; ++i) if (bytes[i] != i) return 38;
+    dispatch_activate(held);
+    if (dispatch_semaphore_wait(done, deadline()) || s->failed) return 39;
+    dispatch_release(held);
+    return close(fd) ? 40 : 0;
+}
+
+static int check_duplex(dispatch_queue_t queue, dispatch_semaphore_t done) {
+    int pair[2];
+    if (socketpair(AF_UNIX, SOCK_STREAM, 0, pair)) return 47;
+    // The peer cannot reply until it sees the request. The pending read
+    // must let the write proceed and both callbacks must remain ordered.
+    int step = 0, *progress = &step;
+    dispatch_read(pair[0], SIZE_MAX, queue, ^(dispatch_data_t data, int error) {
+        if (!error && data && dispatch_data_get_size(data) == 1) {
+            const void *bytes;
+            dispatch_data_t map = dispatch_data_create_map(data, &bytes, NULL);
+            if (*(const char *)bytes == 'R') *progress = 1;
+            dispatch_release(map);
+        }
+        dispatch_semaphore_signal(done);
+    });
+    dispatch_data_t request = dispatch_data_create("Q", 1, NULL, DISPATCH_DATA_DESTRUCTOR_DEFAULT);
+    dispatch_write(pair[0], request, queue, ^(dispatch_data_t remainder, int error) {
+        *progress = *progress == 1 && !error && !remainder ? 2 : -1;
+        dispatch_semaphore_signal(done);
+    });
+    dispatch_release(request);
+    struct pollfd ready = {pair[1], POLLIN, 0};
+    char byte;
+    if (poll(&ready, 1, 5000) != 1 || !(ready.revents & POLLIN) ||
+        read(pair[1], &byte, 1) != 1 || byte != 'Q' || write(pair[1], "R", 1) != 1) return 48;
+    if (dispatch_semaphore_wait(done, deadline()) || dispatch_semaphore_wait(done, deadline()) ||
+        step != 2 || close(pair[0]) || close(pair[1])) return 49;
+    return 0;
+}
+
+static int check_convenience_io(dispatch_queue_t queue, dispatch_semaphore_t done) {
+    int fds[2];
+    if (pipe(fds)) return 41;
+    int input = fds[0], output = fds[1];
+    dispatch_semaphore_t received = dispatch_semaphore_create(0);
+    int valid = 0, *ok = &valid;
+    for (int pass = 0; pass < 2; ++pass) {
+        int flags = pass ? 0 : O_NONBLOCK;
+        if (fcntl(input, F_SETFL, flags)) return 42;
+        valid = 0;
+        dispatch_read(input, SIZE_MAX, queue, ^(dispatch_data_t data, int error) {
+            dispatch_assert_queue(queue);
+            if (!error && data && dispatch_data_get_size(data) == 3) {
+                const void *bytes;
+                dispatch_data_t map = dispatch_data_create_map(data, &bytes, NULL);
+                *ok = !memcmp(bytes, "a\0b", 3);
+                dispatch_release(map);
+            }
+            dispatch_semaphore_signal(received);
+        });
+        if (!pass) {
+            // An empty nonblocking pipe must neither report EAGAIN nor
+            // prevent a different descriptor from completing its work.
+            int result = ordered_writes(queue, done);
+            if (result) return result;
+            if (!dispatch_semaphore_wait(received, DISPATCH_TIME_NOW)) return 43;
+        }
+        // Keep the writer open. Both modes must deliver available bytes
+        // without waiting to fill the whole request or see EOF.
+        if (write(output, "a\0b", 3) != 3 || dispatch_semaphore_wait(received, deadline()) ||
+            !valid || fcntl(input, F_GETFL) != flags) return 44;
+    }
+    valid = 0;
+    dispatch_read(output, 1, queue, ^(dispatch_data_t data, int error) {
+        *ok = error == EBADF && data && !dispatch_data_get_size(data);
+        dispatch_semaphore_signal(received);
+    });
+    if (dispatch_semaphore_wait(received, deadline()) || !valid || close(output)) return 45;
+    valid = 0;
+    dispatch_read(input, 1, queue, ^(dispatch_data_t data, int error) {
+        *ok = !error && data && !dispatch_data_get_size(data);
+        dispatch_semaphore_signal(received);
+    });
+    if (dispatch_semaphore_wait(received, deadline()) || !valid || close(input)) return 46;
+    dispatch_release(received);
+    return check_duplex(queue, done);
+}
+
 int main(void) {
     int count = 0;
     int *result = &count;
@@ -184,6 +297,8 @@ int main(void) {
     int error = check_source_lifetime(queue, done);
     if (error) return error;
     error = check_channel(queue, done);
+    if (error) return error;
+    error = check_convenience_io(queue, done);
     if (error) return error;
     dispatch_release(queue);
 

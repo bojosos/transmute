@@ -1,10 +1,13 @@
 #include "alchemy/darwin/kit/completion/runtime/common.hpp"
 
 #include "alchemy/darwin_dispatch.hpp"
+#include "alchemy/darwin/libsystem/errno.hpp"
 
 #include <algorithm>
 #include <array>
+#include <deque>
 #include <map>
+#include <optional>
 #include <sstream>
 #include <vector>
 
@@ -34,9 +37,9 @@
 // channel's queue once the channel is closed (or released) and no operation is
 // pending. Descriptor ownership stays with the caller, except for a path
 // channel's own descriptor, closed at cleanup. Deliveries are not paced by
-// dispatch_io_set_interval: data is handed over as it is read. dispatch_read and
-// dispatch_write are one-shot operations on a descriptor with a single handler
-// call.
+// dispatch_io_set_interval: data is handed over as it is read. dispatch_read
+// and dispatch_write preserve file position order and enqueue completions
+// in submission order once the descriptor's outstanding operations finish.
 namespace alchemy::gui::completion_kit {
 namespace {
 
@@ -65,12 +68,20 @@ struct Operation {
     std::uint64_t length{};
     bool write{};
     std::int32_t descriptor{-1};   // dispatch_read / dispatch_write: the descriptor (no channel)
+    std::uint32_t error{};
+    std::uint64_t written{};
+};
+
+struct DescriptorIO {
+    std::deque<Address> pending;
+    std::vector<std::pair<Address, Address>> completions;   // target queue, operation id
 };
 
 struct Channels {
     std::mutex mutex;
     std::map<Address, Channel> objects;
     std::map<Address, Operation> operations;
+    std::map<std::int32_t, DescriptorIO> outstanding;
     Address next{1};
     Address io_class{};
     Address read_entry{}, deliver_entry{}, cleanup_entry{}, oneshot_entry{}, deliver_pair_entry{}, barrier_entry{};
@@ -82,6 +93,7 @@ struct Delivery { Address block{}; bool done{}; Address data{}; std::uint32_t er
 } // namespace
 
 void install_dispatch_objects(Support& support) {
+    using rt::libsystem;
     // Processes without the libdispatch provider (provider unit tests) have no
     // dispatch objects to classify.
     if (!support.process.resolve(libsystem, "_dispatch_async_f")) return;
@@ -245,7 +257,7 @@ void install_dispatch_objects(Support& support) {
     }, [channels] {
         std::lock_guard lock(channels->mutex);
         // A one-shot dispatch_read or dispatch_write has no channel.
-        return !channels->objects.empty() || !channels->operations.empty();
+        return !channels->objects.empty() || !channels->operations.empty() || !channels->outstanding.empty();
     });
     // void handler(bool done, dispatch_data_t data, int error) on the target queue.
     channels->deliver_entry = support.process.install_function("___alchemy_completion_dispatch_io_deliver", [&support](CpuState& s, GuestMemory& m) {
@@ -539,35 +551,76 @@ void install_dispatch_objects(Support& support) {
             else if (which == 1) { value.low_water = s.x[1]; if (value.high_water < value.low_water) value.high_water = value.low_water; }
             else value.interval = s.x[1];
         });
-    // dispatch_read(fd, length, queue, ^(dispatch_data_t data, int error)) and
-    // dispatch_write(fd, data, queue, ^(dispatch_data_t remaining, int error)): one handler call
-    // once all the data is read (to SIZE_MAX: the end of file) or written, or on an error.
-    channels->deliver_pair_entry = support.process.install_function("___alchemy_completion_dispatch_io_deliver_pair", [&support](CpuState& s, GuestMemory& m) {
-        static_cast<void>(invoke_block(support, m.read64(s.x[0]), {m.read64(s.x[0] + 8), m.read64(s.x[0] + 16)}));
-        s.x[0] = 0;
-    }, "alchemy.internal");
-    channels->oneshot_entry = support.process.install_function("___alchemy_completion_dispatch_io_oneshot", [&support, channels, submit](CpuState& s, GuestMemory& m) {
+    // The operation owns the copied handler, queue and result until delivery.
+    // A suspended completion queue must not stall later I/O on the same fd.
+    channels->deliver_pair_entry = support.process.install_function("___alchemy_completion_dispatch_io_deliver_pair", [&support, channels](CpuState& s, GuestMemory&) {
         Operation operation;
         {
             std::lock_guard lock(channels->mutex);
-            const auto found = channels->operations.find(s.x[0]);
-            if (found == channels->operations.end()) fail("dispatch_read/dispatch_write without its record");
-            operation = found->second;
-            channels->operations.erase(found);
+            operation = channels->operations.at(s.x[0]);
+            channels->operations.erase(s.x[0]);
+        }
+        Address data = operation.data;
+        if (!data && !operation.write) {
+            const auto empty = support.process.resolve(libsystem, "__dispatch_data_empty");
+            if (empty) data = empty->address;
+        }
+        static_cast<void>(invoke_block(support, operation.handler, {data, operation.error}));
+        if (operation.data) static_cast<void>(support.call(libsystem, "_dispatch_release", {operation.data}));
+        block_release(support, operation.handler);
+        static_cast<void>(support.call(libsystem, "_dispatch_release", {operation.queue}));
+        s.x[0] = 0;
+    }, "alchemy.internal");
+    channels->oneshot_entry = support.process.install_function("___alchemy_completion_dispatch_io_oneshot", [&support, channels, submit, global_queue](CpuState& s, GuestMemory& m) {
+        const auto id = s.x[0];
+        Operation operation;
+        {
+            std::lock_guard lock(channels->mutex);
+            operation = channels->operations.at(id);
         }
         const auto descriptor = static_cast<Address>(operation.descriptor);
         std::uint32_t error{};
+        bool retry{};
         Address result{};
+        // A pipe end opened in the wrong direction would never poll ready.
+        // Keep the file status flags intact, including on duplicated fds.
+        const auto flags = static_cast<std::int32_t>(support.call(libsystem, "_fcntl", {descriptor, 3 /* F_GETFL */}));
+        if (flags < 0) error = guest_errno(support);
+        else if ((flags & 3) == (operation.write ? 0 : 1)) error = alchemy::libsystem::darwin::ebadf;
+        GuestBlock pollfd(support, 8, false);
+        const auto interrupted = [&](bool wait) {
+            const auto code = guest_errno(support);
+            if (code == alchemy::libsystem::darwin::eintr) return true;
+            if (code == alchemy::libsystem::darwin::eagain) retry = wait;
+            else error = code;
+            return false;
+        };
+        // Wait for the first byte, then drain only what is available now.
+        // A bounded poll lets the worker return to the global queue between
+        // attempts so an idle pipe cannot monopolize an I/O worker.
+        const auto ready = [&](bool wait) {
+            while (!error) {
+                if (support.process.requested_exit()) { error = error_canceled; break; }
+                m.write32(pollfd, static_cast<std::uint32_t>(descriptor));
+                m.write32(pollfd + 4, operation.write ? 4 : 1); // POLLOUT / POLLIN
+                const auto status = static_cast<std::int32_t>(support.call(libsystem, "_poll", {pollfd, 1, wait ? 1ULL : 0ULL}));
+                if (status > 0) return true; // read/write also determines EOF or the actual error
+                if (status == 0) { retry = wait; break; }
+                if (!interrupted(wait)) break;
+            }
+            return false;
+        };
         if (!operation.write) {
-            GuestBlock buffer(support, chunk, false);
+            std::optional<GuestBlock> buffer;
             std::uint64_t consumed{};
-            while (consumed < operation.length) {
+            while (consumed < operation.length && ready(!consumed)) {
                 const auto want = std::min<std::uint64_t>(chunk, operation.length - consumed);
-                const auto count = static_cast<std::int64_t>(support.call(libsystem, "_read", {descriptor, buffer, want}));
-                if (count < 0) { error = guest_errno(support); break; }
+                if (!buffer) buffer.emplace(support, static_cast<std::size_t>(want), false);
+                const auto count = static_cast<std::int64_t>(support.call(libsystem, "_read", {descriptor, *buffer, want}));
+                if (count < 0) { if (interrupted(!consumed)) continue; break; }
                 if (count == 0) break;
                 consumed += static_cast<std::uint64_t>(count);
-                const auto data = support.call(libsystem, "_dispatch_data_create", {buffer, static_cast<Address>(count), 0, 0});
+                const auto data = support.call(libsystem, "_dispatch_data_create", {*buffer, static_cast<Address>(count), 0, 0});
                 if (result) {
                     const auto joined = support.call(libsystem, "_dispatch_data_create_concat", {result, data});
                     static_cast<void>(support.call(libsystem, "_dispatch_release", {result}));
@@ -579,25 +632,60 @@ void install_dispatch_objects(Support& support) {
             GuestBlock pointer(support, 16);
             const auto map = support.call(libsystem, "_dispatch_data_create_map", {operation.data, pointer, pointer + 8});
             const auto bytes = m.read64(pointer), size = m.read64(pointer + 8);
-            std::uint64_t written{};
-            while (written < size) {
+            auto& written = operation.written;
+            while (written < size && ready(true)) {
                 const auto count = static_cast<std::int64_t>(support.call(libsystem, "_write", {descriptor, bytes + written, size - written}));
-                if (count < 0) { error = guest_errno(support); break; }
+                if (count < 0) { if (interrupted(true)) continue; break; }
+                if (!count) { error = alchemy::libsystem::darwin::eio; break; }
                 written += static_cast<std::uint64_t>(count);
             }
-            if (written < size) result = support.call(libsystem, "_dispatch_data_create_subrange", {operation.data, written, size - written});
+            if (!retry && written < size)
+                result = support.call(libsystem, "_dispatch_data_create_subrange", {operation.data, written, size - written});
             static_cast<void>(support.call(libsystem, "_dispatch_release", {map}));
-            static_cast<void>(support.call(libsystem, "_dispatch_release", {operation.data}));
+            if (!retry) static_cast<void>(support.call(libsystem, "_dispatch_release", {operation.data}));
         }
-        const auto empty = support.process.resolve(libsystem, "__dispatch_data_empty");
-        GuestBlock record(support, 24);
-        m.write64(record, operation.handler);
-        m.write64(record + 8, result ? result : (!operation.write && empty ? empty->address : 0));
-        m.write64(record + 16, error);
-        submit(operation.queue, channels->deliver_pair_entry, record, true);
-        if (result) static_cast<void>(support.call(libsystem, "_dispatch_release", {result}));
-        block_release(support, operation.handler);
-        static_cast<void>(support.call(libsystem, "_dispatch_release", {operation.queue}));
+        Address next{};
+        std::vector<std::pair<Address, Address>> completions;
+        {
+            std::lock_guard lock(channels->mutex);
+            auto& record = channels->operations.at(id);
+            auto& io = channels->outstanding.at(operation.descriptor);
+            auto& pending = io.pending;
+            if (retry) {
+                record.written = operation.written;
+                // A full-duplex stream may need a write to unblock a read,
+                // or vice versa. A regular file always polls ready. Keep FIFO
+                // order within each direction when yielding the descriptor.
+                if (flags & 2) {
+                    const auto other = std::find_if(pending.begin(), pending.end(), [&](Address candidate) {
+                        return channels->operations.at(candidate).write != operation.write;
+                    });
+                    if (other != pending.end()) std::rotate(pending.begin(), other, other + 1);
+                }
+                next = pending.front();
+            } else {
+                record.data = result;
+                record.error = error;
+                if (pending.size() > 1) {
+                    pending.pop_front();
+                    next = pending.front();
+                } else {
+                    // Keep the last id as owner while enqueuing the batch.
+                    // A concurrent submit must not overtake these completions.
+                    completions.swap(io.completions);
+                }
+            }
+        }
+        if (!completions.empty()) {
+            for (const auto& [target, completed] : completions)
+                submit(target, channels->deliver_pair_entry, completed, false);
+            std::lock_guard lock(channels->mutex);
+            auto& pending = channels->outstanding.at(operation.descriptor).pending;
+            pending.pop_front();
+            if (pending.empty()) channels->outstanding.erase(operation.descriptor);
+            else next = pending.front();
+        }
+        if (next) submit(global_queue(), channels->oneshot_entry, next, false);
         s.x[0] = 0;
     }, "alchemy.internal");
     for (const bool write : {false, true})
@@ -612,8 +700,17 @@ void install_dispatch_objects(Support& support) {
             static_cast<void>(support.call(libsystem, "_dispatch_retain", {operation.queue}));
             operation.handler = block_copy(support, s.x[3]);
             Address id{};
-            { std::lock_guard lock(channels->mutex); id = channels->next++; channels->operations.emplace(id, operation); }
-            submit(global_queue(), channels->oneshot_entry, id, false);
+            bool first{};
+            {
+                std::lock_guard lock(channels->mutex);
+                id = channels->next++;
+                auto& io = channels->outstanding[operation.descriptor];
+                first = io.pending.empty();
+                io.pending.push_back(id);
+                io.completions.emplace_back(operation.queue, id);
+                channels->operations.emplace(id, operation);
+            }
+            if (first) submit(global_queue(), channels->oneshot_entry, id, false);
         });
     // void dispatch_io_close(dispatch_io_t, dispatch_io_close_flags_t)
     support.function(libsystem, "_dispatch_io_close", [channels, maybe_cleanup](CpuState& s, GuestMemory&) {

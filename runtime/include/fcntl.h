@@ -14,6 +14,7 @@
 #define O_TRUNC 0x400
 #define O_EXCL 0x800
 #define O_NOFOLLOW 0x100
+#define O_EVTONLY 0x8000
 #define O_NOCTTY 0x20000
 #define O_DIRECTORY 0x100000
 #define O_CLOEXEC 0x1000000
@@ -25,6 +26,7 @@
 #define F_GETLK 7
 #define F_SETLK 8
 #define F_SETLKW 9
+#define F_NOCACHE 48
 #define F_DUPFD_CLOEXEC 67
 #define FD_CLOEXEC 1
 #define F_RDLCK 1
