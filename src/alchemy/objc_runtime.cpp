@@ -6312,21 +6312,38 @@ void ObjcRuntime::prepare_process_fork() {
     layout.protocols = runtime.protocols.size();
     layout.images = runtime.images.size();
     layout.objects = runtime.process.objects().live_count(true);
-    if (runtime.images.size() == 1) {
-        const auto& [id, source] = *runtime.images.begin();
-        if (id && !source.classes.empty() && !source.bundle && !source.supplied) {
-            for (const auto& image : runtime.process.images()) {
-                if (image.module_id != id || image.header != source.header || image.code_ranges.empty()) continue;
-                layout.module = id;
-                layout.code = image.code_ranges;
-                layout.next_method = layout.method_base = runtime.process.allocate_guest(Impl::arena_chunk);
-                mix(layout.method_base);
-                if (!runtime.process.has_image_named("libc++abi.dylib")) {
-                    layout.initializer_stub_address = runtime.install_initializer_stub();
-                    mix(layout.initializer_stub_address);
-                    mix(runtime.send);
-                }
-                break;
+    // libSystem can pull in the guest unwinder even for a pure Objective-C
+    // executable. prepare_images records it too. It must not contribute any
+    // Objective-C state or widen the set of valid IMPs and return addresses.
+    const auto images = runtime.process.images();
+    const auto only_unwinder = [&] {
+        if (images.size() != 2) return false;
+        const auto& library = images.back();
+        const auto found = runtime.images.find(library.module_id);
+        if (found == runtime.images.end() || library.module_id == images.front().module_id ||
+            found->second.header != library.header || found->second.bundle || found->second.supplied ||
+            !found->second.classes.empty() || !library.tls.empty()) return false;
+        std::string_view filename = library.name;
+        if (const auto slash = filename.find_last_of("/\\"); slash != filename.npos) filename.remove_prefix(slash + 1);
+        return filename == "libunwind.dylib" && std::none_of(library.sections.begin(), library.sections.end(),
+            [](const auto& section) {
+                return section.segment == "__OBJC" || section.name.starts_with("__objc_") ||
+                       section.name.starts_with("__swift");
+            });
+    };
+    if (images.size() == runtime.images.size() && (images.size() == 1 || only_unwinder())) {
+        const auto& image = images.front();
+        const auto source = runtime.images.find(image.module_id);
+        if (image.module_id && source != runtime.images.end() && image.header == source->second.header &&
+            !image.code_ranges.empty() && !source->second.classes.empty() && !source->second.bundle && !source->second.supplied) {
+            layout.module = image.module_id;
+            layout.code = image.code_ranges;
+            layout.next_method = layout.method_base = runtime.process.allocate_guest(Impl::arena_chunk);
+            mix(layout.method_base);
+            if (!runtime.process.has_image_named("libc++abi.dylib")) {
+                layout.initializer_stub_address = runtime.install_initializer_stub();
+                mix(layout.initializer_stub_address);
+                mix(runtime.send);
             }
         }
     }

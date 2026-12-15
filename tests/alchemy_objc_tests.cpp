@@ -2561,7 +2561,7 @@ void test_fork_added_methods() {
                 "host callback was accepted as an image IMP");
     }
 }
-void test_fork_inside_initializer() {
+void test_fork_inside_initializer(bool link_unwinder) {
     using Snapshot = alchemy::ObjcRuntime::ForkState;
     using Thread = alchemy::ThreadContext;
     constexpr Address data = 0x300000000ULL, code = data + 4096;
@@ -2570,12 +2570,20 @@ void test_fork_inside_initializer() {
     Address saved_sp{}, saved_pc{};
     std::vector<std::uint8_t> stack;
     unsigned calls{};
-    const auto setup = [&](Fixture& f) {
+    const auto setup = [&](Fixture& f, bool extra_metadata = false) {
         const auto thread = f.process.current_thread();
         thread->pthread_storage = f.process.allocate_guest(Thread::pthread_storage_size);
-        const auto checkpoint = f.engine.register_guest_call([&](auto& s, auto& memory) {
+        const auto checkpoint = f.engine.register_guest_call([&, extra_metadata](auto& s, auto& memory) {
             ++calls;
             require(s.x[0] == cls && s.x[1] == f.runtime.selector("initialize"), "initializer received the pending message");
+            if (extra_metadata) {
+                Snapshot invalid;
+                std::string refusal;
+                require(!f.runtime.capture_process_fork(invalid, &refusal) &&
+                        refusal.starts_with("unresumable initialization of class "),
+                        "accepted a second Objective-C image during initialization");
+                return;
+            }
             require(f.runtime.capture_process_fork(snapshot) && snapshot.initializer, "guest initializer was not resumable");
             const auto frame = snapshot.initializer->frame;
             saved_sp = s.sp;
@@ -2623,8 +2631,23 @@ void test_fork_inside_initializer() {
         image.name = "ForkRoot"; image.module_id = 1; image.header = image.begin = data; image.end = code + 4096;
         image.sections = {{"__DATA", "__objc_classlist", data, 8, 0}};
         image.code_ranges = {{code, code + 64}};
-        f.runtime.prepare_images(std::span(&image, 1));
-        f.process.publish_image(image);
+        if (link_unwinder) {
+            // libSystem loads libunwind before the main executable is
+            // prepared. The public image list still starts with main.
+            constexpr Address library = code + 4096;
+            f.engine.map_memory(library, 4096);
+            alchemy::ImageRuntimeInfo unwind;
+            unwind.name = "/usr/lib/libunwind.dylib"; unwind.module_id = 2;
+            unwind.header = unwind.begin = library; unwind.end = library + 4096;
+            if (extra_metadata) unwind.sections = {{"__DATA", "__objc_imageinfo", library, 8, 0}};
+            const std::array batch{unwind, image};
+            f.runtime.prepare_images(batch);
+            f.process.publish_image(image);
+            f.process.publish_image(unwind);
+        } else {
+            f.runtime.prepare_images(std::span(&image, 1));
+            f.process.publish_image(image);
+        }
         f.process.objc_runtime_only = true;
         f.runtime.prepare_process_fork();
         return thread;
@@ -2637,6 +2660,7 @@ void test_fork_inside_initializer() {
     };
     {
         Fixture f; const auto thread = setup(f);
+        if (link_unwinder) f.runtime.initialize_image(2);
         f.runtime.initialize_image(1);
         const std::array<Address, 4> args{cls, f.runtime.selector("answer:"), 41,
             f.process.resolve(alchemy::objc_library, "_objc_msgSend")->address};
@@ -2673,6 +2697,15 @@ void test_fork_inside_initializer() {
             require(child.engine.invoke_callback(code + 56, resume) == 42, "child did not finish the original message");
             complete(child, *thread);
         }
+    }
+    if (link_unwinder) {
+        Fixture f; setup(f, true);
+        f.runtime.initialize_image(2);
+        f.runtime.initialize_image(1);
+        const std::array<Address, 4> args{cls, f.runtime.selector("answer:"), 41,
+            f.process.resolve(alchemy::objc_library, "_objc_msgSend")->address};
+        require(f.engine.invoke_callback(code, args) == 42 && calls == 2,
+                "unsupported initializer did not take the ordinary callback path");
     }
 }
 void test_swift_class_lookup() {
@@ -3121,7 +3154,8 @@ int main() {
         test_optimized_class_lookup();
         test_fork_class_state();
         test_fork_added_methods();
-        test_fork_inside_initializer();
+        test_fork_inside_initializer(false);
+        test_fork_inside_initializer(true);
         test_swift_class_lookup();
         test_lazy_class_name();
         test_swift_classrefs();
