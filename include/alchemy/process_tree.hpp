@@ -70,7 +70,7 @@ bool alive(std::uint32_t pid, std::uint32_t version = 0);
 // observable only when the child reaches a provider boundary or stops itself.
 // Checkpoints return the signals waiting for the guest once it can run.
 std::uint32_t child_checkpoint();
-bool stop_self(std::uint32_t signal);
+bool stop_self(std::uint32_t signal, const std::function<void()>& on_stopped = {});
 std::uint32_t child_change(std::uint32_t pid, std::uint32_t parent, bool stops, bool continues, bool consume);
 
 // Signals from a parent to a separate guest process. The child publishes

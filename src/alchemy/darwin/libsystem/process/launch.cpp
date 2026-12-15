@@ -79,6 +79,8 @@ constexpr std::array<char, 8> spec_magic{'A', 'L', 'C', 'H', 'S', 'P', 'C', '2'}
 // fields with its event and snapshot length. The snapshot follows the fields
 // so the parent can write it directly into the inherited section.
 constexpr std::array<char, 8> fork_magic{'A', 'L', 'C', 'H', 'F', 'R', 'K', '1'};
+// Suspended children acknowledge their stop but have no fork snapshot.
+constexpr std::array<char, 8> stopped_magic{'A', 'L', 'C', 'H', 'S', 'T', 'P', '1'};
 constexpr std::size_t max_spec_fields = 16U * 1024 * 1024;
 constexpr std::uint64_t launch_ready_timeout_ns = 30'000'000'000ULL;
 
@@ -253,7 +255,7 @@ namespace {
 
 std::vector<std::uint8_t> encode(const ChildLaunch& launch, host::Handle ready, std::size_t snapshot_size) {
     SpecWriter w;
-    const auto& magic = ready ? fork_magic : spec_magic;
+    const auto& magic = launch.start_suspended ? stopped_magic : ready ? fork_magic : spec_magic;
     for (const auto c : magic) w.bytes.push_back(static_cast<std::uint8_t>(c));
     if (ready) {
         w.u64(ready.value);
@@ -294,18 +296,20 @@ std::vector<std::uint8_t> encode(const ChildLaunch& launch, host::Handle ready, 
 
 ChildLaunch decode(std::span<const std::uint8_t> bytes, host::Handle mapping) {
     const bool forked = bytes.size() >= fork_magic.size() && std::memcmp(bytes.data(), fork_magic.data(), fork_magic.size()) == 0;
-    if (bytes.size() < spec_magic.size() || (!forked && std::memcmp(bytes.data(), spec_magic.data(), spec_magic.size()) != 0))
+    const bool suspended = bytes.size() >= stopped_magic.size() && std::memcmp(bytes.data(), stopped_magic.data(), stopped_magic.size()) == 0;
+    if (bytes.size() < spec_magic.size() || (!forked && !suspended && std::memcmp(bytes.data(), spec_magic.data(), spec_magic.size()) != 0))
         throw std::runtime_error("Alchemy child launch specification has an unknown format");
     ChildLaunch launch;
+    launch.start_suspended = suspended;
     auto fields = bytes.subspan(spec_magic.size());
     std::uint32_t snapshot_size = 0;
-    if (forked) {
+    if (forked || suspended) {
         SpecReader header(fields);
         const auto ready = header.u64();
         snapshot_size = header.u32();
-        if (!ready || ready >= UINTPTR_MAX || ready == mapping.value || !snapshot_size ||
+        if (!ready || ready >= UINTPTR_MAX || ready == mapping.value || (forked != (snapshot_size != 0)) ||
             snapshot_size > max_fork_snapshot_size || snapshot_size > header.remaining().size())
-            throw std::runtime_error("Alchemy fork launch header is malformed");
+            throw std::runtime_error("Alchemy child readiness header is malformed");
         fields = header.remaining().first(header.remaining().size() - snapshot_size);
         launch.ready_event = std::make_shared<host::OwnedHandle>(host::Handle{static_cast<std::uintptr_t>(ready)});
     }
@@ -365,12 +369,14 @@ ChildLaunch decode(std::span<const std::uint8_t> bytes, host::Handle mapping) {
         }
     }
     if (!r.remaining().empty()) throw std::runtime_error("Alchemy child launch specification has trailing data");
+    if (launch.ready_event) {
+        for (const auto& fd : launch.fds)
+            if (fd.handle == launch.ready_event->get().value)
+                throw std::runtime_error("Alchemy readiness event aliases an inherited descriptor");
+    }
     if (forked) {
         if (!launch.tool.empty() || launch.host_program.empty())
             throw std::runtime_error("Alchemy fork requires a guest executable");
-        for (const auto& fd : launch.fds)
-            if (fd.handle == launch.ready_event->get().value)
-                throw std::runtime_error("Alchemy fork event aliases an inherited descriptor");
         const auto snapshot = bytes.last(snapshot_size);
         launch.fork_snapshot.assign(snapshot.begin(), snapshot.end());
     }
@@ -390,6 +396,7 @@ bool is_launchctl_path(std::string_view path) { return path == "/bin/launchctl";
 // binaries do not exist, but guest build systems and installers call them.
 std::string_view system_tool(std::string_view path) {
     if (path == "/bin/echo") return "echo";
+    if (path == "/bin/sleep") return "sleep";
     if (path == "/usr/bin/uname") return "uname";
     if (path == "/usr/bin/sw_vers") return "sw_vers";
     if (path == "/usr/sbin/sysctl") return "sysctl";
@@ -681,15 +688,16 @@ static SpawnedProcess spawn_once(const SpawnRequest& request, std::span<const ho
         return copy;
     };
     host::Handle ready;
-    if (snapshot_size) {
-        if (!request.target.tool.empty() || request.target.host_program.empty())
+    if (snapshot_size || request.start_suspended) {
+        if (snapshot_size && (request.start_suspended || !request.target.tool.empty() || request.target.host_program.empty()))
             throw ProcessError(einval, "fork requires a guest executable");
         const auto event = host::sync::create_event(true, false);
-        if (!event) throw ProcessError(darwin_spawn_errno(event.error()), "cannot create the fork readiness event");
+        if (!event) throw ProcessError(darwin_spawn_errno(event.error()), "cannot create the child readiness event");
         const host::OwnedHandle original(*event);
         ready = inheritable(original.get());
     }
     ChildLaunch launch;
+    launch.start_suspended = request.start_suspended;
     launch.tool = request.target.tool;
     launch.host_program = request.target.host_program;
     launch.guest_program = request.target.guest_program;
@@ -825,10 +833,12 @@ static SpawnedProcess spawn_once(const SpawnRequest& request, std::span<const ho
         const auto result = host::sync::wait_any(wait_for, launch_ready_timeout_ns);
         if (!result) {
             if (result.error() == host::Error::timed_out)
-                throw ProcessError(libsystem::darwin::etimedout, "fork child timed out during restoration");
-            throw ProcessError(darwin_spawn_errno(result.error()), "cannot wait for the fork child to restore");
+                throw ProcessError(libsystem::darwin::etimedout, snapshot_size ?
+                    "fork child timed out during restoration" : "spawned child did not acknowledge suspension");
+            throw ProcessError(darwin_spawn_errno(result.error()), "cannot wait for the child to become ready");
         }
         if (*result != 0) {
+            if (!snapshot_size) throw ProcessError(eio, "child exited before acknowledging suspension");
             const auto code = host::process::exit_code(spawned->process);
             if (code && *code == fork_image_conflict_exit) throw ForkImageConflict{};
             throw ProcessError(eio, "fork child exited before restoring guest state");
@@ -890,6 +900,16 @@ void acknowledge_fork(const ChildLaunch& launch) {
     const host::OwnedHandle event(std::move(*launch.ready_event));
     std::vector<std::uint8_t>().swap(launch.fork_snapshot);
     if (!host::sync::set_event(event.get())) throw std::runtime_error("cannot acknowledge Alchemy fork restoration");
+}
+
+void await_spawn_resume(const ChildLaunch& launch) {
+    if (!launch.start_suspended) return;
+    if (!launch.ready_event || !*launch.ready_event || !launch.fork_snapshot.empty())
+        throw std::runtime_error("Alchemy suspended spawn has no readiness event");
+    if (!process_tree::stop_self(17 /* SIGSTOP */, [&] {
+        const host::OwnedHandle event(std::move(*launch.ready_event));
+        if (!host::sync::set_event(event.get())) throw std::runtime_error("cannot acknowledge Alchemy child suspension");
+    })) throw std::runtime_error("cannot publish Alchemy child suspension");
 }
 
 // ---- descriptors of the root process ----------------------------------------------------------

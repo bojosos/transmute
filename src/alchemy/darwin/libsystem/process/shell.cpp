@@ -21,6 +21,8 @@
 #include <algorithm>
 #include <array>
 #include <charconv>
+#include <chrono>
+#include <cmath>
 #include <cstring>
 #include <fstream>
 #include <map>
@@ -526,14 +528,16 @@ public:
         exec_environment.main_executable = launch.host_program;
         exec_environment.host_environment = host::process::environment_block();
         exec_environment.map_path = [this](std::string_view value) { return map(value); };
-        if (launch.tool == "sh") {
+        if (launch.tool == "sh" || launch.tool == "sleep" || launch.start_suspended) {
             process_tree::Record record;
             record.pid = pid; record.ppid = ppid; record.pgid = pgid; record.sid = sid;
             record.path = launch.guest_program;
             record.cwd = guest_path_string(cwd);
-            set_variable("PWD", record.cwd);
+            if (launch.tool == "sh") set_variable("PWD", record.cwd);
             static_cast<void>(process_tree::publish(std::move(record)));
+            process_tree::publish_signal_masks(blocked & ~((1U << 8) | (1U << 16)), ignored);
             if (ppid > 1) parent_generation = process_tree::pidversion(ppid);
+            await_spawn_resume(launch);
         }
     }
 
@@ -1133,6 +1137,27 @@ int lsof_cwd(Shell& shell, const std::vector<std::string>& argv) {
     return shell.output(1, response) ? 0 : 1;
 }
 
+// Use a steady deadline and participate in guest job control. A SIGSTOP
+// during the wait delays exit until SIGCONT, without restarting the timer.
+int sleep_tool(Shell& shell, const std::vector<std::string>& argv) {
+    const auto usage = [&] { shell.output(2, "usage: sleep seconds\n"); return 1; };
+    if (argv.size() != 2 || argv[1].empty()) return usage();
+    const auto& input = argv[1];
+    double seconds{};
+    const auto end = input.data() + input.size();
+    const auto parsed = std::from_chars(input.data(), end, seconds);
+    if (parsed.ec != std::errc{} || parsed.ptr != end || !std::isfinite(seconds) ||
+        seconds < 0 || seconds > 2147483647.0) return usage();
+    using namespace std::chrono;
+    const auto deadline = steady_clock::now() + ceil<steady_clock::duration>(duration<double>(seconds));
+    for (;;) {
+        process_tree::child_checkpoint();
+        const auto now = steady_clock::now();
+        if (now >= deadline) return 0;
+        std::this_thread::sleep_until(std::min(deadline, now + milliseconds(20)));
+    }
+}
+
 // Guest build tools use these programs both as direct children and through
 // the shell. They must report the guest OS, even when the host isn't Darwin.
 int uname_tool(Shell& shell, const std::vector<std::string>& argv) {
@@ -1263,6 +1288,7 @@ std::optional<std::string> shell_syntax_error(std::string_view script) {
 int run_child_tool(const ChildLaunch& launch, const std::vector<std::string>& launch_options) {
     Shell shell(launch, launch_options);
     if (launch.tool == "echo") return shell.output(1, echo_output(launch.argv)) ? 0 : 1;
+    if (launch.tool == "sleep") return sleep_tool(shell, launch.argv);
     if (launch.tool == "uname") return uname_tool(shell, launch.argv);
     if (launch.tool == "sw_vers") return sw_vers_tool(shell, launch.argv);
     if (launch.tool == "sysctl") return sysctl_tool(shell, launch.argv);

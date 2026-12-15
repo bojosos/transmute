@@ -250,7 +250,13 @@ independently of its parent.
     `addopen` or `addinherit_np` reach the child).
   - `POSIX_SPAWN_SETEXEC`.
   - `POSIX_SPAWN_RESETIDS` is accepted (there is one identity).
-  - `POSIX_SPAWN_START_SUSPENDED` fails with ENOTSUP.
+  - `POSIX_SPAWN_START_SUSPENDED` waits for the child's initial stop
+    before returning. Both Mach-O children and built-in tools publish
+    their job state before guest entry. The parent can observe the stop
+    with `waitpid(WUNTRACED)` or `waitid(WSTOPPED)`, resume it immediately
+    with `SIGCONT`, or terminate it while stopped. Combining this option
+    with `POSIX_SPAWN_SETEXEC` returns `ENOTSUP`. The built-in `/bin/sleep`
+    accepts a single nonnegative duration in seconds, including fractions.
 - **Darwin extensions.** `setbinpref_np` accepts arm64 or any architecture.
   The QoS class is stored.
 - **`posix_spawnp`** searches the caller's `PATH`.

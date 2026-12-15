@@ -98,6 +98,7 @@ struct ChildLaunch {
     // before guest execution even though the rest of this record is const.
     mutable std::vector<std::uint8_t> fork_snapshot;
     std::shared_ptr<host::OwnedHandle> ready_event;
+    bool start_suspended{};
     DarwinResourceLimits resource_limits;
     std::string subsystem_root_path;     // Guest search roots in apple[], separate from envp
 };
@@ -156,7 +157,7 @@ struct SpawnRequest {
     std::filesystem::path cwd;
     std::vector<ChildFd> fds;                 // handles here are the parent's (not yet inheritable)
     std::uint32_t pid{}, ppid{}, pgid{}, sid{};  // pid 0: the child's own Windows id
-    bool new_session{}, new_group{};
+    bool new_session{}, new_group{}, start_suspended{};
     std::uint32_t umask{022}, ignored_signals{}, signal_mask{};
     std::vector<std::string> launch_options;  // runtime options of the Alchemy command line
     // The child's special ports as wire rights, asked for once its pid is known and before
@@ -170,7 +171,8 @@ struct SpawnedProcess {
     void* process{};       // Windows process HANDLE owned by the caller
     std::uint32_t pid{};   // Windows process id
 };
-// Starts a child; throws ProcessError. Only a fork waits for restoration.
+// A fork waits for restoration. A suspended spawn waits for the child's
+// stopped state to be visible so the caller can immediately send SIGCONT.
 [[nodiscard]] SpawnedProcess spawn_child(const SpawnRequest& request);
 // The snapshot names these inheritable section handles by value. They are
 // borrowed until the child has acknowledged remapping them.
@@ -182,6 +184,8 @@ struct SpawnedProcess {
 // Signal successful restoration once, immediately before running the guest.
 // Releases the inherited event and invalidates references into fork_snapshot.
 void acknowledge_fork(const ChildLaunch& launch);
+// Called after publishing the child's identity, before guest entry.
+void await_spawn_resume(const ChildLaunch& launch);
 // Runs a built-in tool child (no guest code). Returns its exit code.
 [[nodiscard]] int run_child_tool(const ChildLaunch& launch, const std::vector<std::string>& launch_options);
 // Format the same read-only scalar values that guests see through sysctlbyname.

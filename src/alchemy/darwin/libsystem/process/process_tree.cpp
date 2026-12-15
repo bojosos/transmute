@@ -192,12 +192,15 @@ std::uint32_t child_checkpoint() {
     }
 }
 
-bool stop_self(std::uint32_t signal) {
+bool stop_self(std::uint32_t signal, const std::function<void()>& on_stopped) {
     {
         std::lock_guard lock(self_mutex);
         if (!self_view || !self_record || self_record->ppid <= 1) return false;
         self_view->job.store(tag(self_record->pidversion) | signal, std::memory_order_release);
     }
+    // A parent may resume us before we enter child_checkpoint. Never
+    // overwrite the job word after acknowledging the initial stop.
+    if (on_stopped) on_stopped();
     child_checkpoint();
     return true;
 }

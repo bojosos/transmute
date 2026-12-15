@@ -548,6 +548,7 @@ void DarwinServices::Impl::install_inherited_descriptors() {
             if (install_descriptor(fd) && fd.fd < 3) present[static_cast<std::size_t>(fd.fd)] = true;
         }
         for (std::size_t index = 0; index < 3; ++index) if (!present[index]) closed_standard[index] = true;
+        await_spawn_resume(*launch);
     }
     // The launcher's --fd descriptors (the top-level process; 3 and up).
     for (const auto& fd : context.host_descriptors)
@@ -1618,10 +1619,9 @@ void DarwinServices::Impl::install_process_services() {
             SpawnFileActions actions; SpawnAttributes attributes;
             if (s.x[2]) { const auto value = actions_of(m, s.x[2]); std::lock_guard lock(mutex); actions = *value; }
             if (s.x[3]) { const auto value = attributes_of(m, s.x[3]); std::lock_guard lock(mutex); attributes = *value; }
-            if (attributes.flags & 0x80) {   // POSIX_SPAWN_START_SUSPENDED
-                std::cerr << "alchemy: posix_spawn: POSIX_SPAWN_START_SUSPENDED is unsupported" << std::endl;
-                return enotsup_error;
-            }
+            // SETEXEC replaces this process and has no separate child to resume.
+            if ((attributes.flags & 0xc0) == 0xc0) return enotsup_error;
+            if (s.x[0] && !(attributes.flags & 0x40)) validate(m, s.x[0], 4, true);
             auto envp = s.x[5] ? read_guest_strings(m, s.x[5]) : current_environment();
             auto path = text(m, s.x[1]);
             if (searching) {
@@ -1631,6 +1631,7 @@ void DarwinServices::Impl::install_process_services() {
             std::optional<ChildSlot> reservation;
             if (!(attributes.flags & 0x40)) reservation.emplace(*this); // SETEXEC keeps the caller's slot
             auto request = base_request(envp);
+            request.start_suspended = (attributes.flags & 0x80) != 0;
             if (attributes.subsystem_root_path) request.subsystem_root_path = *attributes.subsystem_root_path;
             // File actions run, in order, on a copy of the caller's table.
             FdOverlay table = snapshot_table<Impl, FdOverlay>(*this, request.cwd, request.umask);

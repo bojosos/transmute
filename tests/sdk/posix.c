@@ -615,7 +615,49 @@ static int check_shell(void) {
     return 0;
 }
 
+static int check_suspended_spawn(char *self) {
+    posix_spawnattr_t attr;
+    int channel[2];
+    if (posix_spawnattr_init(&attr) || posix_spawnattr_setflags(&attr, POSIX_SPAWN_START_SUSPENDED) ||
+        pipe(channel)) return 130;
+    char reader[16];
+    snprintf(reader, sizeof reader, "%d", channel[0]);
+    char *args[] = {self, "spawn-stopped", reader, NULL};
+    pid_t pid = -1;
+    if (posix_spawn(&pid, self, NULL, &attr, args, environ) || pid <= 0) return 131;
+    close(channel[0]);
+    siginfo_t info = {0};
+    int status;
+    // The initial stop must already be observable without sleeping or
+    // polling. WNOWAIT leaves it for a second, consuming observation.
+    if (waitid(P_PID, pid, &info, WSTOPPED | WNOHANG | WNOWAIT) ||
+        info.si_pid != pid || info.si_code != CLD_STOPPED || info.si_status != SIGSTOP ||
+        waitpid(pid, &status, WUNTRACED | WNOHANG) != pid || !WIFSTOPPED(status) ||
+        WSTOPSIG(status) != SIGSTOP || waitpid(pid, &status, WUNTRACED | WNOHANG) != 0 ||
+        kill(pid, SIGCONT) || waitpid(pid, &status, WCONTINUED | WNOHANG) != pid ||
+        !WIFCONTINUED(status) || write(channel[1], "g", 1) != 1) {
+        kill(pid, SIGKILL);
+        waitpid(pid, NULL, 0);
+        return 132;
+    }
+    close(channel[1]);
+    if (waitpid(pid, &status, 0) != pid || !WIFEXITED(status) || WEXITSTATUS(status) != 47) return 133;
+
+    // A built-in can be resumed immediately, even before its first poll.
+    char *sleep_args[] = {"/bin/sleep", "0.001", NULL};
+    if (posix_spawnp(&pid, sleep_args[0], NULL, &attr, sleep_args, NULL) || kill(pid, SIGCONT) ||
+        waitpid(pid, &status, 0) != pid || !WIFEXITED(status) || WEXITSTATUS(status)) return 134;
+    if (posix_spawn(&pid, sleep_args[0], NULL, &attr, sleep_args, environ) ||
+        kill(pid, SIGKILL) || waitpid(pid, &status, 0) != pid ||
+        !WIFSIGNALED(status) || WTERMSIG(status) != SIGKILL) return 135;
+    return posix_spawnattr_destroy(&attr) ? 136 : 0;
+}
+
 int main(int argc, char **argv) {
+    if (argc == 3 && !strcmp(argv[1], "spawn-stopped")) {
+        char command = 0;
+        return read(atoi(argv[2]), &command, 1) == 1 && command == 'g' ? 47 : 48;
+    }
     if (argc == 2 && !strcmp(argv[1], "check-shell-pty")) return shell_terminal_child();
     if (argc == 4 && !strcmp(argv[1], "check-popen-fd"))
         return fcntl(atoi(argv[2]), F_GETFD) == -1 && errno == EBADF && fcntl(atoi(argv[3]), F_GETFD) == 0 ? 0 : 90;
@@ -702,6 +744,8 @@ int main(int argc, char **argv) {
     if (sorts) return sorts;
     int terminal = check_terminal(argv[0]);
     if (terminal) return terminal;
+    int suspended = check_suspended_spawn(argv[0]);
+    if (suspended) return suspended;
     puts("SDK POSIX passed");
     return 0;
 }
