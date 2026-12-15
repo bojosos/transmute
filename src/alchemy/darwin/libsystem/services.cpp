@@ -1398,11 +1398,26 @@ void DarwinServices::Impl::install_all() {
         if ((s.x[2] & ~7ULL) || s.x[0] % darwin_arm64_page_size || s.x[1] > transfer_limit) throw ServiceError{einval};
         if (!s.x[1]) return std::uint64_t{0};
         const auto length = page_round(s.x[1]);
-        { std::lock_guard lock(mutex); const auto found = mappings.find(s.x[0]); if (found == mappings.end() || found->second.size != length) {
-            if (protect_engine_range(context.main_engine(), s.x[0], length, (s.x[2] & 1) != 0, (s.x[2] & 2) != 0, (s.x[2] & 4) != 0)) return std::uint64_t{0};
-            EngineAdapter::require("range protection for partial Darwin mprotect"); }
-          // A shared file view: write needs a descriptor that was open for writing; no executable file views.
-          if (found->second.section && (((s.x[2] & 2) && !found->second.writable_section) || (s.x[2] & 4))) throw ServiceError{eacces}; }
+        if (s.x[0] > UINT64_MAX - length) throw ServiceError{einval};
+        {
+            std::lock_guard lock(mutex);
+            // Check every overlapping section, including a subrange of
+            // SHM_RDONLY or a range crossing multiple mmap/shmat views.
+            auto first = mappings.lower_bound(s.x[0]);
+            if (first != mappings.begin()) {
+                const auto prev = std::prev(first);
+                if (prev->first + prev->second.size > s.x[0]) first = prev;
+            }
+            for (auto it = first; it != mappings.end() && it->first < s.x[0] + length; ++it) {
+                const auto& view = it->second;
+                if (view.section && (((s.x[2] & 2) && !view.writable_section) || (s.x[2] & 4)))
+                    throw ServiceError{eacces};
+            }
+            if (first == mappings.end() || first->first != s.x[0] || first->second.size != length) {
+                if (protect_engine_range(context.main_engine(), s.x[0], length, (s.x[2] & 1) != 0, (s.x[2] & 2) != 0, (s.x[2] & 4) != 0)) return std::uint64_t{0};
+                EngineAdapter::require("range protection for partial Darwin mprotect");
+            }
+        }
         m.set_memory_access(s.x[0], (s.x[2] & 1) != 0, (s.x[2] & 2) != 0, (s.x[2] & 4) != 0);
         return std::uint64_t{0};
     });
@@ -1415,6 +1430,7 @@ void DarwinServices::Impl::install_all() {
     install_file_services();
     install_network_services();
     install_libsystem_files();
+    install_sysv_shm();
     install_terminals();
     install_darwin_support(context);
     install_darwin_libsystem_extra(context, {

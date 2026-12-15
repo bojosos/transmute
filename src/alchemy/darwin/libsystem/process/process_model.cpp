@@ -1064,6 +1064,9 @@ void DarwinServices::Impl::install_process_services() {
         SpawnedProcess spawned;
         try { spawned = spawn_child(request); }
         catch (const ProcessError& error) { throw ServiceError{error.error()}; }
+        // Only a successful exec releases the old image's SysV attachments.
+        // Our host process remains alive to relay the new image's exit code.
+        detach_sysv_for_exec();
         std::cout.flush(); std::cerr.flush();
         // Other threads of the old image never run again.
         host::process::suspend_other_threads();
@@ -1417,12 +1420,10 @@ void DarwinServices::Impl::install_process_services() {
                     fd.handle = copy->value;
                 }
             }
-            std::vector<host::OwnedHandle> sections;
-            std::vector<ProcessContext::NamedSemaphore> semaphore_pins;
-            request.fork_snapshot = ForkSnapshot::capture(*this, table, s, sections, semaphore_pins,
-                                                         handlers.size(), pty, peers);
+            ForkSnapshot::Resources resources;
+            request.fork_snapshot = ForkSnapshot::capture(*this, table, s, resources, handlers.size(), pty, peers);
             if (multiple && !peers.release()) throw ProcessError(peers.error(), peers.reason());
-            const auto spawned = spawn_fork_child(request, sections);
+            const auto spawned = spawn_fork_child(request, resources.sections);
             reservation.publish(spawned, pty ? spawned.pid : request.pgid, pty ? spawned.pid : request.sid,
                                 request.target.guest_program, true);
             return spawned.pid;

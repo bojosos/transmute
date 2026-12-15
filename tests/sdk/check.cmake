@@ -51,7 +51,8 @@ function(sdk_program source marker)
         elseif(name STREQUAL "fork_atfork")
             set(modes worker process)
         elseif(name STREQUAL "fork_objc" OR name STREQUAL "fork_initialize" OR
-               name STREQUAL "fork_threads" OR name STREQUAL "fork_signals" OR name STREQUAL "sysv_ipc")
+               name STREQUAL "fork_threads" OR name STREQUAL "fork_signals" OR
+               name STREQUAL "sysv_ipc" OR name STREQUAL "sysv_shm")
             set(modes process)
         endif()
         foreach(mode IN LISTS modes)
@@ -129,6 +130,7 @@ sdk_program(fork_atfork.c "SDK pthread_atfork passed" -std=c11)
 sdk_program(fork_signals.c "SDK fork signals passed" -std=c11)
 sdk_program(fork_threads.c "SDK fork threads passed" -std=c11)
 sdk_program(sysv_ipc.c "SDK System V IPC passed" -std=c11)
+sdk_program(sysv_shm.c "SDK System V shared memory passed" -std=c11)
 sdk_program(fork_objc.m "SDK Objective-C fork passed" -fno-objc-exceptions)
 sdk_program(fork_initialize.m "SDK Objective-C initializer fork passed" -fno-objc-exceptions)
 execute_process(COMMAND "${ALCHEMY_CLANG}" ${flags} -fobjc-arc -fsyntax-only

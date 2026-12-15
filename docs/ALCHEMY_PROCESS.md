@@ -842,10 +842,20 @@ reference engine keeps private copies and reports that explicitly.
 - **`MAP_SHARED | MAP_ANON`** uses a shared section in FX process mode.
   The worker shares the parent's address space directly. Exec starts
   a fresh address space in either mode.
+- **System V shared memory** uses a per-root session pool of 16 MiB, up to
+  32 segments of at most 4 MiB each and eight attachments per process.
+  Detaching the last view preserves an unremoved segment for later lookup.
+  `IPC_RMID` retires the ID and key immediately. Existing views remain
+  usable through process fork until their last detach. A child inherits
+  one logical attachment even when a partial unmap split the parent's view.
+  Use FX process mode for `shmat` and `shmdt` in a fork child. A worker
+  shares the parent's address space and cannot change its own attachments.
+  Mach remapping can copy the bytes. A zero-copy Mach alias or export
+  could outlive the attachment, so Alchemy refuses those operations.
+  The pool is released with the last participating host process.
 - **Not supported**:
   - `MAP_SHARED | MAP_FIXED` (EINVAL and a diagnostic).
   - Mapping a range wholly past the end of a file.
-  - System V shared memory (`shmget`, `shmat`: ENOSYS).
 
 `ProcessContext::shared_location(address)` names shared memory independently
 of the process. The name is the host file's volume serial and file index,

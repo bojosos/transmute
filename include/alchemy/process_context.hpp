@@ -410,6 +410,10 @@ public:
     // cross-process wake-ups by it. Set by DarwinServices.
     struct SharedLocation { std::string object; std::uint64_t offset{}; };
     std::function<std::optional<SharedLocation>(std::uint64_t)> shared_location;
+    // Mach aliases and exported sections can outlive their source mapping.
+    // An unlocked result refuses a range backed by a SysV attachment. Hold
+    // a successful guard through duplication to exclude a concurrent shmat.
+    std::function<std::unique_lock<std::mutex>(std::uint64_t, std::uint64_t)> guard_section_alias;
     // The state of a child process of this process (dispatch PROC sources):
     // empty when `pid` is not a live or unreaped child, else whether it exited.
     // Set by DarwinServices.

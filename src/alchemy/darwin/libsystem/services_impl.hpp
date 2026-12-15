@@ -1795,6 +1795,7 @@ public:
         value.working_directory.empty() ? std::filesystem::current_path().root_path() : value.working_directory.root_path()) {}
     ~Impl() {
         context.map_guest_path = {}; context.shared_location = {}; context.child_exited = {};
+        context.guard_section_alias = {};
         context.export_descriptor = {}; context.import_descriptor = {}; context.descriptor_output = {};
     }
     struct FlockOwner {
@@ -1960,14 +1961,18 @@ public:
         void write_entry(transmute::GuestMemory& memory, std::uint64_t address, std::size_t index, std::uint32_t length) const;
         std::uint64_t read(transmute::GuestMemory& memory, std::uint64_t address);
     };
-    // A guest mmap: a private copy, an engine reservation, or (MAP_SHARED) a
-    // view of a host file section that every process mapping the file shares.
+    struct SysVSession;
+    struct SysVAttachment;
+    std::shared_ptr<SysVSession> sysv_session;
+    // A guest mmap or shmat. Splitting a SysV view into several ranges must
+    // still count as just one attachment until the last range disappears.
     struct Mapping {
         std::uint64_t size{}; bool engine_reserved{};
         bool section{}, writable_section{};
         std::string object;          // host file identity ("<volume>-<index>") of a section view
         std::uint64_t file_offset{};
         std::uint64_t view{};        // bytes of the section view; the rest is past the end of the file
+        std::shared_ptr<SysVAttachment> sysv{};
     };
     ProcessContext& context;
     std::filesystem::path root;
@@ -3698,6 +3703,9 @@ public:
     void install_fault_signals();    // process/fault_signals.cpp
     void install_file_services();
     void install_libsystem_files();
+    void install_sysv_shm();
+    void restore_sysv_attachment(host::Handle section, std::uint64_t address, Mapping& mapping);
+    void detach_sysv_for_exec();
     void install_terminals();
     void install_network_services();
     // Pseudo-terminals (fs/terminal.cpp).

@@ -7,6 +7,7 @@
 #include "alchemy/host/vm.hpp"
 
 #include <cstring>
+#include <mutex>
 #include <new>
 #include <stdexcept>
 #include <vector>
@@ -59,6 +60,11 @@ std::optional<Section> create_section(std::uint64_t size) {
 std::optional<std::pair<Section, std::uint64_t>> section_of(ProcessContext& context, std::uint64_t address,
                                                             std::uint64_t size) {
     if (!size || address > UINT64_MAX - size) return std::nullopt;
+    std::unique_lock<std::mutex> alias;
+    if (context.guard_section_alias) {
+        alias = context.guard_section_alias(address, size);
+        if (!alias) return std::nullopt;
+    }
     auto& engine = context.calling_engine();
     std::uint64_t offset{}, extent{}, last_offset{}, last_extent{};
     bool writable{}, last_writable{};

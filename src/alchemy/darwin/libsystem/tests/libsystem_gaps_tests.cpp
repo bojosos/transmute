@@ -292,8 +292,19 @@ void test_guest_libsystem(Fixture& f) {
     require(f.sys("_proc_pidpath", {f.sys("_getpid"), path, 4}) == 0, "proc_pidpath with a short buffer must fail");
     // vm_page_size, in6addr_any.
     require(f.engine.read64(f.symbol("/usr/lib/libSystem.B.dylib", "_vm_page_size")) == 16384, "vm_page_size");
-    // SysV IPC is explicitly unavailable.
-    require(f.sys("_shmget", {1, 4096, 0}) == UINT64_MAX, "shmget must fail");
+    // The control ABI also works on engines without shared guest views.
+    {
+        const auto id = f.sys("_shmget", {0, 100, 0600});
+        const auto info_buffer = f.process.allocate_guest(80);
+        f.engine.fill_bytes(info_buffer, 0xff, 80);
+        require(id != UINT64_MAX && !f.sys("_shmctl", {id, 2, info_buffer}) &&
+                f.engine.read64(info_buffer + 24) == 100 && !f.engine.read32(info_buffer + 32) &&
+                f.engine.read32(info_buffer + 36) == f.sys("_getpid") && !f.engine.read32(info_buffer + 40) &&
+                !f.engine.read64(info_buffer + 68) && f.engine.read32(info_buffer + 76) == UINT32_MAX,
+                "packed Darwin shared memory status");
+        require(!f.sys("_shmctl", {id, 0, 0}) && f.sys("_shmctl", {id, 2, info_buffer}) == UINT64_MAX,
+                "removed shared memory ID must be stale");
+    }
     // System V semaphores.
     {
         const auto sem = [&](std::uint64_t id, std::uint16_t number, std::int16_t op, std::int16_t flags) {

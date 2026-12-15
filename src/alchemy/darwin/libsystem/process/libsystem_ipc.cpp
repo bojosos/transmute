@@ -14,7 +14,6 @@
 #include <memory>
 #include <mutex>
 #include <optional>
-#include <set>
 #include <span>
 #include <string>
 #include <utility>
@@ -26,13 +25,9 @@
 // Alchemy processes. A name keeps its count even with no open descriptors.
 // As for SysV semaphores, the table lasts until the last provider exits.
 //
-// System V semaphores are in libsystem_sysv.cpp (host shared memory; the
-// entries below are only their fallback when that table cannot be created).
-// POSIX shared memory objects (shm_open/shm_unlink) and mmap(MAP_SHARED) are
-// DarwinServices' (host files viewed through fx sections). System V shared
-// memory (shmget/shmat) is not available: these calls fail with the
-// documented "not available" errors (ENOSYS; shmdt EINVAL because no segment
-// can have been attached) and print one diagnostic per interface.
+// The System V interfaces are in libsystem_sysv.cpp (semaphore sets),
+// sysv_msg.cpp (queues) and sysv_shm.cpp (shared memory). DarwinServices
+// also owns POSIX shared memory objects and mmap(MAP_SHARED).
 namespace alchemy::export_fill {
 namespace {
 
@@ -104,7 +99,6 @@ struct Semaphores {
     std::uint32_t unavailable{enosys};
     std::mutex mutex;
     std::map<std::uint64_t, std::shared_ptr<Open>> handles;
-    std::set<std::string> reported;
 
     // Keep the session alive even in a process which has yet to open its
     // first semaphore. A host without named objects can still run other APIs.
@@ -224,12 +218,6 @@ void install_libsystem_ipc(Provider& p) {
         } catch (const Errno&) { return false; }
         catch (const std::bad_alloc&) { return false; }
     };
-    const auto unavailable = [&process, state](const char* name) {
-        { std::lock_guard lock(state->mutex); if (!state->reported.insert(name).second) return; }
-        const std::string message = std::string("Alchemy: ") + name +
-            " is unsupported (no System V shared memory between Alchemy processes)\n";
-        static_cast<void>(process.output(2, std::span(reinterpret_cast<const std::uint8_t*>(message.data()), message.size())));
-    };
     const auto handle = [state](std::uint64_t semaphore) {
         std::lock_guard lock(state->mutex);
         const auto found = state->handles.find(semaphore);
@@ -309,16 +297,6 @@ void install_libsystem_ipc(Provider& p) {
         }
         return 0;
     });
-    // semget, semctl and semop: libsystem_sysv.cpp (unavailable there too when
-    // its shared table cannot be created).
-    for (const auto* name : {"_shmget", "_shmat", "_shmctl"}) {
-        p.libsystem(name, [unavailable, name](CpuState&, GuestMemory&) -> std::uint64_t {
-            unavailable(name + 1);
-            throw Errno{enosys};
-        });
-    }
-    // int shmdt(const void*): shmat never attaches a segment, so no address is one.
-    p.libsystem("_shmdt", [](CpuState&, GuestMemory&) -> std::uint64_t { throw Errno{einval}; });
 }
 
 } // namespace alchemy::export_fill

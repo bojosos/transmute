@@ -30,6 +30,7 @@ target_sources(alchemy_core PRIVATE
     src/alchemy/darwin/libsystem/process/fault_signals.cpp
     src/alchemy/darwin/libsystem/process/launch.cpp
     src/alchemy/darwin/libsystem/process/process_model.cpp
+    src/alchemy/darwin/libsystem/process/sysv_shm.cpp
     src/alchemy/darwin/libsystem/process/process_tree.cpp
     src/alchemy/darwin/libsystem/process/shell.cpp
     src/alchemy/darwin/libsystem/process/threads.cpp

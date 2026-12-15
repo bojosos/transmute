@@ -11,6 +11,16 @@
 namespace alchemy {
 
 class ForkSnapshot {
+public:
+    // Held until the new process acknowledges its restore. Duplicating
+    // a section alone does not pin a removed segment within a SysV pool.
+    struct Resources {
+        std::vector<host::OwnedHandle> sections;
+        std::vector<ProcessContext::NamedSemaphore> semaphores;
+        std::vector<std::shared_ptr<void>> attachments;
+    };
+
+private:
     static constexpr std::uint64_t version = 0x4c4b524f464d4c41ULL;
     static constexpr std::uint64_t pty_tag = 0x31305954504d4c41ULL; // ALMPTY01
     static constexpr std::size_t max_ranges = 65536;
@@ -532,7 +542,8 @@ private:
     }
 
     template<class Services>
-    static void write_sections(Writer& out, Services& services, std::vector<host::OwnedHandle>& sections) {
+    static void write_sections(Writer& out, Services& services, Resources& resources) {
+        auto& sections = resources.sections;
         auto& engine = services.context.main_engine();
         if (services.mappings.size() > 4096) throw ProcessError(12, "too many shared mappings for fork");
         out.word(services.mappings.size());
@@ -551,6 +562,7 @@ private:
             const auto inherited = host::process::inheritable(copy.get());
             if (!inherited) throw ProcessError(12, "cannot pass shared mapping to fork child");
             sections.emplace_back(*inherited);
+            if (mapping.sysv) resources.attachments.emplace_back(mapping.sysv);
             out.word(inherited->value); out.word(address); out.word(mapping.size);
             out.word(offset); out.word(mapping.view);
             out.word(writable); out.word(info->readable); out.word(info->writable);
@@ -588,8 +600,10 @@ private:
             const auto mapped = engine_map_section(engine, address, size, reinterpret_cast<void*>(owned.get().value),
                                                    offset, view, can_write, readable, writable);
             if (!mapped || *mapped != address) throw std::runtime_error("fork shared mapping address conflict");
-            services.mappings.emplace(address, typename Services::Mapping{
-                size, false, true, can_write, std::string(name.begin(), name.end()), offset, view});
+            typename Services::Mapping mapping{
+                size, false, true, can_write, std::string(name.begin(), name.end()), offset, view};
+            services.restore_sysv_attachment(owned.get(), address, mapping);
+            services.mappings.emplace(address, std::move(mapping));
             services.section_mappings.fetch_add(1);
         }
     }
@@ -779,8 +793,7 @@ public:
 
     template<class Services, class Table>
     static std::vector<std::uint8_t> capture(Services& services, const Table& table, const transmute::CpuState& s,
-                                              std::vector<host::OwnedHandle>& sections,
-                                              std::vector<ProcessContext::NamedSemaphore>& semaphore_pins, std::size_t active_handlers,
+                                              Resources& resources, std::size_t active_handlers,
                                               const typename Services::PtyPair* pty, const DarwinThreads::ForkPeers& peers) {
         auto& context = services.context;
         auto& engine = context.main_engine();
@@ -866,7 +879,7 @@ public:
         for (const auto& [address, size] : heap) {
             out.word(address); out.word(size); out.bytes(engine, address, size);
         }
-        write_semaphores(out, context, semaphore_pins);
+        write_semaphores(out, context, resources.semaphores);
         write_vm(out, services.vm_space);
         write_peers(out, context, services.inherited_thread_ranges, peers.ranges());
         out.word(engine.read32(thread->errno_address));
@@ -902,7 +915,7 @@ public:
         {
             std::lock_guard lock(services.mutex);
             if (!services.directories.empty()) throw ProcessError(45, "open directory stream at fork");
-            write_sections(out, services, sections);
+            write_sections(out, services, resources);
             write_stdio(out, services, table, engine);
             for (const auto& action : services.signal_actions) {
                 out.word(action.handler); out.word(action.mask); out.word(action.flags);

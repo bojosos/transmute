@@ -541,6 +541,11 @@ struct MachVm : std::enable_shared_from_this<MachVm> {
             begin == end || end - begin > allocation_limit) return invalid_address;
         if (!accessible(memory, begin, end - begin, false)) return invalid_address;
         const auto extent = end - begin;
+        std::unique_lock<std::mutex> alias;
+        if (!copy && process.guard_section_alias) {
+            alias = process.guard_section_alias(begin, extent);
+            if (!alias) return refuse("a System V attachment cannot back a permanent Mach alias");
+        }
         std::lock_guard lock(metadata);
         bool mach_target = true;   // the destination is free or Mach VM pages
         if ((flags & anywhere) == 0) {
