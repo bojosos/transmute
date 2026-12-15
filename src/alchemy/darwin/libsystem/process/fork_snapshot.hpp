@@ -100,17 +100,20 @@ class ForkSnapshot {
         if (!bytes.empty()) context.main_engine().write_bytes(address, bytes);
     }
 
-    // The parent keeps the handles open until the child acknowledges
-    // restore. The permit count stays in the shared object throughout.
-    static void write_semaphores(Writer& out, ProcessContext& context) {
+    // Resumed peers may close the last handle before the child attaches.
+    // Keep the open records alive in the caller, independent of the guest
+    // cells. Only the identity travels. The permit count stays shared.
+    static void write_semaphores(Writer& out, ProcessContext& context,
+                                 std::vector<ProcessContext::NamedSemaphore>& pins) {
         const auto count = context.open_named_semaphores.load();
         if (count > max_ranges) throw ProcessError(12, "too many named semaphores at fork");
         out.word(count);
         if (!count) return;
         if (!context.capture_named_semaphores) throw ProcessError(45, "missing semaphore provider at fork");
-        const auto handles = context.capture_named_semaphores();
-        if (handles.size() != count) throw ProcessError(45, "named semaphore set changed at fork");
-        for (const auto& handle : handles) {
+        pins = context.capture_named_semaphores();
+        if (pins.size() != count) throw ProcessError(45, "named semaphore set changed at fork");
+        for (const auto& handle : pins) {
+            if (!handle.pin) throw ProcessError(45, "missing semaphore reference at fork");
             out.word(handle.address);
             out.word(handle.slot);
             out.word(handle.generation);
@@ -121,12 +124,12 @@ class ForkSnapshot {
     static void read_semaphores(Reader& in, ProcessContext& context) {
         const auto count = in.count();
         if (!count) return;
-        if (!context.restore_named_semaphores || context.open_named_semaphores || context.auto_process_fork)
+        if (!context.restore_named_semaphores || context.open_named_semaphores)
             Reader::bad();
         std::vector<ProcessContext::NamedSemaphore> handles;
         handles.reserve(count);
         for (std::uint32_t i = 0; i < count; ++i) {
-            const ProcessContext::NamedSemaphore handle{in.word(), in.count(UINT32_MAX), in.word()};
+            const ProcessContext::NamedSemaphore handle{in.word(), in.count(UINT32_MAX), in.word(), {}};
             if (!handle.generation || !handle.address || (handle.address & 15) ||
                 (!handles.empty() && handle.address <= handles.back().address)) Reader::bad();
             map_block(context, handle.address, in.take(8));
@@ -732,10 +735,6 @@ public:
         auto& context = services.context;
         if (dispatch_has_fork_state(context))
             throw ProcessError(45, "live dispatch state at process fork");
-        // A resumed peer could close the last handle before the child
-        // attaches to an unlinked semaphore. Keep this transfer single-threaded.
-        if (context.open_named_semaphores && (context.auto_process_fork || parked))
-            throw ProcessError(45, "open POSIX named semaphore at process fork");
         // AIO can still write into guest memory without a guest thread.
         // Its completion path takes the AIO gate before the services lock.
         if (services.has_async_requests())
@@ -773,7 +772,8 @@ public:
 
     template<class Services, class Table>
     static std::vector<std::uint8_t> capture(Services& services, const Table& table, const transmute::CpuState& s,
-                                              std::vector<host::OwnedHandle>& sections, std::size_t active_handlers,
+                                              std::vector<host::OwnedHandle>& sections,
+                                              std::vector<ProcessContext::NamedSemaphore>& semaphore_pins, std::size_t active_handlers,
                                               const typename Services::PtyPair* pty, const DarwinThreads::ForkPeers& peers) {
         auto& context = services.context;
         auto& engine = context.main_engine();
@@ -859,7 +859,7 @@ public:
         for (const auto& [address, size] : heap) {
             out.word(address); out.word(size); out.bytes(engine, address, size);
         }
-        write_semaphores(out, context);
+        write_semaphores(out, context, semaphore_pins);
         write_vm(out, services.vm_space);
         write_peers(out, context, services.inherited_thread_ranges, peers.ranges());
         out.word(engine.read32(thread->errno_address));

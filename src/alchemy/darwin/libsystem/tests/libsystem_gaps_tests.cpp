@@ -170,7 +170,9 @@ void test_named_semaphores(Fixture& f) {
             "Darwin needs two closeable handles for one semaphore");
     require(!f.sys("_sem_trywait", {first}) && f.sys("_sem_trywait", {second}) == UINT64_MAX &&
             f.engine.read32(error) == 35, "reopen ignored the supplied initial count");
-    const auto saved = f.process.capture_named_semaphores();
+    auto pins = f.process.capture_named_semaphores();
+    auto saved = pins;
+    for (auto& handle : saved) handle.pin.reset(); // the child sees only identity
     require(saved.size() == 2 && saved[0].address == first && saved[1].address == second &&
             saved[0].slot == saved[1].slot && saved[0].generation == saved[1].generation,
             "fork records must preserve semaphore aliases");
@@ -186,8 +188,18 @@ void test_named_semaphores(Fixture& f) {
     require(f.sys("_sem_trywait", {first}) == UINT64_MAX && !f.sys("_sem_post", {second}) &&
             !f.sys("_sem_close", {second}) && !f.sys("_sem_wait", {first}) && !f.sys("_sem_close", {first}),
             "old handles must remain usable independently of the replacement");
-    require(!f.sys("_sem_close", {replacement}) && !f.process.open_named_semaphores &&
-            !f.process.restore_named_semaphores(saved), "closed generations cannot be revived by fork restore");
+    require(!f.sys("_sem_close", {replacement}) && !f.process.open_named_semaphores,
+            "parent handles not closed before fork attachment");
+    // Model a resumed peer closing both handles before child restore.
+    // Reserve fresh guest cells here as the snapshot reader does in a child.
+    for (auto& handle : saved) handle.address = f.process.allocate_guest(8);
+    if (saved[0].address > saved[1].address) std::swap(saved[0].address, saved[1].address);
+    require(f.process.restore_named_semaphores(saved), "unlinked generation lost between capture and restore");
+    pins.clear();
+    require(!f.sys("_sem_post", {saved[0].address}) && !f.sys("_sem_trywait", {saved[1].address}) &&
+            !f.sys("_sem_close", {saved[0].address}) && !f.sys("_sem_close", {saved[1].address}) &&
+            !f.process.open_named_semaphores && !f.process.restore_named_semaphores(saved),
+            "child handles must pin the old generation until their last close");
     require(create(name, 0) == UINT64_MAX && f.engine.read32(error) == 17, "last close must preserve the name");
     const auto reopened = f.sys("_sem_open", {name, 0});
     require(valid(reopened) && !f.sys("_sem_trywait", {reopened}) && !f.sys("_sem_post", {reopened}) &&

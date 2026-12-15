@@ -1,6 +1,8 @@
 #include <errno.h>
+#include <fcntl.h>
 #include <mach/mach.h>
 #include <pthread.h>
+#include <semaphore.h>
 #include <signal.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -12,6 +14,7 @@
 static pthread_t caller, live, suspended;
 static uint64_t caller_id, live_id, suspended_id;
 static pthread_key_t key;
+static sem_t *permits;
 static int tokens[3];
 static _Thread_local volatile unsigned local = 17;
 static volatile unsigned *peer_stack, *peer_tls;
@@ -67,6 +70,7 @@ static int check_child(void) {
     uint64_t id;
     if (trace != 13 || !pthread_main_np() || pthread_is_threaded_np() ||
         pthread_self() != caller || resumed || phase) return 31;
+    if (sem_trywait(permits)) return 43;
     if (pthread_threadid_np(live, &id) != ESRCH || pthread_threadid_np(suspended, &id) != ESRCH) return 32;
     if (pthread_getspecific(key) != &tokens[0] || local != 21 || peer_tls == &local) return 33;
     if (*peer_stack != 41 || peer_stack[middle] || peer_stack[last] != 45 ||
@@ -94,15 +98,21 @@ static int check_child(void) {
         if (trace != 1313 || *peer_stack != 51 || peer_stack[middle] != 56 ||
             peer_stack[last] != 57 || *peer_tls != 52 || local != 55) _exit(39);
         peer_stack[middle] = 99;
+        if (sem_trywait(permits) || sem_close(permits)) _exit(44);
         _exit(0);
     }
     int status;
     if (next < 0 || waitpid(next, &status, 0) != next || status || trace != 1312 ||
         peer_stack[middle] != 56) return 40;
+    if (sem_trywait(permits) != -1 || errno != EAGAIN || sem_close(permits)) return 45;
     return 0;
 }
 
 static int fork_with_peers(void) {
+    char name[32];
+    snprintf(name, sizeof name, "/sdk-peer-%d", (int)getpid());
+    permits = sem_open(name, O_CREAT | O_EXCL, 0600, 2U);
+    if (permits == SEM_FAILED || sem_unlink(name)) return 46;
     if (pthread_create_suspended_np(&suspended, NULL, resume_once, &tokens[2]) ||
         pthread_threadid_np(suspended, &suspended_id) || !suspended_id) return 4;
     const mach_port_t port = pthread_mach_thread_np(suspended);
@@ -132,6 +142,7 @@ static int fork_with_peers(void) {
     if (resumed || thread_resume(port) != KERN_SUCCESS || pthread_join(suspended, &result) ||
         result != &tokens[2] || !resumed) return 8;
     if (failed) return 9;
+    if (sem_trywait(permits) != -1 || errno != EAGAIN || sem_post(permits) || sem_close(permits)) return 47;
     if (pthread_self() != caller || pthread_getspecific(key) != &tokens[0] ||
         local != 21 || heap[0] != 43 || heap[63] != 44) return 10;
     return 0;

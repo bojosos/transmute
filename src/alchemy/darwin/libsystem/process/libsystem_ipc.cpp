@@ -189,12 +189,12 @@ void install_libsystem_ipc(Provider& p) {
             std::lock_guard lock(owner->mutex);
             saved.reserve(owner->handles.size());
             for (const auto& [address, opened] : owner->handles)
-                saved.push_back({address, opened->index, opened->slot->generation});
+                saved.push_back({address, opened->index, opened->slot->generation, opened});
         }
         return saved;
     };
     process.restore_named_semaphores = [weak = std::weak_ptr(state), &process](std::span<const Saved> saved) {
-        // The parent retains its handles until the child acknowledges the
+        // The parent pins the open records until the child acknowledges the
         // restore. Never re-open by guest name: it may now name another slot.
         const auto owner = weak.lock();
         if (!owner) return false;

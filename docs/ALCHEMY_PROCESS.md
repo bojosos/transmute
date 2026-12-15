@@ -336,12 +336,10 @@ For the process route, automatic mode rechecks the guest after prepare
 handlers. It returns `ENOTSUP` for a guest that has already started another
 thread, used a dynamic loader handle or activated additional framework
 providers after startup. It also checks for outstanding asynchronous I/O,
-timers, unsupported streams, directory cursors, traversal handles, live POSIX
-named semaphores and dispatch objects. Explicit process mode supports
-named semaphores with a single calling thread. With parked peers it
-refuses them until every handle has been closed with `sem_close`, even
-after `sem_unlink`. A refused capture or failed launch never replays the
-child in a worker.
+timers, unsupported streams, directory cursors, traversal handles and live
+dispatch objects. Both automatic and explicit process mode can transfer
+open named semaphores. A refused capture or failed launch never replays
+the child in a worker.
 
 For `fork`, `pthread_atfork` prepare handlers run in reverse registration
 order before Alchemy captures guest state. Parent and child handlers run in
@@ -883,10 +881,12 @@ plus the byte offset in the file.
     use the process-local implementation.
 - **Named POSIX semaphores** share counts among Alchemy processes in the
   same host session. Unlinking removes the name. Existing handles still
-  refer to the old semaphore when another one takes its name. During an
-  explicit single-threaded process fork the child restores each guest cell
-  and attaches to the same shared slot and generation before it runs child
-  handlers. The permit count stays shared. Each process closes its own handles.
+  refer to the old semaphore when another one takes its name. During process
+  fork the child restores each guest cell and attaches to the same shared
+  slot and generation before it runs child handlers. Temporary references
+  keep unlinked slots alive through the child's acknowledgement, even if a
+  resumed worker closes the last parent handle. The permit count stays shared.
+  Each process closes its own handles.
   The table holds 1,024 semaphores, with at most 32,767 permits each.
   Linked names survive the last close while an Alchemy process keeps the
   table open. The table disappears when the last provider exits. Alchemy

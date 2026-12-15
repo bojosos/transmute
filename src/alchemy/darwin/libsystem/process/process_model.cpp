@@ -1419,7 +1419,9 @@ void DarwinServices::Impl::install_process_services() {
                 }
             }
             std::vector<host::OwnedHandle> sections;
-            request.fork_snapshot = ForkSnapshot::capture(*this, table, s, sections, handlers.size(), pty, peers);
+            std::vector<ProcessContext::NamedSemaphore> semaphore_pins;
+            request.fork_snapshot = ForkSnapshot::capture(*this, table, s, sections, semaphore_pins,
+                                                         handlers.size(), pty, peers);
             if (multiple && !peers.release()) throw ProcessError(peers.error(), peers.reason());
             const auto spawned = spawn_fork_child(request, sections);
             reservation.publish(spawned, pty ? spawned.pid : request.pgid, pty ? spawned.pid : request.sid,

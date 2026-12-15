@@ -666,19 +666,13 @@ static int fork_abort(enum abort_case how) {
     return pid > 0 && waitpid(pid, &status, 0) == pid && WIFSIGNALED(status) && WTERMSIG(status) == SIGABRT;
 }
 
-static int fork_named_semaphore(int process_mode) {
+static int fork_named_semaphore(void) {
     char name[32];
     snprintf(name, sizeof name, "/sdk-fork-%d", (int)getpid());
     sem_t *first = sem_open(name, O_CREAT | O_EXCL, 0600, 1U);
     if (first == SEM_FAILED) return 58;
     sem_t *second = sem_open(name, 0);
     if (second == SEM_FAILED || sem_unlink(name)) return 59;
-    if (!process_mode) {
-        // Automatic selection still refuses until both opens have closed.
-        if (!fork_refused() || sem_trywait(first) || sem_post(second) || sem_close(first) ||
-            !fork_refused() || sem_trywait(second) || sem_close(second)) return 59;
-        return 0;
-    }
     // The old permits belong to the unlinked semaphore. Reusing the name
     // must not retarget either inherited handle in the child.
     errno = 0;
@@ -791,7 +785,7 @@ int main(int argc, char **argv) {
     if (mode && (!strcmp(mode, "process") || !strcmp(mode, "auto"))) {
         int error = fork_dispatch_state();
         if (error) return error;
-        error = fork_named_semaphore(!strcmp(mode, "process"));
+        error = fork_named_semaphore();
         if (error) return error;
         if (!fork_stream_refusals()) return 64;
         if (!fork_file_streams()) return 65;

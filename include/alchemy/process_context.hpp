@@ -304,6 +304,9 @@ public:
         std::uint64_t address{};
         std::uint32_t slot{};
         std::uint64_t generation{};
+        // Parent-only reference held through the child acknowledgement.
+        // No host pointer or wake handle goes into the snapshot.
+        std::shared_ptr<void> pin;
     };
     std::function<std::vector<NamedSemaphore>()> capture_named_semaphores;
     std::function<bool(std::span<const NamedSemaphore>)> restore_named_semaphores;
