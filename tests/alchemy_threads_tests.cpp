@@ -92,14 +92,21 @@ void test_introspection_hook() {
     f.engine.write32(code, 0xd2824680); // mov x0, #0x1234
     f.engine.write32(code + 4, 0xd65f03c0); // ret
     f.engine.set_memory_access(code, true, false, true);
-    require(f.call("_pthread_create_from_mach_thread", {data, 0, code, 0}) == 0, "pthread_create_from_mach_thread failed");
+    require(f.call("_pthread_create", {data, 0, code, 0}) == 0, "pthread_create failed");
     const auto handle = f.engine.read64(data);
     require(f.call("_pthread_join", {handle, data + 8}) == 0 && f.engine.read64(data + 8) == 0x1234, "worker result wrong");
+    require(destroyed == 29, "ordinary CREATE installed the worker's key");
+    destroyed = 0;
+    require(f.call("_pthread_create_from_mach_thread", {data, 0, code, 0}) == 0, "pthread_create_from_mach_thread failed");
+    const auto from_mach = f.engine.read64(data);
+    require(f.call("_pthread_join", {from_mach, data + 8}) == 0 && f.engine.read64(data + 8) == 0x1234,
+            "pthread created through Mach SPI returned the wrong result");
     require(f.call("_pthread_introspection_hook_install", {0}) == hook, "the previous hook was not answered");
-    require(destroyed == 29 && f.call("_pthread_getspecific", {key}) == 17, "worker TSD destructor and creator isolation");
+    require(!destroyed && f.call("_pthread_getspecific", {key}) == 17, "Mach SPI skips CREATE and isolates the creator's key");
     require(f.call("_pthread_key_delete", {key}) == 0, "introspection key deletion");
     std::lock_guard lock(events_mutex);
-    const std::vector<std::pair<std::uint64_t, std::uint64_t>> expected{{1, handle}, {2, handle}, {3, handle}, {4, handle}};
+    const std::vector<std::pair<std::uint64_t, std::uint64_t>> expected{
+        {1, handle}, {2, handle}, {3, handle}, {4, handle}, {2, from_mach}, {3, from_mach}, {4, from_mach}};
     require(events == expected, "introspection events: " + std::to_string(events.size()));
 }
 void test_workers(bool jit) {

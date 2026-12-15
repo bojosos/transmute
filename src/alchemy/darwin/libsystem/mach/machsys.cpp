@@ -3,6 +3,7 @@
 #include "alchemy/call_regs.hpp"
 #include "alchemy/darwin/launchd/client.hpp"
 #include "alchemy/darwin/libsystem/mach/host_vm.hpp"
+#include "alchemy/darwin_threads.hpp"
 #include "alchemy/engine_adapter.hpp"
 #include "alchemy/process_tree.hpp"
 #include "alchemy/host/process.hpp"
@@ -269,7 +270,11 @@ void Machsys::install_mach() {
     // says whether the caller should yield again because other threads want the CPU; the
     // host does not tell, so it is FALSE (callers use it only as a spin-loop hint).
     for (const auto* name : {"_swtch_pri", "_swtch"})
-        raw(libsystem, name, [](CpuState& s, GuestMemory&) { std::this_thread::yield(); s.x[0] = 0; });
+        raw(libsystem, name, [this](CpuState& s, GuestMemory&) {
+            static_cast<void>(process_exiting(process));
+            std::this_thread::yield();
+            s.x[0] = 0;
+        });
 
     // VM: the mach_vm_* and vm_* names share implementations (identical ABI on arm64, where
     // vm_address_t and vm_size_t are 64-bit).
@@ -386,9 +391,9 @@ void Machsys::install_mach() {
         if (s.x[2]) static_cast<void>(call(libsystem, "_clock_gettime", {0, s.x[2]}));
         s.x[0] = kern_success;
     });
-    // Mach threads without pthreads, and ending another thread, are not supported.
-    for (const auto* name : {"_thread_create", "_thread_create_running", "_thread_terminate"})
-        failure(libsystem, name, kern_not_supported);
+    // DarwinThreads owns thread_create_running and self-termination. Creating
+    // an empty, stopped thread for later thread_set_state is still unsupported.
+    failure(libsystem, "_thread_create", kern_not_supported);
     // semaphore_wait_signal(wait, signal): signals one semaphore, then waits on the other.
     raw(libsystem, "_semaphore_wait_signal", [this](CpuState& s, GuestMemory&) {
         const auto signaled = call(libsystem, "_semaphore_signal", {s.x[1]});

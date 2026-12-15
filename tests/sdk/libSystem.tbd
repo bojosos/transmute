@@ -4,5 +4,7 @@ targets: [ arm64-macos ]
 install-name: '/usr/lib/libSystem.B.dylib'
 exports:
   - targets: [ arm64-macos ]
-    symbols: [ _fork, _pthread_atfork, _waitpid, __exit, _puts, _fprintf, ___stderrp ]
+    symbols: [ _fork, _pthread_atfork, _waitpid, __exit, _puts, _fprintf, ___stderrp,
+               _thread_create_running, _thread_terminate, _pthread_create_from_mach_thread,
+               _mach_task_self_, _mach_thread_self, _swtch, _swtch_pri ]
 ...

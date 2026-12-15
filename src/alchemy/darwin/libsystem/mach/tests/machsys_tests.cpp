@@ -61,7 +61,7 @@ void mach(Fixture& f) {
     require(f.status(sys, "_mach_get_times", {times, times + 8, times + 16}) == 0 && f.memory().read64(times) != 0 &&
             f.memory().read64(times + 16) > 0, "mach_get_times");
     require(f.call(sys, "_mach_approximate_time") != 0, "mach_approximate_time");
-    require(f.status(sys, "_thread_create", {self, page}) == 46, "Mach threads without pthreads are not supported");
+    require(f.status(sys, "_thread_create", {self, page}) == 46, "blank suspended Mach threads are not supported");
     require(f.call(sys, "_mig_get_reply_port") != 0, "mig_get_reply_port");
     require(f.memory().read8(f.symbol(sys, "_NDR_record") + 4) == 1, "NDR_record int_rep");
 }

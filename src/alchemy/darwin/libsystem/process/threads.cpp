@@ -1,6 +1,7 @@
 #include "alchemy/darwin_threads.hpp"
 #include "alchemy/darwin_services.hpp"
 #include "alchemy/darwin/libsystem/errno.hpp"
+#include "alchemy/darwin/libsystem/mach/task_shell.hpp"
 #include "alchemy/darwin/libsystem/process/scheduling.hpp"
 #include "alchemy/deferred_frameworks.hpp"
 #include "alchemy/engine_adapter.hpp"
@@ -270,6 +271,7 @@ struct DarwinThreads::Impl : std::enable_shared_from_this<Impl> {
         const auto thread = process.current_thread();
         const auto identity = thread->identity;
         if (cache.owner == serial && cache.identity == identity && cache.array) return cache.array;
+        if (thread->mach_only) return 0;
         const auto handle = self();
         cache = {serial, identity, tsd_array(*thread, handle)};
         set_engine_thread_readonly_pointer(process.calling_engine(), cache.array);   // from inside the thread's guest call
@@ -278,6 +280,7 @@ struct DarwinThreads::Impl : std::enable_shared_from_this<Impl> {
 
     std::uint64_t self() {
         const auto thread = process.current_thread();
+        if (thread->mach_only) return 0;
         if (ProcessContext::fork_child_guard() && thread->pthread_storage)
             return thread->engine->read64(thread->pthread_storage);
         std::lock_guard lock(metadata);
@@ -844,21 +847,68 @@ struct DarwinThreads::Impl : std::enable_shared_from_this<Impl> {
         }
         for (const auto& worker : done) {
             if (worker->host.joinable()) worker->host.join();   // already past its guest code
-            if (!worker->detached || !worker->terminated)
+            if (!worker->context->mach_only && (!worker->detached || !worker->terminated))
                 introspect(process.calling_engine(), 4, worker->handle, worker->handle, thread_object_size, worker.get());
             process.release_guest(worker->handle);
         }
     }
 
-    void create(transmute::CpuState& state, transmute::GuestMemory& memory, bool start_suspended = false) {
-        if (stopping()) { state.x[0] = eagain; return; }
-        if (!accessible(memory, state.x[0], 8) || state.x[2] == 0) { state.x[0] = einval; return; }
-        reap();
+    // Darwin arm_thread_state64_t is 29 general registers, FP, LR, SP, PC,
+    // CPSR and padding. The ordinary guest worker entry contract takes a
+    // function, x0 and a borrowed stack. Decline other register images rather
+    // than silently dropping a caller's continuation or initial conditions.
+    static std::uint32_t mach_start(const transmute::CpuState& state, transmute::GuestMemory& memory,
+                                    ThreadAttribute& attribute, std::uint64_t& routine, std::uint64_t& argument) {
+        constexpr std::uint32_t arm_thread_state64 = 6, word_count = 68;
+        constexpr std::uint32_t invalid_address = 1, invalid_argument = 4, not_supported = 46;
+        if (static_cast<std::uint32_t>(state.x[0]) != libsystem::headless_task_port ||
+            static_cast<std::uint32_t>(state.x[1]) != arm_thread_state64 ||
+            static_cast<std::uint32_t>(state.x[3]) != word_count) return invalid_argument;
+        const auto registers = state.x[2];
+        if (!accessible(memory, registers, word_count * 4, false) || !accessible(memory, state.x[4], 4))
+            return invalid_address;
+        const auto sp = memory.read64(registers + 31 * 8);
+        const auto pc = memory.read64(registers + 32 * 8);
+        if (!pc || (pc & 3) || !sp || (sp & 15)) return invalid_argument;
+        const auto code = memory.query_region(pc);
+        if (!code || !code->mapped || !code->executable || !code->readable || code->size < 4 ||
+            pc - code->base > code->size - 4) return invalid_address;
+        // A Mach stack need not satisfy PTHREAD_STACK_MIN. Only expose the
+        // portion below SP in this writable guest mapping, never a host stack
+        // or an uncommitted reservation reported as a potential heap range.
+        const auto stack = memory.query_region(sp - 1);
+        if (!stack || !stack->mapped || !stack->readable || !stack->writable || sp <= stack->base ||
+            sp - stack->base < 16 || sp - stack->base > stack->size) return invalid_address;
+        for (unsigned index = 1; index <= 30; ++index)
+            if (memory.read64(registers + index * 8)) return not_supported;
+        if (memory.read32(registers + 33 * 8)) return not_supported;
+        attribute.stack_top = sp;
+        attribute.stack_size = std::min(sp - stack->base, EngineAdapter::maximum_stack_size);
+        attribute.detached = true;
+        routine = pc;
+        argument = memory.read64(registers);
+        return 0;
+    }
+
+    enum class Creation { regular, suspended, from_mach, mach };
+    void create(transmute::CpuState& state, transmute::GuestMemory& memory, Creation kind) {
+        const bool mach = kind == Creation::mach;
+        const auto resource_error = mach ? 6U : eagain;   // KERN_RESOURCE_SHORTAGE
+        if (stopping()) { state.x[0] = resource_error; return; }
+        auto routine = state.x[2], argument = state.x[3];
+        const auto output = mach ? state.x[4] : state.x[0];
         ThreadAttribute attribute;
+        if (mach) {
+            if (auto error = mach_start(state, memory, attribute, routine, argument)) { state.x[0] = error; return; }
+        } else if (!accessible(memory, output, 8) || !routine) {
+            state.x[0] = einval;
+            return;
+        }
+        reap();
         pthread_sched::Scheduling schedule;
         std::uint32_t attr_qos = 0;
         std::int32_t attr_relative = 0;
-        if (state.x[1] != 0) {
+        if (!mach && state.x[1] != 0) {
             std::lock_guard lock(metadata);
             const auto found = thread_attributes.find(state.x[1]);
             if (found == thread_attributes.end()) { state.x[0] = einval; return; }
@@ -879,49 +929,56 @@ struct DarwinThreads::Impl : std::enable_shared_from_this<Impl> {
                 if (attr_qos && !valid_qos(attr_qos, attr_relative)) { state.x[0] = einval; return; }
             }
         }
-        const auto output = state.x[0];
         auto worker = std::make_shared<Worker>();
         worker->detached = attribute.detached;
         worker->borrowed_stack = attribute.stack_top != 0;
-        worker->suspend_count = start_suspended ? 1U : 0U;
+        worker->suspend_count = kind == Creation::suspended ? 1U : 0U;
         // The extra 12 KiB belong to libpthread's own allocation. A client
         // supplies exactly the usable range and remains responsible for it.
         worker->stack_size = attribute.size() + (attribute.stack_top ? 0 : pthread_t_offset);
         if (attribute.stack_top && (attribute.stack_top <= worker->stack_size ||
             !accessible(memory, attribute.stack_top - worker->stack_size, worker->stack_size))) {
-            state.x[0] = einval;
+            state.x[0] = mach ? 1U : einval;
             return;
         }
-        if (worker->stack_size > EngineAdapter::maximum_stack_size) { state.x[0] = eagain; return; }
-        worker->start_routine = state.x[2];
-        const auto entry = introspection_hook.load() ? start_trampoline : state.x[2];
+        if (worker->stack_size > EngineAdapter::maximum_stack_size) { state.x[0] = resource_error; return; }
+        worker->start_routine = routine;
+        const auto entry = !mach && introspection_hook.load() ? start_trampoline : routine;
 #ifdef ALCHEMY_WITH_GUI
         DeferredFrameworks::complete(process, "providers: first worker");
 #endif
-        worker->engine = EngineAdapter(process.calling_engine()).create_worker(entry, state.x[3], worker->stack_size,
+        worker->engine = EngineAdapter(process.calling_engine()).create_worker(entry, argument, worker->stack_size,
                                                                                attribute.stack_top);
         worker->engine->set_instruction_limit(process.instruction_limit);
         worker->engine->set_jit_profiling(process.jit_stats);
         worker->context = process.thread(*worker->engine);
-        worker->handle = process.allocate_guest(thread_object_size);
-        memory.write64(worker->handle, 0x544852440001ULL);
+        worker->context->mach_only = mach;
+        // A raw Mach worker needs a unique registry key for shutdown and
+        // reaping, but never publishes a pthread handle or joins its list.
+        worker->handle = process.allocate_guest(mach ? 8 : thread_object_size);
+        if (!mach) memory.write64(worker->handle, 0x544852440001ULL);
         std::unique_lock start_lock(worker->mutex);
         {
             std::lock_guard lock(metadata);
             if (closing.load() || workers.size() >= 1024) {
                 process.release_thread(*worker->engine);
                 process.release_guest(worker->handle);
-                state.x[0] = eagain;
+                state.x[0] = resource_error;
                 return;
             }
             workers.emplace(worker->handle, worker);
-            handles.emplace(worker->context->identity, worker->handle);
-            schedules.emplace(worker->handle, schedule);
+            if (!mach) {
+                handles.emplace(worker->context->identity, worker->handle);
+                schedules.emplace(worker->handle, schedule);
+            }
             if (attr_qos) set_qos_locked(*worker->context, attr_qos, attr_relative);
             ++worker_generation;
         }
-        memory.write64(output, worker->handle);
-        introspect(process.calling_engine(), 1, worker->handle, worker->handle, thread_object_size, worker.get());
+        // pthread_create_from_mach_thread skips CREATE in the caller, which
+        // may not have a pthread environment. The new pthread still gets START.
+        if (!mach) memory.write64(output, worker->handle);
+        if (!mach && kind != Creation::from_mach)
+            introspect(process.calling_engine(), 1, worker->handle, worker->handle, thread_object_size, worker.get());
         // The new thread's signal mask is its creator's, its pending set empty (process/process_model.cpp).
         if (const auto inherit = process.resolve("/usr/lib/libSystem.B.dylib", "___alchemy_signal_inherit")) {
             const std::array<std::uint64_t, 1> arguments{worker->context->identity};
@@ -940,7 +997,7 @@ struct DarwinThreads::Impl : std::enable_shared_from_this<Impl> {
                         }
                         if (owned->stopping()) throw GuestThreadStop{};
                     }
-                    const auto array = owned->tsd_array(*worker->context, worker->handle);
+                    const auto array = worker->context->mach_only ? 0 : owned->tsd_array(*worker->context, worker->handle);
                     if (!worker->initial_keys.empty()) {
                         std::lock_guard lock(owned->metadata);
                         for (const auto& [key, value] : worker->initial_keys) {
@@ -981,12 +1038,14 @@ struct DarwinThreads::Impl : std::enable_shared_from_this<Impl> {
                 thread_qos.erase(worker->context->identity);
                 ++worker_generation;
             }
-            introspect(process.calling_engine(), 4, worker->handle, worker->handle, thread_object_size, worker.get());
+            if (!mach && kind != Creation::from_mach)
+                introspect(process.calling_engine(), 4, worker->handle, worker->handle, thread_object_size, worker.get());
             process.release_thread(*worker->engine);
             process.release_guest(worker->handle);
-            state.x[0] = eagain;
+            state.x[0] = resource_error;
             return;
         }
+        if (mach) memory.write32(output, static_cast<std::uint32_t>(worker->context->identity));
         state.x[0] = 0;
     }
 
@@ -1262,11 +1321,19 @@ struct DarwinThreads::Impl : std::enable_shared_from_this<Impl> {
             }
             return text.str();
         });
-        add("_pthread_create", [](auto& self, auto& s, auto& m) { self.create(s, m, false); });
-        add("_pthread_create_suspended_np", [](auto& self, auto& s, auto& m) { self.create(s, m, true); });
-        // pthread_create_from_mach_thread: pthread_create for a caller that is a Mach thread, which every
-        // thread here can call pthread_create from.
-        add("_pthread_create_from_mach_thread", [](auto& self, auto& s, auto& m) { self.create(s, m, false); });
+        add("_pthread_create", [](auto& self, auto& s, auto& m) { self.create(s, m, Creation::regular); });
+        add("_pthread_create_suspended_np", [](auto& self, auto& s, auto& m) { self.create(s, m, Creation::suspended); });
+        add("_pthread_create_from_mach_thread", [](auto& self, auto& s, auto& m) { self.create(s, m, Creation::from_mach); });
+        add("_thread_create_running", [](auto& self, auto& s, auto& m) { self.create(s, m, Creation::mach); });
+        add("_thread_terminate", [](auto& self, auto& s, auto&) {
+            const auto thread = self.process.current_thread();
+            if (!thread->mach_only || static_cast<std::uint32_t>(s.x[0]) != thread->identity) {
+                s.x[0] = 46;   // KERN_NOT_SUPPORTED: no asynchronous termination
+                return;
+            }
+            s.x[0] = 0;
+            s.x[30] = self.exit_shim;
+        });
         // Release a thread created with pthread_create_suspended_np, including in the headless runtime.
         add("_thread_resume", [](auto& self, auto& s, auto&) {
             const auto port = static_cast<std::uint32_t>(s.x[0]);
@@ -1640,14 +1707,14 @@ struct DarwinThreads::Impl : std::enable_shared_from_this<Impl> {
             s.x[0] = 0;
         });
         add("___alchemy_pthread_cleanup_push", [](auto& self, auto& s, auto& m) {
-            if (!accessible(m, s.x[0], 24) || s.x[1] == 0) throw std::runtime_error("invalid Alchemy pthread cleanup record");
             const auto handle = self.self();
+            if (!handle || !accessible(m, s.x[0], 24) || !s.x[1]) throw std::runtime_error("invalid Alchemy pthread cleanup record");
             m.write64(s.x[0], s.x[1]); m.write64(s.x[0] + 8, s.x[2]);
             m.write64(s.x[0] + 16, m.read64(handle + 8)); m.write64(handle + 8, s.x[0]); s.x[0] = 0;
         });
         add("___alchemy_pthread_cleanup_pop", [](auto& self, auto& s, auto& m) {
             const auto handle = self.self();
-            if (!accessible(m, s.x[0], 24, false) || m.read64(handle + 8) != s.x[0]) throw std::runtime_error("unbalanced Alchemy pthread cleanup pop");
+            if (!handle || !accessible(m, s.x[0], 24, false) || m.read64(handle + 8) != s.x[0]) throw std::runtime_error("unbalanced Alchemy pthread cleanup pop");
             const auto function = m.read64(s.x[0]), argument = m.read64(s.x[0] + 8);
             m.write64(handle + 8, m.read64(s.x[0] + 16));
             if (s.x[1] != 0) {
@@ -2149,15 +2216,21 @@ struct DarwinThreads::Impl : std::enable_shared_from_this<Impl> {
         });
         add("_pthread_setspecific", [](auto& self, auto& s, auto& m) {
             const auto key = s.x[0];
+            const auto thread = self.process.current_thread();
+            if (thread->mach_only) { s.x[0] = einval; return; }
             const auto tsd = key < Impl::tsd_slots ? self.own_tsd() : 0;
-            const auto thread = self.process.current_thread(); std::lock_guard lock(self.metadata);
+            std::lock_guard lock(self.metadata);
             if (!self.keys.contains(key)) { s.x[0] = einval; return; }
             if (tsd) m.write64(tsd + key * 8, s.x[1]); else thread->key_values[key] = s.x[1];
             s.x[0] = 0;
         });
         const auto getspecific_slow = [](Impl& self, transmute::CpuState& s, transmute::GuestMemory& m) {
             const auto key = s.x[0];
-            if (key < Impl::tsd_slots) { s.x[0] = m.read64(self.own_tsd() + key * 8); return; }
+            if (key < Impl::tsd_slots) {
+                const auto tsd = self.own_tsd();
+                s.x[0] = tsd ? m.read64(tsd + key * 8) : 0;
+                return;
+            }
             const auto thread = self.process.current_thread(); std::lock_guard lock(self.metadata);
             const auto value = thread->key_values.find(key);
             s.x[0] = self.keys.contains(key) && value != thread->key_values.end() ? value->second : 0;

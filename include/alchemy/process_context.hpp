@@ -88,6 +88,7 @@ struct ThreadContext {
     // separately for scheduler bookkeeping, port names and lock ownership.
     static std::uint64_t darwin_id(std::uint64_t identity) noexcept;
     bool pthread_exiting{};
+    bool mach_only{};   // thread_create_running has no pthread_t or TSD
     std::uint64_t host_thread{};   // the host thread id, when its own thread made the context (diagnostics)
     // Guest timeshare policy. The running guest owns its QoS and active
     // scopes. A waiter can raise only the atomic floor of its blocking scope.
