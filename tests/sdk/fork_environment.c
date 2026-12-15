@@ -666,11 +666,7 @@ static int fork_abort(enum abort_case how) {
     return pid > 0 && waitpid(pid, &status, 0) == pid && WIFSIGNALED(status) && WTERMSIG(status) == SIGABRT;
 }
 
-static int fork_automatic(void) {
-    // A refused fork must leave the parent able to use the DIR token.
-    if (!startup_refused) return 50;
-    DIR *dir = opendir(".");
-    if (!dir || !fork_refused() || !readdir(dir) || closedir(dir)) return 52;
+static int fork_named_semaphore(void) {
     // Two opens of one named semaphore need two closes. The parent keeps
     // the same semaphore and its permit across both refused attempts.
     char name[32];
@@ -681,6 +677,14 @@ static int fork_automatic(void) {
     if (second == SEM_FAILED || sem_unlink(name) || !fork_refused() ||
         sem_trywait(first) || sem_post(second) || sem_close(first) ||
         !fork_refused() || sem_trywait(second) || sem_close(second)) return 59;
+    return 0;
+}
+
+static int fork_automatic(void) {
+    // A refused fork must leave the parent able to use the DIR token.
+    if (!startup_refused) return 50;
+    DIR *dir = opendir(".");
+    if (!dir || !fork_refused() || !readdir(dir) || closedir(dir)) return 52;
     // Releasing temporary host resources re-enables capture. A worker
     // cannot satisfy the shared-page and child-only exit-handler checks.
     if (!fork_random()) return 53;
@@ -767,6 +771,8 @@ int main(int argc, char **argv) {
     const char *mode = getenv("ALCHEMY_FORK_MODE");
     if (mode && (!strcmp(mode, "process") || !strcmp(mode, "auto"))) {
         int error = fork_dispatch_state();
+        if (error) return error;
+        error = fork_named_semaphore();
         if (error) return error;
         if (!fork_stream_refusals()) return 64;
         if (!fork_file_streams()) return 65;

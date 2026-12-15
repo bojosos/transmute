@@ -689,6 +689,10 @@ public:
         auto& context = services.context;
         if (dispatch_has_fork_state(context))
             throw ProcessError(45, "live dispatch state at process fork");
+        // A sem_t cell names a host handle in this process only. Copying
+        // its address without a matching handle would leave a stale token.
+        if (context.open_named_semaphores)
+            throw ProcessError(45, "open POSIX named semaphore at process fork");
         // AIO can still write into guest memory without a guest thread.
         // Its completion path takes the AIO gate before the services lock.
         if (services.has_async_requests())
@@ -714,8 +718,6 @@ public:
             throw ProcessError(45, "process fork after dynamic loading");
         if (context.open_fts_handles)
             throw ProcessError(45, "open file hierarchy at process fork");
-        if (context.open_named_semaphores)
-            throw ProcessError(45, "open POSIX named semaphore at process fork");
         std::lock_guard lock(services.mutex);
         if (services.pending_streams ||
             !services.copy_states.empty() || !services.network_results.empty() ||

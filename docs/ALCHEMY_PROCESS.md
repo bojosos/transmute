@@ -337,10 +337,10 @@ handlers. It returns `ENOTSUP` for a guest that has already started another
 thread, used a dynamic loader handle or activated additional framework
 providers after startup. It also checks for outstanding asynchronous I/O,
 timers, unsupported streams, directory cursors, traversal handles, live POSIX
-named semaphores and dispatch objects. Closing temporary handles can
-make a later attempt eligible. A refused capture or failed launch never
-replays the child in a worker. Explicit `worker` and `process` keep their
-existing contracts.
+named semaphores and dispatch objects. Explicit process mode also refuses
+live named semaphores, even after `sem_unlink`, until all the handles have
+been closed with `sem_close`. A refused capture or failed launch never
+replays the child in a worker.
 
 For `fork`, `pthread_atfork` prepare handlers run in reverse registration
 order before Alchemy captures guest state. Parent and child handlers run in
