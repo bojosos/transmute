@@ -522,8 +522,10 @@ mappings, and the parent can collect status with `waitpid`.
   vanished threads. The child must take the usual care after fork.
 * An alternate execution stack,
   unsupported VM aliases or protections and changed
-  image layouts can make `fork` fail. A child image placement conflict gets one
-  fresh launch before guest execution. Each launch has a 30-second readiness
+  image layouts can make `fork` fail. If host memory blocks placement of
+  an image, stack, private allocation or shared mapping, the parent can launch
+  one fresh child before guest execution. Overlapping guest allocations and
+  inconclusive memory queries fail restoration. Each launch has a 30-second readiness
   timeout. A failed restore returns an error to the parent without running the
   continuation in shared memory.
 

@@ -46,6 +46,7 @@ public:
                              std::size_t size, bool writable) override;
     void unmap_memory(std::uint64_t base) override;
     [[nodiscard]] bool is_range_available(std::uint64_t base, std::uint64_t size) const override;
+    [[nodiscard]] bool fork_host_conflict(std::uint64_t base, std::uint64_t size) const;
     [[nodiscard]] std::optional<RegionInfo> query_region(std::uint64_t address) const override;
     void set_memory_access(std::uint64_t base, bool readable, bool writable, bool executable) override;
     // Page-granular protection of [address, address + size) inside mapped

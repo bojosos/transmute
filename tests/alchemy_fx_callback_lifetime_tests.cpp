@@ -38,6 +38,15 @@ void fork_stack_conflict(FxEngine& engine) {
     constexpr std::uint64_t granule = 0x10000;
     const auto occupied = engine.reserve_anywhere(granule, granule, true, true);
     engine.write32(occupied, 0x12345678);
+    require(!engine.fork_host_conflict(occupied, granule), "guest overlap was treated as retryable");
+    const auto foreign = transmute::fx::reserve_guest_space_above(0x100000000ULL, granule);
+    require(foreign != 0, "could not place foreign reservation");
+    require(!engine.is_range_available(foreign, granule) && engine.fork_host_conflict(foreign + 16, 8),
+            "foreign host placement was not detected for a small private allocation");
+    require(!engine.fork_host_conflict(foreign, 0) && !engine.fork_host_conflict(foreign, UINT64_MAX),
+            "malformed private allocation was treated as retryable");
+    require(transmute::fx::release_guest_space(foreign, granule), "could not remove foreign reservation");
+    require(!engine.fork_host_conflict(foreign, granule), "released host reservation still forced a retry");
     // The blocker covers the guard below the first requested stack and
     // the usable bytes of the second. Neither attempt may replace it.
     require(!engine.prepare_fork_stack(occupied + granule, occupied + 2 * granule),

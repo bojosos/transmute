@@ -273,6 +273,13 @@ void engine_fork_wait_checkpoint(Engine& engine) {
 }
 
 template <class Engine>
+bool engine_fork_host_conflict(const Engine& engine, std::uint64_t base, std::uint64_t size) {
+    if constexpr (requires { engine.fork_host_conflict(base, size); })
+        return engine.fork_host_conflict(base, size);
+    return false;
+}
+
+template <class Engine>
 bool request_engine_stop(Engine& engine, std::uint32_t status) {
     if constexpr (requires { engine.request_stop(status); }) {
         engine.request_stop(status);

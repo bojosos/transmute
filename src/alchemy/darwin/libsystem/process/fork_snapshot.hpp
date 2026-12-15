@@ -531,7 +531,10 @@ private:
             if (!size || (address | size) % darwin_arm64_page_size || size > UINT64_MAX - address ||
                 (protection != 1 && protection != 3)) Reader::bad();
             const auto bytes = in.take(size);
-            if (!engine.is_range_available(address, size)) throw std::runtime_error("fork child private mapping collision");
+            if (!engine.is_range_available(address, size)) {
+                if (engine_fork_host_conflict(engine, address, size)) throw ForkImageConflict{};
+                throw std::runtime_error("fork child private mapping collision");
+            }
             try {
                 // MAP_PRIVATE | MAP_FIXED | MAP_ANON, in unowned memory only.
                 if (space.map(address, size, 3, 0x1012) != address) Reader::bad();
@@ -599,6 +602,7 @@ private:
             if (!size || !view || view > size || (address | size | offset) % darwin_arm64_page_size ||
                 address < 0x100000000ULL || size > UINT64_MAX - address || view > UINT64_MAX - offset ||
                 (writable && !can_write)) Reader::bad();
+            if (engine_fork_host_conflict(engine, address, size)) throw ForkImageConflict{};
             const auto mapped = engine_map_section(engine, address, size, reinterpret_cast<void*>(owned.get().value),
                                                    offset, view, can_write, readable, writable);
             if (!mapped || *mapped != address) throw std::runtime_error("fork shared mapping address conflict");

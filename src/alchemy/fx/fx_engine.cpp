@@ -1105,7 +1105,7 @@ struct FxEngine::Shared {
         }
         return false;
     }
-    bool host_free(std::uint64_t base, std::uint64_t size) const {
+    bool host_free(std::uint64_t base, std::uint64_t size, bool* occupied = nullptr) const {
         if (base + size <= kLowLimit) return true;
         if (base + size > UINT64_MAX - (kGranule - 1)) return false;
         load_range::release_if_overlaps(base, size);
@@ -1115,9 +1115,13 @@ struct FxEngine::Shared {
         const auto end = align_up(base + size, kGranule);
         while (address < end) {
             vm::RegionInfo info;
-            if (!vm::query(host(address), info) || info.size == 0) return false;
+            if (!vm::query(host(address), info) || info.base > address || info.size <= address - info.base ||
+                info.size > UINT64_MAX - info.base) return false;
             const auto region_end = info.base + info.size;
-            if (info.state != vm::State::free && !ours(address)) return false;
+            if (info.state != vm::State::free && !ours(address)) {
+                if (occupied) *occupied = true;
+                return false;
+            }
             address = region_end;
         }
         return true;
@@ -3279,6 +3283,26 @@ bool FxEngine::is_range_available(std::uint64_t base, std::uint64_t size) const 
     if (size == 0 || base + size < base) return false;
     std::shared_lock lock(shared_->memory_lock);
     return !shared_->overlaps(base, size) && shared_->host_free(base, size);
+}
+
+// Only an unrelated host reservation can change with a fresh process. Reject
+// invalid ranges, already restored guest state and inconclusive VM queries.
+bool FxEngine::fork_host_conflict(std::uint64_t base, std::uint64_t size) const {
+    if (base < kLowLimit || !size || size > UINT64_MAX - base || base + size > UINT64_MAX - (kGranule - 1))
+        return false;
+    // Adjacent subranges can share one FX placeholder. Its occupied
+    // granule is part of the restored image too.
+    const auto first = align_down(base, kGranule);
+    const auto end = align_up(base + size, kGranule);
+    std::shared_lock lock(shared_->memory_lock);
+    if (shared_->overlaps(first, end - first)) return false;
+    std::shared_lock heap(shared_->heap_lock);
+    const auto next = shared_->heap_segments.lower_bound(first);
+    if (shared_->heap_segment(first) || (next != shared_->heap_segments.end() && next->first < end))
+        return false;
+    bool occupied = false;
+    shared_->host_free(base, size, &occupied);
+    return occupied;
 }
 
 bool FxEngine::is_shared_range_available(std::uint64_t base, std::uint64_t size) const {

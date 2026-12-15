@@ -3,6 +3,7 @@
 #include "alchemy/engine_adapter.hpp"
 #include "alchemy/host/process.hpp"
 #include "alchemy/darwin_frameworks.hpp"
+#include "alchemy/darwin_process.hpp"
 #include "alchemy/darwin_version.hpp"
 #include "alchemy/object_store.hpp"
 #include "alchemy/path.hpp"
@@ -426,8 +427,12 @@ std::uint64_t ProcessContext::allocate_guest(std::uint64_t size, std::uint64_t a
 
 // The child is still single-threaded and has not resumed guest execution.
 void ProcessContext::reserve_fork_guest(std::uint64_t address, std::size_t size) {
-    if (!address || size > UINT64_MAX - address || !engine_.is_range_available(address, size))
+    if (!address || !size || size > UINT64_MAX - address)
+        throw std::runtime_error("invalid private allocation in fork child");
+    if (!engine_.is_range_available(address, size)) {
+        if (engine_fork_host_conflict(engine_, address, size)) throw ForkImageConflict{};
         throw std::runtime_error("fork child cannot reserve a private allocation");
+    }
     engine_.map_memory(address, size);
     try {
         if (!allocations_.emplace(address, size).second)
