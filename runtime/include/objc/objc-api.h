@@ -62,7 +62,14 @@
 
 /* Used in a typedef. Options stay integers in C++ so flags can be combined. */
 #if defined(__cplusplus) && __cplusplus >= 201103L
+#ifdef __OBJC__
 #define OBJC_ENUM(type, name) enum name : type name; enum name : type
+#else
+/* Plain C++ requires a standalone enum declaration. The caller's typedef
+   names its underlying type, then the enum introduces its own type name. */
+#define __ALCHEMY_OBJC_ENUM_CPP(type, name) type __objc_enum_base_##name; enum name : __objc_enum_base_##name
+#define OBJC_ENUM(type, name) __ALCHEMY_OBJC_ENUM_CPP(type, name)
+#endif
 #define OBJC_OPTIONS(type, name) type name; enum : type
 #elif !defined(__cplusplus) && __has_feature(objc_fixed_enum)
 #define OBJC_ENUM(type, name) enum name : type name; enum name : type

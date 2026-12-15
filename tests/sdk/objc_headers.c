@@ -52,6 +52,11 @@ typedef char sdk_method_layout[sizeof(struct objc_method_description) == 16 ? 1 
 
 typedef OBJC_ENUM(NSInteger, SDKMode) { SDKRead = -1, SDKWrite = 1 };
 typedef OBJC_OPTIONS(NSUInteger, SDKFlags) { SDKFirst = 1, SDKLast = 2 };
+#if defined(__cplusplus) && __cplusplus >= 201103L
+static_assert(__is_enum(SDKMode) && SDKMode::SDKRead == -1, "named C++ enum");
+static_assert(__is_same(__underlying_type(SDKMode), NSInteger), "signed enum base type");
+static_assert(__is_same(SDKFlags, NSUInteger) && (SDKFirst | SDKLast) == 3, "integer flags");
+#endif
 typedef char sdk_enum_width[sizeof(SDKMode) == 8 && sizeof(SDKFlags) == 8 ? 1 : -1];
 typedef char sdk_object_layout[sizeof(struct objc_object) == 8 && sizeof(BOOL) == 1 ? 1 : -1];
 typedef char sdk_integer_limits[NSIntegerMin == -9223372036854775807L - 1 &&
