@@ -1713,14 +1713,17 @@ struct Dispatch : std::enable_shared_from_this<Dispatch> {
     }
     // Replaced and cancelled handler blocks are released once no handler of
     // the source is running (a handler may replace or outlive itself).
-    void flush_retired(Source& value) {
+    void flush_retired(Source& value, bool finishing_handler = false) {
         std::vector<Handler> retired;
         {
             std::lock_guard lock(metadata);
-            if (value.delivering) return;
+            if (value.delivering && !finishing_handler) return;
             retired.swap(value.retired);
         }
-        for (const auto& handler : retired) if (handler.block) static_cast<void>(call("__Block_release", {handler.block}));
+        std::exception_ptr error;
+        for (const auto& handler : retired)
+            if (handler.block && !exiting()) attempt(error, [&] { static_cast<void>(call("__Block_release", {handler.block})); });
+        if (error) std::rethrow_exception(error);
     }
     void release_handlers(Source& value) {
         {
@@ -1753,23 +1756,52 @@ struct Dispatch : std::enable_shared_from_this<Dispatch> {
             value->delivering = true;
             target = value->queue;
         }
-        Work work;
-        work.action = [this, value] { deliver_source(value); };
-        async(target, std::move(work));
+        bool submitted{};
+        try {
+            Work work;
+            // Hold the source's delivery slot through pool cleanup, including
+            // deallocators that cancel, release, or merge another event.
+            work.frequency = Autorelease::never;
+            work.action = [this, value, target] { deliver_source(value, target); };
+            async(target, std::move(work), &submitted);
+        } catch (...) {
+            // A failed activation still owns the item once it is enqueued.
+            auto error = std::current_exception();
+            if (!submitted) finish_delivery(value, error);
+            throw;
+        }
     }
-    void deliver_source(const std::shared_ptr<Source>& value) {
+    bool finish_delivery(const std::shared_ptr<Source>& value, std::exception_ptr& error) {
+        bool dispose{};
+        {
+            std::lock_guard lock(metadata);
+            value->delivering = false;
+            dispose = !value->references && value->cancel_delivered;
+            if (dispose) retire_source(*value);
+        }
+        if (dispose) {
+            attempt(error, [&] { release_handlers(*value); });
+            attempt(error, [&] { process.release_guest(value->address); });
+            if (!exiting()) attempt(error, [&] { run_destructors(); });
+        } else {
+            attempt(error, [&] { flush_retired(*value); });
+        }
+        return !dispose;
+    }
+    void deliver_source(const std::shared_ptr<Source>& value, std::uint64_t target) {
         Handler handler;
         std::uint64_t context{};
-        bool event{}, cancellation{};
+        bool event{}, cancellation{}, per_item{};
         {
             std::lock_guard lock(metadata);
             // Recheck at delivery. The source may have been suspended or the
             // pending DATA_REPLACE value withdrawn while the target was busy.
             if (!value->suspended && !value->unregistering && !value->cancel_delivered) {
+                per_item = queue_frequency_locked(*queues.at(target)) == Autorelease::work_item;
                 context = value->context;
                 if (value->registration) {
+                    value->retired.push_back(value->registration);
                     handler = std::exchange(value->registration, {});
-                    value->retired.push_back(handler);
                 } else if (value->canceled) {
                     cancellation = value->cancel_delivered = true;
                     handler = value->cancel;
@@ -1781,32 +1813,29 @@ struct Dispatch : std::enable_shared_from_this<Dispatch> {
                 }
             }
         }
-        if (handler.block) static_cast<void>(call_address(process.calling_engine().read64(handler.block + 16), {handler.block}));
-        else if (handler.function) static_cast<void>(call_address(handler.function, {context}));
-        if (cancellation) release_handlers(*value);
+        std::exception_ptr error;
+        ItemPool pool;
+        attempt(error, [&] {
+            if (per_item && (handler || cancellation)) pool = push_item_pool();
+            if (handler.block) static_cast<void>(call_address(process.calling_engine().read64(handler.block + 16), {handler.block}));
+            else if (handler.function) static_cast<void>(call_address(handler.function, {context}));
+        });
+        if (cancellation) attempt(error, [&] { release_handlers(*value); });
+        attempt(error, [&] { flush_retired(*value, true); });
+        pop_item_pool(pool, error);
         // READ/WRITE are registered with EV_DISPATCH: re-enabled after the handler.
-        if (event && (value->type == SourceType::read || value->type == SourceType::write)) {
+        if (event && !exiting() && (value->type == SourceType::read || value->type == SourceType::write)) {
             bool live;
             { std::lock_guard lock(metadata); live = !value->canceled; }
-            if (live) static_cast<void>(kevent_change(*value, 0x4));   // EV_ENABLE
+            if (live) attempt(error, [&] { static_cast<void>(kevent_change(*value, 0x4)); });   // EV_ENABLE
         }
-        bool dispose{};
-        {
-            std::lock_guard lock(metadata);
-            value->delivering = false;
-            dispose = !value->references && value->cancel_delivered;
-            if (dispose) retire_source(*value);
+        if (finish_delivery(value, error) && !exiting()) {
+            // A receive right with messages left stays pending.
+            if (event && value->type == SourceType::mach_recv)
+                attempt(error, [&] { check_mach(value, mach_port_events(process)); });
+            attempt(error, [&] { source_ready(value); }); // Events merged while the handler ran.
         }
-        if (dispose) {
-            release_handlers(*value);
-            process.release_guest(value->address);
-            run_destructors();
-            return;
-        }
-        flush_retired(*value);
-        // A receive right with messages left stays pending.
-        if (event && value->type == SourceType::mach_recv) check_mach(value, mach_port_events(process));
-        source_ready(value); // Events merged while the handler ran.
+        if (error) std::rethrow_exception(error);
     }
     // ---- Mach sources -------------------------------------------------------------
     // MACH_RECV is pending while a message is queued on its receive right (or

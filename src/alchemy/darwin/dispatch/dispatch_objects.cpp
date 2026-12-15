@@ -198,8 +198,11 @@ void install_dispatch_objects(Support& support) {
     set_dispatch_object_classes(support.process, classes);
 
     // ---- dispatch I/O channels ------------------------------------------------------
-    const auto submit = [&support](Address target, Address function, Address context, bool sync) {
-        static_cast<void>(support.call(libsystem, sync ? "_dispatch_sync_f" : "_dispatch_async_f", {target, context, function}));
+    const auto submit = [&support](Address target, Address function, Address context, bool wait) {
+        // Even when the I/O worker waits to keep progress callbacks ordered,
+        // the handler is asynchronous work with the target's QoS and pool.
+        static_cast<void>(support.call(libsystem, wait ? "_dispatch_async_and_wait_f" : "_dispatch_async_f",
+                                       {target, context, function}));
     };
     const auto global_queue = [&support] { return support.call(libsystem, "_dispatch_get_global_queue", {0, 0}); };
     const auto enqueue_cleanup = [channels, submit](Address target, Address block, std::uint32_t error) {

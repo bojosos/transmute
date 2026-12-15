@@ -268,9 +268,10 @@ void test_item_pools() {
                "activated workloop changed frequency");
 
     constexpr auto objc = "/usr/lib/libobjc.A.dylib";
-    bool fail_pop{};
+    bool fail_push{}, fail_pop{};
     static_cast<void>(f.process.install_function("_objc_autoreleasePoolPush", [&](auto& s, auto&) {
         events += '[';
+        if (fail_push) throw std::runtime_error("pool push failure");
         s.x[0] = 0x1234;
     }, objc));
     static_cast<void>(f.process.install_function("_objc_autoreleasePoolPop", [&](auto& s, auto&) {
@@ -301,11 +302,32 @@ void test_item_pools() {
     require(failure.find("original callback failure") != std::string::npos && events == "C[FR]",
             "pool cleanup skipped block disposal or masked the callback failure");
     require(!f.call("_dispatch_group_wait", {group, 0}), "pool failure stranded a group waiter");
+
+    // Both failure paths must yield the source's delivery slot. An event
+    // merged during registration and a subsequent cancel still have work.
+    const auto source = f.call("_dispatch_source_create", {f.symbol("__dispatch_source_type_data_add"), 0, 0, child});
+    f.call("_dispatch_source_set_registration_handler_f", {source, body});
+    f.call("_dispatch_source_set_event_handler", {source, block});
+    f.call("_dispatch_source_set_cancel_handler_f", {source, body});
+    events.clear();
+    fail_push = true;
+    fail_pop = false;
+    f.call("_dispatch_activate", {source});
+    f.call("_dispatch_source_merge_data", {source, 1});
+    f.rejected([&] { f.call("__dispatch_main_queue_callback_4CF"); }, "source ignored pool push failure");
+    require(events == "[", "source ran without its pool or popped an unacquired token");
+    fail_push = false;
+    f.rejected([&] { f.call("__dispatch_main_queue_callback_4CF"); }, "source lost the pending event");
+    require(events == "[[F]", "source callback failure leaked a pool");
+    f.call("_dispatch_source_cancel", {source});
+    f.call("_dispatch_release", {source});
+    f.call("__dispatch_main_queue_callback_4CF");
+    require(events == "[[F][BR]" && !f.engine.query_region(source),
+            "failed source stranded cancellation, its handler block or storage");
     f.process.release_guest(block);
     for (const auto object : {group, manual, child, target}) f.call("_dispatch_release", {object});
 
     events.clear();
-    fail_pop = false;
     const auto quit = f.process.install_function("test_pool_exit", [&](auto&, auto&) {
         events += 'Q';
         f.call("_dispatch_release", {loop});

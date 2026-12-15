@@ -1,6 +1,7 @@
 #import <objc/NSObject.h>
 #include <dispatch/dispatch.h>
 #include <stdio.h>
+#include <unistd.h>
 
 @interface DispatchPoolProbe : NSObject {
     unsigned *retired;
@@ -22,6 +23,37 @@
 
 static void defer_release(unsigned *counter) {
     [[[DispatchPoolProbe alloc] initWithCounter:counter] autorelease];
+}
+
+static int check_io(dispatch_queue_t queue) {
+    int fds[2];
+    if (pipe(fds) || write(fds[1], "ab", 2) != 2 || close(fds[1])) return 9;
+    static unsigned calls, retired, finished, barrier, failed;
+    static size_t bytes;
+    dispatch_semaphore_t cleaned = dispatch_semaphore_create(0);
+    dispatch_io_t channel = dispatch_io_create(DISPATCH_IO_STREAM, fds[0], queue, ^(int error) {
+        if (error || barrier != 1) ++failed;
+        dispatch_semaphore_signal(cleaned);
+    });
+    if (!channel) return 10;
+    dispatch_io_set_high_water(channel, 1);
+    dispatch_io_set_low_water(channel, 1);
+    dispatch_io_read(channel, 0, 2, queue, ^(bool done, dispatch_data_t data, int error) {
+        if (error || calls != retired) ++failed;
+        ++calls;
+        if (data) bytes += dispatch_data_get_size(data);
+        if (done) ++finished;
+        defer_release(&retired);
+    });
+    dispatch_io_barrier(channel, ^{
+        if (finished != 1 || bytes != 2 || calls < 2 || calls != retired) ++failed;
+        defer_release(&barrier);
+    });
+    dispatch_io_close(channel, 0);
+    dispatch_release(channel);
+    if (dispatch_semaphore_wait(cleaned, dispatch_time(DISPATCH_TIME_NOW, 10 * NSEC_PER_SEC))) return 11;
+    dispatch_release(cleaned);
+    return (close(fds[0]) || failed) ? 12 : 0;
 }
 
 int main(void) {
@@ -70,6 +102,8 @@ int main(void) {
     dispatch_apply(12, concurrent, ^(size_t index) { defer_release(&parallel[index]); });
     for (unsigned index = 0; index < 12; ++index)
         if (parallel[index] != 1) return 8;
+    const int io_result = check_io(child);
+    if (io_result) return io_result;
 
     dispatch_release(group);
     dispatch_release(manual);
