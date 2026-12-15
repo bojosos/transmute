@@ -1,12 +1,17 @@
 #include <dispatch/dispatch.h>
+#include <dispatch/private.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <poll.h>
+#include <pthread.h>
+#include <spawn.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/socket.h>
+#include <sys/sysctl.h>
+#include <sys/wait.h>
 #include <unistd.h>
 
 static const char key;
@@ -83,6 +88,109 @@ static int check_source_lifetime(dispatch_queue_t queue, dispatch_semaphore_t do
     if (dispatch_semaphore_wait(done, deadline())) return 32;
     dispatch_source_cancel(held);
     dispatch_release(held);
+    return 0;
+}
+
+static int check_reaped_process(dispatch_queue_t queue, dispatch_semaphore_t done) {
+    char *args[] = {"/bin/sh", "-c", "exit 0", NULL};
+    pid_t pid;
+    int status;
+    if (posix_spawn(&pid, args[0], NULL, NULL, args, NULL) || waitpid(pid, &status, 0) != pid ||
+        !WIFEXITED(status) || WEXITSTATUS(status)) return 76;
+    enum { observers = 3 };
+    struct state { int registered[observers], events[observers], failed; } state = {0}, *s = &state;
+    dispatch_source_t sources[observers];
+    for (int i = 0; i < observers; ++i) {
+        dispatch_source_t source = sources[i] = dispatch_source_create(DISPATCH_SOURCE_TYPE_PROC, pid, DISPATCH_PROC_EXIT, queue);
+        if (!source || dispatch_source_testcancel(source)) return 77;
+        dispatch_source_set_registration_handler(source, ^{ ++s->registered[i]; });
+        dispatch_source_set_event_handler(source, ^{
+            dispatch_assert_queue(queue);
+            if (s->registered[i] != 1 || ++s->events[i] != 1 || dispatch_source_testcancel(source) ||
+                dispatch_source_get_data(source) != DISPATCH_PROC_EXIT || dispatch_source_get_handle(source) != (uintptr_t)pid)
+                s->failed = 1;
+            dispatch_source_cancel(source);
+        });
+        dispatch_source_set_cancel_handler(source, ^{
+            if (s->events[i] != 1) s->failed = 1;
+            dispatch_semaphore_signal(done);
+        });
+        dispatch_resume(source);
+    }
+    for (int i = 0; i < observers; ++i) if (dispatch_semaphore_wait(done, deadline())) return 78;
+    for (int i = 0; i < observers; ++i) dispatch_release(sources[i]);
+    return s->failed ? 79 : 0;
+}
+
+static int check_reader_barriers(dispatch_semaphore_t done) {
+    uint32_t limit = 0, by_mib = 0;
+    size_t size = sizeof(limit), count = CTL_MAXNAME;
+    int mib[CTL_MAXNAME];
+    if (sysctlbyname("kern.wq_max_threads", &limit, &size, NULL, 0) || size != sizeof(limit) || limit <= 2 ||
+        sysctlnametomib("kern.wq_max_threads", mib, &count) || sysctl(mib, (unsigned)count, &by_mib, &size, NULL, 0) ||
+        by_mib != limit) return 80;
+    dispatch_queue_t workers = dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_HIGH, DISPATCH_QUEUE_OVERCOMMIT);
+    if (!workers) return 81;
+    dispatch_queue_t writers = dispatch_queue_create("sdk.writers", DISPATCH_QUEUE_CONCURRENT);
+    dispatch_queue_t readers = dispatch_queue_create_with_target("sdk.readers", DISPATCH_QUEUE_CONCURRENT, writers);
+    dispatch_group_t group = dispatch_group_create();
+    dispatch_semaphore_t release = dispatch_semaphore_create(0);
+    struct state { _Atomic int active, writes, failed; } state = {0}, *s = &state;
+
+    // Let several synchronous readers enter together. A barrier on the
+    // target must wait for every caller and precede the next child reader.
+    unsigned n = limit - 2 < 3 ? limit - 2 : 3;
+    for (unsigned i = 0; i < n; ++i) {
+        dispatch_group_async(group, workers, ^{
+            pthread_t caller = pthread_self();
+            dispatch_sync(readers, ^{
+                dispatch_assert_queue(readers);
+                dispatch_assert_queue(writers);
+                if (!pthread_equal(caller, pthread_self())) s->failed = 1;
+                ++s->active;
+                dispatch_semaphore_signal(done);
+                if (dispatch_semaphore_wait(release, deadline())) s->failed = 1;
+                --s->active;
+            });
+        });
+    }
+    for (unsigned i = 0; i < n; ++i) if (dispatch_semaphore_wait(done, deadline())) return 82;
+    if (s->active != (int)n) return 83;
+    dispatch_barrier_async(writers, ^{
+        dispatch_assert_queue_barrier(writers);
+        if (s->active) s->failed = 1;
+        ++s->writes;
+    });
+    dispatch_group_async(group, workers, ^{
+        pthread_t caller = pthread_self();
+        dispatch_sync(readers, ^{
+            if (s->writes != 1 || !pthread_equal(caller, pthread_self())) s->failed = 1;
+        });
+    });
+    for (unsigned i = 0; i < n; ++i) dispatch_semaphore_signal(release);
+    if (dispatch_group_wait(group, deadline()) || s->failed || s->writes != 1) return 84;
+
+    // A child drainer that is already inside the target must not take later
+    // work ahead of a target barrier. Limit it to one active item.
+    dispatch_queue_set_width(readers, 1);
+    dispatch_async(readers, ^{
+        dispatch_assert_queue_barrier(readers);
+        dispatch_semaphore_signal(done);
+        if (dispatch_semaphore_wait(release, deadline())) s->failed = 1;
+    });
+    if (dispatch_semaphore_wait(done, deadline())) return 85;
+    dispatch_barrier_async(writers, ^{ ++s->writes; });
+    dispatch_async(readers, ^{
+        if (s->writes != 2) s->failed = 1;
+        dispatch_semaphore_signal(done);
+    });
+    dispatch_semaphore_signal(release);
+    if (dispatch_semaphore_wait(done, deadline()) || s->failed) return 86;
+    dispatch_barrier_sync(writers, ^{ dispatch_assert_queue_barrier(writers); });
+    dispatch_release(release);
+    dispatch_release(group);
+    dispatch_release(readers);
+    dispatch_release(writers);
     return 0;
 }
 
@@ -499,6 +607,10 @@ int main(void) {
     dispatch_barrier_sync_f(queue, result, increment);
     dispatch_release(source);
     int error = check_source_lifetime(queue, done);
+    if (error) return error;
+    error = check_reaped_process(queue, done);
+    if (error) return error;
+    error = check_reader_barriers(done);
     if (error) return error;
     error = check_channel(queue, done);
     if (error) return error;

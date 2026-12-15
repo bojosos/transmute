@@ -10,6 +10,10 @@
 #include <string>
 
 namespace alchemy {
+// Maximum concurrent admissions to an overcommit work queue. Guest code
+// sizes blocking work groups from kern.wq_max_threads.
+inline constexpr unsigned dispatch_max_queue_width = 64;
+
 // libdispatch: counting semaphores, deadlines, serial/concurrent/main queues
 // (async, sync, after, barriers, suspension), groups, dispatch_apply and
 // timer/data sources. Queue work runs on pooled guest worker threads.
