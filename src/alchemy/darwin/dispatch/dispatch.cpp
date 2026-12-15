@@ -659,14 +659,7 @@ struct Dispatch : std::enable_shared_from_this<Dispatch> {
         if (timer_running != launch) return;
         auto idle_since = std::chrono::steady_clock::now();
         for (;;) {
-            if (exiting()) {
-                auto pending = std::move(timers);
-                timers.clear();
-                timer_running = 0;
-                lock.unlock();
-                for (auto& [id, task] : pending) { static_cast<void>(id); if (task.drop) task.drop(); }
-                return;
-            }
+            if (exiting()) return stop_timer_service(lock, {});
             std::vector<TimerTask> due;
             std::uint64_t wait = timer_slice;
             for (auto entry = timers.begin(); entry != timers.end();) {
@@ -676,9 +669,15 @@ struct Dispatch : std::enable_shared_from_this<Dispatch> {
             }
             if (!due.empty()) {
                 lock.unlock();
-                try { for (auto& task : due) task.fire(); }
-                catch (...) { lock.lock(); timer_running = 0; throw; }
+                // Every extracted timer owns a delivery or a cancellation.
+                // Failure to start one queue must not orphan the rest.
+                std::exception_ptr error;
+                for (auto& task : due) {
+                    if (!exiting()) attempt(error, std::move(task.fire));
+                    else if (task.drop) attempt(error, std::move(task.drop));
+                }
                 lock.lock();
+                if (error) return stop_timer_service(lock, error);
                 idle_since = std::chrono::steady_clock::now();
                 continue;
             }
@@ -686,6 +685,17 @@ struct Dispatch : std::enable_shared_from_this<Dispatch> {
             else if (std::chrono::steady_clock::now() - idle_since >= idle_period) { timer_running = 0; return; }
             timer_changed.wait_for(lock, std::chrono::nanoseconds(wait));
         }
+    }
+    void stop_timer_service(std::unique_lock<std::mutex>& lock, std::exception_ptr error) {
+        auto pending = std::move(timers);
+        timers.clear();
+        timer_running = 0;
+        lock.unlock();
+        for (auto& [id, task] : pending) {
+            static_cast<void>(id);
+            if (task.drop) attempt(error, std::move(task.drop));
+        }
+        if (error) std::rethrow_exception(error);
     }
 
     // ---- queues -------------------------------------------------------------

@@ -224,19 +224,25 @@ void test_timer_start_failure() {
     submit();
     static_cast<void>(f.engine.invoke_callback(entry, stale));
     require(reentered && copies == 3 && releases == 2 && refs() == 2, "stale timer claimed the retry");
+    // Both ready deliveries belong to the same batch. The unrelated main
+    // queue must get its work, and the future timer must be cancelled.
+    f.call("_dispatch_after_f", {0, f.symbol("__dispatch_main_q"), 0, body});
+    f.call("_dispatch_after", {f.call("_dispatch_time", {0, 60'000'000'000}), queue, block});
     // The timer hands the block to the queue. Worker startup fails, so the
     // queue must keep the block while the timer gives up its queue reference.
     f.rejected([&] { static_cast<void>(f.engine.invoke_callback(entry, argument)); }, "expected worker failure");
-    require(refs() == 1 && releases == 2 && !calls, "timer handoff lost block ownership");
+    require(refs() == 1 && copies == 4 && releases == 3 && !calls, "timer handoff lost block ownership");
+    f.call("__dispatch_main_queue_callback_4CF");
+    require(calls == 1, "failed timer skipped unrelated due work");
     f.call("_dispatch_suspend", {queue});
     f.call("_dispatch_set_target_queue", {queue, f.symbol("__dispatch_main_q")});
     f.call("_dispatch_resume", {queue});
     f.call("__dispatch_main_queue_callback_4CF");
-    require(calls == 1 && releases == 3, "timer retry lost or duplicated work");
+    require(calls == 2 && releases == 4, "timer retry lost or duplicated work");
 
     f.process.request_exit(0);
     submit(); // EAGAIN during shutdown drops the work without throwing.
-    require(copies == 4 && releases == 4 && refs() == 1, "exiting timer leaked pending work");
+    require(copies == 5 && releases == 5 && refs() == 1, "exiting timer leaked pending work");
     f.call("_dispatch_release", {queue});
     f.process.release_guest(block);
     require(!alchemy::dispatch_has_fork_state(f.process), "rejected timer left dispatch state behind");
