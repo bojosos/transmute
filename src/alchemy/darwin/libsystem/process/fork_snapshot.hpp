@@ -767,9 +767,9 @@ public:
         const auto caller = parked ? context.current_thread()->identity : 0;
         {
             std::lock_guard lock(services.mutex);
-            const auto helper = services.real_timer_helper;
-            if ((services.real_timer_thread || services.real_timer_due) &&
-                (!parked || !services.real_timer_thread || !helper || helper == caller ||
+            const auto helper = services.timer_helper;
+            if (services.timer_started &&
+                (!parked || !helper || helper == caller ||
                  !std::binary_search(siblings.begin(), siblings.end(), helper)))
                 throw ProcessError(45, "unparked interval timer at process fork");
         }

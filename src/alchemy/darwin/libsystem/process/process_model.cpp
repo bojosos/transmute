@@ -117,7 +117,7 @@ bool fork_child_may_call(std::string_view symbol) {
         "_sigdelset", "_sigismember", "_raise", "_sigpending", "_abort",
         "_execve", "_execv", "_execvp", "_execvP", "_execl", "_execle", "_execlp", "_fork", "_vfork", "_proc_pidinfo",
         "_posix_spawn", "_posix_spawnp", "_waitpid", "_wait4", "_wait", "_kill",
-        "_nanosleep", "_usleep", "_sleep", "_clock_gettime", "_gettimeofday", "_time",
+        "_nanosleep", "_usleep", "_sleep", "_clock_gettime", "_gettimeofday", "_time", "_getitimer",
         "_printf", "_fprintf", "_vprintf", "_vfprintf", "_puts", "_fputs", "_fputc", "_putchar", "_fwrite", "_fflush",
         "_fileno", "___swbuf", "__exit", "__Exit"};
     return allowed.contains(symbol) || symbol.starts_with("_posix_spawn_file_actions_") || symbol.starts_with("_posix_spawnattr_");
@@ -794,7 +794,7 @@ void DarwinServices::install_image_check() {
             if (inside(hooks[i].load(std::memory_order_relaxed))) return true;
 
         std::unique_lock lock(services->mutex, std::try_to_lock);
-        if (!lock || services->pending_streams || services->real_timer_thread) return true;
+        if (!lock || services->pending_streams || services->timer_started) return true;
         // Pending signals look up the disposition at delivery time.
         for (const auto& action : services->signal_actions)
             if (action.handler > 1 && inside(action.handler)) return true;
@@ -2206,37 +2206,54 @@ void DarwinServices::Impl::install_process_services() {
         return suspend(mask & ~(1U << (s.x[0] - 1)));
     });
 
-    // ITIMER_REAL: alarm, ualarm, setitimer and getitimer. A guest thread of this process waits for
-    // the expiry and raises SIGALRM on itself (a process-directed signal may go to any thread), so
-    // the handler runs there, sigsuspend/pause wake, and without a handler the default action ends
-    // the process. Blocking calls on other threads are not interrupted (no EINTR there).
-    // ITIMER_VIRTUAL and ITIMER_PROF (CPU-time timers) are ENOSYS.
+    // alarm and ualarm share ITIMER_REAL. The other clocks charge process
+    // user time and process user + kernel time respectively. A single guest
+    // helper delivers process-directed signals outside the services lock.
     using microseconds = std::chrono::microseconds;
+    using Clocks = std::array<microseconds, 3>;
+    const auto sample = [](bool cpu) -> std::optional<Clocks> {
+        Clocks clocks{};
+        clocks[0] = std::chrono::duration_cast<microseconds>(std::chrono::steady_clock::now().time_since_epoch());
+        if (cpu) {
+            const auto used = host::process::cpu_usage();
+            if (!used) return std::nullopt;
+            clocks[1] = microseconds{static_cast<std::int64_t>(used->user_ns / 1000)};
+            clocks[2] = clocks[1] + microseconds{static_cast<std::int64_t>(used->system_ns / 1000)};
+        }
+        return clocks;
+    };
     const bool parkable_timer = process_fork && !context.auto_process_fork;
-    const auto timer_step = context.install_function("___alchemy_itimer_thread", [this, generate, parkable_timer](transmute::CpuState& s, transmute::GuestMemory&) {
-        while (true) {
-            std::uint64_t owner{};
+    const auto timer_step = context.install_function("___alchemy_itimer_thread", [this, generate, sample, parkable_timer](transmute::CpuState& s, transmute::GuestMemory&) {
+        constexpr std::array<unsigned, 3> signals{14, 26, 27}; // ALRM, VTALRM, PROF
+        while (!context.requested_exit()) {
+            std::array<std::uint64_t, 3> owners{};
             {
                 std::unique_lock lock(mutex);
-                while (!context.requested_exit() && (!real_timer_due || std::chrono::steady_clock::now() < *real_timer_due)) {
-                    const auto poll = std::chrono::steady_clock::now() + std::chrono::milliseconds(50);
-                    real_timer_changed.wait_until(lock, real_timer_due ? std::min(*real_timer_due, poll) : poll);
-                    // Return to an interruptible guest backedge even when
-                    // disarmed. Recheck the deadline after rearm or a wake.
-                    if (parkable_timer) break;
+                const bool cpu = interval_timers[1].due.count() || interval_timers[2].due.count();
+                const auto clocks = sample(cpu);
+                microseconds wait{50'000};
+                bool expired = false;
+                for (std::size_t i = 0; clocks && i < interval_timers.size(); ++i) {
+                    auto& timer = interval_timers[i];
+                    if (!timer.due.count()) continue;
+                    const auto left = timer.due - (*clocks)[i];
+                    if (left.count() > 0) {
+                        // CPU time can advance on several cores, or stop
+                        // during a sleep. Sample it only while armed.
+                        wait = std::min(wait, i ? std::clamp(left, microseconds{1'000}, microseconds{10'000}) : left);
+                        continue;
+                    }
+                    expired = true;
+                    owners[i] = timer.owner;
+                    // Coalesce missed periods and preserve the original phase.
+                    if (timer.period.count()) timer.due += timer.period * (1 + (-left) / timer.period);
+                    else timer.due = {};
                 }
-                if (context.requested_exit()) break;
-                const auto now = std::chrono::steady_clock::now();
-                if (!real_timer_due || now < *real_timer_due) { s.x[0] = 1; return; }
-                if (real_timer_period.count() > 0) {
-                    // Coalesce missed ticks without spinning after a long pause.
-                    *real_timer_due += real_timer_period * (1 + (now - *real_timer_due) / real_timer_period);
-                } else real_timer_due.reset();
-                owner = real_timer_owner;
+                if (!expired) timer_changed.wait_for(lock, wait);
             }
-            // SIGALRM for the process: pending while the arming thread blocks it (sigwait takes it), else its handler
-            // runs here.
-            static_cast<void>(generate(14, true, std::nullopt, owner));
+            for (std::size_t i = 0; i < owners.size() && !context.requested_exit(); ++i)
+                if (owners[i]) static_cast<void>(generate(signals[i], true, std::nullopt, owners[i]));
+            // Return to a parkable guest backedge even when disarmed.
             if (parkable_timer) { s.x[0] = context.requested_exit() ? 0 : 1; return; }
         }
         s.x[0] = 0;
@@ -2257,28 +2274,32 @@ void DarwinServices::Impl::install_process_services() {
     context.calling_engine().write64(timer_loop + 24, timer_step);
     context.calling_engine().set_memory_access(timer_loop, true, false, true);
     const auto timer_thread = parkable_timer ? timer_loop : timer_step;
-    // The time left and the period (caller holds `mutex`); a running timer has at least 1 us left.
-    const auto real_timer_state = [this]() -> std::pair<microseconds, microseconds> {
-        if (!real_timer_due) return {};
-        const auto left = std::chrono::duration_cast<microseconds>(*real_timer_due - std::chrono::steady_clock::now());
-        return {left.count() > 0 ? left : microseconds{1}, real_timer_period};
+    using TimerValue = std::pair<microseconds, microseconds>; // time left, period
+    const auto timer_state = [](const IntervalTimer& timer, microseconds now) -> TimerValue {
+        return {std::max(microseconds{}, timer.due - now), timer.period};
     };
-    // Arms (a zero value disarms) and returns the previous {left, period}; starts the thread once.
-    const auto arm_real_timer = [this, timer_thread, real_timer_state, parkable_timer](microseconds value, microseconds period) {
-        std::pair<microseconds, microseconds> previous;
+    const auto interval = [this, timer_thread, timer_state, sample, parkable_timer](std::uint64_t which,
+        std::optional<TimerValue> replacement) -> TimerValue {
+        if (which >= interval_timers.size()) throw ServiceError{einval};
+        // The pre-exec worker shares the parent's address space, but fork
+        // never inherits the parent's interval timers.
+        if (fork_child) return {};
+        TimerValue previous;
         bool start = false;
         {
             std::lock_guard lock(mutex);
-            previous = real_timer_state();
-            if (value.count() > 0) {
-                real_timer_due = std::chrono::steady_clock::now() + value; real_timer_period = period;
-                real_timer_owner = context.current_thread()->identity;
-            }
-            else { real_timer_due.reset(); real_timer_period = {}; }
-            start = real_timer_due && !real_timer_thread;
-            if (start) real_timer_thread = true;
+            auto& timer = interval_timers[which];
+            const auto clocks = sample(which != 0);
+            if (!clocks) throw ServiceError{enosys};
+            const auto now = (*clocks)[which];
+            previous = timer_state(timer, now);
+            if (!replacement) return previous;
+            const auto [value, period] = *replacement;
+            timer = {value.count() ? now + value : microseconds{}, period, context.current_thread()->identity};
+            start = value.count() && !timer_started;
+            if (start) timer_started = true;
         }
-        real_timer_changed.notify_all();
+        timer_changed.notify_all();
         if (start) {
             const auto create = context.resolve(system_library, "_pthread_create");
             const auto detach = context.resolve(system_library, "_pthread_detach");
@@ -2296,7 +2317,7 @@ void DarwinServices::Impl::install_process_services() {
                             const auto identity = context.calling_engine().read64(cell);
                             std::lock_guard lock(mutex);
                             // Fork parking uses the scheduler's local identity.
-                            real_timer_helper = static_cast<std::uint32_t>(identity);
+                            timer_helper = static_cast<std::uint32_t>(identity);
                         }
                     }
                 }
@@ -2305,7 +2326,8 @@ void DarwinServices::Impl::install_process_services() {
             context.release_guest(cell);
             if (failed) {
                 std::lock_guard lock(mutex);
-                real_timer_thread = false; real_timer_due.reset(); real_timer_period = {};
+                timer_started = false;
+                interval_timers = {};
                 throw ServiceError{eagain_error};
             }
         }
@@ -2315,49 +2337,47 @@ void DarwinServices::Impl::install_process_services() {
     const auto read_timeval = [](transmute::GuestMemory& m, std::uint64_t address) -> microseconds {
         const auto seconds = static_cast<std::int64_t>(m.read64(address));
         const auto rest = static_cast<std::int32_t>(m.read32(address + 8));
-        if (seconds < 0 || rest < 0 || rest >= 1'000'000) throw ServiceError{einval};
+        if (seconds < 0 || seconds > 100'000'000 || rest < 0 || rest >= 1'000'000) throw ServiceError{einval};
         return microseconds{seconds * 1'000'000 + rest};
     };
     const auto write_timeval = [](transmute::GuestMemory& m, std::uint64_t address, microseconds value) {
         m.write64(address, static_cast<std::uint64_t>(value.count() / 1'000'000));
         m.write64(address + 8, static_cast<std::uint64_t>(value.count() % 1'000'000));
     };
-    const auto timer_kind = [](std::uint64_t which) {
+    install("_setitimer", [interval, read_timeval, write_timeval](auto& s, auto& m) -> std::uint64_t {
+        const auto which = static_cast<std::uint32_t>(s.x[0]);
         if (which > 2) throw ServiceError{einval};
-        if (which != 0) throw ServiceError{enosys};   // ITIMER_VIRTUAL, ITIMER_PROF
-    };
-    install("_setitimer", [arm_real_timer, read_timeval, write_timeval, timer_kind](auto& s, auto& m) -> std::uint64_t {
-        timer_kind(s.x[0]);
-        std::pair<microseconds, microseconds> previous;
+        std::optional<TimerValue> requested;
         if (s.x[1]) {
             validate(m, s.x[1], 32, false);
             const auto period = read_timeval(m, s.x[1]), value = read_timeval(m, s.x[1] + 16);
-            previous = arm_real_timer(value, period);
+            requested = TimerValue{value, period};
         }
+        if (s.x[2]) validate(m, s.x[2], 32, true);
+        const auto previous = interval(which, requested);
         if (s.x[2]) {
-            validate(m, s.x[2], 32, true);
             write_timeval(m, s.x[2], previous.second);
             write_timeval(m, s.x[2] + 16, previous.first);
         }
         return 0;
     });
-    install("_getitimer", [this, real_timer_state, write_timeval, timer_kind](auto& s, auto& m) -> std::uint64_t {
-        timer_kind(s.x[0]);
+    install("_getitimer", [interval, write_timeval](auto& s, auto& m) -> std::uint64_t {
+        const auto which = static_cast<std::uint32_t>(s.x[0]);
+        if (which > 2) throw ServiceError{einval};
         validate(m, s.x[1], 32, true);
-        std::pair<microseconds, microseconds> current;
-        { std::lock_guard lock(mutex); current = real_timer_state(); }
+        const auto current = interval(which, std::nullopt);
         write_timeval(m, s.x[1], current.second);
         write_timeval(m, s.x[1] + 16, current.first);
         return 0;
     });
     // unsigned alarm(unsigned seconds): the previous timer's seconds left, rounded up.
-    install("_alarm", [arm_real_timer](auto& s, auto&) -> std::uint64_t {
-        const auto previous = arm_real_timer(microseconds{static_cast<std::int64_t>(static_cast<std::uint32_t>(s.x[0])) * 1'000'000}, {});
+    install("_alarm", [interval](auto& s, auto&) -> std::uint64_t {
+        const auto previous = interval(0, TimerValue{microseconds{static_cast<std::int64_t>(static_cast<std::uint32_t>(s.x[0])) * 1'000'000}, {}});
         return static_cast<std::uint64_t>((previous.first.count() + 999'999) / 1'000'000);
     });
     // useconds_t ualarm(useconds_t value, useconds_t interval): the previous timer's microseconds left.
-    install("_ualarm", [arm_real_timer](auto& s, auto&) -> std::uint64_t {
-        const auto previous = arm_real_timer(microseconds{static_cast<std::uint32_t>(s.x[0])}, microseconds{static_cast<std::uint32_t>(s.x[1])});
+    install("_ualarm", [interval](auto& s, auto&) -> std::uint64_t {
+        const auto previous = interval(0, TimerValue{microseconds{static_cast<std::uint32_t>(s.x[0])}, microseconds{static_cast<std::uint32_t>(s.x[1])}});
         return static_cast<std::uint64_t>(std::min<std::int64_t>(previous.first.count(), UINT32_MAX));
     });
 

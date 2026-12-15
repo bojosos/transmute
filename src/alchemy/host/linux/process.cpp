@@ -201,13 +201,23 @@ Result<Usage> usage(std::uint32_t host_pid) {
     return u;
 }
 
-Result<ThreadUsage> thread_usage() {
-    rusage self{};
-    if (getrusage(RUSAGE_THREAD, &self) != 0) return last_error();
-    ThreadUsage t;
+static CpuUsage cpu_sample(const rusage& self) {
+    CpuUsage t;
     t.user_ns = static_cast<std::uint64_t>(self.ru_utime.tv_sec) * 1000000000u + static_cast<std::uint64_t>(self.ru_utime.tv_usec) * 1000u;
     t.system_ns = static_cast<std::uint64_t>(self.ru_stime.tv_sec) * 1000000000u + static_cast<std::uint64_t>(self.ru_stime.tv_usec) * 1000u;
     return t;
+}
+
+Result<CpuUsage> cpu_usage() {
+    rusage self{};
+    if (getrusage(RUSAGE_SELF, &self) != 0) return last_error();
+    return cpu_sample(self);
+}
+
+Result<ThreadUsage> thread_usage() {
+    rusage self{};
+    if (getrusage(RUSAGE_THREAD, &self) != 0) return last_error();
+    return cpu_sample(self);
 }
 
 Result<MemoryUsage> memory_usage() {

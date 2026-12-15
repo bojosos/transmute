@@ -2110,14 +2110,16 @@ public:
     bool take_pending_signal(std::uint64_t identity, std::uint32_t bit, bool& from_parent);
     // struct termios last set on the console (fs/terminal.cpp), under `mutex`.
     std::optional<std::array<std::uint8_t, 72>> console_attributes;
-    // ITIMER_REAL (process/process_model.cpp), under `mutex`. The start flag
-    // is set before pthread_create and remains set when the timer is disarmed.
-    std::condition_variable real_timer_changed;
-    std::optional<std::chrono::steady_clock::time_point> real_timer_due;
-    std::chrono::microseconds real_timer_period{};
-    bool real_timer_thread{};
-    std::uint64_t real_timer_helper{};  // registered, parkable pthread in explicit process mode only
-    std::uint64_t real_timer_owner{};   // the thread that armed it: its mask decides whether SIGALRM is pending
+    // One helper for all interval timers. Deadlines are absolute on the
+    // corresponding monotonic, user CPU or user + kernel CPU clock.
+    struct IntervalTimer {
+        std::chrono::microseconds due{}, period{};
+        std::uint64_t owner{};  // the arming thread's signal mask
+    };
+    std::array<IntervalTimer, 3> interval_timers{};
+    std::condition_variable timer_changed;
+    bool timer_started{};
+    std::uint64_t timer_helper{};  // parkable pthread in explicit process mode
     DarwinResourceLimits resource_limits;
     std::mutex vnode_watchers_mutex;
     std::vector<std::weak_ptr<VnodeState>> vnode_watchers;

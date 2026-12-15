@@ -4,6 +4,7 @@
    layout, as in the APSL xnu release (bsd/sys/proc.h). */
 #include "alchemy_c.h"
 #include <signal.h>
+#include <sys/time.h>
 struct proc;
 struct vmspace;
 struct sigacts;
@@ -11,7 +12,6 @@ struct vnode;
 struct pgrp;
 struct user;
 struct rusage;
-struct itimerval { struct timeval it_interval; struct timeval it_value; };
 #define MAXCOMLEN 16
 struct extern_proc {
     union {

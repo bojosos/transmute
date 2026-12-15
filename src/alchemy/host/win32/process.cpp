@@ -48,6 +48,12 @@ Result<Usage> usage(std::uint32_t host_pid) {
     return value;
 }
 
+Result<CpuUsage> cpu_usage() {
+    FILETIME created{}, exited{}, kernel{}, user{};
+    if (!GetProcessTimes(GetCurrentProcess(), &created, &exited, &kernel, &user)) return win32::last_error();
+    return CpuUsage{win32::nanoseconds(user), win32::nanoseconds(kernel)};
+}
+
 Result<ThreadUsage> thread_usage() {
     FILETIME created{}, exited{}, kernel{}, user{};
     if (!GetThreadTimes(GetCurrentThread(), &created, &exited, &kernel, &user)) return win32::last_error();

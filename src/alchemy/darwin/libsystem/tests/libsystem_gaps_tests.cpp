@@ -1086,8 +1086,24 @@ void test_itimers(Fixture& f) {
     require(f.sys("_ualarm", {20000, 20000}) == 0, "ualarm");   // repeating, so an early alarm cannot leave sigsuspend waiting
     require(f.sys("_sigsuspend", {mask}) == UINT64_MAX && errno_value() == 4 && alarms > before, "sigsuspend wakes for SIGALRM");
     require(f.sys("_ualarm", {0, 0}) > 0, "ualarm(0) disarms and returns the time left");
-    // CPU-time timers are not available.
-    require(f.sys("_setitimer", {1, value, 0}) == UINT64_MAX && errno_value() == 78, "ITIMER_VIRTUAL is ENOSYS");
+    // Both CPU timers have their own deadline. A null replacement is a
+    // query, and a disarmed timer can retain a nonzero reload period.
+    for (const auto kind : {1U, 2U}) {
+        f.engine.fill_bytes(value, 0, 32);
+        f.engine.write64(value, kind);
+        f.engine.write64(value + 16, 20);
+        require(f.sys("_setitimer", {kind, value, old}) == 0 && !f.engine.read64(old + 16), "arm CPU timer");
+    }
+    for (const auto kind : {1U, 2U}) {
+        require(f.sys("_setitimer", {kind, 0, old}) == 0 && f.engine.read64(old) == kind &&
+                f.engine.read64(old + 16) > 0 && f.engine.read64(old + 16) <= 20, "query CPU timer without disarming");
+        f.engine.write64(value + 16, 100000001);
+        require(f.sys("_setitimer", {kind, value, 0}) == UINT64_MAX && errno_value() == 22, "CPU timer overflow");
+        f.engine.write64(value + 16, 0);
+        require(f.sys("_setitimer", {kind, value, old}) == 0 && f.engine.read64(old) == kind &&
+                f.sys("_getitimer", {kind, old}) == 0 && f.engine.read64(old) == 2 &&
+                !f.engine.read64(old + 16) && !f.engine.read64(old + 24), "disarm CPU timer preserving period");
+    }
     require(f.sys("_setitimer", {3, value, 0}) == UINT64_MAX && errno_value() == 22, "an unknown timer is EINVAL");
     f.sys("_signal", {14, 0});
 }

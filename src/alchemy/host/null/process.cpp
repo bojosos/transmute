@@ -13,6 +13,7 @@ std::uint32_t current_pid() noexcept { return 0; }
 std::uint64_t current_thread_id() noexcept { return std::hash<std::thread::id>{}(std::this_thread::get_id()) | 1; }
 Handle standard_handle(Standard) noexcept { return {}; }
 Result<Usage> usage(std::uint32_t) { return Error::unsupported; }
+Result<CpuUsage> cpu_usage() { return Error::unsupported; }
 Result<ThreadUsage> thread_usage() { return Error::unsupported; }
 Result<MemoryUsage> memory_usage() { return Error::unsupported; }
 Result<int> priority() { return Error::unsupported; }

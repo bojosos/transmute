@@ -36,10 +36,13 @@ struct Usage {
 // `host_pid` 0 is this process. A process this one may not query fails
 // with Error::not_found or Error::access_denied.
 [[nodiscard]] Result<Usage> usage(std::uint32_t host_pid = 0);
-// CPU time of the calling thread (thread_info THREAD_BASIC_INFO).
-struct ThreadUsage {
+// A CPU-only query for interval timers. Avoid collecting memory statistics
+// or opening process status files when sampling user and kernel clocks.
+struct CpuUsage {
     std::uint64_t user_ns{}, system_ns{};
 };
+[[nodiscard]] Result<CpuUsage> cpu_usage();
+using ThreadUsage = CpuUsage;
 [[nodiscard]] Result<ThreadUsage> thread_usage();
 // This process's memory: its private committed bytes, and the committed bytes of
 // the host heap that malloc and new use (diagnostics: ALCHEMY_FX_STATS).
