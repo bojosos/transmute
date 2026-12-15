@@ -523,6 +523,45 @@ void test_weak_referrers() {
         require(!f.engine.read64(slot(i)), "weak teardown missed a registration");
     f.call("_objc_release", {other});
     require(!f.engine.read64(slot(1)), "reentrant weak store lost its new registration");
+
+    // Alternate spilled and inline lists. Each round first gives every
+    // slot an independent owner, then retires all of those owners while
+    // their former slots still reference one shared object.
+    std::array<Address, 13> owners{};
+    for (const unsigned width : {13U, 2U, 13U, 1U}) {
+        const auto shared = f.runtime.allocate(cls);
+        const auto before = notifications;
+        for (unsigned i = 0; i < width; ++i) {
+            owners[i] = f.runtime.allocate(root);
+            f.call("_objc_initWeak", {slot(i), owners[i]});
+        }
+        for (unsigned i = 0; i < width; ++i) {
+            f.call("_objc_storeWeak", {slot(i), shared});
+            f.call("_objc_release", {owners[i]});
+            require(f.engine.read64(slot(i)) == shared, "retired weak owner cleared a rebound slot");
+        }
+        require(notifications == before + width, "reused weak registration skipped its notification");
+        f.call("_objc_destroyWeak", {slot(0)});
+        f.call("_objc_release", {shared});
+        require(f.engine.read64(slot(0)) == shared, "destroyed weak slot retained a registration");
+        for (unsigned i = 1; i < width; ++i)
+            require(!f.engine.read64(slot(i)), "reused weak registration missed zeroing");
+    }
+
+    // A failed initialization must not leave either side table referring
+    // to the slot. A plain write of the same address stays unregistered.
+    constexpr Address protected_slot = 0x300000000ULL;
+    f.engine.map_memory(protected_slot, 8);
+    f.engine.set_memory_access(protected_slot, true, false, false);
+    const auto value = f.runtime.allocate(root);
+    bool failed{};
+    try { f.call("_objc_initWeak", {protected_slot, value}); }
+    catch (const std::runtime_error&) { failed = true; }
+    f.engine.set_memory_access(protected_slot, true, true, false);
+    f.engine.write64(protected_slot, value);
+    f.call("_objc_release", {value});
+    require(failed && f.engine.read64(protected_slot) == value, "failed weak init left a live registration");
+    f.engine.unmap_memory(protected_slot);
 }
 void test_ownership_and_pools() {
     Fixture f; unsigned destroyed{};

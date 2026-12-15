@@ -563,6 +563,34 @@ struct ObjcRuntime::Impl {
     };
     std::unordered_map<Address, WeakTarget> weak_targets;
     std::unordered_map<Address, WeakReferrers> weak_referrers;
+    // Weak stores frequently alternate between a few slots and nil.
+    // Recycle a bounded number of detached nodes under weak_mutex. Only
+    // the maps contain live registrations, including for fork and unload.
+    template<class Map>
+    struct WeakNodes {
+        std::array<typename Map::node_type, 8> spare{};
+        std::size_t count{};
+
+        auto insert(Map& map, Address key) {
+            if (!count) return map.try_emplace(key).first;
+            // A rehash can throw. The local handle then frees this node.
+            auto node = std::move(spare[--count]);
+            node.key() = key;
+            return map.insert(std::move(node)).position;
+        }
+        void erase(Map& map, typename Map::iterator entry) {
+            if (count == spare.size()) {
+                map.erase(entry);
+                return;
+            }
+            auto node = map.extract(entry);
+            node.key() = 0;
+            node.mapped() = typename Map::mapped_type{}; // release any spilled referrer vector now
+            spare[count++] = std::move(node);
+        }
+    };
+    WeakNodes<decltype(weak_targets)> target_nodes;
+    WeakNodes<decltype(weak_referrers)> referrer_nodes;
     std::mutex monitor_mutex;
     std::unordered_map<Address, std::shared_ptr<Monitor>> monitors;
     // Hooks the Swift runtime installs (objc_setHook_*); guest functions.
@@ -2949,26 +2977,38 @@ struct ObjcRuntime::Impl {
     }
     bool heap_block(Address block) { return (process.calling_engine().read32(block + 8) & block_needs_free) != 0; }
     // ---- weak references ----------------------------------------------------------
+    void remove_weak_referrer(Address object, Address location) {
+        const auto found = weak_referrers.find(object);
+        if (found != weak_referrers.end() && found->second.remove_and_test_empty(location))
+            referrer_nodes.erase(weak_referrers, found);
+    }
     // Called with weak_mutex held. Even an uninitialized destination can
     // reuse a registered address. Consult only the side tables for its old
-    // target, never the bytes at the destination.
-    void weak_set_target(Address location, WeakTarget target) {
-        const auto found = weak_targets.find(location);
-        if (found != weak_targets.end()) {
-            if (found->second.object == target.object) {
-                // Still refresh the ownership route after a class change.
-                found->second = target;
-                return;
+    // target, never the bytes at the destination. Prepare both nodes before
+    // writing the slot. A failed allocation or write keeps the old binding.
+    void weak_set_target(Address location, WeakTarget target, std::optional<Address> value = std::nullopt) {
+        auto found = weak_targets.find(location);
+        const auto old = found == weak_targets.end() ? 0 : found->second.object;
+        const bool adding = target.object && target.object != old;
+        if (adding && !old) found = target_nodes.insert(weak_targets, location);
+        try {
+            if (adding) {
+                auto refs = weak_referrers.find(target.object);
+                if (refs == weak_referrers.end()) refs = referrer_nodes.insert(weak_referrers, target.object);
+                refs->second.add(location);
             }
-            if (const auto referrers = weak_referrers.find(found->second.object);
-                referrers != weak_referrers.end() && referrers->second.remove_and_test_empty(location))
-                weak_referrers.erase(referrers);
-            if (target.object) found->second = target;
-            else weak_targets.erase(found);
-        } else if (target.object) {
-            weak_targets.emplace(location, target);
+            if (value) process.calling_engine().write64(location, *value);
+        } catch (...) {
+            if (adding) {
+                remove_weak_referrer(target.object, location);
+                if (!old) target_nodes.erase(weak_targets, found);
+            }
+            throw;
         }
-        if (target.object) weak_referrers[target.object].add(location);
+        if (old && old != target.object) remove_weak_referrer(old, location);
+        // Even a same-object store refreshes the route after a class change.
+        if (target.object) found->second = target;
+        else if (old) target_nodes.erase(weak_targets, found);
     }
     bool is_block(Address object) { return object && !immortal(object) && class_record(object_class(object)).block; }
     struct WeakMethod { Address imp; bool direct; };
@@ -3033,11 +3073,10 @@ struct ObjcRuntime::Impl {
             std::lock_guard lock(weak_mutex);
             if (block) { if (!blocks_call("___alchemy_block_weak", object)) object = 0; }
             else if (tracked && object && !process.objects().mark_weakly_referenced(object) && !external_retain) object = 0;
-            process.calling_engine().write64(location, object);
             // Classes are normally immortal. A bundle can nevertheless take
             // their storage away while an external weak slot still names it.
             const bool image_object = !tracked && object && !tagged(object) && process.has_bundles;
-            weak_set_target(location, {tracked || image_object ? object : 0, external_retain, block});
+            weak_set_target(location, {tracked || image_object ? object : 0, external_retain, block}, object);
         }
         if (tracked && !block && !object && !or_nil) {
             std::ostringstream error;
@@ -3100,10 +3139,8 @@ struct ObjcRuntime::Impl {
         const auto object = memory.read64(source);
         const auto found = weak_targets.find(source);
         const auto target = found != weak_targets.end() ? found->second : WeakTarget{};
-        memory.write64(destination, object);
-        weak_set_target(destination, target.object == object ? target : WeakTarget{});
-        memory.write64(source, 0);
-        weak_set_target(source, {});
+        weak_set_target(destination, target.object == object ? target : WeakTarget{}, object);
+        weak_set_target(source, {}, 0);
     }
     std::string diagnostic_prefix() {
         Address pid{};
@@ -3144,9 +3181,9 @@ struct ObjcRuntime::Impl {
                 if (stored == object) memory.write64(location, 0);
                 else if (stored && !mismatch) { mismatch = location; actual = stored; }
             } catch (const std::exception&) {}
-            weak_targets.erase(target);
+            target_nodes.erase(weak_targets, target);
         }
-        weak_referrers.erase(found);
+        referrer_nodes.erase(weak_referrers, found);
         lock.unlock();
         if (mismatch && host_environment("OBJC_DEBUG_WEAK_ERRORS") == "fatal") {
             std::ostringstream error;
