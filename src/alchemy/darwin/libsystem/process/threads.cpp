@@ -380,11 +380,11 @@ struct DarwinThreads::Impl : std::enable_shared_from_this<Impl> {
     // Deferred cancellation: whether the calling thread has a request and cancellation enabled.
     bool cancel_due() {
         if (cancel_count.load(std::memory_order_relaxed) == 0) return false;
-        const auto identity = process.current_thread()->identity;
+        const auto thread = process.current_thread();
         std::lock_guard lock(metadata);
-        if (!cancel_requests.contains(identity)) return false;
-        const auto mode = cancel_modes.find(identity);
-        return mode == cancel_modes.end() || mode->second.first == 1;
+        if (!cancel_requests.contains(thread->identity)) return false;
+        const auto mode = cancel_modes.find(thread->identity);
+        return mode == cancel_modes.end() ? !thread->pthread_exiting : mode->second.first == 1;
     }
     // Acts on it as pthread_exit(PTHREAD_CANCELED) does: the call returns into the exit shim, then the thread's
     // cleanup handlers and key destructors run (cleanup). Cancellation is disabled from here on, as POSIX has it.
@@ -404,8 +404,8 @@ struct DarwinThreads::Impl : std::enable_shared_from_this<Impl> {
         act_on_cancel(state);
         return true;
     }
-    void forget_cancel(std::uint64_t identity) {
-        std::lock_guard lock(metadata);
+    void forget_cancel_locked(std::uint64_t identity) {
+        cancel_modes.erase(identity);
         if (cancel_requests.erase(identity)) cancel_count.store(cancel_requests.size());
     }
     // Workers unwind at process exit; the main thread keeps the explicit result.
@@ -553,6 +553,10 @@ struct DarwinThreads::Impl : std::enable_shared_from_this<Impl> {
         std::uint64_t handle = 0;
         {
             std::lock_guard lock(metadata);
+            // Darwin disables cancellation and restores deferred mode before
+            // running either the cleanup chain or thread-specific destructors.
+            if (const auto mode = cancel_modes.find(thread.identity); mode != cancel_modes.end())
+                mode->second = {0U, 2U};
             const auto found = handles.find(thread.identity);
             if (found != handles.end()) handle = found->second;
         }
@@ -627,7 +631,10 @@ struct DarwinThreads::Impl : std::enable_shared_from_this<Impl> {
         // A thread that ends drains its autorelease pools here; exit() drains them only after the atexit
         // handlers and static destructors (ThreadContext::exiting_process).
         if (process.cleanup_objects && !thread.exiting_process) process.cleanup_objects(thread);
-        forget_cancel(thread.identity);
+        {
+            std::lock_guard lock(metadata);
+            forget_cancel_locked(thread.identity);
+        }
         // A thread's TSD array goes with it, but the main thread's lasts as long as the process: image
         // terminators and atexit handlers run after this and still read it (mimalloc's process detach).
         if (thread.engine != &process.main_engine()) {
@@ -669,6 +676,8 @@ struct DarwinThreads::Impl : std::enable_shared_from_this<Impl> {
                 handles.erase(worker->context->identity);
                 schedules.erase(worker->handle);
                 thread_qos.erase(worker->context->identity);
+                // A late request may have raced with the end of cleanup.
+                forget_cancel_locked(worker->context->identity);
                 done.push_back(worker);
                 entry = workers.erase(entry);
             }
@@ -835,19 +844,28 @@ struct DarwinThreads::Impl : std::enable_shared_from_this<Impl> {
             if (worker->detached || worker->joining || worker->joined) { state.x[0] = einval; return; }
             worker->joining = true;
         }
-        try { worker->host.join(); }
-        catch (...) {
+        const auto finish_join = [&worker](bool joined) {
             std::lock_guard lock(worker->mutex);
+            worker->joined = joined;
             worker->joining = false;
             worker->changed.notify_all();
+        };
+        try {
+            // A cancelled join leaves the target joinable. Only enter the
+            // host join once its guest and cleanup code have finished.
+            for (;;) {
+                if (cancel_point(state)) { finish_join(false); return; }
+                if (stopping()) { stop_point(); state.x[0] = ecanceled; finish_join(false); return; }
+                std::unique_lock lock(worker->mutex);
+                if (worker->finished) break;
+                worker->changed.wait_for(lock, poll_period);
+            }
+            worker->host.join();
+        } catch (...) {
+            finish_join(false);
             throw;
         }
-        {
-            std::lock_guard lock(worker->mutex);
-            worker->joined = true;
-            worker->joining = false;
-            worker->changed.notify_all();
-        }
+        finish_join(true);
         if (worker->error) std::rethrow_exception(worker->error);
         if (state.x[1] != 0) memory.write64(state.x[1], worker->result);
         // A joined thread's pthread_t goes now, as libpthread frees it in pthread_join (its DESTROY
@@ -1392,7 +1410,7 @@ struct DarwinThreads::Impl : std::enable_shared_from_this<Impl> {
         });
         // int pthread_cancel(pthread_t): a request the thread acts on at its next cancellation point with
         // cancellation enabled: pthread_testcancel, pthread_cond_wait/timedwait (also while waiting, after taking
-        // the mutex back), pthread_join (on entry). Blocking I/O and sleeps are not cancellation points here.
+        // the mutex back), pthread_join and the cancellable sleep functions.
         add("_pthread_cancel", [](auto& self, auto& s, auto&) {
             const auto own = self.self();
             const auto identity = self.process.current_thread()->identity;
@@ -1414,9 +1432,9 @@ struct DarwinThreads::Impl : std::enable_shared_from_this<Impl> {
                 const auto value = static_cast<std::uint32_t>(s.x[0]);
                 if (type ? value != 0 && value != 2 : value > 1) { s.x[0] = einval; return; }
                 if (s.x[1] && !accessible(m, s.x[1], 4)) { s.x[0] = einval; return; }
-                const auto identity = self.process.current_thread()->identity;
+                const auto thread = self.process.current_thread();
                 std::lock_guard lock(self.metadata);
-                auto& mode = self.cancel_modes.try_emplace(identity, 1U, 2U).first->second;
+                auto& mode = self.cancel_modes.try_emplace(thread->identity, thread->pthread_exiting ? 0U : 1U, 2U).first->second;
                 auto& slot = type ? mode.second : mode.first;
                 if (s.x[1]) m.write32(s.x[1], slot);
                 slot = value; s.x[0] = 0;
@@ -2149,6 +2167,7 @@ struct DarwinThreads::Impl : std::enable_shared_from_this<Impl> {
         };
         process.join_workers = [owned] { owned->join_all(); };
         process.cleanup_thread = [owned](auto& thread) { owned->cleanup(thread); };
+        process.pthread_cancel_point = [owned](auto& state) { return owned->cancel_point(state); };
         finalize_fast_paths();
         // The main thread has its TSD array from the start, as on Darwin, where libpthread sets it up before
         // any image's initializers run: mimalloc (Python 3.14) reads tsd[0] through TPIDRRO_EL0 in one.
@@ -2185,6 +2204,7 @@ DarwinThreads::~DarwinThreads() {
     impl_->closing.store(true);
     impl_->process.join_workers = {};
     impl_->process.cleanup_thread = {};
+    impl_->process.pthread_cancel_point = {};
     impl_->process.syscall_extension = {};
 }
 void DarwinThreads::join_workers() { impl_->join_all(); }

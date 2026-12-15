@@ -379,6 +379,9 @@ public:
         transmute::CpuState&, transmute::GuestMemory&)> syscall_extension;
     std::function<void()> join_workers;
     std::function<void(ThreadContext&)> cleanup_thread;
+    // On true, the pthread provider has arranged a return to pthread_exit.
+    // Callers must preserve x0 and LR, and hold no service locks.
+    std::function<bool(transmute::CpuState&)> pthread_cancel_point;
     std::function<void(ThreadContext&)> cleanup_objects;
     std::function<bool(std::uint64_t)> adopt_object;
     // Runtime metadata can have a guest-visible malloc base before its

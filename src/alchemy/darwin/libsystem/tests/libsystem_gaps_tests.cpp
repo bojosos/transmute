@@ -1554,9 +1554,20 @@ void test_b21(Fixture& f) {
 void test_b24(Fixture& f) {
     const auto system = "/usr/lib/libSystem.B.dylib";
     const auto errno_value = [&f] { return f.engine.read32(f.sys("___error")); };
-    for (const auto* name : {"_accept", "_connect", "_fsync", "_msync", "_nanosleep", "_openat", "_poll", "_pread", "_pwrite", "_readv",
+    for (const auto* name : {"_accept", "_connect", "_fsync", "_msync", "_openat", "_poll", "_pread", "_pwrite", "_readv",
                              "_writev", "_recvfrom", "_recvmsg", "_sendmsg", "_sendto", "_select$DARWIN_EXTSN"})
         require(f.symbol(system, std::string(name) + "$NOCANCEL") == f.symbol(system, name), "a $NOCANCEL variant is its call");
+    const auto zero_wait = f.process.allocate_guest(16);
+    f.engine.fill_bytes(zero_wait, 0, 16);
+    const auto checked = std::make_shared<bool>(false);
+    const auto cancel_point = f.process.pthread_cancel_point;
+    f.process.pthread_cancel_point = [checked, cancel_point](auto& state) {
+        *checked = true;
+        return cancel_point(state);
+    };
+    require(f.sys("_nanosleep$NOCANCEL", {zero_wait, 0}) == 0 && !*checked, "noncancelable nanosleep skips cancellation");
+    require(f.sys("_nanosleep", {zero_wait, 0}) == 0 && *checked, "ordinary nanosleep checks cancellation");
+    f.process.pthread_cancel_point = cancel_point;
     require(f.symbol(system, "_lstat64") == f.symbol(system, "_lstat"), "lstat64 is lstat");
     require(f.sys("_mlockall", {3}) == UINT64_MAX && errno_value() == 78 && f.sys("_munlockall", {}) == UINT64_MAX && errno_value() == 78,
             "mlockall/munlockall: ENOSYS, as Darwin");

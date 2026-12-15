@@ -139,6 +139,7 @@ def verify(sdk, temp, engine, compiler, linker, env, blender_source, llvm_source
         (tests / "wide_stdio.c", ["-std=c11"], [], "SDK wide stdio passed"),
         (tests / "directory.c", ["-std=c11"], [], "SDK directory passed"),
         (tests / "threads.c", ["-std=c11"], [], "SDK threads passed"),
+        (tests / "thread_cancel.c", ["-std=c11"], [], "SDK pthread cancellation passed"),
         (tests / "collections_ui.m", ["-fno-objc-exceptions"], ["Foundation", "AppKit"], "SDK collections UI passed"),
         (tests / "operations.m", ["-fblocks", "-fno-objc-exceptions"], ["Foundation"], "SDK operations passed"),
         (tests / "bitmap.m", ["-fno-objc-exceptions"], ["AppKit", "Foundation", "CoreGraphics"], "SDK AppKit bitmap passed"),

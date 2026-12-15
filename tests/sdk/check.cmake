@@ -134,6 +134,7 @@ sdk_program(objc_release_race.m "SDK Objective-C concurrent release passed" -fno
 sdk_program(objc_hash_table.m "SDK Objective-C hash tables passed" -std=c11 -Wno-deprecated-declarations -fno-objc-exceptions)
 sdk_program(posix.c "SDK POSIX passed" -std=c11 -fblocks)
 sdk_program(threads.c "SDK threads passed" -std=c11)
+sdk_program(thread_cancel.c "SDK pthread cancellation passed" -std=c11)
 sdk_program(dispatch.c "SDK dispatch passed" -std=c11 -fblocks)
 sdk_program(fork_environment.c "SDK fork environment passed" -std=c11)
 sdk_program(fork_atfork.c "SDK pthread_atfork passed" -std=c11)

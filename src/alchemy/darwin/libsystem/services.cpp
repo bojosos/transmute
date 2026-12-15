@@ -1481,9 +1481,9 @@ void DarwinServices::Impl::install_all() {
             return {0, enomem};
         }
     };
-    // The $NOCANCEL variants libc's own callers bind (after every replacement above). No call here is a pthread
-    // cancellation point but those process/threads.cpp names, so each variant is its call; lstat64 is lstat.
-    for (const auto target : {"_accept", "_aio_suspend", "_connect", "_fsync", "_msync", "_nanosleep", "_openat", "_poll", "_pread", "_pwrite",
+    // These calls do not yet test for pthread cancellation. The separate
+    // _nanosleep$NOCANCEL entry in fs/files.cpp skips the ordinary sleep check.
+    for (const auto target : {"_accept", "_aio_suspend", "_connect", "_fsync", "_msync", "_openat", "_poll", "_pread", "_pwrite",
                               "_readv", "_writev", "_recvfrom", "_recvmsg", "_sendmsg", "_sendto", "_select$DARWIN_EXTSN"}) {
         const auto found = context.resolve(system_library, target);
         if (!found) throw std::logic_error(std::string("Alchemy libSystem: no ") + target + " for its $NOCANCEL variant");
