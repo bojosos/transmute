@@ -61,7 +61,7 @@ int fork_test_child(std::string_view handle) {
         require(fds[0].status->load() == 8 && fds[3].status->load() == 4, "status update crossed slots");
     }
     alchemy::acknowledge_fork(launch);
-    require(launch.fork_snapshot.empty() && launch.fork_ready && !*launch.fork_ready, "fork resources still held");
+    require(launch.fork_snapshot.empty() && launch.ready_event && !*launch.ready_event, "fork resources still held");
     if (launch.argv.front() == "signal") {
         alchemy::host::process::report_exit(fork_signal_exit);
         return static_cast<int>(fork_signal_exit);

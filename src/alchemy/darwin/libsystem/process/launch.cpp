@@ -80,7 +80,7 @@ constexpr std::array<char, 8> spec_magic{'A', 'L', 'C', 'H', 'S', 'P', 'C', '2'}
 // so the parent can write it directly into the inherited section.
 constexpr std::array<char, 8> fork_magic{'A', 'L', 'C', 'H', 'F', 'R', 'K', '1'};
 constexpr std::size_t max_spec_fields = 16U * 1024 * 1024;
-constexpr std::uint64_t fork_ready_timeout_ns = 30'000'000'000ULL;
+constexpr std::uint64_t launch_ready_timeout_ns = 30'000'000'000ULL;
 
 class SpecWriter {
 public:
@@ -220,7 +220,7 @@ public:
             if (fd.fd < 0 || fd.fd >= 4096 || (fd.kind == ChildFdKind::handle) != (fd.handle != 0) ||
                 !fields.remaining().empty() || !handle || handle >= UINTPTR_MAX || index >= Page::capacity ||
                 handle == mapping.value || inherited.contains(handle) ||
-                (launch.fork_ready && handle == launch.fork_ready->get().value))
+                (launch.ready_event && handle == launch.ready_event->get().value))
                 throw std::runtime_error("invalid open file status reference");
             auto& page = pages[handle];
             if (!page) {
@@ -307,7 +307,7 @@ ChildLaunch decode(std::span<const std::uint8_t> bytes, host::Handle mapping) {
             snapshot_size > max_fork_snapshot_size || snapshot_size > header.remaining().size())
             throw std::runtime_error("Alchemy fork launch header is malformed");
         fields = header.remaining().first(header.remaining().size() - snapshot_size);
-        launch.fork_ready = std::make_shared<host::OwnedHandle>(host::Handle{static_cast<std::uintptr_t>(ready)});
+        launch.ready_event = std::make_shared<host::OwnedHandle>(host::Handle{static_cast<std::uintptr_t>(ready)});
     }
     if (bytes.size() - snapshot_size > max_spec_fields) throw std::runtime_error("Alchemy child launch specification is too large");
     SpecReader r(fields);
@@ -369,7 +369,7 @@ ChildLaunch decode(std::span<const std::uint8_t> bytes, host::Handle mapping) {
         if (!launch.tool.empty() || launch.host_program.empty())
             throw std::runtime_error("Alchemy fork requires a guest executable");
         for (const auto& fd : launch.fds)
-            if (fd.handle == launch.fork_ready->get().value)
+            if (fd.handle == launch.ready_event->get().value)
                 throw std::runtime_error("Alchemy fork event aliases an inherited descriptor");
         const auto snapshot = bytes.last(snapshot_size);
         launch.fork_snapshot.assign(snapshot.begin(), snapshot.end());
@@ -822,7 +822,7 @@ static SpawnedProcess spawn_once(const SpawnRequest& request, std::span<const ho
         // The child can finish before we wake. A signalled event takes
         // precedence over process exit so a fast _exit still succeeds.
         const std::array wait_for{ready, spawned->process};
-        const auto result = host::sync::wait_any(wait_for, fork_ready_timeout_ns);
+        const auto result = host::sync::wait_any(wait_for, launch_ready_timeout_ns);
         if (!result) {
             if (result.error() == host::Error::timed_out)
                 throw ProcessError(libsystem::darwin::etimedout, "fork child timed out during restoration");
@@ -885,9 +885,9 @@ ChildLaunch read_child_launch(std::string_view handle_text) {
 }
 
 void acknowledge_fork(const ChildLaunch& launch) {
-    if (!launch.fork_ready || !*launch.fork_ready || launch.fork_snapshot.empty())
+    if (!launch.ready_event || !*launch.ready_event || launch.fork_snapshot.empty())
         throw std::runtime_error("Alchemy fork acknowledgement without an active restore");
-    const host::OwnedHandle event(std::move(*launch.fork_ready));
+    const host::OwnedHandle event(std::move(*launch.ready_event));
     std::vector<std::uint8_t>().swap(launch.fork_snapshot);
     if (!host::sync::set_event(event.get())) throw std::runtime_error("cannot acknowledge Alchemy fork restoration");
 }

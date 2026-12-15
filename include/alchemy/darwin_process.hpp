@@ -94,10 +94,10 @@ struct ChildLaunch {
     // posix_spawnattr_setspecialport_np's ports as Mach wire rights (slot, bytes), written
     // by the parent before the child runs, so they arrive even when the parent exits at once.
     std::vector<std::pair<std::uint32_t, std::vector<std::uint8_t>>> special_ports;
-    // Only a process fork has these. Consumed on acknowledgement before
-    // guest execution, even though the rest of the launch record is const.
+    // The fork snapshot and any launch acknowledgement are consumed
+    // before guest execution even though the rest of this record is const.
     mutable std::vector<std::uint8_t> fork_snapshot;
-    std::shared_ptr<host::OwnedHandle> fork_ready;
+    std::shared_ptr<host::OwnedHandle> ready_event;
     DarwinResourceLimits resource_limits;
     std::string subsystem_root_path;     // Guest search roots in apple[], separate from envp
 };

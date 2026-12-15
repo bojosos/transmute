@@ -578,7 +578,7 @@ private:
     static void read_sections(Reader& in, Services& services, const ChildLaunch& launch) {
         auto& engine = services.context.main_engine();
         std::set<std::uint64_t> handles;
-        if (launch.fork_ready) handles.insert(launch.fork_ready->get().value);
+        if (launch.ready_event) handles.insert(launch.ready_event->get().value);
         for (const auto& fd : launch.fds) {
             handles.insert(fd.handle);
             if (fd.terminal_section) handles.insert(fd.terminal_section);
