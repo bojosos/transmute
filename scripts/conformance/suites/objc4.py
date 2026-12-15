@@ -524,6 +524,14 @@ def classify(result, ctx):
         ok = bool(diagnostic and any(re.fullmatch(p, lines[0]) for p in patterns) and
                   ((result.exit_code == -6 and len(lines) == 1) or
                    (result.exit_code == 1 and lines[1:] == ["alchemy: " + diagnostic[1]])))
+    elif info.get("crashes") and any(": HALTED\nOK: " in p for p in patterns):
+        # A child can halt while its parent verifies waitpid and calls
+        # succeed(). Require that exact upstream transcript and a clean
+        # parent exit. Ordinary fatal tests still require a nonzero exit.
+        ok = (result.exit_code == 0 and not bad and len(lines) >= 2 and
+              re.fullmatch(r"objc\[[0-9]+\]: HALTED", lines[-2]) is not None and
+              re.fullmatch(rf"OK: {re.escape(name)}\.(?:m|mm|c|cc|cpp)", lines[-1]) is not None and
+              any(re.fullmatch(p, text[:-1]) for p in patterns if ": HALTED\nOK: " in p))
     elif info.get("crashes"):
         # A run without OBJC_DEBUG_DONT_CRASH (older test lists) dies by a signal and prints no HALTED line.
         if result.exit_code is not None and result.exit_code < 0:

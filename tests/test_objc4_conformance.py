@@ -491,6 +491,22 @@ class OutputTests(unittest.TestCase):
         for code in (1, -11, 0xc0000005):
             self.assertEqual(self.classify("marker", code), "FAIL")
 
+    def test_child_halt_requires_the_exact_transcript_and_a_successful_parent(self):
+        info = {"crashes": True, "expected": [
+            "objc\\[\\d+\\]: expected child diagnostic\nobjc\\[\\d+\\]: HALTED\nOK: example\\.m"]}
+        output = "objc[312]: expected child diagnostic\nobjc[312]: HALTED\nOK: example.m\n"
+        with patch.object(objc4, "expectation", return_value=info):
+            for code, text, expected in (
+                (0, output, "PASS"), (1, output, "FAIL"), (-6, output, "FAIL"),
+                (0, output.split("OK:")[0], "FAIL"),
+                (0, output.replace("objc[312]: HALTED\n", ""), "FAIL"),
+                (0, "OK: example.m\n", "FAIL"), (0, output + "BAD: unexpected return\n", "FAIL"),
+                (0, output.replace("OK: example.m", "OK: helper.m"), "FAIL"),
+                (0, "unexpected output\n" + output, "FAIL"),
+            ):
+                result = objc4.c.Result("objc4/example", "FAIL" if code else "PASS", code, 0, "", text)
+                self.assertEqual(objc4.classify(result, None).status, expected, (code, text))
+
     def test_upstream_line_filters_preserve_failures_and_pattern_spacing(self):
         test = objc4.c.Result("objc4/example", "PASS", 0, 0, "", "OK: example.m\nVERBOSE: 200\n")
         with patch.object(objc4, "expectation", return_value={}):
