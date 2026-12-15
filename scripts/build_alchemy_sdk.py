@@ -115,6 +115,8 @@ def verify(sdk, temp, engine, compiler, linker, env, blender_source, llvm_source
         (tests / "objc_lifetime.m", ["-fno-objc-exceptions"], ["Foundation"], "SDK Objective-C lifetime passed"),
         (tests / "objc_release_race.m", ["-fno-objc-arc", "-fno-objc-exceptions", "-fblocks"],
          [], "SDK Objective-C concurrent release passed"),
+        (tests / "dispatch_autorelease.m", ["-fno-objc-arc", "-fno-objc-exceptions", "-fblocks"],
+         [], "SDK dispatch autorelease passed"),
         (tests / "oslog.m", ["-fno-objc-exceptions", "-fblocks"], ["Foundation", "OSLog"], "SDK oslog passed"),
         (tests / "posix.c", ["-std=c11", "-fblocks"], [], "SDK POSIX passed"),
         (tests / "stack_walk.c", ["-std=c11", "-fblocks", "-fno-omit-frame-pointer"], [], "SDK stack walk passed"),

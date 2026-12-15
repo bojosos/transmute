@@ -11,6 +11,7 @@
 struct timespec;
 typedef void *dispatch_object_t;
 typedef struct dispatch_queue_s *dispatch_queue_t;
+typedef dispatch_queue_t dispatch_workloop_t;
 typedef struct dispatch_queue_attr_s *dispatch_queue_attr_t;
 typedef struct dispatch_group_s *dispatch_group_t;
 typedef struct dispatch_data_s *dispatch_data_t;
@@ -38,6 +39,10 @@ typedef uint64_t dispatch_time_t;
 #define DISPATCH_AUTORELEASE_FREQUENCY_INHERIT 0ul
 #define DISPATCH_AUTORELEASE_FREQUENCY_WORK_ITEM 1ul
 #define DISPATCH_AUTORELEASE_FREQUENCY_NEVER 2ul
+#define DISPATCH_QUEUE_SERIAL_WITH_AUTORELEASE_POOL \
+    dispatch_queue_attr_make_with_autorelease_frequency(DISPATCH_QUEUE_SERIAL, DISPATCH_AUTORELEASE_FREQUENCY_WORK_ITEM)
+#define DISPATCH_QUEUE_CONCURRENT_WITH_AUTORELEASE_POOL \
+    dispatch_queue_attr_make_with_autorelease_frequency(DISPATCH_QUEUE_CONCURRENT, DISPATCH_AUTORELEASE_FREQUENCY_WORK_ITEM)
 #define DISPATCH_QUEUE_PRIORITY_HIGH 2
 #define DISPATCH_QUEUE_PRIORITY_DEFAULT 0
 #define DISPATCH_QUEUE_PRIORITY_LOW (-2)
@@ -108,6 +113,9 @@ dispatch_queue_attr_t dispatch_queue_attr_make_with_qos_class(dispatch_queue_att
     dispatch_qos_class_t qos, int relative_priority);
 dispatch_queue_attr_t dispatch_queue_attr_make_with_autorelease_frequency(dispatch_queue_attr_t attributes,
     dispatch_autorelease_frequency_t frequency);
+dispatch_workloop_t dispatch_workloop_create(const char *label);
+dispatch_workloop_t dispatch_workloop_create_inactive(const char *label);
+void dispatch_workloop_set_autorelease_frequency(dispatch_workloop_t workloop, dispatch_autorelease_frequency_t frequency);
 dispatch_qos_class_t dispatch_queue_get_qos_class(dispatch_queue_t queue, int *relative_priority);
 const char *dispatch_queue_get_label(dispatch_queue_t queue);
 void dispatch_queue_set_specific(dispatch_queue_t queue, const void *key, void *context, dispatch_function_t destructor);

@@ -250,6 +250,71 @@ void test_timer_start_failure() {
     require(!alchemy::dispatch_has_fork_state(f.process), "rejected timer left dispatch state behind");
 }
 
+void test_item_pools() {
+    Fixture f;
+    const auto main_queue = f.symbol("__dispatch_main_q");
+    const auto per_item = f.call("_dispatch_queue_attr_make_with_autorelease_frequency", {0, 1});
+    const auto never = f.call("_dispatch_queue_attr_make_with_autorelease_frequency", {0, 2});
+    const auto target = f.call("_dispatch_queue_create_with_target$V2", {0, per_item, main_queue});
+    const auto child = f.call("_dispatch_queue_create_with_target$V2", {0, 0, target});
+    const auto manual = f.call("_dispatch_queue_create_with_target$V2", {0, never, target});
+    const auto loop = f.call("_dispatch_workloop_create", {0});
+    const auto group = f.call("_dispatch_group_create");
+    std::string events;
+    const auto body = f.process.install_function("test_item_body", [&](auto&, auto&) { events += 'B'; });
+    f.call("_dispatch_async_and_wait_f", {loop, 0, body});
+    require(events == "B", "workloop in a C-only process required libobjc");
+    f.rejected([&] { f.call("_dispatch_workloop_set_autorelease_frequency", {loop, 2}); },
+               "activated workloop changed frequency");
+
+    constexpr auto objc = "/usr/lib/libobjc.A.dylib";
+    bool fail_pop{};
+    static_cast<void>(f.process.install_function("_objc_autoreleasePoolPush", [&](auto& s, auto&) {
+        events += '[';
+        s.x[0] = 0x1234;
+    }, objc));
+    static_cast<void>(f.process.install_function("_objc_autoreleasePoolPop", [&](auto& s, auto&) {
+        require(s.x[0] == 0x1234, "pool popped with another token");
+        events += ']';
+        if (fail_pop) throw std::runtime_error("secondary pool failure");
+    }, objc));
+    events.clear();
+    f.call("_dispatch_async_f", {manual, 0, body});
+    f.call("_dispatch_async_f", {child, 0, body});
+    f.call("_dispatch_async_f", {child, 0, body});
+    f.call("__dispatch_main_queue_callback_4CF");
+    require(events == "B[B][B]", "drainer pooled a NEVER child or combined distinct items");
+
+    const auto block = f.process.allocate_guest(32);
+    f.engine.write64(block + 16, f.process.install_function("test_pool_failure", [&](auto&, auto&) {
+        events += 'F';
+        throw std::runtime_error("original callback failure");
+    }));
+    static_cast<void>(f.process.install_function("__Block_copy", [&](auto&, auto&) { events += 'C'; }));
+    static_cast<void>(f.process.install_function("__Block_release", [&](auto&, auto&) { events += 'R'; }));
+    events.clear();
+    fail_pop = true;
+    f.call("_dispatch_group_async", {group, child, block});
+    std::string failure;
+    try { f.call("__dispatch_main_queue_callback_4CF"); }
+    catch (const std::runtime_error& error) { failure = error.what(); }
+    require(failure.find("original callback failure") != std::string::npos && events == "C[FR]",
+            "pool cleanup skipped block disposal or masked the callback failure");
+    require(!f.call("_dispatch_group_wait", {group, 0}), "pool failure stranded a group waiter");
+    f.process.release_guest(block);
+    for (const auto object : {group, manual, child, target}) f.call("_dispatch_release", {object});
+
+    events.clear();
+    fail_pop = false;
+    const auto quit = f.process.install_function("test_pool_exit", [&](auto&, auto&) {
+        events += 'Q';
+        f.call("_dispatch_release", {loop});
+        f.process.request_exit(0);
+    });
+    f.call("_dispatch_async_and_wait_f", {loop, 0, quit});
+    require(events == "[Q", "dispatch entered the guest again after exit");
+}
+
 void test_pending_teardown() {
     std::weak_ptr<unsigned> lifetime;
     unsigned calls{};
@@ -474,7 +539,7 @@ void test_object_semantics() {
 int main() {
     try {
         test_counting_and_ownership(); test_deadlines(); test_concurrent_waiters(); test_queues(); test_object_semantics();
-        test_worker_start_failure(); test_timer_start_failure(); test_pending_teardown(); test_shutdown();
+        test_worker_start_failure(); test_timer_start_failure(); test_item_pools(); test_pending_teardown(); test_shutdown();
         std::cout << "Alchemy dispatch tests passed\n"; return 0;
     } catch (const std::exception& error) { std::cerr << error.what() << '\n'; return 1; }
 }

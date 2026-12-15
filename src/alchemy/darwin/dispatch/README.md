@@ -26,6 +26,13 @@ guest timeshare priority. A private target can raise that priority. Plain
 `dispatch_sync` preserves the caller's QoS. Nested callbacks restore the
 previous priority on return or unwind. Host thread priorities are unchanged.
 
+Queues inherit the closest explicit autorelease frequency in their target chain.
+Global queues use `NEVER` and workloops default to `WORK_ITEM`. With libobjc
+installed, `WORK_ITEM` opens a pool for each asynchronous item, each
+`dispatch_async_and_wait` invocation and each `dispatch_apply` iteration.
+The pool includes disposal of the copied block. Plain `dispatch_sync` and
+`dispatch_barrier_sync` leave the executing thread's pool unchanged.
+
 An outstanding group enter keeps the group alive through the matching leave.
 A waiter observes completion of its batch even when another batch starts
 before it wakes. Groups and semaphores send their finalizers to an explicitly
@@ -45,8 +52,9 @@ the source's finalizer may run.
 * **Host dependencies:** host threads and condition variables (through the
   guest thread pool), and the steady and system clocks.
 * **Unsupported:** other source types (`dispatch_source_create` returns
-  NULL). Per-block QoS, autorelease frequencies, workloop workgroups and QoS
-  floors are accepted as hints only. `dispatch_async_and_wait` uses the same
+  NULL). Per-block QoS, workloop workgroups and QoS floors are accepted as
+  hints only. Workloops currently execute in submission order.
+  `dispatch_async_and_wait` uses the same
   thread selection as `dispatch_sync`. Signal sources see the signals libSystem
   delivers to the process (kill/raise to itself). Process sources report child
   exit only. The SDK also declares Darwin's fork, exec and signal masks.
@@ -55,6 +63,8 @@ the source's finalizer may run.
 
 The [SDK guest](../../../../tests/sdk/dispatch.c) checks queue context, group
 and source lifetimes, finalizers and a binary pipe round-trip through dispatch
-data and an I/O channel. The [core tests](../../../../tests/alchemy_dispatch_tests.cpp) and GUI
+data and an I/O channel. The [Objective-C guest](../../../../tests/sdk/dispatch_autorelease.m)
+checks actual deallocation across nested work, inherited pools and apply iterations.
+The [core tests](../../../../tests/alchemy_dispatch_tests.cpp) and GUI
 `alchemy_gui_dispatch_api`, `alchemy_gui_dispatch_objects` and
 `alchemy_gui_dispatch_data` tests exercise the providers directly.

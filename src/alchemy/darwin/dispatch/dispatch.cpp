@@ -5,6 +5,7 @@
 #include "alchemy/darwin_threads.hpp"
 #include "alchemy/engine_adapter.hpp"
 #include "alchemy/mach_port_events.hpp"
+#include "alchemy/objc_runtime.hpp"
 
 #include <algorithm>
 #include <cstdio>
@@ -122,6 +123,7 @@ struct Dispatch : std::enable_shared_from_this<Dispatch> {
     struct Completion { bool finished{}; std::exception_ptr error; };
     using Priority = std::pair<std::uint32_t, std::int32_t>; // QoS class then relative priority
     static constexpr Priority default_priority{0x15, 0};
+    enum class Autorelease : std::uint8_t { inherit, work_item, never };
     // Guest entry points and the main-queue pump hold Dispatch while they
     // run. Internal work, tasks and timers only run through those owners.
     // They borrow this instance so undrained work cannot retain its own queue.
@@ -133,6 +135,7 @@ struct Dispatch : std::enable_shared_from_this<Dispatch> {
         std::function<void()> action;   // host work (source handlers) instead of function/context
         std::shared_ptr<Gate> gate;     // sync marker, see Gate
         bool barrier{};
+        Autorelease frequency{Autorelease::inherit};
         Priority priority{};           // filled at dequeue or carried across a queue handoff
     };
     enum class Kind { serial, concurrent, main };
@@ -166,7 +169,9 @@ struct Dispatch : std::enable_shared_from_this<Dispatch> {
         // work items of the target, so the target's serialization applies to it.
         std::uint64_t target{};
         bool inactive{};          // created from an initially-inactive attribute until dispatch_activate
-        bool fixed_target{};      // create_with_target only permits retargeting while inactive
+        bool fixed_target{};      // only permits retargeting while inactive
+        bool workloop{};
+        Autorelease frequency{Autorelease::inherit};
         bool explicit_qos{};      // queue attributes take precedence over a global target
         std::uint32_t qos{};      // the attribute's QoS class (QOS_CLASS_UNSPECIFIED 0)
         std::int32_t relative_priority{};
@@ -177,7 +182,7 @@ struct Dispatch : std::enable_shared_from_this<Dispatch> {
         Kind kind{Kind::serial};
         bool inactive{};
         std::uint32_t qos{};
-        std::uint64_t frequency{};
+        Autorelease frequency{Autorelease::inherit};
         std::int32_t relative_priority{};
         bool operator==(const Attribute&) const = default;
     };
@@ -580,6 +585,16 @@ struct Dispatch : std::enable_shared_from_this<Dispatch> {
         }
         return priority.first ? priority : default_priority;
     }
+    // Caller holds metadata. The nearest explicit choice wins, even NEVER on
+    // a child of a WORK_ITEM queue. A global target has no individual pools.
+    Autorelease queue_frequency_locked(const Queue& value) const {
+        const auto* current = &value;
+        while (current->frequency == Autorelease::inherit) {
+            if (!current->target) return Autorelease::never;
+            current = queues.at(current->target).get();
+        }
+        return current->frequency;
+    }
     // Only pending activations are prioritized. Items on a queue keep their
     // FIFO and barrier ordering, and equal-priority tasks retain arrival order.
     // False when the task will not run (the process is exiting).
@@ -700,15 +715,12 @@ struct Dispatch : std::enable_shared_from_this<Dispatch> {
     }
 
     // ---- queues -------------------------------------------------------------
-    // (An overload, not a defaulted Attribute argument: Clang needs Attribute's
-    // member initializers before Dispatch is complete.)
-    std::uint64_t new_queue(Kind kind, std::string_view label, bool immortal) {
-        return new_queue(kind, label, immortal, Attribute{});
-    }
     std::uint64_t new_queue(Kind kind, std::string_view label, bool immortal, const Attribute& attribute,
-                            std::optional<std::uint64_t> target = std::nullopt) {
+                            std::optional<std::uint64_t> target = std::nullopt, bool workloop = false) {
         auto queue = std::make_shared<Queue>();
         queue->kind = kind; queue->immortal = immortal;
+        queue->workloop = workloop;
+        queue->frequency = attribute.frequency;
         queue->qos = attribute.qos;
         queue->explicit_qos = attribute.qos != 0;
         queue->relative_priority = attribute.relative_priority;
@@ -724,7 +736,8 @@ struct Dispatch : std::enable_shared_from_this<Dispatch> {
             queues.emplace(address, queue);
             try {
                 if (target && *target) set_queue_target_locked(address, *queue, *target);
-                queue->fixed_target = target.has_value() || attribute.inactive;
+                queue->fixed_target = target.has_value() || attribute.inactive ||
+                    attribute.frequency != Autorelease::inherit;
             } catch (...) { queues.erase(address); throw; }
         } catch (...) {
             if (queue->label) process.release_guest(queue->label);
@@ -812,19 +825,43 @@ struct Dispatch : std::enable_shared_from_this<Dispatch> {
         try { operation(); }
         catch (...) { if (!error) error = std::current_exception(); }
     }
-    void finish_work(const Work& work, std::exception_ptr& error) {
+    struct ItemPool { std::uint64_t pop{}, token{}; };
+    ItemPool push_item_pool() {
+        // libdispatch can also be installed in a pure C process. Resolve the
+        // pair together before pushing, outside the queue lock, on the thread
+        // that will invoke the item. The ObjC provider owns token semantics.
+        if (exiting()) stop("dispatch autorelease pool");
+        const auto push = process.resolve(objc_library, "_objc_autoreleasePoolPush");
+        const auto pop = process.resolve(objc_library, "_objc_autoreleasePoolPop");
+        if (!push && !pop) return {};
+        if (!push || !pop || !push->address || !pop->address ||
+            push->kind != ExportKind::function || pop->kind != ExportKind::function)
+            throw std::runtime_error("incomplete Objective-C autorelease pool provider");
+        const auto token = call_address(push->address, {});
+        if (exiting()) stop("dispatch autorelease pool");
+        return {pop->address, token};
+    }
+    void pop_item_pool(ItemPool pool, std::exception_ptr& error) {
+        if (pool.pop && !exiting()) attempt(error, [&] { static_cast<void>(call_address(pool.pop, {pool.token})); });
+    }
+    void finish_work(const Work& work, ItemPool pool, std::exception_ptr& error) {
         // A stopped guest must not run further dispose or notification callbacks.
         if (work.block && !exiting()) attempt(error, [&] { discard(work); });
+        // The copied block's dispose helpers and the group leave both belong
+        // to the item. A deallocator can itself wait for the group to finish.
         if (work.group && !exiting()) attempt(error, [&] { leave(work.group); });
+        pop_item_pool(pool, error);
     }
     void execute(const Work& work) {
         const ActivePriority scope(process, work.priority);
         std::exception_ptr error;
+        ItemPool pool;
         attempt(error, [&] {
+            if (work.frequency == Autorelease::work_item) pool = push_item_pool();
             if (work.action) work.action();
             else static_cast<void>(call_address(work.function, {work.context}));
         });
-        finish_work(work, error);
+        finish_work(work, pool, error);
         if (error) std::rethrow_exception(error);
     }
 
@@ -900,6 +937,9 @@ struct Dispatch : std::enable_shared_from_this<Dispatch> {
                     // item is queued, even if its own worker fails to start.
                     Work work;
                     work.priority = priority;
+                    // This is a drainer, not a submitted callback. Each child
+                    // item determines its own policy from its target chain.
+                    work.frequency = Autorelease::never;
                     work.action = std::move(task);
                     async(target, std::move(work), &submitted);
                 } else if (!start_task(std::move(task), priority)) break;
@@ -931,7 +971,7 @@ struct Dispatch : std::enable_shared_from_this<Dispatch> {
             start = wanted(*value);
         } catch (...) {
             auto error = std::current_exception();
-            finish_work(work, error);
+            finish_work(work, {}, error);
             throw;
         }
         // Global sync runs inline. Only the main queue and private queues
@@ -997,6 +1037,7 @@ struct Dispatch : std::enable_shared_from_this<Dispatch> {
                     value->owner = self;
                 }
                 if (!work.priority.first) work.priority = queue_priority_locked(*value);
+                if (work.frequency == Autorelease::inherit) work.frequency = queue_frequency_locked(*value);
                 draining[self] = address;
             }
             std::exception_ptr error;
@@ -1091,9 +1132,12 @@ struct Dispatch : std::enable_shared_from_this<Dispatch> {
             // Only async-and-wait adopts the queue's attributes. A plain sync
             // that must cross to a target thread carries the caller's QoS.
             if (mode == WaitMode::async_and_wait) work.priority = queue_priority_locked(*value);
-            else if (targeted || value->kind == Kind::main)
-                work.priority = caller->dispatch_qos ? Priority{caller->dispatch_qos, caller->dispatch_relative}
-                                                     : Priority{caller->requested_qos, caller->requested_relative};
+            else {
+                work.frequency = Autorelease::never;
+                if (targeted || value->kind == Kind::main)
+                    work.priority = caller->dispatch_qos ? Priority{caller->dispatch_qos, caller->dispatch_relative}
+                                                         : Priority{caller->requested_qos, caller->requested_relative};
+            }
         }
         if (targeted || value->kind == Kind::main) {
             // Work executed on another thread must wake the submitter even
@@ -1128,6 +1172,7 @@ struct Dispatch : std::enable_shared_from_this<Dispatch> {
                 if (exiting()) { lock.unlock(); stop("dispatch_sync"); }
             }
             value->owner = self;
+            if (work.frequency == Autorelease::inherit) work.frequency = queue_frequency_locked(*value);
         }
         run_inline(address, *value, work, false);
     }
@@ -1181,6 +1226,7 @@ struct Dispatch : std::enable_shared_from_this<Dispatch> {
                 value->changed.wait_for(lock, poll_period);
                 if (exiting()) { lock.unlock(); stop("dispatch_sync onto a concurrent queue"); }
             }
+            if (work.frequency == Autorelease::inherit) work.frequency = queue_frequency_locked(*value);
         }
         run_inline(address, *value, work, barrier);
     }
@@ -1200,6 +1246,7 @@ struct Dispatch : std::enable_shared_from_this<Dispatch> {
                 if (value->items.empty() || value->suspended || exiting()) break;
                 work = value->dequeue();
                 if (!work.priority.first) work.priority = queue_priority_locked(*value);
+                if (work.frequency == Autorelease::inherit) work.frequency = queue_frequency_locked(*value);
             }
             if (!entered) entered.emplace(*this, main_queue);
             std::exception_ptr error;
@@ -1471,6 +1518,7 @@ struct Dispatch : std::enable_shared_from_this<Dispatch> {
         // and serial work on the queue or any of its targets. Hold this slot
         // until every helper has finished with the caller's block or context.
         Work batch;
+        batch.frequency = Autorelease::never; // the work items are the individual iterations
         batch.action = [this, iterations, address, function, context, block] {
             apply_on_queue(iterations, address, function, context, block);
         };
@@ -1478,10 +1526,6 @@ struct Dispatch : std::enable_shared_from_this<Dispatch> {
     }
     void apply_on_queue(std::uint64_t iterations, std::uint64_t address, std::uint64_t function,
                         std::uint64_t context, std::uint64_t block) {
-        const auto invoke = [this, function, context, block](std::uint64_t index) {
-            if (block) static_cast<void>(call_address(process.calling_engine().read64(block + 16), {block, index}));
-            else static_cast<void>(call_address(function, {context, index}));
-        };
         // As libdispatch, a nested dispatch_apply shares the threads: it gets the
         // CPUs divided by the iterations of the applies around it (at least the
         // caller, which then runs everything inline). Every helper of a nested
@@ -1491,8 +1535,10 @@ struct Dispatch : std::enable_shared_from_this<Dispatch> {
         auto share = std::max<std::uint64_t>(1, default_width / enclosing);
         const auto caller = process.current_thread();
         const Priority priority{caller->dispatch_qos, caller->dispatch_relative};
+        bool per_item{};
         {
             std::lock_guard lock(metadata);
+            per_item = queue_frequency_locked(*queues.at(address)) == Autorelease::work_item;
             for (auto current = address; current;) {
                 const auto& value = *queues.at(current);
                 if (value.kind != Kind::concurrent) share = 1;
@@ -1500,6 +1546,18 @@ struct Dispatch : std::enable_shared_from_this<Dispatch> {
                 current = value.target;
             }
         }
+        const auto invoke = [this, function, context, block, per_item](std::uint64_t index) {
+            const auto body = [&] {
+                if (block) static_cast<void>(call_address(process.calling_engine().read64(block + 16), {block, index}));
+                else static_cast<void>(call_address(function, {context, index}));
+            };
+            if (!per_item) return body();
+            const auto pool = push_item_pool();
+            std::exception_ptr error;
+            attempt(error, body);
+            pop_item_pool(pool, error);
+            if (error) std::rethrow_exception(error);
+        };
         const auto helpers = std::min<std::uint64_t>(share - 1, iterations - 1);
         constexpr auto max_nesting = std::uint64_t{1} << 32;
         const auto nested = iterations > max_nesting / enclosing ? max_nesting : enclosing * iterations;
@@ -2065,7 +2123,7 @@ struct Dispatch : std::enable_shared_from_this<Dispatch> {
     // The attribute object for `value`: the shared serial or concurrent one when it adds nothing,
     // else one made once per combination (attributes are never released).
     std::uint64_t attribute_for(const Attribute& value) {
-        if (!value.inactive && !value.qos && !value.frequency)
+        if (!value.inactive && !value.qos && value.frequency == Autorelease::inherit)
             return value.kind == Kind::concurrent ? concurrent_attribute : serial_attribute;
         std::lock_guard lock(metadata);
         for (const auto& [address, existing] : attributes)
@@ -2270,7 +2328,6 @@ void Dispatch::install_queues() {
     for (const auto name : {"_dispatch_queue_create_with_target", "_dispatch_queue_create_with_target$V2"})
         install(name, [create_queue](auto& self, auto& s, auto& m) { return create_queue(self, s, m, s.x[2]); });
     // QoS orders pending guest tasks without changing the host thread scheduler.
-    // The autorelease frequency is kept (Alchemy runs each item in a pool).
     // An initially-inactive queue holds its work until dispatch_activate.
     install("_dispatch_queue_attr_make_with_qos_class", [](auto& self, auto& s, auto&) {
         auto attribute = self.attribute_of(s.x[0]);
@@ -2291,7 +2348,7 @@ void Dispatch::install_queues() {
     install("_dispatch_queue_attr_make_with_autorelease_frequency", [](auto& self, auto& s, auto&) {
         auto attribute = self.attribute_of(s.x[0]);
         if (s.x[1] > 2) return std::uint64_t{0};   // INHERIT 0, WORK_ITEM 1, NEVER 2
-        attribute.frequency = s.x[1];
+        attribute.frequency = static_cast<Autorelease>(s.x[1]);
         return self.attribute_for(attribute);
     });
     // dispatch_queue_t dispatch_get_current_queue(void) (deprecated): the queue whose work runs
@@ -2318,21 +2375,32 @@ void Dispatch::install_queues() {
         });
     // Workloops run their work one item at a time, in submission order (QoS is not modelled):
     // a serial queue.
-    install("_dispatch_workloop_create", [](auto& self, auto& s, auto& m) {
-        std::string label;
-        if (s.x[0]) { const auto bytes = m.read_string(s.x[0], 1, 4096); label.assign(bytes.begin(), bytes.end()); }
-        return self.new_queue(Kind::serial, label, false);
-    });
-    install("_dispatch_workloop_create_inactive", [](auto& self, auto& s, auto& m) {
+    const auto create_workloop = [](auto& self, auto& s, auto& m, bool inactive) {
         std::string label;
         if (s.x[0]) { const auto bytes = m.read_string(s.x[0], 1, 4096); label.assign(bytes.begin(), bytes.end()); }
         Attribute attribute;
-        attribute.inactive = true;
-        return self.new_queue(Kind::serial, label, false, attribute);
+        attribute.inactive = inactive;
+        attribute.frequency = Autorelease::work_item;
+        return self.new_queue(Kind::serial, label, false, attribute, std::nullopt, true);
+    };
+    install("_dispatch_workloop_create", [create_workloop](auto& self, auto& s, auto& m) {
+        return create_workloop(self, s, m, false);
     });
-    // Autorelease frequency and os_workgroup membership are scheduling properties here.
-    for (const auto name : {"_dispatch_workloop_set_autorelease_frequency", "_dispatch_workloop_set_os_workgroup"})
-        install(name, [](auto& self, auto& s, auto&) { static_cast<void>(self.queue(s.x[0])); return std::uint64_t{0}; });
+    install("_dispatch_workloop_create_inactive", [create_workloop](auto& self, auto& s, auto& m) {
+        return create_workloop(self, s, m, true);
+    });
+    install("_dispatch_workloop_set_autorelease_frequency", [](auto& self, auto& s, auto&) {
+        std::lock_guard lock(self.metadata);
+        const auto value = self.queue_locked(s.x[0]);
+        if (!value->workloop || !value->inactive || s.x[1] > 2)
+            throw std::runtime_error("invalid dispatch workloop autorelease configuration");
+        value->frequency = s.x[1] == 1 ? Autorelease::work_item : Autorelease::never;
+        return std::uint64_t{0};
+    });
+    install("_dispatch_workloop_set_os_workgroup", [](auto& self, auto& s, auto&) {
+        static_cast<void>(self.queue(s.x[0]));
+        return std::uint64_t{0};
+    });
     // dispatch_assert_queue / _barrier / _not (and the $V2 entry points): a failed assertion
     // stops, as libdispatch crashes.
     const auto assertion = [](auto& self, std::uint64_t address, std::string_view what) {
