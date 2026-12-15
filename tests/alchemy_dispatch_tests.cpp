@@ -241,6 +241,8 @@ void test_timer_start_failure() {
     require(calls == 2 && releases == 4, "timer retry lost or duplicated work");
 
     f.process.request_exit(0);
+    f.process.request_exit(2);
+    require(f.process.requested_exit() == 0, "a later request replaced a successful process exit");
     submit(); // EAGAIN during shutdown drops the work without throwing.
     require(copies == 5 && releases == 5 && refs() == 1, "exiting timer leaked pending work");
     f.call("_dispatch_release", {queue});
@@ -284,20 +286,26 @@ void test_pending_teardown() {
 
 void test_shutdown() {
     Fixture f;
+    require(!f.process.requested_exit(), "new process already reported an exit");
     const auto semaphore = f.call("_dispatch_semaphore_create", {0});
     auto worker = f.engine.fork_thread(0, 0);
     const auto wait = f.symbol("_dispatch_semaphore_wait");
+    std::atomic<unsigned> published{};
     auto result = std::async(std::launch::async, [&] {
         const std::array arguments{semaphore, forever};
         // Workers unwind with GuestThreadStop; their pthread wrapper ends them without an error.
         try { static_cast<void>(worker->invoke_callback(wait, arguments)); }
-        catch (const alchemy::GuestThreadStop&) { return true; }
+        catch (const alchemy::GuestThreadStop&) {
+            return f.process.requested_exit() == 1 && published.load(std::memory_order_relaxed) == 42;
+        }
         catch (...) { return false; }
         return false;
     });
+    published.store(42, std::memory_order_relaxed);
     f.process.request_exit(1);
+    f.process.request_exit(2);
     require(result.wait_for(std::chrono::seconds(2)) == std::future_status::ready && result.get(),
-        "dispatch shutdown did not stop the blocked worker");
+        "dispatch worker did not observe the first published shutdown");
     static_cast<void>(f.call("_dispatch_release", {semaphore}));
 }
 

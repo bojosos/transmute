@@ -1039,6 +1039,9 @@ void ProcessContext::request_exit(std::uint32_t status) {
 }
 
 std::optional<std::uint32_t> ProcessContext::requested_exit() const {
+    // Dispatch workers and blocking services poll this even when no exit
+    // is pending. request_exit publishes the first status, including 0.
+    if (!exiting_.load(std::memory_order_acquire)) return std::nullopt;
     std::lock_guard lock(mutex_);
     return exit_;
 }
