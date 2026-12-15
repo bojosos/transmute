@@ -224,11 +224,24 @@ static int euc_conversions(void) {
         if (mbrlen("\x80", 1, NULL) != (size_t)-1 || errno != EILSEQ) return 96;
         if (width == 2 && (mbrlen("\x8e\xa1", 2, NULL) != (size_t)-1 ||
                            mbrlen("\x8f\xa1\xa1", 3, NULL) != (size_t)-1)) return 97;
+        // GB2312 中, KS X 1001 가 and JIS X 0208 あ, respectively.
+        const wchar_t letter[] = {0xd6d0, 0xb0a1, 0xa4a2};
+        if (!iswalpha(letter[i]) || !iswprint(letter[i]) || wcwidth(letter[i]) != 2) return 110;
     }
 
     locale_t japanese = newlocale(LC_CTYPE_MASK, "ja_JP.eucJP", NULL);
     if (!japanese || !setlocale(LC_CTYPE, "ko_KR.eucKR") || MB_CUR_MAX_L(japanese) != 3 ||
         strcmp(nl_langinfo_l(CODESET, japanese), "eucJP")) return 98;
+    // Full-width Latin B and half-width kana. A case change must map
+    // back to a packed EUC character; the guest never sees a Unicode ID.
+    const wchar_t columns[] = {L'x', 0xa3c2, 0x8eb6, 0};
+    if (!iswupper_l(columns[1], japanese) || iswlower_l(columns[1], japanese) ||
+        !iswctype_l(columns[1], wctype("upper"), japanese) || towlower_l(columns[1], japanese) != 0xa3e2 ||
+        towupper_l(0xa3e2, japanese) != columns[1] || !iswalpha_l(columns[2], japanese) ||
+        wcwidth_l(columns[1], japanese) != 2 || wcwidth_l(columns[2], japanese) != 1 ||
+        wcswidth_l(columns, 2, japanese) != 3 || wcswidth_l(columns, 4, japanese) != 4) return 111;
+    if (iswprint_l(0x8fa1, japanese) || wcwidth_l(0x8fa1, japanese) != -1 ||
+        towlower_l(0x8fa1, japanese) != 0x8fa1 || wcwidth(0x8eb6) != -1) return 112;
     const char bytes[] = "\x8f\xa2\x23\x8e""Q\xa1\x21";
     const wchar_t codes[] = {0x8fa223, 0x8e51, 0xa121, 0};
     mbstate_t state = {0};

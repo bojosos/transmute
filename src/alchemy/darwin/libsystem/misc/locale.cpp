@@ -108,6 +108,16 @@ std::uint32_t character_flags(std::uint32_t value, bool utf8 = false) {
     const bool latin1_lower = (value >= 0x00DF && value <= 0x00F6) || (value >= 0x00F8 && value <= 0x00FF);
     if (latin1_upper) { flags |= 0x100 | 0x8000; return flags; }
     if (latin1_lower) { flags |= 0x100 | 0x1000; return flags; }
+    // ICU UCharCategory also covers uncased letters outside the main CJK
+    // blocks, such as half-width kana. They have no upper/lower mapping.
+    const auto* api = host::icu::api();
+    if (api) {
+        const auto category = api->u_getIntPropertyValue(static_cast<host::icu::UChar32>(value), host::icu::general_category);
+        constexpr int upper_letter = 1, lower_letter = 2, modifier_letter = 4, other_letter = 5;
+        if (category == upper_letter) return flags | 0x100 | 0x8000;
+        if (category == lower_letter) return flags | 0x100 | 0x1000;
+        if (category == modifier_letter || category == other_letter) return flags | 0x100;
+    }
     // General Unicode case detection via host::locale::map when available.
     std::u16string u16;
     if (value <= 0xFFFF) u16.push_back(static_cast<char16_t>(value));
@@ -121,8 +131,8 @@ std::uint32_t character_flags(std::uint32_t value, bool utf8 = false) {
     if (lo && *lo != u16) { flags |= 0x100 | 0x8000; return flags; }
     if (hi && *hi != u16) { flags |= 0x100 | 0x1000; return flags; }
     // Non-cased Unicode letter blocks (CJK, Hiragana, Katakana, Hangul, Hebrew, Arabic).
-    if ((value >= 0x0590 && value <= 0x06FF) || (value >= 0x3040 && value <= 0x30FF) ||
-        (value >= 0x4E00 && value <= 0x9FFF) || (value >= 0xAC00 && value <= 0xD7A3)) {
+    if (!api && ((value >= 0x0590 && value <= 0x06FF) || (value >= 0x3040 && value <= 0x30FF) ||
+        (value >= 0x4E00 && value <= 0x9FFF) || (value >= 0xAC00 && value <= 0xD7A3))) {
         flags |= 0x100;
     } else if (value <= 0x00BF) {
         flags |= 0x2000; // Latin-1 punctuation/symbols
@@ -187,13 +197,13 @@ bool uses_comma_decimal(std::string_view numeric_locale) noexcept {
            numeric_locale.starts_with("es_") || numeric_locale.starts_with("ru_");
 }
 
-enum class Encoding { single_byte, utf8, euc_pair, euc_jp };
+enum class Encoding { single_byte, utf8, euc_cn, euc_kr, euc_jp };
 
 constexpr std::uint32_t max_width(Encoding encoding) {
     switch (encoding) {
     case Encoding::utf8: return 4;
     case Encoding::euc_jp: return 3;
-    case Encoding::euc_pair: return 2;
+    case Encoding::euc_cn: case Encoding::euc_kr: return 2;
     default: return 1;
     }
 }
@@ -319,7 +329,7 @@ std::uint64_t decode_character(ProcessContext& context, transmute::GuestMemory& 
     if (!n) return UINT64_MAX - 1;
     std::uint64_t consumed = 0;
     if (!st.remaining) {
-        const std::uint8_t lead = src ? m.read8(src) : 0;
+        const auto lead = src ? m.read8(src) : std::uint8_t{0};
         st.cp = lead;
         st.remaining = euc_width(encoding, lead) - 1;
         ++consumed;
@@ -377,6 +387,93 @@ std::size_t encode_character(Encoding encoding, std::uint32_t wc, std::array<std
     return width;
 }
 
+// Only character properties require Unicode. Keep the packed byte codec
+// above independent of ICU's repertoire, including structurally valid but
+// unassigned EUC positions. Never substitute a printable replacement rune.
+class EucConverter {
+public:
+    explicit EucConverter(const char* name) {
+        if (!api) return;
+        host::icu::UErrorCode error = 0;
+        converter = api->ucnv_open(name, &error);
+        if (converter && !host::icu::failure(error)) {
+            api->ucnv_setToUCallBack(converter, api->UCNV_TO_U_CALLBACK_STOP, nullptr, nullptr, nullptr, &error);
+            api->ucnv_setFromUCallBack(converter, api->UCNV_FROM_U_CALLBACK_STOP, nullptr, nullptr, nullptr, &error);
+        }
+        if (converter && host::icu::failure(error)) {
+            api->ucnv_close(converter);
+            converter = nullptr;
+        }
+    }
+    ~EucConverter() { if (converter) api->ucnv_close(converter); }
+    EucConverter(const EucConverter&) = delete;
+    EucConverter& operator=(const EucConverter&) = delete;
+
+    std::optional<std::uint32_t> scalar(Encoding encoding, std::uint32_t packed) const {
+        if (!converter) return {};
+        std::array<std::uint8_t, 4> bytes{};
+        std::size_t length;
+        try { length = encode_character(encoding, packed, bytes); }
+        catch (const LocaleError&) { return {}; }
+        host::icu::UErrorCode error = 0;
+        host::icu::UChar units[3]{};
+        const auto size = api->ucnv_toUChars(converter, units, 3, reinterpret_cast<const char*>(bytes.data()),
+                                              static_cast<std::int32_t>(length), &error);
+        if (host::icu::failure(error)) return {};
+        if (size == 1 && (units[0] < 0xd800 || units[0] > 0xdfff)) return units[0];
+        if (size == 2 && units[0] >= 0xd800 && units[0] <= 0xdbff && units[1] >= 0xdc00 && units[1] <= 0xdfff)
+            return 0x10000U + ((units[0] - 0xd800U) << 10) + (units[1] - 0xdc00U);
+        return {};
+    }
+
+    std::uint32_t mapped(Encoding encoding, std::uint32_t value, std::uint32_t original) const {
+        if (value <= 127) return value;
+        if (!converter || value > 0xffff) return original;
+        const host::icu::UChar unit = static_cast<host::icu::UChar>(value);
+        const auto* source = &unit;
+        char bytes[4]{};
+        auto* out = bytes;
+        host::icu::UErrorCode error = 0;
+        api->ucnv_reset(converter);
+        api->ucnv_fromUnicode(converter, &out, bytes + sizeof bytes, &source, &unit + 1, nullptr, true, &error);
+        if (host::icu::failure(error) || source != &unit + 1 || out == bytes) return original;
+        std::uint32_t packed = 0;
+        for (auto* p = bytes; p != out; ++p) packed = (packed << 8) | static_cast<unsigned char>(*p);
+        // Some host tables also describe extensions of EUC. Require a
+        // single representable Darwin character and a lossless mapping.
+        return scalar(encoding, packed) == value ? packed : original;
+    }
+private:
+    const host::icu::Api* api = host::icu::api();
+    host::icu::UConverter* converter{};
+};
+
+const EucConverter* euc_converter(Encoding encoding) {
+    // Converters own mutable ICU state, never guest state. The whole-string
+    // ICU conversion resets before each character on this host thread.
+    switch (encoding) {
+    case Encoding::euc_jp: { thread_local const EucConverter jp("EUC-JP"); return &jp; }
+    case Encoding::euc_cn: { thread_local const EucConverter cn("GB2312"); return &cn; }
+    case Encoding::euc_kr: { thread_local const EucConverter kr("EUC-KR"); return &kr; }
+    default: return nullptr;
+    }
+}
+
+struct LocaleCharacter {
+    std::uint32_t value;
+    bool extended;
+    Encoding encoding = Encoding::single_byte;
+    const EucConverter* converter{};
+
+    std::uint32_t flags() const { return character_flags(value, extended); }
+    int width() const { return column_width(value, extended); }
+    std::uint32_t map_case(std::uint32_t original, bool upper) const {
+        const auto mapped = unicode_case_map(value, upper, extended);
+        if (!converter) return mapped;
+        return mapped == value ? original : converter->mapped(encoding, mapped, original);
+    }
+};
+
 // Darwin's xlocale mask places MESSAGES before MONETARY. setlocale and
 // the categories array instead place it last.
 constexpr std::array<unsigned, 6> category_for_bit{0, 1, 5, 2, 3, 4};
@@ -390,13 +487,21 @@ struct LocaleData {
     Encoding encoding() const noexcept {
         if (utf8_ctype()) return Encoding::utf8;
         if (categories[1] == "ja_JP.eucJP") return Encoding::euc_jp;
-        if (categories[1] == "zh_CN.eucCN" || categories[1] == "ko_KR.eucKR") return Encoding::euc_pair;
+        if (categories[1] == "zh_CN.eucCN") return Encoding::euc_cn;
+        if (categories[1] == "ko_KR.eucKR") return Encoding::euc_kr;
         return Encoding::single_byte;
     }
     bool latin1_ctype() const noexcept { return categories[1].ends_with(".ISO8859-1"); }
     bool german_messages() const noexcept { return categories[5].starts_with("de_DE."); }
-    bool extended_character(std::uint32_t value, bool wide) const noexcept {
-        return (wide && utf8_ctype()) || (value <= 255 && latin1_ctype());
+    LocaleCharacter character(std::uint32_t value, bool wide) const {
+        if (wide && value > 127) {
+            const auto code = encoding();
+            if (const auto* converter = euc_converter(code)) {
+                if (const auto scalar = converter->scalar(code, value)) return {*scalar, true, code, converter};
+                return {value, false};
+            }
+        }
+        return {value, (wide && utf8_ctype()) || (value <= 255 && latin1_ctype())};
     }
     bool binary_collation() const noexcept { return categories[0] == "C" || categories[0] == "C.UTF-8"; }
 };
@@ -661,12 +766,12 @@ public:
         return snapshot_locale(handle, localized).utf8_ctype();
     }
 
-    bool extended_character(std::uint32_t value, bool wide, std::uint64_t handle = 0, bool localized = false) {
+    LocaleCharacter character(std::uint32_t value, bool wide, std::uint64_t handle = 0, bool localized = false) {
         if (value < 128) {
             if (localized) check_locale(handle);
-            return false;
+            return {value, false};
         }
-        return snapshot_locale(handle, localized).extended_character(value, wide);
+        return snapshot_locale(handle, localized).character(value, wide);
     }
 
     std::uint64_t allocate_locale() {
@@ -1152,15 +1257,15 @@ DarwinLocaleServices install_darwin_locale(ProcessContext& context) {
     for (const auto& [name, mask] : classifications) for (const auto wide : {false, true}) for (const auto localized : {false, true}) {
         install(context, std::string(wide ? "_isw" : "_is") + name + (localized ? "_l" : ""), [state, wide, localized, mask](auto& s, auto&) {
             const auto c = static_cast<std::uint32_t>(s.x[0]);
-            const bool extended = state->extended_character(c, wide, localized ? s.x[1] : 0, localized);
-            return static_cast<std::uint64_t>((character_flags(c, extended) & mask) != 0);
+            const auto character = state->character(c, wide, localized ? s.x[1] : 0, localized);
+            return static_cast<std::uint64_t>((character.flags() & mask) != 0);
         });
     }
     for (const auto upper : {false, true}) for (const auto wide : {false, true}) for (const auto localized : {false, true})
         install(context, std::string(wide ? "_tow" : "_to") + (upper ? "upper" : "lower") + (localized ? "_l" : ""), [state, upper, wide, localized](auto& s, auto&) {
             const auto c = static_cast<std::uint32_t>(s.x[0]);
-            const bool extended = state->extended_character(c, wide, localized ? s.x[1] : 0, localized);
-            const auto mapped = unicode_case_map(c, upper, extended);
+            const auto character = state->character(c, wide, localized ? s.x[1] : 0, localized);
+            const auto mapped = character.map_case(c, upper);
             return static_cast<std::uint64_t>(!wide && mapped > 255 ? c : mapped);
         });
     install(context, "_wctype", [classifications](auto& s, auto& m) {
@@ -1170,38 +1275,40 @@ DarwinLocaleServices install_darwin_locale(ProcessContext& context) {
     });
     for (const auto localized : {false, true}) install(context, localized ? "_iswctype_l" : "_iswctype", [state, localized](auto& s, auto&) {
         const auto c = static_cast<std::uint32_t>(s.x[0]);
-        const bool extended = state->extended_character(c, true, localized ? s.x[2] : 0, localized);
-        return static_cast<std::uint64_t>((character_flags(c, extended) & s.x[1]) != 0);
+        const auto character = state->character(c, true, localized ? s.x[2] : 0, localized);
+        return static_cast<std::uint64_t>((character.flags() & s.x[1]) != 0);
     });
     install(context, "_isascii", [](auto& s, auto&) { return static_cast<std::uint64_t>(s.x[0] <= 127); });
-    install(context, "_wcwidth", [state](auto& s, auto&) {
-        const auto c = static_cast<std::uint32_t>(s.x[0]);
-        return static_cast<std::uint64_t>(column_width(c, state->extended_character(c, true)));
-    });
-    install(context, "_wcswidth", [state](auto& s, auto& m) -> std::uint64_t {
-        const auto data = state->snapshot_locale(0, false);
-        std::uint64_t total = 0;
-        for (std::uint64_t at = 0; at < s.x[1]; ++at) {
-            const auto c = m.read32(checked(s.x[0], at * 4));
-            if (!c) break;
-            const auto width = column_width(c, data.extended_character(c, true));
-            if (width < 0) return UINT64_MAX;
-            total += static_cast<unsigned>(width);
-            if (total > INT_MAX) throw LocaleError{84}; // EOVERFLOW
-        }
-        return total;
-    });
+    for (const bool localized : {false, true}) {
+        install(context, localized ? "_wcwidth_l" : "_wcwidth", [state, localized](auto& s, auto&) {
+            const auto c = static_cast<std::uint32_t>(s.x[0]);
+            return static_cast<std::uint64_t>(state->character(c, true, localized ? s.x[1] : 0, localized).width());
+        });
+        install(context, localized ? "_wcswidth_l" : "_wcswidth", [state, localized](auto& s, auto& m) -> std::uint64_t {
+            const auto data = state->snapshot_locale(localized ? s.x[2] : 0, localized);
+            std::uint64_t total = 0;
+            for (std::uint64_t at = 0; at < s.x[1]; ++at) {
+                const auto c = m.read32(checked(s.x[0], at * 4));
+                if (!c) break;
+                const auto width = data.character(c, true).width();
+                if (width < 0) return UINT64_MAX;
+                total += static_cast<unsigned>(width);
+                if (total > INT_MAX) throw LocaleError{84}; // EOVERFLOW
+            }
+            return total;
+        });
+    }
     install(context, "___maskrune", [state](auto& s, auto&) {
         const auto c = static_cast<std::uint32_t>(s.x[0]);
-        return static_cast<std::uint64_t>(character_flags(c, state->extended_character(c, true))) & s.x[1];
+        return static_cast<std::uint64_t>(state->character(c, true).flags()) & s.x[1];
     });
     install(context, "___tolower", [state](auto& s, auto&) {
         const auto c = static_cast<std::uint32_t>(s.x[0]);
-        return static_cast<std::uint64_t>(unicode_case_map(c, false, state->extended_character(c, true)));
+        return static_cast<std::uint64_t>(state->character(c, true).map_case(c, false));
     });
     install(context, "___toupper", [state](auto& s, auto&) {
         const auto c = static_cast<std::uint32_t>(s.x[0]);
-        return static_cast<std::uint64_t>(unicode_case_map(c, true, state->extended_character(c, true)));
+        return static_cast<std::uint64_t>(state->character(c, true).map_case(c, true));
     });
     install(context, "_toascii", [](auto& s, auto&) { return s.x[0] & 127; });
     // Darwin's unsuffixed lookup takes bytes. The explicit-locale entry

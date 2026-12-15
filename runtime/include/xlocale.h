@@ -28,6 +28,8 @@ ALCHEMY_WCTYPE_LOCALE(iswspace) ALCHEMY_WCTYPE_LOCALE(iswupper) ALCHEMY_WCTYPE_L
 #undef ALCHEMY_WCTYPE_LOCALE
 wint_t towlower_l(wint_t, locale_t); wint_t towupper_l(wint_t, locale_t);
 int iswctype_l(wint_t, wctype_t, locale_t);
+int wcwidth_l(wchar_t, locale_t);
+int wcswidth_l(const wchar_t*, size_t, locale_t);
 int strcoll_l(const char*, const char*, locale_t);
 size_t strxfrm_l(char*, const char*, size_t, locale_t);
 int wcscoll_l(const wchar_t*, const wchar_t*, locale_t);
