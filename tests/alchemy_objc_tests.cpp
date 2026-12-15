@@ -2276,6 +2276,41 @@ void test_swift_class_copies(Address kind) {
     f.call("_objc_disposeClassPair", {child});
     require(!storage_size(child) && !storage_size(child_meta), "disposed Swift metadata still belongs to malloc");
 }
+void test_sync_diagnostics() {
+    const Option errors{"OBJC_DEBUG_SYNC_ERRORS"}, nil_sync{"OBJC_DEBUG_NIL_SYNC"}, halt{"OBJC_DEBUG_DONT_CRASH"};
+    errors.set("Fault");
+    nil_sync.set("wArN");
+    halt.set("ON");
+    std::string log;
+    {
+        Fixture f(&log);
+        static_cast<void>(f.process.install_function("_getpid", [](auto& s, auto&) { s.x[0] = 123; }));
+        // Settings are read when this runtime starts. Later environment
+        // changes must only affect subsequent guests.
+        errors.set("hAlT");
+        nil_sync.set("off");
+        for (int i = 0; i != 10; ++i)
+            require(f.call("_objc_sync_exit", {0x1234}) == UINT64_MAX, "sync error was hidden");
+        require(log.starts_with("objc[123]: objc_sync_exit(0x1234) returned error -1\n") &&
+                std::count(log.begin(), log.end(), '\n') == 10, "missing or duplicated sync diagnostics");
+        log.clear();
+        require(f.call("_objc_sync_enter", {0}) == 0 && f.call("_objc_sync_try_enter", {0}) == 1 &&
+                f.call("_objc_sync_exit", {0}) == 0 && std::count(log.begin(), log.end(), '\n') == 2 &&
+                log.find("NIL SYNC DEBUG") != log.npos, "nil synchronization diagnostics");
+    }
+    log.clear();
+    Fixture f(&log);
+    static_cast<void>(f.process.install_function("_getpid", [](auto& s, auto&) { s.x[0] = 321; }));
+    require(f.call("_objc_sync_enter", {0}) == 0 && log.empty(), "disabled nil synchronization warning");
+    bool stopped = false;
+    try { static_cast<void>(f.call("_objc_sync_exit", {0x4321})); }
+    catch (const std::runtime_error& error) {
+        stopped = std::string_view(error.what()).find("objc_sync_exit") != std::string_view::npos;
+    }
+    require(stopped && log == "objc[321]: objc_sync_exit(0x4321) returned error -1\nobjc[321]: HALTED\n",
+            "fatal synchronization must halt only the guest");
+}
+
 void test_custom_method_diagnostics() {
     const Option rr{"OBJC_PRINT_CUSTOM_RR"}, awz{"OBJC_PRINT_CUSTOM_AWZ"}, core{"OBJC_PRINT_CUSTOM_CORE"};
     rr.set("YES"); awz.set("YES"); core.set("YES");
@@ -3213,6 +3248,7 @@ int main() {
         test_patch_class_root();
         test_ivar_sliding();
         test_swift_class_copies(1); test_swift_class_copies(2);
+        test_sync_diagnostics();
         test_custom_method_diagnostics();
         test_optimized_class_lookup();
         test_fork_class_state();

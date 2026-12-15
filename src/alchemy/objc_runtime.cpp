@@ -143,23 +143,32 @@ std::string host_environment(const char* name) {
     return value;
 }
 
-bool enabled_option(std::string value) {
+enum class DiagnosticMode { off, report, fatal };
+
+DiagnosticMode parse_option(std::string value) {
     for (auto& ch : value) ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
-    return value == "yes" || value == "true" || value == "on" || value == "warn" ||
-           value == "1" || value == "y" || value == "fault" || value == "fatal" ||
-           value == "halt" || value == "stochastic-fault" || value == "stochasticfault";
+    if (value == "fatal" || value == "halt") return DiagnosticMode::fatal;
+    // Darwin's fault modes still log the diagnostic. Alchemy does not
+    // submit host crash reports for guest runtime errors.
+    if (value == "yes" || value == "true" || value == "on" || value == "warn" ||
+        value == "1" || value == "y" || value == "fault" ||
+        value == "stochastic-fault" || value == "stochasticfault") return DiagnosticMode::report;
+    return DiagnosticMode::off;
 }
 
-bool print_option(std::string_view name) {
-    const auto value = host::process::environment(name);
-    return value && enabled_option(*value);
-}
-
-bool isa_option(const ProcessContext& process, std::string_view name) {
+DiagnosticMode debug_option(const ProcessContext& process, std::string_view name,
+                            DiagnosticMode fallback = DiagnosticMode::off) {
     for (const auto& entry : process.environment)
         if (entry.size() > name.size() && entry[name.size()] == '=' && entry.starts_with(name))
-            return enabled_option(entry.substr(name.size() + 1));
-    return !process.child_launch && print_option(name);
+            return parse_option(entry.substr(name.size() + 1));
+    if (!process.child_launch) {
+        if (const auto value = host::process::environment(name)) return parse_option(*value);
+    }
+    return fallback;
+}
+
+bool enabled_option(const ProcessContext& process, std::string_view name) {
+    return debug_option(process, name) != DiagnosticMode::off;
 }
 
 // ALCHEMY_TRACE_OBJC=<comma-separated class-name prefixes>, "*" for all.
@@ -503,11 +512,16 @@ struct ObjcRuntime::Impl {
     Address send{}, send_super{}, send_super2{}, nil{}, cleanup{};
     std::atomic<bool> has_custom_dealloc_initiation{};
     Address root_allows_weak{}, root_retain_weak{}, root_is_deallocating{}, root_try_retain{};
-    const bool debug_pool_allocation = host_environment("OBJC_DEBUG_POOL_ALLOCATION") == "YES";
+    const bool debug_pool_allocation = enabled_option(process, "OBJC_DEBUG_POOL_ALLOCATION");
+    const DiagnosticMode debug_sync = debug_option(process, "OBJC_DEBUG_SYNC_ERRORS");
+    const DiagnosticMode debug_nil_sync = debug_option(process, "OBJC_DEBUG_NIL_SYNC");
+    const DiagnosticMode debug_weak = debug_option(process, "OBJC_DEBUG_WEAK_ERRORS", DiagnosticMode::report);
+    const DiagnosticMode debug_duplicates = debug_option(process, "OBJC_DEBUG_DUPLICATE_CLASSES", DiagnosticMode::report);
+    const bool debug_halt = enabled_option(process, "OBJC_DEBUG_DONT_CRASH");
     static constexpr unsigned custom_awz = 1U, custom_rr = 2U, custom_core = 4U;
-    const unsigned print_custom = (print_option("OBJC_PRINT_CUSTOM_AWZ") ? custom_awz : 0U) |
-                                  (print_option("OBJC_PRINT_CUSTOM_RR") ? custom_rr : 0U) |
-                                  (print_option("OBJC_PRINT_CUSTOM_CORE") ? custom_core : 0U);
+    const unsigned print_custom = (enabled_option(process, "OBJC_PRINT_CUSTOM_AWZ") ? custom_awz : 0U) |
+        (enabled_option(process, "OBJC_PRINT_CUSTOM_RR") ? custom_rr : 0U) |
+        (enabled_option(process, "OBJC_PRINT_CUSTOM_CORE") ? custom_core : 0U);
     // Lock-free views for the dispatch path: classes (and protocol objects,
     // through protocol_marker) and the host handlers of native IMPs.
     AddressMap<Class> class_table;
@@ -676,10 +690,10 @@ struct ObjcRuntime::Impl {
     }
     Impl(ProcessContext& context, IsaMode isa)
         : process(context), packed_capable(isa != IsaMode::raw),
-          packed_instances(isa == IsaMode::packed && !isa_option(context, "OBJC_DISABLE_NONPOINTER_ISA")),
+          packed_instances(isa == IsaMode::packed && !enabled_option(context, "OBJC_DISABLE_NONPOINTER_ISA")),
           cache_enabled(cache_setting()) {
         install();
-        if (packed_capable && !packed_instances && isa_option(context, "OBJC_PRINT_RAW_ISA")) {
+        if (packed_capable && !packed_instances && enabled_option(context, "OBJC_PRINT_RAW_ISA")) {
             if (isa == IsaMode::raw_section)
                 diagnostic("RAW ISA: disabling non-pointer isa because the app has a __DATA,__objc_rawisa section");
             else if (isa == IsaMode::legacy_sdk)
@@ -3254,7 +3268,6 @@ struct ObjcRuntime::Impl {
     [[noreturn]] void fatal_error(const std::string& reason, bool report = false) {
         // Darwin's debugging mode reports a fatal runtime error before
         // stopping the guest. Never raise a signal in the host process.
-        const bool debug_halt = host_environment("OBJC_DEBUG_DONT_CRASH") == "YES";
         if (debug_halt) {
             const auto prefix = diagnostic_prefix();
             const auto bytes = prefix + reason + "\n" + prefix + "HALTED\n";
@@ -3289,11 +3302,12 @@ struct ObjcRuntime::Impl {
         }
         referrer_nodes.erase(weak_referrers, found);
         lock.unlock();
-        if (mismatch && host_environment("OBJC_DEBUG_WEAK_ERRORS") == "fatal") {
+        if (mismatch && debug_weak != DiagnosticMode::off) {
             std::ostringstream error;
             error << "__weak variable at 0x" << std::hex << mismatch << " holds 0x" << actual << " instead of 0x"
                   << object << ". This is probably incorrect use of objc_storeWeak() and objc_loadWeak().";
-            fatal_error(error.str());
+            if (debug_weak == DiagnosticMode::fatal) fatal_error(error.str(), true);
+            diagnostic(error.str());
         }
     }
     bool forbids_associations(const Class& value, const transmute::GuestMemory& memory) const {
@@ -3311,8 +3325,13 @@ struct ObjcRuntime::Impl {
         if (!create) return nullptr;
         return monitors.emplace(object, std::make_shared<Monitor>()).first->second;
     }
+    void nil_sync() {
+        if (debug_nil_sync == DiagnosticMode::off) return;
+        diagnostic("NIL SYNC DEBUG: @synchronized(nil); set a breakpoint on objc_sync_nil to debug");
+        if (debug_nil_sync == DiagnosticMode::fatal) fatal_error("@synchronized(nil) is fatal", true);
+    }
     Address sync_enter(Address object) {
-        if (!object) return sync_success; // @synchronized(nil) does nothing.
+        if (!object) { nil_sync(); return sync_success; }
         const auto value = monitor(object, true);
         const auto self = std::this_thread::get_id();
         std::unique_lock lock(value->mutex);
@@ -3327,7 +3346,7 @@ struct ObjcRuntime::Impl {
     }
     // objc_sync_try_enter: the monitor when no other thread holds it (it is recursive); nil succeeds.
     bool sync_try_enter(Address object) {
-        if (!object) return true;
+        if (!object) { nil_sync(); return true; }
         const auto value = monitor(object, true);
         std::lock_guard lock(value->mutex);
         if (value->depth && value->owner != std::this_thread::get_id()) return false;
@@ -3677,8 +3696,7 @@ struct ObjcRuntime::Impl {
     // not yet be in the process's published image list.
     void duplicate_class(const std::string& name, Address first, Address second,
                          std::span<const ImageRuntimeInfo> loading = {}) {
-        const auto mode = host_environment("OBJC_DEBUG_DUPLICATE_CLASSES");
-        if (mode == "NO") return;
+        if (debug_duplicates == DiagnosticMode::off) return;
         const auto loaded = process.images();
         const auto owner = [&](Address address) -> std::string {
             for (const auto& image : loading)
@@ -3691,7 +3709,7 @@ struct ObjcRuntime::Impl {
         message << "Class " << name << " is implemented in both " << owner(first) << " (0x" << std::hex << first
                 << ") and " << owner(second) << " (0x" << second << "). This may cause spurious casting failures "
                 << "and mysterious crashes. One of the duplicates must be removed or renamed.";
-        if (mode == "FATAL") fatal_error(message.str());
+        if (debug_duplicates == DiagnosticMode::fatal) fatal_error(message.str(), true);
         diagnostic(message.str());
     }
     // Registers a class pair built outside any image (objc_readClassPair, or
@@ -5955,13 +5973,11 @@ struct ObjcRuntime::Impl {
         function("_objc_sync_exit", [this](auto& s, auto&) {
             const auto object = s.x[0];
             s.x[0] = sync_exit(object);
-            if (s.x[0] == sync_not_owning) {
-                const auto debug = host_environment("OBJC_DEBUG_SYNC_ERRORS");
-                if (debug == "1" || debug == "YES") {
-                    std::ostringstream message;
-                    message << "objc_sync_exit(0x" << std::hex << object << ") returned error -1";
-                    diagnostic(message.str());
-                }
+            if (s.x[0] == sync_not_owning && debug_sync != DiagnosticMode::off) {
+                std::ostringstream message;
+                message << "objc_sync_exit(0x" << std::hex << object << ") returned error -1";
+                if (debug_sync == DiagnosticMode::fatal) fatal_error(message.str(), true);
+                diagnostic(message.str());
             }
         });
         const auto check_association = [this](auto& s, auto& m, bool enforce) {
