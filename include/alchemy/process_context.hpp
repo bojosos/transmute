@@ -147,6 +147,12 @@ struct ThreadContext {
     std::uint64_t pthread_storage{};
     std::uint64_t objc_initializing_array{};
     std::uint32_t objc_initializing_depth{};
+    // Only the guest dispatcher owns this marker. A nested priority
+    // donation or an ordinary host-side initializer cannot cross fork.
+    std::uint64_t objc_guest_initializer{};
+    [[nodiscard]] bool in_guest_initializer() const noexcept {
+        return objc_guest_initializer && objc_initializing_depth == 1 && priority_scope && !priority_scope->outer_;
+    }
     // Alternate exception handlers belong to the registering guest thread
     // and scope. The return PC distinguishes nested catches in one frame.
     struct ObjcExceptionHandler {
@@ -383,6 +389,8 @@ public:
     // Callers must preserve x0 and LR, and hold no service locks.
     std::function<bool(transmute::CpuState&)> pthread_cancel_point;
     std::function<void(ThreadContext&)> cleanup_objects;
+    // Never call a guest IMP when a worker unwinds past normal cleanup.
+    std::function<void(ThreadContext&)> abandon_objc_initializer;
     std::function<bool(std::uint64_t)> adopt_object;
     // Runtime metadata can have a guest-visible malloc base before its
     // address point. Pin the system-zone allocation without a guest callback.

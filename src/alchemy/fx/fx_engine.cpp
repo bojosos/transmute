@@ -669,13 +669,18 @@ struct FxEngine::Shared {
         FxEngine* engine{};
         unsigned count{};
         bool outer_run{};
-        std::uint64_t probe{};   // at most one queued pause request per registration
+        std::uint64_t probe{}, queued{};
 
         void request_pause(fx::GuestContext& ctx, const std::shared_ptr<Shared>& shared) {
             const auto id = shared->pause_id.load();
-            fx::request_interrupt(ctx, [weak = std::weak_ptr<Shared>(shared), id](fx::GuestContext& target) {
-                if (const auto owner = weak.lock()) owner->pause_interrupt(target, id);
-            });
+            // A long wait can service multiple pauses without returning
+            // to the dispatcher. Leave at most one wakeup in its queue.
+            if (!queued) {
+                fx::request_interrupt(ctx, [weak = std::weak_ptr<Shared>(shared), id](fx::GuestContext& target) {
+                    if (const auto owner = weak.lock()) owner->pause_interrupt(target, id);
+                });
+                queued = id;
+            }
             probe = id;
         }
     };
@@ -716,13 +721,21 @@ struct FxEngine::Shared {
         if (held) throw std::runtime_error("alchemy-fx: guest entry during fork snapshot");
     }
 
-    void pause_interrupt(fx::GuestContext& ctx, std::uint64_t id) {
+    void pause_interrupt(fx::GuestContext& ctx, std::uint64_t id, bool checkpoint = false) {
         // The dispatcher invokes us on the worker, outside its interrupt
         // lock. A timeout may leave an old probe in a blocked host call,
         // even across reuse of the same host thread's GuestContext.
         std::unique_lock lock(stop_lock);
         const auto found = running.find(&ctx);
-        if (found == running.end() || found->second.probe != id) return;
+        if (found == running.end()) return;
+        if (!checkpoint) {
+            // A queued wakeup belongs to one registration only. It can
+            // service a newer request coalesced on that same registration.
+            if (found->second.queued != id) return;
+            found->second.queued = 0;
+            id = found->second.probe;
+        }
+        if (!id || found->second.probe != id) return;
         found->second.probe = 0;
         if (pause_id != id || cancelled) return;
         auto* engine = found->second.engine;
@@ -1500,6 +1513,14 @@ std::pair<std::uint64_t, std::uint64_t> FxEngine::materialized_stack_bounds() co
 }
 
 // ---- process fork and stop ----------------------------------------------------
+
+void FxEngine::fork_wait_checkpoint() {
+    const auto id = shared_->pause_id.load(std::memory_order_relaxed);
+    if (!id || main_ || t_current != this) return;
+    // pause_interrupt checks the registration, outer run and callback
+    // depth under stop_lock. A nested provider cannot park here.
+    if (auto* ctx = fx::current_context()) shared_->pause_interrupt(*ctx, id, true);
+}
 
 FxEngine::ForkPause::~ForkPause() { release(); }
 

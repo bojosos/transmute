@@ -964,6 +964,8 @@ struct DarwinThreads::Impl : std::enable_shared_from_this<Impl> {
                     // (often while holding a guest lock that others then wait on).
                     std::fprintf(stderr, "alchemy: guest thread ended by an error: %s\n", diagnostic.str().c_str());
                 } catch (...) { worker->error = std::current_exception(); }
+                if (worker->context->objc_guest_initializer && owned->process.abandon_objc_initializer)
+                    owned->process.abandon_objc_initializer(*worker->context);
                 owned->process.record_worker_execution(instructions, worker->engine->jit_stats());
                 owned->process.release_thread(*worker->engine);
                 std::lock_guard lock(worker->mutex);
@@ -2433,9 +2435,16 @@ struct DarwinThreads::ForkPeers::State {
         };
         for (const auto& [worker, suspended] : peers) {
             const auto& thread = *worker->context;
-            if (thread.exiting_process || thread.exit_value || thread.priority_scope || thread.dispatch_qos ||
-                thread.objc_initializing_depth || !thread.objc_exception_handlers.empty() ||
-                thread.autorelease_storage || !thread.autorelease_pools.empty() || !thread.unpooled_autoreleases.empty() ||
+            // A parked guest-only +initialize owns a single empty pool.
+            // ObjcRuntime additionally checks the IMP, thread, priority
+            // scope, pool token and saved frame before exporting any state.
+            if (thread.in_guest_initializer()) {
+                if (suspended || thread.autorelease_pools.size() != 1 ||
+                    !thread.autorelease_pools.front().objects.empty()) return false;
+            } else if (thread.priority_scope || thread.objc_initializing_depth || thread.objc_guest_initializer ||
+                       thread.autorelease_storage || !thread.autorelease_pools.empty()) return false;
+            if (thread.exiting_process || thread.exit_value || thread.dispatch_qos ||
+                !thread.objc_exception_handlers.empty() || !thread.unpooled_autoreleases.empty() ||
                 thread.dlerror_address || !worker->initial_keys.empty()) return false;
             if (!append(worker->handle, thread_object_size) || memory.read64(worker->handle + 8) ||
                 !append(thread.errno_address, 8)) return false;
@@ -2541,7 +2550,8 @@ DarwinThreads::ForkPeers DarwinThreads::park_for_fork() {
             return refuse("pthread registry changed while parking", eagain);
         if (impl_->introspection_hook.load() || !impl_->cancel_requests.empty() ||
             impl_->cancel_modes.contains(caller->identity) || impl_->names.contains(caller->identity) ||
-            impl_->thread_qos.contains(caller->identity) || caller->dispatch_qos || caller->priority_scope ||
+            impl_->thread_qos.contains(caller->identity) || caller->dispatch_qos ||
+            (caller->priority_scope && !caller->in_guest_initializer()) ||
             caller->dlerror_address || !caller->dlerror.empty() || caller->exit_value)
             return refuse("unsupported pthread hook, cancellation or caller state at fork");
         if (!impl_->fork_sync_idle()) return refuse("live host-backed pthread synchronization state at fork");

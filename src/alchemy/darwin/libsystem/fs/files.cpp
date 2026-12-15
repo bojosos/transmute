@@ -1473,8 +1473,14 @@ void DarwinServices::Impl::install_file_services() {
     const auto wait_for_sleep = [this](std::chrono::steady_clock::time_point deadline,
                                        transmute::CpuState* cancellable) -> std::optional<std::uint32_t> {
         using namespace std::chrono;
-        const auto identity = context.current_thread()->identity;
+        const auto thread = context.current_thread();
+        const auto identity = thread->identity;
         for (;;) {
+            // No signal, cancellation or service lock spans this point.
+            // A sleeping peer can park without shortening its deadline.
+            []<class Engine>(Engine& engine) {
+                if constexpr (requires { engine.fork_wait_checkpoint(); }) engine.fork_wait_checkpoint();
+            }(*thread->engine);
             if (process_exiting(context)) return 89; // ECANCELED
             if (cancellable && context.pthread_cancel_point && context.pthread_cancel_point(*cancellable)) return std::nullopt;
             if (context.child_launch && !fork_child) process_tree::child_checkpoint();

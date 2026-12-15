@@ -329,6 +329,46 @@ void reject_unsafe_workers(FxEngine& parent, std::uint64_t loop) {
     parent.unregister_guest_call(blocked);
 }
 
+// Simulate a single long, unlocked sleep. It must service repeated forks
+// without returning to the dispatcher. The very same wait reached via a
+// nested callback still has a host caller beneath it and cannot park.
+void pause_provider_wait(FxEngine& parent) {
+    const auto wait = parent.register_guest_call([](CpuState& state, GuestMemory& memory) {
+        auto& worker = static_cast<FxEngine&>(memory);
+        auto& control = *reinterpret_cast<std::atomic<std::uint64_t>*>(state.x[0]);
+        while (control) {
+            worker.fork_wait_checkpoint();
+            std::uint64_t expected = 2;
+            control.compare_exchange_strong(expected, 1);
+            std::this_thread::yield();
+        }
+        state.x[0] = 42;
+    });
+    const auto nested = parent.register_guest_call([wait](CpuState& state, GuestMemory& memory) {
+        state.x[0] = static_cast<FxEngine&>(memory).invoke_callback(wait, state.x[0]);
+    });
+    LoopWorker worker(parent, wait, 2);
+    worker.await_ack();
+    for (int round = 0; round < 4; ++round) {
+        auto pause = parent.try_pause_for_fork(std::array{worker.engine.get()}, 5s);
+        require(static_cast<bool>(pause), "could not park an unlocked wait");
+        worker.control = 2;
+        std::this_thread::yield();
+        require(worker.control == 2, "worker left its wait checkpoint during capture");
+        require(pause.release(), "lost an unlocked wait during capture");
+        worker.await_ack();
+    }
+    worker.control = 0;
+    require(worker.exit_code() == 42, "wait returned the wrong result after repeated pauses");
+    LoopWorker callback(parent, nested, 2);
+    callback.await_ack();
+    require(!parent.try_pause_for_fork(std::array{callback.engine.get()}, 2s), "parked a nested wait");
+    callback.control = 0;
+    require(callback.exit_code() == 42, "refused pause changed the nested wait's result");
+    parent.unregister_guest_call(nested);
+    parent.unregister_guest_call(wait);
+}
+
 // Short provider calls in a guest loop must make progress between pauses.
 // Only the provider can acknowledge a command. No host code polls for a
 // pause, and no worker may acknowledge while the snapshot is held.
@@ -393,6 +433,7 @@ void fork_pause(FxEngine& host) {
         require(std::chrono::steady_clock::now() >= deadline, "did not wait for expected worker registration");
         require(parent.try_pause_for_fork({}, 1s).release(), "empty pause failed");
         reject_unsafe_workers(parent, loop);
+        pause_provider_wait(parent);
         pause_provider_loops(parent);
 
         LoopWorker spinner(parent, loop);

@@ -9,6 +9,7 @@
 #include <memory>
 #include <optional>
 #include <source_location>
+#include <span>
 #include <stdexcept>
 #include <string>
 #include <string_view>
@@ -51,8 +52,10 @@ public:
     void prepare_process_fork();
     // The optional diagnostic identifies the first failed guard. It is
     // cleared on success and never becomes part of the child snapshot.
-    [[nodiscard]] bool capture_process_fork(ForkState& state, std::string* refusal = nullptr) const;
-    void restore_process_fork(const ForkState& state);
+    // Only a live pthread pause may supply the checked thread roster.
+    [[nodiscard]] bool capture_process_fork(ForkState& state, std::string* refusal = nullptr,
+                                            std::span<const std::uint64_t> parked = {}) const;
+    void restore_process_fork(const ForkState& state, bool multithreaded = false);
     // Called after main guest execution has unwound, before worker joins.
     void abandon_initializer() noexcept;
     void cleanup_thread(ThreadContext& thread);

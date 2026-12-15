@@ -865,11 +865,12 @@ public:
         auto& context = services.context;
         auto& engine = context.main_engine();
         const auto thread = context.current_thread();
-        if (&engine != &context.calling_engine() || (!peers && context.thread_identities().size() != 1))
+        const auto roster = context.thread_identities();
+        if (&engine != &context.calling_engine() || (!peers && roster.size() != 1))
             throw ProcessError(45, "process fork requires the main thread and quiescent peers");
         if (thread->objc_initializing_depth &&
-            (thread->objc_initializing_depth != 1 || !services.fork_objc || peers ||
-             context.threads_seen() != 1 || !services.inherited_thread_ranges.empty()))
+            (!thread->in_guest_initializer() || !services.fork_objc ||
+             (!peers && context.threads_seen() != 1) || !services.inherited_thread_ranges.empty()))
             throw ProcessError(45, "active Objective-C class initialization at fork");
         if (!thread->objc_exception_handlers.empty())
             throw ProcessError(45, "active Objective-C exception handlers at fork");
@@ -910,7 +911,8 @@ public:
         write_provider_images(out, context);
         ObjcRuntime::ForkState objc;
         std::string objc_refusal;
-        if (services.fork_objc && !services.fork_objc->capture_process_fork(objc, &objc_refusal))
+        const auto parked = peers ? std::span<const std::uint64_t>(roster) : std::span<const std::uint64_t>{};
+        if (services.fork_objc && !services.fork_objc->capture_process_fork(objc, &objc_refusal, parked))
             throw ProcessError(45, "unsupported live Objective-C state at fork (" + objc_refusal + ")");
         if (objc.classes.size() > max_ranges) throw ProcessError(12, "too many Objective-C classes for fork");
         out.word(objc.layout);
@@ -1074,9 +1076,10 @@ public:
         read_keys(in, engine, *thread, services.fork_threads, images);
         // The class initializer owns the inline pthread list entry. Restore
         // its owner only after the guest thread's storage and pools exist.
-        if (objc.initializer && (!services.inherited_thread_ranges.empty() || context.threads_seen() != 1 ||
-                                 !thread->owns_objc_storage(engine))) Reader::bad();
-        if (services.fork_objc) services.fork_objc->restore_process_fork(objc);
+        if (objc.initializer && (context.threads_seen() != 1 || !thread->owns_objc_storage(engine))) Reader::bad();
+        // Every discarded peer contributes its pthread object and errno
+        // storage. Their presence also preserves the child policy on refork.
+        if (services.fork_objc) services.fork_objc->restore_process_fork(objc, !services.inherited_thread_ranges.empty());
         else if (objc.layout || !objc.classes.empty() || !objc.methods.empty() || objc.initializer) Reader::bad();
         for (auto count = in.count(); count; --count) {
             const auto module = in.word(), base = in.word();

@@ -132,7 +132,9 @@ def verify(sdk, temp, engine, compiler, linker, env, blender_source, llvm_source
            (tests / "fork_sync.m", ["-fno-objc-arc", "-fobjc-exceptions"], [],
             "SDK Objective-C monitor fork passed", "process"),
            (tests / "fork_initialize.m", ["-fno-objc-exceptions"], ["Foundation"],
-            "SDK Objective-C initializer fork passed", "process")]
+            "SDK Objective-C initializer fork passed", "process"),
+           (tests / "fork_initialize_peers.m", ["-fno-objc-exceptions"], ["Foundation"],
+            "SDK Objective-C peer initializer fork passed", "process")]
           if process_fork else []),
         (tests / "aio.c", ["-std=c11"], [], "SDK asynchronous I/O passed"),
         (tests / "calendar.c", ["-std=c11"], [], "SDK calendar passed"),
@@ -233,7 +235,10 @@ def verify(sdk, temp, engine, compiler, linker, env, blender_source, llvm_source
             run_at_both_addresses(name, marker, env)
             return
         for mode in modes:
-            run_at_both_addresses(f"{name} ({mode})", marker, dict(env, ALCHEMY_FORK_MODE=mode))
+            guest_env = dict(env, ALCHEMY_FORK_MODE=mode)
+            if name == "fork_initialize_peers.m":
+                guest_env["OBJC_DEBUG_DONT_CRASH"] = "YES"
+            run_at_both_addresses(f"{name} ({mode})", marker, guest_env)
 
     for source, options, frameworks, marker, *modes in cases:
         if not compile_source(source.name, "-O1", "-fno-exceptions", *options, "-c", source, "-o", obj):

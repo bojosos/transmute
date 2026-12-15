@@ -2573,7 +2573,7 @@ void test_fork_inside_initializer(bool link_unwinder) {
     using Thread = alchemy::ThreadContext;
     constexpr Address data = 0x300000000ULL, code = data + 4096;
     constexpr Address cls = data + 64, meta = data + 128, ro = data + 192, meta_ro = data + 272, methods = data + 352;
-    Snapshot snapshot;
+    Snapshot snapshot, before_initialization;
     Address saved_sp{}, saved_pc{};
     std::vector<std::uint8_t> stack;
     unsigned calls{};
@@ -2604,6 +2604,13 @@ void test_fork_inside_initializer(bool link_unwinder) {
             require(!f.runtime.capture_process_fork(invalid, &refusal) && refusal == "invalid guest initializer continuation",
                     "modified initializer return address not diagnosed at fork");
             memory.write64(frame + 216, resume);
+            const auto current = f.process.current_thread();
+            const std::array<std::uint64_t, 1> wrong_roster{current->identity + 1};
+            require(!f.runtime.capture_process_fork(invalid, &refusal, wrong_roster) &&
+                    refusal == "initializer outside the parked pthread roster", "unregistered initializer crossed fork");
+            Thread::PriorityScope nested(*current);
+            require(!f.runtime.capture_process_fork(invalid, &refusal) && refusal == "initializer owner or nesting changed",
+                    "nested host priority scope crossed an initializer fork");
         });
         f.engine.map_memory(data, 4096);
         f.engine.map_memory(code, 4096);
@@ -2660,7 +2667,8 @@ void test_fork_inside_initializer(bool link_unwinder) {
         return thread;
     };
     const auto complete = [&](Fixture& f, Thread& thread) {
-        require(!thread.priority_scope && !thread.objc_initializing_depth && !thread.objc_initializing_array &&
+        require(!thread.priority_scope && !thread.objc_guest_initializer &&
+                !thread.objc_initializing_depth && !thread.objc_initializing_array &&
                 thread.autorelease_pools.empty(), "initializer leaked a priority scope, pthread entry or pool");
         require(f.call("_objc_msgSend", {cls, f.runtime.selector("answer:"), 6}) == 7 && calls == 1,
                 "initializer was repeated after completion");
@@ -2669,10 +2677,18 @@ void test_fork_inside_initializer(bool link_unwinder) {
         Fixture f; const auto thread = setup(f);
         if (link_unwinder) f.runtime.initialize_image(2);
         f.runtime.initialize_image(1);
+        require(f.runtime.capture_process_fork(before_initialization), "could not capture an uninitialized root class");
         const std::array<Address, 4> args{cls, f.runtime.selector("answer:"), 41,
             f.process.resolve(alchemy::objc_library, "_objc_msgSend")->address};
         require(f.engine.invoke_callback(code, args) == 42, "initializer lost the pending message");
         complete(f, *thread);
+    }
+    {
+        Fixture child; const auto thread = setup(child);
+        child.runtime.restore_process_fork(before_initialization, true);
+        require(child.call("_objc_msgSend", {cls, child.runtime.selector("answer:"), 13}) == 14 && calls == 1,
+                "multithreaded fork child ran a fresh root initializer");
+        complete(child, *thread);
     }
     for (const bool abandon : {false, true}) {
         Fixture child; const auto thread = setup(child);
