@@ -156,13 +156,20 @@ void test_named_semaphores(Fixture& f) {
     const auto valid = [](Address cell) { return cell != UINT64_MAX && cell != 0; };
     static_cast<void>(f.sys("_sem_unlink", {name}));
     static_cast<void>(f.sys("_sem_unlink", {other}));
-    const auto limit = "/" + suffix + std::string(30 - suffix.size(), 'x');
+    const auto limit = "/" + suffix + std::string(29 - suffix.size(), 'x');
     const auto longest = f.text(limit);
     static_cast<void>(f.sys("_sem_unlink", {longest}));
     const auto bounded = create(longest, 0);
     require(valid(bounded) && create(f.text(limit + "x"), 1) == UINT64_MAX && f.engine.read32(error) == 63 &&
             !f.sys("_sem_close", {bounded}) && !f.sys("_sem_unlink", {longest}),
-            "named semaphore length includes a separate terminating byte");
+            "Darwin allows 30 bytes plus a terminating byte for semaphore names");
+    const auto raw = f.text("/" + suffix + "\xff");
+    static_cast<void>(f.sys("_sem_unlink", {raw}));
+    const auto byte_named = create(raw, 1);
+    require(valid(byte_named) && !f.sys("_sem_unlink", {raw}) && !f.sys("_sem_close", {byte_named}),
+            "semaphore names use raw bytes");
+    require(f.sys("_sem_open", {f.text(""), 0}) == UINT64_MAX && f.engine.read32(error) == 2,
+            "opening an absent empty semaphore name returns ENOENT");
     require(create(name, 32768) == UINT64_MAX && f.engine.read32(error) == 22, "invalid initial semaphore value");
     const auto first = create(name, 1);
     const auto second = create(name, 7, false);

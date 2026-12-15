@@ -943,6 +943,7 @@ plus the byte offset in the file.
   resumed worker closes the last parent handle. The permit count stays shared.
   Each process closes its own handles.
   The table holds 1,024 semaphores, with at most 32,767 permits each.
+  Semaphore names are byte strings of up to 30 bytes plus the terminator.
   Linked names survive the last close while an Alchemy process keeps the
   table open. The table disappears when the last provider exits. Alchemy
   does not implement Darwin ownership or permission checks for these names.

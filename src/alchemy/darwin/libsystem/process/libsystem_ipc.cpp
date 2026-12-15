@@ -1,6 +1,5 @@
 #include "alchemy/darwin/kit/export_fill/export_fill.hpp"
 #include "alchemy/darwin/libsystem/errno.hpp"
-#include "alchemy/darwin/libsystem/utf8.hpp"
 #include "alchemy/darwin_threads.hpp"
 #include "alchemy/host/sections.hpp"
 #include "alchemy/host/sync.hpp"
@@ -35,7 +34,7 @@ namespace {
 constexpr std::uint64_t o_creat = 0x200, o_excl = 0x800;
 // <sys/semaphore.h>: SEM_VALUE_MAX
 constexpr std::uint32_t sem_value_max = 32767;
-constexpr std::size_t psem_name_max = 31;   // PSEMNAMLEN
+constexpr std::size_t psem_name_max = 31;   // Darwin PSEMNAMLEN includes the terminating NUL.
 
 // Fixed-width, initially zeroed host records. The name is never part of a
 // host path. In particular '/', '\' and '_' are three distinct guest bytes.
@@ -53,10 +52,9 @@ std::string wake_name(std::uint32_t index) {
 }
 
 std::string semaphore_name(const GuestMemory& memory, std::uint64_t address) {
-    auto name = guest_string(memory, address, psem_name_max + 1);
-    if (name.size() > psem_name_max) throw Errno{enametoolong};
-    if (name.empty() || !libsystem::valid_utf8(name)) throw Errno{einval};
-    return name;
+    // Darwin compares the bytes copied from the caller. Even an empty
+    // string is a lookup key, so an absent one reports ENOENT.
+    return guest_string(memory, address, psem_name_max);
 }
 
 // A host semaphore pins a slot across processes, including when a waiter
