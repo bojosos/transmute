@@ -1851,6 +1851,7 @@ public:
         value.working_directory.empty() ? std::filesystem::current_path().root_path() : value.working_directory.root_path()) {}
     ~Impl() {
         context.map_guest_path = {}; context.shared_location = {}; context.child_exited = {};
+        context.allocate_runtime_block = {};
         context.guard_section_alias = {};
         context.export_descriptor = {}; context.import_descriptor = {}; context.descriptor_output = {};
     }

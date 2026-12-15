@@ -2127,6 +2127,9 @@ void test_ivar_sliding() {
 }
 void test_swift_class_copies(Address kind) {
     Fixture f;
+    alchemy::DarwinServices services(f.process);
+    const auto size_of = f.process.resolve("/usr/lib/libSystem.B.dylib", "_malloc_size")->address;
+    const auto storage_size = [&](Address record) { return f.engine.invoke_callback(size_of, record - 16); };
     constexpr Address data = 0x360000000ULL, code = data + 4096;
     constexpr Address parent = data + 128, meta = data + 256, ro = data + 384, meta_ro = data + 512;
     const auto root = f.runtime.find_class("NSObject"), root_meta = f.engine.read64(root);
@@ -2150,7 +2153,22 @@ void test_swift_class_copies(Address kind) {
     const auto allocate = [&](Address base, const char* title) {
         return f.call("_objc_allocateClassPair", {base, f.string(title), 16});
     };
+    // Fail the second allocation to exercise rollback of an unpublished pair.
+    const auto allocator = f.process.allocate_runtime_block;
+    Address abandoned{};
+    f.process.allocate_runtime_block = [&](Address bytes) -> alchemy::ProcessContext::RuntimeStorage {
+        if (abandoned) return {};
+        auto block = allocator(bytes);
+        abandoned = block->base;
+        return block;
+    };
+    require(!allocate(parent, "SwiftChild") && abandoned && !f.engine.invoke_callback(size_of, abandoned),
+            "partial Swift pair survived a metaclass allocation failure");
+    f.process.allocate_runtime_block = allocator;
     const auto child = allocate(parent, "SwiftChild");
+    const auto child_meta = f.engine.read64(child);
+    require(storage_size(child) == 128 && storage_size(child_meta) == 128 && !f.engine.invoke_callback(size_of, child),
+            "Swift metadata should be allocated at its prefix, including the indexed bytes");
     require(child && !f.engine.read64(child + 64) && f.engine.read64(child - 8) == 0x1234 &&
             f.engine.read64(child + 72) == 0x5678 && (f.engine.read64(child + 32) & 3) == kind,
             "Swift metadata was not inherited without a handler");
@@ -2203,13 +2221,20 @@ void test_swift_class_copies(Address kind) {
     catch (const std::runtime_error&) { malformed = true; }
     require(malformed && seen.size() == 3 && !f.runtime.find_class("InvalidCopy"), "invalid Swift extent was copied");
     f.engine.write32(leaf + 56, 112);
+    require(storage_size(duplicate) == 128, "duplicated Swift class has no malloc allocation");
     f.call("_objc_disposeClassPair", {duplicate});
+    require(!storage_size(duplicate) && storage_size(leaf_meta) == 128, "duplicate disposed its shared metaclass");
     const auto dispose = f.engine.register_guest_call([&](auto& s, auto&) {
         f.call("_objc_disposeClassPair", {s.x[0]});
+        require(storage_size(leaf) == 128, "reentrant fixup lost its source allocation");
     });
     f.call("__objc_setClassCopyFixupHandler", {dispose});
     require(!allocate(leaf, "Interrupted") && !f.runtime.find_class("Interrupted") &&
             !f.runtime.find_class("SwiftLeaf"), "fixup published a subclass after losing its parent");
+    require(!storage_size(leaf) && !storage_size(leaf_meta) && !storage_size(seen.back()),
+            "interrupted Swift fixup leaked the source or unpublished pair");
+    f.call("_objc_disposeClassPair", {child});
+    require(!storage_size(child) && !storage_size(child_meta), "disposed Swift metadata still belongs to malloc");
 }
 void test_custom_method_diagnostics() {
     const Option rr{"OBJC_PRINT_CUSTOM_RR"}, awz{"OBJC_PRINT_CUSTOM_AWZ"}, core{"OBJC_PRINT_CUSTOM_CORE"};

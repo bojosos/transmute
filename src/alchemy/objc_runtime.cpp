@@ -276,6 +276,7 @@ struct ObjcRuntime::Impl {
     };
     struct Class {
         Address address{}, meta{}, name_address{}, module{};
+        ProcessContext::RuntimeStorage storage;
         std::atomic<Address> super{};
         std::string name;
         std::atomic<std::uint32_t> size{16};
@@ -937,9 +938,9 @@ struct ObjcRuntime::Impl {
         if (borrowers->second.empty()) metaclass_borrowers.erase(borrowers);
         return true;
     }
-    void retire_class(Address address) {
+    ProcessContext::RuntimeStorage retire_class(Address address) {
         const auto found = classes.find(address);
-        if (found == classes.end()) return;
+        if (found == classes.end()) return {};
         const auto& value = *found->second;
         if (value.shared_meta) {
             const auto borrowers = metaclass_borrowers.find(value.meta);
@@ -968,7 +969,9 @@ struct ObjcRuntime::Impl {
         retire_name(*found->second);
         for (const auto& property : found->second->properties) forget_property(property.address);
         retired_classes.push_back(found->second);
+        auto storage = std::move(found->second->storage);
         classes.erase(found);
+        return storage;
     }
     void add_protocol_alias(Address address, Address canonical) {
         protocol_aliases.emplace(address, canonical);
@@ -1709,13 +1712,19 @@ struct ObjcRuntime::Impl {
             throw std::runtime_error("invalid Swift class metadata extent");
         return {address - offset, size, offset};
     }
-    struct SwiftRecords { Address ordinary{}, meta{}, kind{}; };
+    struct SwiftRecords {
+        Address ordinary{}, meta{}, kind{};
+        ProcessContext::RuntimeStorage ordinary_storage, meta_storage;
+    };
     SwiftRecords copy_swift_records(std::unique_lock<std::recursive_mutex>& lock,
                                     const std::shared_ptr<Class>& source, Address extra, bool pair) {
         const auto live = [&] {
             const auto found = classes.find(source->address);
             return found != classes.end() && found->second == source;
         };
+        // A fixup may dispose the source. Keep its guest allocation alive
+        // until we can reacquire the class lock and check its identity.
+        const auto source_storage = source->storage;
         if (source->swift_pending) {
             lock.unlock();
             realize_swift(*source);
@@ -1725,9 +1734,17 @@ struct ObjcRuntime::Impl {
         auto& memory = process.main_engine();
         const auto extent = swift_extent(memory, source->address);
         const auto kind = memory.read64(source->address + 32) & 3;
-        const auto copy = [&] {
+        const auto copy = [&](ProcessContext::RuntimeStorage& allocation) -> Address {
             const auto aligned = (extent.size + 7ULL) & ~7ULL;
-            const auto storage = arena_allocate(aligned + extra, 16);
+            Address storage{};
+            if (process.allocate_runtime_block) {
+                allocation = process.allocate_runtime_block(aligned + extra);
+                if (!allocation) return 0;
+                storage = allocation->base;
+            } else {
+                // Standalone Objective-C providers can run without libSystem.
+                storage = arena_allocate(aligned + extra, 16);
+            }
             const auto record = storage + extent.offset;
             memory.copy_bytes(storage, extent.base, extent.size);
             memory.fill_bytes(record, 0, 40);   // isa, superclass, cache and Objective-C data
@@ -1737,7 +1754,14 @@ struct ObjcRuntime::Impl {
         };
         // Both records inherit the ordinary superclass's Swift fields.
         // Handlers can call into the runtime before this pair is published.
-        const SwiftRecords records{copy(), pair ? copy() : 0, kind};
+        SwiftRecords records;
+        records.kind = kind;
+        records.ordinary = copy(records.ordinary_storage);
+        if (!records.ordinary) return {};
+        if (pair) {
+            records.meta = copy(records.meta_storage);
+            if (!records.meta) return {};
+        }
         const auto fixups = copy_fixups;
         for (const auto record : {records.ordinary, records.meta}) {
             if (!record) continue;
@@ -1805,6 +1829,8 @@ struct ObjcRuntime::Impl {
         meta->meta = superclass ? cls(cls(superclass)->meta)->meta : meta->address;
         meta->super = superclass ? cls(superclass)->meta : value->address;
         if (records.ordinary) {
+            value->storage = std::move(records.ordinary_storage);
+            meta->storage = std::move(records.meta_storage);
             finish_swift_record(*value, records.kind);
             finish_swift_record(*meta, records.kind);
         }
@@ -5586,6 +5612,7 @@ struct ObjcRuntime::Impl {
             }
             auto target = std::make_shared<Class>();
             target->address = records.ordinary ? records.ordinary : arena_allocate(40 + extra, 16);
+            target->storage = std::move(records.ordinary_storage);
             auto& memory = process.main_engine();
             if (extra && !records.ordinary) memory.fill_bytes(target->address + 40, 0, extra);
             target->meta = original->meta;
@@ -5647,8 +5674,10 @@ struct ObjcRuntime::Impl {
             if (value->metaclass || !value->disposable) return;
             flush_caches();
             const bool dispose_meta = !value->shared_meta && value->meta && !transfer_metaclass(*value);
-            if (dispose_meta) retire_class(value->meta);
-            retire_class(value->address);
+            // Address reuse must wait for weak and associated references
+            // to be cleared, including callbacks that dispose other pairs.
+            const auto meta_storage = dispose_meta ? retire_class(value->meta) : nullptr;
+            const auto storage = retire_class(value->address);
             // Releasing associated values can enter the guest runtime again.
             lock.unlock();
             process.objects().clear_untracked_references(value->address);
@@ -6958,6 +6987,7 @@ void ObjcRuntime::rollback_images(std::span<const Address> ids) {
     // Supplied class lists borrow their defining module's static records.
     // Retire them first, while their owner is still available.
     std::vector<Address> retiring(ids.begin(), ids.end()), cleared;
+    std::vector<ProcessContext::RuntimeStorage> retired_storage;
     for (const auto& [id, image] : impl_->images)
         if (image.supplied && std::find(ids.begin(), ids.end(), image.supplied->owner_module) != ids.end())
             retiring.push_back(id);
@@ -7044,13 +7074,13 @@ void ObjcRuntime::rollback_images(std::span<const Address> ids) {
             if (borrowers == impl_->metaclass_borrowers.end()) continue;
             const auto copies = borrowers->second;
             for (const auto copy : copies) {
-                impl_->retire_class(copy);
+                if (auto storage = impl_->retire_class(copy)) retired_storage.push_back(std::move(storage));
                 cleared.push_back(copy);
             }
         }
         for (const auto address : image.classes) {
             if (!impl_->classes.contains(address)) continue;
-            impl_->retire_class(address);
+            if (auto storage = impl_->retire_class(address)) retired_storage.push_back(std::move(storage));
             cleared.push_back(address);
         }
         impl_->image_names.erase(*index);

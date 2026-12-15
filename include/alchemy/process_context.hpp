@@ -376,6 +376,11 @@ public:
     std::function<void(ThreadContext&)> cleanup_thread;
     std::function<void(ThreadContext&)> cleanup_objects;
     std::function<bool(std::uint64_t)> adopt_object;
+    // Runtime metadata can have a guest-visible malloc base before its
+    // address point. Pin the system-zone allocation without a guest callback.
+    struct RuntimeBlock { std::uint64_t base{}; };
+    using RuntimeStorage = std::shared_ptr<const RuntimeBlock>;
+    std::function<RuntimeStorage(std::uint64_t)> allocate_runtime_block;
     // Foundation's Swift overlay makes the standard library's classes
     // visible to Objective-C. Return true when a lookup should be retried.
     std::function<bool()> load_swift_core;

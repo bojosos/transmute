@@ -1515,6 +1515,25 @@ DarwinServices::DarwinServices(ProcessContext& context) : impl_(std::make_shared
     // Test the service lifetime before any provider inspects guest memory.
     install_image_check();
     install();
+    context.allocate_runtime_block = [weak = std::weak_ptr{impl_}](std::uint64_t bytes) -> ProcessContext::RuntimeStorage {
+        struct Block final : ProcessContext::RuntimeBlock {
+            std::weak_ptr<Impl> owner;
+            ~Block() {
+                if (const auto heap = owner.lock(); heap && base) {
+                    try { heap->release(base); }
+                    catch (...) { /* A guest may already have freed the allocation. */ }
+                }
+            }
+        };
+        const auto heap = weak.lock();
+        if (!heap) return {};
+        auto block = std::make_shared<Block>();
+        block->owner = heap;
+        try { block->base = heap->allocate(bytes, 16); }
+        catch (const ServiceError& error) { heap->context.set_errno(error.value); return {}; }
+        catch (const std::bad_alloc&) { heap->context.set_errno(enomem); return {}; }
+        return block;
+    };
     if (context.child_launch) context.deliver_parent_signals = [weak = std::weak_ptr{impl_}] {
         if (const auto services = weak.lock()) return services->deliver_parent_signals();
         return false;
