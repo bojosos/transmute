@@ -409,7 +409,7 @@ struct ObjcRuntime::Impl {
     // Recorded after image binding, before +load or C constructors. The
     // baseline describes the metadata the fresh child can rebuild itself.
     struct ForkLayout {
-        std::uint64_t identity{}, generation{};
+        std::uint64_t identity{};
         std::size_t classes{}, selectors{}, protocols{}, images{}, objects{};
     };
     std::optional<ForkLayout> fork_layout;
@@ -1262,6 +1262,12 @@ struct ObjcRuntime::Impl {
     // method_setImplementation, categories, rollback, disposeClassPair).
     void flush_caches(std::initializer_list<std::pair<Address, Address>> exchanged = {}) {
         std::lock_guard lock(mutex);
+        note_fork_mutation();
+        invalidate_caches_locked(exchanged);
+    }
+    // Dropping derived lookup results alone is safe across process fork.
+    // Missing-method and weak-reference lookups still need a new generation.
+    void invalidate_caches_locked(std::initializer_list<std::pair<Address, Address>> exchanged) {
         generation.fetch_add(1, std::memory_order_acq_rel);
         auto& memory = process.main_engine();
         std::erase_if(cached_classes, [&](Class* value) {
@@ -5023,7 +5029,7 @@ struct ObjcRuntime::Impl {
         function("__objc_flush_caches", [this](auto&, auto&) {
             std::lock_guard lock(mutex);
             for (const auto& pair : classes) check_superclass(*pair.second);
-            flush_caches();
+            invalidate_caches_locked({});
         });
         function("_objc_loadClassref", [this](auto& s, auto&) { s.x[0] = s.x[0] ? load_classref(s.x[0]) : 0; });
         // Class gdb_class_getClass(Class): the debugger's view of a realized class is the class.
@@ -5841,7 +5847,7 @@ void ObjcRuntime::prepare_process_fork() {
     for (const auto& [spelling, address] : runtime.selectors) ordered.emplace_back(address, spelling);
     std::sort(ordered.begin(), ordered.end());
     for (const auto& [address, spelling] : ordered) { mix(address); name(spelling); }
-    runtime.fork_layout = Impl::ForkLayout{identity, runtime.generation.load(), runtime.classes.size(),
+    runtime.fork_layout = Impl::ForkLayout{identity, runtime.classes.size(),
         runtime.selectors.size(), runtime.protocols.size(), runtime.images.size(), runtime.process.objects().live_count(true)};
 }
 
@@ -5860,7 +5866,7 @@ bool ObjcRuntime::capture_process_fork(ForkState& state) const {
         });
     }
     const auto& layout = *runtime.fork_layout;
-    if (!runtime.process.objc_runtime_only || runtime.generation != layout.generation ||
+    if (!runtime.process.objc_runtime_only ||
         runtime.classes.size() != layout.classes || runtime.selectors.size() != layout.selectors ||
         runtime.protocols.size() != layout.protocols || runtime.images.size() != layout.images ||
         runtime.process.objects().live_count(true) != layout.objects || runtime.fork_runtime_changed ||

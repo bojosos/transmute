@@ -6,6 +6,8 @@
 #include <sys/wait.h>
 #include <unistd.h>
 
+extern void _objc_flush_caches(Class);
+
 static int loads, initializations, first_uses, child_checks;
 static Class saved_class;
 static SEL saved_selector;
@@ -60,6 +62,7 @@ int main(void) {
         loads != 1 || initializations != 1 || first_uses) return 1;
     if (pthread_atfork(NULL, NULL, check_child)) return 2;
     for (unsigned attempt = 0; attempt < 2; ++attempt) {
+        if (attempt) _objc_flush_caches((Class)0);
         if (objc_sync_enter(saved_class) || objc_sync_enter(saved_class)) return 3;
         pid_t pid = fork();
         if (!pid) _exit(child_checks == 1 && [ForkWarm warm] == 73 ? 0 : 14);

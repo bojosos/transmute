@@ -2130,6 +2130,9 @@ void test_fork_class_state() {
         const auto cls = setup(f);
         require(f.runtime.send(cls, "class").x0 == cls && initialized == 1, "parent did not initialize the class");
         require(f.runtime.capture_process_fork(state) && !state.classes.empty(), "class state was not captured");
+        f.call("__objc_flush_caches", {0});
+        require(f.runtime.capture_process_fork(state) && f.runtime.send(cls, "class").x0 == cls && initialized == 1,
+                "pure cache invalidation changed the fork layout");
         alchemy::ObjcRuntime::ForkState invalid;
         const auto object = f.call("_class_createInstance", {cls, 0});
         require(object && !f.runtime.capture_process_fork(invalid), "live object allowed across a class-only fork");
@@ -2137,8 +2140,8 @@ void test_fork_class_state() {
         static_cast<void>(f.runtime.selector("addedAfterBinding"));
         require(!f.runtime.capture_process_fork(invalid), "a new selector escaped the fork layout guard");
     }
-    // These operations don't invalidate the method cache or change the
-    // number of classes, protocols or selectors. They still change what
+    // These operations don't change the number of classes, protocols
+    // or selectors. They still change what
     // the same guest code would see in a freshly bound child.
     const auto rejects_change = [](auto change, const char* message) {
         Fixture f;
@@ -2161,6 +2164,14 @@ void test_fork_class_state() {
         require(method && imp && guest.call("__method_setImplementationRawUnsafe", {method, imp}) != imp,
                 "expected distinct raw IMPs");
     }, "raw method change lost across fork");
+    rejects_change([](Fixture& guest, Address root) {
+        const auto method = guest.call("_class_getClassMethod", {root, guest.runtime.selector("class")});
+        const auto other = guest.call("_class_getClassMethod", {root, guest.runtime.selector("alloc")});
+        const auto imp = guest.call("_method_getImplementation", {other});
+        require(method && imp && guest.call("_method_setImplementation", {method, imp}) != imp,
+                "expected distinct replacement IMPs");
+        guest.call("__objc_flush_caches", {root});
+    }, "cache flush hid a method change across fork");
     rejects_change([](Fixture& guest, Address root) {
         guest.call("__objc_registerTaggedPointerClass", {135, root});
         require(guest.call("__objc_getClassForTag", {135}) == root, "tag not registered");

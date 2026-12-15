@@ -482,7 +482,8 @@ EOF, stream errors, byte and wide pushback, a reopened standard stream
 and a two-way PTY exchange with a guest-selected window size and raw mode.
 The [static Objective-C guest](../tests/sdk/fork_objc.m) checks warm and
 cold message sends in a child handler, class initialization, independent
-monitors, repeated forks and refusal after runtime class creation.
+monitors, repeated forks across method cache flushes and refusal after
+runtime class creation.
 
 ### Default worker mode
 
