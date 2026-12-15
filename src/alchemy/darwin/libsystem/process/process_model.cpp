@@ -729,8 +729,13 @@ void DarwinServices::Impl::install_process_services() {
     context.export_descriptor = [this](int fd, std::uint32_t target) -> std::optional<PortableDescriptor> {
         std::shared_ptr<File> record;
         try { record = descriptor_file(fd); } catch (const ServiceError&) { return std::nullopt; }
-        if (!record || record->closed || record->queue) return std::nullopt;
+        if (!record) return std::nullopt;
+        // close and dup2 detach the slot before taking this gate. Keep it
+        // until the host handle has been duplicated into the fileport.
+        std::lock_guard file_lock(record->mutex);
+        if (record->closed || record->queue) return std::nullopt;
         PortableDescriptor out;
+        if (!record->socket) out.status = record->stream_status;
         if (record->directory) {
             out.kind = 2; out.path = path_text(record->path);
             out.flags = record->open_flags() & File::directory_flags;
@@ -752,17 +757,19 @@ void DarwinServices::Impl::install_process_services() {
             source = host::process::standard_handle(record->standard == 0 ? Standard::input : record->standard == 1 ? Standard::output : Standard::error);
         else if (record->native) source = record->native;
         if (!source) return std::nullopt;
+        out.path = path_text(record->path);
         const auto copy = host::process::duplicate_into(source, target);
         if (!copy) return std::nullopt;
         out.kind = 1;
         out.handle = *copy;
         out.flags = (record->readable && record->writable ? 2 : record->writable ? 1 : 0) |
                     (record->open_flags() & File::status_mask);
-        out.path = path_text(record->path);
         return out;
     };
     context.import_descriptor = [this](const PortableDescriptor& in) -> int {
         auto record = std::make_shared<File>();
+        record->cloexec = true; // Darwin sys_fileport_makefd passes FP_CLOEXEC for every import.
+        record->stream_status = in.status;
         record->flags = in.flags & (3 | File::status_mask);
         record->readable = (in.flags & 3) != 1; record->writable = (in.flags & 3) != 0;
         if (in.kind == 2) {

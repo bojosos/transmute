@@ -54,6 +54,9 @@ extern int kill(pid_t, int);
 extern int usleep(unsigned);
 extern int puts(const char*);
 extern int pipe(int*);
+extern int fcntl(int, int, ...);
+extern int close(int);
+enum { F_GETFD = 1, F_GETFL = 3, F_SETFL = 4, FD_CLOEXEC = 1, O_NONBLOCK = 4 };
 extern long write(int, const void*, unsigned long);
 extern long read(int, void*, unsigned long);
 extern int fileport_makeport(int, mach_port_t*);
@@ -151,8 +154,12 @@ static int child(const char* service) {
     if (got->header.id != 101 || !(got->header.bits & COMPLEX) || got->count != 4) return 26;
     if (got->ports[0].disposition != 17 || got->ports[1].disposition != 16 || got->ports[2].disposition != 17) return 27;
     const int fd = fileport_makefd(got->ports[2].name);
+    if (fd < 0 || fcntl(fd, F_GETFD) != FD_CLOEXEC || fcntl(fd, F_GETFL) != O_NONBLOCK) return 35;
+    /* Two imports of the same received right share the new local status. */
+    const int alias = fileport_makefd(got->ports[2].name);
+    if (alias < 0 || fcntl(alias, F_SETFL, 0) || fcntl(fd, F_GETFL) || close(alias)) return 36;
     char text[8] = {0};
-    if (fd < 0 || read(fd, text, 7) != 7 || text[0] != 'a' || text[6] != 'y') return 31;
+    if (read(fd, text, 7) != 7 || text[0] != 'a' || text[6] != 'y' || close(fd)) return 31;
     u64 shared = 0;
     if (mach_vm_map(task, &shared, 16384, 0, 1, got->ports[3].name, 0, 0, 3, 3, 2) != 0 || !shared) return 32;
     volatile unsigned* words = (volatile unsigned*)(unsigned long)shared;
@@ -284,6 +291,8 @@ int main(int argc, char** argv) {
     int fds[2];
     mach_port_t fileport = 0;
     if (pipe(fds) != 0 || write(fds[1], "alchemy", 7) != 7 || fileport_makeport(fds[0], &fileport) != 0 || !fileport) return 20;
+    /* Snapshot the flags at transfer time, after fileport_makeport. */
+    if (fcntl(fds[0], F_SETFL, O_NONBLOCK) || close(fds[0]) || close(fds[1])) return 37;
     port_descriptor(&reply.ports[2], fileport, 17);   /* MACH_MSG_TYPE_MOVE_SEND */
     u64 size = 16384, shared = 0;
     mach_port_t entry = 0;

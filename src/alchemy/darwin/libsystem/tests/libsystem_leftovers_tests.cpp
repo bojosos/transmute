@@ -1020,16 +1020,27 @@ void vm_map_memory_entry(Fixture& f) {
     require(f.status(sys, "_vm_deallocate", {self, f.engine.read64(slot), 16384}) == 0, "vm_deallocate");
 }
 
-// fileport_makeport and fileport_makefd: a pipe, and a socket (Chrome's audio service sends one end of a
-// socketpair to the renderer as a fileport; sockets were EBADF and Mojo's CHECK ended the process).
+// fileport_makeport and fileport_makefd: a pipe, a socket (Chrome's audio
+// service sends one end of a socketpair to the renderer) and a regular file.
 void fileports(Fixture& f) {
     const auto port = f.block(4), pair = f.block(8), byte = f.block(8);
+    const auto set_flag = [&](Address fd, Address command, Address value) {
+        alchemy::CallRegs regs{};
+        regs.x[0] = fd; regs.x[1] = command;
+        regs.push_variadic(value);
+        require(f.regs(sys, "_fcntl", regs).x0 == 0, "change fileport descriptor or status flags");
+    };
     const auto round_trip = [&](std::uint32_t writer, std::uint32_t reader_end, const char* what) {
         require(f.status(sys, "_fileport_makeport", {reader_end, port}) == 0 && f.engine.read32(port) != 0, std::string("fileport_makeport of a ") + what);
         const auto name = f.engine.read32(port);
         for (int copy = 0; copy < 2; ++copy) {   // each fileport_makefd is a new descriptor of the same open file
             const auto fd = static_cast<std::int32_t>(f.call(sys, "_fileport_makefd", {name}));
             require(fd >= 0, std::string("fileport_makefd of a ") + what);
+            const auto imported = static_cast<std::uint32_t>(fd);
+            require(f.call(sys, "_fcntl", {imported, 1}) == 1, "each fileport_makefd must set FD_CLOEXEC");
+            set_flag(imported, 2, 0);   // F_SETFD affects only this import.
+            require(f.call(sys, "_fcntl", {imported, 1}) == 0 && f.call(sys, "_fcntl", {reader_end, 1}) == 0,
+                    "fileport changed the source's descriptor flags");
             f.memory().write8(byte, static_cast<std::uint8_t>('a' + copy));
             require(f.call(sys, "_write", {writer, byte, 1}) == 1, std::string("write to the ") + what);
             f.memory().write8(byte, 0);
@@ -1045,6 +1056,26 @@ void fileports(Fixture& f) {
     require(f.call(sys, "_socketpair", {1, 1, 0, pair}) == 0, "socketpair(AF_UNIX, SOCK_STREAM)");
     round_trip(f.engine.read32(pair), f.engine.read32(pair + 4), "socket");
     for (const auto offset : {0, 4}) f.call(sys, "_close", {f.engine.read32(pair + offset)});
+
+    const auto stream = f.call(sys, "_tmpfile", {});
+    require(stream != 0, "temporary file for fileport");
+    const auto original = f.call(sys, "_fileno", {stream});
+    require(f.status(sys, "_fileport_makeport", {original, port}) == 0, "regular fileport");
+    const auto name = f.engine.read32(port);
+    set_flag(original, 4, 8);   // F_SETFL after creating the port.
+    const auto first = f.call(sys, "_fileport_makefd", {name});
+    require(result(first) >= 0 && f.call(sys, "_fcntl", {first, 3}) == (2 | 8),
+            "fileport lost the source's new O_APPEND");
+    set_nonblocking(f, first);
+    require(f.call(sys, "_fcntl", {original, 3}) == (2 | 4), "status changes through fileport must reach source");
+    require(f.call(sys, "_fclose", {stream}) == 0 && f.call(sys, "_close", {first}) == 0,
+            "close all descriptors while keeping the fileport");
+    const auto second = f.call(sys, "_fileport_makefd", {name});
+    require(result(second) >= 0 && f.call(sys, "_fcntl", {second, 3}) == (2 | 4) &&
+            f.call(sys, "_fcntl", {second, 1}) == 1, "fileport must retain status after the last close");
+    require(f.status(sys, "_mach_port_deallocate", {f.engine.read32(f.symbol(sys, "_mach_task_self_")), name}) == 0 &&
+            f.call(sys, "_write", {second, byte, 1}) == 1 && f.call(sys, "_close", {second}) == 0,
+            "fileport deallocation must not close an imported descriptor");
     require(result(f.call(sys, "_fileport_makeport", {9999, port})) == -1 && guest_errno(f) == 9, "fileport_makeport of a bad descriptor: EBADF");
 }
 

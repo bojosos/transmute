@@ -175,6 +175,9 @@ struct PortableDescriptor {
     std::string path;
     std::vector<std::uint8_t> blob;
     std::int32_t socket_domain{}, socket_type{}, socket_protocol{};
+    // The local fileport and its imports share this open description's
+    // mutable flags. The wire format carries only a snapshot of the bits.
+    std::shared_ptr<OpenFileStatus> status;
 };
 
 class ProcessContext {

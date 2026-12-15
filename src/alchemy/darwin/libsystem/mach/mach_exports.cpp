@@ -1,5 +1,6 @@
 #include "alchemy/darwin/libsystem/install.hpp"
 #include "alchemy/darwin/libsystem/mach/mach_ipc.hpp"
+#include "alchemy/darwin/libsystem/process/open_file_status.hpp"
 #include "alchemy/darwin/launchd/client.hpp"
 
 #include "alchemy/cross_process_memory.hpp"
@@ -340,7 +341,9 @@ public:
             out.u8('F');
             out.u32(copy.kind);
             out.u64(copy.handle);
-            out.u64(copy.flags);
+            // A fileport may have outlived its original fd. Sample mutable
+            // flags at transfer time, including changes made by aliases.
+            out.u64(copy.status ? (copy.flags & ~std::uint64_t{4 | 8}) | copy.status->load() : copy.flags);
             out.text(copy.path);
             if (copy.kind == 5) write_socket_fields(out, copy);
             return std::move(out.bytes);
@@ -381,6 +384,10 @@ public:
                 read_socket_fields(in, fileport->descriptor);
                 return socket_fileport(std::move(fileport->descriptor));
             }
+            // The received right owns one local status shared by all
+            // descriptors subsequently made from it.
+            fileport->descriptor.status = std::make_shared<OpenFileStatus>(
+                static_cast<std::uint32_t>(fileport->descriptor.flags));
             return fileport;
         }
         if (tagged[0] == 'X') {
@@ -1119,9 +1126,8 @@ void MachProvider::install_tasks() {
         m.write32(s.x[2], static_cast<std::uint32_t>(threads.size()));
         s.x[0] = kern::success;
     });
-    // fileport_makeport(fd, fileport_t *port): a send right naming the open
-    // file (sockets cannot be wrapped); fileport_makefd(port): a new
-    // descriptor for it (O_CLOEXEC is not set, as on Darwin).
+    // fileport_makeport names the open file with a send right. Each
+    // fileport_makefd gets its own close-on-exec descriptor.
     raw(libsystem, "_fileport_makeport", [this](CpuState& s, GuestMemory& m) {
         const auto description = process.export_descriptor
             ? process.export_descriptor(static_cast<int>(static_cast<std::int32_t>(s.x[0])), 0) : std::nullopt;

@@ -45,7 +45,9 @@ can exit before starting a separate process.
   Unchanged standard streams also become the child's host standard streams.
   A redirected guest stream has one owner so closing the last writer can
   deliver EOF while the child is still running. Host diagnostics retain
-  the original stderr when guest descriptor 2 is redirected.
+  the original stderr when guest descriptor 2 is redirected. Framework
+  messages such as `NSLog` and Objective-C runtime errors follow the
+  guest's current descriptor 2, including redirection to a file or pipe.
   - Files, pipes and `/dev/null` (the host `NUL` device): inherited handles.
   - Directories: reopened by path.
   - `/dev/urandom`: recreated.
@@ -192,6 +194,11 @@ independently of its parent.
     host write. A large guest write can span multiple host writes. Darwin
     `pwrite` and `pwritev` use the supplied offset even with `O_APPEND`.
     Position restoration is serialized for aliases in one guest process.
+  - `fileport_makefd` returns a new descriptor with `FD_CLOEXEC`. Local
+    imports of a file or pipe share its mutable status even after the
+    original descriptor closes. Sending a Mach fileport to another process
+    snapshots those flags at transfer time. Repeated imports in the receiver
+    share a local copy. Socket fileports have separate status handling.
 - **Descriptors of the top-level process.** `alchemy(-fx) --fd N=MODE:TARGET`
   starts the guest with descriptor N (3 to 4095) open on a host object, like a
   shell's `N<`, `N>`, `N>>` and `N<>` redirections. MODE is `r`, `w` (a file
