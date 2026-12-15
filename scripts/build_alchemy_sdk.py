@@ -127,6 +127,8 @@ def verify(sdk, temp, engine, compiler, linker, env, blender_source, llvm_source
            (tests / "sysv_shm.c", ["-std=c11"], [], "SDK System V shared memory passed", "process"),
            (tests / "fork_signals.c", ["-std=c11"], [], "SDK fork signals passed", "process"),
            (tests / "fork_objc.m", ["-fno-objc-exceptions"], [], "SDK Objective-C fork passed", "process"),
+           (tests / "fork_sync.m", ["-fno-objc-arc", "-fobjc-exceptions"], [],
+            "SDK Objective-C monitor fork passed", "process"),
            (tests / "fork_initialize.m", ["-fno-objc-exceptions"], ["Foundation"],
             "SDK Objective-C initializer fork passed", "process")]
           if process_fork else []),

@@ -2447,12 +2447,19 @@ void test_fork_class_state() {
     }, "tag class lost across fork");
     Fixture f;
     const auto cls = setup(f);
+    // Model a provider taking a recursive monitor in the child before
+    // restore. Even the surviving thread starts with fresh monitors.
+    require(!f.call("_objc_sync_enter", {cls}) && !f.call("_objc_sync_enter", {cls}),
+            "could not prepare a recursive monitor before restore");
     auto invalid = state;
     invalid.layout ^= 1;
     bool rejected{};
     try { f.runtime.restore_process_fork(invalid); } catch (const std::runtime_error&) { rejected = true; }
     require(rejected, "mismatched Objective-C layout accepted at fork");
+    require(!f.call("_objc_sync_exit", {cls}), "invalid fork layout changed monitor ownership");
     f.runtime.restore_process_fork(state);
+    require(f.call("_objc_sync_exit", {cls}) == UINT64_MAX && f.call("_objc_sync_try_enter", {cls}) &&
+            !f.call("_objc_sync_exit", {cls}), "child retained synchronization state after restore");
     require(f.runtime.send(cls, "class").x0 == cls && initialized == 1, "child repeated +initialize");
 }
 void test_fork_added_methods() {

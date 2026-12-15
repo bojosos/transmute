@@ -6420,7 +6420,15 @@ bool ObjcRuntime::capture_process_fork(ForkState& state, std::string* refusal) c
 void ObjcRuntime::restore_process_fork(const ForkState& state) {
     auto& runtime = *impl_;
     std::lock_guard lock(runtime.mutex);
-    if (!runtime.fork_layout && !state.layout && state.classes.empty() && state.methods.empty() && !state.initializer) return;
+    // Darwin discards ordinary @synchronized locks even when the caller
+    // owned them recursively. No peer can still be waiting in this fresh
+    // child. Drop any registration-time monitors before child handlers run.
+    const auto reset_monitors = [&] {
+        std::lock_guard guard(runtime.monitor_mutex);
+        runtime.monitors.clear();
+    };
+    if (!runtime.fork_layout && !state.layout && state.classes.empty() && state.methods.empty() && !state.initializer)
+        return reset_monitors();
     if (!runtime.fork_layout || state.layout != runtime.fork_layout->identity ||
         runtime.classes.size() != state.classes.size() || runtime.fork_runtime_changed ||
         runtime.selectors.size() != runtime.fork_layout->selectors)
@@ -6451,7 +6459,7 @@ void ObjcRuntime::restore_process_fork(const ForkState& state) {
     }
     if (state.initializer) runtime.restore_guest_initializer(*state.initializer);
     for (auto& entry : runtime.images) entry.second.initialized = true;
-    // Ordinary @synchronized monitors deliberately remain fresh in the child.
+    reset_monitors();
 }
 
 ObjcRuntime::ObjcRuntime(ProcessContext& process, IsaMode isa) : impl_(std::make_unique<Impl>(process, isa)) {

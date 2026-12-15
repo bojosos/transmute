@@ -35,6 +35,8 @@ function(sdk_program source marker)
                 "${CMAKE_CURRENT_LIST_DIR}/ImageIO.tbd")
         elseif(name STREQUAL "fork_objc")
             set(libraries "${CMAKE_CURRENT_LIST_DIR}/libobjc.tbd")
+        elseif(name STREQUAL "fork_sync")
+            set(libraries "${CMAKE_CURRENT_LIST_DIR}/libobjc.tbd" "${CMAKE_CURRENT_LIST_DIR}/libSystem.tbd")
         elseif(name STREQUAL "fork_initialize")
             # Match the upstream objc4 executable. With guest LLVM present,
             # libSystem also loads a metadata-free libunwind companion.
@@ -53,7 +55,7 @@ function(sdk_program source marker)
             set(modes worker process auto)
         elseif(name STREQUAL "fork_atfork")
             set(modes worker process)
-        elseif(name STREQUAL "fork_objc" OR name STREQUAL "fork_initialize" OR
+        elseif(name STREQUAL "fork_objc" OR name STREQUAL "fork_initialize" OR name STREQUAL "fork_sync" OR
                name STREQUAL "fork_threads" OR name STREQUAL "fork_signals" OR
                name STREQUAL "sysv_ipc" OR name STREQUAL "sysv_shm")
             set(modes process)
@@ -64,7 +66,7 @@ function(sdk_program source marker)
                 set(prefix "${CMAKE_COMMAND}" -E env "ALCHEMY_FORK_MODE=${mode}")
             endif()
             set(runtime_flags)
-            if(name STREQUAL "fork_initialize" AND ALCHEMY_LLVM_DIR)
+            if((name STREQUAL "fork_initialize" OR name STREQUAL "fork_sync") AND ALCHEMY_LLVM_DIR)
                 set(runtime_flags --runtime-dir "${ALCHEMY_LLVM_DIR}")
             endif()
             execute_process(COMMAND ${prefix} "${ALCHEMY_FX}" ${runtime_flags} "${program}" RESULT_VARIABLE status
@@ -143,6 +145,7 @@ sdk_program(fork_threads.c "SDK fork threads passed" -std=c11)
 sdk_program(sysv_ipc.c "SDK System V IPC passed" -std=c11)
 sdk_program(sysv_shm.c "SDK System V shared memory passed" -std=c11)
 sdk_program(fork_objc.m "SDK Objective-C fork passed" -fno-objc-exceptions)
+sdk_program(fork_sync.m "SDK Objective-C monitor fork passed" -fno-objc-arc -fobjc-exceptions)
 sdk_program(fork_initialize.m "SDK Objective-C initializer fork passed" -fno-objc-exceptions)
 execute_process(COMMAND "${ALCHEMY_CLANG}" ${flags} -fobjc-arc -fsyntax-only
     -Xclang -verify -Xclang -verify-ignore-unexpected=note "${CMAKE_CURRENT_LIST_DIR}/diagnostics.m"
