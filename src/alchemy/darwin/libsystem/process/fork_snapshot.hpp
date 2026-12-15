@@ -819,7 +819,7 @@ public:
     // memory. Recheck after prepare callbacks, before duplicating handles.
     // Never replay a child in a worker after refusing a process snapshot.
     template<class Services>
-    static void check_process_state(Services& services, bool parked) {
+    static void check_process_state(Services& services, bool parked, std::uint64_t expected_threads) {
         auto& context = services.context;
         if (dispatch_has_fork_state(context))
             throw ProcessError(45, "live dispatch state at process fork");
@@ -842,8 +842,8 @@ public:
         }
         if (!context.auto_process_fork && !parked) return;
         if (context.auto_process_fork &&
-            (&context.calling_engine() != &context.main_engine() || context.threads_seen() != 1))
-            throw ProcessError(45, "automatic fork requires a single-threaded guest");
+            (&context.calling_engine() != &context.main_engine() || context.threads_seen() != expected_threads))
+            throw ProcessError(45, "automatic fork requires a stable main-thread caller and pthread roster");
         if (context.dynamic_fork_state)
             throw ProcessError(45, "process fork after dynamic loading");
         if (context.open_fts_handles)

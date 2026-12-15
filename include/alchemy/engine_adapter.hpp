@@ -265,6 +265,13 @@ void mark_engine_call_custom_leaf(Engine& engine, std::uint64_t address, CallLea
 template <class Engine>
 inline constexpr bool engine_can_stop = requires(Engine& engine) { engine.request_stop(std::uint32_t{}); };
 
+// Only call at an unlocked wait boundary. A parked worker resumes in the
+// parent. The child never needs to reconstruct this host wait.
+template <class Engine>
+void engine_fork_wait_checkpoint(Engine& engine) {
+    if constexpr (requires { engine.fork_wait_checkpoint(); }) engine.fork_wait_checkpoint();
+}
+
 template <class Engine>
 bool request_engine_stop(Engine& engine, std::uint32_t status) {
     if constexpr (requires { engine.request_stop(status); }) {

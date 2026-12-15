@@ -1,6 +1,7 @@
 #include "alchemy/darwin/kit/export_fill/export_fill.hpp"
 #include "alchemy/darwin/libsystem/errno.hpp"
 #include "alchemy/darwin_threads.hpp"
+#include "alchemy/engine_adapter.hpp"
 #include "alchemy/host/sections.hpp"
 #include "alchemy/host/sync.hpp"
 #include "alchemy/host/time.hpp"
@@ -288,6 +289,9 @@ void install_libsystem_ipc(Provider& p) {
         const std::array semaphores{owner->wake.get()};
         bool consumed_wake{};
         while (!owner->take(consumed_wake)) {
+            // Only a reference to the open semaphore spans this point.
+            // Neither the registry lock nor a consumed permit is held.
+            engine_fork_wait_checkpoint(process.calling_engine());
             if (process_exiting(process) || process.poll_parent_signals()) throw Errno{eintr};
             const auto wake = host::sync::wait_any(semaphores, 20'000'000);
             if (!wake && wake.error() != host::Error::timed_out) throw Errno{libsystem::darwin_errno(wake.error())};

@@ -1478,9 +1478,7 @@ void DarwinServices::Impl::install_file_services() {
         for (;;) {
             // No signal, cancellation or service lock spans this point.
             // A sleeping peer can park without shortening its deadline.
-            []<class Engine>(Engine& engine) {
-                if constexpr (requires { engine.fork_wait_checkpoint(); }) engine.fork_wait_checkpoint();
-            }(*thread->engine);
+            engine_fork_wait_checkpoint(*thread->engine);
             if (process_exiting(context)) return 89; // ECANCELED
             if (cancellable && context.pthread_cancel_point && context.pthread_cancel_point(*cancellable)) return std::nullopt;
             if (context.child_launch && !fork_child) process_tree::child_checkpoint();

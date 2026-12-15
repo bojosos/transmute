@@ -2133,7 +2133,7 @@ public:
     std::array<IntervalTimer, 3> interval_timers{};
     std::condition_variable timer_changed;
     bool timer_started{};
-    std::uint64_t timer_helper{};  // parkable pthread in explicit process mode
+    std::uint64_t timer_helper{};  // parkable pthread for process fork
     DarwinResourceLimits resource_limits;
     std::mutex vnode_watchers_mutex;
     std::vector<std::weak_ptr<VnodeState>> vnode_watchers;

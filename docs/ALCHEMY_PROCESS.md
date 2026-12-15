@@ -338,8 +338,12 @@ Swift metadata or runtime imports use the worker. Selecting early lets
 Alchemy give shared mappings a backing section and preserve the addresses
 of environment strings before the program calls `fork`.
 
-The default selects the worker before prepare handlers if the guest has
-already started another thread, even if it has since joined that thread.
+After a guest has started another thread, the default normally selects
+the worker for fork and exec. A main-thread `fork` with a section-backed
+mapping, a named semaphore or a timer helper needs a separate child.
+For eligible executables, Alchemy selects that route before prepare
+handlers, then checks the thread roster again and parks any live peers.
+The same checks apply after an earlier pthread has joined.
 `vfork` and nested calls inside a temporary worker also use the worker.
 The worker cannot service `forkpty` and returns `ENOTSUP` for it.
 
@@ -352,11 +356,11 @@ The worker cannot service `forkpty` and returns `ENOTSUP` for it.
   reference engine cannot resume a child on the caller's stack and returns
   `ENOSYS` for this operation.
 
-For the process route, automatic mode rechecks the guest after prepare
-handlers. It returns `ENOTSUP` for a guest that has already started another
-thread, used a dynamic loader handle or activated additional framework
-providers after startup. It also checks for outstanding asynchronous I/O,
-timers, unsupported streams, directory cursors, traversal handles and live
+For the process route, automatic selection rechecks the guest after prepare
+handlers. A thread created during preparation, dynamic loading or additional
+framework providers after startup can make the snapshot unsupported.
+It also checks for outstanding asynchronous I/O, unparked timers,
+unsupported streams, directory cursors, traversal handles and live
 dispatch objects. Both automatic and explicit process mode can transfer
 open named semaphores. A refused capture or failed launch never replays
 the child in a worker.
@@ -494,19 +498,20 @@ mappings, and the parent can collect status with `waitpid`.
   Nested initializer frames, active observers, unfinished ancestors, Swift
   classes and callbacks through the C++ exception runtime remain outside
   this path. Alchemy refuses a fork that would need a host callback frame.
-* In explicit process mode the main guest thread can fork with a stable set
-  of ordinary pthreads. FX pauses running threads at translated code
-  boundaries and pins suspended threads. Pointers to a peer's stack,
+* The main guest thread can fork with a stable set of ordinary pthreads
+  in explicit process mode and in the default cases above. FX pauses running
+  threads at translated code boundaries or unlocked waits in sleep and
+  named semaphore calls. It pins suspended threads. Pointers to a peer's stack,
   thread-local storage, errno and pthread data continue to point to private
   bytes in the child. Only the caller survives as a pthread. New thread
   identities skip the parent's previous identities. Peers resume before the
   child launches. A parent descriptor may then close without invalidating
   the handle retained for the child.
-* In this mode an armed or disarmed `ITIMER_REAL` helper can pause between
-  waits and signal deliveries. The parent keeps its alarm and pending
+* The helper for `ITIMER_REAL`, `ITIMER_VIRTUAL` and `ITIMER_PROF` can pause
+  between waits and signal deliveries. The parent keeps its timers and pending
   signals. The child inherits the caller's signal mask and dispositions
   and can arm a new timer. A signal handler in a host callback can still
-  prevent the pause. Automatic mode continues to reject live timers.
+  prevent the pause. Explicit `ALCHEMY_FORK_MODE=auto` rejects live timers.
 * This path refuses borrowed stacks, live host-backed locks, active callbacks,
   socket and PTY descriptors, and unsupported library state. A blocked worker
   or changing thread list can give `EAGAIN`. The pause has a 250 ms budget

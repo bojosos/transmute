@@ -124,6 +124,7 @@ def verify(sdk, temp, engine, compiler, linker, env, blender_source, llvm_source
         (tests / "fork_atfork.c", ["-std=c11"], [], "SDK pthread_atfork passed", *fork_modes),
         (tests / "interval_timers.c", ["-std=c11"], [], "SDK interval timers passed", *fork_modes),
         *([(tests / "fork_threads.c", ["-std=c11"], [], "SDK fork threads passed", "process"),
+           (tests / "fork_default.c", ["-std=c11"], [], "SDK default fork passed"),
            (tests / "rwlock.c", ["-std=c11"], [], "SDK pthread rwlock passed", "process"),
            (tests / "sysv_ipc.c", ["-std=c11"], [], "SDK System V IPC passed", "process"),
            (tests / "sysv_shm.c", ["-std=c11"], [], "SDK System V shared memory passed", "process"),
@@ -232,7 +233,11 @@ def verify(sdk, temp, engine, compiler, linker, env, blender_source, llvm_source
             failed(name, f"linker exited with status {link.returncode}")
             return
         if not modes:
-            run_at_both_addresses(name, marker, env)
+            guest_env = env
+            if name == "fork_default.c":
+                guest_env = env.copy()
+                guest_env.pop("ALCHEMY_FORK_MODE", None)
+            run_at_both_addresses(name, marker, guest_env)
             return
         for mode in modes:
             guest_env = dict(env, ALCHEMY_FORK_MODE=mode)

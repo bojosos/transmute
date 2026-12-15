@@ -1376,28 +1376,33 @@ void DarwinServices::Impl::install_process_services() {
     // Keep vfork on its synchronous path. Process fork resumes the caller's
     // continuation in a fresh FX process and never executes guest code on
     // the parent's behalf. A failed restore must not silently retry in-place.
+    struct ForkRoute {
+        bool worker;
+        std::uint64_t expected_threads{1};
+    };
     const auto fork = [this, worker_fork, base_request, current_environment]
             (transmute::CpuState& s, transmute::GuestMemory& m, ForkHandlers handlers, const PtyPair* pty,
-             bool use_worker) -> std::uint64_t {
+             ForkRoute route) -> std::uint64_t {
         ChildSlot reservation(*this);
-        if (use_worker) {
+        if (route.worker) {
             // The synchronous parent cannot service a child's terminal read.
             if (pty) throw ServiceError{enotsup_error};
             return worker_fork(s, m, handlers, reservation);
         }
         if constexpr (!engine_can_stop<transmute::ReferenceEngine>) throw ServiceError{enosys};
         try {
-            // Only explicit process mode parks other pthreads. Prepare
-            // handlers have finished, but no environment or descriptor state
-            // has been read yet. Every early return resumes the workers.
+            // Prepare handlers have finished. Pause live peers before
+            // reading environment or descriptor state. Every early return
+            // resumes them, including a failed snapshot.
             DarwinThreads::ForkPeers peers;
-            const bool multiple = !context.auto_process_fork && context.thread_identities().size() > 1;
+            const bool multiple = (!context.auto_process_fork || route.expected_threads > 1) &&
+                                  context.thread_identities().size() > 1;
             if (multiple) {
                 if (!fork_threads || pty) throw ProcessError(enotsup_error, "unsupported multithreaded fork request");
                 peers = fork_threads->park_for_fork();
                 if (!peers) throw ProcessError(peers.error(), peers.reason());
             }
-            ForkSnapshot::check_process_state(*this, multiple);
+            ForkSnapshot::check_process_state(*this, multiple, route.expected_threads);
             if (pty) check_fork_pty(*pty);
             auto request = base_request(current_environment());
             const auto images = context.images();
@@ -1445,20 +1450,34 @@ void DarwinServices::Impl::install_process_services() {
         }
     };
     const auto fork_with_handlers = [this, fork](auto& s, auto& m, const PtyPair* pty) -> std::uint64_t {
-        // Choose before prepare handlers run. A previously multithreaded
-        // guest keeps the worker by default, even after every join. Explicit
-        // auto still checks its single-thread requirement after prepare.
-        const bool use_worker = !process_fork || fork_child || (implicit_process_fork && context.threads_seen() != 1);
-        if (!fork_threads) return fork(s, m, {}, pty, use_worker);
+        // Select once, before prepare handlers. A worker cannot isolate
+        // writes to a shared mapping, run a child independently of a named
+        // semaphore waiter, or give the child its own fresh interval timers.
+        // Keep the worker for ordinary threaded fork/exec. Explicit auto
+        // retains its strict single-thread contract even after a join.
+        ForkRoute route{!process_fork || fork_child != nullptr};
+        if (!route.worker && implicit_process_fork) {
+            const auto seen = context.threads_seen();
+            if (seen > 1) {
+                route.worker = true;
+                if (!pty && &context.calling_engine() == &context.main_engine()) {
+                    std::lock_guard lock(mutex);
+                    if (timer_helper || context.open_named_semaphores ||
+                        std::ranges::any_of(mappings, [](const auto& entry) { return entry.second.section; }))
+                        route = {false, seen};
+                }
+            }
+        }
+        if (!fork_threads) return fork(s, m, {}, pty, route);
         if (DarwinThreads::in_fork_handler()) throw ServiceError{enotsup_error};
         const auto handlers = fork_threads->fork_handlers();
-        if (handlers.empty()) return fork(s, m, {}, pty, use_worker);
+        if (handlers.empty()) return fork(s, m, {}, pty, route);
         if (fork_child) throw ServiceError{enotsup_error};
         auto& engine = context.calling_engine();
         fork_threads->run_fork_handlers(engine, handlers, ForkPhase::prepare);
         std::uint64_t pid;
         try {
-            pid = fork(s, m, handlers, pty, use_worker);
+            pid = fork(s, m, handlers, pty, route);
         } catch (const ServiceError& failure) {
             context.set_errno(failure.value);
             fork_threads->run_fork_handlers(engine, handlers, ForkPhase::parent);
@@ -2228,7 +2247,7 @@ void DarwinServices::Impl::install_process_services() {
         }
         return clocks;
     };
-    const bool parkable_timer = process_fork && !context.auto_process_fork;
+    const bool parkable_timer = process_fork && (!context.auto_process_fork || implicit_process_fork);
     const auto timer_step = context.install_function("___alchemy_itimer_thread", [this, generate, sample, parkable_timer](transmute::CpuState& s, transmute::GuestMemory&) {
         constexpr std::array<unsigned, 3> signals{14, 26, 27}; // ALRM, VTALRM, PROF
         while (!context.requested_exit()) {
