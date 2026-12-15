@@ -341,6 +341,8 @@ of environment strings before the program calls `fork`.
 After a guest has started another thread, the default normally selects
 the worker for fork and exec. A main-thread `fork` with a section-backed
 mapping, a named semaphore or a timer helper needs a separate child.
+So does a call from an ordinary pthread with registered `pthread_atfork`
+handlers, which can read and write the original main thread's private data.
 For eligible executables, Alchemy selects that route before prepare
 handlers, then checks the thread roster again and parks any live peers.
 The same checks apply after an earlier pthread has joined.
@@ -498,15 +500,19 @@ mappings, and the parent can collect status with `waitpid`.
   Nested initializer frames, active observers, unfinished ancestors, Swift
   classes and callbacks through the C++ exception runtime remain outside
   this path. Alchemy refuses a fork that would need a host callback frame.
-* The main guest thread can fork with a stable set of ordinary pthreads
-  in explicit process mode and in the default cases above. FX pauses running
-  threads at translated code boundaries or unlocked waits in sleep and
-  named semaphore calls. It pins suspended threads. Pointers to a peer's stack,
+* The main guest thread or an ordinary pthread can fork with a stable thread
+  list in explicit process mode and in the default cases above. FX pauses
+  peers at translated code boundaries or unlocked waits in sleep,
+  `pthread_join` and named semaphore calls. It pins suspended threads.
+  Pointers to a peer's stack,
   thread-local storage, errno and pthread data continue to point to private
   bytes in the child. Only the caller survives as a pthread. New thread
   identities skip the parent's previous identities. Peers resume before the
   child launches. A parent descriptor may then close without invalidating
   the handle retained for the child.
+  A calling worker becomes the child's main pthread with its original
+  handle, stack bounds, errno address and thread-local values. Returning
+  from its start routine still has `pthread_exit` semantics.
 * The helper for `ITIMER_REAL`, `ITIMER_VIRTUAL` and `ITIMER_PROF` can pause
   between waits and signal deliveries. The parent keeps its timers and pending
   signals. The child inherits the caller's signal mask and dispositions
@@ -558,6 +564,11 @@ The [pthread guest](../tests/sdk/fork_threads.c) checks one running and one
 suspended peer, private writes across two generations, creation of a fresh
 thread, parent joins, independent alarms and the failure handlers for a
 caller-provided stack.
+The [pthread caller guest](../tests/sdk/fork_pthread.c) forks from a worker
+while the original main thread joins it. The child forks again and returns
+a nonzero pthread result. The [main exit guest](../tests/sdk/thread_main_exit.c)
+checks that the exiting main pthread's cleanup handlers and key destructors
+run before surviving workers finish joining and creating threads.
 The [signal guest](../tests/sdk/fork_signals.c) uses pipes to verify that
 the child actually caught the signal and that `select` returned `EINTR`.
 It also checks ignored and blocked signals and stop and continue reports.

@@ -566,6 +566,11 @@ ProcessResult run_program(const std::filesystem::path& executable,
         else if (!fork_resume || !context.thread(engine)->exit_value) {
             const auto result = engine.run();
             exit = context.requested_exit().value_or(result.exit_code);
+            if (context.fork_pthread_entry && !context.requested_exit()) {
+                auto& value = context.thread(engine)->exit_value;
+                if (!value) value = engine.state().x[0];
+                exit = 0;
+            }
             instructions = result.instructions;
             if constexpr (engine_can_stop<transmute::ReferenceEngine>) {
                 // Returning from main is exit(status): atexit handlers run while
@@ -585,13 +590,21 @@ ProcessResult run_program(const std::filesystem::path& executable,
         // A nonlocal exit can skip the guest +initialize epilogue. Release
         // any threads waiting on that class before attempting to join them.
         objc.abandon_initializer();
+        const auto main_thread = context.thread(engine);
+        if (!context.requested_exit() && main_thread->exit_value) {
+            // pthread_exit runs this thread's cleanup chain and key
+            // destructors immediately. A peer can depend on them to make
+            // progress. Process finalizers still wait for the last peer.
+            if (!main_thread->pthread_exiting) threads.cleanup_thread(*main_thread);
+            exit = 0;   // the pthread result is independent of process status
+        }
         join_stopped_workers(threads, engine, context.requested_exit().value_or(exit));
         trace_exit_phase("guest threads joined");
         if (!context.requested_exit()) {
-            context.thread(engine)->exiting_process = true;   // as exit(): the drain waits for the finalizers
-            threads.cleanup_thread(*context.thread(engine));
+            main_thread->exiting_process = true;   // as exit(): the drain waits for the finalizers
+            if (!main_thread->pthread_exiting) threads.cleanup_thread(*main_thread);
             context.run_finalizers();
-            objc.cleanup_thread(*context.thread(engine));
+            objc.cleanup_thread(*main_thread);
         }
         auto stats = engine.jit_stats();
         const auto worker_stats = context.worker_execution();

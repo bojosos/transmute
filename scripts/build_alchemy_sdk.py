@@ -127,6 +127,7 @@ def verify(sdk, temp, engine, compiler, linker, env, blender_source, llvm_source
         (tests / "interval_timers.c", ["-std=c11"], [], "SDK interval timers passed", *fork_modes),
         *([(tests / "fork_threads.c", ["-std=c11"], [], "SDK fork threads passed", "process"),
            (tests / "fork_default.c", ["-std=c11"], [], "SDK default fork passed"),
+           (tests / "fork_pthread.c", ["-std=c11"], [], "SDK pthread caller fork passed", "default", "process"),
            (tests / "catalog.c", ["-std=c11"], [], "SDK message catalogs passed", "process"),
            (tests / "rwlock.c", ["-std=c11"], [], "SDK pthread rwlock passed", "process"),
            (tests / "sysv_ipc.c", ["-std=c11"], [], "SDK System V IPC passed", "process"),
@@ -152,6 +153,7 @@ def verify(sdk, temp, engine, compiler, linker, env, blender_source, llvm_source
         (tests / "threads.c", ["-std=c11"], [], "SDK threads passed"),
         *([(tests / "mach_threads.c", ["-std=c11"], [], "SDK Mach threads passed")] if process_fork else []),
         (tests / "thread_cancel.c", ["-std=c11"], [], "SDK pthread cancellation passed"),
+        (tests / "thread_main_exit.c", ["-std=c11"], [], "SDK pthread main exit passed"),
         (tests / "collections_ui.m", ["-fno-objc-exceptions"], ["Foundation", "AppKit"], "SDK collections UI passed"),
         (tests / "operations.m", ["-fblocks", "-fno-objc-exceptions"], ["Foundation"], "SDK operations passed"),
         (tests / "bitmap.m", ["-fno-objc-exceptions"], ["AppKit", "Foundation", "CoreGraphics"], "SDK AppKit bitmap passed"),
@@ -244,7 +246,11 @@ def verify(sdk, temp, engine, compiler, linker, env, blender_source, llvm_source
             run_at_both_addresses(name, marker, guest_env)
             return
         for mode in modes:
-            guest_env = dict(env, ALCHEMY_FORK_MODE=mode)
+            guest_env = env.copy()
+            if mode == "default":
+                guest_env.pop("ALCHEMY_FORK_MODE", None)
+            else:
+                guest_env["ALCHEMY_FORK_MODE"] = mode
             if name == "fork_initialize_peers.m":
                 guest_env["OBJC_DEBUG_DONT_CRASH"] = "YES"
             run_at_both_addresses(f"{name} ({mode})", marker, guest_env)

@@ -98,6 +98,8 @@ private:
         std::uint64_t scheduling_param{};
     };
     ForkKeys fork_keys() const;
+    std::uint64_t fork_caller_stack_size() const;
+    void restore_fork_caller(std::uint64_t handle);
     void restore_fork_keys(ForkKeys keys, std::size_t active);
     struct Impl;
     std::shared_ptr<Impl> impl_;

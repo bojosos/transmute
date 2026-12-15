@@ -1474,6 +1474,10 @@ void DarwinServices::Impl::install_process_services() {
         if (handlers.empty()) return fork(s, m, {}, pty, route);
         if (fork_child) throw ServiceError{enotsup_error};
         auto& engine = context.calling_engine();
+        // A temporary worker cannot isolate the original main stack from
+        // atfork handlers running in a different pthread's child.
+        if (route.worker && implicit_process_fork && !pty && &engine != &context.main_engine())
+            route = {false, context.threads_seen()};
         fork_threads->run_fork_handlers(engine, handlers, ForkPhase::prepare);
         std::uint64_t pid;
         try {

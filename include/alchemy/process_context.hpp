@@ -139,7 +139,7 @@ struct ThreadContext {
     // Darwin's pthread_self plus the direct pthread-specific slots, followed
     // by the fast lock owner token and an inline objc4 thread record. The
     // latter is published only on first class initialization on this thread.
-    static constexpr std::uint64_t pthread_tsd_offset = 224, pthread_slots = 768;
+    static constexpr std::uint64_t pthread_object_size = 8192, pthread_tsd_offset = 224, pthread_slots = 768;
     static constexpr std::uint64_t objc_key = 40, objc_offset = (pthread_slots + 1) * 8;
     static constexpr std::uint64_t objc_list_offset = 72, objc_entries_offset = objc_list_offset + 16;
     static constexpr std::uint32_t objc_inline_count = 4;
@@ -306,6 +306,9 @@ public:
     // loader handle or expanded its providers, replaying only the launch
     // image would lose state, even after a later dlclose.
     bool auto_process_fork{};
+    // A worker promoted to the child's only pthread still returns through
+    // a pthread start routine, including after another fork.
+    bool fork_pthread_entry{};
     std::atomic<bool> dynamic_fork_state{};
     std::atomic<std::size_t> open_fts_handles{};
     std::atomic<std::size_t> open_named_semaphores{};

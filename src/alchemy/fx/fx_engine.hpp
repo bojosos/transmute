@@ -182,11 +182,11 @@ public:
     // On the owning thread, only run()'s main guest frame can be restored.
     // invoke_callback() also runs at depth one during startup and teardown.
     [[nodiscard]] bool in_outer_guest_run() const noexcept { return in_main_run_ && depth_ == 1; }
-    [[nodiscard]] bool can_snapshot_fork() const noexcept { return main_ && in_outer_guest_run(); }
+    [[nodiscard]] bool can_snapshot_fork() const noexcept { return in_outer_guest_run(); }
     // Only at an explicitly unlocked point in a wait on the guest worker.
     // The host wait is never resumed in the child.
     void fork_wait_checkpoint();
-    // Acquired by the main run's fork handler. Check the guard before
+    // Acquired by the caller's outer fork handler. Check the guard before
     // copying and release() before launching the child. Stop or an unexpected
     // guest entry invalidates the copy but keeps workers parked until release.
     class ForkPause {

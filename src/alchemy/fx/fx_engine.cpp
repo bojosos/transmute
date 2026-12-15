@@ -846,7 +846,7 @@ struct FxEngine::Shared {
         found->second.probe = 0;
         if (pause_id != id || cancelled) return;
         auto* engine = found->second.engine;
-        if (engine != t_current || engine->main_ || !engine->in_main_run_ || engine->depth_ != 1 ||
+        if (engine != t_current || !engine->in_main_run_ || engine->depth_ != 1 ||
             engine->stack_->outer_context != &ctx || ctx.nesting != 1 || found->second.count != 1) {
             cancel_pause("worker reached a nested or non-run guest frame");
             return;
@@ -1646,7 +1646,7 @@ std::pair<std::uint64_t, std::uint64_t> FxEngine::materialized_stack_bounds() co
 
 void FxEngine::fork_wait_checkpoint() {
     const auto id = shared_->pause_id.load(std::memory_order_relaxed);
-    if (!id || main_ || t_current != this) return;
+    if (!id || t_current != this) return;
     // pause_interrupt checks the registration, outer run and callback
     // depth under stop_lock. A nested provider cannot park here.
     if (auto* ctx = fx::current_context()) shared_->pause_interrupt(*ctx, id, true);
@@ -1707,7 +1707,7 @@ FxEngine::ForkPause FxEngine::try_pause_for_fork(std::span<FxEngine* const> work
     const auto deadline = now + timeout;
     const auto* caller = fx::current_context();
     if (t_current != this || !can_snapshot_fork() || !caller || caller != stack_->outer_context ||
-        caller->nesting != 1) return refuse("caller is outside the main run or inside a callback");
+        caller->nesting != 1) return refuse("caller is outside an outer run or inside a callback");
     std::set<FxEngine*> expected(workers.begin(), workers.end());
     if (expected.size() != workers.size() || expected.contains(nullptr) || !expected.insert(this).second)
         return refuse("invalid or duplicate worker in roster");
@@ -1724,7 +1724,11 @@ FxEngine::ForkPause FxEngine::try_pause_for_fork(std::span<FxEngine* const> work
         if (!expected.erase(entry.engine) || (ctx == caller) != (entry.engine == this))
             return refuse("registered guest does not match roster");
     }
-    if (expected.contains(this)) return refuse("main run not registered");
+    if (expected.contains(this)) return refuse("calling run not registered");
+    // Only a freshly created pthread may still be on its way into run().
+    // The original main run must already be registered if a pthread forks.
+    if (std::ranges::any_of(expected, [](const auto* peer) { return peer->main_; }))
+        return refuse("main peer not registered");
     // pthread_create can return before the worker enters run(). Account for
     // those workers now. Only their first outer runs may join this roster.
     shared_->starting = std::move(expected);

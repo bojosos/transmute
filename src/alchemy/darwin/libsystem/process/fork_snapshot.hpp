@@ -23,7 +23,7 @@ public:
     };
 
 private:
-    static constexpr std::uint64_t version = 0x4e4b524f464d4c41ULL;
+    static constexpr std::uint64_t version = 0x4f4b524f464d4c41ULL;
     static constexpr std::uint64_t pty_tag = 0x31305954504d4c41ULL; // ALMPTY01
     static constexpr std::size_t max_ranges = 65536;
     using Memory = transmute::GuestMemory;
@@ -213,7 +213,8 @@ private:
             } else out.bytes(context.main_engine(), range.address, range.size);
         }
     }
-    static void read_peers(Reader& in, ProcessContext& context, std::vector<PeerRange>& ranges) {
+    static void read_peers(Reader& in, ProcessContext& context, std::vector<PeerRange>& ranges,
+                           std::array<Range, 2> bootstrap) {
         const auto next = in.count(0x7fffffff);
         if (next < context.next_thread_ || !ranges.empty()) Reader::bad();
         context.next_thread_ = next;
@@ -229,9 +230,51 @@ private:
                 if (range.size > remaining) Reader::bad();
                 remaining -= range.size;
                 read_peer_stack(in, context, range);
-            } else map_block(context, range.address, in.take(range.size));
+            } else {
+                // A pthread caller takes over the child's main engine. Only
+                // the two known bootstrap allocations may already exist, and
+                // both must occur exactly once among the vanished peers.
+                const auto existing = std::ranges::find(bootstrap, Range{range.address, range.size});
+                const auto bytes = in.take(range.size);
+                if (existing == bootstrap.end()) map_block(context, range.address, bytes);
+                else {
+                    context.main_engine().write_bytes(range.address, bytes);
+                    *existing = {};
+                }
+            }
             ranges.push_back(range);
         }
+        if (bootstrap[0].first || bootstrap[1].first) Reader::bad();
+    }
+
+    static void write_caller(Writer& out, ProcessContext& context, const ThreadContext& thread,
+                             DarwinThreads* threads) {
+        const auto worker = context.fork_pthread_entry || thread.engine != &context.main_engine();
+        out.word(worker);
+        if (!worker) return;
+        if (!threads || !thread.pthread_storage) throw ProcessError(45, "missing calling pthread at fork");
+        out.word(thread.engine->read64(thread.pthread_storage));
+        out.word(thread.errno_address);
+        out.word(threads->fork_caller_stack_size());
+    }
+
+    static std::array<Range, 2> read_caller(Reader& in, ProcessContext& context, ThreadContext& thread,
+                                            DarwinThreads* threads, std::uint64_t stack_size) {
+        context.fork_pthread_entry = in.count(1) != 0;
+        if (!context.fork_pthread_entry) return {};
+        const auto handle = in.word(), error = in.word(), requested = in.word();
+        if (!threads || !thread.pthread_storage || !requested || requested > stack_size ||
+            !valid_peer_range({handle, ThreadContext::pthread_object_size, false}) ||
+            !valid_peer_range({error, 8, false})) Reader::bad();
+        const auto original = context.main_engine().read64(thread.pthread_storage);
+        const auto original_error = thread.errno_address;
+        if (!original || !original_error) Reader::bad();
+        context.reserve_fork_guest(handle, ThreadContext::pthread_object_size);
+        context.reserve_fork_guest(error, 8);
+        context.main_stack_size = requested;
+        thread.errno_address = error;
+        threads->restore_fork_caller(handle);
+        return {Range{original, ThreadContext::pthread_object_size}, Range{original_error, 8}};
     }
 
     // Guest pointers into the provider metadata must keep their addresses.
@@ -846,8 +889,9 @@ public:
         }
         if (!context.auto_process_fork && !parked) return;
         if (context.auto_process_fork &&
-            (&context.calling_engine() != &context.main_engine() || context.threads_seen() != expected_threads))
-            throw ProcessError(45, "automatic fork requires a stable main-thread caller and pthread roster");
+            ((&context.calling_engine() != &context.main_engine() && !(parked && services.implicit_process_fork)) ||
+             context.threads_seen() != expected_threads))
+            throw ProcessError(45, "automatic fork requires a stable caller and pthread roster");
         if (context.dynamic_fork_state)
             throw ProcessError(45, "process fork after dynamic loading");
         if (context.open_fts_handles)
@@ -867,11 +911,11 @@ public:
                                               Resources& resources, std::size_t active_handlers,
                                               const typename Services::PtyPair* pty, const DarwinThreads::ForkPeers& peers) {
         auto& context = services.context;
-        auto& engine = context.main_engine();
+        auto& engine = context.calling_engine();
         const auto thread = context.current_thread();
         const auto roster = context.thread_identities();
-        if (&engine != &context.calling_engine() || (!peers && roster.size() != 1))
-            throw ProcessError(45, "process fork requires the main thread and quiescent peers");
+        if (!peers && (&engine != &context.main_engine() || roster.size() != 1))
+            throw ProcessError(45, "process fork requires quiescent peers");
         if (thread->objc_initializing_depth &&
             (!thread->in_guest_initializer() || !services.fork_objc ||
              (!peers && context.threads_seen() != 1) || !services.inherited_thread_ranges.empty()))
@@ -955,6 +999,7 @@ public:
         }
         write_semaphores(out, context, resources.semaphores);
         write_vm(out, services.vm_space);
+        write_caller(out, context, *thread, services.fork_threads);
         write_peers(out, context, services.inherited_thread_ranges, peers.ranges());
         out.word(engine.read32(thread->errno_address));
         write_keys(out, engine, *thread, services.fork_threads, images, active_handlers);
@@ -1075,7 +1120,8 @@ public:
         }
         read_semaphores(in, context);
         read_vm(in, services.vm_space);
-        read_peers(in, context, services.inherited_thread_ranges);
+        const auto bootstrap = read_caller(in, context, *thread, services.fork_threads, bounds.second - bounds.first);
+        read_peers(in, context, services.inherited_thread_ranges, bootstrap);
         engine.write32(thread->errno_address, in.count(UINT32_MAX));
         read_keys(in, engine, *thread, services.fork_threads, images);
         // The class initializer owns the inline pthread list entry. Restore
