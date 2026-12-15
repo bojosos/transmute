@@ -1878,6 +1878,7 @@ void DarwinServices::Impl::install_process_services() {
                 publish_signal_masks();
                 if (const auto found = alternate_stacks.find(identity); found != alternate_stacks.end()) {
                     alternate = found->second;
+                    alternate.active = signal_frame::on_alternate_stack(alternate, context.calling_engine().state().sp);
                     if ((action.flags & 1) && !alternate.disabled && !alternate.active) {
                         stack_top = (alternate.base + alternate.size) & ~15ULL;
                         found->second.active = true;
@@ -2129,30 +2130,34 @@ void DarwinServices::Impl::install_process_services() {
         throw ServiceError{eintr_error};
     };
     // int sigaltstack(const stack_t* ss, stack_t* oss): stack_t {ss_sp @0, ss_size @8, ss_flags @16}. The old stack
-    // with SS_ONSTACK (1) while a handler runs on it, SS_DISABLE (4) when there is none; a new one: EPERM while on it,
-    // EINVAL for other flags, ENOMEM below MINSIGSTKSZ (32 KiB).
+    // is copied out first. Darwin still accepts 8 KiB stacks for older
+    // clients even though the current SDK advertises a larger MINSIGSTKSZ.
     install("_sigaltstack", [this](auto& s, auto& m) -> std::uint64_t {
         const auto identity = context.current_thread()->identity;
-        std::optional<AlternateStack> replacement;
-        if (s.x[0]) {
-            validate(m, s.x[0], 24, false);
-            const auto flags = m.read32(s.x[0] + 16);
-            if (flags & ~4U) throw ServiceError{einval};
-            AlternateStack value{m.read64(s.x[0]), m.read64(s.x[0] + 8), (flags & 4) != 0, false};
-            if (!value.disabled && value.size < 32768) throw ServiceError{enomem};
-            replacement = value;
-        }
         if (s.x[1]) validate(m, s.x[1], 24, true);
         std::lock_guard lock(mutex);
         auto& current = alternate_stacks[identity];
+        const bool active = signal_frame::on_alternate_stack(current, s.sp);
         if (s.x[1]) {
             m.write64(s.x[1], current.base); m.write64(s.x[1] + 8, current.size);
-            m.write32(s.x[1] + 16, (current.active ? 1U : 0U) | (current.disabled ? 4U : 0U));
+            m.write32(s.x[1] + 16, (active ? 1U : 0U) | (current.disabled ? 4U : 0U));
+            m.write32(s.x[1] + 20, 0);
         }
-        if (replacement) {
-            if (current.active) throw ServiceError{eperm};
-            current = *replacement;
+        if (!s.x[0]) return 0;
+        validate(m, s.x[0], 24, false);
+        const auto flags = m.read32(s.x[0] + 16);
+        if (flags & ~4U) throw ServiceError{einval};
+        if (flags & 4) {
+            if (active) throw ServiceError{einval};
+            // SS_DISABLE ignores the supplied address and size. Subsequent
+            // queries still return the previous stack's bounds.
+            current.disabled = true;
+            return 0;
         }
+        if (active) throw ServiceError{eperm};
+        const auto size = m.read64(s.x[0] + 8);
+        if (size < 8192) throw ServiceError{enomem};
+        current = AlternateStack{m.read64(s.x[0]), size, false, false};
         return 0;
     });
     // int sigwait(const sigset_t* set, int* sig): takes a pending signal of `set` (the thread's own first) without

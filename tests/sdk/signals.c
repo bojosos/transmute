@@ -1,4 +1,5 @@
 #include <signal.h>
+#include <errno.h>
 #include <stddef.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -48,6 +49,13 @@ static void stack_fault(int sig, siginfo_t *info, void *saved) {
     if (sig != SIGSEGV || info->si_signo != sig || info->si_code != 1 ||
         (uintptr_t)info->si_addr != mc->__es.__far || mc->__es.__far >= mc->__ss.__sp ||
         mc->__ss.__x[9] != (1ULL << 32) || !uc->uc_onstack) _exit(17);
+    stack_t disable = {.ss_flags = SS_DISABLE};
+    stack_t current;
+    if (sigaltstack(NULL, &current) || current.ss_flags != SS_ONSTACK || current.ss_sp != fault_stack)
+        _exit(22);
+    if (sigaltstack(&disable, NULL) != -1 || errno != EINVAL) _exit(20);
+    stack_t install = {.ss_sp = fault_stack, .ss_size = sizeof fault_stack};
+    if (sigaltstack(&install, NULL) != -1 || errno != EPERM) _exit(21);
     ++calls;
     mc->__ss.__pc = mc->__ss.__lr;  // Skip the failed probe on sigreturn.
 }
@@ -63,8 +71,9 @@ static int check_stack_probe(void) {
     __asm__ volatile ("mov x9, #256\nbl ___chkstk_darwin" ::: "x9", "x30", "memory");
     __asm__ volatile ("mov x9, #256\nbl ____chkstk_darwin" ::: "x9", "x30", "memory");
     __asm__ volatile ("mov x9, #0x100000000\nbl _thread_chkstk_darwin" ::: "x9", "x30", "memory");
-    alternate.ss_flags = SS_DISABLE;
-    return calls == 1 && !sigaltstack(&alternate, NULL);
+    stack_t disable = {.ss_flags = SS_DISABLE};
+    return calls == 1 && !sigaltstack(&disable, NULL) && !sigaltstack(NULL, &alternate) &&
+        alternate.ss_flags == SS_DISABLE && alternate.ss_sp == fault_stack && alternate.ss_size == sizeof fault_stack;
 }
 
 static volatile uintptr_t fault_address;

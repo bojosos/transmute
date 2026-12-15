@@ -9,6 +9,13 @@ namespace alchemy::signal_frame {
 inline constexpr std::uint64_t kUcontext = 64, kMcontext = 816, kSiginfo = 104;
 inline constexpr std::uint64_t kFrame = (kUcontext + kMcontext + kSiginfo + 15) & ~15ULL;
 
+// Cooperative handlers set active for the lifetime of a nested guest call.
+// Fault handlers resume directly on their signal frame, and may leave via
+// siglongjmp. Consult the current SP so neither exit path leaves stale state.
+inline bool on_alternate_stack(const auto& stack, std::uint64_t sp) {
+    return !stack.disabled && (stack.active || (sp > stack.base && sp - stack.base <= stack.size));
+}
+
 inline void write(transmute::GuestMemory& m, std::uint64_t frame, const transmute::CpuState& s,
                   std::uint32_t mask, const auto& alternate, bool on_stack) {
     const auto machine = frame + kUcontext;

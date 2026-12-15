@@ -63,9 +63,10 @@ void DarwinServices::Impl::install_fault_signals() {
             if (action.handler <= 1 || (mask & bit)) return unhandled();
             if (const auto found = alternate_stacks.find(identity); found != alternate_stacks.end()) alternate = found->second;
         }
-        if ((action.flags & 1) && !alternate.disabled) {   // SA_ONSTACK: nested handlers stay below sp
-            const bool running_on = s.sp > alternate.base && s.sp <= alternate.base + alternate.size;
-            if (!running_on) top = alternate.base + alternate.size;
+        on_stack = signal_frame::on_alternate_stack(alternate, s.sp);
+        if ((action.flags & 1) && !alternate.disabled && !on_stack) {
+            if (alternate.size > UINT64_MAX - alternate.base) return unhandled();
+            top = alternate.base + alternate.size;
             on_stack = true;
         }
         const auto frame = (top - kFrame) & ~15ULL, machine = frame + kUcontext, info = machine + kMcontext;
