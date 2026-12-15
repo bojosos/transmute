@@ -1178,8 +1178,61 @@ struct PrintfOutput {
     }
 };
 
+// Darwin arm64 uses binary64 for both double and long double. Converting
+// the guest bits directly keeps subnormals independent of host FP controls.
+inline std::string printf_hex_float(std::uint64_t bits, bool upper, std::string_view flags,
+                                    std::optional<std::size_t> precision, std::uint32_t fpcr) {
+    constexpr auto hidden = std::uint64_t{1} << 52;
+    const bool negative = (bits >> 63) != 0;
+    const auto encoded = static_cast<int>((bits >> 52) & 0x7ff);
+    auto significand = bits & (hidden - 1);
+    if (encoded == 0x7ff && significand) return upper ? "NAN" : "nan";
+
+    std::string text;
+    if (negative) text += '-';
+    else if (flags.find('+') != flags.npos) text += '+';
+    else if (flags.find(' ') != flags.npos) text += ' ';
+    if (encoded == 0x7ff) return text + (upper ? "INF" : "inf");
+
+    int exponent = 0;
+    if (encoded) {
+        significand |= hidden;
+        exponent = encoded - 1023;
+    } else if (significand) {
+        const auto shift = std::countl_zero(significand) - std::countl_zero(hidden);
+        significand <<= shift;
+        exponent = -1022 - shift;
+    }
+
+    // Omitted precision prints exactly the necessary nibbles. With an
+    // explicit precision, include every discarded bit in the tie decision.
+    const auto exact = significand ? static_cast<std::size_t>(13 - std::countr_zero(significand) / 4) : 0;
+    const auto places = precision.value_or(exact);
+    if (places < 13) {
+        const auto unit = std::uint64_t{1} << (52 - 4 * places);
+        const auto tail = significand & (unit - 1);
+        const auto mode = (fpcr >> 22) & 3U;
+        const bool nearest = tail > unit / 2 || (tail == unit / 2 && (significand & unit));
+        const bool increment = mode == 0 ? nearest : tail && (negative ? mode == 2 : mode == 1);
+        if (increment) significand += unit;  // A carry can print a leading 2.
+    }
+
+    const std::string_view digits = upper ? "0123456789ABCDEF" : "0123456789abcdef";
+    text += upper ? "0X" : "0x";
+    text += digits[significand >> 52];
+    if (places || flags.find('#') != flags.npos) text += '.';
+    const auto emitted = std::min<std::size_t>(places, 13);
+    for (std::size_t i = 0; i < emitted; ++i)
+        text += digits[(significand >> (48 - i * 4)) & 15];
+    text.append(places - emitted, '0');
+    text += upper ? 'P' : 'p';
+    if (exponent >= 0) text += '+';
+    text += std::to_string(exponent);
+    return text;
+}
+
 inline PrintfOutput format_text(const transmute::GuestMemory& memory, std::string_view input, std::uint64_t& arguments,
-                                transmute::GuestMemory* counts = nullptr, const LibcHooks* hooks = nullptr) {
+                                transmute::GuestMemory* counts = nullptr, const LibcHooks* hooks = nullptr, std::uint32_t fpcr = 0) {
     PrintfOutput output;
     const auto numbered = numbered_format(input);
     if (numbered) input = numbered->first;
@@ -1328,10 +1381,12 @@ inline PrintfOutput format_text(const transmute::GuestMemory& memory, std::strin
             if (spec != "%" || !length.empty())
                 throw std::runtime_error("unsupported Darwin printf pointer modifiers");
             render([&](char* out, std::size_t size) { return std::snprintf(out, size, "0x%llx", static_cast<unsigned long long>(value)); });
+        } else if (conversion == 'a' || conversion == 'A') {
+            large = printf_hex_float(value, conversion == 'A', spec, string_precision, fpcr);
+            buffer = large.data();
+            count = static_cast<int>(large.size());
         } else if (floating_point) {
             const double floating = std::bit_cast<double>(value);
-            if ((conversion == 'a' || conversion == 'A') && !string_precision && floating == 0.0)
-                spec += ".0";
             spec += conversion;
             render([&](char* out, std::size_t size) { return std::snprintf(out, size, spec.c_str(), floating); });
         } else {
@@ -1434,7 +1489,7 @@ inline std::string utf32_to_utf8(std::u32string_view text) {
 // string conversions count characters. Every other conversion is the narrow
 // printf's (format_text) with the same Apple ARM64 stack-slot arguments.
 inline std::u32string wide_format_text(const transmute::GuestMemory& memory, std::uint64_t format_address, std::uint64_t arguments,
-                                       transmute::GuestMemory* counts = nullptr) {
+                                       transmute::GuestMemory* counts = nullptr, std::uint32_t fpcr = 0) {
     std::u32string input;
     for (std::uint64_t at = 0;; ++at) {
         if (at == string_limit) throw std::runtime_error("Darwin wide printf format exceeds limit");
@@ -1546,7 +1601,7 @@ inline std::u32string wide_format_text(const transmute::GuestMemory& memory, std
         }
         spec += length;
         spec += static_cast<char>(conversion);
-        const auto narrow = format_text(memory, spec, arguments).collect(memory);
+        const auto narrow = format_text(memory, spec, arguments, nullptr, nullptr, fpcr).collect(memory);
         std::u32string converted;
         for (const auto c : narrow) converted.push_back(static_cast<unsigned char>(c));
         append(converted);
@@ -1555,8 +1610,9 @@ inline std::u32string wide_format_text(const transmute::GuestMemory& memory, std
 }
 
 // The wprintf family proper: Libc's vfwprintf stores %n whatever memory holds the format.
-inline std::u32string wide_format_text(transmute::GuestMemory& memory, std::uint64_t format_address, std::uint64_t arguments) {
-    return wide_format_text(static_cast<const transmute::GuestMemory&>(memory), format_address, arguments, &memory);
+inline std::u32string wide_format_text(transmute::GuestMemory& memory, std::uint64_t format_address, std::uint64_t arguments,
+                                       std::uint32_t fpcr = 0) {
+    return wide_format_text(static_cast<const transmute::GuestMemory&>(memory), format_address, arguments, &memory, fpcr);
 }
 
 inline bool space(char character) { return character == ' ' || (character >= '\t' && character <= '\r'); }
@@ -3494,7 +3550,7 @@ public:
         return address;
     }
     enum class PrintfTarget { stream, buffer, allocated };
-    std::uint64_t print_formatted(transmute::GuestMemory& memory, PrintfTarget target, std::uint64_t address,
+    std::uint64_t print_formatted(transmute::GuestMemory& memory, std::uint32_t fpcr, PrintfTarget target, std::uint64_t address,
                                   std::uint64_t format_address, std::uint64_t arguments, std::uint64_t capacity = INT_MAX);
     std::uint64_t output_stream(transmute::GuestMemory& memory, std::uint64_t address, std::string_view value, int orientation = -1) {
         const auto record = stream(address, orientation);

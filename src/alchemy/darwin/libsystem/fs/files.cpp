@@ -855,38 +855,38 @@ void DarwinServices::Impl::install_extra() {
     install("_getwchar", [this, get_wide](auto&, auto& m) { return get_wide(m, standard_streams[0]); }, UINT32_MAX);
     install("_snprintf_l", [this](auto& s, auto& m) {
         validate_locale(s.x[2]);
-        return print_formatted(m, PrintfTarget::buffer, s.x[0], s.x[3], s.sp, s.x[1]);
+        return print_formatted(m, s.fpcr, PrintfTarget::buffer, s.x[0], s.x[3], s.sp, s.x[1]);
     }, UINT32_MAX);
     install("_asprintf_l", [this](auto& s, auto& m) {
         validate_locale(s.x[1]);
-        return print_formatted(m, PrintfTarget::allocated, s.x[0], s.x[2], s.sp);
+        return print_formatted(m, s.fpcr, PrintfTarget::allocated, s.x[0], s.x[2], s.sp);
     }, UINT32_MAX);
     // The *printf_l forms: the C locale is the only one, so they print as their plain forms.
     for (const bool va : {false, true}) {
         install(va ? "_vprintf_l" : "_printf_l", [this, va](auto& s, auto& m) {
             validate_locale(s.x[0]);
             libc_hooks.locale(LibcHooks::read, s.x[0]);
-            return print_formatted(m, PrintfTarget::stream, standard_streams[1], s.x[1], va ? s.x[2] : s.sp);
+            return print_formatted(m, s.fpcr, PrintfTarget::stream, standard_streams[1], s.x[1], va ? s.x[2] : s.sp);
         }, UINT32_MAX);
         install(va ? "_vfprintf_l" : "_fprintf_l", [this, va](auto& s, auto& m) {
             validate_locale(s.x[1]);
             libc_hooks.file(s.x[0]);
             libc_hooks.locale(LibcHooks::read, s.x[1]);
-            return print_formatted(m, PrintfTarget::stream, s.x[0], s.x[2], va ? s.x[3] : s.sp);
+            return print_formatted(m, s.fpcr, PrintfTarget::stream, s.x[0], s.x[2], va ? s.x[3] : s.sp);
         }, UINT32_MAX);
     }
     for (const auto va : {false, true})
         install(va ? "_vsprintf_l" : "_sprintf_l", [this, va](auto& s, auto& m) {
             validate_locale(s.x[1]);
-            return print_formatted(m, PrintfTarget::buffer, s.x[0], s.x[2], va ? s.x[3] : s.sp);
+            return print_formatted(m, s.fpcr, PrintfTarget::buffer, s.x[0], s.x[2], va ? s.x[3] : s.sp);
         }, UINT32_MAX);
     install("_vsnprintf_l", [this](auto& s, auto& m) {
         validate_locale(s.x[2]);
-        return print_formatted(m, PrintfTarget::buffer, s.x[0], s.x[3], s.x[4], s.x[1]);
+        return print_formatted(m, s.fpcr, PrintfTarget::buffer, s.x[0], s.x[3], s.x[4], s.x[1]);
     }, UINT32_MAX);
     install("_vasprintf_l", [this](auto& s, auto& m) {
         validate_locale(s.x[1]);
-        return print_formatted(m, PrintfTarget::allocated, s.x[0], s.x[2], s.x[3]);
+        return print_formatted(m, s.fpcr, PrintfTarget::allocated, s.x[0], s.x[2], s.x[3]);
     }, UINT32_MAX);
     // Darwin va_list addresses the same 8-byte slots as the caller's stack.
     for (const bool va : {false, true}) {
@@ -943,7 +943,7 @@ void DarwinServices::Impl::install_extra() {
         install(va ? "_vswprintf" : "_swprintf", [va](auto& s, auto& m) -> std::uint64_t {
             const auto capacity = s.x[1];
             if (!capacity) return UINT32_MAX;
-            const auto value = wide_format_text(m, s.x[2], va ? s.x[3] : s.sp);
+            const auto value = wide_format_text(m, s.x[2], va ? s.x[3] : s.sp, s.fpcr);
             const auto count = std::min<std::uint64_t>(capacity - 1, value.size());
             for (std::size_t at = 0; at < count; ++at) m.write32(add(s.x[0], at * 4), static_cast<std::uint32_t>(value[at]));
             m.write32(add(s.x[0], count * 4), 0);
@@ -1009,15 +1009,15 @@ void DarwinServices::Impl::install_extra() {
     install("_wscanf", [this, wide_stream_scan](auto& s, auto& m) { return wide_stream_scan(m, standard_streams[0], s.x[0], s.sp, "wscanf"); }, UINT32_MAX);
     install("_vwscanf", [this, wide_stream_scan](auto& s, auto& m) { return wide_stream_scan(m, standard_streams[0], s.x[0], s.x[1], "vwscanf"); }, UINT32_MAX);
     // The result counts wide characters, independently of the stream encoding.
-    const auto wide_print = [write_wide](auto& m, std::uint64_t file, std::uint64_t format_wide, std::uint64_t arguments) -> std::uint64_t {
-        const auto value = wide_format_text(m, format_wide, arguments);
+    const auto wide_print = [write_wide](auto& m, std::uint32_t fpcr, std::uint64_t file, std::uint64_t format_wide, std::uint64_t arguments) -> std::uint64_t {
+        const auto value = wide_format_text(m, format_wide, arguments, fpcr);
         write_wide(m, file, value);
         return static_cast<std::uint64_t>(value.size());
     };
-    install("_fwprintf", [wide_print](auto& s, auto& m) { return wide_print(m, s.x[0], s.x[1], s.sp); }, UINT32_MAX);
-    install("_vfwprintf", [wide_print](auto& s, auto& m) { return wide_print(m, s.x[0], s.x[1], s.x[2]); }, UINT32_MAX);
-    install("_wprintf", [this, wide_print](auto& s, auto& m) { return wide_print(m, standard_streams[1], s.x[0], s.sp); }, UINT32_MAX);
-    install("_vwprintf", [this, wide_print](auto& s, auto& m) { return wide_print(m, standard_streams[1], s.x[0], s.x[1]); }, UINT32_MAX);
+    install("_fwprintf", [wide_print](auto& s, auto& m) { return wide_print(m, s.fpcr, s.x[0], s.x[1], s.sp); }, UINT32_MAX);
+    install("_vfwprintf", [wide_print](auto& s, auto& m) { return wide_print(m, s.fpcr, s.x[0], s.x[1], s.x[2]); }, UINT32_MAX);
+    install("_wprintf", [this, wide_print](auto& s, auto& m) { return wide_print(m, s.fpcr, standard_streams[1], s.x[0], s.sp); }, UINT32_MAX);
+    install("_vwprintf", [this, wide_print](auto& s, auto& m) { return wide_print(m, s.fpcr, standard_streams[1], s.x[0], s.x[1]); }, UINT32_MAX);
     install("_fputws", [this, write_wide](auto& s, auto& m) {
         libc_hooks.notify(LibcHooks::wcstring, s.x[0]);
         libc_hooks.file(s.x[1]);

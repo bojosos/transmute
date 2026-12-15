@@ -1,7 +1,9 @@
 #define _DARWIN_UNLIMITED_STREAMS 1
 #include <dlfcn.h>
 #include <errno.h>
+#include <fenv.h>
 #include <locale.h>
+#include <math.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -194,11 +196,55 @@ static int multibyte_conversions(void) {
     return encoding;
 }
 
+static int hexadecimal_printf(void) {
+    static const struct {
+        const char *format;
+        double value;
+        const char *expected;
+    } cases[] = {
+        {"%a", 0.0, "0x0p+0"},
+        {"%la", -0.0, "-0x0p+0"},
+        {"%#A", -0.0, "-0X0.P+0"},
+        {"%A", 0x1.ab4p+42, "0X1.AB4P+42"},
+        {"%a", 0x1p-1074, "0x1p-1074"},
+        {"%A", -0x1.8p-1073, "-0X1.8P-1073"},
+        {"%a", 0x0.fffffffffffffp-1022, "0x1.ffffffffffffep-1023"},
+        {"%.1a", 0x1.28p0, "0x1.2p+0"},
+        {"%.1a", 0x1.38p0, "0x1.4p+0"},
+        {"%.1a", 0x1.2800000000001p0, "0x1.3p+0"},
+        {"%.0a", 0x1.fp+2, "0x2p+2"},
+        {"%+#012.0A", 1.25, "+0X00001.P+0"},
+        {"%-12.2a", 1.5, "0x1.80p+0   "},
+        {" %.15a", 1.125, " 0x1.200000000000000p+0"},
+        {"%+08a", INFINITY, "    +inf"},
+        {"%+08A", -NAN, "     NAN"},
+    };
+    char text[48];
+    const int saved = fegetround();
+    if (fesetround(FE_TONEAREST)) return 71;
+    for (size_t i = 0; i < sizeof cases / sizeof cases[0]; ++i) {
+        const int n = snprintf(text, sizeof text, cases[i].format, cases[i].value);
+        if (n != (int)strlen(cases[i].expected) || strcmp(text, cases[i].expected)) return 72 + (int)i;
+    }
+    if (snprintf(NULL, 0, "%.4a", 1.0) != 11 ||
+        snprintf(text, 5, "%.*La", 700, 1.5L) != 707 || strcmp(text, "0x1.")) return 88;
+    if (fesetround(FE_UPWARD) || snprintf(text, sizeof text, "%.1a", 0x1.2000000000001p0) != 8 ||
+        strcmp(text, "0x1.3p+0")) return 89;
+    wchar_t wide[16];
+    if (fesetround(FE_DOWNWARD) || swprintf(wide, 16, L"%.1a", -0x1.21p0) != 9 ||
+        wcscmp(wide, L"-0x1.3p+0")) return 90;
+    if (fesetround(FE_TOWARDZERO) || snprintf_l(text, sizeof text, LC_GLOBAL_LOCALE, "%.0a", 1.875) != 6 ||
+        strcmp(text, "0x1p+0")) return 91;
+    return fesetround(saved) ? 92 : 0;
+}
+
 int main(void) {
     int variants = stream_variants();
     if (variants) return variants;
     const int conversions = multibyte_conversions();
     if (conversions) return conversions;
+    const int hex = hexadecimal_printf();
+    if (hex) return hex;
     if (!setlocale(LC_CTYPE, "en_US.UTF-8") || MB_CUR_MAX < 4) return 1;
     FILE *zero = fopen("/dev/zero", "r");
     if (!zero || fwide(zero, 0) || fgetwc(zero) != 0 || fwide(zero, -1) <= 0 || fclose(zero)) return 2;

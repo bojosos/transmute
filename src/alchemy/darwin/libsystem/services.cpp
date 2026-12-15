@@ -148,7 +148,7 @@ std::uint64_t DarwinServices::Impl::Directory::read(transmute::GuestMemory& memo
     return address;
 }
 
-std::uint64_t DarwinServices::Impl::print_formatted(transmute::GuestMemory& memory, PrintfTarget target,
+std::uint64_t DarwinServices::Impl::print_formatted(transmute::GuestMemory& memory, std::uint32_t fpcr, PrintfTarget target,
         std::uint64_t address, std::uint64_t format_address, std::uint64_t arguments, std::uint64_t capacity) {
     if (target == PrintfTarget::allocated) validate(memory, address, 8, true);
     const auto* hooks = target == PrintfTarget::stream ? &libc_hooks : nullptr;
@@ -157,7 +157,7 @@ std::uint64_t DarwinServices::Impl::print_formatted(transmute::GuestMemory& memo
     PrintfOutput value;
     try {
         auto* counts = immutable_format(memory, format_address, input.size()) ? &memory : nullptr;
-        value = format_text(memory, input, arguments, counts, hooks);
+        value = format_text(memory, input, arguments, counts, hooks, fpcr);
     } catch (const MutablePrintfFormat& error) {
         // As with os_crash(), notify the guest synchronously, then trap if
         // the callback returned. Neither the destination nor %n is written.
@@ -900,21 +900,21 @@ void DarwinServices::Impl::install_all() {
     install("_putchar", [this](auto& s, auto& m) { const char byte = static_cast<char>(s.x[0]); static_cast<void>(output_stream(m, standard_streams[1], std::string_view(&byte, 1))); return s.x[0] & 255; }, UINT32_MAX);
     for (const bool va : {false, true}) {
         install(va ? "_vprintf" : "_printf", [this, va](auto& s, auto& m) {
-            return print_formatted(m, PrintfTarget::stream, standard_streams[1], s.x[0], va ? s.x[1] : s.sp);
+            return print_formatted(m, s.fpcr, PrintfTarget::stream, standard_streams[1], s.x[0], va ? s.x[1] : s.sp);
         }, UINT32_MAX);
         install(va ? "_vfprintf" : "_fprintf", [this, va](auto& s, auto& m) {
             libc_hooks.file(s.x[0]);
-            return print_formatted(m, PrintfTarget::stream, s.x[0], s.x[1], va ? s.x[2] : s.sp);
+            return print_formatted(m, s.fpcr, PrintfTarget::stream, s.x[0], s.x[1], va ? s.x[2] : s.sp);
         }, UINT32_MAX);
     }
     for (const auto va : {false, true}) install(va ? "_vsnprintf" : "_snprintf", [this, va](auto& s, auto& m) {
-        return print_formatted(m, PrintfTarget::buffer, s.x[0], s.x[2], va ? s.x[3] : s.sp, s.x[1]);
+        return print_formatted(m, s.fpcr, PrintfTarget::buffer, s.x[0], s.x[2], va ? s.x[3] : s.sp, s.x[1]);
     }, UINT32_MAX);
     for (const auto va : {false, true}) install(va ? "_vsprintf" : "_sprintf", [this, va](auto& s, auto& m) {
-        return print_formatted(m, PrintfTarget::buffer, s.x[0], s.x[1], va ? s.x[2] : s.sp);
+        return print_formatted(m, s.fpcr, PrintfTarget::buffer, s.x[0], s.x[1], va ? s.x[2] : s.sp);
     }, UINT32_MAX);
     for (const auto va : {false, true}) install(va ? "_vasprintf" : "_asprintf", [this, va](auto& s, auto& m) {
-        return print_formatted(m, PrintfTarget::allocated, s.x[0], s.x[1], va ? s.x[2] : s.sp);
+        return print_formatted(m, s.fpcr, PrintfTarget::allocated, s.x[0], s.x[1], va ? s.x[2] : s.sp);
     }, UINT32_MAX);
     install("_getenv", [this](auto& s, auto& m) {
         const auto key = text(m, s.x[0]);
