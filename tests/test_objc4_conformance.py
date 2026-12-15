@@ -206,12 +206,15 @@ class HeaderRecipeTests(unittest.TestCase):
         self.assertIn("hashtable2.h", result.detail)
         (self.sdk / "hashtable2.h").write_text("typedef struct NXHashTable NXHashTable;\n")
         for code, line, status in ((0, "In file included from objc/objc.h:\nstdio.h: warning", "SKIP"),
+                                   (0, "types.h: warning: macro redefined\nobjc/objc.h: note: previous definition", "BUILD"),
                                    (0, "objc/objc.h: warning", "BUILD"), (1, "stdio.h: error", "BUILD")):
             with self.subTest(code=code, line=line):
                 result, run = self.check(lambda *a, **kw: SimpleNamespace(returncode=code, stderr=line, stdout=""))
                 self.assertEqual(result.status, status)
                 if status == "SKIP":
                     self.assertEqual(run.call_count, 6)
+                elif ": note:" in line:
+                    self.assertIn("types.h: warning: macro redefined", result.detail)
                 cmd = run.call_args.args[0]
                 self.assertIn("-Wsystem-headers", cmd)
                 self.assertIn("-Weverything", cmd)

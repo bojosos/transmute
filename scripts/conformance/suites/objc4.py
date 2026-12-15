@@ -191,7 +191,19 @@ def check_include_warnings(ctx, path, builddir, warning_flags):
             output = proc.stderr + proc.stdout
             # The pinned pipeline removes include traces and then keeps lines
             # containing 'objc'. A compiler error still fails if grep missed it.
-            found = [line for line in output.splitlines() if "In file" not in line and "objc" in line]
+            found = []
+            primary = ""
+            for line in output.splitlines():
+                if "In file" in line:
+                    continue
+                if ": warning:" in line or ": error:" in line:
+                    primary = line
+                if "objc" in line:
+                    # The definition in an objc header can appear only in
+                    # a note following a diagnostic in another header.
+                    if ": note:" in line and primary and primary not in found:
+                        found.append(primary)
+                    found.append(line)
             if proc.returncode or found:
                 reason = "\n".join(found) or output.strip() or str(proc.returncode)
                 return f"include-warnings {language} {mem}: {reason}"

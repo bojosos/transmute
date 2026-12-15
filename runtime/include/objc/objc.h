@@ -46,21 +46,18 @@ typedef bool BOOL;
 #define YES ((BOOL)1)
 #define NO ((BOOL)0)
 #endif
-#ifndef __DARWIN_NULL
-#define __DARWIN_NULL NULL
-#endif
 #ifndef nil
 #if __has_feature(cxx_nullptr)
 #define nil nullptr
 #else
-#define nil __DARWIN_NULL
+#define nil NULL
 #endif
 #endif
 #ifndef Nil
 #if __has_feature(cxx_nullptr)
 #define Nil nullptr
 #else
-#define Nil __DARWIN_NULL
+#define Nil NULL
 #endif
 #endif
 
