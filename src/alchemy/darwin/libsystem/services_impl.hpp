@@ -1766,7 +1766,10 @@ class DarwinServices::Impl {
 public:
     explicit Impl(ProcessContext& value) : context(value), root(
         value.working_directory.empty() ? std::filesystem::current_path().root_path() : value.working_directory.root_path()) {}
-    ~Impl() { context.map_guest_path = {}; context.shared_location = {}; context.child_exited = {}; context.export_descriptor = {}; context.import_descriptor = {}; }
+    ~Impl() {
+        context.map_guest_path = {}; context.shared_location = {}; context.child_exited = {};
+        context.export_descriptor = {}; context.import_descriptor = {}; context.descriptor_output = {};
+    }
     struct FlockOwner {
         std::mutex gate;
         std::atomic<unsigned> aliases{1};
@@ -3071,6 +3074,20 @@ public:
         record->release_flock();
         return 0;
     }
+    OutputResult write_file_bytes(const std::shared_ptr<File>& record, int descriptor,
+                                  std::span<const std::uint8_t> data, bool append = false) {
+        if (!record || record->standard >= 0)
+            return context.host_output(static_cast<unsigned>(record ? record->standard : descriptor), data);
+        std::lock_guard lock(record->mutex);
+        if (record->closed || !record->native) return {0, ebadf};
+        const auto bytes = std::as_bytes(data);
+        // fdopen("a") can request append for one stream without changing O_APPEND on the fd.
+        const auto result = !record->pipe && !record->null_device && (append || (record->open_flags() & 8))
+            ? host::files::write_append(record->native, bytes) : host::files::write(record->native, bytes);
+        if (result) return {*result, 0};
+        if (record->pipe) return {0, result.error() == host::Error::broken_pipe ? 32U : file_failure(result.error())};
+        return {0, crt_failure(result.error())};
+    }
     std::uint64_t write(transmute::GuestMemory& memory, int descriptor, std::uint64_t address, std::uint64_t size,
                         bool append = false) {
         if (size > INT64_MAX) throw ServiceError{einval};
@@ -3088,22 +3105,7 @@ public:
         while (total < size) {
             const auto count = static_cast<std::size_t>(std::min<std::uint64_t>(size - total, buffer.size()));
             memory.read_bytes(add(address, total), std::span(buffer.data(), count));
-            std::uint64_t written = 0;
-            std::uint32_t error = 0;
-            if (!record || record->standard >= 0) {
-                const auto result = context.output(static_cast<unsigned>(record ? record->standard : descriptor), std::span(buffer.data(), count));
-                if (result.bytes_written > count) throw std::runtime_error("invalid Darwin output byte count");
-                written = result.bytes_written;
-                error = result.error;
-            } else {
-                std::lock_guard lock(record->mutex);
-                if (record->closed) { if (total) break; throw ServiceError{ebadf}; }
-                // fdopen("a") can request append for one stream without changing O_APPEND on the fd.
-                const auto bytes = std::as_bytes(std::span(buffer.data(), count));
-                const auto result = !record->null_device && (append || (record->open_flags() & 8))
-                    ? host::files::write_append(record->native, bytes) : host::files::write(record->native, bytes);
-                if (!result) error = crt_failure(result.error()); else written = static_cast<std::uint64_t>(*result);
-            }
+            const auto [written, error] = write_file_bytes(record, descriptor, std::span(buffer.data(), count), append);
             total += written;
             if (error || written != count) {
                 if (!total && error) throw ServiceError{error};

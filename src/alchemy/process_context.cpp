@@ -475,6 +475,11 @@ void ProcessContext::set_errno(std::uint32_t value) {
 void ProcessContext::set_dlerror(std::string message) { current_thread()->dlerror = std::move(message); }
 
 OutputResult ProcessContext::output(unsigned descriptor, std::span<const std::uint8_t> bytes) const {
+    if (descriptor_output) return descriptor_output(descriptor, bytes);
+    return host_output(descriptor, bytes);
+}
+
+OutputResult ProcessContext::host_output(unsigned descriptor, std::span<const std::uint8_t> bytes) const {
     // ALCHEMY_PERF: a guest line "ALCHEMY_PERF_PHASE <name>" records a
     // startup phase (scripts/perf/startup_probe.py marks Python and UI milestones).
     if (perf::enabled()) {

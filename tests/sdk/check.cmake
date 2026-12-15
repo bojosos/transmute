@@ -57,7 +57,8 @@ function(sdk_program source marker)
             endif()
             execute_process(COMMAND ${prefix} "${ALCHEMY_FX}" "${program}" RESULT_VARIABLE status
                 OUTPUT_VARIABLE output ERROR_VARIABLE errors TIMEOUT 110)
-            if(NOT status STREQUAL "0" OR NOT output MATCHES "${marker}")
+            if(NOT status STREQUAL "0" OR NOT output MATCHES "${marker}" OR
+               (name STREQUAL "foundation" AND (output MATCHES "SDK-log-" OR errors MATCHES "SDK-log-")))
                 set_property(GLOBAL APPEND PROPERTY sdk_failures "${source} ${mode} run (${status})")
                 message(STATUS "${name} (${mode}) expected '${marker}' (exit ${status})\n${output}\n${errors}")
             endif()

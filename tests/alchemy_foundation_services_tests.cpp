@@ -193,6 +193,25 @@ void logging() {
     rejected([&] { f.invoke(f.engine, "_NSLogv", {f.string("write fails"), 0}, alchemy::foundation_library); }, "output error 5");
     require(f.engine.read32(f.process.thread(f.engine)->errno_address) == 5, "NSLog output error did not update Darwin errno");
     f.output_error = 0;
+    const auto os = [&](const char* symbol, std::initializer_list<Address> args) {
+        return f.invoke(f.engine, symbol, args, "/usr/lib/libSystem.B.dylib");
+    };
+    const auto saved = os("_dup", {2});
+    require(saved != UINT64_MAX && !os("_pipe", {arguments}), "NSLog capture descriptors");
+    const auto input = f.engine.read32(arguments), output = f.engine.read32(arguments + 4);
+    require(os("_dup2", {output, 2}) == 2 && !os("_close", {output}), "redirect stderr to a pipe");
+    f.invoke(f.engine, "_NSLogv", {f.string("pipe"), 0}, alchemy::foundation_library);
+    require(!os("_close", {2}), "close redirected stderr");
+    f.invoke(f.engine, "_NSLogv", {f.string("closed"), 0}, alchemy::foundation_library);
+    require(f.errors.empty() && f.engine.read32(f.process.thread(f.engine)->errno_address) == 9,
+            "a redirected or closed stderr leaked output to the host");
+    require(os("_read", {input, arguments, 6}) == 5 && !os("_close", {input}), "NSLog pipe byte count");
+    std::array<std::uint8_t, 5> captured{};
+    f.engine.read_bytes(arguments, captured);
+    require(captured == std::array<std::uint8_t, 5>{'p', 'i', 'p', 'e', '\n'}, "NSLog pipe bytes");
+    require(os("_dup2", {saved, 2}) == 2 && !os("_close", {saved}), "restore stderr");
+    f.invoke(f.engine, "_NSLogv", {f.string("restored"), 0}, alchemy::foundation_library);
+    require(f.errors == "restored\n", "restoring stderr did not restore the output backend");
     rejected([&] { f.invoke(f.engine, "_NSLogv", {f.string(std::string(65537, 'x')), 0}, alchemy::foundation_library); }, "65536");
     f.process.release_guest(arguments); f.process.release_guest(c_string);
     f.clear_inputs(); f.send(pool, "drain");

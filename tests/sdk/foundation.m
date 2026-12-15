@@ -1,5 +1,7 @@
 #import <Foundation/Foundation.h>
 #include <stdio.h>
+#include <string.h>
+#include <unistd.h>
 
 @interface Counter : NSObject {
     @public NSUInteger total;
@@ -12,6 +14,39 @@
     total += amount.unsignedIntegerValue;
 }
 @end
+
+static int log_matches(FILE *stream, const char *expected) {
+    char bytes[96];
+    if (fseek(stream, 0, SEEK_SET)) return 0;
+    size_t count = fread(bytes, 1, sizeof bytes, stream);
+    return feof(stream) && !ferror(stream) && count == strlen(expected) && !memcmp(bytes, expected, count);
+}
+
+static int check_log_stderr(void) {
+    int saved = dup(STDERR_FILENO);
+    if (saved < 0) return 0;
+    FILE *outer = tmpfile(), *inner = tmpfile();
+    int ok = 0;
+    if (!outer || !inner || dup2(fileno(outer), STDERR_FILENO) != STDERR_FILENO) goto restore;
+    NSLog(@"SDK-log-before");
+    if (dup2(fileno(inner), STDERR_FILENO) != STDERR_FILENO) goto restore;
+    NSLog(@"SDK-log-capture-%d", 42);
+    if (close(STDERR_FILENO)) goto restore;
+    // A closed descriptor must neither reuse the previous file nor fall
+    // through to the host. The runner also checks for the SDK-log- prefix.
+    NSLog(@"SDK-log-closed");
+    if (dup2(fileno(outer), STDERR_FILENO) != STDERR_FILENO) goto restore;
+    NSLog(@"SDK-log-restored");
+    ok = 1;
+restore:
+    if (dup2(saved, STDERR_FILENO) != STDERR_FILENO) ok = 0;
+    if (close(saved)) ok = 0;
+    if (ok) ok = log_matches(outer, "SDK-log-before\nSDK-log-restored\n") &&
+                 log_matches(inner, "SDK-log-capture-42\n");
+    if (outer && fclose(outer)) ok = 0;
+    if (inner && fclose(inner)) ok = 0;
+    return ok;
+}
 
 int main(void) {
     @autoreleasepool {
@@ -50,6 +85,7 @@ int main(void) {
         NSData *invalid = [@"[}" dataUsingEncoding:NSUTF8StringEncoding];
         if ([NSJSONSerialization JSONObjectWithData:invalid options:0 error:&error] || !error ||
             !error.localizedDescription.length) return 7;
+        if (!check_log_stderr()) return 8;
         puts("SDK foundation passed");
     }
     return 0;

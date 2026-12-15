@@ -402,18 +402,15 @@ std::uint64_t DarwinServices::Impl::pipe_write(transmute::GuestMemory& memory, c
     while (total < size) {
         bytes.resize(static_cast<std::size_t>(std::min<std::uint64_t>(size - total, 1U << 20)));
         memory.read_bytes(address + total, bytes);
-        std::lock_guard lock(record->mutex);
-        if (record->closed || !record->native) { if (total) break; throw ServiceError{ebadf}; }
         // Anonymous pipes cannot report free buffer space: a write blocks while
         // the pipe is full, also with O_NONBLOCK. A closed read end is EPIPE
         // (SIGPIPE's default action is not delivered).
-        const auto written = host::files::write(record->native, std::as_bytes(std::span(bytes.data(), bytes.size())));
-        if (!written) {
-            if (total) break;
-            throw ServiceError{written.error() == host::Error::broken_pipe ? 32U : file_failure(written.error())};
+        const auto [written, error] = write_file_bytes(record, -1, bytes);
+        total += written;
+        if (error || written != bytes.size()) {
+            if (!total && error) throw ServiceError{error};
+            break;
         }
-        total += *written;
-        if (*written != bytes.size()) break;
     }
     return total;
 }

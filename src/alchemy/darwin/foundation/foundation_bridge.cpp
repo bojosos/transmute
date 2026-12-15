@@ -400,6 +400,9 @@ struct FoundationBridge::Impl {
             written += result.bytes_written;
             if (result.error || !result.bytes_written) {
                 process.set_errno(result.error ? result.error : 5);
+                // A guest may deliberately close stderr. There is no
+                // fallback host stream and NSLog has no error return.
+                if (result.error == 9) return; // EBADF
                 throw std::runtime_error("Foundation NSLog output error " + std::to_string(result.error ? result.error : 5));
             }
         }

@@ -1428,6 +1428,37 @@ void DarwinServices::Impl::install_all() {
     // Last: replaces the stubs above (popen, pclose) and the ENOSYS process calls.
     install_process_services();
     install_inherited_descriptors();
+    // NSLog, CoreFoundation and the Objective-C runtime can emit bytes
+    // without calling write(2). Resolve the current guest table on each
+    // call, including after dup2, close or a fork-worker redirection.
+    context.descriptor_output = [this](unsigned fd, std::span<const std::uint8_t> data) -> OutputResult {
+        if (fd >= 4096) return {0, ebadf};
+        try {
+            const auto descriptor = static_cast<int>(fd);
+            const auto record = descriptor_file(descriptor);
+            if (record && record->directory) return {0, eisdir};
+            if (record ? !record->writable : descriptor == 0) return {0, ebadf};
+            if (!record || !record->socket) return write_file_bytes(record, descriptor, data);
+            // Socket and terminal writes use the guest-memory adapter for
+            // blocking, signal handling and terminal output processing.
+            if (data.empty()) return {};
+            auto& memory = context.calling_engine();
+            const auto address = context.allocate_guest(data.size());
+            struct Release {
+                ProcessContext& context;
+                std::uint64_t address;
+                ~Release() { context.release_guest(address); }
+            } release_scratch{context, address};
+            memory.write_bytes(address, data);
+            const auto count = record->socket->terminal ? terminal_write(memory, record, address, data.size())
+                : network_io(memory, record, address, data.size(), 0, true);
+            return {static_cast<std::size_t>(count), 0};
+        } catch (const ServiceError& failure) {
+            return {0, failure.value};
+        } catch (const std::bad_alloc&) {
+            return {0, enomem};
+        }
+    };
     // The $NOCANCEL variants libc's own callers bind (after every replacement above). No call here is a pthread
     // cancellation point but those process/threads.cpp names, so each variant is its call; lstat64 is lstat.
     for (const auto target : {"_accept", "_aio_suspend", "_connect", "_fsync", "_msync", "_nanosleep", "_openat", "_poll", "_pread", "_pwrite",

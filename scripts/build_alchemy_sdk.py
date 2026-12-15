@@ -183,10 +183,15 @@ def verify(sdk, temp, engine, compiler, linker, env, blender_source, llvm_source
             address = args[-1] if args else "default"
             try:
                 run = subprocess.run([engine, *args, app], env=guest_env, text=True, stdout=subprocess.PIPE,
-                                     timeout=60)
+                                     stderr=subprocess.PIPE if name == "foundation.m" else None, timeout=60)
             except subprocess.TimeoutExpired as error:
                 failed(name, f"timed out at load base {address} after {error.timeout}s")
                 continue
+            if run.stderr:
+                sys.stderr.write(run.stderr)
+                if "SDK-log-" in run.stderr:
+                    failed(name, f"redirected NSLog reached the host at load base {address}")
+                    continue
             if run.returncode:
                 failed(name, f"exit {run.returncode} at load base {address}, stdout {run.stdout!r}")
                 continue

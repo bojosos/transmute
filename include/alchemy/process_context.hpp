@@ -212,7 +212,10 @@ public:
     void release_guest(std::uint64_t address);
     void set_errno(std::uint32_t value);
     void set_dlerror(std::string message);
+    // Frameworks write to the guest descriptor. Only libSystem, after
+    // resolving redirections, sends an implicit stream to the host backend.
     [[nodiscard]] OutputResult output(unsigned descriptor, std::span<const std::uint8_t> bytes) const;
+    [[nodiscard]] OutputResult host_output(unsigned descriptor, std::span<const std::uint8_t> bytes) const;
     // `where` attributes the registration for the registration audit
     // (alchemy/registration_audit.hpp); callers never pass it.
     [[nodiscard]] std::uint64_t install_function(std::string symbol,
@@ -390,6 +393,7 @@ public:
     // description (which it consumes; -1 on failure).
     std::function<std::optional<PortableDescriptor>(int fd, std::uint32_t target)> export_descriptor;
     std::function<int(const PortableDescriptor&)> import_descriptor;
+    OutputWriter descriptor_output;
     // This thread's fork-child guard (null outside an emulated fork's child side).
     [[nodiscard]] static ForkChildGuard*& fork_child_guard() noexcept;
     // Set when this process is an Alchemy child (alchemy_process.hpp): its
