@@ -226,8 +226,15 @@ static int hexadecimal_printf(void) {
         const int n = snprintf(text, sizeof text, cases[i].format, cases[i].value);
         if (n != (int)strlen(cases[i].expected) || strcmp(text, cases[i].expected)) return 72 + (int)i;
     }
-    if (snprintf(NULL, 0, "%.4a", 1.0) != 11 ||
-        snprintf(text, 5, "%.*La", 700, 1.5L) != 707 || strcmp(text, "0x1.")) return 88;
+    if (snprintf(NULL, 0, "%.4a", 1.0) != 11) return 88;
+    // Every short buffer gets a terminated prefix and the full required
+    // length. Keep a sentinel immediately beyond the caller's capacity.
+    const char prefix[] = "0x1.80000000";
+    for (size_t capacity = 1; capacity <= sizeof prefix; ++capacity) {
+        memset(text, '!', sizeof text);
+        if (snprintf(text, capacity, "%.*La", 700, 1.5L) != 707 ||
+            strncmp(text, prefix, capacity - 1) || text[capacity - 1] || text[capacity] != '!') return 88;
+    }
     if (fesetround(FE_UPWARD) || snprintf(text, sizeof text, "%.1a", 0x1.2000000000001p0) != 8 ||
         strcmp(text, "0x1.3p+0")) return 89;
     wchar_t wide[16];
