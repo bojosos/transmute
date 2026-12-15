@@ -10,7 +10,7 @@
 namespace alchemy {
 
 class ForkSnapshot {
-    static constexpr std::uint64_t version = 0x494b524f464d4c41ULL;
+    static constexpr std::uint64_t version = 0x4a4b524f464d4c41ULL;
     static constexpr std::uint64_t pty_tag = 0x31305954504d4c41ULL; // ALMPTY01
     static constexpr std::size_t max_ranges = 65536;
     using Memory = transmute::GuestMemory;
@@ -243,6 +243,14 @@ class ForkSnapshot {
             previous = token;
         }
         context.next_pool_token_.store(next, std::memory_order_relaxed);
+    }
+
+    // The slow guest message dispatcher owns a fixed save area. Its
+    // continuation and matching empty pool must both still be live.
+    static bool valid_initializer(const ObjcRuntime::ForkState::Initializer& init, const ThreadContext& thread,
+                                  std::uint64_t sp, std::uint64_t upper) {
+        return !(init.frame & 15) && sp <= init.frame && init.frame <= upper && upper - init.frame >= 224 &&
+               !thread.autorelease_pools.empty() && thread.autorelease_pools.back().token == init.pool;
     }
 
     // The guest may have kept the addresses of these cells, replaced their
@@ -737,7 +745,9 @@ public:
         const auto thread = context.current_thread();
         if (&engine != &context.calling_engine() || (!peers && context.thread_identities().size() != 1))
             throw ProcessError(45, "process fork requires the main thread and quiescent peers");
-        if (thread->objc_initializing_depth)
+        if (thread->objc_initializing_depth &&
+            (thread->objc_initializing_depth != 1 || !services.fork_objc || peers ||
+             context.threads_seen() != 1 || !services.inherited_thread_ranges.empty()))
             throw ProcessError(45, "active Objective-C class initialization at fork");
         if (!thread->objc_exception_handlers.empty())
             throw ProcessError(45, "active Objective-C exception handlers at fork");
@@ -796,6 +806,16 @@ public:
             out.word(method.types);
             out.word(method.encoding.size());
             std::ranges::copy(method.encoding, out.append(method.encoding.size()).begin());
+        }
+        if (objc.initializer.has_value() != (thread->objc_initializing_depth == 1) ||
+            (objc.initializer && !valid_initializer(*objc.initializer, *thread, s.sp, upper)))
+            throw ProcessError(45, "unrestorable Objective-C initialization frame at fork");
+        out.word(objc.initializer.has_value());
+        if (objc.initializer) {
+            out.word(objc.initializer->owner);
+            out.word(objc.initializer->implementation);
+            out.word(objc.initializer->frame);
+            out.word(objc.initializer->pool);
         }
         std::vector<Range> heap;
         if (!services.allocations.fork_ranges(heap, max_ranges)) throw ProcessError(12, "too many allocations for fork");
@@ -913,8 +933,10 @@ public:
             if (std::ranges::find(encoding, 0) != encoding.end()) Reader::bad();
             method.encoding.assign(encoding.begin(), encoding.end());
         }
-        if (services.fork_objc) services.fork_objc->restore_process_fork(objc);
-        else if (objc.layout || !objc.classes.empty() || !objc.methods.empty()) Reader::bad();
+        if (in.count(1)) {
+            objc.initializer = ObjcRuntime::ForkState::Initializer{in.word(), in.word(), in.word(), in.word()};
+            if (!valid_initializer(*objc.initializer, *thread, state.sp, bounds.second)) Reader::bad();
+        }
         for (auto count = in.count(); count; --count) {
             const auto address = in.word(), size = in.word();
             map_block(context, address, in.take(size));
@@ -924,6 +946,12 @@ public:
         read_peers(in, context, services.inherited_thread_ranges);
         engine.write32(thread->errno_address, in.count(UINT32_MAX));
         read_keys(in, engine, *thread, services.fork_threads, images);
+        // The class initializer owns the inline pthread list entry. Restore
+        // its owner only after the guest thread's storage and pools exist.
+        if (objc.initializer && (!services.inherited_thread_ranges.empty() || context.threads_seen() != 1 ||
+                                 !thread->owns_objc_storage(engine))) Reader::bad();
+        if (services.fork_objc) services.fork_objc->restore_process_fork(objc);
+        else if (objc.layout || !objc.classes.empty() || !objc.methods.empty() || objc.initializer) Reader::bad();
         for (auto count = in.count(); count; --count) {
             const auto module = in.word(), base = in.word();
             map_block(context, base, in.take(tls_size(images, module)));

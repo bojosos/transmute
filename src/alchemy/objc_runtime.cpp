@@ -97,6 +97,22 @@ constexpr std::array<std::uint32_t, 7> nil_code{
 // The dispatcher's frame: stp x8, x30, [sp, #64] stores the caller's LR here,
 // relative to the SP its lookup helper sees.
 constexpr std::uint64_t dispatcher_saved_lr = 72;
+// In the slow dispatcher, x30 points to the instruction just after the
+// lookup call. Its 224-byte guest frame has one unused word after x15.
+constexpr std::size_t dispatcher_resume = 63 * 4;
+static_assert(dispatcher[dispatcher_resume / 4 - 1] == 0xd63f0200 && dispatcher[dispatcher_resume / 4] == 0xaa0003f0);
+constexpr std::array<std::uint32_t, 10> initializer_stub{
+    0xf9006ffe, // str x30, [sp, #216]
+    0xd63f0040, // blr x2                     (+initialize IMP)
+    0x58000110, // ldr x16, finish
+    0xd63f0200, // blr x16
+    0xa94007e0, // ldp x0, x1, [sp]           (original receiver and selector)
+    0xf9406be2, // ldr x2, [sp, #208]         (normal dispatch)
+    0xf9406ffe, // ldr x30, [sp, #216]
+    0x580000b0, // ldr x16, lookup
+    0xd61f0200, // br x16                     (retry with the original frame)
+    0xd503201f  // nop                        (two aligned literals follow)
+};
 
 // Per-class method cache, shared with dispatch.S: class + 16 holds
 // (mask << 48) | buckets, class + 24 the class's own address once it has had
@@ -421,11 +437,22 @@ struct ObjcRuntime::Impl {
         std::size_t classes{}, selectors{}, protocols{}, images{}, objects{};
         // Keep writable Method and type pointers stable even when the
         // parent allocated unrelated caches between additions.
-        Address module{}, method_base{}, next_method{};
+        Address module{}, method_base{}, next_method{}, initializer_stub_address{};
         std::vector<ImageRuntimeInfo::CodeRange> code;
         std::vector<ForkState::AddedMethod> methods;
     };
     std::optional<ForkLayout> fork_layout;
+    // The guest owns the return path. Neither this priority donation
+    // scope nor a pointer into a host stack is sent to the child.
+    struct ActiveInitializer {
+        ForkState::Initializer saved;
+        std::shared_ptr<ThreadContext> thread;
+        ThreadContext::PriorityScope priority;
+        bool finishing{};
+        ActiveInitializer(ForkState::Initializer state, std::shared_ptr<ThreadContext> owner) noexcept
+            : saved(state), thread(std::move(owner)), priority(*thread) {}
+    };
+    std::optional<ActiveInitializer> active_initializer; // main guest thread only
     // Some guest changes, notably raw IMP writes, deliberately leave the
     // method cache generation alone. A fresh runtime cannot replay them.
     std::atomic<bool> fork_runtime_changed{};
@@ -1511,10 +1538,8 @@ struct ObjcRuntime::Impl {
         write_method(result);
         return result;
     }
-    bool fork_method_target(const Class& owner, Address sel, Address imp) const {
-        if (!fork_layout || !fork_layout->method_base || owner.module != fork_layout->module ||
-            owner.native || owner.swift || owner.disposable || owner.constructed || !owner.registered ||
-            !selector_addresses.contains(sel) || !imp || (imp & 3) || handler_table.find(imp)) return false;
+    bool fork_image_code(Address imp) const {
+        if (!imp || (imp & 3) || handler_table.find(imp)) return false;
         if (std::none_of(fork_layout->code.begin(), fork_layout->code.end(), [imp](const auto& range) {
             return range.begin <= imp && imp < range.end && range.end - imp >= 4;
         })) return false;
@@ -1523,6 +1548,11 @@ struct ObjcRuntime::Impl {
         // regions. Its mapped flag describes external backing.
         return code && code->readable && code->executable && !code->writable &&
             code->size >= 4 && imp - code->base <= code->size - 4;
+    }
+    bool fork_method_target(const Class& owner, Address sel, Address imp) const {
+        return fork_layout && fork_layout->method_base && owner.module == fork_layout->module &&
+            !owner.native && !owner.swift && !owner.disposable && !owner.constructed && owner.registered &&
+            selector_addresses.contains(sel) && fork_image_code(imp);
     }
     // Both sides derive all destinations locally. Never use a snapshot
     // address as an allocation request or as an unchecked write target.
@@ -2055,6 +2085,171 @@ struct ObjcRuntime::Impl {
             current = next;
         }
         if (!failure && print_custom) report_custom_methods(nested ? nullptr : &value);
+    }
+    // A normal objc_msgSend already has an ABI-complete guest frame.
+    // Keep an eligible first +initialize entirely above that frame so
+    // fork can return to it without resurrecting an invoke_callback.
+    Address install_initializer_stub() {
+        auto& engine = process.main_engine();
+        const auto finish = process.install_function("___alchemy_objc_finish_initializer", [this](auto& state, auto& memory) {
+            finish_guest_initializer(state, memory);
+        }, "alchemy.internal");
+        const auto result = process.allocate_guest(sizeof(initializer_stub) + 16, 16);
+        for (std::size_t i = 0; i < initializer_stub.size(); ++i)
+            engine.write32(result + i * 4, initializer_stub[i]);
+        engine.write64(result + sizeof(initializer_stub), finish);
+        engine.write64(result + sizeof(initializer_stub) + 8, engine.read64(send + dispatcher_literal));
+        engine.set_memory_access(result, true, false, true);
+        return result;
+    }
+    bool initializer_frame(const transmute::GuestMemory& memory, Address frame, Address owner) const {
+        const auto [low, high] = process.main_engine().stack_bounds();
+        return !(frame & 15) && frame >= low && frame <= high && high - frame >= 224 &&
+            memory.read64(frame) == owner && selector_addresses.contains(memory.read64(frame + 8)) &&
+            !memory.read64(frame + 208) && fork_image_code(memory.read64(frame + dispatcher_saved_lr));
+    }
+    // Called with the runtime lock. Inherited initializers, Swift
+    // realization and unfinished ancestors still use the ordinary path.
+    Address initializer_imp(const Class& value) const {
+        if (value.metaclass || (value.super && !class_record(value.super).initialized.load(std::memory_order_acquire))) return 0;
+        const auto& meta = class_record(value.meta);
+        const auto entry = meta.methods.find(sel_initialize);
+        if (entry == meta.methods.end() || entry->second.dynamic) return 0;
+        const auto imp = entry->second.implementation;
+        return fork_method_target(value, sel_initialize, imp) ? imp : 0;
+    }
+    static Address initializer_entries(const ThreadContext& thread) {
+        return thread.pthread_storage + ThreadContext::objc_offset + ThreadContext::objc_entries_offset;
+    }
+    static bool initializer_storage(const ThreadContext& thread, const transmute::GuestMemory& memory, Address meta) {
+        if (!thread.owns_objc_storage(memory)) return false;
+        const auto data = thread.pthread_storage + ThreadContext::objc_offset;
+        const auto list = data + ThreadContext::objc_list_offset;
+        const auto entries = initializer_entries(thread);
+        if (memory.read64(data) != list || memory.read32(list) != ThreadContext::objc_inline_count ||
+            memory.read64(list + 8) != entries || memory.read64(entries) != meta) return false;
+        for (unsigned i = 1; i < ThreadContext::objc_inline_count; ++i)
+            if (memory.read64(entries + 8 * i)) return false;
+        return true;
+    }
+    void activate_initializer(Class& value, const std::shared_ptr<ThreadContext>& thread, ForkState::Initializer saved) {
+        active_initializer.emplace(saved, thread);
+        thread->objc_initializing_array = initializer_entries(*thread);
+        thread->objc_initializing_depth = 1;
+        value.initializer_priority = &active_initializer->priority;
+        value.owner = std::this_thread::get_id();
+        value.state = Class::State::running;
+    }
+    template<class Engine>
+    static bool outer_guest_run(Engine& engine) {
+        if constexpr (requires { engine.can_snapshot_fork(); }) return engine.can_snapshot_fork();
+        // The reference interpreter has no process fork. It can execute
+        // the guest dispatch path, but never export an engine continuation.
+        return true;
+    }
+    bool begin_guest_initializer(transmute::CpuState& s, transmute::GuestMemory& memory) {
+        if (&memory != &process.main_engine() || s.x[30] != send + dispatcher_resume || active_initializer ||
+            !process.can_fork_static_objc() || fork_runtime_changed || !outer_guest_run(process.main_engine()) ||
+            process.threads_seen() != 1 || ProcessContext::fork_child_guard()) return false;
+        const auto thread = process.current_thread();
+        if (!thread->pthread_storage || thread->priority_scope || thread->objc_initializing_depth ||
+            !thread->objc_exception_handlers.empty() || thread->exiting_process) return false;
+        std::scoped_lock lock(mutex, will_initialize_mutex);
+        const auto found = classes.find(s.x[0]);
+        if (found == classes.end() || !will_initialize.empty()) return false;
+        auto& value = *found->second;
+        std::lock_guard guard(value.initialize_mutex);
+        if (value.state != Class::State::fresh) return false;
+        const auto imp = initializer_imp(value);
+        if (!imp || !initializer_frame(memory, s.sp, value.address)) return false;
+        if (!memory.read64(thread->pthread_storage + ThreadContext::objc_key * 8)) thread->bind_objc_storage(memory);
+        if (!initializer_storage(*thread, memory, 0)) return false;
+        const auto pool = push_pool(*thread);
+        try { memory.write64(initializer_entries(*thread), value.meta); }
+        catch (...) { thread->autorelease_pools.pop_back(); throw; }
+        activate_initializer(value, thread, {value.address, imp, s.sp, pool});
+        s.x[1] = sel_initialize;
+        s.x[2] = imp;
+        redirect_to(s, fork_layout->initializer_stub_address);
+        return true;
+    }
+    std::exception_ptr close_guest_initializer(std::exception_ptr failure) {
+        auto& active = *active_initializer;
+        auto& thread = *active.thread;
+        auto& value = class_record(active.saved.owner);
+        thread.objc_initializing_depth = 0;
+        thread.objc_initializing_array = 0;
+        try { process.main_engine().write64(initializer_entries(thread), 0); }
+        catch (...) { if (!failure) failure = std::current_exception(); }
+        try { finish_initialization(value, nullptr, failure); }
+        catch (...) { active_initializer.reset(); throw; }
+        active_initializer.reset();
+        return failure;
+    }
+    void finish_guest_initializer(const transmute::CpuState& s, transmute::GuestMemory& memory) {
+        if (&memory != &process.main_engine() || !active_initializer || active_initializer->finishing ||
+            s.sp != active_initializer->saved.frame || s.x[30] != fork_layout->initializer_stub_address + 16 ||
+            active_initializer->thread->priority_scope != &active_initializer->priority)
+            throw std::runtime_error("invalid Objective-C initializer continuation");
+        auto& active = *active_initializer;
+        active.finishing = true;
+        std::exception_ptr failure;
+        try {
+            if (memory.read64(s.sp + 216) != send + dispatcher_resume)
+                throw std::runtime_error("invalid Objective-C initializer return address");
+            drain(*active.thread, active.saved.pool);
+        } catch (...) { failure = std::current_exception(); }
+        if (const auto error = close_guest_initializer(failure)) std::rethrow_exception(error);
+    }
+    void abandon_initializer() noexcept {
+        if (!active_initializer) return;
+        // Only the main owner can abandon its continuation. Leave the
+        // autorelease pool for normal cleanup, never call a guest IMP here.
+        try {
+            throw std::runtime_error("guest exited during Objective-C +initialize");
+        } catch (...) {
+            try { static_cast<void>(close_guest_initializer(std::current_exception())); }
+            catch (...) {} // Teardown must preserve the original error.
+        }
+    }
+    bool valid_guest_initializer(const ForkState::Initializer& saved, const Class& value,
+                                 const ThreadContext& thread) const {
+        const auto& memory = process.main_engine();
+        return fork_layout->initializer_stub_address && process.can_fork_static_objc() && process.threads_seen() == 1 &&
+            thread.engine == &memory && !thread.exiting_process && thread.objc_exception_handlers.empty() &&
+            thread.unpooled_autoreleases.empty() && !thread.autorelease_pools.empty() &&
+            thread.autorelease_pools.back().token == saved.pool && saved.pool &&
+            std::all_of(thread.autorelease_pools.begin(), thread.autorelease_pools.end(),
+                [](const auto& pool) { return pool.objects.empty(); }) &&
+            !value.initialized && !value.pending_children && !value.pending_sibling &&
+            saved.implementation && saved.implementation == initializer_imp(value) &&
+            initializer_frame(memory, saved.frame, value.address) && memory.read64(saved.frame + 216) == send + dispatcher_resume &&
+            initializer_storage(thread, memory, value.meta);
+    }
+    bool capture_guest_initializer(ForkState& state) const {
+        if (!active_initializer) return true;
+        const auto& active = *active_initializer;
+        const auto& thread = *active.thread;
+        auto& value = class_record(active.saved.owner);
+        std::lock_guard guard(value.initialize_mutex);
+        if (active.finishing || !outer_guest_run(process.main_engine()) || thread.priority_scope != &active.priority ||
+            thread.objc_initializing_depth != 1 || thread.objc_initializing_array != initializer_entries(thread) ||
+            value.state != Class::State::running || value.owner != std::this_thread::get_id() ||
+            value.initializer_priority != &active.priority || !valid_guest_initializer(active.saved, value, thread)) return false;
+        state.initializer = active.saved;
+        return true;
+    }
+    void restore_guest_initializer(const ForkState::Initializer& saved) {
+        const auto thread = process.thread(process.main_engine());
+        const auto owner = classes.find(saved.owner);
+        if (owner == classes.end() || active_initializer || thread->priority_scope ||
+            thread->objc_initializing_depth || thread->objc_initializing_array)
+            throw std::runtime_error("invalid Objective-C initializer owner at fork");
+        auto& value = *owner->second;
+        std::lock_guard guard(value.initialize_mutex);
+        if (value.state != Class::State::fresh || !valid_guest_initializer(saved, value, *thread))
+            throw std::runtime_error("invalid Objective-C initializer frame at fork");
+        activate_initializer(value, thread, saved);
     }
     // Only recursive messages on the initializing thread can return with
     // an unfinished class. A subclass can then defer its publication to it.
@@ -2725,6 +2920,10 @@ struct ObjcRuntime::Impl {
         }
     }
     void cleanup_thread(ThreadContext& thread) {
+        // A non-returning guest initializer never reaches the finish
+        // provider. Release waiters before draining the thread's pools.
+        if (thread.engine == &process.main_engine() && active_initializer &&
+            thread.priority_scope == &active_initializer->priority && !active_initializer->finishing) abandon_initializer();
         auto remaining = drain_budget(thread, 0) + thread.unpooled_autoreleases.size();
         while (!thread.autorelease_pools.empty() || !thread.unpooled_autoreleases.empty()) {
             if (!thread.autorelease_pools.empty()) drain(thread, thread.autorelease_pools.front().token, &remaining);
@@ -4523,6 +4722,7 @@ struct ObjcRuntime::Impl {
             Address forwarded{};
             const auto mode = static_cast<unsigned>(state.x[2]);
             try {
+                if (!mode && fork_layout && fork_layout->initializer_stub_address && begin_guest_initializer(state, memory)) return;
                 state.x[0] = lookup(state.x[0], state.x[1], mode, memory, caller, &forwarded);
             } catch (const GuestMethodException& error) {
                 // Return through the slow dispatcher's normal epilogue to
@@ -6026,6 +6226,11 @@ void ObjcRuntime::prepare_process_fork() {
                 layout.code = image.code_ranges;
                 layout.next_method = layout.method_base = runtime.process.allocate_guest(Impl::arena_chunk);
                 mix(layout.method_base);
+                if (!runtime.process.has_image_named("libc++abi.dylib")) {
+                    layout.initializer_stub_address = runtime.install_initializer_stub();
+                    mix(layout.initializer_stub_address);
+                    mix(runtime.send);
+                }
                 break;
             }
         }
@@ -6037,8 +6242,8 @@ void ObjcRuntime::prepare_process_fork() {
 bool ObjcRuntime::capture_process_fork(ForkState& state) const {
     auto& runtime = *impl_;
     state = {};
-    // Called only with all other guest threads quiescent. Never try to
-    // transport a callback frame, an active initializer or a host object.
+    // Called only with all other guest threads quiescent. The one
+    // resumable initializer has no saved host call or driver frame.
     std::scoped_lock lock(runtime.mutex, runtime.weak_mutex, runtime.will_initialize_mutex);
     if (!runtime.future_classes.empty() || !runtime.future_remaps.empty()) return false;
     if (!runtime.fork_layout) {
@@ -6062,12 +6267,14 @@ bool ObjcRuntime::capture_process_fork(ForkState& state) const {
         static_cast<void>(id);
         if (!image.initialized || image.initializing || image.error || image.supplied || !image.stubs.empty()) return false;
     }
+    if (!runtime.capture_guest_initializer(state)) return false;
     state.layout = layout.identity;
     state.classes.reserve(layout.classes);
     for (const auto& [address, value] : runtime.classes) {
         static_cast<void>(address);
         std::lock_guard guard(value->initialize_mutex);
-        if (value->disposable || value->swift || !value->registered || value->initializing() ||
+        if (value->disposable || value->swift || !value->registered ||
+            (value->initializing() && (!state.initializer || state.initializer->owner != address)) ||
             value->state == Impl::Class::State::failed) return false;
         state.classes.push_back(static_cast<std::uint8_t>((value->initialized ? 1 : 0) |
             (value->generation_pending ? 2 : 0)));
@@ -6078,7 +6285,7 @@ bool ObjcRuntime::capture_process_fork(ForkState& state) const {
 void ObjcRuntime::restore_process_fork(const ForkState& state) {
     auto& runtime = *impl_;
     std::lock_guard lock(runtime.mutex);
-    if (!runtime.fork_layout && !state.layout && state.classes.empty() && state.methods.empty()) return;
+    if (!runtime.fork_layout && !state.layout && state.classes.empty() && state.methods.empty() && !state.initializer) return;
     if (!runtime.fork_layout || state.layout != runtime.fork_layout->identity ||
         runtime.classes.size() != state.classes.size() || runtime.fork_runtime_changed ||
         runtime.selectors.size() != runtime.fork_layout->selectors)
@@ -6107,6 +6314,7 @@ void ObjcRuntime::restore_process_fork(const ForkState& state) {
         if (value->module && memory.read64(address + cache_check) == address && memory.read64(address + cache_word))
             memory.write64(address + cache_word, 0);
     }
+    if (state.initializer) runtime.restore_guest_initializer(*state.initializer);
     for (auto& entry : runtime.images) entry.second.initialized = true;
     // Ordinary @synchronized monitors deliberately remain fresh in the child.
 }
@@ -6123,6 +6331,7 @@ ObjcRuntime::ObjcRuntime(ProcessContext& process, IsaMode isa) : impl_(std::make
     process.cleanup_objects = [this](auto& thread) { cleanup_thread(thread); };
 }
 ObjcRuntime::~ObjcRuntime() {
+    abandon_initializer();
     try { impl_->write_dump(); } catch (const std::exception&) {}
     impl_->process.prepare_images = {}; impl_->process.rollback_images = {};
     impl_->process.can_unload_bundle = {}; impl_->process.unload_bundle = {};
@@ -6252,6 +6461,7 @@ std::shared_ptr<ObjectPayload> ObjcRuntime::host_payload(Address object,
     return record->payload;
 }
 bool ObjcRuntime::tracing() noexcept { return trace_filter().enabled; }
+void ObjcRuntime::abandon_initializer() noexcept { impl_->abandon_initializer(); }
 void ObjcRuntime::cleanup_thread(ThreadContext& thread) {
     if (!thread.engine) throw std::runtime_error("Objective-C cleanup requires a thread engine");
     static_cast<void>(thread.engine->invoke_callback(impl_->cleanup, std::span<const Address>{}));

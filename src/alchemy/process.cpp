@@ -582,6 +582,9 @@ ProcessResult run_program(const std::filesystem::path& executable,
                 }
             }
         }
+        // A nonlocal exit can skip the guest +initialize epilogue. Release
+        // any threads waiting on that class before attempting to join them.
+        objc.abandon_initializer();
         join_stopped_workers(threads, engine, context.requested_exit().value_or(exit));
         trace_exit_phase("guest threads joined");
         if (!context.requested_exit()) {
@@ -602,6 +605,7 @@ ProcessResult run_program(const std::filesystem::path& executable,
         }
         return {context.requested_exit().value_or(exit), instructions + worker_stats.instructions, std::move(stats)};
     } catch (const std::exception& error) {
+        objc.abandon_initializer();
         // A fatal Darwin signal: raised on this thread, or recorded by the
         // engine on any thread (a worker's arrives here through pthread_join).
         auto termination = engine_termination(engine);

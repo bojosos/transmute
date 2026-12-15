@@ -2488,6 +2488,118 @@ void test_fork_added_methods() {
                 "host callback was accepted as an image IMP");
     }
 }
+void test_fork_inside_initializer() {
+    using Snapshot = alchemy::ObjcRuntime::ForkState;
+    using Thread = alchemy::ThreadContext;
+    constexpr Address data = 0x300000000ULL, code = data + 4096;
+    constexpr Address cls = data + 64, meta = data + 128, ro = data + 192, meta_ro = data + 272, methods = data + 352;
+    Snapshot snapshot;
+    Address saved_sp{}, saved_pc{};
+    std::vector<std::uint8_t> stack;
+    unsigned calls{};
+    const auto setup = [&](Fixture& f) {
+        const auto thread = f.process.current_thread();
+        thread->pthread_storage = f.process.allocate_guest(Thread::pthread_storage_size);
+        const auto checkpoint = f.engine.register_guest_call([&](auto& s, auto& memory) {
+            ++calls;
+            require(s.x[0] == cls && s.x[1] == f.runtime.selector("initialize"), "initializer received the pending message");
+            require(f.runtime.capture_process_fork(snapshot) && snapshot.initializer, "guest initializer was not resumable");
+            const auto frame = snapshot.initializer->frame;
+            saved_sp = s.sp;
+            saved_pc = s.x[30];
+            stack.resize(frame + 224 + 16 - saved_sp); // original caller, dispatcher and the initializer
+            memory.read_bytes(saved_sp, stack);
+            const auto resume = memory.read64(frame + 216);
+            memory.write64(frame + 216, 0);
+            Snapshot invalid;
+            require(!f.runtime.capture_process_fork(invalid), "modified initializer return address accepted");
+            memory.write64(frame + 216, resume);
+        });
+        f.engine.map_memory(data, 4096);
+        f.engine.map_memory(code, 4096);
+        // A guest caller passes its argument in x2 and objc_msgSend in x3.
+        // +initialize calls the checkpoint, then returns to the guest stub.
+        const std::array<std::uint32_t, 16> words{
+            0xa9bf7bfd, 0xd63f0060, 0xa8c17bfd, 0xd65f03c0, // save FP/LR, blr x3, restore, ret
+            0xa9bf7bfd, 0x580000b0, 0xd63f0200, 0xa8c17bfd, // save FP/LR, ldr x16, blr x16, restore
+            0xd65f03c0, 0xd503201f, 0, 0,                   // ret, nop, checkpoint literal
+            0x91000440, 0xd65f03c0,                         // +answer: returns x2 + 1
+            0x9100001f, 0xd61f0020                          // resume with saved SP and PC
+        };
+        for (std::size_t i = 0; i < words.size(); ++i) f.engine.write32(code + 4 * i, words[i]);
+        f.engine.write64(code + 40, checkpoint);
+        f.engine.set_memory_access(code, true, false, true);
+        const auto string = [&](Address offset, std::string_view value) {
+            f.engine.write_bytes(data + offset, {reinterpret_cast<const std::uint8_t*>(value.data()), value.size()});
+            return data + offset;
+        };
+        f.engine.write64(data, cls);
+        f.engine.write64(cls, meta); f.engine.write64(cls + 32, ro);
+        f.engine.write64(meta, meta); f.engine.write64(meta + 8, cls); f.engine.write64(meta + 32, meta_ro);
+        f.engine.write32(ro, 2); f.engine.write32(ro + 8, 8); f.engine.write64(ro + 24, string(512, "ForkRoot"));
+        f.engine.write32(meta_ro, 3); f.engine.write32(meta_ro + 4, 40); f.engine.write32(meta_ro + 8, 40);
+        f.engine.write64(meta_ro + 24, data + 512); f.engine.write64(meta_ro + 32, methods);
+        f.engine.write32(methods, 24); f.engine.write32(methods + 4, 2);
+        f.engine.write64(methods + 8, string(544, "initialize")); f.engine.write64(methods + 16, string(560, "v@:"));
+        f.engine.write64(methods + 24, code + 16);
+        f.engine.write64(methods + 32, string(576, "answer:")); f.engine.write64(methods + 40, string(592, "Q@:Q"));
+        f.engine.write64(methods + 48, code + 48);
+        alchemy::ImageRuntimeInfo image;
+        image.name = "ForkRoot"; image.module_id = 1; image.header = image.begin = data; image.end = code + 4096;
+        image.sections = {{"__DATA", "__objc_classlist", data, 8, 0}};
+        image.code_ranges = {{code, code + 64}};
+        f.runtime.prepare_images(std::span(&image, 1));
+        f.process.publish_image(image);
+        f.process.objc_runtime_only = true;
+        f.runtime.prepare_process_fork();
+        return thread;
+    };
+    const auto complete = [&](Fixture& f, Thread& thread) {
+        require(!thread.priority_scope && !thread.objc_initializing_depth && !thread.objc_initializing_array &&
+                thread.autorelease_pools.empty(), "initializer leaked a priority scope, pthread entry or pool");
+        require(f.call("_objc_msgSend", {cls, f.runtime.selector("answer:"), 6}) == 7 && calls == 1,
+                "initializer was repeated after completion");
+    };
+    {
+        Fixture f; const auto thread = setup(f);
+        f.runtime.initialize_image(1);
+        const std::array<Address, 4> args{cls, f.runtime.selector("answer:"), 41,
+            f.process.resolve(alchemy::objc_library, "_objc_msgSend")->address};
+        require(f.engine.invoke_callback(code, args) == 42, "initializer lost the pending message");
+        complete(f, *thread);
+    }
+    for (const bool abandon : {false, true}) {
+        Fixture child; const auto thread = setup(child);
+        child.engine.write_bytes(saved_sp, stack);
+        thread->bind_objc_storage(child.engine);
+        thread->autorelease_pools.push_back({snapshot.initializer->pool, {}});
+        bool rejected{};
+        try { child.runtime.restore_process_fork(snapshot); } catch (const std::runtime_error&) { rejected = true; }
+        require(rejected && !thread->priority_scope, "missing inline initializer record accepted");
+        const auto entries = thread->pthread_storage + Thread::objc_offset + Thread::objc_entries_offset;
+        child.engine.write64(entries, meta);
+        child.runtime.restore_process_fork(snapshot);
+        require(thread->priority_scope && thread->objc_initializing_depth == 1, "child lost initializer ownership");
+        if (abandon) {
+            thread->autorelease_pools.back().objects.push_back(cls);
+            child.runtime.abandon_initializer();
+            child.runtime.abandon_initializer();
+            require(!thread->priority_scope && !thread->objc_initializing_depth && !child.engine.read64(entries) &&
+                    thread->autorelease_pools.size() == 1 && thread->autorelease_pools.back().objects.size() == 1,
+                    "abandoning an initializer ran a release or stranded its owner");
+            bool failed{};
+            try { child.call("_objc_msgSend", {cls, child.runtime.selector("answer:"), 6}); }
+            catch (const std::runtime_error& error) {
+                failed = std::string_view(error.what()).find("guest exited during") != std::string_view::npos;
+            }
+            require(failed && calls == 1, "abandoned initializer was repeated or reported as successful");
+        } else {
+            const std::array<Address, 2> resume{saved_sp, saved_pc};
+            require(child.engine.invoke_callback(code + 56, resume) == 42, "child did not finish the original message");
+            complete(child, *thread);
+        }
+    }
+}
 void test_swift_class_lookup() {
     Fixture f;
     const auto root = f.runtime.find_class("NSObject");
@@ -2934,6 +3046,7 @@ int main() {
         test_optimized_class_lookup();
         test_fork_class_state();
         test_fork_added_methods();
+        test_fork_inside_initializer();
         test_swift_class_lookup();
         test_lazy_class_name();
         test_swift_classrefs();

@@ -35,6 +35,8 @@ function(sdk_program source marker)
                 "${CMAKE_CURRENT_LIST_DIR}/ImageIO.tbd")
         elseif(name STREQUAL "fork_objc")
             set(libraries "${CMAKE_CURRENT_LIST_DIR}/libobjc.tbd")
+        elseif(name STREQUAL "fork_initialize")
+            set(libraries "${CMAKE_CURRENT_LIST_DIR}/libobjc.tbd" "${CMAKE_CURRENT_LIST_DIR}/Foundation.tbd")
         endif()
         execute_process(COMMAND "${ALCHEMY_LD64_LLD}" -arch arm64 -platform_version macos 11.0 11.0
             -fixup_chains -e _main -undefined dynamic_lookup "${program}.o" ${libraries} -o "${program}"
@@ -48,7 +50,8 @@ function(sdk_program source marker)
             set(modes worker process auto)
         elseif(name STREQUAL "fork_atfork")
             set(modes worker process)
-        elseif(name STREQUAL "fork_objc" OR name STREQUAL "fork_threads" OR name STREQUAL "fork_signals")
+        elseif(name STREQUAL "fork_objc" OR name STREQUAL "fork_initialize" OR
+               name STREQUAL "fork_threads" OR name STREQUAL "fork_signals")
             set(modes process)
         endif()
         foreach(mode IN LISTS modes)
@@ -125,6 +128,7 @@ sdk_program(fork_atfork.c "SDK pthread_atfork passed" -std=c11)
 sdk_program(fork_signals.c "SDK fork signals passed" -std=c11)
 sdk_program(fork_threads.c "SDK fork threads passed" -std=c11)
 sdk_program(fork_objc.m "SDK Objective-C fork passed" -fno-objc-exceptions)
+sdk_program(fork_initialize.m "SDK Objective-C initializer fork passed" -fno-objc-exceptions)
 execute_process(COMMAND "${ALCHEMY_CLANG}" ${flags} -fobjc-arc -fsyntax-only
     -Xclang -verify -Xclang -verify-ignore-unexpected=note "${CMAKE_CURRENT_LIST_DIR}/diagnostics.m"
     RESULT_VARIABLE status)

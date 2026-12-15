@@ -231,14 +231,14 @@ layouts, selector result types and expected errors for invalid calls.
 It also compiles the 15 Objective-C public headers separately and as a group
 in C, C++, Objective-C and Objective-C++. The macro checks compare against
 Clang and the prerequisite headers in the same language mode. The
-second also uses `ld64.lld` and runs twelve programs without opening windows.
+second also uses `ld64.lld` and runs thirteen programs without opening windows.
 The programs test collection and JSON handling, notifications, control actions
 and constraints, bitmap drawing, Objective-C runtime lookup, dispatch,
 directory traversal, symbolic links, POSIX file and terminal APIs and child exit
 status. Both the fork environment and `pthread_atfork` programs run in worker
 and process modes. The environment check also runs in automatic mode.
-The Objective-C, pthread and signal fork checks use process mode, for
-fifteen guest runs in total.
+Both Objective-C fork checks and the pthread and signal checks use process
+mode, for sixteen guest runs in total.
 Set `ALCHEMY_CLANG` or `ALCHEMY_LD64_LLD` with `-D` for nonstandard tool
 paths. Standalone outputs go to `artifacts/sdk` by default.
 

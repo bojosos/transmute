@@ -449,7 +449,7 @@ mappings, and the parent can collect status with `waitpid`.
   the snapshot. Do not rely on this mode for Cocoa apps or general worker pools.
 * Empty Objective-C autorelease pools keep their tokens in both processes.
   Each process can pop them independently. Pending releases, including those
-  outside a pool, and active class initialization prevent a process fork.
+  outside a pool, prevent a process fork.
   A guest callback such as a sort comparator also depends on a host call frame
   that the child cannot resume. These cases return `ENOTSUP`.
 * A process child uses the parent's tagged-pointer encoding, so an inherited
@@ -458,11 +458,23 @@ mappings, and the parent can collect status with `waitpid`.
   restores completed initialization and starts with fresh message caches
   and synchronization monitors. It does this before child atfork handlers.
   The parent and child build static ivar descriptors and class image names
-  in the same order so saved reflection pointers stay valid. Pending future
-  classes, runtime class additions, method and metadata changes, new tag
+  in the same order so saved reflection pointers stay valid. A link-only
+  Foundation dependency keeps framework forwarding without requiring a
+  live framework object. A single main image can also add methods to its
+  static classes with `class_addMethod` using existing selectors and code in
+  the image. Replay preserves `Method` and encoding pointers within a 64 KiB
+  arena, with limits of 1,024 entries and 4,096 bytes per encoding. Pending
+  future classes, runtime class additions, swizzling, new selectors, new tag
   registrations and live guest instances prevent this fork. Both automatic
   and explicit process forks also refuse live dispatch objects that require
   host state, including private queues, groups and semaphores.
+* In explicit process mode, a single-threaded class send can fork inside
+  the class's own `+initialize`. The slow message dispatcher keeps the
+  pending send on the guest stack. The child restores the initializer's
+  ownership, inline pthread entry and empty pool before child handlers run.
+  Nested initializer frames, active observers, unfinished ancestors, Swift
+  classes and callbacks through the C++ exception runtime remain outside
+  this path. Alchemy refuses a fork that would need a host callback frame.
 * In explicit process mode the main guest thread can fork with a stable set
   of ordinary pthreads. FX pauses running threads at translated code
   boundaries and pins suspended threads. Pointers to a peer's stack,
@@ -510,8 +522,11 @@ EOF, stream errors, byte and wide pushback, a reopened standard stream
 and a two-way PTY exchange with a guest-selected window size and raw mode.
 The [static Objective-C guest](../tests/sdk/fork_objc.m) checks warm and
 cold message sends in a child handler, class initialization, independent
-monitors, repeated forks across method cache flushes and refusal after
-runtime class creation.
+monitors, added method identities, repeated forks across method cache
+flushes and refusal after runtime class creation. The
+[initializer guest](../tests/sdk/fork_initialize.m) forks during the first
+message and checks the pending send's integer, floating-point and stack
+arguments in both processes. It first initializes two subclasses in the child.
 The [pthread guest](../tests/sdk/fork_threads.c) checks one running and one
 suspended peer, private writes across two generations, creation of a fresh
 thread, parent joins, independent alarms and the failure handlers for a
