@@ -10,7 +10,7 @@
 namespace alchemy {
 
 class ForkSnapshot {
-    static constexpr std::uint64_t version = 0x4a4b524f464d4c41ULL;
+    static constexpr std::uint64_t version = 0x4b4b524f464d4c41ULL;
     static constexpr std::uint64_t pty_tag = 0x31305954504d4c41ULL; // ALMPTY01
     static constexpr std::size_t max_ranges = 65536;
     using Memory = transmute::GuestMemory;
@@ -98,6 +98,41 @@ class ForkSnapshot {
     static void map_block(ProcessContext& context, std::uint64_t address, std::span<const std::uint8_t> bytes) {
         context.reserve_fork_guest(address, std::max<std::size_t>(1, bytes.size()));
         if (!bytes.empty()) context.main_engine().write_bytes(address, bytes);
+    }
+
+    // The parent keeps the handles open until the child acknowledges
+    // restore. The permit count stays in the shared object throughout.
+    static void write_semaphores(Writer& out, ProcessContext& context) {
+        const auto count = context.open_named_semaphores.load();
+        if (count > max_ranges) throw ProcessError(12, "too many named semaphores at fork");
+        out.word(count);
+        if (!count) return;
+        if (!context.capture_named_semaphores) throw ProcessError(45, "missing semaphore provider at fork");
+        const auto handles = context.capture_named_semaphores();
+        if (handles.size() != count) throw ProcessError(45, "named semaphore set changed at fork");
+        for (const auto& handle : handles) {
+            out.word(handle.address);
+            out.word(handle.slot);
+            out.word(handle.generation);
+            out.bytes(context.main_engine(), handle.address, 8);
+        }
+    }
+
+    static void read_semaphores(Reader& in, ProcessContext& context) {
+        const auto count = in.count();
+        if (!count) return;
+        if (!context.restore_named_semaphores || context.open_named_semaphores || context.auto_process_fork)
+            Reader::bad();
+        std::vector<ProcessContext::NamedSemaphore> handles;
+        handles.reserve(count);
+        for (std::uint32_t i = 0; i < count; ++i) {
+            const ProcessContext::NamedSemaphore handle{in.word(), in.count(UINT32_MAX), in.word()};
+            if (!handle.generation || !handle.address || (handle.address & 15) ||
+                (!handles.empty() && handle.address <= handles.back().address)) Reader::bad();
+            map_block(context, handle.address, in.take(8));
+            handles.push_back(handle);
+        }
+        if (!context.restore_named_semaphores(handles) || context.open_named_semaphores != count) Reader::bad();
     }
 
     // A vanished worker can have published a pointer to a stack variable,
@@ -697,9 +732,9 @@ public:
         auto& context = services.context;
         if (dispatch_has_fork_state(context))
             throw ProcessError(45, "live dispatch state at process fork");
-        // A sem_t cell names a host handle in this process only. Copying
-        // its address without a matching handle would leave a stale token.
-        if (context.open_named_semaphores)
+        // A resumed peer could close the last handle before the child
+        // attaches to an unlinked semaphore. Keep this transfer single-threaded.
+        if (context.open_named_semaphores && (context.auto_process_fork || parked))
             throw ProcessError(45, "open POSIX named semaphore at process fork");
         // AIO can still write into guest memory without a guest thread.
         // Its completion path takes the AIO gate before the services lock.
@@ -823,6 +858,7 @@ public:
         for (const auto& [address, size] : heap) {
             out.word(address); out.word(size); out.bytes(engine, address, size);
         }
+        write_semaphores(out, context);
         write_vm(out, services.vm_space);
         write_peers(out, context, services.inherited_thread_ranges, peers.ranges());
         out.word(engine.read32(thread->errno_address));
@@ -942,6 +978,7 @@ public:
             map_block(context, address, in.take(size));
             services.allocations.insert(address, {size, 0});
         }
+        read_semaphores(in, context);
         read_vm(in, services.vm_space);
         read_peers(in, context, services.inherited_thread_ranges);
         engine.write32(thread->errno_address, in.count(UINT32_MAX));

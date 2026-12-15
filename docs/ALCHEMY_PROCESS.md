@@ -337,10 +337,11 @@ handlers. It returns `ENOTSUP` for a guest that has already started another
 thread, used a dynamic loader handle or activated additional framework
 providers after startup. It also checks for outstanding asynchronous I/O,
 timers, unsupported streams, directory cursors, traversal handles, live POSIX
-named semaphores and dispatch objects. Explicit process mode also refuses
-live named semaphores, even after `sem_unlink`, until all the handles have
-been closed with `sem_close`. A refused capture or failed launch never
-replays the child in a worker.
+named semaphores and dispatch objects. Explicit process mode supports
+named semaphores with a single calling thread. With parked peers it
+refuses them until every handle has been closed with `sem_close`, even
+after `sem_unlink`. A refused capture or failed launch never replays the
+child in a worker.
 
 For `fork`, `pthread_atfork` prepare handlers run in reverse registration
 order before Alchemy captures guest state. Parent and child handlers run in
@@ -518,8 +519,9 @@ process mode, replacing and restoring a vector after a failed `execvp`,
 passing an explicit environment to `execve`, and the parent's subsequent
 `posix_spawn`. Both modes check buffered standard output, process limits
 and descriptor cleanup after a failed `forkpty`. Process mode also checks
-EOF, stream errors, byte and wide pushback, a reopened standard stream
-and a two-way PTY exchange with a guest-selected window size and raw mode.
+EOF, stream errors, byte and wide pushback, a reopened standard stream,
+inherited semaphore handles after unlink and name reuse, and a two-way
+PTY exchange with a guest-selected window size and raw mode.
 The [static Objective-C guest](../tests/sdk/fork_objc.m) checks warm and
 cold message sends in a child handler, class initialization, independent
 monitors, added method identities, repeated forks across method cache
@@ -879,9 +881,19 @@ plus the byte offset in the file.
     condition waits, and pairing a shared condition variable with either
     kind of mutex are supported. Process-shared objects in private memory
     use the process-local implementation.
-- **Named POSIX semaphores** (`sem_open`, export-fill) are Windows named
-  semaphores and were already shared between processes.
-- **Not supported**: `os_unfair_lock` is not provided at all.
+- **Named POSIX semaphores** share counts among Alchemy processes in the
+  same host session. Unlinking removes the name. Existing handles still
+  refer to the old semaphore when another one takes its name. During an
+  explicit single-threaded process fork the child restores each guest cell
+  and attaches to the same shared slot and generation before it runs child
+  handlers. The permit count stays shared. Each process closes its own handles.
+  The table holds 1,024 semaphores, with at most 32,767 permits each.
+  Linked names survive the last close while an Alchemy process keeps the
+  table open. The table disappears when the last provider exits. Alchemy
+  does not implement Darwin ownership or permission checks for these names.
+- **Unfair locks** support locking, try-locking, unlocking and ownership
+  assertions within one process. Use process-shared pthread mutexes when
+  the owner and waiter can be in different processes.
 
 ## Mach ports between processes
 

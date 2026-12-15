@@ -7,6 +7,7 @@
 #include <atomic>
 #include <cstdint>
 #include <filesystem>
+#include <functional>
 #include <map>
 #include <memory>
 #include <mutex>
@@ -297,6 +298,15 @@ public:
     std::atomic<bool> dynamic_fork_state{};
     std::atomic<std::size_t> open_fts_handles{};
     std::atomic<std::size_t> open_named_semaphores{};
+    // The guest cell is private. The slot and generation identify the
+    // shared semaphore even if its old name now denotes a different one.
+    struct NamedSemaphore {
+        std::uint64_t address{};
+        std::uint32_t slot{};
+        std::uint64_t generation{};
+    };
+    std::function<std::vector<NamedSemaphore>()> capture_named_semaphores;
+    std::function<bool(std::span<const NamedSemaphore>)> restore_named_semaphores;
     // 1 is objc4's per-thread empty-pool placeholder. All other tokens stay
     // unique across threads and must not be reissued after a process fork.
     [[nodiscard]] std::uint64_t allocate_pool_token() {

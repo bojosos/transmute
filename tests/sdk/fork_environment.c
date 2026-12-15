@@ -666,17 +666,36 @@ static int fork_abort(enum abort_case how) {
     return pid > 0 && waitpid(pid, &status, 0) == pid && WIFSIGNALED(status) && WTERMSIG(status) == SIGABRT;
 }
 
-static int fork_named_semaphore(void) {
-    // Two opens of one named semaphore need two closes. The parent keeps
-    // the same semaphore and its permit across both refused attempts.
+static int fork_named_semaphore(int process_mode) {
     char name[32];
     snprintf(name, sizeof name, "/sdk-fork-%d", (int)getpid());
     sem_t *first = sem_open(name, O_CREAT | O_EXCL, 0600, 1U);
     if (first == SEM_FAILED) return 58;
     sem_t *second = sem_open(name, 0);
-    if (second == SEM_FAILED || sem_unlink(name) || !fork_refused() ||
-        sem_trywait(first) || sem_post(second) || sem_close(first) ||
-        !fork_refused() || sem_trywait(second) || sem_close(second)) return 59;
+    if (second == SEM_FAILED || sem_unlink(name)) return 59;
+    if (!process_mode) {
+        // Automatic selection still refuses until both opens have closed.
+        if (!fork_refused() || sem_trywait(first) || sem_post(second) || sem_close(first) ||
+            !fork_refused() || sem_trywait(second) || sem_close(second)) return 59;
+        return 0;
+    }
+    // The old permits belong to the unlinked semaphore. Reusing the name
+    // must not retarget either inherited handle in the child.
+    errno = 0;
+    if (sem_open(name, 0) != SEM_FAILED || errno != ENOENT) return 69;
+    sem_t *replacement = sem_open(name, O_CREAT | O_EXCL, 0600, 0U);
+    if (replacement == SEM_FAILED) return 70;
+    pid_t pid = fork();
+    if (!pid) {
+        if (sem_close(first) || sem_trywait(second)) _exit(71);
+        sem_t *latest = sem_open(name, 0);
+        if (latest == SEM_FAILED || sem_post(latest) || sem_close(latest)) _exit(72);
+        if (sem_close(replacement) || sem_close(second)) _exit(73);
+        _exit(0);
+    }
+    if (!reaped(pid) || sem_trywait(first) != -1 || errno != EAGAIN) return 74;
+    if (sem_post(second) || sem_trywait(first) || sem_trywait(replacement) ||
+        sem_close(first) || sem_close(second) || sem_unlink(name) || sem_close(replacement)) return 75;
     return 0;
 }
 
@@ -772,7 +791,7 @@ int main(int argc, char **argv) {
     if (mode && (!strcmp(mode, "process") || !strcmp(mode, "auto"))) {
         int error = fork_dispatch_state();
         if (error) return error;
-        error = fork_named_semaphore();
+        error = fork_named_semaphore(!strcmp(mode, "process"));
         if (error) return error;
         if (!fork_stream_refusals()) return 64;
         if (!fork_file_streams()) return 65;

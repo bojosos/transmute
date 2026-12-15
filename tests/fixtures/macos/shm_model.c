@@ -172,7 +172,15 @@ static int child(int argc, char** argv) {
         sem_t* go = sem_open(argv[4], 0);
         check(go != (sem_t*)-1 && go != 0, t, "child sem_open", errno);
         __atomic_store_n(&s->stage, 1, __ATOMIC_RELEASE);
-        if (go && go != (sem_t*)-1) { sem_wait(go); sem_close(go); }
+        if (go && go != (sem_t*)-1) {
+            check(sem_wait(go) == 0, t, "wait on unlinked semaphore", errno);
+            sem_t* replacement = sem_open(argv[4], 0);
+            check(replacement && replacement != (sem_t*)-1 && replacement != go,
+                  t, "child opens replacement after parent's last close", errno);
+            check(sem_unlink(argv[4]) == 0, t, "child unlinks replacement", errno);
+            check(sem_close(go) == 0, t, "child closes original", errno);
+            /* Process exit releases the child's open replacement. */
+        }
         count(s);
         ((char*)s)[40000] = 'C';   /* parent reads it back through read(2) */
         __atomic_store_n(&s->stage, 2, __ATOMIC_RELEASE);
@@ -250,7 +258,12 @@ static void test_filemap(void) {
     pid_t pid = spawn("filemap", path, name);
     check(pid > 0, t, "posix_spawn", pid);
     check(wait_value(&s->stage, 1, 60000), t, "child mapped the file", (long)s->stage);
-    sem_post(go);
+    check(sem_unlink(name) == 0, t, "unlink with child waiting", errno);
+    check(sem_open(name, 0) == (sem_t*)-1 && errno == ENOENT, t, "unlinked name must be absent", errno);
+    sem_t* replacement = sem_open(name, O_CREAT | O_EXCL, 0644, 0);
+    check(replacement && replacement != (sem_t*)-1 && sem_close(replacement) == 0,
+          t, "recreate and close before waking child", errno);
+    check(sem_post(go) == 0, t, "post to unlinked semaphore", errno);
     count(s);   /* concurrently with the child */
     check(reap(pid) == 0, t, "child status", 0);
     check(s->stage == 2, t, "child finished", (long)s->stage);
@@ -280,7 +293,8 @@ static void test_filemap(void) {
     if (again >= 0) { close(again); unlink(path); }
     check(munmap(s, 65536) == 0, t, "munmap", errno);
     close(fd);
-    sem_close(go); sem_unlink(name);
+    check(sem_close(go) == 0, t, "parent closes original", errno);
+    check(sem_open(name, 0) == (sem_t*)-1 && errno == ENOENT, t, "child's unlink reaches parent", errno);
     /* A file whose size is not a page multiple (Boost's 8-byte endpoint region). */
     int small = create_file(path, 8);
     check(small >= 0, t, "small file", small);

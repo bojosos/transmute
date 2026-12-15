@@ -141,6 +141,60 @@ void test_alternate_glob(Fixture& f) {
     f.process.map_guest_path = host_paths;
 }
 
+void test_named_semaphores(Fixture& f) {
+    const auto suffix = "gaps.sem." + std::to_string(alchemy::host::process::current_pid());
+    const auto name = f.text("/" + suffix), other = f.text("_" + suffix);
+    const auto error = f.sys("___error");
+    const auto create = [&](Address path, std::uint64_t initial, bool exclusive = true) {
+        alchemy::CallRegs open;
+        open.x[0] = path;
+        open.x[1] = exclusive ? 0xa00 : 0x200;
+        open.push_variadic(std::uint64_t{0600});
+        open.push_variadic(initial);
+        return alchemy::engine_call_regs(f.engine, f.symbol("/usr/lib/libSystem.B.dylib", "_sem_open"), open).x0;
+    };
+    const auto valid = [](Address cell) { return cell != UINT64_MAX && cell != 0; };
+    static_cast<void>(f.sys("_sem_unlink", {name}));
+    static_cast<void>(f.sys("_sem_unlink", {other}));
+    const auto limit = "/" + suffix + std::string(30 - suffix.size(), 'x');
+    const auto longest = f.text(limit);
+    static_cast<void>(f.sys("_sem_unlink", {longest}));
+    const auto bounded = create(longest, 0);
+    require(valid(bounded) && create(f.text(limit + "x"), 1) == UINT64_MAX && f.engine.read32(error) == 63 &&
+            !f.sys("_sem_close", {bounded}) && !f.sys("_sem_unlink", {longest}),
+            "named semaphore length includes a separate terminating byte");
+    require(create(name, 32768) == UINT64_MAX && f.engine.read32(error) == 22, "invalid initial semaphore value");
+    const auto first = create(name, 1);
+    const auto second = create(name, 7, false);
+    require(valid(first) && valid(second) && first != second && f.process.open_named_semaphores == 2,
+            "Darwin needs two closeable handles for one semaphore");
+    require(!f.sys("_sem_trywait", {first}) && f.sys("_sem_trywait", {second}) == UINT64_MAX &&
+            f.engine.read32(error) == 35, "reopen ignored the supplied initial count");
+    const auto saved = f.process.capture_named_semaphores();
+    require(saved.size() == 2 && saved[0].address == first && saved[1].address == second &&
+            saved[0].slot == saved[1].slot && saved[0].generation == saved[1].generation,
+            "fork records must preserve semaphore aliases");
+    const auto distinct = create(other, 0);
+    require(valid(distinct) && !f.sys("_sem_unlink", {other}) && !f.sys("_sem_close", {distinct}),
+            "a slash and underscore must not collide in a host path");
+    require(!f.sys("_sem_unlink", {name}) && f.sys("_sem_unlink", {name}) == UINT64_MAX &&
+            f.engine.read32(error) == 2 && f.sys("_sem_open", {name, 0}) == UINT64_MAX &&
+            f.engine.read32(error) == 2, "unlink must remove only the name immediately");
+    const auto replacement = create(name, 32767);
+    require(valid(replacement) && f.sys("_sem_post", {replacement}) == UINT64_MAX && f.engine.read32(error) == 84,
+            "full Darwin semaphore count is independent of host pipe size");
+    require(f.sys("_sem_trywait", {first}) == UINT64_MAX && !f.sys("_sem_post", {second}) &&
+            !f.sys("_sem_close", {second}) && !f.sys("_sem_wait", {first}) && !f.sys("_sem_close", {first}),
+            "old handles must remain usable independently of the replacement");
+    require(!f.sys("_sem_close", {replacement}) && !f.process.open_named_semaphores &&
+            !f.process.restore_named_semaphores(saved), "closed generations cannot be revived by fork restore");
+    require(create(name, 0) == UINT64_MAX && f.engine.read32(error) == 17, "last close must preserve the name");
+    const auto reopened = f.sys("_sem_open", {name, 0});
+    require(valid(reopened) && !f.sys("_sem_trywait", {reopened}) && !f.sys("_sem_post", {reopened}) &&
+            f.sys("_sem_post", {reopened}) == UINT64_MAX && f.engine.read32(error) == 84 &&
+            !f.sys("_sem_close", {reopened}) && !f.sys("_sem_unlink", {name}), "last close must preserve the count");
+}
+
 void test_guest_libsystem(Fixture& f) {
     // __NSGetArgc / __NSGetArgv
     const auto argc = f.sys("__NSGetArgc"), argv = f.sys("__NSGetArgv");
@@ -166,20 +220,7 @@ void test_guest_libsystem(Fixture& f) {
     }
     require(loopback, "getifaddrs lacks lo0 127.0.0.1");
     f.sys("_freeifaddrs", {f.engine.read64(list)});
-    // Named semaphores.
-    const auto name = f.text("/alchemy.export_fill.test");
-    static_cast<void>(f.sys("_sem_unlink", {name}));
-    // sem_open is variadic: mode and value are passed in 8-byte stack slots.
-    alchemy::CallRegs open;
-    open.x[0] = name; open.x[1] = 0x200 | 0x800;
-    open.push_variadic(std::uint64_t{0600});
-    open.push_variadic(std::uint64_t{1});
-    const auto semaphore = alchemy::engine_call_regs(f.engine, f.symbol("/usr/lib/libSystem.B.dylib", "_sem_open"), open).x0;
-    require(semaphore != UINT64_MAX && semaphore != 0, "sem_open O_CREAT");
-    require(f.sys("_sem_trywait", {semaphore}) == 0, "sem_trywait with value 1");
-    require(f.sys("_sem_trywait", {semaphore}) == UINT64_MAX, "sem_trywait at zero must fail (EAGAIN)");
-    require(f.sys("_sem_post", {semaphore}) == 0 && f.sys("_sem_wait", {semaphore}) == 0, "sem_post/sem_wait");
-    require(f.sys("_sem_close", {semaphore}) == 0, "sem_close");
+    test_named_semaphores(f);
     // OSAtomic.
     const auto word = f.process.allocate_guest(8);
     f.engine.write64(word, 40);
