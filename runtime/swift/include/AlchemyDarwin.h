@@ -12,6 +12,7 @@
 #include <langinfo.h>
 #include <limits.h>
 #include <locale.h>
+#include <malloc/malloc.h>
 #include <math.h>
 #include <pthread.h>
 #include <sched.h>

@@ -1,4 +1,4 @@
-# Manual CI only. Reuse the objc4 binaries and upstream output expectations
+# Optional CI. Reuse the objc4 binaries and upstream output expectations
 # on both hosts. A filtered run merges results with any existing output, so
 # keep this runtime configuration in a fresh tree separate from the gate.
 param([Parameter(Mandatory)][string]$RunnerTemp)
@@ -38,6 +38,16 @@ foreach ($case in $cases) {
     $rows = @($results | Where-Object { $_.name -ceq "objc4/$case" })
     $status = if ($rows.Count -eq 1) { $rows[0].status } else { 'MISSING' }
     $summary += "| objc4/$case | $status |"
+    if ($status -cne 'PASS') { $failed += "$case ($status)" }
+}
+# Swift-source guests have their own exact-output checks. Keep them out of
+# the default objc4 manifest and its native-vs-translated pass counts.
+foreach ($case in 'swift_core', 'swift-allocateClassPair') {
+    & cmake "-DALCHEMY=$RunnerTemp/fx/$engine" "-DPROGRAM=$swift/tests/$case" `
+        "-DRUNTIME_DIRS=artifacts/alchemy-llvm-arm64;$swift" "-DEXPECTED=tests/fixtures/macos/$case.expected" `
+        -P tests/alchemy_swift_run.cmake
+    $status = if ($LASTEXITCODE) { 'FAIL' } else { 'PASS' }
+    $summary += "| Swift/$case | $status |"
     if ($status -cne 'PASS') { $failed += "$case ($status)" }
 }
 if ($env:GITHUB_STEP_SUMMARY) { Add-Content -LiteralPath $env:GITHUB_STEP_SUMMARY -Value $summary }

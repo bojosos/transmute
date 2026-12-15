@@ -45,7 +45,7 @@ jobs:
         uses: actions/cache@v4
         with:
           path: ${{ runner.temp }}/guest-swift-core
-          key: conformance-swift-core-v1-${{ hashFiles('scripts/build_alchemy_swift.ps1', 'scripts/alchemy_swift_gyb.py', 'scripts/alchemy_swift_link_stubs.py', 'scripts/build_alchemy_llvm.ps1', 'runtime/swift/include/**', 'runtime/include/**', 'runtime/guest/**', 'runtime/THIRD_PARTY_NOTICES.md') }}
+          key: conformance-swift-core-v2-${{ hashFiles('scripts/build_alchemy_swift.ps1', 'scripts/alchemy_swift_gyb.py', 'scripts/alchemy_swift_link_stubs.py', 'scripts/build_alchemy_llvm.ps1', 'scripts/conformance/sources.json', 'tests/fixtures/macos/swift_core.swift', 'tests/sdk/lib*.tbd', 'runtime/swift/include/**', 'runtime/include/**', 'runtime/guest/**', 'runtime/THIRD_PARTY_NOTICES.md') }}
       # Swift also needs libcxxabi/include, which isn't in the LLVM archive.
       - name: Check out the pinned LLVM runtime sources
         if: steps.guest_cache.outputs.cache-hit != 'true' || (inputs.swift_core && steps.swift_cache.outputs.cache-hit != 'true')
@@ -93,12 +93,19 @@ jobs:
             tar.exe -xf "$env:RUNNER_TEMP\guest-llvm.tar" -C artifacts alchemy-llvm-arm64
             if ($LASTEXITCODE) { exit $LASTEXITCODE }
           }
-          & scripts/build_alchemy_swift.ps1 -Library core -Fetch -FetchToolchain -Jobs 4
+          python -I scripts/conformance/fetch_sources.py --sources "$env:RUNNER_TEMP\swift-sources" objc4
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          $pin = (Get-Content -LiteralPath scripts/conformance/sources.json -Raw | ConvertFrom-Json).objc4.dir
+          & scripts/build_alchemy_swift.ps1 -Library core -Fetch -FetchToolchain -Jobs 4 -Objc4TestDirectory "$env:RUNNER_TEMP\swift-sources\$pin\src\test"
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
           # Keep the toolchain, object files and link-only interfaces off the runners that run guests.
           $pack = New-Item -ItemType Directory -Path "$env:RUNNER_TEMP\guest-swift-core"
           foreach ($file in 'libswiftCore.dylib', 'provenance.json', 'LICENSE.swift.txt', 'LICENSE.libdispatch.txt', 'THIRD_PARTY_NOTICES.md') {
             Copy-Item -LiteralPath "artifacts\alchemy-swift-arm64\$file" -Destination $pack.FullName
+          }
+          $programs = New-Item -ItemType Directory -Path "$($pack.FullName)\tests"
+          foreach ($case in 'swift_core', 'swift-allocateClassPair') {
+            Copy-Item -LiteralPath "artifacts\alchemy-swift-arm64\obj\tests\$case" -Destination $programs.FullName
           }
       - id: upload_swift
         uses: actions/upload-artifact@v4

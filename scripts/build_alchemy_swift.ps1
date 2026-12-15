@@ -10,6 +10,9 @@ param(
     # Leave empty to auto-discover from Visual Studio / LLVM / PATH.
     [string]$Linker = '',
     [ValidateSet('core', 'all')][string]$Library = 'all',
+    # Optional test inputs from the pinned objc4 checkout. Leave the guest
+    # programs in obj/tests, outside the distributable runtime libraries.
+    [string]$Objc4TestDirectory = '',
     [int]$Jobs = [Environment]::ProcessorCount,
     [switch]$Fetch,
     [switch]$FetchToolchain,
@@ -422,6 +425,27 @@ function Link-Library([string]$name, [string]$installName, [string[]]$objects, [
 }
 if (!$partialBuild) {
     Link-Library 'swiftCore' '/usr/lib/swift/libswiftCore.dylib' @($coreObjects + $cObjects) @($cxx)
+}
+
+if ($Objc4TestDirectory) {
+    $tests = "$obj/tests"
+    $null = New-Item -ItemType Directory -Force -Path $tests
+    $fixtureFlags = @('-frontend', '-c', '-target', 'arm64-apple-macosx11.0', '-O', '-swift-version', '5',
+        '-disable-implicit-concurrency-module-import', '-disable-implicit-string-processing-module-import',
+        '-runtime-compatibility-version', 'none', '-I', "$obj/core",
+        '-I', "$swift/stdlib/public/SwiftShims/swift/shims", '-module-cache-path', "$obj/module-cache") +
+        @($sysroot | ForEach-Object { @('-Xcc', "-I$_") })
+    foreach ($fixture in @("$repo/tests/fixtures/macos/swift_core.swift",
+                           "$Objc4TestDirectory/swift-allocateClassPair.swift")) {
+        $source = Slash (Resolve-Path -LiteralPath $fixture).Path
+        $case = [System.IO.Path]::GetFileNameWithoutExtension($source)
+        $program = "$tests/$case"
+        Invoke-Tool $frontend ($fixtureFlags + @('-module-name', $case.Replace('-', '_'), $source, '-o', "$program.o")) "$program-compile"
+        Invoke-Tool $linker @('-arch', 'arm64', '-platform_version', 'macos', '11.0', '11.0',
+            '-fixup_chains', '-e', '_main', "$program.o", "$out/libswiftCore.dylib", "$repo/tests/sdk/libSystem.tbd",
+            "$repo/tests/sdk/libobjc.tbd", '-L', $out, '-L', (Slash (Split-Path $cxx)),
+            '-undefined', 'dynamic_lookup', '-o', $program) "$program-link"
+    }
 }
 
 # --- Open-source stdlib modules beyond the core, from the same pinned sources
