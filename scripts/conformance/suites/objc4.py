@@ -58,13 +58,21 @@ def area(name):
 
 
 def multiline(key, text):
-    """test.pl extract_multiple_multiline: KEY on its own line, then lines up to END."""
-    blocks = re.findall(rf"(?ms)^[ \t]*{key}[ \t]*\n(.*?)^[ \t]*END[ \t]*$", text)
+    """test.pl accepts a directive on the opening comment line and END */."""
+    blocks = re.findall(rf"(?ms)\b{re.escape(key)}[ \t]*\n(.*?)^[ \t]*END[ */\t]*$", text)
     if key == "TEST_RUN_OUTPUT":
         # Indentation and empty lines are part of the output regex. Only
         # the newline separating the last line from END is structural.
         return [b.removesuffix("\n") for b in blocks]
     return ["\n".join(line.strip() for line in b.strip("\n").splitlines()) for b in blocks]
+
+
+def run_expectations(text):
+    # A TEST_RUN_OUTPUT block can list alternatives separated by a line holding only OR.
+    expected = [alt for block in multiline("TEST_RUN_OUTPUT", text) for alt in re.split(r"\nOR\n", block)]
+    output_filter = re.search(r"(?m)\bTEST_RUN_OUTPUT_FILTER[ \t]+(.+)$", text)
+    return {"expected": expected, "crashes": bool(re.search(r"\bTEST_CRASHES\b", text)),
+            "output_filter": output_filter[1].strip() if output_filter else ""}
 
 
 def conditions(text, language):
@@ -452,18 +460,14 @@ def build(ctx):
             test.build_error = verify_future_layout(test.exe, builddir / "future2.dylib")
         if unload and not test.build_error:
             test.build_error = verify_unload_layout(builddir)
-        # A TEST_RUN_OUTPUT block may list alternatives separated by a line holding only OR.
-        expected = [alt for block in multiline("TEST_RUN_OUTPUT", text) for alt in re.split(r"\nOR\n", block)]
-        output_filter = re.search(r"(?m)^[ \t]*TEST_RUN_OUTPUT_FILTER[ \t]+(.+)$", text)
-        crashes = bool(re.search(r"\bTEST_CRASHES\b", text))
+        info = run_expectations(text)
         # test.pl's run environment: the runtime prints "objc[pid]: HALTED" and exits instead of
         # crashing, and freed memory is scribbled.
-        if crashes:
+        if info["crashes"]:
             test.env["OBJC_DEBUG_DONT_CRASH"] = "YES"
         if not re.search(r"\bTEST_NO_MALLOC_SCRIBBLE\b", text):
             test.env["MallocScribble"] = "1"
-        return test, None, {"expected": expected, "crashes": crashes,
-                            "output_filter": output_filter[1].strip() if output_filter else ""}
+        return test, None, info
 
     # test.pl gettests(): a file is a test when a line starts with TEST_ (after comment characters);
     # the other sources are helpers that TEST_BUILD recipes compile.

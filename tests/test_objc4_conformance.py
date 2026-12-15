@@ -434,6 +434,21 @@ class OutputTests(unittest.TestCase):
                 case = objc4.c.Result("objc4/example", "PASS", 0, 0, "", output)
                 self.assertEqual(objc4.classify(case, None).status, status, output)
 
+    def test_commented_output_directives_keep_required_evidence(self):
+        source = ("// TEST_RUN_OUTPUT_FILTER optional (weak )?layout\n"
+                  "/* TEST_RUN_OUTPUT\nrequired diagnostic\nOK: example.m\nEND */\n")
+        info = objc4.run_expectations(source)
+        self.assertEqual(info["expected"], ["required diagnostic\nOK: example.m"])
+        self.assertEqual(info["output_filter"], "optional (weak )?layout")
+        with patch.object(objc4, "expectation", return_value=info):
+            for output, status in (
+                ("required diagnostic\noptional weak layout\nOK: example.m\n", "PASS"),
+                ("optional layout\nOK: example.m\n", "FAIL"),
+                ("required diagnostic\nBAD: optional layout\nOK: example.m\n", "FAIL"),
+            ):
+                case = objc4.c.Result("objc4/example", "PASS", 0, 0, "", output)
+                self.assertEqual(objc4.classify(case, None).status, status, output)
+
     def test_classify_before_abbreviating_the_artifact(self):
         output = "objc[22]: RAW ISA: first\n" + "objc[22]: RAW ISA: more\n" * 400 + "OK: example\n"
         info = {"expected": [r"objc\[22\]: RAW ISA: first\n(.* RAW ISA: .*\n)*OK: example"]}
