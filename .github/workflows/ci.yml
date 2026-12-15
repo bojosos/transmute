@@ -102,20 +102,34 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
       - name: Build
+        id: build
         run: |
           . scripts/dev/build_env.ps1 -CacheDirectory "$env:RUNNER_TEMP\sccache" -CacheSize '${{ matrix.cache_size }}'
-          cmake --build build --config Release
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          # Compile shared sources with /W4 /WX before the long FX build.
+          $buildStatus = 0
+          if ('${{ matrix.name }}' -eq 'fx') {
+            cmake --build build --config Release --target alchemy_core
+            $buildStatus = $LASTEXITCODE
+          }
+          if ($buildStatus -eq 0) {
+            cmake --build build --config Release
+            $buildStatus = $LASTEXITCODE
+          }
           sccache --stop-server
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $cacheStatus = $LASTEXITCODE
+          if ($buildStatus -ne 0) { exit $buildStatus }
+          exit $cacheStatus
 
-      # Keep the compiler outputs for the next build even when a later test fails.
+      # Reuse completed compilations after an error. Leave the exact key
+      # available for a successful retry of the same commit.
       - name: Save the compiler cache
-        if: steps.compiler_cache.outputs.cache-hit != 'true'
+        if: >-
+          !cancelled() && (steps.build.outcome == 'success' || steps.build.outcome == 'failure') &&
+          steps.compiler_cache.outputs.cache-hit != 'true'
         uses: actions/cache/save@v4
         with:
           path: ${{ runner.temp }}/sccache
-          key: ${{ steps.compiler_cache.outputs.cache-primary-key }}
+          key: ${{ steps.compiler_cache.outputs.cache-primary-key }}${{ steps.build.outcome == 'failure' && '-partial' || '' }}
 
       # The conformance job runs its suites under this alchemy-fx (one self-contained executable).
       - name: Upload alchemy-fx for the conformance job
@@ -198,29 +212,32 @@ jobs:
             -DALCHEMY_CLANG=$llvm/clang -DALCHEMY_LD64_LLD=$llvm/ld64.lld \
             -DTRANSMUTE_WITH_FX=ON -DALCHEMY_HOST=${{ matrix.host }}
 
-      - name: Build (null)
-        if: matrix.host == 'null'
-        run: cmake --build build --target alchemy alchemy_host_tests
-
-      - name: Build (linux)
-        if: matrix.host == 'linux'
+      - name: Build (${{ matrix.host }})
+        id: build
         run: |
-          cmake --build build --target alchemy-fx
-          python3 scripts/ci/linux_ctest.py build build scripts/ci/linux_tests.txt
-          python3 scripts/ci/linux_ctest.py build build scripts/ci/linux_xvfb_tests.txt
+          if [[ '${{ matrix.host }}' == 'null' ]]; then
+            cmake --build build --target alchemy alchemy_host_tests
+          else
+            cmake --build build --target alchemy-fx
+            python3 scripts/ci/linux_ctest.py build build scripts/ci/linux_tests.txt
+            python3 scripts/ci/linux_ctest.py build build scripts/ci/linux_xvfb_tests.txt
+          fi
 
       # Trim old, larger archives after the build has used its working set.
       # Save before testing so even a failed test leaves useful compiler output.
       - name: Trim the compiler cache
-        if: steps.compiler_cache.outputs.cache-hit != 'true'
+        id: trim_cache
+        if: >-
+          !cancelled() && (steps.build.outcome == 'success' || steps.build.outcome == 'failure') &&
+          steps.compiler_cache.outputs.cache-hit != 'true'
         run: ccache --cleanup
 
       - name: Save the compiler cache
-        if: steps.compiler_cache.outputs.cache-hit != 'true'
+        if: ${{ !cancelled() && steps.trim_cache.outcome == 'success' }}
         uses: actions/cache/save@v4
         with:
           path: .ccache
-          key: ${{ steps.compiler_cache.outputs.cache-primary-key }}
+          key: ${{ steps.compiler_cache.outputs.cache-primary-key }}${{ steps.build.outcome == 'failure' && '-partial' || '' }}
 
       - name: Upload alchemy-fx for the Linux conformance job
         id: upload_fx
