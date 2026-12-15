@@ -804,8 +804,12 @@ format::Sets find(LocaleState& state, std::string_view name, bool localized) {
             case 'N': path += name; break;
             case 'L': path += lang; break;
             case 'l': path += region.substr(0, split); break;
-            case 't': if (split != region.npos) path += region.substr(split + 1); break;
-            case 'c': if (dot != base.npos) path += base.substr(dot + 1); break;
+            case 't':
+                if (split != region.npos) path += region.substr(split + 1);
+                break;
+            case 'c':
+                if (dot != base.npos) path += base.substr(dot + 1);
+                break;
             case '%': path += '%'; break;
             default: path += '%'; path += pattern[i]; break;
             }
