@@ -1,4 +1,5 @@
 #include "alchemy/darwin/kit/export_fill/export_fill.hpp"
+#include "alchemy/darwin/libsystem/process/ipc_limits.hpp"
 #include "alchemy/darwin/libsystem/process/sysv_access.hpp"
 #include "alchemy/darwin_threads.hpp"
 #include "alchemy/host/sections.hpp"
@@ -36,8 +37,8 @@ constexpr std::uint32_t ipc_read = 0400, ipc_write = 0200, ipc_modify = 010000, 
 constexpr std::uint32_t ipc_rmid = 0, ipc_set = 1, ipc_stat = 2, getncnt = 3, getpid = 4, getval = 5, getall = 6, getzcnt = 7,
     setval = 8, setall = 9;
 constexpr std::uint32_t enoent_value = 2, eexist_value = 17, enospc = 28, erange_value = 34, e2big = 7, efbig = 27, eidrm = 90;
-constexpr std::int32_t sem_value_limit = 32767;   // SEMVMX
-constexpr std::size_t max_sets = 128, max_semaphores = 64, max_operations = 32;
+constexpr std::int32_t sem_value_limit = ipc_limits::semaphore_value;
+constexpr std::size_t max_sets = ipc_limits::semmni, max_semaphores = ipc_limits::semmsl, max_operations = 32;
 
 struct Semaphore {
     std::int32_t value, pid, ncnt, zcnt;

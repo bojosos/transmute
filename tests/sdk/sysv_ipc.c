@@ -1,10 +1,13 @@
 #include <errno.h>
+#include <limits.h>
+#include <semaphore.h>
 #include <stddef.h>
 #include <stdio.h>
 #include <string.h>
 #include <sys/ipc.h>
 #include <sys/msg.h>
 #include <sys/sem.h>
+#include <sys/sysctl.h>
 #include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
@@ -15,6 +18,25 @@ _Static_assert(sizeof(struct semid_ds) == 72 && offsetof(struct semid_ds, sem_ct
 _Static_assert(sizeof(struct sembuf) == 6, "sembuf ABI");
 
 struct packet { long type; char body[12]; };
+
+static int ipc_limits(void) {
+    int sets, per_set, total, mib[CTL_MAXNAME];
+    size_t size = sizeof sets, count = CTL_MAXNAME;
+    if (sysctlbyname("kern.sysv.semmni", &sets, &size, NULL, 0) || size != sizeof sets || sets < 1 ||
+        sysctlbyname("kern.sysv.semmsl", &per_set, &size, NULL, 0) || per_set < 2 ||
+        sysctlnametomib("kern.sysv.semmns", mib, &count) || count > CTL_MAXNAME ||
+        sysctl(mib, (unsigned)count, &total, &size, NULL, 0) || size != sizeof total ||
+        total != sets * per_set || sysconf(_SC_SEM_NSEMS_MAX) != total ||
+        sysconf(_SC_SEM_VALUE_MAX) != SEM_VALUE_MAX) return 40;
+    long long pages, maximum;
+    size = sizeof pages;
+    if (sysctlbyname("kern.sysv.shmall", &pages, &size, NULL, 0) || size != sizeof pages ||
+        sysctlbyname("kern.sysv.shmmax", &maximum, &size, NULL, 0) || size != sizeof maximum ||
+        maximum <= 0 || maximum > pages * sysconf(_SC_PAGESIZE)) return 41;
+    errno = 0;
+    if (sysconf(_SC_SEMAPHORES) != -1 || sysconf(_SC_SHARED_MEMORY_OBJECTS) != -1 || errno) return 42;
+    return 0;
+}
 
 static int semaphores(int id, time_t start) {
     struct semid_ds info;
@@ -95,6 +117,8 @@ static int exchange(key_t key, int queue, int set) {
 }
 
 int main(void) {
+    int limits = ipc_limits();
+    if (limits) return limits;
     if (ftok(".", 'm') == (key_t)-1) return 1;
     const key_t key = 0x21000000 | (getpid() & 0x00ffffff);
     const time_t start = time(NULL);

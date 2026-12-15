@@ -1,5 +1,6 @@
 #include "alchemy/darwin/kit/export_fill/export_fill.hpp"
 #include "alchemy/darwin/libsystem/errno.hpp"
+#include "alchemy/darwin/libsystem/process/ipc_limits.hpp"
 #include "alchemy/darwin_threads.hpp"
 #include "alchemy/engine_adapter.hpp"
 #include "alchemy/host/sections.hpp"
@@ -33,8 +34,7 @@ namespace {
 
 // <fcntl.h>
 constexpr std::uint64_t o_creat = 0x200, o_excl = 0x800;
-// <sys/semaphore.h>: SEM_VALUE_MAX
-constexpr std::uint32_t sem_value_max = 32767;
+constexpr auto sem_value_max = ipc_limits::semaphore_value;
 constexpr std::size_t psem_name_max = 31;   // Darwin PSEMNAMLEN includes the terminating NUL.
 
 // Fixed-width, initially zeroed host records. The name is never part of a

@@ -10,8 +10,8 @@ namespace sysv_shm {
 constexpr std::uint32_t ipc_create = 01000, ipc_exclusive = 02000, shm_readonly = 010000, shm_round = 020000;
 constexpr std::uint32_t ipc_remove = 0, ipc_set = 1, ipc_stat = 2;
 constexpr std::uint32_t allocated = 0x0800, removed = 0x0400;
-constexpr std::uint64_t max_size = 4 * 1024 * 1024, pool_size = 1024 * darwin_arm64_page_size;
-constexpr std::size_t max_segments = 32, per_process = 8, max_attachments = 2048;
+constexpr std::uint64_t max_size = ipc_limits::shmmax, pool_size = ipc_limits::shmall * darwin_arm64_page_size;
+constexpr std::size_t max_segments = ipc_limits::shmmni, per_process = ipc_limits::shmseg, max_attachments = 2048;
 constexpr std::string_view shm_prefix = "alchemy.sysv.shm.v1.";
 
 std::uint64_t shm_now() {
@@ -234,7 +234,7 @@ void DarwinServices::Impl::install_sysv_shm() {
             }
             if (!(flags & ipc_create)) throw ServiceError{enoent};
         }
-        if (!size || size > max_size) throw ServiceError{einval};
+        if (size < ipc_limits::shmmin || size > max_size) throw ServiceError{einval};
         const auto slot = std::find_if(table.segments.begin(), table.segments.end(),
             [](const Segment& seg) { return !(seg.mode & allocated); });
         if (slot == table.segments.end()) throw ServiceError{enospc};

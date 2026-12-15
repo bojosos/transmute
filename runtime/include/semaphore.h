@@ -3,6 +3,9 @@
 #ifndef ALCHEMY_SEMAPHORE_H
 #define ALCHEMY_SEMAPHORE_H
 #include "alchemy_c.h"
+#ifndef SEM_VALUE_MAX
+#define SEM_VALUE_MAX 32767
+#endif
 typedef int sem_t;
 #define SEM_FAILED ((sem_t *)-1)
 #ifdef __cplusplus

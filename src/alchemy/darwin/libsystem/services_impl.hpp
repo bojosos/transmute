@@ -8,6 +8,7 @@
 #define _CRT_SECURE_NO_WARNINGS
 #endif
 #include "alchemy/darwin_services.hpp"
+#include "alchemy/darwin/libsystem/process/ipc_limits.hpp"
 #include "alchemy/darwin_dispatch.hpp"
 #include "alchemy/alchemy_root.hpp"
 #include "alchemy/darwin_version.hpp"
@@ -711,6 +712,14 @@ std::uint64_t os_variant_status();
 inline std::optional<SysctlValue> sysctl_named(std::string_view name) {
     const auto cpus = static_cast<std::uint64_t>(std::max(1U, std::thread::hardware_concurrency()));
     if (name == "kern.wq_max_threads") return sysctl_integer(dispatch_max_queue_width, 4);
+    if (name == "kern.sysv.semmni") return sysctl_integer(ipc_limits::semmni, 4);
+    if (name == "kern.sysv.semmns") return sysctl_integer(ipc_limits::semmns, 4);
+    if (name == "kern.sysv.semmsl") return sysctl_integer(ipc_limits::semmsl, 4);
+    if (name == "kern.sysv.shmmax") return sysctl_integer(ipc_limits::shmmax, 8);
+    if (name == "kern.sysv.shmmin") return sysctl_integer(ipc_limits::shmmin, 8);
+    if (name == "kern.sysv.shmmni") return sysctl_integer(ipc_limits::shmmni, 8);
+    if (name == "kern.sysv.shmseg") return sysctl_integer(ipc_limits::shmseg, 8);
+    if (name == "kern.sysv.shmall") return sysctl_integer(ipc_limits::shmall, 8);
     if (name == "hw.pagesize" || name == "vm.pagesize") return sysctl_integer(darwin_arm64_page_size, name == "vm.pagesize" ? 4 : 8);
     if (name == "hw.cachelinesize") return sysctl_integer(128, 8);
     if (name == "hw.l1icachesize") return sysctl_integer(131072, 8);
@@ -794,7 +803,7 @@ inline constexpr std::array<SysctlMib, 21> sysctl_mibs{{
     {2, 2, "vm.loadavg", 0}}};
 // Names without fixed numbers get private MIBs {sysctl_private, index}.
 inline constexpr int sysctl_private = 0x414c;
-inline constexpr std::array<std::string_view, 44> sysctl_private_names{
+inline constexpr std::array<std::string_view, 52> sysctl_private_names{
     "hw.physicalcpu", "hw.physicalcpu_max", "hw.logicalcpu", "hw.logicalcpu_max", "hw.perflevel0.physicalcpu",
     "hw.perflevel0.logicalcpu", "hw.nperflevels", "hw.cputype", "hw.cpusubtype", "hw.optional.neon",
     "hw.optional.AdvSIMD", "hw.optional.floatingpoint", "hw.optional.arm64", "hw.optional.armv8_crc32", "machdep.cpu.brand_string",
@@ -805,7 +814,9 @@ inline constexpr std::array<std::string_view, 44> sysctl_private_names{
     "hw.optional.arm.FEAT_LRCPC", "hw.optional.arm.FEAT_FRINTTS", "hw.optional.arm.FEAT_PMULL",
     "hw.optional.arm.FEAT_JSCVT", "hw.optional.arm.FEAT_I8MM", "hw.optional.armv8_2_fhm",
     "hw.optional.arm.FEAT_FHM", "hw.optional.armv8_2_sha3", "hw.optional.arm.FEAT_SHA3",
-    "hw.optional.armv8_2_sha512", "hw.optional.arm.FEAT_SHA512", "hw.ephemeral_storage", "kern.osvariant_status", "kern.wq_max_threads"};
+    "hw.optional.armv8_2_sha512", "hw.optional.arm.FEAT_SHA512", "hw.ephemeral_storage", "kern.osvariant_status", "kern.wq_max_threads",
+    "kern.sysv.semmni", "kern.sysv.semmns", "kern.sysv.semmsl", "kern.sysv.shmmax", "kern.sysv.shmmin",
+    "kern.sysv.shmmni", "kern.sysv.shmseg", "kern.sysv.shmall"};
 
 inline std::uint64_t sysctl_output(transmute::GuestMemory& memory, const SysctlValue& value, std::uint64_t output,
     std::uint64_t length, std::uint64_t replacement, std::uint64_t replacement_size) {

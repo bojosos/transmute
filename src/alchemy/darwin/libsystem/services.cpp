@@ -1139,6 +1139,9 @@ void DarwinServices::Impl::install_all() {
         case 42: value = aio_list_limit; break;             // _SC_AIO_LISTIO_MAX
         case 43: value = aio_process_limit; break;          // _SC_AIO_MAX
         case 44: value = absent; break;                     // _SC_AIO_PRIO_DELTA_MAX
+        // Darwin queries kern.sysv.semmns here even though sem_init is unavailable.
+        case 49: value = ipc_limits::semmns; break;         // _SC_SEM_NSEMS_MAX
+        case 50: value = ipc_limits::semaphore_value; break; // _SC_SEM_VALUE_MAX
         case 56: value = 1024; break;                       // _SC_IOV_MAX
         case 57: case 58: value = processors; break;        // _SC_NPROCESSORS_CONF, _SC_NPROCESSORS_ONLN
         case 70: case 71: value = 4096; break;              // _SC_GETGR_R_SIZE_MAX, _SC_GETPW_R_SIZE_MAX
