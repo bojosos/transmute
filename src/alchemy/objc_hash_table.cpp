@@ -36,7 +36,7 @@ void write_prototype(Memory& memory, Address address, Callbacks callbacks) {
     memory.write64(address + 24, 0);
 }
 
-Address string_hash(const Memory& memory, Address address) {
+Address nx_string_hash(const Memory& memory, Address address) {
     if (!address) return 0;
     Address result = 0;
     for (Address i = 0; i < 1024 * 1024; ++i) {
@@ -47,7 +47,7 @@ Address string_hash(const Memory& memory, Address address) {
     throw std::runtime_error("NXStrHash key exceeds 1 MiB");
 }
 
-bool string_equal(const Memory& memory, Address a, Address b) {
+bool nx_string_equal(const Memory& memory, Address a, Address b) {
     if (a == b) return true;
     for (Address i = 0; i < 1024 * 1024; ++i) {
         const auto left = a ? memory.read8(a + i) : 0;
@@ -369,11 +369,11 @@ void install_objc_hash_tables(ProcessContext& process) {
         const auto key = [indirect](Memory& m, Address value) { return indirect && value ? m.read64(value) : value; };
         const auto hash = bind(hash_name, [key, strings](HashTables&, Call& s, Memory& m) {
             const auto value = key(m, s.x[1]);
-            s.x[0] = strings ? string_hash(m, value) : value ^ (value >> 16);
+            s.x[0] = strings ? nx_string_hash(m, value) : value ^ (value >> 16);
         });
         const auto equal = bind(equal_name, [key, strings](HashTables&, Call& s, Memory& m) {
             const auto a = key(m, s.x[1]), b = key(m, s.x[2]);
-            s.x[0] = strings ? string_equal(m, a, b) : a == b;
+            s.x[0] = strings ? nx_string_equal(m, a, b) : a == b;
         });
         return Callbacks{hash, equal, indirect ? really_free : no_free};
     };
