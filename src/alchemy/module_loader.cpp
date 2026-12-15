@@ -444,7 +444,7 @@ struct ModuleLoader::Implementation {
             }
             const auto path = find_path(dependency.install_name, module);
             if (!path) {
-                if (dependency.install_name == "/usr/lib/libSystem.B.dylib") load_system_unwinder(module);
+                if (dependency.install_name == "/usr/lib/libSystem.B.dylib") load_system_unwinder(*module);
                 if (provider(dependency.install_name) || dependency.weak) {
                     module->dependencies.push_back(nullptr);
                     const auto ordinal = static_cast<std::int32_t>(module->dependencies.size());
@@ -545,9 +545,24 @@ struct ModuleLoader::Implementation {
     // LLVM libunwind runtime library (from --runtime-dir, provenance-checked)
     // is therefore loaded with the first libSystem dependency, when no
     // libunwind is resident yet; without one the names stay unresolved.
-    void load_system_unwinder(const Module* loader) {
-        for (const auto& module : modules) if (module->image.install_name() == "/usr/lib/libunwind.dylib") return;
-        if (const auto path = find_path("/usr/lib/libunwind.dylib", loader)) static_cast<void>(load(*path, loader, false));
+    void load_system_unwinder(Module& loader) {
+        constexpr auto identity = "/usr/lib/libunwind.dylib";
+        Module* unwinder = nullptr;
+        for (const auto& module : modules) if (module->image.install_name() == identity) {
+            unwinder = module.get();
+            break;
+        }
+        if (!unwinder) {
+            const auto path = find_path(identity, &loader);
+            if (!path) return;
+            unwinder = load(*path, &loader, false);
+            if (!unwinder->image.is_dylib() || unwinder->image.install_name() != identity)
+                throw std::runtime_error("guest runtime library identity mismatch: /usr/lib/libunwind.dylib");
+        }
+        // A provider dependency has no Module in the normal ordinal slot.
+        // Initialize its re-export before the importer, even when the latter
+        // never binds an _Unwind symbol. The unwinder itself links libSystem.
+        if (unwinder != &loader) loader.companions.push_back(unwinder);
     }
 
     // Pure Objective-C clients link libobjc without naming its exception

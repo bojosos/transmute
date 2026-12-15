@@ -602,6 +602,7 @@ void libsystem_unwinder_reexport_tests() {
     };
     auto unwinder = image(6);
     text(unwinder, 32 + 3 * 72 + 24, "/usr/lib/libunwind.dylib");
+    dependency(unwinder, "/usr/lib/libSystem.B.dylib");
     exports(unwinder, "__Unwind_Resume", 0, 0x504);
     write(directory / "runtime" / "libunwind.dylib", unwinder);
     {   // Apple runtime identities are accepted only with matching provenance.
@@ -622,7 +623,9 @@ void libsystem_unwinder_reexport_tests() {
     auto unrelated = image(8); dependency(unrelated, "/usr/lib/libSystem.B.dylib");
     classic(unrelated, {{{}, bind(1, "__Unwind_NotExported"), {}, {}}});
     const auto unrelated_source = write(directory / "unrelated.bundle", unrelated);
-    const auto main = write(directory / "main", image());
+    auto executable = image();
+    dependency(executable, "/usr/lib/libSystem.B.dylib");
+    const auto main = write(directory / "main", executable);
     transmute::ReferenceEngine engine(transmute::ExecutionStart{preferred + 0x500});
     alchemy::ProcessContext context(engine, [](unsigned, std::span<const std::uint8_t> bytes) { return alchemy::OutputResult{bytes.size(), 0}; });
     context.working_directory = directory;
@@ -632,10 +635,16 @@ void libsystem_unwinder_reexport_tests() {
         if (library == "/usr/lib/libSystem.B.dylib" && symbol == "__Unwind_Resume") return fallback;
         return std::nullopt;
     };
+    std::vector<std::uint64_t> initialized;
+    context.initialize_image = [&](std::uint64_t id) { initialized.push_back(id); };
     alchemy::ModuleLoader loader(context, main, {}, {}, {directory / "runtime"});
     static_cast<void>(loader.load_main());
     loader.initialize({});
+    const auto loaded = context.images();
+    expect(loaded.size() == 2 && initialized == std::vector<std::uint64_t>{loaded[1].module_id, loaded[0].module_id},
+           "libSystem-only main did not initialize its implicit unwinder first");
     const auto user_handle = loader.open(user_source.string(), 2 | 4);
+    expect(initialized.size() == 3, "an explicit dependency initialized the unwinder twice");
     const auto unwind_handle = loader.open("/usr/lib/libunwind.dylib", 2 | 4 | 0x10);
     const auto resume = loader.symbol(unwind_handle, "_Unwind_Resume");
     expect(resume && resume->address != fallback && engine.read32(resume->address) == 0xd65f03c0, "guest libunwind export missing");
