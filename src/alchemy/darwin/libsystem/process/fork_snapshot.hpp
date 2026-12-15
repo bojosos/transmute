@@ -8,6 +8,8 @@
 #include "alchemy/darwin_dispatch.hpp"
 #include "alchemy/objc_runtime.hpp"
 
+#include <cstring>
+
 namespace alchemy {
 
 class ForkSnapshot {
@@ -21,7 +23,7 @@ public:
     };
 
 private:
-    static constexpr std::uint64_t version = 0x4d4b524f464d4c41ULL;
+    static constexpr std::uint64_t version = 0x4e4b524f464d4c41ULL;
     static constexpr std::uint64_t pty_tag = 0x31305954504d4c41ULL; // ALMPTY01
     static constexpr std::size_t max_ranges = 65536;
     using Memory = transmute::GuestMemory;
@@ -630,6 +632,71 @@ public:
     // separate guest allocations, outside the malloc snapshot. Rebuild each
     // public prefix and lock without flushing or reopening the descriptor.
     // The caller holds services.mutex after verifying a single guest thread.
+    // A DIR has a private listing and a libc position separate from the
+    // descriptor's getdirentries offset. A fresh scan after fork could see
+    // different names, and a guest can still hold the last readdir result.
+    template<class Services, class Table>
+    static void write_directories(Writer& out, Services& services, const Table& table, Memory& memory) {
+        if (services.directories.size() > table.slots.size()) throw ProcessError(45, "orphan DIR at fork");
+        out.word(services.directories.size());
+        std::set<int> descriptors;
+        std::size_t remaining = max_ranges;
+        for (const auto& [address, dir] : services.directories) {
+            if (!dir.descriptor || !descriptors.insert(*dir.descriptor).second)
+                throw ProcessError(45, "missing or reused DIR descriptor at fork");
+            const auto slot = table.slots.find(*dir.descriptor);
+            if (slot == table.slots.end() || !slot->second.file->directory ||
+                memory.read64(address) != 0x414c434844495221ULL || dir.at > dir.size())
+                throw ProcessError(45, "invalid directory stream at fork");
+            if (dir.entries.size() > remaining) throw ProcessError(12, "too many DIR entries for fork");
+            remaining -= dir.entries.size();
+            out.word(address); out.word(dir.buffer); out.word(static_cast<unsigned>(*dir.descriptor));
+            out.word(dir.inode_seed); out.word(dir.at); out.word(dir.entries.size());
+            out.bytes(memory, address, 16); out.bytes(memory, dir.buffer, 1048);
+            for (const auto& entry : dir.entries) {
+                if (entry.name.empty() || entry.name.size() > 1023) throw ProcessError(45, "invalid DIR entry at fork");
+                out.word(entry.type); out.word(entry.name.size());
+                std::memcpy(out.append(entry.name.size()).data(), entry.name.data(), entry.name.size());
+            }
+        }
+    }
+
+    template<class Services>
+    static void read_directories(Reader& in, Services& services, Memory& memory) {
+        if (!services.directories.empty()) Reader::bad();
+        std::set<int> descriptors;
+        auto remaining = static_cast<std::uint32_t>(max_ranges);
+        for (auto count = in.count(4096); count; --count) {
+            const auto address = in.word(), buffer = in.word();
+            const auto fd = static_cast<int>(in.count(4095));
+            const auto slot = services.files.find(fd);
+            if (address < 0x100000000ULL || buffer < 0x100000000ULL || ((address | buffer) & 15) ||
+                slot == services.files.end() || !slot->second->directory || !descriptors.insert(fd).second)
+                Reader::bad();
+            typename Services::Directory dir;
+            dir.buffer = buffer; dir.descriptor = fd;
+            dir.inode_seed = in.word(); dir.at = in.count(remaining + 2);
+            const auto entries = in.count(remaining);
+            if (dir.at > entries + 2) Reader::bad();
+            remaining -= entries;
+            services.context.reserve_fork_guest(address, 16);
+            services.context.reserve_fork_guest(buffer, 1048);
+            memory.write_bytes(address, in.take(16));
+            memory.write_bytes(buffer, in.take(1048));
+            if (memory.read64(address) != 0x414c434844495221ULL) Reader::bad();
+            dir.entries.reserve(entries);
+            for (std::uint32_t i = 0; i < entries; ++i) {
+                const auto type = static_cast<std::uint8_t>(in.count(255));
+                const auto bytes = in.take(in.count(1023));
+                if (bytes.empty()) Reader::bad();
+                std::string name(reinterpret_cast<const char*>(bytes.data()), bytes.size());
+                if (name.find('/') != name.npos || name.find('\0') != name.npos) Reader::bad();
+                dir.entries.push_back({std::move(name), type});
+            }
+            if (!services.directories.emplace(address, std::move(dir)).second) Reader::bad();
+        }
+    }
+
     template<class Services, class Table>
     static void write_stdio(Writer& out, Services& services, const Table& table, Memory& memory) {
         if (services.pending_streams) throw ProcessError(45, "unfinished FILE at fork");
@@ -915,7 +982,7 @@ public:
         }
         {
             std::lock_guard lock(services.mutex);
-            if (!services.directories.empty()) throw ProcessError(45, "open directory stream at fork");
+            write_directories(out, services, table, engine);
             write_sections(out, services, resources);
             write_stdio(out, services, table, engine);
             for (const auto& action : services.signal_actions) {
@@ -1042,6 +1109,7 @@ public:
             if (file.guest_root && file.path != services.translate_path("/")) Reader::bad();
             for (const auto value : *file.directory_identity) in.expect(value, "directory identity");
         }
+        read_directories(in, services, engine);
         read_sections(in, services, launch);
         read_stdio(in, services, engine);
         for (auto& action : services.signal_actions) {

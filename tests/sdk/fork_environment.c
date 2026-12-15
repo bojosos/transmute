@@ -313,15 +313,33 @@ static int fork_directory_fds(void) {
     if (!reaped(pid) || fcntl(plain, F_GETFD) != FD_CLOEXEC) goto done;
     item = openat(dir, "item", O_RDONLY);
     if (item != -1 || errno != ENOENT) goto done;
-    // Neither an active cursor nor a live directory stream can be recreated
-    // from a path. Refusal must not change the parent's cursor or stream.
+    // A getdirentries offset can be shared across descriptors. Refusal
+    // must not change the parent's active kernel cursor.
     if (lseek(dir, 1, SEEK_SET) != 1 || !fork_refused() || lseek(dir, 0, SEEK_CUR) != 1 ||
         close(dir)) goto done;
     dir = -1;
+    // A DIR has a private listing. Neither process should see the file
+    // created after opendir, even after a rewind in the child.
     DIR *stream = opendir(path);
     if (!stream) goto done;
-    int usable = fork_refused() && readdir(stream);
-    if (closedir(stream) || !usable) goto done;
+    struct dirent *first = readdir(stream);
+    if (!first || strcmp(first->d_name, ".") || telldir(stream) != 1) goto done;
+    const ino_t inode = first->d_ino;
+    item = openat(plain, "item", O_WRONLY | O_CREAT | O_EXCL, 0600);
+    if (item < 0 || close(item)) goto done;
+    item = -1;
+    pid = fork();
+    if (!pid) {
+        if (first->d_ino != inode || strcmp(first->d_name, ".") || telldir(stream) != 1 ||
+            readdir(stream) != first || strcmp(first->d_name, "..") || readdir(stream)) _exit(68);
+        rewinddir(stream);
+        if (readdir(stream) != first || first->d_ino != inode || !readdir(stream) || readdir(stream) ||
+            closedir(stream)) _exit(69);
+        _exit(0);
+    }
+    if (!reaped(pid) || first->d_ino != inode || strcmp(first->d_name, ".") || telldir(stream) != 1 ||
+        readdir(stream) != first || strcmp(first->d_name, "..") || readdir(stream) || closedir(stream) ||
+        unlinkat(plain, "item", 0)) goto done;
     // Replacing the path must not silently retarget the original descriptor.
     if (rename(path, moved) || !fork_refused() || mkdir(path, 0700) || !fork_refused()) goto done;
     ok = 1;
@@ -694,10 +712,12 @@ static int fork_named_semaphore(void) {
 }
 
 static int fork_automatic(void) {
-    // A refused fork must leave the parent able to use the DIR token.
     if (!startup_refused) return 50;
     DIR *dir = opendir(".");
-    if (!dir || !fork_refused() || !readdir(dir) || closedir(dir)) return 52;
+    if (!dir || !readdir(dir)) return 51;
+    pid_t pid = fork();
+    if (!pid) _exit(telldir(dir) != 1 || !readdir(dir) || closedir(dir));
+    if (!reaped(pid) || telldir(dir) != 1 || !readdir(dir) || closedir(dir)) return 52;
     // Releasing temporary host resources re-enables capture. A worker
     // cannot satisfy the shared-page and child-only exit-handler checks.
     if (!fork_random()) return 53;
