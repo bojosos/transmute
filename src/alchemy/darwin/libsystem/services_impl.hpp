@@ -2531,11 +2531,9 @@ public:
         if (!length || length > (1ULL << 40) || (protection & ~7ULL) || (flags & map_private) ||
             (flags & ~(map_shared | map_fixed | hints)) || offset % darwin_arm64_page_size)
             throw ServiceError{einval};
-        // A non-fixed address is a hint (tried below).
-        if (flags & map_fixed) {
-            notice("mmap(MAP_SHARED | MAP_FIXED) is unsupported: shared file views are placed by Alchemy");
+        const bool fixed = (flags & map_fixed) != 0;
+        if (fixed && (!address || address % darwin_arm64_page_size || address > UINT64_MAX - page_round(length)))
             throw ServiceError{einval};
-        }
         if (protection & 4) {
             notice("mmap(MAP_SHARED) with PROT_EXEC is unsupported: code is never run from a shared file view");
             throw ServiceError{eacces};
@@ -2566,7 +2564,23 @@ public:
             catch (...) { host::close(section); throw; }
         }
         // The engine maps the host section (its handle value).
+        const host::OwnedHandle owned(section);
         const auto engine_section = reinterpret_cast<void*>(section.value);
+        if (fixed) {
+            // Only replace an exact, complete guest file view. No holes,
+            // anonymous memory, SysV attachments, stack or image addresses.
+            std::lock_guard lock(mutex);
+            const auto prior = mappings.find(address);
+            if (prior == mappings.end() || !prior->second.section || prior->second.sysv ||
+                prior->second.object.starts_with("anon-") || prior->second.size != size ||
+                prior->second.view != size || view != size) throw ServiceError{einval};
+            Mapping replacement{size, false, true, record->writable, std::move(object), offset, view};
+            if (!engine_replace_section(context.main_engine(), address, size, engine_section, offset,
+                                        record->writable, (protection & 3) != 0, (protection & 2) != 0))
+                throw ServiceError{einval};
+            prior->second = std::move(replacement);
+            return address;
+        }
         std::optional<std::uint64_t> mapped;
         try {
             // The address is a hint, tried first: SQLite grows a mapping in
@@ -2585,11 +2599,9 @@ public:
                 mapped = engine_map_section(context.main_engine(), 0, size, engine_section, offset, view, record->writable,
                                             (protection & 3) != 0, (protection & 2) != 0);
         } catch (const std::exception& error) {
-            host::close(section);
             notice(std::string("mmap(MAP_SHARED) failed: ") + error.what());
             throw ServiceError{enomem};
         }
-        host::close(section);
         if (!mapped) {
             // A read-only view (QFile::map, Qt's plugin metadata scan) is served
             // as a private copy by the caller: the guest cannot write through

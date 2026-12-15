@@ -410,7 +410,7 @@ bool engine_alias_memory(Engine& engine, std::uint64_t destination, std::uint64_
 // Optional engine capability: a host section (Windows file-mapping HANDLE)
 // viewed at a guest address, shared with every other process viewing the same
 // file or named section (Darwin mmap(MAP_SHARED)). `view_size` bytes from
-// `offset` at the start of a `size`-byte region whose tail is inaccessible;
+// `offset` at the start of a `size`-byte region. Whole pages past EOF are inaccessible;
 // base == 0 lets the engine choose. Empty when the engine has no section
 // mappings (the reference engine); a refused placement throws.
 template <class Engine>
@@ -421,6 +421,17 @@ std::optional<std::uint64_t> engine_map_section(Engine& engine, std::uint64_t ba
         return engine.map_section(base, size, section, offset, view_size, writable_section, readable, writable);
     else
         return std::nullopt;
+}
+
+// MAP_FIXED of a complete existing guest section. There is deliberately
+// no unmap-and-retry fallback on engines without reserved replacement.
+template <class Engine>
+bool engine_replace_section(Engine& engine, std::uint64_t base, std::uint64_t size, void* section,
+                            std::uint64_t offset, bool writable_section, bool readable, bool writable) {
+    if constexpr (requires { engine.replace_section(base, size, section, offset, writable_section, readable, writable); })
+        return engine.replace_section(base, size, section, offset, writable_section, readable, writable);
+    else
+        return false;
 }
 
 // Optional engine capability: a host section viewed as `granule`-byte shared

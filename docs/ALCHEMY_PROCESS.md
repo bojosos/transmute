@@ -818,22 +818,35 @@ reference engine keeps private copies and reports that explicitly.
 
 ### Mappings
 
-- **`mmap(MAP_SHARED)` of a file.** `DarwinServices::map_shared_file`:
-  - It creates a host file mapping (`CreateFileMappingW`) on the descriptor's
-    Windows handle: read-write when the descriptor is open for writing,
-    otherwise read-only.
+- File-backed `mmap` requires a readable descriptor, even for
+  `MAP_PRIVATE` or `PROT_NONE`. A write-only descriptor returns `EACCES`.
+  A read-only descriptor permits writable private copies. Alchemy checks
+  the descriptor and reads the file before replacing a private mapping.
+- **`mmap(MAP_SHARED)` of a file.** `DarwinServices::map_shared_file`
+  uses a file section on Windows and a reopened or duplicated file descriptor
+  on Linux.
+  - The descriptor's access mode determines whether the mapping can be
+    made writable.
   - The engine views that mapping at a guest address it picks
     (`engine_map_section` → `FxEngine::map_section` →
-    `fx::map_section_guest_memory`). The view is a `MapViewOfFile3` view in an
-    fx placeholder; see FX_ENGINE.md, "Shared guest memory".
+    `fx::map_section_guest_memory`). FX reserves the target address before
+    mapping the file with `MapViewOfFile3` on Windows or `mmap` on Linux.
   - Every process that maps the same host file sees the same pages, and
-    stores reach the file. Windows keeps views of one file coherent across
-    processes.
-  - A file whose size is not a page multiple is viewed to its last byte;
-    the rest of that page reads as zeros, as on Darwin.
+    stores reach the file.
+  - The file view ends at EOF. FX fills the remaining whole 4 KiB host
+    pages in the last 16 KiB Darwin page with a separate zeroed section.
+    Stores into this padding do not grow the file. The extra pages belong
+    to one view. Independent mappings and process-fork restoration create
+    fresh padding, so stores there need not be visible through other views.
   - Pages wholly past the end of the file stay inaccessible placeholder
     space. They correspond to the SIGBUS pages on Darwin.
   - The mapping outlives its descriptor.
+  - `MAP_SHARED | MAP_FIXED` can replace one existing file view at its
+    exact base with the same page-rounded size. Both files must cover
+    the full extent. FX requires a single uniformly protected view and
+    keeps the address reserved while switching sections. If the host
+    rejects the new view, FX restores the prior file offset and protection.
+    A host failure during recovery stops the guest.
   - `munmap` of the whole mapping releases it. `mprotect` works on it.
     `PROT_WRITE` needs a descriptor that was open for writing (EACCES
     otherwise), and `PROT_EXEC` is refused.
@@ -874,7 +887,9 @@ reference engine keeps private copies and reports that explicitly.
   could outlive the attachment, so Alchemy refuses those operations.
   The pool is released with the last participating host process.
 - **Not supported**:
-  - `MAP_SHARED | MAP_FIXED` (EINVAL and a diagnostic).
+  - Fixed shared replacements that span several views, cut a view,
+    include EOF padding, or target a hole, anonymous memory, a SysV
+    attachment, an image, the heap or a stack. They return `EINVAL`.
   - Mapping a range wholly past the end of a file.
 
 `ProcessContext::shared_location(address)` names shared memory independently

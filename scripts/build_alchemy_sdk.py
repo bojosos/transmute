@@ -138,6 +138,7 @@ def verify(sdk, temp, engine, compiler, linker, env, blender_source, llvm_source
         (tests / "calendar.c", ["-std=c11"], [], "SDK calendar passed"),
         (tests / "math.c", ["-std=c11", "-fno-builtin"], [], "SDK math passed"),
         (tests / "signals.c", ["-std=c11"], [], "SDK signals passed"),
+        *([(tests / "mmap.c", ["-std=c11"], [], "SDK mmap passed")] if process_fork else []),
         (tests / "dynamic_frameworks.c", ["-std=c11"], [], "SDK dynamic frameworks passed"),
         (tests / "text.c", ["-std=c11"], [], "SDK text passed"),
         (tests / "wide_stdio.c", ["-std=c11"], [], "SDK wide stdio passed"),

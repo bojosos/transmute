@@ -231,7 +231,9 @@ void DarwinServices::Impl::install_all() {
         auto found = mappings.upper_bound(address);
         if (found == mappings.begin()) return std::nullopt;
         --found;
-        if (!found->second.section || address - found->first >= found->second.size) return std::nullopt;
+        // The extra zeros in a final Darwin file page are per-view. Only
+        // the actual file bytes name a common cross-process wait location.
+        if (!found->second.section || address - found->first >= found->second.view) return std::nullopt;
         return ProcessContext::SharedLocation{found->second.object, found->second.file_offset + (address - found->first)};
     };
     context.child_exited = [this](std::uint32_t pid) -> std::optional<bool> {
@@ -1340,34 +1342,38 @@ void DarwinServices::Impl::install_all() {
         }
         if (s.x[1] > transfer_limit) throw ServiceError{einval};
         const auto size = page_round(s.x[1]);
+        // Check the descriptor and complete the read before MAP_FIXED can
+        // discard an existing private mapping. Even a write-only protection
+        // request needs read access to the underlying file.
+        std::vector<std::uint8_t> bytes;
+        if (!(flags & map_anonymous)) {
+            if ((fixed_copy && s.x[0] % darwin_arm64_page_size) || s.x[5] > INT64_MAX) throw ServiceError{einval};
+            const auto record = file(static_cast<int>(s.x[4]));
+            if (record->directory) throw ServiceError{eisdir};
+            if (record->random_device) throw ServiceError{enosys};
+            std::lock_guard lock(record->mutex);
+            if (record->closed) throw ServiceError{ebadf};
+            if (!record->readable) throw ServiceError{eacces};
+            if (!record->native) throw ServiceError{ebadf};
+            const auto file_pages = page_round(file_size(record->native));
+            if (s.x[5] > file_pages || size > file_pages - s.x[5])
+                throw std::runtime_error("Darwin mmap beyond file pages requires Transmute fault-backed mappings");
+            bytes.resize(bounded_size(size));
+            // A positional read on a synchronous Windows handle can still
+            // update its shared offset. Restore it under the description lock.
+            const auto previous = host::files::seek(record->native, 0, host::files::Whence::current);
+            if (!previous) throw ServiceError{crt_failure(previous.error())};
+            const auto read = host::files::read_at(record->native, std::as_writable_bytes(std::span(bytes)), s.x[5]);
+            if (const auto restored = host::files::seek(record->native, static_cast<std::int64_t>(*previous), host::files::Whence::set); !restored)
+                throw ServiceError{crt_failure(restored.error())};
+            if (!read) throw ServiceError{crt_failure(read.error())};
+            bytes.resize(*read);
+        }
         const auto address = ranged_copy
             ? vm_result([&] { return vm_space.map(s.x[0], size, 3, map_private | map_anonymous | (fixed_copy ? map_fixed : 0)); })
             : context.allocate_guest(size, darwin_arm64_page_size);
         try {
-            if (!(flags & map_anonymous)) {
-                const auto record = file(static_cast<int>(s.x[4]));
-                if (record->directory) throw ServiceError{eisdir};
-                if (record->random_device) throw ServiceError{enosys};
-                if (!record->readable) throw ServiceError{ebadf};
-                std::lock_guard lock(record->mutex);
-                if (record->closed) throw ServiceError{ebadf};
-                if (!record->native) throw ServiceError{ebadf};
-                const auto file_pages = page_round(file_size(record->native));
-                if (s.x[5] > file_pages || size > file_pages - s.x[5])
-                    throw std::runtime_error("Darwin mmap beyond file pages requires Transmute fault-backed mappings");
-                // Duplicated handles share the position: it is saved and restored around the read.
-                const auto previous = host::files::seek(record->native, 0, host::files::Whence::current);
-                if (!previous) throw ServiceError{crt_failure(previous.error())};
-                if (const auto moved = host::files::seek(record->native, static_cast<std::int64_t>(s.x[5]), host::files::Whence::set); !moved)
-                    throw ServiceError{crt_failure(moved.error())};
-                std::vector<std::uint8_t> bytes(bounded_size(size));
-                const auto read = host::files::read(record->native, std::as_writable_bytes(std::span(bytes.data(), bytes.size())));
-                if (const auto restored = host::files::seek(record->native, static_cast<std::int64_t>(*previous), host::files::Whence::set); !restored)
-                    throw ServiceError{crt_failure(restored.error())};
-                if (!read) throw ServiceError{crt_failure(read.error())};
-                const auto received = static_cast<std::int64_t>(*read);
-                m.write_bytes(address, std::span(bytes.data(), static_cast<std::size_t>(received)));
-            }
+            if (!bytes.empty()) m.write_bytes(address, bytes);
             if (ranged_copy) {
                 if (protection != 3) vm_result([&] { return vm_space.protect(address, size, protection); });
                 return address;

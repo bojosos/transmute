@@ -227,8 +227,9 @@ void alias_guest_memory(std::uint64_t destination, std::uint64_t source, std::ui
 // section `section` (a Windows file-mapping HANDLE; fx keeps a duplicate, the
 // caller keeps its own) from `offset` (4 KiB aligned) at [base, base +
 // view_size); view_size may end inside a page when the section (a file) ends
-// there. The pages past it, up to base + size, stay an inaccessible fx
-// placeholder (Darwin pages beyond the end of a mapped file). base == 0 picks
+// there. For guests with larger pages, zero_fill_to supplies the end offset
+// of the last guest page, backed beyond the host file page by zeroed memory.
+// The remaining pages stay inaccessible placeholders. base == 0 picks
 // free address space (64 KiB aligned). A section the caller created read-only
 // (`writable_section` false) is viewed read-only and `protect` may not ask for
 // write. Two processes viewing sections of one file (or one named section)
@@ -236,6 +237,14 @@ void alias_guest_memory(std::uint64_t destination, std::uint64_t source, std::ui
 // unmap_shared_guest_memory(base, size). Throws like map_shared_guest_memory.
 std::uint64_t map_section_guest_memory(std::uint64_t base, std::uint64_t size, void* section, std::uint64_t offset,
                                        std::uint64_t view_size, bool writable_section, std::uint32_t protect);
+std::uint64_t map_section_guest_memory(std::uint64_t base, std::uint64_t size, void* section, std::uint64_t offset,
+                                       std::uint64_t view_size, bool writable_section, std::uint32_t protect,
+                                       std::uint64_t zero_fill_to);
+// Replace a single complete section view without releasing its reservation.
+// A false result leaves the original view in place. Failure to restore it
+// after a host error is fatal to the calling guest and throws.
+bool replace_section_guest_memory(std::uint64_t base, std::uint64_t size, void* section, std::uint64_t offset,
+                                 bool writable_section, std::uint32_t protect);
 // (additive) A host section at [base, base + size) (free address space, or
 // fx shared-memory space freed earlier) as views of `granule` bytes each (0 =
 // one view) from `offset`: map_shared_guest_memory over a caller's section

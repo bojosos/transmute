@@ -158,6 +158,18 @@ FX_TEST(shared_memory_file_section_views) {
         refused = true;
     }
     FX_CHECK(refused);
+    // Let the host reject the replacement after the old view has become
+    // a placeholder. The read-only handle cannot grant PAGE_READWRITE.
+    const auto original = map_section_guest_memory(0, 0x1000, readonly, 0, 0x1000, false, PAGE_READONLY);
+    FX_CHECK(replace_section_guest_memory(original, 0x1000, readonly, 0x1000, false, PAGE_READONLY));
+    FX_CHECK_EQ(word(original + 0x10), 0xabcdu);
+    FX_CHECK(!replace_section_guest_memory(original, 0x1000, readonly, 0, true, PAGE_READWRITE));
+    FX_CHECK(VirtualQuery(reinterpret_cast<void*>(original), &info, sizeof(info)) != 0);
+    FX_CHECK_EQ(info.Protect, static_cast<DWORD>(PAGE_READONLY));
+    FX_CHECK_EQ(word(original + 0x10), 0xabcdu);
+    word(a + 0x1010) = 0xcafe;
+    FX_CHECK_EQ(word(original + 0x10), 0xcafeu);
+    unmap_shared_guest_memory(original, 0x1000);
     CloseHandle(readonly);
     unmap_shared_guest_memory(b, 0x2000);
     unmap_shared_guest_memory(a, 0x4000);

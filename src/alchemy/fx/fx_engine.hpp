@@ -96,12 +96,14 @@ public:
                       bool writable, bool executable);
     // A host section (Windows file-mapping HANDLE, duplicated) viewed at a
     // guest address: `view_size` bytes from `offset` at the start of a
-    // `size`-byte region whose tail stays inaccessible (pages beyond the end
-    // of a file). base == 0 picks the address. One shared region; unmap_memory
+    // `size`-byte region. The last Darwin page is zero-padded, later pages
+    // stay inaccessible. base == 0 picks the address. One shared region; unmap_memory
     // and set_memory_access work on it. Darwin mmap(MAP_SHARED): every
     // process viewing the same file or named section sees the same pages.
     std::uint64_t map_section(std::uint64_t base, std::uint64_t size, void* section, std::uint64_t offset,
                               std::uint64_t view_size, bool writable_section, bool readable, bool writable);
+    [[nodiscard]] bool replace_section(std::uint64_t base, std::uint64_t size, void* section, std::uint64_t offset,
+                                       bool writable_section, bool readable, bool writable);
     // A Mach-O segment from its file (`section`, a read-only file-mapping
     // HANDLE) at [base, base + size): the first `file_bytes` from `offset`
     // copy-on-write, the rest zero (fx::map_file_copy_guest_memory). The file's

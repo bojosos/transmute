@@ -3063,13 +3063,13 @@ void FxEngine::alias_memory(std::uint64_t destination, std::uint64_t source, std
 
 std::uint64_t FxEngine::map_section(std::uint64_t base, std::uint64_t size, void* section, std::uint64_t offset,
                                     std::uint64_t view_size, bool writable_section, bool readable, bool writable) {
-    if (size == 0 || base % kPage || size % kPage)
+    if (size == 0 || base % kPage || size % kPage || view_size > size || view_size > UINT64_MAX - (kDarwinPage - 1))
         throw std::invalid_argument("alchemy-fx: a section mapping must be page aligned");
     std::unique_lock lock(shared_->memory_lock);
     if (base && shared_->overlaps(base, size)) throw std::runtime_error("guest mapping overlaps an existing region");
     load_range::release_if_overlaps(base, size);
     const auto mapped = fx::map_section_guest_memory(base, size, section, offset, view_size, writable_section,
-                                                     protection(readable, writable));
+                                                     protection(readable, writable), std::min(size, align_up(view_size, kDarwinPage)));
     if (!base && shared_->overlaps(mapped, size)) {
         // Host-chosen space inside a bookkeeping-only guest range (__PAGEZERO).
         fx::unmap_shared_guest_memory(mapped, size);
@@ -3083,6 +3083,22 @@ std::uint64_t FxEngine::map_section(std::uint64_t base, std::uint64_t size, void
     region.shared = true;
     shared_->regions[mapped] = region;
     return mapped;
+}
+
+bool FxEngine::replace_section(std::uint64_t base, std::uint64_t size, void* section, std::uint64_t offset,
+                               bool writable_section, bool readable, bool writable) {
+    if (!size || base < kLowLimit || base % kDarwinPage || size % kDarwinPage || base > UINT64_MAX - size) return false;
+    std::unique_lock lock(shared_->memory_lock);
+    const auto found = shared_->regions.find(base);
+    if (found == shared_->regions.end()) return false;
+    auto& region = found->second;
+    if (region.size != size || !region.mapped || !region.shared || region.stack ||
+        region.executable || region.copy_on_write) return false;
+    if (!fx::replace_section_guest_memory(base, size, section, offset, writable_section, protection(readable, writable)))
+        return false;
+    region.readable = readable;
+    region.writable = writable;
+    return true;
 }
 
 void FxEngine::map_file_copy(std::uint64_t base, std::uint64_t size, void* section, std::uint64_t offset,

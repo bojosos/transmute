@@ -60,6 +60,7 @@ struct Section {
     std::uint64_t size{};
     bool writable{true};                // false: a read-only section, viewed read-only
     bool copy_on_write{};               // a read-only file viewed copy-on-write (Mach-O segments)
+    bool whole_section_view{};          // map_section_guest_memory without a partial page or inaccessible tail
     std::vector<std::uint64_t> views;   // bases of the views mapping it
     ~Section() { vm::close_section(handle); }
 };
@@ -445,19 +446,39 @@ std::uint64_t base_round(std::uint64_t bytes) { return (bytes + rt::kPage - 1) &
 
 std::uint64_t map_section_guest_memory(std::uint64_t base, std::uint64_t size, void* section_handle, std::uint64_t offset,
                                        std::uint64_t view_size, bool writable_section, std::uint32_t protect) {
+    return map_section_guest_memory(base, size, section_handle, offset, view_size, writable_section, protect, 0);
+}
+
+std::uint64_t map_section_guest_memory(std::uint64_t base, std::uint64_t size, void* section_handle, std::uint64_t offset,
+                                       std::uint64_t view_size, bool writable_section, std::uint32_t protect,
+                                       std::uint64_t zero_fill_to) {
     if (size == 0 || (size & (rt::kPage - 1)) || (base & (rt::kPage - 1)) || base + size < base)
         throw std::invalid_argument("fx shared memory: range must be non-empty and 4 KiB aligned");
     if (view_size == 0 || view_size > size || (offset & (rt::kPage - 1)))
         throw std::invalid_argument("fx shared memory: the section view must be non-empty and inside the range, at a 4 KiB aligned offset");
     const std::uint64_t view_end = base_round(view_size);
+    if (!zero_fill_to) zero_fill_to = view_end;
+    if (view_end < view_size || zero_fill_to < view_end || zero_fill_to > size || (zero_fill_to & (rt::kPage - 1)))
+        throw std::invalid_argument("fx shared memory: invalid file page padding");
     if (!writable_section && protect == rt::vm::kReadWrite)
         throw std::invalid_argument("fx shared memory: a read-only section cannot be mapped writable");
     rt::ensure_initialized();
     auto section = std::make_shared<rt::Section>();
     section->size = view_size;
+    section->whole_section_view = view_size == size;
     section->writable = writable_section;
     section->handle = rt::vm::duplicate_section(section_handle);
     if (!section->handle) rt::fail("cannot duplicate a section handle", base);
+    std::shared_ptr<rt::Section> padding;
+    if (zero_fill_to > view_end) {
+        // A 16 KiB guest page can contain several whole host pages beyond
+        // EOF. A separate section keeps stores there out of the host file.
+        padding = std::make_shared<rt::Section>();
+        padding->size = zero_fill_to - view_end;
+        padding->writable = writable_section;
+        padding->handle = rt::vm::create_section(padding->size);
+        if (!padding->handle) rt::fail("cannot allocate file page padding", base);
+    }
     {
         rt::State& s = rt::S();
         rt::Exclusive lock(s.lock);
@@ -475,12 +496,16 @@ std::uint64_t map_section_guest_memory(std::uint64_t base, std::uint64_t size, v
         try {
             for (const auto& [b, e] : rt::carve(s, base, base + view_end, 0))
                 rt::map_piece(s, b, e, section, offset + (b - base), protect, std::min(e, base + view_size) - b);
+            if (padding) {
+                for (const auto& [b, e] : rt::carve(s, base + view_end, base + zero_fill_to, 0))
+                    rt::map_piece(s, b, e, padding, b - (base + view_end), protect);
+            }
         } catch (...) {
             // Nothing of this call may stay mapped or reserved.
             auto it = s.views.lower_bound(base);
-            while (it != s.views.end() && it->first < base + view_end) {
+            while (it != s.views.end() && it->first < base + zero_fill_to) {
                 const auto next = std::next(it);
-                rt::unmap_view(s, it);
+                if (it->second.section == section || it->second.section == padding) rt::unmap_view(s, it);
                 it = next;
             }
             if (auto piece = s.placeholders.find(base); piece != s.placeholders.end()) rt::coalesce(s, base);
@@ -489,6 +514,54 @@ std::uint64_t map_section_guest_memory(std::uint64_t base, std::uint64_t size, v
     }
     invalidate_guest_code(base, size);
     return base;
+}
+
+bool replace_section_guest_memory(std::uint64_t base, std::uint64_t size, void* section_handle, std::uint64_t offset,
+                                 bool writable_section, std::uint32_t protect) {
+    rt::check_range(base, size);
+    if (!base || (offset & (rt::kPage - 1)) || offset + size < offset ||
+        (protect != rt::vm::kReadOnly && protect != rt::vm::kReadWrite && protect != rt::vm::kNoAccess) ||
+        (!writable_section && protect == rt::vm::kReadWrite)) return false;
+    auto next = std::make_shared<rt::Section>();
+    next->size = size;
+    next->writable = writable_section;
+    next->whole_section_view = true;
+    next->handle = rt::vm::duplicate_section(section_handle);
+    if (!next->handle) return false;
+    next->views.push_back(base);
+    {
+        auto& s = rt::S();
+        rt::Exclusive lock(s.lock);
+        const auto found = s.views.find(base);
+        if (found == s.views.end()) return false;
+        auto& view = found->second;
+        if (!view.section->whole_section_view || view.section->copy_on_write || view.section->size != size ||
+            view.size != size || view.bytes != size || view.section->views.size() != 1 ||
+            view.section->views.front() != base) return false;
+        auto* const target = rt::host(base);
+        rt::vm::RegionInfo prior{};
+        if (!rt::vm::query(target, prior) || !prior.committed() || prior.type != rt::vm::Type::mapped || prior.allocation_base != base ||
+            prior.base != base || prior.size < size) return false;
+        const auto bind = [&](const rt::Section& section, std::uint64_t at, rt::vm::Protection access) {
+            const auto initial = section.writable ? rt::vm::kReadWrite : rt::vm::kReadOnly;
+            if (rt::vm::map_view_into_placeholder(section.handle, target, at, static_cast<std::size_t>(size), initial) != target)
+                return false;
+            if (initial == access || rt::vm::protect(target, static_cast<std::size_t>(size), access)) return true;
+            if (!rt::vm::unmap_view_to_placeholder(target)) rt::fail("cannot undo a section protection failure", base);
+            return false;
+        };
+        // Keep the reservation, original section handle and all registry
+        // nodes live. Neither replacement nor rollback needs a new node.
+        if (!rt::vm::unmap_view_to_placeholder(target)) return false;
+        if (!bind(*next, offset, protect)) {
+            if (!bind(*view.section, view.offset, prior.protect)) rt::fail("cannot restore a section view", base);
+            return false;
+        }
+        view.section = std::move(next);
+        view.offset = offset;
+    }
+    invalidate_guest_code(base, size);
+    return true;
 }
 
 void map_section_guest_pages(std::uint64_t base, std::uint64_t size, void* section_handle, std::uint64_t offset,

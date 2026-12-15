@@ -280,7 +280,8 @@ static void test_filemap(void) {
     check(view == MAP_FAILED || mprotect(view, 65536, PROT_READ | PROT_WRITE) == -1, t, "mprotect write on a read-only view", errno);
     if (view != MAP_FAILED) munmap(view, 65536);
     close(ro);
-    check(mmap((void*)s, 65536, PROT_READ, MAP_SHARED | MAP_FIXED, fd, 0) == MAP_FAILED && errno == EINVAL, t, "MAP_FIXED", errno);
+    check(mmap((void*)s, 65536, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_FIXED, fd, 0) == (void*)s &&
+          s->counter == 2 * ROUNDS, t, "replace complete MAP_SHARED view", errno);
     /* Growing a mapped file works; shrinking it is refused. */
     check(ftruncate(fd, 131072) == 0 && file_size(fd) == 131072, t, "grow while mapped", errno);
     check(ftruncate(fd, 4096) == -1 && errno == EBUSY, t, "shrink while mapped", errno);
