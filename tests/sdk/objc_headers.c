@@ -1,8 +1,10 @@
 /* One client for all four Clang language modes. A preprocessing-only pass
    collects the macros introduced by the non-Objective-C prerequisites. */
+#define OBJC_SILENCE_GC_DEPRECATIONS 1
 #if defined(SDK_BASELINE) && SDK_BASELINE
 #include <AvailabilityMacros.h>
 #include <TargetConditionals.h>
+#include <mach-o/loader.h>
 #include <stddef.h>
 #include <stdbool.h>
 #include <stdint.h>
@@ -39,6 +41,21 @@ typedef char sdk_method_layout[sizeof(struct objc_method_description) == 16 ? 1 
 #include <objc/objc-abi.h>
 #include <objc/objc-gdb.h>
 #include <objc/maptable.h>
+#include <objc/List.h>
+#include <objc/objc-auto.h>
+#include <objc/objc-internal.h>
+#include <objc/objc-load.h>
+#include <objc/hashtable.h>
+#include <objc/hashtable2.h>
+
+typedef char sdk_hash_layout[sizeof(NXHashTablePrototype) == 32 && sizeof(NXHashTable) == 32 &&
+                            sizeof(NXHashState) == 8 ? 1 : -1];
+typedef char sdk_mach_headers[sizeof(struct mach_header) == 28 && sizeof(struct mach_header_64) == 32 ? 1 : -1];
+typedef char sdk_mach_segment[sizeof(struct segment_command_64) == 72 &&
+                              offsetof(struct segment_command_64, fileoff) == 40 ? 1 : -1];
+typedef char sdk_mach_section[sizeof(struct section_64) == 80 && offsetof(struct section_64, offset) == 48 ? 1 : -1];
+typedef char sdk_mach_commands[sizeof(struct dylib_command) == 24 && sizeof(struct entry_point_command) == 24 &&
+                               sizeof(struct uuid_command) == 24 && sizeof(struct symtab_command) == 24 ? 1 : -1];
 
 #if !NSINTEGER_DEFINED || !defined(OBJC_SUPER) || !defined(OBJC_DYNAMIC_CLASSES)
 #error Missing non-block runtime declarations
@@ -63,6 +80,16 @@ typedef char sdk_integer_limits[NSIntegerMin == -9223372036854775807L - 1 &&
                                NSUIntegerMax == 18446744073709551615UL ? 1 : -1];
 
 void sdk_runtime_types(id receiver, SEL selector, objc_hook_lazyClassNamer hook) {
+    void *token = objc_autoreleasePoolPush();
+    (void)objc_opt_respondsToSelector(receiver, selector);
+    (void)_objc_rootHash(receiver);
+    (void)objc_collectingEnabled();
+#if !__has_feature(objc_arc)
+    id slot = nil;
+    (void)objc_atomicCompareAndSwapPtrBarrier(nil, receiver, &slot);
+    (void)objc_assign_global(nil, &slot);
+#endif
+    objc_autoreleasePoolPop(token);
     struct objc_super call = {receiver, Nil};
     IMP send = objc_msgSend, forward = _objc_msgForward;
     id (*super2)(struct objc_super *, SEL, ...) = objc_msgSendSuper2;

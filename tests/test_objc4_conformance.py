@@ -113,6 +113,118 @@ class DarwinTestVerdicts(unittest.TestCase):
                 self.assertEqual(_darwintest.classify(result, None).status, expected)
 
 
+class HeaderRecipeTests(unittest.TestCase):
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory(prefix="objc4 sdk checks ")
+        self.addCleanup(temp.cleanup)
+        self.root = Path(temp.name)
+        self.testdir = self.root / "test"
+        self.sdk = self.root / "runtime/include/objc"
+        self.testdir.mkdir()
+        self.sdk.mkdir(parents=True)
+        (self.sdk / "objc.h").write_text('#include "objc-api.h"\n#include <stddef.h>\n')
+        (self.sdk / "objc-api.h").write_text("#include <objc/objc.h>\n")
+        self.ctx = SimpleNamespace(out=self.root / "out", source=lambda _: self.root,
+                                   clang="clang", clangxx="clang++", cflags=lambda **_: ["-O1"])
+
+    def header_case(self, name):
+        helper = name.split("-", 1)[1] + ".sh"
+        (self.testdir / helper).write_text(
+            "CFLAGS='-fsyntax-only -Wno-unused-function -D_OBJC_PRIVATE_H_'\n"
+            "for STDC in '99' '11' ; do\nfor STDCXX in '98' '03' '11' '14' '17' ; do\n")
+        (self.testdir / "defines.expected").write_text("#define OBJC_API_VERSION\n")
+        config = "TEST_CONFIG MEM=mrc LANGUAGE=c\n" if name == "00-defines" else ""
+        (self.testdir / (name + ".c")).write_text(
+            config + "TEST_BUILD\n$DIR/" + helper + " '$C{TESTINCLUDEDIR}' '$C{TESTLOCALINCLUDEDIR}' "
+            "'$C{COMPILE_C}' '$C{COMPILE_CXX}' '$C{COMPILE_M}' '$C{COMPILE_MM}' '$VERBOSE'\n"
+            f"$C{{COMPILE_C}} $DIR/{name}.c -o {name}.exe\nEND\n")
+
+    def check(self, compiler):
+        with patch.object(objc4.c, "REPO", self.root), patch.object(objc4.subprocess, "run", side_effect=compiler) as run:
+            case, = objc4.build(self.ctx)
+        self.assertFalse(case.exe.exists())
+        result = objc4.c.Context.run_test(self.ctx, case)
+        self.assertIn(result.status, ("SKIP", "BUILD"))
+        self.assertIsNone(result.exit_code)
+        return result, run
+
+    def test_exact_macro_difference_and_no_runtime_credit(self):
+        self.header_case("00-defines")
+
+        def compiler(cmd, **kwargs):
+            self.assertIn("-dM", cmd)
+            self.assertIn("-D_OBJC_PRIVATE_H_", cmd)
+            self.assertNotIn("-fobjc-arc", cmd)
+            self.assertIn("#include <stddef.h>", kwargs["input"])
+            self.assertNotIn("objc", kwargs["input"])
+            output = "#define BASE 1\n"
+            if str(self.sdk / "objc.h") in cmd:
+                output += "#define OBJC_API_VERSION 2\n"
+            return SimpleNamespace(returncode=0, stderr="", stdout=output)
+
+        result, calls = self.check(compiler)
+        self.assertEqual(calls.call_count, 36)
+        self.assertEqual(result.status, "SKIP")
+        self.assertIn("BOILERPLATE", result.detail)
+
+    def test_empty_or_unexpected_macro_set_is_a_build_failure(self):
+        self.header_case("00-defines")
+        for extra, message in (("", "no objc macro output"), ("#define OBJC_UNLISTED 1\n", "OBJC_UNLISTED")):
+            with self.subTest(extra=extra):
+                def compiler(cmd, **kwargs):
+                    return SimpleNamespace(returncode=0, stderr="", stdout=extra if str(self.sdk / "objc.h") in cmd else "")
+                result, _ = self.check(compiler)
+                self.assertEqual(result.status, "BUILD")
+                self.assertIn(message, result.detail)
+
+    def test_standalone_matrix_uses_our_headers(self):
+        self.header_case("01-headers")
+        result, run = self.check(lambda *a, **kw: SimpleNamespace(returncode=0, stderr="", stdout=""))
+        self.assertEqual(result.status, "SKIP")
+        modes = set()
+        for call in run.call_args_list:
+            cmd = call.args[0]
+            language = cmd[cmd.index("-x") + 1]
+            modes.add((language, next(flag for flag in cmd if flag.startswith("-std="))))
+            self.assertEqual("-fobjc-arc" in cmd, language.startswith("objective-"))
+            self.assertIn("-nostdlibinc", cmd)
+            self.assertIn(str(self.sdk / "objc-api.h"), cmd)
+            self.assertIn(str(self.sdk / "objc.h"), cmd)
+            self.assertNotIn(str(self.ctx.out / "objc4/inc"), cmd)
+        self.assertEqual(len(modes), 18)
+        self.assertIn(("c++", "-std=c++03"), modes)
+        self.assertIn(("objective-c++", "-std=c++98"), modes)
+        self.assertIn(("objective-c", "-std=gnu17"), modes)
+
+    def test_warning_filter_requires_complete_sdk_and_preserves_compiler_errors(self):
+        (self.testdir / "includes.c").write_text("#include <objc/objc.h>\n#include <objc/hashtable2.h>\n")
+        (self.testdir / "include-warnings.c").write_text(
+            "TEST_BUILD\n$C{COMPILE} $DIR/include-warnings.c -o include-warnings.exe "
+            "-Wsystem-headers -Weverything -Wno-undef 2>&1 | grep -v 'In file' | grep objc || true\nEND\n")
+        result, run = self.check(None)
+        run.assert_not_called()
+        self.assertIn("hashtable2.h", result.detail)
+        (self.sdk / "hashtable2.h").write_text("typedef struct NXHashTable NXHashTable;\n")
+        for code, line, status in ((0, "In file included from objc/objc.h:\nstdio.h: warning", "SKIP"),
+                                   (0, "objc/objc.h: warning", "BUILD"), (1, "stdio.h: error", "BUILD")):
+            with self.subTest(code=code, line=line):
+                result, run = self.check(lambda *a, **kw: SimpleNamespace(returncode=code, stderr=line, stdout=""))
+                self.assertEqual(result.status, status)
+                if status == "SKIP":
+                    self.assertEqual(run.call_count, 6)
+                cmd = run.call_args.args[0]
+                self.assertIn("-Wsystem-headers", cmd)
+                self.assertIn("-Weverything", cmd)
+                self.assertTrue(cmd[-1].endswith("include-warnings.c"))
+
+    def test_import_audit_never_uses_a_link_stub(self):
+        (self.testdir / "imports.c").write_text("TEST_BUILD\n$C{XCRUN} nm $C{TESTLIB}\nEND\n")
+        result, run = self.check(None)
+        run.assert_not_called()
+        self.assertEqual(result.status, "SKIP")
+        self.assertIn("libobjc.A.dylib", result.detail)
+
+
 class RecipeTests(unittest.TestCase):
     def test_future_uses_mrc_and_only_replaces_the_helper_linker_selection(self):
         with tempfile.TemporaryDirectory(prefix="objc4 recipes ") as temp:

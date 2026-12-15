@@ -7,8 +7,9 @@ TEST_BUILD the test is compiled alone. A run passes when its output is exactly "
 test.pl's default for macOS arm64: MEM=arc unless the test allows only mrc
 or the ARC branch of future.m or unload.m would omit every assertion.
 
-Not supported, so SKIP: Swift tests, and TEST_BUILD recipes that use the shell (pipes, redirection)
-or test.pl variables with no conformance equivalent (TESTLIB, XCRUN, SDK_PATH, ...).
+The defines.sh, headers.sh and include-warnings checks use Alchemy's own Objective-C headers.
+Their trivial executables have no runtime assertions, so successful builds remain SKIP. Unsupported
+shell recipes, test.pl internals (TESTLIB, XCRUN, SDK_PATH, ...) and Swift remain SKIP.
 """
 import importlib.util
 import json
@@ -84,6 +85,109 @@ def allowed(values, value):
     positive = [v for v in values if not v.startswith("!")]
     negative = [v[1:] for v in values if v.startswith("!")]
     return value not in negative and (not positive or value in positive)
+
+
+def header_modes(script):
+    """test.pl's four defaults followed by each standard requested by the pinned helper."""
+    for language in ("c", "c++", "objective-c", "objective-c++"):
+        yield language, "gnu++20" if language.endswith("++") else "gnu17"
+    for variable, language in (("STDC", "c"), ("STDCXX", "c++")):
+        loop = re.search(rf"(?m)^for {variable} in ([^;]+); do$", script)
+        if not loop:
+            raise ValueError(f"missing {variable} header matrix")
+        for standard in shlex.split(loop[1]):
+            if not standard.isdigit():
+                raise ValueError(f"invalid {variable} standard {standard!r}")
+            yield language, language + standard
+            yield "objective-" + language, language + standard
+
+
+def macro_baseline(headers):
+    """defines.sh's non-objc prerequisites. Our sibling headers also use quoted includes."""
+    local = {header.name for header in headers}
+    prerequisites = set()
+    for header in headers:
+        for token in re.findall(r'(?m)^\s*#\s*include\s+([<"][^">]+[">])', header.read_text()):
+            if token[1:-1].startswith("objc/") or (token.startswith('"') and token[1:-1] in local):
+                continue
+            prerequisites.add(token)
+    return "".join(f"#if __has_include({token})\n#include {token}\n#endif\n" for token in sorted(prerequisites))
+
+
+def check_sdk_headers(ctx, testdir, builddir, helper, mem):
+    """Port the pinned compiler checks without invoking a shell or the success-only main."""
+    root = c.REPO / "runtime" / "include"
+    headers = sorted((root / "objc").glob("*.h"))
+    if not headers:
+        return "missing Alchemy objc headers"
+    script = (testdir / helper).read_text()
+    modes = list(header_modes(script))
+    if len(modes) != 18 or "CFLAGS='-fsyntax-only -Wno-unused-function -D_OBJC_PRIVATE_H_'" not in script:
+        return f"unrecognized {helper} compiler matrix"
+    macros = helper == "defines.sh"
+    if macros:
+        baseline = macro_baseline(headers)
+        expected = set((testdir / "defines.expected").read_text().splitlines())
+    for language, standard in modes:
+        cxx = language.endswith("++")
+        # Keep Clang's builtin headers. No upstream sysroot or staged runtime
+        # include directory may silently fill a missing Alchemy declaration.
+        cmd = [str(ctx.clangxx if cxx else ctx.clang), "--target=arm64-apple-macos11",
+               "-nostdlibinc", "-isystem", str(root), "-fblocks", "-Os", "-fno-color-diagnostics",
+               *WARNINGS, "-Wshorten-64-to-32", "-x", language, f"-std={standard}",
+               "-fsyntax-only", "-Wno-unused-function", "-D_OBJC_PRIVATE_H_"]
+        if cxx:
+            cmd.append("-nostdinc++")
+        if mem == "arc" and language.startswith("objective-"):
+            cmd.append("-fobjc-arc")
+        label = f"{helper} {language} {standard}"
+        if not macros:
+            proc = subprocess.run([*cmd, *map(str, headers)], cwd=builddir, stdin=subprocess.DEVNULL,
+                                  capture_output=True, text=True, errors="replace")
+            if proc.returncode or proc.stderr.strip():
+                return f"{label}: {proc.stderr.strip() or proc.stdout.strip() or proc.returncode}"
+            continue
+        # Each header is a separate translation unit. As in defines.sh,
+        # compare the union of macro names, independent of replacement text.
+        sets = []
+        for files in ([], headers):
+            proc = subprocess.run([*cmd, *map(str, files), "-", "-E", "-dM"], cwd=builddir,
+                                  input=baseline, capture_output=True, text=True, errors="replace")
+            if proc.returncode or proc.stderr.strip():
+                return f"{label}: {proc.stderr.strip() or proc.returncode}"
+            sets.append(set(re.findall(r"(?m)^#define [a-zA-Z_]\w*", proc.stdout)))
+        introduced = sets[1] - sets[0]
+        if not introduced:
+            return f"{label}: no objc macro output"
+        unexpected = introduced - expected
+        if unexpected:
+            return f"{label}: unexpected macros {', '.join(sorted(unexpected))}"
+    return ""
+
+
+def check_include_warnings(ctx, path, builddir, warning_flags):
+    # Give the *unmodified* includes.c and its test.h the normal conformance
+    # sysroot for libc, Mach and libc++. Only replace the objc include tree.
+    sdk = builddir / "sdk"
+    shutil.copytree(c.REPO / "runtime" / "include" / "objc", sdk / "objc")
+    for language in ("c", "c++", "objective-c", "objective-c++"):
+        cxx = language.endswith("++")
+        for mem in (("mrc", "arc") if language.startswith("objective-") else ("mrc",)):
+            cmd = [str(ctx.clangxx if cxx else ctx.clang), "-isystem", str(sdk),
+                   *ctx.cflags(cxx=cxx), *WARNINGS, "-Wshorten-64-to-32", "-x", language,
+                   "-std=gnu++20" if cxx else "-std=gnu17", *warning_flags, "-fsyntax-only"]
+            if mem == "arc":
+                cmd.append("-fobjc-arc")
+            proc = subprocess.run([*cmd, str(path)], cwd=builddir, stdin=subprocess.DEVNULL,
+                                  capture_output=True, text=True, errors="replace")
+            output = proc.stderr + proc.stdout
+            # The pinned pipeline removes include traces and then keeps lines
+            # containing 'objc'. A compiler error still fails if grep missed it.
+            found = [line for line in output.splitlines() if "In file" not in line and "objc" in line]
+            if proc.returncode or found:
+                reason = "\n".join(found) or output.strip() or str(proc.returncode)
+                return f"include-warnings {language} {mem}: {reason}"
+    return ""
 
 
 def macho_reader():
@@ -250,6 +354,44 @@ def build(ctx):
         recipe = multiline("TEST_BUILD", text)
         if recipe:
             script = recipe[0]
+            if name in ("00-defines", "01-headers"):
+                helper = name.split("-", 1)[1] + ".sh"
+                lines = script.splitlines()
+                args = [f"$DIR/{helper}", "$C{TESTINCLUDEDIR}", "$C{TESTLOCALINCLUDEDIR}",
+                        "$C{COMPILE_C}", "$C{COMPILE_CXX}", "$C{COMPILE_M}", "$C{COMPILE_MM}", "$VERBOSE"]
+                if (len(recipe) != 1 or len(lines) != 2 or shlex.split(lines[0]) != args or
+                        lines[1] != f"$C{{COMPILE_C}} $DIR/{name}.c -o {name}.exe"):
+                    return test, "SKIP", "unsupported SDK header recipe"
+                try:
+                    test.build_error = check_sdk_headers(ctx, testdir, builddir, helper, mem)
+                except (OSError, ValueError) as error:
+                    test.build_error = f"{helper}: {error}"
+                if test.build_error:
+                    return test, None, {}
+                return test, "SKIP", f"BOILERPLATE: {helper} checked Alchemy SDK in 18 modes (build only)"
+            if name == "imports":
+                return test, "SKIP", "BOILERPLATE: nm audit requires a real libobjc.A.dylib, only a link stub is available"
+            if name == "include-warnings":
+                prefix = "$C{COMPILE} $DIR/include-warnings.c -o include-warnings.exe "
+                pipe = " 2>&1 | grep -v 'In file' | grep objc || true"
+                flags = shlex.split(script.removeprefix(prefix).removesuffix(pipe))
+                if (len(recipe) != 1 or not script.startswith(prefix) or not script.endswith(pipe) or
+                        flags[:2] != ["-Wsystem-headers", "-Weverything"] or
+                        not all(re.fullmatch(r"-W[\w+-]+", flag) for flag in flags)):
+                    return test, "SKIP", "unsupported include-warnings recipe"
+                try:
+                    includes = (testdir / "includes.c").read_text()
+                    required = set(re.findall(r"(?m)^#include <objc/([^>]+)>", includes))
+                    present = {header.name for header in (c.REPO / "runtime/include/objc").glob("*.h")}
+                    if not required or not required <= present:
+                        missing = ", ".join(sorted(required - present)) or "no declared objc headers"
+                        return test, "SKIP", f"BOILERPLATE: incomplete SDK for include-warnings ({missing})"
+                    test.build_error = check_include_warnings(ctx, path, builddir, flags)
+                except (OSError, ValueError) as error:
+                    test.build_error = f"include-warnings: {error}"
+                if test.build_error:
+                    return test, None, {}
+                return test, "SKIP", "BOILERPLATE: Alchemy SDK include-warnings checked in 6 modes (build only)"
             if unload:
                 # test.pl still requests Apple's legacy archive on arm64.
                 # Our macOS 11 MRC bundle needs no ARC compatibility library.
