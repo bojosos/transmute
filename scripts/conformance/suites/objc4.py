@@ -59,6 +59,10 @@ def area(name):
 def multiline(key, text):
     """test.pl extract_multiple_multiline: KEY on its own line, then lines up to END."""
     blocks = re.findall(rf"(?ms)^[ \t]*{key}[ \t]*\n(.*?)^[ \t]*END[ \t]*$", text)
+    if key == "TEST_RUN_OUTPUT":
+        # Indentation and empty lines are part of the output regex. Only
+        # the newline separating the last line from END is structural.
+        return [b.removesuffix("\n") for b in blocks]
     return ["\n".join(line.strip() for line in b.strip("\n").splitlines()) for b in blocks]
 
 
@@ -306,7 +310,7 @@ def classify(result, ctx):
             continue
         if omit and not line.startswith(("BAD:", "OK:")) and omit.search(line):
             continue
-        filtered.append(line.rstrip())
+        filtered.append(line)
     text = "\n".join(filtered) + "\n"
     lines = [line for line in filtered if line]
     name = result.name.split("/", 1)[1]
@@ -332,7 +336,8 @@ def classify(result, ctx):
         ok = not bad and result.exit_code not in (0, None) and (not patterns or any(re.search(p, text) for p in patterns))
     elif patterns:
         # A marker printed before a fault is not a successful ordinary run.
-        ok = result.exit_code == 0 and not bad and any(re.search(p, text) for p in patterns)
+        # test.pl anchors TEST_RUN_OUTPUT to the entire filtered transcript.
+        ok = result.exit_code == 0 and not bad and any(re.fullmatch(p, text[:-1]) for p in patterns)
     else:
         ok = not bad and len(lines) >= 1 and lines[-1].startswith(f"OK: {name}") and result.exit_code == 0 and \
             all(l.startswith(f"OK: {name}") for l in lines)

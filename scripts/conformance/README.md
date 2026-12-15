@@ -190,7 +190,9 @@ Gaps and substitutes:
   `OBJC_DEBUG_DONT_CRASH=YES` for `TEST_CRASHES` tests (the runtime prints `objc[pid]: HALTED` and
   exits) and `MallocScribble=1`. Output checks remove upstream `VERBOSE:`
   and `WARN:` lines and honor each case's `TEST_RUN_OUTPUT_FILTER`. A filter
-  cannot discard an explicit success or failure marker. The cases in [`FOUNDATION_TESTS`](suites/objc4.py) use
+  cannot discard an explicit success or failure marker. Ordinary run patterns
+  must match the entire filtered output, including indentation and blank lines.
+  The cases in [`FOUNDATION_TESTS`](suites/objc4.py) use
   [declaration-only Foundation and CoreFoundation headers](shims/objc4_arc/)
   and the sysroot's link stubs. The test sources and Objective-C runtime
   declarations still come from the pinned objc4 release. The two `ARCLayouts`

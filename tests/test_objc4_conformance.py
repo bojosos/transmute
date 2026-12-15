@@ -232,6 +232,20 @@ class RecipeTests(unittest.TestCase):
 
 
 class OutputTests(unittest.TestCase):
+    def test_run_output_preserves_indentation_and_requires_the_whole_transcript(self):
+        source = "TEST_RUN_OUTPUT\nClasses:\n  A\n  B\n\nOK: example\nEND\n"
+        expected = objc4.multiline("TEST_RUN_OUTPUT", source)
+        exact = "Classes:\n  A\n  B\n\nOK: example"
+        self.assertEqual(expected, [exact])
+        info = {"expected": expected}
+        with patch.object(objc4, "expectation", return_value=info):
+            for output, status in ((exact, "PASS"), (exact + "\n", "PASS"),
+                                   (exact.replace("  ", ""), "FAIL"),
+                                   ("unexpected\n" + exact, "FAIL"),
+                                   (exact + "\nunexpected", "FAIL")):
+                case = objc4.c.Result("objc4/example", "PASS", 0, 0, "", output)
+                self.assertEqual(objc4.classify(case, None).status, status, output)
+
     def test_classify_before_abbreviating_the_artifact(self):
         output = "objc[22]: RAW ISA: first\n" + "objc[22]: RAW ISA: more\n" * 400 + "OK: example\n"
         info = {"expected": [r"objc\[22\]: RAW ISA: first\n(.* RAW ISA: .*\n)*OK: example"]}
