@@ -30,6 +30,16 @@ def build_tool(build, key, fallback):
     return fallback
 
 
+def stage_headers(sdk):
+    usr = sdk / "usr"
+    shutil.copytree(ROOT / "runtime/include", usr / "include")
+    # Swift's overlay has its own Foundation, AppKit and ObjectiveC modules.
+    # Enable automatic discovery of the SDK map only inside the staged SDK.
+    (usr / "include/Alchemy.modulemap").rename(usr / "include/module.modulemap")
+    (usr / "objc").mkdir()
+    shutil.copyfile(ROOT / "runtime/objc/AlchemyObjC.h", usr / "objc/AlchemyObjC.h")
+
+
 def assemble(sdk, temp, engine, fixture, env):
     # doctor installs the same providers as a normal GUI launch. It only
     # inspects the supplied Mach-O and does not execute its entry point.
@@ -43,12 +53,6 @@ def assemble(sdk, temp, engine, fixture, env):
     frameworks = sdk / "System/Library/Frameworks"
     frameworks.mkdir(parents=True)
     (usr / "lib").mkdir(parents=True)
-    shutil.copytree(ROOT / "runtime/include", usr / "include")
-    # Swift's overlay has its own Foundation, AppKit and ObjectiveC modules.
-    # Enable automatic discovery of the SDK map only inside the staged SDK.
-    (usr / "include/Alchemy.modulemap").rename(usr / "include/module.modulemap")
-    (usr / "objc").mkdir()
-    shutil.copyfile(ROOT / "runtime/objc/AlchemyObjC.h", usr / "objc/AlchemyObjC.h")
     shutil.copyfile(ROOT / "LICENSE", sdk / "LICENSE")
     for path in stubs.iterdir():
         directory = frameworks if path.is_dir() else usr / "lib"
@@ -103,7 +107,7 @@ def verify(sdk, temp, engine, compiler, linker, env, blender_source, llvm_source
                    "-DEXPECTED_MIN=130100", "-DEXPECTED_SDK=130400", tests / "availability.c",
                    target="arm64-apple-macos13.1")
     cocoa = ["AppKit", "Foundation"]
-    process_fork = ((os.name == "nt" and engine.name.lower() == "alchemy-fx.exe") or
+    process_fork = (engine is None or (os.name == "nt" and engine.name.lower() == "alchemy-fx.exe") or
                     (sys.platform.startswith("linux") and engine.name == "alchemy-fx"))
     fork_modes = ("worker", "process") if process_fork else ("worker",)
     cases = [
@@ -232,6 +236,8 @@ def verify(sdk, temp, engine, compiler, linker, env, blender_source, llvm_source
         print(f"Linked and ran {name} at both load addresses.")
 
     def link_and_run(name, objects, libraries, marker, *modes):
+        if engine is None:
+            return
         link = subprocess.run([linker, "-arch", "arm64", "-platform_version", "macos", "11.0", "11.0",
                                "-syslibroot", sdk, "-e", "_main", "-fixup_chains", *objects, *libraries,
                                "-lSystem", "-o", app], env=env)
@@ -286,14 +292,18 @@ def verify(sdk, temp, engine, compiler, linker, env, blender_source, llvm_source
 
     if failures:
         raise RuntimeError("SDK verification failed for " + ", ".join(dict.fromkeys(failures)))
+    if engine is None:
+        print(f"Compiled {len(cases)} guest programs without linking or executing them.")
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--build", required=True, type=Path, help="configured CMake tree with alchemy-fx")
+    parser.add_argument("--build", required=True, type=Path, help="CMake tree or scratch directory for --compile-only")
     destination = parser.add_mutually_exclusive_group(required=True)
     destination.add_argument("--out", type=Path, help="new SDK directory")
     destination.add_argument("--check-only", action="store_true", help="discard the staged SDK after testing")
+    destination.add_argument("--compile-only", action="store_true",
+                             help="check the staged headers, modules and guest sources with Clang alone")
     parser.add_argument("--engine", type=Path, help="override path to alchemy-fx")
     parser.add_argument("--fixture", type=Path, help="Mach-O to inspect, defaults to macos/cf_bridge")
     parser.add_argument("--blender-source", type=Path, help="also compile and run Blender's Cocoa path queries")
@@ -303,9 +313,13 @@ def main():
         parser.error("--blender-source and --llvm-source must be supplied together")
     engine = args.engine or args.build / ("Release/alchemy-fx.exe" if os.name == "nt" else "alchemy-fx")
     fixture = args.fixture or args.build / "macos/cf_bridge"
-    for path in (engine, fixture):
-        if not path.is_file():
-            parser.error(f"missing {path}, build the engine and fixtures or pass --engine and --fixture")
+    if args.compile_only:
+        if args.engine or args.fixture:
+            parser.error("--compile-only does not use --engine or --fixture")
+    else:
+        for path in (engine, fixture):
+            if not path.is_file():
+                parser.error(f"missing {path}, build the engine and fixtures or pass --engine and --fixture")
     if args.out and args.out.name.endswith(".sdk") and not args.out.name.startswith("MacOSX"):
         parser.error("Clang infers a platform from *.sdk. Use a directory such as AlchemySDK instead")
     if args.out and args.out.exists():
@@ -316,17 +330,21 @@ def main():
                 "OBJCPLUS_INCLUDE_PATH", "ALCHEMY_PROBE_MISSING",
                 "ALCHEMY_REGISTRATION_AUDIT"):
         env.pop(var, None)
-    parent = args.build if args.check_only else args.out.parent
+    parent = args.out.parent if args.out else args.build
     parent.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(prefix="SDK staging ", dir=parent.resolve()) as directory:
         temp = Path(directory)
-        sdk = temp / ("AlchemySDK" if args.check_only else args.out.name)
-        assemble(sdk, temp, engine.resolve(), fixture.resolve(), env)
-        verify(sdk, temp, engine.resolve(), build_tool(args.build, "ALCHEMY_CLANG", "clang"),
+        sdk = temp / (args.out.name if args.out else "AlchemySDK")
+        stage_headers(sdk)
+        if not args.compile_only:
+            assemble(sdk, temp, engine.resolve(), fixture.resolve(), env)
+        verify(sdk, temp, None if args.compile_only else engine.resolve(),
+               build_tool(args.build, "ALCHEMY_CLANG", "clang"),
                build_tool(args.build, "ALCHEMY_LD64_LLD", "ld64.lld"), env, args.blender_source, args.llvm_source)
         if args.out:
             sdk.rename(args.out)
-    print(f"Verified {args.out or 'the staged SDK'} at both load addresses.")
+    if not args.compile_only:
+        print(f"Verified {args.out or 'the staged SDK'} at both load addresses.")
 
 
 if __name__ == "__main__":

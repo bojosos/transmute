@@ -101,6 +101,12 @@ jobs:
           cmake -S . -B build -G "Ninja Multi-Config" -DCMAKE_CONFIGURATION_TYPES=Release -DTRANSMUTE_COMPILER_CACHE=ON ${{ matrix.cmake_options }}
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
+      # Surface SDK and sample compilation errors before the full FX link.
+      # The FX CTest still generates the stubs and runs both load addresses.
+      - name: Compile the staged SDK samples
+        if: matrix.name == 'core'
+        run: python -I scripts/build_alchemy_sdk.py --build build --compile-only
+
       - name: Build
         id: build
         run: |

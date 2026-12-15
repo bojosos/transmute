@@ -60,6 +60,14 @@ cmake --build build --config Release --target alchemy-fx --parallel 2
 
 ## Check the ARM64 SDK on Windows
 
+For a quick source check with Clang and Python 3, use a scratch directory.
+This stages the headers, checks standalone imports and modules, then compiles
+the guest programs. It does not need an engine or linker.
+
+```powershell
+python -I scripts/build_alchemy_sdk.py --build build --compile-only
+```
+
 With Clang, `ld64.lld`, Python 3 and testing enabled, build the executable and
 the Mach-O fixture used to enumerate providers. Run both the source checks and
 the staged SDK checks, or see the [toolchain plan](ALCHEMY_TOOLCHAIN_PLAN.md)
