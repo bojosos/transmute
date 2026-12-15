@@ -121,6 +121,9 @@ struct Dispatch : std::enable_shared_from_this<Dispatch> {
     struct Completion { bool finished{}; std::exception_ptr error; };
     using Priority = std::pair<std::uint32_t, std::int32_t>; // QoS class then relative priority
     static constexpr Priority default_priority{0x15, 0};
+    // Guest entry points and the main-queue pump hold Dispatch while they
+    // run. Internal work, tasks and timers only run through those owners.
+    // They borrow this instance so undrained work cannot retain its own queue.
     // A queued function call. Block work owns one _Block_copy reference.
     struct Work {
         std::uint64_t function{}, context{}, block{};
@@ -853,9 +856,9 @@ struct Dispatch : std::enable_shared_from_this<Dispatch> {
         for (; count && !exiting(); --count) {
             bool submitted{};
             try {
-                auto task = [self = shared_from_this(), address] {
-                    self->drain(address);
-                    if (!self->exiting()) self->run_destructors();
+                auto task = [this, address] {
+                    drain(address);
+                    if (!exiting()) run_destructors();
                 };
                 if (target) {
                     // A private target owns this activation as soon as its
@@ -1120,11 +1123,10 @@ struct Dispatch : std::enable_shared_from_this<Dispatch> {
         if (when == forever) { discard(work); return; } // DISPATCH_TIME_FOREVER never fires.
         static_cast<void>(queue(address));
         reference(address, true); // Pending timers keep their queue.
-        const auto self = shared_from_this();
         try {
             schedule_timer(when,
-                [self, address, work] { self->async(address, work); self->reference(address, false); },
-                [self, address, work] { self->discard(work); self->reference(address, false); });
+                [this, address, work] { async(address, work); reference(address, false); },
+                [this, address, work] { discard(work); reference(address, false); });
         } catch (...) { reference(address, false); throw; }
     }
 
@@ -1566,7 +1568,7 @@ struct Dispatch : std::enable_shared_from_this<Dispatch> {
             target = value->queue;
         }
         Work work;
-        work.action = [self = shared_from_this(), value] { self->deliver_source(value); };
+        work.action = [this, value] { deliver_source(value); };
         async(target, std::move(work));
     }
     void deliver_source(const std::shared_ptr<Source>& value) {
@@ -1677,9 +1679,8 @@ struct Dispatch : std::enable_shared_from_this<Dispatch> {
         arm_poll();
     }
     void arm_poll() {
-        const auto self = shared_from_this();
-        schedule_timer(deadline(Clock::uptime, now(Clock::uptime), 250'000'000), [self] { self->poll_sources(); },
-                       [self] { std::lock_guard lock(self->metadata); self->polling = false; });
+        schedule_timer(deadline(Clock::uptime, now(Clock::uptime), 250'000'000), [this] { poll_sources(); },
+                       [this] { std::lock_guard lock(metadata); polling = false; });
     }
     void poll_sources() {
         const auto level = memory_pressure_level();
@@ -1727,9 +1728,8 @@ struct Dispatch : std::enable_shared_from_this<Dispatch> {
             if (mach_watching) return;
             mach_watching = true;
         }
-        const auto self = shared_from_this();
         bool started{};
-        try { started = start_task([self] { self->mach_watcher(); }); }
+        try { started = start_task([this] { mach_watcher(); }); }
         catch (...) { std::lock_guard lock(metadata); mach_watching = false; throw; }
         if (!started) { std::lock_guard lock(metadata); mach_watching = false; }
     }
@@ -1805,9 +1805,8 @@ struct Dispatch : std::enable_shared_from_this<Dispatch> {
             if (kqueue_watching) return;
             kqueue_watching = true;
         }
-        const auto self = shared_from_this();
         bool started{};
-        try { started = start_task([self] { self->kqueue_watcher(); }); }
+        try { started = start_task([this] { kqueue_watcher(); }); }
         catch (...) { std::lock_guard lock(metadata); kqueue_watching = false; throw; }
         if (!started) { std::lock_guard lock(metadata); kqueue_watching = false; }
     }
@@ -1888,8 +1887,9 @@ struct Dispatch : std::enable_shared_from_this<Dispatch> {
     }
     void arm(const std::shared_ptr<Source>& value, std::uint64_t when, std::uint64_t generation) {
         const std::weak_ptr<Source> weak = value;
-        const auto self = shared_from_this();
-        schedule_timer(when, [self, weak, when, generation] { if (const auto value = weak.lock()) self->timer_fired(value, when, generation); }, {});
+        schedule_timer(when, [this, weak, when, generation] {
+            if (const auto current = weak.lock()) timer_fired(current, when, generation);
+        }, {});
     }
     void timer_fired(const std::shared_ptr<Source>& value, std::uint64_t when, std::uint64_t generation) {
         std::uint64_t next = forever;
@@ -2506,6 +2506,10 @@ void install_darwin_dispatch(ProcessContext& context) {
         return deadline(Clock::wall, base, std::bit_cast<std::int64_t>(state.x[1]));
     });
     implementation->install_queues();
+    context.at_teardown([key = &context] {
+        std::lock_guard lock(registry().mutex);
+        registry().processes.erase(key);
+    });
     std::lock_guard lock(registry().mutex);
     registry().processes.insert_or_assign(&context, implementation);
 }

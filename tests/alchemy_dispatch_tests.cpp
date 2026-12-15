@@ -14,6 +14,7 @@
 #include <future>
 #include <exception>
 #include <iostream>
+#include <memory>
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -170,6 +171,40 @@ void test_worker_start_failure() {
             "worker retry lost or duplicated group work");
     f.call("_dispatch_release", {group});
     f.call("_dispatch_release", {queue});
+}
+
+void test_pending_teardown() {
+    std::weak_ptr<unsigned> lifetime;
+    unsigned calls{};
+    {
+        Fixture f;
+        // Only the provider's registered handler retains this token.
+        auto token = std::make_shared<unsigned>();
+        lifetime = token;
+        alchemy::add_dispatch_reference_handler(f.process, [token](std::uint64_t, bool) {
+            ++*token;
+            return false;
+        }, [] { return false; });
+        token.reset();
+        const auto body = f.process.install_function("test_pending_dispatch", [&](auto& s, auto&) {
+            ++calls;
+            s.x[0] = 0;
+        });
+        const auto main_queue = f.symbol("__dispatch_main_q");
+        const auto queue = f.call("_dispatch_queue_create_with_target$V2", {0, 0, main_queue});
+        f.call("_dispatch_async_f", {queue, 0, body});
+        f.call("__dispatch_main_queue_callback_4CF");
+        require(calls == 1 && !lifetime.expired(), "target callback lost its provider");
+
+        // Neither the private drainer nor the source delivery will run.
+        f.call("_dispatch_async_f", {queue, 0, body});
+        const auto source = f.call("_dispatch_source_create", {f.symbol("__dispatch_source_type_data_add"), 0, 0, main_queue});
+        f.call("_dispatch_source_set_event_handler_f", {source, body});
+        f.call("_dispatch_activate", {source});
+        f.call("_dispatch_source_merge_data", {source, 1});
+        require(alchemy::dispatch_main_queue_length(f.process) == 2, "expected two undrained main queue items");
+    }
+    require(calls == 1 && lifetime.expired(), "pending work ran at teardown or retained the dispatch provider");
 }
 
 void test_shutdown() {
@@ -356,7 +391,7 @@ void test_object_semantics() {
 int main() {
     try {
         test_counting_and_ownership(); test_deadlines(); test_concurrent_waiters(); test_queues(); test_object_semantics();
-        test_worker_start_failure(); test_shutdown();
+        test_worker_start_failure(); test_pending_teardown(); test_shutdown();
         std::cout << "Alchemy dispatch tests passed\n"; return 0;
     } catch (const std::exception& error) { std::cerr << error.what() << '\n'; return 1; }
 }
