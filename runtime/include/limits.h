@@ -11,4 +11,7 @@
 #define PIPE_BUF 512
 #undef MB_LEN_MAX
 #define MB_LEN_MAX 6
+#define NL_MSGMAX 32767
+#define NL_SETMAX 255
+#define NL_TEXTMAX 2048
 #endif

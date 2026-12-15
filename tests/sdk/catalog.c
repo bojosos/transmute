@@ -1,10 +1,14 @@
 #include <errno.h>
+#include <limits.h>
 #include <nl_types.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/wait.h>
 #include <unistd.h>
+
+_Static_assert(NL_SETD == 1 && NL_SETMAX == 255 && NL_MSGMAX == 32767 && NL_TEXTMAX == 2048,
+               "Darwin catalog limits");
 
 static int save(const char *name, const void *data, size_t size) {
     FILE *f = fopen(name, "wb");

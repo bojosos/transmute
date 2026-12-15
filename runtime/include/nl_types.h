@@ -2,6 +2,7 @@
 #define ALCHEMY_NL_TYPES_H
 typedef void* nl_catd;
 typedef int nl_item;
+#define NL_SETD 1
 #define NL_CAT_LOCALE 1
 #ifdef __cplusplus
 extern "C" {
