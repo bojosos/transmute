@@ -83,22 +83,22 @@ void test_constants_and_concurrency() {
 }
 void test_packed_ownership() {
     namespace isa = alchemy::objc_isa;
-    constexpr auto first = 0x6'0000'0100ULL, second = first + 8;
-    constexpr auto high = 0x10'0000'0000ULL;
+    constexpr auto first = 0x41a2'0000'0100ULL, second = first + 8;
+    constexpr auto high = 0x8000'0000'0000ULL;
     static_assert(isa::can_encode(first) && !isa::can_encode(0) && !isa::can_encode(first + 1));
-    static_assert(!isa::can_encode(high) && isa::decode(high + 1) == high + 1);
-    // At 2^19 owners half the count spills. Releasing the last inline
+    static_assert(!isa::can_encode(high) && isa::decode(high) == high);
+    // At 2^8 owners half the inline count spills. Releasing the last inline
     // owner leaves zero inline, then the next release borrows the spill.
-    constexpr auto base = first | 0x000001a000000001ULL;
-    constexpr auto spilled = isa::with_count(base, 1ULL << 19);
-    static_assert(spilled == (base | (1ULL << 44) | (1ULL << 63)));
-    static_assert(isa::with_count(spilled, 1ULL << 18, 1ULL << 18) == (base | (1ULL << 44)));
-    static_assert(isa::with_count(spilled, (1ULL << 18) - 1, 1ULL << 18) == base + (1ULL << 63) - (1ULL << 45));
+    constexpr auto base = first | 1ULL;
+    constexpr auto spilled = isa::with_count(base, 1ULL << 8);
+    static_assert(spilled == (base | (1ULL << 55) | (1ULL << 63)));
+    static_assert(isa::with_count(spilled, 1ULL << 7, 1ULL << 7) == (base | (1ULL << 55)));
+    static_assert(isa::with_count(spilled, (1ULL << 7) - 1, 1ULL << 7) == base + (1ULL << 63) - (1ULL << 56));
 
     transmute::ReferenceEngine engine{transmute::ExecutionStart{0}};
     alchemy::ProcessContext context(engine, [](auto, auto bytes) -> alchemy::OutputResult { return {bytes.size(), 0}; });
     auto& objects = context.objects();
-    const auto flags = (1ULL << 42) | 2;
+    const auto flags = (1ULL << 2) | 2;
     unsigned destroyed{};
     const auto object = objects.create(16, first, alchemy::ObjectKind::instance, {}, [&](auto address) {
         ++destroyed;
@@ -108,16 +108,16 @@ void test_packed_ownership() {
         check(!objects.try_retain(address) && objects.retain_if_present(address) &&
               objects.release_if_present(address) && objects.load_isa(address) == word, "dealloc revived a packed object");
     }, false, true, true);
-    constexpr auto initial = base | (1ULL << 45) | 4;
-    check(engine.read64(object) == initial && isa::decode(initial) == first, "packed class, destructor and initial +1");
+    constexpr auto initial = base | (1ULL << 56);
+    check(engine.read64(object) == initial && isa::decode(initial) == first, "packed class and initial +1");
     check(objects.retain(object) == object && objects.try_retain(object) &&
-          engine.read64(object) == initial + (2ULL << 45), "packed root and weak retain");
+          engine.read64(object) == initial + (2ULL << 56), "packed root and weak retain");
     check(objects.mark_weakly_referenced(object), "packed weak reference");
     objects.mark_associated(object);
     objects.release(object);
-    check((engine.read64(object) ^ (initial + (1ULL << 45))) == flags, "weak or association bit corrupted the count");
+    check((engine.read64(object) ^ (initial + (1ULL << 56))) == flags, "weak or association bit corrupted the count");
     check(objects.change_class(objects.require(object), second, true) == first &&
-          engine.read64(object) == (second | isa::magic_value | flags | (2ULL << 45)), "packed class change lost state");
+          engine.read64(object) == (second | isa::magic_value | flags | (2ULL << 56)), "packed class change lost state");
     const auto record = objects.require(object);
     std::latch start(2);
     std::thread writer([&] {
@@ -130,7 +130,7 @@ void test_packed_ownership() {
     for (unsigned index = 0; index < 64; ++index) {
         std::uint64_t word{};
         const auto view = objects.peek(object, &word);
-        if (!view || word != (view->class_address | isa::magic_value | flags | (2ULL << 45))) coherent = false;
+        if (!view || word != (view->class_address | isa::magic_value | flags | (2ULL << 56))) coherent = false;
     }
     writer.join();
     check(coherent, "class and packed isa came from different observations");
@@ -144,7 +144,7 @@ void test_packed_in_place() {
     alchemy::ProcessContext context(engine, [](auto, auto bytes) -> alchemy::OutputResult { return {bytes.size(), 0}; });
     auto& objects = context.objects();
     const auto storage = context.allocate_guest(32);
-    constexpr auto first = 0x1000ULL, second = 0x2000ULL, high = 0x10'0000'0000ULL;
+    constexpr auto first = 0x1000ULL, second = 0x2000ULL, high = 0x8000'0000'0000ULL;
     const auto record = objects.begin_in_place(storage, 32, first, 0, [](auto) {}, true);
     const auto initial = objects.load_isa(storage);
     check(record && isa::is_packed(initial) && !objects.begin_in_place(storage, 32, second, 0, [](auto) {}) &&

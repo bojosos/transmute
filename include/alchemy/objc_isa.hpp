@@ -3,14 +3,16 @@
 #include <cstdint>
 
 namespace alchemy::objc_isa {
-// macOS arm64, without pointer authentication. Only the class address has
-// to fit in the low 36 bits. The object can reside anywhere in guest memory.
-inline constexpr std::uint64_t class_mask = 0x0000000ffffffff8ULL;
-inline constexpr std::uint64_t magic_mask = 0x000003f000000001ULL;
-inline constexpr std::uint64_t magic_value = 0x000001a000000001ULL;
-inline constexpr std::uint64_t associated = 1ULL << 1, cxx_dtor = 1ULL << 2;
-inline constexpr std::uint64_t weak = 1ULL << 42, side_rc = 1ULL << 44;
-inline constexpr unsigned rc_shift = 45;
+// macOS arm64 packed isa without pointer authentication: 47-bit class pointer
+// matching libswiftCore's SWIFT_ISA_MASK (0x00007ffffffffff8) with bit 0 as
+// the nonpointer marker, bits 1-2 for association/weak flags, bit 55 for
+// sidetable overflow, and bits 56-63 for the inline retain count.
+inline constexpr std::uint64_t class_mask = 0x00007ffffffffff8ULL;
+inline constexpr std::uint64_t magic_mask = 0x0000000000000001ULL;
+inline constexpr std::uint64_t magic_value = 0x0000000000000001ULL;
+inline constexpr std::uint64_t associated = 1ULL << 1, weak = 1ULL << 2, cxx_dtor = 0;
+inline constexpr std::uint64_t side_rc = 1ULL << 55;
+inline constexpr unsigned rc_shift = 56;
 inline constexpr std::uint64_t rc_one = 1ULL << rc_shift, rc_half = 1ULL << (63 - rc_shift);
 
 [[nodiscard]] constexpr bool can_encode(std::uint64_t address) {

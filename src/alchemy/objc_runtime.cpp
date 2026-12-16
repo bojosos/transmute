@@ -77,20 +77,19 @@ std::string text(const transmute::GuestMemory& memory, Address address) {
 // Encoded from the independently authored runtime/objc/dispatch.S: objc_msgSend
 // at offset 0, objc_msgSendSuper2 and objc_msgSendSuper at the offsets below,
 // then the lookup helper's address as a literal.
-constexpr std::array<std::uint32_t, 78> dispatcher{
-    0xd280000f, 0xf100001f, 0x540003ad, 0xaa0003ee, 0xf940000d,
-    0x360000ad, 0xd364a5ac, 0xf100699f, 0x54000521, 0x927d81ad, 0xb40004ed,
-    0xa9412daa, 0xeb0d017f, 0x54000481,
-    0xd370fd4b, 0xf240bd4a, 0x54000420, 0xd343fc2c, 0xca41358c, 0x8a0b018c, 0x8b0c1149, 0xf9400131,
-    0xeb01023f, 0x540000a1, 0xf9400530, 0xb4000310, 0xaa0e03e0, 0xd61f0200, 0xb40002b1, 0x9100058c,
-    0x17fffff5, 0x5400024b, 0xd2800001, 0x4f00e400, 0x4f00e401, 0x4f00e402, 0x4f00e403, 0xd65f03c0,
-    0xd280002f, 0xa940340e, 0xb400012e, 0xf94005ad, 0xb40000ed, 0x17ffffe0, 0xd280004f, 0xa940340e,
-    0xb400006e, 0xb400004d, 0x17ffffdb, 0xd10383ff, 0xa90007e0, 0xa9010fe2, 0xa90217e4, 0xa9031fe6,
-    0xa9047be8, 0xad0287e0, 0xad038fe2, 0xad0497e4, 0xad059fe6, 0xf9006bef, 0xaa0f03e2, 0x58000230,
-    0xd63f0200, 0xaa0003f0, 0xf9406bef, 0xad4287e0, 0xad438fe2, 0xad4497e4, 0xad459fe6, 0xa94007e0,
-    0xa9410fe2, 0xa94217e4, 0xa9431fe6, 0xa9447be8, 0x910383ff, 0xb400004f, 0xf9400000, 0xd61f0200};
-constexpr std::uint64_t dispatcher_super2 = 0x98, dispatcher_super = 0xb0, dispatcher_literal = 0x138;
-constexpr std::size_t dispatcher_slow = 49;
+constexpr std::array<std::uint32_t, 76> dispatcher{
+    0xd280000f, 0xf100001f, 0x5400034d, 0xaa0003ee, 0xf940000d, 0x3600004d, 0x927dadad, 0xb40004ed,
+    0xa9412daa, 0xeb0d017f, 0x54000481, 0xd370fd4b, 0xf240bd4a, 0x54000420, 0xd343fc2c, 0xca41358c,
+    0x8a0b018c, 0x8b0c1149, 0xf9400131, 0xeb01023f, 0x540000a1, 0xf9400530, 0xb4000310, 0xaa0e03e0,
+    0xd61f0200, 0xb40002b1, 0x9100058c, 0x17fffff5, 0x5400024b, 0xd2800001, 0x4f00e400, 0x4f00e401,
+    0x4f00e402, 0x4f00e403, 0xd65f03c0, 0xd280002f, 0xa940340e, 0xb400012e, 0xf94005ad, 0xb40000ed,
+    0x17ffffe0, 0xd280004f, 0xa940340e, 0xb400006e, 0xb400004d, 0x17ffffdb, 0xd10383ff, 0xa90007e0,
+    0xa9010fe2, 0xa90217e4, 0xa9031fe6, 0xa9047be8, 0xad0287e0, 0xad038fe2, 0xad0497e4, 0xad059fe6,
+    0xf9006bef, 0xaa0f03e2, 0x58000250, 0xd63f0200, 0xaa0003f0, 0xf9406bef, 0xad4287e0, 0xad438fe2,
+    0xad4497e4, 0xad459fe6, 0xa94007e0, 0xa9410fe2, 0xa94217e4, 0xa9431fe6, 0xa9447be8, 0x910383ff,
+    0xb400004f, 0xf9400000, 0xd61f0200, 0xd503201f};
+constexpr std::uint64_t dispatcher_super2 = 0x8c, dispatcher_super = 0xa4, dispatcher_literal = 0x130;
+constexpr std::size_t dispatcher_slow = 46;
 static_assert(dispatcher.size() * 4 == dispatcher_literal && dispatcher_literal % 8 == 0);
 static_assert(dispatcher[dispatcher_super2 / 4] == 0xd280002f && dispatcher[dispatcher_super / 4] == 0xd280004f);
 constexpr std::array<std::uint32_t, 7> nil_code{
@@ -100,7 +99,7 @@ constexpr std::array<std::uint32_t, 7> nil_code{
 constexpr std::uint64_t dispatcher_saved_lr = 72;
 // In the slow dispatcher, x30 points to the instruction just after the
 // lookup call. Its 224-byte guest frame has one unused word after x15.
-constexpr std::size_t dispatcher_resume = 63 * 4;
+constexpr std::size_t dispatcher_resume = 60 * 4;
 static_assert(dispatcher[dispatcher_resume / 4 - 1] == 0xd63f0200 && dispatcher[dispatcher_resume / 4] == 0xaa0003f0);
 constexpr std::array<std::uint32_t, 10> initializer_stub{
     0xf9006ffe, // str x30, [sp, #216]
@@ -1542,7 +1541,8 @@ struct ObjcRuntime::Impl {
                 const auto ancestor = cls(current);
                 // Swift, Blocks, and libdispatch have independent ownership
                 // layouts, including when a class acquires a new superclass.
-                if (ancestor->swift || ancestor->block || ancestor->metaclass || ancestor->name == "OS_object")
+                if (ancestor->swift || ancestor->block || ancestor->metaclass || ancestor->name == "OS_object" ||
+                    ancestor->name == "_TtCs12_SwiftObject" || ancestor->name == "SwiftObject")
                     value.permits_packing = false;
                 ancestors.push_back(current);
             }
@@ -4910,7 +4910,8 @@ struct ObjcRuntime::Impl {
         send = install_dispatcher(helper); send_super2 = send + dispatcher_super2; send_super = send + dispatcher_super;
         {
             constexpr auto slow_path = dispatcher_slow;
-            static_assert(dispatcher[slow_path] == 0xd10383ff && dispatcher.size() - slow_path == 29); // sub sp, sp, #224 ... br x16
+            static_assert(dispatcher[slow_path] == 0xd10383ff && dispatcher.size() - slow_path == 30 &&
+                          dispatcher.back() == 0xd503201f); // sub sp, sp, #224 ... br x16, nop pad
             const auto words = dispatcher.size() - slow_path;
             message_forward = process.allocate_guest(4 + words * 4 + 8, 16);
             auto& code = process.main_engine();

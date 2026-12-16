@@ -95,9 +95,9 @@ void test_dispatch_isa() {
     const auto lookup = f.process.resolve(alchemy::objc_library, "___alchemy_objc_lookup");
     require(send && lookup, "missing dispatcher or lookup helper");
     const auto object = f.process.allocate_guest(8), sel = f.runtime.selector("isaProbe");
-    // Two cache fixtures share the class bits. The high raw pointer even
-    // contains the magic, but its low bit is clear.
-    constexpr Address magic = 26ULL << 36, low = 0xf00000008ULL, high = low | magic;
+    // Two cache fixtures share the low class bits. The high raw pointer sits
+    // above bit 46, but its nonpointer bit is clear.
+    constexpr Address low = 0x41a200537608ULL, high = low | (1ULL << 47);
     for (const auto cls : {low, high}) {
         f.engine.map_memory(cls - 8, 4096);
         const auto buckets = cls + 64, slot = buckets + 16 * (((sel >> 3) ^ (sel >> 13)) & 7);
@@ -120,11 +120,9 @@ void test_dispatch_isa() {
         }
         throw std::runtime_error("dispatcher did not reach a cache hit or lookup");
     };
-    constexpr Address packed = low | magic | 7 | (1ULL << 42) | (1ULL << 63);
+    constexpr Address packed = low | 7 | (1ULL << 55) | (1ULL << 63);
     require(target(high) == high + 256 && target(packed) == low + 256, "raw and packed isa cache hits");
-    for (unsigned bit = 36; bit <= 41; ++bit)
-        require(target(packed ^ (1ULL << bit)) == lookup->address, "bad isa magic reached the cache");
-    require(target(0) == lookup->address && target(magic | 1) == lookup->address, "null isa reached the cache");
+    require(target(0) == lookup->address && target(1) == lookup->address, "null isa reached the cache");
     f.engine.write64(low + 24, high);
     require(target(packed) == lookup->address, "packed isa bypassed the cache check word");
 }
@@ -189,7 +187,7 @@ void test_debugger_data() {
 void test_arm64_instance_layout(alchemy::ObjcRuntime::IsaMode mode, bool disabled = false) {
     Fixture f(nullptr, mode, disabled);
     const auto symbol = f.process.resolve(alchemy::objc_library, "_objc_absolute_packed_isa_class_mask");
-    constexpr Address mask = 0x0000000ffffffff8ULL, magic = 0x000001a000000001ULL, one = 1ULL << 45;
+    constexpr Address mask = 0x00007ffffffffff8ULL, magic = 0x0000000000000001ULL, one = 1ULL << 56;
     require(symbol && symbol->address == mask, "packed isa mask is not absolute");
     const auto debug = [&](const char* name) {
         const auto data = f.process.resolve(alchemy::objc_library, name);
@@ -197,7 +195,7 @@ void test_arm64_instance_layout(alchemy::ObjcRuntime::IsaMode mode, bool disable
         return f.engine.read64(data->address);
     };
     require(debug("_objc_debug_isa_class_mask") == mask && debug("_objc_debug_isa_magic_value") == magic &&
-            debug("_objc_debug_isa_magic_mask") == 0x000003f000000001ULL, "arm64 debugger masks");
+            debug("_objc_debug_isa_magic_mask") == 0x0000000000000001ULL, "arm64 debugger masks");
     const auto root = f.runtime.find_class("NSObject");
     const auto object = f.runtime.allocate(root);
     const auto initial = f.engine.read64(object);
@@ -218,7 +216,7 @@ void test_arm64_instance_layout(alchemy::ObjcRuntime::IsaMode mode, bool disable
     f.call("_objc_msgSend", {object, release});
     f.call("_objc_release", {object});
     const auto weak = f.process.allocate_guest(8);
-    require(f.call("_objc_initWeak", {weak, object}) == object && f.engine.read64(object) == (initial | (1ULL << 42)),
+    require(f.call("_objc_initWeak", {weak, object}) == object && f.engine.read64(object) == (initial | (1ULL << 2)),
             "packed weak reference lost the class or the count");
     const auto copy = f.call("_object_copy", {object, 0});
     require(copy && f.engine.read64(copy) == initial, "copied the source weak state");
