@@ -156,7 +156,9 @@ bool simple_image(const MachOImage& image) {
             if (section.name.starts_with("__objc_") || section.name.starts_with("__swift")) return false;
     for (const auto& imported : image.imports())
         if (imported.symbol.starts_with("_objc_") || imported.symbol.starts_with("__objc_") ||
-            imported.symbol.starts_with("_OBJC_")) return false;
+            imported.symbol.starts_with("_OBJC_") || imported.symbol.starts_with("_CFURLCreate") ||
+            imported.symbol.starts_with("_CFSocket") || imported.symbol.starts_with("_SCNetwork") ||
+            imported.symbol.starts_with("_SCDynamicStore")) return false;
     return true;
 }
 
