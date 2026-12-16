@@ -1,3 +1,5 @@
+#ifndef ALCHEMY_INTTYPES_H
+#define ALCHEMY_INTTYPES_H
 #include <stdint.h>
 #define PRId8 "hhd"
 #define PRIu8 "hhu"
@@ -15,3 +17,4 @@
 #define PRIdPTR "ld"
 #define PRIuPTR "lu"
 #define PRIxPTR "lx"
+#endif
