@@ -154,7 +154,8 @@ void status(GuestMemory& m, std::uint64_t address, const Queue& q, const Table::
 // The provider has no locks when it enters a signal handler. Recheck
 // queue identity on every wake, including after removal and slot reuse.
 void wait_slice(ProcessContext& process) {
-    if (process_exiting(process) || process.poll_parent_signals()) throw Errno{eintr};
+    const bool signaled = process.poll_wait_signals ? process.poll_wait_signals() : process.poll_parent_signals();
+    if (process_exiting(process) || signaled) throw Errno{eintr};
     std::this_thread::sleep_for(std::chrono::milliseconds(2));
 }
 

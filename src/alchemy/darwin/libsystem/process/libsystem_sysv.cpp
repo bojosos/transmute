@@ -315,7 +315,8 @@ void install_libsystem_sysv(Provider& p) {
                 ++(set->semaphores[waiting.number].*waiting.counter);
             }
             std::this_thread::sleep_for(delay);
-            if (process_exiting(p.process()) || p.process().poll_parent_signals()) throw Errno{eintr};
+            const bool signaled = p.process().poll_wait_signals ? p.process().poll_wait_signals() : p.process().poll_parent_signals();
+            if (process_exiting(p.process()) || signaled) throw Errno{eintr};
             delay = std::min(delay * 2, std::chrono::milliseconds(10));
         }
     });

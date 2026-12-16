@@ -292,7 +292,8 @@ void install_libsystem_ipc(Provider& p) {
             // Only a reference to the open semaphore spans this point.
             // Neither the registry lock nor a consumed permit is held.
             engine_fork_wait_checkpoint(process.calling_engine());
-            if (process_exiting(process) || process.poll_parent_signals()) throw Errno{eintr};
+            const bool signaled = process.poll_wait_signals ? process.poll_wait_signals() : process.poll_parent_signals();
+            if (process_exiting(process) || signaled) throw Errno{eintr};
             const auto wake = host::sync::wait_any(semaphores, 20'000'000);
             if (!wake && wake.error() != host::Error::timed_out) throw Errno{libsystem::darwin_errno(wake.error())};
             consumed_wake = static_cast<bool>(wake);
