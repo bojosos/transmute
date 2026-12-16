@@ -1081,17 +1081,21 @@ void exports_memory_pressure_and_proc(Fixture& f) {
     require(pressure_events == 2, "NORMAL is outside the mask");
     static_cast<void>(f.call(sys, "_dispatch_source_cancel", {source}));
     set_pressure("");
-    // PROC: masks are checked; a pid that is not a child is cancelled at once.
+    // PROC: masks are checked; a pid that is not a child (or already reaped)
+    // delivers a single NOTE_EXIT, matching Darwin libdispatch's ESRCH handling.
     const auto proc = f.symbol(sys, "__dispatch_source_type_proc");
     require(f.call(sys, "_dispatch_source_create", {proc, 0, 0x80000000ULL, queue}) == 0, "PROC needs a pid");
     require(f.call(sys, "_dispatch_source_create", {proc, 4242, 0x1, queue}) == 0, "unknown PROC mask: NULL");
     const auto stranger = f.call(sys, "_dispatch_source_create", {proc, 999999, 0x80000000ULL, queue});
     require(stranger != 0, "PROC source for another pid");
-    const auto canceled = f.process.install_function("_alchemy_test_proc_cancel",
+    const auto exited = f.process.install_function("_alchemy_test_proc_exit",
         [](transmute::CpuState&, transmute::GuestMemory&) { pressure_events += 100; });
-    static_cast<void>(f.call(sys, "_dispatch_source_set_cancel_handler_f", {stranger, canceled}));
+    static_cast<void>(f.call(sys, "_dispatch_source_set_event_handler_f", {stranger, exited}));
     static_cast<void>(f.call(sys, "_dispatch_resume", {stranger}));
-    require(wait_for(102) && f.call(sys, "_dispatch_source_testcancel", {stranger}) != 0, "not a child: cancelled");
+    require(wait_for(102) && f.call(sys, "_dispatch_source_get_data", {stranger}) == 0x80000000ULL,
+            "not a child: NOTE_EXIT delivered");
+    static_cast<void>(f.call(sys, "_dispatch_source_cancel", {stranger}));
+    require(f.call(sys, "_dispatch_source_testcancel", {stranger}) != 0, "PROC source cancelled");
 }
 
 void exports_notify(Fixture& f) {
