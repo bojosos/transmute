@@ -708,12 +708,12 @@ static int check_suspended_spawn(char *self) {
     posix_spawnattr_t attr;
     int channel[2];
     if (posix_spawnattr_init(&attr) || posix_spawnattr_setflags(&attr, POSIX_SPAWN_START_SUSPENDED) ||
-        pipe(channel)) return 130;
+        pipe(channel)) return 146;
     char reader[16];
     snprintf(reader, sizeof reader, "%d", channel[0]);
     char *args[] = {self, "spawn-stopped", reader, NULL};
     pid_t pid = -1;
-    if (posix_spawn(&pid, self, NULL, &attr, args, environ) || pid <= 0) return 131;
+    if (posix_spawn(&pid, self, NULL, &attr, args, environ) || pid <= 0) return 147;
     close(channel[0]);
     siginfo_t info = {0};
     int status;
@@ -727,19 +727,19 @@ static int check_suspended_spawn(char *self) {
         !WIFCONTINUED(status) || write(channel[1], "g", 1) != 1) {
         kill(pid, SIGKILL);
         waitpid(pid, NULL, 0);
-        return 132;
+        return 148;
     }
     close(channel[1]);
-    if (waitpid(pid, &status, 0) != pid || !WIFEXITED(status) || WEXITSTATUS(status) != 47) return 133;
+    if (waitpid(pid, &status, 0) != pid || !WIFEXITED(status) || WEXITSTATUS(status) != 47) return 149;
 
     // A built-in can be resumed immediately, even before its first poll.
     char *sleep_args[] = {"/bin/sleep", "0.001", NULL};
     if (posix_spawnp(&pid, sleep_args[0], NULL, &attr, sleep_args, NULL) || kill(pid, SIGCONT) ||
-        waitpid(pid, &status, 0) != pid || !WIFEXITED(status) || WEXITSTATUS(status)) return 134;
+        waitpid(pid, &status, 0) != pid || !WIFEXITED(status) || WEXITSTATUS(status)) return 150;
     if (posix_spawn(&pid, sleep_args[0], NULL, &attr, sleep_args, environ) ||
         kill(pid, SIGKILL) || waitpid(pid, &status, 0) != pid ||
-        !WIFSIGNALED(status) || WTERMSIG(status) != SIGKILL) return 135;
-    return posix_spawnattr_destroy(&attr) ? 136 : 0;
+        !WIFSIGNALED(status) || WTERMSIG(status) != SIGKILL) return 151;
+    return posix_spawnattr_destroy(&attr) ? 152 : 0;
 }
 
 int main(int argc, char **argv) {
