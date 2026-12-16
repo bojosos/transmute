@@ -521,12 +521,16 @@ void DarwinServices::Impl::install_inherited_descriptors() {
     own_pgid = launch && launch->pgid ? launch->pgid : own_pid;
     own_sid = launch && launch->sid ? launch->sid : own_pid;
     publish_identity();
+    // Create the main thread's ThreadContext (and its guest errno slot)
+    // unconditionally so parent and forked/spawned child allocate it at the
+    // same guest address rather than only inside the launch->signal_mask path.
+    const auto main_identity = context.thread(context.main_engine())->identity;
     if (launch) {
         creation_mask = launch->umask & 0777;
         resource_limits = launch->resource_limits;
         for (std::size_t signal = 1; signal < signal_actions.size(); ++signal)
             if (launch->ignored_signals & (1U << (signal - 1))) signal_actions[signal] = SignalAction{1, 0, 0};
-        signal_masks[context.thread(context.main_engine())->identity] = launch->signal_mask & ~((1U << 8) | (1U << 16));
+        signal_masks[main_identity] = launch->signal_mask & ~((1U << 8) | (1U << 16));
         publish_signal_masks();
         std::array<bool, 3> present{};
         for (const auto& fd : launch->fds) {

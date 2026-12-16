@@ -431,7 +431,12 @@ void ProcessContext::reserve_fork_guest(std::uint64_t address, std::size_t size)
         throw std::runtime_error("invalid private allocation in fork child");
     if (!engine_.is_range_available(address, size)) {
         if (engine_fork_host_conflict(engine_, address, size)) throw ForkImageConflict{};
-        throw std::runtime_error("fork child cannot reserve a private allocation");
+        std::ostringstream message;
+        message << "fork child cannot reserve a private allocation at 0x" << std::hex << address
+                << " size 0x" << size;
+        if (const auto info = engine_.query_region(address))
+            message << " (overlaps 0x" << info->base << " size 0x" << info->size << ")";
+        throw std::runtime_error(message.str());
     }
     engine_.map_memory(address, size);
     try {
