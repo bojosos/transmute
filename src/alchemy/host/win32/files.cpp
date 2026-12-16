@@ -578,9 +578,17 @@ Result<std::size_t> try_write_pipe(Handle writer, ConstBytes data, std::size_t a
     DWORD mode{};
     if (!GetNamedPipeHandleStateW(file, &mode, nullptr, nullptr, nullptr, nullptr, 0)) return win32::last_error();
     DWORD immediate = mode | PIPE_NOWAIT;
-    if (mode != immediate && !SetNamedPipeHandleState(file, &immediate, nullptr, nullptr)) return win32::last_error();
+    bool changed = false;
+    if (mode != immediate) {
+        // Windows NPFS rejects switching a pipe handle to PIPE_NOWAIT with
+        // ERROR_PIPE_BUSY while unread bytes remain queued. Because we hold
+        // the per-pipe mutex and cap the write to *space, WriteFile fits in
+        // the available buffer without blocking even without toggling mode.
+        if (SetNamedPipeHandleState(file, &immediate, nullptr, nullptr)) changed = true;
+        else if (const DWORD code = GetLastError(); code != ERROR_PIPE_BUSY) return win32::error(code);
+    }
     const auto sent = write(writer, data.first(std::min(data.size(), *space)));
-    if (mode != immediate) SetNamedPipeHandleState(file, &mode, nullptr, nullptr);
+    if (changed) SetNamedPipeHandleState(file, &mode, nullptr, nullptr);
     if (sent && !*sent) return Error::would_block;
     return sent;
 }
