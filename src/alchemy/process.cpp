@@ -48,8 +48,8 @@ namespace alchemy {
 namespace {
 
 bool auto_fork_executable(const MachOImage& image) {
-    if (!engine_can_stop<transmute::ReferenceEngine> || image.architecture() != MachOArchitecture::arm64 ||
-        image.flat_namespace()) return false;
+    if constexpr (!engine_can_stop<transmute::ReferenceEngine>) return false;
+    if (image.architecture() != MachOArchitecture::arm64 || image.flat_namespace()) return false;
     const auto mode = host::process::environment("ALCHEMY_FORK_MODE");
     if (mode && *mode != "auto") return false;
     for (const auto& dependency : image.dependencies())
