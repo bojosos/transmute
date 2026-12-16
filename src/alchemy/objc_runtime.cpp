@@ -4592,8 +4592,8 @@ struct ObjcRuntime::Impl {
         if (process.objc_tags) {
             encoding = *process.objc_tags;
         } else {
-            tags.enabled = host_environment("OBJC_DISABLE_TAGGED_POINTERS") != "YES";
-            if (tags.enabled && host_environment("OBJC_DISABLE_TAG_OBFUSCATION") != "YES") {
+            tags.enabled = !enabled_option(process, "OBJC_DISABLE_TAGGED_POINTERS");
+            if (tags.enabled && !enabled_option(process, "OBJC_DISABLE_TAG_OBFUSCATION")) {
                 std::random_device random;
                 // Preserve the marker, the constant pointer discriminator, and
                 // the three bits encoded separately by the slot permutation.
