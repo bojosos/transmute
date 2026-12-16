@@ -715,6 +715,108 @@ void test_value_transformers(Fixture& f) {
     require(seen == url && f.engine.read64(error) == 0, "NSFileCoordinator runs the accessor with the URL and no error");
 }
 
+void test_thread_lifetime(bool full) {
+    // Capture the real NSThread entry at the pthread boundary. A rejected
+    // creation and a throwing callback are deterministic without a host race.
+    transmute::ReferenceEngine engine{transmute::ExecutionStart{0}};
+    alchemy::ProcessContext process{engine, [](unsigned, std::span<const std::uint8_t> bytes) {
+        return alchemy::OutputResult{bytes.size(), 0};
+    }};
+    alchemy::DarwinServices services{process};
+    alchemy::ObjcRuntime objc{process};
+    alchemy::CoreFoundation cf{process};
+    alchemy::FoundationBridge foundation{process, objc, cf};
+    auto support = std::make_shared<completion_kit::Support>(process, objc, cf);
+    if (full) alchemy::gui::support_kit::install_foundation_threads_and_localizations(*support);
+    completion_kit::install_threads(*support);
+    completion_kit::install_foundation(*support);
+    Address attributes{}, entry{}, context{};
+    bool accept{}, detached{};
+    unsigned destroys{}, calls{}, exits{};
+    static_cast<void>(process.install_function("_pthread_attr_init", [&](CpuState& s, GuestMemory&) {
+        attributes = s.x[0]; detached = false; s.x[0] = 0;
+    }));
+    static_cast<void>(process.install_function("_pthread_attr_setdetachstate", [&](CpuState& s, GuestMemory&) {
+        detached = s.x[0] == attributes && s.x[1] == 2; s.x[0] = 0;
+    }));
+    static_cast<void>(process.install_function("_pthread_attr_destroy", [&](CpuState& s, GuestMemory&) {
+        require(s.x[0] == attributes, "wrong pthread attributes destroyed");
+        ++destroys; s.x[0] = accept ? 22 : 0; // failure after a successful creation
+    }));
+    static_cast<void>(process.install_function("_pthread_create", [&](CpuState& s, GuestMemory& m) {
+        require(detached && s.x[1] == attributes, "NSThread worker was joinable");
+        entry = s.x[2]; context = s.x[3];
+        if (accept) m.write64(s.x[0], 42);
+        s.x[0] = accept ? 0 : 35; // EAGAIN
+    }));
+
+    const auto cls = objc.find_class("NSThread");
+    const auto target_class = support->declare_class("ThreadLifetimeProbe", "NSObject");
+    const auto target = support->send_id(target_class, "new");
+    const auto argument = support->send_id(objc.find_class("NSObject"), "new");
+    Address thread{};
+    support->method(target_class, "run:", [&](CpuState& s, GuestMemory&) {
+        ++calls;
+        require(s.x[2] == argument, "NSThread argument lost");
+        if (full) require(support->send_id(cls, "currentThread") == thread, "wrong running NSThread");
+        support->send_id(support->send_id(argument, "retain"), "autorelease");
+        throw std::runtime_error("original thread failure");
+    }, "v@:@");
+    const auto selector = objc.selector("run:");
+    const auto center = support->send_id(objc.find_class("NSNotificationCenter"), "defaultCenter");
+    if (full) {
+        thread = support->send_id(support->send_id(cls, "alloc"), "initWithTarget:selector:object:", {target, selector, argument});
+        support->method(target_class, "leaving:", [&](CpuState&, GuestMemory&) {
+            ++exits;
+            support->send_id(support->send_id(argument, "retain"), "autorelease");
+            throw std::runtime_error("secondary observer failure");
+        }, "v@:@");
+        support->send_id(center, "addObserver:selector:name:object:",
+                         {target, objc.selector("leaving:"), cf.constant_string("NSThreadWillExitNotification"), thread});
+    }
+    const auto launch = [&] {
+        if (full) support->send_id(thread, "start");
+        else support->send_id(cls, "detachNewThreadSelector:toTarget:withObject:", {selector, target, argument});
+    };
+    const auto refs = [&](Address object) { return support->send_id(object, "retainCount"); };
+    const auto before = refs(target);
+    require(failure_of(launch).find("pthread_create failed") != std::string::npos && destroys == 1 &&
+            !engine.query_region(attributes) && refs(target) == before && refs(argument) == before,
+            "rejected thread leaked its attributes or work");
+    if (full) require(!support->send_id(thread, "isExecuting") && refs(thread) == 1, "failed start remained executing");
+    else require(failure_of([&] { engine.invoke_callback(entry, context); }).find("without its work") != std::string::npos,
+                 "rejected detached worker retained its pending token");
+    accept = true;
+    require(failure_of(launch).find("pthread_attr_destroy failed") != std::string::npos && destroys == 2 &&
+            !engine.query_region(attributes), "accepted thread lost its attribute cleanup failure");
+    if (full) require(support->send_id(thread, "isExecuting"), "accepted thread reverted to idle");
+    const auto depth = process.current_thread()->autorelease_pools.size();
+    const auto failed = failure_of([&] { engine.invoke_callback(entry, context); });
+    require(failed.find("original thread failure") != std::string::npos && calls == 1 &&
+            process.current_thread()->autorelease_pools.size() == depth,
+            "worker lost its failure or leaked an autorelease pool");
+    require(refs(target) == 1 && refs(argument) == 1, "worker retained completed work");
+    if (full) {
+        require(exits == 1 && support->send_id(thread, "isFinished") && !support->send_id(thread, "isExecuting") &&
+                support->send_id(cls, "currentThread") != thread && refs(thread) == 1,
+                "failed worker lost terminal state or retained a thread slot");
+        support->send_id(center, "removeObserver:", {target});
+        support->send_id(thread, "release");
+        // Verify class-level detach delegates to -start and releases its temporary NSThread.
+        entry = 0;
+        const auto prior = refs(target);
+        require(failure_of([&] { support->send_id(cls, "detachNewThreadSelector:toTarget:withObject:", {selector, target, argument}); })
+                    .find("pthread_attr_destroy failed") != std::string::npos && entry != 0 && refs(target) == prior + 1,
+                "full detach did not delegate through NSThread -start");
+        thread = context;
+        require(failure_of([&] { engine.invoke_callback(entry, context); }).find("original thread failure") != std::string::npos &&
+                refs(target) == prior && refs(argument) == 1,
+                "full detached worker retained work or lost failure");
+    }
+    support->send_id(target, "release");
+    support->send_id(argument, "release");
+}
+
 void test_operations(Fixture& f) {
     static std::atomic<int> ran;
     ran = 0;
@@ -963,6 +1065,8 @@ int main() {
         test_undo_stack();
         test_scripting_definition();
         test_version_numbers();
+        test_thread_lifetime(false);
+        test_thread_lifetime(true);
         Fixture fixture;
         Recorder recorder;
         const auto target_class = make_target_class(fixture, recorder);

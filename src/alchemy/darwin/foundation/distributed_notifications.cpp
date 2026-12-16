@@ -1,4 +1,5 @@
 #include "alchemy/darwin/kit/completion/completion_kit.hpp"
+#include "alchemy/darwin/foundation/thread_lifetime.hpp"
 
 #include "alchemy/host/process.hpp"
 
@@ -112,10 +113,17 @@ void install_comparison_methods(Support& support) {
 void install_thread_detach(Support& support) {
     const auto thread_class = support.objc.find_class("NSThread");
     if (!thread_class) return;
-    struct Work { Address target{}, selector{}, argument{}, block{}; };
+    using support_kit::ThreadLifetime;
+    struct Work {
+        Address target{}, selector{}, argument{}, block{};
+        void release(ThreadLifetime& calls) const {
+            if (block) calls.guest([&] { calls.support.call(support_kit::libsystem_library, "__Block_release", {block}); });
+            if (target) calls.guest([&] { calls.support.send_id(target, "release"); });
+            if (argument) calls.guest([&] { calls.support.send_id(argument, "release"); });
+        }
+    };
     struct Pending { std::mutex mutex; std::map<Address, Work> work; Address next{1}; };
     auto pending = std::make_shared<Pending>();
-    static constexpr std::string_view libsystem = "/usr/lib/libSystem.B.dylib";
     const auto entry = support.process.install_function("___alchemy_completion_nsthread_main", [&support, pending](CpuState& s, GuestMemory&) {
         Work work;
         {
@@ -125,36 +133,71 @@ void install_thread_detach(Support& support) {
             work = found->second;
             pending->work.erase(found);
         }
-        const auto pool = support.call("/usr/lib/libobjc.A.dylib", "_objc_autoreleasePoolPush", {});
-        if (work.block) {
-            const auto invoke = support.memory().read64(work.block + 16);
-            const std::array<Address, 1> arguments{work.block};
-            static_cast<void>(support.process.calling_engine().invoke_callback(invoke, arguments));
-        } else {
-            CallRegs registers;
-            registers.x[2] = work.argument;
-            static_cast<void>(support.objc.send(work.target, work.selector, registers));
-        }
-        static_cast<void>(support.call("/usr/lib/libobjc.A.dylib", "_objc_autoreleasePoolPop", {pool}));
-        if (work.block) static_cast<void>(support.call(libsystem, "__Block_release", {work.block}));
-        support.send_id(work.target, "release");
-        if (work.argument) support.send_id(work.argument, "release");
+        ThreadLifetime calls{support};
+        calls.pooled([&] {
+            if (work.block) {
+                const auto invoke = support.memory().read64(work.block + 16);
+                const std::array<Address, 1> arguments{work.block};
+                static_cast<void>(support.process.calling_engine().invoke_callback(invoke, arguments));
+            } else {
+                CallRegs registers;
+                registers.x[2] = work.argument;
+                static_cast<void>(support.objc.send(work.target, work.selector, registers));
+            }
+        });
+        work.release(calls);
+        calls.rethrow();
         s.x[0] = 0;
     });
-    const auto start = [&support, pending, entry](Work work) {
+    const auto start = [&support, pending, entry](Address cls, Work work) {
+        ThreadLifetime calls{support};
+        const auto init = work.block ? "initWithBlock:" : "initWithTarget:selector:object:";
+        if (support.objc.instances_respond(cls, support.objc.selector("start")) &&
+            support.objc.instances_respond(cls, support.objc.selector(init))) {
+            // Use the ordinary start path so +currentThread, its dictionary,
+            // isFinished and NSThreadWillExitNotification agree on identity.
+            Address thread{};
+            calls.guest([&] {
+                thread = support.send_id(cls, "alloc");
+                thread = work.block ? support.send_id(thread, init, {work.block})
+                                    : support.send_id(thread, init, {work.target, work.selector, work.argument});
+                if (!thread) fail("NSThread initialization failed");
+                support.send_id(thread, "start");
+            });
+            if (thread) calls.guest([&] { support.send_id(thread, "release"); });
+            calls.rethrow();
+            return;
+        }
+        // Standalone completion providers may have only the NSThread shell.
+        // A pending token transfers ownership to exactly one detached worker.
+        Work owned;
         Address token{};
-        { std::lock_guard lock(pending->mutex); token = pending->next++; pending->work.emplace(token, work); }
-        const auto handle = support.process.allocate_guest(8);
-        const auto result = support.call(libsystem, "_pthread_create", {handle, 0, entry, token});
-        const auto thread = support.memory().read64(handle);
-        support.process.release_guest(handle);
-        if (static_cast<std::uint32_t>(result)) fail("NSThread could not start a thread");
-        static_cast<void>(support.call(libsystem, "_pthread_detach", {thread}));
+        calls.guest([&] {
+            if (work.block) {
+                owned.block = support.call(support_kit::libsystem_library, "__Block_copy", {work.block});
+                if (!owned.block) fail("NSThread could not copy the block");
+            } else {
+                owned.target = support.send_id(work.target, "retain");
+                owned.selector = work.selector;
+                if (work.argument) owned.argument = support.send_id(work.argument, "retain");
+            }
+            std::lock_guard lock(pending->mutex);
+            const auto id = pending->next++;
+            pending->work.emplace(id, owned);
+            token = id;
+        });
+        if (!token || !calls.launch(entry, token)) {
+            if (token) {
+                std::lock_guard lock(pending->mutex);
+                if (!pending->work.erase(token)) owned = {}; // worker already claimed it
+            }
+            owned.release(calls);
+        }
+        calls.rethrow();
     };
-    support.method(thread_class, "detachNewThreadSelector:toTarget:withObject:", [&support, start](CpuState& s, GuestMemory&) {
+    support.method(thread_class, "detachNewThreadSelector:toTarget:withObject:", [start](CpuState& s, GuestMemory&) {
         if (!s.x[2] || !s.x[3]) fail("detachNewThreadSelector: needs a selector and a target");
-        Work work{support.send_id(s.x[3], "retain"), s.x[2], s.x[4] ? support.send_id(s.x[4], "retain") : 0, 0};
-        start(work);
+        start(s.x[0], {s.x[3], s.x[2], s.x[4], 0});
     }, "v@::@@", true);
     // Thread priorities are advisory: the host scheduler decides.
     struct Priority { std::mutex mutex; std::map<std::uint64_t, double> values; };
@@ -169,10 +212,9 @@ void install_thread_detach(Support& support) {
         const auto found = priorities->values.find(host::process::current_thread_id());
         s.v[0] = {std::bit_cast<std::uint64_t>(found == priorities->values.end() ? 0.5 : found->second), 0};
     }, "d@:", true);
-    support.method(thread_class, "detachNewThreadWithBlock:", [&support, start](CpuState& s, GuestMemory&) {
+    support.method(thread_class, "detachNewThreadWithBlock:", [start](CpuState& s, GuestMemory&) {
         if (!s.x[2]) fail("detachNewThreadWithBlock: needs a block");
-        Work work{0, 0, 0, support.call("/usr/lib/libSystem.B.dylib", "__Block_copy", {s.x[2]})};
-        start(work);
+        start(s.x[0], {0, 0, 0, s.x[2]});
     }, "v@:@?", true);
 }
 

@@ -3,6 +3,61 @@
 #import <Foundation/NSThread.h>
 #include <stdio.h>
 
+@interface DetachedProbe : NSObject {
+@public
+    NSCondition *condition;
+    NSThread *worker;
+    BOOL valid, exited;
+}
+- (void)work:(id)argument;
+- (void)leaving:(NSNotification *)notice;
+@end
+
+@implementation DetachedProbe
+- (void)dealloc {
+    [worker release];
+    [condition release];
+    [super dealloc];
+}
+- (void)work:(id)argument {
+    [condition lock];
+    worker = [[NSThread currentThread] retain];
+    valid = [argument isEqual:@"payload"] && [worker isExecuting] && ![worker isMainThread];
+    [[worker threadDictionary] setObject:@"worker" forKey:@"role"];
+    [condition unlock];
+}
+- (void)leaving:(NSNotification *)notice {
+    [condition lock];
+    if ([notice object] == worker) {
+        valid = valid && [NSThread currentThread] == worker &&
+                [[[worker threadDictionary] objectForKey:@"role"] isEqual:@"worker"];
+        exited = YES;
+        [condition signal];
+    }
+    [condition unlock];
+}
+@end
+
+static int detached_handoff(int block) {
+    DetachedProbe *probe = [[DetachedProbe alloc] init];
+    NSCondition *condition = probe->condition = [[NSCondition alloc] init];
+    NSNotificationCenter *center = [NSNotificationCenter defaultCenter];
+    [center addObserver:probe selector:@selector(leaving:) name:NSThreadWillExitNotification object:nil];
+    if (block) [NSThread detachNewThreadWithBlock:^{ [probe work:@"payload"]; }];
+    else [NSThread detachNewThreadSelector:@selector(work:) toTarget:probe withObject:@"payload"];
+    [condition lock];
+    NSDate *deadline = [NSDate dateWithTimeIntervalSinceNow:5];
+    while (!probe->exited && [condition waitUntilDate:deadline]) {}
+    BOOL observed = probe->exited && probe->valid;
+    [condition unlock];
+    [center removeObserver:probe];
+    if (!observed) { [probe release]; return 0; }
+    for (int i = 0; i < 500 && ![probe->worker isFinished]; ++i) [NSThread sleepForTimeInterval:0.01];
+    BOOL finished = [probe->worker isFinished] && ![probe->worker isExecuting];
+    [probe release];
+    return finished;
+}
+
 static int thread_handoff(void) {
     NSCondition *condition = [[NSCondition alloc] init];
     __block int answer = 0;
@@ -48,6 +103,7 @@ int main(void) {
         if (gate.condition != 8) return 5;
         [gate release];
         if (!thread_handoff()) return 6;
+        if (!detached_handoff(0) || !detached_handoff(1)) return 12;
 
         static int value;
         NSBlockOperation *produce = [NSBlockOperation blockOperationWithBlock:^{ value = 21; }];

@@ -1,4 +1,5 @@
 #include "alchemy/darwin/kit/support/support_kit.hpp"
+#include "alchemy/darwin/foundation/thread_lifetime.hpp"
 
 #include "alchemy/host/process.hpp"
 
@@ -22,7 +23,6 @@ namespace {
 
 constexpr std::string_view foundation = "/System/Library/Frameworks/Foundation.framework/Versions/C/Foundation";
 constexpr std::string_view libsystem = "/usr/lib/libSystem.B.dylib";
-constexpr std::string_view libobjc = "/usr/lib/libobjc.A.dylib";
 
 } // namespace
 
@@ -54,6 +54,13 @@ void install_foundation_threads_and_localizations(Support& support) {
             std::int64_t quality_of_service{-1};   // NSQualityOfServiceDefault
             std::atomic<int> phase{0};
             std::atomic<bool> cancelled{};
+            void release_work(ThreadLifetime& calls) {
+                // A retained finished NSThread must not keep its work alive.
+                for (auto object : {std::exchange(target, 0), std::exchange(argument, 0)})
+                    if (object) calls.guest([&] { calls.support.send_id(object, "release"); });
+                if (const auto owned = std::exchange(block, 0))
+                    calls.guest([&] { calls.support.call(libsystem, "__Block_release", {owned}); });
+            }
         };
         auto objects = std::make_shared<std::pair<std::mutex, std::map<unsigned long, Address>>>();
         const auto current = [s, thread, objects](bool main_only) -> Address {
@@ -103,7 +110,9 @@ void install_foundation_threads_and_localizations(Support& support) {
         }, "@@:@:@");
         support.method(thread, "initWithBlock:", [s, made](CpuState& c, GuestMemory&) {
             if (!c.x[2]) fail("NSInvalidArgumentException: -[NSThread initWithBlock:] needs a block");
-            made(c.x[0])->block = s->call(libsystem, "__Block_copy", {c.x[2]});
+            const auto state = made(c.x[0]);
+            state->block = s->call(libsystem, "__Block_copy", {c.x[2]});
+            if (!state->block) fail("NSThread could not copy the block");
         }, "@@:@?");
         // -main: the thread's work (a subclass overrides it).
         support.method(thread, "main", [s](CpuState& c, GuestMemory&) {
@@ -125,17 +134,32 @@ void install_foundation_threads_and_localizations(Support& support) {
             const auto self = c.x[0];
             const auto state = s->objc.find_host_state<ThreadObject>(self);
             const auto id = static_cast<unsigned long>(host::process::current_thread_id());
-            { std::lock_guard lock(objects->first); objects->second[id] = self; }
-            const auto pool = s->call(libobjc, "_objc_autoreleasePoolPush", {});
-            static_cast<void>(s->send(self, "main"));
-            static_cast<void>(s->call(libobjc, "_objc_autoreleasePoolPop", {pool}));
-            const auto center = s->send_id(s->objc.find_class("NSNotificationCenter"), "defaultCenter");
-            const auto name = s->cf.string("NSThreadWillExitNotification");
-            static_cast<void>(s->send_id(center, "postNotificationName:object:", {name, self}));
-            s->release(name);
+            ThreadLifetime calls{*s};
+            bool registered{};
+            calls.attempt([&] { std::lock_guard lock(objects->first); objects->second[id] = self; registered = true; });
+            if (registered) {
+                calls.pooled([&] { s->send(self, "main"); });
+                // Observer autoreleases must also drain if the notification or
+                // -main unwinds before ordinary pthread cleanup can run.
+                calls.pooled([&] {
+                    Address name{};
+                    calls.guest([&] {
+                        const auto center = s->send_id(s->objc.find_class("NSNotificationCenter"), "defaultCenter");
+                        name = s->cf.string("NSThreadWillExitNotification");
+                        s->send_id(center, "postNotificationName:object:", {name, self});
+                    });
+                    if (name) calls.guest([&] { s->release(name); });
+                });
+            }
+            if (state) state->release_work(calls);
+            {
+                std::lock_guard lock(objects->first);
+                const auto found = objects->second.find(id);
+                if (found != objects->second.end() && found->second == self) objects->second.erase(found);
+            }
             if (state) state->phase = 2;
-            { std::lock_guard lock(objects->first); objects->second.erase(id); }
-            static_cast<void>(s->send(self, "release"));
+            calls.guest([&] { s->send(self, "release"); });
+            calls.rethrow();
             c.x[0] = 0;
         });
         // -start: a detached pthread (with the requested stack size) runs the thread; starting twice raises.
@@ -144,21 +168,14 @@ void install_foundation_threads_and_localizations(Support& support) {
             int idle = 0;
             if (!state || !state->phase.compare_exchange_strong(idle, 1))
                 fail("NSInvalidArgumentException: -[NSThread start]: attempt to start the thread again");
-            static_cast<void>(s->send(c.x[0], "retain"));
-            const auto attributes = s->process.allocate_guest(64, 16);   // pthread_attr_t
-            const auto handle = s->process.allocate_guest(8, 8);
-            static_cast<void>(s->call(libsystem, "_pthread_attr_init", {attributes}));
-            if (state->stack_size) static_cast<void>(s->call(libsystem, "_pthread_attr_setstacksize", {attributes, state->stack_size}));
-            static_cast<void>(s->call(libsystem, "_pthread_attr_setdetachstate", {attributes, 2}));   // PTHREAD_CREATE_DETACHED
-            const auto result = static_cast<std::uint32_t>(s->call(libsystem, "_pthread_create", {handle, attributes, entry, c.x[0]}));
-            static_cast<void>(s->call(libsystem, "_pthread_attr_destroy", {attributes}));
-            s->process.release_guest(attributes);
-            s->process.release_guest(handle);
-            if (result) {
+            ThreadLifetime calls{*s};
+            bool held{};
+            calls.guest([&] { s->send(c.x[0], "retain"); held = true; });
+            if (!held || !calls.launch(entry, c.x[0], state->stack_size)) {
                 state->phase = 0;
-                static_cast<void>(s->send(c.x[0], "release"));
-                fail("NSThread: pthread_create failed (" + std::to_string(result) + ")");
+                if (held) calls.guest([&] { s->send(c.x[0], "release"); });
             }
+            calls.rethrow();
         }, "v@:");
         const auto query = [&](const char* selector, auto answer) {
             support.method(thread, selector, [s, answer](CpuState& c, GuestMemory&) {
@@ -196,13 +213,14 @@ void install_foundation_threads_and_localizations(Support& support) {
             if (const auto state = s->objc.find_host_state<ThreadObject>(c.x[0])) state->quality_of_service = static_cast<std::int64_t>(c.x[2]);
         }, "v@:q");
         support.method(thread, "dealloc", [s, thread](CpuState& c, GuestMemory&) {
+            ThreadLifetime calls{*s};
             if (const auto state = s->objc.find_host_state<ThreadObject>(c.x[0])) {
-                for (const auto object : {state->target, state->argument}) if (object) static_cast<void>(s->send(object, "release"));
-                if (state->block) static_cast<void>(s->call(libsystem, "__Block_release", {state->block}));
-                s->release(state->name);
-                s->release(state->dictionary);
+                state->release_work(calls);
+                calls.guest([&] { s->release(state->name); });
+                calls.guest([&] { s->release(state->dictionary); });
             }
-            static_cast<void>(s->objc.send_super(c.x[0], thread, s->objc.selector("dealloc")));
+            calls.guest([&] { static_cast<void>(s->objc.send_super(c.x[0], thread, s->objc.selector("dealloc"))); });
+            calls.rethrow();
         }, "v@:");
     }
 

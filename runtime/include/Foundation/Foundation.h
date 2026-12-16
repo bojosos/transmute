@@ -884,8 +884,10 @@ typedef NS_ENUM(NSInteger, NSURLRelationship) {
 + (void)sleepUntilDate:(NSDate *)date;
 + (NSArray<NSNumber *> *)callStackReturnAddresses;
 + (NSArray<NSString *> *)callStackSymbols;
++ (void)detachNewThreadSelector:(SEL)selector toTarget:(id)target withObject:(id)object;
 - (instancetype)initWithTarget:(id)target selector:(SEL)selector object:(id)object;
 #ifdef __BLOCKS__
++ (void)detachNewThreadWithBlock:(void (^)(void))block;
 - (instancetype)initWithBlock:(void (^)(void))block;
 #endif
 - (void)start;
