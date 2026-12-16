@@ -1225,7 +1225,12 @@ void DarwinServices::Impl::install_process_services() {
             m.read_bytes(base, bytes);
         }
         const auto snapshot = [&]() -> const char* {
-            if (context.thread_identities().size() != 1) return "multiple guest threads";
+            const auto identities = context.thread_identities();
+            std::uint64_t helper = 0;
+            { std::lock_guard lock(mutex); helper = timer_helper; }
+            const bool only_self_and_timer = helper && helper != parent_thread->identity && identities.size() == 2 &&
+                std::ranges::any_of(identities, [helper](auto id) { return id == helper; });
+            if (identities.size() != 1 && !only_self_and_timer) return "multiple guest threads";
             if (vm_space.intersects(0, UINT64_MAX)) return "active VM mappings";
             { std::lock_guard lock(mutex); if (!mappings.empty()) return "active file mappings"; }
             if (images.empty()) return "missing loaded image metadata";
@@ -2179,7 +2184,9 @@ void DarwinServices::Impl::install_process_services() {
         }
         if (active) throw ServiceError{eperm};
         const auto size = m.read64(s.x[0] + 8);
-        if (size < 8192) throw ServiceError{enomem};
+        // Apple's UNIX03 sigaltstack wrapper enforces MINSIGSTKSZ (32 KiB)
+        // on Darwin even though the legacy kernel syscall accepted 8 KiB.
+        if (size < 32768) throw ServiceError{enomem};
         current = AlternateStack{m.read64(s.x[0]), size, false, false};
         return 0;
     });
@@ -2337,17 +2344,15 @@ void DarwinServices::Impl::install_process_services() {
             const auto failed = !create || EngineAdapter(context.calling_engine()).call(create->address, arguments) != 0;
             if (!failed) {
                 const std::array<std::uint64_t, 1> thread{context.calling_engine().read64(cell)};
-                // Record the actual helper before returning from alarm. An
-                // immediate fork may park it before its first timer step.
-                if (parkable_timer) {
-                    if (const auto identify = context.resolve(system_library, "_pthread_threadid_np")) {
-                        const std::array<std::uint64_t, 2> lookup{thread[0], cell};
-                        if (!EngineAdapter(context.calling_engine()).call(identify->address, lookup)) {
-                            const auto identity = context.calling_engine().read64(cell);
-                            std::lock_guard lock(mutex);
-                            // Fork parking uses the scheduler's local identity.
-                            timer_helper = static_cast<std::uint32_t>(identity);
-                        }
+                // Record the actual helper before returning from alarm so both
+                // process-fork parking and worker-fork snapshots can identify it.
+                if (const auto identify = context.resolve(system_library, "_pthread_threadid_np")) {
+                    const std::array<std::uint64_t, 2> lookup{thread[0], cell};
+                    if (!EngineAdapter(context.calling_engine()).call(identify->address, lookup)) {
+                        const auto identity = context.calling_engine().read64(cell);
+                        std::lock_guard lock(mutex);
+                        // Fork parking uses the scheduler's local identity.
+                        timer_helper = static_cast<std::uint32_t>(identity);
                     }
                 }
                 if (detach) static_cast<void>(EngineAdapter(context.calling_engine()).call(detach->address, thread));

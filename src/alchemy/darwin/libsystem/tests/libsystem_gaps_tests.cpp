@@ -1562,19 +1562,19 @@ void test_b21(Fixture& f) {
     f.sys("_sigaction", {30, action, 0});
     f.sys("_raise", {30});
     require(handler_sp < stack || handler_sp >= stack + size, "without SA_ONSTACK, the thread's stack");
-    // The syscall retains the historical 8 KiB minimum and copies out the
+    // sigaltstack enforces UNIX03 MINSIGSTKSZ (32 KiB) and copies out the
     // old stack even when rejecting the new one.
     f.engine.write32(ss + 16, 2);
     require(f.sys("_sigaltstack", {ss, 0}) == UINT64_MAX && f.engine.read32(f.sys("___error")) == 22, "EINVAL");
-    f.engine.write32(ss + 16, 0); f.engine.write64(ss + 8, 8191);
+    f.engine.write32(ss + 16, 0); f.engine.write64(ss + 8, 32767);
     f.engine.write64(old, 0);
     require(f.sys("_sigaltstack", {ss, old}) == UINT64_MAX && f.engine.read32(f.sys("___error")) == 12 &&
             f.engine.read64(old) == stack && f.engine.read64(old + 8) == size, "ENOMEM and old stack");
-    f.engine.write64(ss + 8, 8192);
-    require(f.sys("_sigaltstack", {ss, 0}) == 0, "legacy stack size");
+    f.engine.write64(ss + 8, 32768);
+    require(f.sys("_sigaltstack", {ss, 0}) == 0, "minimum stack size");
     f.engine.write32(ss + 16, 4); f.engine.write64(ss, 1); f.engine.write64(ss + 8, 0);
     require(f.sys("_sigaltstack", {ss, 0}) == 0 && f.sys("_sigaltstack", {0, old}) == 0 &&
-            f.engine.read32(old + 16) == 4 && f.engine.read64(old) == stack && f.engine.read64(old + 8) == 8192,
+            f.engine.read32(old + 16) == 4 && f.engine.read64(old) == stack && f.engine.read64(old + 8) == 32768,
             "SS_DISABLE preserves the old stack");
     f.sys("_signal", {30, 0});
 }
