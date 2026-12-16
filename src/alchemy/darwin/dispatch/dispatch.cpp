@@ -896,14 +896,37 @@ struct Dispatch : std::enable_shared_from_this<Dispatch> {
         value.active += count;
         return count;
     }
+    bool retain_queue_locked(std::uint64_t address) {
+        if (!address) return false;
+        const auto found = queues.find(address);
+        if (found == queues.end() || found->second->immortal) return false;
+        auto& value = *found->second;
+        if (value.references == UINT64_MAX) throw std::runtime_error("dispatch reference count overflow");
+        ++value.references;
+        value.released = false;
+        return true;
+    }
+    struct QueuePin {
+        Dispatch& impl;
+        std::uint64_t address;
+        bool held;
+        int uncaught = std::uncaught_exceptions();
+        ~QueuePin() noexcept(false) {
+            if (!held) return;
+            try { impl.reference(address, false); }
+            catch (...) { if (std::uncaught_exceptions() == uncaught) throw; }
+        }
+    };
     void activate(std::uint64_t address, unsigned count) {
         if (!count) return;
         std::uint64_t target{};
+        bool target_held{};
         Priority priority = default_priority;
         {
             std::lock_guard lock(metadata);
             if (const auto found = queues.find(address); found != queues.end()) {
                 target = found->second->target;
+                target_held = retain_queue_locked(target);
                 priority = queue_priority_locked(*found->second);
                 // A drainer submitted through a private target carries the
                 // submitting queue's priority to the shared worker pool.
@@ -913,6 +936,7 @@ struct Dispatch : std::enable_shared_from_this<Dispatch> {
                 }
             }
         }
+        QueuePin pin{*this, target, target_held};
         // wanted() reserved the entire batch. Roll back every unscheduled
         // slot, including later ones, if worker creation fails partway through.
         const auto cancel = [&](unsigned slots) {
@@ -1798,14 +1822,17 @@ struct Dispatch : std::enable_shared_from_this<Dispatch> {
     // even if its target queue is concurrent. Pending data can still coalesce.
     void source_ready(const std::shared_ptr<Source>& value) {
         std::uint64_t target{};
+        bool target_held{};
         {
             std::lock_guard lock(metadata);
             if (value->inactive || value->suspended || value->disposed || value->delivering ||
                 value->unregistering || value->cancel_delivered) return;
             if (!value->registration && !value->canceled && !(value->pending && value->event)) return;
-            value->delivering = true;
             target = value->queue;
+            target_held = retain_queue_locked(target);
+            value->delivering = true;
         }
+        QueuePin pin{*this, target, target_held};
         bool submitted{};
         try {
             Work work;
