@@ -171,9 +171,9 @@ remain declaration-only identities for programs importing no exports from them.
 Unsupported strong symbols fail before execution. Authenticated pointers/arm64e,
 custom dynamic linkers, and encrypted code fail explicitly. Code-signature blobs
 are retained as bounded metadata; Alchemy does not implement macOS trust
-enforcement. Under `libSystem`, `setlocale`/`newlocale` stay C/POSIX (while
-CoreFoundation and Foundation use the host locale and ICU via `host::locale` and
-`host::icu`). Under `alchemy-fx`, `mmap(MAP_SHARED)` and `shm_open` objects are
+enforcement. Under `libSystem`, `setlocale`/`newlocale` support C/POSIX,
+UTF-8, ISO8859-1, and EUC-JP/CN/KR locales (while CoreFoundation and Foundation
+use the host locale and ICU via `host::locale` and `host::icu`). Under `alchemy-fx`, `mmap(MAP_SHARED)` and `shm_open` objects are
 host file sections shared between Alchemy processes ([ALCHEMY_PROCESS.md](ALCHEMY_PROCESS.md)),
 `vm_remap` supports writable shared aliases and immutable code copies, and
 in-process `sigaction` signal delivery and Mach IPC are implemented. Custom
@@ -276,9 +276,9 @@ compilation checks declarations. A successful link checks symbol availability.
 Each guest run checks only the behavior exercised by that program. These counts
 have no denominator for the whole Apple SDK.
 
-On 2026-12-15 the source tree contains 395 headers in `runtime/include`,
+On 2026-12-16 the source tree contains 413 headers in `runtime/include`,
 36 top-level modules in [Alchemy.modulemap](../runtime/include/Alchemy.modulemap)
-and 56 standard guest programs in the SDK builder. Windows and Linux FX add
+and 77 standard guest programs in the SDK builder. Windows and Linux FX add
 four process-mode programs covering pthreads, signals, static Objective-C
 methods and in-progress class initialization. The optional Blender source check
 adds one more program. Windows and Linux FX run the fork environment and
