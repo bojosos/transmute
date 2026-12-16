@@ -1391,9 +1391,10 @@ void install_patterns(const std::shared_ptr<State>& state) {
         }
         auto program = std::make_shared<State::Program>();
         program->flags = flags;
-        // Darwin binds character encoding at compile time. The thread's C
-        // locale accepts arbitrary bytes, while a UTF-8 locale rejects them.
-        program->utf8 = state->call("____mb_cur_max", {}) > 1;
+        // Darwin binds character encoding at compile time. Only UTF-8 locales
+        // validate UTF-8; single-byte and EUC locales do not.
+        const auto ctype = text(m, state->call("_querylocale", {2, 0})); // LC_CTYPE_MASK
+        program->utf8 = ctype == "UTF-8" || ctype.ends_with(".UTF-8") || ctype.ends_with(".utf8");
         if (program->utf8 && !libsystem::valid_utf8(pattern)) return reg_illseq;
         const bool extended = (flags & reg_extended) != 0;
         if ((flags & reg_nospec) || pattern.find_first_of(extended ? ".[]\\*^$(){}+?|" : ".[]\\*^$") == std::string::npos) {
