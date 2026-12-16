@@ -685,7 +685,7 @@ posix/pthread_rwlock_timedwrlock/6-1	XFAIL	fw-system	optional POSIX feature macO
 posix/pthread_rwlock_timedwrlock/6-2	XFAIL	fw-system	optional POSIX feature macOS does not provide
 posix/pthread_rwlock_tryrdlock/1-1	PASS	fw-system	
 posix/pthread_rwlock_trywrlock/1-1	PASS	fw-system	
-posix/pthread_rwlock_trywrlock/speculative/3-1	PASS	fw-system	
+posix/pthread_rwlock_trywrlock/speculative/3-1	XFAIL	fw-system	matches macOS: uninitialized zeroed rwlock returns EINVAL
 posix/pthread_rwlock_unlock/1-1	PASS	fw-system	
 posix/pthread_rwlock_unlock/2-1	PASS	fw-system	
 posix/pthread_rwlock_unlock/3-1	FAIL	fw-system	test_main: write lock
