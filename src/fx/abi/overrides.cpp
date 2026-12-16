@@ -1284,7 +1284,9 @@ std::pair<std::uint64_t, std::uint64_t> allocation_extent(std::uint64_t address)
 }
 
 void became_code(std::uint64_t begin, std::uint64_t end) {
-    if (end <= begin || find_guest_module(begin) || track_contains(begin, end)) return;
+    if (end <= begin || track_contains(begin, end)) return;
+    if (const auto* module = find_guest_module(begin);
+        module && begin >= module->text_begin && end <= module->text_end) return;
     register_guest_code_memory(begin, end - begin);
     track_add(begin, end);
 }
@@ -1298,50 +1300,53 @@ void stopped_being_code(std::uint64_t begin, std::uint64_t end, bool unregister)
     }
 }
 
+void track_virtual_alloc(std::uint64_t result, std::uint64_t requested, std::uint64_t size,
+                         DWORD type, DWORD protect) {
+    if (!result) return;
+    if (is_exec(protect) && (!requested || (type & MEM_RESERVE))) remember_exec_allocation(result, protect);
+    if (!(type & MEM_COMMIT)) return;
+    const auto start = requested ? requested : result;
+    const auto begin = page_down(result);
+    const auto end = page_up(start + std::max<std::uint64_t>(size, 1));
+    if (is_exec(protect)) became_code(begin, end);
+    else if (track_intersects(begin, end)) stopped_being_code(begin, end, true);
+}
+
 // VirtualAlloc(address, size, type, protect)
 R o_VirtualAlloc(GuestContext& ctx, const OverrideBinding& b) {
     const auto protect = static_cast<DWORD>(ctx.x[3]);
+    const auto type = static_cast<DWORD>(ctx.x[2]);
     using Fn = LPVOID(WINAPI*)(LPVOID, SIZE_T, DWORD, DWORD);
     const auto result = reinterpret_cast<std::uint64_t>(native_fn<Fn>(b)(
-        reinterpret_cast<LPVOID>(ctx.x[0]), ctx.x[1], static_cast<DWORD>(ctx.x[2]), non_exec(protect)));
-    if (result && is_exec(protect)) {
-        if (!ctx.x[0] || (ctx.x[2] & MEM_RESERVE)) remember_exec_allocation(result, protect);
-        const auto start = ctx.x[0] ? ctx.x[0] : result;
-        became_code(page_down(result), page_up(start + ctx.x[1]));
-    }
+        reinterpret_cast<LPVOID>(ctx.x[0]), ctx.x[1], type, non_exec(protect)));
+    track_virtual_alloc(result, ctx.x[0], ctx.x[1], type, protect);
     ctx.x[0] = result;
     return kReturn;
 }
 // VirtualAllocEx(process, address, size, type, protect)
 R o_VirtualAllocEx(GuestContext& ctx, const OverrideBinding& b) {
     const auto protect = static_cast<DWORD>(ctx.x[4]);
+    const auto type = static_cast<DWORD>(ctx.x[3]);
     const bool local = is_current_process(ctx.x[0]);
     using Fn = LPVOID(WINAPI*)(HANDLE, LPVOID, SIZE_T, DWORD, DWORD);
     const auto result = reinterpret_cast<std::uint64_t>(native_fn<Fn>(b)(
         reinterpret_cast<HANDLE>(ctx.x[0]), reinterpret_cast<LPVOID>(ctx.x[1]), ctx.x[2],
-        static_cast<DWORD>(ctx.x[3]), local ? non_exec(protect) : protect));
-    if (result && local && is_exec(protect)) {
-        if (!ctx.x[1] || (ctx.x[3] & MEM_RESERVE)) remember_exec_allocation(result, protect);
-        const auto start = ctx.x[1] ? ctx.x[1] : result;
-        became_code(page_down(result), page_up(start + ctx.x[2]));
-    }
+        type, local ? non_exec(protect) : protect));
+    if (local) track_virtual_alloc(result, ctx.x[1], ctx.x[2], type, protect);
     ctx.x[0] = result;
     return kReturn;
 }
 // VirtualAlloc2(process, base, size, type, protect, params, count)
 R o_VirtualAlloc2(GuestContext& ctx, const OverrideBinding& b) {
     const auto protect = static_cast<DWORD>(ctx.x[4]);
+    const auto type = static_cast<ULONG>(ctx.x[3]);
     const bool local = ctx.x[0] == 0 || is_current_process(ctx.x[0]);
     using Fn = PVOID(WINAPI*)(HANDLE, PVOID, SIZE_T, ULONG, ULONG, MEM_EXTENDED_PARAMETER*, ULONG);
     const auto result = reinterpret_cast<std::uint64_t>(native_fn<Fn>(b)(
-        reinterpret_cast<HANDLE>(ctx.x[0]), reinterpret_cast<PVOID>(ctx.x[1]), ctx.x[2], static_cast<ULONG>(ctx.x[3]),
+        reinterpret_cast<HANDLE>(ctx.x[0]), reinterpret_cast<PVOID>(ctx.x[1]), ctx.x[2], type,
         local ? non_exec(protect) : protect, reinterpret_cast<MEM_EXTENDED_PARAMETER*>(ctx.x[5]),
         static_cast<ULONG>(ctx.x[6])));
-    if (result && local && is_exec(protect)) {
-        if (!ctx.x[1] || (ctx.x[3] & MEM_RESERVE)) remember_exec_allocation(result, protect);
-        const auto start = ctx.x[1] ? ctx.x[1] : result;
-        became_code(page_down(result), page_up(start + ctx.x[2]));
-    }
+    if (local) track_virtual_alloc(result, ctx.x[1], ctx.x[2], type, protect);
     ctx.x[0] = result;
     return kReturn;
 }
