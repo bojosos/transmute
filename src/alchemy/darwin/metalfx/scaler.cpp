@@ -1,11 +1,16 @@
 #include "alchemy/darwin/metal/bridge.hpp"
 #include "alchemy/gui/value_provider.hpp"
+#include "alchemy/host/process.hpp"
 
+#include "rcas.h"
 #include "spatial.h"
 #include "temporal.h"
 
+#include <algorithm>
 #include <cmath>
+#include <cstdlib>
 #include <iostream>
+#include <string>
 
 namespace alchemy::metalfx {
 namespace {
@@ -26,21 +31,58 @@ bool format_supported(const Device& device, std::uint32_t format, VkFormatFeatur
     return vk != VK_FORMAT_UNDEFINED && (device->format_features(vk) & required) == required;
 }
 
+enum class ShaderKind { spatial, rcas, temporal };
+
+void note_requested_backend() {
+    static const bool logged = [] {
+        const auto env = host::process::environment("ALCHEMY_METALFX_BACKEND");
+        if (!env || env->empty() || *env == "auto" || *env == "builtin") return true;
+        if (*env == "xess" || *env == "fsr") {
+            std::cerr << "Alchemy MetalFX: ALCHEMY_METALFX_BACKEND=" << *env
+                      << " requested, but no verified vendor SDK backend is compiled in "
+                         "(configure ALCHEMY_XESS_INCLUDE / ALCHEMY_FFX_INCLUDE); using built-in EASU+RCAS/temporal scalers\n";
+        } else {
+            std::cerr << "Alchemy MetalFX: unknown ALCHEMY_METALFX_BACKEND='" << *env
+                      << "'; using built-in scalers\n";
+        }
+        return true;
+    }();
+    (void)logged;
+}
+
+float rcas_sharpness_scale() {
+    static const float scale = [] {
+        constexpr float default_stops = 0.2F;
+        if (const auto env = host::process::environment("ALCHEMY_METALFX_SHARPNESS"); env && !env->empty()) {
+            char* end{};
+            const float stops = std::strtof(env->c_str(), &end);
+            if (end != env->c_str() && std::isfinite(stops)) {
+                if (stops < 0.0F) return 0.0F;
+                return std::exp2(-std::clamp(stops, 0.0F, 4.0F));
+            }
+        }
+        return std::exp2(-default_stops);
+    }();
+    return scale;
+}
+
 bool supported(const Device& device, bool temporal) {
     constexpr auto sampled = VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT;
     constexpr auto storage = VK_FORMAT_FEATURE_STORAGE_IMAGE_BIT;
     if (!device || !device->features10.shaderStorageImageWriteWithoutFormat ||
-        !format_supported(device, fmt::rgba8_unorm, sampled | storage)) return false;
-    return !temporal || (format_supported(device, fmt::rgba16_float, sampled | storage) &&
-                         format_supported(device, fmt::rg16_float, sampled) &&
+        !format_supported(device, fmt::rgba8_unorm, sampled | storage) ||
+        !format_supported(device, fmt::rgba16_float, sampled | storage)) return false;
+    return !temporal || (format_supported(device, fmt::rg16_float, sampled) &&
                          format_supported(device, fmt::depth32_float, sampled));
 }
 
-std::shared_ptr<metal::ComputePipeline> make_pipeline(const Device& device, bool temporal) {
+std::shared_ptr<metal::ComputePipeline> make_pipeline(const Device& device, ShaderKind kind) {
     auto function = std::make_shared<msl::Function>();
     function->name = "main";
     function->stage = msl::Stage::kernel;
-    if (temporal) function->spirv.assign(std::begin(temporal_spirv), std::end(temporal_spirv));
+    const bool temporal = kind == ShaderKind::temporal;
+    if (kind == ShaderKind::temporal) function->spirv.assign(std::begin(temporal_spirv), std::end(temporal_spirv));
+    else if (kind == ShaderKind::rcas) function->spirv.assign(std::begin(rcas_spirv), std::end(rcas_spirv));
     else function->spirv.assign(std::begin(spatial_spirv), std::end(spatial_spirv));
     auto& r = function->reflection;
     r.stage = msl::Stage::kernel;
@@ -72,12 +114,14 @@ static_assert(sizeof(Params) == 64 && offsetof(Params, color_origin) == 32);
 
 struct Scaler final : ObjectPayload {
     std::shared_ptr<metal::ComputePipeline> pipeline;
+    std::shared_ptr<metal::ComputePipeline> rcas_pipeline;
     std::uint32_t input_width{}, input_height{}, output_width{}, output_height{};
     std::uint32_t color{}, output{}, depth{}, motion{}, mask{}, mode{};
     bool auto_exposure{};
     float min_scale{1}, max_content_scale{max_scale};
     std::mutex mutex;
     std::array<Texture, 2> history;
+    Texture intermediate;
     Texture srgb_staging;
     unsigned next{};
     bool history_valid{};
@@ -156,18 +200,40 @@ struct Scaler final : ObjectPayload {
             if (i != 1 && images[i]->image == images[1]->image)
                 throw std::runtime_error("MetalFX: output aliases an input");
         const auto output_texture = images[1];
-        if (srgb_staging) {
-            params.flags |= 32U;
-            images[1] = srgb_staging;
-        }
+        const auto final_write = srgb_staging ? srgb_staging : output_texture;
+        if (srgb_staging) params.flags |= 32U;
         // Metal's fence boundary is provided by begin_compute's full barrier
         // on the same single Vulkan queue as the other Metal encoders.
-        commands->begin_compute(false);
-        commands->set_compute_pipeline(pipeline);
-        commands->set_bytes(metal::Stage::kernel, 0, {reinterpret_cast<const std::uint8_t*>(&params), sizeof(params)});
-        for (unsigned i = 0; i < count; ++i) commands->set_texture(metal::Stage::kernel, i, images[i]);
-        commands->dispatch_threads({output_width, output_height, 1}, workgroup);
-        commands->end_encoding();
+        if (temporal) {
+            images[1] = final_write;
+            commands->begin_compute(false);
+            commands->set_compute_pipeline(pipeline);
+            commands->set_bytes(metal::Stage::kernel, 0, {reinterpret_cast<const std::uint8_t*>(&params), sizeof(params)});
+            for (unsigned i = 0; i < count; ++i) commands->set_texture(metal::Stage::kernel, i, images[i]);
+            commands->dispatch_threads({output_width, output_height, 1}, workgroup);
+            commands->end_encoding();
+        } else {
+            // Pass 1: EASU into rgba16f working-space intermediate (no sRGB bit yet).
+            Params easu_params = params;
+            easu_params.flags &= ~32U;
+            commands->begin_compute(false);
+            commands->set_compute_pipeline(pipeline);
+            commands->set_bytes(metal::Stage::kernel, 0, {reinterpret_cast<const std::uint8_t*>(&easu_params), sizeof(easu_params)});
+            commands->set_texture(metal::Stage::kernel, 0, images[0]);
+            commands->set_texture(metal::Stage::kernel, 1, intermediate);
+            commands->dispatch_threads({output_width, output_height, 1}, workgroup);
+            commands->end_encoding();
+            // Pass 2: RCAS sharpening + inverse tone map + optional sRGB encode.
+            Params rcas_params = params;
+            rcas_params.pre_exposure = rcas_sharpness_scale();
+            commands->begin_compute(false);
+            commands->set_compute_pipeline(rcas_pipeline);
+            commands->set_bytes(metal::Stage::kernel, 0, {reinterpret_cast<const std::uint8_t*>(&rcas_params), sizeof(rcas_params)});
+            commands->set_texture(metal::Stage::kernel, 0, intermediate);
+            commands->set_texture(metal::Stage::kernel, 1, final_write);
+            commands->dispatch_threads({output_width, output_height, 1}, workgroup);
+            commands->end_encoding();
+        }
         if (srgb_staging) {
             commands->begin_blit();
             commands->copy_texture_all(srgb_staging, output_texture);
@@ -228,7 +294,8 @@ Address create(Provider& p, Address cls, bool temporal, Address descriptor, Addr
         }
     }
     try {
-        s->pipeline = make_pipeline(device, temporal);
+        note_requested_backend();
+        s->pipeline = make_pipeline(device, temporal ? ShaderKind::temporal : ShaderKind::spatial);
         metal::TextureDescriptor d;
         d.width = s->output_width;
         d.height = s->output_height;
@@ -242,6 +309,11 @@ Address create(Provider& p, Address cls, bool temporal, Address descriptor, Addr
             d.pixel_format = fmt::rgba16_float;
             d.usage = metal::texture_usage::shader_read | metal::texture_usage::shader_write;
             for (auto& frame : s->history) frame = metal::Texture::create(device, d);
+        } else {
+            s->rcas_pipeline = make_pipeline(device, ShaderKind::rcas);
+            d.pixel_format = fmt::rgba16_float;
+            d.usage = metal::texture_usage::shader_read | metal::texture_usage::shader_write;
+            s->intermediate = metal::Texture::create(device, d);
         }
     } catch (const std::runtime_error& error) {
         std::cerr << "Alchemy MetalFX: scaler creation failed: " << error.what() << '\n';

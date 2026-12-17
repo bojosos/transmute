@@ -2,14 +2,16 @@
 #extension GL_EXT_buffer_reference : require
 #extension GL_EXT_samplerless_texture_functions : require
 
-// Alchemy's spatial reconstruction and temporal resolve. Use the same
-// argument table and image bindings as a kernel written in guest MSL.
+// Alchemy's spatial reconstruction (two-pass EASU + RCAS) and temporal resolve
+// (dilated closest-depth velocity, depth-aware Catmull-Rom history resampling,
+// YCoCg variance clipping). Uses the same argument table and image bindings as
+// a kernel written in guest MSL.
 layout(local_size_x = 8, local_size_y = 8) in;
 layout(buffer_reference, std430, buffer_reference_align = 8) readonly buffer Params {
     ivec2 content;
     vec2 jitter;
     vec2 motionScale;
-    float preExposure;
+    float preExposure;   // In RCAS pass: sharpening scale exp2(-stops) (<=0 disables).
     uint flags;
 #if TEMPORAL
     ivec2 colorOrigin;
@@ -31,12 +33,45 @@ layout(binding = 22) uniform texture2D reactive;
 layout(binding = 23) uniform texture2D exposure;
 #endif
 
-vec4 cubicWeights(float t) {
-    // Cardinal cubic interpolation, interpolating the two central samples.
-    float u = 1.0 - t;
-    return vec4(-0.5 * t * u * u, 1.0 - 2.5 * t * t + 1.5 * t * t * t,
-                1.0 - 2.5 * u * u + 1.5 * u * u * u, -0.5 * u * t * t);
+vec3 encodeSrgb(vec3 c) {
+    vec3 clamped = max(c, vec3(0.0));
+    vec3 encoded = 1.055 * pow(clamped, vec3(1.0 / 2.4)) - 0.055;
+    return mix(12.92 * clamped, encoded, greaterThan(clamped, vec3(0.0031308)));
 }
+
+#if RCAS
+// Robust contrast-adaptive 5-tap sharpening in the perceptual/Reinhard working
+// space written by the spatial EASU pass, followed by inverse tone mapping and
+// optional sRGB encoding.
+void main() {
+    if (any(greaterThanEqual(gl_GlobalInvocationID.xy, grid.size.xy))) return;
+    ivec2 dst = ivec2(gl_GlobalInvocationID.xy);
+    ivec2 lim = ivec2(grid.size.xy) - 1;
+    vec4 b = texelFetch(source, clamp(dst + ivec2(0, -1), ivec2(0), lim), 0);
+    vec4 d = texelFetch(source, clamp(dst + ivec2(-1, 0), ivec2(0), lim), 0);
+    vec4 e = texelFetch(source, dst, 0);
+    vec4 f = texelFetch(source, clamp(dst + ivec2(1, 0), ivec2(0), lim), 0);
+    vec4 h = texelFetch(source, clamp(dst + ivec2(0, 1), ivec2(0), lim), 0);
+
+    vec4 color = e;
+    float sharp = p.preExposure;
+    if (sharp > 0.0) {
+        vec3 mn = min(min(min(b.rgb, d.rgb), min(f.rgb, h.rgb)), e.rgb);
+        vec3 mx = max(max(max(b.rgb, d.rgb), max(f.rgb, h.rgb)), e.rgb);
+        vec3 hitMin = mn / max(4.0 * mx, vec3(1e-5));
+        vec3 hitMax = (1.0 - mx) / min(4.0 * mn - 4.0, vec3(-1e-5));
+        vec3 lobeRGB = max(-hitMin, hitMax);
+        float lobe = max(-0.1875, min(max(lobeRGB.r, max(lobeRGB.g, lobeRGB.b)), 0.0)) * sharp;
+        color.rgb = (lobe * (b.rgb + d.rgb + f.rgb + h.rgb) + e.rgb) / (4.0 * lobe + 1.0);
+        color.rgb = max(color.rgb, vec3(0.0));
+    }
+
+    if ((p.flags & 3u) == 1u) color.rgb *= color.rgb;
+    if ((p.flags & 3u) == 2u) color.rgb /= max(1.0 - abs(color.rgb), vec3(1e-6));
+    if ((p.flags & 32u) != 0u) color.rgb = encodeSrgb(color.rgb);
+    imageStore(destination, dst, color);
+}
+#else
 
 vec4 fetchColor(ivec2 pos) {
     pos = clamp(pos, ivec2(0), p.content - 1);
@@ -46,10 +81,153 @@ vec4 fetchColor(ivec2 pos) {
 #else
     vec4 c = texelFetch(source, pos, 0);
     // Linear SDR and HDR inputs are filtered in a perceptual domain.
-    if ((p.flags & 3u) == 1u) c.rgb = sqrt(max(c.rgb, vec3(0)));
+    if ((p.flags & 3u) == 1u) c.rgb = sqrt(max(c.rgb, vec3(0.0)));
     if ((p.flags & 3u) == 2u) c.rgb /= 1.0 + abs(c.rgb);
 #endif
     return c;
+}
+
+#if !TEMPORAL
+float luma(vec3 c) { return dot(c, vec3(0.299, 0.587, 0.114)); }
+
+void accumDir(inout vec2 dir, inout float len, vec2 pp, bool biS, bool biT, bool biU, bool biV,
+              float lT, float lL, float lC, float lR, float lB) {
+    float w = 0.0;
+    if (biS) w = (1.0 - pp.x) * (1.0 - pp.y);
+    if (biT) w = pp.x * (1.0 - pp.y);
+    if (biU) w = (1.0 - pp.x) * pp.y;
+    if (biV) w = pp.x * pp.y;
+    float dx = lR - lL;
+    float dy = lB - lT;
+    dir += vec2(dx, dy) * w;
+    float lenX = max(abs(lR - lC), abs(lC - lL));
+    float lenY = max(abs(lB - lC), abs(lC - lT));
+    lenX = lenX > 1e-5 ? clamp(abs(dx) / lenX, 0.0, 2.0) * 0.5 : 0.0;
+    lenY = lenY > 1e-5 ? clamp(abs(dy) / lenY, 0.0, 2.0) * 0.5 : 0.0;
+    len += (lenX * lenX + lenY * lenY) * 0.5 * w;
+}
+
+void easuTap(inout vec4 aC, inout float aW, vec2 off, vec2 dir, vec2 len2, float lob, float clp, vec4 c) {
+    vec2 v = vec2(off.x * dir.x + off.y * dir.y, -off.x * dir.y + off.y * dir.x) * len2;
+    float d2 = min(dot(v, v), clp);
+    float wB = 0.4 * d2 - 1.0;
+    float wA = lob * d2 - 1.0;
+    wB *= wB;
+    wA *= wA;
+    wB = (25.0 / 16.0) * wB - (25.0 / 16.0 - 1.0);
+    float w = wB * wA;
+    aC += c * w;
+    aW += w;
+}
+
+// Edge-adaptive 12-tap directional Lanczos2 spatial upsampling (FSR1 EASU style).
+// Leaves output in the perceptual/Reinhard working space for the RCAS pass.
+void main() {
+    if (any(greaterThanEqual(gl_GlobalInvocationID.xy, grid.size.xy))) return;
+    ivec2 dst = ivec2(gl_GlobalInvocationID.xy);
+    vec2 ratio = vec2(p.content) / vec2(grid.size.xy);
+    vec2 pixel = (vec2(dst) + 0.5) * ratio - 0.5;
+    ivec2 base = ivec2(floor(pixel));
+    vec2 fp = pixel - vec2(base);
+
+    // 12-tap neighborhood:
+    //     b c
+    //   e f g h
+    //   i j k l
+    //     n o
+    vec4 b = fetchColor(base + ivec2(0, -1));
+    vec4 c = fetchColor(base + ivec2(1, -1));
+    vec4 e = fetchColor(base + ivec2(-1, 0));
+    vec4 f = fetchColor(base + ivec2(0, 0));
+    vec4 g = fetchColor(base + ivec2(1, 0));
+    vec4 h = fetchColor(base + ivec2(2, 0));
+    vec4 i = fetchColor(base + ivec2(-1, 1));
+    vec4 j = fetchColor(base + ivec2(0, 1));
+    vec4 k = fetchColor(base + ivec2(1, 1));
+    vec4 l = fetchColor(base + ivec2(2, 1));
+    vec4 n = fetchColor(base + ivec2(0, 2));
+    vec4 o = fetchColor(base + ivec2(1, 2));
+
+    float lb = luma(b.rgb), lc = luma(c.rgb);
+    float le = luma(e.rgb), lf = luma(f.rgb), lg = luma(g.rgb), lh = luma(h.rgb);
+    float li = luma(i.rgb), lj = luma(j.rgb), lk = luma(k.rgb), ll = luma(l.rgb);
+    float ln = luma(n.rgb), lo = luma(o.rgb);
+
+    vec2 dir = vec2(0.0);
+    float len = 0.0;
+    accumDir(dir, len, fp, true,  false, false, false, lb, le, lf, lg, lj);
+    accumDir(dir, len, fp, false, true,  false, false, lc, lf, lg, lh, lk);
+    accumDir(dir, len, fp, false, false, true,  false, lf, li, lj, lk, ln);
+    accumDir(dir, len, fp, false, false, false, true,  lg, lj, lk, ll, lo);
+
+    float dir2 = dot(dir, dir);
+    if (dir2 < 1e-8) {
+        dir = vec2(1.0, 0.0);
+        len = 0.0;
+    } else {
+        dir *= inversesqrt(dir2);
+    }
+    len = clamp(len, 0.0, 1.0);
+    len *= len;
+    float stretch = (dir.x * dir.x + dir.y * dir.y) / max(abs(dir.x), abs(dir.y));
+    vec2 len2 = vec2(1.0 + (stretch - 1.0) * len, 1.0 - 0.5 * len);
+    float lob = 0.5 + ((1.0 / 4.0 - 0.04) - 0.5) * len;
+    float clp = 1.0 / lob;
+
+    vec4 mn4 = min(min(f, g), min(j, k));
+    vec4 mx4 = max(max(f, g), max(j, k));
+
+    vec4 aC = vec4(0.0);
+    float aW = 0.0;
+    easuTap(aC, aW, vec2(0.0, -1.0) - fp, dir, len2, lob, clp, b);
+    easuTap(aC, aW, vec2(1.0, -1.0) - fp, dir, len2, lob, clp, c);
+    easuTap(aC, aW, vec2(-1.0, 1.0) - fp, dir, len2, lob, clp, i);
+    easuTap(aC, aW, vec2(0.0, 1.0) - fp,  dir, len2, lob, clp, j);
+    easuTap(aC, aW, vec2(0.0, 0.0) - fp,  dir, len2, lob, clp, f);
+    easuTap(aC, aW, vec2(-1.0, 0.0) - fp, dir, len2, lob, clp, e);
+    easuTap(aC, aW, vec2(1.0, 1.0) - fp,  dir, len2, lob, clp, k);
+    easuTap(aC, aW, vec2(2.0, 1.0) - fp,  dir, len2, lob, clp, l);
+    easuTap(aC, aW, vec2(2.0, 0.0) - fp,  dir, len2, lob, clp, h);
+    easuTap(aC, aW, vec2(1.0, 0.0) - fp,  dir, len2, lob, clp, g);
+    easuTap(aC, aW, vec2(1.0, 2.0) - fp,  dir, len2, lob, clp, o);
+    easuTap(aC, aW, vec2(0.0, 2.0) - fp,  dir, len2, lob, clp, n);
+
+    vec4 color = clamp(aC / max(aW, 1e-6), mn4, mx4);
+    imageStore(destination, dst, color);
+}
+#else
+
+vec4 cubicWeights(float t) {
+    float u = 1.0 - t;
+    return vec4(-0.5 * t * u * u, 1.0 - 2.5 * t * t + 1.5 * t * t * t,
+                1.0 - 2.5 * u * u + 1.5 * u * u * u, -0.5 * u * t * t);
+}
+
+vec3 rgbToYCoCg(vec3 c) {
+    return vec3( 0.25 * c.r + 0.5 * c.g + 0.25 * c.b,
+                 0.5  * c.r             - 0.5  * c.b,
+                -0.25 * c.r + 0.5 * c.g - 0.25 * c.b);
+}
+
+vec3 yCoCgToRgb(vec3 y) {
+    return vec3(y.x + y.y - y.z, y.x + y.z, y.x - y.y - y.z);
+}
+
+vec3 clipAabb(vec3 aabbMin, vec3 aabbMax, vec3 q) {
+    vec3 center = 0.5 * (aabbMax + aabbMin);
+    vec3 extents = 0.5 * (aabbMax - aabbMin) + vec3(1e-5);
+    vec3 disp = q - center;
+    vec3 unit = abs(disp / extents);
+    float maxComp = max(unit.x, max(unit.y, unit.z));
+    if (maxComp > 1.0) return center + disp / maxComp;
+    return q;
+}
+
+float readDepth(ivec2 pos) {
+    pos = clamp(pos, ivec2(0), p.content - 1);
+    float z = texelFetch(depth, p.depthOrigin + pos, 0).r;
+    if ((p.flags & 2u) != 0u) z = 1.0 - z;
+    return z;
 }
 
 void main() {
@@ -59,9 +237,9 @@ void main() {
     vec2 pixel = (vec2(dst) + 0.5) * ratio - 0.5 - p.jitter;
     ivec2 base = ivec2(floor(pixel));
     vec4 wx = cubicWeights(fract(pixel.x)), wy = cubicWeights(fract(pixel.y));
-    vec4 color = vec4(0), lo = vec4(3.4e38), hi = -lo;
+    vec4 color = vec4(0.0), lo = vec4(3.4e38), hi = -lo;
     for (int j = 0; j < 4; ++j) {
-        vec4 row = vec4(0);
+        vec4 row = vec4(0.0);
         for (int i = 0; i < 4; ++i) {
             vec4 value = fetchColor(base + ivec2(i - 1, j - 1));
             row += value * wx[i];
@@ -73,48 +251,90 @@ void main() {
         color += row * wy[j];
     }
     color = clamp(color, lo, hi);
-#if TEMPORAL
+
+    // 3x3 closest-depth velocity dilation and YCoCg neighborhood moments.
     ivec2 at = clamp(ivec2(floor(pixel + 0.5)), ivec2(0), p.content - 1);
-    float z = texelFetch(depth, p.depthOrigin + at, 0).r;
-    if ((p.flags & 2u) != 0u) z = 1.0 - z;
-    vec2 oldPos = vec2(dst) + texelFetch(motion, p.motionOrigin + at, 0).rg * p.motionScale / ratio;
-    if ((p.flags & 1u) != 0u && all(greaterThanEqual(oldPos, vec2(0))) &&
+    ivec2 bestAt = at;
+    float bestZ = readDepth(at);
+    vec3 m1 = vec3(0.0), m2 = vec3(0.0);
+    for (int j = -1; j <= 1; ++j) {
+        for (int i = -1; i <= 1; ++i) {
+            ivec2 np = clamp(at + ivec2(i, j), ivec2(0), p.content - 1);
+            float nz = readDepth(np);
+            if (nz < bestZ) {
+                bestZ = nz;
+                bestAt = np;
+            }
+            vec3 yc = rgbToYCoCg(fetchColor(np).rgb);
+            m1 += yc;
+            m2 += yc * yc;
+        }
+    }
+    m1 /= 9.0;
+    vec3 sigma = sqrt(max(m2 / 9.0 - m1 * m1, vec3(0.0)));
+
+    float z = bestZ;
+    vec2 velPx = texelFetch(motion, p.motionOrigin + bestAt, 0).rg * p.motionScale / ratio;
+    vec2 oldPos = vec2(dst) + velPx;
+    if ((p.flags & 1u) != 0u && all(greaterThanEqual(oldPos, vec2(0.0))) &&
         all(lessThanEqual(oldPos, vec2(grid.size.xy) - 1.0))) {
-        // History RGB is scene referred. Reject disoccluded taps separately
-        // before interpolating, including along moving depth boundaries.
-        vec3 sum = vec3(0);
-        float weight = 0.0;
-        for (int j = 0; j <= 1; ++j) for (int i = 0; i <= 1; ++i) {
-            ivec2 tap = ivec2(oldPos) + ivec2(i, j);
-            vec2 w = 1.0 - abs(vec2(tap) - oldPos);
-            vec4 prior = texelFetch(previous, min(tap, ivec2(grid.size.xy) - 1), 0);
-            if (abs(prior.a - z) <= 0.001 + 0.01 * z) {
-                sum += prior.rgb * w.x * w.y;
-                weight += w.x * w.y;
+        // Depth-aware bilinear 2x2 coverage + 4x4 Catmull-Rom refinement when
+        // all 4 central taps pass depth continuity.
+        ivec2 lim = ivec2(grid.size.xy) - 1;
+        ivec2 hBase = ivec2(floor(oldPos));
+        vec2 hf = oldPos - vec2(hBase);
+        vec3 biSum = vec3(0.0), hMin = vec3(3.4e38), hMax = -vec3(3.4e38);
+        float biWeight = 0.0;
+        int biValid = 0;
+        float zTol = 0.001 + 0.01 * z;
+        for (int j = 0; j <= 1; ++j) {
+            for (int i = 0; i <= 1; ++i) {
+                ivec2 tap = clamp(hBase + ivec2(i, j), ivec2(0), lim);
+                vec4 prior = texelFetch(previous, tap, 0);
+                if (abs(prior.a - z) <= zTol) {
+                    float w = (i == 0 ? 1.0 - hf.x : hf.x) * (j == 0 ? 1.0 - hf.y : hf.y);
+                    biSum += prior.rgb * w;
+                    biWeight += w;
+                    hMin = min(hMin, prior.rgb);
+                    hMax = max(hMax, prior.rgb);
+                    ++biValid;
+                }
             }
         }
-        if (weight > 0.0) {
+        if (biWeight > 0.0) {
+            vec3 sampled = biSum / biWeight;
+            if (biValid == 4) {
+                vec4 hwx = cubicWeights(hf.x), hwy = cubicWeights(hf.y);
+                vec3 cSum = vec3(0.0);
+                float cWeight = 0.0;
+                for (int j = 0; j < 4; ++j) {
+                    for (int i = 0; i < 4; ++i) {
+                        ivec2 tap = clamp(hBase + ivec2(i - 1, j - 1), ivec2(0), lim);
+                        vec4 prior = texelFetch(previous, tap, 0);
+                        float w = hwx[i] * hwy[j];
+                        if (abs(prior.a - z) <= zTol) {
+                            cSum += prior.rgb * w;
+                            cWeight += w;
+                        }
+                    }
+                }
+                if (cWeight > 0.5) sampled = clamp(cSum / cWeight, hMin, hMax);
+            }
             float gain = 1.0;
             if ((p.flags & 4u) != 0u) gain = max(texelFetch(exposure, ivec2(0), 0).r, 0.0001);
             if ((p.flags & 8u) != 0u) gain = 0.18 / max(dot(color.rgb, vec3(0.2126, 0.7152, 0.0722)), 0.01);
-            vec3 margin = 0.05 * (hi.rgb - lo.rgb) + vec3(0.01 / gain);
-            vec3 prior = clamp(sum / weight, lo.rgb - margin, hi.rgb + margin);
+            float gamma = mix(1.25, 0.85, clamp(length(velPx) * 0.25, 0.0, 1.0));
+            vec3 eps = vec3(0.01 / gain);
+            vec3 clippedY = clipAabb(m1 - gamma * sigma - eps, m1 + gamma * sigma + eps, rgbToYCoCg(sampled));
+            vec3 prior = max(yCoCgToRgb(clippedY), vec3(0.0));
             float mask = (p.flags & 16u) != 0u ? clamp(texelFetch(reactive, p.maskOrigin + at, 0).r, 0.0, 1.0) : 0.0;
-            color.rgb = mix(color.rgb, prior, 0.8 * weight * (1.0 - mask));
+            color.rgb = mix(color.rgb, prior, 0.8 * biWeight * (1.0 - mask));
         }
     }
     imageStore(nextFrame, dst, vec4(color.rgb, z));
     color.rgb *= p.preExposure;
-#else
-    if ((p.flags & 3u) == 1u) color.rgb *= color.rgb;
-    if ((p.flags & 3u) == 2u) color.rgb /= max(1.0 - abs(color.rgb), vec3(1e-7));
-#endif
-    // sRGB inputs are automatically decoded by the sampled image view.
-    // Storage image writes never encode sRGB, so write encoded UNORM bytes
-    // before copying them into the actual destination.
-    if ((p.flags & 32u) != 0u) {
-        vec3 encoded = 1.055 * pow(max(color.rgb, vec3(0)), vec3(1.0 / 2.4)) - 0.055;
-        color.rgb = mix(12.92 * color.rgb, encoded, greaterThan(color.rgb, vec3(0.0031308)));
-    }
+    if ((p.flags & 32u) != 0u) color.rgb = encodeSrgb(color.rgb);
     imageStore(destination, dst, color);
 }
+#endif
+#endif
