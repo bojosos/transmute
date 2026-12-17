@@ -73,7 +73,9 @@ struct InterfaceBuffer {
         std::uint32_t id{}, count{1}, offset{}, stride{8};
         bool pointer{true};
         TypeSpelling type;                 // data members
-        BufferBinding::Argument::Resource resource{BufferBinding::Argument::Resource::data};   // texture / sampler IDs
+        BufferBinding::Argument::Resource resource{BufferBinding::Argument::Resource::data};   // texture / sampler / accel IDs
+        std::vector<Argument> nested;
+        std::uint32_t nested_length{}, nested_alignment{};
     };
     bool argument_buffer{};
     std::vector<Argument> arguments;

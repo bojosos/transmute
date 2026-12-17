@@ -110,6 +110,16 @@ uint __msl_rq_inst_id(uint slot);
 uint __msl_rq_inst_custom_id(uint slot);
 __msl_float3 __msl_rq_obj_to_world_col(uint slot, uint col);
 __msl_float3 __msl_rq_world_to_obj_col(uint slot, uint col);
+uint __msl_rq_candidate_type(uint slot);
+void __msl_rq_confirm(uint slot);
+void __msl_rq_generate_intersection(uint slot, float t);
+float __msl_rq_candidate_t(uint slot);
+__msl_float2 __msl_rq_candidate_bary(uint slot);
+uint __msl_rq_candidate_prim_id(uint slot);
+uint __msl_rq_candidate_geom_id(uint slot);
+uint __msl_rq_candidate_inst_id(uint slot);
+uint __msl_rq_candidate_inst_custom_id(uint slot);
+bool __msl_rq_candidate_front_face(uint slot);
 
 // Metal 3 object and mesh shaders (SPV_EXT_mesh_shader).
 __local void* __msl_payload_ptr(ulong size) __attribute__((const));

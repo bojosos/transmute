@@ -19,7 +19,7 @@ namespace alchemy::msl::detail {
 namespace {
 
 constexpr std::uint32_t format_magic = 0x4c534d41;   // "AMSL"
-constexpr std::uint32_t format_version = 5;   // 2: BufferBinding::arguments; 3: Reflection::patch; 4: sampler compare bindings; 5: RT + mesh
+constexpr std::uint32_t format_version = 6;   // 2: BufferBinding::arguments; 3: Reflection::patch; 4: sampler compare bindings; 5: RT + mesh; 6: nested argbufs
 
 // One description of every field, used by both directions.
 struct Writer {
@@ -95,6 +95,7 @@ template<typename A> void io(A& a, Type& v) {
 template<typename A> void io(A& a, Descriptor& v) { io(a, v.set); io(a, v.binding); io(a, v.type); io(a, v.count); }
 template<typename A> void io(A& a, BufferBinding::Argument& v) {
     io(a, v.name); io(a, v.id); io(a, v.count); io(a, v.offset); io(a, v.stride); io(a, v.pointer); io(a, v.type); io(a, v.resource);
+    io(a, v.nested); io(a, v.nested_length); io(a, v.nested_alignment);
 }
 template<typename A> void io(A& a, BufferBinding& v) {
     io(a, v.index); io(a, v.name); io(a, v.space); io(a, v.access); io(a, v.type); io(a, v.reference);

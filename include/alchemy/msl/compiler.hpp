@@ -140,6 +140,7 @@ inline constexpr std::uint32_t bindless_sampled_image_binding = 0;
 inline constexpr std::uint32_t bindless_storage_image_binding = 1;
 inline constexpr std::uint32_t bindless_sampler_binding = 2;
 inline constexpr std::uint32_t bindless_compare_sampler_binding = 3;
+inline constexpr std::uint32_t bindless_acceleration_structure_binding = 4;
 inline constexpr std::uint32_t maximum_buffers = 31;     // [[buffer(0..30)]]
 inline constexpr std::uint32_t maximum_textures = 128;
 inline constexpr std::uint32_t maximum_samplers = 16;
@@ -247,15 +248,17 @@ struct BufferBinding {
     // and sampler members (M2) are MTLResourceIDs (8 bytes): the shader indexes
     // the bindless set (bindless_descriptor_set) with them.
     struct Argument {
-        enum class Resource : std::uint32_t { data, texture, sampler };
+        enum class Resource : std::uint32_t { data, texture, sampler, acceleration_structure };
         std::string name;
         std::uint32_t id{};               // [[id(n)]]; an array takes ids id .. id + count - 1
         std::uint32_t count{1};           // elements of an array member
         std::uint32_t offset{};           // byte offset of element 0
         std::uint32_t stride{8};          // bytes between elements
         bool pointer{true};               // a buffer pointer, else constant data of `type` or a resource
-        Resource resource{Resource::data};   // texture / sampler: an MTLResourceID (pointer is false)
+        Resource resource{Resource::data};   // texture / sampler / acceleration_structure: an MTLResourceID (pointer is false)
         std::uint32_t type{};             // data element type (index into Reflection::types)
+        std::vector<Argument> nested;     // nested argument buffer struct (pointer or inline)
+        std::uint32_t nested_length{}, nested_alignment{};
     };
     std::vector<Argument> arguments;
     std::uint32_t argument_length{}, argument_alignment{};   // the struct's size and alignment

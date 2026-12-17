@@ -472,7 +472,7 @@ private:
     std::uint64_t payload_bytes_{};
     std::uint32_t payload_var_{};
     std::uint32_t obj_grid_var_{};
-    std::uint32_t rq_var_{};
+    std::map<std::uint32_t, std::uint32_t> rq_vars_;
     std::map<std::uint32_t, std::uint32_t> accel_vars_;
     std::set<std::uint32_t> used_accels_;
     std::uint32_t mesh_per_vertex_var_{};
@@ -1300,12 +1300,17 @@ private:
     // True for the threads of a non-uniform dispatchThreads: grid that Metal
     // never runs (some thread_position_in_grid component >= threads_per_grid).
     std::uint32_t kernel_outside_grid() {
-        if (entry_.stage != Stage::kernel) fail("kernel grid guard outside a kernel");
-        const auto uvec3 = t_vec(t_u32(), 3);
+        if (entry_.stage != Stage::kernel && entry_.stage != Stage::object && entry_.stage != Stage::mesh)
+            fail("kernel grid guard outside a kernel/object/mesh shader");
         const auto position = builtin_input(Builtin::thread_position_in_grid, irm_.vector(irm_.integer(32), 3));
         const auto outside = value_op(sop::Any, t_bool(),
             {value_op(sop::UGreaterThanEqual, t_vec(t_bool(), 3), {position, grid_member(0)})});
-        const auto non_uniform = value_op(sop::INotEqual, t_bool(), {grid_member(1), c_u32(0)});
+        std::uint32_t non_uniform_word = grid_member(1);
+        if (entry_.stage == Stage::object)
+            non_uniform_word = value_op(sop::BitwiseAnd, t_u32(), {non_uniform_word, c_u32(1)});
+        else if (entry_.stage == Stage::mesh)
+            non_uniform_word = value_op(sop::BitwiseAnd, t_u32(), {non_uniform_word, c_u32(2)});
+        const auto non_uniform = value_op(sop::INotEqual, t_bool(), {non_uniform_word, c_u32(0)});
         return value_op(sop::LogicalAnd, t_bool(), {non_uniform, outside});
     }
 
@@ -1578,6 +1583,7 @@ private:
     std::map<std::uint32_t, ImageInfo> bindless_images_;   // kind -> image type and runtime-array variable
     std::uint32_t bindless_sampler_var_{};
     std::uint32_t bindless_compare_sampler_var_{};
+    std::uint32_t bindless_accel_var_{};
     bool reflection_bindless_{};
     bool atomic_texture_op_{};   // lower_texture is lowering a texture atomic
     void bindless_used(bool storage) {
@@ -1586,6 +1592,11 @@ private:
         m_.capability(spv::capability::ShaderNonUniform);
         m_.capability(storage ? spv::capability::StorageImageArrayNonUniformIndexing
                               : spv::capability::SampledImageArrayNonUniformIndexing);
+    }
+    void bindless_accel_used() {
+        reflection_bindless_ = true;
+        m_.capability(spv::capability::RuntimeDescriptorArray);
+        m_.capability(spv::capability::ShaderNonUniform);
     }
     std::set<std::uint32_t> non_uniform_ids_;   // bindless images and samplers (and what is made of them)
     std::uint32_t non_uniform(std::uint32_t id) {
@@ -1645,6 +1656,26 @@ private:
         const auto pointer = non_uniform(value_op(sop::AccessChain, m_.type_pointer(spv::storage::UniformConstant, sampler_type),
                                                   {var, index}));
         return non_uniform(value_op(sop::Load, sampler_type, {pointer}));
+    }
+    std::uint32_t bindless_accel(Value* handle) {
+        m_.extension("SPV_KHR_ray_query");
+        m_.capability(spv::capability::RayQueryKHR);
+        const auto as_type = m_.type_acceleration_structure();
+        if (!bindless_accel_var_) {
+            const auto array = m_.type_runtime_array(as_type);
+            bindless_accel_var_ = m_.variable(m_.type_pointer(spv::storage::UniformConstant, array), spv::storage::UniformConstant);
+            m_.decorate(bindless_accel_var_, spv::decoration::DescriptorSet, {bindless_descriptor_set});
+            m_.decorate(bindless_accel_var_, spv::decoration::Binding, {bindless_acceleration_structure_binding});
+            m_.name(bindless_accel_var_, "bindless.acceleration_structures");
+            interface_.push_back(bindless_accel_var_);
+        }
+        bindless_accel_used();
+        auto index = id_of(handle);
+        if (handle->type && scalar_bits(handle->type) == 64) index = value_op(sop::UConvert, t_u32(), {index});
+        index = non_uniform(value_op(sop::CopyObject, t_u32(), {index}));
+        const auto pointer = non_uniform(value_op(sop::AccessChain, m_.type_pointer(spv::storage::UniformConstant, as_type),
+                                                  {bindless_accel_var_, index}));
+        return non_uniform(value_op(sop::Load, as_type, {pointer}));
     }
 
     // Resolves a texture handle operand to (binding, image id loaded from the variable).
@@ -2945,14 +2976,16 @@ private:
     }
 
     // ---- ray query (SPV_KHR_ray_query) ------------------------------------------------------
-    std::uint32_t ray_query_var() {
-        if (!rq_var_) {
+    std::uint32_t ray_query_var(std::uint32_t slot) {
+        auto& var = rq_vars_[slot];
+        if (!var) {
             m_.extension("SPV_KHR_ray_query");
             m_.capability(spv::capability::RayQueryKHR);
             const auto rq_type = m_.type_ray_query();
-            rq_var_ = m_.variable(m_.type_pointer(spv::storage::Function, rq_type), spv::storage::Function);
+            var = m_.variable(m_.type_pointer(spv::storage::Function, rq_type), spv::storage::Function);
+            m_.name(var, "rq_" + std::to_string(slot));
         }
-        return rq_var_;
+        return var;
     }
 
     std::uint32_t accel_var(std::uint32_t index) {
@@ -2973,11 +3006,16 @@ private:
 
     void lower_ray_query(std::string_view name, Value* v, std::uint32_t type) {
         const auto& ops = v->operands;
-        const auto rq = ray_query_var();
+        const auto slot_const = maybe_const(ops[0]);
+        if (!slot_const) fail("ray query slot must be a compile-time constant");
+        const auto rq = ray_query_var(static_cast<std::uint32_t>(*slot_const));
+        const auto candidate = c_u32(0);   // RayQueryCandidateIntersectionKHR
         const auto committed = c_u32(1);   // RayQueryCommittedIntersectionKHR
         if (name == "__msl_rq_init") {
-            const auto accel_index = static_cast<std::uint32_t>(const_int(ops[1]));
-            const auto as_val = value_op(sop::Load, m_.type_acceleration_structure(), {accel_var(accel_index)});
+            const auto as_val = loaded_handle(ops[1])
+                ? bindless_accel(ops[1])
+                : value_op(sop::Load, m_.type_acceleration_structure(),
+                           {accel_var(static_cast<std::uint32_t>(const_int(ops[1])))});
             m_.emit(sop::RayQueryInitializeKHR, {rq, as_val, id_of(ops[2]), id_of(ops[3]), id_of(ops[4]),
                                                  id_of(ops[5]), id_of(ops[6]), id_of(ops[7])});
             return;
@@ -3012,6 +3050,28 @@ private:
                                                                 : sop::RayQueryGetIntersectionWorldToObjectKHR;
             const auto mat = value_op(op, mat4x3, {rq, committed});
             return bind(v, value_op(sop::CompositeExtract, v3f, {mat, col}));
+        }
+        if (name == "__msl_rq_candidate_type") return bind(v, value_op(sop::RayQueryGetIntersectionTypeKHR, t_u32(), {rq, candidate}));
+        if (name == "__msl_rq_confirm") { m_.emit(sop::RayQueryConfirmIntersectionKHR, {rq}); return; }
+        if (name == "__msl_rq_generate_intersection") {
+            m_.emit(sop::RayQueryGenerateIntersectionKHR, {rq, id_of(ops[1])});
+            return;
+        }
+        if (name == "__msl_rq_candidate_t") return bind(v, value_op(sop::RayQueryGetIntersectionTKHR, t_f32(), {rq, candidate}));
+        if (name == "__msl_rq_candidate_bary")
+            return bind(v, value_op(sop::RayQueryGetIntersectionBarycentricsKHR, t_vec(t_f32(), 2), {rq, candidate}));
+        if (name == "__msl_rq_candidate_prim_id")
+            return bind(v, value_op(sop::RayQueryGetIntersectionPrimitiveIndexKHR, t_u32(), {rq, candidate}));
+        if (name == "__msl_rq_candidate_geom_id")
+            return bind(v, value_op(sop::RayQueryGetIntersectionGeometryIndexKHR, t_u32(), {rq, candidate}));
+        if (name == "__msl_rq_candidate_inst_id")
+            return bind(v, value_op(sop::RayQueryGetIntersectionInstanceIdKHR, t_u32(), {rq, candidate}));
+        if (name == "__msl_rq_candidate_inst_custom_id")
+            return bind(v, value_op(sop::RayQueryGetIntersectionInstanceCustomIndexKHR, t_u32(), {rq, candidate}));
+        if (name == "__msl_rq_candidate_front_face") {
+            const auto b = value_op(sop::RayQueryGetIntersectionFrontFaceKHR, t_bool(), {rq, candidate});
+            if (v->type->is_int() && v->type->bits == 1) return bind(v, b);
+            return bind(v, value_op(sop::Select, type, {b, c_u32(1), c_u32(0)}));
         }
         fail("unsupported ray query intrinsic " + std::string(name));
     }
@@ -3602,7 +3662,7 @@ private:
             binding.index_function_constant = b.index_constant;
             binding.used = b.index_constant ? dynamic_buffer_index_ : used_buffer_slots_.count(b.index) != 0;
             binding.argument_buffer = b.argument_buffer;
-            for (const auto& a : b.arguments) {
+            const auto copy_arg = [&](const auto& self, const InterfaceBuffer::Argument& a) -> BufferBinding::Argument {
                 BufferBinding::Argument argument;
                 argument.name = a.name;
                 argument.id = a.id;
@@ -3611,9 +3671,14 @@ private:
                 argument.stride = a.stride;
                 argument.pointer = a.pointer;
                 argument.resource = a.resource;
-                if (!a.pointer && a.resource == BufferBinding::Argument::Resource::data) argument.type = add_reflection_type(r, a.type);
-                binding.arguments.push_back(std::move(argument));
-            }
+                if (!a.pointer && a.nested.empty() && a.resource == BufferBinding::Argument::Resource::data)
+                    argument.type = add_reflection_type(r, a.type);
+                for (const auto& child : a.nested) argument.nested.push_back(self(self, child));
+                argument.nested_length = a.nested_length;
+                argument.nested_alignment = a.nested_alignment;
+                return argument;
+            };
+            for (const auto& a : b.arguments) binding.arguments.push_back(copy_arg(copy_arg, a));
             binding.argument_length = b.argument_length;
             binding.argument_alignment = b.argument_alignment;
             r.buffers.push_back(std::move(binding));

@@ -1511,7 +1511,10 @@ private:
     // layout, computed here with the MSL size rules and checked against
     // clang's by static_asserts in the wrappers. false when the struct has no
     // [[id]] member; anything else in it is an error (`failed`).
-    bool buffer_argument_buffer(const StructDef& def, InterfaceBuffer& buffer, bool& failed) {
+    bool layout_argument_struct(const StructDef& def, std::vector<InterfaceBuffer::Argument>& out_args,
+                                std::uint32_t& out_length, std::uint32_t& out_alignment,
+                                bool& failed, int depth, std::ostringstream& checks) {
+        if (depth > 8) return false;
         bool any = false;
         for (const auto& member : def.members) any = any || find_attribute(member.attributes, "id");
         if (!any) return false;
@@ -1524,8 +1527,14 @@ private:
             default: return 4;
             }
         };
+        auto strip_qualifiers = [](std::string s) {
+            for (const auto* word : {"constant ", "device ", "const ", "struct ", "__global ", "__constant ", "volatile "}) {
+                for (std::size_t at; (at = s.find(word)) != std::string::npos;) s.erase(at, std::string_view(word).size());
+            }
+            while (!s.empty() && s.back() == ' ') s.pop_back();
+            return s;
+        };
         std::uint32_t offset = 0, alignment = 1;
-        std::ostringstream checks;
         for (const auto& member : def.members) {
             const auto* id = find_attribute(member.attributes, "id");
             const auto value = id && !id->args.empty() ? evaluate_integer(id->args[0]) : std::nullopt;
@@ -1558,12 +1567,31 @@ private:
             std::uint32_t size = 8, align = 8;
             argument.pointer = !type.empty() && type.back() == '*';
             const bool texture = type.rfind("texture", 0) == 0 || type.rfind("depth", 0) == 0;
-            if (texture || type == "sampler") {
-                // An MTLResourceID (8 bytes): the bindless slot of the texture or sampler.
+            const bool accel = !argument.pointer && is_acceleration_structure_type(resolve_alias_text(type));
+            if (texture || type == "sampler" || accel) {
+                // An MTLResourceID (8 bytes): the bindless slot of the resource.
                 argument.pointer = false;
                 argument.resource = texture ? BufferBinding::Argument::Resource::texture
+                                  : accel   ? BufferBinding::Argument::Resource::acceleration_structure
                                             : BufferBinding::Argument::Resource::sampler;
-            } else if (!argument.pointer) {
+            } else if (argument.pointer) {
+                std::string pointee = strip_qualifiers(member.type);
+                if (const auto star = pointee.rfind('*'); star != std::string::npos) pointee.resize(star);
+                pointee = strip_qualifiers(pointee);
+                if (const auto* nested_def = find_struct(pointee); nested_def && nested_def != &def) {
+                    bool nested_failed = false;
+                    std::uint32_t nlen{}, nalign{};
+                    std::vector<InterfaceBuffer::Argument> nargs;
+                    if (layout_argument_struct(*nested_def, nargs, nlen, nalign, nested_failed, depth + 1, checks)) {
+                        argument.nested = std::move(nargs);
+                        argument.nested_length = nlen;
+                        argument.nested_alignment = nalign;
+                    } else if (nested_failed) {
+                        failed = true;
+                        return false;
+                    }
+                }
+            } else {
                 argument.type = resolve_spelling(member.type);
                 const auto& t = argument.type;
                 const auto element = scalar_size(t.scalar);
@@ -1575,12 +1603,27 @@ private:
                 } else if (t.kind == Type::Kind::matrix) {
                     align = element * (t.components == 3 ? 4 : t.components);
                     size = align * t.columns;
+                } else if (const auto* nested_def = find_struct(strip_qualifiers(member.type));
+                           nested_def && nested_def != &def) {
+                    bool nested_failed = false;
+                    std::uint32_t nlen{}, nalign{};
+                    std::vector<InterfaceBuffer::Argument> nargs;
+                    if (!layout_argument_struct(*nested_def, nargs, nlen, nalign, nested_failed, depth + 1, checks)) {
+                        if (nested_failed) failed = true;
+                        else fail("of struct type '" + member.type + "' has no [[id(n)]] members");
+                        return false;
+                    }
+                    argument.nested = std::move(nargs);
+                    argument.nested_length = nlen;
+                    argument.nested_alignment = nalign;
+                    size = nlen;
+                    align = nalign;
                 } else {
                     fail("of type '" + member.type + "' is unsupported (argument buffers hold buffer pointers, "
-                         "textures, samplers and scalar/vector/matrix data here)");
+                         "textures, samplers, acceleration structures, nested argument structs and scalar/vector/matrix data here)");
                     return false;
                 }
-                if (!element) { fail("has an unknown scalar type"); return false; }
+                if (argument.nested.empty() && !element) { fail("has an unknown scalar type"); return false; }
             }
             offset = (offset + align - 1) / align * align;
             argument.offset = offset;
@@ -1589,13 +1632,20 @@ private:
             alignment = std::max(alignment, align);
             checks << "static_assert(__builtin_offsetof(::" << def.qualified << ", " << member.name << ") == "
                    << argument.offset << ", \"argument buffer layout: " << def.name << "::" << member.name << "\");\n";
-            buffer.arguments.push_back(std::move(argument));
+            out_args.push_back(std::move(argument));
         }
-        buffer.argument_buffer = true;
-        buffer.argument_alignment = alignment;
-        buffer.argument_length = (offset + alignment - 1) / alignment * alignment;
-        checks << "static_assert(sizeof(::" << def.qualified << ") == " << buffer.argument_length
+        out_alignment = alignment;
+        out_length = (offset + alignment - 1) / alignment * alignment;
+        checks << "static_assert(sizeof(::" << def.qualified << ") == " << out_length
                << ", \"argument buffer size: " << def.name << "\");\n";
+        return true;
+    }
+
+    bool buffer_argument_buffer(const StructDef& def, InterfaceBuffer& buffer, bool& failed) {
+        std::ostringstream checks;
+        if (!layout_argument_struct(def, buffer.arguments, buffer.argument_length, buffer.argument_alignment, failed, 0, checks))
+            return false;
+        buffer.argument_buffer = true;
         wrappers_ << checks.str();
         return true;
     }
@@ -2102,7 +2152,9 @@ private:
         }
         // Call and outputs.
         const bool returns = !pending.return_type.empty() && pending.return_type != "void";
-        body << "    " << (returns ? "auto __r = " : "") << qualified << pending.name << '(';
+        const bool guard_mesh = (entry.stage == Stage::object || entry.stage == Stage::mesh) && !returns;
+        body << "    " << (guard_mesh ? "if (!__msl_kernel_outside_grid()) " : "")
+             << (returns ? "auto __r = " : "") << qualified << pending.name << '(';
         for (std::size_t a = 0; a < args.size(); ++a) body << (a ? ", " : "") << args[a];
         body << ");\n";
         if (returns) outputs(entry, pending.return_type, body);

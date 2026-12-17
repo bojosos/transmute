@@ -1336,6 +1336,49 @@ fragment float4 dual_f(texture2d<float> c [[texture(0)]], depth2d<float> d [[tex
                 "ray_query acceleration_structure reflection");
         require(spirv_has_opcode(k.spirv, 4472) && spirv_has_opcode(k.spirv, 4473) && spirv_has_opcode(k.spirv, 4477),
                 "ray_query SPIR-V emits OpTypeRayQueryKHR, OpRayQueryInitializeKHR, OpRayQueryProceedKHR");
+        // Nested argument buffer (pointer + inline) + bindless acceleration_structure + intersection_query.
+        const auto rt_adv = msl::compile(
+            "#include <metal_stdlib>\n"
+            "#include <metal_raytracing>\n"
+            "using namespace metal;\n"
+            "using namespace metal::raytracing;\n"
+            "struct Inner { float scale [[id(0)]]; uint bias [[id(1)]]; };\n"
+            "struct Outer {\n"
+            "    device float* out [[id(0)]];\n"
+            "    constant Inner* ptr [[id(1)]];\n"
+            "    Inner inline_inner [[id(2)]];\n"
+            "    instance_acceleration_structure tlas [[id(3)]];\n"
+            "};\n"
+            "kernel void trace_adv(constant Outer& a [[buffer(0)]]) {\n"
+            "    ray r(float3(0.0f), float3(0.0f, 0.0f, 1.0f), 0.01f, 100.0f);\n"
+            "    intersection_params p; p.accept_any_intersection(true);\n"
+            "    intersector<triangle_data, instancing> isect;\n"
+            "    auto hit = isect.intersect(r, a.tlas, p, 0xffu);\n"
+            "    intersection_query<triangle_data, instancing> q1(r, a.tlas, p);\n"
+            "    intersection_query<triangle_data, instancing> q2(r, a.tlas, p);\n"
+            "    while (q1.next()) {\n"
+            "        if (q1.get_candidate_intersection_type() == intersection_type::triangle)\n"
+            "            q1.commit_triangle_intersection();\n"
+            "        else\n"
+            "            q1.commit_bounding_box_intersection(1.5f);\n"
+            "    }\n"
+            "    while (q2.next()) { q2.abort(); }\n"
+            "    a.out[0] = (hit.distance + q1.get_committed_distance() + q2.get_committed_distance()) * a.ptr->scale + float(a.inline_inner.bias);\n"
+            "}\n",
+            msl::CompileOptions{});
+        require(rt_adv.success(), "nested argbuf + bindless accel + intersection_query: " + msl::format_diagnostics(rt_adv.diagnostics));
+        const auto& ka = function(rt_adv, "trace_adv");
+        validate_spirv(ka.spirv, "rt_adv.trace_adv");
+        const auto& ob = buffer(ka.reflection, 0);
+        using Resource = msl::BufferBinding::Argument::Resource;
+        require(ka.reflection.bindless && ob.arguments.size() == 4 &&
+                    ob.arguments[1].pointer && ob.arguments[1].nested.size() == 2 &&
+                    !ob.arguments[2].pointer && ob.arguments[2].nested.size() == 2 &&
+                    ob.arguments[3].resource == Resource::acceleration_structure &&
+                    ob.arguments[3].offset == 24 && ob.argument_length == 32,
+                "nested argbuf and bindless acceleration_structure reflection");
+        require(spirv_has_opcode(ka.spirv, 4475) && spirv_has_opcode(ka.spirv, 4476),
+                "intersection_query emits OpRayQueryGenerateIntersectionKHR and OpRayQueryConfirmIntersectionKHR");
     }
     {
         // Metal 3 object + mesh shaders (SPV_EXT_mesh_shader).

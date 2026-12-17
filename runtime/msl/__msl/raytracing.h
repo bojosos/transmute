@@ -86,8 +86,9 @@ struct intersection_params {
 };
 
 template<typename... Tags>
-struct acceleration_structure {
+struct alignas(8) acceleration_structure {
     uint __h{0u};
+    uint __hi{0u};
 };
 
 using primitive_acceleration_structure = acceleration_structure<>;
@@ -140,8 +141,22 @@ struct intersector {
 
     template<typename... AccelTags>
     result_type intersect(ray r, acceleration_structure<AccelTags...> accel, uint mask = 0xffu) const {
-        __msl_rq_init(0u, accel.__h, __flags, mask, r.origin.v, r.min_distance, r.direction.v, r.max_distance);
-        while (__msl_rq_proceed(0u)) {}
+        return __trace(r, accel, __flags, mask);
+    }
+
+    template<typename... AccelTags>
+    result_type intersect(ray r, acceleration_structure<AccelTags...> accel, intersection_params params,
+                          uint mask = 0xffu) const {
+        return __trace(r, accel, __flags | params.__flags, mask);
+    }
+
+private:
+    template<typename... AccelTags>
+    static result_type __trace(ray r, acceleration_structure<AccelTags...> accel, uint flags, uint mask) {
+        __msl_rq_init(0u, accel.__h, flags, mask, r.origin.v, r.min_distance, r.direction.v, r.max_distance);
+        while (__msl_rq_proceed(0u)) {
+            if (__msl_rq_candidate_type(0u) == 0u) __msl_rq_confirm(0u);
+        }
         result_type out;
         const uint ty = __msl_rq_type(0u);
         out.type = ty == 1u ? intersection_type::triangle
@@ -167,6 +182,67 @@ struct intersector {
                 float3(__msl_rq_world_to_obj_col(0u, 3u)));
         }
         return out;
+    }
+};
+
+template<typename... Tags>
+struct intersection_query {
+    uint __slot;
+
+    intersection_query(uint slot = __builtin_LINE()) : __slot(slot) {}
+
+    template<typename... AccelTags>
+    intersection_query(ray r, acceleration_structure<AccelTags...> accel, intersection_params params = {},
+                       uint mask = 0xffu, uint slot = __builtin_LINE()) : __slot(slot) {
+        reset(r, accel, params, mask);
+    }
+
+    template<typename... AccelTags>
+    void reset(ray r, acceleration_structure<AccelTags...> accel, intersection_params params = {},
+               uint mask = 0xffu) {
+        __msl_rq_init(__slot, accel.__h, params.__flags, mask, r.origin.v, r.min_distance, r.direction.v, r.max_distance);
+    }
+
+    bool next() { return __msl_rq_proceed(__slot); }
+    void abort() { __msl_rq_terminate(__slot); }
+    void commit_triangle_intersection() { __msl_rq_confirm(__slot); }
+    void commit_bounding_box_intersection(float distance) { __msl_rq_generate_intersection(__slot, distance); }
+
+    intersection_type get_candidate_intersection_type() const {
+        return __msl_rq_candidate_type(__slot) == 0u ? intersection_type::triangle : intersection_type::bounding_box;
+    }
+    float get_candidate_triangle_distance() const { return __msl_rq_candidate_t(__slot); }
+    float2 get_candidate_triangle_barycentric_coord() const { return float2(__msl_rq_candidate_bary(__slot)); }
+    bool is_candidate_triangle_front_facing() const { return __msl_rq_candidate_front_face(__slot); }
+    uint get_candidate_primitive_id() const { return __msl_rq_candidate_prim_id(__slot); }
+    uint get_candidate_geometry_id() const { return __msl_rq_candidate_geom_id(__slot); }
+    uint get_candidate_instance_id() const { return __msl_rq_candidate_inst_id(__slot); }
+    uint get_candidate_user_instance_id() const { return __msl_rq_candidate_inst_custom_id(__slot); }
+
+    intersection_type get_committed_intersection_type() const {
+        const uint ty = __msl_rq_type(__slot);
+        return ty == 1u ? intersection_type::triangle
+             : ty == 2u ? intersection_type::bounding_box
+                        : intersection_type::none;
+    }
+    float get_committed_distance() const { return __msl_rq_t(__slot); }
+    float2 get_committed_triangle_barycentric_coord() const { return float2(__msl_rq_bary(__slot)); }
+    bool is_committed_triangle_front_facing() const { return __msl_rq_front_face(__slot); }
+    uint get_committed_primitive_id() const { return __msl_rq_prim_id(__slot); }
+    uint get_committed_geometry_id() const { return __msl_rq_geom_id(__slot); }
+    uint get_committed_instance_id() const { return __msl_rq_inst_id(__slot); }
+    uint get_committed_user_instance_id() const { return __msl_rq_inst_custom_id(__slot); }
+    float4x3 get_committed_object_to_world_transform() const {
+        return float4x3(float3(__msl_rq_obj_to_world_col(__slot, 0u)),
+                        float3(__msl_rq_obj_to_world_col(__slot, 1u)),
+                        float3(__msl_rq_obj_to_world_col(__slot, 2u)),
+                        float3(__msl_rq_obj_to_world_col(__slot, 3u)));
+    }
+    float4x3 get_committed_world_to_object_transform() const {
+        return float4x3(float3(__msl_rq_world_to_obj_col(__slot, 0u)),
+                        float3(__msl_rq_world_to_obj_col(__slot, 1u)),
+                        float3(__msl_rq_world_to_obj_col(__slot, 2u)),
+                        float3(__msl_rq_world_to_obj_col(__slot, 3u)));
     }
 };
 
