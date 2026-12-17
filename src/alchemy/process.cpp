@@ -52,20 +52,41 @@ bool auto_fork_executable(const MachOImage& image) {
     if (image.architecture() != MachOArchitecture::arm64 || image.flat_namespace()) return false;
     const auto mode = host::process::environment("ALCHEMY_FORK_MODE");
     if (mode && *mode != "auto") return false;
-    for (const auto& dependency : image.dependencies())
-        if (dependency.install_name != "/usr/lib/libSystem.B.dylib") return false;
+    bool uses_objc = false;
+    bool links_foundation = false;
+    for (const auto& dependency : image.dependencies()) {
+        if (dependency.install_name == "/usr/lib/libSystem.B.dylib") continue;
+        if (dependency.install_name == "/usr/lib/libobjc.A.dylib") { uses_objc = true; continue; }
+        if (dependency.install_name == "/System/Library/Frameworks/Foundation.framework/Versions/C/Foundation") {
+            uses_objc = true;
+            links_foundation = true;
+            continue;
+        }
+        return false;
+    }
     for (const auto& segment : image.segments())
-        for (const auto& section : segment.sections)
-            if (section.name.starts_with("__objc_") || section.name.starts_with("__swift")) return false;
-    // Explicit auto also covers lookup through dlsym. Without an override,
-    // require a real import, including a bind from -undefined dynamic_lookup.
+        for (const auto& section : segment.sections) {
+            if (section.name.starts_with("__swift")) return false;
+            if (section.name.starts_with("__objc_")) uses_objc = true;
+        }
+    // Explicit auto also covers lookup through dlsym (for plain libSystem). Without
+    // an override, require a real import, including a bind from -undefined dynamic_lookup.
+    // An incidental Foundation link (e.g. only referencing NSObject) stays eligible;
+    // binaries importing real Foundation/CF classes or functions stay on fork emulation.
     bool imports_fork = false;
     for (const auto& item : image.imports()) {
-        if (item.symbol.starts_with("_OBJC_") || item.symbol.starts_with("_objc_") ||
-            item.symbol.starts_with("__objc_") || item.symbol.starts_with("_swift_") ||
-            item.symbol.starts_with("_$s")) return false;
-        if (item.symbol == "_fork" || item.symbol == "_forkpty") imports_fork = true;
+        const std::string_view sym = item.symbol;
+        if (sym.starts_with("_swift_") || sym.starts_with("_$s")) return false;
+        if (links_foundation) {
+            if (sym.starts_with("_NS") || sym.starts_with("_CF")) return false;
+            if ((sym.starts_with("_OBJC_CLASS_$_") && sym != "_OBJC_CLASS_$_NSObject") ||
+                (sym.starts_with("_OBJC_METACLASS_$_") && sym != "_OBJC_METACLASS_$_NSObject")) return false;
+        }
+        if (sym.starts_with("_OBJC_") || sym.starts_with("_objc_") ||
+            sym.starts_with("__objc_")) uses_objc = true;
+        if (sym == "_fork" || sym == "_forkpty") imports_fork = true;
     }
+    if (uses_objc) return imports_fork;
     return mode.has_value() || imports_fork;
 }
 
@@ -525,7 +546,7 @@ ProcessResult run_program(const std::filesystem::path& executable,
 #endif
     perf::phase("load main image and dependencies: start");
     static_cast<void>(loader.load_main(std::move(image)));   // parsed once, above
-    if (fork_resume || host::process::environment("ALCHEMY_FORK_MODE") == "process")
+    if (fork_resume || context.auto_process_fork || host::process::environment("ALCHEMY_FORK_MODE") == "process")
         providers.objc.prepare_process_fork();
     perf::phase("load main image and dependencies: done (mapped, bound, fixed up, ObjC prepared)");
     // The environment as the guest sees it (DarwinServices normalized PATH and temporary paths).
