@@ -669,6 +669,40 @@ void virtual_gamepad_hid_gc_haptics(Fixture& f) {
     pump_mode("SDLHotplug");
     require(hid_removed.load() == 1, "IOHIDManager removal callback fired");
     require(f.cf.length(f.send(f.cls("GCController"), "controllers")) == 0, "GCController list emptied after disconnect");
+
+    // 5. DualSense & DualShock 4 profile subclasses, adaptive triggers, light, motion,
+    // microGamepad, setStateFromExtendedGamepad:, GCKeyboard, and GCMouse.
+    input::GamepadInfo ds5_info{};
+    ds5_info.vendor_id = 0x054CU;
+    ds5_info.product_id = 0x0CE6U;
+    ds5_info.name = "DualSense Wireless Controller";
+    input::GamepadState ds5_state{};
+    ds5_state.buttons = input::button_x;
+    ds5_state.packet_number = 1;
+    const auto ds5_id = input::add_virtual_gamepad(ds5_info, ds5_state);
+    poll_now();
+    const auto ds5_ctrl = f.cf.element(f.send(f.cls("GCController"), "controllers"), 0);
+    require(f.cf.utf8(f.send(ds5_ctrl, "productCategory")) == "DualSense", "DualSense productCategory");
+    const auto ds5_ext = f.send(ds5_ctrl, "extendedGamepad");
+    require(f.send(ds5_ext, "isKindOfClass:", {f.cls("GCDualSenseGamepad")}) == 1, "GCDualSenseGamepad class");
+    require(f.send(ds5_ext, "touchpadButton") != 0 && f.send(ds5_ext, "touchpadPrimary") != 0, "DualSense touchpad");
+    const auto ds5_lt = f.send(ds5_ext, "leftTrigger");
+    require(f.send(ds5_lt, "isKindOfClass:", {f.cls("GCDualSenseAdaptiveTrigger")}) == 1, "adaptive trigger class");
+    alchemy::CallRegs tregs{}; tregs.set_s(0, 0.2f); tregs.set_s(1, 0.8f);
+    static_cast<void>(f.objc.send(ds5_lt, "setModeFeedbackWithStartPosition:resistiveStrength:", tregs));
+    require(f.send(ds5_lt, "mode") == 1, "adaptive trigger feedback mode");
+    require(f.send(ds5_ctrl, "light") != 0 && f.send(f.send(ds5_ctrl, "light"), "color") != 0, "GCDeviceLight");
+    require(f.send(ds5_ctrl, "motion") != 0 && f.send(ds5_ctrl, "microGamepad") != 0, "GCMotion & GCMicroGamepad");
+    const auto snap = f.send(ds5_ctrl, "capture");
+    ds5_state.buttons = input::button_y; ds5_state.packet_number = 2;
+    require(input::update_virtual_gamepad(ds5_id, ds5_state), "update ds5");
+    poll_now();
+    f.send(f.send(snap, "extendedGamepad"), "setStateFromExtendedGamepad:", {ds5_ext});
+    require(f.send(f.send(f.send(snap, "extendedGamepad"), "buttonY"), "isPressed") == 1, "setStateFromExtendedGamepad copies state");
+    require(f.send(f.cls("GCKeyboard"), "coalescedKeyboard") == 0, "GCKeyboard honest nil");
+    require(f.send(f.cls("GCMouse"), "current") == 0 && f.cf.length(f.send(f.cls("GCMouse"), "mice")) == 0, "GCMouse honest empty");
+    require(input::remove_virtual_gamepad(ds5_id), "remove ds5");
+    poll_now();
 }
 
 int main() {

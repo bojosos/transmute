@@ -2,7 +2,7 @@
 
 // Host area "input". The rules are in include/alchemy/host/host.hpp.
 // Gamepad / controller enumeration, state polling, and dual-motor rumble
-// (Win32 XInput via runtime LoadLibraryW, Linux evdev + FF_RUMBLE, null).
+// (Win32 XInput + RawInput/HID via runtime LoadLibraryExW, Linux evdev + FF_RUMBLE, null).
 
 #include "alchemy/host/host.hpp"
 

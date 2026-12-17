@@ -344,6 +344,12 @@ module Vision [system] {
   link framework "Vision"
   export *
 }
+module GameController [system] {
+  requires objc
+  header "GameController/GameController.h"
+  link framework "GameController"
+  export *
+}
 module CoreAudioTypes [system] {
   header "CoreAudioTypes/CoreAudioTypes.h"
   header "CoreAudioTypes/CoreAudioBaseTypes.h"

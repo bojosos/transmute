@@ -58,6 +58,15 @@ struct ElementState final : ObjectPayload {
     Address down{};
     Address left{};
     Address right{};
+    // GCDualSenseAdaptiveTrigger fields (shares ElementState because ObjC objects hold one payload).
+    std::int64_t trigger_mode{0};
+    std::int64_t trigger_status{-1};
+    float trigger_arm_position{0.0f};
+    // GCControllerTouchpad fields.
+    Address touchpad_button{};
+    Address touchpad_surface{};
+    std::int64_t touch_state{0};
+    bool reports_absolute_touch{};
 };
 
 struct ProfileState final : ObjectPayload {
@@ -83,8 +92,28 @@ struct ProfileState final : ObjectPayload {
     Address button_options{};
     Address button_home{};
     Address button_share{};
+    Address touchpad_button{};
+    Address touchpad_primary{};
+    Address touchpad_secondary{};
+    bool reports_absolute_dpad{};
+    bool allows_rotation{};
     std::map<std::string, Address> by_name; // GCInput* name -> element (unretained view into above)
     std::vector<Address> owned_elements;
+};
+
+struct LightState final : ObjectPayload {
+    std::mutex mutex;
+    Address color{}; // retained GCColor*
+};
+
+struct MotionState final : ObjectPayload {
+    std::mutex mutex;
+    Address controller{}; // unretained
+    double gx{0.0}, gy{-1.0}, gz{0.0};
+    double ax{0.0}, ay{0.0}, az{0.0};
+    double rx{0.0}, ry{0.0}, rz{0.0};
+    double qx{0.0}, qy{0.0}, qz{0.0}, qw{1.0};
+    bool sensors_active{};
 };
 
 struct BatteryPayload final : ObjectPayload {
@@ -105,10 +134,15 @@ struct ControllerState final : ObjectPayload {
     bool attached_to_device{};
     bool snapshot{};
     std::int64_t player_index{-1}; // GCControllerPlayerIndexUnset = -1
+    std::uint16_t vendor_id{};
+    std::uint16_t product_id{};
     Address handler_queue{};       // retained dispatch_queue_t (default main queue)
-    Address extended_gamepad{};    // retained GCXboxGamepad*
+    Address extended_gamepad{};    // retained GCExtendedGamepad* subclass
+    Address micro_gamepad{};       // retained GCMicroGamepad*
     Address battery{};             // retained GCDeviceBattery* (optional)
     Address haptics{};             // retained GCDeviceHaptics* (optional)
+    Address light{};               // retained GCDeviceLight* (optional, DS4/DualSense)
+    Address motion{};              // retained GCMotion* (optional, DS4/DualSense)
     host::input::GamepadState last_state{};
 };
 
@@ -122,6 +156,8 @@ public:
     Address button_cls{};
     Address axis_cls{};
     Address dpad_cls{};
+    Address touchpad_cls{};
+    Address adaptive_trigger_cls{};
     Address profile_cls{};
     Address extended_cls{};
     Address xbox_cls{};
@@ -130,6 +166,12 @@ public:
     Address micro_cls{};
     Address battery_cls{};
     Address haptics_cls{};
+    Address light_cls{};
+    Address motion_cls{};
+    Address keyboard_cls{};
+    Address keyboard_input_cls{};
+    Address mouse_cls{};
+    Address mouse_input_cls{};
     Address controller_cls{};
 
     std::mutex mgr_mutex_;
@@ -213,8 +255,38 @@ private:
         return obj;
     }
 
-    Address make_profile(Address controller_obj) {
-        const auto prof = objc.allocate(xbox_cls);
+    static bool is_dualshock(std::uint16_t vid, std::uint16_t pid) noexcept {
+        return vid == 0x054CU && (pid == 0x05C4U || pid == 0x09CCU || pid == 0x0BA0U);
+    }
+    static bool is_dualsense(std::uint16_t vid, std::uint16_t pid) noexcept {
+        return vid == 0x054CU && (pid == 0x0CE6U || pid == 0x0DF2U);
+    }
+    static std::string category_for(std::uint16_t vid, std::uint16_t pid) {
+        if (vid == 0x045EU) return "Xbox One";
+        if (is_dualsense(vid, pid)) return "DualSense";
+        if (is_dualshock(vid, pid)) return "DualShock 4";
+        if (vid == 0x057EU && pid == 0x2009U) return "Switch Pro Controller";
+        return "Game Controller";
+    }
+
+    Address make_adaptive_trigger(const std::string& name) {
+        const auto obj = objc.allocate(adaptive_trigger_cls);
+        const auto st = objc.host_state<ElementState>(obj);
+        st->analog = true;
+        st->localized_name = name;
+        st->unmapped_localized_name = name;
+        st->aliases.push_back(name);
+        return obj;
+    }
+
+    Address make_profile(Address controller_obj, std::uint16_t vid = 0x045EU, std::uint16_t pid = 0x028EU) {
+        const bool ds5 = is_dualsense(vid, pid);
+        const bool ds4 = is_dualshock(vid, pid);
+        const Address target_cls = ds5 ? dualsense_cls
+                                 : ds4 ? dualshock_cls
+                                 : (vid == 0x045EU) ? xbox_cls
+                                 : extended_cls;
+        const auto prof = objc.allocate(target_cls);
         const auto ps = objc.host_state<ProfileState>(prof);
         ps->controller = controller_obj;
         auto reg = [&](Address& slot, Address obj, std::initializer_list<const char*> names) {
@@ -231,29 +303,64 @@ private:
         reg(ps->button_y, make_button("ButtonY", false), {"ButtonY"});
         reg(ps->left_shoulder, make_button("LeftShoulder", false), {"LeftShoulder", "LeftBumper"});
         reg(ps->right_shoulder, make_button("RightShoulder", false), {"RightShoulder", "RightBumper"});
-        reg(ps->left_trigger, make_button("LeftTrigger", true), {"LeftTrigger"});
-        reg(ps->right_trigger, make_button("RightTrigger", true), {"RightTrigger"});
+        reg(ps->left_trigger, ds5 ? make_adaptive_trigger("LeftTrigger") : make_button("LeftTrigger", true), {"LeftTrigger"});
+        reg(ps->right_trigger, ds5 ? make_adaptive_trigger("RightTrigger") : make_button("RightTrigger", true), {"RightTrigger"});
         reg(ps->left_thumbstick_button, make_button("LeftThumbstickButton", false), {"LeftThumbstickButton"});
         reg(ps->right_thumbstick_button, make_button("RightThumbstickButton", false), {"RightThumbstickButton"});
         reg(ps->button_menu, make_button("ButtonMenu", false), {"ButtonMenu"});
         reg(ps->button_options, make_button("ButtonOptions", false), {"ButtonOptions"});
         reg(ps->button_home, make_button("ButtonHome", false), {"ButtonHome"});
         reg(ps->button_share, make_button("ButtonShare", false), {"ButtonShare"});
+        if (ds4 || ds5) {
+            reg(ps->touchpad_button, make_button("DualShockTouchpadButton", false), {"DualShockTouchpadButton"});
+            reg(ps->touchpad_primary, make_dpad("DualShockTouchpadOne", true), {"DualShockTouchpadOne"});
+            reg(ps->touchpad_secondary, make_dpad("DualShockTouchpadTwo", true), {"DualShockTouchpadTwo"});
+        }
         return prof;
+    }
+
+    Address make_micro_profile(Address controller_obj, Address extended_obj) {
+        const auto micro = objc.allocate(micro_cls);
+        const auto ms = objc.host_state<ProfileState>(micro);
+        ms->controller = controller_obj;
+        if (const auto es = objc.find_host_state<ProfileState>(extended_obj)) {
+            auto share = [&](Address& dst, Address src, const char* name) {
+                if (!src) return;
+                dst = retain(src);
+                ms->owned_elements.push_back(dst);
+                ms->by_name[name] = dst;
+            };
+            share(ms->dpad, es->dpad, "MicroGamepadDpad");
+            share(ms->button_a, es->button_a, "MicroGamepadButtonA");
+            share(ms->button_x, es->button_x, "MicroGamepadButtonX");
+            share(ms->button_menu, es->button_menu, "MicroGamepadButtonMenu");
+        }
+        return micro;
     }
 
     Address create_controller(const host::input::GamepadSnapshot& snap) {
         const auto ctrl = objc.allocate(controller_cls);
         const auto cs = objc.host_state<ControllerState>(ctrl);
         cs->gamepad_id = snap.info.id;
+        cs->vendor_id = snap.info.vendor_id;
+        cs->product_id = snap.info.product_id;
         cs->vendor_name = snap.info.name.empty() ? "Game Controller" : snap.info.name;
-        cs->product_category = (snap.info.vendor_id == 0x045E) ? "Xbox One" : "Game Controller";
+        cs->product_category = category_for(snap.info.vendor_id, snap.info.product_id);
         cs->attached_to_device = false;
         cs->snapshot = false;
         cs->player_index = -1;
         cs->handler_queue = bridge->main_queue();
         if (cs->handler_queue) static_cast<void>(call(libsystem, "_dispatch_retain", {cs->handler_queue}));
-        cs->extended_gamepad = make_profile(ctrl);
+        cs->extended_gamepad = make_profile(ctrl, snap.info.vendor_id, snap.info.product_id);
+        cs->micro_gamepad = make_micro_profile(ctrl, cs->extended_gamepad);
+        if (is_dualshock(snap.info.vendor_id, snap.info.product_id) ||
+            is_dualsense(snap.info.vendor_id, snap.info.product_id)) {
+            cs->light = objc.allocate(light_cls);
+            const auto ls = objc.host_state<LightState>(cs->light);
+            ls->color = objc.allocate(color_cls);
+            cs->motion = objc.allocate(motion_cls);
+            objc.host_state<MotionState>(cs->motion)->controller = ctrl;
+        }
         if (snap.info.has_battery) {
             cs->battery = objc.allocate(battery_cls);
             const auto bs = objc.host_state<BatteryPayload>(cs->battery);
@@ -624,6 +731,10 @@ void GameControllerProvider::install() {
     string(game_controller, "_GCControllerDidDisconnectNotification", "GCControllerDidDisconnectNotification");
     string(game_controller, "_GCControllerDidBecomeCurrentNotification", "GCControllerDidBecomeCurrentNotification");
     string(game_controller, "_GCControllerDidStopBeingCurrentNotification", "GCControllerDidStopBeingCurrentNotification");
+    string(game_controller, "_GCKeyboardDidConnectNotification", "GCKeyboardDidConnectNotification");
+    string(game_controller, "_GCKeyboardDidDisconnectNotification", "GCKeyboardDidDisconnectNotification");
+    string(game_controller, "_GCMouseDidConnectNotification", "GCMouseDidConnectNotification");
+    string(game_controller, "_GCMouseDidDisconnectNotification", "GCMouseDidDisconnectNotification");
     for (const auto* name : {"Default", "All", "Handles", "LeftHandle", "RightHandle", "Triggers", "LeftTrigger", "RightTrigger"})
         string(game_controller, std::string("_GCHapticsLocality") + name, name);
     float_constant(game_controller, "_GCHapticDurationInfinite", std::numeric_limits<float>::infinity());
@@ -992,7 +1103,101 @@ void GameControllerProvider::install() {
     method(extended_cls, "saveSnapshot", [this](CpuState& s, GuestMemory&) {
         s.x[0] = objc.send(s.x[0], "capture").x0;
     });
-    method(extended_cls, "setStateFromExtendedGamepad:", [](CpuState&, GuestMemory&) {}, false, "v@:@");
+    method(extended_cls, "setStateFromExtendedGamepad:", [this](CpuState& s, GuestMemory&) {
+        const auto dst = objc.find_host_state<ProfileState>(s.x[0]);
+        const auto src = s.x[2] ? objc.find_host_state<ProfileState>(s.x[2]) : nullptr;
+        if (!dst || !src) return;
+        const auto copy_btn = [&](Address d, Address o) {
+            if (!d || !o) return;
+            const auto os = objc.find_host_state<ElementState>(o);
+            if (!os) return;
+            float v{};
+            { std::lock_guard lock(os->mutex); v = os->value; }
+            update_button_element(d, v, nullptr);
+        };
+        const auto copy_pad = [&](Address d, Address o) {
+            if (!d || !o) return;
+            const auto os = objc.find_host_state<ElementState>(o);
+            if (!os) return;
+            float x{}, y{};
+            { std::lock_guard lock(os->mutex); x = os->x_value; y = os->y_value; }
+            update_dpad_element(d, x, y, nullptr);
+        };
+        copy_pad(dst->dpad, src->dpad);
+        copy_pad(dst->left_thumbstick, src->left_thumbstick);
+        copy_pad(dst->right_thumbstick, src->right_thumbstick);
+        copy_btn(dst->button_a, src->button_a);
+        copy_btn(dst->button_b, src->button_b);
+        copy_btn(dst->button_x, src->button_x);
+        copy_btn(dst->button_y, src->button_y);
+        copy_btn(dst->left_shoulder, src->left_shoulder);
+        copy_btn(dst->right_shoulder, src->right_shoulder);
+        copy_btn(dst->left_trigger, src->left_trigger);
+        copy_btn(dst->right_trigger, src->right_trigger);
+        copy_btn(dst->left_thumbstick_button, src->left_thumbstick_button);
+        copy_btn(dst->right_thumbstick_button, src->right_thumbstick_button);
+        copy_btn(dst->button_menu, src->button_menu);
+        copy_btn(dst->button_options, src->button_options);
+        copy_btn(dst->button_home, src->button_home);
+        copy_btn(dst->button_share, src->button_share);
+        copy_btn(dst->touchpad_button, src->touchpad_button);
+        copy_pad(dst->touchpad_primary, src->touchpad_primary);
+        copy_pad(dst->touchpad_secondary, src->touchpad_secondary);
+    }, false, "v@:@");
+
+    // ---- GCControllerTouchpad & GCDualSenseAdaptiveTrigger ----
+    touchpad_cls = cls(game_controller, "GCControllerTouchpad", "GCControllerElement");
+    method(touchpad_cls, "button", [this](CpuState& s, GuestMemory&) {
+        const auto st = objc.find_host_state<ElementState>(s.x[0]);
+        s.x[0] = st ? st->touchpad_button : 0;
+    });
+    method(touchpad_cls, "touchSurface", [this](CpuState& s, GuestMemory&) {
+        const auto st = objc.find_host_state<ElementState>(s.x[0]);
+        s.x[0] = st ? st->touchpad_surface : 0;
+    });
+    method(touchpad_cls, "touchState", [this](CpuState& s, GuestMemory&) {
+        const auto st = objc.find_host_state<ElementState>(s.x[0]);
+        s.x[0] = st ? static_cast<Address>(st->touch_state) : 0;
+    }, false, "q@:");
+    method(touchpad_cls, "reportsAbsoluteTouchSurfaceValues", [this](CpuState& s, GuestMemory&) {
+        const auto st = objc.find_host_state<ElementState>(s.x[0]);
+        s.x[0] = (st && st->reports_absolute_touch) ? 1 : 0;
+    }, false, "B@:");
+    method(touchpad_cls, "setReportsAbsoluteTouchSurfaceValues:", [this](CpuState& s, GuestMemory&) {
+        if (const auto st = objc.host_state<ElementState>(s.x[0])) st->reports_absolute_touch = s.x[2] != 0;
+    }, false, "v@:B");
+
+    adaptive_trigger_cls = cls(game_controller, "GCDualSenseAdaptiveTrigger", "GCControllerButtonInput");
+    method(adaptive_trigger_cls, "mode", [this](CpuState& s, GuestMemory&) {
+        const auto st = objc.find_host_state<ElementState>(s.x[0]);
+        std::int64_t m = 0;
+        if (st) { std::lock_guard lock(st->mutex); m = st->trigger_mode; }
+        s.x[0] = static_cast<Address>(m);
+    }, false, "q@:");
+    method(adaptive_trigger_cls, "status", [this](CpuState& s, GuestMemory&) {
+        const auto st = objc.find_host_state<ElementState>(s.x[0]);
+        std::int64_t v = -1;
+        if (st) { std::lock_guard lock(st->mutex); v = st->trigger_status; }
+        s.x[0] = static_cast<Address>(v);
+    }, false, "q@:");
+    method(adaptive_trigger_cls, "armPosition", [this](CpuState& s, GuestMemory&) {
+        const auto st = objc.find_host_state<ElementState>(s.x[0]);
+        float pos = 0.0f;
+        if (st) { std::lock_guard lock(st->mutex); pos = st->trigger_arm_position; }
+        return_real32(s, pos);
+    }, false, "f@:");
+    const auto set_trig_mode = [this](Address obj, std::int64_t mode, std::int64_t status) {
+        if (const auto st = objc.host_state<ElementState>(obj)) {
+            std::lock_guard lock(st->mutex);
+            st->trigger_mode = mode;
+            st->trigger_status = status;
+        }
+    };
+    method(adaptive_trigger_cls, "setModeOff", [set_trig_mode](CpuState& s, GuestMemory&) { set_trig_mode(s.x[0], 0, -1); }, false, "v@:");
+    method(adaptive_trigger_cls, "setModeFeedbackWithStartPosition:resistiveStrength:", [set_trig_mode](CpuState& s, GuestMemory&) { set_trig_mode(s.x[0], 1, 0); }, false, "v@:ff");
+    method(adaptive_trigger_cls, "setModeWeaponWithStartPosition:endPosition:resistiveStrength:", [set_trig_mode](CpuState& s, GuestMemory&) { set_trig_mode(s.x[0], 2, 2); }, false, "v@:fff");
+    method(adaptive_trigger_cls, "setModeVibrationWithStartPosition:amplitude:frequency:", [set_trig_mode](CpuState& s, GuestMemory&) { set_trig_mode(s.x[0], 3, 5); }, false, "v@:fff");
+    method(adaptive_trigger_cls, "setModeSlopeFeedbackWithStartPosition:endPosition:startStrength:endStrength:", [set_trig_mode](CpuState& s, GuestMemory&) { set_trig_mode(s.x[0], 4, 7); }, false, "v@:ffff");
 
     xbox_cls = cls(game_controller, "GCXboxGamepad", "GCExtendedGamepad");
     method(xbox_cls, "buttonShare", [this](CpuState& s, GuestMemory&) {
@@ -1004,7 +1209,132 @@ void GameControllerProvider::install() {
     }
     dualshock_cls = cls(game_controller, "GCDualShockGamepad", "GCExtendedGamepad");
     dualsense_cls = cls(game_controller, "GCDualSenseGamepad", "GCExtendedGamepad");
+    for (const auto pcls : {dualshock_cls, dualsense_cls}) {
+        method(pcls, "touchpadButton", [this](CpuState& s, GuestMemory&) {
+            const auto ps = objc.find_host_state<ProfileState>(s.x[0]);
+            s.x[0] = ps ? ps->touchpad_button : 0;
+        });
+        method(pcls, "touchpadPrimary", [this](CpuState& s, GuestMemory&) {
+            const auto ps = objc.find_host_state<ProfileState>(s.x[0]);
+            s.x[0] = ps ? ps->touchpad_primary : 0;
+        });
+        method(pcls, "touchpadSecondary", [this](CpuState& s, GuestMemory&) {
+            const auto ps = objc.find_host_state<ProfileState>(s.x[0]);
+            s.x[0] = ps ? ps->touchpad_secondary : 0;
+        });
+    }
     micro_cls = cls(game_controller, "GCMicroGamepad", "GCPhysicalInputProfile");
+    method(micro_cls, "controller", [this](CpuState& s, GuestMemory&) {
+        const auto ps = objc.find_host_state<ProfileState>(s.x[0]);
+        s.x[0] = ps ? ps->controller : 0;
+    });
+    method(micro_cls, "dpad", [this](CpuState& s, GuestMemory&) {
+        const auto ps = objc.find_host_state<ProfileState>(s.x[0]);
+        s.x[0] = ps ? ps->dpad : 0;
+    });
+    method(micro_cls, "buttonA", [this](CpuState& s, GuestMemory&) {
+        const auto ps = objc.find_host_state<ProfileState>(s.x[0]);
+        s.x[0] = ps ? ps->button_a : 0;
+    });
+    method(micro_cls, "buttonX", [this](CpuState& s, GuestMemory&) {
+        const auto ps = objc.find_host_state<ProfileState>(s.x[0]);
+        s.x[0] = ps ? ps->button_x : 0;
+    });
+    method(micro_cls, "buttonMenu", [this](CpuState& s, GuestMemory&) {
+        const auto ps = objc.find_host_state<ProfileState>(s.x[0]);
+        s.x[0] = ps ? ps->button_menu : 0;
+    });
+    method(micro_cls, "reportsAbsoluteDpadValues", [this](CpuState& s, GuestMemory&) {
+        const auto ps = objc.find_host_state<ProfileState>(s.x[0]);
+        s.x[0] = (ps && ps->reports_absolute_dpad) ? 1 : 0;
+    }, false, "B@:");
+    method(micro_cls, "setReportsAbsoluteDpadValues:", [this](CpuState& s, GuestMemory&) {
+        if (const auto ps = objc.host_state<ProfileState>(s.x[0])) ps->reports_absolute_dpad = s.x[2] != 0;
+    }, false, "v@:B");
+    method(micro_cls, "allowsRotation", [this](CpuState& s, GuestMemory&) {
+        const auto ps = objc.find_host_state<ProfileState>(s.x[0]);
+        s.x[0] = (ps && ps->allows_rotation) ? 1 : 0;
+    }, false, "B@:");
+    method(micro_cls, "setAllowsRotation:", [this](CpuState& s, GuestMemory&) {
+        if (const auto ps = objc.host_state<ProfileState>(s.x[0])) ps->allows_rotation = s.x[2] != 0;
+    }, false, "v@:B");
+
+    // ---- GCDeviceLight & GCMotion ----
+    light_cls = cls(game_controller, "GCDeviceLight", "NSObject");
+    method(light_cls, "color", [this](CpuState& s, GuestMemory&) {
+        const auto ls = objc.find_host_state<LightState>(s.x[0]);
+        if (!ls) { s.x[0] = 0; return; }
+        std::lock_guard lock(ls->mutex);
+        s.x[0] = ls->color;
+    });
+    method(light_cls, "setColor:", [this](CpuState& s, GuestMemory&) {
+        const auto ls = objc.host_state<LightState>(s.x[0]);
+        const Address next = s.x[2] ? retain(s.x[2]) : 0;
+        Address prev{};
+        { std::lock_guard lock(ls->mutex); prev = std::exchange(ls->color, next); }
+        release(prev);
+    }, false, "v@:@");
+    method(light_cls, "dealloc", [this](CpuState& s, GuestMemory&) {
+        if (const auto ls = objc.find_host_state<LightState>(s.x[0])) {
+            Address prev{};
+            { std::lock_guard lock(ls->mutex); prev = std::exchange(ls->color, 0); }
+            release(prev);
+        }
+        static_cast<void>(objc.send_super(s.x[0], light_cls, objc.selector("dealloc")));
+    }, false, "v@:");
+
+    motion_cls = cls(game_controller, "GCMotion", "NSObject");
+    const auto return_d3 = [](CpuState& s, double x, double y, double z) {
+        const double vals[3]{x, y, z};
+        for (int i = 0; i < 3; ++i) { s.v[i][0] = std::bit_cast<std::uint64_t>(vals[i]); s.v[i][1] = 0; }
+    };
+    method(motion_cls, "controller", [this](CpuState& s, GuestMemory&) {
+        const auto ms = objc.find_host_state<MotionState>(s.x[0]);
+        s.x[0] = ms ? ms->controller : 0;
+    });
+    method(motion_cls, "gravity", [this, return_d3](CpuState& s, GuestMemory&) {
+        const auto ms = objc.find_host_state<MotionState>(s.x[0]);
+        return_d3(s, ms ? ms->gx : 0.0, ms ? ms->gy : -1.0, ms ? ms->gz : 0.0);
+    }, false, "{GCAcceleration=ddd}@:");
+    method(motion_cls, "userAcceleration", [this, return_d3](CpuState& s, GuestMemory&) {
+        const auto ms = objc.find_host_state<MotionState>(s.x[0]);
+        return_d3(s, ms ? ms->ax : 0.0, ms ? ms->ay : 0.0, ms ? ms->az : 0.0);
+    }, false, "{GCAcceleration=ddd}@:");
+    method(motion_cls, "rotationRate", [this, return_d3](CpuState& s, GuestMemory&) {
+        const auto ms = objc.find_host_state<MotionState>(s.x[0]);
+        return_d3(s, ms ? ms->rx : 0.0, ms ? ms->ry : 0.0, ms ? ms->rz : 0.0);
+    }, false, "{GCRotationRate=ddd}@:");
+    method(motion_cls, "attitude", [this](CpuState& s, GuestMemory&) {
+        const auto ms = objc.find_host_state<MotionState>(s.x[0]);
+        const double vals[4]{ms ? ms->qx : 0.0, ms ? ms->qy : 0.0, ms ? ms->qz : 0.0, ms ? ms->qw : 1.0};
+        for (int i = 0; i < 4; ++i) { s.v[i][0] = std::bit_cast<std::uint64_t>(vals[i]); s.v[i][1] = 0; }
+    }, false, "{GCQuaternion=dddd}@:");
+    method(motion_cls, "hasGravityAndUserAcceleration", [](CpuState& s, GuestMemory&) { s.x[0] = 0; }, false, "B@:");
+    method(motion_cls, "hasAttitudeAndRotationRate", [](CpuState& s, GuestMemory&) { s.x[0] = 0; }, false, "B@:");
+    method(motion_cls, "sensorsActive", [this](CpuState& s, GuestMemory&) {
+        const auto ms = objc.find_host_state<MotionState>(s.x[0]);
+        s.x[0] = (ms && ms->sensors_active) ? 1 : 0;
+    }, false, "B@:");
+    method(motion_cls, "setSensorsActive:", [this](CpuState& s, GuestMemory&) {
+        if (const auto ms = objc.host_state<MotionState>(s.x[0])) ms->sensors_active = s.x[2] != 0;
+    }, false, "v@:B");
+
+    // ---- GCKeyboard & GCMouse (honest empty enumeration until live host hook) ----
+    keyboard_input_cls = cls(game_controller, "GCKeyboardInput", "GCPhysicalInputProfile");
+    method(keyboard_input_cls, "isAnyKeyPressed", [](CpuState& s, GuestMemory&) { s.x[0] = 0; }, false, "B@:");
+    keyboard_cls = cls(game_controller, "GCKeyboard", "NSObject");
+    method(keyboard_cls, "coalescedKeyboard", [](CpuState& s, GuestMemory&) { s.x[0] = 0; }, true);
+    method(keyboard_cls, "keyboardInput", [](CpuState& s, GuestMemory&) { s.x[0] = 0; });
+
+    mouse_input_cls = cls(game_controller, "GCMouseInput", "GCPhysicalInputProfile");
+    for (const auto* sel : {"leftButton", "rightButton", "middleButton"})
+        method(mouse_input_cls, sel, [](CpuState& s, GuestMemory&) { s.x[0] = 0; });
+    mouse_cls = cls(game_controller, "GCMouse", "NSObject");
+    method(mouse_cls, "current", [](CpuState& s, GuestMemory&) { s.x[0] = 0; }, true);
+    method(mouse_cls, "mice", [this](CpuState& s, GuestMemory&) {
+        s.x[0] = bridge->autorelease(cf.array({}));
+    }, true);
+    method(mouse_cls, "mouseInput", [](CpuState& s, GuestMemory&) { s.x[0] = 0; });
 
     // ---- GCDeviceBattery ----
     battery_cls = cls(game_controller, "GCDeviceBattery", "NSObject");
@@ -1141,10 +1471,19 @@ void GameControllerProvider::install() {
         const auto cs = objc.find_host_state<ControllerState>(s.x[0]);
         s.x[0] = cs ? cs->extended_gamepad : 0;
     });
-    method(controller_cls, "microGamepad", [](CpuState& s, GuestMemory&) { s.x[0] = 0; });
+    method(controller_cls, "microGamepad", [this](CpuState& s, GuestMemory&) {
+        const auto cs = objc.find_host_state<ControllerState>(s.x[0]);
+        s.x[0] = cs ? cs->micro_gamepad : 0;
+    });
     method(controller_cls, "gamepad", [](CpuState& s, GuestMemory&) { s.x[0] = 0; });
-    method(controller_cls, "motion", [](CpuState& s, GuestMemory&) { s.x[0] = 0; });
-    method(controller_cls, "light", [](CpuState& s, GuestMemory&) { s.x[0] = 0; });
+    method(controller_cls, "motion", [this](CpuState& s, GuestMemory&) {
+        const auto cs = objc.find_host_state<ControllerState>(s.x[0]);
+        s.x[0] = cs ? cs->motion : 0;
+    });
+    method(controller_cls, "light", [this](CpuState& s, GuestMemory&) {
+        const auto cs = objc.find_host_state<ControllerState>(s.x[0]);
+        s.x[0] = cs ? cs->light : 0;
+    });
     method(controller_cls, "battery", [this](CpuState& s, GuestMemory&) {
         const auto cs = objc.find_host_state<ControllerState>(s.x[0]);
         s.x[0] = cs ? cs->battery : 0;
@@ -1162,31 +1501,40 @@ void GameControllerProvider::install() {
         {
             std::lock_guard lock(src->mutex);
             dst->gamepad_id = 0;
+            dst->vendor_id = src->vendor_id;
+            dst->product_id = src->product_id;
             dst->vendor_name = src->vendor_name;
             dst->product_category = src->product_category;
             dst->snapshot = true;
             dst->player_index = src->player_index;
             st = src->last_state;
         }
-        dst->extended_gamepad = make_profile(snap_ctrl);
+        dst->extended_gamepad = make_profile(snap_ctrl, dst->vendor_id, dst->product_id);
+        dst->micro_gamepad = make_micro_profile(snap_ctrl, dst->extended_gamepad);
         apply_state_to_profile(dst->extended_gamepad, st, nullptr);
         dst->last_state = st;
         s.x[0] = bridge->autorelease(snap_ctrl);
     });
     method(controller_cls, "dealloc", [this](CpuState& s, GuestMemory&) {
         if (const auto cs = objc.find_host_state<ControllerState>(s.x[0])) {
-            Address q{}, prof{}, bat{}, hap{};
+            Address q{}, prof{}, micro{}, bat{}, hap{}, light{}, motion{};
             {
                 std::lock_guard lock(cs->mutex);
                 q = std::exchange(cs->handler_queue, 0);
                 prof = std::exchange(cs->extended_gamepad, 0);
+                micro = std::exchange(cs->micro_gamepad, 0);
                 bat = std::exchange(cs->battery, 0);
                 hap = std::exchange(cs->haptics, 0);
+                light = std::exchange(cs->light, 0);
+                motion = std::exchange(cs->motion, 0);
             }
             if (q) static_cast<void>(call(libsystem, "_dispatch_release", {q}));
             release(prof);
+            release(micro);
             release(bat);
             release(hap);
+            release(light);
+            release(motion);
         }
         static_cast<void>(objc.send_super(s.x[0], controller_cls, objc.selector("dealloc")));
     }, false, "v@:");
