@@ -4430,6 +4430,7 @@ struct ObjcRuntime::Impl {
     std::mutex cxx_mutex;
     std::unordered_map<std::string, Address> cxx_found;
     Address cxx_runtime(std::string_view name) {
+        const ProcessContext::RuntimeLookup lookup;   // internal probe must never bind a probe stub
         for (const auto library : {std::string_view("/usr/lib/libc++abi.dylib"), std::string_view("/usr/lib/libc++.1.dylib"),
                                    std::string_view(system_library)})
             if (const auto found = process.resolve(library, name)) return found->address;
