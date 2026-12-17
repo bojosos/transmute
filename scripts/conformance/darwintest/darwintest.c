@@ -18,7 +18,8 @@ static struct { const char *name; _t_fn fn; int helper; } cases[MAX_CASES];
 static int case_count;
 static const char *current;
 static const char *self_path;
-static int failures, quiet, mayfail, expectfail, with_errno;
+static int failures, quiet, mayfail, expectfail, with_errno, finished;
+static pid_t runner_pid;
 static void (*atend[16])(void);
 static int atend_count;
 
@@ -41,8 +42,8 @@ static void vmessage(const char *prefix, const char *fmt, va_list ap) {
     fflush(stdout);
 }
 
-static void finish(void) __attribute__((noreturn));
-static void finish(void) {
+static void emit_verdict(void) {
+    finished = 1;
     while (atend_count > 0) atend[--atend_count]();
     /* A printf case may deliberately leave stdout mid-line. Keep the
      * harness verdict on its own line so the driver can recognize it. */
@@ -50,11 +51,22 @@ static void finish(void) {
     if (failures) {
         printf("[FAIL] %s: %d failure(s)\n", _t_name(), failures);
         fflush(stdout);
-        exit(1);
+        return;
     }
     printf("[PASS] %s\n", _t_name());
     fflush(stdout);
-    exit(0);
+}
+
+static void finish_at_exit(void) {
+    if (!current || finished || getpid() != runner_pid) return;
+    emit_verdict();
+    if (failures) _exit(1);
+}
+
+static void finish(void) __attribute__((noreturn));
+static void finish(void) {
+    emit_verdict();
+    exit(failures ? 1 : 0);
 }
 
 void _t_end(void) { finish(); }
@@ -130,6 +142,7 @@ void _t_fail(int end, const char *file, int line, const char *fmt, ...) {
 }
 
 void _t_skip(const char *fmt, ...) {
+    finished = 1;
     printf("\n[SKIP] %s: ", _t_name());
     va_list ap;
     va_start(ap, fmt);
@@ -241,6 +254,10 @@ int main(int argc, char **argv) {
     for (int i = 0; i < case_count; i++) {
         if (strcmp(cases[i].name, want) == 0) {
             current = cases[i].name;
+            if (!cases[i].helper) {
+                runner_pid = getpid();
+                atexit(finish_at_exit);
+            }
             cases[i].fn(argc - 2, argv + 2);  /* the body's argv starts after the case name */
             finish();
         }

@@ -3,7 +3,7 @@
 # on Darwin; the note says which), BUILD (does not build yet), SKIP.
 functional/argv	PASS	fw-system	
 functional/basename	PASS	fw-system	
-functional/clocale_mbfuncs	FAIL	fw-system	C:\dev\conformance\out\libc-test\src\functional\clocale_mbfuncs.c:28: mbrtowc failed to convert byte f0 to wchar_t
+functional/clocale_mbfuncs	PASS	fw-system	
 functional/clock_gettime	PASS	fw-system	
 functional/crypt	XFAIL	fw-system	Darwin has no crypt.h
 functional/dirname	PASS	fw-system	
@@ -16,9 +16,9 @@ functional/fscanf	XFAIL	fw-system	fails on real macOS too (FAIL); under Alchemy:
 functional/fwscanf	XFAIL	fw-system	fails on real macOS too (FAIL); under Alchemy: C:\dev\conformance\out\libc-test\src\functional\fwscanf.c:61: ftell(f) failed (13 != 12)
 functional/iconv_open	BUILD	fw-system	C:\dev\conformance\out\libc-test\src\functional\iconv_open.c:3:10: fatal error: 'iconv.h' file not found
 functional/inet_pton	XFAIL	fw-system	fails on real macOS too (FAIL). Darwin accepts padded decimal IPv4 octets and padded IPv6 fields. See libc_apple/inet_pton/inet_pton_strip_leading_zeros.
-functional/ipc_msg	FAIL	fw-system	alchemy: Mach-O: unresolved strong import _msgctl from library ordinal -2
-functional/ipc_sem	FAIL	fw-system	C:\dev\conformance\out\libc-test\src\functional\ipc_sem.c:115: fork failed: Function not implemented
-functional/ipc_shm	FAIL	fw-system	C:\dev\conformance\out\libc-test\src\functional\ipc_shm.c:39: shmid = shmget(k, 100, IPC_CREAT|0666) failed: Function not implemented
+functional/ipc_msg	PASS	fw-system	
+functional/ipc_sem	PASS	fw-system	
+functional/ipc_shm	PASS	fw-system	
 functional/mbc	PASS	fw-system
 functional/memstream	PASS	fw-system	
 functional/mntent	XFAIL	fw-system	mntent.h is Linux-only
@@ -39,11 +39,11 @@ functional/search_tsearch	PASS	fw-system
 functional/sem_init	XFAIL	fw-system	unnamed and timed semaphores are not on Darwin
 functional/sem_open	XFAIL	fw-system	fails on real macOS too (FAIL); under Alchemy: C:\dev\conformance\out\libc-test\src\functional\sem_open.c:33: sem_getvalue(sem, &val) == 0 failed: failed to get sem value
 functional/setjmp	PASS	fw-system	
-functional/snprintf	FAIL	fw-system	C:\dev\conformance\out\libc-test\src\functional\snprintf.c:191: snprintf(b, sizeof b, "%a", 0.000000) returned 20 wanted 6
+functional/snprintf	PASS	fw-system	
 functional/socket	XFAIL	fw-system	SOCK_CLOEXEC is not on Darwin
 functional/spawn	PASS	fw-system
 functional/sscanf	XFAIL	fw-system	fails on real macOS too (FAIL); under Alchemy: C:\dev\conformance\out\libc-test\src\functional\sscanf.c:83: sscanf("10e", "%lf", &d) failed (got 1 fields, expected no match (0))
-functional/sscanf_long	FAIL	fw-system	C:\dev\conformance\out\libc-test\src\common\setrlim.c:21: setrlimit(3, 102400): Function not implemented
+functional/sscanf_long	PASS	fw-system	
 functional/stat	PASS	fw-system	
 functional/strftime	XFAIL	fw-system	fails on real macOS too (FAIL); under Alchemy: C:\dev\conformance\out\libc-test\src\functional\strftime.c:16: "%c": expected "Mon Jan  5 05:17:53 +10009", got nothing
 functional/string	PASS	fw-system	
@@ -312,7 +312,7 @@ regression/pthread_cond_wait-cancel_ignored	PASS	fw-system
 regression/pthread_condattr_setclock	XFAIL	fw-system	pthread_condattr_setclock is not on Darwin
 regression/pthread_create-oom	SKIP	fw-system	allocates until failure; needs setrlimit(RLIMIT_AS), ENOSYS today
 regression/pthread_exit-cancel	PASS	fw-system	
-regression/pthread_exit-dtor	FAIL	fw-system	C:\dev\conformance\out\libc-test\src\regression\pthread_exit-dtor.c:51: fork failed: Function not implemented
+regression/pthread_exit-dtor	PASS	fw-system	
 regression/pthread_once-deadlock	XFAIL	fw-system	unnamed and timed semaphores are not on Darwin
 regression/pthread_rwlock-ebusy	PASS	fw-system	
 regression/putenv-doublefree	PASS	fw-system	

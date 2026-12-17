@@ -1,18 +1,18 @@
 # libc_apple: expected results under alchemy-fx (scripts/conformance/README.md).
 # test	expected	owner	note. expected: PASS, FAIL (owner bug), XFAIL (honest refusal or not
 # on Darwin; the note says which), BUILD (does not build yet), SKIP.
-libc_apple/abort_tests/abort_pthread_corrupt_test_full	BUILD	fw-system	C:\dev\conformance\out\libc_apple\src\abort_tests.c:9:10: fatal error: 'platform/string.h' file not found
-libc_apple/abort_tests/abort_pthread_corrupt_test_sig	BUILD	fw-system	C:\dev\conformance\out\libc_apple\src\abort_tests.c:9:10: fatal error: 'platform/string.h' file not found
-libc_apple/abort_tests/abort_pthread_handler_test_full	BUILD	fw-system	C:\dev\conformance\out\libc_apple\src\abort_tests.c:9:10: fatal error: 'platform/string.h' file not found
-libc_apple/abort_tests/abort_pthread_stack_check_corrupt_sig_test	BUILD	fw-system	C:\dev\conformance\out\libc_apple\src\abort_tests.c:9:10: fatal error: 'platform/string.h' file not found
-libc_apple/abort_tests/abort_pthread_stack_check_test	BUILD	fw-system	C:\dev\conformance\out\libc_apple\src\abort_tests.c:9:10: fatal error: 'platform/string.h' file not found
-libc_apple/abort_tests/abort_pthread_test	BUILD	fw-system	C:\dev\conformance\out\libc_apple\src\abort_tests.c:9:10: fatal error: 'platform/string.h' file not found
-libc_apple/abort_tests/abort_workqueue_corrupt_test_full	BUILD	fw-system	C:\dev\conformance\out\libc_apple\src\abort_tests.c:9:10: fatal error: 'platform/string.h' file not found
-libc_apple/abort_tests/abort_workqueue_corrupt_test_sig	BUILD	fw-system	C:\dev\conformance\out\libc_apple\src\abort_tests.c:9:10: fatal error: 'platform/string.h' file not found
-libc_apple/abort_tests/abort_workqueue_handler_test_full	BUILD	fw-system	C:\dev\conformance\out\libc_apple\src\abort_tests.c:9:10: fatal error: 'platform/string.h' file not found
-libc_apple/abort_tests/abort_workqueue_test	BUILD	fw-system	C:\dev\conformance\out\libc_apple\src\abort_tests.c:9:10: fatal error: 'platform/string.h' file not found
+libc_apple/abort_tests/abort_pthread_corrupt_test_full	PASS	fw-system	
+libc_apple/abort_tests/abort_pthread_corrupt_test_sig	PASS	fw-system	
+libc_apple/abort_tests/abort_pthread_handler_test_full	SKIP	fw-system	abort_pthread_handler_test_full: Abort hangs if the user registers their own SIGSEGV handler
+libc_apple/abort_tests/abort_pthread_stack_check_corrupt_sig_test	PASS	fw-system	
+libc_apple/abort_tests/abort_pthread_stack_check_test	PASS	fw-system	
+libc_apple/abort_tests/abort_pthread_test	PASS	fw-system	
+libc_apple/abort_tests/abort_workqueue_corrupt_test_full	PASS	fw-system	
+libc_apple/abort_tests/abort_workqueue_corrupt_test_sig	PASS	fw-system	
+libc_apple/abort_tests/abort_workqueue_handler_test_full	SKIP	fw-system	abort_workqueue_handler_test_full: Abort hangs if the user registers their own SIGSEGV handler
+libc_apple/abort_tests/abort_workqueue_test	PASS	fw-system	
 libc_apple/acl_tests/acl_bad_test	PASS	fw-system
-libc_apple/arc4random/arc4random_fork	FAIL	fw-system	[FAIL] C:\dev\conformance\out\libc_apple\src\arc4random.c:98: T_FAIL: fork() failed
+libc_apple/arc4random/arc4random_fork	PASS	fw-system	
 libc_apple/arc4random/arc4random_stats	PASS	fw-system	
 libc_apple/arc4random/arc4random_stress	PASS	fw-system	
 libc_apple/assumes_legacy/os_crash_sanity_legacy	PASS	fw-system
@@ -24,7 +24,7 @@ libc_apple/backtrace/backtrace_symbols	PASS	fw-system
 libc_apple/basename_r/basename_r_null	PASS	fw-system
 libc_apple/basename_r/basename_r_pathlen	PASS	fw-system
 libc_apple/clock/clock_getres	PASS	fw-system	
-libc_apple/clock/clock_gettime_cputime	FAIL	fw-system	[FAIL] C:\dev\conformance\out\libc_apple\src\clock.c:104: nsec_diff >= 1000ull (0 vs 1000): clock_gettime(CLOCK_PROCESS_CPUTIME_ID) should advance at least 1us
+libc_apple/clock/clock_gettime_cputime	PASS	fw-system	
 libc_apple/clock/clock_gettime_monotonic	PASS	fw-system	
 libc_apple/clock/clock_gettime_monotonic_comparison	PASS	fw-system	
 libc_apple/clock/clock_gettime_monotonic_raw	PASS	fw-system	
@@ -64,7 +64,7 @@ libc_apple/ctype/ctype_maplower	PASS	fw-system
 libc_apple/ctype/ctype_mapupper	PASS	fw-system
 libc_apple/ctype/ctype_runetype	PASS	fw-system
 libc_apple/custom_pcs_func/custom_pcs_func	PASS	fw-system	
-libc_apple/darwin_bsd/os_parse_boot_arg	BUILD	fw-system	C:\dev\conformance\Libc-1752.120.2\src\darwin\../libdarwin\internal.h:49:10: fatal error: 'sys/syscall.h' file not found
+libc_apple/darwin_bsd/os_parse_boot_arg	XFAIL	fw-system	requires a kernel debug= boot-arg (absent without boot-arg on macOS too; T_MAYFAIL only covers line 55)
 libc_apple/darwin_bsd/os_parse_boot_arg_from_buffer_int	PASS	fw-system
 libc_apple/darwin_bsd/os_parse_boot_arg_from_buffer_string	PASS	fw-system
 libc_apple/darwin_bsd/parse_boot_arg_value	PASS	fw-system
@@ -127,7 +127,7 @@ libc_apple/freebsd_fmemopen/freebsd_fmemopen_test_binary	PASS	fw-system
 libc_apple/freebsd_fmemopen/freebsd_fmemopen_test_data_length	PASS	fw-system	
 libc_apple/freebsd_fmemopen/freebsd_fmemopen_test_preexisting	PASS	fw-system	
 libc_apple/freebsd_fmemopen/freebsd_fmemopen_test_size_0	PASS	fw-system	
-libc_apple/freebsd_glob/glob_pathological_test	FAIL	fw-system	[FAIL] C:\dev\conformance\out\libc_apple\src\freebsd_glob.c:104: dt <= 1.0 (1 vs 1): glob(3) completes in reasonable time (5): 1.424699400 sec/match
+libc_apple/freebsd_glob/glob_pathological_test	PASS	fw-system	
 libc_apple/freebsd_open_memstream/freebsd_open_memstream_open_group_test	PASS	fw-system	
 libc_apple/freebsd_open_memstream/freebsd_open_memstream_seek_tests	PASS	fw-system
 libc_apple/freebsd_open_memstream/freebsd_open_memstream_simple_tests	PASS	fw-system	
@@ -247,13 +247,13 @@ libc_apple/pclose/libc_libc_hooks_pclose	PASS	fw-system
 libc_apple/popen/libc_hooks_popen	PASS	fw-system
 libc_apple/printf/printf_PR_30663523	PASS	fw-system
 libc_apple/printf/sprintf_percent_n	PASS	fw-system
-libc_apple/psort/psort	FAIL	fw-system	
+libc_apple/psort/psort	FAIL	fw-system	20.48M-element psort + qsort benchmark exceeds 120s (psort alone ~117.6s)
 libc_apple/qsort/qsort_random	PASS	fw-system	
 libc_apple/qsort_perf/qsort_perf	SKIP	fw-system	excluded upstream
 libc_apple/querylocale/querylocale_names	PASS	fw-system
 libc_apple/querylocale/querylocale_newlocale_names	PASS	fw-system
 libc_apple/querylocale/querylocale_order	PASS	fw-system
-libc_apple/quick_exit/quick_exit	FAIL	fw-system	[FAIL] C:\dev\conformance\out\libc_apple\src\quick_exit.c:60: pid != -1: expect fork() to succeed
+libc_apple/quick_exit/quick_exit	PASS	fw-system	
 libc_apple/readpassphrase/readpassphrase_stdin	PASS	fw-system	
 libc_apple/realpath/realpath_basic	PASS	fw-system
 libc_apple/realpath/realpath_huge	PASS	fw-system	
@@ -310,7 +310,7 @@ libc_apple/strtof/strtof_locale	PASS	fw-system
 libc_apple/strtold/strtold_common	PASS	fw-system
 libc_apple/strtold/strtold_locale	PASS	fw-system	
 libc_apple/strtold/strtold_sanity	PASS	fw-system	
-libc_apple/subsystem_test/subsystem	BUILD	fw-system	C:\dev\conformance\out\libc_apple\src\subsystem_test.c:33:10: fatal error: 'spawn_private.h' file not found
+libc_apple/subsystem_test/subsystem	PASS	fw-system	
 libc_apple/swscanf/swscanf	PASS	fw-system	
 libc_apple/swscanf/swscanf_53347577	PASS	fw-system	
 libc_apple/tempnam/libc_hooks_tempnam	PASS	fw-system

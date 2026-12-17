@@ -12,24 +12,24 @@ dispatch/data	PASS	fw-system
 dispatch/deadname	XFAIL	fw-system	fails on real macOS too (TIMEOUT); under Alchemy: alchemy: Mach-O: unresolved strong import _dispatch_mig_server from library ordinal -2
 dispatch/debug	PASS	fw-system	
 dispatch/drift	XFAIL	fw-system	fails on real macOS too (FAIL); under Alchemy: [FAIL] drift (C:\dev\conformance\out\dispatch\src\dispatch_drift.c:92)
-dispatch/group	FAIL	fw-system	==================================================
-dispatch/io	FAIL	fw-system	[FAIL] group wait timed out (C:\dev\conformance\out\dispatch\src\dispatch_io.c:238)
+dispatch/group	FAIL	fw-system	times out at 120s (~180000/200000); passes 200000/200000 at 300s then times out during exit
+dispatch/io	PASS	fw-system	
 dispatch/io_muxed	PASS	fw-system	
-dispatch/io_net	BUILD	fw-system	C:\dev\conformance\out\dispatch\src\dispatch_io_net.c:41:10: fatal error: 'mach-o/dyld.h' file not found
-dispatch/io_pipe	FAIL	fw-system	==================================================
+dispatch/io_net	BUILD	fw-system	dispatch_io_net.c:294 requires HAVE_POSIX_SPAWNP (or __unix__/_WIN32) not defined by libdispatch config.h
+dispatch/io_pipe	PASS	fw-system	
 dispatch/io_pipe_close	PASS	fw-system	
 dispatch/overcommit	PASS	fw-system	
-dispatch/pingpong	FAIL	fw-system	==================================================
+dispatch/pingpong	PASS	fw-system	
 dispatch/plusplus	PASS	fw-system	
-dispatch/priority	FAIL	fw-system	[FAIL] background priority precedence (C:\dev\conformance\out\dispatch\src\dispatch_priority.c:131)
-dispatch/proc	FAIL	fw-system	==================================================
+dispatch/priority	PASS	fw-system	
+dispatch/proc	PASS	fw-system	
 dispatch/queue_finalizer	PASS	fw-system	
 dispatch/read	PASS	fw-system	
-dispatch/read2	FAIL	fw-system	[FAIL] fcntl F_NOCACHE (C:\dev\conformance\out\dispatch\src\dispatch_read2.c:149)
-dispatch/readsync	FAIL	fw-system	==================================================
+dispatch/read2	PASS	fw-system	
+dispatch/readsync	PASS	fw-system	
 dispatch/select	PASS	fw-system	
 dispatch/sema	PASS	fw-system	
-dispatch/starfish	FAIL	fw-system	==================================================
+dispatch/starfish	FAIL	fw-system	all 10 laps pass cleanly; ~3.9 us/op exceeds the 1000 ns microbenchmark threshold
 dispatch/suspend_timer	PASS	fw-system	
 dispatch/timer	PASS	fw-system	
 dispatch/timer_bit31	PASS	fw-system	
@@ -38,4 +38,4 @@ dispatch/timer_set_time	PASS	fw-system
 dispatch/timer_short	PASS	fw-system	
 dispatch/timer_timeout	PASS	fw-system	
 dispatch/vm	PASS	fw-system	
-dispatch/vnode	FAIL	fw-system	[FAIL] VNODE RENAME notifications (C:\dev\conformance\out\dispatch\src\dispatch_vnode.c:110)
+dispatch/vnode	PASS	fw-system	

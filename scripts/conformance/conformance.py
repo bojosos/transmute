@@ -224,6 +224,12 @@ class Context:
                     if not vi.exists():
                         vi.parent.mkdir(parents=True, exist_ok=True)
                         vi.write_bytes(bytes((i * 131 + (i >> 8)) & 0xFF for i in range(1 << 20)))
+                    usr_lib = root / "usr" / "lib"
+                    if not usr_lib.exists():
+                        usr_lib.mkdir(parents=True, exist_ok=True)
+                        for idx in range(4):
+                            (usr_lib / f"sample-{idx}.dat").write_bytes(
+                                bytes(((i + idx * 17) * 73) & 0xFF for i in range(4096)))
                     self._guest_root_ready = True
         return root
 

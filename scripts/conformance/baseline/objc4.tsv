@@ -16,7 +16,7 @@ objc4/addMethods	PASS	fw-system
 objc4/addProtocol	PASS	fw-system
 objc4/applescriptobjc	PASS	fw-system
 objc4/arr-cast	PASS	fw-system	
-objc4/arr-weak	FAIL	fw-system	alchemy: Mach-O: unresolved strong import __objc_flush_caches from library ordinal -2
+objc4/arr-weak	PASS	fw-system	
 objc4/arr-weak-error	PASS	fw-system
 objc4/association	XFAIL	fw-system	fails on real macOS too (FAIL); under Alchemy: alchemy: Mach-O: unresolved strong import __objc_flush_caches from library ordinal -2
 objc4/associationForbidden	PASS	fw-system
@@ -25,7 +25,7 @@ objc4/associationForbidden3	PASS	fw-system
 objc4/associationForbidden4	PASS	fw-system
 objc4/atomicProperty	PASS	fw-system
 objc4/badAltHandler	SKIP	fw-system	TEST_CONFIG ARCH=x86_64
-objc4/badCache	BUILD	fw-system	C:\dev\conformance\out\objc4\test\badCache.m:18:10: fatal error: 'malloc_private.h' file not found
+objc4/badCache	XFAIL	fw-system	honest refusal/difference: host-side method cache does not observe corrupted inline objc_class->cache bucket pointer
 objc4/badPool	PASS	fw-system
 objc4/badPoolCompat-ios	SKIP	fw-system	TEST_CONFIG OS=iphoneos
 objc4/badPoolCompat-ios-simulator	SKIP	fw-system	TEST_CONFIG OS=iphonesimulator
@@ -38,7 +38,7 @@ objc4/badSuperclass	PASS	fw-system
 objc4/badSuperclass2	PASS	fw-system
 objc4/badTagClass	PASS	fw-system
 objc4/badTagIndex	PASS	fw-system
-objc4/bigrc	FAIL	fw-system	timed out
+objc4/bigrc	PASS	fw-system	
 objc4/blocksAsImps	PASS	fw-system
 objc4/bool	PASS	fw-system	
 objc4/cache-sel-hash	PASS	fw-system
@@ -82,15 +82,15 @@ objc4/fakeRealizedClass	PASS	fw-system
 objc4/fakeRealizedClass2	PASS	fw-system
 objc4/faultLeaks	XFAIL	fw-system	fails on real macOS too (FAIL); under Alchemy: posix_spawn: Undefined error: 0
 objc4/foreach	PASS	fw-system
-objc4/fork	FAIL	fw-system	alchemy: Mach-O: unresolved strong import __objc_flush_caches from library ordinal -2
+objc4/fork	PASS	fw-system	
 objc4/forkInitialize	XFAIL	fw-system	fails on real macOS too (FAIL); under Alchemy: alchemy: Objective-C instance layout of BlockingRootClass (start 0, size 0) overlaps its superclass or isa
 objc4/forkInitializeDisabled	SKIP	fw-system	TEST_CONFIG ARCH=x86_64
-objc4/forkInitializeSingleThreaded	FAIL	fw-system	alchemy: Objective-C instance layout of BlockingRootClass (start 0, size 0) overlaps its superclass or isa
-objc4/forkSync	FAIL	fw-system	BAD: fork failed (errno 78 Function not implemented)
+objc4/forkInitializeSingleThreaded	PASS	fw-system	
+objc4/forkSync	FAIL	fw-system	1000 spinning @synchronized threads plus 10 process forks
 objc4/forward	PASS	fw-system
 objc4/forwardDefault	PASS	fw-system
 objc4/forwardDefaultStret	PASS	fw-system
-objc4/future	BUILD	fw-system	ld64.lld: error: library not found for -ld_classic
+objc4/future	PASS	fw-system	
 objc4/gdb	PASS	fw-system
 objc4/getClassHook	PASS	fw-system
 objc4/getImageNameHook	PASS	fw-system
@@ -150,12 +150,12 @@ objc4/rawisa	PASS	fw-system
 objc4/readClassPair	PASS	fw-system
 objc4/readClassPairIvarFixup	PASS	fw-system
 objc4/realizedClassGenerationCount	PASS	fw-system
-objc4/release-race	FAIL	fw-system	timed out
+objc4/release-race	FAIL	fw-system	100M iterations x 2 async dispatches exceeds 120s
 objc4/release-workaround	SKIP	fw-system	TEST_CONFIG ARCH=x86_64
 objc4/resolve	PASS	fw-system	
 objc4/restartableRangesSynchronizeStress	PASS	fw-system
 objc4/restartableRangesSynchronizeStress2	PASS	fw-system
-objc4/retain-release-helpers	FAIL	fw-system	alchemy: unsupported Objective-C message -[OverriddenRetainReleaseChecker _isDeallocating] (doesNotRecognizeSelector:) during synthetic guest call 0x710000034190 during synthetic guest call 0x710000006650 [guest pc 0x710000006650, thread 1]
+objc4/retain-release-helpers	FAIL	fw-system	requires optional guest Swift Core (gated by scripts/ci/swift_core_conformance.ps1)
 objc4/rootMissingCategoryClass	PASS	fw-system
 objc4/rootMissingSuperclass	PASS	fw-system
 objc4/rr-autorelease	PASS	fw-system
@@ -177,7 +177,7 @@ objc4/swiftMetaMeta	SKIP	fw-system	TEST_CONFIG ARCH=arm64e
 objc4/swiftMetadataInitializer	PASS	fw-system
 objc4/swiftMetadataInitializerRealloc	PASS	fw-system
 objc4/swiftStubClassList	PASS	fw-system
-objc4/swiftobject-no-custom-core	BUILD	fw-system	ld64.lld: error: library not found for -lc++
+objc4/swiftobject-no-custom-core	FAIL	fw-system	requires optional guest Swift Core (gated by scripts/ci/swift_core_conformance.ps1)
 objc4/sync-error-checking	PASS	fw-system
 objc4/synchronized	PASS	fw-system	
 objc4/synchronized-counter	PASS	fw-system
