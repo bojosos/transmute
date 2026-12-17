@@ -91,7 +91,7 @@ constexpr Installer installers[] = {
     {"install_corefoundation_additions", gui::install_corefoundation_additions, true},
     {"install_foundation_value_classes", gui::install_foundation_value_classes},
     {"install_coreservices_collation_and_types", gui::install_coreservices_collation_and_types, true},
-    {"install_libsystem_services", libsystem::install_libsystem_services},
+    {"install_libsystem_services", libsystem::install_libsystem_services, true}, // defines _mach_vm_region before fill::install_machsys aliases _vm_region_64
     {"install_dispatch_data", dispatch::install_dispatch_data},
     {"install_support_kit", gui::install_support_kit},     // its gap fillers never shadow another provider
     {"install_completion_kit", gui::install_completion_kit}, // completes classes the providers above declare (NSThread, ...)
