@@ -38,8 +38,8 @@
 param(
     [Parameter(Mandatory)][string]$Exe,
     [Parameter(Mandatory)][string]$OutDir,
-    [string]$Root = (Join-Path (Split-Path -Parent (Split-Path -Parent $PSScriptRoot)) 'artifacts\alchemy-root-chrome'),
-    [string]$RuntimeDir = (Join-Path (Split-Path -Parent (Split-Path -Parent $PSScriptRoot)) 'artifacts\alchemy-llvm-arm64'),
+    [string]$Root = '',
+    [string]$RuntimeDir = '',
     [string]$Program = '/Applications/Google Chrome.app',
     [string]$Url = '',
     [string]$Title = 'Alchemy probe JS',
@@ -75,6 +75,9 @@ function Get-GuestPath([string]$HostPath) {
     '/Volumes/' + $full.Substring(0, 1).ToUpperInvariant() + ($full.Substring(2) -replace '\\', '/')
 }
 
+$checkout = Split-Path -Parent (Split-Path -Parent (Split-Path -Parent $MyInvocation.MyCommand.Path))
+if (-not $Root) { $Root = Join-Path $checkout 'artifacts\alchemy-root-chrome' }
+if (-not $RuntimeDir) { $RuntimeDir = Join-Path $checkout 'artifacts\alchemy-llvm-arm64' }
 $Root = [IO.Path]::GetFullPath($Root)
 if (-not (Test-Path (Join-Path $Root '.alchemy-root'))) { throw "not an Alchemy root: $Root (pass -Root; a worktree has no artifacts)" }
 if (-not $Url) { $Url = 'file://' + (Get-GuestPath (Join-Path $Root 'probe\test.html')) }

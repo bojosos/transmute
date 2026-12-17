@@ -19,7 +19,7 @@ param(
     [string]$RuntimeDir = ''
 )
 # The checkout's artifacts by default ($PSScriptRoot is empty in parameter defaults under powershell -File).
-$checkout = Split-Path -Parent (Split-Path -Parent $MyInvocation.MyCommand.Path)
+$checkout = Split-Path -Parent (Split-Path -Parent (Split-Path -Parent $MyInvocation.MyCommand.Path))
 if (-not $Root) { $Root = Join-Path $checkout 'artifacts\alchemy-root-chrome' }
 if (-not $RuntimeDir) { $RuntimeDir = Join-Path $checkout 'artifacts\alchemy-llvm-arm64' }
 $ErrorActionPreference = 'Stop'
