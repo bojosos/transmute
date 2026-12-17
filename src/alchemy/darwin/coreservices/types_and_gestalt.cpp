@@ -141,7 +141,12 @@ public:
             m.write64(s.x[2], start == length ? UINT64_MAX : start);
             s.x[0] = 0;
         });
-        unsupported(core_services, "_GetIconRef", "icon services draw icons");
+        // Icon Services: no bundled macOS icon database; report noSuchIconErr (-2582)
+        // so callers (e.g. QtCocoa's QMessageBox icon lookup) fall back cleanly.
+        function(core_services, "_GetIconRef", [](CpuState& s, GuestMemory& m) {
+            if (s.x[3]) m.write64(s.x[3], 0);
+            s.x[0] = static_cast<std::uint64_t>(static_cast<std::int64_t>(-2582));
+        });
     }
 };
 

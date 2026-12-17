@@ -710,8 +710,29 @@ struct CoreFoundation::Impl {
         if (!supplied) return false;
         const auto record = bytes(memory(), supplied, size);
         if (std::all_of(record.begin(), record.end(), [](auto byte) { return byte == 0; })) return false;
-        if (record != bytes(memory(), expected, size)) invalid("custom collection callbacks are unsupported");
-        return true;
+        const auto standard = bytes(memory(), expected, size);
+        if (record == standard) return true;
+        // Accept subsets of the standard kCFType*CallBacks where version == 0,
+        // retain/release are either both null (non-owning) or both standard,
+        // and copyDescription/equal/hash are either null or standard.
+        const auto word = [](const std::vector<std::uint8_t>& buf, unsigned index) {
+            std::uint64_t v{};
+            std::memcpy(&v, buf.data() + static_cast<std::size_t>(index) * 8, 8);
+            return v;
+        };
+        const unsigned words = size / 8;
+        const bool version_ok = word(record, 0) == 0;
+        const bool own_std = words >= 3 && word(record, 1) == word(standard, 1) && word(record, 2) == word(standard, 2);
+        const bool own_none = words >= 3 && word(record, 1) == 0 && word(record, 2) == 0;
+        bool rest_ok = version_ok && (own_std || own_none);
+        for (unsigned i = 3; rest_ok && i < words; ++i)
+            rest_ok = word(record, i) == 0 || word(record, i) == word(standard, i);
+        if (rest_ok) return own_std;
+        std::ostringstream detail;
+        detail << "custom collection callbacks are unsupported (size=" << size << std::hex;
+        for (unsigned i = 0; i < words; ++i) detail << " [" << i << "]=0x" << word(record, i);
+        detail << ")";
+        invalid(detail.str());
     }
     std::uint64_t array(std::vector<std::uint64_t> values, bool mutable_array, bool own) {
         if (own) for (auto value : values) object(value);

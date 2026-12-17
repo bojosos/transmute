@@ -237,6 +237,14 @@ void copy_string_keys(Fixture& f) {
     for (Address offset = 0; offset < 48; offset += 8) f.engine.write64(record + offset, f.engine.read64(callbacks + offset));
     const auto created = f.call(cf, "_CFDictionaryCreate", {0, values(f, {mutable_string(f, "a")}), values(f, {value}), 1, record, value_callbacks});
     require(f.call(cf, "_CFDictionaryGetValue", {created, string(f, "a")}) == value, "CFDictionaryCreate with copied key callbacks");
+    // Standard-callback subset: version 0 with retain/release matching and null optional slots (Electron / Chromium).
+    const auto subset_vals = f.block(40);
+    for (Address offset = 0; offset < 40; offset += 8) f.engine.write64(subset_vals + offset, f.engine.read64(value_callbacks + offset));
+    f.engine.write64(subset_vals + 24, 0);   // copyDescription = NULL
+    f.engine.write64(subset_vals + 32, 0);   // equal = NULL
+    const auto subset_dict = f.call(cf, "_CFDictionaryCreateMutable", {0, 0, f.symbol(cf, "_kCFTypeDictionaryKeyCallBacks"), subset_vals});
+    static_cast<void>(f.call(cf, "_CFDictionarySetValue", {subset_dict, string(f, "sub"), value}));
+    require(f.call(cf, "_CFDictionaryGetValue", {subset_dict, string(f, "sub")}) == value, "CFDictionaryCreateMutable with standard-callback subset");
 }
 
 void character_sets(Fixture& f) {
