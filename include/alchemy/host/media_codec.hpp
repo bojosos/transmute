@@ -19,7 +19,7 @@
 
 namespace alchemy::host::media_codec {
 
-enum class Codec : std::uint8_t { h264, hevc, aac };
+enum class Codec : std::uint8_t { h264, hevc, vp9, av1, aac };
 enum class Direction : std::uint8_t { encode, decode };
 
 // One codec component of the host.
@@ -70,7 +70,8 @@ struct VideoSettings {
     std::string component;                 // a Component id (empty: the first that accepts the settings)
 };
 
-// An NV12 picture: `height` rows of luma, then `height / 2` rows of interleaved Cb Cr (valid during the call).
+// An NV12 (bit_depth == 8) or P010 (bit_depth == 10, 16-bit little-endian samples with the value in the high bits)
+// picture: `height` rows of luma, then `height / 2` rows of interleaved Cb Cr (valid during the call).
 struct Picture {
     std::uint32_t width{}, height{};
     const std::uint8_t* luma{};
@@ -78,6 +79,7 @@ struct Picture {
     const std::uint8_t* chroma{};
     std::size_t chroma_stride{};
     std::int64_t pts{}, duration{};        // 100 ns units
+    std::uint32_t bit_depth{8};            // 8 (NV12) or 10 (P010)
 };
 
 class VideoEncoder;
@@ -137,10 +139,13 @@ void close(AudioEncoder* encoder) noexcept;
 
 struct VideoDecoderSettings {
     Codec codec{Codec::h264};
-    // The parameter sets as NAL units without start codes or lengths (H.264: SPS, PPS; HEVC: VPS, SPS, PPS).
+    // H.264/HEVC: parameter sets as NAL units without start codes or lengths (SPS, PPS / VPS, SPS, PPS).
+    // AV1: optional configuration OBUs (from av1C, after the 4-byte header). VP9: empty.
     std::vector<std::vector<std::uint8_t>> parameter_sets;
     std::uint32_t width{}, height{};       // the coded size when known (some decoders want it up front)
     std::string component;                 // a Component id (empty: the first that accepts the stream)
+    bool allow_hardware{true};             // false: software decoding only (skip HW transforms and D3D11/VA acceleration)
+    bool require_hardware{};               // true: fail with Error::not_found if no hardware-accelerated decoder opens
 };
 
 // A decoded picture: NV12 (8 bits) or P010 (above 8 bits: 16-bit little-endian samples, the value in the high bits),

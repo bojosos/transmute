@@ -166,19 +166,39 @@ std::int64_t duration_of(GstClockTime ns) { return GST_CLOCK_TIME_IS_VALID(ns) ?
 
 // ---- components ---------------------------------------------------------------------------------------------
 
-// The caps of a codec: Annex B in whole access units (video), raw frames (AAC).
+bool is_nal_codec(Codec codec) { return codec == Codec::h264 || codec == Codec::hevc; }
+
+// The caps of a codec: Annex B in whole access units (H.264/HEVC), raw frames/OBUs (VP9/AV1), raw frames (AAC).
 const char* coded_caps(Codec codec) {
     switch (codec) {
     case Codec::h264: return "video/x-h264, stream-format=(string)byte-stream, alignment=(string)au";
     case Codec::hevc: return "video/x-h265, stream-format=(string)byte-stream, alignment=(string)au";
+    case Codec::vp9: return "video/x-vp9";
+    case Codec::av1: return "video/x-av1, stream-format=(string)obu-stream";
     case Codec::aac: break;
     }
     return "audio/mpeg, mpegversion=(int)4, stream-format=(string)raw";
 }
 const char* any_coded_caps(Codec codec) {
-    return codec == Codec::h264 ? "video/x-h264" : codec == Codec::hevc ? "video/x-h265" : "audio/mpeg, mpegversion=(int)4";
+    switch (codec) {
+    case Codec::h264: return "video/x-h264";
+    case Codec::hevc: return "video/x-h265";
+    case Codec::vp9: return "video/x-vp9";
+    case Codec::av1: return "video/x-av1";
+    case Codec::aac: break;
+    }
+    return "audio/mpeg, mpegversion=(int)4";
 }
-const char* parser_of(Codec codec) { return codec == Codec::h264 ? "h264parse" : codec == Codec::hevc ? "h265parse" : "aacparse"; }
+const char* parser_of(Codec codec) {
+    switch (codec) {
+    case Codec::h264: return "h264parse";
+    case Codec::hevc: return "h265parse";
+    case Codec::vp9: return "vp9parse";
+    case Codec::av1: return "av1parse";
+    case Codec::aac: break;
+    }
+    return "aacparse";
+}
 
 // The audio decoders' held-back frames (what comes out only at the drain of a decoded stream, counted by the host GUI
 // test) and the audio encoders' delays (the frames their output starts with), by factory name, as measure_delay
@@ -231,9 +251,20 @@ struct Found {
 
 // The encoders (or decoders) of `codec`, the highest rank first. Empty without the converter the chains need
 // (videoconvert, audioconvert: GStreamer's base plugins).
+// Returns the download element name needed to pull a hardware decoder's output into system memory, or nullptr if already CPU-accessible.
+const char* download_element_for(GstElementFactory* factory) {
+    if (template_takes(factory, GST_PAD_SRC, "video/x-raw")) return "";
+    if (template_takes(factory, GST_PAD_SRC, "video/x-raw(memory:VAMemory)") && have_element("vapostproc")) return "vapostproc";
+    if (template_takes(factory, GST_PAD_SRC, "video/x-raw(memory:VASurface)") && have_element("vaapipostproc")) return "vaapipostproc";
+    if (template_takes(factory, GST_PAD_SRC, "video/x-raw(memory:CUDAMemory)") && have_element("cudadownload")) return "cudadownload";
+    if (template_takes(factory, GST_PAD_SRC, "video/x-raw(memory:DMABuf)") && have_element("vapostproc")) return "vapostproc";
+    return nullptr;
+}
+
 std::vector<Found> enumerate(Codec codec, Direction direction) {
     std::vector<Found> out;
     const bool audio = codec == Codec::aac, decode = direction == Direction::decode;
+    if (!decode && !audio && !is_nal_codec(codec)) return out;
     if (!have_element(audio ? "audioconvert" : "videoconvert")) return out;
     const auto type = (decode ? GST_ELEMENT_FACTORY_TYPE_DECODER : GST_ELEMENT_FACTORY_TYPE_ENCODER) |
                       (audio ? GST_ELEMENT_FACTORY_TYPE_MEDIA_AUDIO : GST_ELEMENT_FACTORY_TYPE_MEDIA_VIDEO);
@@ -245,7 +276,11 @@ std::vector<Found> enumerate(Codec codec, Direction direction) {
     const char* raw = audio ? "audio/x-raw" : "video/x-raw";
     for (GList* l = coding; l; l = l->next) {
         auto* factory = static_cast<GstElementFactory*>(l->data);
-        if (!template_takes(factory, decode ? GST_PAD_SRC : GST_PAD_SINK, raw)) continue;
+        if (decode && !audio) {
+            if (!download_element_for(factory)) continue;
+        } else if (!template_takes(factory, decode ? GST_PAD_SRC : GST_PAD_SINK, raw)) {
+            continue;
+        }
         Found f;
         f.factory = static_cast<GstElementFactory*>(gst()->gst_object_ref(factory));
         f.component.id = GST_OBJECT_NAME(factory);
@@ -581,6 +616,12 @@ constexpr Tuning tunings[] = {
     {"x264enc", "bitrate", 1000, "key-int-max", "bframes", "option-string", "level", nullptr, "tune"},
     {"x265enc", "bitrate", 1000, "key-int-max", nullptr, "option-string", "level-idc", "bframes", "tune"},
     {"openh264enc", "bitrate", 1, "gop-size", nullptr, nullptr, nullptr, nullptr, nullptr},
+    {"vah264enc", "bitrate", 1000, "key-int-max", "b-frames", nullptr, nullptr, nullptr, nullptr},
+    {"vah265enc", "bitrate", 1000, "key-int-max", "b-frames", nullptr, nullptr, nullptr, nullptr},
+    {"vaapih264enc", "bitrate", 1000, "keyframe-period", "max-bframes", nullptr, nullptr, nullptr, nullptr},
+    {"vaapih265enc", "bitrate", 1000, "keyframe-period", "max-bframes", nullptr, nullptr, nullptr, nullptr},
+    {"nvh264enc", "bitrate", 1000, "gop-size", "bframes", nullptr, nullptr, nullptr, nullptr},
+    {"nvh265enc", "bitrate", 1000, "gop-size", "bframes", nullptr, nullptr, nullptr, nullptr},
 };
 
 } // namespace
@@ -663,13 +704,15 @@ Result<std::vector<Component>> encoders(Codec codec) {
 }
 
 Result<VideoEncoder*> open_video(const VideoSettings& settings) {
-    if (settings.codec == Codec::aac) return Error::invalid_argument;
+    if (!is_nal_codec(settings.codec)) return Error::invalid_argument;
     if (!settings.width || !settings.height || (settings.width & 1) || (settings.height & 1) || !(settings.frame_rate > 0)) return Error::invalid_argument;
     if (!gst()) return Error::unsupported;
     const auto& s = settings;
+    const bool ten_bit = s.profile == Profile::hevc_main10;
     const auto rate_num = static_cast<long>(std::lround(s.frame_rate * 1000));
     const std::uint32_t bits = s.bit_rate ? s.bit_rate : static_cast<std::uint32_t>(std::min(100e6, std::max(250e3, double(s.width) * s.height * s.frame_rate * 0.1)));
-    const std::string input = "video/x-raw, format=(string)NV12, width=(int)" + std::to_string(s.width) + ", height=(int)" + std::to_string(s.height) +
+    const std::string input = std::string("video/x-raw, format=(string)") + (ten_bit ? "P010_10LE" : "NV12") +
+                              ", width=(int)" + std::to_string(s.width) + ", height=(int)" + std::to_string(s.height) +
                               ", framerate=(fraction)" + std::to_string(rate_num) + "/1000, pixel-aspect-ratio=(fraction)1/1, interlace-mode=(string)progressive";
     std::string output = coded_caps(s.codec);
     switch (s.profile) {
@@ -706,7 +749,7 @@ Result<VideoEncoder*> open_video(const VideoSettings& settings) {
         auto encoder = std::make_unique<VideoEncoder>();
         encoder->settings = s;
         auto* e = encoder.get();
-        if (!gst()->gst_video_info_set_format(&e->input, GST_VIDEO_FORMAT_NV12, s.width, s.height)) { for (auto* x : elements) unref_object(x); return Error::invalid_argument; }
+        if (!gst()->gst_video_info_set_format(&e->input, ten_bit ? GST_VIDEO_FORMAT_P010_10LE : GST_VIDEO_FORMAT_NV12, s.width, s.height)) { for (auto* x : elements) unref_object(x); return Error::invalid_argument; }
         if (e->chain.start(std::move(elements), input, output, [e](GstBuffer* b, GstCaps*) { e->take(b); }) != Error::none) continue;
         e->component = std::move(f.component);
         return encoder.release();
@@ -724,12 +767,13 @@ Status encode(VideoEncoder* encoder, const Picture& picture, bool keyframe, std:
     if (!buffer) return Error::no_memory;
     GstMapInfo map{};
     if (!gst()->gst_buffer_map(buffer, &map, GST_MAP_WRITE)) { unref(buffer); return Error::io; }
+    const std::size_t row = std::size_t(picture.width) * (encoder->settings.profile == Profile::hevc_main10 ? 2 : 1);
     for (std::uint32_t y = 0; y < picture.height; ++y)
         std::memcpy(map.data + GST_VIDEO_INFO_PLANE_OFFSET(&info, 0) + std::size_t(y) * GST_VIDEO_INFO_PLANE_STRIDE(&info, 0),
-                    picture.luma + y * picture.luma_stride, picture.width);
+                    picture.luma + y * picture.luma_stride, row);
     for (std::uint32_t y = 0; y < picture.height / 2; ++y)
         std::memcpy(map.data + GST_VIDEO_INFO_PLANE_OFFSET(&info, 1) + std::size_t(y) * GST_VIDEO_INFO_PLANE_STRIDE(&info, 1),
-                    picture.chroma + y * picture.chroma_stride, picture.width);
+                    picture.chroma + y * picture.chroma_stride, row);
     gst()->gst_buffer_unmap(buffer, &map);
     GST_BUFFER_PTS(buffer) = static_cast<GstClockTime>(to_gst(picture.pts));
     GST_BUFFER_DURATION(buffer) = picture.duration > 0 ? static_cast<GstClockTime>(to_gst(picture.duration)) : GST_CLOCK_TIME_NONE;
@@ -959,7 +1003,8 @@ class VideoDecoder {
 public:
     Chain chain;
     Component component;
-    std::vector<std::uint8_t> sets;        // the parameter sets, Annex B
+    Codec codec{Codec::h264};
+    std::vector<std::uint8_t> sets;        // parameter sets (Annex B for H.264/HEVC; raw config OBUs for AV1)
     bool started{};
     std::vector<DecodedPicture> ready;
     // Presentation order: a decoder may give the first pictures of a stream with B-frames in decode order (until it
@@ -1011,21 +1056,28 @@ public:
 
 Result<VideoDecoder*> open_video_decoder(const VideoDecoderSettings& settings) {
     if (settings.codec == Codec::aac) return Error::invalid_argument;
+    if (settings.require_hardware && !settings.allow_hardware) return Error::not_found;
     if (!gst()) return Error::unsupported;
     std::vector<std::uint8_t> sets;
     for (const auto& set : settings.parameter_sets) {
-        std::vector<std::uint8_t> prefixed{static_cast<std::uint8_t>(set.size() >> 24), static_cast<std::uint8_t>(set.size() >> 16),
-                                           static_cast<std::uint8_t>(set.size() >> 8), static_cast<std::uint8_t>(set.size())};
-        prefixed.insert(prefixed.end(), set.begin(), set.end());
-        append_annex_b(sets, prefixed);
+        if (is_nal_codec(settings.codec)) {
+            std::vector<std::uint8_t> prefixed{static_cast<std::uint8_t>(set.size() >> 24), static_cast<std::uint8_t>(set.size() >> 16),
+                                               static_cast<std::uint8_t>(set.size() >> 8), static_cast<std::uint8_t>(set.size())};
+            prefixed.insert(prefixed.end(), set.begin(), set.end());
+            append_annex_b(sets, prefixed);
+        } else {
+            sets.insert(sets.end(), set.begin(), set.end());
+        }
     }
     std::string input = coded_caps(settings.codec);
     if (settings.width && settings.height) input += ", width=(int)" + std::to_string(settings.width) + ", height=(int)" + std::to_string(settings.height);
     bool any = false;
     for (auto& f : enumerate(settings.codec, Direction::decode)) {
         if (!settings.component.empty() && f.component.id != settings.component) continue;
+        if (!settings.allow_hardware && f.component.hardware) continue;
+        if (settings.require_hardware && !f.component.hardware) continue;
         any = true;
-        // Annex B in whole access units to the decoder itself, or through the codec's parser.
+        // Annex B in whole access units (or raw VP9/AV1) to the decoder itself, or through the codec's parser.
         std::vector<GstElement*> elements;
         if (!template_takes(f.factory, GST_PAD_SINK, coded_caps(settings.codec))) elements.push_back(make(parser_of(settings.codec)));
         GstElement* codec = make(f.factory);
@@ -1035,8 +1087,10 @@ Result<VideoDecoder*> open_video_decoder(const VideoDecoderSettings& settings) {
         // for the stream's real reordering instead.
         if (codec) set(codec, "std-compliance", "strict");
         elements.push_back(codec);
+        if (const char* dl = download_element_for(f.factory); dl && dl[0] != '\0') elements.push_back(make(dl));
         elements.push_back(make("videoconvert"));
         auto decoder = std::make_unique<VideoDecoder>();
+        decoder->codec = settings.codec;
         decoder->sets = sets;
         auto* d = decoder.get();
         if (d->chain.start(std::move(elements), input, "video/x-raw, format=(string){ NV12, P010_10LE }",
@@ -1054,7 +1108,8 @@ Status decode(VideoDecoder* decoder, const Sample& sample, std::vector<DecodedPi
     if (!decoder) return Error::invalid_argument;
     std::vector<std::uint8_t> bytes;
     if (!decoder->started || sample.keyframe) bytes = decoder->sets;
-    append_annex_b(bytes, sample.data);
+    if (is_nal_codec(decoder->codec)) append_annex_b(bytes, sample.data);
+    else bytes.insert(bytes.end(), sample.data.begin(), sample.data.end());
     decoder->started = true;
     GstBuffer* buffer = buffer_of(bytes);
     if (!buffer) return Error::no_memory;

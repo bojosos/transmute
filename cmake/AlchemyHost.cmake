@@ -45,6 +45,7 @@ if(ALCHEMY_HOST STREQUAL "null")
     set(alchemy_host_poisoned windows.h winsock2.h ws2tcpip.h mswsock.h afunix.h winhttp.h wininet.h bcrypt.h ncrypt.h
                               wincrypt.h schannel.h sspi.h security.h mmdeviceapi.h audioclient.h functiondiscoverykeys_devpkey.h
                               mmsystem.h mmreg.h d2d1.h d2d1_1.h d2d1_1helper.h dwrite.h dwrite_3.h wincodec.h dwmapi.h
+                              d3d11.h dxgi.h mfapi.h mferror.h mfidl.h mftransform.h codecapi.h
                               shlobj.h shellapi.h shlwapi.h shobjidl.h objbase.h combaseapi.h ole2.h oleauto.h propidl.h
                               propvarutil.h iphlpapi.h windns.h winternl.h winioctl.h psapi.h tlhelp32.h sddl.h aclapi.h
                               commctrl.h imm.h windowsx.h spellcheck.h realtimeapiset.h vulkan/vulkan_win32.h wrl/client.h

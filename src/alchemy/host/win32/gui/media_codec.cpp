@@ -16,6 +16,8 @@
 #include "alchemy/host/media_codec.hpp"
 #include "alchemy/host/win32/win32.hpp"
 
+#include <d3d11.h>
+#include <dxgi.h>
 #include <mfapi.h>
 #include <mferror.h>
 #include <mfidl.h>
@@ -34,10 +36,12 @@
 #include <mutex>
 #include <optional>
 #include <thread>
+#include <unordered_map>
 
 #pragma comment(lib, "ole32.lib")
 #pragma comment(lib, "mfplat.lib")
 #pragma comment(lib, "mfuuid.lib")
+#pragma comment(lib, "dxguid.lib")
 
 namespace alchemy::host::media_codec {
 
@@ -125,8 +129,126 @@ std::string guid_text(const GUID& g) {
     return utf8(text);
 }
 
+bool is_audio(Codec codec) { return codec == Codec::aac; }
+bool is_nal_codec(Codec codec) { return codec == Codec::h264 || codec == Codec::hevc; }
+
+// Standard Media Foundation video subtypes (FCC + MFVideoFormat_Base), defined locally in case an older SDK omits them.
+constexpr GUID kSubtypeVP90{0x30395056u, 0x0000u, 0x0010u, {0x80, 0x00, 0x00, 0xaa, 0x00, 0x38, 0x9b, 0x71}};
+constexpr GUID kSubtypeAV1{0x31305641u, 0x0000u, 0x0010u, {0x80, 0x00, 0x00, 0xaa, 0x00, 0x38, 0x9b, 0x71}};
+// D3D11_DECODER_PROFILE_AV1_VLD_PROFILE0 ({b8be4ccb-cf53-46ba-8d59-d6b8a6da5d2a}).
+constexpr GUID kProfileAV1Main{0xb8be4ccbu, 0xcf53u, 0x46bau, {0x8d, 0x59, 0xd6, 0xb8, 0xa6, 0xda, 0x5d, 0x2a}};
+
 GUID subtype_of(Codec codec) {
-    return codec == Codec::h264 ? MFVideoFormat_H264 : codec == Codec::hevc ? MFVideoFormat_HEVC : MFAudioFormat_AAC;
+    switch (codec) {
+    case Codec::h264: return MFVideoFormat_H264;
+    case Codec::hevc: return MFVideoFormat_HEVC;
+    case Codec::vp9: return kSubtypeVP90;
+    case Codec::av1: return kSubtypeAV1;
+    case Codec::aac: break;
+    }
+    return MFAudioFormat_AAC;
+}
+
+// Runtime-loaded D3D11 + MFCreateDXGIDeviceManager (no static d3d11.dll/dxgi.dll import on CLI startups).
+struct D3D11Context {
+    Com<ID3D11Device> device;
+    Com<ID3D11DeviceContext> context;
+    Com<IMFDXGIDeviceManager> manager;
+    Com<ID3D11Texture2D> staging;
+    UINT staging_width{}, staging_height{};
+    DXGI_FORMAT staging_format{DXGI_FORMAT_UNKNOWN};
+    UINT reset_token{};
+
+    bool init() {
+        using FnD3D11CreateDevice = HRESULT(WINAPI*)(IDXGIAdapter*, D3D_DRIVER_TYPE, HMODULE, UINT,
+            const D3D_FEATURE_LEVEL*, UINT, UINT, ID3D11Device**, D3D_FEATURE_LEVEL*, ID3D11DeviceContext**);
+        using FnMFCreateDXGIDeviceManager = HRESULT(WINAPI*)(UINT*, IMFDXGIDeviceManager**);
+        static const auto d3d11_create = []() -> FnD3D11CreateDevice {
+            HMODULE mod = LoadLibraryExW(L"d3d11.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
+            return mod ? reinterpret_cast<FnD3D11CreateDevice>(GetProcAddress(mod, "D3D11CreateDevice")) : nullptr;
+        }();
+        static const auto mf_create_mgr = []() -> FnMFCreateDXGIDeviceManager {
+            HMODULE mod = GetModuleHandleW(L"mfplat.dll");
+            if (!mod) mod = LoadLibraryExW(L"mfplat.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
+            return mod ? reinterpret_cast<FnMFCreateDXGIDeviceManager>(GetProcAddress(mod, "MFCreateDXGIDeviceManager")) : nullptr;
+        }();
+        if (!d3d11_create || !mf_create_mgr) return false;
+        static constexpr D3D_FEATURE_LEVEL levels[] = {D3D_FEATURE_LEVEL_11_1, D3D_FEATURE_LEVEL_11_0};
+        HRESULT hr = d3d11_create(nullptr, D3D_DRIVER_TYPE_HARDWARE, nullptr,
+            D3D11_CREATE_DEVICE_VIDEO_SUPPORT | D3D11_CREATE_DEVICE_BGRA_SUPPORT,
+            levels, static_cast<UINT>(std::size(levels)), D3D11_SDK_VERSION, device.put(), nullptr, context.put());
+        if (FAILED(hr)) {
+            hr = d3d11_create(nullptr, D3D_DRIVER_TYPE_HARDWARE, nullptr, D3D11_CREATE_DEVICE_VIDEO_SUPPORT,
+                levels, static_cast<UINT>(std::size(levels)), D3D11_SDK_VERSION, device.put(), nullptr, context.put());
+        }
+        if (FAILED(hr) || !device || !context) return false;
+        Com<ID3D10Multithread> mt;
+        if (SUCCEEDED(device->QueryInterface(IID_PPV_ARGS(mt.put()))) && mt) mt->SetMultithreadProtected(TRUE);
+        if (FAILED(mf_create_mgr(&reset_token, manager.put())) || !manager ||
+            FAILED(manager->ResetDevice(device.p, reset_token))) {
+            reset();
+            return false;
+        }
+        return true;
+    }
+
+    bool ensure_staging(UINT width, UINT height, DXGI_FORMAT format) {
+        if (staging && staging_width == width && staging_height == height && staging_format == format) return true;
+        staging.reset();
+        D3D11_TEXTURE2D_DESC desc{};
+        desc.Width = width;
+        desc.Height = height;
+        desc.MipLevels = 1;
+        desc.ArraySize = 1;
+        desc.Format = format;
+        desc.SampleDesc.Count = 1;
+        desc.Usage = D3D11_USAGE_STAGING;
+        desc.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
+        if (FAILED(device->CreateTexture2D(&desc, nullptr, staging.put()))) return false;
+        staging_width = width;
+        staging_height = height;
+        staging_format = format;
+        return true;
+    }
+
+    void reset() {
+        staging.reset();
+        manager.reset();
+        context.reset();
+        device.reset();
+        staging_width = staging_height = 0;
+        staging_format = DXGI_FORMAT_UNKNOWN;
+    }
+};
+
+// Queries ID3D11VideoDevice once for which video codecs have native D3D11VA hardware decode profiles.
+bool d3d11_supports_decode(Codec codec) {
+    struct Support { bool h264{}, hevc{}, vp9{}, av1{}; };
+    static const Support s = [] {
+        Support out;
+        D3D11Context ctx;
+        if (!ctx.init()) return out;
+        Com<ID3D11VideoDevice> video;
+        if (FAILED(ctx.device->QueryInterface(IID_PPV_ARGS(video.put()))) || !video) return out;
+        const UINT count = video->GetVideoDecoderProfileCount();
+        for (UINT i = 0; i < count; ++i) {
+            GUID p{};
+            if (FAILED(video->GetVideoDecoderProfile(i, &p))) continue;
+            if (p == D3D11_DECODER_PROFILE_H264_VLD_NOFGT || p == D3D11_DECODER_PROFILE_H264_VLD_FGT) out.h264 = true;
+            else if (p == D3D11_DECODER_PROFILE_HEVC_VLD_MAIN || p == D3D11_DECODER_PROFILE_HEVC_VLD_MAIN10) out.hevc = true;
+            else if (p == D3D11_DECODER_PROFILE_VP9_VLD_PROFILE0 || p == D3D11_DECODER_PROFILE_VP9_VLD_10BIT_PROFILE2) out.vp9 = true;
+            else if (p == kProfileAV1Main) out.av1 = true;
+        }
+        return out;
+    }();
+    switch (codec) {
+    case Codec::h264: return s.h264;
+    case Codec::hevc: return s.hevc;
+    case Codec::vp9: return s.vp9;
+    case Codec::av1: return s.av1;
+    case Codec::aac: break;
+    }
+    return false;
 }
 
 // The audio decoders' held-back frames (counted by the host GUI test: what comes out at the drain of a decoded stream)
@@ -147,19 +269,24 @@ struct Found {
     Com<IMFActivate> activate;
     Component component;
 };
-std::vector<Found> enumerate(Codec codec, Direction direction = Direction::encode) {
+std::vector<Found> enumerate(Codec codec, Direction direction = Direction::encode, const GUID& raw_video_subtype = MFVideoFormat_NV12) {
     std::vector<Found> out;
     if (!started()) return out;
-    const bool audio = codec == Codec::aac, decode = direction == Direction::decode;
-    const MFT_REGISTER_TYPE_INFO raw{audio ? MFMediaType_Audio : MFMediaType_Video, audio ? MFAudioFormat_PCM : MFVideoFormat_NV12};
+    const bool audio = is_audio(codec), decode = direction == Direction::decode;
+    if (!decode && !audio && !is_nal_codec(codec)) return out;
+    const MFT_REGISTER_TYPE_INFO raw{audio ? MFMediaType_Audio : MFMediaType_Video, audio ? MFAudioFormat_PCM : raw_video_subtype};
     const MFT_REGISTER_TYPE_INFO coded{audio ? MFMediaType_Audio : MFMediaType_Video, subtype_of(codec)};
     MFT_REGISTER_TYPE_INFO input = decode ? coded : raw, output = decode ? raw : coded;
+    // Video decode: allow P010-only or hardware-only MFTs by not pinning the output subtype during enumeration.
+    MFT_REGISTER_TYPE_INFO* output_filter = (decode && !audio) ? nullptr : &output;
     IMFActivate** list{};
     UINT32 count{};
-    const UINT32 flags = decode ? MFT_ENUM_FLAG_SYNCMFT | MFT_ENUM_FLAG_SORTANDFILTER
-                                : MFT_ENUM_FLAG_SYNCMFT | MFT_ENUM_FLAG_ASYNCMFT | MFT_ENUM_FLAG_HARDWARE | MFT_ENUM_FLAG_SORTANDFILTER;
+    const UINT32 flags = (decode && audio)
+        ? MFT_ENUM_FLAG_SYNCMFT | MFT_ENUM_FLAG_SORTANDFILTER
+        : MFT_ENUM_FLAG_SYNCMFT | MFT_ENUM_FLAG_ASYNCMFT | MFT_ENUM_FLAG_HARDWARE | MFT_ENUM_FLAG_SORTANDFILTER;
     const GUID category = decode ? (audio ? MFT_CATEGORY_AUDIO_DECODER : MFT_CATEGORY_VIDEO_DECODER) : (audio ? MFT_CATEGORY_AUDIO_ENCODER : MFT_CATEGORY_VIDEO_ENCODER);
-    if (FAILED(MFTEnumEx(category, flags, &input, &output, &list, &count))) return out;
+    if (FAILED(MFTEnumEx(category, flags, &input, output_filter, &list, &count))) return out;
+    const bool gpu_decode = decode && !audio && d3d11_supports_decode(codec);
     for (UINT32 i = 0; i < count; ++i) {
         Found f;
         f.activate.p = list[i];
@@ -175,6 +302,25 @@ std::vector<Found> enumerate(Codec codec, Direction direction = Direction::encod
         f.component.id = SUCCEEDED(list[i]->GetGUID(MFT_TRANSFORM_CLSID_Attribute, &clsid)) ? guid_text(clsid) : "mft-" + std::to_string(i);
         UINT32 mft_flags{};
         f.component.hardware = SUCCEEDED(list[i]->GetUINT32(MF_TRANSFORM_FLAGS_Attribute, &mft_flags)) && (mft_flags & MFT_ENUM_FLAG_HARDWARE);
+        // Built-in Microsoft D3D11VA-aware decoders (H.264/HEVC/VP9/AV1) register as SYNCMFT without the HARDWARE
+        // flag, yet accelerate via DXVA2/D3D11VA once given an IMFDXGIDeviceManager. Check MF_SA_D3D11_AWARE
+        // when the GPU exposes a decode profile for this codec.
+        if (gpu_decode && !f.component.hardware) {
+            UINT32 d3d_aware{};
+            if (SUCCEEDED(list[i]->GetUINT32(MF_SA_D3D11_AWARE, &d3d_aware)) && d3d_aware) {
+                f.component.hardware = true;
+            } else {
+                Com<IMFTransform> probe;
+                Com<IMFAttributes> attrs;
+                if (SUCCEEDED(list[i]->ActivateObject(IID_PPV_ARGS(probe.put()))) && probe &&
+                    SUCCEEDED(probe->GetAttributes(attrs.put())) && attrs &&
+                    SUCCEEDED(attrs->GetUINT32(MF_SA_D3D11_AWARE, &d3d_aware)) && d3d_aware) {
+                    f.component.hardware = true;
+                }
+                probe.reset();
+                static_cast<void>(list[i]->ShutdownObject());
+            }
+        }
         for (const auto& known : known_delays)
             if (_stricmp(known.clsid, f.component.id.c_str()) == 0) f.component.delay = known.frames;
         out.push_back(std::move(f));
@@ -221,6 +367,16 @@ public:
         static_cast<void>(transform->QueryInterface(IID_PPV_ARGS(codec_api.put())));
         stream_ids(transform.p, in_id, out_id);
         return Error::none;
+    }
+    bool attach_d3d_manager(IMFDXGIDeviceManager* manager) {
+        if (!transform || !manager) return false;
+        Com<IMFAttributes> attributes;
+        UINT32 aware = 0;
+        if (FAILED(transform->GetAttributes(attributes.put())) || !attributes ||
+            FAILED(attributes->GetUINT32(MF_SA_D3D11_AWARE, &aware)) || !aware) {
+            return false;
+        }
+        return SUCCEEDED(transform->ProcessMessage(MFT_MESSAGE_SET_D3D_MANAGER, reinterpret_cast<ULONG_PTR>(manager)));
     }
     Error begin() {
         if (FAILED(transform->ProcessMessage(MFT_MESSAGE_NOTIFY_BEGIN_STREAMING, 0)) ||
@@ -528,20 +684,87 @@ Result<std::vector<Component>> encoders(Codec codec) {
     });
 }
 
+// Tests a hardware video encoder once per CLSID on three blank 160x120 NV12 frames. Some GPU drivers
+// (e.g. Intel QSV / DX12 MFTs in headless sessions or under driver faults) accept SetOutputType/SetInputType
+// and then fail ProcessInput on the first few frames with E_FAIL/MF_E_NOTACCEPTING/DXGI_ERROR_DEVICE_REMOVED.
+// Caching the outcome keeps open_video(require_hardware=false) falling through to a working encoder without
+// hiding the component from encoders(), explicit component IDs, or require_hardware=true.
+bool hardware_encoder_usable(const std::string& id, IMFActivate* activate, Codec codec) {
+    static std::mutex gate;
+    static std::unordered_map<std::string, bool> cache;
+    const std::string key = id + ":" + std::to_string(static_cast<int>(codec));
+    {
+        std::lock_guard lock(gate);
+        if (const auto it = cache.find(key); it != cache.end()) return it->second;
+    }
+    bool ok = false;
+    {
+        Driver d;
+        if (d.start(activate) == Error::none) {
+            constexpr UINT32 w = 160, h = 120;
+            Com<IMFMediaType> ot, it;
+            if (SUCCEEDED(MFCreateMediaType(ot.put())) && SUCCEEDED(MFCreateMediaType(it.put()))) {
+                ot->SetGUID(MF_MT_MAJOR_TYPE, MFMediaType_Video);
+                ot->SetGUID(MF_MT_SUBTYPE, subtype_of(codec));
+                ot->SetUINT32(MF_MT_AVG_BITRATE, 500000);
+                MFSetAttributeSize(ot.p, MF_MT_FRAME_SIZE, w, h);
+                MFSetAttributeRatio(ot.p, MF_MT_FRAME_RATE, 30, 1);
+                MFSetAttributeRatio(ot.p, MF_MT_PIXEL_ASPECT_RATIO, 1, 1);
+                ot->SetUINT32(MF_MT_INTERLACE_MODE, MFVideoInterlace_Progressive);
+                it->SetGUID(MF_MT_MAJOR_TYPE, MFMediaType_Video);
+                it->SetGUID(MF_MT_SUBTYPE, MFVideoFormat_NV12);
+                MFSetAttributeSize(it.p, MF_MT_FRAME_SIZE, w, h);
+                MFSetAttributeRatio(it.p, MF_MT_FRAME_RATE, 30, 1);
+                MFSetAttributeRatio(it.p, MF_MT_PIXEL_ASPECT_RATIO, 1, 1);
+                it->SetUINT32(MF_MT_INTERLACE_MODE, MFVideoInterlace_Progressive);
+                bool typed = SUCCEEDED(d.transform->SetOutputType(d.out_id, ot.p, 0)) &&
+                             SUCCEEDED(d.transform->SetInputType(d.in_id, it.p, 0));
+                if (typed && d.begin() == Error::none) {
+                    bool fed = true;
+                    const DWORD sz = w * h * 3 / 2;
+                    for (int i = 0; i < 4 && fed; ++i) {
+                        Com<IMFMediaBuffer> buf;
+                        Com<IMFSample> smp;
+                        if (FAILED(MFCreateMemoryBuffer(sz, buf.put())) || FAILED(MFCreateSample(smp.put())) ||
+                            FAILED(smp->AddBuffer(buf.p))) { fed = false; break; }
+                        buf->SetCurrentLength(sz);
+                        smp->SetSampleTime(i * 333333LL);
+                        smp->SetSampleDuration(333333LL);
+                        fed = d.feed(smp.p, [](IMFSample*) {}) == Error::none;
+                    }
+                    ok = fed && d.drain([](IMFSample*) {}) == Error::none;
+                }
+            }
+            d.stop();
+            d.transform.reset();
+            d.events.reset();
+            d.codec_api.reset();
+            static_cast<void>(activate->ShutdownObject());
+        }
+    }
+    std::lock_guard lock(gate);
+    cache[key] = ok;
+    return ok;
+}
+
 Result<VideoEncoder*> open_video(const VideoSettings& settings) {
-    if (settings.codec == Codec::aac) return Error::invalid_argument;
+    if (!is_nal_codec(settings.codec)) return Error::invalid_argument;
     if (!settings.width || !settings.height || (settings.width & 1) || (settings.height & 1) || !(settings.frame_rate > 0)) return Error::invalid_argument;
     auto encoder = std::make_unique<VideoEncoder>();
     encoder->settings = settings;
     auto* e = encoder.get();
     const auto opened = e->worker.run([e]() -> Error {
         if (!started()) return Error::unsupported;
-        auto found = enumerate(e->settings.codec);
+        const GUID input_subtype = e->settings.profile == Profile::hevc_main10 ? MFVideoFormat_P010 : MFVideoFormat_NV12;
+        auto found = enumerate(e->settings.codec, Direction::encode, input_subtype);
         bool any = false;
         for (auto& f : found) {
             if (!e->settings.component.empty() && f.component.id != e->settings.component) continue;
             if (e->settings.require_hardware && !f.component.hardware) continue;
             any = true;
+            if (e->settings.component.empty() && !e->settings.require_hardware && f.component.hardware &&
+                input_subtype == MFVideoFormat_NV12 && !hardware_encoder_usable(f.component.id, f.activate.p, e->settings.codec))
+                continue;
             Driver d;
             if (d.start(f.activate.p) != Error::none) { static_cast<void>(f.activate->ShutdownObject()); continue; }
             const auto& s = e->settings;
@@ -575,18 +798,18 @@ Result<VideoEncoder*> open_video(const VideoSettings& settings) {
             bool typed = SUCCEEDED(d.transform->SetOutputType(d.out_id, out_type.p, 0));
             if (typed) {
                 in_type->SetGUID(MF_MT_MAJOR_TYPE, MFMediaType_Video);
-                in_type->SetGUID(MF_MT_SUBTYPE, MFVideoFormat_NV12);
+                in_type->SetGUID(MF_MT_SUBTYPE, input_subtype);
                 MFSetAttributeSize(in_type.p, MF_MT_FRAME_SIZE, s.width, s.height);
                 MFSetAttributeRatio(in_type.p, MF_MT_FRAME_RATE, rate_num, rate_den);
                 MFSetAttributeRatio(in_type.p, MF_MT_PIXEL_ASPECT_RATIO, 1, 1);
                 in_type->SetUINT32(MF_MT_INTERLACE_MODE, MFVideoInterlace_Progressive);
                 typed = SUCCEEDED(d.transform->SetInputType(d.in_id, in_type.p, 0));
-                // Some encoders want one of their own NV12 types, completed with the size and rate.
+                // Some encoders want one of their own NV12/P010 types, completed with the size and rate.
                 for (DWORD i = 0; !typed; ++i) {
                     Com<IMFMediaType> offered;
                     if (FAILED(d.transform->GetInputAvailableType(d.in_id, i, offered.put()))) break;
                     GUID subtype{};
-                    if (FAILED(offered->GetGUID(MF_MT_SUBTYPE, &subtype)) || subtype != MFVideoFormat_NV12) continue;
+                    if (FAILED(offered->GetGUID(MF_MT_SUBTYPE, &subtype)) || subtype != input_subtype) continue;
                     MFSetAttributeSize(offered.p, MF_MT_FRAME_SIZE, s.width, s.height);
                     MFSetAttributeRatio(offered.p, MF_MT_FRAME_RATE, rate_num, rate_den);
                     typed = SUCCEEDED(d.transform->SetInputType(d.in_id, offered.p, 0));
@@ -595,6 +818,8 @@ Result<VideoEncoder*> open_video(const VideoSettings& settings) {
             if (!typed || d.begin() != Error::none) {
                 d.stop();
                 d.transform.reset();
+                d.events.reset();
+                d.codec_api.reset();
                 static_cast<void>(f.activate->ShutdownObject());
                 continue;
             }
@@ -615,7 +840,9 @@ Status encode(VideoEncoder* encoder, const Picture& picture, bool keyframe, std:
     if (!encoder || picture.width != encoder->settings.width || picture.height != encoder->settings.height || !picture.luma || !picture.chroma)
         return Error::invalid_argument;
     const auto error = encoder->worker.run([&]() -> Error {
-        const DWORD luma = picture.width * picture.height, size = luma + luma / 2;
+        const std::size_t bpp = encoder->settings.profile == Profile::hevc_main10 ? 2 : 1;
+        const std::size_t row = std::size_t(picture.width) * bpp;
+        const DWORD luma = static_cast<DWORD>(row * picture.height), size = luma + luma / 2;
         Com<IMFMediaBuffer> buffer;
         Com<IMFSample> sample;
         if (FAILED(MFCreateMemoryBuffer(size, buffer.put())) || FAILED(MFCreateSample(sample.put())) || FAILED(sample->AddBuffer(buffer.p)))
@@ -623,9 +850,9 @@ Status encode(VideoEncoder* encoder, const Picture& picture, bool keyframe, std:
         BYTE* data{};
         if (FAILED(buffer->Lock(&data, nullptr, nullptr))) return Error::io;
         for (std::uint32_t y = 0; y < picture.height; ++y)
-            std::memcpy(data + std::size_t(y) * picture.width, picture.luma + y * picture.luma_stride, picture.width);
+            std::memcpy(data + std::size_t(y) * row, picture.luma + y * picture.luma_stride, row);
         for (std::uint32_t y = 0; y < picture.height / 2; ++y)
-            std::memcpy(data + luma + std::size_t(y) * picture.width, picture.chroma + y * picture.chroma_stride, picture.width);
+            std::memcpy(data + luma + std::size_t(y) * row, picture.chroma + y * picture.chroma_stride, row);
         buffer->Unlock();
         buffer->SetCurrentLength(size);
         sample->SetSampleTime(picture.pts);
@@ -911,10 +1138,12 @@ void append_annex_b(std::vector<std::uint8_t>& out, std::span<const std::uint8_t
 class VideoDecoder {
 public:
     Worker worker;
+    D3D11Context d3d;
     Com<IMFActivate> activate;
     Driver driver;
     Component component;
-    std::vector<std::uint8_t> sets;        // the parameter sets, Annex B
+    Codec codec{Codec::h264};
+    std::vector<std::uint8_t> sets;        // parameter sets (Annex B for H.264/HEVC; raw config OBUs for AV1)
     bool started{};
     std::vector<DecodedPicture> ready;
     // The output type: coded size, pitch (from the buffer), the displayed area, the sample size.
@@ -937,6 +1166,17 @@ public:
             area.Area = {static_cast<LONG>(coded_width), static_cast<LONG>(coded_height)};
         }
     }
+    void copy_planes(DecodedPicture& p, const BYTE* base, std::size_t pitch, std::size_t plane_height,
+                     std::size_t x, std::size_t y, std::size_t bytes) {
+        const std::size_t row = std::size_t(p.width) * bytes;
+        p.luma_stride = p.chroma_stride = row;
+        p.luma.resize(row * p.height);
+        p.chroma.resize(row * (p.height / 2));
+        const BYTE* chroma = base + pitch * plane_height;
+        for (std::uint32_t r = 0; r < p.height; ++r) std::memcpy(p.luma.data() + r * row, base + (y + r) * pitch + x * bytes, row);
+        for (std::uint32_t r = 0; r < p.height / 2; ++r) std::memcpy(p.chroma.data() + r * row, chroma + (y / 2 + r) * pitch + (x & ~std::size_t{1}) * bytes, row);
+        ready.push_back(std::move(p));
+    }
     void take(IMFSample* out) {
         if (!typed) refresh();
         DecodedPicture p;
@@ -945,11 +1185,37 @@ public:
         if (SUCCEEDED(out->GetSampleDuration(&duration))) p.duration = duration;
         p.bit_depth = bit_depth;
         const std::size_t bytes = bit_depth > 8 ? 2 : 1;
-        const auto x = static_cast<std::size_t>(area.OffsetX.value), y = static_cast<std::size_t>(area.OffsetY.value);
-        p.width = static_cast<std::uint32_t>(area.Area.cx) & ~1u;
-        p.height = static_cast<std::uint32_t>(area.Area.cy) & ~1u;
+        const auto x = static_cast<std::size_t>(std::max<short>(0, area.OffsetX.value));
+        const auto y = static_cast<std::size_t>(std::max<short>(0, area.OffsetY.value));
+        p.width = static_cast<std::uint32_t>(std::max<LONG>(0, area.Area.cx)) & ~1u;
+        p.height = static_cast<std::uint32_t>(std::max<LONG>(0, area.Area.cy)) & ~1u;
+        if (!p.width || !p.height) return;
         Com<IMFMediaBuffer> buffer;
         if (FAILED(out->GetBufferByIndex(0, buffer.put()))) return;
+        // Hardware D3D11VA decoders output IMFDXGIBuffer wrapping a GPU ID3D11Texture2D: stage to CPU and copy.
+        Com<IMFDXGIBuffer> dxgi;
+        Com<ID3D11Texture2D> texture;
+        if (d3d.context && SUCCEEDED(buffer->QueryInterface(IID_PPV_ARGS(dxgi.put()))) && dxgi &&
+            SUCCEEDED(dxgi->GetResource(IID_PPV_ARGS(texture.put()))) && texture) {
+            UINT subresource = 0;
+            dxgi->GetSubresourceIndex(&subresource);
+            D3D11_TEXTURE2D_DESC desc{};
+            texture->GetDesc(&desc);
+            if ((desc.Format == DXGI_FORMAT_NV12 || desc.Format == DXGI_FORMAT_P010) &&
+                d3d.ensure_staging(desc.Width, desc.Height, desc.Format)) {
+                p.bit_depth = desc.Format == DXGI_FORMAT_P010 ? 10 : 8;
+                const std::size_t tex_bytes = p.bit_depth > 8 ? 2 : 1;
+                if (x + p.width <= desc.Width && y + p.height <= desc.Height) {
+                    d3d.context->CopySubresourceRegion(d3d.staging.p, 0, 0, 0, 0, texture.p, subresource, nullptr);
+                    D3D11_MAPPED_SUBRESOURCE mapped{};
+                    if (SUCCEEDED(d3d.context->Map(d3d.staging.p, 0, D3D11_MAP_READ, 0, &mapped)) && mapped.pData) {
+                        copy_planes(p, static_cast<const BYTE*>(mapped.pData), mapped.RowPitch, desc.Height, x, y, tex_bytes);
+                        d3d.context->Unmap(d3d.staging.p, 0);
+                        return;
+                    }
+                }
+            }
+        }
         Com<IMF2DBuffer> planar;
         BYTE* base{};
         LONG pitch{};
@@ -959,15 +1225,8 @@ public:
             if (FAILED(buffer->Lock(&base, nullptr, &length))) return;
             pitch = static_cast<LONG>(coded_width * bytes);
         }
-        if (pitch > 0 && base) {
-            const std::size_t row = std::size_t(p.width) * bytes;
-            p.luma_stride = p.chroma_stride = row;
-            p.luma.resize(row * p.height);
-            p.chroma.resize(row * (p.height / 2));
-            const BYTE* chroma = base + std::size_t(pitch) * coded_height;
-            for (std::uint32_t r = 0; r < p.height; ++r) std::memcpy(p.luma.data() + r * row, base + (y + r) * pitch + x * bytes, row);
-            for (std::uint32_t r = 0; r < p.height / 2; ++r) std::memcpy(p.chroma.data() + r * row, chroma + (y / 2 + r) * pitch + (x & ~std::size_t{1}) * bytes, row);
-            ready.push_back(std::move(p));
+        if (pitch > 0 && base && x + p.width <= coded_width && y + p.height <= coded_height) {
+            copy_planes(p, base, static_cast<std::size_t>(pitch), coded_height, x, y, bytes);
         }
         if (two_d) planar->Unlock2D();
         else buffer->Unlock();
@@ -975,23 +1234,46 @@ public:
 };
 
 Result<VideoDecoder*> open_video_decoder(const VideoDecoderSettings& settings) {
-    if (settings.codec == Codec::aac) return Error::invalid_argument;
+    if (is_audio(settings.codec)) return Error::invalid_argument;
+    if (settings.require_hardware && !settings.allow_hardware) return Error::not_found;
     auto decoder = std::make_unique<VideoDecoder>();
-    for (const auto& set : settings.parameter_sets) append_annex_b(decoder->sets, [&] {
-        std::vector<std::uint8_t> prefixed{static_cast<std::uint8_t>(set.size() >> 24), static_cast<std::uint8_t>(set.size() >> 16),
-                                           static_cast<std::uint8_t>(set.size() >> 8), static_cast<std::uint8_t>(set.size())};
-        prefixed.insert(prefixed.end(), set.begin(), set.end());
-        return prefixed;
-    }());
+    decoder->codec = settings.codec;
+    for (const auto& set : settings.parameter_sets) {
+        if (is_nal_codec(settings.codec)) {
+            std::vector<std::uint8_t> prefixed{static_cast<std::uint8_t>(set.size() >> 24), static_cast<std::uint8_t>(set.size() >> 16),
+                                               static_cast<std::uint8_t>(set.size() >> 8), static_cast<std::uint8_t>(set.size())};
+            prefixed.insert(prefixed.end(), set.begin(), set.end());
+            append_annex_b(decoder->sets, prefixed);
+        } else {
+            decoder->sets.insert(decoder->sets.end(), set.begin(), set.end());
+        }
+    }
     auto* d = decoder.get();
     const auto opened = d->worker.run([d, &settings]() -> Error {
         if (!started()) return Error::unsupported;
+        const bool want_d3d = settings.allow_hardware && d3d11_supports_decode(settings.codec);
+        const bool have_d3d = want_d3d && d->d3d.init();
         bool any = false;
         for (auto& f : enumerate(settings.codec, Direction::decode)) {
             if (!settings.component.empty() && f.component.id != settings.component) continue;
+            UINT32 mft_flags{};
+            const bool dedicated_hw = SUCCEEDED(f.activate->GetUINT32(MF_TRANSFORM_FLAGS_Attribute, &mft_flags)) &&
+                                      (mft_flags & MFT_ENUM_FLAG_HARDWARE);
+            if (!settings.allow_hardware && dedicated_hw) continue;
+            if (settings.require_hardware && !f.component.hardware) continue;
             any = true;
             Driver driver;
             if (driver.start(f.activate.p) != Error::none) { static_cast<void>(f.activate->ShutdownObject()); continue; }
+            const bool attached = have_d3d && driver.attach_d3d_manager(d->d3d.manager.p);
+            const bool active_hw = dedicated_hw || attached;
+            if (settings.require_hardware && !active_hw) {
+                driver.stop();
+                driver.transform.reset();
+                driver.events.reset();
+                driver.codec_api.reset();
+                static_cast<void>(f.activate->ShutdownObject());
+                continue;
+            }
             Com<IMFMediaType> in;
             if (FAILED(MFCreateMediaType(in.put()))) return Error::no_memory;
             in->SetGUID(MF_MT_MAJOR_TYPE, MFMediaType_Video);
@@ -1005,15 +1287,20 @@ Result<VideoDecoder*> open_video_decoder(const VideoDecoderSettings& settings) {
             if (FAILED(typed) || driver.begin() != Error::none) {
                 driver.stop();
                 driver.transform.reset();
+                driver.events.reset();
+                driver.codec_api.reset();
                 static_cast<void>(f.activate->ShutdownObject());
                 continue;
             }
+            f.component.hardware = active_hw;
             d->driver = std::move(driver);
             d->driver.output_type_changed = [d] { d->typed = false; };
             d->activate = std::move(f.activate);
             d->component = std::move(f.component);
+            if (!attached) d->d3d.reset();
             return Error::none;
         }
+        d->d3d.reset();
         return any ? Error::invalid_argument : Error::not_found;
     });
     if (opened != Error::none) return opened;
@@ -1027,7 +1314,8 @@ Status decode(VideoDecoder* decoder, const Sample& sample, std::vector<DecodedPi
     const auto error = decoder->worker.run([&]() -> Error {
         std::vector<std::uint8_t> bytes;
         if (!decoder->started || sample.keyframe) bytes = decoder->sets;
-        append_annex_b(bytes, sample.data);
+        if (is_nal_codec(decoder->codec)) append_annex_b(bytes, sample.data);
+        else bytes.insert(bytes.end(), sample.data.begin(), sample.data.end());
         decoder->started = true;
         Com<IMFMediaBuffer> buffer;
         Com<IMFSample> s;
@@ -1072,9 +1360,11 @@ void close(VideoDecoder* decoder) noexcept {
     decoder->worker.run([decoder] {
         decoder->driver.stop();
         decoder->driver.transform.reset();
+        decoder->driver.events.reset();
         decoder->driver.codec_api.reset();
         if (decoder->activate) static_cast<void>(decoder->activate->ShutdownObject());
         decoder->activate.reset();
+        decoder->d3d.reset();
         return 0;
     });
     delete decoder;
@@ -1194,6 +1484,8 @@ void close(AudioDecoder* decoder) noexcept {
     decoder->worker.run([decoder] {
         decoder->driver.stop();
         decoder->driver.transform.reset();
+        decoder->driver.events.reset();
+        decoder->driver.codec_api.reset();
         if (decoder->activate) static_cast<void>(decoder->activate->ShutdownObject());
         decoder->activate.reset();
         return 0;

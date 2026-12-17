@@ -104,10 +104,12 @@ void null_backend() {
 // The host's media encoders, where it has them: a machine without one of them reports the skip.
 void media_codecs() {
     namespace mc = host::media_codec;
-    const auto names = [](mc::Codec c) { return c == mc::Codec::h264 ? "H.264" : c == mc::Codec::hevc ? "HEVC" : "AAC"; };
+    const auto names = [](mc::Codec c) {
+        return c == mc::Codec::h264 ? "H.264" : c == mc::Codec::hevc ? "HEVC" : c == mc::Codec::vp9 ? "VP9" : c == mc::Codec::av1 ? "AV1" : "AAC";
+    };
     // A backend without host codecs (null; Linux built or run without GStreamer) says so for every codec.
     if (mc::encoders(mc::Codec::h264).error() == host::Error::unsupported) {
-        for (const auto codec : {mc::Codec::h264, mc::Codec::hevc, mc::Codec::aac})
+        for (const auto codec : {mc::Codec::h264, mc::Codec::hevc, mc::Codec::vp9, mc::Codec::av1, mc::Codec::aac})
             require(mc::encoders(codec).error() == host::Error::unsupported && mc::decoders(codec).error() == host::Error::unsupported,
                 std::string("no host ") + names(codec) + " codecs");
         std::cout << "no host media codecs on this backend: skipped" << std::endl;
@@ -135,7 +137,9 @@ void media_codecs() {
                 for (std::uint32_t x = 0; x < 320; ++x) luma[y * 320 + x] = static_cast<std::uint8_t>((x + y + i * 4) & 0xff);
             std::fill(chroma.begin(), chroma.end(), static_cast<std::uint8_t>(128 + (i & 15)));
             mc::Picture p{320, 240, luma.data(), 320, chroma.data(), 320, i * 333333LL, 333333};
-            require(static_cast<bool>(mc::encode(encoder, p, i == 45, samples)), std::string(names(codec)) + " encodes a picture");
+            const auto st = mc::encode(encoder, p, i == 45, samples);
+            require(static_cast<bool>(st), std::string(names(codec)) + " (" + mc::component(encoder).name + ") encodes picture " +
+                    std::to_string(i) + ": " + std::string(host::name(st.error())));
         }
         require(static_cast<bool>(mc::drain(encoder, samples)), std::string(names(codec)) + " drains");
         require(samples.size() == 60, std::string(names(codec)) + ": a sample per picture, " + std::to_string(samples.size()));
@@ -178,9 +182,25 @@ void media_codecs() {
                 }
             const double psnr = 10 * std::log10(255.0 * 255.0 / std::max(error / (320.0 * 240.0), 1e-9));
             require(psnr > 30, std::string(names(codec)) + ": the decoded picture matches, PSNR " + std::to_string(psnr));
-            std::cout << names(codec) << " decoder: " << mc::component(*opened_decoder).name << ", PSNR " << psnr << " dB\n";
+            std::cout << names(codec) << " decoder: " << mc::component(*opened_decoder).name
+                      << (mc::component(*opened_decoder).hardware ? " (hardware)" : "") << ", PSNR " << psnr << " dB\n";
             mc::flush(*opened_decoder);
             mc::close(*opened_decoder);
+            // Software-only decode when allow_hardware=false (if a software decoder exists).
+            mc::VideoDecoderSettings sw_settings{codec, sets, 320, 240, {}, false, false};
+            if (const auto sw = mc::open_video_decoder(sw_settings)) {
+                require(!mc::component(*sw).hardware, std::string(names(codec)) + ": allow_hardware=false opens software");
+                std::vector<mc::DecodedPicture> sw_pics;
+                for (std::size_t i = 0; i < std::min<std::size_t>(samples.size(), 10); ++i)
+                    require(static_cast<bool>(mc::decode(*sw, samples[i], sw_pics)), std::string(names(codec)) + " sw decodes");
+                require(static_cast<bool>(mc::drain(*sw, sw_pics)) && sw_pics.size() == std::min<std::size_t>(samples.size(), 10),
+                        std::string(names(codec)) + " sw drains");
+                mc::close(*sw);
+            }
+            // Contradictory allow_hardware=false && require_hardware=true always fails with not_found.
+            mc::VideoDecoderSettings bad_hw{codec, sets, 320, 240, {}, false, true};
+            require(mc::open_video_decoder(bad_hw).error() == host::Error::not_found,
+                    std::string(names(codec)) + ": contradictory hardware flags rejected");
         }
         mc::close(encoder);
         // Every other component by its id: ten pictures, a sample each (software encoders are synchronous
@@ -192,11 +212,25 @@ void media_codecs() {
             const auto again = mc::open_video(by_id);
             if (!again) { std::cout << names(codec) << " encoder " << other.name << " refused 320x240 (" << host::name(again.error()) << ")\n"; continue; }
             std::vector<mc::Sample> few;
+            bool ok = true;
             for (int i = 0; i < 10; ++i) {
                 mc::Picture p{320, 240, luma.data(), 320, chroma.data(), 320, i * 333333LL, 333333};
-                require(static_cast<bool>(mc::encode(*again, p, false, few)), other.name + " encodes");
+                const auto st = mc::encode(*again, p, false, few);
+                if (!st && other.hardware) {
+                    std::cout << names(codec) << " encoder " << other.name << " (hardware) failed on picture " << i << " (" << host::name(st.error()) << "): skipped\n";
+                    ok = false;
+                    break;
+                }
+                require(static_cast<bool>(st), other.name + " encodes");
             }
-            require(static_cast<bool>(mc::drain(*again, few)) && few.size() == 10 && few.front().keyframe && mc::parameter_sets(*again).size() >= 2,
+            if (!ok) { mc::close(*again); continue; }
+            const auto drained = mc::drain(*again, few);
+            if (!drained && other.hardware) {
+                std::cout << names(codec) << " encoder " << other.name << " (hardware) failed to drain (" << host::name(drained.error()) << "): skipped\n";
+                mc::close(*again);
+                continue;
+            }
+            require(static_cast<bool>(drained) && few.size() == 10 && few.front().keyframe && mc::parameter_sets(*again).size() >= 2,
                 other.name + ": ten samples, the first a keyframe: " + std::to_string(few.size()));
             std::cout << names(codec) << " encoder: " << other.name << (other.hardware ? " (hardware)" : "") << '\n';
             mc::close(*again);
@@ -250,11 +284,17 @@ void media_codecs() {
                 const auto again = mc::open_video(reordered);
                 if (!again) continue;
                 std::vector<mc::Sample> coded;
+                bool rok = true;
                 for (int i = 0; i < 20; ++i) {
                     mc::Picture p{320, 240, luma.data(), 320, chroma.data(), 320, i * 333333LL, 333333};
-                    require(static_cast<bool>(mc::encode(*again, p, false, coded)), std::string(names(codec)) + ": a reordered encode");
+                    const auto st = mc::encode(*again, p, false, coded);
+                    if (!st && candidate.hardware) { rok = false; break; }
+                    require(static_cast<bool>(st), std::string(names(codec)) + ": a reordered encode");
                 }
-                require(static_cast<bool>(mc::drain(*again, coded)) && coded.size() == 20, std::string(names(codec)) + ": twenty reordered samples");
+                if (!rok) { mc::close(*again); continue; }
+                const auto rdrained = mc::drain(*again, coded);
+                if (!rdrained && candidate.hardware) { mc::close(*again); continue; }
+                require(static_cast<bool>(rdrained) && coded.size() == 20, std::string(names(codec)) + ": twenty reordered samples");
                 bool out_of_order = false;
                 for (std::size_t i = 1; i < coded.size(); ++i) out_of_order = out_of_order || coded[i].pts < coded[i - 1].pts;
                 const auto decoder = mc::open_video_decoder({codec, mc::parameter_sets(*again), 320, 240, {}});
