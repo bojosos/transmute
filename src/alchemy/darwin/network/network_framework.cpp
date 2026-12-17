@@ -291,6 +291,9 @@ void KitProvider::install_network() {
         const auto value = s.x[0] ? objc.find_host_state<Interface>(s.x[0]) : nullptr;
         s.x[0] = value ? value->value.index : 0;
     });
+    // Reference counting for Network.framework objects (<Network/object.h>): every nw_* object is an ObjC/OS_object instance.
+    raw(network, "_nw_retain", [this](CpuState& s, GuestMemory&) { s.x[0] = s.x[0] ? retain(s.x[0]) : 0; });
+    raw(network, "_nw_release", [this](CpuState& s, GuestMemory&) { if (s.x[0]) release(s.x[0]); });
 }
 
 } // namespace alchemy::gui::values

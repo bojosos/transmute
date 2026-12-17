@@ -47,6 +47,10 @@ void network_monitor(Fixture& f) {
         ++updates;
     });
     const auto monitor = f.call(network, "_nw_path_monitor_create");
+    require(f.call(network, "_nw_retain", {0}) == 0, "nw_retain(NULL)");
+    static_cast<void>(f.call(network, "_nw_release", {0}));
+    require(f.call(network, "_nw_retain", {monitor}) == monitor, "nw_retain returns object");
+    static_cast<void>(f.call(network, "_nw_release", {monitor}));
     static_cast<void>(f.call(network, "_nw_path_monitor_set_queue", {monitor, queue}));
     static_cast<void>(f.call(network, "_nw_path_monitor_set_update_handler", {monitor, update}));
     static_cast<void>(f.call(network, "_nw_path_monitor_start", {monitor}));

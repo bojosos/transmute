@@ -2,6 +2,7 @@
 
 #include <array>
 #include <set>
+#include <thread>
 
 // NSOperationQueue over libdispatch, installed only when no other provider
 // defines NSOperationQueue (Alchemy's Foundation has none). NSURLSession
@@ -47,6 +48,27 @@ struct OperationState final : ObjectPayload {
 };
 
 Address queue_class{}, main_queue_object{}, noop_function{};
+thread_local Address current_queue_object{};
+
+struct CurrentQueueScope {
+    Address previous;
+    explicit CurrentQueueScope(Address queue) noexcept : previous(std::exchange(current_queue_object, queue)) {}
+    ~CurrentQueueScope() { current_queue_object = previous; }
+};
+
+Address ensure_main_queue(Bridge& bridge) {
+    if (!main_queue_object) {
+        const auto object = bridge.process.objects().create(16, queue_class, ObjectKind::instance, {}, {}, true);
+        auto state = std::make_shared<QueueState>();
+        state->main = true;
+        state->max_concurrent = 1;
+        state->dispatch = bridge.main_queue();
+        state->name = bridge.string("NSOperationQueue Main Queue");
+        static_cast<void>(bridge.objc.host_state<QueueState>(object, [&] { return state; }));
+        main_queue_object = object;
+    }
+    return main_queue_object;
+}
 
 std::shared_ptr<QueueState> state_of(Bridge& b, Address object) {
     return object ? b.objc.find_host_state<QueueState>(object) : nullptr;
@@ -423,7 +445,10 @@ void install_operations(Bridge& b, Address queue_cls) {
         const auto state = queue_state(queue_object);
         const auto dispatch = ensure_dispatch(*bridge, *state);
         bridge->dispatch_async(dispatch, [bridge, flag, observe, unobserve, retire, queue_object, op] {
-            static_cast<void>(bridge->objc.send(op, "start"));
+            {
+                const CurrentQueueScope scope(queue_object);
+                static_cast<void>(bridge->objc.send(op, "start"));
+            }
             if (flag(op, "isFinished")) { retire(queue_object, op); return; }
             // An asynchronous operation finishes later: watch isFinished.
             auto context = std::make_shared<Address>();
@@ -496,6 +521,7 @@ void install_operation_queues(Bridge& b) {
         return;
     }
     queue_class = b.define_class("NSOperationQueue", b.object_class, foundation);
+    main_queue_object = 0;
     noop_function = b.process.install_function("__alchemy_operation_queue_noop", [](CpuState& s, GuestMemory&) { s.x[0] = 0; },
                                                std::string(security::libsystem_library));
     auto bridge = b.shared_from_this();
@@ -506,17 +532,20 @@ void install_operation_queues(Bridge& b) {
         return state;
     };
     b.method(cls, "mainQueue", [bridge](CpuState& s, GuestMemory&) {
-        if (!main_queue_object) {
-            const auto object = bridge->process.objects().create(16, queue_class, ObjectKind::instance, {}, {}, true);
-            auto state = std::make_shared<QueueState>();
-            state->main = true;
-            state->max_concurrent = 1;
-            state->dispatch = bridge->main_queue();
-            state->name = bridge->string("NSOperationQueue Main Queue");
-            static_cast<void>(bridge->objc.host_state<QueueState>(object, [&] { return state; }));
-            main_queue_object = object;
+        s.x[0] = ensure_main_queue(*bridge);
+    }, true);
+    const auto main_thread = std::this_thread::get_id();
+    b.method(cls, "currentQueue", [bridge, main_thread](CpuState& s, GuestMemory&) {
+        if (current_queue_object) { s.x[0] = current_queue_object; return; }
+        bool is_main = false;
+        {
+            const ProcessContext::RuntimeLookup lookup;
+            if (bridge->process.resolve(security::libsystem_library, "_pthread_main_np"))
+                is_main = bridge->call(security::libsystem_library, "_pthread_main_np", {}) != 0;
+            else
+                is_main = std::this_thread::get_id() == main_thread;
         }
-        s.x[0] = main_queue_object;
+        s.x[0] = is_main ? ensure_main_queue(*bridge) : 0;
     }, true);
     b.method(cls, "init", [bridge](CpuState& s, GuestMemory&) {
         static_cast<void>(bridge->objc.host_state<QueueState>(s.x[0]));
@@ -536,12 +565,17 @@ void install_operation_queues(Bridge& b) {
         if (!s.x[2]) security::fail("-addOperationWithBlock: with a nil block");
         const auto queue = ensure_dispatch(*bridge, *state);
         const auto block = bridge->block_copy(s.x[2]);
+        const auto queue_object = bridge->retain(s.x[0]);
         const auto generation = state->generation.load();
         ++state->pending;
-        bridge->dispatch_async(queue, [bridge, state, block, generation] {
-            if (state->generation.load() == generation) bridge->invoke_block(block, {});
+        bridge->dispatch_async(queue, [bridge, state, block, queue_object, generation] {
+            if (state->generation.load() == generation) {
+                const CurrentQueueScope scope(queue_object);
+                bridge->invoke_block(block, {});
+            }
             bridge->block_release(block);
             --state->pending;
+            bridge->release(queue_object);
         });
     }, false, "v@:@?");
     b.method(cls, "operationCount", [require](CpuState& s, GuestMemory&) {

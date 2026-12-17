@@ -479,15 +479,25 @@ void test_urls(Fixture& f) {
 
 void test_operation_queue(Fixture& f) {
     std::atomic<int> ran{};
-    const auto block = f.block(f.process.install_function("test_operation", [&](CpuState& s, GuestMemory&) { ++ran; s.x[0] = 0; }, "alchemy.test"));
-    const auto queue = f.send(f.send(f.cls("NSOperationQueue"), "alloc"), "init");
+    std::atomic<std::uint64_t> observed_queue{};
+    const auto queue_cls = f.cls("NSOperationQueue");
+    const auto main_queue = f.send(queue_cls, "mainQueue");
+    require(main_queue != 0, "+[NSOperationQueue mainQueue]");
+    require(f.send(queue_cls, "currentQueue") == main_queue, "+[NSOperationQueue currentQueue] on main thread");
+    const auto block = f.block(f.process.install_function("test_operation", [&](CpuState& s, GuestMemory&) {
+        observed_queue.store(f.objc.send(queue_cls, "currentQueue").x0);
+        ++ran;
+        s.x[0] = 0;
+    }, "alchemy.test"));
+    const auto queue = f.send(f.send(queue_cls, "alloc"), "init");
     alchemy::CallRegs one;
     one.x[2] = 1;
     static_cast<void>(f.objc.send(queue, "setMaxConcurrentOperationCount:", one));
     for (int index = 0; index < 3; ++index) static_cast<void>(f.send(queue, "addOperationWithBlock:", {block}));
     static_cast<void>(f.send(queue, "waitUntilAllOperationsAreFinished"));
     require(ran == 3, "NSOperationQueue blocks did not run");
-    require(f.send(f.cls("NSOperationQueue"), "mainQueue") != 0, "+[NSOperationQueue mainQueue]");
+    require(observed_queue.load() == queue, "+[NSOperationQueue currentQueue] inside operation block");
+    require(f.send(queue_cls, "currentQueue") == main_queue, "+[NSOperationQueue currentQueue] restored on main thread");
 }
 
 // The NSURLError codes of an exchange that never sent (the old WinHTTP values).
