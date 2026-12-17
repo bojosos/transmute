@@ -252,7 +252,8 @@ public:
     std::uint32_t mesh_thread_execution_width{};
     [[nodiscard]] VkPipeline pipeline(const std::array<std::uint32_t, 3>& object_threads,
                                       const std::array<std::uint32_t, 3>& mesh_threads,
-                                      std::uint32_t raster = 0);
+                                      std::uint32_t raster = 0,
+                                      const std::vector<std::uint32_t>& object_memory = {});
     [[nodiscard]] const msl::Reflection* object_reflection() const noexcept {
         return descriptor.object ? &descriptor.object->reflection() : nullptr;
     }
@@ -263,7 +264,7 @@ public:
 private:
     explicit MeshRenderPipeline(std::shared_ptr<Device> owner) : device(std::move(owner)) {}
     std::mutex mutex_;
-    std::map<std::array<std::uint32_t, 7>, VkPipeline> variants_;
+    std::map<std::vector<std::uint32_t>, VkPipeline> variants_;
     msl::Function linked_mesh_, linked_fragment_;
     VkShaderModule object_module_{}, mesh_module_{}, fragment_module_{};
 };

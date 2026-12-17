@@ -436,17 +436,32 @@ public:
 
     // Ensures a typed VkAccelerationStructureKHR exists in `storage` for build/copy.
     void ensure_created(bool top_level);
+    // Slot in the device's bindless set (0 if unavailable/full or not yet created).
+    [[nodiscard]] std::uint32_t bindless_slot();
+    // Resolves a bindless slot or device address back to its VkAccelerationStructure device address (0 if unknown).
+    [[nodiscard]] static std::uint64_t lookup_device_address(const Device& device, std::uint64_t id);
 
 private:
     AccelerationStructure(std::shared_ptr<Device> owner, std::uint64_t bytes) : device(std::move(owner)), size(bytes) {}
     std::mutex mutex_;
+    std::uint32_t bindless_slot_{};
+};
+
+struct AccelerationStructureBoundingBoxGeometry {
+    std::shared_ptr<Buffer> bounding_box_buffer;
+    std::uint64_t bounding_box_offset{};
+    std::uint64_t bounding_box_stride{24};   // sizeof(MTLAxisAlignedBoundingBox) == 6 floats
+    std::uint32_t bounding_box_count{};
+    bool opaque{true};
 };
 
 struct AccelerationStructureBuildDesc {
     bool is_instance{};
     std::uint32_t usage{};
-    // Primitive (BLAS) triangle geometries.
+    std::uint32_t instance_descriptor_type{};   // 0=Default, 1=UserID, 2=Motion, 3=Indirect, 4=IndirectMotion
+    // Primitive (BLAS) triangle and bounding-box geometries.
     std::vector<AccelerationStructureTriangleGeometry> triangles;
+    std::vector<AccelerationStructureBoundingBoxGeometry> bounding_boxes;
     // Instance (TLAS) descriptors.
     std::shared_ptr<Buffer> instance_buffer;
     std::uint64_t instance_offset{};

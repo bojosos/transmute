@@ -198,6 +198,7 @@ public:
     void draw_indexed_indirect(std::uint32_t primitive, std::uint32_t index_type, const std::shared_ptr<Buffer>& index_buffer,
                                std::uint64_t index_offset, const std::shared_ptr<Buffer>& indirect, std::uint64_t offset);
     // Mesh shader draws (Metal 3, VK_EXT_mesh_shader).
+    void set_object_threadgroup_memory(std::uint32_t index, std::uint32_t length);
     void draw_mesh_threadgroups(const std::array<std::uint32_t, 3>& groups,
                                 const std::array<std::uint32_t, 3>& object_threads,
                                 const std::array<std::uint32_t, 3>& mesh_threads);
@@ -215,7 +216,7 @@ public:
     void copy_acceleration_structure(const std::shared_ptr<AccelerationStructure>& src,
                                      const std::shared_ptr<AccelerationStructure>& dst, bool compact);
     void write_compacted_size(const std::shared_ptr<AccelerationStructure>& as,
-                              const std::shared_ptr<Buffer>& buffer, std::uint64_t offset);
+                              const std::shared_ptr<Buffer>& buffer, std::uint64_t offset, bool uint32_size = false);
     // memoryBarrierWithScope: (MTLBarrierScope bits) in render and compute encoders.
     // Tessellation (M5): setTessellationFactorBuffer:offset:instanceStride:,
     // setTessellationFactorScale:, and drawPatches / drawIndexedPatches, direct
@@ -375,7 +376,10 @@ private:
     VkDescriptorSet allocate_set(VkDescriptorSetLayout layout);
     VkDescriptorSet write_set(StageState& state, const StageLayout& layout, const msl::Reflection* reflection);
     void flush_render(std::uint32_t primitive);
-    void flush_mesh_render(const std::array<std::uint32_t, 3>& object_threads, const std::array<std::uint32_t, 3>& mesh_threads);
+    void flush_mesh_render(const std::array<std::uint32_t, 3>& object_threads,
+                           const std::array<std::uint32_t, 3>& mesh_threads,
+                           const std::array<std::uint32_t, 3>& grid = {0, 0, 0},
+                           std::uint32_t non_uniform_mask = 0);
     // Translated pipelines (commands_foreign.cpp): the BindState of what is
     // bound, the plan's descriptor sets and push constants, and the draw or
     // dispatch the translator's commands describe.
@@ -451,6 +455,7 @@ private:
     VkPipelineLayout bound_layout_{};
     std::shared_ptr<DepthStencilState> depth_stencil_;
     std::array<StageState, 4> render_stages_{};   // [0] vertex, [1] fragment, [2] mesh, [3] object
+    std::vector<std::uint32_t> object_threadgroup_memory_;
     std::uint32_t bound_topology_{UINT32_MAX};
     std::array<VkBuffer, 31> bound_vertex_buffers_{};
     std::shared_ptr<Buffer> tessellation_factors_;
@@ -504,11 +509,15 @@ struct IndirectBinding {
     std::uint64_t stride{~std::uint64_t{0}};   // ...attributeStride: binds
 };
 struct IndirectRenderCommand {
-    enum class Kind : std::uint32_t { none, draw, draw_indexed, draw_patches, draw_indexed_patches };
+    enum class Kind : std::uint32_t { none, draw, draw_indexed, draw_patches, draw_indexed_patches,
+                                      draw_mesh_threadgroups, draw_mesh_threads };
     Kind kind{Kind::none};
     std::shared_ptr<RenderPipeline> pipeline;   // not inherited
+    std::shared_ptr<MeshRenderPipeline> mesh_pipeline;   // not inherited
     std::shared_ptr<air::ForeignPipeline> foreign;   // precompiled metallib pipeline, not inherited
-    std::array<IndirectBinding, 31> vertex{}, fragment{};   // not inherited
+    std::array<IndirectBinding, 31> vertex{}, fragment{}, object{}, mesh{};   // not inherited
+    std::array<std::uint32_t, 31> object_threadgroup_memory{};
+    std::array<std::uint32_t, 3> mesh_grid{}, object_threads{}, mesh_threads{};
     std::uint32_t primitive{}, vertex_start{}, count{}, instance_count{}, base_instance{};   // count: vertices or indices
     std::uint32_t index_type{};
     std::shared_ptr<Buffer> index_buffer;
@@ -531,8 +540,8 @@ struct IndirectComputeCommand {
 };
 class IndirectCommandBuffer {
 public:
-    // MTLIndirectCommandType bits.
-    static constexpr std::uint32_t render_types = 1 | 2 | 4 | 8, compute_types = 32 | 64;
+    // MTLIndirectCommandType bits (1..8 draw/patch, 128/256 drawMeshThreadgroups/Threads, 32/64 compute).
+    static constexpr std::uint32_t render_types = 1 | 2 | 4 | 8 | 128 | 256, compute_types = 32 | 64;
     IndirectCommandBuffer(std::uint32_t types, std::uint32_t count, bool inherit_pipeline, bool inherit_buffers)
         : command_types(types), inherit_pipeline(inherit_pipeline), inherit_buffers(inherit_buffers) {
         if (types & render_types) render.resize(count);

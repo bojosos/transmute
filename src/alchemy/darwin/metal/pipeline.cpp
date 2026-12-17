@@ -893,9 +893,13 @@ std::shared_ptr<MeshRenderPipeline> MeshRenderPipeline::create(std::shared_ptr<D
         sets[2] = bindless_layout(d).layout;
         set_count = 3;
     }
+    VkPushConstantRange push{VK_SHADER_STAGE_TASK_BIT_EXT | VK_SHADER_STAGE_MESH_BIT_EXT, 0,
+                             msl::kernel_push_constant_size};
     VkPipelineLayoutCreateInfo layout{VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO};
     layout.setLayoutCount = set_count;
     layout.pSetLayouts = sets;
+    layout.pushConstantRangeCount = 1;
+    layout.pPushConstantRanges = &push;
     check(d.vk.vkCreatePipelineLayout(d.device, &layout, nullptr, &result->layout), "vkCreatePipelineLayout");
 
     if (descriptor.object)
@@ -945,9 +949,10 @@ MeshRenderPipeline::~MeshRenderPipeline() {
 
 VkPipeline MeshRenderPipeline::pipeline(const std::array<std::uint32_t, 3>& object_threads,
                                         const std::array<std::uint32_t, 3>& mesh_threads,
-                                        std::uint32_t raster) {
+                                        std::uint32_t raster,
+                                        const std::vector<std::uint32_t>& object_memory) {
 #ifndef VK_EXT_MESH_SHADER_EXTENSION_NAME
-    (void)object_threads; (void)mesh_threads; (void)raster;
+    (void)object_threads; (void)mesh_threads; (void)raster; (void)object_memory;
     throw std::runtime_error("Metal mesh render pipelines need VK_EXT_mesh_shader");
 #else
     const std::array<std::uint32_t, 3> ot = descriptor.object
@@ -955,7 +960,8 @@ VkPipeline MeshRenderPipeline::pipeline(const std::array<std::uint32_t, 3>& obje
         : std::array<std::uint32_t, 3>{1, 1, 1};
     const std::array<std::uint32_t, 3> mt = {
         std::max(1U, mesh_threads[0]), std::max(1U, mesh_threads[1]), std::max(1U, mesh_threads[2])};
-    const std::array<std::uint32_t, 7> key{ot[0], ot[1], ot[2], mt[0], mt[1], mt[2], raster};
+    std::vector<std::uint32_t> key{ot[0], ot[1], ot[2], mt[0], mt[1], mt[2], raster};
+    key.insert(key.end(), object_memory.begin(), object_memory.end());
     std::lock_guard lock(mutex_);
     if (const auto found = variants_.find(key); found != variants_.end()) return found->second;
 
@@ -968,6 +974,11 @@ VkPipeline MeshRenderPipeline::pipeline(const std::array<std::uint32_t, 3>& obje
         object_constants.add(msl::reserved_spec_id::workgroup_size_y, &ot[1], 4);
         object_constants.add(msl::reserved_spec_id::workgroup_size_z, &ot[2], 4);
         object_constants.add(msl::reserved_spec_id::raster_sample_count, &samples, 4);
+        for (const auto& group : descriptor.object->reflection().threadgroup_memory) {
+            const std::uint32_t length = group.index < object_memory.size() ? object_memory[group.index] : 0;
+            object_constants.add(group.spec_id ? group.spec_id : msl::reserved_spec_id::threadgroup_memory_base + group.index,
+                                 &length, 4);
+        }
     }
     for (const auto& [id, bytes] : descriptor.mesh->constants) mesh_constants.add(id, bytes.data(), bytes.size());
     mesh_constants.add(msl::reserved_spec_id::workgroup_size_x, &mt[0], 4);

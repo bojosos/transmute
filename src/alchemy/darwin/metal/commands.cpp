@@ -1013,6 +1013,7 @@ void CommandBuffer::begin_render(const RenderPass& pass) {
     rendering_.pStencilAttachment = pass.stencil.texture ? &stencil_info_ : nullptr;
     device->vk.vkCmdBeginRendering(command, &rendering_);
     encoder_ = EncoderKind::render;
+    object_threadgroup_memory_.clear();
     if (trace_passes()) {
         std::ostringstream line;
         line << "[metal pass] " << extent_.width << 'x' << extent_.height << " layers " << pass_layers_;
@@ -1658,13 +1659,22 @@ void CommandBuffer::draw_indexed_indirect(std::uint32_t primitive, std::uint32_t
     if (trace_indirect()) indirect_traces_.push_back({indirect->buffer, offset, 20, pipeline_name(*render_pipeline_)});
 }
 
+void CommandBuffer::set_object_threadgroup_memory(std::uint32_t index, std::uint32_t length) {
+    require(EncoderKind::render, "setObjectThreadgroupMemoryLength:atIndex:");
+    if (index >= 31) throw std::out_of_range("Metal object threadgroup memory index exceeds 30");
+    if (object_threadgroup_memory_.size() <= index) object_threadgroup_memory_.resize(index + 1);
+    object_threadgroup_memory_[index] = length;
+}
+
 void CommandBuffer::flush_mesh_render(const std::array<std::uint32_t, 3>& object_threads,
-                                      const std::array<std::uint32_t, 3>& mesh_threads) {
+                                      const std::array<std::uint32_t, 3>& mesh_threads,
+                                      const std::array<std::uint32_t, 3>& grid,
+                                      std::uint32_t non_uniform_mask) {
     require(EncoderKind::render, "drawMesh");
     if (!mesh_pipeline_) throw std::runtime_error("Metal mesh draw without a mesh render pipeline state");
     if (native_state_lost_) restore_native_state();
     const auto command = current_;
-    const auto pipeline = mesh_pipeline_->pipeline(object_threads, mesh_threads, raster_variant_);
+    const auto pipeline = mesh_pipeline_->pipeline(object_threads, mesh_threads, raster_variant_, object_threadgroup_memory_);
     perf::add(perf::mtl_draws);
     if (pipeline != bound_pipeline_) {
         device->vk.vkCmdBindPipeline(command, VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline);
@@ -1704,6 +1714,13 @@ void CommandBuffer::flush_mesh_render(const std::array<std::uint32_t, 3>& object
     bind_stage(1, 1, mesh_pipeline_->stages[1], frag_refl);
     if (mesh_pipeline_->descriptor.object)
         bind_stage(3, 3, mesh_pipeline_->stages[2], mesh_pipeline_->object_reflection());
+#ifdef VK_EXT_MESH_SHADER_EXTENSION_NAME
+    const KernelPushConstants push{{grid[0], grid[1], grid[2]}, non_uniform_mask};
+    device->vk.vkCmdPushConstants(command, bound_layout_, VK_SHADER_STAGE_TASK_BIT_EXT | VK_SHADER_STAGE_MESH_BIT_EXT,
+                                  0, sizeof(push), &push);
+#else
+    (void)grid; (void)non_uniform_mask;
+#endif
 }
 
 void CommandBuffer::draw_mesh_threadgroups(const std::array<std::uint32_t, 3>& groups,
@@ -1716,7 +1733,9 @@ void CommandBuffer::draw_mesh_threadgroups(const std::array<std::uint32_t, 3>& g
     if (!groups[0] || !groups[1] || !groups[2]) return;
     if (!device->vk.vkCmdDrawMeshTasksEXT)
         throw std::runtime_error("Metal drawMeshThreadgroups: VK_EXT_mesh_shader is unavailable");
-    flush_mesh_render(object_threads, mesh_threads);
+    const auto& per = (mesh_pipeline_ && mesh_pipeline_->descriptor.object) ? object_threads : mesh_threads;
+    flush_mesh_render(object_threads, mesh_threads,
+                      {groups[0] * std::max(1U, per[0]), groups[1] * std::max(1U, per[1]), groups[2] * std::max(1U, per[2])}, 0);
     device->vk.vkCmdDrawMeshTasksEXT(current_, groups[0], groups[1], groups[2]);
 #endif
 }
@@ -1724,11 +1743,21 @@ void CommandBuffer::draw_mesh_threadgroups(const std::array<std::uint32_t, 3>& g
 void CommandBuffer::draw_mesh_threads(const std::array<std::uint32_t, 3>& grid,
                                       const std::array<std::uint32_t, 3>& object_threads,
                                       const std::array<std::uint32_t, 3>& mesh_threads) {
-    const auto& per = (mesh_pipeline_ && mesh_pipeline_->descriptor.object) ? object_threads : mesh_threads;
-    draw_mesh_threadgroups({div_up(grid[0], std::max(1U, per[0])),
-                            div_up(grid[1], std::max(1U, per[1])),
-                            div_up(grid[2], std::max(1U, per[2]))},
-                           object_threads, mesh_threads);
+#ifndef VK_EXT_MESH_SHADER_EXTENSION_NAME
+    (void)grid; (void)object_threads; (void)mesh_threads;
+    throw std::runtime_error("Metal mesh shaders require VK_EXT_mesh_shader");
+#else
+    if (!grid[0] || !grid[1] || !grid[2]) return;
+    if (!device->vk.vkCmdDrawMeshTasksEXT)
+        throw std::runtime_error("Metal drawMeshThreads: VK_EXT_mesh_shader is unavailable");
+    const bool has_object = mesh_pipeline_ && mesh_pipeline_->descriptor.object;
+    const auto& per = has_object ? object_threads : mesh_threads;
+    const std::array<std::uint32_t, 3> groups{div_up(grid[0], std::max(1U, per[0])),
+                                              div_up(grid[1], std::max(1U, per[1])),
+                                              div_up(grid[2], std::max(1U, per[2]))};
+    flush_mesh_render(object_threads, mesh_threads, grid, has_object ? 1U : 2U);
+    device->vk.vkCmdDrawMeshTasksEXT(current_, groups[0], groups[1], groups[2]);
+#endif
 }
 
 void CommandBuffer::draw_mesh_threadgroups_indirect(const std::shared_ptr<Buffer>& indirect, std::uint64_t offset,
@@ -1780,13 +1809,17 @@ void CommandBuffer::build_acceleration_structure(const std::shared_ptr<Accelerat
     std::vector<VkAccelerationStructureGeometryKHR> geoms;
     std::vector<VkAccelerationStructureBuildRangeInfoKHR> ranges;
     if (desc.is_instance) {
+        if (desc.instance_descriptor_type == 2 || desc.instance_descriptor_type == 4)
+            throw std::runtime_error("Alchemy Metal: motion instance acceleration structure descriptors are not translated");
+        const bool indirect_type = desc.instance_descriptor_type == 3;
         VkDeviceAddress inst_addr = 0;
         if (desc.instance_count > 0) {
             if (!desc.instance_buffer)
                 throw std::runtime_error("Metal instance acceleration structure build without an instanceDescriptorBuffer");
             const std::uint8_t* src_bytes = desc.instance_buffer->contents();
             std::vector<std::uint8_t> staging;
-            const std::uint64_t stride = std::max<std::uint64_t>(64, desc.instance_stride);
+            const std::uint64_t min_stride = indirect_type ? 72 : (desc.instance_descriptor_type == 1 ? 68 : 64);
+            const std::uint64_t stride = std::max<std::uint64_t>(min_stride, desc.instance_stride);
             const std::uint64_t total_src = stride * desc.instance_count;
             if (!src_bytes) {
                 staging.resize(static_cast<std::size_t>(total_src));
@@ -1806,13 +1839,26 @@ void CommandBuffer::build_acceleration_structure(const std::shared_ptr<Accelerat
                 for (int r = 0; r < 3; ++r)
                     for (int c = 0; c < 4; ++c)
                         vk_inst.transform.matrix[r][c] = cols[c * 3 + r];
-                std::uint32_t opts{}, mask{}, sbt_off{}, as_idx{};
+                std::uint32_t opts{}, mask{}, sbt_off{};
                 std::memcpy(&opts, s + 48, 4);
                 std::memcpy(&mask, s + 52, 4);
                 std::memcpy(&sbt_off, s + 56, 4);
-                std::memcpy(&as_idx, s + 60, 4);
                 std::uint32_t user_id = i;
-                if (stride >= 68) std::memcpy(&user_id, s + 64, 4);
+                if (indirect_type) {
+                    std::uint64_t res_id{};
+                    std::memcpy(&user_id, s + 60, 4);
+                    std::memcpy(&res_id, s + 64, 8);
+                    vk_inst.accelerationStructureReference =
+                        AccelerationStructure::lookup_device_address(*device, res_id);
+                } else {
+                    std::uint32_t as_idx{};
+                    std::memcpy(&as_idx, s + 60, 4);
+                    if (desc.instance_descriptor_type == 1 || stride >= 68) std::memcpy(&user_id, s + 64, 4);
+                    if (as_idx < desc.instanced.size() && desc.instanced[as_idx]) {
+                        retain(desc.instanced[as_idx]);
+                        vk_inst.accelerationStructureReference = desc.instanced[as_idx]->device_address;
+                    }
+                }
                 vk_inst.instanceCustomIndex = user_id & 0xffffffU;
                 vk_inst.mask = mask & 0xffU;
                 vk_inst.instanceShaderBindingTableRecordOffset = sbt_off & 0xffffffU;
@@ -1822,10 +1868,6 @@ void CommandBuffer::build_acceleration_structure(const std::shared_ptr<Accelerat
                 if (opts & 4) flags |= VK_GEOMETRY_INSTANCE_FORCE_OPAQUE_BIT_KHR;
                 if (opts & 8) flags |= VK_GEOMETRY_INSTANCE_FORCE_NO_OPAQUE_BIT_KHR;
                 vk_inst.flags = flags;
-                if (as_idx < desc.instanced.size() && desc.instanced[as_idx]) {
-                    retain(desc.instanced[as_idx]);
-                    vk_inst.accelerationStructureReference = desc.instanced[as_idx]->device_address;
-                }
                 out[i] = vk_inst;
             }
             inst_addr = up.address;
@@ -1864,6 +1906,19 @@ void CommandBuffer::build_acceleration_structure(const std::shared_ptr<Accelerat
             geoms.push_back(g);
             VkAccelerationStructureBuildRangeInfoKHR r{};
             r.primitiveCount = t.triangle_count;
+            ranges.push_back(r);
+        }
+        for (const auto& b : desc.bounding_boxes) {
+            if (b.bounding_box_buffer) retain(b.bounding_box_buffer);
+            VkAccelerationStructureGeometryKHR g{VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_GEOMETRY_KHR};
+            g.geometryType = VK_GEOMETRY_TYPE_AABBS_KHR;
+            g.flags = b.opaque ? VK_GEOMETRY_OPAQUE_BIT_KHR : 0;
+            g.geometry.aabbs = {VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_GEOMETRY_AABBS_DATA_KHR};
+            g.geometry.aabbs.data.deviceAddress = b.bounding_box_buffer ? b.bounding_box_buffer->address + b.bounding_box_offset : 0;
+            g.geometry.aabbs.stride = b.bounding_box_stride ? b.bounding_box_stride : 24;
+            geoms.push_back(g);
+            VkAccelerationStructureBuildRangeInfoKHR r{};
+            r.primitiveCount = b.bounding_box_count;
             ranges.push_back(r);
         }
     }
@@ -1906,10 +1961,10 @@ void CommandBuffer::copy_acceleration_structure(const std::shared_ptr<Accelerati
 }
 
 void CommandBuffer::write_compacted_size(const std::shared_ptr<AccelerationStructure>& as,
-                                         const std::shared_ptr<Buffer>& buffer, std::uint64_t offset) {
+                                         const std::shared_ptr<Buffer>& buffer, std::uint64_t offset, bool uint32_size) {
     require(EncoderKind::acceleration_structure, "writeCompactedAccelerationStructureSize:");
 #ifndef VK_KHR_ACCELERATION_STRUCTURE_EXTENSION_NAME
-    (void)as; (void)buffer; (void)offset;
+    (void)as; (void)buffer; (void)offset; (void)uint32_size;
     throw std::runtime_error("Metal acceleration structures require VK_KHR_acceleration_structure");
 #else
     if (!device->acceleration_structure || !device->vk.vkCmdWriteAccelerationStructuresPropertiesKHR)
@@ -1928,8 +1983,8 @@ void CommandBuffer::write_compacted_size(const std::shared_ptr<AccelerationStruc
     device->vk.vkCmdResetQueryPool(current_, pool, 0, 1);
     device->vk.vkCmdWriteAccelerationStructuresPropertiesKHR(current_, 1, &as->handle,
                                                              VK_QUERY_TYPE_ACCELERATION_STRUCTURE_COMPACTED_SIZE_KHR, pool, 0);
-    device->vk.vkCmdCopyQueryPoolResults(current_, pool, 0, 1, buffer->buffer, offset, 8,
-                                         VK_QUERY_RESULT_64_BIT | VK_QUERY_RESULT_WAIT_BIT);
+    device->vk.vkCmdCopyQueryPoolResults(current_, pool, 0, 1, buffer->buffer, offset, uint32_size ? 4 : 8,
+                                         (uint32_size ? 0 : VK_QUERY_RESULT_64_BIT) | VK_QUERY_RESULT_WAIT_BIT);
     barrier(VK_PIPELINE_STAGE_2_COPY_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT,
             VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, VK_ACCESS_2_MEMORY_READ_BIT | VK_ACCESS_2_HOST_READ_BIT);
 #endif
@@ -2030,8 +2085,11 @@ void CommandBuffer::execute_commands(const IndirectCommandBuffer& commands, std:
         if (std::uint64_t{first} + count > commands.render.size())
             throw std::runtime_error("executeCommandsInBuffer: the range is outside the render commands");
         const auto pipeline = render_pipeline_;
+        const auto mesh_pipeline = mesh_pipeline_;
         const auto foreign = foreign_render_;
         const auto vertex = render_stages_[0].buffers, fragment = render_stages_[1].buffers;
+        const auto mesh = render_stages_[2].buffers, object = render_stages_[3].buffers;
+        const auto obj_mem = object_threadgroup_memory_;
         const auto factors = tessellation_factors_;
         const auto factor_offset = tessellation_factor_offset_;
         const auto factor_stride = tessellation_instance_stride_;
@@ -2040,6 +2098,7 @@ void CommandBuffer::execute_commands(const IndirectCommandBuffer& commands, std:
             if (command.kind == IndirectRenderCommand::Kind::none) continue;
             if (!commands.inherit_pipeline) {
                 if (command.pipeline) set_render_pipeline(command.pipeline);
+                else if (command.mesh_pipeline) set_render_pipeline(command.mesh_pipeline);
                 else if (command.foreign) set_render_pipeline(command.foreign);
                 else throw std::runtime_error("indirect render command " + std::to_string(i) + " has no pipeline state");
             }
@@ -2047,8 +2106,13 @@ void CommandBuffer::execute_commands(const IndirectCommandBuffer& commands, std:
                 for (std::uint32_t index = 0; index < 31; ++index) {
                     bind(Stage::vertex, index, command.vertex[index]);
                     bind(Stage::fragment, index, command.fragment[index]);
+                    bind(Stage::object, index, command.object[index]);
+                    bind(Stage::mesh, index, command.mesh[index]);
                 }
             }
+            for (std::uint32_t index = 0; index < 31; ++index)
+                if (command.object_threadgroup_memory[index])
+                    set_object_threadgroup_memory(index, command.object_threadgroup_memory[index]);
             switch (command.kind) {
             case IndirectRenderCommand::Kind::draw:
                 draw(command.primitive, command.vertex_start, command.count, command.instance_count, command.base_instance);
@@ -2056,6 +2120,12 @@ void CommandBuffer::execute_commands(const IndirectCommandBuffer& commands, std:
             case IndirectRenderCommand::Kind::draw_indexed:
                 draw_indexed(command.primitive, command.count, command.index_type, command.index_buffer, command.index_offset,
                              command.instance_count, command.base_vertex, command.base_instance);
+                break;
+            case IndirectRenderCommand::Kind::draw_mesh_threadgroups:
+                draw_mesh_threadgroups(command.mesh_grid, command.object_threads, command.mesh_threads);
+                break;
+            case IndirectRenderCommand::Kind::draw_mesh_threads:
+                draw_mesh_threads(command.mesh_grid, command.object_threads, command.mesh_threads);
                 break;
             default:
                 set_tessellation_factor_buffer(command.factors, command.factor_offset, command.factor_stride);
@@ -2065,10 +2135,14 @@ void CommandBuffer::execute_commands(const IndirectCommandBuffer& commands, std:
         }
         // The encoder's own state applies again after the commands.
         render_pipeline_ = pipeline;
+        mesh_pipeline_ = mesh_pipeline;
         foreign_render_ = foreign;
         render_stages_[0].buffers = vertex;
         render_stages_[1].buffers = fragment;
-        render_stages_[0].dirty = render_stages_[1].dirty = true;
+        render_stages_[2].buffers = mesh;
+        render_stages_[3].buffers = object;
+        for (auto& st : render_stages_) st.dirty = true;
+        object_threadgroup_memory_ = obj_mem;
         bound_vertex_buffers_ = {};
         tessellation_factors_ = factors;
         tessellation_factor_offset_ = factor_offset;

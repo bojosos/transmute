@@ -32,6 +32,11 @@ void Bindless::create() {
     VkPhysicalDeviceVulkan12Properties properties12{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_PROPERTIES};
     VkPhysicalDeviceProperties2 properties{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2};
     properties.pNext = &properties12;
+#ifdef VK_KHR_ACCELERATION_STRUCTURE_EXTENSION_NAME
+    VkPhysicalDeviceAccelerationStructurePropertiesKHR as_properties{
+        VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ACCELERATION_STRUCTURE_PROPERTIES_KHR};
+    if (d.bindless_acceleration_structure) properties12.pNext = &as_properties;
+#endif
     d.vk.vkGetPhysicalDeviceProperties2(d.physical, &properties);
     const auto& p = properties12;
     // Room is left in the per-stage limits for a stage's own bindings
@@ -45,15 +50,29 @@ void Bindless::create() {
     sampler_capacity = std::min({2048U, p.maxDescriptorSetUpdateAfterBindSamplers / 2,
                                  room(p.maxPerStageDescriptorUpdateAfterBindSamplers, 256) / 2});
     if (texture_capacity < 16 || sampler_capacity < 16) return;   // no usable set: Bindless::of answers nullptr
+#ifdef VK_KHR_ACCELERATION_STRUCTURE_EXTENSION_NAME
+    if (d.bindless_acceleration_structure) {
+        accel_capacity = std::min({1024U, as_properties.maxDescriptorSetUpdateAfterBindAccelerationStructures,
+                                   room(as_properties.maxPerStageDescriptorUpdateAfterBindAccelerationStructures, 16)});
+        if (accel_capacity < 16) accel_capacity = 0;
+    }
+#endif
 
     const VkDescriptorBindingFlags flags = VK_DESCRIPTOR_BINDING_UPDATE_AFTER_BIND_BIT | VK_DESCRIPTOR_BINDING_PARTIALLY_BOUND_BIT |
                                            VK_DESCRIPTOR_BINDING_UPDATE_UNUSED_WHILE_PENDING_BIT;
-    const std::array<VkDescriptorSetLayoutBinding, 4> bindings{{
+    std::vector<VkDescriptorSetLayoutBinding> bindings{
         {msl::bindless_sampled_image_binding, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, texture_capacity, VK_SHADER_STAGE_ALL, nullptr},
         {msl::bindless_storage_image_binding, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, texture_capacity, VK_SHADER_STAGE_ALL, nullptr},
         {msl::bindless_sampler_binding, VK_DESCRIPTOR_TYPE_SAMPLER, sampler_capacity, VK_SHADER_STAGE_ALL, nullptr},
-        {msl::bindless_compare_sampler_binding, VK_DESCRIPTOR_TYPE_SAMPLER, sampler_capacity, VK_SHADER_STAGE_ALL, nullptr}}};
-    const std::array<VkDescriptorBindingFlags, 4> binding_flags{flags, flags, flags, flags};
+        {msl::bindless_compare_sampler_binding, VK_DESCRIPTOR_TYPE_SAMPLER, sampler_capacity, VK_SHADER_STAGE_ALL, nullptr}};
+    std::vector<VkDescriptorBindingFlags> binding_flags(4, flags);
+#ifdef VK_KHR_ACCELERATION_STRUCTURE_EXTENSION_NAME
+    if (accel_capacity) {
+        bindings.push_back({msl::bindless_acceleration_structure_binding, VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR,
+                            accel_capacity, VK_SHADER_STAGE_ALL, nullptr});
+        binding_flags.push_back(flags);
+    }
+#endif
     VkDescriptorSetLayoutBindingFlagsCreateInfo flag_info{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_BINDING_FLAGS_CREATE_INFO};
     flag_info.bindingCount = static_cast<std::uint32_t>(binding_flags.size());
     flag_info.pBindingFlags = binding_flags.data();
@@ -64,9 +83,12 @@ void Bindless::create() {
     layout_info.pBindings = bindings.data();
     check(d.vk.vkCreateDescriptorSetLayout(d.device, &layout_info, nullptr, &layout), "vkCreateDescriptorSetLayout (bindless)");
 
-    const std::array<VkDescriptorPoolSize, 3> sizes{{{VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, texture_capacity},
-                                                     {VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, texture_capacity},
-                                                     {VK_DESCRIPTOR_TYPE_SAMPLER, 2 * sampler_capacity}}};
+    std::vector<VkDescriptorPoolSize> sizes{{VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, texture_capacity},
+                                            {VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, texture_capacity},
+                                            {VK_DESCRIPTOR_TYPE_SAMPLER, 2 * sampler_capacity}};
+#ifdef VK_KHR_ACCELERATION_STRUCTURE_EXTENSION_NAME
+    if (accel_capacity) sizes.push_back({VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR, accel_capacity});
+#endif
     VkDescriptorPoolCreateInfo pool_info{VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO};
     pool_info.flags = VK_DESCRIPTOR_POOL_CREATE_UPDATE_AFTER_BIND_BIT;
     pool_info.maxSets = 1;
@@ -166,6 +188,41 @@ void Bindless::remove_sampler(std::uint32_t slot) {
     if (!slot) return;
     std::lock_guard lock(mutex_);
     free_samplers_.push_back(slot);
+}
+
+#ifdef VK_KHR_ACCELERATION_STRUCTURE_EXTENSION_NAME
+std::uint32_t Bindless::add_acceleration_structure(VkAccelerationStructureKHR accel) {
+    if (!accel || !accel_capacity) return 0;
+    std::lock_guard lock(mutex_);
+    std::uint32_t slot;
+    if (!free_accels_.empty()) {
+        slot = free_accels_.back();
+        free_accels_.pop_back();
+    } else if (next_accel_ < accel_capacity) {
+        slot = next_accel_++;
+    } else {
+        return 0;
+    }
+    VkWriteDescriptorSetAccelerationStructureKHR as_write{
+        VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET_ACCELERATION_STRUCTURE_KHR};
+    as_write.accelerationStructureCount = 1;
+    as_write.pAccelerationStructures = &accel;
+    VkWriteDescriptorSet write{VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};
+    write.pNext = &as_write;
+    write.dstSet = set;
+    write.dstBinding = msl::bindless_acceleration_structure_binding;
+    write.dstArrayElement = slot;
+    write.descriptorCount = 1;
+    write.descriptorType = VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR;
+    device->vk.vkUpdateDescriptorSets(device->device, 1, &write, 0, nullptr);
+    return slot;
+}
+#endif
+
+void Bindless::remove_acceleration_structure(std::uint32_t slot) {
+    if (!slot) return;
+    std::lock_guard lock(mutex_);
+    free_accels_.push_back(slot);
 }
 
 } // namespace alchemy::metal

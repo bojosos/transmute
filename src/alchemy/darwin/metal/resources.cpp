@@ -1129,10 +1129,25 @@ std::shared_ptr<AccelerationStructure> AccelerationStructure::create(std::shared
     return result;
 }
 
+namespace {
+std::mutex g_accel_slot_mutex;
+std::map<std::pair<const Device*, std::uint32_t>, std::uint64_t> g_accel_slot_addresses;
+} // namespace
+
 AccelerationStructure::~AccelerationStructure() {
 #ifdef VK_KHR_ACCELERATION_STRUCTURE_EXTENSION_NAME
-    if (!handle) return;
     Device* owner = device.get();
+    if (bindless_slot_) {
+        const auto slot = bindless_slot_;
+        {
+            std::lock_guard lock(g_accel_slot_mutex);
+            g_accel_slot_addresses.erase({owner, slot});
+        }
+        owner->defer([owner, slot] {
+            if (auto* b = Bindless::of(*owner)) b->remove_acceleration_structure(slot);
+        });
+    }
+    if (!handle) return;
     const auto h = handle;
     auto backing = storage;
     owner->defer([owner, h, backing = std::move(backing)] {
@@ -1140,6 +1155,34 @@ AccelerationStructure::~AccelerationStructure() {
             owner->vk.vkDestroyAccelerationStructureKHR(owner->device, h, nullptr);
     });
 #endif
+}
+
+std::uint32_t AccelerationStructure::bindless_slot() {
+#ifdef VK_KHR_ACCELERATION_STRUCTURE_EXTENSION_NAME
+    std::lock_guard lock(mutex_);
+    if (bindless_slot_) return bindless_slot_;
+    if (!handle) return 0;
+    auto* bindless = Bindless::of(*device);
+    if (!bindless) return 0;
+    bindless_slot_ = bindless->add_acceleration_structure(handle);
+    if (bindless_slot_ && device_address) {
+        std::lock_guard map_lock(g_accel_slot_mutex);
+        g_accel_slot_addresses[{device.get(), bindless_slot_}] = device_address;
+    }
+    return bindless_slot_;
+#else
+    return 0;
+#endif
+}
+
+std::uint64_t AccelerationStructure::lookup_device_address(const Device& device, std::uint64_t id) {
+    if (!id) return 0;
+    if (id <= UINT32_MAX) {
+        std::lock_guard lock(g_accel_slot_mutex);
+        if (const auto it = g_accel_slot_addresses.find({&device, static_cast<std::uint32_t>(id)});
+            it != g_accel_slot_addresses.end()) return it->second;
+    }
+    return id;
 }
 
 void AccelerationStructure::ensure_created(bool top_level) {
@@ -1151,7 +1194,15 @@ void AccelerationStructure::ensure_created(bool top_level) {
     if (handle) {
         Device* owner = device.get();
         const auto old = handle;
-        owner->defer([owner, old] { owner->vk.vkDestroyAccelerationStructureKHR(owner->device, old, nullptr); });
+        const auto old_slot = std::exchange(bindless_slot_, 0U);
+        if (old_slot) {
+            std::lock_guard map_lock(g_accel_slot_mutex);
+            g_accel_slot_addresses.erase({owner, old_slot});
+        }
+        owner->defer([owner, old, old_slot] {
+            if (old_slot) if (auto* b = Bindless::of(*owner)) b->remove_acceleration_structure(old_slot);
+            owner->vk.vkDestroyAccelerationStructureKHR(owner->device, old, nullptr);
+        });
         handle = VK_NULL_HANDLE;
     }
     VkAccelerationStructureCreateInfoKHR info{VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_CREATE_INFO_KHR};
@@ -1205,6 +1256,15 @@ AccelerationStructureSizes query_acceleration_structure_sizes(Device& device, co
                                            : VK_INDEX_TYPE_NONE_KHR;
             geoms.push_back(g);
             counts.push_back(t.triangle_count);
+        }
+        for (const auto& b : desc.bounding_boxes) {
+            VkAccelerationStructureGeometryKHR g{VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_GEOMETRY_KHR};
+            g.geometryType = VK_GEOMETRY_TYPE_AABBS_KHR;
+            g.flags = b.opaque ? VK_GEOMETRY_OPAQUE_BIT_KHR : 0;
+            g.geometry.aabbs = {VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_GEOMETRY_AABBS_DATA_KHR};
+            g.geometry.aabbs.stride = b.bounding_box_stride ? b.bounding_box_stride : 24;
+            geoms.push_back(g);
+            counts.push_back(b.bounding_box_count);
         }
     }
     build.geometryCount = static_cast<std::uint32_t>(geoms.size());

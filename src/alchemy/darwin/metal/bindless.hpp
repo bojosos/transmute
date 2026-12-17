@@ -43,14 +43,18 @@ public:
     VkDescriptorSetLayout empty_layout{};
     // Binds the set at msl::bindless_descriptor_set of `layout`.
     void bind(VkCommandBuffer command, VkPipelineBindPoint point, VkPipelineLayout layout) const;
-    std::uint32_t texture_capacity{}, sampler_capacity{};
+    std::uint32_t texture_capacity{}, sampler_capacity{}, accel_capacity{};
 
     // A slot holding `sampled` (and `storage` when not null); 0 when full.
     [[nodiscard]] std::uint32_t add_texture(VkImageView sampled, VkImageView storage);
     [[nodiscard]] std::uint32_t add_sampler(VkSampler sampler, VkSampler compare_sampler);
+#ifdef VK_KHR_ACCELERATION_STRUCTURE_EXTENSION_NAME
+    [[nodiscard]] std::uint32_t add_acceleration_structure(VkAccelerationStructureKHR accel);
+#endif
     // Frees a slot. The caller makes sure the GPU no longer reads it.
     void remove_texture(std::uint32_t slot);
     void remove_sampler(std::uint32_t slot);
+    void remove_acceleration_structure(std::uint32_t slot);
 
     void cleanup();
     explicit Bindless(Device& owner) : device(&owner) {}
@@ -59,8 +63,8 @@ private:
     Device* device;
     VkDescriptorPool pool_{};
     std::mutex mutex_;
-    std::vector<std::uint32_t> free_textures_, free_samplers_;
-    std::uint32_t next_texture_{1}, next_sampler_{1};
+    std::vector<std::uint32_t> free_textures_, free_samplers_, free_accels_;
+    std::uint32_t next_texture_{1}, next_sampler_{1}, next_accel_{1};
     void create();
 };
 

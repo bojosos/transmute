@@ -145,7 +145,7 @@ public:
 #endif
     // Metal 3 inline ray tracing (VK_KHR_acceleration_structure + VK_KHR_ray_query)
     // and mesh shaders (VK_EXT_mesh_shader).
-    bool acceleration_structure{}, ray_query{}, mesh_shader{};
+    bool acceleration_structure{}, ray_query{}, mesh_shader{}, bindless_acceleration_structure{};
     std::uint32_t timestamp_valid_bits{};           // of the queue family
     // The GPU's timestamp counter now, in the ticks timestamp queries write
     // (VK_KHR/EXT_calibrated_timestamps); nullopt without the extension.

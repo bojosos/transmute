@@ -122,9 +122,28 @@ void libraries(Fixture& f) {
     const auto copy = f.send(table, "copy");
     f.send(table, "setFunctionCount:", {1});
     require(copy != table && f.send(copy, "functionCount") == 7, "visible function table descriptor copy");
-    require(!f.send(d, "supportsFunctionPointers") && !f.send(pipeline, "functionHandleWithFunction:", {function}) &&
-                !f.send(pipeline, "newVisibleFunctionTableWithDescriptor:", {copy}),
-            "an ordinary compute pipeline has no callable functions");
+    require(!f.send(d, "supportsFunctionPointers"), "supportsFunctionPointers stays NO without indirect callable dispatch");
+    const auto handle = f.send(pipeline, "functionHandleWithFunction:", {function});
+    const auto vft = f.send(pipeline, "newVisibleFunctionTableWithDescriptor:", {copy});
+    require(handle != 0 && vft != 0 && f.send(vft, "gpuResourceID") != 0, "function handle and visible function table bookkeeping");
+    f.send(vft, "setFunction:atIndex:", {handle, 0});
+    f.send(vft, "release");
+    const auto ift_desc = f.send(f.cls("MTLIntersectionFunctionTableDescriptor"), "intersectionFunctionTableDescriptor");
+    f.send(ift_desc, "setFunctionCount:", {2});
+    const auto ift = f.send(pipeline, "newIntersectionFunctionTableWithDescriptor:", {ift_desc});
+    require(ift != 0 && f.send(ift, "gpuResourceID") != 0, "intersection function table bookkeeping");
+    f.send(ift, "setOpaqueTriangleIntersectionFunctionWithSignature:atIndex:", {0, 0});
+    f.send(ift, "release");
+    // Argument encoder accepts compute pipeline / ICB / function table IDs, and
+    // mesh ICB descriptors (drawMeshThreadgroups | drawMeshThreads = 128 | 256) succeed.
+    const auto mesh_icb_desc = f.send(f.cls("MTLIndirectCommandBufferDescriptor"), "new");
+    f.send(mesh_icb_desc, "setCommandTypes:", {128 | 256});
+    const auto mesh_icb = f.send(d, "newIndirectCommandBufferWithDescriptor:maxCommandCount:options:", {mesh_icb_desc, 2, 0});
+    require(mesh_icb != 0 && f.send(mesh_icb, "size") == 2, "mesh indirect command buffer allocation");
+    const auto mcmd = f.send(mesh_icb, "indirectRenderCommandAtIndex:", {0});
+    f.send(mcmd, "setObjectThreadgroupMemoryLength:atIndex:", {64, 0});
+    f.send(mesh_icb, "release");
+    f.send(mesh_icb_desc, "release");
     f.send(copy, "release");
     const auto queue = f.send(d, "newCommandQueue");
     const auto commands = f.send(queue, "commandBuffer");

@@ -137,8 +137,27 @@ struct ArgumentEncoderState final : Held {
     std::uint64_t offset{}, length{}, alignment{8};
     // An array of `count` elements answers indices index .. index + count - 1,
     // element e at offset + e * stride.
-    struct Slot { std::uint64_t offset{}; std::uint32_t data_type{}; std::uint32_t count{1}; std::uint64_t stride{8}; };
+    struct Slot {
+        std::uint64_t offset{};
+        std::uint32_t data_type{};
+        std::uint32_t count{1};
+        std::uint64_t stride{8};
+        std::shared_ptr<ArgumentEncoderState> nested;
+    };
     std::map<std::uint32_t, Slot> slots;
+};
+struct FunctionHandleState final : Held {
+    Address device{};
+    std::uint64_t function_type{};
+    std::string name;
+    Address name_object{};
+};
+struct FunctionTableState final : Held {
+    Address device{};
+    std::uint64_t count{};
+    bool intersection{};
+    std::map<std::uint64_t, Address> functions;
+    std::map<std::uint64_t, std::pair<Address, std::uint64_t>> buffers;
 };
 struct ScopeState final : Held { Address device{}, queue{}; };
 struct CaptureState final : Held { Address default_scope{}; };
@@ -163,7 +182,8 @@ struct Classes {
         acceleration_structure{}, acceleration_encoder{},
         argument_encoder{}, fence{}, event{}, shared_event{}, listener{}, capture_manager{}, capture_scope{}, archive{},
         error{}, argument{}, render_reflection{}, compute_reflection{}, log_state{}, counter_set{}, counter{}, sample_buffer{},
-        indirect_buffer{}, indirect_render_command{}, indirect_compute_command{}, architecture{};
+        indirect_buffer{}, indirect_render_command{}, indirect_compute_command{}, architecture{},
+        function_handle{}, visible_function_table{}, intersection_function_table{};
 } classes;
 Address timestamp_set_object{};   // the one MTLCounterSet (immortal), created on first use
 Address timestamp_set();
@@ -435,7 +455,9 @@ Address arguments_array(const msl::Reflection* reflection) {
 // ---- argument encoders -----------------------------------------------------------------------
 
 constexpr std::uint32_t data_type_pointer = 60, data_type_texture = 58, data_type_sampler = 59,
-    data_type_render_pipeline = 78, data_type_compute_pipeline = 79, data_type_indirect_command_buffer = 80;
+    data_type_render_pipeline = 78, data_type_compute_pipeline = 79, data_type_indirect_command_buffer = 80,
+    data_type_visible_function_table = 115, data_type_intersection_function_table = 116,
+    data_type_primitive_acceleration_structure = 117, data_type_instance_acceleration_structure = 118;
 
 // Layout rule (shared with the MSL lowering of argument buffers): members in
 // [[id(n)]] order; resources (pointers, textures, samplers) take 8 bytes at
@@ -451,7 +473,11 @@ std::shared_ptr<ArgumentEncoderState> layout_arguments(const std::vector<Argumen
         const bool resource = entry.data_type == data_type_pointer || entry.data_type == data_type_texture ||
                               entry.data_type == data_type_sampler || entry.data_type == data_type_render_pipeline ||
                               entry.data_type == data_type_compute_pipeline ||
-                              entry.data_type == data_type_indirect_command_buffer;
+                              entry.data_type == data_type_indirect_command_buffer ||
+                              entry.data_type == data_type_visible_function_table ||
+                              entry.data_type == data_type_intersection_function_table ||
+                              entry.data_type == data_type_primitive_acceleration_structure ||
+                              entry.data_type == data_type_instance_acceleration_structure;
         if (!resource) {
             size = data_type_size(entry.data_type);
             if (!size) throw std::runtime_error("Alchemy Metal: argument buffer member of MTLDataType " +
@@ -575,6 +601,14 @@ void install_bindings(Address cls, std::string_view prefix, Stage stage, bool at
         ensure_active(e);
         e.commands->set_acceleration_structure(stage, static_cast<std::uint32_t>(s.x[3]), accel_of(s.x[2]));
     }), false, "v@:@Q");
+    // Visible/intersection function tables are accepted for setup bookkeeping
+    // (supportsFunctionPointers remains NO; no indirect callable dispatch).
+    for (const auto* suffix : {"setVisibleFunctionTable:atBufferIndex:", "setIntersectionFunctionTable:atBufferIndex:"})
+        r.method(cls, name(suffix), on<EncoderState>(what, [](EncoderState& e, CpuState&, GuestMemory&) { ensure_active(e); }),
+                 false, "v@:@Q");
+    for (const auto* suffix : {"setVisibleFunctionTables:withBufferRange:", "setIntersectionFunctionTables:withBufferRange:"})
+        r.method(cls, name(suffix), on<EncoderState>(what, [](EncoderState& e, CpuState&, GuestMemory&) { ensure_active(e); }),
+                 false, "v@:^@{_NSRange=QQ}");
 }
 
 void install_encoder_common(Address cls) {
@@ -963,7 +997,9 @@ void install_render_encoder() {
         e.commands->memory_barrier(0);
     }, "v@:^@QQQ");
     method("textureBarrier", [](EncoderState& e, CpuState&, GuestMemory&) { e.commands->memory_barrier(2); }, "v@:");
-    method("setObjectThreadgroupMemoryLength:atIndex:", [](EncoderState&, CpuState&, GuestMemory&) {}, "v@:QQ");
+    method("setObjectThreadgroupMemoryLength:atIndex:", [](EncoderState& e, CpuState& s, GuestMemory&) {
+        e.commands->set_object_threadgroup_memory(static_cast<std::uint32_t>(s.x[3]), static_cast<std::uint32_t>(s.x[2]));
+    }, "v@:QQ");
     method("drawMeshThreadgroups:threadsPerObjectThreadgroup:threadsPerMeshThreadgroup:",
         [](EncoderState& e, CpuState& s, GuestMemory& m) {
             e.commands->draw_mesh_threadgroups(read_size(m, s.x[2]), read_size(m, s.x[3]), read_size(m, s.x[4]));
@@ -1120,6 +1156,8 @@ AccelerationStructureBuildDesc extract_accel_descriptor(Address descriptor) {
         out.instance_offset = descriptor_u64(descriptor, "instanceDescriptorBufferOffset");
         out.instance_stride = static_cast<std::uint32_t>(descriptor_u64(descriptor, "instanceDescriptorStride"));
         out.instance_count = static_cast<std::uint32_t>(descriptor_u64(descriptor, "instanceCount"));
+        if (r.objc.responds(descriptor, r.objc.selector("instanceDescriptorType")))
+            out.instance_descriptor_type = static_cast<std::uint32_t>(descriptor_u64(descriptor, "instanceDescriptorType"));
         if (const auto arr = descriptor_object(descriptor, "instancedAccelerationStructures")) {
             const auto count = r.objc.send(arr, "count").x0;
             for (std::uint64_t i = 0; i < count; ++i) {
@@ -1137,7 +1175,18 @@ AccelerationStructureBuildDesc extract_accel_descriptor(Address descriptor) {
             CallRegs args{};
             args.x[2] = i;
             const auto geom = r.objc.send(geoms, "objectAtIndex:", args).x0;
-            if (!geom || !r.objc.responds(geom, r.objc.selector("vertexBuffer"))) continue;
+            if (!geom) continue;
+            if (r.objc.responds(geom, r.objc.selector("boundingBoxBuffer"))) {
+                AccelerationStructureBoundingBoxGeometry box;
+                box.bounding_box_buffer = buffer_of(descriptor_object(geom, "boundingBoxBuffer"));
+                box.bounding_box_offset = descriptor_u64(geom, "boundingBoxBufferOffset");
+                box.bounding_box_stride = descriptor_u64(geom, "boundingBoxStride");
+                box.bounding_box_count = static_cast<std::uint32_t>(descriptor_u64(geom, "boundingBoxCount"));
+                box.opaque = descriptor_bool(geom, "opaque");
+                out.bounding_boxes.push_back(std::move(box));
+                continue;
+            }
+            if (!r.objc.responds(geom, r.objc.selector("vertexBuffer"))) continue;
             AccelerationStructureTriangleGeometry tri;
             tri.vertex_buffer = buffer_of(descriptor_object(geom, "vertexBuffer"));
             tri.vertex_offset = descriptor_u64(geom, "vertexBufferOffset");
@@ -1170,7 +1219,8 @@ void install_acceleration_structure() {
         s.x[0] = a.as->storage ? a.as->storage->memory.size : a.as->size;
     }), false, "Q@:");
     r.method(as_cls, "gpuResourceID", on<AccelerationStructureState>(as_what, [](AccelerationStructureState& a, CpuState& s, GuestMemory&) {
-        s.x[0] = a.as->device_address ? a.as->device_address : s.x[0];
+        if (const auto slot = a.as->bindless_slot()) s.x[0] = slot;
+        else s.x[0] = a.as->device_address ? a.as->device_address : s.x[0];
     }), false, "Q@:");
     r.method(as_cls, "storageMode", [](CpuState& s, GuestMemory&) { s.x[0] = 2; }, false, "Q@:");
     r.method(as_cls, "cpuCacheMode", [](CpuState& s, GuestMemory&) { s.x[0] = 0; }, false, "Q@:");
@@ -1219,7 +1269,7 @@ void install_acceleration_structure() {
         e.commands->write_compacted_size(accel_of(s.x[2]), buffer_of(s.x[3]), s.x[4]);
     }, "v@:@@Q");
     method("writeCompactedAccelerationStructureSize:toBuffer:offset:sizeDataType:", [](EncoderState& e, CpuState& s, GuestMemory&) {
-        e.commands->write_compacted_size(accel_of(s.x[2]), buffer_of(s.x[3]), s.x[4]);
+        e.commands->write_compacted_size(accel_of(s.x[2]), buffer_of(s.x[3]), s.x[4], s.x[5] == 33);
     }, "v@:@@QQ");
 }
 
@@ -2216,22 +2266,32 @@ void install_library_and_function() {
             throw std::runtime_error("Alchemy Metal: buffer(" + std::to_string(s.x[2]) + ") of " + f.function->name() +
                                      " is not an argument buffer (argument buffers:" + (known.empty() ? " none" : known) + ")");
         }
-        // Buffer pointers and constant data (msl::BufferBinding::arguments):
-        // one slot per [[id]], an array member's element e at id + e, at the
-        // offsets clang gave the struct.
-        auto encoder = std::make_shared<ArgumentEncoderState>();
-        for (const auto& argument : found->arguments) {
-            using Resource = msl::BufferBinding::Argument::Resource;
-            const auto kind = argument.pointer                         ? data_type_pointer
-                              : argument.resource == Resource::texture ? data_type_texture
-                              : argument.resource == Resource::sampler ? data_type_sampler
-                                                                       : static_cast<std::uint32_t>(data_type(reflection, argument.type));
-            for (std::uint32_t element = 0; element < std::max(1U, argument.count); ++element)
-                encoder->slots[argument.id + element] = {argument.offset + element * argument.stride, kind, 1, argument.stride};
-        }
-        encoder->length = found->argument_length;
-        encoder->alignment = std::max(8U, found->argument_alignment);
-        encoder->device = f.device;
+        // Buffer pointers, resources, nested structs and constant data
+        // (msl::BufferBinding::arguments): one slot per [[id]], an array
+        // member's element e at id + e, at the offsets clang gave the struct.
+        const auto build_encoder = [&](const auto& self, const std::vector<msl::BufferBinding::Argument>& args,
+                                       std::uint32_t length, std::uint32_t alignment) -> std::shared_ptr<ArgumentEncoderState> {
+            auto encoder = std::make_shared<ArgumentEncoderState>();
+            for (const auto& argument : args) {
+                using Resource = msl::BufferBinding::Argument::Resource;
+                const auto kind = argument.pointer                                        ? data_type_pointer
+                                  : argument.resource == Resource::texture                ? data_type_texture
+                                  : argument.resource == Resource::sampler                ? data_type_sampler
+                                  : argument.resource == Resource::acceleration_structure ? data_type_instance_acceleration_structure
+                                  : !argument.nested.empty()                              ? 1U
+                                                                                          : static_cast<std::uint32_t>(data_type(reflection, argument.type));
+                std::shared_ptr<ArgumentEncoderState> nested;
+                if (!argument.nested.empty())
+                    nested = self(self, argument.nested, argument.nested_length, argument.nested_alignment);
+                for (std::uint32_t element = 0; element < std::max(1U, argument.count); ++element)
+                    encoder->slots[argument.id + element] = {argument.offset + element * argument.stride, kind, 1, argument.stride, nested};
+            }
+            encoder->length = length;
+            encoder->alignment = std::max(8U, alignment);
+            encoder->device = f.device;
+            return encoder;
+        };
+        auto encoder = build_encoder(build_encoder, found->arguments, found->argument_length, found->argument_alignment);
         s.x[0] = r.create(classes.argument_encoder, std::move(encoder));
     }), false, "@@:Q");
 }
@@ -2605,9 +2665,9 @@ void install_pipeline_states() {
     auto& r = runtime();
     install_label(classes.render_pipeline);
     install_device_getter(classes.render_pipeline);
-    // Indirect command buffers (M6) take native and precompiled (AIR) pipelines.
+    // Indirect command buffers (M6) take native, mesh, and precompiled (AIR) pipelines.
     r.method(classes.render_pipeline, "supportIndirectCommandBuffers", on<RenderPipelineObject>("MTLRenderPipelineState",
-        [](RenderPipelineObject& p, CpuState& s, GuestMemory&) { s.x[0] = (p.pipeline || p.foreign) ? 1 : 0; }), false, "B@:");
+        [](RenderPipelineObject& p, CpuState& s, GuestMemory&) { s.x[0] = (p.pipeline || p.foreign || p.mesh) ? 1 : 0; }), false, "B@:");
     r.method(classes.render_pipeline, "gpuResourceID", [](CpuState& s, GuestMemory&) { s.x[0] = s.x[0]; }, false, "Q@:");
     r.method(classes.render_pipeline, "maxTotalThreadsPerObjectThreadgroup", on<RenderPipelineObject>("MTLRenderPipelineState",
         [](RenderPipelineObject& p, CpuState& s, GuestMemory&) {
@@ -2625,15 +2685,38 @@ void install_pipeline_states() {
         [](RenderPipelineObject& p, CpuState& s, GuestMemory&) {
             s.x[0] = p.mesh ? p.mesh->mesh_thread_execution_width : 0;
         }), false, "Q@:");
-    // A client may probe for an optional callable function even after it
-    // creates an ordinary pipeline. There are no callable handles on this
-    // backend until the compiler and encoder both implement indirect calls.
-    const auto unavailable = [](CpuState& s, GuestMemory&) { s.x[0] = 0; };
-    r.method(classes.render_pipeline, "functionHandleWithFunction:stage:", unavailable, false, "@@:@Q");
-    r.method(classes.render_pipeline, "newVisibleFunctionTableWithDescriptor:stage:", unavailable, false, "@@:@Q");
+    // Function handles and visible/intersection function tables are returned
+    // for API bookkeeping and argument-buffer encoding. supportsFunctionPointers
+    // remains NO until indirect callable SPIR-V dispatch is implemented.
+    const auto make_handle = [&r](Address device, Address fn) -> Address {
+        if (!fn) return 0;
+        auto h = std::make_shared<FunctionHandleState>();
+        h->device = device;
+        h->function_type = r.objc.send(fn, "functionType").x0;
+        if (const auto name_obj = r.objc.send(fn, "name").x0) h->name = r.utf8(name_obj);
+        return r.autorelease(r.create(classes.function_handle, std::move(h)));
+    };
+    const auto make_table = [&r](Address device, Address desc, bool intersection) -> Address {
+        if (!desc) return 0;
+        auto t = std::make_shared<FunctionTableState>();
+        t->device = device;
+        t->intersection = intersection;
+        t->count = descriptor_u64(desc, "functionCount");
+        return r.create(intersection ? classes.intersection_function_table : classes.visible_function_table, std::move(t));
+    };
+    r.method(classes.render_pipeline, "functionHandleWithFunction:stage:", on<RenderPipelineObject>("MTLRenderPipelineState",
+        [make_handle](RenderPipelineObject& p, CpuState& s, GuestMemory&) { s.x[0] = make_handle(p.device, s.x[2]); }), false, "@@:@Q");
+    r.method(classes.render_pipeline, "newVisibleFunctionTableWithDescriptor:stage:", on<RenderPipelineObject>("MTLRenderPipelineState",
+        [make_table](RenderPipelineObject& p, CpuState& s, GuestMemory&) { s.x[0] = make_table(p.device, s.x[2], false); }), false, "@@:@Q");
+    r.method(classes.render_pipeline, "newIntersectionFunctionTableWithDescriptor:stage:", on<RenderPipelineObject>("MTLRenderPipelineState",
+        [make_table](RenderPipelineObject& p, CpuState& s, GuestMemory&) { s.x[0] = make_table(p.device, s.x[2], true); }), false, "@@:@Q");
     const auto cls = classes.compute_pipeline;
-    r.method(cls, "functionHandleWithFunction:", unavailable, false, "@@:@");
-    r.method(cls, "newVisibleFunctionTableWithDescriptor:", unavailable, false, "@@:@");
+    r.method(cls, "functionHandleWithFunction:", on<ComputePipelineObject>("MTLComputePipelineState",
+        [make_handle](ComputePipelineObject& p, CpuState& s, GuestMemory&) { s.x[0] = make_handle(p.device, s.x[2]); }), false, "@@:@");
+    r.method(cls, "newVisibleFunctionTableWithDescriptor:", on<ComputePipelineObject>("MTLComputePipelineState",
+        [make_table](ComputePipelineObject& p, CpuState& s, GuestMemory&) { s.x[0] = make_table(p.device, s.x[2], false); }), false, "@@:@");
+    r.method(cls, "newIntersectionFunctionTableWithDescriptor:", on<ComputePipelineObject>("MTLComputePipelineState",
+        [make_table](ComputePipelineObject& p, CpuState& s, GuestMemory&) { s.x[0] = make_table(p.device, s.x[2], true); }), false, "@@:@");
     install_label(cls);
     install_device_getter(cls);
     const auto what = "MTLComputePipelineState";
@@ -2797,23 +2880,54 @@ void install_argument_encoder() {
     r.method(cls, "setTextures:withRange:", on<ArgumentEncoderState>(what, [texture_slot](ArgumentEncoderState& a, CpuState& s, GuestMemory& m) {
         for (std::uint64_t index = 0; index < s.x[4]; ++index) texture_slot(a, s.x[3] + index, m.read64(s.x[2] + 8 * index));
     }), false, "v@:^@{_NSRange=QQ}");
-    // Pipelines, ICBs, acceleration structures and function tables inside
-    // argument buffers are not translated.
-    for (const auto selector : {"setRenderPipelineState:atIndex:",
-                                "setComputePipelineState:atIndex:", "setIndirectCommandBuffer:atIndex:",
-                                "setAccelerationStructure:atIndex:", "setVisibleFunctionTable:atIndex:",
+    // Acceleration structures: write bindless slot (or device address when no
+    // bindless AS slot is active; 0 = nil).
+    const auto accel_slot = [slot](ArgumentEncoderState& a, std::uint64_t index, Address object) {
+        std::uint64_t id = 0;
+        if (object) {
+            const auto as = accel_of(object);
+            id = as->bindless_slot();
+            if (!id)
+                throw std::runtime_error("Alchemy Metal: this acceleration structure cannot be in an argument buffer "
+                                         "(device lacks descriptorBindingAccelerationStructureUpdateAfterBind, set is full, "
+                                         "or acceleration structure is not yet built)");
+        }
+        std::memcpy(slot(a, index), &id, 8);
+    };
+    r.method(cls, "setAccelerationStructure:atIndex:", on<ArgumentEncoderState>(what, [accel_slot](ArgumentEncoderState& a, CpuState& s, GuestMemory&) {
+        accel_slot(a, s.x[3], s.x[2]);
+    }), false, "v@:@Q");
+    const auto resource_id_slot = [slot, &r](ArgumentEncoderState& a, std::uint64_t index, Address object) {
+        const std::uint64_t id = object ? r.objc.send(object, "gpuResourceID").x0 : 0;
+        std::memcpy(slot(a, index), &id, 8);
+    };
+    for (const auto selector : {"setRenderPipelineState:atIndex:", "setComputePipelineState:atIndex:",
+                                "setIndirectCommandBuffer:atIndex:", "setVisibleFunctionTable:atIndex:",
                                 "setIntersectionFunctionTable:atIndex:"})
-        r.method(cls, selector, [selector](CpuState&, GuestMemory&) {
-            throw std::runtime_error(std::string("Alchemy Metal: -[MTLArgumentEncoder ") + selector +
-                                     "] (resources other than buffers in argument buffers) is not translated");
-        }, false, "v@:@Q");
+        r.method(cls, selector, on<ArgumentEncoderState>(what, [resource_id_slot](ArgumentEncoderState& a, CpuState& s, GuestMemory&) {
+            resource_id_slot(a, s.x[3], s.x[2]);
+        }), false, "v@:@Q");
     for (const auto selector : {"setRenderPipelineStates:withRange:", "setComputePipelineStates:withRange:",
-                                "setIndirectCommandBuffers:withRange:"})
-        r.method(cls, selector, [selector](CpuState&, GuestMemory&) {
-            throw std::runtime_error(std::string("Alchemy Metal: -[MTLArgumentEncoder ") + selector +
-                                     "] (resources other than buffers in argument buffers) is not translated");
-        }, false, "v@:^@{_NSRange=QQ}");
-    r.method(cls, "newArgumentEncoderForBufferAtIndex:", [](CpuState& s, GuestMemory&) { s.x[0] = 0; }, false, "@@:Q");
+                                "setIndirectCommandBuffers:withRange:", "setVisibleFunctionTables:withRange:",
+                                "setIntersectionFunctionTables:withRange:"})
+        r.method(cls, selector, on<ArgumentEncoderState>(what, [resource_id_slot](ArgumentEncoderState& a, CpuState& s, GuestMemory& m) {
+            for (std::uint64_t index = 0; index < s.x[4]; ++index)
+                resource_id_slot(a, s.x[3] + index, m.read64(s.x[2] + 8 * index));
+        }), false, "v@:^@{_NSRange=QQ}");
+    r.method(cls, "newArgumentEncoderForBufferAtIndex:", on<ArgumentEncoderState>(what, [&r](ArgumentEncoderState& a, CpuState& s, GuestMemory&) {
+        auto found = a.slots.upper_bound(static_cast<std::uint32_t>(s.x[2]));
+        if (found == a.slots.begin() || s.x[2] >= (--found)->first + std::max(1U, found->second.count) || !found->second.nested) {
+            s.x[0] = 0;
+            return;
+        }
+        const auto& src = *found->second.nested;
+        auto copy = std::make_shared<ArgumentEncoderState>();
+        copy->device = src.device;
+        copy->length = src.length;
+        copy->alignment = src.alignment;
+        copy->slots = src.slots;
+        s.x[0] = r.create(classes.argument_encoder, std::move(copy));
+    }), false, "@@:Q");
 }
 
 // ---- small objects: samplers, depth/stencil, heaps, fences, events, capture, archives ---------------
@@ -3051,13 +3165,12 @@ void install_small_objects() {
              add_pipeline("newComputePipelineStateWithDescriptor:options:reflection:error:", true), false, "B@:@^@");
     r.method(archive, "addRenderPipelineFunctionsWithDescriptor:error:",
              add_pipeline("newRenderPipelineStateWithDescriptor:error:", false), false, "B@:@^@");
-    for (const auto& [selector, what] : std::initializer_list<std::pair<const char*, const char*>>{
-             {"addTileRenderPipelineFunctionsWithDescriptor:error:", "tile render pipelines are not translated"},
-             {"addMeshRenderPipelineFunctionsWithDescriptor:error:", "mesh render pipelines are not translated"}})
-        r.method(archive, selector, [&r, what](CpuState& s, GuestMemory& m) {
-            r.set_error(m, s.x[3], "MTLBinaryArchiveDomain", 3, what);
-            s.x[0] = 0;
-        }, false, "B@:@^@");
+    r.method(archive, "addMeshRenderPipelineFunctionsWithDescriptor:error:",
+             add_pipeline("newRenderPipelineStateWithMeshDescriptor:options:reflection:error:", true), false, "B@:@^@");
+    r.method(archive, "addTileRenderPipelineFunctionsWithDescriptor:error:", [&r](CpuState& s, GuestMemory& m) {
+        r.set_error(m, s.x[3], "MTLBinaryArchiveDomain", 3, "tile render pipelines are not translated");
+        s.x[0] = 0;
+    }, false, "B@:@^@");
     r.method(archive, "addFunctionWithDescriptor:library:error:", [&r](CpuState& s, GuestMemory& m) {
         r.set_error(m, s.x[4], "MTLBinaryArchiveDomain", 3, "functions for function pointers are not supported (supportsFunctionPointers is NO)");
         s.x[0] = 0;
@@ -4120,7 +4233,7 @@ void install_indirect_command_buffers() {
         const auto types = static_cast<std::uint32_t>(descriptor_u64(descriptor, "commandTypes"));
         const bool render = (types & IndirectCommandBuffer::render_types) != 0;
         const bool compute = (types & IndirectCommandBuffer::compute_types) != 0;
-        // Mesh commands, and render mixed with compute, answer nil.
+        // Unknown command bits, or render mixed with compute, answer nil.
         if (!types || (types & ~(IndirectCommandBuffer::render_types | IndirectCommandBuffer::compute_types)) || (render && compute)) {
             s.x[0] = 0;
             return;
@@ -4188,6 +4301,7 @@ void install_indirect_command_buffers() {
     render_method("setRenderPipelineState:", [](IndirectRenderCommand& c, CpuState& s, GuestMemory&) {
         const auto pipeline = state<RenderPipelineObject>(s.x[2], "MTLRenderPipelineState");
         c.pipeline = pipeline->pipeline;
+        c.mesh_pipeline = pipeline->mesh;
         c.foreign = pipeline->foreign;
     }, "v@:@");
     const auto bind = [](std::array<IndirectBinding, 31>& list, std::uint64_t index, Address buffer, std::uint64_t offset,
@@ -4266,11 +4380,30 @@ void install_indirect_command_buffers() {
     // Render commands run in order; a barrier between them changes nothing here.
     render_method("setBarrier", [](IndirectRenderCommand&, CpuState&, GuestMemory&) {}, "v@:");
     render_method("clearBarrier", [](IndirectRenderCommand&, CpuState&, GuestMemory&) {}, "v@:");
-    for (const auto selector : {"setObjectThreadgroupMemoryLength:atIndex:", "drawMeshThreadgroups:threadsPerObjectThreadgroup:threadsPerMeshThreadgroup:",
-                                "drawMeshThreads:threadsPerObjectThreadgroup:threadsPerMeshThreadgroup:"})
-        render_method(selector, [](IndirectRenderCommand&, CpuState&, GuestMemory&) {
-            throw std::runtime_error("Alchemy Metal: mesh commands in indirect command buffers are not translated");
-        }, "v@:");
+    render_method("setObjectBuffer:offset:atIndex:", [bind](IndirectRenderCommand& c, CpuState& s, GuestMemory&) {
+        bind(c.object, s.x[4], s.x[2], s.x[3], ~std::uint64_t{0});
+    }, "v@:@QQ");
+    render_method("setMeshBuffer:offset:atIndex:", [bind](IndirectRenderCommand& c, CpuState& s, GuestMemory&) {
+        bind(c.mesh, s.x[4], s.x[2], s.x[3], ~std::uint64_t{0});
+    }, "v@:@QQ");
+    render_method("setObjectThreadgroupMemoryLength:atIndex:", [](IndirectRenderCommand& c, CpuState& s, GuestMemory&) {
+        if (s.x[3] >= c.object_threadgroup_memory.size()) throw std::out_of_range("Metal object threadgroup memory index exceeds 30");
+        c.object_threadgroup_memory[s.x[3]] = static_cast<std::uint32_t>(s.x[2]);
+    }, "v@:QQ");
+    render_method("drawMeshThreadgroups:threadsPerObjectThreadgroup:threadsPerMeshThreadgroup:",
+        [](IndirectRenderCommand& c, CpuState& s, GuestMemory& m) {
+            c.kind = Kind::draw_mesh_threadgroups;
+            c.mesh_grid = read_size(m, s.x[2]);
+            c.object_threads = read_size(m, s.x[3]);
+            c.mesh_threads = read_size(m, s.x[4]);
+        }, "v@:{MTLSize=QQQ}{MTLSize=QQQ}{MTLSize=QQQ}");
+    render_method("drawMeshThreads:threadsPerObjectThreadgroup:threadsPerMeshThreadgroup:",
+        [](IndirectRenderCommand& c, CpuState& s, GuestMemory& m) {
+            c.kind = Kind::draw_mesh_threads;
+            c.mesh_grid = read_size(m, s.x[2]);
+            c.object_threads = read_size(m, s.x[3]);
+            c.mesh_threads = read_size(m, s.x[4]);
+        }, "v@:{MTLSize=QQQ}{MTLSize=QQQ}{MTLSize=QQQ}");
 
     // MTLIndirectComputeCommand.
     const auto compute_method = [&r](std::string_view selector, auto function, std::string types) {
@@ -4322,9 +4455,24 @@ void install_indirect_command_buffers() {
             const auto buffer = state<IndirectBufferState>(s.x[2], "MTLIndirectCommandBuffer");
             e.commands->execute_commands(*buffer->commands, static_cast<std::uint32_t>(s.x[3]), static_cast<std::uint32_t>(s.x[4]));
         }), false, "v@:@{_NSRange=QQ}");
-        r.method(encoder, "executeCommandsInBuffer:indirectBuffer:indirectBufferOffset:", [](CpuState&, GuestMemory&) {
-            throw std::runtime_error("Alchemy Metal: indirect command ranges read from a GPU buffer are not translated");
-        }, false, "v@:@@Q");
+        // Reads MTLIndirectCommandBufferExecutionRange { uint32 location, length }
+        // at encoding time, matching Alchemy's CPU-recorded ICB model.
+        r.method(encoder, "executeCommandsInBuffer:indirectBuffer:indirectBufferOffset:", on<EncoderState>("MTLCommandEncoder", [](EncoderState& e, CpuState& s, GuestMemory&) {
+            ensure_active(e);
+            const auto icb = state<IndirectBufferState>(s.x[2], "MTLIndirectCommandBuffer");
+            const auto indirect = buffer_of(s.x[3]);
+            if (!indirect || s.x[4] + 8 > indirect->length)
+                throw std::runtime_error("Alchemy Metal: executeCommandsInBuffer:indirectBuffer: range buffer is nil or too small");
+            std::uint32_t range[2]{};
+            if (const auto* ptr = indirect->contents()) {
+                std::memcpy(range, ptr + s.x[4], 8);
+            } else {
+                std::array<std::uint8_t, 8> bytes{};
+                indirect->read(s.x[4], bytes);
+                std::memcpy(range, bytes.data(), 8);
+            }
+            e.commands->execute_commands(*icb->commands, range[0], range[1]);
+        }), false, "v@:@@Q");
     }
     const auto blit = [&r](std::string_view selector, auto function, std::string types) {
         r.method(classes.blit_encoder, selector, on<EncoderState>("MTLBlitCommandEncoder", [function](EncoderState& e, CpuState& s, GuestMemory& m) {
@@ -4397,6 +4545,50 @@ void install_objects(Runtime& r) {
     classes.indirect_buffer = make("AlchemyMTLIndirectCommandBuffer", {"MTLIndirectCommandBuffer", "MTLResource", "MTLAllocation"});
     classes.indirect_render_command = make("AlchemyMTLIndirectRenderCommand", {"MTLIndirectRenderCommand"});
     classes.indirect_compute_command = make("AlchemyMTLIndirectComputeCommand", {"MTLIndirectComputeCommand"});
+    classes.function_handle = make("AlchemyMTLFunctionHandle", {"MTLFunctionHandle"});
+    classes.visible_function_table = make("AlchemyMTLVisibleFunctionTable", {"MTLVisibleFunctionTable", "MTLResource", "MTLAllocation"});
+    classes.intersection_function_table = make("AlchemyMTLIntersectionFunctionTable", {"MTLIntersectionFunctionTable", "MTLResource", "MTLAllocation"});
+    {
+        install_device_getter(classes.function_handle);
+        r.method(classes.function_handle, "functionType", on<FunctionHandleState>("MTLFunctionHandle",
+            [](FunctionHandleState& h, CpuState& s, GuestMemory&) { s.x[0] = h.function_type; }), false, "Q@:");
+        r.method(classes.function_handle, "name", on<FunctionHandleState>("MTLFunctionHandle",
+            [&r](FunctionHandleState& h, CpuState& s, GuestMemory&) {
+                if (!h.name_object) h.name_object = r.cf.string(h.name);
+                s.x[0] = h.name_object;
+            }), false, "@@:");
+        for (const auto tcls : {classes.visible_function_table, classes.intersection_function_table}) {
+            install_label(tcls);
+            install_device_getter(tcls);
+            install_purgeable_state(tcls);
+            r.method(tcls, "gpuResourceID", [](CpuState& s, GuestMemory&) { s.x[0] = s.x[0]; }, false, "Q@:");
+            r.method(tcls, "setFunction:atIndex:", on<FunctionTableState>("MTLFunctionTable",
+                [](FunctionTableState& t, CpuState& s, GuestMemory&) {
+                    if (s.x[3] >= t.count) throw std::out_of_range("Metal function table index out of range");
+                    t.functions[s.x[3]] = s.x[2];
+                }), false, "v@:@Q");
+            r.method(tcls, "setFunctions:withRange:", on<FunctionTableState>("MTLFunctionTable",
+                [](FunctionTableState& t, CpuState& s, GuestMemory& m) {
+                    for (std::uint64_t i = 0; i < s.x[4]; ++i) {
+                        if (s.x[3] + i >= t.count) throw std::out_of_range("Metal function table index out of range");
+                        t.functions[s.x[3] + i] = m.read64(s.x[2] + 8 * i);
+                    }
+                }), false, "v@:^@{_NSRange=QQ}");
+        }
+        r.method(classes.intersection_function_table, "setBuffer:offset:atIndex:", on<FunctionTableState>("MTLIntersectionFunctionTable",
+            [](FunctionTableState& t, CpuState& s, GuestMemory&) { t.buffers[s.x[4]] = {s.x[2], s.x[3]}; }), false, "v@:@QQ");
+        r.method(classes.intersection_function_table, "setBuffers:offsets:withRange:", on<FunctionTableState>("MTLIntersectionFunctionTable",
+            [](FunctionTableState& t, CpuState& s, GuestMemory& m) {
+                for (std::uint64_t i = 0; i < s.x[5]; ++i)
+                    t.buffers[s.x[4] + i] = {m.read64(s.x[2] + 8 * i), m.read64(s.x[3] + 8 * i)};
+            }), false, "v@:^@^Q{_NSRange=QQ}");
+        r.method(classes.intersection_function_table, "setVisibleFunctionTable:atBufferIndex:", on<FunctionTableState>("MTLIntersectionFunctionTable",
+            [](FunctionTableState&, CpuState&, GuestMemory&) {}), false, "v@:@Q");
+        r.method(classes.intersection_function_table, "setOpaqueTriangleIntersectionFunctionWithSignature:atIndex:", on<FunctionTableState>("MTLIntersectionFunctionTable",
+            [](FunctionTableState&, CpuState&, GuestMemory&) {}), false, "v@:QQ");
+        r.method(classes.intersection_function_table, "setOpaqueTriangleIntersectionFunctionWithSignature:withRange:", on<FunctionTableState>("MTLIntersectionFunctionTable",
+            [](FunctionTableState&, CpuState&, GuestMemory&) {}), false, "v@:Q{_NSRange=QQ}");
+    }
     install_counters(r);
     r.method(classes.log_state, "addLogHandler:", [](CpuState& s, GuestMemory&) {
         static_cast<void>(state<LogStateState>(s.x[0], "MTLLogState"));

@@ -438,6 +438,10 @@ void Device::initialize(const DeviceOptions& options) {
 #if defined(VK_KHR_ACCELERATION_STRUCTURE_EXTENSION_NAME) && defined(VK_KHR_RAY_QUERY_EXTENSION_NAME)
     if (want_rt && supported_as.accelerationStructure && supported_rq.rayQuery) {
         enabled_as.accelerationStructure = VK_TRUE;
+        if (supported_as.descriptorBindingAccelerationStructureUpdateAfterBind) {
+            enabled_as.descriptorBindingAccelerationStructureUpdateAfterBind = VK_TRUE;
+            bindless_acceleration_structure = true;
+        }
         enabled_rq.rayQuery = VK_TRUE;
         *tail = &enabled_as; tail = &enabled_as.pNext;
         *tail = &enabled_rq; tail = &enabled_rq.pNext;
@@ -649,7 +653,11 @@ void Device::build_profile() {
     const bool mac1 = features10.textureCompressionBC && features10.imageCubeArray && features10.depthClamp &&
                       features12.shaderOutputLayer;
     if (mac1) p.families.push_back(gpu_family::mac1);
-    if (mac1 && p.argument_buffers_tier == 1 && p.read_write_texture_tier == 2) p.families.push_back(gpu_family::mac2);
+    if (mac1 && p.argument_buffers_tier == 1 && p.read_write_texture_tier == 2) {
+        p.families.push_back(gpu_family::mac2);
+        if (mesh_shader && acceleration_structure && ray_query)
+            p.families.push_back(gpu_family::metal3);
+    }
     if (const auto overridden = environment("ALCHEMY_METAL_FAMILIES"); !overridden.empty()) {
         // Diagnostics only: replaces the list ("2001,2002,1007").
         p.families.clear();
