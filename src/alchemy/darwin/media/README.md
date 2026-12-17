@@ -89,14 +89,19 @@ decode is absent). On Windows, Media Foundation attaches a runtime-loaded D3D11
 device manager (`IMFDXGIDeviceManager` / `ID3D11VideoDevice`) for hardware-aware
 MFTs, honors `EnableHardwareAcceleratedVideoDecoder` /
 `RequireHardwareAcceleratedVideoDecoder`, reports `UsingHardwareAcceleratedVideoDecoder`,
-`RequiredDecoderGPURegistryID`, and `VTIsHardwareDecodeSupported`, and uses a
-zero-copy semi-planar NV12/P010 fast path into `CVPixelBuffer`. On Linux,
+`RequiredDecoderGPURegistryID`, and `VTIsHardwareDecodeSupported`, uses a
+zero-copy semi-planar NV12/P010 fast path into `CVPixelBuffer`, and enables
+`CODECAPI_AVLowLatencyMode` on Windows MF decoders for synchronous no-PTS
+1-in-1-out sessions (such as FFmpeg `-hwaccel videotoolbox`). On Linux,
 GStreamer probes hardware elements and inserts `vapostproc`/`vaapipostproc`/
 `cudadownload` when caps carry VA/CUDA/DMABuf memory. `VTCompressionSession`
 encodes H.264 and HEVC (including `HEVC_Main10_AutoLevel` via 10-bit P010
-`'x420'`), and on Windows probes each hardware encoder CLSID once on automatic
-selection so driver-broken hardware MFTs fall back cleanly to a working encoder
-without hiding explicit encoder IDs or `require_hardware`. Public C declarations
+`'x420'`), propagates stream-metadata properties (`PixelAspectRatio`,
+`ColorPrimaries`, `TransferFunction`, `YCbCrMatrix`, `CleanAperture`,
+`FieldCount`, `FieldDetail`) to output `CMVideoFormatDescription` extensions,
+and on Windows probes each hardware encoder CLSID once when no explicit
+component ID is given so driver-broken hardware MFTs fail or fall back cleanly
+without hiding explicit encoder IDs. Public C declarations
 live in `runtime/include/VideoToolbox/VideoToolbox.h` (module `VideoToolbox`).
 
 **AVAssetWriter (real, `av_asset_writer.cpp`, `movie_file.cpp`):**

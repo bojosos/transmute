@@ -44,9 +44,18 @@ constexpr std::array<const char*, 9> property_keys{"ScalingMode", "DestinationCl
 constexpr std::array<const char*, 3> rotation_keys{"Rotation", "FlipHorizontalOrientation", "FlipVerticalOrientation"};
 // Compression sessions (vt_compression.cpp): the kVTCompressionPropertyKey_* strings it honours (the
 // others answer kVTPropertyNotSupportedErr).
-constexpr std::array<const char*, 10> compression_keys{"AverageBitRate", "DataRateLimits", "ExpectedFrameRate", "MaxKeyFrameInterval",
-                                                       "MaxKeyFrameIntervalDuration", "AllowFrameReordering", "AllowTemporalCompression",
-                                                       "ProfileLevel", "RealTime", "UsingHardwareAcceleratedVideoEncoder"};
+constexpr std::array<const char*, 29> compression_keys{
+    "AverageBitRate", "DataRateLimits", "ExpectedFrameRate", "MaxKeyFrameInterval",
+    "MaxKeyFrameIntervalDuration", "AllowFrameReordering", "AllowTemporalCompression",
+    "ProfileLevel", "RealTime", "UsingHardwareAcceleratedVideoEncoder",
+    // Stream format-description metadata propagated to output CMVideoFormatDescription extensions.
+    "PixelAspectRatio", "ColorPrimaries", "TransferFunction", "YCbCrMatrix",
+    "CleanAperture", "FieldCount", "FieldDetail",
+    // Standard encoder configuration properties set by FFmpeg, HandBrake, OBS, and browsers.
+    "H264EntropyMode", "MoreFramesBeforeStart", "MoreFramesAfterEnd", "MaxFrameDelayCount",
+    "PrioritizeEncodingSpeedOverQuality", "AllowOpenGOP", "ConstantBitRate",
+    "BaseLayerFrameRateFraction", "HDRMetadataInsertionMode", "MasteringDisplayColorVolume",
+    "ContentLightLevelInfo", "AlphaChannelMode"};
 // Decompression sessions (vt_decompression.cpp): the kVTDecompressionPropertyKey_* strings.
 constexpr std::array<const char*, 10> decompression_keys{"RealTime", "ThreadCount", "MaximizePowerEfficiency", "OutputPoolRequestedMinimumBufferCount",
                                                          "PixelTransferProperties", "ReducedResolutionDecode", "FieldMode", "DeinterlaceMode",

@@ -146,6 +146,7 @@ struct VideoDecoderSettings {
     std::string component;                 // a Component id (empty: the first that accepts the stream)
     bool allow_hardware{true};             // false: software decoding only (skip HW transforms and D3D11/VA acceleration)
     bool require_hardware{};               // true: fail with Error::not_found if no hardware-accelerated decoder opens
+    bool low_latency{};                    // true: disable decoder DPB reordering delay (1-in-1-out frame decoding)
 };
 
 // A decoded picture: NV12 (8 bits) or P010 (above 8 bits: 16-bit little-endian samples, the value in the high bits),

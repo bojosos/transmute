@@ -762,7 +762,7 @@ Result<VideoEncoder*> open_video(const VideoSettings& settings) {
             if (!e->settings.component.empty() && f.component.id != e->settings.component) continue;
             if (e->settings.require_hardware && !f.component.hardware) continue;
             any = true;
-            if (e->settings.component.empty() && !e->settings.require_hardware && f.component.hardware &&
+            if (e->settings.component.empty() && f.component.hardware &&
                 input_subtype == MFVideoFormat_NV12 && !hardware_encoder_usable(f.component.id, f.activate.p, e->settings.codec))
                 continue;
             Driver d;
@@ -1273,6 +1273,12 @@ Result<VideoDecoder*> open_video_decoder(const VideoDecoderSettings& settings) {
                 driver.codec_api.reset();
                 static_cast<void>(f.activate->ShutdownObject());
                 continue;
+            }
+            if (settings.low_latency) {
+                set_codec_bool(driver.codec_api.p, CODECAPI_AVLowLatencyMode, true);
+                Com<IMFAttributes> attrs;
+                if (SUCCEEDED(driver.transform->GetAttributes(attrs.put())) && attrs)
+                    static_cast<void>(attrs->SetUINT32(CODECAPI_AVLowLatencyMode, TRUE));
             }
             Com<IMFMediaType> in;
             if (FAILED(MFCreateMediaType(in.put()))) return Error::no_memory;

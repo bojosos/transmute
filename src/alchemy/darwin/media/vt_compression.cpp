@@ -83,6 +83,7 @@ struct Compressing {
     bool started{};
     Address format{};                                  // retained CMVideoFormatDescription
     std::vector<std::vector<std::uint8_t>> format_sets;
+    Address session{};                                 // non-owning session object for reading metadata properties
     std::deque<Pending> pending;
     std::int64_t last_key{INT64_MIN};
     std::optional<std::int64_t> shift;                 // the encoder's output time less the frame's, for this stream
@@ -186,6 +187,7 @@ std::int32_t Compression::create(GuestMemory& m, const CpuState& s) {
     c->callback = s.x[7];
     c->refcon = m.read64(s.sp);
     const auto session = objc.allocate(class_);
+    c->session = session;
     const auto state = objc.host_state<VTSessionState>(session);
     state->kind = VTSessionState::Kind::compression;
     const std::weak_ptr<Compressing> weak = c;
@@ -216,11 +218,31 @@ std::int32_t Compression::refuse(Compressing& c, const std::string& key, Address
     if (!value) return 0;   // back to the default
     const auto kind = cf.kind(value);
     const auto number = [&] { return kind == ObjectKind::number ? cf.number_value(value) : std::nullopt; };
-    if (key == "AllowFrameReordering" || key == "AllowTemporalCompression" || key == "RealTime")
+    if (key == "AllowFrameReordering" || key == "AllowTemporalCompression" || key == "RealTime" ||
+        key == "MoreFramesBeforeStart" || key == "MoreFramesAfterEnd" ||
+        key == "PrioritizeEncodingSpeedOverQuality" || key == "AllowOpenGOP")
         return kind == ObjectKind::boolean ? 0 : vt_parameter;
-    if (key == "AverageBitRate" || key == "ExpectedFrameRate" || key == "MaxKeyFrameInterval" || key == "MaxKeyFrameIntervalDuration") {
+    if (key == "AverageBitRate" || key == "ConstantBitRate" || key == "ExpectedFrameRate" ||
+        key == "MaxKeyFrameInterval" || key == "MaxKeyFrameIntervalDuration" ||
+        key == "FieldCount" || key == "BaseLayerFrameRateFraction") {
         const auto v = number();
         return v && *v >= 0 ? 0 : vt_parameter;
+    }
+    if (key == "MaxFrameDelayCount") {
+        const auto v = number();
+        return v && *v >= -1 ? 0 : vt_parameter;   // kVTUnlimitedFrameDelayCount is -1
+    }
+    if (key == "PixelAspectRatio" || key == "CleanAperture")
+        return kind == ObjectKind::dictionary ? 0 : vt_parameter;
+    if (key == "ColorPrimaries" || key == "TransferFunction" || key == "YCbCrMatrix" ||
+        key == "FieldDetail" || key == "HDRMetadataInsertionMode" || key == "AlphaChannelMode")
+        return kind == ObjectKind::string ? 0 : vt_parameter;
+    if (key == "MasteringDisplayColorVolume" || key == "ContentLightLevelInfo")
+        return bridge->is_data(value) ? 0 : vt_parameter;
+    if (key == "H264EntropyMode") {
+        if (c.codec != enc::Codec::h264 || kind != ObjectKind::string) return vt_parameter;
+        const auto mode = cf.utf8(value);
+        return (mode == "CAVLC" || mode == "CABAC") ? 0 : vt_parameter;
     }
     if (key == "DataRateLimits") {
         // [bytes, seconds, ...] pairs of numbers.
@@ -265,6 +287,7 @@ std::int32_t Compression::tuning(Address session, Tuning& t) {
         return found != kept.end() && found->second ? found->second == cf.boolean(true) : fallback;
     };
     t.bit_rate = number("AverageBitRate");
+    if (!t.bit_rate) t.bit_rate = number("ConstantBitRate");
     t.frame_rate = number("ExpectedFrameRate");
     t.key_interval = number("MaxKeyFrameInterval");
     t.key_duration = number("MaxKeyFrameIntervalDuration");
@@ -389,11 +412,59 @@ bool Compression::refresh_format(Compressing& c) {
     const auto result = c.codec == enc::Codec::h264
         ? call(core_media, "_CMVideoFormatDescriptionCreateFromH264ParameterSets", {0, count, pointers, pointers + 8 * count, 4, out})
         : call(core_media, "_CMVideoFormatDescriptionCreateFromHEVCParameterSets", {0, count, pointers, pointers + 8 * count, 4, 0, out});
-    const auto made = m.read64(out);
+    auto made = m.read64(out);
     process.release_guest(out);
     for (const auto copy : copies) process.release_guest(copy);
     process.release_guest(pointers);
     if (static_cast<std::int32_t>(result) || !made) return false;
+    // Propagate VideoToolbox stream-metadata properties onto the output format description's extensions.
+    if (const auto state = c.session ? objc.find_host_state<VTSessionState>(c.session) : nullptr) {
+        static constexpr std::array<std::pair<const char*, const char*>, 7> metadata_map{{
+            {"PixelAspectRatio", "CVPixelAspectRatio"},
+            {"ColorPrimaries", "CVImageBufferColorPrimaries"},
+            {"TransferFunction", "CVImageBufferTransferFunction"},
+            {"YCbCrMatrix", "CVImageBufferYCbCrMatrix"},
+            {"CleanAperture", "CVCleanAperture"},
+            {"FieldCount", "CVFieldCount"},
+            {"FieldDetail", "CVFieldDetail"},
+        }};
+        std::vector<std::pair<Address, Address>> extra;
+        {
+            std::lock_guard lock(state->mutex);
+            for (const auto& [vt_key, cv_key] : metadata_map) {
+                if (const auto it = state->properties.find(vt_key); it != state->properties.end() && it->second)
+                    extra.emplace_back(cf.string(cv_key), retain(it->second));
+            }
+        }
+        if (!extra.empty()) {
+            std::vector<std::pair<Address, Address>> merged;
+            if (const auto existing = call(core_media, "_CMFormatDescriptionGetExtensions", {made});
+                existing && cf.kind(existing) == ObjectKind::dictionary) {
+                for (const auto& [k, v] : cf.dictionary_entries(existing)) {
+                    const auto k_name = cf.utf8(k);
+                    const bool overridden = std::any_of(extra.begin(), extra.end(),
+                        [&](const auto& kv) { return cf.utf8(kv.first) == k_name; });
+                    if (!overridden) merged.emplace_back(retain(k), retain(v));
+                }
+            }
+            for (const auto& [k, v] : extra) merged.emplace_back(k, v);
+            const auto dict = cf.dictionary(merged);
+            const auto dims = call(core_media, "_CMVideoFormatDescriptionGetDimensions", {made});
+            const auto w = static_cast<std::int32_t>(dims & 0xffffffff), h = static_cast<std::int32_t>(dims >> 32);
+            const auto out2 = process.allocate_guest(8, 8);
+            m.write64(out2, 0);
+            const auto r2 = static_cast<std::int32_t>(call(core_media, "_CMVideoFormatDescriptionCreate",
+                {0, c.codec_type, static_cast<Address>(w), static_cast<Address>(h), dict, out2}));
+            const auto rebuilt = m.read64(out2);
+            process.release_guest(out2);
+            release(dict);
+            for (const auto& [k, v] : merged) { release(k); release(v); }
+            if (r2 == 0 && rebuilt) {
+                release(made);
+                made = rebuilt;
+            }
+        }
+    }
     release(std::exchange(c.format, made));
     c.format_sets = std::move(sets);
     return true;

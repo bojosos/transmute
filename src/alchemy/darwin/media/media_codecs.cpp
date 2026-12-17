@@ -685,6 +685,7 @@ public:
         settings.height = height;
         settings.allow_hardware = options.allow_hardware;
         settings.require_hardware = options.require_hardware;
+        settings.low_latency = options.low_latency;
         const auto opened = mc::open_video_decoder(settings);
         if (!opened) {
             why = opened.error() == alchemy::host::Error::not_found || opened.error() == alchemy::host::Error::unsupported

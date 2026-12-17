@@ -121,6 +121,7 @@ public:
 struct VideoDecoderOptions {
     bool allow_hardware{true};
     bool require_hardware{};
+    bool low_latency{};
     // Optional coded size hint (from CMVideoFormatDescription) for VP9/AV1 hardware decoders.
     std::uint32_t width{}, height{};
 };

@@ -63,6 +63,7 @@ struct Decoding {
     std::uint32_t codec{};
     std::int32_t width{}, height{};
     std::vector<std::uint8_t> config;
+    codecs::VideoDecoderOptions options;
     Address format{};                   // retained CMVideoFormatDescription
     Address attributes{};               // retained destination image buffer attributes, or 0
     std::vector<std::uint32_t> formats; // the destination formats requested, in order
@@ -94,7 +95,7 @@ private:
     std::int32_t create(GuestMemory& m, Address format, Address specification, Address attributes, Address record, Address out);
     // Decodes a sample buffer and delivers its pictures through `deliver(status, flags, image, pts, duration, source_refcon)`.
     using Deliver = std::function<void(std::int32_t, std::uint32_t, Address, Address, Address, Address)>;
-    std::int32_t decode(Decoding& d, Address sample, Address source_refcon, const Deliver& deliver);
+    std::int32_t decode(Decoding& d, Address sample, std::uint32_t decode_flags, Address source_refcon, const Deliver& deliver);
     void deliver_ready(Decoding& d, const Deliver& deliver, std::optional<std::int64_t> sent);
     Address pixel_buffer(Decoding& d, const codecs::VideoFrame& frame);
     void attach(Address buffer, const codecs::VideoFrame& frame);
@@ -145,8 +146,9 @@ std::int32_t Decompression::create(GuestMemory& m, Address format, Address speci
             d->config.assign(bytes.begin(), bytes.end());
         }
     }
+    d->options = options;
     std::string why;
-    d->decoder = codecs::make_video_decoder(codec, d->config, why, options);
+    d->decoder = codecs::make_video_decoder(codec, d->config, why, d->options);
     if (!d->decoder) return vt_could_not_find_decoder;
     // The destination formats asked for: a number or an array of numbers.
     if (attributes) {
@@ -305,7 +307,7 @@ void Decompression::deliver_ready(Decoding& d, const Deliver& deliver, std::opti
     }
 }
 
-std::int32_t Decompression::decode(Decoding& d, Address sample, Address source_refcon, const Deliver& deliver) {
+std::int32_t Decompression::decode(Decoding& d, Address sample, std::uint32_t decode_flags, Address source_refcon, const Deliver& deliver) {
     if (!sample) return vt_parameter;
     auto& m = process.calling_engine();
     InFlight entry;
@@ -337,6 +339,7 @@ std::int32_t Decompression::decode(Decoding& d, Address sample, Address source_r
     }
     // The key: the presentation time in microseconds (one past the last key for a sample without a time; bumped past
     // a key still in flight).
+    bool numeric = false;
     {
         std::int64_t value{};
         std::int32_t timescale{};
@@ -344,10 +347,26 @@ std::int32_t Decompression::decode(Decoding& d, Address sample, Address source_r
         std::memcpy(&value, entry.pts.data(), 8);
         std::memcpy(&timescale, entry.pts.data() + 8, 4);
         std::memcpy(&flags, entry.pts.data() + 12, 4);
-        const bool numeric = (flags & 1) && !(flags & (4 | 8 | 16)) && timescale > 0;
+        numeric = (flags & 1) && !(flags & (4 | 8 | 16)) && timescale > 0;
         entry.key = numeric ? static_cast<std::int64_t>(std::llround(static_cast<long double>(value) * 1000000.0L / timescale)) : d.last_key + 1;
         while (std::any_of(d.in_flight.begin(), d.in_flight.end(), [&](const InFlight& e) { return e.key == entry.key; })) ++entry.key;
         d.last_key = std::max(d.last_key, entry.key);
+    }
+    // Clients like FFmpeg's libavcodec/videotoolbox.c feed single frames with invalid PTS and
+    // synchronous decode flags (neither asynchronous nor temporal processing) and expect each frame
+    // back before VTDecompressionSessionDecodeFrame / WaitForAsynchronousFrames returns. Switch the
+    // host decoder into low-latency 1-in-1-out mode on the very first frame before any state is buffered.
+    constexpr std::uint32_t vt_decode_enable_async = 1u << 0;
+    constexpr std::uint32_t vt_decode_enable_temporal = 1u << 3;
+    if (d.serial == 1 && !numeric && (decode_flags & (vt_decode_enable_async | vt_decode_enable_temporal)) == 0 &&
+        d.decoder->holds_pictures() && !d.options.low_latency) {
+        auto low = d.options;
+        low.low_latency = true;
+        std::string ignore;
+        if (auto replacement = codecs::make_video_decoder(d.codec, d.config, ignore, low)) {
+            d.decoder = std::move(replacement);
+            d.options = low;
+        }
     }
     d.in_flight.push_back(entry);
     std::string why;
@@ -410,7 +429,7 @@ void Decompression::install() {
             static_cast<void>(EngineAdapter(process.calling_engine()).call(callback, std::array<Address, 7>{refcon, source,
                 static_cast<Address>(static_cast<std::int64_t>(result)), flags, image, pts, duration}));
         };
-        s.x[0] = status(decode(*d, s.x[1], s.x[3], deliver));
+        s.x[0] = status(decode(*d, s.x[1], static_cast<std::uint32_t>(s.x[2]), s.x[3], deliver));
     });
     // VTDecompressionSessionDecodeFrameWithOutputHandler(session, sampleBuffer, decodeFlags, VTDecodeInfoFlags *infoFlagsOut,
     //     handler(OSStatus, VTDecodeInfoFlags, CVImageBufferRef, CMTime pts, CMTime duration))
@@ -424,7 +443,7 @@ void Decompression::install() {
         const Deliver deliver = [this, handler](std::int32_t result, std::uint32_t flags, Address image, Address pts, Address duration, Address) {
             static_cast<void>(bridge->invoke_block(handler, {static_cast<Address>(static_cast<std::int64_t>(result)), flags, image, pts, duration}));
         };
-        s.x[0] = status(decode(*d, s.x[1], 0, deliver));
+        s.x[0] = status(decode(*d, s.x[1], static_cast<std::uint32_t>(s.x[2]), 0, deliver));
     });
     // VTDecompressionSessionFinishDelayedFrames(session): what the decoder holds, to the callback.
     raw(video_toolbox, "_VTDecompressionSessionFinishDelayedFrames", [this](CpuState& s, GuestMemory&) {

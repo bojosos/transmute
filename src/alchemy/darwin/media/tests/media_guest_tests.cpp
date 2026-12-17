@@ -3732,6 +3732,15 @@ void vt_compression(Fixture& f) {
     const std::array<Address, 2> limits{f.cf.integer(50000), f.cf.integer(1)};   // 50 kB per second: 400 kb/s
     require(set("DataRateLimits", f.cf.array(limits)) == 0, "DataRateLimits");
     require(set("Quality", f.cf.real(0.5)) == -12900 && set("MaxH264SliceBytes", f.cf.integer(1000)) == -12900, "keys not honoured: not supported");
+    const std::array<std::pair<Address, Address>, 2> par_entries{{{f.cf.string("HorizontalSpacing"), f.cf.integer(1)},
+                                                                  {f.cf.string("VerticalSpacing"), f.cf.integer(1)}}};
+    const auto par = f.cf.dictionary(par_entries);
+    require(set("PixelAspectRatio", par) == 0 && set("ColorPrimaries", f.cf.string("ITU_R_709_2")) == 0 &&
+            set("TransferFunction", f.cf.string("ITU_R_709_2")) == 0 && set("YCbCrMatrix", f.cf.string("ITU_R_709_2")) == 0 &&
+            set("H264EntropyMode", f.cf.string("CABAC")) == 0 && set("MaxFrameDelayCount", f.cf.integer(-1)) == 0 &&
+            set("MoreFramesBeforeStart", f.cf.boolean(false)) == 0, "stream metadata and standard encoder properties");
+    require(set("PixelAspectRatio", f.cf.integer(1)) == -12902 && set("H264EntropyMode", f.cf.string("BOGUS")) == -12902,
+            "invalid metadata property values refused");
     require(set("ProfileLevel", f.cf.string("HEVC_Main_AutoLevel")) == -12902 && set("AverageBitRate", f.cf.string("fast")) == -12902,
             "values refused");
     require(set("UsingHardwareAcceleratedVideoEncoder", f.cf.boolean(false)) == -12901, "a read-only key");
@@ -3826,6 +3835,9 @@ void vt_compression(Fixture& f) {
     const auto atoms = f.call(cm, "_CMFormatDescriptionGetExtension", {first_format, f.cf.string("SampleDescriptionExtensionAtoms")});
     const auto avcc = atoms ? f.cf.dictionary_value(atoms, f.cf.string("avcC")) : 0;
     require(avcc != 0, "the avcC atom");
+    const auto ext_par = f.call(cm, "_CMFormatDescriptionGetExtension", {first_format, f.cf.string("CVPixelAspectRatio")});
+    const auto ext_prim = f.call(cm, "_CMFormatDescriptionGetExtension", {first_format, f.cf.string("CVImageBufferColorPrimaries")});
+    require(ext_par != 0 && ext_prim != 0 && f.cf.utf8(ext_prim) == "ITU_R_709_2", "stream metadata propagated to format description");
     const auto avcc_bytes = f.call(cfl, "_CFDataGetLength", {avcc});
     std::vector<std::uint8_t> record(avcc_bytes);
     f.memory().read_bytes(f.call(cfl, "_CFDataGetBytePtr", {avcc}), record);
