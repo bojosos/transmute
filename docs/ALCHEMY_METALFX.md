@@ -60,19 +60,20 @@ id<MTLCommandBuffer> cb = [queue commandBuffer];
 
 ## Where the extra detail comes from
 
-**Spatial mode** uses only this frame. For every output pixel the
-[shader](../src/alchemy/darwin/metalfx/scaler.comp) maps the pixel center
-back into the input, samples a 4 × 4 neighborhood and combines those 16
-values with cubic weights. It clamps the result to the range of the four
-central samples to limit halos. A line missed by all input samples stays
-missing.
+**Spatial mode** uses only this frame in two passes of
+[scaler.comp](../src/alchemy/darwin/metalfx/scaler.comp): an edge-adaptive
+12-tap directional Lanczos2 pass (EASU) into an internal `RGBA16F` texture,
+clamped to the four central taps, followed by a 5-tap contrast-adaptive
+sharpening pass (RCAS, default `0.2` stops; set `ALCHEMY_METALFX_SHARPNESS=-1`
+to disable sharpening). A line missed by all input samples stays missing.
 
 **Temporal mode** gets more observations by sampling the scene at slightly
 different positions on successive frames. The app supplies that offset
 (*jitter*), depth and motion. The shader removes the jitter when locating
-the current sample. Motion vectors tell it where the corresponding surface
-was in the previous output. In this example a horizontal motion of 0.5
-input pixels moves the history lookup one output pixel to the right.
+the current sample, selects the closest depth across a 3 × 3 neighborhood to
+dilate motion vectors, resamples history with depth-aware Catmull-Rom filtering
+(falling back to surviving bilinear taps across depth edges), and clips history
+in YCoCg space using 3 × 3 neighborhood variance tightened under motion.
 
 Imagine the orange sphere moving away from a patch of floor. The old
 pixel might belong to the sphere. The shader checks the stored depth of
@@ -113,13 +114,17 @@ output pixel at the final position. It never passes through a scaler.
 | Final frame | Mean absolute error, lower is better | PSNR, higher is better |
 |---|---:|---:|
 | Nearest-neighbor enlargement | 2.4361 | 26.255 dB |
-| Spatial | 2.4119 | 27.644 dB |
-| Temporal | 1.7511 | 30.335 dB |
+| Spatial (EASU, `ALCHEMY_METALFX_SHARPNESS=-1`) | 2.2875 | 27.744 dB |
+| Spatial (EASU + RCAS, default `0.2` stops) | 2.6010 | 27.210 dB |
+| Temporal (dilated velocity + YCoCg variance clip) | 1.8703 | 30.259 dB |
 
 These are full-frame RGB comparisons in the demo's 8-bit perceptual color
 space. Alpha is excluded. Mean absolute error is in channel levels out of
-255. PSNR is `10 log10(255² / mean squared error)`. The temporal result
-reduced mean absolute error by about 27% relative to spatial on this frame.
+255. PSNR is `10 log10(255² / mean squared error)`. RCAS boosts high-frequency
+local edge contrast, which intentionally lowers PSNR against a smooth 4 × 4
+box-averaged reference relative to EASU-only (previously 27.644 dB with 4 × 4
+Catmull-Rom). Temporal YCoCg variance clipping tightens ghosting bounds compared
+to the earlier 30.335 dB RGB-box clamp on this static-scene pan.
 Look at the arc of the sun and the highlight along the blue sphere. The
 thin grid near the horizon still breaks into dots, and some fine stripes
 fade. The reference shows how much detail remains to recover.

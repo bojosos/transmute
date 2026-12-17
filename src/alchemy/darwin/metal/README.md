@@ -13,8 +13,11 @@ event, mirrored to and from each process's timeline semaphore within about
 1 ms; MTLSharedEventHandle is NSSecureCoding), MetalKit
 (`metalkit.cpp`) and Metal device discovery (`metal_display.cpp`).
 `residency.cpp`: MTLResidencySet is real bookkeeping (Vulkan keeps every
-allocation resident, so what a set asks for always holds); the MTLIO
-factories answer nil with an MTLIOErrorDomain error. Metal's NSString
+allocation resident, so what a set asks for always holds); MTLIO
+(`MTLIOFileHandle`, `MTLIOCommandQueue`, `MTLIOCommandBuffer`) executes
+uncompressed host file reads asynchronously on a bounded worker pool into
+buffers, guest memory (`loadBytes:`), and textures with `MTLEvent`/`MTLSharedEvent`
+synchronization and completion handlers. Metal's NSString
 constants (counter names, error domains, MTLCommandBufferEncoderInfoErrorKey)
 are in `metal_objects.cpp` (install_counter_names).
 `gpu_identity.cpp` lists the host's GPUs (Vulkan physical devices) with the
@@ -35,9 +38,11 @@ The SDK builder reports a skip when no Metal device is available.
 `metal_fx.cpp` in alchemy-fx (`darwin/shells.hpp`).
 
 **MetalFX:** the [scalers](../metalfx/README.md) use the ordinary compute command path. MetalFX availability
-does not imply full Metal 3 support. The device reports no shader dynamic linking or callable function pointers.
-The visible function table descriptor keeps its count and supports copying. Pipeline handle and table requests
-return nil, and loading a dynamic library reports `MTLDynamicLibraryErrorUnsupported` in `MTLDynamicLibraryDomain`.
+does not imply full Metal 3 support. The device reports no shader dynamic linking or callable function pointers
+(`supportsFunctionPointers` is `NO`). Pipeline `functionHandleWithFunction:`,
+`newVisibleFunctionTableWithDescriptor:`, and `newIntersectionFunctionTableWithDescriptor:` return bookkeeping
+objects (with `gpuResourceID` and setters accepted on encoders and argument buffers), while loading a dynamic
+library reports `MTLDynamicLibraryErrorUnsupported` in `MTLDynamicLibraryDomain`.
 
 **Host dependencies:** `host::gpu` (the Vulkan loader and window-surface
 extension; `vulkan-1.dll` on win32, `libvulkan.so.1` with
@@ -45,15 +50,17 @@ extension; `vulkan-1.dll` on win32, `libvulkan.so.1` with
 identities).
 
 **Argument buffers, tier 2** (`bindless.cpp`): one device-wide descriptor
-set (arrays of sampled images, storage images and samplers; update after
-bind) holds every texture and sampler a client asked an MTLResourceID for;
-gpuResourceID and MTLArgumentEncoder setTexture(s):/setSamplerState(s):
-write that slot, which shaders index (msl README). argumentBuffersSupport is
-Tier2 only on devices with descriptor indexing and update-after-bind.
-Pipelines whose shaders read the set get it at set 2 of their layout.
-Pipelines, ICBs, acceleration structures and function tables in argument
-buffers stop explicitly; useResource:/useHeap: need nothing (textures stay
-in GENERAL).
+set (arrays of sampled images, storage images, samplers, and—when the device
+supports `descriptorBindingAccelerationStructureUpdateAfterBind`—acceleration
+structures at binding 4; update after bind) holds every resource a client asked
+an `MTLResourceID` for; `gpuResourceID` and `MTLArgumentEncoder` write that slot,
+which shaders index (msl README). `argumentBuffersSupport` is `Tier2` only on
+devices with descriptor indexing and update-after-bind. Pipelines whose shaders
+read the set get it at set 2 of their layout. Nested argument-buffer structs
+(pointer and inline `[[id(n)]]`) are reflected and returned by
+`newArgumentEncoderForBufferAtIndex:`. Pipelines, ICBs, and function tables write
+their 64-bit `gpuResourceID` in argument buffers; `useResource:`/`useHeap:` need
+nothing (textures stay in `GENERAL`).
 
 **Pipeline creation:** on Intel's Windows driver, shader module and pipeline
 creation (and the pipeline cache's data reads) run one at a time
@@ -71,10 +78,12 @@ times, mapped to the host clock through the calibrated device clock
 
 **GPU families** (`device.cpp`, build_profile): Common1-3 always; Mac1 with
 BC compression, cube arrays, depth clamp and shaderOutputLayer; Mac2 with
-Mac1, tier-2 argument buffers and tier-2 read-write textures. The Apple
-families and Metal3 are never claimed (tile memory, imageblocks,
-programmable blending, memoryless targets, mesh shading and function
-pointers are not translated). Known gap, accepted (2026-11-10): a GPU
+Mac1, tier-2 argument buffers and tier-2 read-write textures; Metal3
+(`MTLGPUFamilyMetal3 = 5001`) with Mac2 plus `VK_EXT_mesh_shader`,
+`VK_KHR_acceleration_structure`, and `VK_KHR_ray_query` (note
+`supportsFunctionPointers` remains `NO`). The Apple families are never claimed
+(tile memory, imageblocks, programmable blending and memoryless targets are not
+translated). Known gap, accepted (2026-11-10): a GPU
 without Vulkan's tessellationShader still claims Mac1/Mac2/Common2/3, whose
 feature sets include tessellation; there a tessellation pipeline stops
 explicitly when it is created, and everything else (Blender's shaders, for
@@ -90,7 +99,8 @@ VkPipelineCache. Adding a compute or render pipeline creates it;
 serializeToURL: writes the cache behind an Alchemy header; an archive made
 from such a file merges it back, one from anywhere else (macOS, another GPU)
 starts empty; a missing file fails with MTLBinaryArchiveErrorInvalidFile.
-Tile and mesh pipelines and functions fail with CompilationFailure.
+`addMeshRenderPipelineFunctionsWithDescriptor:error:` delegates to mesh pipeline
+creation; tile pipelines and functions fail with CompilationFailure.
 
 **Multisample depth/stencil resolves:** depthResolveFilter Min/Max use the
 device's MIN/MAX resolve modes and stop explicitly without them;
@@ -125,7 +135,8 @@ MTLVertexStepFunctionPerInstance with a stepRate above 1 is a vertex
 attribute divisor (VK_KHR/EXT_vertex_attribute_divisor) and stops explicitly
 without one; stepRate 0 always stops. The ...options:completionHandler:
 pipeline forms run their synchronous forms and call the handler before
-returning; tile and mesh render pipelines answer nil with an error.
+returning; mesh render pipelines compile when `VK_EXT_mesh_shader` is present
+(and otherwise return nil with an error), while tile pipelines answer nil.
 
 **Heaps, buffer-backed textures, dynamic strides:** MTLHeapTypePlacement
 heaps own one allocation (PlacementMemory) and bind buffers and textures at
@@ -169,20 +180,32 @@ steps, a `[[patch]]` function without a count that reads control points,
 drawPrimitives with such a pipeline, and tessellation in metallib (AIR)
 pipelines.
 
-**Indirect command buffers (M6):** newIndirectCommandBufferWithDescriptor:
-maxCommandCount:options: makes a render (draw, indexed, patch commands) or
-compute (concurrent dispatch) buffer; mesh commands, and render mixed with
-compute, answer nil. MTLIndirectRenderCommand / MTLIndirectComputeCommand
-encode on the CPU (pipelines and buffers when not inherited, threadgroup
-memory, barriers). executeCommandsInBuffer:withRange: replays the commands
-through the encoder when it is encoded, so the buffer's contents count as of
-that moment (Metal reads them when the GPU runs); the encoder's own pipeline
-and buffers apply again afterwards. The blit encoder's resetCommandsInBuffer:,
-copyIndirectCommandBuffer: and optimizeIndirectCommandBuffer: act when
-encoded. supportIndirectCommandBuffers is YES for native (MSL) pipelines.
-Stops: GPU encoding (an ICB in an argument buffer, MSL command_buffer), ranges
-read from a GPU buffer (executeCommandsInBuffer:indirectBuffer:...), metallib
-pipelines, kernel stage-in regions and imageblocks.
+**Mesh shaders and inline ray tracing (Metal 3):** object and mesh pipelines
+compile through `VK_EXT_mesh_shader` with per-draw workgroup-size and object
+threadgroup-memory specialization plus a 16-byte push-constant grid guard for
+non-uniform `drawMeshThreads:`. Inline ray tracing uses
+`VK_KHR_acceleration_structure` + `VK_KHR_ray_query`, supporting triangle and
+AABB (`boundingBoxBuffer`) BLAS geometries, Default (0) / UserID (1) / Indirect
+(3, resolved via `gpuResourceID`) TLAS instance descriptors (motion descriptors
+stop explicitly), refit, copy/compact, 32-bit (`MTLDataTypeUInt`) and 64-bit
+`writeCompactedAccelerationStructureSize:`, bindless acceleration structures,
+and MSL `intersector` / `intersection_query` (multi-ray-query, candidate confirm
+and bounding-box intersection generation, `intersection_params`, and non-opaque
+triangle confirmation).
+
+**Indirect command buffers (M6):** `newIndirectCommandBufferWithDescriptor:
+maxCommandCount:options:` makes a render (draw, indexed, patch, and mesh
+`drawMeshThreadgroups`/`drawMeshThreads` commands) or compute (concurrent
+dispatch) buffer; render mixed with compute, or unknown bits, answer nil.
+`MTLIndirectRenderCommand` / `MTLIndirectComputeCommand` encode on the CPU
+(pipelines and vertex/fragment/object/mesh/kernel buffers when not inherited,
+object and compute threadgroup memory, barriers).
+`executeCommandsInBuffer:withRange:` replays the commands when encoded;
+`executeCommandsInBuffer:indirectBuffer:indirectBufferOffset:` reads the
+`{location, length}` execution range from the buffer at encoding time and
+replays the same way. `supportIndirectCommandBuffers` is `YES` for native MSL,
+mesh, and precompiled (AIR) pipelines. Stops: GPU encoding (MSL
+`command_buffer`), kernel stage-in regions and imageblocks.
 **MetalKit's MTKView** (metalkit.cpp): an NSView subclass (AppKit's, so
 applications subclass it) backed by QuartzCore's CAMetalLayer through
 -makeBackingLayer. Each frame -draw sets currentDrawable and

@@ -4,12 +4,19 @@
 
 [Walkthrough, render results and reproduction steps](../../../../docs/ALCHEMY_METALFX.md)
 
-* **Spatial and temporal upscaling.** Alchemy implements its own reconstruction filters. The spatial shader uses a
-  4×4 cubic filter with a local anti-ringing clamp and perceptual, linear SDR and HDR modes. The temporal shader
-  reconstructs the jittered input, reprojects previous scene color using scaled motion vectors, rejects depth
-  discontinuities, clips history to the current neighborhood and applies the optional reactive mask. Two per-scaler
-  GPU textures retain RGB and depth. The first frame and a frame with `reset` ignore history. Automatic exposure
-  uses a local luminance estimate. Exact pixel equivalence to Apple's algorithms is not expected.
+* **Spatial and temporal upscaling.** Alchemy implements its own reconstruction filters. The spatial path runs
+  two passes inspired by FSR1: a 12-tap edge-adaptive directional Lanczos2 pass (EASU) into an internal `RGBA16F`
+  working-space image, followed by a 5-tap robust contrast-adaptive sharpening pass (RCAS; default `0.2` stops,
+  override with `ALCHEMY_METALFX_SHARPNESS=<stops>` where `< 0` disables sharpening), supporting perceptual,
+  linear SDR and HDR modes. The temporal shader reconstructs the jittered input, dilates motion vectors across a
+  3×3 closest-depth neighborhood, resamples previous scene color with depth-aware 4×4 Catmull-Rom (falling back to
+  surviving bilinear taps across depth discontinuities), applies YCoCg variance clipping tightened under motion,
+  and honors the optional reactive mask. Two per-scaler GPU textures retain RGB and depth. The first frame and a
+  frame with `reset` ignore history. Automatic exposure uses a local luminance estimate. Exact pixel equivalence
+  to Apple's algorithms is not expected. `ALCHEMY_METALFX_BACKEND=auto|builtin|xess|fsr` is recognized; external
+  XeSS/FSR adapters are optional and require verified vendor headers (`ALCHEMY_XESS_INCLUDE` /
+  `ALCHEMY_FFX_INCLUDE`), otherwise requesting `xess` or `fsr` logs a one-time notice and uses the built-in
+  shaders.
 * **Execution.** Each `encodeToCommandBuffer:` records a compute dispatch in the caller's Metal command buffer.
   Bindings are captured at encode time and retained through submission. Submit a temporal scaler's frames in order.
   A destination in sRGB format gets a GPU copy from an encoded UNORM image in that same command buffer, because

@@ -82,6 +82,23 @@ from and to any linear PCM client format at the file's rate. An existing file op
 when its header is the one Alchemy writes (a canonical WAVE, or an Alchemy-written file); others,
 and formats a container cannot hold, answer with the AudioFile errors.
 
+**VideoToolbox (real, `vt_decompression.cpp`, `vt_compression.cpp`, `media_codecs.cpp`, `video_encoder.cpp`):**
+`VTDecompressionSession` decodes H.264, HEVC, VP9 and AV1 through `host::media_codec`
+(with bundled `libvpx`/`dav1d` software fallback when requested or when hardware
+decode is absent). On Windows, Media Foundation attaches a runtime-loaded D3D11
+device manager (`IMFDXGIDeviceManager` / `ID3D11VideoDevice`) for hardware-aware
+MFTs, honors `EnableHardwareAcceleratedVideoDecoder` /
+`RequireHardwareAcceleratedVideoDecoder`, reports `UsingHardwareAcceleratedVideoDecoder`,
+`RequiredDecoderGPURegistryID`, and `VTIsHardwareDecodeSupported`, and uses a
+zero-copy semi-planar NV12/P010 fast path into `CVPixelBuffer`. On Linux,
+GStreamer probes hardware elements and inserts `vapostproc`/`vaapipostproc`/
+`cudadownload` when caps carry VA/CUDA/DMABuf memory. `VTCompressionSession`
+encodes H.264 and HEVC (including `HEVC_Main10_AutoLevel` via 10-bit P010
+`'x420'`), and on Windows probes each hardware encoder CLSID once on automatic
+selection so driver-broken hardware MFTs fall back cleanly to a working encoder
+without hiding explicit encoder IDs or `require_hardware`. Public C declarations
+live in `runtime/include/VideoToolbox/VideoToolbox.h` (module `VideoToolbox`).
+
 **AVAssetWriter (real, `av_asset_writer.cpp`, `movie_file.cpp`):**
 - Audio files (WAVE, AIFF, AIFC, CAF, M4A) go through ExtAudioFile.
 - MPEG-4, M4V and QuickTime movies go through Alchemy's muxer, and may hold any number of video and audio inputs:

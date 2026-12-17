@@ -317,17 +317,24 @@ members, storage-buffer sizes at `buffer(30)`, a workgroup struct at
 `[[threadgroup(0)]]`, explicit-order atomics and compare-exchange, volatile
 loop guards, every WGSL texture kind; ANGLE's function constants (derived
 ones included), guarded depth/sample-mask outputs and parameters, macros
-from `MTLCompileOptions`, and texture environments of thread pointers.
+from `MTLCompileOptions`, texture environments of thread pointers, object and
+mesh shaders (`SPV_EXT_mesh_shader`, including non-uniform grid guards), inline
+ray tracing (`<metal_raytracing>` / `SPV_KHR_ray_query`: `intersector`,
+`intersection_params`, `intersection_query`, multiple concurrent queries per
+entry point, candidate triangle confirmation and AABB intersection generation),
+nested argument-buffer structs (pointer and inline `[[id(n)]]`), and
+`acceleration_structure` members in argument buffers (bindless binding 4).
 
 Unsupported (explicit errors): `double`, `bfloat`, textures/samplers
 selected at run time among bindings (a phi of `[[texture(n)]]` handles; ones
 read from argument buffers are supported), atomics on textures and texture
 buffers read from argument buffers, generic pointers stored in memory, array
 varyings and array vertex attributes, kernel `[[stage_in]]`,
-centroid and sample interpolation of `[[barycentric_coord]]`, mesh/object/tile/
+centroid and sample interpolation of `[[barycentric_coord]]`, tile/
 visible/intersection functions, `[[patch]]` functions without a control
 point count that read `patch_control_point` (post-tessellation functions are
-otherwise TessellationEvaluation entry points: compiler.hpp, Patch), ray tracing, imageblocks, `memcpy`/`memset`
+otherwise TessellationEvaluation entry points: compiler.hpp, Patch),
+indirect-callable ray-tracing pipelines, imageblocks, `memcpy`/`memset`
 with run-time length, recursion and non-inlinable calls, irreducible control
 flow, matrix and struct function constants (vector ones are one specialization
 constant per component, `reserved_spec_id::function_constant_component_base`;

@@ -37,8 +37,9 @@ and desktop integration. See the [Linux host notes](docs/ALCHEMY_HOST_LINUX.md).
   compiles objects, and **CPython 3.11** with NumPy runs scripts.
 
 Alchemy supports spawn and exec. FX uses a [separate process for fork](docs/ALCHEMY_PROCESS.md#fork-and-vfork)
-by default for eligible single-threaded ARM64 programs that directly import
-`fork` or `forkpty`. Other guests use a limited temporary worker.
+by default for eligible ARM64 programs that directly import `fork` or `forkpty`
+(including `libobjc` binaries and incidental `Foundation` links referencing only
+`NSObject`). Other guests use a limited temporary worker.
 
 The [conformance jobs](scripts/conformance/README.md) check regressions in
 six upstream suites against recorded baselines. Pushes run the expected-pass
