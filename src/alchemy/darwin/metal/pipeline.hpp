@@ -135,6 +135,7 @@ struct RenderPipelineDescriptor {
     std::array<std::optional<VertexAttribute>, 31> attributes{};
     std::array<std::optional<VertexLayout>, 31> layouts{};
     TessellationState tessellation;
+    bool support_indirect_command_buffers{};
     std::string label;
 };
 
@@ -229,6 +230,7 @@ struct MeshRenderPipelineDescriptor {
     std::uint32_t max_total_threads_per_object_threadgroup{};
     std::uint32_t max_total_threads_per_mesh_threadgroup{};
     std::uint32_t payload_memory_length{};
+    bool support_indirect_command_buffers{};
     std::string label;
 };
 
@@ -274,7 +276,8 @@ private:
 class ComputePipeline {
 public:
     static std::shared_ptr<ComputePipeline> create(std::shared_ptr<Device> device, std::shared_ptr<ShaderFunction> function,
-                                                   std::uint32_t max_total_threads = 0);
+                                                   std::uint32_t max_total_threads = 0,
+                                                   bool support_indirect_command_buffers = false);
     ~ComputePipeline();
     ComputePipeline(const ComputePipeline&) = delete;
     ComputePipeline& operator=(const ComputePipeline&) = delete;
@@ -288,15 +291,19 @@ public:
     // The kernel declares the push-constant grid block (kernel_push_constant_size),
     // so it can mask the threads of a non-uniform dispatchThreads: grid.
     bool reads_grid{};
+    bool support_indirect_command_buffers{};
     std::string label;
     // The VkPipeline for one dispatch shape.
     [[nodiscard]] VkPipeline pipeline(const std::array<std::uint32_t, 3>& threads_per_threadgroup,
                                       const std::vector<std::uint32_t>& threadgroup_memory);
+    // Most recent workgroup size specialized for this pipeline ({1,1,1} if none).
+    [[nodiscard]] std::array<std::uint32_t, 3> last_threads() const noexcept;
 private:
     explicit ComputePipeline(std::shared_ptr<Device> owner, std::shared_ptr<ShaderFunction> shader)
         : device(std::move(owner)), function(std::move(shader)) {}
-    std::mutex mutex_;
+    mutable std::mutex mutex_;
     std::map<std::vector<std::uint32_t>, VkPipeline> variants_;
+    std::array<std::uint32_t, 3> last_threads_{1, 1, 1};
 };
 
 // Kernel push constants: the grid of the dispatch (see the contract

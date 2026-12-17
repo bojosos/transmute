@@ -140,6 +140,9 @@ void libraries(Fixture& f) {
     f.send(mesh_icb_desc, "setCommandTypes:", {128 | 256});
     const auto mesh_icb = f.send(d, "newIndirectCommandBufferWithDescriptor:maxCommandCount:options:", {mesh_icb_desc, 2, 0});
     require(mesh_icb != 0 && f.send(mesh_icb, "size") == 2, "mesh indirect command buffer allocation");
+    require(f.send(mesh_icb, "allocatedSize") == 512, "mesh ICB allocatedSize uses 256-byte GPU slot stride");
+    const auto mesh_icb_id = f.send(mesh_icb, "gpuResourceID");
+    require(mesh_icb_id != 0 && mesh_icb_id != mesh_icb, "ICB gpuResourceID returns backing GPU buffer device address");
     const auto mcmd = f.send(mesh_icb, "indirectRenderCommandAtIndex:", {0});
     f.send(mcmd, "setObjectThreadgroupMemoryLength:atIndex:", {64, 0});
     f.send(mesh_icb, "release");

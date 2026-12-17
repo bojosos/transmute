@@ -1799,6 +1799,202 @@ kernel void fill(device uint* out [[buffer(0)]], constant uint& base [[buffer(1)
     for (std::uint32_t i = 0; i < 4; ++i) filled &= values[i] == 7 + i && values[4 + i] == 100 + i;
     expect(filled, "indirect compute commands use their own buffers: " + std::to_string(values[0]) + " " + std::to_string(values[4]));
 }
+
+// GPU-encoded indirect command buffers: a compute kernel writes render_command
+// and compute_command slots through an argument buffer (<metal_command_buffer>),
+// then render and compute encoders execute them via VK_EXT_device_generated_commands
+// or the direct vkCmdDrawIndirect / vkCmdDispatchIndirect fallback when absent.
+void test_gpu_encoded_indirect_command_buffers(const std::shared_ptr<metal::Device>& device) {
+    const auto compiled = msl::compile(R"(
+#include <metal_stdlib>
+#include <metal_command_buffer>
+using namespace metal;
+struct EncodeArgs {
+    command_buffer rcb [[id(0)]];
+    command_buffer ccb [[id(1)]];
+};
+kernel void encode_same_cb(constant EncodeArgs& args [[buffer(0)]]) {
+    render_command r0(args.rcb, 0u);
+    r0.draw_primitives(primitive_type::triangle, 0u, 3u, 1u, 0u);
+    render_command r1(args.rcb, 1u);
+    r1.draw_primitives(primitive_type::triangle, 3u, 3u, 1u, 0u);
+    r1.reset();
+    render_command r2(args.rcb, 2u);
+    r2.draw_primitives(primitive_type::triangle, 6u, 3u, 1u, 0u);
+    compute_command c0(args.ccb, 0u);
+    c0.concurrent_dispatch_threadgroups(uint3(2u, 1u, 1u), uint3(1u, 1u, 1u));
+    compute_command c1(args.ccb, 1u);
+    c1.reset();
+}
+kernel void encode_lanes(command_buffer ccb [[buffer(0)]]) {
+    compute_command(ccb, 0u).concurrent_dispatch_threads(uint3(4u, 1u, 1u), uint3(4u, 1u, 1u));
+}
+kernel void bump(device atomic_uint* counter [[buffer(0)]]) {
+    atomic_fetch_add_explicit(counter, 1u, memory_order_relaxed);
+}
+kernel void write_lane(device uint* out [[buffer(0)]], uint id [[thread_position_in_grid]]) {
+    out[id] = 10u + id;
+}
+)", {});
+    expect(compiled.success(), "GPU ICB MSL compiles: " + msl::format_diagnostics(compiled.diagnostics));
+    if (!compiled.success()) return;
+    const auto fn = [&](std::string_view name) {
+        for (const auto& f : compiled.functions)
+            if (f.name == name) return std::make_shared<metal::ShaderFunction>(device, std::make_shared<msl::Function>(f));
+        throw std::runtime_error("missing shader " + std::string(name));
+    };
+    const auto encode_same = metal::ComputePipeline::create(device, fn("encode_same_cb"));
+    const auto encode_lanes = metal::ComputePipeline::create(device, fn("encode_lanes"));
+    const auto bump = metal::ComputePipeline::create(device, fn("bump"), 0, true);
+    const auto write_lane = metal::ComputePipeline::create(device, fn("write_lane"), 0, true);
+
+    metal::RenderPipelineDescriptor desc;
+    desc.vertex = std::make_shared<metal::ShaderFunction>(device, std::make_shared<msl::Function>(vertex_function()));
+    desc.fragment = std::make_shared<metal::ShaderFunction>(device, std::make_shared<msl::Function>(fragment_function(false)));
+    desc.colors[0].pixel_format = metal::pixel_format::rgba8_unorm;
+    desc.topology_class = 3;
+    desc.attributes[0] = metal::VertexAttribute{29, 0, 0};
+    desc.layouts[0] = metal::VertexLayout{8, 1, 1};
+    desc.support_indirect_command_buffers = true;
+    const auto render_pipe = metal::RenderPipeline::create(device, desc);
+
+    const auto upload = [&](std::initializer_list<float> values) {
+        auto buffer = shared_buffer(device, values.size() * 4);
+        std::memcpy(buffer->contents(), values.begin(), values.size() * 4);
+        return buffer;
+    };
+    // 3 triangles: top (red), right (green, skipped via reset), bottom (blue).
+    const auto positions = upload({
+        -1, 1, 1, 1, 0, 0,
+        1, 1, 1, -1, 0, 0,
+        -1, -1, 1, -1, 0, 0,
+    });
+    const auto colors = upload({
+        1, 0, 0, 1, 1, 0, 0, 1, 1, 0, 0, 1,
+        0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1,
+        0, 0, 1, 1, 0, 0, 1, 1, 0, 0, 1, 1,
+    });
+    const auto tint = upload({1, 1, 1, 1});
+
+    auto rcb = std::make_shared<metal::IndirectCommandBuffer>(1, 3, true, true);
+    auto ccb = std::make_shared<metal::IndirectCommandBuffer>(32, 2, true, true);
+    const std::uint64_t ids[2] = {rcb->gpu_resource_id(device), ccb->gpu_resource_id(device)};
+    expect(ids[0] != 0 && ids[1] != 0, "GPU ICB gpu_resource_id returns device addresses");
+    auto argbuf = shared_buffer(device, sizeof(ids));
+    std::memcpy(argbuf->contents(), ids, sizeof(ids));
+
+    auto counter = shared_buffer(device, 4);
+    std::memset(counter->contents(), 0, 4);
+    auto readback = shared_buffer(device, 64 * 256);
+    metal::RenderPass pass;
+    pass.colors[0].texture = render_target(device);
+    pass.colors[0].load_action = 2;
+    pass.colors[0].store_action = 1;
+    pass.colors[0].clear_color = {0, 0, 0, 1};
+
+    // Single command buffer: encode on GPU, then execute immediately with no CPU stall.
+    auto cb = metal::CommandBuffer::create(device);
+    cb->begin_compute(false);
+    cb->set_compute_pipeline(encode_same);
+    cb->set_buffer(metal::Stage::kernel, 0, argbuf, 0);
+    cb->dispatch_threadgroups({1, 1, 1}, {1, 1, 1});
+    cb->end_encoding();
+
+    cb->begin_render(pass);
+    cb->set_render_pipeline(render_pipe);
+    cb->set_buffer(metal::Stage::vertex, 0, positions, 0);
+    cb->set_buffer(metal::Stage::vertex, 1, colors, 0);
+    cb->set_buffer(metal::Stage::fragment, 0, tint, 0);
+    cb->execute_commands(*rcb, 0, 3);
+    cb->end_encoding();
+
+    cb->begin_blit();
+    cb->copy_texture_to_buffer(pass.colors[0].texture, 0, 0, {0, 0, 0, 64, 64, 1}, readback, 0, 256, 64 * 256);
+    cb->end_encoding();
+
+    cb->begin_compute(false);
+    cb->set_compute_pipeline(bump);
+    cb->set_buffer(metal::Stage::kernel, 0, counter, 0);
+    cb->execute_commands(*ccb, 0, 2);
+    cb->end_encoding();
+
+    cb->commit();
+    expect(cb->wait(UINT64_MAX), "same-CB GPU-encoded ICB completes");
+    const auto at = [&](std::uint32_t x, std::uint32_t y) { return pixel(readback->contents(), 256, x, y); };
+    expect(at(32, 4) == std::array<std::uint8_t, 4>{255, 0, 0, 255}, "GPU ICB slot 0 draws red: " + format_pixel(at(32, 4)));
+    expect(at(60, 32) == std::array<std::uint8_t, 4>{0, 0, 0, 255}, "GPU ICB slot 1 reset skipped: " + format_pixel(at(60, 32)));
+    expect(at(32, 60) == std::array<std::uint8_t, 4>{0, 0, 255, 255}, "GPU ICB slot 2 draws blue: " + format_pixel(at(32, 60)));
+    std::uint32_t count{};
+    std::memcpy(&count, counter->contents(), 4);
+    expect(count == 2, "GPU ICB compute dispatches 2 groups and skips reset slot: got " + std::to_string(count));
+
+    // Direct command_buffer parameter + multi-lane compute + execute_commands_indirect + blit reset.
+    auto ccb2 = std::make_shared<metal::IndirectCommandBuffer>(64, 2, true, true);
+    static_cast<void>(ccb2->gpu_resource_id(device));
+    auto out = shared_buffer(device, 16);
+    std::memset(out->contents(), 0, 16);
+    auto range = shared_buffer(device, 8);
+    const std::uint32_t range_vals[2] = {0, 1};
+    std::memcpy(range->contents(), range_vals, 8);
+
+    auto cb1 = metal::CommandBuffer::create(device);
+    cb1->begin_compute(false);
+    cb1->set_compute_pipeline(encode_lanes);
+    cb1->set_buffer(metal::Stage::kernel, 0, ccb2->gpu_buffer, 0);
+    cb1->dispatch_threadgroups({1, 1, 1}, {1, 1, 1});
+    cb1->end_encoding();
+    cb1->commit();
+    expect(cb1->wait(UINT64_MAX), "encode_lanes completes");
+
+    auto cb2 = metal::CommandBuffer::create(device);
+    cb2->begin_compute(false);
+    cb2->set_compute_pipeline(write_lane);
+    cb2->set_buffer(metal::Stage::kernel, 0, out, 0);
+    cb2->execute_commands_indirect(*ccb2, range, 0);
+    cb2->end_encoding();
+    cb2->commit();
+    expect(cb2->wait(UINT64_MAX), "execute_commands_indirect completes");
+    const auto* lanes = reinterpret_cast<const std::uint32_t*>(out->contents());
+    expect(lanes[0] == 10 && lanes[1] == 11 && lanes[2] == 12 && lanes[3] == 13,
+           "GPU ICB multi-lane compute wrote all 4 lanes");
+
+    std::memset(out->contents(), 0, 16);
+    auto cb3 = metal::CommandBuffer::create(device);
+    cb3->begin_blit();
+    cb3->reset_commands(*ccb2, 0, 1);
+    cb3->end_encoding();
+    cb3->begin_compute(false);
+    cb3->set_compute_pipeline(write_lane);
+    cb3->set_buffer(metal::Stage::kernel, 0, out, 0);
+    cb3->execute_commands(*ccb2, 0, 1);
+    cb3->end_encoding();
+    cb3->commit();
+    expect(cb3->wait(UINT64_MAX), "blit reset_commands completes");
+    expect(lanes[0] == 0 && lanes[1] == 0 && lanes[2] == 0 && lanes[3] == 0,
+           "GPU ICB blit reset zeroes command slot");
+
+    // Explicit stops for unsupported GPU-encoded ICB modes.
+    auto check_throws = [&](const char* label, const std::shared_ptr<metal::IndirectCommandBuffer>& bad) {
+        static_cast<void>(bad->gpu_resource_id(device));
+        auto tcb = metal::CommandBuffer::create(device);
+        tcb->begin_render(pass);
+        tcb->set_render_pipeline(render_pipe);
+        bool threw = false;
+        try { tcb->execute_commands(*bad, 0, 1); } catch (const std::runtime_error&) { threw = true; }
+        tcb->end_encoding();
+        expect(threw, label);
+    };
+    check_throws("GPU ICB inheritPipelineState=NO stops explicitly",
+                 std::make_shared<metal::IndirectCommandBuffer>(1, 1, false, true));
+    if (!device->device_generated_commands) {
+        check_throws("GPU ICB inheritBuffers=NO stops explicitly without DGC",
+                     std::make_shared<metal::IndirectCommandBuffer>(1, 1, true, false));
+        check_throws("GPU ICB indexed draw stops explicitly without DGC",
+                     std::make_shared<metal::IndirectCommandBuffer>(2, 1, true, true));
+        std::cout << "NOTE: " << device->profile().name
+                  << " lacks VK_EXT_device_generated_commands; verified indirect-draw/dispatch fallback\n";
+    }
+}
 // Lazy libraries (msl::outline): functions compile on first use, and one
 // that cannot be compiled fails alone.
 void test_lazy_library(const std::shared_ptr<metal::Device>& device) {
@@ -2276,6 +2472,7 @@ int main() {
         test_tessellation(device);
         test_tessellation(device, true);
         test_indirect_command_buffers(device);
+        test_gpu_encoded_indirect_command_buffers(device);
         test_lazy_library(device);
         test_barycentric_coordinates(device);
         test_bindless_argument_buffers(device);

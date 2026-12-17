@@ -203,9 +203,29 @@ object and compute threadgroup memory, barriers).
 `executeCommandsInBuffer:withRange:` replays the commands when encoded;
 `executeCommandsInBuffer:indirectBuffer:indirectBufferOffset:` reads the
 `{location, length}` execution range from the buffer at encoding time and
-replays the same way. `supportIndirectCommandBuffers` is `YES` for native MSL,
-mesh, and precompiled (AIR) pipelines. Stops: GPU encoding (MSL
-`command_buffer`), kernel stage-in regions and imageblocks.
+replays the same way. `supportIndirectCommandBuffers` is `YES` for native MSL, mesh, and precompiled
+(AIR) pipelines, and tags pipelines with `VK_PIPELINE_CREATE_2_INDIRECT_BINDABLE_BIT_EXT`
+when `VK_EXT_device_generated_commands` and `VK_KHR_maintenance5` are enabled.
+GPU encoding (`<metal_command_buffer>` `command_buffer` / `render_command` /
+`compute_command` via `MTLIndirectCommandBuffer.gpuResourceID` or
+`setIndirectCommandBuffer:atIndex:`) writes fixed-stride GPU command slots
+(256-byte render, 64-byte compute, lazily zero-initialized and cleared/copied on
+the GPU by `MTLBlitCommandEncoder`). When the device supports
+`VK_EXT_device_generated_commands`, execution dispatches through
+`vkCmdExecuteGeneratedCommandsEXT` (including `VERTEX_BUFFER_EXT` for up to 8
+`[[stage_in]]` bindings, `INDEX_BUFFER_EXT`, compute `PUSH_CONSTANT_EXT` grid
+updates, mesh `DRAW_MESH_TASKS_EXT`, and GPU-side `sequenceCountAddress` when
+`location == 0`). When `VK_EXT_device_generated_commands` is absent, GPU-encoded
+ICBs with `inheritPipelineState` and `inheritBuffers` execute directly on the GPU
+via `vkCmdDrawIndirect` / `vkCmdDrawMeshTasksIndirectEXT` /
+`vkCmdDispatchIndirect` (same-command-buffer compute ICBs use the pipeline's last
+specialized threadgroup size, defaulting to `1x1x1`, since Vulkan cannot vary
+`WorkgroupSize` from GPU memory; cross-command-buffer compute ICBs pick up the
+recorded `threadsPerThreadgroup`). Stops: GPU-encoded `inheritPipelineState = NO`
+(indirect execution sets not yet wired), GPU-encoded `inheritBuffers = NO`
+without DGC (or for shader `[[buffer(n)]]` argument-table updates / compute /
+mesh), GPU-encoded indexed draws without DGC, mixed render command types in one
+range, GPU-encoded patches, kernel stage-in regions, and imageblocks.
 **MetalKit's MTKView** (metalkit.cpp): an NSView subclass (AppKit's, so
 applications subclass it) backed by QuartzCore's CAMetalLayer through
 -makeBackingLayer. Each frame -draw sets currentDrawable and

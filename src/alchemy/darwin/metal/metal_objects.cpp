@@ -651,6 +651,12 @@ void install_encoder_common(Address cls) {
             if (t->heap) e.commands->retain(t->heap);
         } else if (const auto a = optional_state<AccelerationStructureState>(object)) {
             e.commands->retain(a->as);
+        } else if (const auto icb = optional_state<IndirectBufferState>(object)) {
+            e.commands->retain(icb->commands);
+            if (icb->commands) {
+                std::lock_guard lock(icb->commands->mutex);
+                if (icb->commands->gpu_buffer) e.commands->retain(icb->commands->gpu_buffer);
+            }
         }
     };
     const auto retain_heap = [](EncoderState& e, Address object) {
@@ -2277,7 +2283,8 @@ void install_library_and_function() {
                 const auto kind = argument.pointer                                        ? data_type_pointer
                                   : argument.resource == Resource::texture                ? data_type_texture
                                   : argument.resource == Resource::sampler                ? data_type_sampler
-                                  : argument.resource == Resource::acceleration_structure ? data_type_instance_acceleration_structure
+                                  : argument.resource == Resource::acceleration_structure    ? data_type_instance_acceleration_structure
+                                  : argument.resource == Resource::indirect_command_buffer   ? data_type_indirect_command_buffer
                                   : !argument.nested.empty()                              ? 1U
                                                                                           : static_cast<std::uint32_t>(data_type(reflection, argument.type));
                 std::shared_ptr<ArgumentEncoderState> nested;
@@ -2489,6 +2496,7 @@ RenderPipelineDescriptor extract_render_pipeline_descriptor(Address descriptor) 
                                                 static_cast<std::uint32_t>(descriptor_u64(element, "stepRate"))};
         }
     }
+    d.support_indirect_command_buffers = descriptor_bool(descriptor, "supportIndirectCommandBuffers");
     d.label = runtime().utf8(descriptor_object(descriptor, "label"));
     return d;
 }
@@ -2529,6 +2537,7 @@ MeshRenderPipelineDescriptor extract_mesh_pipeline_descriptor(Address descriptor
     d.max_total_threads_per_mesh_threadgroup =
         static_cast<std::uint32_t>(descriptor_u64(descriptor, "maxTotalThreadsPerMeshThreadgroup"));
     d.payload_memory_length = static_cast<std::uint32_t>(descriptor_u64(descriptor, "payloadMemoryLength"));
+    d.support_indirect_command_buffers = descriptor_bool(descriptor, "supportIndirectCommandBuffers");
     d.label = runtime().utf8(descriptor_object(descriptor, "label"));
     return d;
 }
@@ -2650,8 +2659,10 @@ Address compute_reflection(const ComputePipeline& pipeline) {
     return r.autorelease(r.create(classes.compute_reflection, std::move(value)));
 }
 
-std::shared_ptr<ComputePipeline> compute_pipeline(Address device, Address function, std::uint32_t max_threads) {
-    return ComputePipeline::create(device_of_object(device), pipeline_function(function, "computeFunction"), max_threads);
+std::shared_ptr<ComputePipeline> compute_pipeline(Address device, Address function, std::uint32_t max_threads,
+                                                  bool support_indirect_command_buffers = false) {
+    return ComputePipeline::create(device_of_object(device), pipeline_function(function, "computeFunction"),
+                                   max_threads, support_indirect_command_buffers);
 }
 
 Address new_compute_object(Address device, std::shared_ptr<ComputePipeline> pipeline) {
@@ -3889,7 +3900,8 @@ void install_device() {
         async_render(s.x[0], s.x[2], 0, s.x[3], false);
     }, false, "v@:@@?");
     const auto compute = [&r](CpuState& s, GuestMemory& m, Address function, std::uint32_t max_threads, Address reflection_out,
-                              Address error_out, const std::string& label, bool multiple_of_width = false) {
+                              Address error_out, const std::string& label, bool multiple_of_width = false,
+                              bool support_icb = false) {
         try {
             if (foreign_of(function)) {
                 auto value = std::make_shared<ComputePipelineObject>();
@@ -3899,7 +3911,7 @@ void install_device() {
                 s.x[0] = r.create(classes.compute_pipeline, std::move(value));
                 return;
             }
-            auto pipeline = compute_pipeline(s.x[0], function, max_threads);
+            auto pipeline = compute_pipeline(s.x[0], function, max_threads, support_icb);
             pipeline->label = label;
             if (reflection_out) m.write64(reflection_out, compute_reflection(*pipeline));
             s.x[0] = new_compute_object(s.x[0], std::move(pipeline));
@@ -3912,7 +3924,8 @@ void install_device() {
         }
     };
     const auto async_compute = [&r](Address device_in, Address fn_obj, std::uint32_t max_threads, std::string label,
-                                    std::uint64_t options, Address block, bool with_reflection, bool multiple_of_width = false) {
+                                    std::uint64_t options, Address block, bool with_reflection, bool multiple_of_width = false,
+                                    bool support_icb = false) {
         if (!block) return;
         const auto device_obj = r.retain(device_in);
         const auto dev = device_of_object(device_obj);
@@ -3924,6 +3937,7 @@ void install_device() {
             json::Value foreign_desc;
             std::shared_ptr<ShaderFunction> fn;
             std::uint32_t max_threads{};
+            bool support_icb{};
             std::string label;
             std::shared_ptr<ComputePipeline> pipeline;
             std::shared_ptr<air::ForeignPipeline> foreign;
@@ -3933,6 +3947,7 @@ void install_device() {
         auto st = std::make_shared<AsyncState>();
         st->dev = dev;
         st->max_threads = max_threads;
+        st->support_icb = support_icb;
         st->label = std::move(label);
         try {
             if (foreign_of(fn_obj)) {
@@ -3956,7 +3971,7 @@ void install_device() {
                 if (st->is_foreign) {
                     st->foreign = foreign_pipeline_with_device(st->dev, st->foreign_lib, st->foreign_desc);
                 } else {
-                    st->pipeline = ComputePipeline::create(st->dev, st->fn, st->max_threads);
+                    st->pipeline = ComputePipeline::create(st->dev, st->fn, st->max_threads, st->support_icb);
                     st->pipeline->label = st->label;
                 }
             } catch (const std::exception& error) {
@@ -4001,7 +4016,8 @@ void install_device() {
         compute(s, m, descriptor_object(descriptor, "computeFunction"),
                 static_cast<std::uint32_t>(descriptor_u64(descriptor, "maxTotalThreadsPerThreadgroup")), s.x[4], s.x[5],
                 r.utf8(descriptor_object(descriptor, "label")),
-                descriptor && descriptor_bool(descriptor, "threadGroupSizeIsMultipleOfThreadExecutionWidth"));
+                descriptor && descriptor_bool(descriptor, "threadGroupSizeIsMultipleOfThreadExecutionWidth"),
+                descriptor && descriptor_bool(descriptor, "supportIndirectCommandBuffers"));
     }, false, "@@:@Q^@^@");
     r.method(cls, "newComputePipelineStateWithDescriptor:options:completionHandler:", [&r, async_compute](CpuState& s, GuestMemory&) {
         const auto descriptor = s.x[2];
@@ -4009,7 +4025,8 @@ void install_device() {
         const auto max_threads = descriptor ? static_cast<std::uint32_t>(descriptor_u64(descriptor, "maxTotalThreadsPerThreadgroup")) : 0U;
         const auto label = descriptor ? r.utf8(descriptor_object(descriptor, "label")) : std::string{};
         const bool multiple = descriptor && descriptor_bool(descriptor, "threadGroupSizeIsMultipleOfThreadExecutionWidth");
-        async_compute(s.x[0], fn_obj, max_threads, label, s.x[3], s.x[4], true, multiple);
+        const bool support_icb = descriptor && descriptor_bool(descriptor, "supportIndirectCommandBuffers");
+        async_compute(s.x[0], fn_obj, max_threads, label, s.x[3], s.x[4], true, multiple, support_icb);
     }, false, "v@:@Q@?");
     r.method(cls, "newComputePipelineStateWithFunction:completionHandler:", [async_compute](CpuState& s, GuestMemory&) {
         async_compute(s.x[0], s.x[2], 0, {}, 0, s.x[3], false);
@@ -4240,7 +4257,8 @@ void install_indirect_command_buffers() {
         }
         auto value = std::make_shared<IndirectBufferState>();
         value->commands = std::make_shared<IndirectCommandBuffer>(types, static_cast<std::uint32_t>(s.x[3]),
-            descriptor_bool(descriptor, "inheritPipelineState"), descriptor_bool(descriptor, "inheritBuffers"));
+            descriptor_bool(descriptor, "inheritPipelineState"), descriptor_bool(descriptor, "inheritBuffers"),
+            ResourceOptions::decode(s.x[4]));
         value->device = s.x[0];
         value->options = s.x[4];
         s.x[0] = r.create(classes.indirect_buffer, std::move(value));
@@ -4256,7 +4274,7 @@ void install_indirect_command_buffers() {
         s.x[0] = b.commands->size();
     }), false, "Q@:");
     r.method(cls, "allocatedSize", on<IndirectBufferState>(what, [](IndirectBufferState& b, CpuState& s, GuestMemory&) {
-        s.x[0] = std::uint64_t{b.commands->size()} * sizeof(IndirectRenderCommand);
+        s.x[0] = std::uint64_t{b.commands->size()} * b.commands->slot_stride();
     }), false, "Q@:");
     r.method(cls, "resourceOptions", on<IndirectBufferState>(what, [](IndirectBufferState& b, CpuState& s, GuestMemory&) {
         s.x[0] = b.options;
@@ -4269,7 +4287,9 @@ void install_indirect_command_buffers() {
     }), false, "Q@:");
     r.method(cls, "hazardTrackingMode", [](CpuState& s, GuestMemory&) { s.x[0] = 2; }, false, "Q@:");
     r.method(cls, "heap", [](CpuState& s, GuestMemory&) { s.x[0] = 0; });
-    r.method(cls, "gpuResourceID", [](CpuState& s, GuestMemory&) { s.x[0] = s.x[0]; }, false, "Q@:");
+    r.method(cls, "gpuResourceID", on<IndirectBufferState>(what, [](IndirectBufferState& b, CpuState& s, GuestMemory&) {
+        s.x[0] = b.commands->gpu_resource_id(device_of_object(b.device));
+    }), false, "Q@:");
     r.method(cls, "resetWithRange:", on<IndirectBufferState>(what, [](IndirectBufferState& b, CpuState& s, GuestMemory&) {
         b.commands->reset(static_cast<std::uint32_t>(s.x[2]), static_cast<std::uint32_t>(s.x[3]));
     }), false, "v@:{_NSRange=QQ}");
@@ -4295,7 +4315,9 @@ void install_indirect_command_buffers() {
         r.method(classes.indirect_render_command, selector, on<IndirectCommandState>("MTLIndirectRenderCommand",
             [function](IndirectCommandState& c, CpuState& s, GuestMemory& m) {
                 std::lock_guard lock(c.commands->mutex);
-                function(c.commands->render.at(c.index), s, m);
+                auto& slot = c.commands->render.at(c.index);
+                function(slot, s, m);
+                if (slot.kind != IndirectRenderCommand::Kind::none) c.commands->gpu_encoded = false;
             }), false, std::move(types));
     };
     render_method("setRenderPipelineState:", [](IndirectRenderCommand& c, CpuState& s, GuestMemory&) {
@@ -4410,7 +4432,9 @@ void install_indirect_command_buffers() {
         r.method(classes.indirect_compute_command, selector, on<IndirectCommandState>("MTLIndirectComputeCommand",
             [function](IndirectCommandState& c, CpuState& s, GuestMemory& m) {
                 std::lock_guard lock(c.commands->mutex);
-                function(c.commands->compute.at(c.index), s, m);
+                auto& slot = c.commands->compute.at(c.index);
+                function(slot, s, m);
+                if (slot.kind != IndirectComputeCommand::Kind::none) c.commands->gpu_encoded = false;
             }), false, std::move(types));
     };
     compute_method("setComputePipelineState:", [](IndirectComputeCommand& c, CpuState& s, GuestMemory&) {
@@ -4455,42 +4479,32 @@ void install_indirect_command_buffers() {
             const auto buffer = state<IndirectBufferState>(s.x[2], "MTLIndirectCommandBuffer");
             e.commands->execute_commands(*buffer->commands, static_cast<std::uint32_t>(s.x[3]), static_cast<std::uint32_t>(s.x[4]));
         }), false, "v@:@{_NSRange=QQ}");
-        // Reads MTLIndirectCommandBufferExecutionRange { uint32 location, length }
-        // at encoding time, matching Alchemy's CPU-recorded ICB model.
+        // Uses GPU-side sequenceCountAddress via DGC when available and location == 0,
+        // otherwise reads MTLIndirectCommandBufferExecutionRange { uint32 location, length } on CPU.
         r.method(encoder, "executeCommandsInBuffer:indirectBuffer:indirectBufferOffset:", on<EncoderState>("MTLCommandEncoder", [](EncoderState& e, CpuState& s, GuestMemory&) {
             ensure_active(e);
             const auto icb = state<IndirectBufferState>(s.x[2], "MTLIndirectCommandBuffer");
             const auto indirect = buffer_of(s.x[3]);
-            if (!indirect || s.x[4] + 8 > indirect->length)
-                throw std::runtime_error("Alchemy Metal: executeCommandsInBuffer:indirectBuffer: range buffer is nil or too small");
-            std::uint32_t range[2]{};
-            if (const auto* ptr = indirect->contents()) {
-                std::memcpy(range, ptr + s.x[4], 8);
-            } else {
-                std::array<std::uint8_t, 8> bytes{};
-                indirect->read(s.x[4], bytes);
-                std::memcpy(range, bytes.data(), 8);
-            }
-            e.commands->execute_commands(*icb->commands, range[0], range[1]);
+            e.commands->execute_commands_indirect(*icb->commands, indirect, s.x[4]);
         }), false, "v@:@@Q");
     }
     const auto blit = [&r](std::string_view selector, auto function, std::string types) {
         r.method(classes.blit_encoder, selector, on<EncoderState>("MTLBlitCommandEncoder", [function](EncoderState& e, CpuState& s, GuestMemory& m) {
             ensure_active(e);
-            function(s, m);
+            function(e, s, m);
         }), false, std::move(types));
     };
-    blit("resetCommandsInBuffer:withRange:", [](CpuState& s, GuestMemory&) {
-        state<IndirectBufferState>(s.x[2], "MTLIndirectCommandBuffer")->commands->reset(static_cast<std::uint32_t>(s.x[3]),
-                                                                                        static_cast<std::uint32_t>(s.x[4]));
+    blit("resetCommandsInBuffer:withRange:", [](EncoderState& e, CpuState& s, GuestMemory&) {
+        e.commands->reset_commands(*state<IndirectBufferState>(s.x[2], "MTLIndirectCommandBuffer")->commands,
+                                   static_cast<std::uint32_t>(s.x[3]), static_cast<std::uint32_t>(s.x[4]));
     }, "v@:@{_NSRange=QQ}");
-    blit("copyIndirectCommandBuffer:sourceRange:destination:destinationIndex:", [](CpuState& s, GuestMemory&) {
+    blit("copyIndirectCommandBuffer:sourceRange:destination:destinationIndex:", [](EncoderState& e, CpuState& s, GuestMemory&) {
         const auto source = state<IndirectBufferState>(s.x[2], "MTLIndirectCommandBuffer");
         const auto destination = state<IndirectBufferState>(s.x[5], "MTLIndirectCommandBuffer");
-        source->commands->copy_to(*destination->commands, static_cast<std::uint32_t>(s.x[3]), static_cast<std::uint32_t>(s.x[4]),
-                                  static_cast<std::uint32_t>(s.x[6]));
+        e.commands->copy_commands(*source->commands, static_cast<std::uint32_t>(s.x[3]), static_cast<std::uint32_t>(s.x[4]),
+                                  *destination->commands, static_cast<std::uint32_t>(s.x[6]));
     }, "v@:@{_NSRange=QQ}@Q");
-    blit("optimizeIndirectCommandBuffer:withRange:", [](CpuState& s, GuestMemory&) {
+    blit("optimizeIndirectCommandBuffer:withRange:", [](EncoderState&, CpuState& s, GuestMemory&) {
         static_cast<void>(state<IndirectBufferState>(s.x[2], "MTLIndirectCommandBuffer"));
     }, "v@:@{_NSRange=QQ}");
 }

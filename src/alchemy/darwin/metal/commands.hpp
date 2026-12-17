@@ -235,9 +235,20 @@ public:
     };
     void draw_patches(const PatchDraw& draw);
     // executeCommandsInBuffer:withRange: (render or compute encoder): replays
-    // the indirect command buffer's commands [first, first + count) as they are
-    // now (M6), then restores the state they changed.
+    // CPU-encoded commands as they are now, or runs GPU-encoded commands via
+    // VK_EXT_device_generated_commands (with direct vkCmd*Indirect fallback
+    // when inheritPipelineState && inheritBuffers and DGC is absent), then
+    // restores the encoder state they changed.
     void execute_commands(const IndirectCommandBuffer& commands, std::uint32_t first, std::uint32_t count);
+    // executeCommandsInBuffer:indirectBuffer:indirectBufferOffset: reads the
+    // {uint32 location, uint32 length} execution range (GPU-side via DGC
+    // sequenceCountAddress when location == 0 on a GPU-encoded ICB, else on CPU).
+    void execute_commands_indirect(const IndirectCommandBuffer& commands, const std::shared_ptr<Buffer>& range_buffer,
+                                   std::uint64_t range_offset);
+    // Blit-encoder indirect command buffer maintenance (GPU-ordered for GPU-backed ICBs).
+    void reset_commands(IndirectCommandBuffer& commands, std::uint32_t first, std::uint32_t count);
+    void copy_commands(const IndirectCommandBuffer& source, std::uint32_t first, std::uint32_t count,
+                       IndirectCommandBuffer& destination, std::uint32_t at);
     void memory_barrier(std::uint64_t scope);
 
     // Compute state.
@@ -398,6 +409,8 @@ private:
     // before the next MSL pipeline's draw.
     void restore_native_state();
     void flush_compute(const std::array<std::uint32_t, 3>& threads, const std::array<std::uint32_t, 3>& grid, bool non_uniform);
+    void execute_gpu_commands(const IndirectCommandBuffer& commands, std::uint32_t first, std::uint32_t max_count,
+                              const std::shared_ptr<Buffer>& count_buffer, std::uint64_t count_offset);
     void end_render();
     void require(EncoderKind kind, const char* operation) const;
     // Resets and writes the samples' queries (outside a rendering instance).
@@ -538,26 +551,83 @@ struct IndirectComputeCommand {
     std::array<std::uint32_t, 3> grid{}, threads{};
     bool barrier{};
 };
+// GPU-encoded indirect command slots (mirrors runtime/msl/__msl/command_buffer.h).
+struct alignas(16) GpuIndirectVertexBinding {
+    std::uint64_t address{};
+    std::uint32_t size{};
+    std::uint32_t stride{};
+};
+struct alignas(16) GpuIndirectRenderCommand {
+    static constexpr std::uint32_t max_vertex_buffers = 8;
+    std::uint32_t kind{};              // 0=none, 1=draw, 2=draw_indexed, 3=draw_mesh_threadgroups, 4=draw_mesh_threads
+    std::uint32_t primitive{};         // MTLPrimitiveType
+    std::uint32_t pipeline_index{};
+    std::uint32_t flags{};             // bit 2 = barrier
+    std::uint32_t draw[5]{};           // offset 16: VkDrawIndirectCommand / VkDrawIndexedIndirectCommand
+    std::uint32_t _pad0[3]{};
+    std::uint64_t index_address{};     // offset 48: VkBindIndexBufferIndirectCommandEXT
+    std::uint32_t index_size{};
+    std::uint32_t index_type{};        // VK_INDEX_TYPE_UINT16=0, VK_INDEX_TYPE_UINT32=1
+    std::uint32_t mesh_groups[3]{};    // offset 64: VkDrawMeshTasksIndirectCommandEXT
+    std::uint32_t _pad1{};
+    GpuIndirectVertexBinding vertex[max_vertex_buffers]{};   // offset 80: VkBindVertexBufferIndirectCommandEXT[0..7]
+    std::uint64_t pipeline_id{};       // offset 208
+    std::uint32_t object_threads[3]{}; // offset 216
+    std::uint32_t mesh_threads[3]{};   // offset 228
+    std::uint32_t vertex_mask{};       // offset 240
+    std::uint32_t _reserved[3]{};
+};
+struct alignas(16) GpuIndirectComputeCommand {
+    std::uint32_t kind{};              // 0=none, 1=threadgroups, 2=threads
+    std::uint32_t flags{};             // bit 0 = barrier
+    std::uint32_t pipeline_index{};
+    std::uint32_t _pad0{};
+    std::uint32_t dispatch[3]{};       // offset 16: VkDispatchIndirectCommand
+    std::uint32_t _pad1{};
+    std::uint32_t grid[3]{};           // offset 32: KernelPushConstants::threads_per_grid[3]
+    std::uint32_t non_uniform{};       // offset 44: KernelPushConstants::non_uniform
+    std::uint32_t threads[3]{};        // offset 48: threads_per_threadgroup
+    std::uint32_t _pad2{};
+};
+static_assert(sizeof(GpuIndirectVertexBinding) == 16);
+static_assert(sizeof(GpuIndirectRenderCommand) == 256);
+static_assert(sizeof(GpuIndirectComputeCommand) == 64);
+
 class IndirectCommandBuffer {
 public:
+    struct DgcState;
     // MTLIndirectCommandType bits (1..8 draw/patch, 128/256 drawMeshThreadgroups/Threads, 32/64 compute).
     static constexpr std::uint32_t render_types = 1 | 2 | 4 | 8 | 128 | 256, compute_types = 32 | 64;
-    IndirectCommandBuffer(std::uint32_t types, std::uint32_t count, bool inherit_pipeline, bool inherit_buffers)
-        : command_types(types), inherit_pipeline(inherit_pipeline), inherit_buffers(inherit_buffers) {
-        if (types & render_types) render.resize(count);
-        if (types & compute_types) compute.resize(count);
-    }
+    IndirectCommandBuffer(std::uint32_t types, std::uint32_t count, bool inherit_pipeline, bool inherit_buffers,
+                          ResourceOptions options = {});
+    ~IndirectCommandBuffer();
+    IndirectCommandBuffer(const IndirectCommandBuffer&) = delete;
+    IndirectCommandBuffer& operator=(const IndirectCommandBuffer&) = delete;
     const std::uint32_t command_types;
     const bool inherit_pipeline, inherit_buffers;
+    const ResourceOptions resource_options;
     mutable std::mutex mutex;
     std::vector<IndirectRenderCommand> render;
     std::vector<IndirectComputeCommand> compute;
+    // Lazily created zero-initialized GPU backing buffer for MSL command_buffer encoding.
+    std::shared_ptr<Buffer> gpu_buffer;
+    bool gpu_encoded{};
+    std::array<std::uint32_t, 3> compute_threads_hint{0, 0, 0};
+    mutable std::unique_ptr<DgcState> dgc;
+    [[nodiscard]] bool is_render() const noexcept { return (command_types & render_types) != 0; }
+    [[nodiscard]] std::uint32_t slot_stride() const noexcept {
+        return static_cast<std::uint32_t>(is_render() ? sizeof(GpuIndirectRenderCommand) : sizeof(GpuIndirectComputeCommand));
+    }
     [[nodiscard]] std::uint32_t size() const noexcept {
         return static_cast<std::uint32_t>(std::max(render.size(), compute.size()));
     }
-    // resetWithRange: / -[MTLBlitCommandEncoder resetCommandsInBuffer:withRange:].
+    // Allocates (and zero-initializes) `gpu_buffer` if absent and returns it.
+    [[nodiscard]] std::shared_ptr<Buffer> ensure_gpu_buffer(const std::shared_ptr<Device>& device);
+    // Allocates `gpu_buffer`, marks the ICB as GPU-encoded, and returns its device address.
+    [[nodiscard]] std::uint64_t gpu_resource_id(const std::shared_ptr<Device>& device);
+    // resetWithRange: (CPU-side; blit encoder uses CommandBuffer::reset_commands).
     void reset(std::uint32_t first, std::uint32_t count);
-    // -[MTLBlitCommandEncoder copyIndirectCommandBuffer:sourceRange:destination:destinationIndex:].
+    // CPU-side copy (blit encoder uses CommandBuffer::copy_commands).
     void copy_to(IndirectCommandBuffer& destination, std::uint32_t first, std::uint32_t count, std::uint32_t at) const;
 };
 

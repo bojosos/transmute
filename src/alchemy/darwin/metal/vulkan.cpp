@@ -127,6 +127,17 @@ void load_device(VulkanFunctions& table, VkDevice device) {
     ALCHEMY_VK_OPT(vkCmdDrawMeshTasksEXT)
     ALCHEMY_VK_OPT(vkCmdDrawMeshTasksIndirectEXT)
 #endif
+#ifdef VK_EXT_DEVICE_GENERATED_COMMANDS_EXTENSION_NAME
+    ALCHEMY_VK_OPT(vkGetGeneratedCommandsMemoryRequirementsEXT)
+    ALCHEMY_VK_OPT(vkCmdPreprocessGeneratedCommandsEXT)
+    ALCHEMY_VK_OPT(vkCmdExecuteGeneratedCommandsEXT)
+    ALCHEMY_VK_OPT(vkCreateIndirectCommandsLayoutEXT)
+    ALCHEMY_VK_OPT(vkDestroyIndirectCommandsLayoutEXT)
+    ALCHEMY_VK_OPT(vkCreateIndirectExecutionSetEXT)
+    ALCHEMY_VK_OPT(vkDestroyIndirectExecutionSetEXT)
+    ALCHEMY_VK_OPT(vkUpdateIndirectExecutionSetPipelineEXT)
+    ALCHEMY_VK_OPT(vkUpdateIndirectExecutionSetShaderEXT)
+#endif
 #undef ALCHEMY_VK_OPT
 }
 

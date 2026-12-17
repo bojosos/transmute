@@ -8,11 +8,13 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <cstddef>
 #include <cstdlib>
 #include <cstring>
-#include <sstream>
 #include <iostream>
+#include <sstream>
 #include <stdexcept>
+#include <tuple>
 
 // Metal command buffers and encoders on Vulkan. See commands.hpp.
 namespace alchemy::metal {
@@ -2044,12 +2046,181 @@ void CommandBuffer::draw_patches(const PatchDraw& draw) {
     }
 }
 
+static_assert(offsetof(GpuIndirectRenderCommand, draw) == 16);
+static_assert(offsetof(GpuIndirectRenderCommand, index_address) == 48);
+static_assert(offsetof(GpuIndirectRenderCommand, index_size) == 56);
+static_assert(offsetof(GpuIndirectRenderCommand, index_type) == 60);
+static_assert(offsetof(GpuIndirectRenderCommand, mesh_groups) == 64);
+static_assert(offsetof(GpuIndirectRenderCommand, vertex) == 80);
+static_assert(sizeof(VkDrawIndirectCommand) == 16);
+static_assert(sizeof(VkDrawIndexedIndirectCommand) == 20);
+static_assert(offsetof(GpuIndirectComputeCommand, dispatch) == 16);
+static_assert(offsetof(GpuIndirectComputeCommand, grid) == 32);
+static_assert(offsetof(GpuIndirectComputeCommand, non_uniform) == 44);
+static_assert(offsetof(GpuIndirectComputeCommand, threads) == 48);
+static_assert(sizeof(VkDispatchIndirectCommand) == 12);
+static_assert(sizeof(KernelPushConstants) == 16);
+#if defined(VK_EXT_DEVICE_GENERATED_COMMANDS_EXTENSION_NAME) && defined(VK_KHR_MAINTENANCE_5_EXTENSION_NAME)
+static_assert(sizeof(VkBindVertexBufferIndirectCommandEXT) == sizeof(GpuIndirectVertexBinding));
+static_assert(offsetof(VkBindVertexBufferIndirectCommandEXT, bufferAddress) == offsetof(GpuIndirectVertexBinding, address));
+static_assert(offsetof(VkBindVertexBufferIndirectCommandEXT, size) == offsetof(GpuIndirectVertexBinding, size));
+static_assert(offsetof(VkBindVertexBufferIndirectCommandEXT, stride) == offsetof(GpuIndirectVertexBinding, stride));
+static_assert(sizeof(VkBindIndexBufferIndirectCommandEXT) == 16);
+static_assert(offsetof(VkBindIndexBufferIndirectCommandEXT, bufferAddress) == 0);
+static_assert(offsetof(VkBindIndexBufferIndirectCommandEXT, size) == 8);
+static_assert(offsetof(VkBindIndexBufferIndirectCommandEXT, indexType) == 12);
+#endif
+
+namespace {
+
+#if defined(VK_EXT_DEVICE_GENERATED_COMMANDS_EXTENSION_NAME) && defined(VK_KHR_MAINTENANCE_5_EXTENSION_NAME)
+struct DgcPreprocessBuffer {
+    Device* owner{};
+    VkBuffer buffer{};
+    Allocation memory;
+    VkDeviceAddress address{};
+    VkDeviceSize size{};
+    ~DgcPreprocessBuffer() {
+        if (!owner) return;
+        Device* d = owner;
+        auto b = buffer;
+        auto m = memory;
+        d->defer([d, b, m]() mutable {
+            if (b) d->vk.vkDestroyBuffer(d->device, b, nullptr);
+            d->free(m);
+        });
+    }
+};
+
+std::shared_ptr<DgcPreprocessBuffer> allocate_dgc_preprocess(Device& d, const VkMemoryRequirements& req) {
+    auto out = std::make_shared<DgcPreprocessBuffer>();
+    out->owner = &d;
+    VkBufferUsageFlags2CreateInfoKHR usage2{VK_STRUCTURE_TYPE_BUFFER_USAGE_FLAGS_2_CREATE_INFO_KHR};
+    usage2.usage = VK_BUFFER_USAGE_2_PREPROCESS_BUFFER_BIT_EXT | VK_BUFFER_USAGE_2_INDIRECT_BUFFER_BIT_KHR |
+                   VK_BUFFER_USAGE_2_SHADER_DEVICE_ADDRESS_BIT_KHR;
+    VkBufferCreateInfo info{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};
+    info.pNext = &usage2;
+    info.size = std::max<VkDeviceSize>(req.size, 4);
+    info.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+    check(d.vk.vkCreateBuffer(d.device, &info, nullptr, &out->buffer), "vkCreateBuffer(dgc preprocess)");
+    VkMemoryRequirements buf_req{};
+    d.vk.vkGetBufferMemoryRequirements(d.device, out->buffer, &buf_req);
+    buf_req.alignment = std::max(buf_req.alignment, req.alignment);
+    if (req.memoryTypeBits) buf_req.memoryTypeBits &= req.memoryTypeBits;
+    out->memory = d.allocate(buf_req, MemoryKind::device_local, false);
+    check(d.vk.vkBindBufferMemory(d.device, out->buffer, out->memory.memory, out->memory.offset),
+          "vkBindBufferMemory(dgc preprocess)");
+    VkBufferDeviceAddressInfo addr{VK_STRUCTURE_TYPE_BUFFER_DEVICE_ADDRESS_INFO};
+    addr.buffer = out->buffer;
+    out->address = d.vk.vkGetBufferDeviceAddress(d.device, &addr);
+    out->size = info.size;
+    return out;
+}
+#endif
+
+} // namespace
+
+struct IndirectCommandBuffer::DgcState {
+    Device* owner{};
+#if defined(VK_EXT_DEVICE_GENERATED_COMMANDS_EXTENSION_NAME) && defined(VK_KHR_MAINTENANCE_5_EXTENSION_NAME)
+    struct Key {
+        VkPipelineLayout layout{};
+        VkShaderStageFlags stages{};
+        std::uint32_t token_kind{};
+        std::uint32_t vertex_mask{};
+        bool push_constants{};
+        bool operator<(const Key& other) const noexcept {
+            return std::tie(layout, stages, token_kind, vertex_mask, push_constants) <
+                   std::tie(other.layout, other.stages, other.token_kind, other.vertex_mask, other.push_constants);
+        }
+    };
+    struct Entry {
+        VkIndirectCommandsLayoutEXT layout{};
+        std::weak_ptr<void> lifetime;
+    };
+    std::map<Key, Entry> layouts;
+    void clear() {
+        if (!owner || layouts.empty()) return;
+        std::vector<VkIndirectCommandsLayoutEXT> dead;
+        dead.reserve(layouts.size());
+        for (const auto& [_, entry] : layouts)
+            if (entry.layout) dead.push_back(entry.layout);
+        layouts.clear();
+        if (!dead.empty()) {
+            Device* d = owner;
+            d->defer([d, dead = std::move(dead)] {
+                for (const auto icl : dead) d->vk.vkDestroyIndirectCommandsLayoutEXT(d->device, icl, nullptr);
+            });
+        }
+    }
+    void prune_expired() {
+        if (!owner) return;
+        std::vector<VkIndirectCommandsLayoutEXT> dead;
+        for (auto it = layouts.begin(); it != layouts.end();) {
+            if (it->second.lifetime.expired()) {
+                if (it->second.layout) dead.push_back(it->second.layout);
+                it = layouts.erase(it);
+            } else {
+                ++it;
+            }
+        }
+        if (!dead.empty()) {
+            Device* d = owner;
+            d->defer([d, dead = std::move(dead)] {
+                for (const auto icl : dead) d->vk.vkDestroyIndirectCommandsLayoutEXT(d->device, icl, nullptr);
+            });
+        }
+    }
+#endif
+};
+
+IndirectCommandBuffer::IndirectCommandBuffer(std::uint32_t types, std::uint32_t count, bool inherit_pipeline,
+                                             bool inherit_buffers, ResourceOptions options)
+    : command_types(types), inherit_pipeline(inherit_pipeline), inherit_buffers(inherit_buffers),
+      resource_options(options) {
+    if (types & render_types) render.resize(count);
+    if (types & compute_types) compute.resize(count);
+}
+
+IndirectCommandBuffer::~IndirectCommandBuffer() {
+#if defined(VK_EXT_DEVICE_GENERATED_COMMANDS_EXTENSION_NAME) && defined(VK_KHR_MAINTENANCE_5_EXTENSION_NAME)
+    if (dgc) dgc->clear();
+#endif
+}
+
+std::shared_ptr<Buffer> IndirectCommandBuffer::ensure_gpu_buffer(const std::shared_ptr<Device>& device) {
+    std::lock_guard lock(mutex);
+    if (!gpu_buffer) {
+        const auto bytes = std::max<VkDeviceSize>(4, VkDeviceSize{size()} * slot_stride());
+        gpu_buffer = Buffer::create(device, bytes, resource_options);
+        if (auto* ptr = gpu_buffer->contents()) {
+            std::memset(ptr, 0, static_cast<std::size_t>(bytes));
+        } else {
+            device->immediate([&](VkCommandBuffer cmd) {
+                device->vk.vkCmdFillBuffer(cmd, gpu_buffer->buffer, 0, bytes, 0);
+            });
+        }
+    }
+    return gpu_buffer;
+}
+
+std::uint64_t IndirectCommandBuffer::gpu_resource_id(const std::shared_ptr<Device>& device) {
+    const auto buffer = ensure_gpu_buffer(device);
+    std::lock_guard lock(mutex);
+    gpu_encoded = true;
+    return buffer->address;
+}
+
 void IndirectCommandBuffer::reset(std::uint32_t first, std::uint32_t count) {
     std::lock_guard lock(mutex);
     if (std::uint64_t{first} + count > size()) throw std::runtime_error("Metal indirect command range is outside the buffer");
     for (std::uint32_t i = first; i < first + count; ++i) {
         if (i < render.size()) render[i] = {};
         if (i < compute.size()) compute[i] = {};
+    }
+    if (gpu_buffer && gpu_buffer->contents() && count) {
+        const auto stride = std::uint64_t{slot_stride()};
+        std::memset(gpu_buffer->contents() + std::uint64_t{first} * stride, 0, std::uint64_t{count} * stride);
     }
 }
 
@@ -2065,6 +2236,11 @@ void IndirectCommandBuffer::copy_to(IndirectCommandBuffer& destination, std::uin
             if (first + i < render_copy.size() && at + i < render.size()) destination.render[at + i] = render_copy[first + i];
             if (first + i < compute_copy.size() && at + i < compute.size()) destination.compute[at + i] = compute_copy[first + i];
         }
+        if (gpu_buffer && gpu_buffer->contents() && count) {
+            const auto stride = std::uint64_t{slot_stride()};
+            std::memmove(gpu_buffer->contents() + std::uint64_t{at} * stride,
+                         gpu_buffer->contents() + std::uint64_t{first} * stride, std::uint64_t{count} * stride);
+        }
         return;
     }
     std::scoped_lock lock(mutex, destination.mutex);
@@ -2072,9 +2248,386 @@ void IndirectCommandBuffer::copy_to(IndirectCommandBuffer& destination, std::uin
         if (first + i < render.size() && at + i < destination.render.size()) destination.render[at + i] = render[first + i];
         if (first + i < compute.size() && at + i < destination.compute.size()) destination.compute[at + i] = compute[first + i];
     }
+    if (gpu_buffer && gpu_buffer->contents() && destination.gpu_buffer && destination.gpu_buffer->contents() && count &&
+        slot_stride() == destination.slot_stride()) {
+        const auto stride = std::uint64_t{slot_stride()};
+        std::memcpy(destination.gpu_buffer->contents() + std::uint64_t{at} * stride,
+                    gpu_buffer->contents() + std::uint64_t{first} * stride, std::uint64_t{count} * stride);
+    }
+    if (gpu_encoded) destination.gpu_encoded = true;
+}
+
+void CommandBuffer::reset_commands(IndirectCommandBuffer& commands, std::uint32_t first, std::uint32_t count) {
+    require(EncoderKind::blit, "resetCommandsInBuffer:withRange:");
+    commands.reset(first, count);
+    std::shared_ptr<Buffer> gpu;
+    {
+        std::lock_guard lock(commands.mutex);
+        gpu = commands.gpu_buffer;
+    }
+    if (gpu && count) {
+        const auto stride = std::uint64_t{commands.slot_stride()};
+        fill_buffer(gpu, std::uint64_t{first} * stride, std::uint64_t{count} * stride, 0);
+    }
+}
+
+void CommandBuffer::copy_commands(const IndirectCommandBuffer& source, std::uint32_t first, std::uint32_t count,
+                                  IndirectCommandBuffer& destination, std::uint32_t at) {
+    require(EncoderKind::blit, "copyIndirectCommandBuffer:sourceRange:destination:destinationIndex:");
+    source.copy_to(destination, first, count, at);
+    std::shared_ptr<Buffer> src_gpu;
+    bool src_encoded{}, dst_encoded{};
+    {
+        if (&source == &destination) {
+            std::lock_guard lock(source.mutex);
+            src_gpu = source.gpu_buffer;
+            src_encoded = dst_encoded = source.gpu_encoded;
+        } else {
+            std::scoped_lock lock(source.mutex, destination.mutex);
+            src_gpu = source.gpu_buffer;
+            src_encoded = source.gpu_encoded;
+            dst_encoded = destination.gpu_encoded;
+        }
+    }
+    if (!count || (!src_encoded && !dst_encoded)) return;
+    if (!src_gpu || source.slot_stride() != destination.slot_stride())
+        throw std::runtime_error("Alchemy Metal: copyIndirectCommandBuffer: mismatched or unbacked GPU indirect command buffers");
+    const auto dst_gpu = destination.ensure_gpu_buffer(device);
+    const auto stride = std::uint64_t{source.slot_stride()};
+    copy_buffer(src_gpu, std::uint64_t{first} * stride, dst_gpu, std::uint64_t{at} * stride, std::uint64_t{count} * stride);
+    if (src_encoded && &source != &destination) {
+        std::lock_guard lock(destination.mutex);
+        destination.gpu_encoded = true;
+    }
+}
+
+void CommandBuffer::execute_gpu_commands(const IndirectCommandBuffer& commands, std::uint32_t first, std::uint32_t max_count,
+                                         const std::shared_ptr<Buffer>& count_buffer, std::uint64_t count_offset) {
+    if (!max_count) return;
+    if (std::uint64_t{first} + max_count > commands.size())
+        throw std::runtime_error("executeCommandsInBuffer: the range is outside the indirect command buffer");
+    if (!commands.inherit_pipeline)
+        throw std::runtime_error("Alchemy Metal: GPU-encoded indirect command buffers with inheritPipelineState=NO require indirect execution sets (not yet wired)");
+    std::shared_ptr<Buffer> gpu;
+    std::array<std::uint32_t, 3> threads_hint{0, 0, 0};
+    {
+        std::lock_guard lock(commands.mutex);
+        gpu = commands.gpu_buffer;
+        threads_hint = commands.compute_threads_hint;
+    }
+    if (!gpu) throw std::runtime_error("Alchemy Metal: GPU-encoded indirect command buffer has no backing GPU buffer");
+    retain(gpu);
+    if (count_buffer) retain(count_buffer);
+    const auto stride = commands.slot_stride();
+
+#if defined(VK_EXT_DEVICE_GENERATED_COMMANDS_EXTENSION_NAME) && defined(VK_KHR_MAINTENANCE_5_EXTENSION_NAME)
+    const auto dispatch_dgc = [&](VkShaderStageFlags stages, std::uint32_t token_kind, std::uint32_t vertex_mask,
+                                  bool push_constants, VkPipeline pipeline, VkPipelineLayout pipeline_layout,
+                                  const std::shared_ptr<void>& owner_lifetime) {
+        if ((device->dgc_properties.supportedIndirectCommandsShaderStages & stages) != stages)
+            throw std::runtime_error("Alchemy Metal: VK_EXT_device_generated_commands does not support the required shader stages on " +
+                                     device->profile().name);
+        if (stride > device->dgc_properties.maxIndirectCommandsIndirectStride)
+            throw std::runtime_error("Alchemy Metal: GPU indirect command stride exceeds maxIndirectCommandsIndirectStride");
+        if (max_count > device->dgc_properties.maxIndirectSequenceCount)
+            throw std::runtime_error("Alchemy Metal: GPU indirect command count exceeds maxIndirectSequenceCount");
+        VkIndirectCommandsLayoutEXT icl{};
+        {
+            std::lock_guard lock(commands.mutex);
+            if (!commands.dgc) {
+                commands.dgc = std::make_unique<IndirectCommandBuffer::DgcState>();
+                commands.dgc->owner = device.get();
+            }
+            commands.dgc->prune_expired();
+            const IndirectCommandBuffer::DgcState::Key key{pipeline_layout, stages, token_kind, vertex_mask, push_constants};
+            if (const auto found = commands.dgc->layouts.find(key); found != commands.dgc->layouts.end()) {
+                icl = found->second.layout;
+            } else {
+                std::vector<VkIndirectCommandsLayoutTokenEXT> tokens;
+                std::array<VkIndirectCommandsVertexBufferTokenEXT, GpuIndirectRenderCommand::max_vertex_buffers> vb_tokens{};
+                VkIndirectCommandsIndexBufferTokenEXT ib_token{VK_INDIRECT_COMMANDS_INPUT_MODE_VULKAN_INDEX_BUFFER_EXT};
+                VkIndirectCommandsPushConstantTokenEXT pc_token{{VK_SHADER_STAGE_COMPUTE_BIT, 0, msl::kernel_push_constant_size}};
+                if (token_kind == 1 || token_kind == 2) {
+                    for (std::uint32_t b = 0; b < GpuIndirectRenderCommand::max_vertex_buffers; ++b) {
+                        if (!(vertex_mask & (1U << b))) continue;
+                        vb_tokens[b].vertexBindingUnit = b;
+                        VkIndirectCommandsLayoutTokenEXT tok{VK_STRUCTURE_TYPE_INDIRECT_COMMANDS_LAYOUT_TOKEN_EXT};
+                        tok.type = VK_INDIRECT_COMMANDS_TOKEN_TYPE_VERTEX_BUFFER_EXT;
+                        tok.data.pVertexBuffer = &vb_tokens[b];
+                        tok.offset = static_cast<std::uint32_t>(offsetof(GpuIndirectRenderCommand, vertex) +
+                                                                b * sizeof(GpuIndirectVertexBinding));
+                        tokens.push_back(tok);
+                    }
+                }
+                if (token_kind == 2) {
+                    VkIndirectCommandsLayoutTokenEXT tok{VK_STRUCTURE_TYPE_INDIRECT_COMMANDS_LAYOUT_TOKEN_EXT};
+                    tok.type = VK_INDIRECT_COMMANDS_TOKEN_TYPE_INDEX_BUFFER_EXT;
+                    tok.data.pIndexBuffer = &ib_token;
+                    tok.offset = static_cast<std::uint32_t>(offsetof(GpuIndirectRenderCommand, index_address));
+                    tokens.push_back(tok);
+                }
+                if (push_constants) {
+                    VkIndirectCommandsLayoutTokenEXT tok{VK_STRUCTURE_TYPE_INDIRECT_COMMANDS_LAYOUT_TOKEN_EXT};
+                    tok.type = VK_INDIRECT_COMMANDS_TOKEN_TYPE_PUSH_CONSTANT_EXT;
+                    tok.data.pPushConstant = &pc_token;
+                    tok.offset = static_cast<std::uint32_t>(offsetof(GpuIndirectComputeCommand, grid));
+                    tokens.push_back(tok);
+                }
+                VkIndirectCommandsLayoutTokenEXT exec{VK_STRUCTURE_TYPE_INDIRECT_COMMANDS_LAYOUT_TOKEN_EXT};
+                if (token_kind == 1) {
+                    exec.type = VK_INDIRECT_COMMANDS_TOKEN_TYPE_DRAW_EXT;
+                    exec.offset = static_cast<std::uint32_t>(offsetof(GpuIndirectRenderCommand, draw));
+                } else if (token_kind == 2) {
+                    exec.type = VK_INDIRECT_COMMANDS_TOKEN_TYPE_DRAW_INDEXED_EXT;
+                    exec.offset = static_cast<std::uint32_t>(offsetof(GpuIndirectRenderCommand, draw));
+                } else if (token_kind == 3) {
+#ifdef VK_EXT_MESH_SHADER_EXTENSION_NAME
+                    exec.type = VK_INDIRECT_COMMANDS_TOKEN_TYPE_DRAW_MESH_TASKS_EXT;
+                    exec.offset = static_cast<std::uint32_t>(offsetof(GpuIndirectRenderCommand, mesh_groups));
+#else
+                    throw std::runtime_error("Alchemy Metal: GPU-encoded mesh indirect draws require VK_EXT_mesh_shader");
+#endif
+                } else {
+                    exec.type = VK_INDIRECT_COMMANDS_TOKEN_TYPE_DISPATCH_EXT;
+                    exec.offset = static_cast<std::uint32_t>(offsetof(GpuIndirectComputeCommand, dispatch));
+                }
+                tokens.push_back(exec);
+                VkIndirectCommandsLayoutCreateInfoEXT info{VK_STRUCTURE_TYPE_INDIRECT_COMMANDS_LAYOUT_CREATE_INFO_EXT};
+                info.shaderStages = stages;
+                info.indirectStride = stride;
+                info.pipelineLayout = pipeline_layout;
+                info.tokenCount = static_cast<std::uint32_t>(tokens.size());
+                info.pTokens = tokens.data();
+                check(device->vk.vkCreateIndirectCommandsLayoutEXT(device->device, &info, nullptr, &icl),
+                      "vkCreateIndirectCommandsLayoutEXT");
+                commands.dgc->layouts.emplace(key, IndirectCommandBuffer::DgcState::Entry{icl, owner_lifetime});
+            }
+        }
+        VkGeneratedCommandsPipelineInfoEXT pipe_info{VK_STRUCTURE_TYPE_GENERATED_COMMANDS_PIPELINE_INFO_EXT};
+        pipe_info.pipeline = pipeline;
+        VkGeneratedCommandsMemoryRequirementsInfoEXT mem_info{VK_STRUCTURE_TYPE_GENERATED_COMMANDS_MEMORY_REQUIREMENTS_INFO_EXT};
+        mem_info.pNext = &pipe_info;
+        mem_info.indirectCommandsLayout = icl;
+        mem_info.maxSequenceCount = max_count;
+        mem_info.maxDrawCount = 1;
+        VkMemoryRequirements2 req{VK_STRUCTURE_TYPE_MEMORY_REQUIREMENTS_2};
+        device->vk.vkGetGeneratedCommandsMemoryRequirementsEXT(device->device, &mem_info, &req);
+        std::shared_ptr<DgcPreprocessBuffer> preprocess;
+        if (req.memoryRequirements.size > 0) {
+            preprocess = allocate_dgc_preprocess(*device, req.memoryRequirements);
+            retain(preprocess);
+        }
+        VkGeneratedCommandsInfoEXT gen{VK_STRUCTURE_TYPE_GENERATED_COMMANDS_INFO_EXT};
+        gen.shaderStages = stages;
+        gen.indirectCommandsLayout = icl;
+        gen.indirectAddress = gpu->address + std::uint64_t{first} * stride;
+        gen.indirectAddressSize = std::uint64_t{max_count} * stride;
+        gen.preprocessAddress = preprocess ? preprocess->address : 0;
+        gen.preprocessSize = preprocess ? preprocess->size : 0;
+        gen.maxSequenceCount = max_count;
+        gen.sequenceCountAddress = count_buffer ? (count_buffer->address + count_offset) : 0;
+        gen.maxDrawCount = 1;
+        device->vk.vkCmdExecuteGeneratedCommandsEXT(current_, VK_FALSE, &gen);
+    };
+#else
+    (void)count_offset;
+#endif
+
+    if (encoder_ == EncoderKind::render) {
+        if (!commands.is_render())
+            throw std::runtime_error("executeCommandsInBuffer: compute indirect command buffer used in a render encoder");
+        const auto types = commands.command_types;
+        if (types & (4U | 8U))
+            throw std::runtime_error("Alchemy Metal: GPU-encoded patch indirect draws are not supported");
+        std::uint32_t kind{};
+        const auto* mapped = reinterpret_cast<const GpuIndirectRenderCommand*>(gpu->contents());
+        if (types == 1U) kind = 1;
+        else if (types == 2U) kind = 2;
+        else if ((types & ~(128U | 256U)) == 0) kind = 3;
+        else if (mapped && !count_buffer) {
+            for (std::uint32_t i = 0; i < max_count; ++i) {
+                const auto k = mapped[first + i].kind;
+                if (!k) continue;
+                const auto norm = (k == 4U) ? 3U : k;
+                if (!kind) kind = norm;
+                else if (kind != norm)
+                    throw std::runtime_error("Alchemy Metal: GPU-encoded indirect command buffers with mixed draw types in one range are not supported");
+            }
+            if (!kind) {
+                if (types & 1U) kind = 1;
+                else if (types & 2U) kind = 2;
+                else kind = 3;
+            }
+        } else {
+            throw std::runtime_error("Alchemy Metal: GPU-encoded indirect command buffer must use a single command type bit (draw, drawIndexed, or drawMesh)");
+        }
+        if (kind == 1 || kind == 2) {
+            if (!render_pipeline_) throw std::runtime_error("Metal GPU indirect draw without a render pipeline state");
+            std::uint32_t primitive = render_pipeline_->descriptor.topology_class == 1 ? 0U
+                                    : render_pipeline_->descriptor.topology_class == 2 ? 1U : 3U;
+            if (mapped) {
+                for (std::uint32_t i = 0; i < max_count; ++i) {
+                    if (mapped[first + i].kind && mapped[first + i].primitive <= 4U) {
+                        primitive = mapped[first + i].primitive;
+                        break;
+                    }
+                }
+            }
+            std::uint32_t vertex_mask{};
+            if (!commands.inherit_buffers) {
+                if (!device->device_generated_commands)
+                    throw std::runtime_error("Alchemy Metal: GPU-encoded indirect command buffers with inheritBuffers=NO require VK_EXT_device_generated_commands");
+                for (const auto binding : render_pipeline_->vertex_bindings) {
+                    if (binding >= GpuIndirectRenderCommand::max_vertex_buffers)
+                        throw std::runtime_error("Alchemy Metal: GPU-encoded indirect vertex buffer binding exceeds supported limit (8)");
+                    vertex_mask |= (1U << binding);
+                }
+            }
+            flush_render(primitive);
+#if defined(VK_EXT_DEVICE_GENERATED_COMMANDS_EXTENSION_NAME) && defined(VK_KHR_MAINTENANCE_5_EXTENSION_NAME)
+            if (device->device_generated_commands) {
+                dispatch_dgc(VK_SHADER_STAGE_VERTEX_BIT, kind, vertex_mask, false, bound_pipeline_, bound_layout_, render_pipeline_);
+                return;
+            }
+#endif
+            (void)vertex_mask;
+            if (kind == 2)
+                throw std::runtime_error("Alchemy Metal: GPU-encoded indexed indirect draws require VK_EXT_device_generated_commands (unavailable on " +
+                                         device->profile().name + ")");
+            const auto draw_offset = std::uint64_t{first} * stride + offsetof(GpuIndirectRenderCommand, draw);
+            if (device->features10.multiDrawIndirect) {
+                device->vk.vkCmdDrawIndirect(current_, gpu->buffer, draw_offset, max_count, stride);
+            } else {
+                for (std::uint32_t i = 0; i < max_count; ++i)
+                    device->vk.vkCmdDrawIndirect(current_, gpu->buffer, draw_offset + std::uint64_t{i} * stride, 1, stride);
+            }
+            return;
+        }
+        // Mesh indirect commands (kind == 3).
+#ifndef VK_EXT_MESH_SHADER_EXTENSION_NAME
+        throw std::runtime_error("Alchemy Metal: GPU-encoded mesh indirect draws require VK_EXT_mesh_shader");
+#else
+        if (!mesh_pipeline_) throw std::runtime_error("Metal GPU indirect mesh draw without a mesh render pipeline state");
+        if (!commands.inherit_buffers)
+            throw std::runtime_error("Alchemy Metal: GPU-encoded mesh indirect command buffers with inheritBuffers=NO are not supported (shader argument-table updates are not wired)");
+        if (!device->mesh_shader) throw std::runtime_error("Alchemy Metal: GPU-encoded mesh indirect draws require VK_EXT_mesh_shader");
+        std::array<std::uint32_t, 3> obj_threads{1, 1, 1}, mesh_threads{1, 1, 1};
+        if (mapped) {
+            for (std::uint32_t i = 0; i < max_count; ++i) {
+                const auto& slot = mapped[first + i];
+                if (slot.kind == 3U || slot.kind == 4U) {
+                    if (slot.mesh_threads[0] && slot.mesh_threads[1] && slot.mesh_threads[2])
+                        mesh_threads = {slot.mesh_threads[0], slot.mesh_threads[1], slot.mesh_threads[2]};
+                    if (slot.object_threads[0] && slot.object_threads[1] && slot.object_threads[2])
+                        obj_threads = {slot.object_threads[0], slot.object_threads[1], slot.object_threads[2]};
+                    break;
+                }
+            }
+        }
+        flush_mesh_render(obj_threads, mesh_threads);
+#if defined(VK_EXT_DEVICE_GENERATED_COMMANDS_EXTENSION_NAME) && defined(VK_KHR_MAINTENANCE_5_EXTENSION_NAME)
+        if (device->device_generated_commands) {
+            const VkShaderStageFlags stages = mesh_pipeline_->descriptor.object
+                ? (VK_SHADER_STAGE_TASK_BIT_EXT | VK_SHADER_STAGE_MESH_BIT_EXT) : VK_SHADER_STAGE_MESH_BIT_EXT;
+            dispatch_dgc(stages, 3, 0, false, bound_pipeline_, bound_layout_, mesh_pipeline_);
+            return;
+        }
+#endif
+        if (!device->vk.vkCmdDrawMeshTasksIndirectEXT)
+            throw std::runtime_error("Alchemy Metal: GPU-encoded mesh indirect draws require VK_EXT_mesh_shader");
+        const auto mesh_offset = std::uint64_t{first} * stride + offsetof(GpuIndirectRenderCommand, mesh_groups);
+        if (device->features10.multiDrawIndirect) {
+            device->vk.vkCmdDrawMeshTasksIndirectEXT(current_, gpu->buffer, mesh_offset, max_count, stride);
+        } else {
+            for (std::uint32_t i = 0; i < max_count; ++i)
+                device->vk.vkCmdDrawMeshTasksIndirectEXT(current_, gpu->buffer, mesh_offset + std::uint64_t{i} * stride, 1, stride);
+        }
+        return;
+#endif
+    }
+
+    require(EncoderKind::compute, "executeCommandsInBuffer:");
+    if (commands.is_render())
+        throw std::runtime_error("executeCommandsInBuffer: render indirect command buffer used in a compute encoder");
+    if (!compute_pipeline_) throw std::runtime_error("Metal GPU indirect dispatch without a compute pipeline state");
+    if (!commands.inherit_buffers)
+        throw std::runtime_error("Alchemy Metal: GPU-encoded compute indirect command buffers with inheritBuffers=NO are not supported (shader argument-table updates are not wired)");
+    std::array<std::uint32_t, 3> threads{0, 0, 0};
+    if (threads_hint[0] && threads_hint[1] && threads_hint[2]) {
+        threads = threads_hint;
+    } else if (const auto* mapped = reinterpret_cast<const GpuIndirectComputeCommand*>(gpu->contents())) {
+        for (std::uint32_t i = 0; i < max_count; ++i) {
+            const auto& slot = mapped[first + i];
+            if (slot.kind && slot.threads[0] && slot.threads[1] && slot.threads[2]) {
+                threads = {slot.threads[0], slot.threads[1], slot.threads[2]};
+                break;
+            }
+        }
+    }
+    if (!threads[0] || !threads[1] || !threads[2]) threads = compute_pipeline_->last_threads();
+    flush_compute(threads, {0, 0, 0}, false);
+#if defined(VK_EXT_DEVICE_GENERATED_COMMANDS_EXTENSION_NAME) && defined(VK_KHR_MAINTENANCE_5_EXTENSION_NAME)
+    if (device->device_generated_commands) {
+        barrier(VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_2_TRANSFER_BIT,
+                VK_ACCESS_2_SHADER_WRITE_BIT | VK_ACCESS_2_TRANSFER_WRITE_BIT,
+                VK_PIPELINE_STAGE_2_COMMAND_PREPROCESS_BIT_EXT | VK_PIPELINE_STAGE_2_DRAW_INDIRECT_BIT,
+                VK_ACCESS_2_COMMAND_PREPROCESS_READ_BIT_EXT | VK_ACCESS_2_INDIRECT_COMMAND_READ_BIT);
+        dispatch_dgc(VK_SHADER_STAGE_COMPUTE_BIT, 4, 0, true, bound_pipeline_, bound_layout_, compute_pipeline_);
+        return;
+    }
+#endif
+    const auto dispatch_offset = std::uint64_t{first} * stride + offsetof(GpuIndirectComputeCommand, dispatch);
+    for (std::uint32_t i = 0; i < max_count; ++i) {
+        if (!concurrent_ && i > 0)
+            barrier(VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_WRITE_BIT,
+                    VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_2_DRAW_INDIRECT_BIT,
+                    VK_ACCESS_2_SHADER_READ_BIT | VK_ACCESS_2_SHADER_WRITE_BIT | VK_ACCESS_2_INDIRECT_COMMAND_READ_BIT);
+        device->vk.vkCmdDispatchIndirect(current_, gpu->buffer, dispatch_offset + std::uint64_t{i} * stride);
+    }
+}
+
+void CommandBuffer::execute_commands_indirect(const IndirectCommandBuffer& commands, const std::shared_ptr<Buffer>& range_buffer,
+                                              std::uint64_t range_offset) {
+    if (!range_buffer || range_offset + 8 > range_buffer->length)
+        throw std::runtime_error("Alchemy Metal: executeCommandsInBuffer:indirectBuffer: range buffer is nil or too small");
+    bool is_gpu{};
+    {
+        std::lock_guard lock(commands.mutex);
+        is_gpu = commands.gpu_encoded && commands.gpu_buffer != nullptr;
+    }
+    if (is_gpu && device->device_generated_commands) {
+        std::uint32_t location{};
+        bool location_known{};
+        if (const auto* ptr = range_buffer->contents()) {
+            std::memcpy(&location, ptr + range_offset, 4);
+            location_known = true;
+        }
+        if (!location_known || location == 0) {
+            execute_gpu_commands(commands, 0, commands.size(), range_buffer, range_offset + 4);
+            return;
+        }
+    }
+    std::uint32_t range[2]{};
+    if (const auto* ptr = range_buffer->contents()) {
+        std::memcpy(range, ptr + range_offset, 8);
+    } else {
+        std::array<std::uint8_t, 8> bytes{};
+        range_buffer->read(range_offset, bytes);
+        std::memcpy(range, bytes.data(), 8);
+    }
+    execute_commands(commands, range[0], range[1]);
 }
 
 void CommandBuffer::execute_commands(const IndirectCommandBuffer& commands, std::uint32_t first, std::uint32_t count) {
+    bool is_gpu{};
+    {
+        std::lock_guard lock(commands.mutex);
+        is_gpu = commands.gpu_encoded && commands.gpu_buffer != nullptr;
+    }
+    if (is_gpu) {
+        execute_gpu_commands(commands, first, count, nullptr, 0);
+        return;
+    }
     std::lock_guard lock(commands.mutex);
     const auto bind = [&](Stage stage, std::uint32_t index, const IndirectBinding& binding) {
         if (!binding.buffer) return;
@@ -2179,10 +2732,17 @@ void CommandBuffer::execute_commands(const IndirectCommandBuffer& commands, std:
     threadgroup_memory_ = memory;
 }
 
-void CommandBuffer::memory_barrier(std::uint64_t) {    if (encoder_ == EncoderKind::compute) {
-        barrier(VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_WRITE_BIT,
-                VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_2_DRAW_INDIRECT_BIT,
-                VK_ACCESS_2_SHADER_READ_BIT | VK_ACCESS_2_SHADER_WRITE_BIT | VK_ACCESS_2_INDIRECT_COMMAND_READ_BIT);
+void CommandBuffer::memory_barrier(std::uint64_t) {
+    if (encoder_ == EncoderKind::compute) {
+        VkPipelineStageFlags2 dst_stage = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_2_DRAW_INDIRECT_BIT;
+        VkAccessFlags2 dst_access = VK_ACCESS_2_SHADER_READ_BIT | VK_ACCESS_2_SHADER_WRITE_BIT | VK_ACCESS_2_INDIRECT_COMMAND_READ_BIT;
+#if defined(VK_EXT_DEVICE_GENERATED_COMMANDS_EXTENSION_NAME) && defined(VK_KHR_MAINTENANCE_5_EXTENSION_NAME)
+        if (device->device_generated_commands) {
+            dst_stage |= VK_PIPELINE_STAGE_2_COMMAND_PREPROCESS_BIT_EXT;
+            dst_access |= VK_ACCESS_2_COMMAND_PREPROCESS_READ_BIT_EXT;
+        }
+#endif
+        barrier(VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_WRITE_BIT, dst_stage, dst_access);
         return;
     }
     require(EncoderKind::render, "memoryBarrierWithScope:");

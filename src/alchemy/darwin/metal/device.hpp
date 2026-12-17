@@ -143,9 +143,14 @@ public:
 #ifdef VK_EXT_SHADER_ATOMIC_FLOAT_EXTENSION_NAME
     VkPhysicalDeviceShaderAtomicFloatFeaturesEXT shader_atomic_float_features{};
 #endif
-    // Metal 3 inline ray tracing (VK_KHR_acceleration_structure + VK_KHR_ray_query)
-    // and mesh shaders (VK_EXT_mesh_shader).
+    // Metal 3 inline ray tracing (VK_KHR_acceleration_structure + VK_KHR_ray_query),
+    // mesh shaders (VK_EXT_mesh_shader), and GPU-encoded indirect command buffers
+    // (VK_EXT_device_generated_commands + VK_KHR_maintenance5).
     bool acceleration_structure{}, ray_query{}, mesh_shader{}, bindless_acceleration_structure{};
+    bool device_generated_commands{};
+#ifdef VK_EXT_DEVICE_GENERATED_COMMANDS_EXTENSION_NAME
+    VkPhysicalDeviceDeviceGeneratedCommandsPropertiesEXT dgc_properties{};
+#endif
     std::uint32_t timestamp_valid_bits{};           // of the queue family
     // The GPU's timestamp counter now, in the ticks timestamp queries write
     // (VK_KHR/EXT_calibrated_timestamps); nullopt without the extension.

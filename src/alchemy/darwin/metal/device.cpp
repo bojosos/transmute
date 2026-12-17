@@ -271,6 +271,16 @@ void Device::initialize(const DeviceOptions& options) {
 #else
     const bool want_mesh = false;
 #endif
+#if defined(VK_EXT_DEVICE_GENERATED_COMMANDS_EXTENSION_NAME) && defined(VK_KHR_MAINTENANCE_5_EXTENSION_NAME)
+    const bool want_dgc = contains(device_available, VK_KHR_MAINTENANCE_5_EXTENSION_NAME) &&
+                          contains(device_available, VK_EXT_DEVICE_GENERATED_COMMANDS_EXTENSION_NAME);
+    if (want_dgc) {
+        want_device(VK_KHR_MAINTENANCE_5_EXTENSION_NAME);
+        want_device(VK_EXT_DEVICE_GENERATED_COMMANDS_EXTENSION_NAME);
+    }
+#else
+    const bool want_dgc = false;
+#endif
     // [[stencil]] fragment outputs (SPV_EXT_shader_stencil_export).
     want_device(VK_EXT_SHADER_STENCIL_EXPORT_EXTENSION_NAME);
     // g3: IOSurface-backed textures copy straight into the surfaces' pages
@@ -297,6 +307,11 @@ void Device::initialize(const DeviceOptions& options) {
 #ifdef VK_EXT_MESH_SHADER_EXTENSION_NAME
     VkPhysicalDeviceMeshShaderFeaturesEXT supported_mesh{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MESH_SHADER_FEATURES_EXT};
 #endif
+#if defined(VK_EXT_DEVICE_GENERATED_COMMANDS_EXTENSION_NAME) && defined(VK_KHR_MAINTENANCE_5_EXTENSION_NAME)
+    VkPhysicalDeviceMaintenance5FeaturesKHR supported_maint5{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MAINTENANCE_5_FEATURES_KHR};
+    VkPhysicalDeviceDeviceGeneratedCommandsFeaturesEXT supported_dgc{
+        VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DEVICE_GENERATED_COMMANDS_FEATURES_EXT};
+#endif
     VkPhysicalDeviceVulkan13Features supported13{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES};
     VkPhysicalDeviceVulkan12Features supported12{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES};
     VkPhysicalDeviceVulkan11Features supported11{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_1_FEATURES};
@@ -322,6 +337,12 @@ void Device::initialize(const DeviceOptions& options) {
 #endif
 #ifdef VK_EXT_MESH_SHADER_EXTENSION_NAME
     if (want_mesh) { *tail = &supported_mesh; tail = &supported_mesh.pNext; }
+#endif
+#if defined(VK_EXT_DEVICE_GENERATED_COMMANDS_EXTENSION_NAME) && defined(VK_KHR_MAINTENANCE_5_EXTENSION_NAME)
+    if (want_dgc) {
+        *tail = &supported_maint5; tail = &supported_maint5.pNext;
+        *tail = &supported_dgc; tail = &supported_dgc.pNext;
+    }
 #endif
     vk.vkGetPhysicalDeviceFeatures2(physical, &supported);
 
@@ -355,6 +376,11 @@ void Device::initialize(const DeviceOptions& options) {
 #endif
 #ifdef VK_EXT_MESH_SHADER_EXTENSION_NAME
     VkPhysicalDeviceMeshShaderFeaturesEXT enabled_mesh{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MESH_SHADER_FEATURES_EXT};
+#endif
+#if defined(VK_EXT_DEVICE_GENERATED_COMMANDS_EXTENSION_NAME) && defined(VK_KHR_MAINTENANCE_5_EXTENSION_NAME)
+    VkPhysicalDeviceMaintenance5FeaturesKHR enabled_maint5{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MAINTENANCE_5_FEATURES_KHR};
+    VkPhysicalDeviceDeviceGeneratedCommandsFeaturesEXT enabled_dgc{
+        VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DEVICE_GENERATED_COMMANDS_FEATURES_EXT};
 #endif
 #define ALCHEMY_ENABLE(target, source, field) target.field = source.field;
     // Core 1.0: everything Metal's feature set maps to (no geometry shaders,
@@ -457,6 +483,16 @@ void Device::initialize(const DeviceOptions& options) {
         mesh_shader = true;
     }
 #endif
+#if defined(VK_EXT_DEVICE_GENERATED_COMMANDS_EXTENSION_NAME) && defined(VK_KHR_MAINTENANCE_5_EXTENSION_NAME)
+    if (want_dgc && supported_maint5.maintenance5 && supported_dgc.deviceGeneratedCommands) {
+        enabled_maint5.maintenance5 = VK_TRUE;
+        enabled_dgc.deviceGeneratedCommands = VK_TRUE;
+        if (supported_dgc.dynamicGeneratedPipelineLayout) enabled_dgc.dynamicGeneratedPipelineLayout = VK_TRUE;
+        *tail = &enabled_maint5; tail = &enabled_maint5.pNext;
+        *tail = &enabled_dgc; tail = &enabled_dgc.pNext;
+        device_generated_commands = true;
+    }
+#endif
     features10 = enabled.features;
     features11 = enabled11;
     features11.pNext = nullptr;
@@ -480,6 +516,13 @@ void Device::initialize(const DeviceOptions& options) {
     device_info.ppEnabledExtensionNames = device_names.data();
     check(vk.vkCreateDevice(physical, &device_info, nullptr, &device), "vkCreateDevice");
     load_device(table, device);
+#if defined(VK_EXT_DEVICE_GENERATED_COMMANDS_EXTENSION_NAME) && defined(VK_KHR_MAINTENANCE_5_EXTENSION_NAME)
+    if (device_generated_commands &&
+        (!vk.vkGetGeneratedCommandsMemoryRequirementsEXT || !vk.vkCmdExecuteGeneratedCommandsEXT ||
+         !vk.vkCreateIndirectCommandsLayoutEXT || !vk.vkDestroyIndirectCommandsLayoutEXT)) {
+        device_generated_commands = false;
+    }
+#endif
     vk.vkGetDeviceQueue(device, queue_family, 0, &queue);
     if (calibrated) {
         // The device's own time domain is the one sampleTimestamps: reads.
@@ -553,6 +596,10 @@ void Device::build_profile() {
     id.pNext = &properties11;
     properties11.pNext = &maintenance4;
     maintenance4.pNext = &resolve;
+#if defined(VK_EXT_DEVICE_GENERATED_COMMANDS_EXTENSION_NAME) && defined(VK_KHR_MAINTENANCE_5_EXTENSION_NAME)
+    dgc_properties = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DEVICE_GENERATED_COMMANDS_PROPERTIES_EXT};
+    if (device_generated_commands) resolve.pNext = &dgc_properties;
+#endif
     vk.vkGetPhysicalDeviceProperties2(physical, &all);
     const auto& limits = properties.limits;
 

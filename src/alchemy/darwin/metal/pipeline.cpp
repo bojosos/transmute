@@ -809,6 +809,14 @@ VkPipeline RenderPipeline::build_locked(std::uint32_t wanted, std::uint32_t rast
 
     VkGraphicsPipelineCreateInfo info{VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO};
     info.pNext = &rendering;
+#if defined(VK_EXT_DEVICE_GENERATED_COMMANDS_EXTENSION_NAME) && defined(VK_KHR_MAINTENANCE_5_EXTENSION_NAME)
+    VkPipelineCreateFlags2CreateInfoKHR flags2{VK_STRUCTURE_TYPE_PIPELINE_CREATE_FLAGS_2_CREATE_INFO_KHR};
+    if (d.device_generated_commands && descriptor.support_indirect_command_buffers) {
+        flags2.flags = VK_PIPELINE_CREATE_2_INDIRECT_BINDABLE_BIT_EXT;
+        flags2.pNext = &rendering;
+        info.pNext = &flags2;
+    }
+#endif
     info.stageCount = stage_count;
     info.pStages = shader_stages;
     info.pVertexInputState = &vertex_input;
@@ -1075,6 +1083,14 @@ VkPipeline MeshRenderPipeline::pipeline(const std::array<std::uint32_t, 3>& obje
 
     VkGraphicsPipelineCreateInfo info{VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO};
     info.pNext = &rendering;
+#if defined(VK_EXT_DEVICE_GENERATED_COMMANDS_EXTENSION_NAME) && defined(VK_KHR_MAINTENANCE_5_EXTENSION_NAME)
+    VkPipelineCreateFlags2CreateInfoKHR flags2{VK_STRUCTURE_TYPE_PIPELINE_CREATE_FLAGS_2_CREATE_INFO_KHR};
+    if (d.device_generated_commands && descriptor.support_indirect_command_buffers) {
+        flags2.flags = VK_PIPELINE_CREATE_2_INDIRECT_BINDABLE_BIT_EXT;
+        flags2.pNext = &rendering;
+        info.pNext = &flags2;
+    }
+#endif
     info.stageCount = stage_count;
     info.pStages = shader_stages;
     info.pViewportState = &viewport;
@@ -1100,10 +1116,11 @@ VkPipeline MeshRenderPipeline::pipeline(const std::array<std::uint32_t, 3>& obje
 // ---- compute pipelines ---------------------------------------------------------------------
 
 std::shared_ptr<ComputePipeline> ComputePipeline::create(std::shared_ptr<Device> device,
-    std::shared_ptr<ShaderFunction> function, std::uint32_t max_total_threads) {
+    std::shared_ptr<ShaderFunction> function, std::uint32_t max_total_threads, bool support_indirect_command_buffers) {
     if (!function) throw std::runtime_error("No compute function set");
     if (function->stage() != msl::Stage::kernel) throw std::runtime_error("function " + function->name() + " is not a kernel");
     std::shared_ptr<ComputePipeline> result(new ComputePipeline(std::move(device), std::move(function)));
+    result->support_indirect_command_buffers = support_indirect_command_buffers;
     auto& d = *result->device;
     const auto& reflection = result->function->reflection();
     result->stage = make_stage_layout(d, &reflection, VK_SHADER_STAGE_COMPUTE_BIT, &result->function->constants);
@@ -1137,7 +1154,16 @@ std::shared_ptr<ComputePipeline> ComputePipeline::create(std::shared_ptr<Device>
     // Metal compiles the pipeline at creation; the first variant (one
     // SIMD-group wide) validates the SPIR-V now.
     static_cast<void>(result->pipeline({std::min(maximum, result->thread_execution_width), 1, 1}, {}));
+    {
+        std::lock_guard lock(result->mutex_);
+        result->last_threads_ = {1, 1, 1};
+    }
     return result;
+}
+
+std::array<std::uint32_t, 3> ComputePipeline::last_threads() const noexcept {
+    std::lock_guard lock(mutex_);
+    return last_threads_;
 }
 
 ComputePipeline::~ComputePipeline() {
@@ -1157,6 +1183,7 @@ VkPipeline ComputePipeline::pipeline(const std::array<std::uint32_t, 3>& threads
     std::vector<std::uint32_t> key{threads[0], threads[1], threads[2]};
     key.insert(key.end(), memory.begin(), memory.end());
     std::lock_guard lock(mutex_);
+    last_threads_ = threads;
     if (const auto found = variants_.find(key); found != variants_.end()) return found->second;
     if (static_cast<std::uint64_t>(threads[0]) * threads[1] * threads[2] > max_total_threads)
         throw std::runtime_error("threadsPerThreadgroup exceeds maxTotalThreadsPerThreadgroup (" +
@@ -1172,6 +1199,13 @@ VkPipeline ComputePipeline::pipeline(const std::array<std::uint32_t, 3>& threads
         constants.add(group.spec_id ? group.spec_id : msl::reserved_spec_id::threadgroup_memory_base + group.index, &length, 4);
     }
     VkComputePipelineCreateInfo info{VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO};
+#if defined(VK_EXT_DEVICE_GENERATED_COMMANDS_EXTENSION_NAME) && defined(VK_KHR_MAINTENANCE_5_EXTENSION_NAME)
+    VkPipelineCreateFlags2CreateInfoKHR flags2{VK_STRUCTURE_TYPE_PIPELINE_CREATE_FLAGS_2_CREATE_INFO_KHR};
+    if (d.device_generated_commands && support_indirect_command_buffers) {
+        flags2.flags = VK_PIPELINE_CREATE_2_INDIRECT_BINDABLE_BIT_EXT;
+        info.pNext = &flags2;
+    }
+#endif
     info.stage = {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO};
     info.stage.stage = VK_SHADER_STAGE_COMPUTE_BIT;
     info.stage.module = function->module();
