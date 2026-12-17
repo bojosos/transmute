@@ -486,7 +486,7 @@ const std::filesystem::path& stdlib_directory() {
                      "metal_graphics", "metal_simdgroup", "metal_quadgroup", "metal_types", "metal_numeric",
                      "metal_limits", "metal_type_traits", "metal_array", "metal_utility", "metal_functional",
                      "metal_initializer_list", "metal_tensor", "metal_simdgroup_matrix", "metal_uniform",
-                     "metal_raytracing", "metal_mesh", "metal_visible_function_table",
+                     "metal_raytracing", "metal_mesh", "metal_command_buffer", "metal_visible_function_table",
                      "metal_intersection_function_table"}) {
                 std::ofstream file(staging / name, std::ios::binary);
                 file << "#include <metal_stdlib>\n";

@@ -77,6 +77,7 @@
 #include "__msl/entry.h"
 #include "__msl/raytracing.h"
 #include "__msl/mesh.h"
+#include "__msl/command_buffer.h"
 #pragma clang attribute pop
 // Apple's compiler takes as_type<T>() without the metal:: qualifier anywhere,
 // including inside templates written before any `using namespace metal`

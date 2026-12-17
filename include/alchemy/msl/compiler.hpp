@@ -248,14 +248,14 @@ struct BufferBinding {
     // and sampler members (M2) are MTLResourceIDs (8 bytes): the shader indexes
     // the bindless set (bindless_descriptor_set) with them.
     struct Argument {
-        enum class Resource : std::uint32_t { data, texture, sampler, acceleration_structure };
+        enum class Resource : std::uint32_t { data, texture, sampler, acceleration_structure, indirect_command_buffer };
         std::string name;
         std::uint32_t id{};               // [[id(n)]]; an array takes ids id .. id + count - 1
         std::uint32_t count{1};           // elements of an array member
         std::uint32_t offset{};           // byte offset of element 0
         std::uint32_t stride{8};          // bytes between elements
         bool pointer{true};               // a buffer pointer, else constant data of `type` or a resource
-        Resource resource{Resource::data};   // texture / sampler / acceleration_structure: an MTLResourceID (pointer is false)
+        Resource resource{Resource::data};   // texture / sampler / acceleration_structure / indirect_command_buffer: an MTLResourceID (pointer is false)
         std::uint32_t type{};             // data element type (index into Reflection::types)
         std::vector<Argument> nested;     // nested argument buffer struct (pointer or inline)
         std::uint32_t nested_length{}, nested_alignment{};

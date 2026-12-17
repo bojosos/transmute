@@ -459,6 +459,16 @@ private:
         return s.rfind("acceleration_structure<", 0) == 0 || s == "acceleration_structure";
     }
 
+    static bool is_command_buffer_type(std::string_view input) {
+        std::string s;
+        for (const auto c : input) if (c != ' ') s += c;
+        for (const auto* prefix : {"const", "metal::", "::"}) {
+            const std::size_t len = std::string_view(prefix).size();
+            while (s.rfind(prefix, 0) == 0) s.erase(0, len);
+        }
+        return s == "command_buffer";
+    }
+
     static bool is_mesh_grid_properties_type(std::string_view input) {
         std::string s;
         for (const auto c : input) if (c != ' ') s += c;
@@ -1568,11 +1578,13 @@ private:
             argument.pointer = !type.empty() && type.back() == '*';
             const bool texture = type.rfind("texture", 0) == 0 || type.rfind("depth", 0) == 0;
             const bool accel = !argument.pointer && is_acceleration_structure_type(resolve_alias_text(type));
-            if (texture || type == "sampler" || accel) {
-                // An MTLResourceID (8 bytes): the bindless slot of the resource.
+            const bool cmd_buf = !argument.pointer && is_command_buffer_type(resolve_alias_text(type));
+            if (texture || type == "sampler" || accel || cmd_buf) {
+                // An MTLResourceID (8 bytes): bindless slot, or GPU command-buffer device address.
                 argument.pointer = false;
                 argument.resource = texture ? BufferBinding::Argument::Resource::texture
                                   : accel   ? BufferBinding::Argument::Resource::acceleration_structure
+                                  : cmd_buf ? BufferBinding::Argument::Resource::indirect_command_buffer
                                             : BufferBinding::Argument::Resource::sampler;
             } else if (argument.pointer) {
                 std::string pointee = strip_qualifiers(member.type);
@@ -1620,7 +1632,7 @@ private:
                     align = nalign;
                 } else {
                     fail("of type '" + member.type + "' is unsupported (argument buffers hold buffer pointers, "
-                         "textures, samplers, acceleration structures, nested argument structs and scalar/vector/matrix data here)");
+                         "textures, samplers, acceleration structures, command buffers, nested argument structs and scalar/vector/matrix data here)");
                     return false;
                 }
                 if (argument.nested.empty() && !element) { fail("has an unknown scalar type"); return false; }
@@ -1833,6 +1845,16 @@ private:
                         body << "    " << type << ' ' << var << "; " << var << ".__h = " << buffer.index << "u;\n";
                         args.push_back(var);
                         entry.acceleration_structures.push_back(std::move(accel));
+                        continue;
+                    }
+                    if (is_command_buffer_type(resolve_alias_text(type))) {
+                        const auto address = "__msl_buffer(" + (buffer.index_constant ? "(uint)(" + expression + ")"
+                            : std::to_string(buffer.index) + "u") + ")";
+                        buffer.pointee = "uchar";
+                        buffer.reference = false;
+                        body << "    " << type << ' ' << var << "; " << var << ".__ptr = (ulong)(uintptr_t)" << address << ";\n";
+                        args.push_back(var);
+                        entry.buffers.push_back(std::move(buffer));
                         continue;
                     }
                     std::string pointee = type;

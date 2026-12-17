@@ -1434,6 +1434,51 @@ kernel void mvk_indirect(device MTLDrawPrimitivesIndirectArguments* draw_args [[
         validate_spirv(kern.spirv, "mvk_indirect");
         require(has_builtin(frag.reflection, Builtin::helper_invocation), "simd_is_helper_thread uses HelperInvocation builtin");
     }
+    {
+        // <metal_command_buffer>: GPU-encoded indirect command buffers inside
+        // argument buffers and as direct [[buffer(n)]] parameters.
+        const auto r = msl::compile(R"(
+#include <metal_stdlib>
+#include <metal_command_buffer>
+using namespace metal;
+struct IcbArgs {
+    command_buffer rcb [[id(0)]];
+    command_buffer ccb [[id(1)]];
+    const device float* verts [[id(2)]];
+    const device ushort* indices [[id(3)]];
+};
+kernel void encode_icb_ab(constant IcbArgs& args [[buffer(0)]], uint id [[thread_position_in_grid]]) {
+    render_command rc(args.rcb, id);
+    rc.reset();
+    rc.set_vertex_buffer(args.verts, 0u);
+    rc.draw_primitives(primitive_type::triangle, 0u, 3u, 1u, 0u);
+    rc.draw_indexed_primitives(primitive_type::triangle, 6u, args.indices, 1u, 0, 0u);
+    rc.draw_mesh_threadgroups(uint3(1u, 1u, 1u), uint3(1u, 1u, 1u), uint3(32u, 1u, 1u));
+    compute_command cc(args.ccb, id);
+    cc.reset();
+    cc.concurrent_dispatch_threadgroups(uint3(2u, 1u, 1u), uint3(64u, 1u, 1u));
+    cc.concurrent_dispatch_threads(uint3(10u, 1u, 1u), uint3(4u, 1u, 1u));
+}
+kernel void encode_icb_direct(command_buffer rcb [[buffer(0)]], uint id [[thread_position_in_grid]]) {
+    render_command(rcb, id).draw_primitives(primitive_type::point, id, 1u);
+}
+)", {});
+        require(r.success(), "metal_command_buffer MSL compiles: " + msl::format_diagnostics(r.diagnostics));
+        const auto& ab = function(r, "encode_icb_ab");
+        const auto& dir = function(r, "encode_icb_direct");
+        validate_spirv(ab.spirv, "encode_icb_ab");
+        validate_spirv(dir.spirv, "encode_icb_direct");
+        using Res = msl::BufferBinding::Argument::Resource;
+        require(ab.reflection.buffers.size() == 1 && ab.reflection.buffers[0].argument_buffer &&
+                    ab.reflection.buffers[0].arguments.size() == 4 &&
+                    ab.reflection.buffers[0].arguments[0].resource == Res::indirect_command_buffer &&
+                    ab.reflection.buffers[0].arguments[0].offset == 0 &&
+                    ab.reflection.buffers[0].arguments[1].resource == Res::indirect_command_buffer &&
+                    ab.reflection.buffers[0].arguments[1].offset == 8,
+                "command_buffer argument-buffer reflection");
+        require(dir.reflection.buffers.size() == 1 && dir.reflection.buffers[0].index == 0,
+                "direct command_buffer buffer binding reflection");
+    }
     test_interface_signedness();
     std::cout << "reflection: ok\n";
 }
