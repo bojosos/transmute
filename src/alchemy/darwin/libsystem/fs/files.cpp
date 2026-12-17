@@ -1327,7 +1327,7 @@ void DarwinServices::Impl::install_python_services() {
             if (error) throw ServiceError{static_cast<std::uint32_t>(error)};
             return std::uint64_t{0};
         }
-        if (command == 48 && record) {   // F_NOCACHE (advisory I/O cache hint)
+        if ((command == 48 || command == 55) && record) {   // F_NOCACHE / F_GLOBAL_NOCACHE (advisory I/O cache hints)
             std::lock_guard lock(record->mutex);
             if (record->closed) throw ServiceError{ebadf};
             return std::uint64_t{0};

@@ -3,6 +3,7 @@
 #include "alchemy/darwin/libsystem/services_impl.hpp"
 #include "alchemy/darwin/libsystem/net/interface_names.hpp"
 #include "alchemy/host/system.hpp"
+#include "alchemy/host/time.hpp"
 
 namespace alchemy {
 namespace {
@@ -606,8 +607,21 @@ std::shared_ptr<DarwinServices::Impl::VnodeState> DarwinServices::Impl::vnode_wa
     return state;
 }
 void DarwinServices::Impl::notify_vnode_path(const std::filesystem::path& target, std::uint32_t note, const std::filesystem::path& renamed_to) {
-    const auto target_norm = path_text(target.lexically_normal());
-    const auto to_norm = renamed_to.empty() ? std::string{} : path_text(renamed_to.lexically_normal());
+    // Resolve symlinks and Windows 8.3 short names (e.g. %TEMP%) in the parent
+    // directory so target matches vnode_watch's GetFinalPathNameByHandleW path
+    // even after rename/unlink has removed the leaf entry.
+    const auto resolve_norm = [](const std::filesystem::path& p) {
+        const auto norm = p.lexically_normal();
+        const auto parent = norm.parent_path();
+        if (!parent.empty()) {
+            std::error_code ec;
+            const auto canon_parent = std::filesystem::canonical(parent, ec);
+            if (!ec) return path_text((canon_parent / norm.filename()).lexically_normal());
+        }
+        return path_text(norm);
+    };
+    const auto target_norm = resolve_norm(target);
+    const auto to_norm = renamed_to.empty() ? std::string{} : resolve_norm(renamed_to);
     std::vector<std::shared_ptr<VnodeState>> live;
     {
         std::lock_guard lock(vnode_watchers_mutex);
@@ -827,7 +841,7 @@ std::uint64_t DarwinServices::Impl::network_poll(transmute::CpuState& state, tra
             }
             return count;
         }
-        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        host::time::sleep_ns(1'000'000);
     }
 }
 

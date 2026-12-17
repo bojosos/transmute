@@ -263,6 +263,7 @@ struct Dispatch : std::enable_shared_from_this<Dispatch> {
     // helpers); a new guest pthread starts only when no idle worker can.
     std::deque<Task> tasks;
     unsigned waiting_workers{};
+    unsigned live_workers{};
     std::uint64_t next_task{1};
     std::condition_variable pool_changed;
     // One timer guest thread serves dispatch_after and timer sources.
@@ -557,12 +558,12 @@ struct Dispatch : std::enable_shared_from_this<Dispatch> {
     // ---- worker pool ----------------------------------------------------------
     // Starts a detached guest pthread at a private synthetic entry. False when
     // the process is already exiting, which drops the pending work like Darwin.
-    bool spawn(std::uint64_t entry, std::uint64_t argument) {
+    bool spawn(std::uint64_t entry, std::uint64_t argument, bool allow_defer = false) {
         const auto cell = process.allocate_guest(8);
         struct Cell { ProcessContext& process; std::uint64_t address; ~Cell() { process.release_guest(address); } } owned{process, cell};
         process.calling_engine().write64(cell, 0);
         const auto result = static_cast<std::uint32_t>(call("_pthread_create", {cell, 0, entry, argument}));
-        if (result == 35 && exiting()) return false;
+        if (result == 35 && (exiting() || allow_defer)) return false;
         if (result) throw std::runtime_error("dispatch could not start a worker thread (errno " + std::to_string(result) + ")");
         static_cast<void>(call("_pthread_detach", {process.calling_engine().read64(cell)}));
         return true;
@@ -599,6 +600,7 @@ struct Dispatch : std::enable_shared_from_this<Dispatch> {
     // FIFO and barrier ordering, and equal-priority tasks retain arrival order.
     // False when the task will not run (the process is exiting).
     bool start_task(std::function<void()> run, Priority priority = default_priority) {
+        static const unsigned max_pool_workers = std::clamp(std::thread::hardware_concurrency() * 8u, 64u, 256u);
         std::uint64_t id;
         bool spawn_worker;
         {
@@ -607,23 +609,66 @@ struct Dispatch : std::enable_shared_from_this<Dispatch> {
             auto pos = tasks.begin();
             while (pos != tasks.end() && pos->priority >= priority) ++pos;
             tasks.insert(pos, Task{id, priority, std::move(run)});
-            spawn_worker = tasks.size() > waiting_workers;
+            spawn_worker = tasks.size() > waiting_workers && live_workers < max_pool_workers;
+            if (spawn_worker) ++live_workers;
         }
         if (!spawn_worker) { pool_changed.notify_one(); return true; }
         bool started{};
-        try { started = spawn(worker_entry, 0); }
-        catch (...) { if (withdraw(id)) throw; return true; }
-        return started || !withdraw(id);
+        try { started = spawn(worker_entry, 0, true); }
+        catch (...) {
+            { std::lock_guard lock(metadata); --live_workers; }
+            if (withdraw(id)) throw;
+            return true;
+        }
+        if (!started) {
+            bool has_other{};
+            {
+                std::lock_guard lock(metadata);
+                --live_workers;
+                has_other = live_workers > 0;
+            }
+            if (has_other && !exiting()) { pool_changed.notify_one(); return true; }
+            if (!exiting() && withdraw(id))
+                throw std::runtime_error("dispatch could not start a worker thread (errno 35)");
+            return !withdraw(id);
+        }
+        return true;
     }
     void worker() {
         std::unique_lock lock(metadata);
+        struct Leave {
+            Dispatch& self;
+            std::unique_lock<std::mutex>& lock;
+            ~Leave() {
+                if (!lock.owns_lock()) lock.lock();
+                if (self.live_workers) --self.live_workers;
+            }
+        } leave{*this, lock};
         for (;;) {
             if (!tasks.empty()) {
                 auto task = std::move(tasks.front());
                 tasks.pop_front();
                 lock.unlock();
+                const bool bg = task.priority.first == 0x09U;   // QOS_CLASS_BACKGROUND
+                bool lowered{};
+                bool degraded{};
+                if (bg) lowered = static_cast<bool>(host::process::set_background(false, true));
+                struct Restore {
+                    bool& lowered;
+                    bool& degraded;
+                    ~Restore() {
+                        if (lowered && !host::process::set_background(false, false)) degraded = true;
+                    }
+                } restore{lowered, degraded};
                 task.run();
+                if (lowered) {
+                    lowered = false;
+                    if (!host::process::set_background(false, false)) degraded = true;
+                }
                 lock.lock();
+                // On unprivileged Linux hosts, setpriority cannot lower nice back to 0;
+                // retire this worker instead of reusing it for higher-QoS work.
+                if (degraded) return;
                 continue;
             }
             if (exiting()) return;

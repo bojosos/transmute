@@ -155,7 +155,7 @@ struct DarwinThreads::Impl : std::enable_shared_from_this<Impl> {
     std::mutex metadata;
     // Bound running and not-yet-collected host workers independently of
     // guest pthreads awaiting a join. Each retained pthread_t costs 8 KiB.
-    static constexpr std::size_t max_resident = 1024, max_records = 8192;
+    static constexpr std::size_t max_resident = 4096, max_records = 8192;
     std::size_t resident_workers{};
     std::shared_ptr<Worker> finished_head;
     std::map<std::uint64_t, std::shared_ptr<Worker>> workers;
@@ -1786,10 +1786,13 @@ struct DarwinThreads::Impl : std::enable_shared_from_this<Impl> {
                 if (s.x[1] && !accessible(m, s.x[1], 4)) { s.x[0] = einval; return; }
                 const auto thread = self.process.current_thread();
                 std::lock_guard lock(self.metadata);
-                auto& mode = self.cancel_modes.try_emplace(thread->identity, thread->pthread_exiting ? 0U : 1U, 2U).first->second;
-                auto& slot = type ? mode.second : mode.first;
+                const auto def = std::pair{thread->pthread_exiting ? 0U : 1U, 2U};
+                auto it = self.cancel_modes.try_emplace(thread->identity, def.first, def.second).first;
+                auto& slot = type ? it->second.second : it->second.first;
                 if (s.x[1]) m.write32(s.x[1], slot);
-                slot = value; s.x[0] = 0;
+                slot = value;
+                if (it->second == def) self.cancel_modes.erase(it);
+                s.x[0] = 0;
             });
         }
         add("_pthread_testcancel", [](auto& self, auto& s, auto&) { if (!self.cancel_point(s)) s.x[0] = 0; });
@@ -2729,8 +2732,13 @@ DarwinThreads::ForkPeers DarwinThreads::park_for_fork() {
         state->identities.push_back(state->main_peer->identity);
     }
     {
-        std::unique_lock lock(impl_->metadata, std::try_to_lock);
-        if (!lock) return refuse("busy pthread registry at fork", eagain);
+        std::unique_lock lock(impl_->metadata, std::defer_lock);
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(100);
+        while (!lock.try_lock()) {
+            if (std::chrono::steady_clock::now() >= deadline)
+                return refuse("busy pthread registry at fork", eagain);
+            std::this_thread::yield();
+        }
         state->generation = impl_->worker_generation;
         for (const auto& [handle, worker] : impl_->workers) {
             if (worker->borrowed_stack) return refuse("borrowed pthread stack at fork");

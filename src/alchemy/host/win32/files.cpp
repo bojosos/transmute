@@ -9,9 +9,13 @@
 
 #include <algorithm>
 #include <cstring>
-#include <vector>
+#include <deque>
 #include <filesystem>
 #include <limits>
+#include <memory>
+#include <mutex>
+#include <unordered_map>
+#include <vector>
 
 namespace alchemy::host::files {
 
@@ -564,31 +568,41 @@ Result<std::size_t> try_write_pipe(Handle writer, ConstBytes data, std::size_t a
         for (const wchar_t c : std::wstring_view(name->FileName, name->FileNameLength / sizeof(wchar_t)))
             key = (key ^ c) * 1099511628211ULL;
     }
-    const auto name = L"Local\\AlchemyPipeWrite-" + std::to_wstring(key);
-    OwnedHandle mutex(win32::wrap(CreateMutexW(nullptr, FALSE, name.c_str())));
-    if (!mutex) return win32::last_error();
-    const auto acquired = WaitForSingleObject(win32::native(mutex.get()), 0);
+    // Reuse the named mutex handle across repeated non-blocking pipe writes (e.g.
+    // byte-at-a-time capacity probes) to avoid CreateMutexW/CloseHandle per call.
+    auto pipe_mutex = [](std::uint64_t key) -> std::shared_ptr<void> {
+        static std::mutex gate;
+        static std::unordered_map<std::uint64_t, std::shared_ptr<void>> cache;
+        static std::deque<std::uint64_t> order;
+        {
+            std::lock_guard lock(gate);
+            if (const auto it = cache.find(key); it != cache.end()) return it->second;
+        }
+        const auto name = L"Local\\AlchemyPipeWrite-" + std::to_wstring(key);
+        HANDLE raw = CreateMutexW(nullptr, FALSE, name.c_str());
+        if (!raw) return {};
+        std::shared_ptr<void> entry(raw, [](void* h) { CloseHandle(static_cast<HANDLE>(h)); });
+        std::lock_guard lock(gate);
+        if (const auto [it, inserted] = cache.emplace(key, entry); !inserted) return it->second;
+        order.push_back(key);
+        while (order.size() > 64) {
+            cache.erase(order.front());
+            order.pop_front();
+        }
+        return entry;
+    }(key);
+    if (!pipe_mutex) return win32::last_error();
+    const auto acquired = WaitForSingleObject(pipe_mutex.get(), 0);
     if (acquired == WAIT_TIMEOUT) return Error::would_block;
     if (acquired != WAIT_OBJECT_0 && acquired != WAIT_ABANDONED) return win32::last_error();
-    struct Unlock { HANDLE handle; ~Unlock() { ReleaseMutex(handle); } } unlock{win32::native(mutex.get())};
+    struct Unlock { HANDLE handle; ~Unlock() { ReleaseMutex(handle); } } unlock{pipe_mutex.get()};
 
     const auto space = pipe_space(writer);
     if (!space) return space.error();
     if (!*space || (data.size() <= atomic_limit && data.size() > *space)) return Error::would_block;
-    DWORD mode{};
-    if (!GetNamedPipeHandleStateW(file, &mode, nullptr, nullptr, nullptr, nullptr, 0)) return win32::last_error();
-    DWORD immediate = mode | PIPE_NOWAIT;
-    bool changed = false;
-    if (mode != immediate) {
-        // Windows NPFS rejects switching a pipe handle to PIPE_NOWAIT with
-        // ERROR_PIPE_BUSY while unread bytes remain queued. Because we hold
-        // the per-pipe mutex and cap the write to *space, WriteFile fits in
-        // the available buffer without blocking even without toggling mode.
-        if (SetNamedPipeHandleState(file, &immediate, nullptr, nullptr)) changed = true;
-        else if (const DWORD code = GetLastError(); code != ERROR_PIPE_BUSY) return win32::error(code);
-    }
+    // Holding the per-pipe mutex and capping the write to *space guarantees
+    // WriteFile fits in the available buffer without blocking or toggling mode.
     const auto sent = write(writer, data.first(std::min(data.size(), *space)));
-    if (changed) SetNamedPipeHandleState(file, &mode, nullptr, nullptr);
     if (sent && !*sent) return Error::would_block;
     return sent;
 }
