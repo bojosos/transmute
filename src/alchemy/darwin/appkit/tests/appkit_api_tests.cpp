@@ -504,6 +504,13 @@ void containers_and_controllers(Fixture& f) {
     const auto made = f.id(f.cls("NSColor"), "colorWithColorSpace:components:count:", {rgb, components, 4});
     require(near(f.msg(made, "greenComponent").d(0), 0.5) && near(f.msg(made, "alphaComponent").d(0), 0.5), "colour from components");
     require(f.id(f.cls("NSColor"), "currentControlTint") == 1, "blue control tint");
+    const auto alt_rows = f.id(f.cls("NSColor"), "controlAlternatingRowBackgroundColors");
+    require(alt_rows != 0 && f.id(alt_rows, "count") == 2, "+[NSColor controlAlternatingRowBackgroundColors]");
+    const auto win = f.alloc_init("NSWindow");
+    static_cast<void>(f.id(win, "setDynamicDepthLimit:", {1}));
+    static_cast<void>(f.id(win, "setDepthLimit:", {0x208}));
+    require((f.id(win, "hasDynamicDepthLimit") & 0xff) == 1 && f.id(win, "depthLimit") == 0x208,
+            "-[NSWindow setDynamicDepthLimit:/depthLimit]");
     const auto list = f.id(f.id(f.cls("NSColorList"), "alloc"), "initWithName:", {f.str("api")});
     static_cast<void>(f.id(list, "setColor:forKey:", {made, f.str("b")}));
     static_cast<void>(f.id(list, "insertColor:key:atIndex:", {made, f.str("a"), 0}));

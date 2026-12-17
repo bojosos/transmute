@@ -169,13 +169,15 @@ void install_appkit_extra(Support& support) {
                 c.x[0] = keep(value.name, [&] { return make(value.r, value.g, value.b, value.a); });
             }, "@@:", true);
         }
-        if (!support.objc.responds(color_class, support.objc.selector("alternatingContentBackgroundColors")))
-            support.method(color_class, "alternatingContentBackgroundColors", [&support, make, keep](CpuState& c, GuestMemory&) {
-                c.x[0] = keep("alternatingContentBackgroundColors", [&] {
-                    const std::array<Address, 2> values{make(1, 1, 1, 1), make(0.957, 0.961, 0.961, 1)};
-                    return support.send(support.cf.array(values), "autorelease").x0;
-                });
-            }, "@@:", true);
+        for (const auto* selector : {"alternatingContentBackgroundColors", "controlAlternatingRowBackgroundColors"}) {
+            if (!support.objc.responds(color_class, support.objc.selector(selector)))
+                support.method(color_class, selector, [&support, make, keep, selector](CpuState& c, GuestMemory&) {
+                    c.x[0] = keep(selector, [&] {
+                        const std::array<Address, 2> values{make(1, 1, 1, 1), make(0.957, 0.961, 0.961, 1)};
+                        return support.send(support.cf.array(values), "autorelease").x0;
+                    });
+                }, "@@:", true);
+        }
     }
     // Every provider color is component based (NSColorTypeComponentBased = 0).
     add("NSColor", "type", [](CpuState& c, GuestMemory&) {
@@ -217,6 +219,8 @@ void install_appkit_extra(Support& support) {
     stored("NSWindow", "preservesContentDuringLiveResize", "setPreservesContentDuringLiveResize:", false, 1, "B@:", "v@:B");
     stored("NSWindow", "displaysWhenScreenProfileChanges", "setDisplaysWhenScreenProfileChanges:", false, 0, "B@:", "v@:B");
     stored("NSWindow", "colorSpace", "setColorSpace:", false, 0, "@@:", "v@:@");
+    stored("NSWindow", "hasDynamicDepthLimit", "setDynamicDepthLimit:", false, 0, "B@:", "v@:B");
+    stored("NSWindow", "depthLimit", "setDepthLimit:", false, 0, "i@:", "v@:i");
     // CALayer properties, fallbacks where QuartzCore does not model them
     // (QuartzCore's mask, filters and contentsGravity are used when present;
     // the rest are recorded, not applied to the composition).

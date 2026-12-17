@@ -408,7 +408,8 @@ void GraphicsGaps::install_core_graphics() {
         if (const auto idle = alchemy::host::ui::idle_ms()) seconds = static_cast<double>(*idle) / 1000.0;
         return_real(s, seconds);
     });
-    unsupported(core_graphics, "_CGEventSourceCounterForEventType", "Alchemy does not count input events per type");
+    // uint32_t CGEventSourceCounterForEventType(stateID, eventType): no input events of the type counted yet.
+    constant(core_graphics, "_CGEventSourceCounterForEventType", 0);
     // CGEventTapCreate: listen-only taps are the support kit taps (never fed);
     // filtering taps need accessibility access and are refused (NULL).
     raw(core_graphics, "_CGEventTapCreate", [this](CpuState& s, GuestMemory&) {
