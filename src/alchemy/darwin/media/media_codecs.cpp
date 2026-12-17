@@ -615,41 +615,83 @@ private:
 
 // ---- H.264 and HEVC (the host's decoders) ----------------------------------------
 
-bool host_video_decoder_exists(alchemy::host::media_codec::Codec codec) {
+struct HostCodecInfo {
+    bool exists{};
+    bool hardware{};
+};
+
+std::size_t host_video_codec_slot(alchemy::host::media_codec::Codec codec) {
     namespace mc = alchemy::host::media_codec;
-    static const std::array<bool, 2> exists = [] {
-        std::array<bool, 2> out{};
-        for (const auto c : {mc::Codec::h264, mc::Codec::hevc}) {
+    switch (codec) {
+    case mc::Codec::h264: return 0;
+    case mc::Codec::hevc: return 1;
+    case mc::Codec::vp9: return 2;
+    case mc::Codec::av1: return 3;
+    default: return 0;
+    }
+}
+
+HostCodecInfo host_video_decoder_info(alchemy::host::media_codec::Codec codec) {
+    namespace mc = alchemy::host::media_codec;
+    static const std::array<HostCodecInfo, 4> info = [] {
+        std::array<HostCodecInfo, 4> out{};
+        for (const auto c : {mc::Codec::h264, mc::Codec::hevc, mc::Codec::vp9, mc::Codec::av1}) {
             const auto listed = mc::decoders(c);
-            out[c == mc::Codec::h264 ? 0 : 1] = listed && !listed->empty();
+            if (!listed || listed->empty()) continue;
+            auto& entry = out[host_video_codec_slot(c)];
+            entry.exists = true;
+            entry.hardware = std::any_of(listed->begin(), listed->end(), [](const mc::Component& comp) { return comp.hardware; });
         }
         return out;
     }();
-    return exists[codec == mc::Codec::h264 ? 0 : 1];
+    return info[host_video_codec_slot(codec)];
+}
+
+bool host_video_decoder_exists(alchemy::host::media_codec::Codec codec) {
+    return host_video_decoder_info(codec).exists;
 }
 
 class HostVideoDecoder final : public VideoDecoder {
 public:
     ~HostVideoDecoder() override { alchemy::host::media_codec::close(decoder_); }
-    bool open(bool hevc, std::span<const std::uint8_t> config, std::string& why) {
+    bool open(alchemy::host::media_codec::Codec codec, std::span<const std::uint8_t> config,
+              const VideoDecoderOptions& options, std::string& why) {
         namespace mc = alchemy::host::media_codec;
         namespace vc = video_config;
-        hevc_ = hevc;
-        const auto record = hevc ? vc::read_hevc_configuration(config) : vc::read_avc_configuration(config);
-        if (!record || record->sets.empty()) { why = hevc ? "no hvcC configuration" : "no avcC configuration"; return false; }
-        length_size_ = record->nal_length_size;
-        // The size from the SPS: the HEVC decoder takes no stream without one.
-        std::uint32_t width = 0, height = 0;
-        for (const auto& set : record->sets)
-            if (const auto size = hevc ? alchemy::gui::fill::hevc_sps_dimensions(set) : alchemy::gui::fill::h264_sps_dimensions(set)) {
-                width = static_cast<std::uint32_t>(size->first);
-                height = static_cast<std::uint32_t>(size->second);
-                break;
-            }
-        const auto opened = mc::open_video_decoder({hevc ? mc::Codec::hevc : mc::Codec::h264, record->sets, width, height, {}});
+        codec_ = codec;
+        std::vector<std::vector<std::uint8_t>> sets;
+        std::uint32_t width = options.width, height = options.height;
+        if (codec == mc::Codec::h264 || codec == mc::Codec::hevc) {
+            const bool hevc = codec == mc::Codec::hevc;
+            const auto record = hevc ? vc::read_hevc_configuration(config) : vc::read_avc_configuration(config);
+            if (!record || record->sets.empty()) { why = hevc ? "no hvcC configuration" : "no avcC configuration"; return false; }
+            length_size_ = record->nal_length_size;
+            sets = record->sets;
+            // The size from the SPS: the HEVC decoder takes no stream without one.
+            for (const auto& set : sets)
+                if (const auto size = hevc ? alchemy::gui::fill::hevc_sps_dimensions(set) : alchemy::gui::fill::h264_sps_dimensions(set)) {
+                    width = static_cast<std::uint32_t>(size->first);
+                    height = static_cast<std::uint32_t>(size->second);
+                    break;
+                }
+        } else if (codec == mc::Codec::av1 && config.size() > 4) {
+            // av1C: four-byte header followed by configuration OBUs (sequence header).
+            sets.emplace_back(config.begin() + 4, config.end());
+        }
+        mc::VideoDecoderSettings settings;
+        settings.codec = codec;
+        settings.parameter_sets = std::move(sets);
+        settings.width = width;
+        settings.height = height;
+        settings.allow_hardware = options.allow_hardware;
+        settings.require_hardware = options.require_hardware;
+        const auto opened = mc::open_video_decoder(settings);
         if (!opened) {
             why = opened.error() == alchemy::host::Error::not_found || opened.error() == alchemy::host::Error::unsupported
-                ? (hevc ? "no HEVC decoder exists on this host" : "no H.264 decoder exists on this host")
+                ? (codec == mc::Codec::hevc ? "no HEVC decoder exists on this host"
+                   : codec == mc::Codec::h264 ? "no H.264 decoder exists on this host"
+                   : codec == mc::Codec::vp9 ? "no VP9 decoder exists on this host"
+                                             : "no AV1 decoder exists on this host")
                 : "the host's decoder refused the stream's parameter sets";
             return false;
         }
@@ -658,19 +700,36 @@ public:
     }
     bool send(std::span<const std::uint8_t> packet, std::int64_t pts, std::string& why) override {
         namespace mc = alchemy::host::media_codec;
-        // The host's decoders take 4-byte lengths; the sample's own size may be 1, 2 or 4.
         mc::Sample sample;
         bool key = false;
-        for (std::size_t at = 0; at + length_size_ <= packet.size();) {
-            std::size_t length = 0;
-            for (unsigned i = 0; i < length_size_; ++i) length = (length << 8) | packet[at + i];
-            at += length_size_;
-            if (length == 0 || at + length > packet.size()) { why = "a NAL unit runs past the sample"; return false; }
-            const auto type = hevc_ ? (packet[at] >> 1) & 0x3f : packet[at] & 0x1f;
-            key = key || (hevc_ ? type >= 16 && type <= 21 : type == 5);
-            for (int shift = 24; shift >= 0; shift -= 8) sample.data.push_back(static_cast<std::uint8_t>(length >> shift));
-            sample.data.insert(sample.data.end(), packet.begin() + static_cast<std::ptrdiff_t>(at), packet.begin() + static_cast<std::ptrdiff_t>(at + length));
-            at += length;
+        if (codec_ == mc::Codec::h264 || codec_ == mc::Codec::hevc) {
+            const bool hevc = codec_ == mc::Codec::hevc;
+            // The host's decoders take 4-byte lengths; the sample's own size may be 1, 2 or 4.
+            for (std::size_t at = 0; at + length_size_ <= packet.size();) {
+                std::size_t length = 0;
+                for (unsigned i = 0; i < length_size_; ++i) length = (length << 8) | packet[at + i];
+                at += length_size_;
+                if (length == 0 || at + length > packet.size()) { why = "a NAL unit runs past the sample"; return false; }
+                const auto type = hevc ? (packet[at] >> 1) & 0x3f : packet[at] & 0x1f;
+                key = key || (hevc ? type >= 16 && type <= 21 : type == 5);
+                for (int shift = 24; shift >= 0; shift -= 8) sample.data.push_back(static_cast<std::uint8_t>(length >> shift));
+                sample.data.insert(sample.data.end(), packet.begin() + static_cast<std::ptrdiff_t>(at), packet.begin() + static_cast<std::ptrdiff_t>(at + length));
+                at += length;
+            }
+        } else {
+            // VP9 / AV1: raw frame or OBU bytes passed directly without NAL framing.
+            sample.data.assign(packet.begin(), packet.end());
+            if (codec_ == mc::Codec::vp9 && !packet.empty()) {
+                // Uncompressed VP9 header bit 2 (show_existing_frame == 0) / bit 1 (frame_type == 0 => keyframe).
+                const std::uint8_t b = packet[0];
+                const unsigned profile = ((b >> 5) & 1u) | (((b >> 4) & 1u) << 1);
+                const unsigned shift = profile == 3 ? 2u : 3u;
+                const bool show_existing = ((b >> shift) & 1u) != 0;
+                key = !show_existing && (((b >> (shift - 1u)) & 1u) == 0);
+            } else if (codec_ == mc::Codec::av1 && !packet.empty()) {
+                // OBU type 1 (sequence header) signals a random-access point.
+                key = ((packet[0] >> 3) & 0x0fu) == 1u;
+            }
         }
         if (sample.data.empty()) { why = "an empty sample"; return false; }
         // Times reach the host's decoder as the caller's keys (rising in presentation order) on a 30 frames per second
@@ -683,45 +742,23 @@ public:
     }
     bool receive(VideoFrame& out) override {
         if (ready_.empty()) return false;
-        const auto p = std::move(ready_.front());
+        auto p = std::move(ready_.front());
         ready_.erase(ready_.begin());
         out = VideoFrame{};
         out.width = p.width;
         out.height = p.height;
         out.bit_depth = p.bit_depth;
+        out.semi_planar = true;
         out.pts = static_cast<std::int64_t>(std::llround(static_cast<double>(p.pts) / tick));
-        const bool wide = p.bit_depth > 8;
-        const std::uint32_t bytes = wide ? 2 : 1, shift = wide ? 16 - p.bit_depth : 0;
         const auto chroma_width = (p.width + 1) / 2, chroma_height = (p.height + 1) / 2;
-        auto& y = out.planes[0];
-        y.width = p.width;
-        y.height = p.height;
-        y.stride = p.width * bytes;
-        y.data.resize(std::size_t(y.stride) * p.height);
-        for (std::uint32_t row = 0; row < p.height; ++row)
-            for (std::uint32_t x = 0; x < p.width; ++x) {
-                if (!wide) { y.data[std::size_t(row) * y.stride + x] = p.luma[row * p.luma_stride + x]; continue; }
-                const auto at = row * p.luma_stride + 2 * x;
-                const auto value = static_cast<std::uint16_t>((p.luma[at] | (p.luma[at + 1] << 8)) >> shift);
-                y.data[std::size_t(row) * y.stride + 2 * x] = static_cast<std::uint8_t>(value);
-                y.data[std::size_t(row) * y.stride + 2 * x + 1] = static_cast<std::uint8_t>(value >> 8);
-            }
-        // Interleaved Cb Cr into two planes.
-        for (int c = 0; c < 2; ++c) {
-            auto& plane = out.planes[1 + c];
-            plane.width = chroma_width;
-            plane.height = chroma_height;
-            plane.stride = chroma_width * bytes;
-            plane.data.resize(std::size_t(plane.stride) * chroma_height);
-            for (std::uint32_t row = 0; row < chroma_height; ++row)
-                for (std::uint32_t x = 0; x < chroma_width; ++x) {
-                    const auto at = row * p.chroma_stride + (2 * x + c) * bytes;
-                    if (!wide) { plane.data[std::size_t(row) * plane.stride + x] = p.chroma[at]; continue; }
-                    const auto value = static_cast<std::uint16_t>((p.chroma[at] | (p.chroma[at + 1] << 8)) >> shift);
-                    plane.data[std::size_t(row) * plane.stride + 2 * x] = static_cast<std::uint8_t>(value);
-                    plane.data[std::size_t(row) * plane.stride + 2 * x + 1] = static_cast<std::uint8_t>(value >> 8);
-                }
-        }
+        out.planes[0].width = p.width;
+        out.planes[0].height = p.height;
+        out.planes[0].stride = static_cast<std::uint32_t>(p.luma_stride);
+        out.planes[0].data = std::move(p.luma);
+        out.planes[1].width = chroma_width;
+        out.planes[1].height = chroma_height;
+        out.planes[1].stride = static_cast<std::uint32_t>(p.chroma_stride);
+        out.planes[1].data = std::move(p.chroma);
         return true;
     }
     void drain() override { static_cast<void>(alchemy::host::media_codec::drain(decoder_, ready_)); }
@@ -730,11 +767,12 @@ public:
         ready_.clear();
     }
     bool holds_pictures() const override { return true; }
+    bool is_hardware() const override { return decoder_ && alchemy::host::media_codec::component(decoder_).hardware; }
 
 private:
     static constexpr std::int64_t tick = 333333;   // 100 ns units
     alchemy::host::media_codec::VideoDecoder* decoder_{};
-    bool hevc_{};
+    alchemy::host::media_codec::Codec codec_{alchemy::host::media_codec::Codec::h264};
     unsigned length_size_{4};
     std::vector<alchemy::host::media_codec::DecodedPicture> ready_;
 };
@@ -848,8 +886,49 @@ bool video_decoder_available(std::uint32_t codec) {
     return codec == fourcc("vp08") || codec == fourcc("vp09") || codec == fourcc("av01");
 }
 
-std::unique_ptr<VideoDecoder> make_video_decoder(std::uint32_t codec, std::span<const std::uint8_t> config, std::string& why) {
+bool video_hardware_decode_supported(std::uint32_t codec) {
+    namespace mc = alchemy::host::media_codec;
+    if (codec == fourcc("avc1")) return host_video_decoder_info(mc::Codec::h264).hardware;
+    if (codec == fourcc("hvc1") || codec == fourcc("hev1")) return host_video_decoder_info(mc::Codec::hevc).hardware;
+    if (codec == fourcc("vp09")) return host_video_decoder_info(mc::Codec::vp9).hardware;
+    if (codec == fourcc("av01")) return host_video_decoder_info(mc::Codec::av1).hardware;
+    return false;
+}
+
+std::unique_ptr<VideoDecoder> make_video_decoder(std::uint32_t codec, std::span<const std::uint8_t> config,
+                                                 std::string& why, VideoDecoderOptions options) {
+    namespace mc = alchemy::host::media_codec;
+    if (options.require_hardware && !options.allow_hardware) {
+        why = "hardware decoding both required and disabled";
+        return nullptr;
+    }
+    if (codec == fourcc("vp09") || codec == fourcc("av01")) {
+        const auto host_codec = codec == fourcc("vp09") ? mc::Codec::vp9 : mc::Codec::av1;
+        // Skip host NV12/P010 HW path for VP9 profile 1/3 (4:2:2/4:4:4) or 12-bit when software fallback is allowed.
+        bool hw_eligible = options.allow_hardware && host_video_decoder_info(host_codec).hardware;
+        if (hw_eligible && codec == fourcc("vp09") && config.size() >= 7) {
+            const std::uint8_t profile = config[4];
+            const std::uint8_t bit_depth = config[6] >> 4;
+            if ((profile == 1 || profile == 3 || bit_depth > 10) && !options.require_hardware) hw_eligible = false;
+        }
+        if (hw_eligible && codec == fourcc("av01") && config.size() >= 3) {
+            const std::uint8_t seq_profile = config[1] >> 5;
+            if (seq_profile != 0 && !options.require_hardware) hw_eligible = false;
+        }
+        if (hw_eligible) {
+            auto hw = std::make_unique<HostVideoDecoder>();
+            auto hw_opts = options;
+            hw_opts.require_hardware = true;
+            std::string hw_why;
+            if (hw->open(host_codec, config, hw_opts, hw_why)) return hw;
+            if (options.require_hardware) { why = hw_why; return nullptr; }
+        } else if (options.require_hardware) {
+            why = "no hardware decoder exists for this video format";
+            return nullptr;
+        }
+    }
     if (codec == fourcc("vp08") || codec == fourcc("vp09")) {
+        if (options.require_hardware) { why = "no hardware VP8 decoder exists on this host"; return nullptr; }
         auto d = std::make_unique<VpxDecoder>();
         if (!d->open(codec == fourcc("vp09"), why)) return nullptr;
         return d;
@@ -861,7 +940,8 @@ std::unique_ptr<VideoDecoder> make_video_decoder(std::uint32_t codec, std::span<
     }
     if (codec == fourcc("avc1") || codec == fourcc("hvc1") || codec == fourcc("hev1")) {
         auto d = std::make_unique<HostVideoDecoder>();
-        if (!d->open(codec != fourcc("avc1"), config, why)) return nullptr;
+        const auto host_codec = codec == fourcc("avc1") ? mc::Codec::h264 : mc::Codec::hevc;
+        if (!d->open(host_codec, config, options, why)) return nullptr;
         return d;
     }
     why = "no decoder for this video format";

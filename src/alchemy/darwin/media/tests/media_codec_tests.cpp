@@ -630,7 +630,9 @@ std::vector<IvfFrame> ivf_frames(const Bytes& file, std::uint32_t& fourcc_out) {
 
 std::vector<codecs::VideoFrame> decode_all(std::uint32_t codec, const std::vector<IvfFrame>& packets, std::span<const std::uint8_t> config = {}) {
     std::string why;
-    auto decoder = codecs::make_video_decoder(codec, config, why);
+    codecs::VideoDecoderOptions opts;
+    opts.allow_hardware = false; // Deterministic planar software output for reference hash checks.
+    auto decoder = codecs::make_video_decoder(codec, config, why, opts);
     require(decoder != nullptr, "a video decoder: " + why);
     std::vector<codecs::VideoFrame> frames;
     codecs::VideoFrame f;

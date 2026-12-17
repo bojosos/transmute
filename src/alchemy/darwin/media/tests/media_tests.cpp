@@ -6,6 +6,7 @@
 // MIDI clients, packet lists and caption-appearance defaults are real.
 #include "alchemy/gui/tests/strict_imports_check.hpp"
 #include "alchemy/darwin/media/media.hpp"
+#include "alchemy/darwin/media/media_codecs.hpp"
 
 #include <cstdlib>
 #include <array>
@@ -191,7 +192,9 @@ void video(Fixture& f) {
     require(static_cast<std::int32_t>(f.regs(vt, "_VTCompressionSessionCreate", compress).x0) == -12908 && f.engine.read64(session) == 0, "no JPEG encoder");
     require(f.status(vt, "_VTPixelTransferSessionCreate", {0, out}) == 0 && f.engine.read64(out) != 0, "a pixel transfer session");
     require(f.status(vt, "_VTSessionSetProperty", {0, 0, 0}) == -12902, "session calls");
-    require(f.call(vt, "_VTIsHardwareDecodeSupported", {fourcc("avc1")}) == 0, "no hardware decode");
+    const bool avc_hw = alchemy::gui::completion_kit::media::codecs::video_hardware_decode_supported(fourcc("avc1"));
+    require((f.call(vt, "_VTIsHardwareDecodeSupported", {fourcc("avc1")}) != 0) == avc_hw, "hardware decode matches host capability");
+    require(f.call(vt, "_VTIsHardwareDecodeSupported", {fourcc("apch")}) == 0, "no hardware ProRes decode");
     // CVImageBufferCreateColorSpaceFromAttachments: the CoreGraphics space of the primaries and transfer function.
     {
         const auto cg = "/System/Library/Frameworks/CoreGraphics.framework/Versions/A/CoreGraphics";

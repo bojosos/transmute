@@ -37,7 +37,7 @@ struct Settings {
     std::string encoder_id;            // empty: the first encoder of the codec that takes the settings
 };
 
-// An NV12 picture (valid during the call); times in units of 100 nanoseconds.
+// An NV12 (bit_depth == 8) or P010 (bit_depth == 10) picture (valid during the call); times in units of 100 ns.
 struct Picture {
     std::uint32_t width{}, height{};
     const std::uint8_t* luma{};
@@ -45,6 +45,7 @@ struct Picture {
     const std::uint8_t* chroma{};
     std::size_t chroma_stride{};
     std::int64_t pts{}, duration{};
+    std::uint32_t bit_depth{8};
 };
 
 struct Packet {

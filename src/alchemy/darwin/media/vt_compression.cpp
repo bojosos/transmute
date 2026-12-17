@@ -53,6 +53,7 @@ constexpr std::int32_t vt_property_read_only = -12901, vt_parameter = -12902, vt
     vt_could_not_find_encoder = -12908, vt_encoder_malfunction = -12912;
 constexpr std::uint32_t info_frame_dropped = 2;   // kVTEncodeInfo_FrameDropped
 constexpr std::uint32_t pixel_format_420v = fourcc("420v");
+constexpr std::uint32_t pixel_format_x420 = fourcc("x420");
 
 struct Pending {
     std::int64_t key{};                                // the presentation time in 100 ns (what the encoder echoes)
@@ -87,6 +88,7 @@ struct Compressing {
     std::optional<std::int64_t> shift;                 // the encoder's output time less the frame's, for this stream
     double frame_rate{30};
     bool temporal{true};
+    bool ten_bit{};
 };
 
 std::int64_t time_value(const std::array<std::uint8_t, 24>& t) { std::int64_t v; std::memcpy(&v, t.data(), 8); return v; }
@@ -229,12 +231,11 @@ std::int32_t Compression::refuse(Compressing& c, const std::string& key, Address
         return 0;
     }
     if (key == "ProfileLevel") {
-        // H264_{Baseline,Main,High}_{<major>_<minor>,AutoLevel}, HEVC_Main_AutoLevel. HEVC Main10 needs 10-bit
-        // pictures, which the encoders here are not given.
+        // H264_{Baseline,Main,High}_{<major>_<minor>,AutoLevel}, HEVC_Main_AutoLevel, HEVC_Main10_AutoLevel.
         if (kind != ObjectKind::string) return vt_parameter;
         const auto name = cf.utf8(value);
         const bool h264 = name.starts_with("H264_Baseline_") || name.starts_with("H264_Main_") || name.starts_with("H264_High_");
-        const bool hevc = name == "HEVC_Main_AutoLevel";
+        const bool hevc = name == "HEVC_Main_AutoLevel" || name == "HEVC_Main10_AutoLevel";
         if ((c.codec == enc::Codec::h264 && !h264) || (c.codec == enc::Codec::hevc && !hevc)) return vt_parameter;
         if (h264) {
             const auto level = name.substr(name.find('_', 5) + 1);
@@ -280,7 +281,8 @@ std::int32_t Compression::tuning(Address session, Tuning& t) {
     if (const auto found = kept.find("ProfileLevel"); found != kept.end() && found->second) {
         const auto name = cf.utf8(found->second);
         t.profile = name.starts_with("H264_Baseline_") ? enc::Profile::h264_baseline : name.starts_with("H264_Main_") ? enc::Profile::h264_main
-                  : name.starts_with("H264_High_") ? enc::Profile::h264_high : enc::Profile::hevc_main;
+                  : name.starts_with("H264_High_") ? enc::Profile::h264_high
+                  : name == "HEVC_Main10_AutoLevel" ? enc::Profile::hevc_main10 : enc::Profile::hevc_main;
         // H.264 levels: <major>_<minor> is level_idc 10 * major + minor.
         if (name.starts_with("H264_") && !name.ends_with("AutoLevel")) {
             const auto level = name.substr(name.find('_', 5) + 1);
@@ -320,6 +322,7 @@ std::int32_t Compression::start(Address session, Compressing& c) {
     c.started = true;
     c.frame_rate = settings.frame_rate;
     c.temporal = t.temporal;
+    c.ten_bit = settings.profile == enc::Profile::hevc_main10;
     return 0;
 }
 
@@ -328,8 +331,10 @@ std::int32_t Compression::start(Address session, Compressing& c) {
 bool Compression::picture(Compressing& c, Address image, std::vector<std::uint8_t>& luma, std::vector<std::uint8_t>& chroma) {
     auto& m = process.calling_engine();
     Address source = image;
+    const auto target_format = c.ten_bit ? pixel_format_x420 : pixel_format_420v;
+    const auto bytes_per_sample = c.ten_bit ? 2u : 1u;
     const auto format = static_cast<std::uint32_t>(call(core_video, "_CVPixelBufferGetPixelFormatType", {image}));
-    if (format != pixel_format_420v || call(core_video, "_CVPixelBufferGetWidth", {image}) != c.width ||
+    if (format != target_format || call(core_video, "_CVPixelBufferGetWidth", {image}) != c.width ||
         call(core_video, "_CVPixelBufferGetHeight", {image}) != c.height) {
         const auto out = process.allocate_guest(8, 8);
         if (!c.transfer) {
@@ -338,7 +343,7 @@ bool Compression::picture(Compressing& c, Address image, std::vector<std::uint8_
         }
         if (!c.converted) {
             m.write64(out, 0);
-            if (call(core_video, "_CVPixelBufferCreate", {0, c.width, c.height, pixel_format_420v, 0, out}) == 0) c.converted = m.read64(out);
+            if (call(core_video, "_CVPixelBufferCreate", {0, c.width, c.height, target_format, 0, out}) == 0) c.converted = m.read64(out);
         }
         process.release_guest(out);
         if (!c.transfer || !c.converted) return false;
@@ -347,14 +352,15 @@ bool Compression::picture(Compressing& c, Address image, std::vector<std::uint8_
     }
     static_cast<void>(call(core_video, "_CVPixelBufferLockBaseAddress", {source, 1}));   // kCVPixelBufferLock_ReadOnly
     bool ok = call(core_video, "_CVPixelBufferGetPlaneCount", {source}) == 2;
+    const std::size_t row_bytes = static_cast<std::size_t>(c.width) * bytes_per_sample;
     for (Address plane = 0; ok && plane < 2; ++plane) {
         const auto base = call(core_video, "_CVPixelBufferGetBaseAddressOfPlane", {source, plane});
         const auto row = call(core_video, "_CVPixelBufferGetBytesPerRowOfPlane", {source, plane});
         const auto rows = plane ? c.height / 2 : c.height;
         auto& out = plane ? chroma : luma;
-        out.resize(static_cast<std::size_t>(c.width) * rows);
-        ok = base && row >= c.width;
-        for (std::uint32_t y = 0; ok && y < rows; ++y) m.read_bytes(base + y * row, std::span(out.data() + std::size_t(y) * c.width, c.width));
+        out.resize(row_bytes * rows);
+        ok = base && row >= row_bytes;
+        for (std::uint32_t y = 0; ok && y < rows; ++y) m.read_bytes(base + y * row, std::span(out.data() + std::size_t(y) * row_bytes, row_bytes));
     }
     static_cast<void>(call(core_video, "_CVPixelBufferUnlockBaseAddress", {source, 1}));
     return ok;
@@ -518,7 +524,9 @@ std::int32_t Compression::encode(Address session, Compressing& c, Address image,
     p.handler = handler ? call(libsystem, "__Block_copy", {handler}) : 0;
     c.last_key = p.key;
     c.pending.push_back(p);
-    const enc::Picture picture{c.width, c.height, luma.data(), c.width, chroma.data(), c.width, p.key, std::max<std::int64_t>(duration, 1)};
+    const std::size_t stride = static_cast<std::size_t>(c.width) * (c.ten_bit ? 2u : 1u);
+    const enc::Picture picture{c.width, c.height, luma.data(), stride, chroma.data(), stride, p.key, std::max<std::int64_t>(duration, 1),
+                               c.ten_bit ? 10u : 8u};
     std::vector<enc::Packet> packets;
     const bool ok = c.encoder->encode(picture, key, packets);
     deliver(c, packets);

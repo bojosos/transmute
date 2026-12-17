@@ -18,7 +18,9 @@ enum {
     kCVPixelFormatType_420YpCbCr8Planar = 0x79343230,
     kCVPixelFormatType_420YpCbCr8PlanarFullRange = 0x66343230,
     kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange = 0x34323076,
-    kCVPixelFormatType_420YpCbCr8BiPlanarFullRange = 0x34323066
+    kCVPixelFormatType_420YpCbCr8BiPlanarFullRange = 0x34323066,
+    kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange = 0x78343230,
+    kCVPixelFormatType_420YpCbCr10BiPlanarFullRange = 0x78663230
 };
 
 #ifdef __cplusplus

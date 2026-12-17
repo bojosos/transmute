@@ -87,6 +87,9 @@ struct VideoFrame {
     std::uint32_t width{}, height{}, bit_depth{8};
     std::uint32_t chroma_shift_x{1}, chroma_shift_y{1};
     bool monochrome{}, full_range{};
+    // True when `planes[0]` holds luma and `planes[1]` holds interleaved Cb Cr
+    // (NV12 for 8-bit, or P010 for 10-bit with values in the high bits of 16-bit LE samples).
+    bool semi_planar{};
     std::uint8_t primaries{2}, transfer{2}, matrix{2};
     std::int64_t pts{};
     Plane planes[3];
@@ -111,9 +114,20 @@ public:
     // Whether a packet's picture may come out only after later packets (reordering, decoder latency); false: a packet
     // that gives no picture at once shows none (a hidden frame).
     [[nodiscard]] virtual bool holds_pictures() const { return false; }
+    // Whether the active decoder is backed by hardware acceleration (e.g. D3D11VA/DXVA or VA-API/NVDEC).
+    [[nodiscard]] virtual bool is_hardware() const { return false; }
+};
+
+struct VideoDecoderOptions {
+    bool allow_hardware{true};
+    bool require_hardware{};
+    // Optional coded size hint (from CMVideoFormatDescription) for VP9/AV1 hardware decoders.
+    std::uint32_t width{}, height{};
 };
 
 bool video_decoder_available(std::uint32_t codec);
-std::unique_ptr<VideoDecoder> make_video_decoder(std::uint32_t codec, std::span<const std::uint8_t> config, std::string& why);
+bool video_hardware_decode_supported(std::uint32_t codec);
+std::unique_ptr<VideoDecoder> make_video_decoder(std::uint32_t codec, std::span<const std::uint8_t> config, std::string& why,
+                                                 VideoDecoderOptions options = {});
 
 } // namespace alchemy::gui::completion_kit::media::codecs

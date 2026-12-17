@@ -40,6 +40,19 @@ bool layout_of(std::uint32_t format, Layout& out) {
 
 // A sample of a plane in [0, 1] code units (relative to the frame's bit depth).
 double sample(const codecs::VideoFrame& f, int plane, std::uint32_t x, std::uint32_t y) {
+    if (f.semi_planar) {
+        const auto& p = f.planes[plane == 0 ? 0 : 1];
+        x = std::min(x, p.width - 1);
+        y = std::min(y, p.height - 1);
+        const auto* row = p.data.data() + std::size_t(y) * p.stride;
+        const std::size_t elem = plane == 0 ? std::size_t(x) : std::size_t(x) * 2 + static_cast<std::size_t>(plane - 1);
+        if (f.bit_depth > 8) {
+            const std::uint32_t shift = f.bit_depth < 16 ? (16u - f.bit_depth) : 0u;
+            const double code = double((row[2 * elem] | (row[2 * elem + 1] << 8)) >> shift);
+            return code / double((1u << f.bit_depth) - 1) * 255.0;
+        }
+        return double(row[elem]);
+    }
     const auto& p = f.planes[plane];
     x = std::min(x, p.width - 1);
     y = std::min(y, p.height - 1);
@@ -90,11 +103,26 @@ bool write_ycbcr(const codecs::VideoFrame& f, const Layout& l, std::span<const p
     if (planes.size() < (l.triplanar ? 3u : 2u)) return false;
     const std::uint32_t bytes = l.ten ? 2 : 1;
     const bool same_depth = (f.bit_depth > 8) == l.ten && (f.bit_depth == 8 || f.bit_depth == 10);
+    // Direct row copy when a semi-planar (NV12/P010) frame already matches a bi-planar 4:2:0 destination.
+    if (f.semi_planar && !l.triplanar && !f.monochrome && same_depth && f.full_range == l.full &&
+        f.chroma_shift_x == l.shift_x && f.chroma_shift_y == l.shift_y) {
+        const std::size_t y_bytes = std::size_t(f.width) * bytes;
+        for (std::uint32_t y = 0; y < f.height; ++y)
+            std::memcpy(planes[0].data + std::size_t(y) * planes[0].bytes_per_row,
+                        f.planes[0].data.data() + std::size_t(y) * f.planes[0].stride, y_bytes);
+        const std::uint32_t cw = (f.width + (1u << l.shift_x) - 1) >> l.shift_x;
+        const std::uint32_t ch = (f.height + (1u << l.shift_y) - 1) >> l.shift_y;
+        const std::size_t c_bytes = std::size_t(cw) * 2 * bytes;
+        for (std::uint32_t y = 0; y < ch; ++y)
+            std::memcpy(planes[1].data + std::size_t(y) * planes[1].bytes_per_row,
+                        f.planes[1].data.data() + std::size_t(y) * f.planes[1].stride, c_bytes);
+        return true;
+    }
     // Luma.
     for (std::uint32_t y = 0; y < f.height; ++y) {
         auto* out = planes[0].data + std::size_t(y) * planes[0].bytes_per_row;
-        if (same_depth && f.full_range == l.full && !l.ten) {
-            std::memcpy(out, f.planes[0].data.data() + std::size_t(y) * f.planes[0].stride, f.width);
+        if (same_depth && f.full_range == l.full && (!l.ten || f.semi_planar)) {
+            std::memcpy(out, f.planes[0].data.data() + std::size_t(y) * f.planes[0].stride, std::size_t(f.width) * bytes);
             continue;
         }
         for (std::uint32_t x = 0; x < f.width; ++x) store(out + std::size_t(x) * bytes, luma_to(sample(f, 0, x, y), f.full_range, l.full), l.ten);
@@ -105,7 +133,7 @@ bool write_ycbcr(const codecs::VideoFrame& f, const Layout& l, std::span<const p
     for (std::uint32_t y = 0; y < ch; ++y) {
         auto* cb = planes[1].data + std::size_t(y) * planes[1].bytes_per_row;
         auto* cr = l.triplanar ? planes[2].data + std::size_t(y) * planes[2].bytes_per_row : nullptr;
-        if (same_chroma && same_depth && f.full_range == l.full && !l.ten && l.triplanar) {
+        if (!f.semi_planar && same_chroma && same_depth && f.full_range == l.full && !l.ten && l.triplanar) {
             std::memcpy(cb, f.planes[1].data.data() + std::size_t(y) * f.planes[1].stride, cw);
             std::memcpy(cr, f.planes[2].data.data() + std::size_t(y) * f.planes[2].stride, cw);
             continue;

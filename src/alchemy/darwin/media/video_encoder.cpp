@@ -15,7 +15,7 @@ public:
     HostEncoder(mc::VideoEncoder* encoder, EncoderInfo info) : encoder_(encoder), info_(std::move(info)) {}
     ~HostEncoder() override { mc::close(encoder_); }
     bool encode(const Picture& p, bool keyframe, std::vector<Packet>& out) override {
-        const mc::Picture picture{p.width, p.height, p.luma, p.luma_stride, p.chroma, p.chroma_stride, p.pts, p.duration};
+        const mc::Picture picture{p.width, p.height, p.luma, p.luma_stride, p.chroma, p.chroma_stride, p.pts, p.duration, p.bit_depth};
         std::vector<mc::Sample> samples;
         const bool ok = static_cast<bool>(mc::encode(encoder_, picture, keyframe, samples));
         take(samples, out);
@@ -118,6 +118,17 @@ std::unique_ptr<Encoder> open(const Settings& settings, OpenError& error) {
     s.real_time = settings.real_time;
     s.frame_reordering = settings.frame_reordering;
     s.require_hardware = settings.require_hardware;
+    if (settings.encoder_id.empty() && !settings.require_software) {
+        if (const auto opened = mc::open_video(s)) {
+            const auto& chosen = mc::component(*opened);
+            for (auto& c : candidates) {
+                if (c.component == chosen.id) return std::make_unique<HostEncoder>(*opened, std::move(c.info));
+            }
+            return std::make_unique<HostEncoder>(*opened, EncoderInfo{candidates.front().info.id, chosen.name, settings.codec, chosen.hardware});
+        }
+        error = OpenError::invalid_settings;
+        return nullptr;
+    }
     for (auto& c : candidates) {
         s.component = c.component;
         if (const auto opened = mc::open_video(s)) return std::make_unique<HostEncoder>(*opened, std::move(c.info));

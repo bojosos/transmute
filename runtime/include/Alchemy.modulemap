@@ -121,6 +121,11 @@ module CoreVideo [system] {
   link framework "CoreVideo"
   export *
 }
+module VideoToolbox [system] {
+  header "VideoToolbox/VideoToolbox.h"
+  link framework "VideoToolbox"
+  export *
+}
 module CoreFoundation [system] {
   header "CoreFoundation/CoreFoundation.h"
   header "CoreFoundation/CFBundle.h"

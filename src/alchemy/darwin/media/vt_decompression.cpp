@@ -91,7 +91,7 @@ private:
         if (!state || state->kind != VTSessionState::Kind::decompression || !out) return vt_invalid_session;
         return state->invalid ? vt_invalid_session : 0;
     }
-    std::int32_t create(GuestMemory& m, Address format, Address attributes, Address record, Address out);
+    std::int32_t create(GuestMemory& m, Address format, Address specification, Address attributes, Address record, Address out);
     // Decodes a sample buffer and delivers its pictures through `deliver(status, flags, image, pts, duration, source_refcon)`.
     using Deliver = std::function<void(std::int32_t, std::uint32_t, Address, Address, Address, Address)>;
     std::int32_t decode(Decoding& d, Address sample, Address source_refcon, const Deliver& deliver);
@@ -106,16 +106,31 @@ private:
     Address class_{};
 };
 
-std::int32_t Decompression::create(GuestMemory& m, Address format, Address attributes, Address record, Address out) {
+std::int32_t Decompression::create(GuestMemory& m, Address format, Address specification, Address attributes, Address record, Address out) {
     if (!format || !out) return vt_parameter;
     if (call(core_media, "_CMFormatDescriptionGetMediaType", {format}) != fourcc("vide")) return vt_parameter;
     const auto codec = static_cast<std::uint32_t>(call(core_media, "_CMFormatDescriptionGetMediaSubType", {format}));
     if (!codecs::video_decoder_available(codec)) return vt_could_not_find_decoder;   // ProRes, ...; H.264 and HEVC without a host decoder
+    codecs::VideoDecoderOptions options;
+    if (specification && cf.kind(specification) == ObjectKind::dictionary) {
+        for (const auto& [k, v] : cf.dictionary_entries(specification)) {
+            const auto name = cf.utf8(k);
+            if (name == "EnableHardwareAcceleratedVideoDecoder") options.allow_hardware = v != cf.boolean(false);
+            else if (name == "RequireHardwareAcceleratedVideoDecoder") options.require_hardware = v == cf.boolean(true);
+            else if (name == "RequiredDecoderGPURegistryID") return vt_could_not_find_decoder;
+        }
+    }
+    if (options.require_hardware && (!options.allow_hardware || !codecs::video_hardware_decode_supported(codec)))
+        return vt_could_not_find_decoder;
     auto d = std::make_shared<Decoding>();
     d->codec = codec;
     const auto dimensions = call(core_media, "_CMVideoFormatDescriptionGetDimensions", {format});   // CMVideoDimensions in x0
     d->width = static_cast<std::int32_t>(dimensions & 0xffffffff);
     d->height = static_cast<std::int32_t>(dimensions >> 32);
+    if (d->width > 0 && d->height > 0) {
+        options.width = static_cast<std::uint32_t>(d->width);
+        options.height = static_cast<std::uint32_t>(d->height);
+    }
     // The codec configuration record from the sample-description extension atoms.
     const auto atoms_key = cf.string("SampleDescriptionExtensionAtoms");
     const auto atoms = call(core_media, "_CMFormatDescriptionGetExtension", {format, atoms_key});
@@ -131,7 +146,7 @@ std::int32_t Decompression::create(GuestMemory& m, Address format, Address attri
         }
     }
     std::string why;
-    d->decoder = codecs::make_video_decoder(codec, d->config, why);
+    d->decoder = codecs::make_video_decoder(codec, d->config, why, options);
     if (!d->decoder) return vt_could_not_find_decoder;
     // The destination formats asked for: a number or an array of numbers.
     if (attributes) {
@@ -152,7 +167,16 @@ std::int32_t Decompression::create(GuestMemory& m, Address format, Address attri
         d->refcon = m.read64(record + 8);
     }
     const auto session = objc.allocate(class_);
-    objc.host_state<VTSessionState>(session)->kind = VTSessionState::Kind::decompression;
+    const auto state = objc.host_state<VTSessionState>(session);
+    state->kind = VTSessionState::Kind::decompression;
+    const std::weak_ptr<Decoding> weak = d;
+    state->computed = [this, weak](const std::string& key) -> Address {
+        if (key != "UsingHardwareAcceleratedVideoDecoder") return 0;
+        const auto locked = weak.lock();
+        if (!locked) return 0;
+        std::lock_guard lock(locked->mutex);
+        return retain(cf.boolean(locked->decoder && locked->decoder->is_hardware()));
+    };
     {
         std::lock_guard lock(mutex_);
         sessions_[session] = std::move(d);
@@ -200,21 +224,44 @@ Address Decompression::pixel_buffer(Decoding& d, const codecs::VideoFrame& f) {
     if (result != cv_success || !buffer) return 0;
     static_cast<void>(call(core_video, "_CVPixelBufferLockBaseAddress", {buffer, 0}));
     const auto planes = call(core_video, "_CVPixelBufferGetPlaneCount", {buffer});
-    std::vector<Address> bases;
-    std::vector<std::vector<std::uint8_t>> storage;
-    std::vector<px::Plane> views;
-    for (Address p = 0; p < std::max<Address>(planes, 1); ++p) {
-        const auto base = planes ? call(core_video, "_CVPixelBufferGetBaseAddressOfPlane", {buffer, p}) : call(core_video, "_CVPixelBufferGetBaseAddress", {buffer});
-        const auto row = planes ? call(core_video, "_CVPixelBufferGetBytesPerRowOfPlane", {buffer, p}) : call(core_video, "_CVPixelBufferGetBytesPerRow", {buffer});
-        const auto rows = planes ? call(core_video, "_CVPixelBufferGetHeightOfPlane", {buffer, p}) : call(core_video, "_CVPixelBufferGetHeight", {buffer});
-        bases.push_back(base);
-        storage.emplace_back(static_cast<std::size_t>(row * rows));
-        if (base) m.read_bytes(base, storage.back());   // keep the padding as it is
-        views.push_back({storage.back().data(), row});
+    const bool direct_biplanar = f.semi_planar && !f.monochrome && planes == 2 &&
+        ((f.bit_depth == 8 && format == (f.full_range ? fourcc("420f") : fourcc("420v"))) ||
+         (f.bit_depth == 10 && format == (f.full_range ? fourcc("xf20") : fourcc("x420"))));
+    bool written = false;
+    if (direct_biplanar) {
+        const std::size_t bytes = f.bit_depth > 8 ? 2 : 1;
+        written = true;
+        for (Address p = 0; p < 2 && written; ++p) {
+            const auto base = call(core_video, "_CVPixelBufferGetBaseAddressOfPlane", {buffer, p});
+            const auto row = call(core_video, "_CVPixelBufferGetBytesPerRowOfPlane", {buffer, p});
+            const auto rows = call(core_video, "_CVPixelBufferGetHeightOfPlane", {buffer, p});
+            const auto& src = f.planes[p];
+            const std::size_t copy_bytes = p == 0 ? std::size_t(f.width) * bytes : std::size_t(src.width) * 2 * bytes;
+            const std::uint32_t copy_rows = std::min<std::uint32_t>(static_cast<std::uint32_t>(rows), src.height);
+            if (!base || row < copy_bytes || src.stride < copy_bytes) { written = false; break; }
+            if (row == src.stride && row == copy_bytes && std::size_t(copy_rows) * row <= src.data.size()) {
+                m.write_bytes(base, std::span(src.data.data(), std::size_t(copy_rows) * row));
+            } else {
+                for (std::uint32_t y = 0; y < copy_rows; ++y)
+                    m.write_bytes(base + y * row, std::span(src.data.data() + std::size_t(y) * src.stride, copy_bytes));
+            }
+        }
+    } else {
+        std::vector<Address> bases;
+        std::vector<std::vector<std::uint8_t>> storage;
+        std::vector<px::Plane> views;
+        for (Address p = 0; p < std::max<Address>(planes, 1); ++p) {
+            const auto base = planes ? call(core_video, "_CVPixelBufferGetBaseAddressOfPlane", {buffer, p}) : call(core_video, "_CVPixelBufferGetBaseAddress", {buffer});
+            const auto row = planes ? call(core_video, "_CVPixelBufferGetBytesPerRowOfPlane", {buffer, p}) : call(core_video, "_CVPixelBufferGetBytesPerRow", {buffer});
+            const auto rows = planes ? call(core_video, "_CVPixelBufferGetHeightOfPlane", {buffer, p}) : call(core_video, "_CVPixelBufferGetHeight", {buffer});
+            bases.push_back(base);
+            storage.emplace_back(static_cast<std::size_t>(row * rows));
+            views.push_back({storage.back().data(), row});
+        }
+        written = frames::write(f, format, views);
+        for (std::size_t p = 0; p < bases.size(); ++p)
+            if (written && bases[p]) m.write_bytes(bases[p], storage[p]);
     }
-    const bool written = frames::write(f, format, views);
-    for (std::size_t p = 0; p < bases.size(); ++p)
-        if (written && bases[p]) m.write_bytes(bases[p], storage[p]);
     static_cast<void>(call(core_video, "_CVPixelBufferUnlockBaseAddress", {buffer, 0}));
     if (!written) {
         release(buffer);
@@ -347,7 +394,7 @@ void Decompression::install() {
     //     const VTDecompressionOutputCallbackRecord *, VTDecompressionSessionRef *out)
     raw(video_toolbox, "_VTDecompressionSessionCreate", [this](CpuState& s, GuestMemory& m) {
         if (s.x[5]) m.write64(s.x[5], 0);
-        s.x[0] = status(create(m, s.x[1], s.x[3], s.x[4], s.x[5]));
+        s.x[0] = status(create(m, s.x[1], s.x[2], s.x[3], s.x[4], s.x[5]));
     });
     // VTDecompressionSessionDecodeFrame(session, sampleBuffer, decodeFlags, sourceFrameRefCon, VTDecodeInfoFlags *infoFlagsOut):
     // the output callback (decompressionOutputRefCon, sourceFrameRefCon, status, infoFlags, imageBuffer, CMTime pts, CMTime duration),

@@ -1,4 +1,5 @@
 #include "alchemy/darwin/media/media.hpp"
+#include "alchemy/darwin/media/media_codecs.hpp"
 
 #include <algorithm>
 #include <array>
@@ -232,7 +233,10 @@ void Video::install_code_points() {
 void Video::install_video_toolbox() {
     // Compression sessions and the encoder list are vt_compression.cpp's, pixel transfer sessions and the VTSession
     // property calls pixel_transfer.cpp's, decompression sessions vt_decompression.cpp's.
-    constant(video_toolbox, "_VTIsHardwareDecodeSupported", 0);
+    raw(video_toolbox, "_VTIsHardwareDecodeSupported", [](CpuState& s, GuestMemory&) {
+        const auto codec = static_cast<std::uint32_t>(s.x[0]);
+        s.x[0] = completion_kit::media::codecs::video_hardware_decode_supported(codec) ? 1 : 0;
+    });
     // Stereo MV-HEVC neither decodes nor encodes.
     constant(video_toolbox, "_VTIsStereoMVHEVCDecodeSupported", 0);
     constant(video_toolbox, "_VTIsStereoMVHEVCEncodeSupported", 0);
@@ -264,7 +268,7 @@ void Video::install_video_toolbox() {
              {"_kVTDecompressionProperty_FieldMode_DeinterlaceFields", "DeinterlaceFields"},
              {"_kVTDecompressionProperty_DeinterlaceMode_Temporal", "Temporal"}}})
         string(video_toolbox, symbol, value);
-    for (const auto& [symbol, value] : std::array<std::pair<const char*, const char*>, 16>{{
+    for (const auto& [symbol, value] : std::array<std::pair<const char*, const char*>, 17>{{
              {"_kVTCompressionPropertyKey_AllowFrameReordering", "AllowFrameReordering"},
              {"_kVTCompressionPropertyKey_AverageBitRate", "AverageBitRate"},
              {"_kVTCompressionPropertyKey_DataRateLimits", "DataRateLimits"},
@@ -280,6 +284,7 @@ void Video::install_video_toolbox() {
              {"_kVTProfileLevel_H264_Main_AutoLevel", "H264_Main_AutoLevel"},
              {"_kVTVideoDecoderSpecification_EnableHardwareAcceleratedVideoDecoder", "EnableHardwareAcceleratedVideoDecoder"},
              {"_kVTVideoDecoderSpecification_RequireHardwareAcceleratedVideoDecoder", "RequireHardwareAcceleratedVideoDecoder"},
+             {"_kVTVideoDecoderSpecification_RequiredDecoderGPURegistryID", "RequiredDecoderGPURegistryID"},
              {"_kVTVideoEncoderSpecification_RequireHardwareAcceleratedVideoEncoder", "RequireHardwareAcceleratedVideoEncoder"}}})
         string(video_toolbox, symbol, value);
 }
