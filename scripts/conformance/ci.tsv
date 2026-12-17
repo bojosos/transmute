@@ -6,3 +6,4 @@
 # 4-core runner cannot keep, or a host file system setting). It is not run, and the job reports it as
 # skipped, not passed.
 posix	posix/mmap/13-1	skip	st_atime comes from NTFS last-access times, and the runner's volume does not update them (fsutil behavior query disablelastaccess); passes where updates are on
+dispatch	dispatch/priority	flaky	LOW/DEFAULT/HIGH queues share host OS nice 0 without CAP_SYS_NICE; high priority precedence races on shared 4-core hosted Linux runners (passed run 50102433474, failed 3/3 on run 50116148545)	30
